@@ -85,6 +85,9 @@ jobs:
 
   build:
     needs: [managed-services]
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -564,6 +567,38 @@ jobs:
         run: node ../package/scripts/verify-release-toolchain.mjs
         working-directory: kitchen
 
+      # Enable only after publishing/pinning a Hutch release with Windows
+      # signing support. Published Kitchen artifacts never use a test certificate.
+      - name: Validate Windows signing settings
+        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          ELECTROBUN_AZURE_SIGNING_ENDPOINT: ${{ vars.ELECTROBUN_AZURE_SIGNING_ENDPOINT }}
+          ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME }}
+          ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME }}
+        run: |
+          foreach ($name in @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ELECTROBUN_AZURE_SIGNING_ENDPOINT', 'ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME', 'ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Windows signing is enabled but repository variable $name is missing."
+            }
+          }
+
+      - name: Prepare Windows signing tools
+        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        shell: pwsh
+        run: ./package/scripts/setup-windows-signing.ps1
+
+      - name: Authenticate Windows signing identity
+        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
       - name: Build Kitchen
         run: hutch electrobun build --env=${{ steps.release-type.outputs.env }}
         working-directory: kitchen
@@ -573,6 +608,15 @@ jobs:
           ELECTROBUN_APPLEID: ${{ matrix.platform == 'darwin' && secrets.ELECTROBUN_APPLEID || '' }}
           ELECTROBUN_APPLEIDPASS: ${{ matrix.platform == 'darwin' && secrets.ELECTROBUN_APPLEIDPASS || '' }}
           ELECTROBUN_TEAMID: ${{ matrix.platform == 'darwin' && secrets.ELECTROBUN_TEAMID || '' }}
+          ELECTROBUN_WINDOWS_CODESIGN: ${{ matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN || '' }}
+          ELECTROBUN_WINDOWS_CERTIFICATE_THUMBPRINT: ''
+          ELECTROBUN_AZURE_SIGNING_ENDPOINT: ${{ vars.ELECTROBUN_AZURE_SIGNING_ENDPOINT }}
+          ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME }}
+          ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME }}
+
+      - name: Verify Windows Kitchen signatures
+        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        run: node package/scripts/verify-windows-code-signing.mjs kitchen/build/${{ steps.release-type.outputs.env }}-win-${{ matrix.arch }}
 
       - name: Validate Kitchen artifacts
         run: >-

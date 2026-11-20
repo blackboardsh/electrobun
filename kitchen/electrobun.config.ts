@@ -1,4 +1,5 @@
 import type { ElectrobunConfig } from "electrobun";
+import { kitchenWindowsSigning } from "./scripts/windows-signing";
 import {
 	kitchenVariantKey,
 	readKitchenVariant,
@@ -220,6 +221,7 @@ export default {
 			},
 		},
 		win: {
+			...kitchenWindowsSigning(process.env),
 			bundleCEF,
 			defaultRenderer,
 			bundleWGPU: true,

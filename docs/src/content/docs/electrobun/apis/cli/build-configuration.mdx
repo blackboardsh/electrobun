@@ -447,6 +447,8 @@ Signing](/electrobun/guides/code-signing).
 
 | Field | Type | Default |
 | --- | --- | --- |
+| `codesign` | `boolean` | `false` |
+| `signing` | certificate-store or Azure signing configuration | none |
 | `bundleCEF` | `boolean` | `false` |
 | `bundleWGPU` | `boolean` | `false` |
 | `defaultRenderer` | `"native" \| "cef"` | `"native"` |
@@ -457,6 +459,24 @@ Signing](/electrobun/guides/code-signing).
 `autoGrantPermissions` applies to every origin in native WebView2 views and
 does not affect CEF. Grant only capabilities the application intentionally
 delegates to its web content.
+
+`codesign: true` requires `signing` for Windows canary/stable builds. Dev
+builds skip signing. The provider is either `"certificateStore"` with a required
+`certificateThumbprint`, or `"azure"` with required `endpoint`, `accountName`,
+and `certificateProfileName` fields.
+
+| Signing field | Provider | Default |
+| --- | --- | --- |
+| `certificateStore` | `certificateStore` | `"My"` |
+| `machineStore` | `certificateStore` | `false` (CurrentUser) |
+| `dlibPath` | `azure` | `ELECTROBUN_WINDOWS_SIGNING_DLIB` |
+| `signtoolPath` | both | `ELECTROBUN_WINDOWS_SIGNTOOL`, then tool discovery |
+| `timestampServer` | both | provider timestamp service; `false` disables timestamps for local tests |
+
+Hutch signs the payload before generating update archives and signs the
+wrapper and Setup.exe before packaging. Signing and verification errors fail
+the build. See [Windows signing](/electrobun/guides/code-signing/#windows-signing)
+for complete examples, build-machine setup, and local test instructions.
 
 ### Linux
 

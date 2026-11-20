@@ -79,6 +79,7 @@ export default {
 		"test:odin-templates": "node scripts/test-odin-templates.mjs",
 		"test:template-publisher": "node --test ../scripts/publish-templates.test.mjs",
 		"test:signing": "node scripts/run-bun-test.js scripts/verify-macho-code-signing.test.ts",
+		"test:windows-signing": "node scripts/test-updater-lifecycle.mjs --windows-signing",
 		"test:deployment-target": "node scripts/run-bun-test.js scripts/verify-macho-deployment-target.test.ts",
 		"test:linux-abi": "node scripts/run-bun-test.js scripts/verify-linux-elf-abi.test.ts",
 		"test:linux-extractor": "node scripts/test-linux-adjacent-extractor.mjs",

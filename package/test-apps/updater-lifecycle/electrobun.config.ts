@@ -53,6 +53,15 @@ export default {
 		win: {
 			bundleCEF: false,
 			bundleWGPU: false,
+			codesign: Boolean(process.env.ELECTROBUN_UPDATER_E2E_SIGNING_THUMBPRINT),
+			...(process.env.ELECTROBUN_UPDATER_E2E_SIGNING_THUMBPRINT ? {
+				icon: process.env.ELECTROBUN_UPDATER_E2E_SIGNING_ICON === "1" ? "src/signing-icon.png" : undefined,
+				signing: {
+					provider: "certificateStore",
+					certificateThumbprint: process.env.ELECTROBUN_UPDATER_E2E_SIGNING_THUMBPRINT,
+					timestampServer: false,
+				},
+			} : {}),
 		},
 	},
 	release: {

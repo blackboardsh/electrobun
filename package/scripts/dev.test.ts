@@ -29,6 +29,8 @@ assert(
 	"test:vm should use the failure-collecting VM test runner",
 );
 const vmWorkflow = readFileSync(new URL("../../.github/workflows/test-vm.yml", import.meta.url), "utf8");
+assert(vmWorkflow.includes("ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: ${{ startsWith(matrix.runner, 'windows-') && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' || '0' }}"),
+	"Signed lifecycle CI must require the Windows rollout gate while the published Hutch pin lacks signing support");
 assert(/disable_window_phase_sampling:\s*\n\s*description:[^\n]*\n\s*type: boolean\s*\n\s*default: false/.test(vmWorkflow),
 	"The phase sampling comparison should be an explicit opt-out in the existing workflow");
 assert(vmWorkflow.includes("ELECTROBUN_SAMPLE_WINDOW_STALLS: ${{ inputs.disable_window_phase_sampling && '0' || '1' }}"),

@@ -27,6 +27,44 @@ type ViewBundlerOptions = BundlerOptions & {
 	format?: "esm" | "cjs" | "iife";
 };
 
+type WindowsSigningOptions = {
+	/**
+	 * Override Windows SDK SignTool discovery. Relative paths resolve from the
+	 * project root. Alternatively set ELECTROBUN_WINDOWS_SIGNTOOL.
+	 */
+	signtoolPath?: string;
+	/**
+	 * RFC 3161 timestamp server. Defaults to the provider's timestamp service.
+	 * Set false only for local test certificates/offline signing tests.
+	 */
+	timestampServer?: string | false;
+};
+
+type WindowsSigningConfig = WindowsSigningOptions & (
+	| {
+			provider: "certificateStore";
+			/** SHA-1 thumbprint identifying the code-signing certificate. */
+			certificateThumbprint: string;
+			/** Windows certificate store containing the private-key identity. @default "My" */
+			certificateStore?: string;
+			/** Use LocalMachine instead of CurrentUser. @default false */
+			machineStore?: boolean;
+		}
+	| {
+			provider: "azure";
+			/** Azure Artifact Signing regional endpoint for this account. */
+			endpoint: string;
+			accountName: string;
+			certificateProfileName: string;
+			/**
+			 * Path to Azure.CodeSigning.Dlib.dll, matching SignTool's architecture.
+			 * Alternatively set ELECTROBUN_WINDOWS_SIGNING_DLIB. Authentication is
+			 * supplied by the build environment through DefaultAzureCredential.
+			 */
+			dlibPath?: string;
+		}
+);
+
 type CarrotFileActivatorConfig = {
 	baseName?: string;
 	nodeType?: "file" | "dir" | "any";
@@ -464,6 +502,20 @@ export interface ElectrobunConfig {
 		 * Windows-specific build configuration
 		 */
 		win?: {
+			/**
+			 * Sign Windows canary/stable app binaries, wrappers, and Setup.exe.
+			 * Requires signing configuration. Dev builds skip signing.
+			 * Signing or verification failures fail the build.
+			 * @default false
+			 */
+			codesign?: boolean;
+
+			/**
+			 * Signing identity and tools. Credentials/private keys stay in the
+			 * certificate store or build environment, outside this configuration.
+			 */
+			signing?: WindowsSigningConfig;
+
 			/**
 			 * Bundle CEF (Chromium Embedded Framework) instead of using WebView2
 			 * @default false

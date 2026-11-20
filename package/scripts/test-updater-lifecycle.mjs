@@ -31,6 +31,7 @@ import { assertLifecycleInstallation, loadLifecycleHost } from "./updater-lifecy
 import { inspectLifecycleChecksum, publishLifecycleReleaseFiles } from "./updater-lifecycle-artifacts.mjs";
 import { parseUpdaterLifecycleBackend, updaterLifecycleFixturePath, writeUpdaterLifecycleControl } from "./updater-lifecycle-fixture.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
+import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
 
 const FOCUSES = new Set(["build", "install", "update", "uninstall", "full"]);
 const INITIAL_VERSION = "1.0.0";
@@ -51,6 +52,8 @@ const PLAN_PATTERN = /^\.electrobun-update-([0-9a-f]{32})\.json$/;
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const backendOptions = parseUpdaterLifecycleBackend(process.argv.slice(2));
 const backend = backendOptions.backend;
+const windowsSigning = backendOptions.args.includes("--windows-signing") || process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1";
+assert.ok(!windowsSigning || process.platform === "win32", "--windows-signing requires Windows");
 const fixtureTemplate = updaterLifecycleFixturePath(packageRoot, backend);
 const packageJson = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 const packageHutchPragma = readFileSync(
@@ -146,13 +149,14 @@ const cleanupTransactionIds = new Set();
 let server;
 let lifecycleHost;
 let installationId;
+let windowsTestSigner;
 
 function parseFocus(args) {
 	let selected = process.env.ELECTROBUN_UPDATER_E2E_FOCUS || "full";
 	for (const arg of args) {
 		if (arg === "--help") {
 			console.log(
-				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|zig] [--focus=build|install|update|uninstall|full]\n" +
+				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|zig] [--focus=build|install|update|uninstall|full] [--windows-signing]\n" +
 					"Environment: ELECTROBUN_UPDATER_E2E_HUTCH=<launcher> selects a local Hutch launcher; " +
 					"HUTCH_ENGINE_BINARY=<engine> overrides its engine; " +
 					"ELECTROBUN_UPDATER_E2E_HOST_ADAPTER=<module> supplies a managed test host; " +
@@ -161,6 +165,7 @@ function parseFocus(args) {
 			);
 			process.exit(0);
 		}
+		if (arg === "--windows-signing") continue;
 		if (arg.startsWith("--focus=")) selected = arg.slice("--focus=".length);
 		else throw new Error(`unknown argument: ${arg}`);
 	}
@@ -413,6 +418,9 @@ function eventWasRecorded(event, version) {
 function createFixtureProject(projectRoot, builtVersion) {
 	assertWithin(temporaryRoot, projectRoot, "fixture project");
 	cpSync(fixtureTemplate, projectRoot, { recursive: true });
+	if (windowsSigning) {
+		copyFileSync(join(packageRoot, "..", "kitchen", "icon.iconset", "icon_32x32.png"), join(projectRoot, "src", "signing-icon.png"));
+	}
 	const fixtureHutchConfigPath = join(projectRoot, "hutch.config.ts");
 	const fixtureHutchConfig = readFileSync(fixtureHutchConfigPath, "utf8");
 	assert.match(
@@ -463,6 +471,8 @@ function buildEnvironment(version, baseUrl) {
 		ELECTROBUN_UPDATER_E2E_BASE_URL: baseUrl,
 		ELECTROBUN_SKIP_NOTARIZATION: "1",
 		...lifecycleHost?.buildEnvironment,
+		...windowsTestSigner?.environment,
+		...(windowsTestSigner ? { ELECTROBUN_UPDATER_E2E_SIGNING_ICON: "1" } : {}),
 	};
 	if (hutchEngine) environment.HUTCH_ENGINE_BINARY = hutchEngine;
 	return environment;
@@ -492,15 +502,28 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 		timeout: 20 * 60_000,
 	});
 	const artifactRoot = join(projectRoot, "artifacts");
+	if (windowsTestSigner) {
+		const platformBuildRoot = join(projectRoot, "build", `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`);
+		// Native compiler staging under build/ is intentionally unsigned: only
+		// the copies included in the packaged payload are release artifacts.
+		windowsTestSigner.verify([
+			...windowsSigningTargets(join(platformBuildRoot, artifactAppName)),
+			join(platformBuildRoot, `${artifactAppName}-Setup.exe`),
+		], `${label} outer wrapper and Setup`);
+	}
 	assert.equal(pathExists(artifactRoot), true, `${label} artifact directory missing`);
 	const destination = join(releaseRoot, label);
 	copyDirectoryContents(artifactRoot, destination);
-	return await inspectArtifacts(
+	const release = await inspectArtifacts(
 		destination,
 		version,
 		label,
 		previousRelease,
 	);
+	// Signing verification expands the archives as well. Once inspected, keep
+	// only published release artifacts rather than four duplicate build trees.
+	if (windowsSigning && !keepTemporary) await removeTreeWithRetry(projectRoot);
+	return release;
 }
 
 async function inspectArtifacts(root, version, label, previousRelease) {
@@ -580,6 +603,30 @@ async function inspectArtifacts(root, version, label, previousRelease) {
 		new Set(previousRelease ? [basename(patchPath)] : []),
 		`${label} filename-addressed patch names`,
 	);
+	if (windowsTestSigner) {
+		const verificationRoot = join(temporaryRoot, `signed-artifacts-${label}`);
+		const archiveRoot = join(verificationRoot, "payload");
+		const installerRoot = join(verificationRoot, "installer");
+		mkdirSync(archiveRoot, { recursive: true });
+		mkdirSync(installerRoot, { recursive: true });
+		try {
+			const tarPath = join(verificationRoot, "payload.tar");
+			await run(join(devkitRoot, `zig-zstd${executableSuffix}`), ["decompress", "-i", archivePath, "-o", tarPath, "--no-timing"], { label: `decompress signed ${label}` });
+			await run(systemTarBinary(), ["-xf", tarPath, "-C", archiveRoot], { label: `extract signed ${label}` });
+			rmSync(tarPath);
+			const payloadTargets = windowsSigningTargets(archiveRoot);
+			assert.ok(payloadTargets.some(path => basename(path) === "uninstall"), `${label}: extensionless bundled uninstaller missing`);
+			windowsTestSigner.verify(payloadTargets, `${label} update archive`);
+			await removeTreeWithRetry(archiveRoot);
+			// Only the executable needs Authenticode verification; the adjacent
+			// archive is already verified above and can be hundreds of megabytes.
+			await run(systemTarBinary(), ["-xf", installerPath, "-C", installerRoot, `${artifactAppName}-Setup.exe`], { label: `unpack signed Setup ${label}` });
+			const setupTargets = windowsSigningTargets(installerRoot);
+			assert.equal(setupTargets.length, 1, `${label}: expected signed Setup executable`);
+			windowsTestSigner.verify(setupTargets, `${label} installer ZIP`);
+			if (version === INITIAL_VERSION) windowsTestSigner.verifyTamperRejected(setupTargets[0]);
+		} finally { await removeTreeWithRetry(verificationRoot); }
+	}
 	return {
 		root,
 		updatePath,
@@ -725,6 +772,7 @@ async function installInitialRelease(release) {
 	await waitFor("installed uninstaller", () => pathExists(platform.uninstallerPath(channelRoot)));
 	installed = true;
 	cleanupManifest = assertInstalledIdentity(release).manifest;
+	verifyInstalledWindowsSignatures(`initial install ${release.metadata.version}`);
 	if (platform.installerRelaunches) {
 		await waitFor(
 			"installer-triggered app relaunch",
@@ -737,6 +785,14 @@ async function installInitialRelease(release) {
 			2_000,
 		);
 	}
+}
+
+function verifyInstalledWindowsSignatures(label) {
+	if (!windowsTestSigner) return;
+	windowsTestSigner.verify([
+		...windowsSigningTargets(appBundlePath),
+		platform.uninstallerPath(channelRoot),
+	], label);
 }
 
 function launchInstalledApp(targetVersion) {
@@ -881,6 +937,7 @@ async function verifySuccessfulUpdate({
 	}
 
 	cleanupManifest = assertInstalledIdentity(toRelease).manifest;
+	verifyInstalledWindowsSignatures(`updated install ${toRelease.metadata.version}`);
 	await platform.verifyInstalled(
 		channelRoot,
 		appBundlePath,
@@ -1636,6 +1693,10 @@ async function main() {
 	console.log(`[updater-e2e] devkit target=${fixtureTarget.os}-${fixtureTarget.arch}; runner=${process.arch}`);
 	console.log(`[updater-e2e] isolated root=${temporaryRoot}`);
 	await prepareHutch();
+	if (windowsSigning) {
+		windowsTestSigner = createWindowsTestSigner(temporaryRoot);
+		console.log(`[updater-e2e] temporary signing identity=${windowsTestSigner.thumbprint}`);
+	}
 	lifecycleHost = await loadLifecycleHost(process.env.ELECTROBUN_UPDATER_E2E_HOST_ADAPTER, {
 		identifier, appName, channel: CHANNEL, temporaryRoot,
 		target: { os: platform.updatePlatform, arch: platform.updateArch },
@@ -1777,7 +1838,7 @@ let failure;
 try {
 	await main();
 	console.log(
-		`[updater-e2e] PASS ${platform.name} ${focus}${uninstallVerified ? " with cleanup" : ""}`,
+		`[updater-e2e] PASS ${platform.name} ${focus}${windowsSigning ? " with Authenticode verification" : ""}${uninstallVerified ? " with cleanup" : ""}`,
 	);
 } catch (error) {
 	failure = error;
@@ -1840,6 +1901,15 @@ try {
 			console.error(`[updater-e2e] cleanup failed: ${cleanupError.stack || cleanupError}`);
 		} else {
 			failure = cleanupError;
+		}
+	} finally {
+		// Keeping test artifacts never keeps a trusted certificate. Cleanup also
+		// runs when uninstall or filesystem cleanup has failed.
+		try {
+			windowsTestSigner?.dispose();
+		} catch (signingCleanupError) {
+			console.error(`[updater-e2e] signing cleanup failed: ${signingCleanupError.stack || signingCleanupError}`);
+			failure ||= signingCleanupError;
 		}
 	}
 }

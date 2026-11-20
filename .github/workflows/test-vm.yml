@@ -66,6 +66,9 @@ jobs:
       ELECTROBUN_TRACE_CEF_NAVIGATION: ${{ startsWith(matrix.runner, 'ubuntu-') && '1' || '0' }}
       # Windows hosted VMs can take longer to relaunch after an update.
       ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: ${{ startsWith(matrix.runner, 'windows-') && '900000' || '300000' }}
+      # Temporary rollout gate: enable after the repository pins a published
+      # Hutch with Windows signing support. No Azure credentials are needed.
+      ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: ${{ startsWith(matrix.runner, 'windows-') && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
         with:
