@@ -1,13 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { expectOverlayDipContract } from "../preload/__tests__/overlayDipContract";
 
 const linuxWrapper = readFileSync(
 	join(import.meta.dirname, "../native/linux/nativeWrapper.cpp"),
-	"utf8",
-);
-const overlaySync = readFileSync(
-	join(import.meta.dirname, "../preload/overlaySync.ts"),
 	"utf8",
 );
 const cefClassStart = linuxWrapper.indexOf(
@@ -32,10 +29,7 @@ describe("Linux CEF child-view DPI bounds", () => {
 		);
 		const maskParser = sectionFrom(linuxWrapper, "struct MaskRect", 4_000);
 
-		expect(overlaySync).not.toContain("devicePixelRatio");
-		expect(overlaySync).toContain(
-			"this.options.onSync(newRect, JSON.stringify(masks))",
-		);
+		expectOverlayDipContract("linux");
 		expect(abstractView).toContain("LogicalRect pendingResizeFrame");
 		expect(abstractView).toContain("resizeLogical(const LogicalRect& frame");
 		expect(abstractView).toContain("storePendingResize(const LogicalRect& frame");

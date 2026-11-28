@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { expectOverlayDipContract } from "../preload/__tests__/overlayDipContract";
 
 const windowsWrapper = readFileSync(
 	join(import.meta.dirname, "../native/win/nativeWrapper.cpp"),
@@ -246,7 +247,7 @@ describe("Windows per-monitor DPI and window shell", () => {
 		expect(preloadOverlaySources).not.toContain("rectTransform");
 		expect(webviewTag).toContain("frame: initialRect");
 		expect(wgpuTag).toContain("frame: initialRect");
-		expect(overlaySync).toContain("this.options.onSync(newRect, JSON.stringify(masks))");
+		expectOverlayDipContract("windows");
 	});
 
 	it("reports CEF OSR geometry in DIPs while retaining physical paint buffers", () => {
