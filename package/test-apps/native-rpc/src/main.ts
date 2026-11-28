@@ -27,7 +27,7 @@ function writeResult(value: unknown) {
 function fail(error: unknown) {
   if (failed) return;
   failed = true;
-  const message = error instanceof Error ? error.stack ?? error.message : String(error);
+  const message = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
   writeResult({ ok: false, message, completed });
   console.error(message);
   Utils.quit(1);
@@ -53,6 +53,7 @@ async function expectFailure(action: () => Promise<unknown>, expected: string) {
   }
   throw new Error("RPC error resolved successfully");
 }
+function createRPC() {
 const rpc = BrowserView.defineRPC<NativeRPC>({
   maxRequestTime: 20_000,
   handlers: {
@@ -113,9 +114,13 @@ const rpc = BrowserView.defineRPC<NativeRPC>({
     },
   },
 });
+return rpc;
+}
 function createWindow() {
   win = new BrowserWindow({
-    title: "Native RPC regression", renderer, rpc,
+    // RPC transports belong to one view. Closing an earlier view retires its
+    // transport asynchronously, so a recreated view needs a fresh RPC object.
+    title: "Native RPC regression", renderer, rpc: createRPC(),
     url: `views://main/index.html?generation=${generation}`,
     frame: { x: 100, y: 100, width: 400, height: 240 },
   });

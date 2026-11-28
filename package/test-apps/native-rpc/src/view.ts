@@ -59,6 +59,6 @@ async function run() {
   await rpc.proxy.request.complete({ generation, queued, socketAttempts });
 }
 void run().catch(error => {
-  const message = error instanceof Error ? error.stack ?? error.message : String(error);
+  const message = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
   window.__electrobunHostBridge?.postMessage(JSON.stringify({ type: "message", id: "failed", payload: { message } }));
 });
