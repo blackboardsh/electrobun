@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #include "cookie_properties.h"
+#include "partition_data_store.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -146,11 +147,15 @@ int main() {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     CookieServer server;
     CookieProbe *probe = [[CookieProbe alloc] init];
+    const char *partition = "cookie-security-regression";
+    const char *siblingPartition = "cookie-security-regression-sibling";
+    WKWebsiteDataStore *sessionStore = electrobun::macOSDataStoreForPartition(partition);
+    CHECK(sessionStore == electrobun::macOSDataStoreForPartition(partition), "same named ephemeral session retains its store without a view");
+    CHECK(sessionStore != electrobun::macOSDataStoreForPartition(siblingPartition), "different ephemeral session names are isolated");
+    CHECK(!sessionStore.persistent, "ephemeral session remains nonpersistent");
     WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
-    configuration.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
-    WKWebView *view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 640, 480) configuration:configuration];
-    view.navigationDelegate = probe;
-    WKHTTPCookieStore *store = configuration.websiteDataStore.httpCookieStore;
+    configuration.websiteDataStore = sessionStore;
+    // Deliberately set/get cookies before constructing the first WKWebView.
 
     for (id invalid in @[@[], @{}, @{ @"name": @"x", @"value": @"v" },
                          @{ @"name": @"x", @"value": @"v", @"url": @"not a URL" },
@@ -164,25 +169,39 @@ int main() {
     CHECK([quoted.value isEqualToString:@"\"quoted=abc\"\\value"] && quoted.HTTPOnly, "cookie values are not reparsed as response headers");
 
     for (NSDictionary *input in @[cookieInput(@"hidden", @"lax", YES), cookieInput(@"visible", @"lax"),
-                                   cookieInput(@"strict", @"STRICT"), cookieInput(@"unrestricted", @"no_restriction")]) {
+                                   cookieInput(@"strict", @"STRICT"), cookieInput(@"unrestricted", @"no_restriction"),
+                                   @{ @"name": @"sdk-private", @"value": @"\"quoted=value\"", @"domain": @"example.com",
+                                      @"path": @"/", @"secure": @YES, @"httpOnly": @YES, @"sameSite": @"strict" }]) {
       NSHTTPCookie *cookie = electrobunCookieFromDictionary(input);
       CHECK(cookie != nil, "valid cookie can be constructed");
       if (!cookie) continue;
       __block bool done = false;
-      [store setCookie:cookie completionHandler:^{ done = true; }];
+      [electrobun::macOSDataStoreForPartition(partition).httpCookieStore
+          setCookie:cookie completionHandler:^{ done = true; }];
       CHECK(waitUntil(^{ return done; }), "cookie store accepts cookie");
     }
     __block NSArray<NSHTTPCookie *> *stored = nil;
-    [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) { stored = cookies; }];
+    [electrobun::macOSDataStoreForPartition(partition).httpCookieStore
+        getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) { stored = cookies; }];
     CHECK(waitUntil(^{ return stored != nil; }), "cookie store read completes");
-    CHECK(stored.count == 4, "all four cookies round-trip through WKHTTPCookieStore");
+    CHECK(stored.count == 5, "all five cookies round-trip through repeated session lookup before any view");
     for (NSHTTPCookie *cookie in stored) {
+      if ([cookie.name isEqualToString:@"sdk-private"]) CHECK(cookie.HTTPOnly && cookie.secure &&
+          [cookie.value isEqualToString:@"\"quoted=value\""] && [cookie.sameSitePolicy isEqualToString:@"strict"],
+          "secure quoted SDK cookie keeps its attributes before the first view");
       if ([cookie.name isEqualToString:@"hidden"]) CHECK(cookie.HTTPOnly, "HttpOnly survives WK store round-trip");
       if ([cookie.name isEqualToString:@"visible"]) CHECK(!cookie.HTTPOnly, "ordinary cookie remains script-accessible");
       if ([cookie.name isEqualToString:@"strict"]) CHECK([electrobunCookieSameSite(cookie) isEqualToString:@"strict"], "Strict survives WK store round-trip");
       if ([cookie.name isEqualToString:@"visible"]) CHECK([electrobunCookieSameSite(cookie) isEqualToString:@"lax"], "Lax survives WK store round-trip");
       if ([cookie.name isEqualToString:@"unrestricted"]) CHECK([electrobunCookieSameSite(cookie) isEqualToString:@"no_restriction"], "unrestricted maps back to the SDK spelling");
     }
+    __block bool siblingSet = false;
+    [electrobun::macOSDataStoreForPartition(siblingPartition).httpCookieStore
+        setCookie:electrobunCookieFromDictionary(cookieInput(@"sibling", @"lax"))
+        completionHandler:^{ siblingSet = true; }];
+    CHECK(waitUntil(^{ return siblingSet; }), "sibling cookie store accepts independent cookie");
+    WKWebView *view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 640, 480) configuration:configuration];
+    view.navigationDelegate = probe;
     CHECK(navigate(view, probe, server.url(@"127.0.0.1", @"/same-site")), "initial cookie-site navigation succeeds");
     NSString *visible = evaluate(view, @"document.cookie");
     CHECK([visible containsString:@"visible=secret"], "ordinary cookie is visible to page scripts");
@@ -207,8 +226,26 @@ int main() {
     CHECK(crossPost.find("visible=secret") == std::string::npos, "Lax cookie is withheld on cross-site POST");
     CHECK(crossPost.find("strict=secret") == std::string::npos, "Strict cookie is withheld on cross-site POST");
     CHECK(crossPost.find("unrestricted=secret") != std::string::npos, "unrestricted cookie travels on cross-site POST");
+    __block bool cleared = false;
+    [electrobun::macOSDataStoreForPartition(partition)
+        removeDataOfTypes:[NSSet setWithObject:WKWebsiteDataTypeCookies]
+        modifiedSince:[NSDate dateWithTimeIntervalSince1970:0]
+        completionHandler:^{ cleared = true; }];
+    CHECK(waitUntil(^{ return cleared; }), "storage clear targets the retained session store");
+    __block NSArray<NSHTTPCookie *> *afterClear = nil;
+    [electrobun::macOSDataStoreForPartition(partition).httpCookieStore
+        getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) { afterClear = cookies; }];
+    CHECK(waitUntil(^{ return afterClear != nil; }) && afterClear.count == 0, "repeated lookup sees cleared cookies");
+    __block NSArray<NSHTTPCookie *> *siblingCookies = nil;
+    [electrobun::macOSDataStoreForPartition(siblingPartition).httpCookieStore
+        getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) { siblingCookies = cookies; }];
+    CHECK(waitUntil(^{ return siblingCookies != nil; }) && siblingCookies.count == 1 &&
+        [siblingCookies.firstObject.name isEqualToString:@"sibling"], "clearing one session preserves its sibling");
     [view stopLoading];
     view.navigationDelegate = nil;
+    electrobun::clearMacOSPartitionDataStoreRegistry();
+    CHECK(sessionStore != electrobun::macOSDataStoreForPartition(partition), "shutdown releases the registry's ownership");
+    electrobun::clearMacOSPartitionDataStoreRegistry();
     if (!failures) std::puts("PASS: cookie attributes, WK store, HttpOnly page isolation and cross-site SameSite requests");
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
   }

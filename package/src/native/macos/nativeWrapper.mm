@@ -29,6 +29,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/pending_resize_queue.h"
 #include "frame_policy.h"
 #include "cookie_properties.h"
+#include "partition_data_store.h"
 #include "global_shortcuts.h"
 #include "inspector_layout.h"
 #include "overlay_mask.h"
@@ -742,39 +743,9 @@ std::string GetScriptExecutionUrl(const std::string &frameUrl) {
   return frameUrl;
 }
 
-NSUUID *UUIDFromString(NSString *string) {
-  unsigned char hash[CC_SHA256_DIGEST_LENGTH];
-  CC_SHA256(string.UTF8String, (CC_LONG)string.length, hash);
-  uuid_t uuid;
-  memcpy(uuid, hash, sizeof(uuid));
-  return [[NSUUID alloc] initWithUUIDBytes:uuid];
-}
-
 WKWebsiteDataStore *
 createDataStoreForPartition(const char *partitionIdentifier) {
-  NSString *identifier = [NSString stringWithUTF8String:partitionIdentifier];
-  if ([identifier hasPrefix:@"persist:"]) {
-    // persistent
-    identifier = [identifier substringFromIndex:8];
-    NSUUID *uuid = UUIDFromString(identifier);
-    if (uuid) {
-      // dataStoreForIdentifier is only available on macOS 14.0+
-      if (@available(macOS 14.0, *)) {
-        return [WKWebsiteDataStore dataStoreForIdentifier:uuid];
-      } else {
-        // Fallback to default data store on older macOS versions
-        NSLog(@"[Session] Partition-specific data stores require macOS 14.0+, "
-              @"using default store");
-        return [WKWebsiteDataStore defaultDataStore];
-      }
-    } else {
-      NSLog(@"Invalid UUID for identifier: %@", identifier);
-      return [WKWebsiteDataStore defaultDataStore];
-    }
-  } else {
-    // ephemeral
-    return [WKWebsiteDataStore nonPersistentDataStore];
-  }
+  return electrobun::macOSDataStoreForPartition(partitionIdentifier);
 }
 
 static NSString *normalizeViewsRelativePath(NSString *urlString) {
@@ -8381,6 +8352,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       [NSApp finishLaunching];
       CefRunMessageLoop();
       CefShutdown();
+      electrobun::clearMacOSPartitionDataStoreRegistry();
       g_shutdownComplete.store(true);
     }
   } else {
@@ -8389,6 +8361,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     [app setDelegate:delegate];
     retainObjCObject(delegate);
     [app run];
+    electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
   }
 }
@@ -10961,7 +10934,9 @@ extern "C" void sessionClearStorageData(const char *partitionIdentifier,
                                                                error:nil];
 
             for (NSString *type in types) {
-              if ([type isEqualToString:@"cookies"]) {
+              if ([type isEqualToString:@"all"]) {
+                [dataTypes unionSet:[WKWebsiteDataStore allWebsiteDataTypes]];
+              } else if ([type isEqualToString:@"cookies"]) {
                 [dataTypes addObject:WKWebsiteDataTypeCookies];
               } else if ([type isEqualToString:@"localStorage"]) {
                 [dataTypes addObject:WKWebsiteDataTypeLocalStorage];

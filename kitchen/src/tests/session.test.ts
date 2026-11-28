@@ -10,8 +10,11 @@ export const sessionTests = [
     requires: { platform: "darwin" },
     timeout: 30000,
     async run({ log }) {
-      const session = Session.fromPartition(`cookie-attributes-${Date.now()}`);
+      const partition = `cookie-attributes-${Date.now()}`;
+      const session = Session.fromPartition(partition);
+      const sibling = Session.fromPartition(`${partition}-sibling`);
       try {
+        expect(sibling.cookies.set({ name: "sibling", value: "kept", domain: "example.com" })).toBe(true);
         expect(session.cookies.set({ name: "private", value: '"quoted=value"',
           domain: "example.com", path: "/", secure: true, httpOnly: true, sameSite: "strict" })).toBe(true);
         expect(session.cookies.set({ name: "ordinary", value: "public", domain: "example.com",
@@ -27,9 +30,13 @@ export const sessionTests = [
         expect(cookies.find((cookie) => cookie.name === "ordinary")?.sameSite).toBe("lax");
         expect(cookies.find((cookie) => cookie.name === "ordinary")?.httpOnly).toBe(false);
         expect(cookies.find((cookie) => cookie.name === "unrestricted")?.sameSite).toBe("no_restriction");
-        log("Native WebKit cookie creation and serialization preserve security attributes");
+        session.clearStorageData("all");
+        expect(session.cookies.get({ domain: "example.com" }).length).toBe(0);
+        expect(sibling.cookies.get({ domain: "example.com" })[0]?.value).toBe("kept");
+        log("Native WebKit cookie attributes, ephemeral session identity and clearing isolation passed");
       } finally {
         session.cookies.clear();
+        sibling.cookies.clear();
       }
     },
   }),
