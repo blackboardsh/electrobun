@@ -150,10 +150,23 @@ export interface ElectrobunConfig {
 		 * ```
 		 */
 		fileAssociations?: Array<{
-			/** File extensions without the leading dot (e.g., ["dotlock", "json"]) */
-			ext: string[];
+			/** File extensions without the leading dot. Optional when referencing an existing uti. */
+			ext?: string[];
 			/** Human-readable name for this file type (e.g., "DotLock Document") */
 			name: string;
+			/** Existing or custom Uniform Type Identifier, e.g. "net.daringfireball.markdown". */
+			uti?: string;
+			/**
+			 * Declare metadata for a type owned by another app (imported) or your app (exported).
+			 * An explicit uti defaults to a reference only; omitting uti preserves generated exports.
+			 */
+			declaration?: "imported" | "exported";
+			/** Parent UTIs for an imported/exported declaration. @default ["public.data"] */
+			conformsTo?: string[];
+			/** MIME types for an imported/exported declaration. */
+			mimeTypes?: string[];
+			/** Launch Services handler preference. Defaults to the system's choice. */
+			rank?: "Owner" | "Default" | "Alternate" | "None";
 			/** The app's role for this file type. @default "Viewer" */
 			role?: "Editor" | "Viewer" | "Shell" | "None";
 			/**
@@ -670,6 +683,11 @@ export interface ElectrobunConfig {
 	 * You can add arbitrary keys here and access them via BuildConfig.
 	 */
 	runtime?: {
+		/**
+		 * Default activation for newly created BrowserWindows. Explicit window activate options override it.
+		 * Set false for dev builds to keep editor focus during watch-mode relaunches. @default true
+		 */
+		activateOnLaunch?: boolean;
 		/**
 		 * Quit the application when the last BrowserWindow is closed.
 		 * @default true

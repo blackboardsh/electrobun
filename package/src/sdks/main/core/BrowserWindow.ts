@@ -229,7 +229,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			titleBarStyle: titleBarStyle || "default",
 			transparent: transparent ?? false,
 			hidden: hidden ?? false,
-			activate: activate ?? true,
+			activate: activate ?? buildConfig.runtime?.activateOnLaunch ?? true,
 			centered,
 			trafficLightOffset: this.trafficLightOffset,
 		});

@@ -148,7 +148,12 @@ Electrobun.events.on("open-url", (event) => {
 ### File Associations
 
 File associations are currently packaged on macOS. Extensions do not include
-the leading dot. An optional icon must be an `.icns` source file.
+the leading dot. An optional icon must be an `.icns` source file. Use `uti` to
+reference an existing type without declaring ownership of it; `ext` is optional
+for an existing UTI. Use `declaration: "imported"` to supply metadata for a type
+owned by another app, or `"exported"` for a type your app owns. Imported types
+require an explicit `uti`. Without `uti`, existing extension-only configurations
+continue to export generated app-specific types.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -159,6 +164,16 @@ export default {
     identifier: "com.example.document-editor",
     version: "1.0.0",
     fileAssociations: [
+      {
+        name: "Markdown",
+        ext: ["md", "markdown"],
+        uti: "net.daringfireball.markdown",
+        declaration: "imported",
+        conformsTo: ["public.plain-text"],
+        mimeTypes: ["text/markdown"],
+        role: "Editor",
+        rank: "Alternate",
+      },
       {
         name: "Example Document",
         ext: ["example", "example-project"],
@@ -171,6 +186,12 @@ export default {
 ```
 
 Opened files arrive through `open-url` as `file:` URLs.
+
+`conformsTo` defaults to `["public.data"]` for declared types. `mimeTypes` adds
+MIME tags to a declaration. `rank` accepts `Owner`, `Default`, `Alternate`, or
+`None`; it influences Launch Services handler ranking without changing the
+user's default application. These UTI fields require a Hutch version that
+supports them.
 
 ```typescript
 import Electrobun from "electrobun/main";
@@ -640,6 +661,19 @@ Native messaging retains the typed request/message API, but its performance and
 practical payload limits depend on the platform's WebView implementation.
 Unrecognized explicit transport values fail initialization rather than silently
 opening a listener.
+
+`activateOnLaunch` defaults to `true` for the JavaScript `BrowserWindow` API.
+Set it to `false` to show new windows without activating the application.
+An explicit `BrowserWindow({ activate: true })` overrides that default;
+`window.show()` and `window.activate()` still activate deliberately.
+To keep focus in your editor during development and watch-mode rebuilds, while
+preserving release behavior, use:
+
+```typescript
+runtime: {
+  activateOnLaunch: process.env.ELECTROBUN_BUILD_ENV !== "dev",
+},
+```
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
