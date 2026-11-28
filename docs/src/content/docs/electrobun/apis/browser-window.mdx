@@ -172,6 +172,13 @@ keeps inset native controls on macOS; on Windows
 and the native Linux GTK backend it provides resize handles without a system
 titlebar. Add your own draggable regions when using custom window chrome.
 
+On macOS, custom drag regions use native window dragging, including moving
+between Spaces. Double-clicking a drag region follows the **Desktop & Dock →
+Double-click a window's title bar to** preference: Zoom, Minimize, Fill, or
+Do Nothing. Fill uses macOS's native tiling action where available; use the
+system **Return to Previous Size** command to restore a filled window. WebKit
+windows also deliver the first click when activated from the background.
+
 ```ts
 import { BrowserWindow } from "electrobun/main";
 

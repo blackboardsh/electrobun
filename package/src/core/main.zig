@@ -2424,6 +2424,38 @@ fn jsonF64(value: std.json.Value) ?f64 {
     };
 }
 
+const WindowMoveGesture = struct {
+    mouse_down_timestamp: f64,
+    click_count: u32,
+};
+
+fn parseWindowMoveGesture(payload: std.json.ObjectMap) ?WindowMoveGesture {
+    const timestamp = jsonF64(payload.get("mouseDownTimestamp") orelse return null) orelse return null;
+    const click_count = jsonU32(payload.get("clickCount") orelse return null) orelse return null;
+    if (!std.math.isFinite(timestamp) or timestamp <= 0 or click_count == 0) return null;
+    return .{ .mouse_down_timestamp = timestamp, .click_count = click_count };
+}
+
+test "window drag metadata requires a finite timestamp and positive integral click count" {
+    var payload: std.json.ObjectMap = .empty;
+    defer payload.deinit(std.testing.allocator);
+    try std.testing.expect(parseWindowMoveGesture(payload) == null);
+    try payload.put(std.testing.allocator, "mouseDownTimestamp", .{ .float = 1_790_000_000_000.25 });
+    try payload.put(std.testing.allocator, "clickCount", .{ .integer = 2 });
+    const gesture = parseWindowMoveGesture(payload).?;
+    try std.testing.expectEqual(@as(f64, 1_790_000_000_000.25), gesture.mouse_down_timestamp);
+    try std.testing.expectEqual(@as(u32, 2), gesture.click_count);
+    for ([_]f64{ 0, -1, std.math.inf(f64), std.math.nan(f64) }) |timestamp| {
+        try payload.put(std.testing.allocator, "mouseDownTimestamp", .{ .float = timestamp });
+        try std.testing.expect(parseWindowMoveGesture(payload) == null);
+    }
+    try payload.put(std.testing.allocator, "mouseDownTimestamp", .{ .float = 1_790_000_000_000.25 });
+    for ([_]f64{ 0, -1, 1.5, 4_294_967_296, std.math.inf(f64), std.math.nan(f64) }) |click_count| {
+        try payload.put(std.testing.allocator, "clickCount", .{ .float = click_count });
+        try std.testing.expect(parseWindowMoveGesture(payload) == null);
+    }
+}
+
 fn duplicateSentinelString(value: []const u8) ?[:0]u8 {
     return allocator.dupeSentinel(u8, value, 0) catch null;
 }
@@ -2772,6 +2804,17 @@ fn handleInternalMessage(source_webview_id: u32, message_id: []const u8, payload
 
     if (std.mem.eql(u8, message_id, "startWindowMove")) {
         const window_id = jsonU32(payload_object.get("id") orelse return) orelse return;
+        if (builtin.os.tag == .macos) {
+            if (parseWindowMoveGesture(payload_object)) |gesture| {
+                clearLastError();
+                const StartWindowMoveWithEventFn = *const fn (WindowPtr, f64, u32) callconv(.c) void;
+                const window = requireWindowPtr(window_id) orelse return;
+                if (lookupOptionalNativeSymbol(StartWindowMoveWithEventFn, "startWindowMoveWithEvent")) |start_with_event| {
+                    start_with_event(window, gesture.mouse_down_timestamp, gesture.click_count);
+                    return;
+                }
+            }
+        }
         beginWindowMove(window_id);
         return;
     }

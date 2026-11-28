@@ -37,6 +37,8 @@ static bool wgpuDebugEnabled() {
 #include "screen_api.h"
 #include "menu_builder.h"
 #include "dock.h"
+#include "window_geometry.h"
+#include "window_input.h"
 #import <UserNotifications/UserNotifications.h>
 #include <atomic>
 #include <mutex>
@@ -115,13 +117,6 @@ CGFloat OFFSCREEN_OFFSET = -20000;
 BOOL useCEF = false;
 std::string g_electrobunChannel = "";
 std::string g_electrobunIdentifier = "";
-
-static BOOL isMovingWindow = NO;
-static NSWindow *targetWindow = nil;
-static CGFloat offsetX = 0.0;
-static CGFloat offsetY = 0.0;
-static id mouseDraggedMonitor = nil;
-static id mouseUpMonitor = nil;
 
 static int g_remoteDebugPort = 0;
 
@@ -942,7 +937,7 @@ void releaseObjCObject(id objcObject) {
 
 // ----------------------- Abstract Base Classes -----------------------
 
-@interface AbstractView : NSObject
+@interface AbstractView : NSObject <ElectrobunWindowSizedView>
 @property(nonatomic, assign) uint32_t webviewId;
 @property(nonatomic, assign) NSView *nsView;
 @property(nonatomic, assign) BOOL isMousePassthroughEnabled;
@@ -1677,6 +1672,11 @@ static void schedulePendingResizeDrain() {
 
 @implementation CEFOSRView
 
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+  (void)event;
+  return YES;
+}
+
 - (instancetype)initWithFrame:(NSRect)frameRect {
   self = [super initWithFrame:frameRect];
   if (self) {
@@ -1928,9 +1928,11 @@ static void schedulePendingResizeDrain() {
   if (type == 0) { // Move
     host->SendMouseMoveEvent(cefEvent, false);
   } else if (type == 1) { // Down
-    host->SendMouseClickEvent(cefEvent, buttonType, false, 1);
+    host->SendMouseClickEvent(cefEvent, buttonType, false,
+                             static_cast<int>(event.clickCount));
   } else if (type == 2) { // Up
-    host->SendMouseClickEvent(cefEvent, buttonType, true, 1);
+    host->SendMouseClickEvent(cefEvent, buttonType, true,
+                             static_cast<int>(event.clickCount));
   }
 }
 
@@ -2837,7 +2839,7 @@ static void schedulePendingResizeDrain() {
                             forURLScheme:@"appdata"];
 
       // create WKWebView
-      self.webView = [[WKWebView alloc] initWithFrame:frame
+      self.webView = [[ElectrobunWebView alloc] initWithFrame:frame
                                         configuration:configuration];
 
       // Only set transparent background for main window webviews
@@ -3693,6 +3695,10 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
 @end
 
 @implementation WGPUInputView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+  (void)event;
+  return YES;
+}
 - (uint32_t)modifierMaskFromEvent:(NSEvent *)event {
   uint32_t mods = 0;
   if ([event modifierFlags] & NSEventModifierFlagShift)
@@ -8212,19 +8218,22 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
     self.closeHandler(self.windowId);
   }
 }
+- (void)refitContentViewsForWindow:(NSWindow *)window {
+  ContainerView *containerView = (ContainerView *)window.contentView;
+  if (![containerView isKindOfClass:[ContainerView class]])
+    return;
+  electrobunRefitWindowViews(window, containerView.abstractViews);
+}
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+  [self refitContentViewsForWindow:notification.object];
+}
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+  [self refitContentViewsForWindow:notification.object];
+}
 - (void)windowDidResize:(NSNotification *)notification {
   NSWindow *window = [notification object];
   NSRect windowFrame = [window frame];
-  ContainerView *containerView = [window contentView];
-  // Use the content view's bounds (excludes title bar) instead of the
-  // window frame so fullSize webviews don't overflow the visible area.
-  NSRect fullFrame = containerView.bounds;
-
-  for (AbstractView *abstractView in containerView.abstractViews) {
-    if (abstractView.fullSize) {
-      [abstractView resize:fullFrame withMasksJSON:""];
-    }
-  }
+  [self refitContentViewsForWindow:window];
 
   if (self.resizeHandler) {
     NSScreen *primaryScreen = [NSScreen screens][0];
@@ -9340,7 +9349,7 @@ extern "C" NSRect createNSRectWrapper(double x, double y, double width,
   return NSMakeRect(x, y, width, height);
 }
 
-@interface ElectrobunWindow : NSWindow
+@interface ElectrobunWindow : ElectrobunInputWindow
 @end
 
 @implementation ElectrobunWindow
@@ -9802,62 +9811,26 @@ extern "C" void resizeWebview(AbstractView *abstractView, double x, double y,
 }
 
 extern "C" void stopWindowMove() {
-  isMovingWindow = NO;
-  targetWindow = nil;
-  offsetX = 0.0;
-  offsetY = 0.0;
-  if (mouseDraggedMonitor) {
-    [NSEvent removeMonitor:mouseDraggedMonitor];
-    mouseDraggedMonitor = nil;
-  }
-  if (mouseUpMonitor) {
-    [NSEvent removeMonitor:mouseUpMonitor];
-    mouseUpMonitor = nil;
-  }
+  // AppKit owns the drag lifecycle, including releases outside our window.
+  // Keep this ABI for other platforms and older preload bundles.
 }
 
 extern "C" void startWindowMove(NSWindow *window) {
-  targetWindow = window;
-  if (!targetWindow) {
-    NSLog(@"No window found for the given WebView.");
-    return;
-  }
-  isMovingWindow = YES;
-  NSPoint initialLocation = [NSEvent mouseLocation];
+  runOnMainThreadAsyncVoid(^{
+    if ([window isKindOfClass:[ElectrobunInputWindow class]])
+      [(ElectrobunInputWindow *)window electrobunBeginWindowMove];
+  });
+}
 
-  mouseDraggedMonitor = [NSEvent
-      addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDragged |
-                                            NSEventMaskMouseMoved)
-                                   handler:^NSEvent *(NSEvent *event) {
-                                     if (isMovingWindow) {
-                                       NSPoint currentLocation =
-                                           [NSEvent mouseLocation];
-                                       if (offsetX == 0.0 && offsetY == 0.0) {
-                                         NSPoint windowOrigin =
-                                             targetWindow.frame.origin;
-                                         offsetX =
-                                             initialLocation.x - windowOrigin.x;
-                                         offsetY =
-                                             initialLocation.y - windowOrigin.y;
-                                       }
-                                       CGFloat newX =
-                                           currentLocation.x - offsetX;
-                                       CGFloat newY =
-                                           currentLocation.y - offsetY;
-                                       [targetWindow
-                                           setFrameOrigin:NSMakePoint(newX,
-                                                                      newY)];
-                                     }
-                                     return event;
-                                   }];
-  mouseUpMonitor =
-      [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp
-                                            handler:^NSEvent *(NSEvent *event) {
-                                              if (isMovingWindow) {
-                                                stopWindowMove();
-                                              }
-                                              return event;
-                                            }];
+extern "C" void startWindowMoveWithEvent(NSWindow *window,
+                                           double mouseDownTimestamp,
+                                           uint32_t clickCount) {
+  runOnMainThreadAsyncVoid(^{
+    if ([window isKindOfClass:[ElectrobunInputWindow class]])
+      [(ElectrobunInputWindow *)window
+          electrobunBeginWindowMoveWithTimestamp:mouseDownTimestamp
+                                      clickCount:clickCount];
+  });
 }
 
 extern "C" BOOL moveToTrash(char *pathString) {

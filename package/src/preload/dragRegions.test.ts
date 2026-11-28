@@ -120,11 +120,11 @@ describe("drag-region DOM targeting", () => {
 	});
 
 	test("preload listeners send move messages only for drag targets", () => {
-		const listeners = new Map<string, (event: { target: EventTarget }) => void>();
+		const listeners = new Map<string, (event: { target: EventTarget; button: number }) => void>();
 		const targetDocument = {
 			addEventListener(
 				type: string,
-				listener: (event: { target: EventTarget }) => void,
+				listener: (event: { target: EventTarget; button: number }) => void,
 			) {
 				listeners.set(type, listener);
 			},
@@ -141,13 +141,64 @@ describe("drag-region DOM targeting", () => {
 			(type, payload) => messages.push({ type, payload }),
 			readComputedStyle,
 		);
-		listeners.get("mousedown")?.({ target: asEventTarget(dragTarget) });
-		listeners.get("mouseup")?.({ target: asEventTarget(dragTarget) });
-		listeners.get("mousedown")?.({ target: asEventTarget(noDragTarget) });
+		listeners.get("mousedown")?.({ target: asEventTarget(dragTarget), button: 2 });
+		listeners.get("mouseup")?.({ target: asEventTarget(dragTarget), button: 2 });
+		listeners.get("mousedown")?.({ target: asEventTarget(dragTarget), button: 0 });
+		// A drag can end over an unrelated control or outside the drag region.
+		listeners.get("mouseup")?.({ target: asEventTarget(noDragTarget), button: 0 });
+		listeners.get("mouseup")?.({ target: asEventTarget(dragTarget), button: 0 });
+		listeners.get("mousedown")?.({ target: asEventTarget(noDragTarget), button: 0 });
 
 		expect(messages).toEqual([
 			{ type: "startWindowMove", payload: { id: 42 } },
 			{ type: "stopWindowMove", payload: { id: 42 } },
 		]);
+	});
+
+	test("drag requests identify the mouse-down and clear capture after missed releases", () => {
+		type Input = { target: EventTarget; button: number; timeStamp: number; detail: number };
+		const listeners = new Map<string, (event: Input) => void>();
+		let blur = () => {};
+		const timeOrigin = 1_790_000_000_000;
+		const targetDocument = {
+			defaultView: {
+				performance: { timeOrigin },
+				addEventListener(type: string, listener: () => void) {
+					if (type === "blur") blur = listener;
+				},
+			},
+			addEventListener(type: string, listener: (event: Input) => void) {
+				listeners.set(type, listener);
+			},
+		} as unknown as Document;
+		const messages: Array<{ type: string; payload: unknown }> = [];
+		const drag = asEventTarget(new TestElement({ computed: { "--electrobun-app-region": "drag" } }));
+		const control = asEventTarget(new TestElement());
+		registerDragRegionListeners(targetDocument, () => 17,
+			(type, payload) => messages.push({ type, payload }), readComputedStyle);
+		const down = (target: EventTarget, timeStamp = 25.5, detail = 2) => {
+			listeners.get("mousedown")?.({ target, button: 0, timeStamp, detail });
+		};
+		const up = () => listeners.get("mouseup")?.({ target: control, button: 0, timeStamp: 30, detail: 2 });
+
+		down(drag);
+		expect(messages[0]).toEqual({
+			type: "startWindowMove", payload: { id: 17, mouseDownTimestamp: timeOrigin + 25.5, clickCount: 2 },
+		});
+		// Native dragging may consume release. A later ordinary control click
+		// must not send a stale stop for a different gesture.
+		down(control);
+		up();
+		expect(messages).toHaveLength(1);
+		down(drag, 100, 1);
+		blur();
+		up();
+		expect(messages).toHaveLength(3);
+		expect(messages[2]).toEqual({ type: "stopWindowMove", payload: { id: 17 } });
+
+		for (const [timeStamp, detail] of [[NaN, 1], [Infinity, 1], [-1, 1], [10, 0], [10, 1.5], [10, 2 ** 32]]) {
+			down(drag, timeStamp, detail);
+			expect(messages.at(-1)).toEqual({ type: "startWindowMove", payload: { id: 17 } });
+		}
 	});
 });

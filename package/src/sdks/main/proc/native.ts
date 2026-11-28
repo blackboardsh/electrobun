@@ -44,6 +44,8 @@ function getElectrobunLibraryPathCandidates(fileName: string) {
 	return Array.from(candidates);
 }
 
+const loadedLibraryPaths = new Map<string, string>();
+
 function tryDlopenCandidates<T extends Record<string, { args: FFIType[]; returns: FFIType }>>(
 	fileName: string,
 	symbols: T,
@@ -51,7 +53,9 @@ function tryDlopenCandidates<T extends Record<string, { args: FFIType[]; returns
 	let lastError: unknown = null;
 	for (const candidatePath of getElectrobunLibraryPathCandidates(fileName)) {
 		try {
-			return dlopen(candidatePath, symbols);
+			const library = dlopen(candidatePath, symbols);
+			loadedLibraryPaths.set(fileName, candidatePath);
+			return library;
 		} catch (error) {
 			lastError = error;
 		}
@@ -1151,6 +1155,24 @@ export const native = (() => {
 	} catch (err) {
 		nativeWrapperLoadError = err;
 		// FFI not available — running as a carrot inside Bunny Ears or in a build-only context.
+		return null;
+	}
+})();
+
+// Load this newer macOS capability independently so an older native wrapper
+// can continue using the legacy drag path without disabling the rest of FFI.
+// Use the exact wrapper already loaded above, never a different candidate.
+const darwinWindowMoveNative = (() => {
+	const nativeWrapperLoadedPath = loadedLibraryPaths.get(`libNativeWrapper.${suffix}`);
+	if (process.platform !== "darwin" || !nativeWrapperLoadedPath) return null;
+	try {
+		return dlopen(nativeWrapperLoadedPath, {
+			startWindowMoveWithEvent: {
+				args: [FFIType.ptr, FFIType.f64, FFIType.u32],
+				returns: FFIType.void,
+			},
+		});
+	} catch {
 		return null;
 	}
 })();
@@ -3957,9 +3979,22 @@ export const internalRpcHandlers = {
 			}
 			webview.remove();
 		},
-		startWindowMove: (params: { id: number }) => {
+		startWindowMove: (params: {
+			id: number;
+			mouseDownTimestamp?: number;
+			clickCount?: number;
+		}) => {
 			const windowPtr = getWindowPtr(params.id);
 			if (!windowPtr) return;
+			const { mouseDownTimestamp, clickCount } = params;
+			const startWithEvent = darwinWindowMoveNative?.symbols.startWindowMoveWithEvent;
+			if (startWithEvent && typeof mouseDownTimestamp === "number" &&
+				Number.isFinite(mouseDownTimestamp) && mouseDownTimestamp > 0 &&
+				typeof clickCount === "number" && Number.isInteger(clickCount) &&
+				clickCount > 0 && clickCount <= 0xffffffff) {
+				startWithEvent(windowPtr, mouseDownTimestamp, clickCount);
+				return;
+			}
 			native_.symbols.startWindowMove(windowPtr);
 		},
 		stopWindowMove: (_params: unknown) => {

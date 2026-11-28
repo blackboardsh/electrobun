@@ -443,17 +443,36 @@ export function registerDragRegionListeners(
 	readComputedStyle: ComputedStyleReader = (element) =>
 		window.getComputedStyle(element),
 ) {
+	let moving = false;
 	targetDocument.addEventListener("mousedown", (event) => {
-		if (isAppRegionDragTarget(event.target, readComputedStyle)) {
-			sendMessage("startWindowMove", { id: getWindowId() });
+		// AppKit can consume mouse-up during native dragging. A new press starts
+		// a new gesture even when the previous document never received release.
+		moving = false;
+		if (event.button === 0 && isAppRegionDragTarget(event.target, readComputedStyle)) {
+			moving = true;
+			const clock = targetDocument.defaultView?.performance ?? globalThis.performance;
+			const mouseDownTimestamp = clock.timeOrigin + event.timeStamp;
+			const clickCount = event.detail;
+			const hasGesture = Number.isFinite(mouseDownTimestamp) && mouseDownTimestamp > 0 &&
+				Number.isFinite(event.timeStamp) && event.timeStamp >= 0 &&
+				Number.isInteger(clickCount) && clickCount > 0 && clickCount <= 0xffffffff;
+			sendMessage("startWindowMove", {
+				id: getWindowId(),
+				...(hasGesture ? { mouseDownTimestamp, clickCount } : {}),
+			});
 		}
 	});
 
-	targetDocument.addEventListener("mouseup", (event) => {
-		if (isAppRegionDragTarget(event.target, readComputedStyle)) {
+	const stopMoving = () => {
+		if (moving) {
+			moving = false;
 			sendMessage("stopWindowMove", { id: getWindowId() });
 		}
+	};
+	targetDocument.addEventListener("mouseup", (event) => {
+		if (event.button === 0) stopMoving();
 	});
+	targetDocument.defaultView?.addEventListener("blur", stopMoving);
 }
 
 export function initDragRegions() {
