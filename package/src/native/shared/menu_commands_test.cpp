@@ -1,9 +1,65 @@
 #include "menu_commands.h"
+#include "menu_callbacks.h"
 #include <cassert>
 #include <memory>
 #include <iostream>
+#include <vector>
+
+struct QueuedMenuCallback {
+    electrobun::StatusItemHandler handler;
+    uint32_t id;
+    std::string action;
+};
+static std::vector<QueuedMenuCallback> queuedMenuCallbacks;
+static std::vector<std::string> deliveredMenuCallbacks;
+static void firstMenuHandler(uint32_t id, const char *action) {
+    deliveredMenuCallbacks.push_back("first:" + std::to_string(id) + ":" + action);
+}
+static void secondMenuHandler(uint32_t id, const char *action) {
+    deliveredMenuCallbacks.push_back("second:" + std::to_string(id) + ":" + action);
+}
+static void queueMenuCallback(electrobun::StatusItemHandler handler, uint32_t id, const char *action) {
+    queuedMenuCallbacks.push_back({handler, id, action});
+}
+
+static void testMenuCallbackDelivery() {
+    using namespace electrobun;
+    configureMenuCallbackDispatcher(nullptr);
+    dispatchMenuCallback(firstMenuHandler, 1, "synchronous");
+    assert(deliveredMenuCallbacks == std::vector<std::string>{"first:1:synchronous"});
+    deliveredMenuCallbacks.clear();
+
+    configureMenuCallbackDispatcher(queueMenuCallback);
+    // Menu generations retain the original function pointer, just as the
+    // platform resources do while an older popup is still tracking.
+    const auto oldPopupHandler = firstMenuHandler;
+    const auto currentHandler = secondMenuHandler;
+    {
+        const std::string currentAction = "new command";
+        dispatchMenuCallback(currentHandler, 22, currentAction.c_str());
+        const std::string oldAction = "old popup command";
+        dispatchMenuCallback(oldPopupHandler, 11, oldAction.c_str());
+    }
+    dispatchMenuCallback(nullptr, 33, "ignored");
+    assert(deliveredMenuCallbacks.empty());
+    assert(queuedMenuCallbacks.size() == 2);
+    assert(queuedMenuCallbacks[0].handler == secondMenuHandler);
+    assert(queuedMenuCallbacks[1].handler == firstMenuHandler);
+    // Removing or changing the dispatcher cannot change already queued owners.
+    configureMenuCallbackDispatcher(nullptr);
+    for (const auto &callback : queuedMenuCallbacks) callback.handler(callback.id, callback.action.c_str());
+    const std::vector<std::string> expected{
+        "second:22:new command", "first:11:old popup command"
+    };
+    assert(deliveredMenuCallbacks == expected);
+    queuedMenuCallbacks.clear();
+    deliveredMenuCallbacks.clear();
+    dispatchMenuCallback(secondMenuHandler, 44, nullptr);
+    assert(deliveredMenuCallbacks == std::vector<std::string>{"second:44:"});
+}
 
 int main() {
+    testMenuCallbackDelivery();
     using electrobun::MenuCommands;
     auto openPopup = std::make_shared<MenuCommands>();
     const auto originalId = openPopup->allocate();

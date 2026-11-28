@@ -57,6 +57,7 @@
 // Shared cross-platform utilities
 #include "../shared/glob_match.h"
 #include "../shared/callbacks.h"
+#include "../shared/menu_callbacks.h"
 #include "../shared/permissions.h"
 #include "../shared/mime_types.h"
 #include "../shared/asar.h"
@@ -155,6 +156,12 @@ using electrobun::OperationGuard;
 
 // Ensure the exported functions have appropriate visibility
 #define ELECTROBUN_EXPORT __attribute__((visibility("default")))
+
+extern "C" ELECTROBUN_EXPORT void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dispatcher) {
+    electrobun::configureMenuCallbackDispatcher(dispatcher);
+}
+
+
 
 static std::once_flag g_xlibThreadsOnce;
 static std::atomic<bool> g_xlibThreadsInitialized{false};
@@ -6134,14 +6141,14 @@ private:
     static void onMenuItemClick(GtkMenuItem* menuItem, gpointer userData) {
         TrayItem* tray = static_cast<TrayItem*>(userData);
         if (tray->clickHandler) {
-            tray->clickHandler(tray->trayId, "menu-click");
+            dispatchMenuCallback(tray->clickHandler, tray->trayId, "menu-click");
         }
     }
     
     static void onQuitClick(GtkMenuItem* menuItem, gpointer userData) {
         TrayItem* tray = static_cast<TrayItem*>(userData);
         if (tray->clickHandler) {
-            tray->clickHandler(tray->trayId, "quit");
+            dispatchMenuCallback(tray->clickHandler, tray->trayId, "quit");
         }
     }
 };
@@ -6255,7 +6262,7 @@ static void onMenuItemActivate(GtkMenuItem* menuItem, gpointer userData) {
     
     if (itemData && itemData->clickHandler) {
         try {
-            itemData->clickHandler(itemData->menuId, itemData->action.c_str());
+            dispatchMenuCallback(itemData->clickHandler, itemData->menuId, itemData->action.c_str());
         } catch (...) {
             // Handle exception silently
         }

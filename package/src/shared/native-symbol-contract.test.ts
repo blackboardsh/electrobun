@@ -360,3 +360,14 @@ describe("Notification callback ABI", () => {
 		}
 	});
 });
+
+
+describe("Menu callback ownership ABI", () => {
+	test("all wrappers expose the Core dispatcher without requiring direct SDK binding", () => {
+		expect(coreOptionalWrapperSymbols).toContain("setMenuCallbackDispatcher");
+		expect(directWrapperCommonSymbols).not.toContain("setMenuCallbackDispatcher");
+		for (const source of Object.values(sources.wrappers)) {
+			expect(definesNativeFunction(source, "setMenuCallbackDispatcher")).toBe(true);
+		}
+	});
+});

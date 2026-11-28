@@ -3678,7 +3678,7 @@ const trayItemHandler = new JSCallback(
 		try {
 			// Note: Some invisible character that doesn't appear in .length
 			// is causing issues
-			const actionString = ffiCStringToString(action).trim();
+			const actionString = readOwnedRuntimeCallbackPayload(action).trim();
 
 			// Use shared deserialization method
 			const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
@@ -3699,7 +3699,7 @@ const trayItemHandler = new JSCallback(
 		}
 	},
 	{
-		args: [FFIType.u32, FFIType.cstring],
+		args: [FFIType.u32, FFIType.ptr],
 		returns: FFIType.void,
 		threadsafe: true,
 	},
@@ -3707,23 +3707,27 @@ const trayItemHandler = new JSCallback(
 
 const applicationMenuHandler = new JSCallback(
 	(id, action) => {
-		const actionString = ffiCStringToString(action);
+		try {
+			const actionString = readOwnedRuntimeCallbackPayload(action);
 
-		// Use shared deserialization method
-		const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
-		if (stale) return;
+			// Use shared deserialization method
+			const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+			if (stale) return;
 
-		const event = electrobunEventEmitter.events.app.applicationMenuClicked({
-			id,
-			action: actualAction,
-			data, // Always include data property (undefined if no data)
-		});
+			const event = electrobunEventEmitter.events.app.applicationMenuClicked({
+				id,
+				action: actualAction,
+				data, // Always include data property (undefined if no data)
+			});
 
-		// global event
-		electrobunEventEmitter.emitEvent(event);
+			// global event
+			electrobunEventEmitter.emitEvent(event);
+		} catch (error) {
+			console.error("error in applicationMenuHandler:", error);
+		}
 	},
 	{
-		args: [FFIType.u32, FFIType.cstring],
+		args: [FFIType.u32, FFIType.ptr],
 		returns: FFIType.void,
 		threadsafe: true,
 	},
@@ -3746,21 +3750,25 @@ const dockMenuHandler = new JSCallback(
 
 const contextMenuHandler = new JSCallback(
 	(_id, action) => {
-		const actionString = ffiCStringToString(action);
+		try {
+			const actionString = readOwnedRuntimeCallbackPayload(action);
 
-		// Use shared deserialization method
-		const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
-		if (stale) return;
+			// Use shared deserialization method
+			const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+			if (stale) return;
 
-		const event = electrobunEventEmitter.events.app.contextMenuClicked({
-			action: actualAction,
-			data, // Always include data property (undefined if no data)
-		});
+			const event = electrobunEventEmitter.events.app.contextMenuClicked({
+				action: actualAction,
+				data, // Always include data property (undefined if no data)
+			});
 
-		electrobunEventEmitter.emitEvent(event);
+			electrobunEventEmitter.emitEvent(event);
+		} catch (error) {
+			console.error("error in contextMenuHandler:", error);
+		}
 	},
 	{
-		args: [FFIType.u32, FFIType.cstring],
+		args: [FFIType.u32, FFIType.ptr],
 		returns: FFIType.void,
 		threadsafe: true,
 	},

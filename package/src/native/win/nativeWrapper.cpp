@@ -60,6 +60,7 @@
 // Shared cross-platform utilities
 #include "../shared/glob_match.h"
 #include "../shared/callbacks.h"
+#include "../shared/menu_callbacks.h"
 #include "../shared/permissions.h"
 #include "../shared/mime_types.h"
 #include "../shared/config.h"
@@ -428,6 +429,12 @@ using namespace Microsoft::WRL;
 
 // Ensure the exported functions have appropriate visibility
 #define ELECTROBUN_EXPORT __declspec(dllexport)
+
+extern "C" ELECTROBUN_EXPORT void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dispatcher) {
+    electrobun::configureMenuCallbackDispatcher(dispatcher);
+}
+
+
 #define WM_EXECUTE_SYNC_BLOCK (WM_USER + 1)
 #define WM_EXECUTE_ASYNC_BLOCK (WM_USER + 2)
 #define WM_DEVTOOLS_CREATE (WM_USER + 3)
@@ -5978,7 +5985,7 @@ void handleApplicationMenuSelection(UINT menuId, std::shared_ptr<NativeMenuResou
                     PostMessage(activeWindow, WM_CLOSE, 0, 0);
                 }
             } else {
-                resources->handler(resources->ownerId, action.c_str());
+                dispatchMenuCallback(resources->handler, resources->ownerId, action.c_str());
             }
         }
     }
@@ -6867,7 +6874,7 @@ void handleMenuItemSelection(UINT menuId, std::shared_ptr<NativeMenuResources> r
                     PostQuitMessage(0);
                 }
             } else {
-                resources->handler(resources->ownerId, action.c_str());
+                dispatchMenuCallback(resources->handler, resources->ownerId, action.c_str());
             }
         }
     }
@@ -14839,7 +14846,7 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     const auto trayId = trayItem->trayId;
                                     std::thread([handler, trayId]() {
                                         try {
-                                            handler(trayId, "");
+                                            dispatchMenuCallback(handler, trayId, "");
                                         } catch (...) {
                                             ::log("Exception in tray handler");
                                         }
@@ -15126,7 +15133,7 @@ void handleTrayIconMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONUP:
             // Handle left click on tray icon
             if (statusItem && statusItem->handler) {
-                statusItem->handler(statusItem->trayId, "");
+                dispatchMenuCallback(statusItem->handler, statusItem->trayId, "");
             }
             break;
     }

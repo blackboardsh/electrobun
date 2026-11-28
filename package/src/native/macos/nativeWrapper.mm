@@ -82,6 +82,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/asar.h"
 #include "../shared/cache_migration.h"
 #include "../shared/callbacks.h"
+#include "../shared/menu_callbacks.h"
 #include "../shared/chromium_flags.h"
 #include "../shared/config.h"
 #include "../shared/console_forwarding.h"
@@ -101,6 +102,12 @@ static bool wgpuDebugEnabled() {
 #include "../shared/webview_storage.h"
 
 using namespace electrobun;
+
+extern "C" void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dispatcher) {
+    electrobun::configureMenuCallbackDispatcher(dispatcher);
+}
+
+
 
 /*
  * =============================================================================
@@ -5522,7 +5529,7 @@ extern "C" void wgpuToggleGPUTestShader(AbstractView *abstractView) {
 @implementation StatusItemTarget
 - (void)statusItemClicked:(id)sender {
   if (self.zigHandler) {
-    self.zigHandler(self.trayId, "");
+    dispatchMenuCallback(self.zigHandler, self.trayId, "");
   }
 }
 - (void)menuItemClicked:(id)sender {
@@ -5536,7 +5543,7 @@ extern "C" void wgpuToggleGPUTestShader(AbstractView *abstractView) {
     NSLog(@"No zig handler found for menu item");
     return;
   }
-  self.zigHandler(self.trayId, [action UTF8String]);
+  dispatchMenuCallback(self.zigHandler, self.trayId, [action UTF8String]);
 }
 @end
 
