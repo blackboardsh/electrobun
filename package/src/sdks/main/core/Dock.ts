@@ -32,7 +32,12 @@ export const setMenu = (menu: Array<ApplicationMenuItemConfig> | null): boolean 
 	}
 };
 
-/** Set the Dock badge text. An empty string removes the badge. */
+/**
+ * Set the Dock badge text. An empty string removes the badge.
+ * Badge visibility depends on macOS notification permission and app icon badge
+ * settings. This method does not request permission; true means the native API
+ * accepted the label, not that macOS displayed it.
+ */
 export const setBadge = (label: string): boolean => {
 	if (!isSupported()) return false;
 	return ffi.request.setDockBadge({ label });

@@ -5,7 +5,7 @@ description: "Add a macOS Dock menu, badge, and progress indicator."
 
 Use `Dock` from the native Cottontail or Bun main process to customize the
 application's macOS Dock tile. It is not available in carrot workers or other
-processes without native FFI access. Valid setter calls return `true` when applied
+processes without native FFI access. Valid setter calls return `true` when accepted by the native API
 and `false` when unsupported. `Dock.isSupported()` returns `false` on Windows,
 Linux, and processes without native FFI access.
 
@@ -62,6 +62,15 @@ menu and release those references.
 
 `Dock.setBadge(label)` sets the badge text; pass an empty string to remove it.
 Badge and progress state are independent, so clearing one preserves the other.
+
+For visible badges, the app needs macOS notification permission with app icon
+badges enabled in System Settings → Notifications. `Dock.setBadge()` does not
+request permission or show an authorization prompt. A `true` result means the
+native API accepted the label; macOS notification settings still control whether
+the badge appears.
+
+When the app sends a notification, [`Utils.showNotification()`](/electrobun/apis/utils/#notifications)
+uses the normal macOS authorization flow, including badge permission.
 
 ## Progress
 
