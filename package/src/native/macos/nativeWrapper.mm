@@ -9603,9 +9603,9 @@ extern "C" void setWindowPosition(NSWindow *window, double x, double y) {
   runOnMainThreadAsyncVoid(^{
     if (!window)
       return;
-    // macOS uses bottom-left origin, so we need to convert from top-left
-    NSScreen *screen = [window screen] ?: [NSScreen mainScreen];
-    CGFloat screenHeight = screen.frame.size.height;
+    // Window and Screen coordinates share the primary display's global
+    // top-left origin, even when the window is on a different display.
+    CGFloat screenHeight = [NSScreen screens].firstObject.frame.size.height;
     CGFloat windowHeight = window.frame.size.height;
     // Convert from top-left origin (what users expect) to bottom-left origin
     // (what macOS uses)
@@ -9701,9 +9701,9 @@ extern "C" void setWindowFrame(NSWindow *window, double x, double y,
   runOnMainThreadAsyncVoid(^{
     if (!window)
       return;
-    // macOS uses bottom-left origin, convert from top-left
-    NSScreen *screen = [window screen] ?: [NSScreen mainScreen];
-    CGFloat screenHeight = screen.frame.size.height;
+    // Use the same global coordinate basis as creation, movement callbacks,
+    // and Screen.bounds; the current display can have a different height.
+    CGFloat screenHeight = [NSScreen screens].firstObject.frame.size.height;
     CGFloat adjustedY = screenHeight - y - height;
     NSRect frame = NSMakeRect(x, adjustedY, width, height);
     [window setFrame:frame display:YES animate:NO];
@@ -9718,8 +9718,7 @@ extern "C" void getWindowFrame(NSWindow *window, double *outX, double *outY,
     if (!window)
       return;
     frame = window.frame;
-    NSScreen *screen = [window screen] ?: [NSScreen mainScreen];
-    screenHeight = screen.frame.size.height;
+    screenHeight = [NSScreen screens].firstObject.frame.size.height;
   });
   // Convert from bottom-left origin to top-left origin
   *outX = frame.origin.x;
