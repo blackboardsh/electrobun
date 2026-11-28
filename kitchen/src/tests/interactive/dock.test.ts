@@ -1,5 +1,5 @@
 import { Dock, Utils } from "electrobun/main";
-import { defineTest } from "../../test-framework/types";
+import { defineTest, expect } from "../../test-framework/types";
 
 export const dockInteractiveTests = [
   defineTest({
@@ -23,8 +23,9 @@ export const dockInteractiveTests = [
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         Utils.setDockIconVisible(true);
-        Dock.setBadge("3");
-        Dock.setProgress(0.5);
+        expect(Dock.setBadge("3")).toBe(true);
+        expect(Dock.setProgress(0.5)).toBe(true);
+        log("Dock badge and progress setters accepted; verify the visible tile before selecting the command");
         await new Promise<void>((resolve, reject) => {
           timeout = setTimeout(() => reject(new Error("Dock command was not selected")), 110000);
           removeListener = Dock.on("dock-menu-clicked", (event) => {

@@ -108,6 +108,9 @@ static bool electrobunSetDockProgress(NSApplication *app, double progress) {
     if (size.width <= 0 || size.height <= 0) size = NSMakeSize(128, 128);
     NSRect frame = NSMakeRect(0, 0, size.width, size.height);
     NSView *container = [[NSView alloc] initWithFrame:frame];
+    // NSDockTile requires its root content view to resize with the tile, not
+    // only the image and progress bar beneath it.
+    container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     state.previousContentView = tile.contentView;
     state.previousContentFrame = state.previousContentView.frame;
     state.previousContentMask = state.previousContentView.autoresizingMask;

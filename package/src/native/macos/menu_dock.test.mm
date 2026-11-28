@@ -141,11 +141,16 @@ int main() {
     CHECK(electrobunSetDockProgress(app, 0), "zero progress accepted");
     NSView *progressContent = tile.contentView;
     CHECK(progressContent != nil && progressContent != initialContent, "progress installs overlay content");
+    CHECK(progressContent.autoresizingMask == (NSViewWidthSizable | NSViewHeightSizable), "Dock overlay root resizes with the tile");
+    [progressContent setFrameSize:NSMakeSize(64, 64)];
+    for (NSView *childView in progressContent.subviews) {
+      CHECK(NSEqualRects(childView.frame, progressContent.bounds), "icon and progress follow resized Dock content");
+    }
     NSData *emptyProgress = renderDock(progressContent);
     CHECK(electrobunSetDockProgress(app, 1), "complete progress accepted");
     CHECK(tile.contentView == progressContent, "updates reuse the progress view");
     NSData *fullProgress = renderDock(progressContent);
-    CHECK(![emptyProgress isEqualToData:fullProgress], "progress changes actual rendered pixels");
+    CHECK(![emptyProgress isEqualToData:fullProgress], "progress changes actual rendered pixels after resizing");
     CHECK(electrobunSetDockProgress(app, -1), "clear progress accepted");
     CHECK(tile.contentView == initialContent, "clear restores original Dock content");
     CHECK(electrobunSetDockProgress(app, -1), "repeated clear is safe");
@@ -156,6 +161,8 @@ int main() {
     NSRect priorFrame = custom.frame;
     CHECK(electrobunSetDockProgress(app, 0.25), "progress can wrap custom content");
     CHECK(custom.superview == tile.contentView, "existing custom content remains visible under overlay");
+    [tile.contentView setFrameSize:NSMakeSize(48, 48)];
+    CHECK(NSEqualRects(custom.frame, tile.contentView.bounds), "custom content follows resized overlay");
     electrobunSetDockProgress(app, -1);
     CHECK(tile.contentView == custom && NSEqualRects(custom.frame, priorFrame) && custom.autoresizingMask == NSViewNotSizable, "custom content and geometry restored");
     electrobunSetDockProgress(app, 0.75);
