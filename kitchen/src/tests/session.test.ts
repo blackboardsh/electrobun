@@ -13,7 +13,7 @@ export const sessionTests = [
       const session = Session.fromPartition(`cookie-attributes-${Date.now()}`);
       try {
         expect(session.cookies.set({ name: "private", value: '"quoted=value"',
-          url: "https://example.com/", secure: true, httpOnly: true, sameSite: "strict" })).toBe(true);
+          domain: "example.com", path: "/", secure: true, httpOnly: true, sameSite: "strict" })).toBe(true);
         expect(session.cookies.set({ name: "ordinary", value: "public", domain: "example.com",
           path: "/", sameSite: "lax" })).toBe(true);
         expect(session.cookies.set({ name: "unrestricted", value: "public", domain: "example.com",
