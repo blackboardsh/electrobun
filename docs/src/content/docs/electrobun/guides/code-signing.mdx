@@ -210,7 +210,14 @@ From Electrobun's `package` directory after building the local devkit, run:
 node scripts/test-updater-lifecycle.mjs --macos-expanded --backend=zig
 ```
 
-Use `--backend=bun` to exercise the Bun main process instead. This mode builds
+Use `--backend=bun` or `--backend=cottontail` to exercise either JavaScript
+main process with the same fixture. Cottontail uses the application runtime
+version from the devkit, independently of Hutch's config engine version. The
+fixture verifies the running runtime identity on every launch. Its Cottontail
+mode clears any host `COTTONTAIL_TMP_DIR` override so the signed-bundle checks
+exercise the launcher's default scratch-directory handling.
+
+This mode builds
 expanded DMG releases with an explicit ad-hoc signing identity (`-`) and
 notarization disabled. It verifies signatures and exact bundle contents across
 the build output, update archive, DMG installation, initial launch, and updates.

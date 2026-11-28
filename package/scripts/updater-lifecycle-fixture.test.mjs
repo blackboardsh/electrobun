@@ -9,6 +9,8 @@ import {
 	parseUpdaterLifecycleBackend,
 	updaterLifecycleFixturePath,
 	writeUpdaterLifecycleControl,
+	updaterLifecycleRuntimeControl,
+	updaterLifecycleLaunchEnvironment,
 } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
@@ -151,7 +153,7 @@ test("existing invocations select Bun and preserve arguments for the focus parse
 });
 
 test("explicit fixture selection leaves remaining arguments in their original order", () => {
-	for (const backend of ["bun", "zig"]) {
+	for (const backend of ["bun", "cottontail", "zig"]) {
 		const args = Object.freeze(["--focus=install", `--backend=${backend}`, "--focus=full"]);
 		assert.deepEqual(parseUpdaterLifecycleBackend(args), {
 			backend,
@@ -213,6 +215,10 @@ test("expanded bundle fingerprints detect same-length edits and executable mode 
 	assert.notDeepEqual(snapshotMacosBundle(copied), baseline, "equal-length post-sign mutation must be detected");
 	writeFileSync(join(copied, "src", "launcher"), "signed payload A");
 	assert.deepEqual(snapshotMacosBundle(copied), baseline);
+	mkdirSync(join(copied, ".cottontail-tmp", "run"), { recursive: true });
+	assert.notDeepEqual(snapshotMacosBundle(copied), baseline, "a runtime scratch directory must invalidate an unchanged-bundle assertion");
+	rmSync(join(copied, ".cottontail-tmp"), { recursive: true });
+	assert.deepEqual(snapshotMacosBundle(copied), baseline);
 	if (process.platform !== "win32") {
 		chmodSync(join(copied, "src", "launcher"), 0o644);
 		assert.notDeepEqual(snapshotMacosBundle(copied), baseline, "a launcher losing execute permission must be detected");
@@ -253,7 +259,7 @@ test("expanded postWrap hook writes the release marker into the actual bundle", 
 	assert.equal(existsSync(join(root, "expanded-post-wrap.txt")), false);
 });
 
-test("both lifecycle configs opt into signed expanded output and postWrap only for the requested mode", async (t) => {
+test("all lifecycle backends opt into signed expanded output and postWrap only for the requested mode", async (t) => {
 	const values = {
 		ELECTROBUN_UPDATER_E2E_VERSION: "1.0.0",
 		ELECTROBUN_UPDATER_E2E_NAME: "ExpandedLifecycleFixture",
@@ -263,6 +269,7 @@ test("both lifecycle configs opt into signed expanded output and postWrap only f
 		ELECTROBUN_UPDATER_E2E_MANAGED_API_URL: undefined,
 		ELECTROBUN_UPDATER_E2E_INSIGHTS: undefined,
 		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
+		ELECTROBUN_UPDATER_E2E_BACKEND: undefined,
 	};
 	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
 	const apply = record => {
@@ -272,14 +279,18 @@ test("both lifecycle configs opt into signed expanded output and postWrap only f
 		}
 	};
 	t.after(() => apply(previous));
-	for (const backend of ["bun", "zig"]) {
+	for (const backend of ["bun", "cottontail", "zig"]) {
 		for (const expanded of [false, true]) {
-			apply({ ...values, ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: expanded ? "1" : "0" });
+			apply({ ...values, ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: expanded ? "1" : "0", ELECTROBUN_UPDATER_E2E_BACKEND: backend });
 			const fixture = updaterLifecycleFixturePath(fileURLToPath(new URL("../", import.meta.url)), backend);
 			const url = pathToFileURL(join(fixture, "electrobun.config.ts"));
-			url.search = `?expanded-contract-${expanded}`;
+			url.search = `?expanded-contract-${backend}-${expanded}`;
 			const config = (await import(url.href)).default;
 			assert.equal(config.build.mainProcess, backend);
+			if (backend !== "zig") {
+				assert.equal(config.build[backend].entrypoint, "src/bun/index.ts", "both JS runtimes must execute the same lifecycle assertions");
+				assert.equal(config.build.cottontail.version, undefined, "Hutch must select the devkit's app pin instead of a config-engine override");
+			}
 			assert.equal(config.build.mac.codesign, expanded);
 			assert.equal(config.build.mac.bundleMode, expanded ? "expanded" : undefined);
 			assert.equal(config.build.mac.notarize, false, "this suite checks integrity with ad-hoc signatures");
@@ -292,6 +303,7 @@ test("both lifecycle configs opt into signed expanded output and postWrap only f
 test("fixture paths use only the established Bun and native project directories", () => {
 	const root = join(tmpdir(), "package with spaces");
 	assert.equal(updaterLifecycleFixturePath(root, "bun"), join(root, "test-apps", "updater-lifecycle"));
+	assert.equal(updaterLifecycleFixturePath(root, "cottontail"), join(root, "test-apps", "updater-lifecycle"));
 	assert.equal(updaterLifecycleFixturePath(root, "zig"), join(root, "test-apps", "updater-lifecycle-native"));
 	assert.throws(() => updaterLifecycleFixturePath(root, "../unrelated"), /unsupported.*backend/);
 });
@@ -317,6 +329,55 @@ test("Bun control generation retains the existing TypeScript module byte for byt
 	assert.equal(path, join(root, "src", "control.ts"));
 	assert.equal(readFileSync(path, "utf8"), `export const control = ${JSON.stringify(control, null, 2)} as const;\n`);
 	assert.equal(existsSync(join(root, "src", "control.json")), false);
+});
+
+test("Cottontail uses the shared TypeScript fixture and the devkit application runtime pin", async (t) => {
+	const root = project(t);
+	const manifest = {
+		toolchains: {
+			cottontail: { defaultVersion: "0.7.8" },
+			hutch: { cottontail: "0.7.3" },
+		},
+	};
+	const runtime = updaterLifecycleRuntimeControl("cottontail", manifest);
+	assert.deepEqual(runtime, { mainProcess: "cottontail", runtimeVersion: "0.7.8" });
+	const path = writeUpdaterLifecycleControl(root, "cottontail", { ...control, ...runtime });
+	assert.equal(path, join(root, "src", "control.ts"));
+	const generated = (await import(pathToFileURL(path).href)).control;
+	assert.deepEqual(generated, { ...control, ...runtime }, "Cottontail control must be a loadable TS module, not bare JSON");
+	assert.equal(existsSync(join(root, "src", "control.json")), false);
+	assert.deepEqual(updaterLifecycleRuntimeControl("bun", {}), { mainProcess: "bun" });
+	assert.deepEqual(updaterLifecycleRuntimeControl("zig", {}), {});
+	assert.throws(() => updaterLifecycleRuntimeControl("cottontail", { toolchains: { hutch: manifest.toolchains.hutch } }), /application runtime version/);
+	assert.throws(() => updaterLifecycleRuntimeControl("cottontail", { toolchains: { cottontail: { defaultVersion: "" } } }), /application runtime version/);
+	assert.throws(() => updaterLifecycleRuntimeControl("constructor", manifest), /unsupported.*backend/);
+});
+
+test("JavaScript lifecycle verifies Cottontail identity before its Bun compatibility version", async () => {
+	const { assertLifecycleRuntime } = await import("../test-apps/updater-lifecycle/src/runtime.ts");
+	const cottontail = { cottontail: "0.7.8", bun: "1.3.8" };
+	assert.deepEqual(assertLifecycleRuntime("cottontail", "0.7.8", cottontail), {
+		mainProcess: "cottontail", runtimeVersion: "0.7.8",
+	});
+	assert.deepEqual(assertLifecycleRuntime("bun", undefined, { bun: "1.3.8" }), {
+		mainProcess: "bun", runtimeVersion: "1.3.8",
+	});
+	assert.throws(() => assertLifecycleRuntime("bun", undefined, cottontail), /expected bun, running cottontail/);
+	assert.throws(() => assertLifecycleRuntime("cottontail", "0.7.8", { bun: "1.3.8" }), /expected cottontail, running bun/);
+	assert.throws(() => assertLifecycleRuntime("cottontail", "0.7.8", { cottontail: "0.7.3", bun: "1.3.8" }), /expected cottontail 0.7.8, running 0.7.3/);
+	assert.throws(() => assertLifecycleRuntime("bun", undefined, { node: "24.1.0" }), /running unknown/);
+});
+
+test("Cottontail launches cannot inherit a host scratch override that masks bundle mutation", () => {
+	const original = Object.freeze({ PATH: "/test/bin", COTTONTAIL_TMP_DIR: "/host/override", KEEP: "value" });
+	assert.deepEqual(updaterLifecycleLaunchEnvironment("cottontail", original), { PATH: "/test/bin", KEEP: "value" });
+	assert.equal(original.COTTONTAIL_TMP_DIR, "/host/override", "selection must not alter the process or build environment");
+	for (const backend of ["bun", "zig"]) {
+		const selected = updaterLifecycleLaunchEnvironment(backend, original);
+		assert.deepEqual(selected, original);
+		assert.notEqual(selected, original);
+	}
+	assert.throws(() => updaterLifecycleLaunchEnvironment("constructor", original), /unsupported.*backend/);
 });
 
 test("native control generation preserves the same data as plain bundled JSON", (t) => {
@@ -346,6 +407,7 @@ test("the selected native fixture bundles generated JSON and keeps hosting separ
 		ELECTROBUN_UPDATER_E2E_MANAGED_API_URL: undefined,
 		ELECTROBUN_UPDATER_E2E_INSIGHTS: undefined,
 		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
+		ELECTROBUN_UPDATER_E2E_BACKEND: undefined,
 	};
 	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
 	const apply = record => {

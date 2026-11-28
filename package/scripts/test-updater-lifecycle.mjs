@@ -29,7 +29,7 @@ import { updaterLifecycleBuildTarget, updaterLifecycleHutchBinary } from "./upda
 import { assertRecipeMatchesInstalled, readCompressedTarIdentity } from "./archive-recipe-test-utils.mjs";
 import { assertLifecycleInstallation, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
 import { inspectLifecycleChecksum, publishLifecycleReleaseFiles } from "./updater-lifecycle-artifacts.mjs";
-import { parseUpdaterLifecycleBackend, updaterLifecycleFixturePath, writeUpdaterLifecycleControl } from "./updater-lifecycle-fixture.mjs";
+import { parseUpdaterLifecycleBackend, updaterLifecycleFixturePath, writeUpdaterLifecycleControl, updaterLifecycleRuntimeControl, updaterLifecycleLaunchEnvironment } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
@@ -123,12 +123,13 @@ assert.equal(
 	true,
 	`local Electrobun devkit is missing at ${devkitRoot}; run hutch build:release first`,
 );
-const fixtureTarget = updaterLifecycleBuildTarget({
-	manifest: readJson(join(devkitRoot, "native-devkit.json")),
-});
+const devkitManifest = readJson(join(devkitRoot, "native-devkit.json"));
+const fixtureTarget = updaterLifecycleBuildTarget({ manifest: devkitManifest });
+const runtimeControl = updaterLifecycleRuntimeControl(backend, devkitManifest);
 
 const platform = platformAdapter();
 const profile = platform.createProfile(temporaryRoot, identifier);
+profile.environment = updaterLifecycleLaunchEnvironment(backend, profile.environment);
 const channelRoot = profile.channelRoot;
 const appBundlePath = platform.appBundlePath(profile, appName, channelRoot);
 const expectedBrowserProfileRoot =
@@ -160,7 +161,7 @@ function parseFocus(args) {
 	for (const arg of args) {
 		if (arg === "--help") {
 			console.log(
-				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|zig] [--focus=build|install|update|uninstall|full] [--windows-signing] [--macos-expanded]\n" +
+				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|cottontail|zig] [--focus=build|install|update|uninstall|full] [--windows-signing] [--macos-expanded]\n" +
 					"--macos-expanded verifies ad-hoc signed expanded bundles, a full first update, then a delta.\n" +
 					"Environment: ELECTROBUN_UPDATER_E2E_HUTCH=<launcher> selects a local Hutch launcher; " +
 					"HUTCH_ENGINE_BINARY=<engine> overrides its engine; " +
@@ -443,6 +444,7 @@ function createFixtureProject(projectRoot, builtVersion) {
 		runToken: token,
 		identifier,
 		builtVersion,
+		...runtimeControl,
 		initialVersion: INITIAL_VERSION,
 		intermediateVersion: INTERMEDIATE_VERSION,
 		patchTargetVersion: PATCH_TARGET_VERSION,
@@ -471,6 +473,7 @@ function buildEnvironment(version, baseUrl) {
 		...fixtureTarget.environment,
 		HUTCH_ELECTROBUN_DEVKIT_ROOT: devkitRoot,
 		ELECTROBUN_UPDATER_E2E_SDK_VERSION: packageJson.version,
+		ELECTROBUN_UPDATER_E2E_BACKEND: backend,
 		ELECTROBUN_UPDATER_E2E_VERSION: version,
 		ELECTROBUN_UPDATER_E2E_NAME: appName,
 		ELECTROBUN_UPDATER_E2E_IDENTIFIER: identifier,
@@ -1738,6 +1741,7 @@ function platformAdapter() {
 async function main() {
 	console.log(`[updater-e2e] platform=${platform.name} backend=${backend} focus=${focus}${macosExpanded ? " bundle=expanded signing=ad-hoc" : ""}`);
 	console.log(`[updater-e2e] devkit target=${fixtureTarget.os}-${fixtureTarget.arch}; runner=${process.arch}`);
+	if (runtimeControl.runtimeVersion) console.log(`[updater-e2e] application runtime=${backend}@${runtimeControl.runtimeVersion}`);
 	console.log(`[updater-e2e] isolated root=${temporaryRoot}`);
 	await prepareHutch();
 	if (windowsSigning) {

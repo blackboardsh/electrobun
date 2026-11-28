@@ -5,6 +5,10 @@ const requiredEnvironment = (name: string): string => {
 };
 
 const macosExpanded = process.env.ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED === "1";
+const mainProcess = process.env.ELECTROBUN_UPDATER_E2E_BACKEND || "bun";
+if (mainProcess !== "bun" && mainProcess !== "cottontail") {
+	throw new Error("JavaScript lifecycle fixture requires the bun or cottontail backend");
+}
 const version = requiredEnvironment("ELECTROBUN_UPDATER_E2E_VERSION");
 const appName = requiredEnvironment("ELECTROBUN_UPDATER_E2E_NAME");
 const identifier = requiredEnvironment("ELECTROBUN_UPDATER_E2E_IDENTIFIER");
@@ -32,10 +36,13 @@ export default {
 		exitOnLastWindowClosed: false,
 	},
 	build: {
-		mainProcess: "bun",
+		mainProcess,
 		buildFolder: "build",
 		artifactFolder: "artifacts",
 		bun: {
+			entrypoint: "src/bun/index.ts",
+		},
+		cottontail: {
 			entrypoint: "src/bun/index.ts",
 		},
 		copy: {

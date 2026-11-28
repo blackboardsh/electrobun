@@ -9,6 +9,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { app, Insights, Updater, Utils, type UpdateStatusEntry } from "electrobun/bun";
 import { control } from "../control";
+import { assertLifecycleRuntime } from "../runtime";
 
 type FixtureEvent = {
 	time: string;
@@ -86,6 +87,7 @@ const waitForReconciledComplete = async (): Promise<UpdateStatusEntry> => {
 };
 
 const run = async () => {
+	const runtime = assertLifecycleRuntime(control.mainProcess, control.runtimeVersion);
 	Updater.onStatusChange(recordStatus);
 	const localInfo = await Updater.getLocalInfo();
 	if (localInfo.version !== control.builtVersion) {
@@ -95,6 +97,7 @@ const run = async () => {
 	}
 	runningVersion = localInfo.version;
 	appendEvent("launched", localInfo.version, {
+		...runtime,
 		hash: localInfo.hash,
 		channel: localInfo.channel,
 		identifier: localInfo.identifier,
