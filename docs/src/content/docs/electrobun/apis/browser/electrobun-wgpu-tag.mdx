@@ -85,6 +85,10 @@ console.log({
 Normal layout changes are synchronized automatically. Call
 `syncDimensions(true)` when application code needs an immediate update.
 
+On macOS, scrolling and overflow ancestors also clip the surface to their
+rectangular visible region without shrinking its rendering dimensions.
+Rounded clipping paths and rotated shapes are not reproduced.
+
 ## Masks
 
 The WGPU surface is a native layer above the host webview. Host elements

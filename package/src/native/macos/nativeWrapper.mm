@@ -29,6 +29,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/pending_resize_queue.h"
 #include "frame_policy.h"
 #include "inspector_layout.h"
+#include "overlay_mask.h"
 #include "spell_check.h"
 #import <UserNotifications/UserNotifications.h>
 #include <atomic>
@@ -1392,41 +1393,6 @@ NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *target) {
  */
 
 // ----------------------- AbstractView & ContainerView -----------------------
-// Todo: incorporate into AbstractView
-NSArray<NSValue *> *addOverlapRects(NSArray<NSDictionary *> *rectsArray,
-                                    CGFloat containerHeight) {
-  NSMutableArray<NSValue *> *resultingRects = [NSMutableArray array];
-  for (NSDictionary *rectDict in rectsArray) {
-    CGFloat x = [rectDict[@"x"] floatValue];
-    CGFloat y = [rectDict[@"y"] floatValue];
-    CGFloat w = [rectDict[@"width"] floatValue];
-    CGFloat h = [rectDict[@"height"] floatValue];
-
-    // Note: CEF does not flip the view geometry so the measured y from the dom
-    // (origin top) needs to be inverted to work with MacOs default (y origin
-    // bottom)
-    if (containerHeight > 0) {
-      y = containerHeight - h - y;
-    }
-
-    NSRect newRect = NSMakeRect(x, y, w, h);
-
-    NSMutableArray<NSValue *> *overlapRects = [NSMutableArray array];
-    for (NSValue *existingRectValue in resultingRects) {
-      NSRect existingRect = [existingRectValue rectValue];
-      if (NSIntersectsRect(existingRect, newRect)) {
-        NSRect overlapRect = NSIntersectionRect(existingRect, newRect);
-        if (!NSIsEmptyRect(overlapRect)) {
-          [overlapRects addObject:[NSValue valueWithRect:overlapRect]];
-        }
-      }
-    }
-    [resultingRects addObject:[NSValue valueWithRect:newRect]];
-    [resultingRects addObjectsFromArray:overlapRects];
-  }
-  return resultingRects;
-}
-
 @implementation AbstractView
 
 - (instancetype)init {
@@ -1622,26 +1588,8 @@ NSArray<NSValue *> *addOverlapRects(NSArray<NSDictionary *> *rectsArray,
         NSMakeRect(adjustedX, adjustedY, adjustedWidth, adjustedHeight);
   }
 
-  CAShapeLayer *maskLayer = nil;
-  if (parsedMasks && parsedMasks.count > 0) {
-    CGFloat heightToAdjust =
-        self.nsView.layer.geometryFlipped ? 0 : adjustedHeight;
-    NSArray<NSValue *> *processedRects =
-        addOverlapRects(parsedMasks, heightToAdjust);
-
-    maskLayer = [CAShapeLayer layer];
-    maskLayer.frame = self.nsView.layer.bounds;
-    CGMutablePathRef path = CGPathCreateMutable();
-    CGPathAddRect(path, NULL, maskLayer.bounds);
-    for (NSValue *rectValue in processedRects) {
-      NSRect rect = [rectValue rectValue];
-      CGPathAddRect(path, NULL, rect);
-    }
-    maskLayer.fillRule = kCAFillRuleEvenOdd;
-    maskLayer.path = path;
-    CGPathRelease(path);
-  }
-  self.nsView.layer.mask = maskLayer;
+  self.nsView.layer.mask = electrobun::createOverlayMask(
+      self.nsView.layer.bounds, self.nsView.layer.geometryFlipped, parsedMasks);
 
   [CATransaction commit];
 

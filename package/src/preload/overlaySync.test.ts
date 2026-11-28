@@ -107,7 +107,7 @@ test("overlay observers trigger bursts while idle polling and lifecycle remain b
     controller.setLastRect(rect);
     controller.start();
     controller.start();
-    expect(observed).toHaveLength(2);
+    expect(observed).toHaveLength(3);
     expect(mutationTargets.size).toBe(2);
     expect(mutationTargets.get(firstParent)).toEqual({
       attributes: true, attributeFilter: ["class", "style", "hidden"], childList: true,
@@ -165,7 +165,7 @@ test("overlay observers trigger bursts while idle polling and lifecycle remain b
     controller.stop();
     expect(timers.size).toBe(0);
     expect(listeners.size).toBe(0);
-    expect(disconnects).toBe(2);
+    expect(disconnects).toBe(4);
     expect(mutationTargets.size).toBe(0);
     expect(mutationDisconnects).toBe(3);
     const stoppedReads = reads;

@@ -1,4 +1,5 @@
 import "./globals.d.ts";
+import { overlayClipMasks, overlayParent } from "./overlayClip";
 
 export interface Rect {
 	x: number;
@@ -21,6 +22,7 @@ export class OverlaySyncController {
 	private element: HTMLElement;
 	private options: Required<OverlaySyncOptions>;
 	private lastRect: Rect = { x: 0, y: 0, width: 0, height: 0 };
+	private lastMasksJson = "[]";
 	private resizeObserver: ResizeObserver | null = null;
 	private intersectionObserver: IntersectionObserver | null = null;
 	private mutationObserver: MutationObserver | null = null;
@@ -49,7 +51,6 @@ export class OverlaySyncController {
 			this.sync();
 			this.scheduleNext();
 		});
-		this.resizeObserver.observe(this.element);
 		if (typeof IntersectionObserver !== "undefined") {
 			this.intersectionObserver = new IntersectionObserver(() => {
 				if (this.running) this.forceSync();
@@ -62,8 +63,8 @@ export class OverlaySyncController {
 				this.observeLayoutAncestors();
 				this.forceSync();
 			});
-			this.observeLayoutAncestors();
 		}
+		this.observeLayoutAncestors();
 		this.activityHandler = () => this.forceSync();
 		window.addEventListener("resize", this.activityHandler);
 		// Scroll does not bubble. Capture also observes nested scrolling panels.
@@ -100,14 +101,16 @@ export class OverlaySyncController {
 
 	private observeLayoutAncestors() {
 		const ancestors: Element[] = [];
-		for (let current: Element | null = this.element; current; current = current.parentElement) {
+		for (let current: Element | null = this.element; current; current = overlayParent(current)) {
 			ancestors.push(current);
 		}
 		if (ancestors.length === this.layoutAncestors.length &&
 			ancestors.every((ancestor, i) => ancestor === this.layoutAncestors[i])) return;
 		this.mutationObserver?.disconnect();
+		this.resizeObserver?.disconnect();
 		this.layoutAncestors = ancestors;
 		for (const ancestor of ancestors) {
+			this.resizeObserver?.observe(ancestor);
 			// Watch layout-related ancestor changes and reparenting, without
 			// observing all text/subtree mutations in a streaming host page.
 			this.mutationObserver?.observe(ancestor, {
@@ -146,23 +149,25 @@ export class OverlaySyncController {
 		if (newRect.width === 0 && newRect.height === 0) {
 			return;
 		}
+		const masksJson = JSON.stringify(overlayClipMasks(this.element, newRect, this.options.getMasks()));
 
 		if (
 			!force &&
 			newRect.x === this.lastRect.x &&
 			newRect.y === this.lastRect.y &&
 			newRect.width === this.lastRect.width &&
-			newRect.height === this.lastRect.height
+			newRect.height === this.lastRect.height &&
+			masksJson === this.lastMasksJson
 		) {
 			return;
 		}
 
 		this.burstUntil = performance.now() + this.options.burstDurationMs;
 		this.lastRect = newRect;
+		this.lastMasksJson = masksJson;
 
 		// DOM CSS pixels are Electrobun DIPs. Native wrappers own the single
 		// DIP-to-physical-pixel conversion at the platform boundary.
-		const masks = this.options.getMasks();
-		this.options.onSync(newRect, JSON.stringify(masks));
+		this.options.onSync(newRect, masksJson);
 	}
 }

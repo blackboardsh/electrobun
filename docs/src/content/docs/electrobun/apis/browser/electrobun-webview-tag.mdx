@@ -144,6 +144,11 @@ console.log({
 `syncDimensions(true)` forces an immediate geometry and mask update. Normal
 layout changes are synchronized automatically.
 
+On macOS, rectangular clipping from scrolling and overflow ancestors is
+also synchronized automatically. The child webview keeps its full layout
+size while masks restrict the visible region; scrolling does not reflow the
+child document. Rounded clipping paths and rotated shapes are not reproduced.
+
 ## Mask Selectors
 
 The native webview is a separate layer above the host page, so ordinary
