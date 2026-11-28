@@ -6614,6 +6614,31 @@ public:
   // Life Span Handler
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
 
+  bool DoClose(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    // Windowless browsers have no CEF-owned native child to destroy.
+    if (browser->GetHost()->IsWindowRenderingDisabled()) return false;
+
+    // CEF's default macOS close sends performClose: to the containing NSWindow.
+    // These browsers are embedded children, so destroy only their NSView.
+    // Its dealloc notifies CEF's WindowDestroyed and completes OnBeforeClose.
+    // Retain both objects and defer until DoClose has unwound.
+    NSView *child = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (browser->IsValid() &&
+          browser->GetHost()->GetWindowHandle() == (__bridge void *)child) {
+        [child removeFromSuperview];
+      }
+    });
+    return true;
+  }
+
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    NSLog(@"[CEF] OnBeforeClose: browser %d, webview %u",
+          browser->GetIdentifier(), webview_id_);
+  }
+
   bool OnBeforePopup(
       CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int popup_id,
       const CefString &target_url, const CefString &target_frame_name,
@@ -7875,87 +7900,31 @@ private:
   self.isRemoved = YES;
   removeBrowserMappingsForWebview(self.webviewId);
 
-  // Stop loading, close the browser, remove from superview, etc.
-  if (self.browser) {
-    NSLog(@"CEFWebViewImpl remove: closing CEF browser for webview %u",
-          self.webviewId);
-    // Tells CEF to close the browser window
-    self.browser->GetHost()->CloseBrowser(false);
-    self.browser = nullptr;
-    NSLog(@"CEFWebViewImpl remove: CEF browser closed and set to nullptr for "
-          @"webview %u",
-          self.webviewId);
-  } else {
-    NSLog(@"CEFWebViewImpl remove: browser is already null for webview %u",
-          self.webviewId);
+  NSView *child = self.nsView;
+  if ([child.superview isKindOfClass:[ContainerView class]]) {
+    [(ContainerView *)child.superview removeAbstractViewWithId:self.webviewId];
+  }
+  [child setHidden:YES];
+  self.nsView = nil;
+
+  // Stop OSR callbacks before releasing its view/browser reference cycle.
+  if (self.client) self.client->SetOSRView(nil);
+  if (self.isOSRMode) {
+    [child removeFromSuperview];
+    self.osrView = nil;
   }
 
-  if (self.nsView) {
-
-    // Remove from ContainerView's tracking array first
-    if (self.nsView.superview &&
-        [self.nsView.superview isKindOfClass:[ContainerView class]]) {
-      ContainerView *containerView = (ContainerView *)self.nsView.superview;
-      [containerView removeAbstractViewWithId:self.webviewId];
-      NSLog(@"CEFWebViewImpl remove: removed from ContainerView tracking");
-    } else {
-      NSLog(@"CEFWebViewImpl remove: superview is not ContainerView or is nil");
-    }
-
-    // Keep a weak reference to the view for delayed removal
-    NSView *viewToRemove = self.nsView;
-    uint32_t webviewIdForLogging = self.webviewId;
-
-    // Set nsView to nil immediately to prevent further operations
-    NSLog(@"CEFWebViewImpl remove: setting nsView to nil for webview %u",
-          self.webviewId);
-    self.nsView = nil;
-
-    // Check if the view is still in a superview before trying to remove it
-    if (viewToRemove.superview != nil) {
-      NSLog(@"CEFWebViewImpl remove: scheduling delayed removeFromSuperview "
-            @"for webview %u",
-            webviewIdForLogging);
-
-      // Delay the removeFromSuperview call to allow CEF to finish cleanup
-      dispatch_async(dispatch_get_main_queue(), ^{
-        NSLog(@"CEFWebViewImpl remove: executing delayed removeFromSuperview "
-              @"for webview %u",
-              webviewIdForLogging);
-
-        @try {
-          // Double-check superview still exists at execution time
-          if (viewToRemove.superview != nil) {
-            [viewToRemove removeFromSuperview];
-            NSLog(@"CEFWebViewImpl remove: delayed removeFromSuperview "
-                  @"completed for webview %u",
-                  webviewIdForLogging);
-          } else {
-            NSLog(@"CEFWebViewImpl remove: superview became nil before delayed "
-                  @"removal for webview %u",
-                  webviewIdForLogging);
-          }
-        } @catch (NSException *exception) {
-          NSLog(@"CEFWebViewImpl remove: EXCEPTION during delayed "
-                @"removeFromSuperview for webview %u: %@",
-                webviewIdForLogging, exception);
-        } @finally {
-          NSLog(@"CEFWebViewImpl remove: delayed removeFromSuperview attempt "
-                @"finished for webview %u",
-                webviewIdForLogging);
-        }
-      });
-    } else {
-      NSLog(@"CEFWebViewImpl remove: nsView has no superview, skipping "
-            @"removeFromSuperview");
-    }
-  } else {
-    NSLog(@"CEFWebViewImpl remove: nsView is already nil for webview %u",
-          self.webviewId);
+  CefRefPtr<CefBrowser> browser = self.browser;
+  self.browser = nullptr;
+  self.client = nullptr;
+  if (browser) {
+    // Explicit removal cannot be cancelled by beforeunload. Keep the native
+    // child alive through the request, then DoClose owns its final detach.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      (void)child;
+      if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
+    });
   }
-
-  NSLog(@"CEFWebViewImpl remove: COMPLETED cleanup for webview %u",
-        self.webviewId);
 }
 
 - (BOOL)canGoBack {

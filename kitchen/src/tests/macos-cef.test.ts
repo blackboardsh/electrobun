@@ -1,4 +1,4 @@
-import { BrowserView } from "electrobun/main";
+import { BrowserView, BrowserWindow } from "electrobun/main";
 import { defineTest, expect, sleep } from "../test-framework/types";
 import { createTestHarnessRPC } from "./rpc.test";
 
@@ -75,6 +75,79 @@ export const macosCefTests = [
         expect(result!.href.endsWith("#external-scripts")).toBe(true);
         log("PASS: macOS CEF views:// classic script, ES module, and relative module import execute");
       } finally {
+        server.stop(true);
+      }
+    },
+  }),
+  defineTest({
+    name: "macOS CEF child removal preserves its owner and siblings",
+    category: "macOS CEF",
+    requires: { platform: "darwin", renderer: "cef" },
+    timeout: 60000,
+    async run({ createWindow, log }) {
+      const runId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const visits = new Set<string>();
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+        visits.add(new URL(request.url).pathname);
+        return new Response("<!doctype html><title>CEF lifecycle</title>alive", {
+          headers: { "Content-Type": "text/html" },
+        });
+      }});
+      const host = await createWindow({ renderer: "native", url: "about:blank", activate: false });
+      let ownerClosed = false;
+      host.window.on("close", () => { ownerClosed = true; });
+      const views: BrowserView<any>[] = [];
+      let osrHost: BrowserWindow | undefined;
+      const open = (windowId: number, name: string) => {
+        const view = new BrowserView({ windowId, renderer: "cef",
+          partition: `persist:cef-lifecycle-${runId}-${name}`,
+          url: `http://127.0.0.1:${server.port}/${name}`,
+          frame: { x: 0, y: 0, width: 300, height: 200 }, autoResize: false });
+        views.push(view);
+        return view;
+      };
+      const ping = async (view: BrowserView<any>, name: string) => {
+        view.loadURL(`http://127.0.0.1:${server.port}/${name}`);
+        await until(() => visits.has(`/${name}`), `CEF sibling stopped responding after ${name}`);
+        expect(ownerClosed, "removing a child must preserve its parent window").toBe(false);
+      };
+      try {
+        const sibling = open(host.id, "sibling");
+        await until(() => visits.has("/sibling"), "CEF sibling did not load");
+        for (let i = 0; i < 3; i++) {
+          // New disk contexts initialize asynchronously. Removal immediately
+          // after construction covers cancellation before browser attachment.
+          const pending = open(host.id, `pending-${i}`);
+          pending.remove();
+          pending.remove();
+          await ping(sibling, `after-pending-${i}`);
+
+          const readyName = `ready-${i}`;
+          const ready = open(host.id, readyName);
+          await until(() => visits.has(`/${readyName}`), "CEF removable child did not load");
+          ready.remove();
+          await ping(sibling, `after-ready-${i}`);
+
+          const closingHost = await createWindow({ renderer: "native", url: "about:blank", activate: false });
+          open(closingHost.id, `closing-parent-${i}`);
+          closingHost.close();
+          await ping(sibling, `after-parent-${i}`);
+        }
+        osrHost = new BrowserWindow({ renderer: "native", url: "about:blank", hidden: true, transparent: true });
+        let osrOwnerClosed = false;
+        osrHost.on("close", () => { osrOwnerClosed = true; });
+        const osr = open(osrHost.id, "osr");
+        await until(() => visits.has("/osr"), "CEF OSR child did not load");
+        osr.remove();
+        await ping(sibling, "after-osr");
+        // Give deferred native teardown a turn, then verify a live browser again.
+        await sleep(250);
+        await ping(sibling, "after-close-handshakes");
+        expect(osrOwnerClosed, "OSR removal must preserve its parent window").toBe(false);
+        log("PASS: macOS CEF pending/ready child removal, closing parents, and OSR teardown preserve live siblings");
+      } finally {
+        for (const view of views) view.remove();
+        osrHost?.close();
         server.stop(true);
       }
     },
