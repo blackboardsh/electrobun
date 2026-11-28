@@ -122,4 +122,15 @@ describe("native overlay CSS clipping", () => {
 		expect(isMasked(masks, 10, 50)).toBe(true);
 		expect(isMasked(masks, 50, 50)).toBe(false);
 	});
+
+	test("boxless and ordinary inline ancestors do not create artificial zero-size clips", () => {
+		environment();
+		const frame = { x: 0, y: 0, width: 100, height: 100 };
+		const parent = box({ x: 0, y: 0, width: 0, height: 0 }, { overflowX: "hidden", overflowY: "hidden" });
+		const child = box(frame, { parent });
+		for (const display of ["contents", "inline"]) {
+			Object.assign(parent.style, { display });
+			expect(overlayClipMasks(child, frame, [])).toEqual([]);
+		}
+	});
 });

@@ -49,6 +49,8 @@ export function overlayClipMasks(element: HTMLElement, frame: Rect, masks: Rect[
 			if (containingBlock && parent !== containingBlock) continue;
 			containingBlock = undefined;
 			const style = window.getComputedStyle(parent);
+			// These elements do not establish an overflow clipping box.
+			if (style.display === "contents" || style.display === "inline") continue;
 			const paintContainment = /(^|\s)(paint|strict|content)(\s|$)/.test(style.contain);
 			const document = element.ownerDocument;
 			const rootStyle = parent === document?.body ? window.getComputedStyle(document.documentElement) : undefined;
