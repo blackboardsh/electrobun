@@ -6,6 +6,13 @@ import { lstatSync, readFileSync } from "node:fs";
 import { OS, type SupportedOS } from "../../../shared/platform";
 import { decodeDialogPaths } from "../../../shared/dialog-paths";
 import { isBuildEnvironment } from "../../../shared/naming";
+import {
+	normalizeNotificationOptions,
+	subscribeNotificationClicks,
+	type NotificationClick,
+	type NotificationOptions,
+} from "./notificationOptions";
+export type { NotificationClick, NotificationData, NotificationOptions } from "./notificationOptions";
 
 export const moveToTrash = (path: string) => {
 	return ffi.request.moveToTrash({ path });
@@ -63,25 +70,6 @@ export const isDockIconVisible = (): boolean => {
 	return ffi.request.isDockIconVisible();
 };
 
-export type NotificationOptions = {
-	/**
-	 * The title of the notification (required)
-	 */
-	title: string;
-	/**
-	 * The main body text of the notification
-	 */
-	body?: string;
-	/**
-	 * A subtitle displayed below the title (macOS only, shown as additional line on other platforms)
-	 */
-	subtitle?: string;
-	/**
-	 * If true, the notification will not play a sound
-	 */
-	silent?: boolean;
-};
-
 /**
  * Show a native desktop notification.
  *
@@ -116,15 +104,22 @@ export type NotificationOptions = {
  *   silent: true
  * });
  */
-export const showNotification = (options: NotificationOptions): void => {
-	const { title, body, subtitle, silent } = options;
-	ffi.request.showNotification({
-		title,
-		...(body === undefined ? {} : { body }),
-		...(subtitle === undefined ? {} : { subtitle }),
-		...(silent === undefined ? {} : { silent }),
-	});
+export const showNotification = (options: NotificationOptions): string => {
+	const normalized = normalizeNotificationOptions(options);
+	ffi.request.showNotification(normalized);
+	return normalized.id;
 };
+
+/** Listen for macOS notification clicks while this process is running. */
+export const onNotificationClick = (
+	callback: (notification: NotificationClick) => void,
+): (() => void) => subscribeNotificationClicks(electrobunEventEmitter, callback);
+
+/** Implementation support; this does not indicate notification permission. */
+export const notificationCapabilities = Object.freeze({
+	clickEvents: process.platform === "darwin",
+	foregroundPresentation: process.platform === "darwin",
+});
 
 let isQuitting = false;
 const quitApprovalBrand = Symbol("ElectrobunQuitApproval");

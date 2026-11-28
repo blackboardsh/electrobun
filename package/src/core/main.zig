@@ -415,6 +415,8 @@ var host_message_wakeup_mutex: synchronization.Mutex = .init;
 var runtime_callbacks_async = false;
 var pending_runtime_callback_payloads = std.AutoHashMap(usize, [:0]u8).init(allocator);
 var pending_runtime_callback_payloads_mutex: synchronization.Mutex = .init;
+var notification_handler: ?WebviewPostMessageHandler = null;
+var notification_handler_mutex: synchronization.Mutex = .init;
 
 const empty_rect_json: [*:0]const u8 = "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}";
 
@@ -4528,6 +4530,32 @@ export fn showNotification(
     show_notification(title, body, subtitle, silent);
 }
 
+// Notification payloads follow the same owned-string contract as asynchronous
+// webview callbacks. Native delegates may return before a runtime executes JS.
+fn nativeNotificationTrampoline(json: [*:0]const u8) callconv(.c) void {
+    notification_handler_mutex.lockUncancelable(coreIo());
+    const handler = notification_handler;
+    notification_handler_mutex.unlock(coreIo());
+    if (handler) |callback| dispatchRuntimePostMessage(callback, 0, std.mem.span(json));
+}
+
+export fn setNotificationHandler(handler: ?WebviewPostMessageHandler) bool {
+    const NativeHandler = *const fn ([*:0]const u8) callconv(.c) void;
+    const SetHandlerFn = *const fn (?NativeHandler) callconv(.c) void;
+    const set_handler = lookupOptionalNativeSymbol(SetHandlerFn, "setNotificationHandler") orelse return false;
+    notification_handler_mutex.lockUncancelable(coreIo());
+    notification_handler = handler;
+    notification_handler_mutex.unlock(coreIo());
+    set_handler(if (handler != null) nativeNotificationTrampoline else null);
+    return true;
+}
+
+export fn showNotificationWithOptions(json: [*:0]const u8) bool {
+    const ShowFn = *const fn ([*:0]const u8) callconv(.c) bool;
+    const show = lookupOptionalNativeSymbol(ShowFn, "showNotificationWithOptions") orelse return false;
+    return show(json);
+}
+
 export fn setDockIconVisible(visible: bool) void {
     const SetDockIconVisibleFn = *const fn (bool) callconv(.c) void;
     const set_dock_icon_visible = lookupNativeSymbol(SetDockIconVisibleFn, "setDockIconVisible") orelse return;
@@ -4812,6 +4840,8 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     insightsShutdown();
     clearLastError();
     pending_graceful_exit_code.store(code, .release);
+    // Detach while the UI loop is still running; native registration is UI-owned.
+    _ = setNotificationHandler(null);
 
     const StopEventLoopFn = *const fn () callconv(.c) void;
     const WaitForShutdownCompleteFn = *const fn (c_int) callconv(.c) void;
@@ -4972,6 +5002,27 @@ var captured_runtime_callback_payload: ?[*:0]const u8 = null;
 
 fn captureRuntimeCallbackPayload(_: u32, payload: [*:0]const u8) callconv(.c) void {
     captured_runtime_callback_payload = payload;
+}
+
+test "notification callback owns metadata until runtime releases it" {
+    clearPendingRuntimeCallbackPayloads();
+    const previous_mode = runtime_callbacks_async;
+    runtime_callbacks_async = true;
+    notification_handler = captureRuntimeCallbackPayload;
+    defer {
+        notification_handler = null;
+        captured_runtime_callback_payload = null;
+        runtime_callbacks_async = previous_mode;
+        clearPendingRuntimeCallbackPayloads();
+    }
+    var source = "{\"id\":\"report\",\"data\":{\"job\":384}}".*;
+    const expected = source;
+    nativeNotificationTrampoline(&source);
+    @memset(source[0..source.len], 'x');
+    const payload = captured_runtime_callback_payload orelse return error.MissingNotificationPayload;
+    try std.testing.expectEqualStrings(&expected, std.mem.span(payload));
+    try std.testing.expect(releaseRuntimeCallbackPayload(payload));
+    try std.testing.expect(!releaseRuntimeCallbackPayload(payload));
 }
 
 test "asynchronous runtime bridge payloads require explicit release" {

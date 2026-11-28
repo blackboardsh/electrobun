@@ -29,6 +29,7 @@ import {
 } from "bun:ffi";
 import { parseWebviewEventBridgeMessage } from "./eventBridge";
 import { ffiCStringToString } from "./ffiCString";
+import type { NormalizedNotificationOptions } from "../core/notificationOptions";
 import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
@@ -589,6 +590,14 @@ const core = (() => {
 			},
 			openPath: {
 				args: [FFIType.cstring],
+				returns: FFIType.bool,
+			},
+			showNotificationWithOptions: {
+				args: [FFIType.cstring],
+				returns: FFIType.bool,
+			},
+			setNotificationHandler: {
+				args: [FFIType.function],
 				returns: FFIType.bool,
 			},
 			showNotification: {
@@ -2340,18 +2349,18 @@ const _ffiImpl = {
 			const { path } = params;
 			return core_.symbols.openPath(toCString(path));
 		},
-		showNotification: (params: {
-			title: string;
-			body?: string;
-			subtitle?: string;
-			silent?: boolean;
-		}): void => {
-			const { title, body = "", subtitle = "", silent = false } = params;
+		showNotification: (params: NormalizedNotificationOptions): void => {
+			if (process.platform === "darwin") {
+				if (!core_.symbols.showNotificationWithOptions(toCString(JSON.stringify(params)))) {
+					throw new Error("Native notification request was not accepted");
+				}
+				return;
+			}
+			// Existing platform implementations retain their basic delivery behavior;
+			// metadata callbacks and foreground policy are currently macOS-only.
 			core_.symbols.showNotification(
-				toCString(title),
-				toCString(body),
-				toCString(subtitle),
-				silent,
+				toCString(params.title), toCString(params.body),
+				toCString(params.subtitle), params.silent,
 			);
 		},
 		setDockIconVisible: (params: { visible: boolean }): void => {
@@ -3047,6 +3056,21 @@ if (native) {
 		{ args: [FFIType.cstring], returns: "void", threadsafe: true },
 	);
 	native_.symbols.setGlobalShortcutCallback(globalShortcutCallback);
+}
+
+// Keep this callback rooted for the process lifetime. Core owns its payload
+// until readOwnedRuntimeCallbackPayload releases it on the runtime thread.
+const notificationCallback = new JSCallback(
+	(_id, messagePointer) => {
+		const json = readOwnedRuntimeCallbackPayload(messagePointer);
+		const data = JSON.parse(json);
+		if (typeof data.id !== "string" || typeof data.actionIdentifier !== "string") return;
+		electrobunEventEmitter.emitEvent(electrobunEventEmitter.events.app.notificationClicked(data));
+	},
+	{ args: [FFIType.u32, FFIType.ptr], returns: "void", threadsafe: true },
+);
+if (native && process.platform === "darwin") {
+	core_.symbols.setNotificationHandler(notificationCallback);
 }
 
 // GlobalShortcut module for external use

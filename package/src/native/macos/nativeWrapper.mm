@@ -31,6 +31,7 @@ static bool wgpuDebugEnabled() {
 #include "inspector_layout.h"
 #include "overlay_mask.h"
 #include "spell_check.h"
+#include "notifications.h"
 #import <UserNotifications/UserNotifications.h>
 #include <atomic>
 #include <mutex>
@@ -8489,6 +8490,7 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
 // used on macOS Forward declaration - stopEventLoop is defined after
 // startEventLoop
 extern "C" void stopEventLoop();
+static void shutdownNotifications();
 
 extern "C" void startEventLoop(const char *identifier, const char *name,
                                const char *channel) {
@@ -8592,12 +8594,14 @@ extern "C" void stopEventLoop() {
     // CEF's message loop is integrated with the Cocoa run loop.
     // dispatch_async to the main queue is processed by CefRunMessageLoop().
     dispatch_async(dispatch_get_main_queue(), ^{
+      shutdownNotifications();
       CefQuitMessageLoop();
     });
   } else {
     // [NSApp stop:nil] is thread-safe per Apple docs
     // Post a dummy event to ensure the run loop wakes up and processes the stop
     dispatch_async(dispatch_get_main_queue(), ^{
+      shutdownNotifications();
       [[NSApplication sharedApplication] stop:nil];
       NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                           location:NSMakePoint(0, 0)
@@ -10082,125 +10086,71 @@ extern "C" BOOL openPath(const char *pathString) {
   return success;
 }
 
-// Show a native desktop notification
-// Track notification authorization state
-static BOOL notificationAuthRequested = NO;
-static BOOL notificationAuthGranted = NO;
-static BOOL useModernNotifications = YES;
+// The controller is retained for the process lifetime because notification
+// centers hold delegates weakly. All controller state belongs to AppKit's thread.
+static ElectrobunNotificationController *notificationController = nil;
 
-// Fallback to deprecated NSUserNotification API (works better in dev mode
-// without proper bundle)
-static void showNotificationLegacy(NSString *titleStr, NSString *bodyStr,
-                                   NSString *subtitleStr, BOOL silent) {
-  dispatch_async(dispatch_get_main_queue(), ^{
+static void shutdownNotifications() {
+  [notificationController shutdown];
+}
+
+static ElectrobunNotificationController *getNotificationController() {
+  if (!notificationController) {
+    id<ElectrobunNotificationCenter> center = nil;
+    id<ElectrobunLegacyNotificationCenter> legacy = nil;
+    if (NSBundle.mainBundle.bundleIdentifier.length > 0) {
+      center = (id<ElectrobunNotificationCenter>)[UNUserNotificationCenter currentNotificationCenter];
+    } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NSUserNotification *notification = [[NSUserNotification alloc] init];
-    notification.title = titleStr;
-    notification.informativeText = bodyStr;
-    if (subtitleStr) {
-      notification.subtitle = subtitleStr;
-    }
-    notification.soundName = silent ? nil : NSUserNotificationDefaultSoundName;
-
-    [[NSUserNotificationCenter defaultUserNotificationCenter]
-        deliverNotification:notification];
-    NSLog(@"Notification delivered via legacy API: %@", titleStr);
-
+      legacy = (id<ElectrobunLegacyNotificationCenter>)[NSUserNotificationCenter defaultUserNotificationCenter];
 #pragma clang diagnostic pop
+    }
+    notificationController = [[ElectrobunNotificationController alloc] initWithCenter:center legacyCenter:legacy];
+  }
+  return notificationController;
+}
+
+typedef void (*NotificationEventHandler)(const char *);
+extern "C" void setNotificationHandler(NotificationEventHandler handler) {
+  runOnMainThreadSyncVoid(^{
+    if (!handler) {
+      // Do not initialize the system notification center while shutting down.
+      notificationController.eventHandler = nil;
+      return;
+    }
+    getNotificationController().eventHandler = ^(NSString *json) {
+      // The native core copies this borrowed string before an async JS callback.
+      handler(json.UTF8String);
+    };
+  });
+}
+
+extern "C" bool showNotificationWithOptions(const char *json) {
+  if (!json || strlen(json) > 64 * 1024) return false;
+  NSData *data = [[NSString stringWithUTF8String:json] dataUsingEncoding:NSUTF8StringEncoding];
+  if (!data) return false;
+  id options = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+  if (![options isKindOfClass:[NSDictionary class]]) return false;
+  return runOnMainThreadSyncBool(^{
+    if (g_eventLoopStopping.load()) return false;
+    return (bool)[getNotificationController() submit:options];
   });
 }
 
 extern "C" void showNotification(const char *title, const char *body,
                                  const char *subtitle, BOOL silent) {
-  NSString *titleStr = [NSString stringWithUTF8String:title ?: ""];
-  NSString *bodyStr = [NSString stringWithUTF8String:body ?: ""];
-  NSString *subtitleStr =
-      subtitle ? [NSString stringWithUTF8String:subtitle] : nil;
-
-  // If we've already determined modern API doesn't work, use legacy
-  if (!useModernNotifications) {
-    showNotificationLegacy(titleStr, bodyStr, subtitleStr, silent);
-    return;
-  }
-
-  UNUserNotificationCenter *center =
-      [UNUserNotificationCenter currentNotificationCenter];
-
-  // Request authorization if we haven't already
-  if (!notificationAuthRequested) {
-    notificationAuthRequested = YES;
-
-    // Use a semaphore to wait for authorization result on first call
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert |
-                                             UNAuthorizationOptionSound |
-                                             UNAuthorizationOptionBadge)
-                          completionHandler:^(BOOL granted,
-                                              NSError *_Nullable error) {
-                            if (error) {
-                              NSLog(@"Notification authorization error: %@ - "
-                                    @"falling back to legacy API",
-                                    error);
-                              useModernNotifications = NO;
-                            } else if (!granted) {
-                              NSLog(@"Notification permission denied by user - "
-                                    @"falling back to legacy API");
-                              useModernNotifications = NO;
-                            } else {
-                              NSLog(@"Notification permission granted");
-                              notificationAuthGranted = YES;
-                            }
-                            dispatch_semaphore_signal(sem);
-                          }];
-
-    // Wait briefly for authorization (with timeout)
-    dispatch_semaphore_wait(
-        sem, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC));
-
-    // If modern API failed, use legacy for this and future calls
-    if (!useModernNotifications) {
-      showNotificationLegacy(titleStr, bodyStr, subtitleStr, silent);
-      return;
-    }
-  }
-
-  // Create notification content
-  UNMutableNotificationContent *content =
-      [[UNMutableNotificationContent alloc] init];
-  content.title = titleStr;
-  content.body = bodyStr;
-  if (subtitleStr) {
-    content.subtitle = subtitleStr;
-  }
-  if (!silent) {
-    content.sound = [UNNotificationSound defaultSound];
-  }
-
-  // Create a unique identifier for this notification
-  NSString *identifier = [[NSUUID UUID] UUIDString];
-
-  // Create the request with no trigger (immediate delivery)
-  UNNotificationRequest *request =
-      [UNNotificationRequest requestWithIdentifier:identifier
-                                           content:content
-                                           trigger:nil];
-
-  // Schedule the notification
-  [center addNotificationRequest:request
-           withCompletionHandler:^(NSError *_Nullable error) {
-             if (error) {
-               NSLog(@"Failed to schedule notification via modern API: %@ - "
-                     @"trying legacy",
-                     error);
-               // Fall back to legacy API
-               useModernNotifications = NO;
-               showNotificationLegacy(titleStr, bodyStr, subtitleStr, silent);
-             } else {
-               NSLog(@"Notification scheduled successfully: %@", titleStr);
-             }
-           }];
+  NSDictionary *options = @{
+    @"id": NSUUID.UUID.UUIDString,
+    @"title": [NSString stringWithUTF8String:title ?: ""] ?: @"",
+    @"body": [NSString stringWithUTF8String:body ?: ""] ?: @"",
+    @"subtitle": [NSString stringWithUTF8String:subtitle ?: ""] ?: @"",
+    @"silent": @(silent),
+    @"showWhenFocused": @YES,
+  };
+  runOnMainThreadSyncVoid(^{
+    if (!g_eventLoopStopping.load()) [getNotificationController() submit:options];
+  });
 }
 
 extern "C" const char *openFileDialog(const char *startingFolder,

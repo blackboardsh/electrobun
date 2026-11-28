@@ -428,6 +428,59 @@ err := electrobun.showNotification(core, electrobun.NotificationOptions{
 `title` is required. `subtitle` uses the platform's closest available
 presentation outside macOS.
 
+The TypeScript API returns the notification's identifier. Supply `id` to associate
+a notification with an application record, or omit it for a generated UUID.
+Returning an identifier means the request was submitted; delivery still depends
+on notification permission and the operating system's notification settings.
+
+On macOS, subscribe to clicks before showing the notification:
+
+```ts
+import { Utils } from "electrobun/main";
+
+const unsubscribe = Utils.onNotificationClick(({ id, data, actionIdentifier }) => {
+  console.log("Notification opened", id, data, actionIdentifier);
+  // Bring the relevant application window forward here if needed.
+});
+
+const id = Utils.showNotification({
+  id: "export-quarterly-report",
+  title: "Export complete",
+  body: "Click to view the report.",
+  data: { reportId: "quarterly-report" },
+  showWhenFocused: true,
+  silent: true,
+});
+
+// Call unsubscribe() when the listener's owner is disposed.
+```
+
+`showWhenFocused` defaults to `true`. Set it to `false` to suppress presentation
+while the app is active on macOS. `silent` controls sound independently. The
+normal notification click has `actionIdentifier: "default"`; dismissing a
+notification does not emit a click. The same payload is available from
+`Electrobun.events.on("notification-clicked", event => event.data)`.
+
+`data` accepts JSON values: strings, finite numbers, booleans, `null`, arrays, and
+plain objects. Metadata is copied when submitted. Cycles, functions, `undefined`
+inside metadata, and non-JSON objects are rejected. The complete notification
+options must fit within 64 KiB of UTF-8 JSON, and an explicit `id` must contain
+1–256 UTF-8 bytes.
+
+Click events are delivered to the running main process. Notifications clicked
+after the app has quit are not guaranteed to relaunch it or replay events into a
+new process. Use a packaged app with notification permission to verify delivery
+and interaction; development bundles may use the legacy macOS notification API.
+
+Windows and Linux retain their existing best-effort notification delivery.
+They do not currently emit click events or apply `showWhenFocused`.
+`Utils.notificationCapabilities.clickEvents` and
+`Utils.notificationCapabilities.foregroundPresentation` report whether these
+features are implemented on the current platform, rather than whether the user
+has granted permission. The additional options and callback helpers above are
+currently available in the TypeScript SDK; other SDKs retain the basic
+title/body/subtitle/silent API.
+
 ## Clipboard
 
 <Tabs syncKey="runtime">
