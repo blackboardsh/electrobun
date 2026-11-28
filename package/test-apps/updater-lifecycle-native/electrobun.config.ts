@@ -3,6 +3,7 @@ const required = (name: string): string => {
   if (!value) throw new Error(`${name} is required`);
   return value;
 };
+const macosExpanded = process.env.ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED === "1";
 const version = required("ELECTROBUN_UPDATER_E2E_VERSION");
 const managedAppId = process.env.ELECTROBUN_UPDATER_E2E_MANAGED_APP_ID;
 const managedApiUrl = process.env.ELECTROBUN_UPDATER_E2E_MANAGED_API_URL;
@@ -15,6 +16,7 @@ if (!["1.0.0", "2.0.0", "3.0.0", "4.0.0"].includes(version)) {
 }
 
 export default {
+  ...(macosExpanded ? { scripts: { postWrap: "src/post-wrap.ts" } } : {}),
   app: {
     name: required("ELECTROBUN_UPDATER_E2E_NAME"),
     identifier: required("ELECTROBUN_UPDATER_E2E_IDENTIFIER"),
@@ -31,7 +33,14 @@ export default {
       "src/control.json": "updater-lifecycle-control.json",
       "src/release-marker.txt": "updater-lifecycle-release-marker.txt",
     },
-    mac: { bundleCEF: false, bundleWGPU: false, codesign: false, notarize: false, createDmg: true },
+    mac: {
+      bundleCEF: false,
+      bundleWGPU: false,
+      codesign: macosExpanded,
+      ...(macosExpanded ? { bundleMode: "expanded" } : {}),
+      notarize: false,
+      createDmg: true,
+    },
     linux: { bundleCEF: false, bundleWGPU: false },
     win: {
       bundleCEF: false, bundleWGPU: false,

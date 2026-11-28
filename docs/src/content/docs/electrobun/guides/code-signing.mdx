@@ -196,6 +196,29 @@ xattr -cr /Applications/Signed\ App.app
 Do not treat this as a production distribution flow. User-facing macOS apps
 should be signed and notarized.
 
+## Local macOS Expanded-Bundle Test
+
+From Electrobun's `package` directory after building the local devkit, run:
+
+```bash
+node scripts/test-updater-lifecycle.mjs --macos-expanded --backend=zig
+```
+
+Use `--backend=bun` to exercise the Bun main process instead. This mode builds
+expanded DMG releases with an explicit ad-hoc signing identity (`-`) and
+notarization disabled. It verifies signatures and exact bundle contents across
+the build output, update archive, DMG installation, initial launch, and updates.
+A `postWrap` marker checks that the hook finishes before signing and archiving.
+
+A fresh expanded install has no archive recipe. The test requires its first
+update to download a full archive without requesting patches, validates the
+resulting recipe, then requires the next update to use a delta. It also verifies
+preserved application data and final uninstall cleanup. The ordinary lifecycle
+mode continues to test migration and missing-patch fallback behavior.
+
+Ad-hoc signatures test payload integrity. They do not establish Developer ID
+trust or test notarization and Gatekeeper acceptance.
+
 ## Windows Signing
 
 Windows signing requires a Hutch build containing Windows signing support.

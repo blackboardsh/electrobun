@@ -30,6 +30,7 @@ import { assertRecipeMatchesInstalled, readCompressedTarIdentity } from "./archi
 import { assertLifecycleInstallation, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
 import { inspectLifecycleChecksum, publishLifecycleReleaseFiles } from "./updater-lifecycle-artifacts.mjs";
 import { parseUpdaterLifecycleBackend, updaterLifecycleFixturePath, writeUpdaterLifecycleControl } from "./updater-lifecycle-fixture.mjs";
+import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
 
@@ -52,6 +53,9 @@ const PLAN_PATTERN = /^\.electrobun-update-([0-9a-f]{32})\.json$/;
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const backendOptions = parseUpdaterLifecycleBackend(process.argv.slice(2));
 const backend = backendOptions.backend;
+const macosOptions = parseMacosExpandedMode(backendOptions.args);
+const macosExpanded = macosOptions.expanded;
+const updatePlan = expandedLifecycleUpdatePlan(macosExpanded);
 const windowsSigning = backendOptions.args.includes("--windows-signing") || process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1";
 assert.ok(!windowsSigning || process.platform === "win32", "--windows-signing requires Windows");
 const fixtureTemplate = updaterLifecycleFixturePath(packageRoot, backend);
@@ -60,7 +64,7 @@ const packageHutchPragma = readFileSync(
 	join(packageRoot, "hutch.config.ts"),
 	"utf8",
 ).split(/\r?\n/, 1)[0];
-const focus = parseFocus(backendOptions.args);
+const focus = parseFocus(macosOptions.args);
 const token = randomBytes(6).toString("hex");
 const identifier = `dev.example.updater-lifecycle.${token}`;
 const appName = `UpdaterLifecycleE2E-${token}`;
@@ -91,7 +95,7 @@ const relaunchTimeoutMs = Number(
 );
 const keepTemporary = process.env.ELECTROBUN_UPDATER_E2E_KEEP === "1";
 const v1CompatibilitySimulationEnabled =
-	process.env.ELECTROBUN_UPDATER_E2E_MIGRATION !== "0";
+	!macosExpanded && process.env.ELECTROBUN_UPDATER_E2E_MIGRATION !== "0";
 const devkitRoot = resolve(
 	process.env.HUTCH_ELECTROBUN_DEVKIT_ROOT || join(packageRoot, "dist"),
 );
@@ -156,7 +160,8 @@ function parseFocus(args) {
 	for (const arg of args) {
 		if (arg === "--help") {
 			console.log(
-				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|zig] [--focus=build|install|update|uninstall|full] [--windows-signing]\n" +
+				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|zig] [--focus=build|install|update|uninstall|full] [--windows-signing] [--macos-expanded]\n" +
+					"--macos-expanded verifies ad-hoc signed expanded bundles, a full first update, then a delta.\n" +
 					"Environment: ELECTROBUN_UPDATER_E2E_HUTCH=<launcher> selects a local Hutch launcher; " +
 					"HUTCH_ENGINE_BINARY=<engine> overrides its engine; " +
 					"ELECTROBUN_UPDATER_E2E_HOST_ADAPTER=<module> supplies a managed test host; " +
@@ -458,6 +463,7 @@ function createFixtureProject(projectRoot, builtVersion) {
 		managedServices: Boolean(lifecycleHost),
 	};
 	writeUpdaterLifecycleControl(projectRoot, backend, control);
+	if (macosExpanded) writeExpandedPostWrapHook(projectRoot, builtVersion);
 }
 
 function buildEnvironment(version, baseUrl) {
@@ -472,6 +478,8 @@ function buildEnvironment(version, baseUrl) {
 		ELECTROBUN_SKIP_NOTARIZATION: "1",
 		...lifecycleHost?.buildEnvironment,
 		...windowsTestSigner?.environment,
+		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: macosExpanded ? "1" : "0",
+		...(macosExpanded ? { ELECTROBUN_DEVELOPER_ID: "-" } : {}),
 		...(windowsTestSigner ? { ELECTROBUN_UPDATER_E2E_SIGNING_ICON: "1" } : {}),
 	};
 	if (hutchEngine) environment.HUTCH_ENGINE_BINARY = hutchEngine;
@@ -520,9 +528,24 @@ async function buildRelease(version, baseUrl, label, previousRelease) {
 		label,
 		previousRelease,
 	);
+	if (macosExpanded) {
+		const builtApp = join(projectRoot, "build", `${CHANNEL}-${platform.updatePlatform}-${platform.updateArch}`, `${artifactAppName}.app`);
+		await verifyExpandedBundle(builtApp, release, `${label} build output`);
+		release.bundleSnapshot = snapshotMacosBundle(builtApp);
+		const verificationRoot = join(temporaryRoot, `expanded-artifacts-${label}`);
+		const archiveRoot = join(verificationRoot, "payload");
+		mkdirSync(archiveRoot, { recursive: true });
+		try {
+			const tarPath = join(verificationRoot, "payload.tar");
+			await run(join(devkitRoot, "zig-zstd"), ["decompress", "-i", release.archivePath, "-o", tarPath, "--no-timing"], { label: `decompress expanded ${label}` });
+			await run(systemTarBinary(), ["-xf", tarPath, "-C", archiveRoot], { label: `extract expanded ${label}` });
+			const archivedApp = join(archiveRoot, `${artifactAppName}.app`);
+			await verifyExpandedBundle(archivedApp, release, `${label} update archive`);
+		} finally { await removeTreeWithRetry(verificationRoot); }
+	}
 	// Signing verification expands the archives as well. Once inspected, keep
 	// only published release artifacts rather than four duplicate build trees.
-	if (windowsSigning && !keepTemporary) await removeTreeWithRetry(projectRoot);
+	if ((windowsSigning || macosExpanded) && !keepTemporary) await removeTreeWithRetry(projectRoot);
 	return release;
 }
 
@@ -696,7 +719,7 @@ async function startReleaseServer() {
 	return `http://127.0.0.1:${address.port}`;
 }
 
-function assertInstalledIdentity(expected) {
+function assertInstalledIdentity(expected, { initialExpanded = false } = {}) {
 	const versionPath = platform.versionPath(appBundlePath);
 	assert.equal(pathExists(versionPath), true, `installed version metadata missing: ${versionPath}`);
 	const actual = readJson(versionPath);
@@ -711,10 +734,17 @@ function assertInstalledIdentity(expected) {
 		"self-extraction",
 		`${expected.metadata.hash}.recipe.json`,
 	);
-	assert.equal(pathExists(recipePath), true, `updater archive recipe missing: ${recipePath}`);
-	assertRecipeMatchesInstalled(recipePath, appBundlePath, expected.tarIdentity);
+	const extraction = join(channelRoot, "self-extraction");
+	const retained = pathExists(extraction) ? readdirSync(extraction) : [];
+	if (initialExpanded) {
+		assert.equal(pathExists(recipePath), false, "fresh expanded install invented an archive baseline");
+		assert.equal(retained.some(name => name.endsWith(".recipe.json")), false, "fresh expanded install retained an archive recipe");
+	} else {
+		assert.equal(pathExists(recipePath), true, `updater archive recipe missing: ${recipePath}`);
+		assertRecipeMatchesInstalled(recipePath, appBundlePath, expected.tarIdentity);
+	}
 	assert.equal(
-		readdirSync(join(channelRoot, "self-extraction")).some((name) => name.endsWith(".tar")),
+		retained.some((name) => name.endsWith(".tar")),
 		false,
 		"completed installation retained a full updater tar",
 	);
@@ -768,10 +798,11 @@ async function simulateV1InstallLayout(release) {
 
 async function installInitialRelease(release) {
 	console.log(`[updater-e2e] install v1 with ${platform.name} adapter`);
-	await platform.install(release.installerPath, profile, appName);
+	await platform.install(release.installerPath, profile, appName, release);
 	await waitFor("installed uninstaller", () => pathExists(platform.uninstallerPath(channelRoot)));
 	installed = true;
-	cleanupManifest = assertInstalledIdentity(release).manifest;
+	cleanupManifest = assertInstalledIdentity(release, { initialExpanded: macosExpanded }).manifest;
+	if (macosExpanded) await verifyExpandedBundle(appBundlePath, release, "initial expanded launch");
 	verifyInstalledWindowsSignatures(`initial install ${release.metadata.version}`);
 	if (platform.installerRelaunches) {
 		await waitFor(
@@ -785,6 +816,17 @@ async function installInitialRelease(release) {
 			2_000,
 		);
 	}
+}
+
+async function verifyExpandedBundle(app, release, label) {
+	const resources = join(app, "Contents", "Resources");
+	assert.equal(pathExists(platform.launcherPath(app)), true, `${label}: real launcher missing`);
+	assert.equal(pathExists(platform.bundledUninstallerPath(app)), true, `${label}: bundled manager missing`);
+	assert.equal(pathExists(join(resources, "metadata.json")), false, `${label}: extractor metadata in expanded bundle`);
+	assert.equal(readdirSync(resources).some(name => name.endsWith(".tar.zst")), false, `${label}: embedded payload in expanded bundle`);
+	assert.equal(readFileSync(join(resources, "expanded-post-wrap.txt"), "utf8"), `${release.metadata.version}\n`, `${label}: postWrap hook did not finish before signing and archiving`);
+	await run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { label: `verify signature: ${label}` });
+	if (release.bundleSnapshot) assert.deepEqual(snapshotMacosBundle(app), release.bundleSnapshot, `${label}: signed payload changed between build, archive, installation, or launch`);
 }
 
 function verifyInstalledWindowsSignatures(label) {
@@ -894,6 +936,7 @@ async function verifySuccessfulUpdate({
 	relaunchSentinelPath,
 	expectedDownloadPath,
 	expectedChecksumStatus = 200,
+	expectsBaseline = true,
 	patchReleases,
 	requestStart,
 	eventStart,
@@ -937,6 +980,7 @@ async function verifySuccessfulUpdate({
 	}
 
 	cleanupManifest = assertInstalledIdentity(toRelease).manifest;
+	if (macosExpanded) await verifyExpandedBundle(appBundlePath, toRelease, `updated expanded ${toRelease.metadata.version}`);
 	verifyInstalledWindowsSignatures(`updated install ${toRelease.metadata.version}`);
 	await platform.verifyInstalled(
 		channelRoot,
@@ -1006,11 +1050,13 @@ async function verifySuccessfulUpdate({
 		"stable updater unexpectedly requested a removed production alias",
 	);
 
-	assert.equal(
-		patchReleases.length > 0,
-		true,
-		"update verification requires at least one filename-addressed patch edge",
-	);
+	assert.equal(patchReleases.length > 0 || !expectsBaseline, true,
+		"update verification requires patch edges unless the installed baseline is absent");
+	if (!expectsBaseline) {
+		assert.equal(expectedDownloadPath, "full");
+		assert.equal(phaseRequests.some(request => request.pathname.endsWith(".patch")), false,
+			"fresh expanded install must download the full archive without probing patches");
+	}
 	const patchRequestIndexes = [];
 	for (const [index, patchRelease] of patchReleases.entries()) {
 		const patchName = `/${basename(patchRelease.patchPath)}`;
@@ -1059,9 +1105,9 @@ async function verifySuccessfulUpdate({
 		);
 		assert.equal(archiveRequest.request.status, 200, "full fallback request status");
 		assert.equal(
-			archiveRequest.requestIndex > patchRequestIndexes.at(-1),
+			archiveRequest.requestIndex > (patchRequestIndexes.at(-1) ?? checksumRequests.at(-1).requestIndex),
 			true,
-			`full fallback did not follow the missing patch request`,
+			`full download did not follow the checksum or missing patch request`,
 		);
 	}
 
@@ -1506,7 +1552,7 @@ function platformAdapter() {
 			bundledUninstallerPath: (app) =>
 				join(app, "Contents", "Resources", "uninstall"),
 			uninstallerPath: (root) => join(root, "uninstall"),
-			async install(installer, profileValue, name) {
+			async install(installer, profileValue, name, release) {
 				const mount = join(temporaryRoot, "dmg-mount");
 				mkdirSync(mount, { recursive: true });
 				await run("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, installer], {
@@ -1531,6 +1577,7 @@ function platformAdapter() {
 						label: "detach macOS installer image",
 					});
 				}
+				if (macosExpanded) await verifyExpandedBundle(appBundlePath, release, "expanded DMG installation before launch");
 				const installerExecutable = join(appBundlePath, "Contents", "MacOS", "launcher");
 				await run(installerExecutable, [], {
 					cwd: dirname(installerExecutable),
@@ -1689,7 +1736,7 @@ function platformAdapter() {
 }
 
 async function main() {
-	console.log(`[updater-e2e] platform=${platform.name} backend=${backend} focus=${focus}`);
+	console.log(`[updater-e2e] platform=${platform.name} backend=${backend} focus=${focus}${macosExpanded ? " bundle=expanded signing=ad-hoc" : ""}`);
 	console.log(`[updater-e2e] devkit target=${fixtureTarget.os}-${fixtureTarget.arch}; runner=${process.arch}`);
 	console.log(`[updater-e2e] isolated root=${temporaryRoot}`);
 	await prepareHutch();
@@ -1732,11 +1779,11 @@ async function main() {
 	if (focus === "build") {
 		const v4 = await buildRelease(FALLBACK_TARGET_VERSION, baseUrl, "v4", v3);
 		assert.notEqual(v3.metadata.hash, v4.metadata.hash, "v3 and v4 produced the same hash");
-		await publishRelease(v4, { includePatch: false, includeIntegrity: false });
+		await publishRelease(v4, updatePlan.publishFinal);
 		assert.equal(
 			pathExists(join(serverRoot, basename(v4.patchPath))),
-			false,
-			"v4 fallback patch was unexpectedly published",
+			macosExpanded,
+			"v4 patch publication must match the selected update path",
 		);
 		return;
 	}
@@ -1767,8 +1814,8 @@ async function main() {
 		fromRelease: v1,
 		toRelease: v3,
 		relaunchSentinelPath: patchRelaunchSentinelPath,
-		expectedDownloadPath: "patch",
-		patchReleases: [v2, v3],
+		...updatePlan.first,
+		patchReleases: macosExpanded ? [] : [v2, v3],
 		requestStart: firstRequestStart,
 		eventStart: firstEventStart,
 		previousResultPaths: firstPriorResults,
@@ -1783,20 +1830,20 @@ async function main() {
 	assert.notEqual(v3.metadata.hash, v4.metadata.hash, "v3 and v4 produced the same hash");
 	assert.notEqual(v2.metadata.hash, v4.metadata.hash, "v2 and v4 produced the same hash");
 	assert.notEqual(v1.metadata.hash, v4.metadata.hash, "v1 and v4 produced the same hash");
-	// Build inspection validates the checksum sidecar. Omit it from this host
-	// to exercise an older producer at the same canonical update URL.
-	await publishRelease(v4, { includePatch: false, includeIntegrity: false });
-	assert.deepEqual(
+	// Ordinary mode retains legacy-host fallback coverage. Expanded mode must
+	// prove the first full download established an exact baseline for a delta.
+	await publishRelease(v4, updatePlan.publishFinal);
+	if (!macosExpanded) assert.deepEqual(
 		readJson(join(serverRoot, basename(v4.updatePath))).artifact,
 		{ file: v4.metadata.artifact.file },
 		"v4 must preserve the legacy canonical artifact metadata",
 	);
-	assert.equal(pathExists(join(serverRoot, basename(v4.checksumPath))), false,
-		"v4 must exercise a host without a checksum sidecar");
+	assert.equal(pathExists(join(serverRoot, basename(v4.checksumPath))), macosExpanded,
+		"v4 checksum publication must match the selected update path");
 	assert.equal(
 		pathExists(join(serverRoot, basename(v4.patchPath))),
-		false,
-		"v4 fallback patch was unexpectedly published",
+		macosExpanded,
+		"v4 patch publication must match the selected update path",
 	);
 	for (const release of [v2, v3]) {
 		assert.equal(
@@ -1817,8 +1864,7 @@ async function main() {
 		fromRelease: v3,
 		toRelease: v4,
 		relaunchSentinelPath: fallbackRelaunchSentinelPath,
-		expectedDownloadPath: "full",
-		expectedChecksumStatus: 404,
+		...updatePlan.second,
 		patchReleases: [v4],
 		requestStart: secondRequestStart,
 		eventStart: secondEventStart,
@@ -1838,7 +1884,7 @@ let failure;
 try {
 	await main();
 	console.log(
-		`[updater-e2e] PASS ${platform.name} ${focus}${windowsSigning ? " with Authenticode verification" : ""}${uninstallVerified ? " with cleanup" : ""}`,
+		`[updater-e2e] PASS ${platform.name} ${focus}${windowsSigning ? " with Authenticode verification" : ""}${macosExpanded ? " with ad-hoc signed expanded bundles" : ""}${uninstallVerified ? " with cleanup" : ""}`,
 	);
 } catch (error) {
 	failure = error;

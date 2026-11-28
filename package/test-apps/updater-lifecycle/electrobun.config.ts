@@ -4,6 +4,7 @@ const requiredEnvironment = (name: string): string => {
 	return value;
 };
 
+const macosExpanded = process.env.ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED === "1";
 const version = requiredEnvironment("ELECTROBUN_UPDATER_E2E_VERSION");
 const appName = requiredEnvironment("ELECTROBUN_UPDATER_E2E_NAME");
 const identifier = requiredEnvironment("ELECTROBUN_UPDATER_E2E_IDENTIFIER");
@@ -20,6 +21,7 @@ if (!["1.0.0", "2.0.0", "3.0.0", "4.0.0"].includes(version)) {
 }
 
 export default {
+	...(macosExpanded ? { scripts: { postWrap: "src/post-wrap.ts" } } : {}),
 	app: {
 		name: appName,
 		identifier,
@@ -42,7 +44,8 @@ export default {
 		mac: {
 			bundleCEF: false,
 			bundleWGPU: false,
-			codesign: false,
+			codesign: macosExpanded,
+			...(macosExpanded ? { bundleMode: "expanded" } : {}),
 			notarize: false,
 			createDmg: true,
 		},

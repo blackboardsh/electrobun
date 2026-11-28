@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,6 +10,7 @@ import {
 	updaterLifecycleFixturePath,
 	writeUpdaterLifecycleControl,
 } from "./updater-lifecycle-fixture.mjs";
+import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 
 async function waitForCommandOutput(record, timeout = 10_000) {
@@ -175,6 +176,119 @@ test("invalid or duplicate backend selection fails before choosing a fixture", (
 	}
 });
 
+test("expanded lifecycle is explicit, macOS-only, and composes with backend and focus selection", () => {
+	const args = Object.freeze(["--focus=update", "--macos-expanded", "--backend=zig"]);
+	const backend = parseUpdaterLifecycleBackend(args);
+	assert.equal(backend.backend, "zig");
+	assert.deepEqual(parseMacosExpandedMode(backend.args, "darwin"), { expanded: true, args: ["--focus=update"] });
+	for (const platform of ["darwin", "win32", "linux"]) {
+		assert.deepEqual(parseMacosExpandedMode(["--focus=full"], platform), { expanded: false, args: ["--focus=full"] });
+	}
+	for (const platform of ["win32", "linux"]) assert.throws(() => parseMacosExpandedMode(["--macos-expanded"], platform), /requires macOS/);
+	assert.throws(() => parseMacosExpandedMode(["--macos-expanded", "--macos-expanded"], "darwin"), /only once/);
+	assert.throws(() => parseMacosExpandedMode(["--macos-expanded=false"], "darwin"), /without a value/);
+	assert.deepEqual(args, ["--focus=update", "--macos-expanded", "--backend=zig"]);
+	const ordinary = expandedLifecycleUpdatePlan(false);
+	assert.equal(ordinary.first.expectedDownloadPath, "patch");
+	assert.equal(ordinary.second.expectedDownloadPath, "full");
+	assert.deepEqual(ordinary.publishFinal, { includePatch: false, includeIntegrity: false });
+	const expanded = expandedLifecycleUpdatePlan(true);
+	assert.equal(expanded.first.expectedDownloadPath, "full");
+	assert.equal(expanded.first.expectsBaseline, false);
+	assert.equal(expanded.second.expectedDownloadPath, "patch");
+	assert.equal(expanded.second.expectedChecksumStatus, 200);
+	assert.deepEqual(expanded.publishFinal, {}, "the second update must publish its patch and exact checksum");
+});
+
+test("expanded bundle fingerprints detect same-length edits and executable mode changes", (t) => {
+	const original = project(t);
+	const copied = project(t);
+	const executable = join(original, "src", "launcher");
+	writeFileSync(executable, "signed payload A");
+	chmodSync(executable, 0o755);
+	cpSync(original, copied, { recursive: true });
+	const baseline = snapshotMacosBundle(original);
+	assert.deepEqual(snapshotMacosBundle(copied), baseline);
+	writeFileSync(join(copied, "src", "launcher"), "signed payload B");
+	assert.notDeepEqual(snapshotMacosBundle(copied), baseline, "equal-length post-sign mutation must be detected");
+	writeFileSync(join(copied, "src", "launcher"), "signed payload A");
+	assert.deepEqual(snapshotMacosBundle(copied), baseline);
+	if (process.platform !== "win32") {
+		chmodSync(join(copied, "src", "launcher"), 0o644);
+		assert.notDeepEqual(snapshotMacosBundle(copied), baseline, "a launcher losing execute permission must be detected");
+	}
+});
+
+test("expanded bundle fingerprints retain link identity without reading outside the bundle", (t) => {
+	const root = project(t);
+	const outside = project(t);
+	writeFileSync(join(outside, "unrelated"), "original");
+	const link = join(root, "framework-link");
+	symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
+	const snapshot = snapshotMacosBundle(root);
+	assert.equal(snapshot.some(entry => entry.path.includes("unrelated")), false);
+	writeFileSync(join(outside, "unrelated"), "changed externally");
+	assert.deepEqual(snapshotMacosBundle(root), snapshot);
+	unlinkSync(link);
+	symlinkSync(join(outside, "missing"), link, process.platform === "win32" ? "junction" : "dir");
+	assert.notDeepEqual(snapshotMacosBundle(root), snapshot, "even a dangling framework link must retain its exact target");
+});
+
+test("expanded postWrap hook writes the release marker into the actual bundle", async (t) => {
+	const root = project(t);
+	const bundle = join(root, "App with spaces.app");
+	const resources = join(bundle, "Contents", "Resources");
+	mkdirSync(resources, { recursive: true });
+	const previous = process.env.ELECTROBUN_WRAPPER_BUNDLE_PATH;
+	t.after(() => {
+		if (previous === undefined) delete process.env.ELECTROBUN_WRAPPER_BUNDLE_PATH;
+		else process.env.ELECTROBUN_WRAPPER_BUNDLE_PATH = previous;
+	});
+	const hook = writeExpandedPostWrapHook(root, "3.0.0");
+	delete process.env.ELECTROBUN_WRAPPER_BUNDLE_PATH;
+	await assert.rejects(import(`${pathToFileURL(hook).href}?missing`), /bundle path missing/);
+	process.env.ELECTROBUN_WRAPPER_BUNDLE_PATH = bundle;
+	await import(`${pathToFileURL(hook).href}?configured`);
+	assert.equal(readFileSync(join(resources, "expanded-post-wrap.txt"), "utf8"), "3.0.0\n");
+	assert.equal(existsSync(join(root, "expanded-post-wrap.txt")), false);
+});
+
+test("both lifecycle configs opt into signed expanded output and postWrap only for the requested mode", async (t) => {
+	const values = {
+		ELECTROBUN_UPDATER_E2E_VERSION: "1.0.0",
+		ELECTROBUN_UPDATER_E2E_NAME: "ExpandedLifecycleFixture",
+		ELECTROBUN_UPDATER_E2E_IDENTIFIER: "dev.example.expanded-lifecycle",
+		ELECTROBUN_UPDATER_E2E_BASE_URL: "http://127.0.0.1:8787/static",
+		ELECTROBUN_UPDATER_E2E_MANAGED_APP_ID: undefined,
+		ELECTROBUN_UPDATER_E2E_MANAGED_API_URL: undefined,
+		ELECTROBUN_UPDATER_E2E_INSIGHTS: undefined,
+		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
+	};
+	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+	const apply = record => {
+		for (const [key, value] of Object.entries(record)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
+	t.after(() => apply(previous));
+	for (const backend of ["bun", "zig"]) {
+		for (const expanded of [false, true]) {
+			apply({ ...values, ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: expanded ? "1" : "0" });
+			const fixture = updaterLifecycleFixturePath(fileURLToPath(new URL("../", import.meta.url)), backend);
+			const url = pathToFileURL(join(fixture, "electrobun.config.ts"));
+			url.search = `?expanded-contract-${expanded}`;
+			const config = (await import(url.href)).default;
+			assert.equal(config.build.mainProcess, backend);
+			assert.equal(config.build.mac.codesign, expanded);
+			assert.equal(config.build.mac.bundleMode, expanded ? "expanded" : undefined);
+			assert.equal(config.build.mac.notarize, false, "this suite checks integrity with ad-hoc signatures");
+			assert.equal(config.build.mac.createDmg, true);
+			assert.deepEqual(config.scripts, expanded ? { postWrap: "src/post-wrap.ts" } : undefined);
+		}
+	}
+});
+
 test("fixture paths use only the established Bun and native project directories", () => {
 	const root = join(tmpdir(), "package with spaces");
 	assert.equal(updaterLifecycleFixturePath(root, "bun"), join(root, "test-apps", "updater-lifecycle"));
@@ -231,6 +345,7 @@ test("the selected native fixture bundles generated JSON and keeps hosting separ
 		ELECTROBUN_UPDATER_E2E_MANAGED_APP_ID: undefined,
 		ELECTROBUN_UPDATER_E2E_MANAGED_API_URL: undefined,
 		ELECTROBUN_UPDATER_E2E_INSIGHTS: undefined,
+		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
 	};
 	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
 	const apply = record => {
