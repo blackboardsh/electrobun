@@ -88,6 +88,11 @@ static int eb_call_run_main_thread(void* fn, const char* identifier, const char*
 	return ((eb_run_main_thread_fn)fn)(identifier, name, channel, argc);
 }
 
+typedef bool (*eb_set_webview_host_transport_enabled_fn)(bool);
+static bool eb_call_set_webview_host_transport_enabled(void* fn, bool enabled) {
+    return ((eb_set_webview_host_transport_enabled_fn)fn)(enabled);
+}
+
 typedef bool (*eb_configure_webview_runtime_fn)(uint32_t, const char*, const char*);
 static bool eb_call_configure_webview_runtime(void* fn, uint32_t rpc_port, const char* full_preload, const char* sandboxed_preload) {
 	return ((eb_configure_webview_runtime_fn)fn)(rpc_port, full_preload, sandboxed_preload);
@@ -982,6 +987,7 @@ var requiredSymbols = []string{
 	"electrobun_core_last_error",
 	"electrobun_core_run_main_thread",
 	"configureWebviewRuntime",
+	"setWebviewHostTransportEnabled",
 	"getWindowStyle",
 	"createWindow",
 	"createWebview",
@@ -1103,7 +1109,22 @@ func (c *Core) symbol(name string) unsafe.Pointer {
 	return c.symbols[name]
 }
 
+// SetWebviewHostTransportEnabled sets the app-wide socket policy before WebViews start.
+func (c *Core) SetWebviewHostTransportEnabled(enabled bool) error {
+	if !bool(C.eb_call_set_webview_host_transport_enabled(c.symbol("setWebviewHostTransportEnabled"), cbool(enabled))) {
+		return errors.New(c.LastError())
+	}
+	return nil
+}
+
 func (c *Core) ConfigureWebviewRuntimeFromExecutableDir(bundlePaths BundlePaths, rpcPort uint32) error {
+	enabled, err := WebviewHostTransportEnabledFromBuildConfig(bundlePaths)
+	if err != nil {
+		return err
+	}
+	if err := c.SetWebviewHostTransportEnabled(enabled); err != nil {
+		return err
+	}
 	fullPreload, err := os.ReadFile(filepath.Join(bundlePaths.ResourcesDir, "preload-full.js"))
 	if err != nil {
 		return err

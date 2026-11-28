@@ -17,8 +17,6 @@ import "./global.d.ts";
 import { canQueueHostSocketPacket, HOST_SOCKET_PAYLOAD_LIMIT } from "./hostSocketLimits";
 
 const WEBVIEW_ID = window.__electrobunWebviewId;
-const HOST_SOCKET_PORT =
-	window.__electrobunHostSocketPort ?? window.__electrobunRpcSocketPort;
 
 type QueuedHostMessage = {
 	message: string;
@@ -76,15 +74,16 @@ class Electroview<T extends RPCWithTransport> {
 	}
 
 	initSocketToHost() {
-		// Skip native socket when running in a remote browser (no port/webview ID)
-		if (!HOST_SOCKET_PORT || !WEBVIEW_ID || !window.__electrobunHostSocketToken) {
+		const hostSocketPort = window.__electrobunHostSocketPort ?? window.__electrobunRpcSocketPort;
+		// Native-only RPC publishes port 0; remote browsers have no port/view ID.
+		if (!hostSocketPort || !WEBVIEW_ID || !window.__electrobunHostSocketToken) {
 			return;
 		}
 
 		// Note: Using ws:// for loopback is intentional - all RPC messages are
 		// encrypted with per-webview AES-GCM keys, making TLS redundant
 		const socket = new WebSocket(
-			`ws://127.0.0.1:${HOST_SOCKET_PORT}/socket?webviewId=${WEBVIEW_ID}`,
+			`ws://127.0.0.1:${hostSocketPort}/socket?webviewId=${WEBVIEW_ID}`,
 			`electrobun-rpc.${window.__electrobunHostSocketToken}`,
 		);
 

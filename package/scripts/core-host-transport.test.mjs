@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { runInNewContext } from "node:vm";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -93,6 +93,9 @@ export fn testHostTransportPreload(webview_id: u32) ?[*:0]u8 {
     const script = buildElectrobunPreload(webview_id, 1, "", false) orelse return null;
     return script.ptr;
 }
+export fn testNativeHostMessage(webview_id: u32, message: [*:0]const u8) void {
+    hostBridgeQueueTrampoline(webview_id, message);
+}
 `;
 
 function runtimeBinary() {
@@ -174,8 +177,8 @@ after(async () => {
   }
 });
 
-function startPeer(binary, library, keyByte, port = 0, readiness = false) {
-  const child = spawn(binary, [join(packageRoot, "scripts", "fixtures", "core-host-transport-peer.ts"), library, String(keyByte), String(port), readiness ? "readiness" : "poll"], { stdio: ["pipe", "pipe", "pipe"] });
+function startPeer(binary, library, keyByte, port = 0, readiness = false, transport = "websocket") {
+  const child = spawn(binary, [join(packageRoot, "scripts", "fixtures", "core-host-transport-peer.ts"), library, String(keyByte), String(port), readiness ? "readiness" : "poll", transport], { stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   let nextId = 0;
   const pending = new Map();
@@ -213,12 +216,12 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false) {
   });
   return {
     ready,
-    drain(closeWatcher = false) {
+    drain(closeWatcher = false, nativeMessages = []) {
       const id = ++nextId;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); reject(new Error("Core peer drain timed out")); }, 3_000);
         pending.set(id, { resolve, reject, timer });
-        child.stdin.write(`${JSON.stringify({ type: "drain", id, closeWatcher })}\n`);
+        child.stdin.write(`${JSON.stringify({ type: "drain", id, closeWatcher, nativeMessages })}\n`);
       });
     },
     async stop() {
@@ -284,6 +287,41 @@ async function rawUpgrade(port, { token, webviewId = 2, origin = "https://untrus
 }
 
 for (const runtime of ["Bun", "Cottontail"]) {
+test(`${runtime}: native-only RPC initializes without binding a listener and retains native message queues`, { timeout: 90_000 }, async () => {
+  const occupiedPort = createServer();
+  await new Promise((resolve, reject) => {
+    occupiedPort.once("error", reject);
+    occupiedPort.listen(0, "127.0.0.1", resolve);
+  });
+  let peer;
+  try {
+    const { binary, library } = runtimeFixtures.get(runtime);
+    peer = startPeer(binary, library, 17, occupiedPort.address().port, false, "native");
+    const ready = await peer.ready;
+    assert.equal(ready.started, true, "Native mode must not depend on binding the requested port");
+    assert.equal(ready.port, 0);
+    assert.equal(ready.preloadPort, 0, "The browser must not attempt a WebSocket connection");
+    assert.equal(ready.transportChangeAccepted, false, "A running app must not silently switch transports");
+    assert.equal(ready.sameTransportAccepted, true, "Repeated configuration remains idempotent");
+    assert.equal(ready.socketSendAccepted, false, "Host sends select native execution instead of queueing socket frames");
+    const messages = [
+      { type: "request", id: 1, method: "echo", params: "hello" },
+      { type: "request", id: 2, method: "echo", params: "世界🐇".repeat(128 * 1024) },
+      { type: "response", id: 3, error: { message: "intentional" } },
+    ];
+    const received = await peer.drain(false, messages);
+    assert.deepEqual(received.messages, messages.map(message => ({ webviewId: 2, message })));
+    assert.equal(received.debug.socketListenerStarted, false);
+    assert.equal(received.debug.socketPort, 0);
+    assert.equal(received.debug.connections, 0);
+    assert.equal(received.debug.socketWriteWorkerStarted, false);
+    assert.deepEqual((await peer.drain()).messages, [], "Native queue draining must not redeliver messages");
+  } finally {
+    await peer?.stop();
+    await new Promise(resolve => occupiedPort.close(resolve));
+  }
+});
+
 test(`${runtime}: upgrades require a preload token and cannot replace a live transport`, { timeout: 90_000 }, async () => {
   let peer, live;
   try {

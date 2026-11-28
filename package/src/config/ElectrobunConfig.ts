@@ -675,6 +675,11 @@ export interface ElectrobunConfig {
 		 * @default true
 		 */
 		exitOnLastWindowClosed?: boolean;
+		/**
+		 * WebView RPC transport. "native" uses native IPC without opening a
+		 * localhost RPC listener. The default "websocket" retains native fallback.
+		 */
+		rpcTransport?: "websocket" | "native";
 
 		[key: string]: unknown;
 	};

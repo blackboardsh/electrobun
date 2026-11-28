@@ -35,6 +35,7 @@ Error :: enum {
 	InvalidExePath,
 	InvalidRectJson,
 	InvalidJson,
+	InvalidRpcTransport,
 	FileReadFailed,
 	EnvVarNotFound,
 	InvalidScreenCaptureRegion,
@@ -627,6 +628,42 @@ exitOnLastWindowClosedFromBuildConfig :: proc(
 	return bool(enabled)
 }
 
+// Missing metadata preserves the WebSocket default. Invalid explicit modes fail
+// before runtime configuration can open a network listener.
+webviewHostTransportEnabledFromBuildConfig :: proc(
+    allocator: runtime.Allocator,
+    paths: ^BundlePaths,
+) -> (bool, Error) {
+    path := join_path(allocator, {paths.resources_dir, "build.json"})
+    defer delete(path, allocator)
+    contents, read_err := os.read_entire_file(path, allocator)
+    if read_err == .Not_Exist { return true, .None }
+    if read_err != nil { return false, .FileReadFailed }
+    defer delete(contents, allocator)
+    return webviewHostTransportEnabledFromJson(string(contents), allocator)
+}
+
+webviewHostTransportEnabledFromJson :: proc(source: string, allocator := context.allocator) -> (bool, Error) {
+    value, parse_err := json.parse_string(source, json.DEFAULT_SPECIFICATION, true, allocator)
+    if parse_err != .None { return false, .InvalidRpcTransport }
+    defer json.destroy_value(value, allocator)
+    root, is_object := value.(json.Object)
+    if !is_object { return false, .InvalidRpcTransport }
+    runtime_value, has_runtime := root["runtime"]
+    if !has_runtime { return true, .None }
+    runtime_object, runtime_is_object := runtime_value.(json.Object)
+    if !runtime_is_object { return false, .InvalidRpcTransport }
+    mode_value, has_mode := runtime_object["rpcTransport"]
+    if !has_mode { return true, .None }
+    mode, is_string := mode_value.(json.String)
+    if !is_string { return false, .InvalidRpcTransport }
+    switch string(mode) {
+    case "native": return false, .None
+    case "websocket": return true, .None
+    }
+    return false, .InvalidRpcTransport
+}
+
 // ---------------------------------------------------------------------------
 // Window registry
 // ---------------------------------------------------------------------------
@@ -866,6 +903,7 @@ getQueue :: proc(self: WgpuContext, native: ^WgpuNative) -> rawptr {
 
 LastErrorFn :: proc "c" () -> cstring
 RunMainThreadFn :: proc "c" (cstring, cstring, cstring, c.int) -> c.int
+SetWebviewHostTransportEnabledFn :: proc "c" (bool) -> bool
 ConfigureWebviewRuntimeFn :: proc "c" (u32, cstring, cstring) -> bool
 GetWindowStyleFn :: proc "c" (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) -> u32
 CreateWindowFn :: proc "c" (f64, f64, f64, f64, u32, cstring, bool, cstring, bool, bool, bool, f64, f64, WindowCloseHandler, WindowMoveHandler, WindowResizeHandler, WindowFocusHandler, WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler) -> u32
@@ -926,6 +964,7 @@ Symbols :: struct {
 	electrobun_core_last_error:             LastErrorFn,
 	electrobun_core_run_main_thread:        RunMainThreadFn,
 	configureWebviewRuntime:                ConfigureWebviewRuntimeFn,
+	setWebviewHostTransportEnabled:         SetWebviewHostTransportEnabledFn,
 	getWindowStyle:                         GetWindowStyleFn,
 	createWindow:                           CreateWindowFn,
 	createWebview:                          CreateWebviewFn,
@@ -1857,11 +1896,23 @@ insightsConfigureFromJson :: proc(self: ^Core, build_json, version_json, storage
 	return insightsConfigure(self, config)
 }
 
+// Configure the app-wide socket policy before loading any WebViews.
+setWebviewHostTransportEnabled :: proc(self: ^Core, enabled: bool) -> Error {
+    if !self.symbols.setWebviewHostTransportEnabled(enabled) {
+        return error_from_last_error(last_error_string(self))
+    }
+    return .None
+}
+
 configureWebviewRuntimeFromExecutableDir :: proc(
 	self: ^Core,
 	bundle_paths: ^BundlePaths,
 	rpc_port: u32,
 ) -> Error {
+    enabled, transport_err := webviewHostTransportEnabledFromBuildConfig(self.allocator, bundle_paths)
+    if transport_err != .None { return transport_err }
+    if set_err := setWebviewHostTransportEnabled(self, enabled); set_err != .None { return set_err }
+
 	full_path := join_path(self.allocator, {bundle_paths.resources_dir, "preload-full.js"})
 	defer delete(full_path, self.allocator)
 	sandboxed_path := join_path(self.allocator, {bundle_paths.resources_dir, "preload-sandboxed.js"})

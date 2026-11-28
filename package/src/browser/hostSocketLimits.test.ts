@@ -33,6 +33,8 @@ const { Electroview } = await import("./index");
 beforeEach(() => {
 	TestSocket.instances.length = 0;
 	fallback.length = 0;
+	window.__electrobunHostSocketPort = 54321;
+	window.__electrobunPendingHostMessages = [];
 	window.__electrobunHostSocketToken = "a".repeat(64);
 	window.__electrobunPlaintextHostSocket = true;
 	window.__electrobunHostBridge = { postMessage(message) { fallback.push(message); } };
@@ -54,6 +56,25 @@ test("socket credentials use the subprotocol, never the URL; missing credentials
 	await view().sendMessageToHost("legacy core");
 	expect(TestSocket.instances).toHaveLength(1);
 	expect(fallback).toEqual(["legacy core"]);
+});
+
+test("native-only RPC drains startup messages and sends through IPC without constructing a socket", async () => {
+	window.__electrobunHostSocketPort = 0;
+	const received: unknown[] = [];
+	window.__electrobunPendingHostMessages = [{ type: "message", payload: "before init" }];
+	const client = new Electroview({ rpc: {
+		setTransport(transport: any) { transport.registerHandler((message: unknown) => received.push(message)); },
+	} as any });
+	expect(received).toEqual([{ type: "message", payload: "before init" }]);
+	expect(window.__electrobunPendingHostMessages).toEqual([]);
+	const payloads = ["first", "\u4e16\u754c\ud83d\udc07".repeat(256 * 1024), "last"];
+	await Promise.all(payloads.map(payload => client.sendMessageToHost(payload)));
+	expect(fallback).toEqual(payloads);
+	expect(TestSocket.instances).toHaveLength(0);
+	expect(client.pendingHostSocketMessages).toEqual([]);
+	expect(client.hostSocketSendQueue).toEqual([]);
+	window.__electrobun!.receiveMessageFromHost?.({ type: "response", id: 1, payload: { error: "intentional" } });
+	expect(received).toHaveLength(2);
 });
 
 test("messages exceeding the wire or buffered-byte budget fall back exactly once", async () => {

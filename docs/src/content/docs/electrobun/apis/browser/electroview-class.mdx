@@ -7,6 +7,13 @@ description: "Connect a browser view to Electrobun's typed RPC transport."
 object to the webview's encrypted loopback transport, with a native bridge as
 fallback.
 
+For apps that must not open a localhost RPC listener, set
+`runtime: { rpcTransport: "native" }` in `electrobun.config.ts`. `Electroview`
+uses the native bridge directly with the same request/message API; no RPC
+WebSocket is created. This setting is shared by both renderers and all
+main-process SDKs and takes effect at app startup. The default is `"websocket"`.
+It does not disable unrelated networking or CEF's remote-debugging server.
+
 The socket listens only on `127.0.0.1`. Each view receives an independent,
 random connection token in its preload; the browser presents it as a WebSocket
 subprotocol before any RPC traffic is accepted. A second connection cannot

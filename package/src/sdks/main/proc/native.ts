@@ -32,6 +32,7 @@ import { ffiCStringToString } from "./ffiCString";
 import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
+import { readRpcTransport } from "../core/RpcTransportConfig";
 
 function getElectrobunLibraryPathCandidates(fileName: string) {
 	const candidates = new Set<string>();
@@ -93,6 +94,10 @@ function ensureWebviewRuntimeConfigured() {
 		return;
 	}
 
+	const transport = readRpcTransport();
+	if (!core?.symbols.setWebviewHostTransportEnabled(transport !== "native")) {
+		throw new Error(getCoreLastError() || "Failed to select webview RPC transport");
+	}
 	const configured = core?.symbols.configureWebviewRuntime(
 		0,
 		toCString(preloadScript),
@@ -272,6 +277,10 @@ const core = (() => {
 			getWindowContentOrigin: {
 				args: [FFIType.u32, FFIType.ptr, FFIType.ptr],
 				returns: FFIType.void,
+			},
+			setWebviewHostTransportEnabled: {
+				args: [FFIType.bool],
+				returns: FFIType.bool,
 			},
 			configureWebviewRuntime: {
 				args: [

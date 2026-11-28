@@ -24,6 +24,7 @@ export type BuildConfigType = {
 	isPackaged: boolean;
 	runtime?: {
 		exitOnLastWindowClosed?: boolean;
+		rpcTransport?: "websocket" | "native";
 		[key: string]: unknown;
 	};
 };

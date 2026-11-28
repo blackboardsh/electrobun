@@ -200,6 +200,7 @@ const WgpuViewState = struct {
 
 const WebviewRuntimeState = struct {
     rpc_port: u32 = 0,
+    host_transport_enabled: bool = true,
     preload_script: ?[:0]u8 = null,
     preload_script_sandboxed: ?[:0]u8 = null,
     configured: bool = false,
@@ -401,6 +402,7 @@ var pending_host_transport_sends_condition: synchronization.Condition = .init;
 var pending_host_transport_send_worker_started = false;
 var host_transport_socket_write_mutex: synchronization.Mutex = .init;
 var webview_runtime_state = WebviewRuntimeState{};
+var webview_runtime_config_mutex: synchronization.Mutex = .init;
 var host_transport_state = HostTransportState{};
 var host_transport_mutex: synchronization.Mutex = .init;
 var host_transport_debug_state = HostTransportDebugState{};
@@ -1169,7 +1171,14 @@ export fn getHostTransportDebugJSON() ?[*:0]u8 {
     const wakeup_signaled = host_message_wakeup_state.signaled;
     host_message_wakeup_mutex.unlock(coreIo());
 
+    host_transport_mutex.lockUncancelable(coreIo());
+    const socket_listener_started = host_transport_state.started;
+    const socket_port = host_transport_state.port;
+    host_transport_mutex.unlock(coreIo());
+
     const json = std.json.Stringify.valueAlloc(allocator, .{
+        .socketListenerStarted = socket_listener_started,
+        .socketPort = socket_port,
         .connections = debug.connections,
         .framesRead = debug.frames_read,
         .framesDispatched = debug.frames_dispatched,
@@ -2030,14 +2039,32 @@ fn buildElectrobunPreload(
     };
 }
 
+/// Select the optional WebSocket transport before configuring the runtime.
+/// Native IPC is always available. A process cannot change this choice after
+/// initialization: disabling an already-started listener would leave live
+/// connections and accept threads behind.
+export fn setWebviewHostTransportEnabled(enabled: bool) bool {
+    clearLastError();
+    webview_runtime_config_mutex.lockUncancelable(coreIo());
+    defer webview_runtime_config_mutex.unlock(coreIo());
+    if (webview_runtime_state.configured and webview_runtime_state.host_transport_enabled != enabled) {
+        setLastError("Webview RPC transport cannot change after runtime initialization", .{});
+        return false;
+    }
+    webview_runtime_state.host_transport_enabled = enabled;
+    return true;
+}
+
 export fn configureWebviewRuntime(
     rpc_port: u32,
     preload_script: [*:0]const u8,
     preload_script_sandboxed: [*:0]const u8,
 ) bool {
     clearLastError();
+    webview_runtime_config_mutex.lockUncancelable(coreIo());
+    defer webview_runtime_config_mutex.unlock(coreIo());
 
-    webview_runtime_state.rpc_port = rpc_port;
+    webview_runtime_state.rpc_port = 0;
 
     if (!replaceOptionalOwnedZ(&webview_runtime_state.preload_script, preload_script)) {
         return false;
@@ -2050,7 +2077,7 @@ export fn configureWebviewRuntime(
         return false;
     }
 
-    if (!startHostTransportServer(rpc_port)) {
+    if (webview_runtime_state.host_transport_enabled and !startHostTransportServer(rpc_port)) {
         return false;
     }
 

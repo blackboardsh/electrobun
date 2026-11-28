@@ -620,6 +620,27 @@ The `runtime` object is copied into `build.json`. `exitOnLastWindowClosed`
 defaults to `true`; set it to `false` for tray and background applications.
 Additional JSON-compatible values are available through `BuildConfig`.
 
+Set `runtime.rpcTransport` to `"native"` to use native WebView messaging for
+RPC without starting a localhost TCP listener. The default `"websocket"` uses
+the authenticated, encrypted loopback transport with native messaging as its
+fallback. This applies to all main-process SDKs and both system WebViews and
+CEF. Choose it before starting the app; the transport cannot change after the
+WebView runtime initializes.
+
+```typescript
+export default {
+  app: { name: "Native RPC", identifier: "com.example.native-rpc", version: "1.0.0" },
+  runtime: { rpcTransport: "native" },
+};
+```
+
+The choice affects Electrobun's RPC listener only. Your app, development server,
+browser network requests, and CEF remote debugging can still use networking.
+Native messaging retains the typed request/message API, but its performance and
+practical payload limits depend on the platform's WebView implementation.
+Unrecognized explicit transport values fail initialization rather than silently
+opening a listener.
+
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
 

@@ -807,6 +807,36 @@ pub fn exitOnLastWindowClosedFromJson(allocator: std.mem.Allocator, build_json: 
     };
 }
 
+/// Selects the app-wide WebView RPC transport before the runtime starts.
+/// Missing configuration preserves the WebSocket default. An invalid explicit
+/// value fails rather than unexpectedly opening a network listener.
+pub fn webviewHostTransportEnabledFromBuildConfig(
+    allocator: std.mem.Allocator,
+    bundle_paths: *const BundlePaths,
+) !bool {
+    const path = try std.fs.path.join(allocator, &.{ bundle_paths.resources_dir, "build.json" });
+    defer allocator.free(path);
+    const contents = readFileAlloc(allocator, path) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    defer allocator.free(contents);
+    return webviewHostTransportEnabledFromJson(allocator, contents);
+}
+
+pub fn webviewHostTransportEnabledFromJson(allocator: std.mem.Allocator, source: []const u8) !bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, source, .{}) catch return error.InvalidRpcTransport;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidRpcTransport;
+    const runtime = parsed.value.object.get("runtime") orelse return true;
+    if (runtime != .object) return error.InvalidRpcTransport;
+    const value = runtime.object.get("rpcTransport") orelse return true;
+    if (value != .string) return error.InvalidRpcTransport;
+    if (std.mem.eql(u8, value.string, "native")) return false;
+    if (std.mem.eql(u8, value.string, "websocket")) return true;
+    return error.InvalidRpcTransport;
+}
+
 /// Shared installation identity, independent of analytics collection. Keep the
 /// existing Insights storage directory so enabling hosting preserves old IDs.
 pub const InstallationConfig = struct {
@@ -1052,6 +1082,7 @@ pub const Core = struct {
 
     const LastErrorFn = *const fn () callconv(.c) [*:0]const u8;
     const RunMainThreadFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, c_int) callconv(.c) c_int;
+    const SetWebviewHostTransportEnabledFn = *const fn (bool) callconv(.c) bool;
     const ConfigureWebviewRuntimeFn = *const fn (u32, [*:0]const u8, [*:0]const u8) callconv(.c) bool;
     const GetWindowStyleFn = *const fn (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool) callconv(.c) u32;
     const CreateWindowFn = *const fn (f64, f64, f64, f64, u32, [*:0]const u8, bool, [*:0]const u8, bool, bool, bool, f64, f64, ?WindowCloseHandler, ?WindowMoveHandler, ?WindowResizeHandler, ?WindowFocusHandler, ?WindowBlurHandler, ?WindowKeyHandler, ?WindowShouldCloseHandler) callconv(.c) u32;
@@ -1188,6 +1219,7 @@ pub const Core = struct {
         last_error: LastErrorFn,
         run_main_thread: RunMainThreadFn,
         configure_webview_runtime: ConfigureWebviewRuntimeFn,
+        set_webview_host_transport_enabled: SetWebviewHostTransportEnabledFn,
         get_window_style: GetWindowStyleFn,
         create_window: CreateWindowFn,
         create_webview: CreateWebviewFn,
@@ -1344,6 +1376,7 @@ pub const Core = struct {
                 .last_error = lib.lookup(LastErrorFn, "electrobun_core_last_error") orelse return error.MissingCoreSymbol,
                 .run_main_thread = lib.lookup(RunMainThreadFn, "electrobun_core_run_main_thread") orelse return error.MissingCoreSymbol,
                 .configure_webview_runtime = lib.lookup(ConfigureWebviewRuntimeFn, "configureWebviewRuntime") orelse return error.MissingCoreSymbol,
+                .set_webview_host_transport_enabled = lib.lookup(SetWebviewHostTransportEnabledFn, "setWebviewHostTransportEnabled") orelse return error.MissingCoreSymbol,
                 .get_window_style = lib.lookup(GetWindowStyleFn, "getWindowStyle") orelse return error.MissingCoreSymbol,
                 .create_window = lib.lookup(CreateWindowFn, "createWindow") orelse return error.MissingCoreSymbol,
                 .create_webview = lib.lookup(CreateWebviewFn, "createWebview") orelse return error.MissingCoreSymbol,
@@ -1519,7 +1552,16 @@ pub const Core = struct {
         return try self.allocator.dupeSentinel(u8, value, 0);
     }
 
+    /// Configure the app-wide socket policy before loading any WebViews.
+    pub fn setWebviewHostTransportEnabled(self: *Core, enabled: bool) !void {
+        if (!self.symbols.set_webview_host_transport_enabled(enabled)) {
+            return errorFromLastError(self.lastError());
+        }
+    }
+
     pub fn configureWebviewRuntimeFromExecutableDir(self: *Core, bundle_paths: *const BundlePaths, rpc_port: u32) !void {
+        const socket_enabled = try webviewHostTransportEnabledFromBuildConfig(self.allocator, bundle_paths);
+        try self.setWebviewHostTransportEnabled(socket_enabled);
         const full_path = try std.fs.path.join(self.allocator, &.{ bundle_paths.resources_dir, "preload-full.js" });
         defer self.allocator.free(full_path);
         const sandboxed_path = try std.fs.path.join(self.allocator, &.{ bundle_paths.resources_dir, "preload-sandboxed.js" });
@@ -3533,4 +3575,61 @@ test "updater native strings are freed on copy failure, parse failure, and unsup
     Native.return_null = true;
     try std.testing.expectError(error.UpdaterResponseUnavailable, core.updaterGetState());
     try std.testing.expectEqual(@as(usize, 3), Native.free_count);
+}
+
+test "RPC transport config defaults to WebSocket and rejects invalid explicit modes" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "{}", "{\"runtime\":{}}", "{\"runtime\":{\"rpcTransport\":\"websocket\"}}", "{\"other\":{\"rpcTransport\":\"native\"}}" }) |source| {
+        try std.testing.expect(try webviewHostTransportEnabledFromJson(allocator, source));
+    }
+    try std.testing.expect(!try webviewHostTransportEnabledFromJson(allocator, "{\"runtime\":{\"rpcTransport\":\"native\"}}"));
+    for ([_][]const u8{ "not json", "[]", "{\"runtime\":null}", "{\"runtime\":{\"rpcTransport\":null}}", "{\"runtime\":{\"rpcTransport\":false}}", "{\"runtime\":{\"rpcTransport\":\"Native\"}}", "{\"runtime\":{\"rpcTransport\":\"\"}}" }) |source| {
+        try std.testing.expectError(error.InvalidRpcTransport, webviewHostTransportEnabledFromJson(allocator, source));
+    }
+}
+
+test "RPC transport config is applied before native runtime configuration" {
+    const Probe = struct {
+        var selected: ?bool = null;
+        var configured: usize = 0;
+        fn select(enabled: bool) callconv(.c) bool {
+            selected = enabled;
+            return true;
+        }
+        fn configure(port: u32, full: [*:0]const u8, sandboxed: [*:0]const u8) callconv(.c) bool {
+            if (selected == null or port != 0 or !std.mem.eql(u8, std.mem.span(full), "full") or !std.mem.eql(u8, std.mem.span(sandboxed), "sandboxed")) return false;
+            configured += 1;
+            return true;
+        }
+        fn lastError() callconv(.c) [*:0]const u8 {
+            return "fixture failure";
+        }
+    };
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try temporary.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    const paths = BundlePaths{ .exe_dir = path, .resources_dir = path };
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "preload-full.js", .data = "full" });
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "preload-sandboxed.js", .data = "sandboxed" });
+    var core: Core = undefined;
+    core.allocator = allocator;
+    core.symbols.set_webview_host_transport_enabled = Probe.select;
+    core.symbols.configure_webview_runtime = Probe.configure;
+    core.symbols.last_error = Probe.lastError;
+    Probe.selected = null;
+    Probe.configured = 0;
+    try core.configureWebviewRuntimeFromExecutableDir(&paths, 0);
+    try std.testing.expectEqual(true, Probe.selected.?);
+    try std.testing.expectEqual(1, Probe.configured);
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "build.json", .data = "{\"runtime\":{\"rpcTransport\":\"native\"}}" });
+    try core.configureWebviewRuntimeFromExecutableDir(&paths, 0);
+    try std.testing.expectEqual(false, Probe.selected.?);
+    try std.testing.expectEqual(2, Probe.configured);
+    Probe.selected = null;
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "build.json", .data = "{\"runtime\":{\"rpcTransport\":\"invalid\"}}" });
+    try std.testing.expectError(error.InvalidRpcTransport, core.configureWebviewRuntimeFromExecutableDir(&paths, 0));
+    try std.testing.expectEqual(null, Probe.selected);
+    try std.testing.expectEqual(2, Probe.configured);
 }

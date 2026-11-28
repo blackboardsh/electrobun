@@ -649,6 +649,30 @@ pub fn exit_on_last_window_closed_from_build_config(bundle_paths: &BundlePaths) 
     json_bool_field(runtime_object, "exitOnLastWindowClosed").unwrap_or(true)
 }
 
+/// Reads the app-wide RPC mode before any WebView starts. Missing metadata
+/// keeps the WebSocket default; invalid explicit modes never enable sockets.
+pub fn webview_host_transport_enabled_from_build_config(bundle_paths: &BundlePaths) -> Result<bool, String> {
+    let path = bundle_paths.resources_dir.join("build.json");
+    match fs::read_to_string(&path) {
+        Ok(contents) => webview_host_transport_enabled_from_json(&contents),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
+    }
+}
+
+pub fn webview_host_transport_enabled_from_json(source: &str) -> Result<bool, String> {
+    let invalid = || "runtime.rpcTransport must be \"websocket\" or \"native\"".to_string();
+    let root = insights_json_object_fields(source).ok_or_else(invalid)?;
+    let Some((_, runtime)) = root.iter().find(|(name, _)| name == "runtime") else { return Ok(true); };
+    let runtime = insights_json_object_fields(runtime).ok_or_else(invalid)?;
+    let Some((_, value)) = runtime.iter().find(|(name, _)| name == "rpcTransport") else { return Ok(true); };
+    match insights_decode_string(value).as_deref() {
+        Some("native") => Ok(false),
+        Some("websocket") => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
 pub const DEFAULT_INSIGHTS_API_URL: &str = "https://api.electrobun.dev";
 
 /// App-scoped installation identity shared by managed updates and Insights.
@@ -1835,6 +1859,7 @@ impl InsightsSymbols {
 type LastErrorFn = unsafe extern "C" fn() -> *const c_char;
 type RunMainThreadFn =
     unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, c_int) -> c_int;
+type SetWebviewHostTransportEnabledFn = unsafe extern "C" fn(bool) -> bool;
 type ConfigureWebviewRuntimeFn = unsafe extern "C" fn(u32, *const c_char, *const c_char) -> bool;
 type GetWindowStyleFn = unsafe extern "C" fn(
     bool,
@@ -2031,6 +2056,7 @@ struct Symbols {
     last_error: LastErrorFn,
     run_main_thread: RunMainThreadFn,
     configure_webview_runtime: ConfigureWebviewRuntimeFn,
+    set_webview_host_transport_enabled: SetWebviewHostTransportEnabledFn,
     get_window_style: GetWindowStyleFn,
     create_window: CreateWindowFn,
     create_webview: CreateWebviewFn,
@@ -2173,6 +2199,7 @@ impl Core {
             last_error: lib.symbol("electrobun_core_last_error")?,
             run_main_thread: lib.symbol("electrobun_core_run_main_thread")?,
             configure_webview_runtime: lib.symbol("configureWebviewRuntime")?,
+            set_webview_host_transport_enabled: lib.symbol("setWebviewHostTransportEnabled")?,
             get_window_style: lib.symbol("getWindowStyle")?,
             create_window: lib.symbol("createWindow")?,
             create_webview: lib.symbol("createWebview")?,
@@ -2521,11 +2548,21 @@ impl Core {
         }
     }
 
+    /// Configure the app-wide socket policy before loading any WebViews.
+    pub fn set_webview_host_transport_enabled(&self, enabled: bool) -> Result<(), String> {
+        if unsafe { (self.symbols.set_webview_host_transport_enabled)(enabled) } {
+            Ok(())
+        } else {
+            Err(self.last_error())
+        }
+    }
+
     pub fn configure_webview_runtime_from_executable_dir(
         &self,
         bundle_paths: &BundlePaths,
         rpc_port: u32,
     ) -> Result<(), String> {
+        self.set_webview_host_transport_enabled(webview_host_transport_enabled_from_build_config(bundle_paths)?)?;
         let full_path = bundle_paths.resources_dir.join("preload-full.js");
         let sandboxed_path = bundle_paths.resources_dir.join("preload-sandboxed.js");
         let full_preload = fs::read_to_string(&full_path)
@@ -5028,5 +5065,22 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             UpdaterEvents::from_json(&overflow),
             Err(UpdaterError::InvalidResponse(_))
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod rpc_transport_tests {
+    use super::*;
+
+    #[test]
+    fn rpc_transport_config_defaults_and_explicit_modes() {
+        for source in ["{}", r#"{"runtime":{}}"#, r#"{"runtime":{"rpcTransport":"websocket"}}"#, r#"{"other":{"rpcTransport":"native"}}"#] {
+            assert_eq!(webview_host_transport_enabled_from_json(source), Ok(true));
+        }
+        assert_eq!(webview_host_transport_enabled_from_json(r#"{"runtime":{"rpcTransport":"native"}}"#), Ok(false));
+        for source in ["not json", "[]", r#"{"runtime":null}"#, r#"{"runtime":{"rpcTransport":null}}"#, r#"{"runtime":{"rpcTransport":false}}"#, r#"{"runtime":{"rpcTransport":"Native"}}"#, r#"{"runtime":{"rpcTransport":""}}"#] {
+            assert!(webview_host_transport_enabled_from_json(source).is_err(), "accepted {source}");
+        }
     }
 }
