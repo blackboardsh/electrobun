@@ -6,6 +6,7 @@ import type { TestDefinition } from "../test-framework/types";
 import { wgpuFfiTests } from "./wgpu-ffi.test";
 import { wgpuAdapterTests } from "./wgpu-adapter.test";
 import { babylonAdapterTests } from "./babylon-adapter.test";
+import { threeAdapterTests } from "./three-adapter.test";
 import { wgpuAdapterExtendedTests } from "./wgpu-adapter-extended.test";
 import { rpcTests } from "./rpc.test";
 import { windowTests } from "./window.test";
@@ -73,6 +74,7 @@ export const allTests: TestDefinition[] = [
   ...wgpuFfiTests,
   ...wgpuAdapterTests,
   ...babylonAdapterTests,
+  ...threeAdapterTests,
   ...wgpuAdapterExtendedTests,
 
   // Interactive tests (run sequentially, require user)
@@ -123,6 +125,7 @@ export {
   wgpuFfiTests,
   wgpuAdapterTests,
   babylonAdapterTests,
+  threeAdapterTests,
   wgpuAdapterExtendedTests,
   dialogTests,
   trayTests,

@@ -207,3 +207,18 @@ test("canvas resize reconfigures the next acquired texture and explicit size rem
 	context.getCurrentTexture();
 	expect(sizes.at(-1)).toEqual([1024, 768]);
 });
+
+test("embedded view canvas starts at its frame size and resizes the acquired surface", () => {
+	const view = new FakeView(301, { width: 217, height: 113 });
+	const canvas = webgpu.utils.createCanvasShim(view as any);
+	const context = canvas.getContext("webgpu")!;
+	context.configure({ device: device() });
+	expect([canvas.width, canvas.height]).toEqual([217, 113]);
+	expect(sizes.at(-1)).toEqual([217, 113]);
+	view.frame = { width: 389, height: 191 };
+	canvas.width = 389;
+	canvas.height = 191;
+	context.getCurrentTexture();
+	expect(sizes.at(-1)).toEqual([389, 191]);
+	expect(canvas.getBoundingClientRect()).toEqual({ left: 0, top: 0, width: 389, height: 191 });
+});

@@ -2857,9 +2857,10 @@ function createContext(view: WGPUView | GpuWindow) {
 	}
 }
 
-function createCanvasShim(win: GpuWindow) {
-	const size = win.getSize();
-	const ctx = createContext(win);
+function createCanvasShim(view: GpuWindow | WGPUView) {
+	const getSize = () => view instanceof GpuWindow ? view.getSize() : view.frame;
+	const size = getSize();
+	const ctx = createContext(view);
 	let width = size.width;
 	let height = size.height;
 	const syncFallbackSize = () => {
@@ -2889,7 +2890,7 @@ function createCanvasShim(win: GpuWindow) {
 			return ctx.context;
 		},
 		getBoundingClientRect: () => {
-			const current = win.getSize();
+			const current = getSize();
 			return {
 				left: 0,
 				top: 0,

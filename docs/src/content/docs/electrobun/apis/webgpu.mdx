@@ -235,6 +235,13 @@ const context = canvas.getContext("webgpu");
 if (!context) throw new Error("WebGPU context is unavailable");
 ```
 
+The canvas shim also accepts an initialized `WGPUView`, including a view
+embedded in another window. It starts at that view's frame dimensions. When
+the embedded view resizes, update its native frame and the library's canvas
+size together (for example, `view.setFrame(x, y, width, height)` followed by
+Babylon's `engine.setSize(width, height)`). Canvas `width` and `height` changes
+reconfigure the next surface texture; they do not resize the native view.
+
 The `wgpu-babylon` and `wgpu-threejs` templates show integrations for their
 declared library versions. The Three.js template uses Three.js scene and
 geometry data with Electrobun's native WGPU drawing code; it does not construct
@@ -247,6 +254,15 @@ it from its own package. For Three.js versions that provide `three/webgpu`,
 the upstream renderer comes from `import * as THREE from "three/webgpu"`,
 then `THREE.WebGPURenderer`. The ordinary `three` entry point does not provide
 that renderer. See the [Three.js WebGPURenderer guide](https://threejs.org/manual/pages/webgpurenderer).
+
+The Kitchen suite currently uses Three.js **0.165.0**, which predates that
+export. For that version, import the renderer from
+`three/addons/renderers/webgpu/WebGPURenderer.js` as the default export. Install
+the WebGPU globals before importing that module, because it detects WebGPU
+availability while loading. A main-process host also needs to provide
+`requestAnimationFrame` and `cancelAnimationFrame` when the runtime lacks them.
+Kitchen's renderer regression initializes this upstream renderer and reads
+back a native color/depth frame; this is separate from the raw-WGPU template.
 
 An older example using `import { three } from "electrobun/bun"` and
 `new three.WebGPURenderer(...)` is obsolete. Importing the correct module fixes
