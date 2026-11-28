@@ -376,6 +376,7 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 	assert.equal((installAction.match(/HUTCH_ACTIVE_CHANNEL=/g) ?? []).length, 2);
 	const buildStart = workflow.indexOf("\n  build:\n");
 	assert.notEqual(buildStart, -1, "the release build job must exist");
+	const buildJob = workflow.slice(buildStart + 1).split(/\n(?=  [\w-]+:\n)/, 1)[0];
 	const matrixStart = workflow.indexOf("        include:", buildStart);
 	const matrix = workflow.slice(matrixStart, workflow.indexOf("    runs-on:", matrixStart));
 	assert.equal((matrix.match(/^          - os:/gm) ?? []).length, 6);
@@ -389,9 +390,10 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 	]) {
 		assert.match(matrix, new RegExp(`^          - os: ${runner}$`, "m"));
 	}
+	assert.match(buildJob, /^    needs: \[managed-services\]$/m);
 	assert.match(
-		workflow,
-		/^  build:\n    needs: \[managed-services\]\n    strategy:\n      fail-fast: false\n      matrix:/m,
+		buildJob,
+		/^    strategy:\n      fail-fast: false\n      matrix:/m,
 		"all release build platforms should finish their test jobs after another platform fails",
 	);
 	assert.match(
