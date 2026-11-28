@@ -186,6 +186,29 @@ export function createVmTestCommands({
 			args: ["check:release"],
 			cwd: packageDir,
 		},
+		{
+			label: "Native-only WebView RPC integration",
+			command: hutchBinary,
+			args: ["test:native-rpc"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: buildLabel,
+		},
+		...(platform === "darwin" ? [{
+			label: "macOS CEF partition persistence across process restarts",
+			command: hutchBinary,
+			args: ["test:macos-cef-persistence"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: buildLabel,
+		}, {
+			label: "macOS runtime startup and watch memory regressions",
+			command: hutchBinary,
+			args: ["test:macos-runtime-regressions"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: buildLabel,
+		}] : []),
 	];
 }
 

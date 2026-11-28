@@ -1,0 +1,43 @@
+import { spawnSync } from "node:child_process";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// These fixtures compile the same production helpers used by the native
+// wrapper and exercise AppKit/WebKit directly. Keep them sequential: several
+// tests depend on application focus, native menus, or the shared pasteboard.
+const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const fixtures = [
+  "test-macos-frame-policy.sh",
+  "test-macos-inspector-layout.sh",
+  "test-macos-spell-check.sh",
+  "test-macos-cookies.sh",
+  "test-macos-shortcuts.sh",
+  "test-macos-screen-startup.sh",
+  "test-macos-menu-dock.mjs",
+  "test-macos-window-input.mjs",
+  "test-macos-window-geometry.mjs",
+  "test-macos-notifications.sh",
+  "test-macos-overlay-clipping.mjs",
+];
+
+if (process.platform !== "darwin") {
+  console.log("SKIP: macOS native regressions require Darwin");
+} else {
+  const failures = [];
+  for (const fixture of fixtures) {
+    console.log(`\n[macos-native] ${fixture}`);
+    const result = spawnSync(fixture.endsWith(".sh") ? "/bin/bash" : process.execPath,
+      [resolve(packageDir, "scripts", fixture)], {
+        cwd: packageDir, stdio: "inherit", timeout: 180_000,
+      });
+    if (result.error || result.status !== 0) {
+      failures.push(fixture);
+      console.error(`[macos-native] ${fixture} failed: ${result.error?.message ?? result.signal ?? result.status}`);
+    }
+  }
+  console.log(`[macos-native] ${fixtures.length - failures.length}/${fixtures.length} fixtures passed`);
+  if (failures.length) {
+    console.error(`Failed fixtures: ${failures.join(", ")}`);
+    process.exitCode = 1;
+  }
+}

@@ -164,7 +164,7 @@ assert(
 
 const vmTestCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "linux", arch: "x64" });
 const armVmCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch: "arm64" });
-assert(armVmCommands.length === 19, "Windows ARM64 should test ten supported Kitchen variants, eight common stages, and Windows uninstaller diagnostics");
+assert(armVmCommands.length === 20, "Windows ARM64 should test ten supported Kitchen variants, nine common stages, and Windows uninstaller diagnostics");
 assert(armVmCommands[0]!.args.includes("--jobs=1"), "Windows ARM64 builds run serially");
 assert(!armVmCommands[0]!.args.some((arg) => arg.includes("odin:")), "Windows ARM64 must not schedule unsupported Odin variants");
 const mainProcesses = [...VM_MAIN_PROCESSES];
@@ -178,7 +178,7 @@ const vmVariants = VM_WEBVIEWS.flatMap((webview) =>
 	mainProcesses.map((main) => `${main}:${webview}`),
 );
 assert(
-	vmTestCommands.length === 8 + vmVariants.length,
+	vmTestCommands.length === 9 + vmVariants.length,
 	"VM test plan should include shared updater SDK tests and both Bun and Zig installed lifecycles",
 );
 const kitchenBuild = vmTestCommands[0];

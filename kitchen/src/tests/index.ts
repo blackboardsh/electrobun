@@ -9,6 +9,7 @@ import { babylonAdapterTests } from "./babylon-adapter.test";
 import { wgpuAdapterExtendedTests } from "./wgpu-adapter-extended.test";
 import { rpcTests } from "./rpc.test";
 import { windowTests } from "./window.test";
+import { windowActivationTests } from "./window-activation.test";
 import { navigationTests } from "./navigation.test";
 import { utilsTests } from "./utils.test";
 import { screenTests } from "./screen.test";
@@ -29,6 +30,7 @@ import { macosCefTests } from "./macos-cef.test";
 import { dialogTests } from "./interactive/dialogs.test";
 import { trayTests } from "./interactive/tray.test";
 import { shortcutTests } from "./interactive/shortcuts.test";
+import { notificationTests } from "./interactive/notifications.test";
 import { webviewTagTests } from "./interactive/webview-tag.test";
 import { clipboardInteractiveTests } from "./interactive/clipboard.test";
 import { menuTests } from "./interactive/menus.test";
@@ -52,6 +54,7 @@ export const allTests: TestDefinition[] = [
   // Automated tests (run in parallel)
   ...rpcTests,
   ...windowTests,
+  ...windowActivationTests,
   ...navigationTests,
   ...utilsTests,
   ...screenTests,
@@ -76,6 +79,7 @@ export const allTests: TestDefinition[] = [
   ...dialogTests,
   ...trayTests,
   ...shortcutTests,
+  ...notificationTests,
   ...webviewTagTests,
   ...clipboardInteractiveTests,
   ...menuTests,
@@ -103,6 +107,7 @@ export const interactiveTests: TestDefinition[] = allTests.filter((t) => t.inter
 export {
   rpcTests,
   windowTests,
+  windowActivationTests,
   navigationTests,
   utilsTests,
   screenTests,
@@ -122,6 +127,7 @@ export {
   dialogTests,
   trayTests,
   shortcutTests,
+  notificationTests,
   webviewTagTests,
   clipboardInteractiveTests,
   menuTests,
