@@ -5841,6 +5841,7 @@ private:
   // CEF resets origin zoom on navigation. Keep an explicit application request
   // separate from Chromium's current origin value and restore it after loads.
   double requested_page_zoom_ = 0;
+  bool owner_detached_ = false;
 
   // OSR (Off-Screen Rendering) support
   CEFOSRView *osr_view_ = nullptr;
@@ -6176,6 +6177,11 @@ public:
   }
 
   bool IsOSREnabled() const { return osr_enabled_; }
+
+  void PrepareForBrowserClose() {
+    owner_detached_ = true;
+    SetOSRView(nil);
+  }
 
   virtual CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
 
@@ -6618,6 +6624,10 @@ public:
     CEF_REQUIRE_UI_THREAD();
     // Windowless browsers have no CEF-owned native child to destroy.
     if (browser->GetHost()->IsWindowRenderingDisabled()) return false;
+    // Browser-initiated closes still use the existing window-close path, which
+    // retires the live owner through core. Only an already detached owner may
+    // release its child without leaving tracked native pointers dangling.
+    if (!owner_detached_) return false;
 
     // CEF's default macOS close sends performClose: to the containing NSWindow.
     // These browsers are embedded children, so destroy only their NSView.
@@ -7908,7 +7918,7 @@ private:
   self.nsView = nil;
 
   // Stop OSR callbacks before releasing its view/browser reference cycle.
-  if (self.client) self.client->SetOSRView(nil);
+  if (self.client) self.client->PrepareForBrowserClose();
   if (self.isOSRMode) {
     [child removeFromSuperview];
     self.osrView = nil;
