@@ -138,6 +138,7 @@ int main() {
     CHECK(tile.badgeLabel.length == 0, "empty badge clears");
     CHECK(!electrobunSetDockProgress(app, std::numeric_limits<double>::quiet_NaN()), "NaN progress rejected");
     CHECK(!electrobunSetDockProgress(app, 1.1) && !electrobunSetDockProgress(app, -0.1), "out-of-range progress rejected");
+    electrobunSetDockBadge(app, @"3");
     CHECK(electrobunSetDockProgress(app, 0), "zero progress accepted");
     NSView *progressContent = tile.contentView;
     CHECK(progressContent != nil && progressContent != initialContent, "progress installs overlay content");
@@ -151,8 +152,12 @@ int main() {
     CHECK(tile.contentView == progressContent, "updates reuse the progress view");
     NSData *fullProgress = renderDock(progressContent);
     CHECK(![emptyProgress isEqualToData:fullProgress], "progress changes actual rendered pixels after resizing");
+    CHECK([tile.badgeLabel isEqualToString:@"3"], "progress redraw preserves the native badge label");
+    electrobunSetDockBadge(app, @"");
+    CHECK(tile.contentView == progressContent, "clearing the badge preserves progress content");
+    electrobunSetDockBadge(app, @"3");
     CHECK(electrobunSetDockProgress(app, -1), "clear progress accepted");
-    CHECK(tile.contentView == initialContent, "clear restores original Dock content");
+    CHECK(tile.contentView == initialContent && [tile.badgeLabel isEqualToString:@"3"], "clear restores original Dock content and preserves the badge");
     CHECK(electrobunSetDockProgress(app, -1), "repeated clear is safe");
 
     NSView *custom = [[NSView alloc] initWithFrame:NSMakeRect(3, 4, 91, 92)];
@@ -165,6 +170,16 @@ int main() {
     CHECK(NSEqualRects(custom.frame, tile.contentView.bounds), "custom content follows resized overlay");
     electrobunSetDockProgress(app, -1);
     CHECK(tile.contentView == custom && NSEqualRects(custom.frame, priorFrame) && custom.autoresizingMask == NSViewNotSizable, "custom content and geometry restored");
+    electrobunSetDockProgress(app, 0.25);
+    NSView *externalContainer = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 128, 128)];
+    [externalContainer addSubview:custom];
+    tile.contentView = externalContainer;
+    NSRect externalFrame = NSMakeRect(7, 8, 45, 46);
+    custom.frame = externalFrame;
+    custom.autoresizingMask = NSViewWidthSizable;
+    electrobunSetDockProgress(app, -1);
+    CHECK(custom.superview == externalContainer && NSEqualRects(custom.frame, externalFrame) && custom.autoresizingMask == NSViewWidthSizable, "clear preserves externally reparented content and its new geometry");
+    tile.contentView = custom;
     electrobunSetDockProgress(app, 0.75);
     NSView *external = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 128, 128)];
     tile.contentView = external;

@@ -84,12 +84,18 @@ static bool electrobunSetDockProgress(NSApplication *app, double progress) {
   NSDockTile *tile = app.dockTile;
   if (progress == -1) {
     if (state.progressContainer) {
-      [state.previousContentView removeFromSuperview];
-      state.previousContentView.frame = state.previousContentFrame;
-      state.previousContentView.autoresizingMask = state.previousContentMask;
+      // Native code may already have moved the saved view to a new owner.
+      BOOL ownsPreviousContent = state.previousContentView.superview == state.progressContainer;
+      if (ownsPreviousContent) {
+        [state.previousContentView removeFromSuperview];
+        state.previousContentView.frame = state.previousContentFrame;
+        state.previousContentView.autoresizingMask = state.previousContentMask;
+      }
       // Do not overwrite a different content view installed by application
       // code after the Electrobun progress overlay was created.
-      if (tile.contentView == state.progressContainer) tile.contentView = state.previousContentView;
+      if (tile.contentView == state.progressContainer) {
+        tile.contentView = ownsPreviousContent ? state.previousContentView : nil;
+      }
       state.previousContentView = nil;
       state.progressBar = nil;
       state.progressContainer = nil;
