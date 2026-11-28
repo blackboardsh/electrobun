@@ -631,18 +631,9 @@ fn compactPendingHostMessagesLocked() void {
     pending_host_messages_head = 0;
 }
 
-fn dispatchRuntimePostMessage(
-    handler: WebviewPostMessageHandler,
-    webview_id: u32,
-    message: []const u8,
-) void {
-    const owned_message = allocator.dupeSentinel(u8, message, 0) catch return;
-
-    if (!runtime_callbacks_async) {
-        defer allocator.free(owned_message);
-        handler(webview_id, owned_message.ptr);
-        return;
-    }
+fn prepareRuntimeCallbackPayload(message: []const u8, asynchronous: bool) ?[:0]u8 {
+    const owned_message = allocator.dupeSentinel(u8, message, 0) catch return null;
+    if (!asynchronous) return owned_message;
 
     pending_runtime_callback_payloads_mutex.lockUncancelable(coreIo());
     pending_runtime_callback_payloads.put(
@@ -651,10 +642,20 @@ fn dispatchRuntimePostMessage(
     ) catch {
         pending_runtime_callback_payloads_mutex.unlock(coreIo());
         allocator.free(owned_message);
-        return;
+        return null;
     };
     pending_runtime_callback_payloads_mutex.unlock(coreIo());
+    return owned_message;
+}
 
+fn dispatchRuntimePostMessage(
+    handler: WebviewPostMessageHandler,
+    webview_id: u32,
+    message: []const u8,
+) void {
+    const asynchronous = runtime_callbacks_async;
+    const owned_message = prepareRuntimeCallbackPayload(message, asynchronous) orelse return;
+    defer if (!asynchronous) allocator.free(owned_message);
     handler(webview_id, owned_message.ptr);
 }
 
@@ -4698,6 +4699,19 @@ export fn getMouseButtons() u64 {
     return get_mouse_buttons();
 }
 
+var global_shortcut_handler = std.atomic.Value(?GlobalShortcutHandler).init(null);
+
+fn globalShortcutTrampoline(accelerator: [*:0]const u8) callconv(.c) void {
+    const handler = global_shortcut_handler.load(.acquire) orelse return;
+    // A threadsafe JS callback queues only the pointer. Retain its bytes until
+    // the runtime acknowledges consumption, even if the native menu/shortcut
+    // is removed or its callback's stack has already unwound.
+    const asynchronous = runtime_callbacks_async;
+    const owned = prepareRuntimeCallbackPayload(std.mem.span(accelerator), asynchronous) orelse return;
+    defer if (!asynchronous) allocator.free(owned);
+    handler(owned.ptr);
+}
+
 export fn setGlobalShortcutCallback(callback: ?GlobalShortcutHandler) void {
     clearLastError();
     const SetGlobalShortcutCallbackFn = *const fn (?GlobalShortcutHandler) callconv(.c) void;
@@ -4705,7 +4719,8 @@ export fn setGlobalShortcutCallback(callback: ?GlobalShortcutHandler) void {
         SetGlobalShortcutCallbackFn,
         "setGlobalShortcutCallback",
     ) orelse return;
-    set_global_shortcut_callback(callback);
+    global_shortcut_handler.store(callback, .release);
+    set_global_shortcut_callback(if (callback != null) globalShortcutTrampoline else null);
 }
 
 export fn registerGlobalShortcut(accelerator: [*:0]const u8) bool {
@@ -5040,6 +5055,53 @@ test "asynchronous runtime bridge payloads require explicit release" {
     try std.testing.expectEqualStrings("owned payload", std.mem.span(payload));
     try std.testing.expect(releaseRuntimeCallbackPayload(payload));
     try std.testing.expect(!releaseRuntimeCallbackPayload(payload));
+}
+
+fn captureShortcutPayload(payload: [*:0]const u8) callconv(.c) void {
+    captured_runtime_callback_payload = payload;
+}
+
+test "global shortcut callback owns bytes until delayed runtime consumption" {
+    clearPendingRuntimeCallbackPayloads();
+    runtime_callbacks_async = true;
+    global_shortcut_handler.store(captureShortcutPayload, .release);
+    defer {
+        runtime_callbacks_async = false;
+        global_shortcut_handler.store(null, .release);
+        clearPendingRuntimeCallbackPayloads();
+        captured_runtime_callback_payload = null;
+    }
+    var native_buffer = "Control+Option+Shift+F18".*;
+    globalShortcutTrampoline(&native_buffer);
+    // Simulate native callback return/unregister before Bun services its queue.
+    @memset(native_buffer[0..native_buffer.len], 'x');
+    global_shortcut_handler.store(null, .release);
+    const payload = captured_runtime_callback_payload orelse return error.MissingPayload;
+    try std.testing.expectEqualStrings("Control+Option+Shift+F18", std.mem.span(payload));
+    try std.testing.expect(releaseRuntimeCallbackPayload(payload));
+    try std.testing.expect(!releaseRuntimeCallbackPayload(payload));
+    try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
+}
+
+test "callback mode changes do not change ownership of an in-flight payload" {
+    const Capture = struct {
+        fn switchToSync(_: u32, payload: [*:0]const u8) callconv(.c) void {
+            captured_runtime_callback_payload = payload;
+            setRuntimeCallbacksAsync(false);
+        }
+    };
+    clearPendingRuntimeCallbackPayloads();
+    runtime_callbacks_async = true;
+    defer {
+        runtime_callbacks_async = false;
+        clearPendingRuntimeCallbackPayloads();
+        captured_runtime_callback_payload = null;
+    }
+    dispatchRuntimePostMessage(Capture.switchToSync, 0, "ownership survives mode switch");
+    const payload = captured_runtime_callback_payload orelse return error.MissingPayload;
+    try std.testing.expectEqualStrings("ownership survives mode switch", std.mem.span(payload));
+    try std.testing.expect(releaseRuntimeCallbackPayload(payload));
+    try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
 }
 
 test "contended host queue preserves every producer's message order" {

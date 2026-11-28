@@ -5,6 +5,36 @@ import { BrowserView, Session } from "electrobun/main";
 
 export const sessionTests = [
   defineTest({
+    name: "WebKit cookie attributes survive the native SDK",
+    category: "Session",
+    requires: { platform: "darwin" },
+    timeout: 30000,
+    async run({ log }) {
+      const session = Session.fromPartition(`cookie-attributes-${Date.now()}`);
+      try {
+        expect(session.cookies.set({ name: "private", value: '"quoted=value"',
+          url: "https://example.com/", secure: true, httpOnly: true, sameSite: "strict" })).toBe(true);
+        expect(session.cookies.set({ name: "ordinary", value: "public", domain: "example.com",
+          path: "/", sameSite: "lax" })).toBe(true);
+        expect(session.cookies.set({ name: "unrestricted", value: "public", domain: "example.com",
+          path: "/", sameSite: "no_restriction" })).toBe(true);
+        const cookies = session.cookies.get({ domain: "example.com" });
+        const privateCookie = cookies.find((cookie) => cookie.name === "private");
+        expect(privateCookie?.value).toBe('"quoted=value"');
+        expect(privateCookie?.httpOnly).toBe(true);
+        expect(privateCookie?.secure).toBe(true);
+        expect(privateCookie?.sameSite).toBe("strict");
+        expect(cookies.find((cookie) => cookie.name === "ordinary")?.sameSite).toBe("lax");
+        expect(cookies.find((cookie) => cookie.name === "ordinary")?.httpOnly).toBe(false);
+        expect(cookies.find((cookie) => cookie.name === "unrestricted")?.sameSite).toBe("no_restriction");
+        log("Native WebKit cookie creation and serialization preserve security attributes");
+      } finally {
+        session.cookies.clear();
+      }
+    },
+  }),
+
+  defineTest({
     name: "Session.fromPartition",
     category: "Session",
     description: "Test creating a session from a partition name",

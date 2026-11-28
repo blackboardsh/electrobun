@@ -28,10 +28,13 @@ static bool wgpuDebugEnabled() {
 }
 #include "../shared/pending_resize_queue.h"
 #include "frame_policy.h"
+#include "cookie_properties.h"
+#include "global_shortcuts.h"
 #include "inspector_layout.h"
 #include "overlay_mask.h"
 #include "spell_check.h"
 #include "notifications.h"
+#include "screen_api.h"
 #import <UserNotifications/UserNotifications.h>
 #include <atomic>
 #include <mutex>
@@ -10726,256 +10729,27 @@ const char *getWebviewHTMLContent(uint32_t webviewId) {
  * =============================================================================
  */
 
-// Callback type for global shortcut triggers
-typedef void (*GlobalShortcutCallback)(const char *accelerator);
-static GlobalShortcutCallback g_globalShortcutCallback = nullptr;
+using GlobalShortcutCallback = electrobun::MacGlobalShortcuts::Callback;
+static electrobun::MacGlobalShortcuts g_globalShortcuts;
 
-// Storage for registered shortcuts: accelerator string -> event monitor
-static NSMutableDictionary<NSString *, id> *g_globalShortcuts = nil;
-static NSLock *g_globalShortcutsLock = nil;
-
-// Helper to parse modifier flags from accelerator string using the shared
-// cross-platform parser from accelerator_parser.h.
-static NSEventModifierFlags parseModifiers(NSString *accelerator,
-                                           NSString **outKey) {
-  auto parts = electrobun::parseAccelerator([accelerator UTF8String]);
-  *outKey = [NSString stringWithUTF8String:parts.key.c_str()];
-  return modifierFlagsFromAccelerator(parts);
-}
-
-// Helper to get key code from key string
-static unsigned short keyCodeFromString(NSString *key) {
-  // Map common key names to key codes
-  static NSDictionary *keyMap = nil;
-  if (!keyMap) {
-    keyMap = @{
-      // Letters
-      @"a" : @(0x00),
-      @"b" : @(0x0B),
-      @"c" : @(0x08),
-      @"d" : @(0x02),
-      @"e" : @(0x0E),
-      @"f" : @(0x03),
-      @"g" : @(0x05),
-      @"h" : @(0x04),
-      @"i" : @(0x22),
-      @"j" : @(0x26),
-      @"k" : @(0x28),
-      @"l" : @(0x25),
-      @"m" : @(0x2E),
-      @"n" : @(0x2D),
-      @"o" : @(0x1F),
-      @"p" : @(0x23),
-      @"q" : @(0x0C),
-      @"r" : @(0x0F),
-      @"s" : @(0x01),
-      @"t" : @(0x11),
-      @"u" : @(0x20),
-      @"v" : @(0x09),
-      @"w" : @(0x0D),
-      @"x" : @(0x07),
-      @"y" : @(0x10),
-      @"z" : @(0x06),
-      // Numbers
-      @"0" : @(0x1D),
-      @"1" : @(0x12),
-      @"2" : @(0x13),
-      @"3" : @(0x14),
-      @"4" : @(0x15),
-      @"5" : @(0x17),
-      @"6" : @(0x16),
-      @"7" : @(0x1A),
-      @"8" : @(0x1C),
-      @"9" : @(0x19),
-      // Function keys
-      @"f1" : @(0x7A),
-      @"f2" : @(0x78),
-      @"f3" : @(0x63),
-      @"f4" : @(0x76),
-      @"f5" : @(0x60),
-      @"f6" : @(0x61),
-      @"f7" : @(0x62),
-      @"f8" : @(0x64),
-      @"f9" : @(0x65),
-      @"f10" : @(0x6D),
-      @"f11" : @(0x67),
-      @"f12" : @(0x6F),
-      @"f13" : @(0x69),
-      @"f14" : @(0x6B),
-      @"f15" : @(0x71),
-      @"f16" : @(0x6A),
-      @"f17" : @(0x40),
-      @"f18" : @(0x4F),
-      @"f19" : @(0x50),
-      @"f20" : @(0x5A),
-      // Special keys
-      @"space" : @(0x31),
-      @" " : @(0x31),
-      @"return" : @(0x24),
-      @"enter" : @(0x24),
-      @"tab" : @(0x30),
-      @"escape" : @(0x35),
-      @"esc" : @(0x35),
-      @"backspace" : @(0x33),
-      @"delete" : @(0x33),
-      @"up" : @(0x7E),
-      @"down" : @(0x7D),
-      @"left" : @(0x7B),
-      @"right" : @(0x7C),
-      @"home" : @(0x73),
-      @"end" : @(0x77),
-      @"pageup" : @(0x74),
-      @"pagedown" : @(0x79),
-      // Symbols
-      @"-" : @(0x1B),
-      @"=" : @(0x18),
-      @"[" : @(0x21),
-      @"]" : @(0x1E),
-      @"\\" : @(0x2A),
-      @";" : @(0x29),
-      @"'" : @(0x27),
-      @"," : @(0x2B),
-      @"." : @(0x2F),
-      @"/" : @(0x2C),
-      @"`" : @(0x32),
-    };
-  }
-
-  NSNumber *code = keyMap[key];
-  return code ? [code unsignedShortValue] : 0xFFFF;
-}
-
-// Set the callback for global shortcut events
 extern "C" void setGlobalShortcutCallback(GlobalShortcutCallback callback) {
-  g_globalShortcutCallback = callback;
-
-  // Initialize storage if needed
-  if (!g_globalShortcuts) {
-    g_globalShortcuts = [[NSMutableDictionary alloc] init];
-    g_globalShortcutsLock = [[NSLock alloc] init];
-  }
+  g_globalShortcuts.setCallback(callback);
 }
 
-// Register a global keyboard shortcut
 extern "C" BOOL registerGlobalShortcut(const char *accelerator) {
-  if (!accelerator || !g_globalShortcutCallback) {
-    NSLog(@"[GlobalShortcut] Cannot register: invalid accelerator or no "
-          @"callback set");
-    return NO;
-  }
-
-  NSString *accelStr = [NSString stringWithUTF8String:accelerator];
-
-  [g_globalShortcutsLock lock];
-
-  // Check if already registered
-  if (g_globalShortcuts[accelStr]) {
-    [g_globalShortcutsLock unlock];
-    NSLog(@"[GlobalShortcut] Already registered: %@", accelStr);
-    return NO;
-  }
-
-  // Parse the accelerator
-  NSString *key = nil;
-  NSEventModifierFlags modifiers = parseModifiers(accelStr, &key);
-  unsigned short keyCode = keyCodeFromString(key);
-
-  if (keyCode == 0xFFFF) {
-    [g_globalShortcutsLock unlock];
-    NSLog(@"[GlobalShortcut] Unknown key: %@", key);
-    return NO;
-  }
-
-  // Create a copy of accelerator for the block
-  NSString *accelCopy = [accelStr copy];
-
-  // Create global monitor
-  id monitor = [NSEvent
-      addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
-                                    handler:^(NSEvent *event) {
-                                      // Check if the key and modifiers match
-                                      if (event.keyCode == keyCode) {
-                                        // Mask out irrelevant modifier bits
-                                        // (like caps lock, fn, etc.)
-                                        NSEventModifierFlags relevantMask =
-                                            (NSEventModifierFlagCommand |
-                                             NSEventModifierFlagControl |
-                                             NSEventModifierFlagOption |
-                                             NSEventModifierFlagShift);
-                                        NSEventModifierFlags eventMods =
-                                            event.modifierFlags & relevantMask;
-
-                                        if (eventMods == modifiers) {
-                                          // Trigger the callback
-                                          if (g_globalShortcutCallback) {
-                                            g_globalShortcutCallback(
-                                                [accelCopy UTF8String]);
-                                          }
-                                        }
-                                      }
-                                    }];
-
-  if (monitor) {
-    g_globalShortcuts[accelStr] = monitor;
-    [g_globalShortcutsLock unlock];
-    NSLog(@"[GlobalShortcut] Registered: %@ (keyCode: %d, modifiers: 0x%lX)",
-          accelStr, keyCode, (unsigned long)modifiers);
-    return YES;
-  }
-
-  [g_globalShortcutsLock unlock];
-  NSLog(@"[GlobalShortcut] Failed to create monitor for: %@", accelStr);
-  return NO;
+  return g_globalShortcuts.registerAccelerator(accelerator);
 }
 
-// Unregister a global keyboard shortcut
 extern "C" BOOL unregisterGlobalShortcut(const char *accelerator) {
-  if (!accelerator)
-    return NO;
-
-  NSString *accelStr = [NSString stringWithUTF8String:accelerator];
-
-  [g_globalShortcutsLock lock];
-
-  id monitor = g_globalShortcuts[accelStr];
-  if (monitor) {
-    [NSEvent removeMonitor:monitor];
-    [g_globalShortcuts removeObjectForKey:accelStr];
-    [g_globalShortcutsLock unlock];
-    NSLog(@"[GlobalShortcut] Unregistered: %@", accelStr);
-    return YES;
-  }
-
-  [g_globalShortcutsLock unlock];
-  return NO;
+  return g_globalShortcuts.unregisterAccelerator(accelerator);
 }
 
-// Unregister all global keyboard shortcuts
 extern "C" void unregisterAllGlobalShortcuts(void) {
-  [g_globalShortcutsLock lock];
-
-  for (NSString *key in g_globalShortcuts) {
-    id monitor = g_globalShortcuts[key];
-    [NSEvent removeMonitor:monitor];
-  }
-  [g_globalShortcuts removeAllObjects];
-
-  [g_globalShortcutsLock unlock];
-  NSLog(@"[GlobalShortcut] Unregistered all shortcuts");
+  g_globalShortcuts.clear();
 }
 
-// Check if a shortcut is registered
 extern "C" BOOL isGlobalShortcutRegistered(const char *accelerator) {
-  if (!accelerator)
-    return NO;
-
-  NSString *accelStr = [NSString stringWithUTF8String:accelerator];
-
-  [g_globalShortcutsLock lock];
-  BOOL result = g_globalShortcuts[accelStr] != nil;
-  [g_globalShortcutsLock unlock];
-
-  return result;
+  return g_globalShortcuts.isRegistered(accelerator);
 }
 
 /*
@@ -10984,169 +10758,17 @@ extern "C" BOOL isGlobalShortcutRegistered(const char *accelerator) {
  * =============================================================================
  */
 
-// Get all displays as JSON array
-// Returns:
-// [{"id":123,"bounds":{x,y,width,height},"workArea":{...},"scaleFactor":2.0,"isPrimary":true},...]
 extern "C" const char *getAllDisplays(void) {
-  @autoreleasepool {
-    NSArray<NSScreen *> *screens = [NSScreen screens];
-    CGDirectDisplayID primaryDisplayId = CGMainDisplayID();
-
-    NSMutableArray *displays = [NSMutableArray array];
-
-    for (NSScreen *screen in screens) {
-      // Get the display ID from the screen's deviceDescription
-      NSDictionary *deviceDescription = [screen deviceDescription];
-      NSNumber *screenNumber = deviceDescription[@"NSScreenNumber"];
-      CGDirectDisplayID displayId = [screenNumber unsignedIntValue];
-
-      // Get frame (full bounds) - need to flip Y coordinate for consistency
-      NSRect frame = [screen frame];
-      // macOS uses bottom-left origin, convert to top-left for consistency with
-      // other platforms
-      CGFloat primaryHeight =
-          [[[NSScreen screens] firstObject] frame].size.height;
-      CGFloat flippedY = primaryHeight - frame.origin.y - frame.size.height;
-
-      // Get visible frame (excludes menu bar and dock)
-      NSRect visibleFrame = [screen visibleFrame];
-      CGFloat visibleFlippedY =
-          primaryHeight - visibleFrame.origin.y - visibleFrame.size.height;
-
-      // Get scale factor (Retina = 2.0)
-      CGFloat scaleFactor = [screen backingScaleFactor];
-
-      // Check if this is the primary display
-      BOOL isPrimary = (displayId == primaryDisplayId);
-
-      NSDictionary *displayInfo = @{
-        @"id" : @(displayId),
-        @"bounds" : @{
-          @"x" : @((int)frame.origin.x),
-          @"y" : @((int)flippedY),
-          @"width" : @((int)frame.size.width),
-          @"height" : @((int)frame.size.height)
-        },
-        @"workArea" : @{
-          @"x" : @((int)visibleFrame.origin.x),
-          @"y" : @((int)visibleFlippedY),
-          @"width" : @((int)visibleFrame.size.width),
-          @"height" : @((int)visibleFrame.size.height)
-        },
-        @"scaleFactor" : @(scaleFactor),
-        @"isPrimary" : @(isPrimary)
-      };
-
-      [displays addObject:displayInfo];
-    }
-
-    NSError *error = nil;
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:displays
-                                                       options:0
-                                                         error:&error];
-    if (error) {
-      NSLog(@"[Screen] Failed to serialize displays: %@", error);
-      return strdup("[]");
-    }
-
-    NSString *jsonString = [[NSString alloc] initWithData:jsonData
-                                                 encoding:NSUTF8StringEncoding];
-    return strdup([jsonString UTF8String]);
-  }
+  return electrobun::copyMacOSDisplaysJSON(false);
 }
 
-// Get primary display as JSON
 extern "C" const char *getPrimaryDisplay(void) {
-  @autoreleasepool {
-    NSArray<NSScreen *> *screens = [NSScreen screens];
-    CGDirectDisplayID primaryDisplayId = CGMainDisplayID();
-
-    for (NSScreen *screen in screens) {
-      NSDictionary *deviceDescription = [screen deviceDescription];
-      NSNumber *screenNumber = deviceDescription[@"NSScreenNumber"];
-      CGDirectDisplayID displayId = [screenNumber unsignedIntValue];
-
-      if (displayId == primaryDisplayId) {
-        NSRect frame = [screen frame];
-        CGFloat primaryHeight =
-            [[[NSScreen screens] firstObject] frame].size.height;
-        CGFloat flippedY = primaryHeight - frame.origin.y - frame.size.height;
-
-        NSRect visibleFrame = [screen visibleFrame];
-        CGFloat visibleFlippedY =
-            primaryHeight - visibleFrame.origin.y - visibleFrame.size.height;
-
-        CGFloat scaleFactor = [screen backingScaleFactor];
-
-        NSDictionary *displayInfo = @{
-          @"id" : @(displayId),
-          @"bounds" : @{
-            @"x" : @((int)frame.origin.x),
-            @"y" : @((int)flippedY),
-            @"width" : @((int)frame.size.width),
-            @"height" : @((int)frame.size.height)
-          },
-          @"workArea" : @{
-            @"x" : @((int)visibleFrame.origin.x),
-            @"y" : @((int)visibleFlippedY),
-            @"width" : @((int)visibleFrame.size.width),
-            @"height" : @((int)visibleFrame.size.height)
-          },
-          @"scaleFactor" : @(scaleFactor),
-          @"isPrimary" : @YES
-        };
-
-        NSError *error = nil;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:displayInfo
-                                                           options:0
-                                                             error:&error];
-        if (error) {
-          NSLog(@"[Screen] Failed to serialize primary display: %@", error);
-          return strdup("{}");
-        }
-
-        NSString *jsonString =
-            [[NSString alloc] initWithData:jsonData
-                                  encoding:NSUTF8StringEncoding];
-        return strdup([jsonString UTF8String]);
-      }
-    }
-
-    return strdup("{}");
-  }
+  return electrobun::copyMacOSDisplaysJSON(true);
 }
 
-// Get current cursor position as JSON: {"x": 123, "y": 456}
 extern "C" const char *getCursorScreenPoint(void) {
   static thread_local std::string resultStorage;
-
-  @autoreleasepool {
-    NSPoint mouseLocation = [NSEvent mouseLocation];
-
-    // Convert from bottom-left origin to top-left origin
-    CGFloat primaryHeight =
-        [[[NSScreen screens] firstObject] frame].size.height;
-    CGFloat flippedY = primaryHeight - mouseLocation.y;
-
-    NSDictionary *point =
-        @{@"x" : @((int)mouseLocation.x),
-          @"y" : @((int)flippedY)};
-
-    NSError *error = nil;
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:point
-                                                       options:0
-                                                         error:&error];
-    if (error) {
-      resultStorage = "{\"x\":0,\"y\":0}";
-    } else {
-      NSString *jsonString =
-          [[NSString alloc] initWithData:jsonData
-                                encoding:NSUTF8StringEncoding];
-      const char *jsonCString = [jsonString UTF8String];
-      resultStorage = jsonCString ? jsonCString : "{\"x\":0,\"y\":0}";
-    }
-  }
-
+  resultStorage = [electrobun::macOSCursorPointJSON() UTF8String];
   return resultStorage.c_str();
 }
 
@@ -11254,7 +10876,9 @@ extern "C" bool captureScreenRegion(double x, double y, uint32_t width,
 }
 
 extern "C" uint64_t getMouseButtons(void) {
-  return (uint64_t)[NSEvent pressedMouseButtons];
+  __block uint64_t buttons = 0;
+  electrobun::runMacOSMainThread(^{ buttons = (uint64_t)[NSEvent pressedMouseButtons]; });
+  return buttons;
 }
 
 /*
@@ -11275,9 +10899,7 @@ static NSDictionary *cookieToDictionary(NSHTTPCookie *cookie) {
   if (cookie.expiresDate) {
     dict[@"expirationDate"] = @([cookie.expiresDate timeIntervalSince1970]);
   }
-  if (cookie.sameSitePolicy) {
-    dict[@"sameSite"] = cookie.sameSitePolicy;
-  }
+  dict[@"sameSite"] = electrobunCookieSameSite(cookie);
   return dict;
 }
 
@@ -11392,50 +11014,9 @@ extern "C" bool sessionSetCookie(const char *partitionIdentifier,
       [NSJSONSerialization JSONObjectWithData:jsonData
                                       options:0
                                         error:&parseError];
-  if (parseError || !cookieDict[@"name"] || !cookieDict[@"value"]) {
-    NSLog(@"[Cookie] Invalid cookie JSON: %@", jsonStr);
-    return false;
-  }
-
-  // Build cookie properties
-  NSMutableDictionary *properties = [NSMutableDictionary dictionary];
-  properties[NSHTTPCookieName] = cookieDict[@"name"];
-  properties[NSHTTPCookieValue] = cookieDict[@"value"];
-
-  // Domain - required, derive from URL if not provided
-  if (cookieDict[@"domain"]) {
-    properties[NSHTTPCookieDomain] = cookieDict[@"domain"];
-  } else if (cookieDict[@"url"]) {
-    NSURL *url = [NSURL URLWithString:cookieDict[@"url"]];
-    properties[NSHTTPCookieDomain] = url.host;
-  } else {
-    NSLog(@"[Cookie] Missing domain or url");
-    return false;
-  }
-
-  // Path
-  properties[NSHTTPCookiePath] = cookieDict[@"path"] ?: @"/";
-
-  // Secure
-  if ([cookieDict[@"secure"] boolValue]) {
-    properties[NSHTTPCookieSecure] = @"TRUE";
-  }
-
-  // Expiration date
-  if (cookieDict[@"expirationDate"]) {
-    NSTimeInterval timestamp = [cookieDict[@"expirationDate"] doubleValue];
-    properties[NSHTTPCookieExpires] =
-        [NSDate dateWithTimeIntervalSince1970:timestamp];
-  }
-
-  // SameSite
-  if (cookieDict[@"sameSite"]) {
-    properties[NSHTTPCookieSameSitePolicy] = cookieDict[@"sameSite"];
-  }
-
-  NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:properties];
+  NSHTTPCookie *cookie = parseError ? nil : electrobunCookieFromDictionary(cookieDict);
   if (!cookie) {
-    NSLog(@"[Cookie] Failed to create cookie from properties");
+    NSLog(@"[Cookie] Invalid cookie properties");
     return false;
   }
 

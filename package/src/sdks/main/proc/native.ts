@@ -609,6 +609,10 @@ const core = (() => {
 				],
 				returns: FFIType.void,
 			},
+			setGlobalShortcutCallback: {
+				args: [FFIType.function],
+				returns: FFIType.void,
+			},
 			getAllDisplays: {
 				args: [],
 				returns: FFIType.cstring,
@@ -3049,13 +3053,13 @@ if (native) {
 
 	const globalShortcutCallback = new JSCallback(
 		(acceleratorPtr) => {
-			const accelerator = ffiCStringToString(acceleratorPtr);
+			const accelerator = readOwnedRuntimeCallbackPayload(acceleratorPtr);
 			const handler = globalShortcutHandlers.get(accelerator);
 			if (handler) handler();
 		},
-		{ args: [FFIType.cstring], returns: "void", threadsafe: true },
+		{ args: [FFIType.ptr], returns: "void", threadsafe: true },
 	);
-	native_.symbols.setGlobalShortcutCallback(globalShortcutCallback);
+	core_.symbols.setGlobalShortcutCallback(globalShortcutCallback);
 }
 
 // Keep this callback rooted for the process lifetime. Core owns its payload
