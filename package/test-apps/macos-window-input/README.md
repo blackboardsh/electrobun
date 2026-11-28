@@ -13,6 +13,7 @@ node package/scripts/test-macos-window-input-os.mjs --runtime=bun
 Use `--runtime=cottontail` to check the other runtime. The runner builds a packaged
 app using the local devkit, moves the actual desktop pointer, and needs exclusive
 use of the desktop during its run. It restores the pointer and closes its app.
+The SDK version is read from the local devkit manifest for every build.
 Without existing permissions it skips unless `ELECTROBUN_REQUIRE_OS_INPUT=1` is
 set; it does not prompt for permissions or change system preferences.
 

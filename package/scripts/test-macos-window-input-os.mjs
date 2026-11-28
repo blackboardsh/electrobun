@@ -36,9 +36,17 @@ try {
     process.exitCode = 0;
   } else {
     const devkit = process.env.HUTCH_ELECTROBUN_DEVKIT_ROOT ?? join(packageDir, "dist");
+    const manifestPath = join(devkit, "native-devkit.json");
+    assert(existsSync(manifestPath), `Build the local Electrobun devkit first: ${devkit}`);
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const version = manifest.product?.version;
+    assert.equal(typeof version, "string", "native devkit must identify its product version");
+    report.electrobunVersion = version;
+    report.devkitManifestSha256 = sha256(manifestPath);
     execFileSync(process.env.HUTCH_BINARY ?? "hutch", ["electrobun", "build", "--env=dev"], {
       cwd: fixture, stdio: "inherit", timeout: 120_000,
-      env: { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit, ELECTROBUN_WINDOW_INPUT_RUNTIME: runtime },
+      env: { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit,
+        ELECTROBUN_WINDOW_INPUT_RUNTIME: runtime, ELECTROBUN_WINDOW_INPUT_SDK_VERSION: version },
     });
     const build = join(fixture, "build", `dev-macos-${process.arch}`);
     const bundle = join(build, readdirSync(build).find((name) => name.endsWith(".app")));
