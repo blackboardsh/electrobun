@@ -5,6 +5,7 @@ const insights = @import("insights.zig");
 const installation_identity = @import("installation_identity.zig");
 const updater = @import("updater.zig");
 const updater_protocol = @import("updater_protocol.zig");
+const navigation_rules = @import("navigation_rules.zig");
 
 const allocator = std.heap.c_allocator;
 const install_root_name_environment_variable = "ELECTROBUN_INSTALL_ROOT_NAME";
@@ -2570,19 +2571,17 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
     defer allocator.free(renderer_z);
     const partition_z = duplicateSentinelString(partition) orelse return null;
     defer allocator.free(partition_z);
-    const url_z = duplicateSentinelString(if (html_value != null and html_value.? != .null) "" else url) orelse return null;
-    defer allocator.free(url_z);
     const preload_z = duplicateSentinelString(preload) orelse return null;
     defer allocator.free(preload_z);
 
-    const rules_json = if (navigation_rules_value) |value|
-        if (value == .null)
-            null
-        else
-            std.json.Stringify.valueAlloc(allocator, value, .{}) catch return null
-    else
-        null;
+    const rules_json = navigation_rules.serialize(allocator, navigation_rules_value) catch return null;
     defer if (rules_json) |allocated| allocator.free(allocated);
+
+    // A restricted view must start empty. Native initialization can begin a
+    // navigation before returning, so install its policy before loading URL/HTML.
+    const has_html = html_value != null and html_value.? != .null;
+    const url_z = duplicateSentinelString(if (has_html or rules_json != null) "" else url) orelse return null;
+    defer allocator.free(url_z);
 
     const webview_id = createWebview(
         window_id,
@@ -2613,6 +2612,15 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
         return null;
     }
 
+    if (rules_json) |allocated| {
+        const rules_json_z = duplicateSentinelString(allocated) orelse {
+            webviewRemove(webview_id);
+            return null;
+        };
+        defer allocator.free(rules_json_z);
+        setWebviewNavigationRules(webview_id, rules_json_z.ptr);
+    }
+
     if (html_value) |value| {
         const html = jsonString(value) orelse "";
         if (html.len > 0) {
@@ -2622,10 +2630,10 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
         }
     }
 
-    if (rules_json) |allocated| {
-        const rules_json_z = duplicateSentinelString(allocated) orelse return webview_id;
-        defer allocator.free(rules_json_z);
-        setWebviewNavigationRules(webview_id, rules_json_z.ptr);
+    if (rules_json != null and !has_html and url.len > 0) {
+        const initial_url_z = duplicateSentinelString(url) orelse return webview_id;
+        defer allocator.free(initial_url_z);
+        loadURLInWebView(webview_id, initial_url_z.ptr);
     }
 
     return webview_id;

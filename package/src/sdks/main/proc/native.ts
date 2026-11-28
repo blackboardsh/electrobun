@@ -34,6 +34,7 @@ import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
 import { readRpcTransport } from "../core/RpcTransportConfig";
+import { normalizeNavigationRules } from "./navigationRules";
 
 function getElectrobunLibraryPathCandidates(fileName: string) {
 	const candidates = new Set<string>();
@@ -2011,6 +2012,7 @@ const _ffiImpl = {
 				startPassthrough,
 				spellCheck,
 			} = params;
+			const navigationRules = normalizeNavigationRules(params.navigationRules);
 			ensureWebviewRuntimeConfigured();
 			core_.symbols.setNextWebviewAllowedProtocols(
 				allowedProtocols.views,
@@ -2021,7 +2023,8 @@ const _ffiImpl = {
 				windowId,
 				hostWebviewId || 0,
 				toCString(renderer),
-				toCString(url || ""),
+				// Install initial restrictions before starting the first navigation.
+				toCString(navigationRules === null ? url || "" : ""),
 				x,
 				y,
 				width,
@@ -2044,6 +2047,10 @@ const _ffiImpl = {
 
 			if (!webviewId) {
 				throw getCoreLastError() || "Failed to create webview";
+			}
+			if (navigationRules !== null) {
+				core_.symbols.setWebviewNavigationRules(webviewId, toCString(navigationRules));
+				if (url) core_.symbols.loadURLInWebView(webviewId, toCString(url));
 			}
 
 			return webviewId;
@@ -3800,7 +3807,7 @@ type WebviewTagInitParams = {
 	frame: { x: number; y: number; width: number; height: number };
 	hostWebviewId: number;
 	windowId: number;
-	navigationRules: string | null;
+	navigationRules: string | string[] | null;
 	sandbox: boolean;
 	transparent: boolean;
 	passthrough: boolean;
@@ -3845,7 +3852,7 @@ export const internalRpcHandlers = {
 				autoResize: false,
 				windowId,
 				renderer, //: "cef",
-				navigationRules,
+				navigationRules: normalizeNavigationRules(navigationRules),
 				sandbox,
 				startTransparent: transparent,
 				startPassthrough: passthrough,

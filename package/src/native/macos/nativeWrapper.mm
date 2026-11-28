@@ -7830,35 +7830,32 @@ private:
 }
 
 - (void)loadURL:(const char *)urlString {
-  if (!self.browser) {
-    self.pendingHTMLString = nil;
-    self.pendingURLString =
-        urlString ? [NSString stringWithUTF8String:urlString] : @"";
-    NSLog(@"DEBUG CEF: Browser not ready for webview %u, queueing URL load: %s",
-          self.webviewId, urlString ?: "");
-    return;
-  }
-
-  CefString cefUrl = urlString ? urlString : "";
-  self.browser->GetMainFrame()->LoadURL(cefUrl);
+  NSString *url = [NSString stringWithUTF8String:urlString ?: ""];
+  // Creation, pending navigation and policy updates share the UI queue. Own
+  // the caller's temporary string before crossing from the runtime thread.
+  runOnMainThreadAsyncVoid(^{
+    if (self.isRemoved) return;
+    if (!self.browser) {
+      self.pendingHTMLString = nil;
+      self.pendingURLString = url;
+      return;
+    }
+    self.browser->GetMainFrame()->LoadURL(CefString([url UTF8String]));
+  });
 }
 
 - (void)loadHTML:(const char *)htmlString {
-  if (!self.browser) {
-    self.pendingURLString = nil;
-    self.pendingHTMLString =
-        htmlString ? [NSString stringWithUTF8String:htmlString] : @"";
-    NSLog(@"DEBUG CEF: Browser not ready for webview %u, queueing HTML load",
-          self.webviewId);
-    return;
-  }
-
-  NSLog(@"DEBUG CEF: Loading HTML content directly: %.50s...", htmlString);
-  // Store HTML content in the global map for the scheme handler
-  setWebviewHTMLContent(self.webviewId, htmlString);
-  // Load the internal scheme URL which will trigger our scheme handler
-  self.browser->GetMainFrame()->LoadURL(
-      CefString("views://internal/index.html"));
+  NSString *html = [NSString stringWithUTF8String:htmlString ?: ""];
+  runOnMainThreadAsyncVoid(^{
+    if (self.isRemoved) return;
+    if (!self.browser) {
+      self.pendingURLString = nil;
+      self.pendingHTMLString = html;
+      return;
+    }
+    setWebviewHTMLContent(self.webviewId, [html UTF8String]);
+    self.browser->GetMainFrame()->LoadURL(CefString("views://internal/index.html"));
+  });
 }
 
 - (void)goBack {
@@ -9213,6 +9210,7 @@ extern "C" bool webviewSetSpellCheck(AbstractView *abstractView, bool enabled) {
 extern "C" void setWebviewNavigationRules(AbstractView *abstractView,
                                           const char *rulesJson) {
   char *rulesJsonCopy = rulesJson ? strdup(rulesJson) : nullptr;
+  // URL/HTML loads use the same UI queue, preserving policy-before-load order.
   runOnMainThreadAsyncVoid(^{
     [abstractView setNavigationRulesFromJSON:rulesJsonCopy];
     if (rulesJsonCopy) {
