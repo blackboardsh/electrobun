@@ -202,6 +202,13 @@ export function createVmTestCommands({
 			env: kitchenEnv,
 			requires: buildLabel,
 		}, {
+			label: "macOS packaged mixed-scale display transitions",
+			command: hutchBinary,
+			args: ["test:macos-window-display"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: buildLabel,
+		}, {
 			label: "macOS CEF partition persistence across process restarts",
 			command: hutchBinary,
 			args: ["test:macos-cef-persistence"],
