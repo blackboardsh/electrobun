@@ -53,6 +53,12 @@ Hutch signs nested Mach-O files and code bundles before signing the outer app.
 It verifies the result with `codesign`, submits the app and DMG when
 notarization is enabled, staples the accepted ticket, and validates it.
 
+On macOS, the Cottontail launcher keeps runtime temporary files and caches under
+the application's `Utils.paths.userCache` directory so launching the app preserves
+its signature. An explicit absolute `COTTONTAIL_TMP_DIR` overrides that location;
+choose a writable directory outside the app bundle. Empty or relative overrides
+use the application's cache directory.
+
 ## Signing Identity
 
 Signing always requires:

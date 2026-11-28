@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const arguments = @import("arguments.zig");
 const automation = @import("automation.zig");
+const cottontail_environment = @import("cottontail_environment.zig");
 const linux_dependencies = @import("linux_dependencies.zig");
 const uninstall = @import("uninstall.zig");
 const windows_spawn = @import("windows_spawn.zig");
@@ -332,6 +333,11 @@ fn configureCottontailEnv(allocator: std.mem.Allocator, exe_dir: []const u8, env
     const version_path = std.fs.path.join(allocator, &.{ exe_dir, "..", "Resources", "version.json" }) catch return;
     const content = std.Io.Dir.cwd().readFileAlloc(g_io, version_path, allocator, .limited(1024 * 10)) catch return;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return;
+    if (parsed.value != .object) return;
+
+    if (builtin.os.tag == .macos) {
+        try cottontail_environment.configureMacosTemporaryRoot(allocator, env_map, parsed.value);
+    }
 
     if (parsed.value.object.get("name")) |value| {
         if (value == .string) try env_map.put("COTTONTAIL_ELECTROBUN_NAME", value.string);

@@ -64,6 +64,14 @@ pub fn build(b: *std.Build) void {
     });
     const run_automation_tests = b.addRunArtifact(automation_tests);
 
+    const cottontail_environment_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("cottontail_environment.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+
     const arguments_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("arguments.zig"),
@@ -122,6 +130,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_automation_tests.step);
+    test_step.dependOn(&b.addRunArtifact(cottontail_environment_tests).step);
     test_step.dependOn(&run_arguments_tests.step);
     test_step.dependOn(&run_windows_spawn_tests.step);
     test_step.dependOn(&run_windows_stdio_tests.step);
