@@ -346,7 +346,12 @@ export function createUIWindow(options: UIWindowOptions = {}, app?: UIApp): UIWi
 	const transparent = options.transparent ?? false;
 	const window = new GpuWindow({
 		title: options.title ?? "Electrobun",
-		frame: { x: options.x, y: options.y, width: options.width ?? 800, height: options.height ?? 600 },
+		frame: {
+			...(options.x === undefined ? {} : { x: options.x }),
+			...(options.y === undefined ? {} : { y: options.y }),
+			width: options.width ?? 800,
+			height: options.height ?? 600,
+		},
 		titleBarStyle: options.titleBarStyle ?? "default",
 		transparent,
 	});

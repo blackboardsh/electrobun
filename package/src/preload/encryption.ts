@@ -3,25 +3,20 @@
 
 import "./globals.d.ts";
 
-function base64ToUint8Array(base64: string): Uint8Array {
+export function base64ToUint8Array(base64: string): Uint8Array {
 	const binary = atob(base64);
-	if (window.__electrobunPlatform === "linux") {
-		// WebKitGTK becomes allocation-bound on large RPC bursts if every byte
-		// is first expanded into a split/map array.
-		const bytes = new Uint8Array(binary.length);
-		for (let i = 0; i < binary.length; i++) {
-			bytes[i] = binary.charCodeAt(i);
-		}
-		return bytes;
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) {
+		bytes[i] = binary.charCodeAt(i);
 	}
-
-	return new Uint8Array(binary.split("").map((char) => char.charCodeAt(0)));
+	return bytes;
 }
 
-function uint8ArrayToBase64(uint8Array: Uint8Array): string {
+export function uint8ArrayToBase64(uint8Array: Uint8Array): string {
 	let binary = "";
-	for (let i = 0; i < uint8Array.length; i++) {
-		binary += String.fromCharCode(uint8Array[i]!);
+	// Bound argument count on every webview engine, including large RPC bursts.
+	for (let i = 0; i < uint8Array.length; i += 0x8000) {
+		binary += String.fromCharCode(...uint8Array.subarray(i, i + 0x8000));
 	}
 	return btoa(binary);
 }

@@ -164,6 +164,7 @@ const PRESENTATION_STATE = new WebgpuPresentationState<
 	GPUCanvasContext
 >();
 const MAP_ASYNC_RESOLVERS = new Map<number, (mapped: boolean) => void>();
+let nextMapRequestId = 1;
 const WORK_DONE_RESOLVERS = new Map<number, (ok: boolean) => void>();
 
 const bufferMapCallback = new JSCallback(
@@ -240,6 +241,20 @@ function makeStringView(str?: string | null) {
 	}
 	const bytes = new TextEncoder().encode(str);
 	return { ptr: ptr(bytes), len: BigInt(bytes.byteLength), cstr: bytes };
+}
+
+function makeEntryPointStringView(entryPoint?: string) {
+	// Dawn distinguishes an omitted entry point from an explicitly empty string.
+	// WGPU_STRING_VIEW_INIT is { NULL, WGPU_STRLEN }, allowing stage inference.
+	return entryPoint === undefined
+		? { ptr: 0, len: WGPU_STRLEN, cstr: null }
+		: makeStringView(entryPoint);
+}
+
+function bufferMapError(message: string, name = "OperationError") {
+	return typeof DOMException === "function"
+		? new DOMException(message, name)
+		: Object.assign(new Error(message), { name });
 }
 
 function ptrOrNull(value: ArrayBuffer | ArrayBufferView) {
@@ -1552,7 +1567,7 @@ class GPUDevice {
 		this._assertLive();
 		const ffiKeepalive: unknown[] = [];
 		const vertexModule = descriptor.vertex.module as GPUShaderModule;
-		const vertexEntry = makeStringView(descriptor.vertex.entryPoint ?? "main");
+		const vertexEntry = makeEntryPointStringView(descriptor.vertex.entryPoint);
 		ffiKeepalive.push(vertexEntry);
 		const vertexBuffers = descriptor.vertex.buffers ?? [];
 		const vertexLayouts: ArrayBuffer[] = [];
@@ -1604,7 +1619,7 @@ class GPUDevice {
 		let fragmentStatePtr: number | null = null;
 		if (descriptor.fragment) {
 			const fragModule = descriptor.fragment.module as GPUShaderModule;
-			const fragEntry = makeStringView(descriptor.fragment.entryPoint ?? "main");
+			const fragEntry = makeEntryPointStringView(descriptor.fragment.entryPoint);
 			ffiKeepalive.push(fragEntry);
 			const targets = descriptor.fragment.targets ?? [];
 			const targetBuf = new ArrayBuffer(targets.length * 32);
@@ -1706,7 +1721,7 @@ class GPUDevice {
 		this._assertLive();
 		const ffiKeepalive: unknown[] = [];
 		const module = descriptor.compute.module as GPUShaderModule;
-		const entry = makeStringView(descriptor.compute.entryPoint ?? "main");
+		const entry = makeEntryPointStringView(descriptor.compute.entryPoint);
 		ffiKeepalive.push(entry);
 		const stage = makeProgrammableStageDescriptor(
 			module.ptr,
@@ -1754,13 +1769,18 @@ class GPUBuffer {
 	size: number;
 	usage: bigint;
 	_device: GPUDevice;
-	_mapped: boolean;
+	private _mapState: "unmapped" | "pending" | "mapped";
+	private _mapMode = Number(WGPUMapMode_Write);
+	private _cancelMap?: () => void;
 	constructor(ptr: number, size: number, usage: bigint, device: GPUDevice, mapped = false) {
 		this.ptr = ptr;
 		this.size = size;
 		this.usage = usage;
 		this._device = device;
-		this._mapped = mapped;
+		this._mapState = mapped ? "mapped" : "unmapped";
+	}
+	get mapState(): "unmapped" | "pending" | "mapped" {
+		return this.ptr && this._device.ptr ? this._mapState : "unmapped";
 	}
 	private _assertLive() {
 		if (!this.ptr || !this._device.ptr) {
@@ -1769,11 +1789,14 @@ class GPUBuffer {
 	}
 	getMappedRange(_offset = 0, _size?: number) {
 		this._assertLive();
-		if (!this._mapped) {
+		if (this.mapState !== "mapped") {
 			return new ArrayBuffer(0);
 		}
 		const size = Math.max(0, _size ?? this.size - _offset);
-		const mapped = WGPUNative.symbols.wgpuBufferGetMappedRange(
+		const getRange = this._mapMode === Number(WGPUMapMode_Read)
+			? WGPUNative.symbols.wgpuBufferGetConstMappedRange
+			: WGPUNative.symbols.wgpuBufferGetMappedRange;
+		const mapped = getRange(
 			this.ptr,
 			BigInt(_offset),
 			BigInt(size),
@@ -1784,8 +1807,16 @@ class GPUBuffer {
 		return toArrayBuffer(mapped as any, 0, size);
 	}
 	mapAsync(mode?: number, offset = 0, size?: number) {
-		this._assertLive();
+		if (!this.ptr || !this._device.ptr) {
+			return Promise.reject(bufferMapError("WebGPU buffer has been destroyed"));
+		}
+		if (this.mapState !== "unmapped") {
+			return Promise.reject(bufferMapError("WebGPU buffer is already mapped or has a pending map"));
+		}
 		const bufferPtr = this.ptr;
+		// A callback from a canceled map must never settle a newer request for
+		// the same native buffer (or a subsequently reused native pointer).
+		const requestId = nextMapRequestId++;
 		const mapMode =
 			mode ??
 			((this.usage & WGPUBufferUsage_MapRead) !== 0n
@@ -1795,20 +1826,31 @@ class GPUBuffer {
 		const callbackPtr = (bufferMapCallback as any).ptr ?? bufferMapCallback;
 		const info = makeBufferMapCallbackInfo(
 			Number(callbackPtr),
-			bufferPtr,
+			requestId,
 			0,
 		);
-		return new Promise<boolean>((resolve) => {
+		this._mapState = "pending";
+		return new Promise<void>((resolve, reject) => {
 			let done = false;
-			const finish = (mapped: boolean) => {
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const finish = (mapped: boolean, error?: Error) => {
 				if (done) return;
+				if (mapped && (this.ptr !== bufferPtr || !this._device.ptr)) {
+					mapped = false;
+					error = bufferMapError("WebGPU buffer or device was destroyed", "AbortError");
+				}
 				done = true;
-				MAP_ASYNC_RESOLVERS.delete(bufferPtr);
-				if (mapped) this._mapped = true;
-				resolve(mapped);
+				if (timer !== undefined) clearTimeout(timer);
+				MAP_ASYNC_RESOLVERS.delete(requestId);
+				this._cancelMap = undefined;
+				this._mapState = mapped ? "mapped" : "unmapped";
+				if (mapped) this._mapMode = mapMode;
+				if (mapped) resolve();
+				else reject(error ?? bufferMapError("WebGPU buffer mapping failed"));
 			};
 
-			MAP_ASYNC_RESOLVERS.set(bufferPtr, finish);
+			this._cancelMap = () => finish(false, bufferMapError("WebGPU buffer mapping was canceled", "AbortError"));
+			MAP_ASYNC_RESOLVERS.set(requestId, finish);
 			try {
 				WGPUBridge.bufferMapAsync(
 					bufferPtr as any,
@@ -1818,8 +1860,8 @@ class GPUBuffer {
 					info.ptr as any,
 				);
 				void info.buffer;
-			} catch {
-				finish(false);
+			} catch (error) {
+				finish(false, error instanceof Error ? error : undefined);
 				return;
 			}
 
@@ -1827,7 +1869,7 @@ class GPUBuffer {
 			const poll = () => {
 				if (done) return;
 				if (this.ptr !== bufferPtr || !this._device.ptr) {
-					finish(false);
+					finish(false, bufferMapError("WebGPU buffer or device was destroyed", "AbortError"));
 					return;
 				}
 				try {
@@ -1837,27 +1879,37 @@ class GPUBuffer {
 						);
 					}
 					WGPUNative.symbols.wgpuDeviceTick(this._device.ptr);
-				} catch {
-					// ignore
+				} catch (error) {
+					finish(false, error instanceof Error ? error : undefined);
+					return;
 				}
-				const state = WGPUNative.symbols.wgpuBufferGetMapState(bufferPtr);
+				if (done) return;
+				let state: number;
+				try {
+					state = WGPUNative.symbols.wgpuBufferGetMapState(bufferPtr);
+				} catch (error) {
+					finish(false, error instanceof Error ? error : undefined);
+					return;
+				}
 				if (state === WGPUBufferMapState_Mapped) {
 					finish(true);
 					return;
 				}
 				if (Date.now() - start > 2000) {
 					finish(false);
+					try { WGPUNative.symbols.wgpuBufferUnmap(bufferPtr); } catch {}
 					return;
 				}
-				setTimeout(poll, 5);
+				timer = setTimeout(poll, 5);
 			};
-			setTimeout(poll, 5);
+			if (!done) timer = setTimeout(poll, 5);
 		});
 	}
 	unmap() {
 		this._assertLive();
+		this._cancelMap?.();
+		this._mapState = "unmapped";
 		WGPUNative.symbols.wgpuBufferUnmap(this.ptr);
-		this._mapped = false;
 	}
 	readSync(offset = 0, size?: number, timeoutNs = 2_000_000_000) {
 		this._assertLive();
@@ -1926,8 +1978,8 @@ class GPUBuffer {
 		if (!this.ptr) return;
 		const bufferPtr = this.ptr;
 		this.ptr = 0;
-		MAP_ASYNC_RESOLVERS.get(bufferPtr)?.(false);
-		MAP_ASYNC_RESOLVERS.delete(bufferPtr);
+		this._cancelMap?.();
+		this._mapState = "unmapped";
 		try {
 			WGPUNative.symbols.wgpuBufferDestroy(bufferPtr);
 		} finally {
@@ -2764,12 +2816,10 @@ function createContext(view: WGPUView | GpuWindow) {
 			pick.alphaModes.length ? pick.alphaModes : [pick.alphaMode],
 		);
 		try {
-			if (view instanceof GpuWindow) {
-				const size = view.getSize();
-				ctx.width = size.width;
-				ctx.height = size.height;
-				ctx._fallbackSize = { width: size.width, height: size.height };
-			}
+			const size = view instanceof GpuWindow ? view.getSize() : view.frame;
+			ctx.width = size.width;
+			ctx.height = size.height;
+			ctx._fallbackSize = { width: size.width, height: size.height };
 		} catch {}
 
 		return {
@@ -3505,6 +3555,22 @@ function repackTextureData(
 	return dst;
 }
 
+// Browser-facing flags are numbers, even though the native C API uses u64.
+const WEBGPU_ENUMS = {
+	GPUBufferUsage: Object.freeze({
+		MAP_READ: 0x0001, MAP_WRITE: 0x0002, COPY_SRC: 0x0004, COPY_DST: 0x0008,
+		INDEX: 0x0010, VERTEX: 0x0020, UNIFORM: 0x0040, STORAGE: 0x0080,
+		INDIRECT: 0x0100, QUERY_RESOLVE: 0x0200,
+	}),
+	GPUTextureUsage: Object.freeze({
+		COPY_SRC: 0x01, COPY_DST: 0x02, TEXTURE_BINDING: 0x04,
+		STORAGE_BINDING: 0x08, RENDER_ATTACHMENT: 0x10,
+	}),
+	GPUShaderStage: Object.freeze({ VERTEX: 0x1, FRAGMENT: 0x2, COMPUTE: 0x4 }),
+	GPUMapMode: Object.freeze({ READ: 0x1, WRITE: 0x2 }),
+	GPUColorWrite: Object.freeze({ RED: 0x1, GREEN: 0x2, BLUE: 0x4, ALPHA: 0x8, ALL: 0xf }),
+};
+
 const webgpu = {
 	navigator: {
 		async requestAdapter(options?: { compatibleSurface?: GPUCanvasContext }) {
@@ -3547,6 +3613,9 @@ const webgpu = {
 		nav.gpu = webgpu.navigator;
 		(globalThis as any).navigator = nav;
 		(globalThis as any).GPUCanvasContext = GPUCanvasContext;
+		for (const [name, values] of Object.entries(WEBGPU_ENUMS)) {
+			(globalThis as any)[name] ??= values;
+		}
 	},
 };
 

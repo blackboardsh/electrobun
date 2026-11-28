@@ -10,6 +10,7 @@ const library = dlopen(process.argv[2]!, {
   configureWebviewRuntime: { args: ["u32", "cstring", "cstring"], returns: "bool" },
   testInstallTransportWebview: { args: ["u32", "u8"], returns: "bool" },
   testHostTransportPort: { args: [], returns: "u32" },
+  testHostTransportPreload: { args: ["u32"], returns: "ptr" },
   popNextQueuedHostMessage: { args: ["ptr"], returns: "ptr" },
   getHostTransportDebugJSON: { args: [], returns: "ptr" },
   freeCoreString: { args: ["ptr"], returns: "void" },
@@ -46,7 +47,18 @@ if (process.argv[5] === "readiness" && process.platform !== "win32") {
   watcher.on("data", () => { wakeups++; drain(); });
   watcher.on("error", error => { throw error; });
 }
-process.stdout.write(`${JSON.stringify({ started: true, port: core.testHostTransportPort() })}\n`);
+const preload = core.testHostTransportPreload(2);
+if (!preload) throw new Error("Missing synthetic webview preload");
+let token: string;
+try {
+  const script = new CString(preload).toString();
+  const match = script.match(/__electrobunHostSocketToken = "([a-f0-9]{64})"/);
+  if (!match) throw new Error("Preload must include the independent transport token");
+  token = match[1]!;
+} finally {
+  core.freeCoreString(preload);
+}
+process.stdout.write(`${JSON.stringify({ started: true, port: core.testHostTransportPort(), token })}\n`);
 
 for await (const line of createInterface({ input: process.stdin })) {
   const command = JSON.parse(line);

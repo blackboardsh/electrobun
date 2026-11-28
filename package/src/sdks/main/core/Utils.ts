@@ -118,7 +118,12 @@ export type NotificationOptions = {
  */
 export const showNotification = (options: NotificationOptions): void => {
 	const { title, body, subtitle, silent } = options;
-	ffi.request.showNotification({ title, body, subtitle, silent });
+	ffi.request.showNotification({
+		title,
+		...(body === undefined ? {} : { body }),
+		...(subtitle === undefined ? {} : { subtitle }),
+		...(silent === undefined ? {} : { silent }),
+	});
 };
 
 let isQuitting = false;

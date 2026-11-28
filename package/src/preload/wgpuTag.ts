@@ -149,9 +149,6 @@ export class ElectrobunWgpuTag extends HTMLElement {
 				});
 			},
 			getMasks,
-			burstIntervalMs: 10,
-			baseIntervalMs: 100,
-			burstDurationMs: 50,
 		});
 		this._sync.setLastRect(initialRect);
 		this._sync.start();

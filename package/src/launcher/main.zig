@@ -438,7 +438,12 @@ pub fn main(init: std.process.Init) !void {
             command = &[_][]const u8{ runtime_path, main_script };
         },
     }
-    const argv = try arguments.childArgv(arena_alloc, command, launcher_args);
+    const argv = try arguments.childArgv(
+        arena_alloc,
+        command,
+        launcher_args,
+        builtin.os.tag == .linux,
+    );
 
     // Child processes inherit the launcher's environment plus our overrides.
     const env_map = init.environ_map;

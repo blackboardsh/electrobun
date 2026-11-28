@@ -24,6 +24,7 @@ declare global {
     __electrobunWindowId: number;
     __electrobunRpcSocketPort: number;
     __electrobunHostSocketPort?: number;
+    __electrobunHostSocketToken?: string;
     __electrobunPlaintextHostSocket?: boolean;
     __electrobun?: ElectrobunBridge;
     __electrobunPendingHostMessages?: unknown[];

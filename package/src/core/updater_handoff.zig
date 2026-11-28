@@ -577,6 +577,47 @@ test "Windows tasks encode UTF16 and separate the helper from its quoted argumen
     for ([_][]const u8{ "relative.exe", "\\rooted.exe", "C:\\bad\"name.exe", "C:\\bad\nname.exe" }) |path| try std.testing.expectError(error.InvalidWindowsUpdatePath, windowsTaskPlan(a, "0123456789abcdef0123456789abcdef", path, "C:\\plan.json", "C:\\Windows\\System32"));
 }
 
+test "Windows update task preserves actions longer than the schtasks TR limit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const transaction = try transactionId(io);
+    const profile = "C:\\Users\\O'Brien Ω long profile for scheduler regression";
+    const helper = try std.fmt.allocPrint(a, "{s}\\AppData\\Local\\Temp\\electrobun-update-{s}.exe", .{ profile, transaction });
+    const plan_path = try std.fmt.allocPrint(a, "{s}\\AppData\\Local\\br.com.fabriccamultimidia.playlistpro\\stable\\.electrobun-update-{s}.json", .{ profile, transaction });
+    const arguments = try std.fmt.allocPrint(a, "--apply-update \"{s}\" --quiet", .{plan_path});
+    try std.testing.expect(helper.len + arguments.len > 261);
+    const system_root = if (native_windows) (try getEnvironment(a, "SystemRoot")) orelse "C:\\Windows" else "C:\\Windows";
+    const system_directory = try std.fs.path.resolveWindows(a, &.{ system_root, "System32" });
+    const task = try windowsTaskPlan(a, &transaction, helper, plan_path, system_directory);
+    const decoded = try a.alignedAlloc(u8, .of(u16), try std.base64.standard.Decoder.calcSizeForSlice(task.create.argv[4]));
+    try std.base64.standard.Decoder.decode(decoded, task.create.argv[4]);
+    const script = try std.unicode.utf16LeToUtf8Alloc(a, std.mem.bytesAsSlice(u16, decoded));
+    const expected_action = try std.fmt.allocPrint(a, "New-ScheduledTaskAction -Execute {s} -Argument {s}", .{ try powershellLiteral(a, helper), try powershellLiteral(a, arguments) });
+    try std.testing.expect(std.mem.indexOf(u8, script, expected_action) != null);
+
+    // Optional integration check: register a unique, triggerless task, read its
+    // stored action back, and remove it. The nonexistent helper is never run.
+    if (!native_windows) return;
+    const integration = (try getEnvironment(a, "ELECTROBUN_TEST_WINDOWS_TASK_SCHEDULER")) orelse return;
+    if (!std.mem.eql(u8, integration, "1")) return;
+    var context: CommandContext = .{ .io = io };
+    defer CommandContext.execute(&context, task.delete_task) catch {};
+    try CommandContext.execute(&context, task.create);
+    try CommandContext.execute(&context, task.configure);
+    const verify = try std.fmt.allocPrint(a, "$ErrorActionPreference = 'Stop'; $task = Get-ScheduledTask -TaskName '{s}'; " ++
+        "if (@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -cne {s} -or $task.Actions[0].Arguments -cne {s}) {{ throw 'Update task action did not round-trip' }}; " ++
+        "if ($task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries) {{ throw 'Update task battery settings did not round-trip' }}", .{ task.run.argv[3], try powershellLiteral(a, helper), try powershellLiteral(a, arguments) });
+    const verify_utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, verify);
+    const verify_raw = std.mem.sliceAsBytes(verify_utf16);
+    const verify_encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(verify_raw.len));
+    _ = std.base64.standard.Encoder.encode(verify_encoded, verify_raw);
+    try CommandContext.execute(&context, .{ .argv = &.{ task.create.argv[0], "-NoProfile", "-NonInteractive", "-EncodedCommand", verify_encoded } });
+    // Fail the test on cleanup errors, retaining the defer for failure paths.
+    try CommandContext.execute(&context, task.delete_task);
+}
+
 test "failed Windows handoff stops and deletes exactly its transaction task" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

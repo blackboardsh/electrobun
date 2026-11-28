@@ -1236,7 +1236,7 @@ async function vendorRust() {
 		await $`curl --fail --location --retry 3 --retry-all-errors --retry-delay 2 --retry-max-time 300 --connect-timeout 30 --max-time 180 "${rustUrl}" --output "${tempTarball}"`;
 		validateDownload(tempTarball, "rust");
 
-		await $`tar -xJf "${tempTarball}" -C "${tempExtractDir}"`;
+		runInherited(systemTarBinary(), ["-xJf", tempTarball, "-C", tempExtractDir]);
 		const extractedDir = join(tempExtractDir, rustFolder);
 		const installScript = join(extractedDir, "install.sh");
 		if (!existsSync(installScript)) {
@@ -1480,7 +1480,7 @@ async function vendorBsdiff() {
 			tempTarball,
 			"zig-bsdiff",
 		);
-		await $`tar -xzf ${tempTarball} -C vendors/zig-bsdiff`;
+		runInherited(systemTarBinary(), ["-xzf", tempTarball, "-C", "vendors/zig-bsdiff"]);
 
 		if (!existsSync(bsdiffBin) || !existsSync(bspatchBin)) {
 			throw new Error(`Binaries not found after extraction: ${bsdiffDir}`);
@@ -1530,7 +1530,7 @@ async function vendorZstd() {
 			tempTarball,
 			"zig-zstd",
 		);
-		await $`tar -xzf ${tempTarball} -C vendors/zig-zstd`;
+		runInherited(systemTarBinary(), ["-xzf", tempTarball, "-C", "vendors/zig-zstd"]);
 
 		if (!existsSync(zstdBin)) {
 			throw new Error(`Binary not found after extraction: ${zstdDir}`);
@@ -1600,7 +1600,7 @@ async function vendorWGPU() {
 
 		await $`rm -rf "${tempExtractDir}"`;
 		await $`mkdir -p "${tempExtractDir}"`;
-		await $`tar -xzf "${tempTarball}" -C "${tempExtractDir}"`;
+		runInherited(systemTarBinary(), ["-xzf", tempTarball, "-C", tempExtractDir]);
 
 		const extracted = readdirSync(tempExtractDir);
 		if (extracted.length === 1) {
@@ -1681,7 +1681,7 @@ async function vendorAsar() {
 				tempTarball,
 				"zig-asar",
 			);
-			await $`tar -xzf "${tempTarball}" -C "${asarDir}"`;
+			runInherited(systemTarBinary(), ["-xzf", tempTarball, "-C", asarDir]);
 
 			const missingFiles = requiredFiles.filter((f) => !existsSync(f));
 			if (missingFiles.length > 0) {
@@ -1929,7 +1929,7 @@ async function vendorCEF() {
 			);
 
 			try {
-				await $`tar -xjf "${tempPath}" --strip-components=1 -C vendors/cef`;
+				runInherited(systemTarBinary(), ["-xjf", tempPath, "--strip-components=1", "-C", "vendors/cef"]);
 			} finally {
 				rmSync(tempPath, { force: true });
 			}

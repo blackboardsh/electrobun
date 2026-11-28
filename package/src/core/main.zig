@@ -118,7 +118,10 @@ const AppReopenHandler = *const fn () callconv(.c) void;
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const WebviewSecretKey = [Aes256Gcm.key_length]u8;
 const websocket_magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const websocket_payload_limit: usize = 1024 * 1024 * 500;
+const websocket_payload_limit: usize = 32 * 1024 * 1024;
+const websocket_backpressure_limit: usize = 64 * 1024 * 1024;
+const websocket_protocol_prefix = "electrobun-rpc.";
+const WebviewSocketToken = [64]u8;
 const websocket_port_range_start: u16 = 50000;
 const websocket_port_range_end: u16 = 65535;
 // Amortize runtime FFI and string decoding without allowing an unbounded batch.
@@ -184,6 +187,7 @@ const WebviewState = struct {
     event_bridge_handler: ?WebviewPostMessageHandler,
     internal_bridge_handler: ?WebviewPostMessageHandler,
     secret_key: WebviewSecretKey,
+    socket_token: WebviewSocketToken,
     socket_handle: ?std.posix.socket_t,
     transport_ready: bool,
     plaintext_transport: bool,
@@ -390,6 +394,8 @@ var pending_host_messages_head: usize = 0;
 var pending_host_messages_mutex: synchronization.Mutex = .init;
 var pending_host_transport_sends: std.ArrayList(PendingHostTransportSend) = .empty;
 var pending_host_transport_sends_head: usize = 0;
+// Includes the worker's in-flight write until its payload is released.
+var pending_host_transport_send_bytes: usize = 0;
 var pending_host_transport_sends_mutex: synchronization.Mutex = .init;
 var pending_host_transport_sends_condition: synchronization.Condition = .init;
 var pending_host_transport_send_worker_started = false;
@@ -1291,28 +1297,22 @@ fn closeAndClearWebviewSocketHandle(webview_id: u32) void {
     }
 }
 
-fn attachWebviewSocketHandle(webview_id: u32, handle: std.posix.socket_t) bool {
-    var handle_to_close: ?std.posix.socket_t = null;
+const WebviewSocketClaim = enum { accepted, unauthorized, busy };
 
+fn attachWebviewSocketHandle(webview_id: u32, handle: std.posix.socket_t, protocol: []const u8) WebviewSocketClaim {
+    if (!std.mem.startsWith(u8, protocol, websocket_protocol_prefix) or
+        protocol.len != websocket_protocol_prefix.len + @sizeOf(WebviewSocketToken)) return .unauthorized;
+    const token: WebviewSocketToken = protocol[websocket_protocol_prefix.len..][0..64].*;
     webview_registry_mutex.lockUncancelable(coreIo());
-    const state = webview_registry.getPtr(webview_id) orelse {
-        webview_registry_mutex.unlock(coreIo());
-        return false;
-    };
-    if (state.socket_handle) |previous_handle| {
-        if (previous_handle != handle) {
-            handle_to_close = previous_handle;
-        }
-    }
+    defer webview_registry_mutex.unlock(coreIo());
+    const state = webview_registry.getPtr(webview_id) orelse return .unauthorized;
+    if (!std.crypto.timing_safe.eql(WebviewSocketToken, token, state.socket_token)) return .unauthorized;
+    // Claim under the same lock as authentication, before sending HTTP 101.
+    // A second connection must never evict the live, authenticated transport.
+    if (state.socket_handle != null) return .busy;
     state.socket_handle = handle;
     state.transport_ready = false;
-    webview_registry_mutex.unlock(coreIo());
-
-    if (handle_to_close) |previous_handle| {
-        shutdownSocketHandle(previous_handle);
-    }
-
-    return true;
+    return .accepted;
 }
 
 const WebviewTransportContext = struct {
@@ -1414,7 +1414,7 @@ fn writeSimpleHttpResponse(out: *std.Io.Writer, status: []const u8, body: []cons
     try out.flush();
 }
 
-fn writeWebSocketHandshake(out: *std.Io.Writer, websocket_key: []const u8) !void {
+fn writeWebSocketHandshake(out: *std.Io.Writer, websocket_key: []const u8, protocol: []const u8) !void {
     var sha1 = std.crypto.hash.Sha1.init(.{});
     sha1.update(websocket_key);
     sha1.update(websocket_magic);
@@ -1426,8 +1426,8 @@ fn writeWebSocketHandshake(out: *std.Io.Writer, websocket_key: []const u8) !void
     const accept_value = std.base64.standard.Encoder.encode(&accept_buffer, &digest);
 
     try out.print(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
-        .{accept_value},
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Protocol: {s}\r\n\r\n",
+        .{ accept_value, protocol },
     );
     try out.flush();
 }
@@ -1634,7 +1634,12 @@ fn hostTransportSendWorker() void {
         compactPendingHostTransportSendsLocked();
         pending_host_transport_sends_mutex.unlock(coreIo());
 
-        defer allocator.free(entry.payload);
+        defer {
+            allocator.free(entry.payload);
+            pending_host_transport_sends_mutex.lockUncancelable(coreIo());
+            pending_host_transport_send_bytes -= entry.payload.len;
+            pending_host_transport_sends_mutex.unlock(coreIo());
+        }
 
         if (!isCurrentWebviewSocketHandle(entry.webview_id, entry.socket_handle)) {
             incrementHostTransportDebug("socket_write_stale");
@@ -1669,6 +1674,10 @@ fn ensureHostTransportSendWorkerStarted() bool {
 }
 
 fn enqueueHostTransportSend(webview_id: u32, socket_handle: std.posix.socket_t, opcode: u8, payload: []u8) bool {
+    if (payload.len > websocket_payload_limit) {
+        allocator.free(payload);
+        return false; // The caller delivers the unchanged message through the native bridge.
+    }
     if (!ensureHostTransportSendWorkerStarted()) {
         allocator.free(payload);
         return false;
@@ -1677,6 +1686,10 @@ fn enqueueHostTransportSend(webview_id: u32, socket_handle: std.posix.socket_t, 
     pending_host_transport_sends_mutex.lockUncancelable(coreIo());
     defer pending_host_transport_sends_mutex.unlock(coreIo());
 
+    if (payload.len > websocket_backpressure_limit - pending_host_transport_send_bytes) {
+        allocator.free(payload);
+        return false;
+    }
     pending_host_transport_sends.append(allocator, .{
         .webview_id = webview_id,
         .socket_handle = socket_handle,
@@ -1687,6 +1700,7 @@ fn enqueueHostTransportSend(webview_id: u32, socket_handle: std.posix.socket_t, 
         setLastError("Failed to queue host transport send: {s}", .{@errorName(err)});
         return false;
     };
+    pending_host_transport_send_bytes += payload.len;
     incrementHostTransportDebug("socket_write_queued");
     pending_host_transport_sends_condition.signal(coreIo());
     return true;
@@ -1819,16 +1833,20 @@ fn handleHostTransportConnection(stream: std.Io.net.Stream) void {
         return;
     };
 
-    if (lookupWebviewState(webview_id) == null) {
-        writeSimpleHttpResponse(out, "404 Not Found", "Unknown webviewId") catch {};
-        return;
+    const protocol = parseRequestHeaderValue(request.head_buffer, "Sec-WebSocket-Protocol") orelse "";
+    switch (attachWebviewSocketHandle(webview_id, stream.socket.handle, protocol)) {
+        .unauthorized => {
+            writeSimpleHttpResponse(out, "403 Forbidden", "Unauthorized transport") catch {};
+            return;
+        },
+        .busy => {
+            writeSimpleHttpResponse(out, "409 Conflict", "Transport already connected") catch {};
+            return;
+        },
+        .accepted => {},
     }
-
-    writeWebSocketHandshake(out, websocket_key) catch return;
-
-    if (!attachWebviewSocketHandle(webview_id, stream.socket.handle)) {
-        return;
-    }
+    defer clearWebviewSocketHandleIfCurrent(webview_id, stream.socket.handle);
+    writeWebSocketHandshake(out, websocket_key, protocol) catch return;
 
     // Any bytes the client sent after the HTTP head remain buffered in `in`,
     // so WebSocket frames are read from the same reader.
@@ -1839,6 +1857,7 @@ fn handleHostTransportConnection(stream: std.Io.net.Stream) void {
         };
         incrementHostTransportDebug("frames_read");
         defer allocator.free(frame.payload);
+        if (!isCurrentWebviewSocketHandle(webview_id, stream.socket.handle)) break;
 
         switch (frame.opcode) {
             0x1 => dispatchHostTransportMessage(webview_id, frame.payload),
@@ -1850,8 +1869,6 @@ fn handleHostTransportConnection(stream: std.Io.net.Stream) void {
             else => {},
         }
     }
-
-    clearWebviewSocketHandleIfCurrent(webview_id, stream.socket.handle);
 }
 
 fn listenHostTransport(address: std.Io.net.IpAddress) HostTransportListenError!std.Io.net.Server {
@@ -1981,6 +1998,7 @@ fn buildElectrobunPreload(
     }
 
     const preload_script = webview_runtime_state.preload_script.?;
+    const state = lookupWebviewState(webview_id) orelse return null;
     return allocPrintZ(
         allocator,
         \\window.__electrobunPlatform = "{s}";
@@ -1988,6 +2006,7 @@ fn buildElectrobunPreload(
         \\window.__electrobunWindowId = {d};
         \\window.__electrobunHostSocketPort = {d};
         \\window.__electrobunRpcSocketPort = {d};
+        \\window.__electrobunHostSocketToken = "{s}";
         \\window.__electrobunSecretKeyBytes = [{s}];
         \\window.__electrobunEventBridge = window.__electrobunEventBridge || window.webkit?.messageHandlers?.eventBridge || window.eventBridge || window.chrome?.webview?.hostObjects?.eventBridge;
         \\window.__electrobunInternalBridge = window.__electrobunInternalBridge || window.webkit?.messageHandlers?.internalBridge || window.internalBridge || window.chrome?.webview?.hostObjects?.internalBridge;
@@ -2001,6 +2020,7 @@ fn buildElectrobunPreload(
             window_id,
             webview_runtime_state.rpc_port,
             webview_runtime_state.rpc_port,
+            state.socket_token,
             std.mem.span(secret_key),
             preload_script,
         },
@@ -3629,6 +3649,9 @@ export fn createWebview(
     const set_next_webview_flags = lookupNativeSymbol(SetNextWebviewFlagsFn, "setNextWebviewFlags") orelse return 0;
     const init_webview = lookupNativeSymbol(InitWebviewFn, "initWebview") orelse return 0;
     const parsed_secret_key = parseWebviewSecretKey(secret_key) orelse return 0;
+    var socket_token_bytes: [32]u8 = undefined;
+    coreIo().random(&socket_token_bytes);
+    const socket_token = std.fmt.bytesToHex(socket_token_bytes, .lower);
 
     webview_registry_mutex.lockUncancelable(coreIo());
     const start_id = next_webview_id;
@@ -3660,6 +3683,7 @@ export fn createWebview(
         .event_bridge_handler = event_bridge_handler,
         .internal_bridge_handler = _internal_bridge_handler,
         .secret_key = parsed_secret_key,
+        .socket_token = socket_token,
         .socket_handle = null,
         .transport_ready = false,
         .plaintext_transport = false,
@@ -3987,6 +4011,7 @@ export fn sendHostMessageToWebviewViaTransport(webview_id: u32, message_json: [*
     if (builtin.os.tag == .windows) {
         return false;
     }
+    if (std.mem.span(message_json).len > websocket_payload_limit) return false;
 
     const context = lookupWebviewTransportContext(webview_id) orelse return false;
     if (!context.transport_ready) {
@@ -4019,6 +4044,7 @@ export fn sendPreEncryptedHostMessageToWebviewViaTransport(
     if (builtin.os.tag != .linux) {
         return false;
     }
+    if (std.mem.span(encrypted_packet_json).len > websocket_payload_limit) return false;
 
     const context = lookupWebviewTransportContext(webview_id) orelse return false;
     if (!context.transport_ready) {

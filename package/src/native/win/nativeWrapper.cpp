@@ -82,11 +82,13 @@
 #include "../shared/chromium_flags.h"
 #include "../shared/webview2_permissions.h"
 #include "../shared/webview2_window.h"
+#include "../shared/webview2_session.h"
 #include "../shared/cache_migration.h"
 #include "../shared/views_url.h"
 #include "../shared/console_forwarding.h"
 #include "../shared/dialog_paths.h"
 #include "../shared/cef_find_session.h"
+#include "../shared/menu_commands.h"
 
 // DirectComposition compositor (GPU surface compositing for Windows)
 #include "dcomp_compositor.h"
@@ -416,6 +418,7 @@ extern "C" __declspec(dllexport) void asar_close(void* archive) {
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uiautomationcore.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
@@ -437,7 +440,6 @@ class NSWindow;
 class NSStatusItem;
 class WKWebView;
 class MyScriptMessageHandlerWithReply;
-class StatusItemTarget;
 
 // CEF function declarations
 ELECTROBUN_EXPORT bool isCEFAvailable();
@@ -524,6 +526,8 @@ static std::map<int, std::string> g_pendingCefNavigations;
 static std::map<int, CefRefPtr<CefBrowser>> g_cefBrowsers;
 // Global browser counter (moved from class static to global)
 static int g_browser_count = 0;
+static void destroyClosingCEFBrowserWindow(CefRefPtr<CefBrowser> browser);
+static void closeCreatedCEFBrowser(CefRefPtr<CefBrowser> browser);
 // Global map to store pending URLs for async browser creation
 static std::map<HWND, std::string> g_pendingUrls;
 
@@ -538,11 +542,34 @@ static ComPtr<ICoreWebView2CustomSchemeRegistration> g_customScheme;
 static ComPtr<ICoreWebView2EnvironmentOptions> g_envOptions;
 
 static HMENU g_applicationMenu = NULL;
-static std::unique_ptr<StatusItemTarget> g_appMenuTarget = nullptr;
 
-// Global map to store menu item actions by menu ID
-static std::map<UINT, std::string> g_menuItemActions;
-static UINT g_nextMenuId = WM_USER + 1000;  // Start menu IDs from a safe range
+struct NativeMenuResources;
+static std::map<HMENU, std::weak_ptr<NativeMenuResources>> g_menuResourcesByHandle;
+struct NativeMenuResources {
+    HMENU menu = nullptr;
+    std::vector<HMENU> handles;
+    electrobun::MenuCommands commands;
+    ZigStatusItemHandler handler = nullptr;
+    uint32_t ownerId = 0;
+    ~NativeMenuResources() {
+        for (const auto handle : handles) g_menuResourcesByHandle.erase(handle);
+        if (menu) DestroyMenu(menu);
+    }
+};
+static std::shared_ptr<NativeMenuResources> g_applicationMenuResources;
+static std::map<HWND, std::vector<std::shared_ptr<NativeMenuResources>>> g_openApplicationMenus;
+
+static void registerNativeMenu(HMENU menu, const std::shared_ptr<NativeMenuResources>& resources) {
+    if (!resources->menu) resources->menu = menu;
+    resources->handles.push_back(menu);
+    g_menuResourcesByHandle[menu] = resources;
+    // Menubar commands identify the originating HMENU and position, so a
+    // reentrant replacement cannot reinterpret an old ID as a new action.
+    MENUINFO info = { sizeof(MENUINFO) };
+    info.fMask = MIM_STYLE;
+    info.dwStyle = MNS_NOTIFYBYPOS;
+    SetMenuInfo(menu, &info);
+}
 
 // Accelerator table management for menu keyboard shortcuts
 static std::vector<ACCEL> g_menuAccelerators;
@@ -910,10 +937,7 @@ public:
         }
 
         if (g_eventLoopStopping.load() || owner_detached_.load()) {
-            CefRefPtr<CefBrowserHost> host = browser->GetHost();
-            if (host) {
-                host->CloseBrowser(true);
-            }
+            closeCreatedCEFBrowser(browser);
             quitCEFMessageLoopWhenDrained();
             return;
         }
@@ -923,15 +947,18 @@ public:
         }
     }
 
-    // DoClose is called when the browser window is about to close.
-    // Return true for OOPIFs to prevent CEF from closing the parent window.
-    // Return false only for the main/last browser when actually quitting the app.
     bool DoClose(CefRefPtr<CefBrowser> browser) override {
         std::cout << "[CEF] DoClose: Browser ID " << browser->GetIdentifier()
                   << ", browser_count=" << g_browser_count << std::endl;
 
         if (!g_eventLoopStopping.load()) {
-            std::cout << "[CEF] DoClose: Returning true to preserve parent window" << std::endl;
+            // Windowless browsers have no native child to destroy. CEF closes
+            // them immediately when we return false; the owner stays alive.
+            if (browser->GetHost()->IsWindowRenderingDisabled()) return false;
+            // Returning true suppresses CEF's WM_CLOSE to our top-level owner,
+            // but also makes us responsible for completing native teardown.
+            // Force-closing alone leaves the browser partially closed forever.
+            destroyClosingCEFBrowserWindow(browser);
             return true;
         }
 
@@ -2214,7 +2241,7 @@ private:
 };
 
 // Forward declaration
-void handleApplicationMenuSelection(UINT menuId);
+void handleApplicationMenuSelection(UINT menuId, std::shared_ptr<NativeMenuResources> resources = g_applicationMenuResources);
 
 // CEF Keyboard Handler for menu accelerators
 class ElectrobunKeyboardHandler : public CefKeyboardHandler {
@@ -2968,13 +2995,6 @@ bool isCEFAvailable() {
     return libExists && icuExists;
 }
 
-class StatusItemTarget {
-public:
-    ZigStatusItemHandler zigHandler;
-    uint32_t trayId;
-    
-    StatusItemTarget() : zigHandler(nullptr), trayId(0) {}
-};
 
 
 
@@ -3413,6 +3433,26 @@ public:
 HWND MainThreadDispatcher::g_messageWindow = NULL;
 DWORD MainThreadDispatcher::g_messageThreadId = 0;
 
+static void destroyClosingCEFBrowserWindow(CefRefPtr<CefBrowser> browser) {
+    const HWND child = browser->GetHost()->GetWindowHandle();
+    MainThreadDispatcher::dispatch_async([browser, child] {
+        // Defer until DoClose has returned. Keep the CEF object alive and check
+        // its window identity so a stale HWND cannot destroy another view.
+        if (browser->IsValid() && child &&
+            browser->GetHost()->GetWindowHandle() == child && IsWindow(child)) {
+            DestroyWindow(child);
+        }
+    });
+}
+
+static void closeCreatedCEFBrowser(CefRefPtr<CefBrowser> browser) {
+    // Creation has not unwound when OnAfterCreated runs. An OSR close can
+    // synchronously destroy the browser, so finish creation before closing it.
+    MainThreadDispatcher::dispatch_async([browser] {
+        if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
+    });
+}
+
 // AbstractView base class - Windows implementation matching Mac pattern
 class AbstractView {
 public:
@@ -3430,6 +3470,7 @@ public:
     std::string maskJSON;
     RECT visualBounds = {};
     bool creationFailed = false;
+    bool isViewHidden = false;
 
     // Public view frames are DIPs. Keep the canonical logical rectangle so
     // non-full-size views can be re-rasterized when their parent crosses to a
@@ -3491,10 +3532,13 @@ public:
     }
     
     virtual void setHidden(bool hidden) {
+        isViewHidden = hidden;
         if (hwnd) {
-            ShowWindow(hwnd, hidden ? SW_HIDE : SW_SHOW);
+            ShowWindow(hwnd, hidden ? SW_HIDE : SW_SHOWNOACTIVATE);
         }
     }
+
+    virtual bool isHidden() const { return isViewHidden; }
 
     // Set navigation rules from JSON array string
     void setNavigationRulesFromJSON(const char* rulesJson) {
@@ -3834,15 +3878,13 @@ private:
     bool removed = false;
 
 public:
+    std::string partitionIdentifier;
     std::string pendingUrl;
     std::string pendingHtml;  // Stored inline HTML for loading after async creation
     std::string electrobunScript;
     std::string customScript;
     bool isCreationComplete = false;
     WebviewEventHandler webviewEventHandler = nullptr;
-
-    // Static debounce timestamp for ctrl+click handling
-    static double lastCtrlClickTime;
 
     WebView2View(uint32_t webviewId, HandlePostMessage eventBridgeHandler, HandlePostMessage bunBridgeHandler, HandlePostMessage internalBridgeHandler, bool sandbox)
         : eventBridgeCallbackHandler(eventBridgeHandler), bunBridgeCallbackHandler(bunBridgeHandler), internalBridgeCallbackHandler(internalBridgeHandler), isSandboxed(sandbox) {
@@ -3881,6 +3923,8 @@ public:
     ComPtr<ICoreWebView2> getWebView() const {
         return webview;
     }
+
+    bool isHidden() const override { return pendingStartTransparent; }
 
     void notifyParentWindowPositionChanged() override {
         if (controller) controller->NotifyParentWindowPositionChanged();
@@ -4332,7 +4376,6 @@ public:
 };
 
 // Initialize static debounce timestamp for ctrl+click handling
-double WebView2View::lastCtrlClickTime = 0;
 
 // CEFView class - implements AbstractView for CEF
 class CEFView : public AbstractView {
@@ -4500,11 +4543,11 @@ public:
             client = nullptr;
 
             // Defer the actual browser close to avoid synchronous window message issues
-            // Use CloseBrowser(true) to force close since we return true from DoClose
-            // to prevent CEF from sending WM_CLOSE to parent window
+            // Skip beforeunload prompts. DoClose destroys only this browser's
+            // native child and preserves the application's top-level window.
             MainThreadDispatcher::dispatch_async([host]() {
                 std::cout << "[CEF] Calling CloseBrowser(true) from dispatch_async" << std::endl;
-                host->CloseBrowser(true);  // force=true since DoClose returns true
+                host->CloseBrowser(true);
             });
         } else if (client) {
             // Async CreateBrowser may still be pending. Detaching the owner
@@ -4599,6 +4642,9 @@ public:
         if (osr_window) {
             osr_window->SetBrowser(br);
         }
+        // Honor the latest visibility request even if it arrived before
+        // asynchronous browser creation completed.
+        setTransparent(pendingStartTransparent);
 
         // Async creation may take longer than constructor-adjacent calls such
         // as BrowserView's deferred HTML load. Apply only the latest queued
@@ -4658,8 +4704,8 @@ public:
                 // Get the CEF browser's window handle and update its position/size
                 HWND browserHwnd = browser->GetHost()->GetWindowHandle();
                 if (browserHwnd) {
-                    SetWindowPos(browserHwnd, HWND_TOP, frame.left, frame.top, width, height,
-                               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    SetWindowPos(browserHwnd, nullptr, frame.left, frame.top, width, height,
+                               SWP_NOACTIVATE | SWP_NOZORDER);
                 }
             }
 
@@ -4831,6 +4877,8 @@ public:
     // Override transparency implementation for CEF
     // On Windows, transparency for CEF is implemented as hiding/showing since SetLayeredWindowAttributes often fails on child windows
     void setTransparent(bool transparent) override {
+        isViewHidden = transparent;
+        pendingStartTransparent = transparent;
         if (!browser) {
             return;
         }
@@ -4845,7 +4893,7 @@ public:
             ShowWindow(browserHwnd, SW_HIDE);
         } else {
             // For opacity, show the window
-            ShowWindow(browserHwnd, SW_SHOW);
+            ShowWindow(browserHwnd, SW_SHOWNOACTIVATE);
         }
     }
     
@@ -4874,11 +4922,8 @@ public:
     // Override hidden implementation for CEF
     // On Windows, setHidden is an alias for setTransparent since transparency provides the desired hide + passthrough behavior
     void setHidden(bool hidden) override {
-        // Use the working transparency implementation which provides hide + passthrough behavior
+        // CEF's hwnd is its parent; hide only the browser's owned child.
         setTransparent(hidden);
-
-        // Also handle the container window using base implementation
-        AbstractView::setHidden(hidden);
     }
 
     // Forward window messages to OSR window for event handling
@@ -5034,7 +5079,7 @@ public:
             // full-size UIWindow surface must leave embedded webviews above
             // it. AddAbstractView/BringViewToFront owns explicit z-ordering.
             SetWindowPos(hwnd, nullptr, frame.left, frame.top, width, height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER);
+                        SWP_NOACTIVATE | SWP_NOZORDER);
         }
         visualBounds = frame;
         bool maskChanged = false;
@@ -5070,9 +5115,7 @@ public:
     }
 
     void setHidden(bool hidden) override {
-        if (hwnd) {
-            ShowWindow(hwnd, hidden ? SW_HIDE : SW_SHOW);
-        }
+        AbstractView::setHidden(hidden);
     }
 
     void applyVisualMask() override {
@@ -5212,6 +5255,7 @@ private:
     
     // Input management
     AbstractView* m_activeWebView = nullptr;  // Currently active webview for input
+    AbstractView* m_focusedWebView = nullptr; // Last view to receive keyboard focus
     
     // Window procedure for the container
     static LRESULT CALLBACK ContainerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -5287,6 +5331,7 @@ private:
         // Iterate through webviews in reverse order (top-most first)
         for (auto it = m_abstractViews.rbegin(); it != m_abstractViews.rend(); ++it) {
             auto& view = *it;
+            if (view->isHidden()) continue;
             
             if (view->isMousePassthroughEnabled) {
                 // Skip passthrough webviews
@@ -5348,7 +5393,7 @@ private:
     void BringCEFChildWindowToFront(AbstractView* view) {
         // Cast to CEFView to access browser
         auto cefView = dynamic_cast<CEFView*>(view);
-        if (!cefView || !cefView->getBrowser()) return;
+        if (!cefView || cefView->isHidden() || !cefView->getBrowser()) return;
         
         CefRefPtr<CefBrowser> browser = cefView->getBrowser();
         if (!browser) return;
@@ -5363,7 +5408,7 @@ private:
         
         // Bring the CEF browser window to front
         SetWindowPos(browserHwnd, HWND_TOP, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
 public:
@@ -5522,22 +5567,48 @@ public:
         }
     }
 
+    static bool CanFocusView(AbstractView* view) {
+        if (!view || view->isHidden() || view->isMousePassthroughEnabled) return false;
+        auto webview2 = dynamic_cast<WebView2View*>(view);
+        return !webview2 || webview2->isReady();
+    }
+
+    void RememberFocusedView(AbstractView* view) {
+        if (CanFocusView(view) && std::any_of(m_abstractViews.begin(), m_abstractViews.end(),
+            [view](const auto& candidate) { return candidate.get() == view; })) {
+            m_focusedWebView = view;
+        }
+    }
+
     void FocusActiveView() {
-        AbstractView* target = m_activeWebView;
+        AbstractView* target = CanFocusView(m_focusedWebView) ? m_focusedWebView : m_activeWebView;
+        if (!CanFocusView(target)) target = nullptr;
         if (!target) {
             auto fullSizeView = std::find_if(
                 m_abstractViews.begin(),
                 m_abstractViews.end(),
                 [](const std::shared_ptr<AbstractView>& view) {
-                    return view->fullSize;
+                    return view->fullSize && CanFocusView(view.get());
                 });
             if (fullSizeView != m_abstractViews.end()) {
                 target = fullSizeView->get();
-            } else if (!m_abstractViews.empty()) {
-                target = m_abstractViews.front().get();
+            } else {
+                auto visible = std::find_if(m_abstractViews.begin(), m_abstractViews.end(),
+                    [](const std::shared_ptr<AbstractView>& view) { return CanFocusView(view.get()); });
+                if (visible != m_abstractViews.end()) target = visible->get();
             }
         }
         if (target) target->focus();
+    }
+
+    void RestoreFocusIfNeeded() {
+        const HWND owner = GetAncestor(m_hwnd, GA_ROOT);
+        if (!owner || owner != GetForegroundWindow() || !IsWindowVisible(owner) || IsIconic(owner)) return;
+        const HWND focused = GetFocus();
+        // Keep focus in an existing browser, native UI control, or popup.
+        // Repair only focus left on the host while its controller was absent
+        // or assigned there by DefWindowProc during window activation.
+        if (!focused || focused == owner || focused == m_hwnd) FocusActiveView();
     }
 
     void BringViewToFront(AbstractView* targetView) {
@@ -5560,9 +5631,9 @@ public:
                 BringWebView2ChildWindowToFront(view.get());
             } else if (cefView) {
                 BringCEFChildWindowToFront(view.get());
-            } else if (view->hwnd) {
+            } else if (view->hwnd && !view->isHidden()) {
                 SetWindowPos(view->hwnd, HWND_TOP, 0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
     }
@@ -5615,6 +5686,9 @@ public:
     }
     
     void RemoveAbstractView(AbstractView* targetView) {
+        if (m_focusedWebView == targetView) {
+            m_focusedWebView = nullptr;
+        }
         if (m_activeWebView == targetView) {
             m_activeWebView = nullptr;
         }
@@ -5784,16 +5858,16 @@ static void updateWindowTheme(HWND hwnd) {
 
 
 // Handle application menu item selection
-void handleApplicationMenuSelection(UINT menuId) {
-    auto it = g_menuItemActions.find(menuId);
-    if (it != g_menuItemActions.end()) {
-        const std::string& action = it->second;
+void handleApplicationMenuSelection(UINT menuId, std::shared_ptr<NativeMenuResources> resources) {
+    const auto selected = resources ? resources->commands.find(menuId) : nullptr;
+    if (selected) {
+        const std::string action = *selected;
         
         // char logMsg[256];
         // sprintf_s(logMsg, "Application menu action: %s", action.c_str());
         // ::log(logMsg);
         
-        if (g_appMenuTarget && g_appMenuTarget->zigHandler) {
+        if (resources->handler) {
             if (action == "__quit__") {
                 if (g_quitRequestedHandler && !g_eventLoopStopping.load()) {
                     g_quitRequestedHandler();
@@ -5904,7 +5978,7 @@ void handleApplicationMenuSelection(UINT menuId) {
                     PostMessage(activeWindow, WM_CLOSE, 0, 0);
                 }
             } else {
-                g_appMenuTarget->zigHandler(g_appMenuTarget->trayId, action.c_str());
+                resources->handler(resources->ownerId, action.c_str());
             }
         }
     }
@@ -6053,9 +6127,35 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
+        case WM_ENTERMENULOOP:
+            g_openApplicationMenus[hwnd].push_back(g_applicationMenuResources);
+            break;
+        case WM_EXITMENULOOP: {
+            const auto open = g_openApplicationMenus.find(hwnd);
+            if (open != g_openApplicationMenus.end() && !open->second.empty()) {
+                auto retained = std::move(open->second.back());
+                open->second.pop_back();
+                if (open->second.empty()) g_openApplicationMenus.erase(open);
+                // Keep retired handles alive through the command sent as the
+                // modal loop returns, including reentrant setApplicationMenu.
+                MainThreadDispatcher::dispatch_async([retained]() {});
+            }
+            break;
+        }
+        case WM_MENUCOMMAND: {
+            const auto menu = reinterpret_cast<HMENU>(lParam);
+            const auto owner = g_menuResourcesByHandle.find(menu);
+            if (owner != g_menuResourcesByHandle.end()) {
+                if (auto resources = owner->second.lock()) {
+                    handleApplicationMenuSelection(GetMenuItemID(menu, static_cast<int>(wParam)), resources);
+                }
+            }
+            return 0;
+        }
         case WM_COMMAND:
-            // Check if this is an application menu command
-            if (HIWORD(wParam) == 0) { // Menu item selected
+            // TranslateAccelerator dispatches synchronously using the current
+            // menu's 16-bit IDs. Mouse menu commands use WM_MENUCOMMAND above.
+            if (HIWORD(wParam) == 1 && lParam == 0) {
                 UINT menuId = LOWORD(wParam);
                 handleApplicationMenuSelection(menuId);
                 return 0;
@@ -6213,9 +6313,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     data->blurHandler(data->windowId);
                 }
             } else {
+                // Default activation focuses the top-level HWND. Restore the
+                // embedded view afterward, before notifying app listeners.
+                const LRESULT result = DefWindowProcW(hwnd, msg, wParam, lParam);
+                if (!HIWORD(wParam)) {
+                    const auto container = g_containerViews.find(hwnd);
+                    if (container != g_containerViews.end()) container->second->RestoreFocusIfNeeded();
+                }
                 if (data && data->focusHandler) {
                     data->focusHandler(data->windowId);
                 }
+                return result;
             }
             break;
 
@@ -6238,12 +6346,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
             
         case WM_DESTROY:
-            // Clean up application menu when main window is destroyed
-            if (g_applicationMenu) {
-                DestroyMenu(g_applicationMenu);
-                g_applicationMenu = NULL;
-            }
-            g_appMenuTarget.reset();
+            // The application menu is shared by other windows and owns its
+            // handle. Detach it so window destruction cannot destroy it twice.
+            if (g_menuResourcesByHandle.count(GetMenu(hwnd))) SetMenu(hwnd, NULL);
+            g_openApplicationMenus.erase(hwnd);
             {
                 std::lock_guard<std::mutex> lock(g_visibleOnAllWorkspacesMutex);
                 g_visibleOnAllWorkspaces.erase(hwnd);
@@ -6320,6 +6426,7 @@ public:
     uint32_t trayId;
     ZigStatusItemHandler handler;
     HMENU contextMenu;
+    std::shared_ptr<NativeMenuResources> menuResources;
     std::string title;
     std::string imagePath;
     
@@ -6332,9 +6439,7 @@ public:
     }
     
     ~NSStatusItem() {
-        if (contextMenu) {
-            DestroyMenu(contextMenu);
-        }
+        menuResources.reset();
         // Remove from system tray
         Shell_NotifyIconW(NIM_DELETE, &nid);
     }
@@ -6612,12 +6717,13 @@ static std::string buildAcceleratorDisplayString(const std::string& accelerator)
 }
 
 // Function to create Windows menu from JSON config (equivalent to createMenuFromConfig)
-HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, NSStatusItem* statusItem) {
+HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_ptr<NativeMenuResources>& resources) {
     HMENU menu = CreatePopupMenu();
     if (!menu) {
         ::log("ERROR: Failed to create popup menu");
         return NULL;
     }
+    registerNativeMenu(menu, resources);
     
     if (menuConfig.type != SimpleJsonValue::ARRAY) {
         ::log("ERROR: Menu config is not an array");
@@ -6666,18 +6772,19 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, NSStatusItem* stat
             UINT flags = MF_STRING;
             if (!enabled) flags |= MF_GRAYED;
 
-            UINT menuId = g_nextMenuId++;
+            UINT menuId = resources->commands.allocate();
+            if (!menuId) { ::log("Menu exceeds the 16-bit command limit; skipping item"); continue; }
 
             // Store the action for this menu ID
             if (!action.empty()) {
-                g_menuItemActions[menuId] = action;
+                resources->commands.set(menuId, action);
             }
 
             // Handle system roles (similar to macOS implementation)
             if (!role.empty()) {
                 if (role == "quit") {
                     // For quit, we'll handle it specially in the menu callback
-                    g_menuItemActions[menuId] = "__quit__";
+                    resources->commands.set(menuId, "__quit__");
                 }
 
                 // Set default accelerators for common roles if not specified
@@ -6730,7 +6837,7 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, NSStatusItem* stat
             // Handle submenus
             auto submenuIt = itemData.find("submenu");
             if (submenuIt != itemData.end() && submenuIt->second.type == SimpleJsonValue::ARRAY) {
-                HMENU submenu = createMenuFromConfig(submenuIt->second, statusItem);
+                HMENU submenu = createMenuFromConfig(submenuIt->second, resources);
                 if (submenu) {
                     electrobun::modifyMenuUtf8(
                         menu,
@@ -6747,12 +6854,12 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, NSStatusItem* stat
 }
 
 // Function to handle menu item selection
-void handleMenuItemSelection(UINT menuId, NSStatusItem* statusItem) {
-    auto it = g_menuItemActions.find(menuId);
-    if (it != g_menuItemActions.end()) {
-        const std::string& action = it->second;
+void handleMenuItemSelection(UINT menuId, std::shared_ptr<NativeMenuResources> resources) {
+    const auto selected = resources ? resources->commands.find(menuId) : nullptr;
+    if (selected) {
+        const std::string action = *selected;
 
-        if (statusItem && statusItem->handler) {
+        if (resources->handler) {
             if (action == "__quit__") {
                 if (g_quitRequestedHandler && !g_eventLoopStopping.load()) {
                     g_quitRequestedHandler();
@@ -6760,7 +6867,7 @@ void handleMenuItemSelection(UINT menuId, NSStatusItem* statusItem) {
                     PostQuitMessage(0);
                 }
             } else {
-                statusItem->handler(statusItem->trayId, action.c_str());
+                resources->handler(resources->ownerId, action.c_str());
             }
         }
     }
@@ -6839,16 +6946,16 @@ std::string setMenuItemAccelerator(HMENU menu, UINT menuId, const std::string& a
 }
 
 // Enhanced createMenuFromConfig for application menu
-HMENU createApplicationMenuFromConfig(const SimpleJsonValue& menuConfig, StatusItemTarget* target) {
+HMENU createApplicationMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_ptr<NativeMenuResources>& resources) {
     HMENU menuBar = CreateMenu();
     if (!menuBar) {
         ::log("ERROR: Failed to create menu bar");
         return NULL;
     }
+    registerNativeMenu(menuBar, resources);
     
     if (menuConfig.type != SimpleJsonValue::ARRAY) {
         ::log("ERROR: Application menu config is not an array");
-        DestroyMenu(menuBar);
         return NULL;
     }
     
@@ -6885,6 +6992,7 @@ HMENU createApplicationMenuFromConfig(const SimpleJsonValue& menuConfig, StatusI
         if (submenuIt != itemData.end() && submenuIt->second.type == SimpleJsonValue::ARRAY) {
             HMENU popupMenu = CreatePopupMenu();
             if (!popupMenu) continue;
+            registerNativeMenu(popupMenu, resources);
             
             // Process submenu items
             for (const auto& subItemValue : submenuIt->second.arrayValue) {
@@ -6927,41 +7035,42 @@ HMENU createApplicationMenuFromConfig(const SimpleJsonValue& menuConfig, StatusI
                     UINT flags = MF_STRING;
                     if (!subEnabled) flags |= MF_GRAYED;
                     
-                    UINT menuId = g_nextMenuId++;
+                    UINT menuId = resources->commands.allocate();
+                    if (!menuId) { ::log("Menu exceeds the 16-bit command limit; skipping item"); continue; }
                     
                     // Store the action for this menu ID
                     if (!subAction.empty()) {
-                        g_menuItemActions[menuId] = subAction;
+                        resources->commands.set(menuId, subAction);
                     }
                     
                     // Handle system roles
                     if (!subRole.empty()) {
                         if (subRole == "quit") {
-                            g_menuItemActions[menuId] = "__quit__";
+                            resources->commands.set(menuId, "__quit__");
                         } else if (subRole == "undo") {
-                            g_menuItemActions[menuId] = "__undo__";
+                            resources->commands.set(menuId, "__undo__");
                         } else if (subRole == "redo") {
-                            g_menuItemActions[menuId] = "__redo__";
+                            resources->commands.set(menuId, "__redo__");
                         } else if (subRole == "cut") {
-                            g_menuItemActions[menuId] = "__cut__";
+                            resources->commands.set(menuId, "__cut__");
                         } else if (subRole == "copy") {
-                            g_menuItemActions[menuId] = "__copy__";
+                            resources->commands.set(menuId, "__copy__");
                         } else if (subRole == "paste") {
-                            g_menuItemActions[menuId] = "__paste__";
+                            resources->commands.set(menuId, "__paste__");
                         } else if (subRole == "pasteAndMatchStyle") {
-                            g_menuItemActions[menuId] = "__pasteAndMatchStyle__";
+                            resources->commands.set(menuId, "__pasteAndMatchStyle__");
                         } else if (subRole == "delete") {
-                            g_menuItemActions[menuId] = "__delete__";
+                            resources->commands.set(menuId, "__delete__");
                         } else if (subRole == "selectAll") {
-                            g_menuItemActions[menuId] = "__selectAll__";
+                            resources->commands.set(menuId, "__selectAll__");
                         } else if (subRole == "minimize") {
-                            g_menuItemActions[menuId] = "__minimize__";
+                            resources->commands.set(menuId, "__minimize__");
                         } else if (subRole == "toggleFullScreen" || subRole == "togglefullscreen") {
-                            g_menuItemActions[menuId] = "__toggleFullScreen__";
+                            resources->commands.set(menuId, "__toggleFullScreen__");
                         } else if (subRole == "zoom") {
-                            g_menuItemActions[menuId] = "__zoom__";
+                            resources->commands.set(menuId, "__zoom__");
                         } else if (subRole == "close") {
-                            g_menuItemActions[menuId] = "__close__";
+                            resources->commands.set(menuId, "__close__");
                         }
                         // Note: The following roles are macOS-only and not implemented on Windows:
                         // hide, hideOthers, showAll, startSpeaking, stopSpeaking, bringAllToFront
@@ -7007,7 +7116,7 @@ HMENU createApplicationMenuFromConfig(const SimpleJsonValue& menuConfig, StatusI
                     // Handle nested submenus
                     auto nestedSubmenuIt = subItemData.find("submenu");
                     if (nestedSubmenuIt != subItemData.end() && nestedSubmenuIt->second.type == SimpleJsonValue::ARRAY) {
-                        HMENU nestedSubmenu = createMenuFromConfig(nestedSubmenuIt->second, reinterpret_cast<NSStatusItem*>(target));
+                        HMENU nestedSubmenu = createMenuFromConfig(nestedSubmenuIt->second, resources);
                         if (nestedSubmenu) {
                             electrobun::modifyMenuUtf8(
                                 popupMenu,
@@ -7025,11 +7134,12 @@ HMENU createApplicationMenuFromConfig(const SimpleJsonValue& menuConfig, StatusI
                 menuBar, MF_POPUP, (UINT_PTR)popupMenu, label);
         } else {
             // Top-level item without submenu
-            UINT menuId = g_nextMenuId++;
+            UINT menuId = resources->commands.allocate();
+            if (!menuId) { ::log("Menu exceeds the 16-bit command limit; skipping item"); continue; }
             std::string action = getString("action");
             
             if (!action.empty()) {
-                g_menuItemActions[menuId] = action;
+                resources->commands.set(menuId, action);
             }
             
             UINT flags = MF_STRING;
@@ -7261,6 +7371,32 @@ static bool webview2KitchenTestsEnabled() {
         electrobun::getEnvironmentVariableWide(L"ELECTROBUN_KITCHEN_WEBVIEW2_TEST") == L"1";
 }
 
+// Private regression seam: inspect real CEF lifecycle state on its UI thread.
+extern "C" ELECTROBUN_EXPORT bool cefTestGetState(uint32_t webviewId, char* output, uint32_t capacity) {
+    if (!output || capacity == 0) return false;
+    output[0] = '\0';
+    return MainThreadDispatcher::dispatch_sync([webviewId, output, capacity]() -> bool {
+        if (g_electrobunChannel != "dev" &&
+            electrobun::getEnvironmentVariableWide(L"ELECTROBUN_KITCHEN_CEF_TEST") != L"1") return false;
+        std::shared_ptr<CEFView> view;
+        {
+            std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
+            const auto found = g_retainedAbstractViews.find(webviewId);
+            if (found != g_retainedAbstractViews.end()) view = std::dynamic_pointer_cast<CEFView>(found->second);
+        }
+        CefRefPtr<CefBrowser> browser = view ? view->getBrowser() : nullptr;
+        std::ostringstream json;
+        json << "{\"browsers\":" << g_browser_count
+             << ",\"pending\":" << g_pendingCefBrowserCreations.load()
+             << ",\"ready\":" << (browser ? "true" : "false")
+             << ",\"hwnd\":" << (browser ? reinterpret_cast<uintptr_t>(browser->GetHost()->GetWindowHandle()) : 0) << "}";
+        const std::string result = json.str();
+        if (result.size() >= capacity) return false;
+        memcpy(output, result.c_str(), result.size() + 1);
+        return true;
+    });
+}
+
 extern "C" ELECTROBUN_EXPORT bool webview2TestHoldNextController() {
     return MainThreadDispatcher::dispatch_sync([]() -> bool {
         if (!webview2KitchenTestsEnabled() || g_webview2TestHoldNextController ||
@@ -7411,6 +7547,49 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
     });
 }
 
+static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions() {
+            auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
+            options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost --disable-web-security");
+
+            // Get the interface that supports custom scheme registration
+            Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions4> options4;
+            if (SUCCEEDED(options.As(&options4))) {
+                // ::log("Setting up views:// custom scheme registration");
+
+                // Set allowed origins for the custom scheme
+                const WCHAR* allowedOrigins[1] = {L"*"};
+
+                // Register both schemes globally; access is enforced per webview.
+                auto viewsSchemeRegistration = Microsoft::WRL::Make<CoreWebView2CustomSchemeRegistration>(L"views");
+                viewsSchemeRegistration->put_TreatAsSecure(TRUE);
+                viewsSchemeRegistration->put_HasAuthorityComponent(TRUE); // This allows views://host/path format
+                viewsSchemeRegistration->SetAllowedOrigins(1, allowedOrigins);
+                auto appDataSchemeRegistration = Microsoft::WRL::Make<CoreWebView2CustomSchemeRegistration>(L"appdata");
+                appDataSchemeRegistration->put_TreatAsSecure(TRUE);
+                appDataSchemeRegistration->put_HasAuthorityComponent(TRUE);
+                appDataSchemeRegistration->SetAllowedOrigins(1, allowedOrigins);
+
+                // Set the custom scheme registrations
+                ICoreWebView2CustomSchemeRegistration* registrations[2] = {
+                    viewsSchemeRegistration.Get(), appDataSchemeRegistration.Get()
+                };
+
+                HRESULT schemeResult = options4->SetCustomSchemeRegistrations(2, registrations);
+
+                if (SUCCEEDED(schemeResult)) {
+                    // ::log("views:// custom scheme registration set successfully");
+                } else {
+                    char errorMsg[256];
+                    sprintf_s(errorMsg, "Failed to set views:// custom scheme registration: 0x%lx", schemeResult);
+                    ::log(errorMsg);
+                }
+            } else {
+                ::log("ERROR: Failed to get ICoreWebView2EnvironmentOptions4 interface for custom scheme registration");
+            }
+
+    return options;
+}
+
 // Internal factory method for creating WebView2 instances
 static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                  HWND hwnd,
@@ -7454,6 +7633,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
     std::string partitionStr = partitionIdentifier ? std::string(partitionIdentifier) : "";
 
     auto view = std::make_shared<WebView2View>(webviewId, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler, sandbox);
+    view->partitionIdentifier = partitionStr;
     view->hwnd = hwnd;
     view->parentWindow = hwnd;
     view->fullSize = autoResize;
@@ -7782,7 +7962,32 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 }
                             }
 
-                            // Add Ctrl+Click detection and navigation rules handler
+                            // Only a real browser popup request may open another view.
+                            // A host navigation can occur while Ctrl is still held and
+                            // must never be mistaken for the original link click.
+                            webview->add_NewWindowRequested(
+                                Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+                                    [capturedWebviewId, capturedHandler](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                                        args->put_Handled(TRUE);
+                                        if (!capturedHandler) return S_OK;
+                                        LPWSTR uri = nullptr;
+                                        if (FAILED(args->get_Uri(&uri))) return S_OK;
+                                        BOOL userInitiated = FALSE;
+                                        args->get_IsUserInitiated(&userInitiated);
+                                        winrt::Windows::Data::Json::JsonObject event;
+                                        using winrt::Windows::Data::Json::JsonValue;
+                                        event.SetNamedValue(L"url", JsonValue::CreateStringValue(uri ? uri : L""));
+                                        CoTaskMemFree(uri);
+                                        event.SetNamedValue(L"isCmdClick", JsonValue::CreateBooleanValue(
+                                            userInitiated && (GetKeyState(VK_CONTROL) & 0x8000) != 0));
+                                        event.SetNamedValue(L"modifierFlags", JsonValue::CreateNumberValue(0));
+                                        event.SetNamedValue(L"userGesture", JsonValue::CreateBooleanValue(userInitiated != FALSE));
+                                        const auto json = winrt::to_string(event.Stringify());
+                                        capturedHandler(capturedWebviewId, _strdup("new-window-open"), _strdup(json.c_str()));
+                                        return S_OK;
+                                    }).Get(), nullptr);
+
+                            // Ordinary navigation only applies navigation policy.
                             webview->add_NavigationStarting(
                                 Callback<ICoreWebView2NavigationStartingEventHandler>(
                                     [capturedWebviewId, capturedHandler, latestNavigationId](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
@@ -7791,7 +7996,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         if (SUCCEEDED(args->get_NavigationId(&navigationId))) {
                                             *latestNavigationId = navigationId;
                                         }
-                                        // Get URL first - needed for both ctrl+click and navigation rules
+                                        // Read the target URL for navigation rules
                                         wchar_t* uriWStr = nullptr;
                                         args->get_Uri(&uriWStr);
                                         std::string uri;
@@ -7800,43 +8005,6 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                 ::log("[WebView2] Navigation URI is not valid UTF-16");
                                             }
                                             CoTaskMemFree(uriWStr);
-                                        }
-
-                                        // Check if Ctrl key is held
-                                        SHORT ctrlState = GetKeyState(VK_CONTROL);
-                                        bool isCtrlHeld = (ctrlState & 0x8000) != 0;
-
-                                        // Handle Ctrl+click for new window
-                                        if (isCtrlHeld && capturedHandler) {
-                                            printf("[WebView2 NavigationStarting] Ctrl+click detected, url=%s\n", uri.c_str());
-
-                                            // Debounce: ignore ctrl+click navigations within 500ms
-                                            auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                std::chrono::system_clock::now().time_since_epoch()).count() / 1000.0;
-
-                                            if (now - WebView2View::lastCtrlClickTime >= 0.5) {
-                                                WebView2View::lastCtrlClickTime = now;
-
-                                                // Escape URL for JSON
-                                                std::string escapedUrl;
-                                                for (char c : uri) {
-                                                    switch (c) {
-                                                        case '"': escapedUrl += "\\\""; break;
-                                                        case '\\': escapedUrl += "\\\\"; break;
-                                                        default: escapedUrl += c; break;
-                                                    }
-                                                }
-
-                                                std::string eventData = "{\"url\":\"" + escapedUrl +
-                                                                       "\",\"isCmdClick\":true,\"modifierFlags\":0}";
-                                                printf("[WebView2 NavigationStarting] Firing new-window-open: %s\n", eventData.c_str());
-                                                capturedHandler(capturedWebviewId, _strdup("new-window-open"), _strdup(eventData.c_str()));
-
-                                                args->put_Cancel(TRUE);
-                                                return S_OK;
-                                            } else {
-                                                printf("[WebView2 NavigationStarting] Debounced\n");
-                                            }
                                         }
 
                                         // Check navigation rules synchronously from native-stored rules
@@ -8229,12 +8397,30 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             ctrl->put_IsVisible(view->pendingStartTransparent ? FALSE : TRUE);
                             view->setCreationComplete(true);
 
+                            // Remember keyboard focus independently of mouse
+                            // hover, so activation returns to the same sibling.
+                            // A weak owner avoids a controller/event-handler cycle.
+                            EventRegistrationToken focusToken{};
+                            ctrl->add_GotFocus(Callback<ICoreWebView2FocusChangedEventHandler>(
+                                [weakView = std::weak_ptr<WebView2View>(view), container](ICoreWebView2Controller*, IUnknown*) -> HRESULT {
+                                    const auto focusedView = weakView.lock();
+                                    if (focusedView && isCurrentWebView2Container(focusedView.get(), container)) {
+                                        container->RememberFocusedView(focusedView.get());
+                                    }
+                                    return S_OK;
+                                }).Get(), &focusToken);
+
                             // Register in global AbstractView map for navigation rules
                             trackAbstractView(view.get());
 
                             // Store WebView2View in global map for JavaScript execution
                             HWND containerHwnd = container->GetHwnd();
                             g_webview2Views[containerHwnd] = view.get();
+
+                            // The user may have activated the host before this
+                            // asynchronous controller existed. Never steal from
+                            // another window or an already-focused sibling.
+                            container->RestoreFocusIfNeeded();
 
 
                             return S_OK;
@@ -8258,44 +8444,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
         
         // Create WebView2 environment with custom scheme support
         try {
-            auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-            options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost --disable-web-security");
-
-            // Get the interface that supports custom scheme registration
-            Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions4> options4;
-            if (SUCCEEDED(options.As(&options4))) {
-                // ::log("Setting up views:// custom scheme registration");
-
-                // Set allowed origins for the custom scheme
-                const WCHAR* allowedOrigins[1] = {L"*"};
-
-                // Register both schemes globally; access is enforced per webview.
-                auto viewsSchemeRegistration = Microsoft::WRL::Make<CoreWebView2CustomSchemeRegistration>(L"views");
-                viewsSchemeRegistration->put_TreatAsSecure(TRUE);
-                viewsSchemeRegistration->put_HasAuthorityComponent(TRUE); // This allows views://host/path format
-                viewsSchemeRegistration->SetAllowedOrigins(1, allowedOrigins);
-                auto appDataSchemeRegistration = Microsoft::WRL::Make<CoreWebView2CustomSchemeRegistration>(L"appdata");
-                appDataSchemeRegistration->put_TreatAsSecure(TRUE);
-                appDataSchemeRegistration->put_HasAuthorityComponent(TRUE);
-                appDataSchemeRegistration->SetAllowedOrigins(1, allowedOrigins);
-
-                // Set the custom scheme registrations
-                ICoreWebView2CustomSchemeRegistration* registrations[2] = {
-                    viewsSchemeRegistration.Get(), appDataSchemeRegistration.Get()
-                };
-
-                HRESULT schemeResult = options4->SetCustomSchemeRegistrations(2, registrations);
-
-                if (SUCCEEDED(schemeResult)) {
-                    // ::log("views:// custom scheme registration set successfully");
-                } else {
-                    char errorMsg[256];
-                    sprintf_s(errorMsg, "Failed to set views:// custom scheme registration: 0x%lx", schemeResult);
-                    ::log(errorMsg);
-                }
-            } else {
-                ::log("ERROR: Failed to get ICoreWebView2EnvironmentOptions4 interface for custom scheme registration");
-            }
+            auto options = createWebView2EnvironmentOptions();
 
             // Create user data folder path based on partition
             // Build path with identifier/channel structure (consistent with CLI and updater)
@@ -8672,7 +8821,6 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
 
             if (readyView->pendingStartTransparent) {
                 readyView->setTransparent(true);
-                readyView->pendingStartTransparent = false;
             }
             if (readyView->pendingStartPassthrough) {
                 readyView->setPassthrough(true);
@@ -8730,10 +8878,7 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
                 if (!readyView ||
                     readyView->getClient().get() != clientPtr ||
                     g_eventLoopStopping.load()) {
-                    CefRefPtr<CefBrowserHost> host = browser->GetHost();
-                    if (host) {
-                        host->CloseBrowser(true);
-                    }
+                    closeCreatedCEFBrowser(browser);
                     return;
                 }
 
@@ -13209,7 +13354,8 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
             // We use WS_CAPTION | WS_THICKFRAME so the system treats it as a
             // standard framed window (giving us shadow and border resizing),
             // then remove the caption bar area in WM_NCCALCSIZE.
-            windowStyle = WS_CAPTION | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+            windowStyle = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+                | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
             data->chromeStyle = ChromeStyle::HiddenInset;
         }
         // else: default titleBarStyle = WS_OVERLAPPEDWINDOW (standard window)
@@ -14642,18 +14788,9 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
             
         case WM_COMMAND:
-        // Handle menu item clicks
-        {
-            auto it = g_trayItems.find(hwnd);
-            if (it != g_trayItems.end()) {
-                NSStatusItem* trayItem = it->second;
-                UINT menuItemId = LOWORD(wParam);
-                
-                // Use your existing function to handle the menu selection
-                handleMenuItemSelection(menuItemId, trayItem);
-            }
+            // Popup selections are returned synchronously with their menu
+            // generation. Never reinterpret a queued ID against a replacement.
             return 0;
-        }
             
         default:
             // Check if this is our tray message
@@ -14670,7 +14807,7 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         case WM_RBUTTONUP:
                             // Right click - show context menu if it exists, otherwise call handler
                             if (trayItem->contextMenu) {
-                                
+                                const auto resources = trayItem->menuResources;
                                 
                                 POINT pt;
                                 GetCursorPos(&pt);
@@ -14679,9 +14816,9 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 SetForegroundWindow(hwnd);
                                 
                                 // Show the menu
-                                BOOL menuResult = TrackPopupMenu(
-                                    trayItem->contextMenu, 
-                                    TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                                UINT menuResult = TrackPopupMenu(
+                                    resources->menu,
+                                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
                                     pt.x, pt.y, 
                                     0, 
                                     hwnd, 
@@ -14691,18 +14828,18 @@ LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 // This message helps ensure the menu closes properly
                                 PostMessage(hwnd, WM_NULL, 0, 0);
                                 
-                                if (!menuResult) {
-                                    ::log("TrackPopupMenu failed");
-                                }
+                                if (menuResult) handleMenuItemSelection(menuResult, resources);
                             } else {
                                 // No menu exists yet, call handler (this will trigger menu creation)
                                 
                                 
                                 if (trayItem->handler) {
                                     // Use a separate thread or async call to prevent blocking
-                                    std::thread([trayItem]() {
+                                    const auto handler = trayItem->handler;
+                                    const auto trayId = trayItem->trayId;
+                                    std::thread([handler, trayId]() {
                                         try {
-                                            trayItem->handler(trayItem->trayId, "");
+                                            handler(trayId, "");
                                         } catch (...) {
                                             ::log("Exception in tray handler");
                                         }
@@ -14924,14 +15061,14 @@ ELECTROBUN_EXPORT void setTrayMenuFromJSON(NSStatusItem *statusItem, const char 
                 return;
             }
             
-            // Clean up existing menu
-            if (statusItem->contextMenu) {
-                DestroyMenu(statusItem->contextMenu);
-                statusItem->contextMenu = NULL;
+            auto resources = std::make_shared<NativeMenuResources>();
+            resources->handler = statusItem->handler;
+            resources->ownerId = statusItem->trayId;
+            HMENU replacement = createMenuFromConfig(menuConfig, resources);
+            if (replacement) {
+                statusItem->contextMenu = replacement;
+                statusItem->menuResources = std::move(resources);
             }
-            
-            // Create new menu from JSON config
-            statusItem->contextMenu = createMenuFromConfig(menuConfig, statusItem);
             
             if (statusItem->contextMenu) {
             } else {
@@ -14963,6 +15100,7 @@ void handleTrayIconMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
         case WM_RBUTTONUP:
         case WM_CONTEXTMENU:
             if (statusItem && statusItem->contextMenu) {
+                const auto resources = statusItem->menuResources;
                 POINT pt;
                 GetCursorPos(&pt);
                 
@@ -14970,14 +15108,14 @@ void handleTrayIconMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
                 SetForegroundWindow(hwnd);
                 
                 UINT cmd = TrackPopupMenu(
-                    statusItem->contextMenu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    resources->menu,
+                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                     pt.x, pt.y,
                     0, hwnd, NULL
                 );
                 
                 if (cmd != 0) {
-                    handleMenuItemSelection(cmd, statusItem);
+                    handleMenuItemSelection(cmd, resources);
                 }
                 
                 // Required cleanup
@@ -15033,20 +15171,28 @@ ELECTROBUN_EXPORT void setApplicationMenu(const char *jsonString, ZigStatusItemH
                 return;
             }
             
-            // Create target for handling menu actions
-            g_appMenuTarget = std::make_unique<StatusItemTarget>();
-            g_appMenuTarget->zigHandler = zigTrayItemHandler;
-            g_appMenuTarget->trayId = 0;
-            
-            // Clean up existing application menu and accelerators
-            if (g_applicationMenu) {
-                DestroyMenu(g_applicationMenu);
-                g_applicationMenu = NULL;
-            }
+            const auto previous = g_applicationMenuResources;
+            auto resources = std::make_shared<NativeMenuResources>();
+            resources->handler = zigTrayItemHandler;
             clearMenuAccelerators();
 
-            // Create new application menu from JSON config
-            g_applicationMenu = createApplicationMenuFromConfig(menuConfig, g_appMenuTarget.get());
+            HMENU replacement = createApplicationMenuFromConfig(menuConfig, resources);
+            if (!replacement) return;
+            g_applicationMenu = replacement;
+            g_applicationMenuResources = resources;
+            // Every window sharing the previous bar must detach it before its
+            // resource owner can release the handle and command registry.
+            if (previous) {
+                std::pair<HMENU, HMENU> menus{previous->menu, replacement};
+                EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM value) -> BOOL {
+                    const auto& pair = *reinterpret_cast<std::pair<HMENU, HMENU>*>(value);
+                    if (GetMenu(window) == pair.first) {
+                        SetMenu(window, pair.second);
+                        DrawMenuBar(window);
+                    }
+                    return TRUE;
+                }, reinterpret_cast<LPARAM>(&menus));
+            }
 
             // Rebuild the accelerator table after menu creation
             rebuildAcceleratorTable();
@@ -15103,11 +15249,10 @@ ELECTROBUN_EXPORT void showContextMenu(const char *jsonString, ZigStatusItemHand
         try {
             SimpleJsonValue menuConfig = parseJson(std::string(jsonString));
 
-            std::unique_ptr<NSStatusItem> target = std::make_unique<NSStatusItem>();
-            target->handler = contextMenuHandler;
-            target->trayId = 0;
+            auto resources = std::make_shared<NativeMenuResources>();
+            resources->handler = contextMenuHandler;
 
-            HMENU menu = createMenuFromConfig(menuConfig, target.get());
+            HMENU menu = createMenuFromConfig(menuConfig, resources);
             if (!menu) {
                 ::log("ERROR: Failed to create context menu");
                 return;
@@ -15129,21 +15274,20 @@ ELECTROBUN_EXPORT void showContextMenu(const char *jsonString, ZigStatusItemHand
             // Show the context menu
             UINT cmd = TrackPopupMenu(
                 menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                 pt.x, pt.y,
                 0, hwnd, NULL
             );
             
             // Handle menu selection
             if (cmd != 0) {
-                handleMenuItemSelection(cmd, target.get());
+                handleMenuItemSelection(cmd, resources);
             }
             
             // Required for proper cleanup
             PostMessage(hwnd, WM_NULL, 0, 0);
             
-            // Cleanup menu
-            DestroyMenu(menu);
+            // The local resource owner releases the menu and every command.
             
         } catch (const std::exception& e) {
             ::log("ERROR: Exception in showContextMenu: " + std::string(e.what()));
@@ -16061,417 +16205,256 @@ extern "C" ELECTROBUN_EXPORT uint64_t getMouseButtons() {
  * =============================================================================
  */
 
-// Helper to find a WebView2View by webview ID
-static WebView2View* findWebView2ById(uint32_t webviewId) {
-    for (auto& pair : g_webview2Views) {
-        WebView2View* view = static_cast<WebView2View*>(pair.second);
-        if (view && view->webviewId == webviewId) {
-            return view;
-        }
-    }
-    return nullptr;
+/*
+ * Session operations run on the WebView2 UI thread. A session without a live
+ * view uses a temporary, invisible controller on the same persistent profile;
+ * it never guesses another partition or deletes locked profile directories.
+ */
+using WebView2SessionOperation = std::function<void(ICoreWebView2*, const electrobun::WebView2SessionResult&)>;
+
+static void invokeWebView2SessionOperation(ICoreWebView2* view,
+    const electrobun::WebView2SessionResult& completion, const WebView2SessionOperation& operation) {
+    if (completion->cancelled) { completion->finish(E_ABORT); return; }
+    try { operation(view, completion); }
+    catch (const winrt::hresult_error& error) { completion->finish(error.code()); }
+    catch (...) { completion->finish(E_FAIL); }
 }
 
-// Get cookies for a webview (WebView2)
-// Note: WebView2 requires a live webview to access cookies. Pass webviewId of an existing webview.
-// filterJson: {"url": "https://example.com"} or {} for all
-extern "C" ELECTROBUN_EXPORT const char* sessionGetCookies(const char* partitionIdentifier, const char* filterJson) {
-    // For WebView2, we need a webview to access cookies
-    // We'll try to find any webview with the matching partition
-    // For now, return empty array - full implementation requires webview access
-
-    std::string result = "[]";
-
-    // Parse filter to get URL
-    std::string filterStr = filterJson ? filterJson : "{}";
-    std::string filterUrl;
-
-    // Simple JSON parsing for url field
-    size_t urlPos = filterStr.find("\"url\"");
-    if (urlPos != std::string::npos) {
-        size_t colonPos = filterStr.find(':', urlPos);
-        size_t quoteStart = filterStr.find('"', colonPos);
-        size_t quoteEnd = filterStr.find('"', quoteStart + 1);
-        if (quoteStart != std::string::npos && quoteEnd != std::string::npos) {
-            filterUrl = filterStr.substr(quoteStart + 1, quoteEnd - quoteStart - 1);
-        }
-    }
-
-    // Find a WebView2 instance (ideally matching partition)
-    WebView2View* view = nullptr;
-    for (auto& pair : g_webview2Views) {
-        if (pair.second) {
-            view = static_cast<WebView2View*>(pair.second);
-            break; // Use first available view
-        }
-    }
-
-    if (!view || !view->getWebView()) {
-        return _strdup("[]");
-    }
-
-    // Get cookie manager
-    ComPtr<ICoreWebView2_2> webview2;
-    if (FAILED(view->getWebView()->QueryInterface(IID_PPV_ARGS(&webview2)))) {
-        return _strdup("[]");
-    }
-
-    ComPtr<ICoreWebView2CookieManager> cookieManager;
-    if (FAILED(webview2->get_CookieManager(&cookieManager)) || !cookieManager) {
-        return _strdup("[]");
-    }
-
-    std::wstring wFilterUrl;
-    if (!filterUrl.empty() &&
-        !electrobun::utf8ToWide(filterUrl, wFilterUrl)) {
-        return _strdup("[]");
-    }
-
-    // Get cookies synchronously using event
-    std::string cookiesJson = "[]";
-    HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
-
-    LPCWSTR uri = filterUrl.empty() ? nullptr : wFilterUrl.c_str();
-
-    cookieManager->GetCookies(uri,
-        Callback<ICoreWebView2GetCookiesCompletedHandler>(
-            [&cookiesJson, event](HRESULT result, ICoreWebView2CookieList* cookieList) -> HRESULT {
-                if (SUCCEEDED(result) && cookieList) {
-                    UINT count;
-                    cookieList->get_Count(&count);
-
-                    std::ostringstream json;
-                    json << "[";
-                    for (UINT i = 0; i < count; i++) {
-                        ComPtr<ICoreWebView2Cookie> cookie;
-                        if (SUCCEEDED(cookieList->GetValueAtIndex(i, &cookie))) {
-                            LPWSTR name, value, domain, path;
-                            BOOL secure, httpOnly;
-                            double expires;
-
-                            cookie->get_Name(&name);
-                            cookie->get_Value(&value);
-                            cookie->get_Domain(&domain);
-                            cookie->get_Path(&path);
-                            cookie->get_IsSecure(&secure);
-                            cookie->get_IsHttpOnly(&httpOnly);
-                            cookie->get_Expires(&expires);
-
-                            // Convert to UTF-8
-                            auto toUtf8 = [](LPWSTR wstr) -> std::string {
-                                if (!wstr) return "";
-                                std::string str;
-                                electrobun::wideToUtf8(wstr, str);
-                                return str;
-                            };
-
-                            if (i > 0) json << ",";
-                            json << "{";
-                            json << "\"name\":\"" << toUtf8(name) << "\",";
-                            json << "\"value\":\"" << toUtf8(value) << "\",";
-                            json << "\"domain\":\"" << toUtf8(domain) << "\",";
-                            json << "\"path\":\"" << toUtf8(path) << "\",";
-                            json << "\"secure\":" << (secure ? "true" : "false") << ",";
-                            json << "\"httpOnly\":" << (httpOnly ? "true" : "false");
-                            if (expires > 0) {
-                                json << ",\"expirationDate\":" << expires;
-                            }
-                            json << "}";
-
-                            CoTaskMemFree(name);
-                            CoTaskMemFree(value);
-                            CoTaskMemFree(domain);
-                            CoTaskMemFree(path);
-                        }
-                    }
-                    json << "]";
-                    cookiesJson = json.str();
-                }
-                SetEvent(event);
-                return S_OK;
-            }).Get());
-
-    WaitForSingleObject(event, 5000);
-    CloseHandle(event);
-
-    return _strdup(cookiesJson.c_str());
-}
-
-// Set a cookie (WebView2)
-extern "C" ELECTROBUN_EXPORT bool sessionSetCookie(const char* partitionIdentifier, const char* cookieJson) {
-    if (!cookieJson) return false;
-
-    // Find a WebView2 instance
-    WebView2View* view = nullptr;
-    for (auto& pair : g_webview2Views) {
-        if (pair.second) {
-            view = static_cast<WebView2View*>(pair.second);
-            break;
-        }
-    }
-
-    if (!view || !view->getWebView()) {
-        return false;
-    }
-
-    // Get cookie manager
-    ComPtr<ICoreWebView2_2> webview2;
-    if (FAILED(view->getWebView()->QueryInterface(IID_PPV_ARGS(&webview2)))) {
-        return false;
-    }
-
-    ComPtr<ICoreWebView2CookieManager> cookieManager;
-    if (FAILED(webview2->get_CookieManager(&cookieManager)) || !cookieManager) {
-        return false;
-    }
-
-    // Parse JSON
-    std::string jsonStr = cookieJson;
-    auto extractString = [&jsonStr](const std::string& key) -> std::string {
-        std::string searchKey = "\"" + key + "\"";
-        size_t pos = jsonStr.find(searchKey);
-        if (pos == std::string::npos) return "";
-        size_t colonPos = jsonStr.find(':', pos);
-        size_t quoteStart = jsonStr.find('"', colonPos);
-        size_t quoteEnd = jsonStr.find('"', quoteStart + 1);
-        if (quoteStart != std::string::npos && quoteEnd != std::string::npos) {
-            return jsonStr.substr(quoteStart + 1, quoteEnd - quoteStart - 1);
-        }
-        return "";
-    };
-
-    auto extractBool = [&jsonStr](const std::string& key) -> bool {
-        std::string searchKey = "\"" + key + "\"";
-        size_t pos = jsonStr.find(searchKey);
-        if (pos == std::string::npos) return false;
-        return jsonStr.find("true", pos) < jsonStr.find(',', pos);
-    };
-
-    auto extractDouble = [&jsonStr](const std::string& key) -> double {
-        std::string searchKey = "\"" + key + "\"";
-        size_t pos = jsonStr.find(searchKey);
-        if (pos == std::string::npos) return 0;
-        size_t colonPos = jsonStr.find(':', pos);
-        size_t numStart = colonPos + 1;
-        while (numStart < jsonStr.size() && (jsonStr[numStart] == ' ' || jsonStr[numStart] == '\t')) numStart++;
-        return std::stod(jsonStr.substr(numStart));
-    };
-
-    std::string name = extractString("name");
-    std::string value = extractString("value");
-    std::string domain = extractString("domain");
-    std::string path = extractString("path");
-    std::string url = extractString("url");
-    bool secure = extractBool("secure");
-    bool httpOnly = extractBool("httpOnly");
-    double expirationDate = extractDouble("expirationDate");
-
-    if (name.empty() || (domain.empty() && url.empty())) {
-        return false;
-    }
-
-    // Derive domain from URL if not provided
-    if (domain.empty() && !url.empty()) {
-        size_t start = url.find("://");
-        if (start != std::string::npos) {
-            start += 3;
-            size_t end = url.find('/', start);
-            domain = url.substr(start, end - start);
-        }
-    }
-
-    if (path.empty()) path = "/";
-
-    std::wstring wideName;
-    std::wstring wideValue;
-    std::wstring wideDomain;
-    std::wstring widePath;
-    if (!electrobun::utf8ToWide(name, wideName) ||
-        !electrobun::utf8ToWide(value, wideValue) ||
-        !electrobun::utf8ToWide(domain, wideDomain) ||
-        !electrobun::utf8ToWide(path, widePath)) {
-        return false;
-    }
-
-    ComPtr<ICoreWebView2Cookie> cookie;
-    if (FAILED(cookieManager->CreateCookie(
-            wideName.c_str(),
-            wideValue.c_str(),
-            wideDomain.c_str(),
-            widePath.c_str(),
-            &cookie))) {
-        return false;
-    }
-
-    cookie->put_IsSecure(secure);
-    cookie->put_IsHttpOnly(httpOnly);
-    if (expirationDate > 0) {
-        cookie->put_Expires(expirationDate);
-    }
-
-    bool success = false;
-    HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
-
-    cookieManager->AddOrUpdateCookie(cookie.Get());
-    success = true; // AddOrUpdateCookie doesn't have a callback
-
-    return success;
-}
-
-// Remove a specific cookie (WebView2)
-extern "C" ELECTROBUN_EXPORT bool sessionRemoveCookie(const char* partitionIdentifier, const char* urlStr, const char* cookieName) {
-    if (!urlStr || !cookieName) return false;
-
-    // Find a WebView2 instance
-    WebView2View* view = nullptr;
-    for (auto& pair : g_webview2Views) {
-        if (pair.second) {
-            view = static_cast<WebView2View*>(pair.second);
-            break;
-        }
-    }
-
-    if (!view || !view->getWebView()) {
-        return false;
-    }
-
-    // Get cookie manager
-    ComPtr<ICoreWebView2_2> webview2;
-    if (FAILED(view->getWebView()->QueryInterface(IID_PPV_ARGS(&webview2)))) {
-        return false;
-    }
-
-    ComPtr<ICoreWebView2CookieManager> cookieManager;
-    if (FAILED(webview2->get_CookieManager(&cookieManager)) || !cookieManager) {
-        return false;
-    }
-
-    std::wstring wUrl;
-    std::wstring wName;
-    if (!electrobun::utf8ToWide(urlStr, wUrl) ||
-        !electrobun::utf8ToWide(cookieName, wName)) {
-        return false;
-    }
-
-    // Get cookies matching URL, then delete the one with matching name
-    bool found = false;
-    HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
-
-    cookieManager->GetCookies(wUrl.c_str(),
-        Callback<ICoreWebView2GetCookiesCompletedHandler>(
-            [&found, &wName, &cookieManager, event](HRESULT result, ICoreWebView2CookieList* cookieList) -> HRESULT {
-                if (SUCCEEDED(result) && cookieList) {
-                    UINT count;
-                    cookieList->get_Count(&count);
-
-                    for (UINT i = 0; i < count; i++) {
-                        ComPtr<ICoreWebView2Cookie> cookie;
-                        if (SUCCEEDED(cookieList->GetValueAtIndex(i, &cookie))) {
-                            LPWSTR cookieName;
-                            cookie->get_Name(&cookieName);
-                            if (wcscmp(cookieName, wName.c_str()) == 0) {
-                                cookieManager->DeleteCookie(cookie.Get());
-                                found = true;
-                            }
-                            CoTaskMemFree(cookieName);
-                        }
-                    }
-                }
-                SetEvent(event);
-                return S_OK;
-            }).Get());
-
-    WaitForSingleObject(event, 5000);
-    CloseHandle(event);
-
-    return found;
-}
-
-// Clear all cookies (WebView2)
-extern "C" ELECTROBUN_EXPORT void sessionClearCookies(const char* partitionIdentifier) {
-    // Find a WebView2 instance
-    WebView2View* view = nullptr;
-    for (auto& pair : g_webview2Views) {
-        if (pair.second) {
-            view = static_cast<WebView2View*>(pair.second);
-            break;
-        }
-    }
-
-    if (!view || !view->getWebView()) {
+static void startWebView2SessionOperation(const std::string& partition,
+    const electrobun::WebView2SessionResult& completion, const WebView2SessionOperation& operation) {
+    if (!MainThreadDispatcher::is_main_thread() || completion->cancelled) {
+        completion->finish(E_ABORT);
         return;
     }
-
-    // Get cookie manager
-    ComPtr<ICoreWebView2_2> webview2;
-    if (FAILED(view->getWebView()->QueryInterface(IID_PPV_ARGS(&webview2)))) {
-        return;
-    }
-
-    ComPtr<ICoreWebView2CookieManager> cookieManager;
-    if (FAILED(webview2->get_CookieManager(&cookieManager)) || !cookieManager) {
-        return;
-    }
-
-    // DeleteAllCookies deletes all cookies
-    cookieManager->DeleteAllCookies();
-}
-
-// Clear storage data (WebView2) - uses Profile API
-extern "C" ELECTROBUN_EXPORT void sessionClearStorageData(const char* partitionIdentifier, const char* storageTypesJson) {
-    // Find a WebView2 instance
-    WebView2View* view = nullptr;
-    for (auto& pair : g_webview2Views) {
-        if (pair.second) {
-            view = static_cast<WebView2View*>(pair.second);
-            break;
-        }
-    }
-
-    if (!view || !view->getWebView()) {
-        return;
-    }
-
-    // Try to get Profile interface for clearing browsing data
-    ComPtr<ICoreWebView2_13> webview13;
-    if (SUCCEEDED(view->getWebView()->QueryInterface(IID_PPV_ARGS(&webview13)))) {
-        ComPtr<ICoreWebView2Profile> profile;
-        if (SUCCEEDED(webview13->get_Profile(&profile))) {
-            ComPtr<ICoreWebView2Profile2> profile2;
-            if (SUCCEEDED(profile->QueryInterface(IID_PPV_ARGS(&profile2)))) {
-                // Determine what to clear
-                COREWEBVIEW2_BROWSING_DATA_KINDS dataKinds = COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE;
-
-                if (storageTypesJson && strlen(storageTypesJson) > 2) {
-                    dataKinds = (COREWEBVIEW2_BROWSING_DATA_KINDS)0;
-                    std::string types = storageTypesJson;
-
-                    if (types.find("cookies") != std::string::npos) {
-                        dataKinds = (COREWEBVIEW2_BROWSING_DATA_KINDS)(dataKinds | COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES);
-                    }
-                    if (types.find("cache") != std::string::npos) {
-                        dataKinds = (COREWEBVIEW2_BROWSING_DATA_KINDS)(dataKinds | COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE);
-                    }
-                    if (types.find("localStorage") != std::string::npos ||
-                        types.find("sessionStorage") != std::string::npos ||
-                        types.find("indexedDB") != std::string::npos) {
-                        dataKinds = (COREWEBVIEW2_BROWSING_DATA_KINDS)(dataKinds | COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE);
-                    }
-                }
-
-                HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
-                profile2->ClearBrowsingData(dataKinds,
-                    Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>(
-                        [event](HRESULT result) -> HRESULT {
-                            SetEvent(event);
-                            return S_OK;
-                        }).Get());
-                WaitForSingleObject(event, 10000);
-                CloseHandle(event);
+    // Session APIs also work before the application's first webview exists.
+    static thread_local electrobun::WebView2SessionApartment apartment;
+    if (FAILED(apartment.result)) { completion->finish(apartment.result); return; }
+    std::shared_ptr<WebView2View> matchingView;
+    {
+        // g_webview2Views is keyed by the parent container HWND, so sibling
+        // views overwrite one another there. Session lookup needs every view.
+        std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
+        for (const auto& [id, retained] : g_retainedAbstractViews) {
+            (void)id;
+            auto view = std::dynamic_pointer_cast<WebView2View>(retained);
+            if (view && !view->isRemoved() && view->partitionIdentifier == partition && view->getWebView()) {
+                matchingView = std::move(view);
+                break;
             }
         }
     }
+    if (matchingView) {
+        invokeWebView2SessionOperation(matchingView->getWebView().Get(), completion, operation);
+        return;
+    }
+    // Nonpersistent views currently have per-view directories. Without a live
+    // matching view there is no persistent session to open.
+    if (!partition.empty() && partition.rfind("persist:", 0) != 0) {
+        completion->finish(HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+        return;
+    }
+    std::wstring identifier, channel, widePartition;
+    const auto localAppData = electrobun::getEnvironmentVariableWide(L"LOCALAPPDATA");
+    if (localAppData.empty() || !electrobun::utf8ToWide(g_electrobunIdentifier, identifier) ||
+        !electrobun::utf8ToWide(g_electrobunChannel, channel) ||
+        !electrobun::utf8ToWide(partition, widePartition)) {
+        completion->finish(E_INVALIDARG);
+        return;
+    }
+    const auto folder = electrobun::buildWebView2UserDataPath(localAppData, identifier, channel, widePartition, 0);
+    if (!electrobun::canPersistWebView2UserDataPath(folder)) { completion->finish(E_INVALIDARG); return; }
+    const int directoryResult = SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+    if (directoryResult != ERROR_SUCCESS && directoryResult != ERROR_ALREADY_EXISTS && directoryResult != ERROR_FILE_EXISTS) {
+        completion->finish(HRESULT_FROM_WIN32(directoryResult));
+        return;
+    }
+    electrobun::traceWebView2Session("creating offline environment");
+    auto options = createWebView2EnvironmentOptions();
+    const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), options.Get(),
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [completion, operation](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
+                electrobun::traceWebView2Session("offline environment created", result);
+                if (FAILED(result) || !environment || completion->cancelled) {
+                    completion->finish(FAILED(result) ? result : E_ABORT);
+                    return S_OK;
+                }
+                // WebView2 supports HWND_MESSAGE for an always-invisible
+                // controller; no application window is needed or activated.
+                const HRESULT hr = environment->CreateCoreWebView2Controller(HWND_MESSAGE,
+                    Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                        [completion, operation](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                            electrobun::traceWebView2Session("offline controller created", result);
+                            if (FAILED(result) || !controller) {
+                                completion->finish(FAILED(result) ? result : E_FAIL);
+                                return S_OK;
+                            }
+                            completion->temporaryController = controller;
+                            controller->put_IsVisible(FALSE);
+                            ComPtr<ICoreWebView2> view;
+                            const HRESULT hr = controller->get_CoreWebView2(&view);
+                            if (FAILED(hr) || !view) completion->finish(FAILED(hr) ? hr : E_FAIL);
+                            else invokeWebView2SessionOperation(view.Get(), completion, operation);
+                            return S_OK;
+                        }).Get());
+                if (FAILED(hr)) completion->finish(hr);
+                return S_OK;
+            }).Get());
+    if (FAILED(hr)) completion->finish(hr);
 }
+
+static bool waitForWebView2Session(const electrobun::WebView2SessionResult& completion) {
+    constexpr DWORD timeout = 10000;
+    if (!MainThreadDispatcher::is_main_thread()) {
+        if (WaitForSingleObject(completion->event, timeout) == WAIT_OBJECT_0) return true;
+    } else {
+        const ULONGLONG deadline = GetTickCount64() + timeout;
+        for (;;) {
+            const auto now = GetTickCount64();
+            if (now >= deadline) break;
+            const DWORD result = MsgWaitForMultipleObjects(1, &completion->event, FALSE,
+                static_cast<DWORD>(deadline - now), QS_ALLINPUT);
+            if (result == WAIT_OBJECT_0) return true;
+            if (result != WAIT_OBJECT_0 + 1) break;
+            MSG message;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (message.message == WM_QUIT) { PostQuitMessage(static_cast<int>(message.wParam)); completion->cancelled = true; return false; }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+    completion->cancelled = true;
+    return false;
+}
+
+static electrobun::WebView2SessionResult runWebView2SessionOperation(const char* partitionIdentifier,
+    WebView2SessionOperation operation) {
+    auto completion = std::make_shared<electrobun::WebView2SessionCompletion>();
+    if (!completion->event) return nullptr;
+    completion->deferCompletion = [](std::function<void()> callback) {
+        MainThreadDispatcher::dispatch_async(std::move(callback));
+    };
+    const std::string partition = partitionIdentifier ? partitionIdentifier : "";
+    MainThreadDispatcher::dispatch_sync([partition, operation, completion]() {
+        try { startWebView2SessionOperation(partition, completion, operation); }
+        catch (const winrt::hresult_error& error) { completion->finish(error.code()); }
+        catch (...) { completion->finish(E_FAIL); }
+    });
+    if (!waitForWebView2Session(completion)) return nullptr;
+    return completion;
+}
+
+extern "C" ELECTROBUN_EXPORT const char* sessionGetCookies(const char* partitionIdentifier, const char* filterJson) {
+    const std::string filterText = filterJson ? filterJson : "{}";
+    const auto result = runWebView2SessionOperation(partitionIdentifier,
+        [filterText](ICoreWebView2* view, const auto& completion) {
+            const auto filter = electrobun::parseSessionObject(filterText);
+            const auto url = filter.GetNamedString(L"url", L"");
+            const auto manager = electrobun::webView2CookieManager(view);
+            if (!manager) { completion->finish(E_NOINTERFACE); return; }
+            const HRESULT hr = manager->GetCookies(url.empty() ? nullptr : url.c_str(),
+                Callback<ICoreWebView2GetCookiesCompletedHandler>(
+                    [completion, filter](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
+                        try {
+                            if (FAILED(result) || !list) { completion->finish(FAILED(result) ? result : E_FAIL); return S_OK; }
+                            UINT count = 0;
+                            winrt::check_hresult(list->get_Count(&count));
+                            electrobun::session_json::JsonArray cookies;
+                            for (UINT i = 0; i < count; ++i) {
+                                ComPtr<ICoreWebView2Cookie> cookie;
+                                winrt::check_hresult(list->GetValueAtIndex(i, &cookie));
+                                const auto value = electrobun::webView2CookieJson(cookie.Get());
+                                if (electrobun::webView2CookieMatches(value, filter)) cookies.Append(value);
+                            }
+                            completion->finish(S_OK, winrt::to_string(cookies.Stringify()));
+                        } catch (const winrt::hresult_error& error) { completion->finish(error.code()); }
+                        catch (...) { completion->finish(E_FAIL); }
+                        return S_OK;
+                    }).Get());
+            if (FAILED(hr)) completion->finish(hr);
+        });
+    return _strdup(result && SUCCEEDED(result->result) ? result->json.c_str() : "[]");
+}
+
+extern "C" ELECTROBUN_EXPORT bool sessionSetCookie(const char* partitionIdentifier, const char* cookieJson) {
+    if (!cookieJson) return false;
+    const std::string text = cookieJson;
+    const auto result = runWebView2SessionOperation(partitionIdentifier,
+        [text](ICoreWebView2* view, const auto& completion) {
+            const auto data = electrobun::parseSessionObject(text);
+            const auto manager = electrobun::webView2CookieManager(view);
+            if (!manager) { completion->finish(E_NOINTERFACE); return; }
+            const auto name = data.GetNamedString(L"name");
+            auto domain = data.GetNamedString(L"domain", L"");
+            if (domain.empty()) {
+                const auto url = data.GetNamedString(L"url", L"");
+                URL_COMPONENTS components = {};
+                components.dwStructSize = sizeof(components);
+                components.dwHostNameLength = static_cast<DWORD>(-1);
+                if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &components)) {
+                    completion->finish(E_INVALIDARG); return;
+                }
+                domain = winrt::hstring(components.lpszHostName, components.dwHostNameLength);
+            }
+            ComPtr<ICoreWebView2Cookie> cookie;
+            const auto value = data.GetNamedString(L"value");
+            const auto path = data.GetNamedString(L"path", L"/");
+            winrt::check_hresult(manager->CreateCookie(name.c_str(), value.c_str(), domain.c_str(), path.c_str(), &cookie));
+            winrt::check_hresult(cookie->put_IsSecure(data.GetNamedBoolean(L"secure", false)));
+            winrt::check_hresult(cookie->put_IsHttpOnly(data.GetNamedBoolean(L"httpOnly", false)));
+            if (data.HasKey(L"expirationDate")) winrt::check_hresult(cookie->put_Expires(data.GetNamedNumber(L"expirationDate")));
+            if (data.HasKey(L"sameSite")) {
+                const auto value = data.GetNamedString(L"sameSite");
+                if (value != L"strict" && value != L"lax" && value != L"no_restriction") { completion->finish(E_INVALIDARG); return; }
+                winrt::check_hresult(cookie->put_SameSite(value == L"strict" ? COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT :
+                    value == L"no_restriction" ? COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE : COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX));
+            }
+            electrobun::finishWebView2CookieMutation(manager.Get(), completion, manager->AddOrUpdateCookie(cookie.Get()));
+        });
+    return result && SUCCEEDED(result->result);
+}
+
+extern "C" ELECTROBUN_EXPORT bool sessionRemoveCookie(const char* partitionIdentifier, const char* urlStr, const char* cookieName) {
+    if (!urlStr || !cookieName) return false;
+    const std::string url = urlStr, name = cookieName;
+    const auto result = runWebView2SessionOperation(partitionIdentifier,
+        [url, name](ICoreWebView2* view, const auto& completion) {
+            const auto manager = electrobun::webView2CookieManager(view);
+            if (!manager) { completion->finish(E_NOINTERFACE); return; }
+            const HRESULT hr = manager->DeleteCookies(winrt::to_hstring(name).c_str(), winrt::to_hstring(url).c_str());
+            electrobun::finishWebView2CookieMutation(manager.Get(), completion, hr);
+        });
+    return result && SUCCEEDED(result->result);
+}
+
+static void clearWebView2Storage(const char* partitionIdentifier, const std::string& types) {
+    runWebView2SessionOperation(partitionIdentifier,
+        [types](ICoreWebView2* view, const auto& completion) {
+            const auto kinds = electrobun::webView2StorageKinds(types);
+            if (kinds == 0) { completion->finish(S_OK); return; }
+            ComPtr<ICoreWebView2_13> view13;
+            ComPtr<ICoreWebView2Profile> profile;
+            ComPtr<ICoreWebView2Profile2> profile2;
+            winrt::check_hresult(view->QueryInterface(IID_PPV_ARGS(&view13)));
+            winrt::check_hresult(view13->get_Profile(&profile));
+            winrt::check_hresult(profile.As(&profile2));
+            const HRESULT hr = profile2->ClearBrowsingData(kinds,
+                Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>([completion](HRESULT result) -> HRESULT {
+                    completion->finish(result);
+                    return S_OK;
+                }).Get());
+            if (FAILED(hr)) completion->finish(hr);
+        });
+}
+
+extern "C" ELECTROBUN_EXPORT void sessionClearCookies(const char* partitionIdentifier) {
+    clearWebView2Storage(partitionIdentifier, "[\"cookies\"]");
+}
+
+extern "C" ELECTROBUN_EXPORT void sessionClearStorageData(const char* partitionIdentifier, const char* storageTypesJson) {
+    clearWebView2Storage(partitionIdentifier, storageTypesJson ? storageTypesJson : "[\"all\"]");
+}
+
 
 // URL scheme handler - macOS only, stub for Windows
 extern "C" ELECTROBUN_EXPORT void setURLOpenHandler(void (*callback)(const char*)) {

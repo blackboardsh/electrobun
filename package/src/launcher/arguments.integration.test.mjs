@@ -13,7 +13,8 @@ const launcher = process.env.ELECTROBUN_TEST_LAUNCHER
   ? resolve(process.env.ELECTROBUN_TEST_LAUNCHER)
   : undefined;
 const extension = process.platform === "win32" ? ".exe" : "";
-const applicationArgs = ["--headless", "--settings-file", "a path/é.json", "", 'quote"and\\slash', "C:\\directory with space\\", 'slash before\\"quote', "--automation=true", "--", "tail"];
+const applicationArgs = ["--headless", "--settings-file", "a path/é.json", "", 'quote"and\\slash', "C:\\directory with space\\", 'slash before\\"quote',
+  ...(process.platform === "linux" ? [] : ["--automation"]), "--automation=true", "--", "--automation", "tail"];
 const secret = `enrollment-test-secret-${randomBytes(18).toString("hex")}`;
 const stdinPayload = Buffer.from(JSON.stringify({ apiKey: secret, machineName: "café 雪 🚀", startup: { openWindow: false } }) + "\n");
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -62,7 +63,7 @@ for (const [mainProcess, channel] of ["zig", "rust", "go", "odin", "bun", "cotto
       ]) {
         env.ARGUMENTS_REPORT = join(directory, `${scenario.name}.json`);
         const args = [
-          ...(scenario.automation ? ["--automation"] : []),
+          ...(process.platform === "linux" && scenario.automation ? ["--automation"] : []),
           ...(isScript ? [] : ["--eval", reportScript, "--"]),
           ...scenario.args,
         ];

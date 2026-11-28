@@ -13,6 +13,7 @@ pub fn requested(args: []const []const u8) bool {
     if (args.len < 2) return false;
 
     for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--")) return false;
         if (std.mem.eql(u8, arg, launcher_flag)) return true;
     }
     return false;
@@ -27,4 +28,6 @@ test "automation requires the exact launcher flag" {
     try std.testing.expect(!requested(&.{ "launcher", "--automation=true" }));
     try std.testing.expect(!requested(&.{ "launcher", "--automation-port=4444" }));
     try std.testing.expect(!requested(&.{ "--automation", "app-url" }));
+    try std.testing.expect(!requested(&.{ "launcher", "--", "--automation" }));
+    try std.testing.expect(requested(&.{ "launcher", "--automation", "--", "app-url" }));
 }

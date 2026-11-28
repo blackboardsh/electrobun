@@ -99,7 +99,8 @@ describe("Windows WebView2 asynchronous initialization source contracts", () => 
 		}
 		expect(hooks).toContain('g_electrobunChannel == "dev" ||');
 		expect(hooks).toContain('getEnvironmentVariableWide(L"ELECTROBUN_KITCHEN_WEBVIEW2_TEST") == L"1"');
-		expect(hooks.match(/MainThreadDispatcher::dispatch_sync/g)).toHaveLength(3);
+		const webviewHooks = hooks.slice(hooks.indexOf('extern "C" ELECTROBUN_EXPORT bool webview2TestHoldNextController('));
+		expect(webviewHooks.match(/MainThreadDispatcher::dispatch_sync/g)).toHaveLength(3);
 		expect(hooks.match(/if \(!webview2KitchenTestsEnabled\(\)/g)).toHaveLength(3);
 		const release = section("ELECTROBUN_EXPORT bool webview2TestReleaseController(", "ELECTROBUN_EXPORT bool webview2TestGetState(", hooks);
 		expect(release).toContain("g_webview2TestHeldControllers.find(webviewId)");

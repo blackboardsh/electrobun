@@ -55,6 +55,34 @@ export default {
 Run `hutch electrobun config --env=dev` to inspect the merged configuration
 that Hutch will use.
 
+## Configuration environment
+
+Hutch sets `process.env.ELECTROBUN_BUILD_ENV` before importing your config.
+Its value is `dev`, `canary`, or `stable`, selected by `--env` (default: `dev`).
+Use it to choose build-time values such as app names and icons:
+
+```typescript
+import type { ElectrobunConfig } from "electrobun";
+
+const isDev = process.env.ELECTROBUN_BUILD_ENV === "dev";
+
+export default {
+  app: {
+    name: isDev ? "My App Dev" : "My App",
+    identifier: "com.example.my-app",
+    version: "1.0.0",
+  },
+  build: {
+    win: { icon: isDev ? "assets/dev.ico" : "assets/app.ico" },
+  },
+} satisfies ElectrobunConfig;
+```
+
+`ELECTROBUN_OS` (`macos`, `linux`, or `win`) and `ELECTROBUN_ARCH`
+(`arm64` or `x64`) are also available while the config is evaluated. These
+variables are supplied to lifecycle hooks too. For the running application's
+packaged/dev state, use [BuildConfig](/electrobun/apis/build-config/).
+
 ## Electrobun Devkit
 
 `hutch.config.ts` may set `electrobun.version` to an exact release such as
@@ -385,12 +413,31 @@ export default {
     copy: {
       "src/mainview/index.html": "views/main/index.html",
       "assets": "assets",
+      "src/components/**/*.{html,css}": "views/components",
     },
     buildFolder: "build",
     artifactFolder: "artifacts",
   },
 } satisfies ElectrobunConfig;
 ```
+
+Copy keys also accept project-relative globs: `*` matches within one directory,
+`**` crosses directories (including zero levels), `?` matches one character,
+`[ab]` matches a character class, and `{html,css}` selects alternatives. Use
+forward slashes; Windows-style separators are also accepted. Glob matching is
+case-sensitive and includes dotfiles. Exclusion-only keys beginning with `!`
+are unsupported.
+
+A glob's value is a destination directory. Paths below the source's literal
+directory prefix are preserved: `"src/**/*.{html,css}": "views"` copies
+`src/index.html` to `views/index.html` and `src/settings/theme.css` to
+`views/settings/theme.css`. Literal file keys can still rename files, and
+literal directory keys still copy their contents recursively.
+
+Globs select files, do not traverse directory symlinks, and skip `buildFolder`,
+`artifactFolder`, and the current output directory. A pattern matching no files
+fails the build. Watch mode watches the literal source directory, so adding a
+new matching file triggers a rebuild without editing the configuration.
 
 ## Watch Mode
 

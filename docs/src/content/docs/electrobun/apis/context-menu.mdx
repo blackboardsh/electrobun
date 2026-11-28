@@ -158,6 +158,9 @@ Normal items support `label`, `action` or `role`, `data`, `submenu`, `enabled`,
 `checked`, `hidden`, `tooltip`, and `accelerator`. Separators accept either
 `separator` or `divider` as their type.
 
+The JavaScript SDK retains data for the most recently shown context menu,
+including a cancelled menu, until the next `showContextMenu()` call replaces it.
+
 In a webview, prevent the browser's default `contextmenu` event and make an RPC
 request to the main process, which owns the native menu API.
 

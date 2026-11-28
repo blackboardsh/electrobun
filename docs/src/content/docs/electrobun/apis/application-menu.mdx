@@ -192,7 +192,7 @@ A normal item supports these fields:
 | `hidden` | `boolean` | Hide the item. |
 | `tooltip` | `string` | Native tooltip where supported. |
 | `accelerator` | `string` | Single-key custom shortcut; Command on macOS and Control on Windows. |
-| `data` | `unknown` | Serializable application data attached to the action. |
+| `data` | `unknown` | Application value attached to the action. The JavaScript SDK retains its reference until the menu is replaced. |
 
 Use `{ type: "separator" }` or `{ type: "divider" }` for a divider.
 

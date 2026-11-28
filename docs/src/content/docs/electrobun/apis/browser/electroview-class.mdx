@@ -7,6 +7,19 @@ description: "Connect a browser view to Electrobun's typed RPC transport."
 object to the webview's encrypted loopback transport, with a native bridge as
 fallback.
 
+The socket listens only on `127.0.0.1`. Each view receives an independent,
+random connection token in its preload; the browser presents it as a WebSocket
+subprotocol before any RPC traffic is accepted. A second connection cannot
+replace a live connection for that view. The token is separate from the AES-GCM
+message-encryption key.
+
+Socket messages are limited to 32 MiB, including the encrypted JSON envelope.
+The browser's socket buffer and the native core's outgoing socket queue have
+64 MiB budgets. Messages that exceed a socket budget use the native bridge
+instead. These limits bound socket buffering, not the application's total RPC
+queue or memory usage. Use `sandbox: true` for untrusted content; transport
+authentication does not isolate scripts running in a privileged view.
+
 ## Define A Shared Schema
 
 An RPC schema has a `bun` side and a `webview` side. Requests have a typed

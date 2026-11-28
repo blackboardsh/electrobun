@@ -362,7 +362,12 @@ export interface ElectrobunConfig {
 
 		/**
 		 * Files to copy directly to the build output
-		 * Key is a project source path. The value is a safe relative path inside
+		 * Key is a project source path or project-relative glob (`*`, `**`, `?`,
+		 * character classes, and `{html,css}` alternatives). A glob copies files
+		 * under the value directory, preserving paths below its literal directory
+		 * prefix. A glob matching no files fails the build. Build and artifact
+		 * output directories are excluded from glob matches.
+		 * The value is a safe relative path inside
 		 * the packaged application; absolute paths and `.` / `..` components are
 		 * rejected.
 		 */

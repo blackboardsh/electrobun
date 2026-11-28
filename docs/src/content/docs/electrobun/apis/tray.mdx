@@ -246,6 +246,9 @@ Use `Tray.removeById(id)` instead when only a stored tray ID is available.
 "normal"` and `label`; they also support `action`, `data`, `submenu`, `enabled`,
 `checked`, `hidden`, and `tooltip`.
 
+In the JavaScript SDK, repeated clicks on the same item preserve its `data`
+reference. Replacing the menu or removing the tray releases the old menu's data.
+
 ## Platform behavior
 
 Ayatana AppIndicator backend supports tray menus and their actions but does not

@@ -135,3 +135,46 @@ for (const stayAlive of [false, true]) {
     assert.throws(() => process.kill(Number(match[1]), 0), { code: "ESRCH" }, "detached descendant survived Job teardown");
   });
 }
+
+const applicationArguments = [
+  "", "two words", "\t tabs\t", "日本語-é-🐇", 'quote"inside',
+  "C:\\directory with spaces\\", 'slashes\\\\"quote', "trailing\\\\",
+  "--help", "--version", "--quiet", "--delete-data", "--uninstall", "--bootstrap-install",
+  "--automation", "--automation=true", "--", "--automation", "&|;%$()", "same", "same",
+];
+for (const channel of ["dev", "stable"]) {
+  for (const backend of ["bun", "cottontail", "zig"]) {
+    test(`Windows ${channel} ${backend} launcher preserves application argv`, {
+      skip: !available, timeout: 35_000,
+    }, async () => {
+      const directory = await mkdtemp(join(tmpdir(), "electrobun argv é "));
+      try {
+        const bin = join(directory, "bin");
+        const resources = join(directory, "Resources");
+        const script = join(resources, "main.js");
+        await Promise.all([mkdir(bin), mkdir(resources)]);
+        // Node is an independent CRT/argv oracle. For the native backend,
+        // main.exe is Node and its script is an explicit application argument;
+        // script backends must supply that argument themselves.
+        await Promise.all([
+          copyFile(launcher, join(bin, "launcher.exe")),
+          copyFile(process.execPath, join(bin, backend === "zig" ? "main.exe" : `${backend}.exe`)),
+          writeFile(join(resources, "build.json"), JSON.stringify({ mainProcess: backend })),
+          writeFile(join(resources, "version.json"), JSON.stringify({ channel })),
+          writeFile(script, "require('node:fs').writeFileSync(process.env.ARGV_REPORT, JSON.stringify(process.argv));"),
+        ]);
+        const env = { ...process.env, ARGV_REPORT: join(directory, "argv.json") };
+        delete env.ELECTROBUN_CONSOLE;
+        const forwarded = backend === "zig" ? [script, ...applicationArguments] : applicationArguments;
+        const { result, output, timedOut } = await runInJob(join(bin, "launcher.exe"), forwarded, { cwd: bin, env });
+        assert.equal(timedOut, false, output);
+        assert.deepEqual(result, { code: 0, signal: null }, output);
+        const actual = JSON.parse(await readFile(env.ARGV_REPORT, "utf8"));
+        assert.equal(resolve(actual[1]), script);
+        assert.deepEqual(actual.slice(2), applicationArguments);
+      } finally {
+        await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+      }
+    });
+  }
+}

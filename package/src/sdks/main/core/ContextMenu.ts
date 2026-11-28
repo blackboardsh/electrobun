@@ -21,11 +21,21 @@ type NonDividerMenuItem = {
 	accelerator?: string;
 };
 
+// macOS presents asynchronously. Keep only the most recent popup generation,
+// including a cancelled popup, until the next show call replaces it.
+let currentMenuActions: ReturnType<typeof ffi.internal.createMenuActionScope> | undefined;
+
 export const showContextMenu = (menu: Array<ApplicationMenuItemConfig>) => {
-	const menuWithDefaults = menuConfigWithDefaults(menu);
-	ffi.request.showContextMenu({
-		menuConfig: JSON.stringify(menuWithDefaults),
-	});
+	const scope = ffi.internal.createMenuActionScope();
+	try {
+		const menuWithDefaults = menuConfigWithDefaults(menu, scope);
+		ffi.request.showContextMenu({ menuConfig: JSON.stringify(menuWithDefaults) });
+		currentMenuActions?.dispose();
+		currentMenuActions = scope;
+	} catch (error) {
+		scope.dispose();
+		throw error;
+	}
 };
 
 export const on = (
@@ -38,6 +48,7 @@ export const on = (
 
 const menuConfigWithDefaults = (
 	menu: Array<ApplicationMenuItemConfig>,
+	scope: ReturnType<typeof ffi.internal.createMenuActionScope>,
 ): Array<ApplicationMenuItemConfig> => {
 	return menu.map((item) => {
 		if (item.type === "divider" || item.type === "separator") {
@@ -45,7 +56,8 @@ const menuConfigWithDefaults = (
 		} else {
 			const menuItem = item as NonDividerMenuItem;
 			// Use shared serialization method
-			const actionWithDataId = ffi.internal.serializeMenuAction(
+			const actionWithDataId = menuItem.submenu || menuItem.role
+				? "" : scope.serialize(
 				menuItem.action || "",
 				menuItem.data,
 			);
@@ -57,17 +69,17 @@ const menuConfigWithDefaults = (
 					"",
 				type: menuItem.type || "normal",
 				// application menus can either have an action or a role. not both.
-				...(menuItem.role
+				...(menuItem.submenu ? {} : menuItem.role
 					? { role: menuItem.role }
 					: { action: actionWithDataId }),
 				// default enabled to true unless explicitly set to false
 				enabled: menuItem.enabled === false ? false : true,
 				checked: Boolean(menuItem.checked),
 				hidden: Boolean(menuItem.hidden),
-				tooltip: menuItem.tooltip || undefined,
+				...(menuItem.tooltip ? { tooltip: menuItem.tooltip } : {}),
 				...(menuItem.accelerator ? { accelerator: menuItem.accelerator } : {}),
 				...(menuItem.submenu
-					? { submenu: menuConfigWithDefaults(menuItem.submenu) }
+					? { submenu: menuConfigWithDefaults(menuItem.submenu, scope) }
 					: {}),
 			};
 		}

@@ -24,7 +24,10 @@ export function resolveInstallationConfiguration(
 	if (appIds.some((id) => id !== appIds[0])) {
 		throw new Error("Managed updates and Insights must use the same app ID");
 	}
-	return validateInstallationConfig({ appId: appIds[0] as string | undefined, storagePath });
+	return validateInstallationConfig({
+		...(appIds[0] === undefined ? {} : { appId: appIds[0] as string }),
+		storagePath,
+	});
 }
 
 /** Keep identity setup lazy, so importing the SDK does not create local state. */

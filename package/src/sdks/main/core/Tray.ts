@@ -27,6 +27,7 @@ export class Tray {
 	width = 16;
 	height = 16;
 	menu: Array<MenuItemConfig> | null = null;
+	private menuActions: ReturnType<typeof ffi.internal.createMenuActionScope> | undefined;
 
 	constructor({
 		title = "",
@@ -100,11 +101,16 @@ export class Tray {
 	setMenu(menu: Array<MenuItemConfig>) {
 		this.menu = menu;
 		if (!this.id) return;
-		const menuWithDefaults = menuConfigWithDefaults(menu);
-		ffi.request.setTrayMenu({
-			id: this.id,
-			menuConfig: JSON.stringify(menuWithDefaults),
-		});
+		const scope = ffi.internal.createMenuActionScope();
+		try {
+			const menuWithDefaults = menuConfigWithDefaults(menu, scope);
+			ffi.request.setTrayMenu({ id: this.id, menuConfig: JSON.stringify(menuWithDefaults) });
+			this.menuActions?.dispose();
+			this.menuActions = scope;
+		} catch (error) {
+			scope.dispose();
+			throw error;
+		}
 	}
 
 	on(name: "tray-clicked", handler: (event: unknown) => void) {
@@ -145,6 +151,8 @@ export class Tray {
 		}
 		this.visible = false;
 		delete TrayMap[trayId];
+		this.menuActions?.dispose();
+		this.menuActions = undefined;
 		this.id = 0;
 		console.log("Tray removed from TrayMap");
 	}
@@ -167,6 +175,7 @@ export class Tray {
 
 const menuConfigWithDefaults = (
 	menu: Array<MenuItemConfig>,
+	scope: ReturnType<typeof ffi.internal.createMenuActionScope>,
 ): Array<MenuItemConfig> => {
 	return menu.map((item) => {
 		if (item.type === "divider" || item.type === "separator") {
@@ -174,7 +183,8 @@ const menuConfigWithDefaults = (
 		} else {
 			const menuItem = item as NonDividerMenuItem;
 			// Use shared serialization method
-			const actionWithDataId = ffi.internal.serializeMenuAction(
+			const actionWithDataId = menuItem.submenu
+				? "" : scope.serialize(
 				menuItem.action || "",
 				menuItem.data,
 			);
@@ -182,14 +192,14 @@ const menuConfigWithDefaults = (
 			return {
 				label: menuItem.label || "",
 				type: menuItem.type || "normal",
-				action: actionWithDataId,
+				...(menuItem.submenu ? {} : { action: actionWithDataId }),
 				// default enabled to true unless explicitly set to false
 				enabled: menuItem.enabled === false ? false : true,
 				checked: Boolean(menuItem.checked),
 				hidden: Boolean(menuItem.hidden),
-				tooltip: menuItem.tooltip || undefined,
+				...(menuItem.tooltip ? { tooltip: menuItem.tooltip } : {}),
 				...(menuItem.submenu
-					? { submenu: menuConfigWithDefaults(menuItem.submenu) }
+					? { submenu: menuConfigWithDefaults(menuItem.submenu, scope) }
 					: {}),
 			};
 		}

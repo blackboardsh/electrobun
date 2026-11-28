@@ -1,5 +1,6 @@
 import { defineTest, expect, sleep } from "../test-framework/types";
 import { GpuWindow, webgpu } from "electrobun/main";
+import { checkWebgpuBrowserCompatibility } from "./wgpu-adapter-compatibility";
 
 const BufferUsage = {
   MapRead: 0x1,
@@ -33,6 +34,24 @@ async function createDeviceWithContext(win: GpuWindow) {
 }
 
 export const wgpuAdapterExtendedTests = [
+  defineTest({
+    name: "WebGPU adapter: browser globals, buffer state, inferred entry points",
+    category: "WebGPU",
+    description: "Run generated render and compute shaders with standard flags and buffer mapping",
+    timeout: 15000,
+    async run({ log }) {
+      const win = new GpuWindow({ title: "WebGPU Browser Compatibility", frame: { width: 200, height: 160, x: 180, y: 180 } });
+      let device: any;
+      try {
+        ({ device } = await createDeviceWithContext(win));
+        await checkWebgpuBrowserCompatibility(device);
+        log("Standard globals, buffer mapping, and all three inferred shader stages passed");
+      } finally {
+        device?.destroy();
+        win.close();
+      }
+    },
+  }),
   defineTest({
     name: "WebGPU adapter: texture view variants",
     category: "WebGPU",

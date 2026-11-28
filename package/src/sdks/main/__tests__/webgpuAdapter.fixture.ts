@@ -1,0 +1,209 @@
+import { expect, mock, test } from "bun:test";
+import * as ffi from "bun:ffi";
+
+const callbacks = new Map<number, (...args: any[]) => void>();
+let callbackId = 100;
+mock.module("bun:ffi", () => ({
+	...ffi,
+	JSCallback: class {
+		ptr: number;
+		constructor(callback: (...args: any[]) => void) {
+			this.ptr = callbackId++;
+			callbacks.set(this.ptr, callback);
+		}
+	},
+}));
+const view = (pointer: number, size: number) => new DataView(ffi.toArrayBuffer(pointer, 0, size));
+const entryPoint = (descriptor: DataView, offset: number) => {
+	const pointer = Number(descriptor.getBigUint64(offset, true));
+	const length = descriptor.getBigUint64(offset + 8, true);
+	if (!pointer) return length === 0xffffffffffffffffn ? undefined : "";
+	return new TextDecoder().decode(ffi.toArrayBuffer(pointer, 0, Number(length)));
+};
+const mapCalls: Array<{ callback: number; request: number }> = [];
+const complete = (index: number, success: boolean) => {
+	const call = mapCalls[index]!;
+	callbacks.get(call.callback)!(success ? 1 : 2, 0, call.request, 0);
+};
+let mapThrows = false;
+const pipelineEntries: unknown[] = [];
+const sizes: Array<[number, number]> = [];
+const mappedMemory = new Uint8Array(16);
+const symbols = {
+	wgpuDeviceGetQueue: () => 12,
+	wgpuDeviceCreateBuffer: () => 23,
+	wgpuBufferGetMappedRange: () => ffi.ptr(mappedMemory),
+	wgpuBufferGetConstMappedRange: () => ffi.ptr(mappedMemory),
+	wgpuBufferGetMapState: () => 2,
+	wgpuDeviceTick: () => {},
+	wgpuBufferUnmap: () => {},
+	wgpuBufferDestroy: () => {},
+	wgpuBufferRelease: () => {},
+	wgpuDeviceCreateRenderPipeline: (_device: number, pointer: number) => {
+		const descriptor = view(pointer, 168);
+		const fragment = view(Number(descriptor.getBigUint64(160, true)), 64);
+		pipelineEntries.push([entryPoint(descriptor, 48), entryPoint(fragment, 16)]);
+		return 32;
+	},
+	wgpuDeviceCreateComputePipeline: (_device: number, pointer: number) => {
+		pipelineEntries.push(entryPoint(view(pointer, 80), 48));
+		return 33;
+	},
+	wgpuCreateInstance: () => 40,
+	wgpuSurfaceGetCapabilities: () => {},
+	wgpuTextureRelease: () => {},
+};
+const bridge = {
+	bufferMapAsync: (_buffer: number, _mode: bigint, _offset: bigint, _size: bigint, pointer: number) => {
+		if (mapThrows) throw new Error("injected FFI error");
+		const descriptor = view(pointer, 40);
+		mapCalls.push({ callback: Number(descriptor.getBigUint64(16, true)), request: Number(descriptor.getBigUint64(24, true)) });
+	},
+	createSurfaceForView: () => 41,
+	surfaceCapabilitiesFreeMembers: () => {},
+	surfaceConfigure: (_surface: number, pointer: number) => {
+		const config = view(pointer, 64);
+		sizes.push([config.getUint32(32, true), config.getUint32(36, true)]);
+	},
+	surfaceGetCurrentTexture: (_surface: number, pointer: number) => {
+		const texture = view(pointer, 24);
+		texture.setBigUint64(8, 42n, true);
+		texture.setUint32(16, 1, true);
+	},
+	surfacePresent: () => {},
+};
+class FakeView {
+	ptr = 45;
+	constructor(public id: number, public frame: { width: number; height: number }) {}
+}
+class FakeWindow {
+	wgpuView = { ptr: 46 };
+	wgpuViewId = 200;
+	getSize() { return { width: 320, height: 240 }; }
+}
+mock.module("../webGPU", () => ({ default: { native: { symbols } } }));
+mock.module("../proc/native", () => ({ WGPUBridge: bridge }));
+mock.module("../core/WGPUView", () => ({ WGPUView: FakeView }));
+mock.module("../core/GpuWindow", () => ({ GpuWindow: FakeWindow }));
+const { webgpu, GPUDevice, GPUBuffer } = await import("../webgpuAdapter");
+const device = () => new GPUDevice(11);
+
+test("install exposes numeric browser flags and preserves an existing namespace", () => {
+	webgpu.install();
+	const g = globalThis as any;
+	expect(g.GPUBufferUsage.UNIFORM | g.GPUBufferUsage.COPY_DST).toBe(0x48);
+	expect(g.GPUTextureUsage.RENDER_ATTACHMENT | g.GPUTextureUsage.COPY_SRC).toBe(0x11);
+	expect(g.GPUShaderStage.VERTEX | g.GPUShaderStage.FRAGMENT).toBe(3);
+	expect(g.GPUMapMode.READ).toBe(1);
+	expect(g.GPUColorWrite.ALL).toBe(15);
+	const existing = { READ: 1, WRITE: 2 };
+	g.GPUMapMode = existing;
+	webgpu.install();
+	expect(g.GPUMapMode).toBe(existing);
+});
+
+test("mapped-at-creation buffers report writable mapping and unmap/destroy reset it", () => {
+	const buffer = device().createBuffer({ size: 16, usage: 0x48, mappedAtCreation: true });
+	expect(buffer.mapState).toBe("mapped");
+	new Uint32Array(buffer.getMappedRange())[0] = 123;
+	expect(new Uint32Array(mappedMemory.buffer)[0]).toBe(123);
+	buffer.unmap();
+	expect(buffer.mapState).toBe("unmapped");
+	const mapped = new GPUBuffer(24, 16, 2n, device(), true);
+	mapped.destroy();
+	expect(mapped.mapState).toBe("unmapped");
+});
+
+test("map requests expose pending, reject concurrent maps, and resolve to mapped", async () => {
+	const buffer = new GPUBuffer(25, 16, 1n, device());
+	const index = mapCalls.length;
+	const pending = buffer.mapAsync(1);
+	expect(buffer.mapState).toBe("pending");
+	await expect(buffer.mapAsync(1)).rejects.toMatchObject({ name: "OperationError" });
+	expect(buffer.mapState).toBe("pending");
+	complete(index, true);
+	expect(await pending).toBeUndefined();
+	expect(buffer.mapState).toBe("mapped");
+	expect(buffer.getMappedRange().byteLength).toBe(16);
+	buffer.unmap();
+});
+
+test("failed native maps and FFI failures reject and reset the state", async () => {
+	const buffer = new GPUBuffer(26, 16, 1n, device());
+	const index = mapCalls.length;
+	const pending = buffer.mapAsync(1);
+	const failure = pending.catch((error) => error);
+	complete(index, false);
+	expect((await failure).name).toBe("OperationError");
+	expect(buffer.mapState).toBe("unmapped");
+	mapThrows = true;
+	try { await expect(buffer.mapAsync(1)).rejects.toThrow("injected FFI error"); }
+	finally { mapThrows = false; }
+	expect(buffer.mapState).toBe("unmapped");
+});
+
+test("unmap and destroy cancel pending work without stale callbacks settling a remap", async () => {
+	const buffer = new GPUBuffer(27, 16, 1n, device());
+	const index = mapCalls.length;
+	const first = buffer.mapAsync(1);
+	const canceled = first.catch((error) => error);
+	buffer.unmap();
+	expect((await canceled).name).toBe("AbortError");
+	expect(buffer.mapState).toBe("unmapped");
+	const second = buffer.mapAsync(1);
+	complete(index, true);
+	expect(buffer.mapState).toBe("pending");
+	complete(index + 1, true);
+	await second;
+	buffer.unmap();
+	const third = buffer.mapAsync(1);
+	const destroyed = third.catch((error) => error);
+	buffer.destroy();
+	expect((await destroyed).name).toBe("AbortError");
+	complete(index + 2, true);
+	expect(buffer.mapState).toBe("unmapped");
+});
+
+test("destroyed devices cannot complete a pending map successfully", async () => {
+	const owner = device();
+	const buffer = new GPUBuffer(28, 16, 1n, owner);
+	const index = mapCalls.length;
+	const pending = buffer.mapAsync(1);
+	const failed = pending.catch((error) => error);
+	owner.ptr = 0;
+	complete(index, true);
+	expect((await failed).name).toBe("AbortError");
+	expect(buffer.mapState).toBe("unmapped");
+});
+
+test("omitted shader entry points reach Dawn as null while explicit names and empty strings survive", () => {
+	const owner = device();
+	const module = { ptr: 50, release() { this.ptr = 0; } };
+	for (const entry of [undefined, "generated_entry", ""]) {
+		owner.createRenderPipeline({ vertex: { module, entryPoint: entry }, fragment: { module, entryPoint: entry, targets: [{ format: "bgra8unorm" }] } });
+		expect(pipelineEntries.at(-1)).toEqual([entry, entry]);
+		owner.createComputePipeline({ compute: { module, ...(entry === undefined ? {} : { entryPoint: entry }) } });
+		expect(pipelineEntries.at(-1)).toBe(entry);
+	}
+});
+
+test("embedded view dimensions initialize the surface instead of a 1x1 fallback", () => {
+	const context = webgpu.createContext(new FakeView(201, { width: 800, height: 300 }) as any).context;
+	context.configure({ device: device() });
+	expect(sizes.at(-1)).toEqual([800, 300]);
+});
+
+test("canvas resize reconfigures the next acquired texture and explicit size remains supported", () => {
+	const canvas = webgpu.utils.createCanvasShim(new FakeWindow() as any);
+	const context = canvas.getContext("webgpu")!;
+	context.configure({ device: device() });
+	expect(sizes.at(-1)).toEqual([320, 240]);
+	context.getCurrentTexture();
+	canvas.width = 640;
+	canvas.height = 480;
+	context.getCurrentTexture();
+	expect(sizes.at(-1)).toEqual([640, 480]);
+	context.configure({ device: device(), size: { width: 1024, height: 768 } });
+	context.getCurrentTexture();
+	expect(sizes.at(-1)).toEqual([1024, 768]);
+});

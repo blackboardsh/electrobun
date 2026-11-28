@@ -713,7 +713,9 @@ pub fn reconstruct(allocator: Allocator, io: Io, recipe: Recipe, app_root: Io.Di
         if (span.literal_hex) |literal| {
             var offset: usize = 0;
             while (offset < literal.len) {
-                const count = @min(buffer.len, (literal.len - offset) / 2);
+                // @min otherwise infers u17 from the 64 KiB buffer bound, so
+                // doubling a full chunk's count overflows before slicing hex.
+                const count: usize = @min(buffer.len, (literal.len - offset) / 2);
                 const bytes = try std.fmt.hexToBytes(buffer[0..count], literal[offset .. offset + count * 2]);
                 archive_hash.update(bytes);
                 try writer.writeAll(bytes);
@@ -937,6 +939,40 @@ test "exact recipe replays PAX headers, padding, metadata and signatures without
     try app.writeFile(io, .{ .sub_path = "bin/main", .data = "changed executable byte\x00\xff" });
     var discard: Io.Writer.Discarding = .init(&.{});
     try std.testing.expectError(error.FileHashMismatch, reconstruct(allocator, io, parsed.value, app, &discard.writer));
+}
+
+test "literal spans at and beyond 64 KiB reconstruct and verify a fresh tree" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    // Consecutive directory headers form one literal span. Exercise both the
+    // exact chunk boundary and subsequent chunks, as used by delta replay and
+    // by full-download verification respectively.
+    for ([_]usize{ copy_buffer_size - 512, copy_buffer_size, copy_buffer_size + 512, copy_buffer_size * 2 + 512 }) |size| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var original: Io.Writer.Allocating = .init(allocator);
+        defer original.deinit();
+        try testAppend(&original.writer, "Example.app/", '5', "", "");
+        for (0..size / 512 - 3) |i| {
+            var path: [100]u8 = undefined;
+            try testAppend(&original.writer, try std.fmt.bufPrint(&path, "Example.app/dir-{d}/", .{i}), '5', "", "");
+        }
+        try original.writer.splatByteAll(0, 1024);
+        try std.testing.expectEqual(size, original.written().len);
+
+        var input: Io.Reader = .fixed(original.written());
+        var receipt = try extractReader(allocator, io, &input, null, tmp.dir);
+        defer receipt.deinit();
+        try std.testing.expectEqual(@as(usize, 1), receipt.value.spans.len);
+        try std.testing.expectEqual(size, receipt.value.spans[0].size);
+        var app = try tmp.dir.openDir(io, "Example.app", .{ .iterate = true });
+        defer app.close(io);
+        var reconstructed: Io.Writer.Allocating = .init(allocator);
+        defer reconstructed.deinit();
+        try reconstruct(allocator, io, receipt.value, app, &reconstructed.writer);
+        try std.testing.expectEqualSlices(u8, original.written(), reconstructed.written());
+        try verifyTree(allocator, io, receipt.value, app);
+    }
 }
 
 test "exact recipe preserves opaque binary PAX xattrs across extraction and JSON replay" {

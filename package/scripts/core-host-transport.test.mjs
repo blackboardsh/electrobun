@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { createConnection } from "node:net";
 import { runInNewContext } from "node:vm";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -65,6 +66,8 @@ test("Bun and hosts without a readiness descriptor retain the polling fallback",
 const nativeFixture = `
 // Only this temporary test library exports synthetic view registration.
 export fn testInstallTransportWebview(webview_id: u32, key_byte: u8) bool {
+    var token: [32]u8 = undefined;
+    coreIo().random(&token);
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
     webview_registry.put(webview_id, .{
@@ -76,6 +79,7 @@ export fn testInstallTransportWebview(webview_id: u32, key_byte: u8) bool {
         .event_bridge_handler = null,
         .internal_bridge_handler = null,
         .secret_key = @splat(key_byte),
+        .socket_token = std.fmt.bytesToHex(token, .lower),
         .socket_handle = null,
         .transport_ready = false,
         .plaintext_transport = false,
@@ -84,6 +88,10 @@ export fn testInstallTransportWebview(webview_id: u32, key_byte: u8) bool {
 }
 export fn testHostTransportPort() u32 {
     return host_transport_state.port;
+}
+export fn testHostTransportPreload(webview_id: u32) ?[*:0]u8 {
+    const script = buildElectrobunPreload(webview_id, 1, "", false) orelse return null;
+    return script.ptr;
 }
 `;
 
@@ -231,8 +239,8 @@ function startPeer(binary, library, keyByte, port = 0, readiness = false) {
   };
 }
 
-async function connect(port) {
-  const socket = new WebSocket(`ws://127.0.0.1:${port}/socket?webviewId=2`);
+async function connect(port, token) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/socket?webviewId=2`, `electrobun-rpc.${token}`);
   try {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("Native WebSocket handshake timed out")), 3_000);
@@ -251,13 +259,95 @@ function encryptedRequest(keyByte, id, owner) {
   return JSON.stringify({ encryptedData: encrypted.toString("base64"), iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64") });
 }
 
+async function rawUpgrade(port, { token, webviewId = 2, origin = "https://untrusted.example" } = {}) {
+  const socket = createConnection({ host: "127.0.0.1", port });
+  socket.setTimeout(3_000, () => socket.destroy(new Error("Upgrade timed out")));
+  return await new Promise((resolve, reject) => {
+    let response = "";
+    socket.once("error", reject);
+    socket.once("connect", () => socket.write([
+      `GET /socket?webviewId=${webviewId} HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`, "Upgrade: websocket", "Connection: Upgrade",
+      "Sec-WebSocket-Version: 13", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+      `Origin: ${origin}`,
+      ...(token === undefined ? [] : [`Sec-WebSocket-Protocol: electrobun-rpc.${token}`]), "", "",
+    ].join("\r\n")));
+    const onData = chunk => {
+      response += chunk.toString("ascii");
+      if (!response.includes("\r\n\r\n")) return;
+      socket.off("data", onData);
+      socket.setTimeout(0);
+      resolve({ socket, status: Number(response.split(" ")[1]), response });
+    };
+    socket.on("data", onData);
+  });
+}
+
+for (const runtime of ["Bun", "Cottontail"]) {
+test(`${runtime}: upgrades require a preload token and cannot replace a live transport`, { timeout: 90_000 }, async () => {
+  let peer, live;
+  try {
+    const { binary, library } = runtimeFixtures.get(runtime);
+    peer = startPeer(binary, library, 17);
+    const ready = await peer.ready;
+    assert.match(ready.token, /^[a-f0-9]{64}$/);
+    assert.notEqual(ready.token, Buffer.alloc(32, 17).toString("hex"), "Authentication must not expose the AES key");
+    for (const options of [{}, { token: "0".repeat(64) }, { token: ready.token, webviewId: 999 }, { token: ready.token.slice(1) }]) {
+      const attempt = await rawUpgrade(ready.port, options);
+      attempt.socket.destroy();
+      assert.equal(attempt.status, 403, "IDs, a foreign origin, and malformed credentials do not authorize a socket");
+    }
+    live = await connect(ready.port, ready.token);
+    assert.equal(live.protocol, `electrobun-rpc.${ready.token}`);
+    for (const token of [ready.token, "f".repeat(64)]) {
+      const attempt = await rawUpgrade(ready.port, { token });
+      attempt.socket.destroy();
+      assert.equal(attempt.status, token === ready.token ? 409 : 403);
+    }
+    live.send(encryptedRequest(17, 101, "original"));
+    let received;
+    const deadline = Date.now() + 3_000;
+    do { await delay(20); received = await peer.drain(); } while (!received.messages.length && Date.now() < deadline);
+    assert.equal(received.messages[0]?.message.id, 101, "Rejected upgrades must not displace the original transport");
+    await new Promise(resolve => { live.addEventListener("close", resolve, { once: true }); live.close(); });
+    live = await connect(ready.port, ready.token);
+    assert.equal(live.readyState, WebSocket.OPEN, "A closed transport releases its claim for navigation/reconnect");
+  } finally { live?.close(); await peer?.stop(); }
+});
+
+test(`${runtime}: oversized frame lengths are rejected before allocating or receiving the body`, { timeout: 90_000 }, async () => {
+  let peer, raw;
+  try {
+    const { binary, library } = runtimeFixtures.get(runtime);
+    peer = startPeer(binary, library, 17);
+    const ready = await peer.ready;
+    raw = await rawUpgrade(ready.port, { token: ready.token });
+    assert.equal(raw.status, 101);
+    // Advertise 32 MiB + 1 without providing a mask or body. The server must
+    // reject the header immediately instead of allocating and waiting for it.
+    const header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 0xff;
+    header.writeBigUInt64BE(BigInt(32 * 1024 * 1024 + 1), 2);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Oversized frame was not rejected")), 3_000);
+      raw.socket.once("close", () => { clearTimeout(timer); resolve(); });
+      raw.socket.write(header);
+    });
+    const live = await connect(ready.port, ready.token);
+    live.close();
+    assert.deepEqual((await peer.drain()).messages, []);
+  } finally { raw?.socket.destroy(); await peer?.stop(); }
+});
+}
+
 test("readiness survives idle periods and closing its stream preserves core draining", { timeout: 90_000, skip: process.platform === "win32" }, async () => {
   let peer, socket;
   try {
     const { binary, library } = runtimeFixtures.get("Cottontail");
     peer = startPeer(binary, library, 17, 0, true);
     const ready = await peer.ready;
-    socket = await connect(ready.port);
+    socket = await connect(ready.port, ready.token);
     for (let id = 1; id <= 3; id++) {
       await delay(100); // Empty nonblocking pipe must not fail or stop watching.
       socket.send(encryptedRequest(17, id, "readiness"));
@@ -297,8 +387,8 @@ test(`${runtime}: two native cores own distinct loopback ports and decrypt only 
     peers.push(occupied);
     assert.deepEqual(await occupied.ready, { started: false }, "An explicitly occupied port must fail instead of sharing another host's connections");
 
-    for (const [peer, port, key, owner] of [[a, readyA.port, 17, "A"], [b, readyB.port, 34, "B"]]) {
-      const socket = await connect(port);
+    for (const [peer, port, token, key, owner] of [[a, readyA.port, readyA.token, 17, "A"], [b, readyB.port, readyB.token, 34, "B"]]) {
+      const socket = await connect(port, token);
       sockets.push(socket);
       for (let id = 1; id <= 8; id++) socket.send(encryptedRequest(key, id, owner));
       const received = [];

@@ -2234,7 +2234,9 @@ fn fixExecutablePermissions(allocator: std.mem.Allocator, app_dir: []const u8) !
 }
 
 fn fixCefSymlinks(allocator: std.mem.Allocator, app_dir: []const u8) !void {
-    // No need to find app directory anymore since it's passed directly
+    // Windows bundles place DLLs beside the executable. Only Linux needs these
+    // shared-library links, including during first installation.
+    if (builtin.os.tag != .linux) return;
 
     const bin_dir = try std.fs.path.join(allocator, &.{ app_dir, "bin" });
     defer allocator.free(bin_dir);
@@ -2277,6 +2279,22 @@ fn fixCefSymlinks(allocator: std.mem.Allocator, app_dir: []const u8) !void {
 
         std.debug.print("Created symlink: {s} -> {s}\n", .{ lib, target_path });
     }
+}
+
+test "CEF library symlink repair only changes Linux bundles" {
+    const allocator = std.testing.allocator;
+    g_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(g_io, "bin/cef");
+    try tmp.dir.writeFile(g_io, .{ .sub_path = "bin/cef/libcef.so", .data = "bundled library" });
+    try tmp.dir.writeFile(g_io, .{ .sub_path = "bin/libcef.so", .data = "unrelated file" });
+    const root = try tmp.dir.realPathFileAlloc(g_io, ".", allocator);
+    defer allocator.free(root);
+    try fixCefSymlinks(allocator, root);
+    const contents = try tmp.dir.readFileAlloc(g_io, "bin/libcef.so", allocator, .limited(100));
+    defer allocator.free(contents);
+    try std.testing.expectEqualStrings(if (builtin.os.tag == .linux) "bundled library" else "unrelated file", contents);
 }
 
 fn removeQuarantine(allocator: std.mem.Allocator, app_dir: []const u8) !void {

@@ -222,7 +222,7 @@ let flushing = false;
 
 type Execution = {
 	scope: Scope;
-	creator?: Execution;
+	creator: Execution | undefined;
 	children: Set<Execution>;
 	createdRoots: Set<Scope>;
 	count: number;

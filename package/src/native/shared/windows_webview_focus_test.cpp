@@ -1,0 +1,308 @@
+#include <Windows.h>
+#include <winrt/Windows.Data.Json.h>
+#include <atomic>
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+#include "callbacks.h"
+#pragma comment(lib, "windowsapp.lib")
+
+using namespace electrobun;
+using winrt::Windows::Data::Json::JsonObject;
+static void require(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+template<class T> T symbol(HMODULE module, const char* name) {
+    auto result = reinterpret_cast<T>(GetProcAddress(module, name));
+    require(result != nullptr, name);
+    return result;
+}
+static void until(const std::function<bool()>& predicate, const char* message, ULONGLONG timeout = 20000) {
+    const auto deadline = GetTickCount64() + timeout;
+    while (!predicate()) { require(GetTickCount64() < deadline, message); Sleep(20); }
+}
+
+// Run Win32 operations on the owning UI thread without using Electrobun's
+// activateWindow/showWindow(..., true), which already explicitly focus a view
+// and would conceal the WM_ACTIVATE regression. No desktop input is injected.
+constexpr UINT runOnUI = WM_APP + 73;
+static LRESULT CALLBACK commandProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == runOnUI) {
+        (*reinterpret_cast<const std::function<void()>*>(lParam))();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+static HWND commandWindow = nullptr;
+static void onUI(const std::function<void()>& action) {
+    SendMessageW(commandWindow, runOnUI, 0, reinterpret_cast<LPARAM>(&action));
+}
+static HWND keyboardFocus(HWND window) {
+    GUITHREADINFO information{sizeof(information)};
+    require(GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &information) != FALSE,
+        "Read actual UI-thread keyboard focus");
+    return information.hwndFocus;
+}
+static bool ownsFocus(HWND child, HWND window) {
+    HWND focus = keyboardFocus(window);
+    return focus == child || (child && IsChild(child, focus));
+}
+static void activate(HWND window) {
+    onUI([&] {
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        SetForegroundWindow(window);
+        SetActiveWindow(window);
+    });
+    until([&] { return GetForegroundWindow() == window; },
+        "Test requires an interactive desktop that allows test-window activation", 3000);
+}
+static std::atomic<uint32_t> documentReplyId{0};
+static std::atomic<int> documentFocus{-1};
+static void message(uint32_t id, const char* value) {
+    if (std::string(value) == "focused" || std::string(value) == "blurred") {
+        documentFocus = std::string(value) == "focused" ? 1 : 0;
+        documentReplyId = id;
+    }
+}
+
+int wmain(int argc, wchar_t** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    require(argc == 2, "Pass the freshly built native wrapper DLL");
+    HMODULE module = LoadLibraryW(argv[1]);
+    require(module != nullptr, "Load native wrapper");
+    auto loop = symbol<void(*)(const char*, const char*, const char*)>(module, "startEventLoop");
+    auto stop = symbol<void(*)()>(module, "stopEventLoop");
+    using Init = void*(*)(uint32_t, void*, const char*, const char*, double, double, double, double,
+        bool, const char*, DecideNavigationCallback, WebviewEventHandler, HandlePostMessage,
+        HandlePostMessage, HandlePostMessage, const char*, const char*, const char*, bool, bool);
+    auto init = symbol<Init>(module, "initWebview");
+    auto remove = symbol<void(*)(void*)>(module, "webviewRemove");
+    auto evaluate = symbol<void(*)(void*, const char*)>(module, "evaluateJavaScriptWithNoCompletion");
+    auto flags = symbol<void(*)(bool, bool)>(module, "setNextWebviewFlags");
+    auto hold = symbol<bool(*)()>(module, "webview2TestHoldNextController");
+    auto release = symbol<bool(*)(uint32_t)>(module, "webview2TestReleaseController");
+    auto getState = symbol<bool(*)(uint32_t, char*, uint32_t)>(module, "webview2TestGetState");
+    auto appActivate = symbol<void(*)(void*)>(module, "activateWindow");
+    auto setHidden = symbol<void(*)(void*, bool)>(module, "webviewSetHidden");
+    using Create = HWND(*)(uint32_t, double, double, double, double, uint32_t, const char*, bool,
+        double, double, WindowCloseHandler, WindowMoveHandler, WindowResizeHandler,
+        WindowFocusHandler, WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler);
+    auto create = symbol<Create>(module, "createWindowWithFrameAndStyleFromWorker");
+
+    WNDCLASSW controlClass{};
+    controlClass.lpfnWndProc = commandProc;
+    controlClass.hInstance = GetModuleHandleW(nullptr);
+    controlClass.lpszClassName = L"ElectrobunFocusRegressionControl";
+    require(RegisterClassW(&controlClass) != 0, "Register UI command window");
+    commandWindow = CreateWindowExW(0, controlClass.lpszClassName, L"Focus regression helper",
+        WS_OVERLAPPEDWINDOW, 510, 60, 300, 200, nullptr, nullptr, controlClass.hInstance, nullptr);
+    require(commandWindow != nullptr, "Create UI command window");
+    HWND originalForeground = GetForegroundWindow();
+    std::atomic<int> failures{0};
+    std::thread worker([&] {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            until([] {
+                HWND found = nullptr;
+                while ((found = FindWindowExW(HWND_MESSAGE, found, L"MessageWindowClass", nullptr))) {
+                    DWORD owner = 0; GetWindowThreadProcessId(found, &owner);
+                    if (owner == GetCurrentProcessId()) return true;
+                }
+                return false;
+            }, "Native dispatcher did not initialize");
+            auto state = [&](uint32_t id) {
+                char buffer[4096]{};
+                require(getState(id, buffer, sizeof(buffer)), "Inspect real WebView2 controller");
+                return JsonObject::Parse(winrt::to_hstring(buffer));
+            };
+            auto ready = [&](uint32_t id) {
+                until([&] { return state(id).GetNamedBoolean(L"ready"); }, "WebView2 controller did not initialize");
+                auto value = state(id);
+                require(value.GetNamedBoolean(L"childOwned"), "Controller must own a real native child");
+                return reinterpret_cast<HWND>(std::stoull(std::wstring(value.GetNamedString(L"childHwnd")), nullptr, 16));
+            };
+            auto assertFocused = [&](void* view, uint32_t id, HWND child, HWND host, const char* error) {
+                until([&] { return ownsFocus(child, host); }, error, 2000);
+                // WebView2 propagates native focus to the renderer asynchronously.
+                // Wait for that real document state, with one probe in flight.
+                until([&] {
+                    documentReplyId = 0;
+                    documentFocus = -1;
+                    evaluate(view, "chrome.webview.hostObjects.sync.eventBridge.postMessage(document.hasFocus() ? 'focused' : 'blurred')");
+                    until([&] { return documentReplyId == id; }, "WebView2 document focus probe did not reply");
+                    return documentFocus == 1;
+                }, "Native focus did not reach the real WebView2 document", 3000);
+            };
+            uint32_t nextId = 701;
+            auto test = [&](const char* name, const std::function<void(HWND, std::vector<void*>&)>& action) {
+                HWND host = nullptr;
+                std::vector<void*> views;
+                try {
+                    host = create(nextId++, 70, 70, 400, 300, 0, "default", false, 0, 0,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    require(host != nullptr, "Create real Electrobun host window");
+                    action(host, views);
+                    std::printf("PASS: %s\n", name);
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "FAIL: %s: %s (foreground=%p focus=%p host=%p)\n",
+                        name, error.what(), GetForegroundWindow(), host ? keyboardFocus(host) : nullptr, host);
+                    ++failures;
+                } catch (...) {
+                    std::fprintf(stderr, "FAIL: %s: unexpected native exception\n", name);
+                    ++failures;
+                }
+                release(0);
+                for (auto view : views) remove(view);
+                if (host && IsWindow(host)) SendMessageW(host, WM_CLOSE, 0, 0);
+            };
+            auto newView = [&](HWND host, std::vector<void*>& views, uint32_t id) {
+                void* view = init(id, host, "native", "about:blank", 0, 0, 360, 220, false,
+                    "persist:focus-regression", nullptr, nullptr, message, nullptr, nullptr,
+                    "", "", "", false, true);
+                require(view != nullptr, "Create real WebView2 view");
+                views.push_back(view);
+                return view;
+            };
+            auto finishHeld = [&](uint32_t id) {
+                require(state(id).GetNamedBoolean(L"held"), "Controller creation must really be deferred");
+                until([&] { return release(id); }, "Deferred WebView2 environment did not become ready");
+                return ready(id);
+            };
+
+            test("Win32 reactivation restores real WebView2 keyboard and document focus", [&](HWND host, auto& views) {
+                const auto id = nextId++;
+                void* view = newView(host, views, id);
+                const HWND child = ready(id);
+                activate(host);
+                appActivate(host); // Establish initial focus using the already-working explicit API.
+                assertFocused(view, id, child, host, "Explicit activation must initially focus WebView2");
+                activate(commandWindow);
+                require(!ownsFocus(child, host), "Helper activation must remove WebView2 focus");
+                activate(host); // The OS sends WM_ACTIVATE; no Electrobun activation API here.
+                assertFocused(view, id, child, host, "OS reactivation left keyboard focus on the top-level HWND");
+                // Exercise the click-activation message variant without moving
+                // the user's mouse or injecting a click into their desktop.
+                onUI([&] {
+                    SetFocus(host);
+                    SendMessageW(host, WM_ACTIVATE, MAKEWPARAM(WA_CLICKACTIVE, FALSE),
+                        reinterpret_cast<LPARAM>(commandWindow));
+                });
+                assertFocused(view, id, child, host, "Click activation left keyboard focus on the host");
+            });
+            test("Deferred foreground controller receives real WebView2 keyboard and document focus", [&](HWND host, auto& views) {
+                activate(host);
+                require(keyboardFocus(host) == host, "Empty host must initially own keyboard focus");
+                require(hold(), "Arm deferred controller");
+                const auto id = nextId++;
+                void* view = newView(host, views, id);
+                const HWND child = finishHeld(id);
+                assertFocused(view, id, child, host, "Foreground controller completion left keyboard focus on the host");
+            });
+            test("Deferred background and hidden hosts preserve the foreground window", [&](HWND host, auto& views) {
+                activate(commandWindow);
+                const HWND before = keyboardFocus(commandWindow);
+                for (bool visible : {false, true}) {
+                    onUI([&] { ShowWindow(host, visible ? SW_SHOWNOACTIVATE : SW_HIDE); });
+                    require(hold(), "Arm background deferred controller");
+                    const auto id = nextId++;
+                    newView(host, views, id);
+                    finishHeld(id);
+                    require(GetForegroundWindow() == commandWindow && keyboardFocus(commandWindow) == before,
+                        "Background or hidden controller stole foreground keyboard focus");
+                }
+                onUI([&] { ShowWindow(host, SW_MINIMIZE); });
+                activate(commandWindow);
+                require(IsIconic(host), "Host must really be minimized");
+                require(hold(), "Arm minimized deferred controller");
+                const auto id = nextId++;
+                newView(host, views, id);
+                finishHeld(id);
+                require(GetForegroundWindow() == commandWindow && keyboardFocus(commandWindow) == before && IsIconic(host),
+                    "Minimized controller changed foreground keyboard focus or restored its host");
+            });
+            test("Deferred hidden and passthrough views preserve host keyboard focus", [&](HWND host, auto& views) {
+                activate(host);
+                for (bool hidden : {true, false}) {
+                    require(hold(), "Arm noninteractive deferred controller");
+                    flags(hidden, !hidden);
+                    const auto id = nextId++;
+                    newView(host, views, id);
+                    finishHeld(id);
+                    require(keyboardFocus(host) == host, "Noninteractive controller stole keyboard focus");
+                }
+            });
+            test("Deferred sibling creation and reactivation preserve the focused WebView2 document", [&](HWND host, auto& views) {
+                const auto firstId = nextId++;
+                void* first = newView(host, views, firstId);
+                const HWND firstChild = ready(firstId);
+                activate(host);
+                appActivate(host);
+                assertFocused(first, firstId, firstChild, host, "Focus first sibling");
+                require(hold(), "Arm sibling deferred controller");
+                const auto secondId = nextId++;
+                newView(host, views, secondId);
+                finishHeld(secondId);
+                assertFocused(first, firstId, firstChild, host, "New sibling stole an existing WebView2's focus");
+                activate(commandWindow);
+                activate(host);
+                assertFocused(first, firstId, firstChild, host, "Reactivation forgot the previously focused lower sibling");
+            });
+            test("Deferred controller preserves focused native child controls", [&](HWND host, auto& views) {
+                activate(host);
+                HWND edit = nullptr;
+                onUI([&] {
+                    edit = CreateWindowExW(0, L"EDIT", L"native focus sentinel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        0, 230, 250, 24, host, nullptr, GetModuleHandleW(nullptr), nullptr);
+                    SetFocus(edit);
+                });
+                require(edit && keyboardFocus(host) == edit, "Focus native child sentinel");
+                require(hold(), "Arm native-sibling deferred controller");
+                const auto id = nextId++;
+                newView(host, views, id);
+                finishHeld(id);
+                require(keyboardFocus(host) == edit, "New controller stole a native child control's focus");
+            });
+            test("Reactivation skips a hidden top sibling", [&](HWND host, auto& views) {
+                const auto firstId = nextId++;
+                void* first = newView(host, views, firstId);
+                const HWND firstChild = ready(firstId);
+                const auto secondId = nextId++;
+                void* second = newView(host, views, secondId);
+                const HWND secondChild = ready(secondId);
+                activate(host);
+                appActivate(host);
+                assertFocused(second, secondId, secondChild, host, "Focus the top sibling before hiding it");
+                setHidden(second, true);
+                require(!state(secondId).GetNamedBoolean(L"visible"), "Top sibling must actually be hidden");
+                activate(commandWindow);
+                activate(host);
+                assertFocused(first, firstId, firstChild, host, "Reactivation failed to select the visible sibling");
+                // A remembered view must also be cleared when it is removed.
+                // Keep the hidden sibling alive so the container survives.
+                remove(first);
+                views.erase(views.begin());
+                activate(commandWindow);
+                activate(host);
+                require(keyboardFocus(host) == host, "Removed or hidden sibling received keyboard focus");
+            });
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "FAIL: focus test setup: %s\n", error.what());
+            ++failures;
+        } catch (...) {
+            std::fprintf(stderr, "FAIL: unexpected focus test setup exception\n");
+            ++failures;
+        }
+        onUI([&] {
+            ShowWindow(commandWindow, SW_HIDE);
+            if (IsWindow(originalForeground)) SetForegroundWindow(originalForeground);
+        });
+        stop();
+    });
+    loop("dev.electrobun.focus-regression", "WebView2 focus regression", "dev");
+    worker.join();
+    DestroyWindow(commandWindow);
+    return failures == 0 ? 0 : 1;
+}

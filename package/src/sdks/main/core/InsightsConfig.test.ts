@@ -4,7 +4,7 @@ import { resolveInsightsConfiguration, serializeInsightsProperties, validInsight
 describe("Insights runtime configuration", () => {
 	const publicConfig = { appId: "app-example", apiUrl: "https://api.example.com" };
 	const resolve = (channel: string | undefined, enabled?: boolean) =>
-		resolveInsightsConfiguration({ ...publicConfig, enabled }, { channel, version: "1.2.3", hash: "build123" }, "/profile/insights", "linux", "arm64");
+		resolveInsightsConfiguration({ ...publicConfig, ...(enabled === undefined ? {} : { enabled }) }, { ...(channel === undefined ? {} : { channel }), version: "1.2.3", hash: "build123" }, "/profile/insights", "linux", "arm64");
 
 	test("an app ID uses the shared hosted service without endpoint configuration", () => {
 		const resolved = resolveInsightsConfiguration({ appId: "app-example" }, {

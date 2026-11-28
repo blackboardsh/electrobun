@@ -153,13 +153,25 @@ function validatePublicationContract(source) {
 	);
 	const kitchenBuild = namedStep(build, "Build Kitchen");
 	const appleCertificate = namedStep(build, "Install Apple Certificate");
+	const windowsSigningIdentity = namedStep(build, "Authenticate Windows signing identity");
 
 	assert.equal(
 		(source.match(/^    permissions:$/gm) ?? []).length,
-		3,
+		4,
 		"only explicitly audited jobs may override workflow permissions",
 	);
-	assert.doesNotMatch(build, /^    permissions:$/m);
+	assert.match(
+		build,
+		/^    permissions:\n      contents: read\n      id-token: write\n    strategy:$/m,
+		"Windows signing may request OIDC without granting build jobs repository writes",
+	);
+	assert.equal(
+		(source.match(/^      id-token:/gm) ?? []).length,
+		1,
+		"only the audited signing build may request an OIDC token",
+	);
+	assert.match(windowsSigningIdentity, /^        if: matrix\.platform == 'win32' && vars\.ELECTROBUN_WINDOWS_CODESIGN == '1'$/m);
+	assert.match(windowsSigningIdentity, /^        uses: azure\/login@v2$/m);
 	assert.match(
 		release,
 		/^    permissions:\n      contents: write\n\n    steps:$/m,
@@ -551,6 +563,23 @@ test("contract rejects broad credentials and cross-platform Apple secrets", () =
 			),
 		{ code: "ERR_ASSERTION" },
 	);
+});
+
+test("contract confines build OIDC to opted-in Windows signing without repository writes", () => {
+	const build = job(workflow, "build");
+	const identity = namedStep(build, "Authenticate Windows signing identity");
+	for (const changed of [
+		build.replace("      contents: read", "      contents: write"),
+		build.replace("      id-token: write\n", ""),
+		build.replace("      id-token: write", "      id-token: write\n      packages: write"),
+		build.replace(identity, identity.replace("matrix.platform == 'win32' && ", "")),
+		build.replace(identity, identity.replace(" && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'", "")),
+	]) {
+		assert.notEqual(changed, build);
+		assert.throws(() => validatePublicationContract(workflow.replace(build, changed)), {
+			code: "ERR_ASSERTION",
+		});
+	}
 });
 
 test("contract rejects single-shot or unbounded post-publish verification", () => {

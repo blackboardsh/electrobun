@@ -55,7 +55,7 @@ export type WindowOptionsType<T = undefined> = {
 	sandbox: boolean;
 };
 
-const defaultOptions: WindowOptionsType = {
+const defaultOptions: Omit<WindowOptionsType, "rpc"> = {
 	title: "Electrobun",
 	frame: {
 		width: 800,
@@ -264,7 +264,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 				width: this.frame.width,
 				height: this.frame.height,
 			},
-			rpc,
+			...(rpc === undefined ? {} : { rpc }),
 			// todo: we need to send the window here and attach it in one go
 			// then the view creation code in objc can toggle between offscreen
 			// or on screen views depending on if windowId is null

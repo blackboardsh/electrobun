@@ -22,9 +22,13 @@ export class OverlaySyncController {
 	private options: Required<OverlaySyncOptions>;
 	private lastRect: Rect = { x: 0, y: 0, width: 0, height: 0 };
 	private resizeObserver: ResizeObserver | null = null;
+	private intersectionObserver: IntersectionObserver | null = null;
+	private mutationObserver: MutationObserver | null = null;
+	private layoutAncestors: Element[] = [];
 	private positionLoop: ReturnType<typeof setTimeout> | null = null;
-	private resizeHandler: (() => void) | null = null;
+	private activityHandler: (() => void) | null = null;
 	private burstUntil = 0;
+	private running = false;
 
 	constructor(element: HTMLElement, options: OverlaySyncOptions) {
 		this.element = element;
@@ -32,43 +36,98 @@ export class OverlaySyncController {
 			onSync: options.onSync,
 			getMasks: options.getMasks ?? (() => []),
 			burstIntervalMs: options.burstIntervalMs ?? 50,
-			baseIntervalMs: options.baseIntervalMs ?? 100,
+			baseIntervalMs: options.baseIntervalMs ?? 1000,
 			burstDurationMs: options.burstDurationMs ?? 500,
 		};
 	}
 
 	start() {
-		this.resizeObserver = new ResizeObserver(() => this.sync());
-		this.resizeObserver.observe(this.element);
-
-		const loop = () => {
+		if (this.running) return;
+		this.running = true;
+		this.resizeObserver = new ResizeObserver(() => {
+			if (!this.running) return;
 			this.sync();
-			const now = performance.now();
-			const interval =
-				now < this.burstUntil
-					? this.options.burstIntervalMs
-					: this.options.baseIntervalMs;
-			this.positionLoop = setTimeout(loop, interval);
-		};
-		this.positionLoop = setTimeout(loop, this.options.baseIntervalMs);
-
-		this.resizeHandler = () => this.sync(true);
-		window.addEventListener("resize", this.resizeHandler);
+			this.scheduleNext();
+		});
+		this.resizeObserver.observe(this.element);
+		if (typeof IntersectionObserver !== "undefined") {
+			this.intersectionObserver = new IntersectionObserver(() => {
+				if (this.running) this.forceSync();
+			});
+			this.intersectionObserver.observe(this.element);
+		}
+		if (typeof MutationObserver !== "undefined") {
+			this.mutationObserver = new MutationObserver(() => {
+				if (!this.running) return;
+				this.observeLayoutAncestors();
+				this.forceSync();
+			});
+			this.observeLayoutAncestors();
+		}
+		this.activityHandler = () => this.forceSync();
+		window.addEventListener("resize", this.activityHandler);
+		// Scroll does not bubble. Capture also observes nested scrolling panels.
+		window.addEventListener("scroll", this.activityHandler, true);
+		window.addEventListener("transitionrun", this.activityHandler, true);
+		window.addEventListener("animationstart", this.activityHandler, true);
+		this.scheduleNext();
 	}
 
 	stop() {
+		this.running = false;
 		if (this.resizeObserver) this.resizeObserver.disconnect();
-		if (this.positionLoop) clearTimeout(this.positionLoop);
-		if (this.resizeHandler) {
-			window.removeEventListener("resize", this.resizeHandler);
+		if (this.intersectionObserver) this.intersectionObserver.disconnect();
+		if (this.mutationObserver) this.mutationObserver.disconnect();
+		if (this.positionLoop !== null) clearTimeout(this.positionLoop);
+		if (this.activityHandler) {
+			window.removeEventListener("resize", this.activityHandler);
+			window.removeEventListener("scroll", this.activityHandler, true);
+			window.removeEventListener("transitionrun", this.activityHandler, true);
+			window.removeEventListener("animationstart", this.activityHandler, true);
 		}
 		this.resizeObserver = null;
+		this.intersectionObserver = null;
+		this.mutationObserver = null;
+		this.layoutAncestors = [];
 		this.positionLoop = null;
-		this.resizeHandler = null;
+		this.activityHandler = null;
 	}
 
 	forceSync() {
 		this.sync(true);
+		this.scheduleNext();
+	}
+
+	private observeLayoutAncestors() {
+		const ancestors: Element[] = [];
+		for (let current: Element | null = this.element; current; current = current.parentElement) {
+			ancestors.push(current);
+		}
+		if (ancestors.length === this.layoutAncestors.length &&
+			ancestors.every((ancestor, i) => ancestor === this.layoutAncestors[i])) return;
+		this.mutationObserver?.disconnect();
+		this.layoutAncestors = ancestors;
+		for (const ancestor of ancestors) {
+			// Watch layout-related ancestor changes and reparenting, without
+			// observing all text/subtree mutations in a streaming host page.
+			this.mutationObserver?.observe(ancestor, {
+				attributes: true,
+				attributeFilter: ["class", "style", "hidden"],
+				childList: true,
+			});
+		}
+	}
+
+	private scheduleNext() {
+		if (!this.running) return;
+		if (this.positionLoop !== null) clearTimeout(this.positionLoop);
+		const interval = performance.now() < this.burstUntil
+			? this.options.burstIntervalMs : this.options.baseIntervalMs;
+		this.positionLoop = setTimeout(() => {
+			this.positionLoop = null;
+			this.sync();
+			this.scheduleNext();
+		}, interval);
 	}
 
 	setLastRect(rect: Rect) {

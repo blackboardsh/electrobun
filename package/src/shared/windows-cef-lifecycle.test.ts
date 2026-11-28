@@ -46,7 +46,7 @@ describe("Windows CEF lifecycle", () => {
 
 		expect(lifeSpan).toContain("trackCEFBrowser(browser)");
 		expect(lifeSpan).toContain(
-			"DoClose: Returning true to preserve parent window",
+			"destroyClosingCEFBrowserWindow(browser)",
 		);
 		expect(lifeSpan).toContain(
 			"DoClose: Returning false for final owner teardown",

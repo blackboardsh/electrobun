@@ -1,5 +1,5 @@
 import { defineTest, expect, sleep } from "../test-framework/types";
-import { GpuWindow, WGPU, webgpu } from "electrobun/main";
+import { GpuWindow, WGPUView, WGPU, webgpu } from "electrobun/main";
 
 const WGPUNative = WGPU.native;
 
@@ -11,6 +11,34 @@ const TextureUsage = {
 
 
 export const wgpuAdapterTests = [
+  defineTest({
+    name: "WebGPU adapter: embedded view uses its frame dimensions",
+    category: "WebGPU",
+    description: "Configure a standalone WGPUView without an explicit surface size",
+    timeout: 15000,
+    async run() {
+      const win = new GpuWindow({ title: "Embedded WGPU Size", frame: { width: 320, height: 240, x: 120, y: 120 } });
+      let view: WGPUView | undefined;
+      let device: any;
+      try {
+        view = new WGPUView({ windowId: win.id, autoResize: false,
+          frame: { x: 10, y: 10, width: 128, height: 96 } });
+        view.setFrame(10, 10, 160, 120);
+        const { context } = webgpu.createContext(view);
+        const adapter = await webgpu.navigator.requestAdapter({ compatibleSurface: context });
+        device = await adapter.requestDevice();
+        context.configure({ device, format: "bgra8unorm" });
+        const texture = context.getCurrentTexture();
+        expect(WGPUNative.symbols.wgpuTextureGetWidth(texture.ptr as any)).toBe(160);
+        expect(WGPUNative.symbols.wgpuTextureGetHeight(texture.ptr as any)).toBe(120);
+        context.present();
+      } finally {
+        view?.remove();
+        device?.destroy();
+        win.close();
+      }
+    },
+  }),
   defineTest({
     name: "WebGPU adapter: writeTexture + render pass",
     category: "WebGPU",

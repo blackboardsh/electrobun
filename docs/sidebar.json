@@ -71,6 +71,10 @@
             "link": "/electrobun/guides/creating-ui/"
           },
           {
+            "label": "Wrap a Hosted Web App",
+            "link": "/electrobun/guides/remote-web-apps/"
+          },
+          {
             "label": "Electrobun UI (Experimental)",
             "link": "/electrobun/guides/electrobun-ui/"
           },

@@ -88,3 +88,23 @@ test "Windows command line round trips arbitrary app arguments" {
     for (expected) |arg| try std.testing.expectEqualStrings(arg, iterator.next().?);
     try std.testing.expect(iterator.next() == null);
 }
+
+test "Windows command line escapes quotes and trailing backslashes" {
+    const encoded = try commandLine(std.testing.allocator, &.{ "main.exe", "", "two words", "quote\"here", "path\\", "a\\\"b", "日本語", "&|;%$()" });
+    defer std.testing.allocator.free(encoded);
+    try std.testing.expectEqualStrings("\"main.exe\" \"\" \"two words\" \"quote\\\"here\" \"path\\\\\" \"a\\\\\\\"b\" \"日本語\" \"&|;%$()\"", encoded);
+}
+
+test "Windows executable argument retains literal trailing backslashes" {
+    const allocator = std.testing.allocator;
+    const expected = [_][]const u8{ "C:\\path with space\\", "next\\" };
+    const serialized = try commandLine(allocator, &expected);
+    defer allocator.free(serialized);
+    try std.testing.expectEqualStrings("\"C:\\path with space\\\" \"next\\\\\"", serialized);
+    const wide = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, serialized);
+    defer allocator.free(wide);
+    var iterator = try std.process.Args.Iterator.Windows.init(allocator, wide);
+    defer iterator.deinit();
+    for (expected) |arg| try std.testing.expectEqualStrings(arg, iterator.next().?);
+    try std.testing.expect(iterator.next() == null);
+}

@@ -1,0 +1,134 @@
+---
+title: "Wrap a Hosted Web App"
+description: "Build a local desktop shell around a remote website, with native packaging and isolated content."
+---
+
+Use a local page for the desktop shell and an `<electrobun-webview>` for the
+hosted application. The shell owns navigation controls and window chrome;
+the child view loads your website with Electrobun RPC disabled.
+
+Start with the existing hello-world template:
+
+```sh
+hutch electrobun init hosted-app --template=hello-world
+cd hosted-app
+```
+
+## Configure the shell
+
+Replace `electrobun.config.ts` with:
+
+```typescript
+import type { ElectrobunConfig } from "electrobun";
+
+export default {
+  app: {
+    name: "Hosted App",
+    identifier: "com.example.hosted-app",
+    version: "1.0.0",
+  },
+  build: {
+    mainProcess: "bun",
+    bun: { entrypoint: "src/bun/index.ts" },
+    views: { mainview: { entrypoint: "src/mainview/index.ts" } },
+    copy: { "src/mainview/index.html": "views/mainview/index.html" },
+  },
+} satisfies ElectrobunConfig;
+```
+
+Set `src/bun/index.ts` to:
+
+```typescript
+import { BrowserWindow } from "electrobun/main";
+
+new BrowserWindow({
+  title: "Hosted App",
+  url: "views://mainview/index.html",
+  frame: { width: 1100, height: 760, x: 100, y: 100 },
+  titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
+});
+```
+
+This keeps native titlebar controls on Windows and Linux, and inset traffic
+lights on macOS. The local header below supplies a drag region for the macOS
+shell. See [Draggable Regions](/electrobun/apis/browser/draggable-regions/) for
+custom window controls and exclusions around interactive elements.
+
+## Load the remote content
+
+Replace `src/mainview/index.html` with the following. Change both occurrences
+of `https://example.com/` to your application's origin.
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hosted App</title>
+  <style>
+    html, body { margin: 0; height: 100%; font: 14px system-ui; }
+    body { display: flex; flex-direction: column; background: #f5f5f5; }
+    header { height: 48px; flex-shrink: 0; display: flex;
+      align-items: center; gap: 12px; padding: 0 16px 0 90px; }
+    electrobun-webview { display: block; flex: 1; min-height: 0; }
+  </style>
+</head>
+<body>
+  <header class="electrobun-webkit-app-region-drag">
+    <strong>Hosted App</strong>
+    <button id="back" class="electrobun-webkit-app-region-no-drag">Back</button>
+    <button id="reload" class="electrobun-webkit-app-region-no-drag">Reload</button>
+  </header>
+  <electrobun-webview
+    src="https://example.com/"
+    partition="persist:hosted-app"
+    navigation-rules='["^*", "https://example.com/*"]'
+    sandbox
+  ></electrobun-webview>
+  <script type="module" src="./index.js"></script>
+</body>
+</html>
+```
+
+Set `src/mainview/index.ts` to:
+
+```typescript
+import type { WebviewTagElement } from "electrobun/view";
+
+const content = document.querySelector("electrobun-webview") as WebviewTagElement;
+document.getElementById("back")!.addEventListener("click", () => content.goBack());
+document.getElementById("reload")!.addEventListener("click", () => content.reload());
+```
+
+The native preload installs the embedded-view element and drag regions. This
+shell needs no custom RPC or `Electroview` instance. `sandbox` disables the
+child's Electrobun RPC; it does not mean the browser renderer has an OS process
+sandbox. The named persistent partition keeps this app's login session across
+launches.
+
+The navigation rules allow only the selected origin. Add the origins needed
+for your actual sign-in flow, and handle external links and popup windows
+according to your product's behavior. Test redirects, cookies, downloads, and
+sign-in on each target renderer. Native webviews differ across operating
+systems; use `renderer="cef"` and enable `bundleCEF` for each target in the
+build config if your app needs the bundled Chromium renderer.
+
+Run the shell with `hutch run dev`. The
+[multitab-browser template](https://github.com/blackboardsh/electrobun/tree/main/templates/multitab-browser)
+provides a larger example with multiple embedded views and navigation controls.
+
+## Package the app
+
+Run `hutch electrobun build --env=stable` on the target operating system.
+On macOS, Hutch creates the DMG by default; a separate DMG-generation hook is
+unnecessary. Configure [code signing and notarization](/electrobun/guides/code-signing/)
+for release distribution. Windows and Linux use their normal installer outputs.
+
+For additional artifact processing, set `scripts.postPackage` in
+`electrobun.config.ts`. The hook receives `ELECTROBUN_OS`,
+`ELECTROBUN_BUILD_ENV`, and `ELECTROBUN_ARTIFACT_DIR`, so one script can select
+the appropriate target and locate completed artifacts. Use `postBuild` for
+payload changes and `postWrap` for wrapper changes that must happen before
+signing. See [Build Hooks](/electrobun/apis/cli/build-configuration/#build-hooks)
+and [Bundling & Distribution](/electrobun/guides/bundling-and-distribution/).

@@ -1,7 +1,7 @@
 // Session/Cookie API Tests
 
-import { defineTest, expect } from "../test-framework/types";
-import { Session } from "electrobun/main";
+import { defineTest, expect, sleep } from "../test-framework/types";
+import { BrowserView, Session } from "electrobun/main";
 
 export const sessionTests = [
   defineTest({
@@ -46,6 +46,116 @@ export const sessionTests = [
       expect(typeof session.cookies.clear).toBe("function");
 
       log("All cookies API methods exist");
+    },
+  }),
+
+  defineTest({
+    name: "WebView2 cookies preserve values and partition isolation",
+    category: "Session",
+    requires: { platform: "win32" },
+    timeout: 90000,
+    async run({ createWindow, log }) {
+      const token = Date.now().toString(36);
+      const partitions = [`persist:cookie-a-${token}`, `persist:cookie-b-${token}`];
+      const sessions = partitions.map((partition) => Session.fromPartition(partition));
+      const host = await createWindow({ renderer: "native", hidden: true, activate: false });
+      const views = partitions.map((partition) => new BrowserView({
+        windowId: host.id, renderer: "native", partition, url: "about:blank",
+        frame: { x: 0, y: 0, width: 200, height: 150 },
+      }));
+      try {
+        await sleep(500);
+        // Quotes, backslashes and equals signs exercise JSON input and output.
+        const value = '"abc=="\\path';
+        for (let i = 0; i < sessions.length; i++) {
+          expect(sessions[i]!.cookies.set({ name: "probe", value: i === 0 ? value : "other",
+            domain: "example.com", path: "/", httpOnly: true, sameSite: "lax" })).toBe(true);
+        }
+        expect(sessions[0]!.cookies.get({ name: "probe" })[0]?.value).toBe(value);
+        expect(sessions[1]!.cookies.get({ name: "probe" })[0]?.value).toBe("other");
+        expect(sessions[0]!.cookies.get({ name: "missing" }).length).toBe(0);
+        for (let i = 0; i < 10; i++) {
+          expect(sessions[0]!.cookies.remove("https://example.com/", "probe")).toBe(true);
+          expect(sessions[0]!.cookies.set({ name: "probe", value, domain: "example.com", path: "/" })).toBe(true);
+          expect(sessions[0]!.cookies.get({ name: "probe" })[0]?.value).toBe(value);
+        }
+        sessions[0]!.cookies.clear();
+        expect(sessions[0]!.cookies.get({ name: "probe" }).length).toBe(0);
+        expect(sessions[1]!.cookies.get({ name: "probe" })[0]?.value).toBe("other");
+        log("Quoted cookie round-trip, filtering, remove/set ordering and partition isolation passed");
+      } finally {
+        for (const session of sessions) session.clearStorageData();
+        for (const view of views) view.remove();
+        host.close();
+      }
+    },
+  }),
+
+  defineTest({
+    name: "WebView2 clears closed persistent partition without clearing another",
+    category: "Session",
+    requires: { platform: "win32" },
+    timeout: 90000,
+    async run({ createWindow, log }) {
+      const token = Date.now().toString(36);
+      const partitions = [`persist:storage-a-${token}`, `persist:storage-b-${token}`];
+      const sessions = partitions.map((partition) => Session.fromPartition(partition));
+      const results = new Map<string, string | null>();
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/result") {
+          results.set(url.searchParams.get("id")!, await request.json() as string | null);
+          return new Response("ok");
+        }
+        return new Response(`<!doctype html><script>
+          const query = new URLSearchParams(location.search);
+          if (query.has('write')) localStorage.setItem('probe', query.get('write'));
+          fetch('/result?id=' + query.get('id'), {method:'POST',body:JSON.stringify(localStorage.getItem('probe'))});
+        </script>`, { headers: { "Content-Type": "text/html" } });
+      }});
+      const host = await createWindow({ renderer: "native", hidden: true, activate: false });
+      const views: BrowserView<any>[] = [];
+      let request = 0;
+      const read = async (view: BrowserView<any>, write?: string) => {
+        const id = String(++request);
+        view.loadURL(`http://127.0.0.1:${server.port}/?id=${id}${write === undefined ? "" : `&write=${encodeURIComponent(write)}`}`);
+        const deadline = Date.now() + 15000;
+        while (!results.has(id) && Date.now() < deadline) await sleep(25);
+        if (!results.has(id)) throw new Error("Storage test page did not report a result");
+        return results.get(id);
+      };
+      const open = (partition: string) => {
+        const view = new BrowserView({ windowId: host.id, renderer: "native", partition,
+          url: "about:blank", frame: { x: 0, y: 0, width: 200, height: 150 } });
+        views.push(view);
+        return view;
+      };
+      try {
+        const a = open(partitions[0]!);
+        const b = open(partitions[1]!);
+        expect(await read(a, "a")).toBe("a");
+        expect(await read(b, "b")).toBe("b");
+        expect(sessions[0]!.cookies.set({ name: "survivor", value: "yes", domain: "example.com", path: "/",
+          expirationDate: Math.floor(Date.now() / 1000) + 3600 })).toBe(true);
+        a.remove();
+        views.splice(views.indexOf(a), 1);
+        // No arbitrary sleep or profile-directory deletion: the API must wait
+        // for the correct profile's actual completion before returning.
+        sessions[0]!.clearStorageData(["localStorage"]);
+        const reopened = open(partitions[0]!);
+        expect(await read(reopened)).toBe(null);
+        expect(await read(b)).toBe("b");
+        expect(sessions[0]!.cookies.get({ name: "survivor" })[0]?.value).toBe("yes");
+        sessions[0]!.clearStorageData("all");
+        expect(sessions[0]!.cookies.get().length).toBe(0);
+        expect(await read(b)).toBe("b");
+        log("Closed-profile localStorage clear, selective cookie preservation and all-data clear passed");
+      } finally {
+        for (const session of sessions) session.clearStorageData();
+        for (const view of views) view.remove();
+        host.close();
+        server.stop(true);
+      }
     },
   }),
 

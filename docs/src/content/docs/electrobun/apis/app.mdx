@@ -86,3 +86,28 @@ its separate consent settings; showing or copying an ID does not opt anyone in.
 See [Managed Deploys](/electrobun/guides/managed-deploys/) for prerelease-install
 registration and publication, [Insights](/electrobun/guides/insights/) for optional
 analytics, and [Utils](/electrobun/apis/utils/) for dialogs and clipboard APIs.
+
+## Command-line arguments
+
+The packaged launcher forwards application arguments to the main process,
+preserving their order, empty strings, whitespace, Unicode, and argument
+boundaries. Bun and Cottontail applications can read them with
+`process.argv.slice(2)`. Native main processes receive them through their
+language's usual argument API, after the executable name.
+
+```ts
+// launcher.exe "C:\\Documents\\two words.txt" --mode=preview
+const args = process.argv.slice(2);
+// ["C:\\Documents\\two words.txt", "--mode=preview"]
+```
+
+The exact `--uninstall` command in the first argument position belongs to the
+launcher and follows the [uninstall command grammar](/electrobun/guides/uninstalling/).
+On Linux, the launcher also consumes `--automation` to enable WebKitGTK
+automation. A `--` separator stops launcher option recognition and is preserved
+for the application's own parser. Other flags, including `--help`, `--version`,
+and `--quiet` outside the uninstall command, pass through unchanged.
+
+This also applies when invoking the macOS application's packaged launcher
+directly. Finder file/URL events and the macOS first-launch self-extractor use
+separate paths; argument forwarding does not change those behaviors.

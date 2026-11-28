@@ -13,53 +13,7 @@ import {
 	preloadScriptSandboxed,
 } from "../../../preload/.generated/compiled";
 
-// Menu data reference system to avoid serialization overhead
-const menuDataRegistry = new Map<string, any>();
-let menuDataCounter = 0;
-function storeMenuData(data: any): string {
-	const id = `menuData_${++menuDataCounter}`;
-	menuDataRegistry.set(id, data);
-	return id;
-}
-
-function getMenuData(id: string): any {
-	return menuDataRegistry.get(id);
-}
-
-function clearMenuData(id: string): void {
-	menuDataRegistry.delete(id);
-}
-
-// Shared methods for EB delimiter serialization/deserialization
-const ELECTROBUN_DELIMITER = "|EB|";
-
-function serializeMenuAction(action: string, data: any): string {
-	const dataId = storeMenuData(data);
-	return `${ELECTROBUN_DELIMITER}${dataId}|${action}`;
-}
-
-function deserializeMenuAction(encodedAction: string): {
-	action: string;
-	data: any;
-} {
-	let actualAction = encodedAction;
-	let data = undefined;
-
-	if (encodedAction.startsWith(ELECTROBUN_DELIMITER)) {
-		const parts = encodedAction.split("|");
-		if (parts.length >= 4) {
-			// ['', 'EB', 'dataId', 'actualAction', ...]
-			const dataId = parts[2]!;
-			actualAction = parts.slice(3).join("|"); // Rejoin in case action contains |
-			data = getMenuData(dataId);
-
-			// Clean up data from registry after use
-			clearMenuData(dataId);
-		}
-	}
-
-	return { action: actualAction, data };
-}
+import { createMenuActionScope, deserializeMenuAction } from "./menuActions";
 
 // todo: set up FFI, this is already in the webworker.
 
@@ -2509,10 +2463,7 @@ const _ffiImpl = {
 	},
 	// Internal functions for menu data management
 	internal: {
-		storeMenuData,
-		getMenuData,
-		clearMenuData,
-		serializeMenuAction,
+		createMenuActionScope,
 		deserializeMenuAction,
 	},
 };
@@ -3363,6 +3314,8 @@ class SessionInstance {
 
 	/**
 	 * Clear storage data for this session
+	 * Windows WebView2 does not support clearing only sessionStorage; that type
+	 * is ignored. Other requested types are still cleared. Use 'all' for a full reset.
 	 * @param types - Array of storage types to clear, or 'all' to clear everything
 	 */
 	clearStorageData(types: StorageType[] | "all" = "all"): void {
@@ -3648,7 +3601,8 @@ const trayItemHandler = new JSCallback(
 			const actionString = ffiCStringToString(action).trim();
 
 			// Use shared deserialization method
-			const { action: actualAction, data } = deserializeMenuAction(actionString);
+			const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+			if (stale) return;
 
 			const event = electrobunEventEmitter.events.tray.trayClicked({
 				id,
@@ -3676,7 +3630,8 @@ const applicationMenuHandler = new JSCallback(
 		const actionString = ffiCStringToString(action);
 
 		// Use shared deserialization method
-		const { action: actualAction, data } = deserializeMenuAction(actionString);
+		const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+		if (stale) return;
 
 		const event = electrobunEventEmitter.events.app.applicationMenuClicked({
 			id,
@@ -3699,7 +3654,8 @@ const contextMenuHandler = new JSCallback(
 		const actionString = ffiCStringToString(action);
 
 		// Use shared deserialization method
-		const { action: actualAction, data } = deserializeMenuAction(actionString);
+		const { action: actualAction, data, stale } = deserializeMenuAction(actionString);
+		if (stale) return;
 
 		const event = electrobunEventEmitter.events.app.contextMenuClicked({
 			action: actualAction,
