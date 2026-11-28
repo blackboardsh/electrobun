@@ -37,6 +37,41 @@ hutch run build:canary
 hutch run build:stable
 ```
 
+## macOS bundle layout and installer progress
+
+macOS releases normally contain a self-extracting app. To distribute the runnable
+app directly, set `build.mac.bundleMode` to `"expanded"`:
+
+```typescript docs=syntax
+export default {
+  build: { mac: { bundleMode: "expanded" } },
+};
+```
+
+The DMG then contains the complete app, without an embedded compressed payload
+or first-launch self-replacement. Copy it into Applications before launching.
+The app still registers its managed update/uninstall records in Application
+Support. Full update archives and patches are produced normally; the first
+update uses a full download when no extraction recipe exists. Updates require
+a writable installed app location, even though the expanded app can launch
+from read-only storage. In expanded mode, `postWrap` runs before the final
+payload hash, signing, and archive creation so the distributed app matches its
+update archive. The default `"self-extracting"` mode is unchanged.
+
+To keep self-extraction but hide its routine progress window, use:
+
+```typescript docs=syntax
+export default {
+  release: { installer: { showProgress: false } },
+};
+```
+
+This setting suppresses progress during successful installation on macOS,
+Windows, and Linux. Installation failures still show an error and return a
+nonzero exit status. It does not disable managed installation or change how
+the application launches after installation. The unattended installer remains
+a separate option for installations that must not launch the app.
+
 ## Cottontail capability packaging
 
 For `build.mainProcess: "cottontail"`, Hutch scans the final main-process bundle

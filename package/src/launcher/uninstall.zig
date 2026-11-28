@@ -257,6 +257,44 @@ pub fn bootstrapRequired(
     return !isRegularFile(io, manager_path) or !isRegularFile(io, manifest_path);
 }
 
+/// A directly distributed macOS app may be tried in Downloads before being
+/// copied to Applications. Refresh its record when the actual app moves so
+/// updates and uninstall continue to target the running bundle.
+pub fn macosBootstrapRequired(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    channel_root: []const u8,
+    app_bundle_path: []const u8,
+) !bool {
+    if (try bootstrapRequired(allocator, io, channel_root, .macos)) return true;
+    const manifest_path = try std.fs.path.join(allocator, &.{ channel_root, ".electrobun-uninstall.json" });
+    defer allocator.free(manifest_path);
+    const file = std.Io.Dir.openFileAbsolute(io, manifest_path, .{ .follow_symlinks = false }) catch return true;
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    const contents = reader.interface.allocRemaining(allocator, .limited(64 * 1024)) catch return true;
+    defer allocator.free(contents);
+    const parsed = std.json.parseFromSlice(struct { app_bundle_path: []const u8 }, allocator, contents, .{ .ignore_unknown_fields = true }) catch return true;
+    defer parsed.deinit();
+    return !std.mem.eql(u8, parsed.value.app_bundle_path, app_bundle_path);
+}
+
+test "macOS moved bundle refreshes its managed install record" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "uninstall", .data = "manager" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".electrobun-uninstall.json", .data = "{\"app_bundle_path\":\"/Users/test/Downloads/App.app\"}" });
+    try std.testing.expect(!try macosBootstrapRequired(allocator, io, root, "/Users/test/Downloads/App.app"));
+    try std.testing.expect(try macosBootstrapRequired(allocator, io, root, "/Applications/App.app"));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".electrobun-uninstall.json", .data = "{}" });
+    try std.testing.expect(try macosBootstrapRequired(allocator, io, root, "/Applications/App.app"));
+}
+
 /// macOS installs the app bundle under /Applications, separately from its
 /// updater/profile state. Probe the known v2 and v1 state roots using durable
 /// files written by the installer instead of guessing from the app path.

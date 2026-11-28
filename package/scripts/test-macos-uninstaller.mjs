@@ -13,6 +13,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -100,6 +101,13 @@ const writeSentinel = (path, contents) => {
 
 const sha256File = (path) =>
 	createHash("sha256").update(readFileSync(path)).digest("hex");
+
+const makeFixtureDirectoriesWritable = (path) => {
+	chmodSync(path, 0o755);
+	for (const entry of readdirSync(path, { withFileTypes: true })) {
+		if (entry.isDirectory()) makeFixtureDirectoriesWritable(join(path, entry.name));
+	}
+};
 
 const appPathToken = ({ app, channel, identifier, installNonce }) =>
 	createHash("sha256")
@@ -284,8 +292,8 @@ const createFixture = (
 	};
 };
 
-const createInitialInstallFixture = (extractor, zstd) => {
-	const root = join(temporaryRoot, "initial self-extractor fixture");
+const createInitialInstallFixture = (extractor, zstd, { label = "initial self-extractor fixture", showProgress = true } = {}) => {
+	const root = join(temporaryRoot, label);
 	const home = join(root, "home directory with spaces");
 	const applications = join(root, "Applications");
 	const installedApp = join(applications, `${name}.app`);
@@ -328,13 +336,18 @@ const createInitialInstallFixture = (extractor, zstd) => {
 			hash: archiveHash,
 			identifier,
 			name,
+			showProgress,
 		})}\n`,
 	);
 
 	createAppBundle(payloadApp);
 	copyFileSync(extractor, payloadUninstaller);
 	chmodSync(payloadUninstaller, 0o755);
-	run("tar", ["-cf", tarPath, "-C", payloadRoot, `${name}.app`]);
+	// Match Hutch's release archive path: extended metadata/AppleDouble files
+	// are not application payloads and can otherwise precede the bundle root.
+	run("tar", ["--no-xattrs", "-cf", tarPath, "-C", payloadRoot, `${name}.app`], {
+		env: { ...process.env, COPYFILE_DISABLE: "1" },
+	});
 	run(zstd, ["-q", "-f", tarPath, "-o", archive]);
 
 	mkdirSync(openHelperDirectory, { recursive: true });
@@ -404,6 +417,44 @@ try {
 	assertExists(extractor, "extractor build output is missing");
 	const zstd = requireSystemZstd();
 
+	// An expanded release has no extraction-created channel root. Its bundled
+	// manager must establish records without modifying the already signed app.
+	const expandedRoot = join(temporaryRoot, "expanded app fixture");
+	const expandedHome = join(expandedRoot, "home");
+	const expandedApp = join(expandedRoot, "Downloads", "Expanded App.app");
+	const expandedChannel = join(expandedHome, "Library", "Application Support", identifier, channel);
+	mkdirSync(expandedHome, { recursive: true });
+	createAppBundle(expandedApp);
+	const expandedResources = join(expandedApp, "Contents", "Resources");
+	const expandedManager = join(expandedResources, "uninstall");
+	copyFileSync(extractor, expandedManager);
+	chmodSync(expandedManager, 0o555);
+	const originalFiles = new Map(readdirSync(expandedResources).map((file) => [file, sha256File(join(expandedResources, file))]));
+	for (const file of originalFiles.keys()) chmodSync(join(expandedResources, file), file === "uninstall" ? 0o555 : 0o444);
+	for (const path of [expandedResources, dirname(expandedResources), expandedApp]) chmodSync(path, 0o555);
+	assertNodeMissing(expandedChannel);
+	run(expandedManager, ["--bootstrap-install", expandedChannel, "--quiet"], { env: { ...process.env, HOME: expandedHome } });
+	const expandedManifestPath = join(expandedChannel, ".electrobun-uninstall.json");
+	assert.equal(JSON.parse(readFileSync(expandedManifestPath, "utf8")).app_bundle_path, expandedApp);
+	assert.equal(sha256File(join(expandedChannel, "uninstall")), sha256File(extractor));
+	assert.deepEqual(readdirSync(expandedResources).sort(), [...originalFiles.keys()].sort());
+	for (const [file, digest] of originalFiles) assert.equal(sha256File(join(expandedResources, file)), digest);
+	assertNodeMissing(join(expandedChannel, "self-extraction"));
+	const movedApp = join(expandedRoot, "Applications", "Expanded App.app");
+	mkdirSync(dirname(movedApp), { recursive: true });
+	// macOS requires write permission on a directory to rename it. The
+	// read-only registration assertions above have already completed.
+	chmodSync(expandedApp, 0o755);
+	renameSync(expandedApp, movedApp);
+	run(join(movedApp, "Contents", "Resources", "uninstall"), ["--bootstrap-install", expandedChannel, "--quiet"], { env: { ...process.env, HOME: expandedHome } });
+	assert.equal(JSON.parse(readFileSync(expandedManifestPath, "utf8")).app_bundle_path, movedApp);
+	const invalidExpandedRoot = join(expandedHome, "arbitrary-install-root");
+	runExpectingFailure(join(movedApp, "Contents", "Resources", "uninstall"), ["--bootstrap-install", invalidExpandedRoot, "--quiet"], { env: { ...process.env, HOME: expandedHome } });
+	assertNodeMissing(invalidExpandedRoot);
+	// Restore fixture permissions for portable cleanup; registration above ran
+	// while the app tree was not writable.
+	for (const path of [movedApp, join(movedApp, "Contents"), join(movedApp, "Contents", "Resources")]) chmodSync(path, 0o755);
+
 	const initialInstall = createInitialInstallFixture(extractor, zstd);
 	run(initialInstall.installer, [], {
 		cwd: initialInstall.root,
@@ -416,9 +467,9 @@ try {
 		},
 	});
 	waitForFile(initialInstall.openLog);
-	assert.equal(
-		readFileSync(initialInstall.openLog, "utf8").trim(),
-		initialInstall.installedApp,
+	assert.deepEqual(
+		readFileSync(initialInstall.openLog, "utf8").trim().split("\n"),
+		["-n", initialInstall.installedApp],
 	);
 	assertExists(initialInstall.installedApp);
 	assertExists(initialInstall.installedMarker);
@@ -493,6 +544,32 @@ try {
 	assertNodeMissing(initialInstall.manifest);
 	assertExists(initialInstallUserData);
 
+	const hiddenInstall = createInitialInstallFixture(extractor, zstd, { label: "hidden progress fixture", showProgress: false });
+	run(hiddenInstall.installer, [], {
+		cwd: hiddenInstall.root,
+		env: {
+			...process.env,
+			ELECTROBUN_INSTALLER_UI_AUTOCLOSE: "1",
+			ELECTROBUN_OPEN_LOG: hiddenInstall.openLog,
+			HOME: hiddenInstall.home,
+			PATH: `${hiddenInstall.openHelperDirectory}:${process.env.PATH ?? ""}`,
+		},
+	});
+	waitForFile(hiddenInstall.openLog);
+	assertExists(hiddenInstall.installedMarker);
+	assertExists(hiddenInstall.manager);
+	assertExists(hiddenInstall.manifest);
+	assert.deepEqual(readFileSync(hiddenInstall.openLog, "utf8").trim().split("\n"), ["-n", hiddenInstall.installedApp]);
+	const hiddenFailure = createInitialInstallFixture(extractor, zstd, { label: "hidden progress failure", showProgress: false });
+	writeFileSync(hiddenFailure.archive, "corrupt compressed archive");
+	const failedInstall = runExpectingFailure(hiddenFailure.installer, [], {
+		cwd: hiddenFailure.root,
+		env: { ...process.env, ELECTROBUN_INSTALLER_UI_AUTOCLOSE: "1", HOME: hiddenFailure.home },
+	});
+	assert.match(failedInstall.stderr, /Installation failed:/);
+	assertNodeMissing(hiddenFailure.manager);
+	assertNodeMissing(hiddenFailure.openLog);
+
 	const appOnly = createFixture(extractor, "app only");
 	run(appOnly.manager, ["--uninstall", "--quiet"], {
 		cwd: appOnly.root,
@@ -564,8 +641,9 @@ try {
 	assertUninstallDidNotStart(tampered);
 
 	console.log(
-		"macOS uninstaller integration passed (initial install, app-only, app-and-data, preservation, symlink safety, stale-manifest rejection)",
+		"macOS uninstaller integration passed (expanded/read-only bootstrap and relocation, progress opt-out success/failure, initial install, app-only, app-and-data, preservation, symlink safety, stale-manifest rejection)",
 	);
 } finally {
-	rmSync(temporaryRoot, { force: true, recursive: true });
+	makeFixtureDirectoriesWritable(temporaryRoot);
+	rmSync(temporaryRoot, { force: true, recursive: true, maxRetries: 3 });
 }

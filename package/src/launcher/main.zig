@@ -210,7 +210,12 @@ fn bootstrapLegacyInstallIfNeeded(
     channel_root: []const u8,
 ) !void {
     const platform = uninstallPlatform();
-    if (!try uninstall.bootstrapRequired(allocator, io, channel_root, platform)) return;
+    const required = if (platform == .macos) blk: {
+        const app_bundle_path = try std.fs.path.resolve(allocator, &.{ exe_dir, "../.." });
+        defer allocator.free(app_bundle_path);
+        break :blk try uninstall.macosBootstrapRequired(allocator, io, channel_root, app_bundle_path);
+    } else try uninstall.bootstrapRequired(allocator, io, channel_root, platform);
+    if (!required) return;
 
     const bundled_manager = try std.fs.path.join(
         allocator,

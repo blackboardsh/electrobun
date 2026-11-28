@@ -323,6 +323,7 @@ const AppMetadata = struct {
     channel: []const u8,
     hash: ?[]const u8 = null,
     install_root_name: ?[]const u8 = null,
+    showProgress: bool = true,
 };
 
 const BootstrapMetadata = struct {
@@ -503,6 +504,7 @@ const EmbeddedMetadataJson = struct {
     name: []const u8,
     channel: []const u8,
     hash: ?[]const u8 = null,
+    showProgress: bool = true,
 };
 
 const WindowsUninstallManifest = struct {
@@ -891,19 +893,21 @@ const ProgressIndicator = struct {
             .app_name = metadata.name,
         };
 
-        // Try to start a progress dialog
-        self.startProgressDialog(metadata) catch {
-            // Fallback to console output
-            std.debug.print("\nInstalling {s}...\n", .{metadata.name});
-        };
+        // The opt-out controls progress only. complete(false) still presents
+        // an error, and the same extraction/integration pipeline always runs.
+        if (metadata.showProgress) {
+            self.startProgressDialog() catch {
+                std.debug.print("\nInstalling {s}...\n", .{metadata.name});
+            };
+        }
         self.update(.preparing, null, null);
 
         return self;
     }
 
-    fn startProgressDialog(self: *ProgressIndicator, metadata: AppMetadata) !void {
+    fn startProgressDialog(self: *ProgressIndicator) !void {
         if (builtin.os.tag == .windows) {
-            const app_name_w = try std.unicode.wtf8ToWtf16LeAllocZ(self.allocator, metadata.name);
+            const app_name_w = try std.unicode.wtf8ToWtf16LeAllocZ(self.allocator, self.app_name);
             defer self.allocator.free(app_name_w);
             self.native_handle = windows_installer_ui.electrobun_windows_installer_ui_start(app_name_w.ptr);
             if (self.native_handle == null) return error.NoProgressDialog;
@@ -911,7 +915,7 @@ const ProgressIndicator = struct {
         }
 
         if (builtin.os.tag == .macos) {
-            const app_name_z = try self.allocator.dupeSentinel(u8, metadata.name, 0);
+            const app_name_z = try self.allocator.dupeSentinel(u8, self.app_name, 0);
             defer self.allocator.free(app_name_z);
             self.native_handle = macos_installer_ui.electrobun_macos_installer_ui_start(app_name_z.ptr);
             if (self.native_handle == null) return error.NoProgressDialog;
@@ -920,13 +924,13 @@ const ProgressIndicator = struct {
 
         if (builtin.os.tag != .linux) return;
 
-        const dialog_title = try std.fmt.allocPrint(self.allocator, "{s} Setup", .{metadata.name});
+        const dialog_title = try std.fmt.allocPrint(self.allocator, "{s} Setup", .{self.app_name});
         defer self.allocator.free(dialog_title);
         const zenity_title = try std.fmt.allocPrint(self.allocator, "--title={s}", .{dialog_title});
         defer self.allocator.free(zenity_title);
 
         // Try zenity first (most common)
-        const extract_text = try std.fmt.allocPrint(self.allocator, "--text=Extracting {s}...", .{metadata.name});
+        const extract_text = try std.fmt.allocPrint(self.allocator, "--text=Extracting {s}...", .{self.app_name});
         defer self.allocator.free(extract_text);
 
         const zenity_args = [_][]const u8{
@@ -948,7 +952,7 @@ const ProgressIndicator = struct {
             // KDialog returns a D-Bus service and object path. Unlike Zenity,
             // its progress dialog does not accept updates over stdin.
             if (err == error.FileNotFound) {
-                const kdialog_text = try std.fmt.allocPrint(self.allocator, "Extracting {s}...", .{metadata.name});
+                const kdialog_text = try std.fmt.allocPrint(self.allocator, "Extracting {s}...", .{self.app_name});
                 defer self.allocator.free(kdialog_text);
 
                 const dbus_command = self.findKdialogDbusCommand() orelse return error.NoProgressDialog;
@@ -1142,7 +1146,15 @@ const ProgressIndicator = struct {
     fn complete(self: *ProgressIndicator, succeeded: bool, message: []const u8) void {
         if (self.completion_reported) return;
         self.completion_reported = true;
-        if (!succeeded) g_installer_failure_presented = true;
+        if (!succeeded) {
+            g_installer_failure_presented = true;
+            // Suppressing routine progress must not make a failed Finder
+            // launch appear to do nothing. Create the error presenter lazily.
+            if ((builtin.os.tag == .macos or builtin.os.tag == .windows) and self.native_handle == null) {
+                self.startProgressDialog() catch {};
+            }
+            std.debug.print("Installation failed: {s}\n", .{message});
+        }
         self.update(if (succeeded) .completed else .failed, if (succeeded) 1 else null, if (succeeded) 1 else null);
         if (builtin.os.tag == .linux and succeeded) self.closeKdialogProgress();
 
@@ -1521,6 +1533,7 @@ fn extractFromSelf(allocator: std.mem.Allocator) !bool {
         .name = metadata.name,
         .channel = metadata.channel,
         .hash = backup_hash,
+        .showProgress = metadata.showProgress,
     };
     if (builtin.os.tag == .windows and
         (!isSafeWindowsComponent(safe_metadata.identifier) or !isBuildChannel(safe_metadata.channel)))
@@ -2364,6 +2377,7 @@ fn readEmbeddedMetadata(allocator: std.mem.Allocator, metadata_bytes: []const u8
         .name = try allocator.dupe(u8, parsed.value.name),
         .channel = try allocator.dupe(u8, parsed.value.channel),
         .hash = if (parsed.value.hash) |h| try allocator.dupe(u8, h) else null,
+        .showProgress = parsed.value.showProgress,
     };
 }
 
@@ -5834,6 +5848,34 @@ fn ensureMacosInstallRoot(
     return ensurePlainMacosChildDir(identifier_dir, channel);
 }
 
+fn ensureMacosBootstrapRoot(
+    allocator: std.mem.Allocator,
+    home: []const u8,
+    requested_root: []const u8,
+    identifier: []const u8,
+    channel: []const u8,
+) !void {
+    var existing = std.Io.Dir.openDirAbsolute(g_io, requested_root, .{
+        .follow_symlinks = false,
+        .iterate = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => {
+            // A fully expanded release has never run the self-extractor.
+            // Only create the normal identity-derived root for this user;
+            // legacy roots are accepted only when they already exist.
+            const expected = try std.fs.path.join(allocator, &.{ home, "Library", "Application Support", identifier, channel });
+            defer allocator.free(expected);
+            if (!std.mem.eql(u8, expected, requested_root)) return error.InvalidUninstallLocation;
+            var created = try ensureMacosInstallRoot(home, identifier, channel);
+            created.close(g_io);
+            return;
+        },
+        error.NotDir, error.SymLinkLoop => return error.InvalidUninstallLocation,
+        else => return err,
+    };
+    existing.close(g_io);
+}
+
 fn prepareMacosSelfExtractionRoot(
     allocator: std.mem.Allocator,
     home: []const u8,
@@ -8382,6 +8424,9 @@ fn bootstrapMacosInstall(
     var metadata = try readBootstrapMetadata(allocator, version_path);
     defer metadata.deinit(allocator);
     bootstrapTrace("macos: install integration");
+    const home = try getEnvOwned(allocator, "HOME");
+    defer allocator.free(home);
+    try ensureMacosBootstrapRoot(allocator, home, requested_channel_root, metadata.identifier, metadata.channel);
     try installMacosUninstallManagerAtRoot(
         allocator,
         requested_channel_root,
@@ -8589,6 +8634,7 @@ pub fn main(init: std.process.Init) !void {
         name: []const u8,
         channel: []const u8,
         hash: []const u8,
+        showProgress: bool = true,
     }, allocator, metadataJsonContents, .{ .ignore_unknown_fields = true }) catch |err| {
         presentGenericInstallerFailure(
             allocator,
@@ -8626,6 +8672,7 @@ pub fn main(init: std.process.Init) !void {
         .name = appDisplayName,
         .channel = channelName,
         .hash = hashName,
+        .showProgress = metadataParsed.value.showProgress,
     };
     var macos_progress = ProgressIndicator.init(allocator, macos_metadata);
     defer macos_progress.deinit();
@@ -8835,6 +8882,31 @@ test "embedded metadata discovery skips compiler marker pairs" {
         std.mem.indexOf(u8, fixture, ARCHIVE_MARKER ++ "compressed payload").?,
         embedded.archive_offset,
     );
+}
+
+test "expanded macOS bootstrap creates only the identity-derived missing root" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    g_io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(g_io, ".", allocator);
+    defer allocator.free(home);
+    const root = try std.fs.path.join(allocator, &.{ home, "Library", "Application Support", "dev.example.expanded", "stable" });
+    defer allocator.free(root);
+    const wrong = try std.fs.path.join(allocator, &.{ home, "elsewhere" });
+    defer allocator.free(wrong);
+    try std.testing.expectError(error.InvalidUninstallLocation, ensureMacosBootstrapRoot(allocator, home, wrong, "dev.example.expanded", "stable"));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(g_io, wrong, .{}));
+    try ensureMacosBootstrapRoot(allocator, home, root, "dev.example.expanded", "stable");
+    try requirePlainDirectory(root);
+    // Repeated registration uses the existing root without changing state.
+    try ensureMacosBootstrapRoot(allocator, home, root, "dev.example.expanded", "stable");
+    try tmp.dir.createDir(g_io, "outside", .default_dir);
+    try tmp.dir.symLink(g_io, "../outside", "Library/symlink", .{ .is_directory = true });
+    const symlinked = try std.fs.path.join(allocator, &.{ home, "Library", "symlink" });
+    defer allocator.free(symlinked);
+    try std.testing.expectError(error.InvalidUninstallLocation, ensureMacosBootstrapRoot(allocator, home, symlinked, "dev.example.expanded", "stable"));
 }
 
 test "first-v2-launch bootstrap metadata uses the developer display name" {
@@ -9437,6 +9509,44 @@ test "Linux desktop entries preserve channel-specific names and omit missing ico
     const with_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", "/opt/archive/Resources/appIcon.png");
     defer std.testing.allocator.free(with_icon);
     try std.testing.expect(std.mem.indexOf(u8, with_icon, "Icon=/opt/archive/Resources/appIcon.png") != null);
+}
+
+test "installer progress opt-out preserves legacy defaults and embedded metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const legacy = try readEmbeddedMetadata(allocator,
+        \\{"identifier":"dev.example.app","name":"Example App","channel":"canary","hash":"same-archive"}
+    );
+    try std.testing.expect(legacy.showProgress);
+    const hidden = try readEmbeddedMetadata(allocator,
+        \\{"identifier":"dev.example.app","name":"Example App","channel":"canary","hash":"same-archive","showProgress":false}
+    );
+    try std.testing.expect(!hidden.showProgress);
+    try std.testing.expectEqualStrings(legacy.identifier, hidden.identifier);
+    try std.testing.expectEqualStrings(legacy.hash.?, hidden.hash.?);
+    try std.testing.expectError(error.UnexpectedToken, readEmbeddedMetadata(allocator,
+        \\{"identifier":"dev.example.app","name":"Example App","channel":"canary","showProgress":"false"}
+    ));
+}
+
+test "hidden installer progress never opens a frontend on successful installation" {
+    g_io = std.testing.io;
+    var progress = ProgressIndicator.init(std.testing.allocator, .{
+        .identifier = "dev.example.app",
+        .name = "Example App",
+        .channel = "canary",
+        .showProgress = false,
+    });
+    defer progress.deinit();
+    progress.update(.extracting, 10, 100);
+    progress.update(.integrating, null, null);
+    progress.complete(true, "Installed successfully.");
+    try std.testing.expect(progress.completion_reported);
+    try std.testing.expectEqual(InstallPhase.completed, progress.current.phase);
+    try std.testing.expect(progress.native_handle == null);
+    try std.testing.expect(progress.child_process == null);
+    try std.testing.expect(progress.kdialog_progress == null);
 }
 
 test "installer progress maps phases monotonically and clamps without overflow" {

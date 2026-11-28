@@ -437,6 +437,12 @@ export interface ElectrobunConfig {
 		 */
 		mac?: {
 			/**
+			 * Release bundle layout. "expanded" ships the runnable app directly,
+			 * with no first-launch self-extraction. Update archives are still built.
+			 * @default "self-extracting"
+			 */
+			bundleMode?: "self-extracting" | "expanded";
+			/**
 			 * Enable code signing for macOS builds
 			 * @default false
 			 */
@@ -735,6 +741,15 @@ export interface ElectrobunConfig {
 	 * Release and distribution configuration
 	 */
 	release?: {
+		/** First-run installer presentation. Installation and updates remain managed. */
+		installer?: {
+			/**
+			 * Show extraction/installation progress. Set false to suppress the Setup
+			 * window during successful installation; failures still show an error.
+			 * @default true
+			 */
+			showProgress?: boolean;
+		};
 		/** Publish and resolve releases through Electrobun Managed Deploys. */
 		managed?: {
 			appId: string;

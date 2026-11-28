@@ -1607,6 +1607,32 @@ test "native preparation replaces superseded staged payload and prunes obsolete 
     try std.testing.expectError(error.FileNotFound, extraction.access(io, "obsolete123.tar", .{}));
 }
 
+test "expanded bundles without an extraction baseline prepare a full update and record its recipe" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try TestServer.init();
+    defer server.deinit();
+    const base = try server.baseUrl(a);
+    defer a.free(base);
+    var fixture = try TestFixture.init(base);
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    var extraction = try Io.Dir.openDirAbsolute(io, fixture.extraction_path, .{});
+    defer extraction.close(io);
+    try extraction.deleteFile(io, "base123.tar");
+    // A directly shipped app has neither a saved archive nor a recipe. The
+    // server intentionally accepts only the full archive, never a patch URL.
+    try std.testing.expectError(error.FileNotFound, extraction.access(io, "base123.recipe.json", .{}));
+    server.responses = &.{.{ .path = try std.fmt.allocPrint(arena, "/{s}", .{fixture.request.artifact_file}), .body = try testZstd(arena, fixture.new_tar) }};
+    var serving = try io.concurrent(TestServer.serve, .{&server});
+    defer serving.cancel(io) catch {};
+    try run(a, io, &fixture.environment, fixture.request_path);
+    try serving.await(io);
+    try fixture.expectPrepared();
+    try extraction.access(io, "next123.recipe.json", .{});
+    try std.testing.expectError(error.FileNotFound, extraction.access(io, "base123.tar", .{}));
+}
+
 test "modified installed files force full download without deleting an unverified baseline" {
     const a = std.testing.allocator;
     const io = std.testing.io;
