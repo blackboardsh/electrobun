@@ -6061,6 +6061,9 @@ private:
   WebviewEventHandler webview_event_handler_;
   DecideNavigationCallback navigation_callback_;
   bool is_sandboxed_;
+  // CEF resets origin zoom on navigation. Keep an explicit application request
+  // separate from Chromium's current origin value and restore it after loads.
+  double requested_page_zoom_ = 0;
 
   // OSR (Off-Screen Rendering) support
   CEFOSRView *osr_view_ = nullptr;
@@ -6370,6 +6373,18 @@ public:
 
   void UpdateCustomPreloadScript(const std::string &script) {
     custom_script_ = {script, true};
+  }
+
+  void SetPageZoom(CefRefPtr<CefBrowser> browser, double zoom) {
+    requested_page_zoom_ = zoom;
+    ApplyRequestedPageZoom(browser);
+  }
+
+  void ApplyRequestedPageZoom(CefRefPtr<CefBrowser> browser) {
+    if (browser && requested_page_zoom_ > 0) {
+      browser->GetHost()->SetZoomLevel(std::log(requested_page_zoom_) /
+                                       std::log(1.2));
+    }
   }
 
   // OSR configuration methods
@@ -6709,6 +6724,7 @@ public:
   virtual void OnLoadStart(CefRefPtr<CefBrowser> browser,
                            CefRefPtr<CefFrame> frame,
                            TransitionType transition_type) override {
+    if (frame->IsMain()) ApplyRequestedPageZoom(browser);
     if (frame->IsMain() && webview_event_handler_) {
       std::string url = frame->GetURL().ToString();
       char *eventCopy = strdup("did-commit-navigation");
@@ -6728,6 +6744,7 @@ public:
 
   void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                  int httpStatusCode) override {
+    if (frame->IsMain()) ApplyRequestedPageZoom(browser);
     if (frame->IsMain() && webview_event_handler_) {
       // Create a persistent copy of the URL string using strdup
       // The callback is invoked asynchronously and the local std::string would
@@ -7320,6 +7337,7 @@ void RemoteDevToolsClosed(void *ctx, int target_id) {
 @property(nonatomic, copy) NSString *lastFindSearchText;
 @property(nonatomic, assign) BOOL lastFindMatchCase;
 @property(nonatomic, assign) BOOL hasActiveFindSession;
+@property(nonatomic, assign) double requestedPageZoom;
 
 - (instancetype)initWithWebviewId:(uint32_t)webviewId
                            window:(NSWindow *)window
@@ -7908,6 +7926,9 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
       NSLog(@"DEBUG CEF: Browser created successfully");
 
       if (self.browser) {
+        if (self.requestedPageZoom > 0) {
+          self.client->SetPageZoom(self.browser, self.requestedPageZoom);
+        }
         // Register browser-to-webview mapping for global scheme handler
         int browserId = self.browser->GetIdentifier();
         {
@@ -9496,6 +9517,7 @@ extern "C" void webviewToggleDevTools(AbstractView *abstractView) {
 
 extern "C" void webviewSetPageZoom(AbstractView *abstractView,
                                    double zoomLevel) {
+  if (!abstractView || !std::isfinite(zoomLevel) || zoomLevel <= 0) return;
   runOnMainThreadAsyncVoid(^{
     if ([abstractView isKindOfClass:[WKWebViewImpl class]]) {
       WKWebViewImpl *wkImpl = (WKWebViewImpl *)abstractView;
@@ -9503,6 +9525,12 @@ extern "C" void webviewSetPageZoom(AbstractView *abstractView,
         wkImpl.webView.pageZoom = zoomLevel;
         [wkImpl.webView setNeedsDisplay:YES];
         [wkImpl.webView setNeedsLayout:YES];
+      }
+    } else if ([abstractView isKindOfClass:[CEFWebViewImpl class]]) {
+      CEFWebViewImpl *cefImpl = (CEFWebViewImpl *)abstractView;
+      cefImpl.requestedPageZoom = zoomLevel;
+      if (cefImpl.client) {
+        cefImpl.client->SetPageZoom(cefImpl.browser, zoomLevel);
       }
     }
   });
@@ -9517,6 +9545,13 @@ extern "C" double webviewGetPageZoom(AbstractView *abstractView) {
       WKWebViewImpl *wkImpl = (WKWebViewImpl *)abstractView;
       if (wkImpl.webView) {
         zoomLevel = wkImpl.webView.pageZoom;
+      }
+    } else if ([abstractView isKindOfClass:[CEFWebViewImpl class]]) {
+      CEFWebViewImpl *cefImpl = (CEFWebViewImpl *)abstractView;
+      if (cefImpl.browser) {
+        zoomLevel = std::pow(1.2, cefImpl.browser->GetHost()->GetZoomLevel());
+      } else if (cefImpl.requestedPageZoom > 0) {
+        zoomLevel = cefImpl.requestedPageZoom;
       }
     }
   });

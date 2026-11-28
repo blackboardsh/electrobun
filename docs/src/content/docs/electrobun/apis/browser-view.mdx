@@ -243,6 +243,10 @@ While Linux CEF creates its browser, it retains the latest `loadURL()` or
 On macOS, WKWebView uses file-URL loading for local files. `getPageZoom()` reads
 on the main thread after pending initialization and zoom changes.
 
+On macOS, page zoom works with both WKWebView and CEF. CEF retains a zoom set
+before browser creation and reapplies the requested factor after navigation.
+Zoom factors must be finite and greater than zero; invalid factors are ignored.
+
 ## Embedded frames
 
 On macOS and Linux system webviews, Electrobun's privileged bridge wrappers and

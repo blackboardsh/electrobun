@@ -179,6 +179,10 @@ export type TestHarnessRPC = {
         params: {};
         response: string;
       };
+      getViewport: {
+        params: {};
+        response: { width: number; height: number };
+      };
       // Math from webview
       multiply: {
         params: { a: number; b: number };
@@ -239,6 +243,7 @@ const rpc = Electroview.defineRPC<TestHarnessRPC>({
   handlers: {
     requests: {
       getDocumentTitle: () => document.title,
+      getViewport: () => ({ width: window.innerWidth, height: window.innerHeight }),
       multiply: ({ a, b }) => a * b,
       echoFromHost: ({ value }) => value,
       getElementText: ({ selector }) => {

@@ -1,0 +1,1 @@
+window.cefClassicScript = "classic-executed";

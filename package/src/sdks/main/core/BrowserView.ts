@@ -337,7 +337,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	/**
-	 * Set the page zoom level (WebKit only, similar to browser zoom).
+	 * Set the page zoom level (similar to browser zoom).
 	 * @param zoomLevel - The zoom level (1.0 = 100%, 1.5 = 150%, etc.)
 	 */
 	setPageZoom(zoomLevel: number) {

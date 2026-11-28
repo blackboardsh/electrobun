@@ -23,6 +23,7 @@ import { opfsTests } from "./opfs.test";
 import { nativeUiTests } from "./native-ui.test";
 import { appDataProtocolTests } from "./appdata-protocol.test";
 import { webview2InitializationTests } from "./webview2-initialization.test";
+import { macosCefTests } from "./macos-cef.test";
 
 // Interactive tests
 import { dialogTests } from "./interactive/dialogs.test";
@@ -55,6 +56,7 @@ export const allTests: TestDefinition[] = [
   ...utilsTests,
   ...screenTests,
   ...sessionTests,
+  ...macosCefTests,
   ...eventsTests,
   ...preloadTests,
   ...updaterTests,

@@ -118,6 +118,7 @@ export default {
 			},
 		},
 		copy: {
+			"src/cef-regression": "views/cef-regression",
 			"src/zig-view/index.html": "views/zig/index.html",
 			"src/playgrounds/warren-dom/index.html":
 				"views/playgrounds/warren-dom/index.html",
