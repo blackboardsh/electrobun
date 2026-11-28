@@ -111,6 +111,7 @@ export function createTemplateTestCommands({
 				"scripts/run-bun-test.js",
 				"../templates/template-manifests.test.ts",
 				"../templates/all-template-orchestrator.test.ts",
+				"../templates/remote-web-app.test.ts",
 				"src/shared/ui-color-picker.test.ts",
 			],
 			cwd: packageDir,
