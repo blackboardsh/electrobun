@@ -195,6 +195,13 @@ export function createVmTestCommands({
 			requires: buildLabel,
 		},
 		...(platform === "darwin" ? [{
+			label: "macOS packaged window input through OS events",
+			command: hutchBinary,
+			args: ["test:macos-window-input-os"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: buildLabel,
+		}, {
 			label: "macOS CEF partition persistence across process restarts",
 			command: hutchBinary,
 			args: ["test:macos-cef-persistence"],
