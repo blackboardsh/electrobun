@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
@@ -14,8 +14,27 @@ import { basename, dirname, join, resolve } from "node:path";
 if (process.platform !== "darwin") {
   console.log("macOS CEF restart persistence test skipped on this platform.");
 } else {
-  const appArgument = process.argv[2] || process.env.ELECTROBUN_KITCHEN_APP;
-  assert.ok(appArgument, "Pass a freshly built Bun/Cottontail CEF Kitchen .app, or set ELECTROBUN_KITCHEN_APP");
+  let appArgument = process.argv[2] || process.env.ELECTROBUN_KITCHEN_APP;
+  if (!appArgument) {
+    const matrixRoot = resolve(import.meta.dirname, "../../kitchen/build/matrix/bun-cef");
+    const candidates = [];
+    // The matrix has one target directory beneath the variant. Do not recurse
+    // into bundles or discover unrelated/stale apps elsewhere in build/.
+    if (existsSync(matrixRoot)) {
+      for (const target of readdirSync(matrixRoot, { withFileTypes: true })) {
+        if (!target.isDirectory() || !/^dev-macos-(arm64|x64)$/.test(target.name)) continue;
+        const targetRoot = join(matrixRoot, target.name);
+        for (const entry of readdirSync(targetRoot, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name === "Electrobun Kitchen Sink (bun-cef)-dev.app") {
+            candidates.push(join(targetRoot, entry.name));
+          }
+        }
+      }
+    }
+    assert.equal(candidates.length, 1,
+      `Expected exactly one built Bun CEF Kitchen app under ${matrixRoot}; found ${candidates.length}. Build it first, or pass an explicit .app / ELECTROBUN_KITCHEN_APP.`);
+    appArgument = candidates[0];
+  }
   const app = realpathSync(resolve(appArgument));
   assert.ok(app.endsWith(".app"), "Expected a Kitchen .app bundle");
   const resources = join(app, "Contents", "Resources");
