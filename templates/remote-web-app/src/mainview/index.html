@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hosted App</title>
+  <link rel="stylesheet" href="./index.css">
+</head>
+<body>
+  <header class="electrobun-webkit-app-region-drag">
+    <strong id="app-title">Hosted App</strong>
+    <nav aria-label="Page navigation" class="electrobun-webkit-app-region-no-drag">
+      <button id="back" type="button">Back</button>
+      <button id="reload" type="button">Reload</button>
+      <button id="home" type="button">Home</button>
+    </nav>
+    <span id="origin"></span>
+  </header>
+  <main id="content" aria-label="Hosted application"></main>
+  <p id="status" role="status" aria-live="polite">Loading hosted application…</p>
+  <script type="module" src="./index.js"></script>
+</body>
+</html>

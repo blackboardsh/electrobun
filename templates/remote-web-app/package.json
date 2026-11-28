@@ -1,0 +1,8 @@
+{
+	"name": "electrobun-remote-web-app",
+	"version": "1.0.0",
+	"description": "A local desktop shell around a hosted web application",
+	"devDependencies": {
+		"@types/bun": "latest"
+	}
+}

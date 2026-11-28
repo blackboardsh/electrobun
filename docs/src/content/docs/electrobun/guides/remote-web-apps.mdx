@@ -7,7 +7,24 @@ Use a local page for the desktop shell and an `<electrobun-webview>` for the
 hosted application. The shell owns navigation controls and window chrome;
 the child view loads your website with Electrobun RPC disabled.
 
-Start with the existing hello-world template:
+The [remote-web-app template](https://github.com/blackboardsh/electrobun/tree/main/templates/remote-web-app)
+includes a local shell, navigation controls, and an isolated persistent view:
+
+```sh
+hutch electrobun init hosted-app --template=remote-web-app
+cd hosted-app
+hutch run install
+hutch run dev
+```
+
+Set your title, URL, persistent partition, and additional sign-in origins in
+`src/shared/hosted-app.ts`. Set the package identity in `electrobun.config.ts`.
+The default navigation policy denies other origins. The template reports popup
+requests so you can implement the behavior your application's sign-in flow
+needs; it does not automatically open arbitrary remote URLs in a privileged view.
+
+The walkthrough below shows how to build the same pattern manually from
+the hello-world template:
 
 ```sh
 hutch electrobun init hosted-app --template=hello-world
