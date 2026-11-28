@@ -56,6 +56,7 @@ static bool wgpuDebugEnabled() {
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
+#include "include/cef_cookie.h"
 #include "include/cef_dialog_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_life_span_handler.h"
@@ -7569,6 +7570,29 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
 
 // ----------------------- CEFWebViewImpl -----------------------
 
+// A named disk-backed context loads its Chromium profile asynchronously.
+// Creating a browser synchronously before cookie storage is ready returns null.
+// CEF delivers this callback on the UI thread after storage initialization; a
+// separate UI-loop turn also keeps browser creation outside CEF's completion
+// stack. The copied block owns the pending view until it runs, without leaving
+// an NSWindow notification observer retaining the view for the window's life.
+class MacCEFContextReady : public CefCompletionCallback {
+public:
+  explicit MacCEFContextReady(void (^completion)(void))
+      : completion_([completion copy]) {}
+
+  void OnComplete() override {
+    if (completion_) {
+      dispatch_async(dispatch_get_main_queue(), completion_);
+      completion_ = nil;
+    }
+  }
+
+private:
+  void (^completion_)(void);
+  IMPLEMENT_REFCOUNTING(MacCEFContextReady);
+};
+
 @implementation CEFWebViewImpl {
 }
 
@@ -7607,7 +7631,13 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
       self.fullSize = NO;
     }
 
+    CefRefPtr<CefRequestContext> requestContext =
+        CreateRequestContextForPartition(partitionIdentifier, webviewId);
+
     void (^createCEFBrowser)(void) = ^{
+      // remove() may run while CEF initializes the profile. Never attach a
+      // browser to an already removed view or its closed parent window.
+      if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
       if (windowWasVisible) {
         [window makeKeyAndOrderFront:nil];
       }
@@ -7646,9 +7676,6 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
         self.isOSRMode = NO;
         window_info.SetAsChild((__bridge void *)contentView, cefBounds);
       }
-
-      CefRefPtr<CefRequestContext> requestContext =
-          CreateRequestContextForPartition(partitionIdentifier, webviewId);
 
       // Global scheme handler is already registered in
       // getOrCreateRequestContext()
@@ -7763,46 +7790,13 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
       }
     };
 
-    // TODO: revisit bug with 3+ CEF windows created in rapid succession - the
-    // 3rd window's OOPIF fails to initialize/render. Windows 1 & 2 work fine.
-    // Separately opened windows also work. Likely a race condition in
-    // concurrent browser creation. Test: kitchen sink "Multi-window CEF OOPIF
-    // test" in interactive tests.
-    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-    NSArray *notificationNames = @[ NSWindowDidUpdateNotification ];
-    __block BOOL hasCreatedBrowser = NO;
-    for (NSString *notificationName in notificationNames) {
-      [center addObserverForName:notificationName
-                          object:window
-                           queue:[NSOperationQueue mainQueue]
-                      usingBlock:^(NSNotification *note) {
-                        if (!hasCreatedBrowser) {
-                          hasCreatedBrowser = YES;
-                          createCEFBrowser();
-                        }
-                      }];
+    if (requestContext) {
+      requestContext->GetCookieManager(new MacCEFContextReady(createCEFBrowser));
+    } else {
+      // Passing a null context to CEF would silently merge this partition into
+      // the global profile. Keep the view uninitialized instead.
+      NSLog(@"ERROR CEF: Failed to create request context for webview %u", webviewId);
     }
-    if (windowWasVisible) {
-      [window makeKeyAndOrderFront:nil];
-    }
-
-    // Force trigger window update to ensure CEF browser is created immediately
-    dispatch_async(dispatch_get_main_queue(), ^{
-      // Trigger a window update notification to ensure CEF browser creation
-      // This prevents the delay that would otherwise wait for mouse movement
-      [window display];
-      [[NSNotificationCenter defaultCenter]
-          postNotificationName:NSWindowDidUpdateNotification
-                        object:window];
-    });
-
-    // dispatch_async(dispatch_get_main_queue(), ^{
-    // dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 *
-    // NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    //     createCEFBrowser();
-    //     NSLog(@"-----------------> DISPATCH 1");
-    // });
-    // });
   }
 
   // Add to global tracking map
@@ -7877,7 +7871,8 @@ CreateRequestContextForPartition(const char *partitionIdentifier,
 }
 
 - (void)remove {
-
+  if (self.isRemoved) return;
+  self.isRemoved = YES;
   removeBrowserMappingsForWebview(self.webviewId);
 
   // Stop loading, close the browser, remove from superview, etc.
@@ -9103,23 +9098,25 @@ extern "C" void webviewRemove(AbstractView *abstractView) {
     return;
   }
 
-  // Check global tracking map instead of individual flag
-  NSNumber *webviewKey = @(abstractView.webviewId);
-  AbstractView *trackedView = globalAbstractViews[webviewKey];
+  runOnMainThreadSyncVoid(^{
+    // Serialize tracking and pending CEF creation with Cocoa/CEF's UI thread.
+    NSNumber *webviewKey = @(abstractView.webviewId);
+    AbstractView *trackedView = globalAbstractViews[webviewKey];
 
-  if (!trackedView) {
-    return;
-  }
+    if (!trackedView) {
+      return;
+    }
 
-  if (trackedView != abstractView) {
-    NSLog(@"webviewRemove: WARNING - tracked view %p != passed view %p for "
-          @"webviewId %u",
-          trackedView, abstractView, abstractView.webviewId);
-  }
+    if (trackedView != abstractView) {
+      NSLog(@"webviewRemove: WARNING - tracked view %p != passed view %p for "
+            @"webviewId %u",
+            trackedView, abstractView, abstractView.webviewId);
+    }
 
-  // Remove from global tracking immediately to prevent re-entry
-  [globalAbstractViews removeObjectForKey:webviewKey];
-  [abstractView remove];
+    // Remove from global tracking immediately to prevent re-entry
+    [globalAbstractViews removeObjectForKey:webviewKey];
+    [abstractView remove];
+  });
 }
 
 extern "C" BOOL webviewCanGoBack(AbstractView *abstractView) {
