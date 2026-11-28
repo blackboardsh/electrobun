@@ -99,7 +99,8 @@ export class ElectrobunWebviewTag extends HTMLElement {
 			return parsed;
 		} catch (error) {
 			console.error("Invalid navigation-rules attribute:", error);
-			return [];
+			// An empty list allows all navigation; invalid policy must not do that.
+			return ["^*"];
 		}
 	}
 

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { navigationRulesFor } from "./remote-web-app/src/shared/hosted-app";
 
 describe("hosted app navigation configuration", () => {
@@ -27,6 +27,8 @@ describe("hosted app shell with the production webview element", () => {
 		textContent = "";
 		attributes = new Map<string, string>();
 		getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+		hasAttribute(name: string) { return this.attributes.has(name); }
+		getBoundingClientRect() { return { x: 0, y: 0, width: 800, height: 600 }; }
 		setAttribute(name: string, value: string) {
 			const oldValue = this.getAttribute(name);
 			this.attributes.set(name, value);
@@ -39,14 +41,20 @@ describe("hosted app shell with the production webview element", () => {
 	}
 	const elements = new Map(["status", "app-title", "origin", "content", "back", "reload", "home"]
 		.map((id) => [id, new ElementFixture()]));
-	const originalGlobals = new Map(["HTMLElement", "document", "window"]
+	const originalGlobals = new Map(["HTMLElement", "document", "window", "requestAnimationFrame"]
 		.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
 	const messages: Array<{ type: string; id: string; payload: unknown }> = [];
+	const initializations: Array<{ params: Record<string, unknown> }> = [];
 	let content: import("../package/src/preload/webviewTag").ElectrobunWebviewTag;
+	let createContent: () => typeof content;
 
 	beforeAll(async () => {
 		Object.defineProperty(globalThis, "HTMLElement", { configurable: true, value: ElementFixture });
 		const { ElectrobunWebviewTag } = await import("../package/src/preload/webviewTag");
+		const { handleResponse } = await import("../package/src/preload/internalRpc");
+		createContent = () => new ElectrobunWebviewTag();
+		Object.defineProperty(globalThis, "requestAnimationFrame", { configurable: true,
+			value: (callback: FrameRequestCallback) => { callback(0); return 1; } });
 		Object.defineProperty(globalThis, "document", { configurable: true, value: {
 			title: "",
 			getElementById: (id: string) => elements.get(id),
@@ -57,8 +65,17 @@ describe("hosted app shell with the production webview element", () => {
 			},
 		} });
 		Object.defineProperty(globalThis, "window", { configurable: true, value: {
+			__electrobunWebviewId: 1,
+			__electrobunWindowId: 1,
 			__electrobunInternalBridge: { postMessage(batch: string) {
-				for (const packet of JSON.parse(batch) as string[]) messages.push(JSON.parse(packet));
+				for (const serialized of JSON.parse(batch) as string[]) {
+					const packet = JSON.parse(serialized);
+					if (packet.type === "request" && packet.method === "webviewTagInit") {
+						initializations.push(packet);
+						handleResponse({ type: "response", id: packet.id, success: true,
+							payload: 100 + initializations.length });
+					} else messages.push(packet);
+				}
 			} },
 		} });
 		await import("./remote-web-app/src/mainview/index");
@@ -95,5 +112,41 @@ describe("hosted app shell with the production webview element", () => {
 		await Bun.sleep(20);
 		expect(messages).toContainEqual({ type: "message", id: "webviewTagUpdateSrc",
 			payload: { id: 42, url: "https://example.com/" } });
+	});
+
+	async function initializeWithRules(attribute: string | null) {
+		const view = createContent();
+		if (attribute !== null) view.setAttribute("navigation-rules", attribute);
+		// Layout observers are unrelated to the initialization payload under test.
+		view.setupObservers = () => {};
+		try {
+			await view.initWebview();
+			return initializations.at(-1)!.params;
+		} finally {
+			view.disconnectedCallback();
+		}
+	}
+
+	test("malformed and non-string navigation policies reach native initialization as deny-all", async () => {
+		const errors = spyOn(console, "error").mockImplementation(() => {});
+		try {
+			for (const invalid of ['["^*",', '["^*", 7]', '"https://example.com/*"', 'null']) {
+				const params = await initializeWithRules(invalid);
+				expect(params["navigationRules"]).toEqual(["^*"]);
+			}
+			expect(errors).toHaveBeenCalledTimes(4);
+			for (const [message] of errors.mock.calls) expect(message).toBe("Invalid navigation-rules attribute:");
+		} finally {
+			errors.mockRestore();
+		}
+	});
+
+	test("omitted and intentionally empty policies retain their native initialization semantics", async () => {
+		expect(await initializeWithRules(null)).not.toHaveProperty("navigationRules");
+		for (const empty of ["", "   ", "[]"]) {
+			expect((await initializeWithRules(empty))["navigationRules"]).toEqual([]);
+		}
+		expect((await initializeWithRules('["^*", "https://example.com/*"]'))["navigationRules"])
+			.toEqual(["^*", "https://example.com/*"]);
 	});
 });
