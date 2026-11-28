@@ -14,7 +14,7 @@ content.setAttribute("navigation-rules", JSON.stringify(
 	navigationRulesFor(hostedApp.url, hostedApp.additionalOrigins),
 ));
 content.setAttribute("src", hostedApp.url);
-content.on("load-finished", () => { status.textContent = ""; });
+content.on("did-navigate", () => { status.textContent = ""; });
 content.on("new-window-open", () => {
 	status.textContent = "This link requested another window and was not opened.";
 });

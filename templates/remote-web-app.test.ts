@@ -93,9 +93,9 @@ describe("hosted app shell with the production webview element", () => {
 		}
 	});
 
-	test("native load completion clears the loading status", () => {
+	test("native did-navigate clears the loading status", () => {
 		elements.get("status")!.textContent = "Loading hosted application…";
-		content.emit("load-finished", {});
+		content.emit("did-navigate", "https://example.com/");
 		expect(elements.get("status")!.textContent).toBe("");
 	});
 
