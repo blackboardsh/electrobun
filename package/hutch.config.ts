@@ -81,7 +81,7 @@ export default {
 		"test:macos-inspector-layout": "scripts/test-macos-inspector-layout.sh",
 		"test:macos-frame-policy": "scripts/test-macos-frame-policy.sh",
 		"test:macos-native": "node scripts/test-macos-native.mjs",
-		"test:macos-window-input-os": "node scripts/test-macos-window-input-os.mjs",
+		"test:macos-window-input-os": "node scripts/test-macos-window-input-os.mjs --runtime=bun && node scripts/test-macos-window-input-os.mjs --runtime=cottontail",
 		"test:macos-cef-persistence": "node scripts/test-macos-cef-persistence.mjs",
 		"test:macos-runtime-regressions": "node scripts/test-macos-runtime-regressions.mjs",
 		"test:native-rpc": "node scripts/test-native-rpc.mjs",
