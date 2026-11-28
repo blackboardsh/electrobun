@@ -3710,7 +3710,7 @@ const applicationMenuHandler = new JSCallback(
 const dockMenuHandler = new JSCallback(
 	(_id, action) => {
 		try {
-			const { action: actualAction, data, stale } = deserializeMenuAction(ffiCStringToString(action));
+			const { action: actualAction, data, stale } = deserializeMenuAction(readOwnedRuntimeCallbackPayload(action));
 			if (stale) return;
 			const event = electrobunEventEmitter.events.app.dockMenuClicked({ action: actualAction, data });
 			electrobunEventEmitter.emitEvent(event);
@@ -3719,7 +3719,7 @@ const dockMenuHandler = new JSCallback(
 			console.error("error in dockMenuHandler:", error);
 		}
 	},
-	{ args: [FFIType.u32, FFIType.cstring], returns: FFIType.void, threadsafe: true },
+	{ args: [FFIType.u32, FFIType.ptr], returns: FFIType.void, threadsafe: true },
 );
 
 const contextMenuHandler = new JSCallback(

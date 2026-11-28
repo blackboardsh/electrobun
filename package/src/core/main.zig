@@ -4557,13 +4557,33 @@ export fn showNotificationWithOptions(json: [*:0]const u8) bool {
     return show(json);
 }
 
+var dock_menu_handler = std.atomic.Value(?StatusItemHandler).init(null);
+const SetDockMenuFn = *const fn ([*:0]const u8, ?StatusItemHandler) callconv(.c) bool;
+
+fn nativeDockMenuTrampoline(id: u32, action: [*:0]const u8) callconv(.c) void {
+    const handler = dock_menu_handler.load(.acquire) orelse return;
+    // AppKit only lends representedObject.UTF8String for the native call. A
+    // threadsafe runtime callback can run after its menu has been replaced.
+    dispatchRuntimePostMessage(handler, id, std.mem.span(action));
+}
+
+fn applyDockMenu(set_native_menu: SetDockMenuFn, menu_config: [*:0]const u8, handler: ?StatusItemHandler) bool {
+    const previous = dock_menu_handler.swap(handler, .acq_rel);
+    if (!set_native_menu(menu_config, if (handler != null) nativeDockMenuTrampoline else null)) {
+        // Preserve the existing menu's handler if the native replacement fails.
+        // Do not overwrite a later registration from another caller.
+        _ = dock_menu_handler.cmpxchgStrong(handler, previous, .acq_rel, .acquire);
+        return false;
+    }
+    return true;
+}
+
 /// Dock integration is optional on non-macOS wrappers. The Core ABI remains
 /// portable so SDKs can load normally and return unsupported without errors.
 export fn setDockMenu(menu_config: [*:0]const u8, handler: ?StatusItemHandler) bool {
     if (builtin.os.tag != .macos) return false;
-    const SetDockMenuFn = *const fn ([*:0]const u8, ?StatusItemHandler) callconv(.c) bool;
     const set_dock_menu = lookupOptionalNativeSymbol(SetDockMenuFn, "setDockMenu") orelse return false;
-    return set_dock_menu(menu_config, handler);
+    return applyDockMenu(set_dock_menu, menu_config, handler);
 }
 
 export fn setDockBadge(label: [*:0]const u8) bool {
@@ -5061,6 +5081,94 @@ test "notification callback owns metadata until runtime releases it" {
     try std.testing.expectEqualStrings(&expected, std.mem.span(payload));
     try std.testing.expect(releaseRuntimeCallbackPayload(payload));
     try std.testing.expect(!releaseRuntimeCallbackPayload(payload));
+}
+
+test "Dock callback owns action bytes across menu removal and delayed consumption" {
+    clearPendingRuntimeCallbackPayloads();
+    const previous_mode = runtime_callbacks_async;
+    runtime_callbacks_async = true;
+    dock_menu_handler.store(captureRuntimeCallbackPayload, .release);
+    defer {
+        dock_menu_handler.store(null, .release);
+        runtime_callbacks_async = previous_mode;
+        clearPendingRuntimeCallbackPayloads();
+        captured_runtime_callback_payload = null;
+    }
+    var source = "open-document|dock-payload-392".*;
+    nativeDockMenuTrampoline(0, &source);
+    // The native target and its NSString may disappear before Bun drains its
+    // threadsafe callback queue, including after setMenu(null).
+    @memset(source[0..source.len], 'x');
+    dock_menu_handler.store(null, .release);
+    const payload = captured_runtime_callback_payload orelse return error.MissingDockPayload;
+    try std.testing.expectEqualStrings("open-document|dock-payload-392", std.mem.span(payload));
+    try std.testing.expect(releaseRuntimeCallbackPayload(payload));
+    try std.testing.expect(!releaseRuntimeCallbackPayload(payload));
+    try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
+    captured_runtime_callback_payload = null;
+    nativeDockMenuTrampoline(0, "ignored after detach");
+    try std.testing.expect(captured_runtime_callback_payload == null);
+    try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
+}
+
+test "Dock callback mode switches preserve the in-flight payload ownership" {
+    const Capture = struct {
+        fn switchToSync(_: u32, payload: [*:0]const u8) callconv(.c) void {
+            captured_runtime_callback_payload = payload;
+            setRuntimeCallbacksAsync(false);
+        }
+        var synchronous_received = false;
+        fn switchToAsync(id: u32, payload: [*:0]const u8) callconv(.c) void {
+            synchronous_received = id == 392 and std.mem.eql(u8, std.mem.span(payload), "sync Dock command");
+            setRuntimeCallbacksAsync(true);
+        }
+    };
+    clearPendingRuntimeCallbackPayloads();
+    const previous_mode = runtime_callbacks_async;
+    defer {
+        dock_menu_handler.store(null, .release);
+        runtime_callbacks_async = previous_mode;
+        clearPendingRuntimeCallbackPayloads();
+        captured_runtime_callback_payload = null;
+    }
+    runtime_callbacks_async = true;
+    dock_menu_handler.store(Capture.switchToSync, .release);
+    nativeDockMenuTrampoline(0, "async Dock command");
+    const payload = captured_runtime_callback_payload orelse return error.MissingDockPayload;
+    try std.testing.expect(!runtime_callbacks_async);
+    try std.testing.expectEqualStrings("async Dock command", std.mem.span(payload));
+    try std.testing.expect(releaseRuntimeCallbackPayload(payload));
+    try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
+
+    Capture.synchronous_received = false;
+    dock_menu_handler.store(Capture.switchToAsync, .release);
+    nativeDockMenuTrampoline(392, "sync Dock command");
+    try std.testing.expect(Capture.synchronous_received);
+    try std.testing.expect(runtime_callbacks_async);
+    try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
+}
+
+test "Dock native registration uses the owned trampoline and rolls back failures" {
+    const Native = struct {
+        var registered: ?StatusItemHandler = null;
+        fn accept(_: [*:0]const u8, handler: ?StatusItemHandler) callconv(.c) bool {
+            registered = handler;
+            return true;
+        }
+        fn reject(_: [*:0]const u8, _: ?StatusItemHandler) callconv(.c) bool {
+            return false;
+        }
+        fn replacement(_: u32, _: [*:0]const u8) callconv(.c) void {}
+    };
+    dock_menu_handler.store(null, .release);
+    defer dock_menu_handler.store(null, .release);
+    try std.testing.expect(applyDockMenu(Native.accept, "[]", captureRuntimeCallbackPayload));
+    try std.testing.expectEqual(@as(?StatusItemHandler, nativeDockMenuTrampoline), Native.registered);
+    try std.testing.expect(!applyDockMenu(Native.reject, "invalid", Native.replacement));
+    try std.testing.expectEqual(@as(?StatusItemHandler, captureRuntimeCallbackPayload), dock_menu_handler.load(.acquire));
+    try std.testing.expect(applyDockMenu(Native.accept, "[]", null));
+    try std.testing.expect(Native.registered == null);
+    try std.testing.expect(dock_menu_handler.load(.acquire) == null);
 }
 
 test "asynchronous runtime bridge payloads require explicit release" {
