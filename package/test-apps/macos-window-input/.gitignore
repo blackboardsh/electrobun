@@ -1,0 +1,4 @@
+build/
+artifacts/
+node_modules/
+.cottontail-tmp/
