@@ -4557,6 +4557,29 @@ export fn showNotificationWithOptions(json: [*:0]const u8) bool {
     return show(json);
 }
 
+/// Dock integration is optional on non-macOS wrappers. The Core ABI remains
+/// portable so SDKs can load normally and return unsupported without errors.
+export fn setDockMenu(menu_config: [*:0]const u8, handler: ?StatusItemHandler) bool {
+    if (builtin.os.tag != .macos) return false;
+    const SetDockMenuFn = *const fn ([*:0]const u8, ?StatusItemHandler) callconv(.c) bool;
+    const set_dock_menu = lookupOptionalNativeSymbol(SetDockMenuFn, "setDockMenu") orelse return false;
+    return set_dock_menu(menu_config, handler);
+}
+
+export fn setDockBadge(label: [*:0]const u8) bool {
+    if (builtin.os.tag != .macos) return false;
+    const SetDockBadgeFn = *const fn ([*:0]const u8) callconv(.c) bool;
+    const set_dock_badge = lookupOptionalNativeSymbol(SetDockBadgeFn, "setDockBadge") orelse return false;
+    return set_dock_badge(label);
+}
+
+export fn setDockProgress(progress: f64) bool {
+    if (builtin.os.tag != .macos) return false;
+    const SetDockProgressFn = *const fn (f64) callconv(.c) bool;
+    const set_dock_progress = lookupOptionalNativeSymbol(SetDockProgressFn, "setDockProgress") orelse return false;
+    return set_dock_progress(progress);
+}
+
 export fn setDockIconVisible(visible: bool) void {
     const SetDockIconVisibleFn = *const fn (bool) callconv(.c) void;
     const set_dock_icon_visible = lookupNativeSymbol(SetDockIconVisibleFn, "setDockIconVisible") orelse return;

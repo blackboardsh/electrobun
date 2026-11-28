@@ -38,6 +38,7 @@ const focusedImports = {
 	"electrobun/main/browser-window": "BrowserWindow",
 	"electrobun/main/build-config": "BuildConfig",
 	"electrobun/main/context-menu": "showContextMenu",
+	"electrobun/main/dock": "setMenu",
 	"electrobun/main/events": "electrobunEventEmitter",
 	"electrobun/main/gpu-window": "GpuWindow",
 	"electrobun/main/native": "Screen",

@@ -20,6 +20,7 @@ import { preloadTests } from "./preload.test";
 import { updaterTests } from "./updater.test";
 import { sandboxTests } from "./sandbox.test";
 import { trayApiTests } from "./tray-api.test";
+import { dockTests } from "./dock.test";
 import { runtimeTests } from "./runtime.test";
 import { opfsTests } from "./opfs.test";
 import { nativeUiTests } from "./native-ui.test";
@@ -30,6 +31,7 @@ import { macosCefTests } from "./macos-cef.test";
 // Interactive tests
 import { dialogTests } from "./interactive/dialogs.test";
 import { trayTests } from "./interactive/tray.test";
+import { dockInteractiveTests } from "./interactive/dock.test";
 import { shortcutTests } from "./interactive/shortcuts.test";
 import { notificationTests } from "./interactive/notifications.test";
 import { webviewTagTests } from "./interactive/webview-tag.test";
@@ -66,6 +68,7 @@ export const allTests: TestDefinition[] = [
   ...updaterTests,
   ...sandboxTests,
   ...trayApiTests,
+  ...dockTests,
   ...runtimeTests,
   ...opfsTests,
   ...nativeUiTests,
@@ -80,6 +83,7 @@ export const allTests: TestDefinition[] = [
   // Interactive tests (run sequentially, require user)
   ...dialogTests,
   ...trayTests,
+  ...dockInteractiveTests,
   ...shortcutTests,
   ...notificationTests,
   ...webviewTagTests,
@@ -119,6 +123,7 @@ export {
   updaterTests,
   sandboxTests,
   trayApiTests,
+  dockTests,
   runtimeTests,
   webview2InitializationTests,
   opfsTests,
@@ -129,6 +134,7 @@ export {
   wgpuAdapterExtendedTests,
   dialogTests,
   trayTests,
+  dockInteractiveTests,
   shortcutTests,
   notificationTests,
   webviewTagTests,

@@ -1,0 +1,75 @@
+---
+title: "Dock"
+description: "Add a macOS Dock menu, badge, and progress indicator."
+---
+
+Use `Dock` from the native Cottontail or Bun main process to customize the
+application's macOS Dock tile. It is not available in carrot workers or other
+processes without native FFI access. Valid setter calls return `true` when applied
+and `false` when unsupported. `Dock.isSupported()` returns `false` on Windows,
+Linux, and processes without native FFI access.
+
+```ts
+import { Dock } from "electrobun/main";
+
+Dock.setMenu([
+  { label: "New document", action: "new-document" },
+  {
+    label: "Recent documents",
+    submenu: [
+      { label: "Notes", action: "open-document", data: { id: "notes" } },
+    ],
+  },
+]);
+
+const unsubscribe = Dock.on("dock-menu-clicked", (event) => {
+  console.log(event.data.action, event.data.data);
+});
+
+Dock.setBadge("3");
+Dock.setProgress(0.4);
+
+// Clear each customization when it is no longer needed.
+Dock.setBadge("");
+Dock.setProgress(null);
+Dock.setMenu(null);
+unsubscribe();
+```
+
+For a focused import, use `import * as Dock from "electrobun/main/dock"`.
+The integration does not make a hidden Dock icon visible; use
+`Utils.setDockIconVisible(true)` when that is desired.
+
+## Menu
+
+`Dock.setMenu(items)` replaces the application's custom Dock menu. It accepts the
+same [menu item configuration](/electrobun/apis/application-menu/#menu-items) as
+`ApplicationMenu`, including nested submenus, separators, checked and disabled
+items, native roles, and custom action data. macOS adds its standard application
+items alongside the custom menu.
+
+Selecting a custom command emits `dock-menu-clicked`. Its `event.data` contains
+the command's `action` and optional `data`. Native roles run through AppKit and
+do not emit a custom command. Submenu parents open their submenus without emitting
+an action. The listener returned by `Dock.on()` can be removed by calling it.
+
+Data references remain valid across repeated selections until the menu is
+successfully replaced or cleared. A failed replacement preserves the previous
+menu and its data. `Dock.setMenu(null)` and `Dock.setMenu([])` remove the custom
+menu and release those references.
+
+## Badge
+
+`Dock.setBadge(label)` sets the badge text; pass an empty string to remove it.
+Badge and progress state are independent, so clearing one preserves the other.
+
+## Progress
+
+`Dock.setProgress(value)` draws a determinate progress bar over the application's
+Dock icon. Values must be finite numbers from `0` to `1`, inclusive. Invalid
+values throw `RangeError` on every platform.
+
+`Dock.setProgress(null)` removes the progress overlay and restores the Dock
+tile's previous content view. Setters do not change focus or the application's
+Dock visibility. All customizations are local to the running application and
+disappear when it exits.

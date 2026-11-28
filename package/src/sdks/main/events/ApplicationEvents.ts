@@ -10,6 +10,8 @@ export default {
 			"application-menu-clicked",
 			data,
 		),
+	dockMenuClicked: (data: MenuClickedData) =>
+		new ElectrobunEvent<MenuClickedData, void>("dock-menu-clicked", data),
 	contextMenuClicked: (data: MenuClickedData) =>
 		new ElectrobunEvent<MenuClickedData, { allow: boolean }>(
 			"context-menu-clicked",

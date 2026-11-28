@@ -157,6 +157,10 @@
             "link": "/electrobun/apis/utils/"
           },
           {
+            "label": "Dock",
+            "link": "/electrobun/apis/dock/"
+          },
+          {
             "label": "Context Menu",
             "link": "/electrobun/apis/context-menu/"
           },

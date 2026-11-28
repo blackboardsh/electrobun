@@ -10,6 +10,8 @@ import { WGPUView, type WGPUViewOptions } from "./core/WGPUView";
 import { Tray, type TrayOptions } from "./core/Tray";
 import * as ApplicationMenu from "./core/ApplicationMenu";
 import * as ContextMenu from "./core/ContextMenu";
+import * as Dock from "./core/Dock";
+import type { DockMenuClickedEvent } from "./core/Dock";
 import {
 	Updater,
 	type UpdateStatusType,
@@ -249,6 +251,7 @@ export {
 	type NotificationOptions,
 	type MenuItemConfig,
 	type ApplicationMenuItemConfig,
+	type DockMenuClickedEvent,
 	type Display,
 	type Rectangle,
 	type Point,
@@ -270,6 +273,7 @@ export {
 	Utils,
 	ApplicationMenu,
 	ContextMenu,
+	Dock,
 	PATHS,
 	Socket,
 	WGPU,
@@ -295,6 +299,7 @@ const Electrobun = {
 	Utils,
 	ApplicationMenu,
 	ContextMenu,
+	Dock,
 	GlobalShortcut,
 	Screen,
 	Session,

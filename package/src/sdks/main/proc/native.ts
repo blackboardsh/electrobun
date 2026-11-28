@@ -686,6 +686,18 @@ const core = (() => {
 				args: [],
 				returns: FFIType.cstring,
 			},
+			setDockMenu: {
+				args: [FFIType.cstring, FFIType.function],
+				returns: FFIType.bool,
+			},
+			setDockBadge: {
+				args: [FFIType.cstring],
+				returns: FFIType.bool,
+			},
+			setDockProgress: {
+				args: [FFIType.f64],
+				returns: FFIType.bool,
+			},
 			setDockIconVisible: {
 				args: [FFIType.bool],
 				returns: FFIType.void,
@@ -2367,6 +2379,15 @@ const _ffiImpl = {
 				toCString(params.subtitle), params.silent,
 			);
 		},
+		setDockMenu: (params: { menuConfig: string }): boolean => {
+			return core_.symbols.setDockMenu(toCString(params.menuConfig), dockMenuHandler);
+		},
+		setDockBadge: (params: { label: string }): boolean => {
+			return core_.symbols.setDockBadge(toCString(params.label));
+		},
+		setDockProgress: (params: { progress: number }): boolean => {
+			return core_.symbols.setDockProgress(params.progress);
+		},
 		setDockIconVisible: (params: { visible: boolean }): void => {
 			core_.symbols.setDockIconVisible(params.visible);
 		},
@@ -3684,6 +3705,21 @@ const applicationMenuHandler = new JSCallback(
 		returns: FFIType.void,
 		threadsafe: true,
 	},
+);
+
+const dockMenuHandler = new JSCallback(
+	(_id, action) => {
+		try {
+			const { action: actualAction, data, stale } = deserializeMenuAction(ffiCStringToString(action));
+			if (stale) return;
+			const event = electrobunEventEmitter.events.app.dockMenuClicked({ action: actualAction, data });
+			electrobunEventEmitter.emitEvent(event);
+		} catch (error) {
+			// Exceptions cannot unwind through AppKit's native menu callback.
+			console.error("error in dockMenuHandler:", error);
+		}
+	},
+	{ args: [FFIType.u32, FFIType.cstring], returns: FFIType.void, threadsafe: true },
 );
 
 const contextMenuHandler = new JSCallback(
