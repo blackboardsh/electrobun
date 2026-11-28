@@ -13,7 +13,7 @@
 @implementation TestNotificationCenter
 - (instancetype)init { if ((self = [super init])) _requests = [NSMutableArray array]; return self; }
 - (void)requestAuthorizationWithOptions:(UNAuthorizationOptions)options completionHandler:(void (^)(BOOL, NSError *))completion {
-  CHECK(options == (UNAuthorizationOptionAlert | UNAuthorizationOptionSound));
+  CHECK(options == (UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge));
   self.authorizationCount++;
   self.authorization = completion;
 }

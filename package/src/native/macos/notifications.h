@@ -99,7 +99,7 @@ static void ElectrobunNotificationOnMain(void (^block)(void)) {
   if (_requestingAuthorization) return YES;
   _requestingAuthorization = YES;
   __weak ElectrobunNotificationController *weakSelf = self;
-  [_center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+  [_center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
                         completionHandler:^(BOOL granted, NSError *error) {
     ElectrobunNotificationOnMain(^{
       ElectrobunNotificationController *controller = weakSelf;
