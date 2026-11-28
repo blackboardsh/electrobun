@@ -208,6 +208,11 @@ export function createVmTestCommands({
 			cwd: packageDir,
 			env: kitchenEnv,
 			requires: buildLabel,
+		}, {
+			label: "macOS expanded bundle and uninstaller regressions",
+			command: hutchBinary,
+			args: ["test:macos-uninstaller"],
+			cwd: packageDir,
 		}] : []),
 	];
 }
