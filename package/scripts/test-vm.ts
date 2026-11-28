@@ -227,6 +227,13 @@ export function createVmTestCommands({
 			cwd: packageDir,
 			env: kitchenEnv,
 			requires: buildLabel,
+		}, {
+			label: "macOS signed expanded Cottontail full and delta update lifecycle",
+			command: hutchBinary,
+			args: ["test:macos-expanded-cottontail-lifecycle"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: buildLabel,
 		}] : []),
 	];
 }

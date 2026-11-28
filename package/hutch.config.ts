@@ -95,6 +95,7 @@ export default {
 		"test:linux-extractor": "node scripts/test-linux-adjacent-extractor.mjs",
 		"test:macos-uninstaller": "node scripts/test-macos-uninstaller.mjs",
 		"test:macos-expanded-lifecycle": "node scripts/test-updater-lifecycle.mjs --macos-expanded --backend=zig",
+		"test:macos-expanded-cottontail-lifecycle": "node scripts/test-updater-lifecycle.mjs --macos-expanded --backend=cottontail",
 		"test:windows-uninstaller":
 			"node scripts/test-windows-uninstaller.mjs",
 		"test:updater-unit":
