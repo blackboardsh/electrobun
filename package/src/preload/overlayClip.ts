@@ -4,6 +4,8 @@ import type { Rect } from "./overlaySync";
 // Translate rectangular CSS clipping into the existing view-local hole masks
 // without shrinking the view itself (which would reflow its document).
 export function overlayParent(element: Element): Element | null {
+	const slot = (element as HTMLElement).assignedSlot;
+	if (slot) return slot;
 	if (element.parentElement) return element.parentElement;
 	const root = element.getRootNode?.();
 	return root && "host" in root ? (root as ShadowRoot).host : null;

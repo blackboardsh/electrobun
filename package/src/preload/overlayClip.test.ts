@@ -133,4 +133,20 @@ describe("native overlay CSS clipping", () => {
 			expect(overlayClipMasks(child, frame, [])).toEqual([]);
 		}
 	});
+
+	test("slotted overlays inherit clipping from their rendered shadow ancestors", () => {
+		environment();
+		const frame = { x: 0, y: 0, width: 100, height: 100 };
+		const host = box(frame);
+		const clipper = box({ x: 10, y: 20, width: 50, height: 40 }, { overflowX: "hidden", overflowY: "hidden" });
+		Object.assign(clipper, { getRootNode: () => ({ host }) });
+		const slot = box(frame, { parent: clipper });
+		Object.assign(slot.style, { display: "contents" });
+		const child = box(frame, { parent: host });
+		Object.assign(child, { assignedSlot: slot });
+		const masks = overlayClipMasks(child, frame, []);
+		expect(isMasked(masks, 20, 30)).toBe(false);
+		expect(isMasked(masks, 70, 30)).toBe(true);
+		expect(isMasked(masks, 20, 70)).toBe(true);
+	});
 });

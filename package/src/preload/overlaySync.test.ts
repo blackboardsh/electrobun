@@ -110,7 +110,7 @@ test("overlay observers trigger bursts while idle polling and lifecycle remain b
     expect(observed).toHaveLength(3);
     expect(mutationTargets.size).toBe(2);
     expect(mutationTargets.get(firstParent)).toEqual({
-      attributes: true, attributeFilter: ["class", "style", "hidden"], childList: true,
+      attributes: true, attributeFilter: ["class", "style", "hidden", "slot", "name"], childList: true,
     });
     expect(timers.size).toBe(1);
     advance(999);

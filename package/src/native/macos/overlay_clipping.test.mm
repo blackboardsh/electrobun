@@ -105,6 +105,13 @@ int main(int argc, const char **argv) {
     evaluate(view, @"window.overlayFixture.scroll(450)");
     NSDictionary *outside = waitForUpdate(view, [custom[@"version"] integerValue]);
     checkVisible(outside, 100, 50, false, "fully scrolled-out native child is completely masked");
+
+    evaluate(view, @"window.overlayFixture.slotted()");
+    NSDictionary *slotted = evaluate(view, @"window.overlayFixture.read()");
+    CHECK([slotted[@"frame"][@"width"] doubleValue] == 140, "slotted child keeps its full layout size");
+    checkVisible(slotted, 70, 50, true, "slotted child remains visible inside the shadow clipper");
+    checkVisible(slotted, 90, 50, false, "assigned slot traverses the shadow clipper instead of jumping to the host");
+    checkVisible(slotted, 70, 70, false, "shadow ancestor clips both axes");
     evaluate(view, @"window.overlayFixture.stop()");
     view.navigationDelegate = nil;
     [view stopLoading];

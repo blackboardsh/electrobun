@@ -115,7 +115,7 @@ export class OverlaySyncController {
 			// observing all text/subtree mutations in a streaming host page.
 			this.mutationObserver?.observe(ancestor, {
 				attributes: true,
-				attributeFilter: ["class", "style", "hidden"],
+				attributeFilter: ["class", "style", "hidden", "slot", "name"],
 				childList: true,
 			});
 		}
