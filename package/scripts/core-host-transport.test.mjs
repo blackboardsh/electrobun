@@ -123,7 +123,7 @@ async function buildFixture(directory, runtimeArch) {
   const source = join(directory, "core.zig");
   await writeFile(source, await readFile(join(packageRoot, "src", "core", "main.zig"), "utf8") + nativeFixture);
   for (const dependency of [
-    "synchronization.zig", "insights.zig", "insights_spool.zig", "installation_identity.zig",
+    "synchronization.zig", "navigation_rules.zig", "insights.zig", "insights_spool.zig", "installation_identity.zig",
     "updater.zig", "updater_protocol.zig", "updater_http.zig", "updater_handoff.zig", "updater_results.zig",
     "updater_spawn.c", "updater_spawn.h",
   ]) {
