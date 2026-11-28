@@ -93,6 +93,7 @@ export default {
 		"test:linux-abi": "node scripts/run-bun-test.js scripts/verify-linux-elf-abi.test.ts",
 		"test:linux-extractor": "node scripts/test-linux-adjacent-extractor.mjs",
 		"test:macos-uninstaller": "node scripts/test-macos-uninstaller.mjs",
+		"test:macos-expanded-lifecycle": "node scripts/test-updater-lifecycle.mjs --macos-expanded --backend=zig",
 		"test:windows-uninstaller":
 			"node scripts/test-windows-uninstaller.mjs",
 		"test:updater-unit":

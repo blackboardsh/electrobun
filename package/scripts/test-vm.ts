@@ -213,6 +213,13 @@ export function createVmTestCommands({
 			command: hutchBinary,
 			args: ["test:macos-uninstaller"],
 			cwd: packageDir,
+		}, {
+			label: "macOS signed expanded bundle full and delta update lifecycle",
+			command: hutchBinary,
+			args: ["test:macos-expanded-lifecycle"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: buildLabel,
 		}] : []),
 	];
 }

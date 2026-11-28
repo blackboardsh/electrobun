@@ -563,10 +563,6 @@ jobs:
         run: node --test ../package/scripts/verify-release-toolchain.test.mjs
         working-directory: kitchen
 
-      - name: Verify pinned Hutch and Cottontail provenance
-        run: node ../package/scripts/verify-release-toolchain.mjs
-        working-directory: kitchen
-
       # Enable only after publishing/pinning a Hutch release with Windows
       # signing support. Published Kitchen artifacts never use a test certificate.
       - name: Validate Windows signing settings
@@ -598,6 +594,10 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verify pinned Hutch and Cottontail provenance
+        run: node ../package/scripts/verify-release-toolchain.mjs
+        working-directory: kitchen
 
       - name: Build Kitchen
         run: hutch electrobun build --env=${{ steps.release-type.outputs.env }}
