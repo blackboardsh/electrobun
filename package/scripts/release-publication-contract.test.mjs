@@ -784,10 +784,73 @@ test("window diagnostic dispatch rejects conflicting runner and graphics selecti
 	assert.match(step, /if: github\.event_name == 'workflow_dispatch' && inputs\.macos_window_only/);
 	const script = step.match(/node -e '([^']+)'/)[1];
 	assert.doesNotThrow(() => runInNewContext(script, { process: { env: {} } }));
-	for (const key of ["GRAPHICS_ONLY", "INTEL_ONLY", "ARM_ONLY", "WINDOWS_ARM_ONLY", "WINDOWS_UI_ONLY", "LINUX_UPDATER_ONLY"]) {
+	for (const key of ["GRAPHICS_ONLY", "INTEL_ONLY", "ARM_ONLY", "WINDOWS_ARM_ONLY", "WINDOWS_UI_ONLY", "WINDOWS_GPU_ONLY", "LINUX_UPDATER_ONLY"]) {
 		assert.doesNotThrow(() => runInNewContext(script, { process: { env: { [key]: "false" } } }));
 		assert.throws(() => runInNewContext(script, { process: { env: { [key]: "true" } } }), /cannot be combined/);
 	}
+});
+test("focused Windows GPU diagnostics select native x64 and ARM while preserving full release defaults", () => {
+	assert.match(windowDiagnosticWorkflow, /windows_gpu_only:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+	const expression = windowDiagnosticWorkflow.match(/^        include: \$\{\{ fromJSON\((.+)\) \}\}$/m)[1];
+	const selected = inputs => JSON.parse(runInNewContext(expression, { inputs }));
+	assert.deepEqual(selected({ windows_gpu_only: true }), [
+		{ runner: "windows-2025", arch: "x64" }, { runner: "windows-11-arm", arch: "arm64" },
+	]);
+	assert.deepEqual(selected({}), [
+		{ runner: "macos-26", arch: "arm64" }, { runner: "macos-15-intel", arch: "x64" },
+		{ runner: "ubuntu-24.04", arch: "x64" }, { runner: "ubuntu-24.04-arm", arch: "arm64" },
+		{ runner: "windows-2025", arch: "x64" }, { runner: "windows-11-arm", arch: "arm64" },
+	]);
+	const focused = namedStep(windowDiagnosticWorkflow, "Run focused Windows GPU diagnostic");
+	assert.match(focused, /if: runner\.os == 'Windows' && github\.event_name == 'workflow_dispatch' && inputs\.windows_gpu_only/);
+	assert.match(focused, /run: hutch test:vm --windows-gpu-only/);
+	const full = namedStep(windowDiagnosticWorkflow, "Run full VM suite (macOS and Windows desktop)");
+	assert.ok(full.includes("!(github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only)"));
+	assert.match(full, /run: hutch test:vm\s*$/);
+});
+test("Windows GPU dispatch rejects every conflicting runner or diagnostic selection before setup", () => {
+	const step = namedStep(windowDiagnosticWorkflow, "Validate focused Windows GPU selection");
+	assert.match(step, /if: github\.event_name == 'workflow_dispatch' && inputs\.windows_gpu_only/);
+	const script = step.match(/node -e '([^']+)'/)[1];
+	assert.doesNotThrow(() => runInNewContext(script, { process: { env: {} } }));
+	for (const [key, input] of [
+		["MACOS_GRAPHICS_ONLY", "macos_intel_graphics_only"], ["MACOS_INTEL_ONLY", "macos_intel_only"],
+		["MACOS_ARM_ONLY", "macos_arm_only"], ["MACOS_WINDOW_ONLY", "macos_window_only"],
+		["WINDOWS_ARM_ONLY", "windows_arm_only"], ["WINDOWS_UI_ONLY", "windows_native_ui_only"],
+		["LINUX_UPDATER_ONLY", "linux_updater_only"],
+	]) {
+		assert.ok(step.includes(`${key}: \${{ inputs.${input} }}`), `${input} must reach the validator`);
+		assert.doesNotThrow(() => runInNewContext(script, { process: { env: { [key]: "false" } } }));
+		assert.throws(() => runInNewContext(script, { process: { env: { [key]: "true" } } }), /cannot be combined/);
+	}
+	assert.ok(windowDiagnosticWorkflow.indexOf(step) < windowDiagnosticWorkflow.indexOf("uses: ./.github/actions/install-hutch"));
+});
+test("Windows GPU jobs verify native OS and script runtime architecture before building", () => {
+	const step = namedStep(windowDiagnosticWorkflow, "Verify native Windows GPU runner architecture");
+	assert.match(step, /OSArchitecture\.ToString\(\)\.ToLowerInvariant\(\)/);
+	assert.match(step, /if \(\$nativeArch -ne \$env:EXPECTED_ARCH\) \{ throw/);
+	assert.match(step, /EXPECTED_ARCH: \$\{\{ matrix\.arch \}\}/);
+	const probes = [...step.matchAll(/(?:node|hutch) -e '([^']+)'/g)].map(([, script]) => script);
+	assert.equal(probes.length, 2, "verify both Node and the actual Hutch script runtime");
+	assert.equal([...step.matchAll(/if \(\$LASTEXITCODE -ne 0\) \{ throw/g)].length, 2);
+	for (const script of probes) for (const arch of ["x64", "arm64"]) {
+		const process = { platform: "win32", arch, env: { EXPECTED_ARCH: arch } };
+		assert.doesNotThrow(() => runInNewContext(script, { process }));
+		assert.throws(() => runInNewContext(script, { process: { ...process, arch: arch === "x64" ? "arm64" : "x64" } }), /Expected native Windows/);
+		assert.throws(() => runInNewContext(script, { process: { ...process, platform: "darwin" } }), /Expected native Windows/);
+	}
+	assert.ok(windowDiagnosticWorkflow.indexOf(step) < windowDiagnosticWorkflow.indexOf("Run focused Windows GPU diagnostic"));
+});
+test("Mac window and Windows GPU diagnostics use independent groups without changing full-suite concurrency", () => {
+	const group = windowDiagnosticWorkflow.match(/^  group: (.+)$/m)[1];
+	const evaluate = inputs => group.replace(/\$\{\{ (.+?) \}\}/g, (_, expression) =>
+		runInNewContext(expression, { github: { ref: "refs/heads/main" }, inputs }));
+	assert.equal(evaluate({}), "test-vm-refs/heads/main");
+	assert.equal(evaluate({ disable_window_phase_sampling: true }), "test-vm-refs/heads/main-no-phase-sampling");
+	assert.equal(evaluate({ macos_window_only: true }), "test-vm-refs/heads/main-macos-window");
+	assert.equal(evaluate({ windows_gpu_only: true }), "test-vm-refs/heads/main-windows-gpu");
+	assert.equal(evaluate({ macos_window_only: true, disable_window_phase_sampling: true }), "test-vm-refs/heads/main-macos-window-no-phase-sampling");
+	assert.match(windowDiagnosticWorkflow, /cancel-in-progress: false/);
 });
 test("published desktop smoke uses native ARM macOS 15 in focused and full matrices", () => {
 	assert.match(publishedSmokeWorkflow, /macos_arm_only:\n        description: [^\n]+\n        type: boolean\n        default: false/);

@@ -13,6 +13,10 @@ on:
         description: Run only Cottontail and Bun CEF suites on Windows with Native UI timing
         type: boolean
         default: false
+      windows_gpu_only:
+        description: Build fresh Windows devkits and run native texture usage, Three, and Babylon regressions with Bun and Cottontail on native and CEF renderers
+        type: boolean
+        default: false
       linux_updater_only:
         description: Run only the Linux x64 install/update/uninstall lifecycle and native updater tests
         type: boolean
@@ -46,7 +50,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: test-vm-${{ github.ref }}${{ inputs.disable_window_phase_sampling && '-no-phase-sampling' || '' }}
+  group: test-vm-${{ github.ref }}${{ inputs.macos_window_only && '-macos-window' || inputs.windows_gpu_only && '-windows-gpu' || '' }}${{ inputs.disable_window_phase_sampling && '-no-phase-sampling' || '' }}
   # Preserve diagnostics from every started matrix while iterating on failures.
   cancel-in-progress: false
 
@@ -60,7 +64,7 @@ jobs:
         # also fails on the hosted macOS 26 Intel image (IconServices).
         # Related runner graphics issue:
         # https://github.com/actions/runner-images/issues/14751
-        include: ${{ fromJSON((inputs.macos_intel_only || inputs.macos_intel_graphics_only) && '[{"runner":"macos-15-intel","arch":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","arch":"arm64"}]' || inputs.macos_window_only && '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"}]' || inputs.windows_arm_only && '[{"runner":"windows-11-arm","arch":"arm64"}]' || inputs.windows_native_ui_only && '[{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]' || inputs.linux_updater_only && '[{"runner":"ubuntu-24.04","arch":"x64"}]' || '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"},{"runner":"ubuntu-24.04","arch":"x64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"},{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
+        include: ${{ fromJSON((inputs.macos_intel_only || inputs.macos_intel_graphics_only) && '[{"runner":"macos-15-intel","arch":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","arch":"arm64"}]' || inputs.macos_window_only && '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"}]' || inputs.windows_arm_only && '[{"runner":"windows-11-arm","arch":"arm64"}]' || (inputs.windows_native_ui_only || inputs.windows_gpu_only) && '[{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]' || inputs.linux_updater_only && '[{"runner":"ubuntu-24.04","arch":"x64"}]' || '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"},{"runner":"ubuntu-24.04","arch":"x64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"},{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
     env:
@@ -97,9 +101,23 @@ jobs:
           ARM_ONLY: ${{ inputs.macos_arm_only }}
           WINDOWS_ARM_ONLY: ${{ inputs.windows_arm_only }}
           WINDOWS_UI_ONLY: ${{ inputs.windows_native_ui_only }}
+          WINDOWS_GPU_ONLY: ${{ inputs.windows_gpu_only }}
           LINUX_UPDATER_ONLY: ${{ inputs.linux_updater_only }}
         run: |
-          node -e 'if (["GRAPHICS_ONLY","INTEL_ONLY","ARM_ONLY","WINDOWS_ARM_ONLY","WINDOWS_UI_ONLY","LINUX_UPDATER_ONLY"].some(key => process.env[key] === "true")) throw new Error("macos_window_only cannot be combined with another focused runner selection")'
+          node -e 'if (["GRAPHICS_ONLY","INTEL_ONLY","ARM_ONLY","WINDOWS_ARM_ONLY","WINDOWS_UI_ONLY","WINDOWS_GPU_ONLY","LINUX_UPDATER_ONLY"].some(key => process.env[key] === "true")) throw new Error("macos_window_only cannot be combined with another focused runner selection")'
+      - name: Validate focused Windows GPU selection
+        if: github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only
+        shell: bash
+        env:
+          MACOS_GRAPHICS_ONLY: ${{ inputs.macos_intel_graphics_only }}
+          MACOS_INTEL_ONLY: ${{ inputs.macos_intel_only }}
+          MACOS_ARM_ONLY: ${{ inputs.macos_arm_only }}
+          MACOS_WINDOW_ONLY: ${{ inputs.macos_window_only }}
+          WINDOWS_ARM_ONLY: ${{ inputs.windows_arm_only }}
+          WINDOWS_UI_ONLY: ${{ inputs.windows_native_ui_only }}
+          LINUX_UPDATER_ONLY: ${{ inputs.linux_updater_only }}
+        run: |
+          node -e 'if (["MACOS_GRAPHICS_ONLY","MACOS_INTEL_ONLY","MACOS_ARM_ONLY","MACOS_WINDOW_ONLY","WINDOWS_ARM_ONLY","WINDOWS_UI_ONLY","LINUX_UPDATER_ONLY"].some(key => process.env[key] === "true")) throw new Error("windows_gpu_only cannot be combined with another focused runner selection")'
       - name: Verify native macOS runner architecture
         if: runner.os == 'macOS'
         shell: bash
@@ -130,6 +148,19 @@ jobs:
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
+      - name: Verify native Windows GPU runner architecture
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only
+        working-directory: package
+        shell: pwsh
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          $nativeArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+          if ($nativeArch -ne $env:EXPECTED_ARCH) { throw "Expected native Windows $env:EXPECTED_ARCH, found $nativeArch" }
+          node -e 'if (process.platform !== "win32" || process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native Windows ${process.env.EXPECTED_ARCH} Node, got ${process.platform}/${process.arch}`)'
+          if ($LASTEXITCODE -ne 0) { throw 'Node architecture verification failed' }
+          hutch -e 'if (process.platform !== "win32" || process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native Windows ${process.env.EXPECTED_ARCH} Hutch runtime, got ${process.platform}/${process.arch}`)'
+          if ($LASTEXITCODE -ne 0) { throw 'Hutch runtime architecture verification failed' }
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
@@ -328,9 +359,15 @@ jobs:
         working-directory: package
         run: hutch test:vm --macos-window-only
 
+      - name: Run focused Windows GPU diagnostic
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only
+        timeout-minutes: 180
+        working-directory: package
+        run: hutch test:vm --windows-gpu-only
+
       - name: Run full VM suite (macOS and Windows desktop)
         timeout-minutes: 300
-        if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.macos_intel_graphics_only) && !(github.event_name == 'workflow_dispatch' && inputs.macos_window_only) && !(runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only)
+        if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.macos_intel_graphics_only) && !(github.event_name == 'workflow_dispatch' && inputs.macos_window_only) && !(github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only) && !(runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only)
         working-directory: package
         run: hutch test:vm
 

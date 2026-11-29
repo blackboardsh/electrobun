@@ -22,6 +22,7 @@ type CreateVmTestCommandsOptions = {
 	arch?: string;
 	macosIntelGraphicsOnly?: boolean;
 	macosWindowOnly?: boolean;
+	windowsGpuOnly?: boolean;
 	reportDir?: string;
 };
 
@@ -37,6 +38,17 @@ export const VM_WEBVIEWS = ["system", "cef"] as const;
 // A deadlocked app never exits on its own; fail the stage instead of hanging
 // the whole VM run.
 export const VM_KITCHEN_TIMEOUT_SECONDS = 1200;
+// Focused GPU tests each have a 15–20 second test deadline. Allow cold app
+// startup, but preserve time for the other variants if native cleanup hangs.
+export const VM_GPU_TIMEOUT_SECONDS = 300;
+
+// Exact names fail closed through Kitchen's existing single-test selector.
+// Each runs in its own process so one GPU failure cannot hide another result.
+export const VM_WINDOWS_GPU_TEST_NAMES = [
+	"WebGPU adapter: same-size reconfiguration preserves requested texture usage",
+	"Three adapter: upstream WebGPURenderer constructor and native frame",
+	"Babylon adapter: embedded view renders before and after resize",
+] as const;
 
 const displayNames: Record<(typeof VM_MAIN_PROCESSES)[number], string> = {
 	cottontail: "Cottontail",
@@ -73,10 +85,14 @@ export function createVmTestCommands({
 	arch = process.arch,
 	macosIntelGraphicsOnly = false,
 	macosWindowOnly = false,
+	windowsGpuOnly = false,
 	reportDir,
 }: CreateVmTestCommandsOptions): VmTestCommand[] {
-	if (macosIntelGraphicsOnly && macosWindowOnly) {
-		throw new Error("Select only one focused macOS diagnostic mode.");
+	if ([macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly].filter(Boolean).length > 1) {
+		throw new Error("Select only one focused VM diagnostic mode.");
+	}
+	if (windowsGpuOnly && (platform !== "win32" || !["x64", "arm64"].includes(arch))) {
+		throw new Error("The focused Windows GPU diagnostic requires native Windows x64 or arm64.");
 	}
 	if (macosIntelGraphicsOnly && (platform !== "darwin" || arch !== "x64")) {
 		throw new Error("The focused Intel graphics diagnostic requires native macOS x64.");
@@ -128,9 +144,10 @@ export function createVmTestCommands({
 	const variants = macosIntelGraphicsOnly
 		? (["bun", "cottontail"] as const).map((main) => ({ main, webview: "cef" as const }))
 		: VM_WEBVIEWS.flatMap((webview) =>
-			supportedKitchenMainProcesses(platform, arch).map((main) => ({ main, webview })),
+			(windowsGpuOnly ? ["bun", "cottontail"] as const : supportedKitchenMainProcesses(platform, arch)).map((main) => ({ main, webview })),
 		);
 	const buildLabel = "Build Electrobun package and Kitchen variants";
+	const windowsDevkitVerifyLabel = "Verify Windows GPU diagnostic devkit binaries";
 	// On Windows, concurrent Kitchen builds deadlock: Go's cgo shells out to
 	// `zig cc` and the Rust variants likewise vendor `zig` for their C
 	// dependencies, so multiple variants race on Zig's shared global cache
@@ -149,29 +166,49 @@ export function createVmTestCommands({
 			args: buildArgs,
 			cwd: packageDir,
 		},
+		...(windowsGpuOnly ? [{
+			label: windowsDevkitVerifyLabel,
+			command: "node",
+			args: ["scripts/verify-windows-binary-architecture.mjs", `--arch=${arch}`, kitchenEnv.HUTCH_ELECTROBUN_DEVKIT_ROOT],
+			cwd: packageDir,
+			requires: buildLabel,
+		}] : []),
 		// Launch one at a time: concurrent apps contend for focus, the CEF
 		// remote-debugging port, and window-manager state that tests assert.
 		...variants.flatMap(({ main, webview }): VmTestCommand[] => {
 			const variantName = `${displayNames[main]} + ${webviewNames[webview]}`;
-			const verifyLabel = `Verify Kitchen macOS binaries (${variantName})`;
+			const verifyLabel = `Verify Kitchen ${windowsGpuOnly ? "Windows" : "macOS"} binaries (${variantName})`;
 			const variantKey = kitchenVariantKey({
 				mainProcess: main,
 				renderer: webview === "system" ? "native" : "cef",
 			});
-			const verification: VmTestCommand[] = platform === "darwin" ? [{
-				// Compiler defaults can match the CI image and silently raise an
-				// app's minimum OS. Check generated SDK executables and their bundled
-				// libraries, in addition to the separately verified devkit archives.
+			const verification: VmTestCommand[] = platform === "darwin" || windowsGpuOnly ? [{
+				// Inspect the packaged executables and bundled libraries, including
+				// native architecture and macOS minimum deployment targets.
 				label: verifyLabel,
 				command: "node",
 				args: [
-					"scripts/verify-macho-deployment-target.js",
+					windowsGpuOnly ? "scripts/verify-windows-binary-architecture.mjs" : "scripts/verify-macho-deployment-target.js",
 					`--arch=${arch}`,
 					join(kitchenDir, "build", "matrix", variantKey),
 				],
 				cwd: packageDir,
-				requires: buildLabel,
+				requires: windowsGpuOnly ? windowsDevkitVerifyLabel : buildLabel,
 			}] : [];
+			if (windowsGpuOnly) return [...verification, ...VM_WINDOWS_GPU_TEST_NAMES.map((name): VmTestCommand => ({
+				label: `Windows GPU diagnostic (${variantName}): ${name}`,
+				command: hutchBinary,
+				args: ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${main}:${webview}`, `--timeout=${VM_GPU_TIMEOUT_SECONDS}`],
+				cwd: kitchenDir,
+				env: {
+					...kitchenEnv,
+					AUTO_RUN: "",
+					AUTO_RUN_CATEGORY: "",
+					AUTO_RUN_WGPU: "",
+					AUTO_RUN_TEST_NAME: name,
+				},
+				requires: verifyLabel,
+			}))];
 			return [...verification, {
 				label: `Kitchen ${macosIntelGraphicsOnly ? "Babylon diagnostic" : "automated tests"} (${variantName})`,
 				command: hutchBinary,
@@ -199,7 +236,7 @@ export function createVmTestCommands({
 			}];
 		}),
 	];
-	if (macosIntelGraphicsOnly) return kitchenCommands;
+	if (macosIntelGraphicsOnly || windowsGpuOnly) return kitchenCommands;
 	return [
 		...kitchenCommands,
 		{
@@ -321,18 +358,19 @@ export function createVmTestCommands({
 	];
 }
 
-export function parseVmTestArgs(args: string[]): { macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean } {
+export function parseVmTestArgs(args: string[]): { macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean; windowsGpuOnly: boolean } {
 	for (const arg of args) {
-		if (arg !== "--macos-intel-graphics-only" && arg !== "--macos-window-only") {
+		if (arg !== "--macos-intel-graphics-only" && arg !== "--macos-window-only" && arg !== "--windows-gpu-only") {
 			throw new Error(`Unknown VM test argument: ${arg}`);
 		}
 	}
 	const selection = {
 		macosIntelGraphicsOnly: args.includes("--macos-intel-graphics-only"),
 		macosWindowOnly: args.includes("--macos-window-only"),
+		windowsGpuOnly: args.includes("--windows-gpu-only"),
 	};
-	if (selection.macosIntelGraphicsOnly && selection.macosWindowOnly) {
-		throw new Error("Select only one focused macOS diagnostic mode.");
+	if (Object.values(selection).filter(Boolean).length > 1) {
+		throw new Error("Select only one focused VM diagnostic mode.");
 	}
 	return selection;
 }

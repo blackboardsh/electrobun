@@ -10,6 +10,7 @@ import {
 	runVmTestCommands,
 	VM_MAIN_PROCESSES,
 	VM_WEBVIEWS,
+	VM_WINDOWS_GPU_TEST_NAMES,
 } from "./test-vm.ts";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -38,7 +39,7 @@ assert(/disable_window_phase_sampling:\s*\n\s*description:[^\n]*\n\s*type: boole
 	"The phase sampling comparison should be an explicit opt-out in the existing workflow");
 assert(vmWorkflow.includes("ELECTROBUN_SAMPLE_WINDOW_STALLS: ${{ inputs.disable_window_phase_sampling && '0' || '1' }}"),
 	"The workflow must record whether target-attaching phase sampling is disabled");
-assert(vmWorkflow.includes("group: test-vm-${{ github.ref }}${{ inputs.disable_window_phase_sampling && '-no-phase-sampling' || '' }}"),
+assert(vmWorkflow.includes("group: test-vm-${{ github.ref }}${{ inputs.macos_window_only && '-macos-window' || inputs.windows_gpu_only && '-windows-gpu' || '' }}${{ inputs.disable_window_phase_sampling && '-no-phase-sampling' || '' }}"),
 	"The no-sampling comparison must run independently without replacing the baseline run's concurrency group");
 assert(/macos_intel_graphics_only:\s*\n\s*description:[^\n]*\n\s*type: boolean\s*\n\s*default: false/.test(vmWorkflow),
 	"Intel graphics diagnostics must be opt-in");
@@ -176,6 +177,13 @@ assert(
 const vmTestCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "linux", arch: "x64" });
 assert(!parseVmTestArgs([]).macosIntelGraphicsOnly, "No arguments must retain the complete suite");
 assert(!parseVmTestArgs([]).macosWindowOnly, "No arguments must not select window diagnostics");
+assert(!parseVmTestArgs([]).windowsGpuOnly, "No arguments must not select Windows GPU diagnostics");
+assert(parseVmTestArgs(["--windows-gpu-only"]).windowsGpuOnly, "The Windows GPU flag should select the focused plan");
+for (const otherFlag of ["--macos-window-only", "--macos-intel-graphics-only"]) {
+	let rejectedConflict = false;
+	try { parseVmTestArgs(["--windows-gpu-only", otherFlag]); } catch { rejectedConflict = true; }
+	assert(rejectedConflict, `Windows GPU diagnostics must reject ${otherFlag}`);
+}
 assert(parseVmTestArgs(["--macos-intel-graphics-only"]).macosIntelGraphicsOnly, "The explicit diagnostic flag should select the focused plan");
 assert(parseVmTestArgs(["--macos-window-only"]).macosWindowOnly, "The explicit window flag should select the window plan");
 let rejectedConflictingVmArgs = false;
@@ -301,6 +309,79 @@ assertArray(graphicsAttemptsAfterTestFailure, graphicsCommands.map(command => co
 	"A Bun CEF failure must preserve independent Cottontail CEF diagnostics");
 assertArray(graphicsTestFailures.map(failure => failure.command.label), [graphicsCommands[2]!.label],
 	"Focused failures must identify the actual failing runtime");
+
+const gpuSources = ["wgpu-adapter.test.ts", "three-adapter.test.ts", "babylon-adapter.test.ts"].map(name =>
+	readFileSync(new URL(`../../kitchen/src/tests/${name}`, import.meta.url), "utf8"),
+).join("\n");
+assert(VM_WINDOWS_GPU_TEST_NAMES.length === 3, "Focus on the native usage, upstream Three, and embedded Babylon regressions");
+for (const name of VM_WINDOWS_GPU_TEST_NAMES) {
+	assert(gpuSources.includes(`name: "${name}"`), `GPU selector must identify a registered real regression: ${name}`);
+}
+for (const [platform, arch] of [["darwin", "x64"], ["linux", "arm64"], ["win32", "ia32"]] as const) {
+	let rejectedHost = false;
+	try { createVmTestCommands({ hutchBinary, packageDir, platform, arch, windowsGpuOnly: true }); } catch { rejectedHost = true; }
+	assert(rejectedHost, `Windows GPU diagnostics must reject ${platform}/${arch}`);
+}
+for (const extra of [{ macosWindowOnly: true }, { macosIntelGraphicsOnly: true }]) {
+	let rejectedConflict = false;
+	try { createVmTestCommands({ hutchBinary, packageDir, platform: "win32", windowsGpuOnly: true, ...extra }); } catch { rejectedConflict = true; }
+	assert(rejectedConflict, "Direct Windows GPU planner calls must reject competing focused modes");
+}
+for (const arch of ["x64", "arm64"]) {
+	const gpuCommands = createVmTestCommands({ hutchBinary, packageDir, kitchenDir, platform: "win32", arch, windowsGpuOnly: true });
+	assert(gpuCommands.length === 18, `${arch} GPU plan must build and audit the devkit, audit four variants, and run twelve exact tests`);
+	const build = gpuCommands[0]!;
+	const devkitAudit = gpuCommands[1]!;
+	assertArray(build.args, ["dev:matrix", "--build-only", "--with=bun:system,cottontail:system,bun:cef,cottontail:cef", "--jobs=1"],
+		`${arch} must fresh-build exactly four JS variants serially`);
+	const buildPlan = createMatrixDevCommands({ hutchBinary, packageDir, kitchenDir, platform: "win32", matrixArgs: build.args.slice(1) });
+	assertArray(buildPlan[0]!.args, [join(packageDir, "build.ts")], `${arch} GPU plan must compile a fresh native devkit`);
+	assertArray(devkitAudit.args, ["scripts/verify-windows-binary-architecture.mjs", `--arch=${arch}`, join(packageDir, "dist")],
+		`${arch} must inspect actual newly built PE architecture`);
+	assert(devkitAudit.requires === build.label, "Devkit audit must depend on its successful fresh build");
+	for (const [index, variant] of ["bun:system", "cottontail:system", "bun:cef", "cottontail:cef"].entries()) {
+		const audit = gpuCommands[2 + index * 4]!;
+		const launches = gpuCommands.slice(3 + index * 4, 6 + index * 4);
+		const key = variant.replace(":system", "-native").replace(":", "-");
+		assertArray(audit.args, ["scripts/verify-windows-binary-architecture.mjs", `--arch=${arch}`, join(kitchenDir, "build", "matrix", key)],
+			`${variant} must inspect every packaged executable and DLL`);
+		assert(audit.requires === devkitAudit.label, `${variant} must require valid devkit binaries`);
+		assertArray(launches.map(command => command.env?.AUTO_RUN_TEST_NAME ?? ""), [...VM_WINDOWS_GPU_TEST_NAMES],
+			`${variant} must select all three exact regressions`);
+		for (const launch of launches) {
+			assertArray(launch.args, ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${variant}`, "--timeout=300"],
+				`${variant} must launch its real app with a bounded timeout`);
+			assert(launch.requires === audit.label, `${variant} must pass architecture verification before any launch`);
+			assert(launch.env?.AUTO_RUN === "" && launch.env?.AUTO_RUN_CATEGORY === "" && launch.env?.AUTO_RUN_WGPU === "",
+				`${variant} must clear competing inherited selectors`);
+			assert(launch.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"), `${variant} must use the new native devkit`);
+		}
+	}
+	for (const failedStage of [build, devkitAudit]) {
+		const attempted: string[] = [];
+		await runVmTestCommands(gpuCommands, async command => {
+			attempted.push(command.label);
+			if (command === failedStage) throw new Error("native build or architecture failed");
+		}, () => {});
+		assertArray(attempted, gpuCommands.slice(0, failedStage === build ? 1 : 2).map(command => command.label),
+			`${arch} failed build or devkit audit must prevent all stale launches`);
+	}
+	const failedAudit = gpuCommands[2]!;
+	const attemptedAfterAuditFailure: string[] = [];
+	await runVmTestCommands(gpuCommands, async command => {
+		attemptedAfterAuditFailure.push(command.label);
+		if (command === failedAudit) throw new Error("packaged app architecture mismatch");
+	}, () => {});
+	assertArray(attemptedAfterAuditFailure, gpuCommands.filter(command => command.requires !== failedAudit.label).map(command => command.label),
+		`${arch} must block the invalid variant but continue auditing and testing the remaining variants`);
+	const attemptedAfterGpuFailure: string[] = [];
+	const failures = await runVmTestCommands(gpuCommands, async command => {
+		attemptedAfterGpuFailure.push(command.label);
+		if (command === gpuCommands[3]) throw new Error("native GPU regression");
+	}, () => {});
+	assertArray(attemptedAfterGpuFailure, gpuCommands.map(command => command.label), `${arch} must preserve every remaining GPU result after one test fails`);
+	assertArray(failures.map(failure => failure.command.label), [gpuCommands[3]!.label], `${arch} must identify the exact failed GPU test`);
+}
 const armVmCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch: "arm64" });
 assert(armVmCommands.length === 22, "Windows ARM64 should test ten supported Kitchen variants, eleven common stages, and Windows uninstaller diagnostics");
 assert(armVmCommands[0]!.args.includes("--jobs=1"), "Windows ARM64 builds run serially");
