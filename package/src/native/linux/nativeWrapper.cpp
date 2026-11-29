@@ -87,6 +87,24 @@
 
 using namespace electrobun;
 
+static std::string popupEventData(const std::string& url, bool userGesture) {
+    std::string escaped;
+    for (unsigned char c : url) {
+        if (c == '"' || c == '\\') {
+            escaped += '\\';
+            escaped += c;
+        } else if (c < 0x20) {
+            char unicode[7];
+            snprintf(unicode, sizeof(unicode), "\\u%04x", c);
+            escaped += unicode;
+        } else {
+            escaped += c;
+        }
+    }
+    return "{\"url\":\"" + escaped + "\",\"isCmdClick\":false,\"userGesture\":" +
+        (userGesture ? "true" : "false") + "}";
+}
+
 // Global ASAR archive handle (lazy-loaded) with thread-safe initialization
 // ASAR C FFI declarations are in shared/asar.h
 static AsarArchive* g_asarArchive = nullptr;
@@ -1644,7 +1662,11 @@ public:
                       CefBrowserSettings& settings,
                       CefRefPtr<CefDictionaryValue>& extra_info,
                       bool* no_javascript_access) override {
-        // Prevent all popup windows - this stops CEF from creating new top-level windows
+        if (webview_event_handler_) {
+            const auto data = popupEventData(target_url.ToString(), user_gesture);
+            webview_event_handler_(webview_id_, strdup("new-window-open"), strdup(data.c_str()));
+        }
+        // Report the request without allowing unmanaged top-level windows.
         return true;  // Return true to cancel the popup
     }
     
@@ -3618,6 +3640,18 @@ public:
 
     static gboolean onDecidePolicy(WebKitWebView* webview, WebKitPolicyDecision* decision, WebKitPolicyDecisionType type, gpointer user_data) {
         WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
+
+        if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+            auto* action = webkit_navigation_policy_decision_get_navigation_action(
+                WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+            const char* uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+            if (impl->eventHandler) {
+                const auto data = popupEventData(uri ? uri : "", webkit_navigation_action_is_user_gesture(action));
+                impl->eventHandler(impl->webviewId, strdup("new-window-open"), strdup(data.c_str()));
+            }
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
 
         if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
             WebKitNavigationPolicyDecision* nav_decision = WEBKIT_NAVIGATION_POLICY_DECISION(decision);

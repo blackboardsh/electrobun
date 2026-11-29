@@ -12,10 +12,11 @@ import {setTimeout as sleep} from 'node:timers/promises';
 // Build the shipped Bun/native template with local URL/identity configuration.
 // Appended trusted-main instrumentation drives the real shell controls and tag;
 // the remote document remains sandboxed and receives no RPC transport.
-if (process.platform !== 'darwin') {
- console.log('Remote template native acceptance skipped outside macOS.');
+if (!['darwin', 'linux'].includes(process.platform)) {
+ console.log('Remote template native acceptance requires macOS or Linux.');
  process.exit(0);
 }
+if (process.platform === 'linux' && !process.env.DISPLAY) throw new Error('Remote template acceptance requires a Linux DISPLAY');
 // Native exercises the template exactly as shipped; CEF exercises its documented
 // renderer opt-in and the same controls/policy against bundled Chromium.
 const renderer=process.env.ELECTROBUN_REMOTE_TEMPLATE_RENDERER;
@@ -157,7 +158,7 @@ try{
  cpSync(source,root,{recursive:true,filter:path=>!['.hutch','node_modules','build','artifacts','dist'].includes(relative(source,path).split(sep)[0])});
  let config=readFileSync(join(root,'electrobun.config.ts'),'utf8').replace('name: "Hosted App"',`name: "RemoteTemplate-${id.slice(0,8)}"`).replace('identifier: "com.example.hosted-app"',`identifier: ${JSON.stringify(identifier)}`);
  if(mainProcess==='cottontail')config=config.replace('mainProcess: "bun"','mainProcess: "cottontail"').replace('bun: { entrypoint: "src/bun/index.ts" },','bun: { entrypoint: "src/bun/index.ts" },\n\t\tcottontail: { entrypoint: "src/bun/index.ts" },');
- if(renderer==='cef')config=config.replace('mac: { bundleCEF: false }','mac: { bundleCEF: true }');
+ if(renderer==='cef')config=config.replaceAll('bundleCEF: false', 'bundleCEF: true');
  writeFileSync(join(root,'electrobun.config.ts'),config);
  if(renderer==='cef'){
   const shellPath=join(root,'src/mainview/index.ts');
