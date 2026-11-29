@@ -1,0 +1,59 @@
+name: Windows native C++ harness diagnostic
+
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: Native Windows runners to diagnose
+        type: choice
+        default: both
+        options:
+          - both
+          - windows-x64
+          - windows-arm64
+
+permissions:
+  contents: read
+
+jobs:
+  native-harness:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.runners == 'windows-x64' && '[{"runner":"windows-2025","arch":"x64"}]' || inputs.runners == 'windows-arm64' && '[{"runner":"windows-11-arm","arch":"arm64"}]' || '[{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          architecture: ${{ matrix.arch }}
+      - name: Verify native Windows host
+        shell: pwsh
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+          if ($actual -ne $env:EXPECTED_ARCH) { throw "Expected native $env:EXPECTED_ARCH Windows host, got $actual" }
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - name: Test diagnostic and MSVC environment contracts
+        run: node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs
+      - name: Compile and run native C++ harnesses
+        working-directory: package
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          ELECTROBUN_NATIVE_HARNESS_LOG_DIR: ${{ runner.temp }}/electrobun-native-harness
+        run: node scripts/test-windows-native-harness.mjs
+      - name: Retain native harness diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-native-harness-${{ matrix.arch }}
+          retention-days: 14
+          path: ${{ runner.temp }}/electrobun-native-harness/**
+          if-no-files-found: warn
