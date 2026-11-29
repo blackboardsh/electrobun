@@ -143,7 +143,9 @@ async function blockedBoundaryNavigation(name,url){
  const start=reports.length;
  if(name==='non-http')send('shell',`document.querySelector('electrobun-webview').loadURL(${JSON.stringify(url)})`);
  else send('remote',`location.href=${JSON.stringify(url)}`);
- await until(()=>reports.slice(start).some(r=>r.kind==='event'&&r.name==='will-navigate'&&r.detail?.allowed===false),name+' native denial');
+ // WK percent-encodes the data URL while CEF reports its original spelling.
+ const normalized=decodeURI(new URL(url).href);
+ await until(()=>reports.slice(start).some(r=>r.kind==='event'&&r.name==='will-navigate'&&r.detail?.allowed===false&&decodeURI(new URL(r.detail.url).href)===normalized),name+' native denial');
  send('remote','reportPage()');
  await expectPage('/second',start,false);
  check(!requests.some(r=>r.path==='/'+name),name+' is denied and current remote document survives');
