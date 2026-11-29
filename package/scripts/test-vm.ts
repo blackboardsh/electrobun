@@ -1,4 +1,6 @@
 import { dirname, join, resolve } from "node:path";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { captureMacosHostResources } from "../../kitchen/scripts/kitchen-hang-diagnostics";
 import {
 	KITCHEN_MAIN_PROCESSES,
@@ -19,6 +21,8 @@ type CreateVmTestCommandsOptions = {
 	platform?: NodeJS.Platform;
 	arch?: string;
 	macosIntelGraphicsOnly?: boolean;
+	macosWindowOnly?: boolean;
+	reportDir?: string;
 };
 
 // Every main-process SDK bridges renderer callbacks differently, so each
@@ -68,9 +72,55 @@ export function createVmTestCommands({
 	platform = process.platform,
 	arch = process.arch,
 	macosIntelGraphicsOnly = false,
+	macosWindowOnly = false,
+	reportDir,
 }: CreateVmTestCommandsOptions): VmTestCommand[] {
+	if (macosIntelGraphicsOnly && macosWindowOnly) {
+		throw new Error("Select only one focused macOS diagnostic mode.");
+	}
 	if (macosIntelGraphicsOnly && (platform !== "darwin" || arch !== "x64")) {
 		throw new Error("The focused Intel graphics diagnostic requires native macOS x64.");
+	}
+	if (macosWindowOnly) {
+		if (platform !== "darwin" || !["x64", "arm64"].includes(arch)) {
+			throw new Error("The focused window diagnostic requires native macOS x64 or arm64.");
+		}
+		const buildLabel = "Build fresh macOS window diagnostic devkit";
+		const verifyLabel = "Verify macOS window diagnostic devkit binaries";
+		const devkit = join(packageDir, "dist");
+		return [{
+			label: buildLabel,
+			command: hutchBinary,
+			// Core-only retains native wrapper/core, launchers, preloads, SDKs,
+			// and the devkit manifest; it omits unrelated SDK compiler downloads.
+			args: ["build.ts", "--core-only"],
+			cwd: packageDir,
+		}, {
+			label: verifyLabel,
+			command: "node",
+			args: ["scripts/verify-macho-deployment-target.js", `--arch=${arch}`, devkit],
+			cwd: packageDir,
+			requires: buildLabel,
+		}, ...(["input-os", "display"] as const).flatMap((fixture) =>
+			(["bun", "cottontail"] as const).map((runtime): VmTestCommand => ({
+				label: `macOS window ${fixture} diagnostic (${runtime})`,
+				command: "node",
+				args: [`scripts/test-macos-window-${fixture}.mjs`, `--runtime=${runtime}`],
+				cwd: packageDir,
+				env: {
+					HUTCH_BINARY: hutchBinary,
+					HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit,
+					...(fixture === "input-os" ? { ELECTROBUN_REQUIRE_OS_INPUT: "1" } : {}),
+					...(reportDir ? {
+						[fixture === "input-os" ? "ELECTROBUN_WINDOW_INPUT_REPORT" : "ELECTROBUN_WINDOW_DISPLAY_REPORT"]:
+							join(reportDir, `${fixture}-${runtime}.json`),
+					} : {}),
+				},
+				// Each runtime and fixture remains independently observable when
+				// another fails; none may launch after build/verification failure.
+				requires: verifyLabel,
+			}))),
+		];
 	}
 	// The build stage builds the package devkit and every Kitchen variant;
 	// launch stages reuse both through the same override dev:matrix uses.
@@ -271,13 +321,31 @@ export function createVmTestCommands({
 	];
 }
 
-export function parseVmTestArgs(args: string[]): { macosIntelGraphicsOnly: boolean } {
+export function parseVmTestArgs(args: string[]): { macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean } {
 	for (const arg of args) {
-		if (arg !== "--macos-intel-graphics-only") {
+		if (arg !== "--macos-intel-graphics-only" && arg !== "--macos-window-only") {
 			throw new Error(`Unknown VM test argument: ${arg}`);
 		}
 	}
-	return { macosIntelGraphicsOnly: args.includes("--macos-intel-graphics-only") };
+	const selection = {
+		macosIntelGraphicsOnly: args.includes("--macos-intel-graphics-only"),
+		macosWindowOnly: args.includes("--macos-window-only"),
+	};
+	if (selection.macosIntelGraphicsOnly && selection.macosWindowOnly) {
+		throw new Error("Select only one focused macOS diagnostic mode.");
+	}
+	return selection;
+}
+
+export function validateWindowDiagnosticReport(command: VmTestCommand): void {
+	const inputReport = command.env?.ELECTROBUN_WINDOW_INPUT_REPORT;
+	const displayReport = command.env?.ELECTROBUN_WINDOW_DISPLAY_REPORT;
+	const path = inputReport ?? displayReport;
+	if (!path) return;
+	const report = JSON.parse(readFileSync(path, "utf8"));
+	if (inputReport ? report.passed !== true : report.status !== "passed") {
+		throw new Error(`${command.label} did not validate the requested desktop behavior: ${report.skipReason ?? report.error ?? report.status ?? "no passing result"}. Report: ${path}`);
+	}
 }
 
 function errorStatus(error: unknown): number | null {
@@ -330,14 +398,25 @@ export async function runVmTestCommands(
 async function main(): Promise<void> {
 	const packageDir = resolve(import.meta.dirname, "..");
 	const hutchBinary = resolveHutchBinary(packageDir);
-	const commands = createVmTestCommands({ hutchBinary, packageDir, ...parseVmTestArgs(process.argv.slice(2)) });
+	const selection = parseVmTestArgs(process.argv.slice(2));
+	const reportDir = selection.macosWindowOnly
+		? mkdtempSync(join(process.env.ELECTROBUN_DIAGNOSTICS_TEMP || tmpdir(), "electrobun-window-diagnostic-"))
+		: undefined;
+	const commands = createVmTestCommands({ hutchBinary, packageDir, ...selection, reportDir });
 	const diagnostics = createTestRunDiagnostics("test-vm", commands);
 	console.log(`[test:vm] Logs and runtime details: ${diagnostics.summaryPath}`);
+	if (reportDir) console.log(`[test:vm] Window fixture reports: ${reportDir}`);
 	let failures: VmTestFailure[];
 	try {
 		failures = await runVmTestCommands(commands,
 			async (command) => {
-				await diagnostics.run(command, runCommandWithSignalForwarding);
+				await diagnostics.run(command, async (stage: VmTestCommand, options: Parameters<typeof runCommandWithSignalForwarding>[1]) => {
+					await runCommandWithSignalForwarding(stage, options);
+					// Focused window runs must exercise real input/display behavior;
+					// a capability skip remains visible in its report and fails this
+					// diagnostic instead of being counted as a successful test.
+					validateWindowDiagnosticReport(stage);
+				});
 				if (command === commands[0]) {
 					try {
 						await captureMacosHostResources({

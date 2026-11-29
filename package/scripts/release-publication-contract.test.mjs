@@ -765,6 +765,30 @@ for (const [filename, intelSelector, armSelector, armTarget] of [
 }
 
 const publishedSmokeWorkflow = readFileSync(new URL("../../.github/workflows/desktop-smoke.yml", import.meta.url), "utf8");
+const windowDiagnosticWorkflow = readFileSync(new URL("../../.github/workflows/test-vm.yml", import.meta.url), "utf8");
+test("focused macOS window diagnostics select both native architectures and preserve release defaults", () => {
+	assert.match(windowDiagnosticWorkflow, /macos_window_only:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+	const matrix = windowDiagnosticWorkflow.match(/inputs\.macos_window_only && '(\[[^']+\])'/)?.[1];
+	assert.ok(matrix);
+	assert.deepEqual(JSON.parse(matrix), [{ runner: "macos-26", arch: "arm64" }, { runner: "macos-15-intel", arch: "x64" }]);
+	const focused = namedStep(windowDiagnosticWorkflow, "Run focused macOS window diagnostic");
+	assert.match(focused, /if: runner\.os == 'macOS' && github\.event_name == 'workflow_dispatch' && inputs\.macos_window_only/);
+	assert.match(focused, /run: hutch test:vm --macos-window-only/);
+	const full = namedStep(windowDiagnosticWorkflow, "Run full VM suite (macOS and Windows desktop)");
+	assert.ok(full.includes("!(github.event_name == 'workflow_dispatch' && inputs.macos_window_only)"));
+	assert.match(full, /run: hutch test:vm\s*$/);
+	assert.match(windowDiagnosticWorkflow, /electrobun-window-diagnostic-\*\/\*\*/);
+});
+test("window diagnostic dispatch rejects conflicting runner and graphics selections", () => {
+	const step = namedStep(windowDiagnosticWorkflow, "Validate focused macOS window selection");
+	assert.match(step, /if: github\.event_name == 'workflow_dispatch' && inputs\.macos_window_only/);
+	const script = step.match(/node -e '([^']+)'/)[1];
+	assert.doesNotThrow(() => runInNewContext(script, { process: { env: {} } }));
+	for (const key of ["GRAPHICS_ONLY", "INTEL_ONLY", "ARM_ONLY", "WINDOWS_ARM_ONLY", "WINDOWS_UI_ONLY", "LINUX_UPDATER_ONLY"]) {
+		assert.doesNotThrow(() => runInNewContext(script, { process: { env: { [key]: "false" } } }));
+		assert.throws(() => runInNewContext(script, { process: { env: { [key]: "true" } } }), /cannot be combined/);
+	}
+});
 test("published desktop smoke uses native ARM macOS 15 in focused and full matrices", () => {
 	assert.match(publishedSmokeWorkflow, /macos_arm_only:\n        description: [^\n]+\n        type: boolean\n        default: false/);
 	const expression = publishedSmokeWorkflow.match(/^        include: \$\{\{ fromJSON\((.+)\) \}\}$/m)[1];

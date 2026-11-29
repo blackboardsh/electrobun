@@ -1,10 +1,12 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { createDevCommands, parseDevArgs } from "./dev.ts";
 import { createMatrixDevCommands } from "./dev-matrix.ts";
 import {
 	createVmTestCommands,
 	parseVmTestArgs,
+	validateWindowDiagnosticReport,
 	runVmTestCommands,
 	VM_MAIN_PROCESSES,
 	VM_WEBVIEWS,
@@ -173,10 +175,89 @@ assert(
 
 const vmTestCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "linux", arch: "x64" });
 assert(!parseVmTestArgs([]).macosIntelGraphicsOnly, "No arguments must retain the complete suite");
+assert(!parseVmTestArgs([]).macosWindowOnly, "No arguments must not select window diagnostics");
 assert(parseVmTestArgs(["--macos-intel-graphics-only"]).macosIntelGraphicsOnly, "The explicit diagnostic flag should select the focused plan");
+assert(parseVmTestArgs(["--macos-window-only"]).macosWindowOnly, "The explicit window flag should select the window plan");
+let rejectedConflictingVmArgs = false;
+try { parseVmTestArgs(["--macos-window-only", "--macos-intel-graphics-only"]); } catch { rejectedConflictingVmArgs = true; }
+assert(rejectedConflictingVmArgs, "Graphics and window diagnostics must be mutually exclusive");
 let rejectedUnknownVmArg = false;
 try { parseVmTestArgs(["--macos-intel-graphics-onyl"]); } catch { rejectedUnknownVmArg = true; }
 assert(rejectedUnknownVmArg, "A misspelled diagnostic flag must fail instead of launching a full matrix");
+for (const [platform, arch] of [["linux", "x64"], ["win32", "arm64"], ["darwin", "ia32"]] as const) {
+	let rejectedWrongWindowHost = false;
+	try { createVmTestCommands({ hutchBinary, packageDir, platform, arch, macosWindowOnly: true }); }
+	catch { rejectedWrongWindowHost = true; }
+	assert(rejectedWrongWindowHost, `Window diagnostics must reject ${platform}/${arch}`);
+}
+let rejectedConflictingVmPlan = false;
+try { createVmTestCommands({ hutchBinary, packageDir, platform: "darwin", arch: "x64", macosWindowOnly: true, macosIntelGraphicsOnly: true }); }
+catch { rejectedConflictingVmPlan = true; }
+assert(rejectedConflictingVmPlan, "Direct planner callers must also reject conflicting modes");
+for (const arch of ["x64", "arm64"]) {
+	const reportDir = join(packageDir, "diagnostic reports");
+	const windowCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "darwin", arch, macosWindowOnly: true, reportDir });
+	assert(windowCommands.length === 6, `${arch} should build, verify, and run four independent window fixtures`);
+	assertArray(windowCommands[0]!.args, ["build.ts", "--core-only"], `${arch} must build native core, wrapper, preloads and manifest from source`);
+	assert(windowCommands[0]!.command === hutchBinary && windowCommands[0]!.cwd === packageDir,
+		`${arch} must build the checked-out package through the resolved Hutch`);
+	assertArray(windowCommands[1]!.args, ["scripts/verify-macho-deployment-target.js", `--arch=${arch}`, join(packageDir, "dist")],
+		`${arch} must audit the actual new devkit architecture and deployment target`);
+	assert(windowCommands[1]!.requires === windowCommands[0]!.label, `${arch} must not verify an old devkit after a failed build`);
+	assertArray(windowCommands.slice(2).flatMap(command => command.args), [
+		"scripts/test-macos-window-input-os.mjs", "--runtime=bun",
+		"scripts/test-macos-window-input-os.mjs", "--runtime=cottontail",
+		"scripts/test-macos-window-display.mjs", "--runtime=bun",
+		"scripts/test-macos-window-display.mjs", "--runtime=cottontail",
+	], `${arch} must exercise both actual fixtures independently for both runtimes`);
+	const reports: string[] = [];
+	for (const command of windowCommands.slice(2)) {
+		assert(command.command === "node" && command.cwd === packageDir, `${arch} fixtures must use the existing integration runners`);
+		assert(command.requires === windowCommands[1]!.label, `${arch} fixtures must depend on successful devkit verification`);
+		assert(command.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist") && command.env?.HUTCH_BINARY === hutchBinary,
+			`${arch} fixtures must consume the new devkit using the selected Hutch`);
+		assert(command.env?.ELECTROBUN_REQUIRE_OS_INPUT === (command.args[0]!.includes("input-os") ? "1" : undefined),
+			`${arch} focused physical-input validation must require event injection permission`);
+		reports.push(command.env?.ELECTROBUN_WINDOW_INPUT_REPORT ?? command.env?.ELECTROBUN_WINDOW_DISPLAY_REPORT ?? "");
+	}
+	assertArray(reports, ["input-os-bun.json", "input-os-cottontail.json", "display-bun.json", "display-cottontail.json"].map(name => join(reportDir, name)),
+		`${arch} must retain each fixture report separately`);
+	for (const failedStage of [windowCommands[0]!, windowCommands[1]!]) {
+		const attempted: string[] = [];
+		await runVmTestCommands(windowCommands, async command => {
+			attempted.push(command.label);
+			if (command === failedStage) throw new Error("build or target validation failed");
+		}, () => {});
+		assertArray(attempted, windowCommands.slice(0, failedStage === windowCommands[0] ? 1 : 2).map(command => command.label),
+			`${arch} build and verification failures must prevent every stale fixture launch`);
+	}
+	const attemptedAfterInputFailure: string[] = [];
+	const failures = await runVmTestCommands(windowCommands, async command => {
+		attemptedAfterInputFailure.push(command.label);
+		if (command === windowCommands[2]) throw new Error("Bun physical drag regression");
+	}, () => {});
+	assertArray(attemptedAfterInputFailure, windowCommands.map(command => command.label),
+		`${arch} a failed Bun input fixture must preserve Cottontail and both display results`);
+	assertArray(failures.map(failure => failure.command.label), [windowCommands[2]!.label], `${arch} should report the exact failed fixture`);
+}
+const windowReportRoot = mkdtempSync(join(tmpdir(), "electrobun-window-report-contract-"));
+try {
+	const path = join(windowReportRoot, "report.json");
+	for (const [variable, passing, skipped] of [
+		["ELECTROBUN_WINDOW_INPUT_REPORT", { passed: true }, {}],
+		["ELECTROBUN_WINDOW_DISPLAY_REPORT", { status: "passed" }, { status: "skipped", skipReason: "virtual display unavailable" }],
+	] as const) {
+		const command = { label: "Window diagnostic", command: "node", args: [], cwd: packageDir, env: { [variable]: path } };
+		writeFileSync(path, JSON.stringify(passing));
+		validateWindowDiagnosticReport(command);
+		for (const report of [skipped, { status: "failed", passed: false, error: "cleanup failed" }]) {
+			writeFileSync(path, JSON.stringify(report));
+			let rejectedNonPassingReport = false;
+			try { validateWindowDiagnosticReport(command); } catch { rejectedNonPassingReport = true; }
+			assert(rejectedNonPassingReport, `${variable} must not count an unsupported or failed fixture as a pass`);
+		}
+	}
+} finally { rmSync(windowReportRoot, { recursive: true, force: true }); }
 for (const [platform, arch] of [["darwin", "arm64"], ["linux", "x64"], ["win32", "x64"]] as const) {
 	let rejectedWrongHost = false;
 	try { createVmTestCommands({ hutchBinary, packageDir, platform, arch, macosIntelGraphicsOnly: true }); }
