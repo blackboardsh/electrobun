@@ -14,10 +14,10 @@ async function until(check: () => boolean | Promise<boolean>, message: string) {
 type StorageResult = { cookie: string | null; storage: string | null; error?: string };
 
 export const macosCefTests = [
-  defineTest({
-    name: "macOS CEF zoom survives creation and navigation",
-    category: "macOS CEF",
-    requires: { platform: "darwin", renderer: "cef" },
+  ...(["darwin", "linux"] as const).map((platform) => defineTest({
+    name: `${platform === "darwin" ? "macOS" : "Linux"} CEF zoom survives creation and navigation`,
+    category: "CEF",
+    requires: { platform, renderer: "cef" },
     timeout: 60000,
     async run({ createWindow, log }) {
       const host = await createWindow({ renderer: "native", url: "about:blank", activate: false });
@@ -47,12 +47,12 @@ export const macosCefTests = [
 
         for (const invalid of [0, -1, NaN, Infinity]) view.setPageZoom(invalid);
         expect(Math.abs(view.getPageZoom() - 0.75) < 0.02).toBe(true);
-        log("PASS: macOS CEF zoom changes actual page layout and survives deferred creation/navigation");
+        log("PASS: CEF zoom changes actual page layout and survives deferred creation/navigation");
       } finally {
         view.remove();
       }
     },
-  }),
+  })),
   defineTest({
     name: "macOS CEF views external scripts execute",
     category: "macOS CEF",

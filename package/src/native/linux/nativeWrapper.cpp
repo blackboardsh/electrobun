@@ -10680,7 +10680,7 @@ ELECTROBUN_EXPORT void webviewToggleDevTools(AbstractView* abstractView) {
 }
 
 ELECTROBUN_EXPORT void webviewSetPageZoom(AbstractView* abstractView, double zoomLevel) {
-    if (!abstractView) return;
+    if (!abstractView || !std::isfinite(zoomLevel) || zoomLevel <= 0) return;
 
     dispatch_sync_main_void([abstractView, zoomLevel]() {
         auto* webKitView = dynamic_cast<WebKitWebViewImpl*>(abstractView);
