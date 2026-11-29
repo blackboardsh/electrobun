@@ -17,6 +17,14 @@ import { selectHutchBinary } from "./hutch-launcher.mjs";
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const zig = process.env.ZIG_BINARY || join(packageRoot, "vendors", "zig", process.platform === "win32" ? "zig.exe" : "zig");
 
+test("core validates initial navigation policies before creating a view", () => {
+  const result = spawnSync(zig, ["test", join(packageRoot, "src/core/navigation_rules.zig"), "-O", "ReleaseFast"], {
+    encoding: "utf8", timeout: 180_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `Core navigation policy regressions failed:\n${result.stdout}\n${result.stderr}`);
+});
+
 async function initializeSdkWakeup(versions, fd = 42) {
   // Exercise the actual SDK initialization without loading the desktop GUI or
   // its FFI library. A compatibility version must not select a polling loop.

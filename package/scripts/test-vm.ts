@@ -194,6 +194,14 @@ export function createVmTestCommands({
 			env: kitchenEnv,
 			requires: buildLabel,
 		},
+		...(["bun", "cottontail"] as const).map((mainProcess) => ({
+			label: `Hosted web app template navigation and persistence (${mainProcess})`,
+			command: hutchBinary,
+			args: ["test:remote-web-app-template"],
+			cwd: packageDir,
+			env: { ...kitchenEnv, ELECTROBUN_REMOTE_TEMPLATE_MAIN: mainProcess },
+			requires: buildLabel,
+		})),
 		...(platform === "darwin" ? [{
 			label: "macOS packaged window input through OS events",
 			command: hutchBinary,

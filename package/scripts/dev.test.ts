@@ -164,7 +164,7 @@ assert(
 
 const vmTestCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "linux", arch: "x64" });
 const armVmCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch: "arm64" });
-assert(armVmCommands.length === 20, "Windows ARM64 should test ten supported Kitchen variants, nine common stages, and Windows uninstaller diagnostics");
+assert(armVmCommands.length === 22, "Windows ARM64 should test ten supported Kitchen variants, eleven common stages, and Windows uninstaller diagnostics");
 assert(armVmCommands[0]!.args.includes("--jobs=1"), "Windows ARM64 builds run serially");
 assert(!armVmCommands[0]!.args.some((arg) => arg.includes("odin:")), "Windows ARM64 must not schedule unsupported Odin variants");
 const mainProcesses = [...VM_MAIN_PROCESSES];
@@ -178,8 +178,8 @@ const vmVariants = VM_WEBVIEWS.flatMap((webview) =>
 	mainProcesses.map((main) => `${main}:${webview}`),
 );
 assert(
-	vmTestCommands.length === 9 + vmVariants.length,
-	"VM test plan should include shared updater SDK tests and both Bun and Zig installed lifecycles",
+	vmTestCommands.length === 11 + vmVariants.length,
+	"VM test plan should include updater lifecycles and both hosted-template JavaScript runtimes",
 );
 const kitchenBuild = vmTestCommands[0];
 const expectedBuildArgs = [
@@ -239,6 +239,11 @@ assert(nativeUpdaterStage?.command === join(packageDir, "vendors", "zig", "zig")
 assert(nativeUpdaterStage?.cwd === join(packageDir, "src", "extractor"), "Native updater tests run from the extractor project");
 assert(armVmCommands.find(command => command.label === "Native updater tests")?.command === join(packageDir, "vendors", "zig", "zig.exe"), "Windows updater tests select the executable suffix");
 assertArray(releaseStage?.args ?? [], ["check:release"], "Release check argv");
+const hostedTemplateStages = vmTestCommands.filter(command => command.args[0] === "test:remote-web-app-template");
+assertArray(hostedTemplateStages.map(command => command.env?.ELECTROBUN_REMOTE_TEMPLATE_MAIN ?? ""),
+	["bun", "cottontail"], "Hosted template acceptance covers both JavaScript runtimes");
+assert(hostedTemplateStages.every(command => command.requires === kitchenBuild?.label),
+	"Hosted template acceptance must use the freshly built devkit");
 
 for (const arch of ["x64", "arm64"]) {
 	const windowsCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch });

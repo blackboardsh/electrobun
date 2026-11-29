@@ -83,6 +83,7 @@ export default {
 		"test:macos-native": "node scripts/test-macos-native.mjs",
 		"test:macos-window-input-os": "node scripts/test-macos-window-input-os.mjs --runtime=bun && node scripts/test-macos-window-input-os.mjs --runtime=cottontail",
 		"test:macos-window-display": "node scripts/test-macos-window-display.mjs",
+		"test:remote-web-app-template": "node scripts/test-remote-web-app-template.mjs",
 		"test:macos-cef-persistence": "node scripts/test-macos-cef-persistence.mjs",
 		"test:macos-runtime-regressions": "node scripts/test-macos-runtime-regressions.mjs",
 		"test:native-rpc": "node scripts/test-native-rpc.mjs",
