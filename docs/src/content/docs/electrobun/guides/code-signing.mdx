@@ -370,10 +370,15 @@ building the devkit, run:
 
 ```powershell
 node scripts/test-updater-lifecycle.mjs --windows-signing
+node scripts/test-updater-lifecycle.mjs --backend=zig --windows-signing --windows-headless
 ```
 
-This exercises signing with a temporary self-signed certificate, verifies
-the installer and installed binaries, and checks signatures through updates.
+The first command tests the regular Setup installer with a Bun main process.
+The second tests the signed headless installer with a Zig main process,
+including its embedded configuration, unattended installation without launching
+the app, and settings preservation through updates. Both exercise signing with a
+temporary self-signed certificate, verify the final installer and installed
+binaries, and check signatures through the update and uninstall lifecycle.
 The nonexportable private key stays in CurrentUser/My. For unattended
 verification, the test temporarily trusts that exact certificate in
 LocalMachine/Root and CurrentUser/TrustedPublisher; this requires elevation.
@@ -393,8 +398,10 @@ and the Azure signing identity is ready.
 
 The VM workflow has a separate temporary rollout variable:
 `ELECTROBUN_WINDOWS_SIGNING_TESTS=1` enables the self-signed Windows Bun and Zig
-install/update/uninstall tests. Enable it after pinning the signing-capable
-Hutch release, even if Azure enrollment is not finished. Without this variable,
+install/update/uninstall tests. Bun covers the regular Setup installer; Zig
+covers the signed headless installer followed by the same update and uninstall
+checks. Enable it after pinning the signing-capable Hutch release, even if Azure
+enrollment is not finished. Without this variable,
 the existing unsigned VM lifecycle tests continue to run. Local testing with
 `--windows-signing` remains available using a locally built signing-capable
 Hutch. The test flag does not enable signing of published Kitchen artifacts.
