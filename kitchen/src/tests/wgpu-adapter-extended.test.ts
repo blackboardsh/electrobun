@@ -1,6 +1,7 @@
 import { defineTest, expect, sleep } from "../test-framework/types";
 import { GpuWindow, webgpu } from "electrobun/main";
 import { checkWebgpuBrowserCompatibility } from "./wgpu-adapter-compatibility";
+import { readTexturePixel } from "./wgpu-surface-readback";
 
 const BufferUsage = {
   MapRead: 0x1,
@@ -11,6 +12,7 @@ const BufferUsage = {
 };
 
 const TextureUsage = {
+  CopySrc: 0x1,
   CopyDst: 0x2,
   TextureBinding: 0x4,
   RenderAttachment: 0x10,
@@ -88,27 +90,26 @@ export const wgpuAdapterExtendedTests = [
   defineTest({
     name: "WebGPU adapter: depth attachment render pass",
     category: "WebGPU",
-    description: "Render pass with depth texture",
+    description: "Read back a color clear from a valid depth pass with unused stencil",
     timeout: 12000,
     async run({ log }) {
-      if (!webgpu?.createContext) {
-        log("WebGPU adapter not available; skipping test");
-        return;
-      }
       const win = new GpuWindow({
         title: "WGPU Depth Test",
         frame: { width: 220, height: 160, x: 220, y: 220 },
         titleBarStyle: "default",
         transparent: false,
       });
+      let device: any;
+      let color: any;
+      let depth: any;
       try {
-        const { device } = await createDeviceWithContext(win);
-        const color = device.createTexture({
+        ({ device } = await createDeviceWithContext(win));
+        color = device.createTexture({
           size: { width: 64, height: 64, depthOrArrayLayers: 1 },
           format: "bgra8unorm",
-          usage: TextureUsage.RenderAttachment,
+          usage: TextureUsage.RenderAttachment | TextureUsage.CopySrc,
         });
-        const depth = device.createTexture({
+        depth = device.createTexture({
           size: { width: 64, height: 64, depthOrArrayLayers: 1 },
           format: "depth24plus-stencil8",
           usage: TextureUsage.RenderAttachment,
@@ -118,7 +119,7 @@ export const wgpuAdapterExtendedTests = [
           colorAttachments: [
             {
               view: color.createView(),
-              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+              clearValue: { r: 1, g: 0, b: 0, a: 1 },
               loadOp: "clear",
               storeOp: "store",
             },
@@ -128,13 +129,21 @@ export const wgpuAdapterExtendedTests = [
             depthClearValue: 1,
             depthLoadOp: "clear",
             depthStoreOp: "store",
+            // This combined format has a stencil aspect, but this pass uses
+            // only depth. Omitted stencil operations require read-only stencil.
+            stencilReadOnly: true,
           },
         });
         pass.end();
         const cmd = encoder.finish();
         device.queue.submit([cmd]);
-        log("Depth render pass submitted");
+        const pixel = await readTexturePixel(device, color, 32, 32);
+        expect(pixel, "depth attachment pass executed its color clear").toEqual([0, 0, 255, 255]);
+        log("Depth/stencil attachment pass validated and read back its 64x64 color clear");
       } finally {
+        color?.destroy();
+        depth?.destroy();
+        device?.destroy();
         win.close();
       }
     },
