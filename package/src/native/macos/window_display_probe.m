@@ -131,8 +131,14 @@ static void pump(double seconds) {
   double deadline = NSProcessInfo.processInfo.systemUptime + seconds;
   while (NSProcessInfo.processInfo.systemUptime < deadline) {
     @autoreleasepool {
-      [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode
-        beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+      // NSScreen tracks WindowServer changes through AppKit's event queue.
+      // Running NSRunLoop alone can leave that queue (and its screen cache)
+      // untouched. Dispatch genuine events as a normal application would.
+      NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+      NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+        untilDate:[NSDate dateWithTimeIntervalSinceNow:MIN(0.01, MAX(0, remaining))]
+        inMode:NSDefaultRunLoopMode dequeue:YES];
+      if (event) [NSApp sendEvent:event];
     }
   }
 }
@@ -302,7 +308,11 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
     BOOL modeReady = modeDimensionsReady && [virtual[@"active"] boolValue] &&
       [virtual[@"mirrorOf"] unsignedIntValue] == 0 &&
       [virtual[@"backingScale"] doubleValue] == scale;
-    if (originalsPresent && modeDimensionsReady &&
+    // Registration is the placement prerequisite. On macOS 26, the display
+    // may be online while CGDisplayCopyDisplayMode still returns nil and
+    // NSScreen still has the old topology; committing its origin can complete
+    // that transition. Validate mode and AppKit agreement only after placement.
+    if (originalsPresent && virtual &&
         (!configured || !CGRectEqualToRect(configuredTarget, target))) {
       CGError error = placeDisplayToTheRight(created, target.origin.x, target.origin.y);
       if (error != kCGErrorSuccess)
