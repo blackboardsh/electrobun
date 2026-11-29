@@ -32,7 +32,7 @@ for (const arch of ["x64", "arm64"] as const) {
 				expect(command).toBe("cl.exe");
 				if (args[0] === "/Bv") return banner(arch);
 				compiles++;
-				expect(options.env.VSCMD_ARG_TGT_ARCH).toBe(arch);
+				expect(options.env["VSCMD_ARG_TGT_ARCH"]).toBe(arch);
 				expect(options.cwd).toBe(paths.root);
 				expect(options.timeout).toBe(180_000);
 				expect(args).toContain(paths.source);
