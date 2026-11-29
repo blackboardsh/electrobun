@@ -528,8 +528,10 @@ Signing](/electrobun/guides/code-signing).
 does not affect CEF. Grant only capabilities the application intentionally
 delegates to its web content.
 
-`codesign: true` requires `signing` for Windows canary/stable builds. Dev
-builds skip signing. The provider is either `"certificateStore"` with a required
+Windows code signing is **experimental and disabled by default**. It requires
+a Hutch build containing Windows signing support. `codesign: true` requires
+`signing` for Windows canary/stable builds; dev builds skip signing.
+The provider is either `"certificateStore"` with a required
 `certificateThumbprint`, or `"azure"` with required `endpoint`, `accountName`,
 and `certificateProfileName` fields.
 
