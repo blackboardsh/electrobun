@@ -265,9 +265,12 @@ try {
     try {
       const original = report.displayPhases.find(({ phase }) => phase === "before").displays;
       const final = JSON.parse(execFileSync(helperPath, ["--status"], { encoding: "utf8", timeout: 10_000 })).displays;
+      // Preserve the fresh post-exit inventory even when the helper reports a
+      // teardown failure, so ownership/removal delays remain diagnosable.
+      report.finalDisplays = final;
       assert.deepEqual(sameInventory(final), sameInventory(original), "original display configuration must be restored");
-      assert.equal(helper.exitCode, 0, "display helper must complete cleanup successfully");
       report.originalDisplaysRestored = true;
+      assert.equal(helper.exitCode, 0, "display helper must complete cleanup successfully");
     } catch (error) { report.cleanupError = String(error); report.status = "failed"; }
   }
   if (report.status === "failed") process.exitCode = 1;

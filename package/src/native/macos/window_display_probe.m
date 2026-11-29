@@ -129,8 +129,10 @@ static void report(NSString *phase, NSDictionary *extra) {
 static void pump(double seconds) {
   double deadline = NSProcessInfo.processInfo.systemUptime + seconds;
   while (NSProcessInfo.processInfo.systemUptime < deadline) {
-    [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode
-      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    @autoreleasepool {
+      [NSRunLoop.mainRunLoop runMode:NSDefaultRunLoopMode
+        beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
   }
 }
 
@@ -227,20 +229,79 @@ static CGError placeDisplayToTheRight(CGDirectDisplayID display, CGFloat rightEd
   return CGCompleteDisplayConfiguration(configuration, kCGConfigureForAppOnly);
 }
 
-static BOOL virtualDisplayHasScale(CGDirectDisplayID display, unsigned int scale) {
+static BOOL virtualDisplayHasMode(CGDirectDisplayID display, unsigned int width,
+                                 unsigned int height, unsigned int scale) {
   if (!CGDisplayIsOnline(display) || !CGDisplayIsActive(display) ||
       CGDisplayMirrorsDisplay(display) != kCGNullDirectDisplay) return NO;
   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
-  BOOL matchesScale = mode && CGDisplayModeGetWidth(mode) == 1280 &&
-    CGDisplayModeGetHeight(mode) == 800 &&
-    CGDisplayModeGetPixelWidth(mode) == 1280 * scale &&
-    CGDisplayModeGetPixelHeight(mode) == 800 * scale;
+  BOOL matchesScale = mode && CGDisplayModeGetWidth(mode) == width &&
+    CGDisplayModeGetHeight(mode) == height &&
+    CGDisplayModeGetPixelWidth(mode) == width * scale &&
+    CGDisplayModeGetPixelHeight(mode) == height * scale;
   if (mode) CGDisplayModeRelease(mode);
   if (!matchesScale) return NO;
   for (NSScreen *screen in NSScreen.screens)
     if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == display)
       return screen.backingScaleFactor == scale;
   return NO;
+}
+
+// Chromium's virtual-display tests remove two displays together for the first
+// removal: releasing a single display can stall in WindowServer. Keep this
+// workaround confined to teardown, after the packaged fixture has exited.
+// https://chromium.googlesource.com/chromium/src/+/main/ui/display/mac/test/virtual_display_util_mac.mm
+static void createRemovalCompanion(CGVirtualDisplay *__strong *companion,
+                                   CGDirectDisplayID *created) {
+  Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
+  Class displayClass = NSClassFromString(@"CGVirtualDisplay");
+  Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
+  Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+  CGVirtualDisplayDescriptor *descriptor = [descriptorClass new];
+  CGVirtualDisplaySettings *settings = [settingsClass new];
+  CGVirtualDisplayMode *mode = [[modeClass alloc]
+    initWithWidth:1920 height:1080 refreshRate:60];
+  if (!descriptor || !settings || !mode)
+    @throw [NSException exceptionWithName:@"DisplayCleanup"
+      reason:@"Could not create removal companion configuration" userInfo:nil];
+  descriptor.name = @"Electrobun temporary removal companion";
+  descriptor.vendorID = 0xEC7B;
+  descriptor.productID = 0x576;
+  descriptor.serialNum = (unsigned int)getpid() + 1;
+  if ([descriptor respondsToSelector:@selector(setSerialNumber:)])
+    descriptor.serialNumber = descriptor.serialNum;
+  descriptor.maxPixelsWide = 1920;
+  descriptor.maxPixelsHigh = 1080;
+  descriptor.sizeInMillimeters = CGSizeMake(25.4 * 1920 / 96, 25.4 * 1080 / 96);
+  descriptor.redPrimary = CGPointMake(0.64, 0.33);
+  descriptor.greenPrimary = CGPointMake(0.30, 0.60);
+  descriptor.bluePrimary = CGPointMake(0.15, 0.06);
+  descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
+  descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  // Publish ownership before applying settings, so the caller's finally can
+  // release the display even if a later operation throws under plain ARC.
+  *companion = [[displayClass alloc] initWithDescriptor:descriptor];
+  if (!*companion)
+    @throw [NSException exceptionWithName:@"DisplayCleanup"
+      reason:@"Removal companion creation returned nil" userInfo:nil];
+  *created = [*companion displayID];
+  settings.hiDPI = 0;
+  settings.rotation = 0;
+  settings.modes = @[mode];
+  if (![*companion applySettings:settings])
+    @throw [NSException exceptionWithName:@"DisplayCleanup"
+      reason:@"Host rejected removal companion settings" userInfo:nil];
+  double deadline = NSProcessInfo.processInfo.systemUptime + 3;
+  while (!virtualDisplayHasMode(*created, 1920, 1080, 1) &&
+         NSProcessInfo.processInfo.systemUptime < deadline) pump(0.02);
+  if (!virtualDisplayHasMode(*created, 1920, 1080, 1))
+    @throw [NSException exceptionWithName:@"DisplayCleanup"
+      reason:@"Removal companion did not become an active 1920x1080 screen" userInfo:nil];
+}
+
+static BOOL temporaryDisplaysRemoved(CGDirectDisplayID display, CGDirectDisplayID companion) {
+  NSArray<NSNumber *> *online = onlineDisplayIDs();
+  return (display == kCGNullDirectDisplay || ![online containsObject:@(display)]) &&
+    (companion == kCGNullDirectDisplay || ![online containsObject:@(companion)]);
 }
 
 int main(int argc, const char *argv[]) {
@@ -278,100 +339,128 @@ int main(int argc, const char *argv[]) {
     NSString *cleanupReason = @"error";
     int status = 0;
     @try {
-      report(@"before", @{@"primaryScale": @(primaryScale)});
-      if (primaryScale != 1 && primaryScale != 2)
-        @throw [NSException exceptionWithName:@"DisplayConfiguration"
-          reason:[NSString stringWithFormat:@"Expected a 1x or 2x primary display, got %g", primaryScale]
-          userInfo:nil];
-      Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
-      Class displayClass = NSClassFromString(@"CGVirtualDisplay");
-      Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
-      Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
-      if (!descriptorClass || !displayClass || !settingsClass || !modeClass) {
-        cleanupReason = @"unsupported";
-        report(@"unsupported", @{@"reason": @"CGVirtualDisplay classes unavailable"});
-      } else {
-        CGVirtualDisplayDescriptor *descriptor = [descriptorClass new];
-        CGVirtualDisplaySettings *settings = [settingsClass new];
-        CGVirtualDisplayMode *mode = [[modeClass alloc]
-          initWithWidth:1280 height:800 refreshRate:60];
-        if (!descriptor || !settings || !mode) {
-          cleanupReason = @"unsupported";
-          report(@"unsupported", @{@"reason": @"Virtual display configuration creation returned nil"});
-        } else {
-          descriptor.name = [NSString stringWithFormat:@"Electrobun temporary %ux geometry test", virtualScale];
-          descriptor.vendorID = 0xEC7B;
-          descriptor.productID = 0x575;
-          descriptor.serialNum = (unsigned int)getpid();
-          if ([descriptor respondsToSelector:@selector(setSerialNumber:)])
-            descriptor.serialNumber = (unsigned int)getpid();
-          descriptor.maxPixelsWide = 1280 * virtualScale;
-          descriptor.maxPixelsHigh = 800 * virtualScale;
-          descriptor.sizeInMillimeters = CGSizeMake(
-            25.4 * descriptor.maxPixelsWide / 220,
-            25.4 * descriptor.maxPixelsHigh / 220);
-          descriptor.redPrimary = CGPointMake(0.64, 0.33);
-          descriptor.greenPrimary = CGPointMake(0.30, 0.60);
-          descriptor.bluePrimary = CGPointMake(0.15, 0.06);
-          descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
-          descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-          display = [[displayClass alloc] initWithDescriptor:descriptor];
-          if (!display) {
+      // Drain framework autoreleases before teardown while retaining our
+      // explicit owning reference throughout the fixture's lifetime.
+      @autoreleasepool {
+        @try {
+          report(@"before", @{@"primaryScale": @(primaryScale)});
+          if (primaryScale != 1 && primaryScale != 2)
+            @throw [NSException exceptionWithName:@"DisplayConfiguration"
+              reason:[NSString stringWithFormat:@"Expected a 1x or 2x primary display, got %g", primaryScale]
+              userInfo:nil];
+          Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
+          Class displayClass = NSClassFromString(@"CGVirtualDisplay");
+          Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
+          Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
+          if (!descriptorClass || !displayClass || !settingsClass || !modeClass) {
             cleanupReason = @"unsupported";
-            report(@"unsupported", @{@"reason": @"Virtual display creation returned nil"});
+            report(@"unsupported", @{@"reason": @"CGVirtualDisplay classes unavailable"});
           } else {
-            created = display.displayID;
-            pump(0.15);
-            settings.hiDPI = virtualScale == 2 ? 1 : 0;
-            settings.rotation = 0;
-            settings.modes = @[mode];
-            if (![display applySettings:settings]) {
+            CGVirtualDisplayDescriptor *descriptor = [descriptorClass new];
+            CGVirtualDisplaySettings *settings = [settingsClass new];
+            CGVirtualDisplayMode *mode = [[modeClass alloc]
+              initWithWidth:1280 height:800 refreshRate:60];
+            if (!descriptor || !settings || !mode) {
               cleanupReason = @"unsupported";
-              report(@"unsupported", @{@"reason": @"Host rejected virtual display settings"});
+              report(@"unsupported", @{@"reason": @"Virtual display configuration creation returned nil"});
             } else {
-              pump(0.4);
-              CGError configured = placeDisplayToTheRight(created, rightEdge, originalBounds.origin.y);
-              if (configured != kCGErrorSuccess)
-                @throw [NSException exceptionWithName:@"DisplayConfiguration"
-                  reason:[NSString stringWithFormat:@"App-only display placement failed: %d", configured]
-                  userInfo:nil];
-              double deadline = NSProcessInfo.processInfo.systemUptime + 3;
-              while (!virtualDisplayHasScale(created, virtualScale) && NSProcessInfo.processInfo.systemUptime < deadline)
-                pump(0.02);
-              if (!virtualDisplayHasScale(created, virtualScale))
-                @throw [NSException exceptionWithName:@"DisplayConfiguration"
-                  reason:[NSString stringWithFormat:
-                    @"Configured display did not become a distinct active %ux screen", virtualScale]
-                  userInfo:nil];
-              report(@"ready", @{@"virtualDisplayID": @(created),
-                @"primaryScale": @(primaryScale), @"expectedVirtualScale": @(virtualScale),
-                @"configureError": @(configured), @"cleanupDeadlineSeconds": @45});
-              cleanupReason = waitForCleanup();
+              descriptor.name = [NSString stringWithFormat:@"Electrobun temporary %ux geometry test", virtualScale];
+              descriptor.vendorID = 0xEC7B;
+              descriptor.productID = 0x575;
+              descriptor.serialNum = (unsigned int)getpid();
+              if ([descriptor respondsToSelector:@selector(setSerialNumber:)])
+                descriptor.serialNumber = (unsigned int)getpid();
+              descriptor.maxPixelsWide = 1280 * virtualScale;
+              descriptor.maxPixelsHigh = 800 * virtualScale;
+              descriptor.sizeInMillimeters = CGSizeMake(
+                25.4 * descriptor.maxPixelsWide / 220,
+                25.4 * descriptor.maxPixelsHigh / 220);
+              descriptor.redPrimary = CGPointMake(0.64, 0.33);
+              descriptor.greenPrimary = CGPointMake(0.30, 0.60);
+              descriptor.bluePrimary = CGPointMake(0.15, 0.06);
+              descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
+              descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+              display = [[displayClass alloc] initWithDescriptor:descriptor];
+              if (!display) {
+                cleanupReason = @"unsupported";
+                report(@"unsupported", @{@"reason": @"Virtual display creation returned nil"});
+              } else {
+                created = display.displayID;
+                pump(0.15);
+                settings.hiDPI = virtualScale == 2 ? 1 : 0;
+                settings.rotation = 0;
+                settings.modes = @[mode];
+                if (![display applySettings:settings]) {
+                  cleanupReason = @"unsupported";
+                  report(@"unsupported", @{@"reason": @"Host rejected virtual display settings"});
+                } else {
+                  pump(0.4);
+                  CGError configured = placeDisplayToTheRight(created, rightEdge, originalBounds.origin.y);
+                  if (configured != kCGErrorSuccess)
+                    @throw [NSException exceptionWithName:@"DisplayConfiguration"
+                      reason:[NSString stringWithFormat:@"App-only display placement failed: %d", configured]
+                      userInfo:nil];
+                  double deadline = NSProcessInfo.processInfo.systemUptime + 3;
+                  while (!virtualDisplayHasMode(created, 1280, 800, virtualScale) && NSProcessInfo.processInfo.systemUptime < deadline)
+                    pump(0.02);
+                  if (!virtualDisplayHasMode(created, 1280, 800, virtualScale))
+                    @throw [NSException exceptionWithName:@"DisplayConfiguration"
+                      reason:[NSString stringWithFormat:
+                        @"Configured display did not become a distinct active %ux screen", virtualScale]
+                      userInfo:nil];
+                  report(@"ready", @{@"virtualDisplayID": @(created),
+                    @"primaryScale": @(primaryScale), @"expectedVirtualScale": @(virtualScale),
+                    @"configureError": @(configured), @"cleanupDeadlineSeconds": @45});
+                  cleanupReason = waitForCleanup();
+                }
+              }
             }
           }
+        } @catch (NSException *error) {
+          status = 1;
+          report(@"error", @{@"message": error.reason ?: error.name});
         }
       }
-    } @catch (NSException *error) {
-      status = 1;
-      report(@"error", @{@"message": error.reason ?: error.name});
     } @finally {
-      // Releasing the only owning reference removes the ephemeral display.
-      // The original inventory and retained modes remain alive until verified.
-      display = nil;
-      double deadline = NSProcessInfo.processInfo.systemUptime + 3;
-      // CGDisplayIsOnline can keep returning true for a released virtual
-      // display ID after it disappears from the current online inventory.
-      // Use enumeration for removal, then verify the full original state.
-      while (created != kCGNullDirectDisplay &&
-             [onlineDisplayIDs() containsObject:@(created)] &&
-             NSProcessInfo.processInfo.systemUptime < deadline) pump(0.02);
-      BOOL removed = created == kCGNullDirectDisplay ||
-        ![onlineDisplayIDs() containsObject:@(created)];
-      CGError restoreError = kCGErrorSuccess;
-      if (removed && !originalConfigurationMatches(originals)) {
-        restoreError = restoreOriginalConfiguration(originals);
-        pump(0.3);
+      CGDirectDisplayID companionID = kCGNullDirectDisplay;
+      __weak CGVirtualDisplay *releasedDisplay = display;
+      __weak CGVirtualDisplay *releasedCompanion = nil;
+      NSString *removalError = nil;
+      @autoreleasepool {
+        __attribute__((objc_precise_lifetime)) CGVirtualDisplay *companion = nil;
+        @try {
+          if (display) {
+            createRemovalCompanion(&companion, &companionID);
+            report(@"removing", @{@"virtualDisplayID": @(created),
+              @"companionDisplayID": @(companionID)});
+          }
+        } @catch (NSException *error) {
+          removalError = error.reason ?: error.name;
+          status = 2;
+        } @finally {
+          // Release both owners together, then drain framework temporaries
+          // before waiting for WindowServer to remove their display IDs.
+          releasedCompanion = companion;
+          display = nil;
+          companion = nil;
+        }
       }
+      double deadline = NSProcessInfo.processInfo.systemUptime + 5;
+      // CGDisplayIsOnline can return stale state after removal. Enumerate the
+      // actual online inventory, including the teardown companion, instead.
+      while (!temporaryDisplaysRemoved(created, companionID) &&
+             NSProcessInfo.processInfo.systemUptime < deadline) pump(0.02);
+      BOOL removed = temporaryDisplaysRemoved(created, companionID);
+      CGError restoreError = kCGErrorSuccess;
+      // Attempt restoration even if removal failed; the final exact inventory
+      // check still rejects a surviving temporary display.
+      if (!originalConfigurationMatches(originals)) {
+        restoreError = restoreOriginalConfiguration(originals);
+        deadline = NSProcessInfo.processInfo.systemUptime + 3;
+        while (restoreError == kCGErrorSuccess && !originalConfigurationMatches(originals) &&
+               NSProcessInfo.processInfo.systemUptime < deadline) pump(0.02);
+      }
+      removed = temporaryDisplaysRemoved(created, companionID);
       BOOL restored = removed && restoreError == kCGErrorSuccess &&
         originalConfigurationMatches(originals) && CGMainDisplayID() == primary;
       BOOL primaryModeUnchanged = NO;
@@ -381,6 +470,10 @@ int main(int argc, const char *argv[]) {
         @"removed": @(removed), @"originalDisplaysRestored": @(restored),
         @"primaryModeUnchanged": @(primaryModeUnchanged),
         @"restoreError": @(restoreError), @"reason": cleanupReason,
+        @"companionDisplayID": @(companionID),
+        @"displayObjectReleased": @(releasedDisplay == nil),
+        @"companionObjectReleased": @(releasedCompanion == nil),
+        @"removalError": removalError ?: NSNull.null,
         @"originalDisplays": before
       });
       if (!restored) status = 2;

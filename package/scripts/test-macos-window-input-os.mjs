@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { selectHutchBinary } from "./hutch-launcher.mjs";
 
 // This is an explicit desktop integration task: it moves the real pointer and
 // needs an exclusive GUI slot plus existing event-injection permission. It never
@@ -14,11 +15,13 @@ if (process.platform !== "darwin") {
   process.exit(0);
 }
 const packageDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const fixture = join(packageDir, "test-apps/macos-window-input");
+const sourceFixture = join(packageDir, "test-apps/macos-window-input");
 const runtime = process.argv.find((arg) => arg.startsWith("--runtime="))?.slice(10) ?? "bun";
 assert(["bun", "cottontail"].includes(runtime), "runtime must be bun or cottontail");
 const temporary = mkdtempSync(join(tmpdir(), "electrobun-os-input-"));
 const injector = join(temporary, "injector");
+const observerPath = join(temporary, "geometry-observer.dylib");
+const fixture = join(temporary, "fixture");
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 let app;
@@ -29,7 +32,11 @@ const report = { runtime, os: execFileSync("sw_vers", ["-productVersion"], { enc
 try {
   execFileSync("xcrun", ["clang", "-framework", "ApplicationServices",
     join(packageDir, "src/native/macos/window_input_injector.m"), "-o", injector]);
+  execFileSync("xcrun", ["clang", "-fobjc-arc", "-fblocks", "-dynamiclib",
+    "-framework", "Cocoa", "-framework", "QuartzCore",
+    join(packageDir, "src/native/macos/window_geometry_observer.m"), "-o", observerPath]);
   pointer = JSON.parse(execFileSync(injector, ["status"], { encoding: "utf8" }));
+  report.pointerBefore = pointer;
   if (!pointer.trusted || !pointer.postEvents) {
     if (process.env.ELECTROBUN_REQUIRE_OS_INPUT === "1") throw new Error("Existing AX/CGPostEvents permission is required");
     console.log("SKIP: existing AX/CGPostEvents permission is unavailable");
@@ -43,7 +50,15 @@ try {
     assert.equal(typeof version, "string", "native devkit must identify its product version");
     report.electrobunVersion = version;
     report.devkitManifestSha256 = sha256(manifestPath);
-    execFileSync(process.env.HUTCH_BINARY ?? "hutch", ["electrobun", "build", "--env=dev"], {
+    mkdirSync(join(fixture, "src"), { recursive: true });
+    for (const path of ["package.json", "electrobun.config.ts", "src/main.ts"])
+      copyFileSync(join(sourceFixture, path), join(fixture, path));
+    const pragma = readFileSync(join(packageDir, "hutch.config.ts"), "utf8").split(/\r?\n/, 1)[0];
+    assert.match(pragma, /^\/\/ @hutch cli=\S+ cottontail=\S+$/);
+    const config = readFileSync(join(sourceFixture, "hutch.config.ts"), "utf8").split(/\r?\n/).slice(1).join("\n");
+    writeFileSync(join(fixture, "hutch.config.ts"), pragma + "\n" + config);
+    report.hutchPragma = pragma;
+    execFileSync(selectHutchBinary(), ["electrobun", "build", "--env=dev"], {
       cwd: fixture, stdio: "inherit", timeout: 120_000,
       env: { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit,
         ELECTROBUN_WINDOW_INPUT_RUNTIME: runtime, ELECTROBUN_WINDOW_INPUT_SDK_VERSION: version },
@@ -59,7 +74,9 @@ try {
     const readyFile = join(temporary, "ready.json");
     app = spawn(join(macos, "launcher"), [], {
       cwd: macos, detached: true, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, ELECTROBUN_WINDOW_INPUT_READY_FILE: readyFile },
+      env: { ...process.env, ELECTROBUN_WINDOW_INPUT_READY_FILE: readyFile,
+        ELECTROBUN_WINDOW_GEOMETRY_OBSERVER: observerPath,
+        ELECTROBUN_WINDOW_INPUT_AUTOMATION_LAYOUT: "1" },
     });
     app.stdout.on("data", (chunk) => { log += chunk; });
     app.stderr.on("data", (chunk) => { log += chunk; });
@@ -80,7 +97,9 @@ try {
     const status = async (path = "/status") => {
       const response = await fetch(origin + path, { signal: AbortSignal.timeout(5000) });
       assert(response.ok);
-      return response.json();
+      const state = await response.json();
+      report.lastObserved = state;
+      return state;
     };
     await until(async () => (await status()).ready, "real WebKit document ready");
     for (const [dx, dy] of [[140, 90], [-80, 60]]) {
@@ -89,6 +108,8 @@ try {
       const before = await status();
       const start = { x: before.frame.x + 200, y: before.frame.y + 45 };
       const samples = [];
+      const check = { type: "drag", requestedDelta: { x: dx, y: dy }, before, start, samples };
+      report.checks.push(check);
       const input = spawn(injector, ["drag", `${start.x}`, `${start.y}`, `${dx}`, `${dy}`]);
       const exit = new Promise((done, reject) => {
         input.once("error", reject);
@@ -115,7 +136,7 @@ try {
       await delay(350);
       const released = await status();
       assert.deepEqual(released.frame, moved.frame, "window must stop following after physical mouse release");
-      report.checks.push({ type: "drag", requestedDelta: { x: dx, y: dy },
+      Object.assign(check, {
         actualDelta: { x: moved.frame.x - before.frame.x, y: moved.frame.y - before.frame.y },
         intermediateFrames: points, releaseStopped: true });
     }
@@ -151,7 +172,6 @@ try {
     }
     report.checks.push({ type: "double-click", action, before: initial.frame, after: doubleClicked.frame });
     report.passed = true;
-    console.log(JSON.stringify(report, null, 2));
   }
 } catch (error) {
   report.passed = false;
@@ -170,5 +190,6 @@ try {
   if (process.env.ELECTROBUN_WINDOW_INPUT_REPORT) {
     writeFileSync(process.env.ELECTROBUN_WINDOW_INPUT_REPORT, JSON.stringify({ ...report, log }, null, 2));
   }
+  console.log(JSON.stringify(report, null, 2));
   rmSync(temporary, { recursive: true, force: true });
 }
