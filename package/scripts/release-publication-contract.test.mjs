@@ -744,7 +744,7 @@ function validateIntelGuiMatrices(source, intelSelector, armSelector, armTarget 
 }
 
 for (const [filename, intelSelector, armSelector, armTarget] of [
-	["test-vm.yml", "inputs.macos_intel_only", "inputs.macos_arm_only", { runner: "macos-26", arch: "arm64" }],
+	["test-vm.yml", "(inputs.macos_intel_only || inputs.macos_intel_graphics_only)", "inputs.macos_arm_only", { runner: "macos-26", arch: "arm64" }],
 	["source-desktop-smoke.yml", "inputs.runners == 'macos-intel'"],
 	["desktop-smoke.yml", "inputs.macos_intel_only", "inputs.macos_arm_only"],
 ]) {

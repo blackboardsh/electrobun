@@ -4,6 +4,7 @@ import { createDevCommands, parseDevArgs } from "./dev.ts";
 import { createMatrixDevCommands } from "./dev-matrix.ts";
 import {
 	createVmTestCommands,
+	parseVmTestArgs,
 	runVmTestCommands,
 	VM_MAIN_PROCESSES,
 	VM_WEBVIEWS,
@@ -37,6 +38,14 @@ assert(vmWorkflow.includes("ELECTROBUN_SAMPLE_WINDOW_STALLS: ${{ inputs.disable_
 	"The workflow must record whether target-attaching phase sampling is disabled");
 assert(vmWorkflow.includes("group: test-vm-${{ github.ref }}${{ inputs.disable_window_phase_sampling && '-no-phase-sampling' || '' }}"),
 	"The no-sampling comparison must run independently without replacing the baseline run's concurrency group");
+assert(/macos_intel_graphics_only:\s*\n\s*description:[^\n]*\n\s*type: boolean\s*\n\s*default: false/.test(vmWorkflow),
+	"Intel graphics diagnostics must be opt-in");
+assert(vmWorkflow.includes("(inputs.macos_intel_only || inputs.macos_intel_graphics_only) && '[{\"runner\":\"macos-15-intel\",\"arch\":\"x64\"}]'"),
+	"Intel graphics diagnostics must select only the native Intel desktop runner");
+assert(vmWorkflow.includes("run: hutch test:vm --macos-intel-graphics-only"),
+	"The focused workflow must use the tested VM command planner");
+assert(vmWorkflow.includes("if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.macos_intel_graphics_only)"),
+	"Only a focused manual dispatch may bypass the full macOS VM suite");
 for (const workflow of ["test-vm.yml", "release.yml", "source-desktop-smoke.yml"]) {
 	const source = readFileSync(new URL(`../../.github/workflows/${workflow}`, import.meta.url), "utf8");
 	assert(!/\brm\s+[^\n]*\/Library\/Developer\/CoreSimulator\/(?:Caches|Profiles\/Runtimes)(?=["'\s]|$)/.test(source),
@@ -163,6 +172,54 @@ assert(
 );
 
 const vmTestCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "linux", arch: "x64" });
+assert(!parseVmTestArgs([]).macosIntelGraphicsOnly, "No arguments must retain the complete suite");
+assert(parseVmTestArgs(["--macos-intel-graphics-only"]).macosIntelGraphicsOnly, "The explicit diagnostic flag should select the focused plan");
+let rejectedUnknownVmArg = false;
+try { parseVmTestArgs(["--macos-intel-graphics-onyl"]); } catch { rejectedUnknownVmArg = true; }
+assert(rejectedUnknownVmArg, "A misspelled diagnostic flag must fail instead of launching a full matrix");
+for (const [platform, arch] of [["darwin", "arm64"], ["linux", "x64"], ["win32", "x64"]] as const) {
+	let rejectedWrongHost = false;
+	try { createVmTestCommands({ hutchBinary, packageDir, platform, arch, macosIntelGraphicsOnly: true }); }
+	catch { rejectedWrongHost = true; }
+	assert(rejectedWrongHost, `Intel-only graphics diagnostics must reject ${platform}/${arch}`);
+}
+const graphicsCommands = createVmTestCommands({ hutchBinary, packageDir, kitchenDir, platform: "darwin", arch: "x64", macosIntelGraphicsOnly: true });
+assert(graphicsCommands.length === 5, "Focused diagnostics should only build, verify, and run the two CEF variants");
+const graphicsBuild = graphicsCommands[0]!;
+assertArray(graphicsBuild.args, ["dev:matrix", "--build-only", "--with=bun:cef,cottontail:cef", "--jobs=1"],
+	"Focused builds must include both CEF runtimes and serialize their packaging");
+const graphicsBuildPlan = createMatrixDevCommands({ hutchBinary, packageDir, kitchenDir, platform: "darwin", matrixArgs: graphicsBuild.args.slice(1) });
+assertArray(graphicsBuildPlan[0]!.args, [join(packageDir, "build.ts")], "The focused plan must compile a fresh native devkit before packaging either app");
+for (const [index, main] of ["bun", "cottontail"].entries()) {
+	const verification = graphicsCommands[1 + index * 2]!;
+	const launch = graphicsCommands[2 + index * 2]!;
+	assertArray(verification.args, ["scripts/verify-macho-deployment-target.js", "--arch=x64", join(kitchenDir, "build", "matrix", `${main}-cef`)],
+		`${main} must verify actual Intel binaries before launching`);
+	assert(verification.requires === graphicsBuild.label && launch.requires === verification.label,
+		`${main} must depend on both the fresh build and binary verification`);
+	assertArray(launch.args, ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${main}:cef`, "--timeout=1200"],
+		`${main} must launch its existing CEF variant with a bounded deadline`);
+	assert(launch.env?.AUTO_RUN_CATEGORY === "Babylon" && launch.env?.AUTO_RUN === "" && launch.env?.AUTO_RUN_TEST_NAME === "" && launch.env?.AUTO_RUN_WGPU === "",
+		`${main} must run only the Babylon category and clear competing inherited selectors`);
+	assert(launch.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"),
+		`${main} must run against the newly built devkit`);
+}
+const graphicsAttemptsAfterBuildFailure: string[] = [];
+const graphicsBuildFailures = await runVmTestCommands(graphicsCommands, async command => {
+	graphicsAttemptsAfterBuildFailure.push(command.label);
+	throw new Error("native build failed");
+}, () => {});
+assertArray(graphicsAttemptsAfterBuildFailure, [graphicsBuild.label], "Failed fresh builds must not run stale Intel apps");
+assert(graphicsBuildFailures.length === graphicsCommands.length, "Dependent graphics stages must record why they could not run");
+const graphicsAttemptsAfterTestFailure: string[] = [];
+const graphicsTestFailures = await runVmTestCommands(graphicsCommands, async command => {
+	graphicsAttemptsAfterTestFailure.push(command.label);
+	if (command === graphicsCommands[2]) throw new Error("Bun CEF regression");
+}, () => {});
+assertArray(graphicsAttemptsAfterTestFailure, graphicsCommands.map(command => command.label),
+	"A Bun CEF failure must preserve independent Cottontail CEF diagnostics");
+assertArray(graphicsTestFailures.map(failure => failure.command.label), [graphicsCommands[2]!.label],
+	"Focused failures must identify the actual failing runtime");
 const armVmCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch: "arm64" });
 assert(armVmCommands.length === 22, "Windows ARM64 should test ten supported Kitchen variants, eleven common stages, and Windows uninstaller diagnostics");
 assert(armVmCommands[0]!.args.includes("--jobs=1"), "Windows ARM64 builds run serially");

@@ -18,6 +18,7 @@ type CreateVmTestCommandsOptions = {
 	kitchenDir?: string;
 	platform?: NodeJS.Platform;
 	arch?: string;
+	macosIntelGraphicsOnly?: boolean;
 };
 
 // Every main-process SDK bridges renderer callbacks differently, so each
@@ -66,13 +67,19 @@ export function createVmTestCommands({
 	kitchenDir = join(packageDir, "..", "kitchen"),
 	platform = process.platform,
 	arch = process.arch,
+	macosIntelGraphicsOnly = false,
 }: CreateVmTestCommandsOptions): VmTestCommand[] {
+	if (macosIntelGraphicsOnly && (platform !== "darwin" || arch !== "x64")) {
+		throw new Error("The focused Intel graphics diagnostic requires native macOS x64.");
+	}
 	// The build stage builds the package devkit and every Kitchen variant;
 	// launch stages reuse both through the same override dev:matrix uses.
 	const kitchenEnv = { HUTCH_ELECTROBUN_DEVKIT_ROOT: join(packageDir, "dist") };
-	const variants = VM_WEBVIEWS.flatMap((webview) =>
-		supportedKitchenMainProcesses(platform, arch).map((main) => ({ main, webview })),
-	);
+	const variants = macosIntelGraphicsOnly
+		? (["bun", "cottontail"] as const).map((main) => ({ main, webview: "cef" as const }))
+		: VM_WEBVIEWS.flatMap((webview) =>
+			supportedKitchenMainProcesses(platform, arch).map((main) => ({ main, webview })),
+		);
 	const buildLabel = "Build Electrobun package and Kitchen variants";
 	// On Windows, concurrent Kitchen builds deadlock: Go's cgo shells out to
 	// `zig cc` and the Rust variants likewise vendor `zig` for their C
@@ -83,9 +90,9 @@ export function createVmTestCommands({
 		"dev:matrix",
 		"--build-only",
 		`--with=${variants.map(({ main, webview }) => `${main}:${webview}`).join(",")}`,
-		...(platform === "win32" ? ["--jobs=1"] : []),
+		...(platform === "win32" || macosIntelGraphicsOnly ? ["--jobs=1"] : []),
 	];
-	return [
+	const kitchenCommands: VmTestCommand[] = [
 		{
 			label: buildLabel,
 			command: hutchBinary,
@@ -116,7 +123,7 @@ export function createVmTestCommands({
 				requires: buildLabel,
 			}] : [];
 			return [...verification, {
-				label: `Kitchen automated tests (${variantName})`,
+				label: `Kitchen ${macosIntelGraphicsOnly ? "Babylon diagnostic" : "automated tests"} (${variantName})`,
 				command: hutchBinary,
 				args: [
 					"scripts/kitchen-matrix.ts",
@@ -127,13 +134,24 @@ export function createVmTestCommands({
 				cwd: kitchenDir,
 				env: {
 					...kitchenEnv,
-					AUTO_RUN: "1",
+					...(macosIntelGraphicsOnly ? {
+						// Run both Babylon tests using the real app and CEF. Clear
+						// inherited selectors so they cannot launch a second suite.
+						AUTO_RUN: "",
+						AUTO_RUN_TEST_NAME: "",
+						AUTO_RUN_WGPU: "",
+						AUTO_RUN_CATEGORY: "Babylon",
+					} : { AUTO_RUN: "1" }),
 					// Preserve AppKit transition evidence in the normal VM job.
 					...(platform === "darwin" ? { ELECTROBUN_DEBUG_FULLSCREEN: "1" } : {}),
 				},
 				requires: platform === "darwin" ? verifyLabel : buildLabel,
 			}];
 		}),
+	];
+	if (macosIntelGraphicsOnly) return kitchenCommands;
+	return [
+		...kitchenCommands,
 		{
 			// Includes the desktop-only native tests (dialogs, DPI, X11 geometry,
 			// Wayland capture, views URLs, WebView2, Windows UI) that need a real
@@ -253,6 +271,15 @@ export function createVmTestCommands({
 	];
 }
 
+export function parseVmTestArgs(args: string[]): { macosIntelGraphicsOnly: boolean } {
+	for (const arg of args) {
+		if (arg !== "--macos-intel-graphics-only") {
+			throw new Error(`Unknown VM test argument: ${arg}`);
+		}
+	}
+	return { macosIntelGraphicsOnly: args.includes("--macos-intel-graphics-only") };
+}
+
 function errorStatus(error: unknown): number | null {
 	const status = (error as { status?: unknown })?.status;
 	return typeof status === "number" && Number.isInteger(status) ? status : null;
@@ -303,7 +330,7 @@ export async function runVmTestCommands(
 async function main(): Promise<void> {
 	const packageDir = resolve(import.meta.dirname, "..");
 	const hutchBinary = resolveHutchBinary(packageDir);
-	const commands = createVmTestCommands({ hutchBinary, packageDir });
+	const commands = createVmTestCommands({ hutchBinary, packageDir, ...parseVmTestArgs(process.argv.slice(2)) });
 	const diagnostics = createTestRunDiagnostics("test-vm", commands);
 	console.log(`[test:vm] Logs and runtime details: ${diagnostics.summaryPath}`);
 	let failures: VmTestFailure[];
