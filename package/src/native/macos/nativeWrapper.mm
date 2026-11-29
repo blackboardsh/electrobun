@@ -32,6 +32,7 @@ static bool wgpuDebugEnabled() {
 #include "partition_data_store.h"
 #include "global_shortcuts.h"
 #include "inspector_layout.h"
+#include "mirror_geometry.h"
 #include "overlay_mask.h"
 #include "spell_check.h"
 #include "notifications.h"
@@ -122,7 +123,6 @@ extern "C" void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dis
 static AsarArchive *g_asarArchive = nullptr;
 static std::once_flag g_asarArchiveInitFlag;
 
-CGFloat OFFSCREEN_OFFSET = -20000;
 BOOL useCEF = false;
 std::string g_electrobunChannel = "";
 std::string g_electrobunIdentifier = "";
@@ -916,11 +916,12 @@ void releaseObjCObject(id objcObject) {
 
 // ----------------------- Abstract Base Classes -----------------------
 
-@interface AbstractView : NSObject <ElectrobunWindowSizedView>
+@interface AbstractView : NSObject <ElectrobunWindowSizedView, ElectrobunMirrorPresentationOwner>
 @property(nonatomic, assign) uint32_t webviewId;
 @property(nonatomic, assign) NSView *nsView;
 @property(nonatomic, assign) BOOL isMousePassthroughEnabled;
-@property(nonatomic, assign) BOOL mirrorModeEnabled;
+@property(nonatomic, readonly) BOOL mirrorModeEnabled;
+@property(nonatomic, strong) ElectrobunMirrorGeometry *mirrorGeometry;
 @property(nonatomic, assign) BOOL fullSize;
 @property(nonatomic, assign) BOOL isRemoved;
 @property(nonatomic, assign) BOOL isInFullscreen;
@@ -946,6 +947,8 @@ void releaseObjCObject(id objcObject) {
 - (void)setPassthrough:(BOOL)enable;
 - (void)setHidden:(BOOL)hidden;
 - (void)toggleMirrorMode:(BOOL)enable;
+- (NSRect)renderFrame;
+- (void)repairMirrorPresentation;
 - (BOOL)shouldSuppressMirrorMode;
 - (BOOL)setSpellCheck:(BOOL)enabled;
 
@@ -1188,6 +1191,8 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
   self = [super init];
   if (self) {
     self.isRemoved = NO;
+    self.mirrorGeometry = [ElectrobunMirrorGeometry new];
+    self.mirrorGeometry.presentationOwner = self;
     pendingResizeGeneration = 0;
     appliedResizeGeneration = 0;
     hasPendingResize = NO;
@@ -1301,6 +1306,24 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
   return NO;
 }
 
+- (BOOL)mirrorModeEnabled {
+  return self.mirrorGeometry.mirrored;
+}
+
+- (NSRect)renderFrame {
+  return [self.mirrorGeometry renderFrameForView:self.nsView];
+}
+
+- (BOOL)allowsMirrorPresentationRepairForView:(NSView *)view {
+  return !self.isRemoved && !self.isInFullscreen && view && view == self.nsView &&
+      [view.superview isKindOfClass:[ContainerView class]] &&
+      ![self shouldSuppressMirrorMode];
+}
+
+- (void)repairMirrorPresentation {
+  [self.mirrorGeometry repairPresentationForView:self.nsView];
+}
+
 - (void)toggleMirrorMode:(BOOL)enable {
   NSView *subview = self.nsView;
 
@@ -1309,28 +1332,14 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
   }
 
   if (self.mirrorModeEnabled == enable) {
+    [self repairMirrorPresentation];
     return;
   }
   BOOL isLeftMouseButtonDown = ([NSEvent pressedMouseButtons] & (1 << 0)) != 0;
   if (isLeftMouseButtonDown) {
     return;
   }
-  self.mirrorModeEnabled = enable;
-
-  [CATransaction begin];
-  [CATransaction setDisableActions:YES];
-  if (enable) {
-    CGFloat positionX = subview.frame.origin.x;
-    CGFloat positionY = subview.frame.origin.y;
-    subview.frame =
-        CGRectOffset(subview.frame, OFFSCREEN_OFFSET, OFFSCREEN_OFFSET);
-    subview.layer.position = CGPointMake(positionX, positionY);
-  } else {
-    subview.frame =
-        CGRectMake(subview.layer.position.x, subview.layer.position.y,
-                   subview.frame.size.width, subview.frame.size.height);
-  }
-  [CATransaction commit];
+  [self.mirrorGeometry setMirrored:enable forView:subview];
 }
 
 // Internal callers (e.g. fullSize resize on window resize) use this entry point
@@ -1368,14 +1377,9 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
 
-  if (self.mirrorModeEnabled) {
-    subview.frame = NSMakeRect(OFFSCREEN_OFFSET, OFFSCREEN_OFFSET,
-                               adjustedWidth, adjustedHeight);
-    subview.layer.position = CGPointMake(adjustedX, adjustedY);
-  } else {
-    subview.frame =
-        NSMakeRect(adjustedX, adjustedY, adjustedWidth, adjustedHeight);
-  }
+  [self.mirrorGeometry setRenderFrame:
+      NSMakeRect(adjustedX, adjustedY, adjustedWidth, adjustedHeight)
+      forView:subview];
 
   self.nsView.layer.mask = electrobun::createOverlayMask(
       self.nsView.layer.bounds, self.nsView.layer.geometryFlipped, parsedMasks);
@@ -1575,16 +1579,18 @@ static void schedulePendingResizeDrain() {
   BOOL stillSearching = YES;
 
   for (AbstractView *abstractView in self.abstractViews) {
+    NSView *subview = abstractView.nsView;
+    if (abstractView.isRemoved || !subview || subview.superview != self)
+      continue;
+    [abstractView repairMirrorPresentation];
 
     if (abstractView.isMousePassthroughEnabled) {
       [abstractView toggleMirrorMode:YES];
       continue;
     }
 
-    NSView *subview = abstractView.nsView;
-
     if (stillSearching) {
-      NSRect subviewRenderLayerFrame = subview.layer.frame;
+      NSRect subviewRenderLayerFrame = [abstractView renderFrame];
       if (NSPointInRect(mouseLocation,
                         subviewRenderLayerFrame)) { // && !subview.hidden) {
         CAShapeLayer *maskLayer = (CAShapeLayer *)subview.layer.mask;

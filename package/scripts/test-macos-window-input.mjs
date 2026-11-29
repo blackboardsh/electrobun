@@ -23,7 +23,7 @@ try {
 </dict></plist>`);
   const executable = join(contents, "MacOS", "window-input");
   const compiled = spawnSync("xcrun", ["clang++", "-std=c++20", "-fobjc-arc", "-fblocks",
-    "-framework", "Cocoa", "-framework", "WebKit",
+    "-framework", "Cocoa", "-framework", "WebKit", "-framework", "QuartzCore",
     join(root, "src/native/macos/window_input.test.mm"), "-o", executable],
     { stdio: "inherit", timeout: 120_000 });
   if (compiled.error) throw compiled.error;

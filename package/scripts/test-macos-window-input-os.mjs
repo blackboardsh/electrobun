@@ -106,6 +106,12 @@ try {
       await status("/reset");
       await delay(300);
       const before = await status();
+      // DOM readiness alone does not prove that WebKit is still presented at
+      // the window's origin. A parked mirror layer cannot receive this input.
+      // Do not repair it with a hover, resize, or another activation attempt.
+      assert(before.native?.viewPresent, "native input view must exist");
+      assert.deepEqual(before.native.layerPosition, { x: 0, y: 0 },
+        "the input view's presentation layer must remain at the visible content origin");
       const start = { x: before.frame.x + 200, y: before.frame.y + 45 };
       const samples = [];
       const check = { type: "drag", requestedDelta: { x: dx, y: dy }, before, start, samples };

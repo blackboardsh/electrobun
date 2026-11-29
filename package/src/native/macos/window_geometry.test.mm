@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <functional>
 #include "window_geometry.h"
+#include "window_input.h"
+#include "mirror_geometry.h"
 
 static unsigned failures = 0;
 #define CHECK(condition, message) do { \
@@ -58,12 +60,111 @@ static GeometryView *addView(NSWindow *window, NSView *nativeView, BOOL fullSize
     return view;
 }
 
+static void pumpApplication(double seconds)
+{
+    const double deadline = NSProcessInfo.processInfo.systemUptime + seconds;
+    while (NSProcessInfo.processInfo.systemUptime < deadline) {
+        @autoreleasepool {
+            NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                untilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]
+                inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (event) [NSApp sendEvent:event];
+        }
+    }
+}
+
+static bool nearPoint(NSPoint a, NSPoint b)
+{
+    return std::abs(a.x - b.x) < 0.000001 && std::abs(a.y - b.y) < 0.000001;
+}
+
+static void testMirrorGeometry()
+{
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 300, 420, 300)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 300)];
+    container.wantsLayer = YES;
+    window.contentView = container;
+    const NSRect initial = NSMakeRect(17, 23, 340, 220);
+    ElectrobunWebView *webView = [[ElectrobunWebView alloc] initWithFrame:initial
+        configuration:[WKWebViewConfiguration new]];
+    webView.autoresizingMask = NSViewNotSizable;
+    [container addSubview:webView];
+    webView.wantsLayer = YES;
+    ElectrobunMirrorGeometry *geometry = [ElectrobunMirrorGeometry new];
+    [geometry setMirrored:YES forView:webView];
+
+    // This exact startup order makes AppKit synchronize the layer to the
+    // parked NSView on the first presentation. No layer corruption is injected.
+    [window makeKeyAndOrderFront:nil];
+    [webView loadHTMLString:@"<!doctype html><style>body{margin:0;background:orange}</style><h1>Mirror layout regression</h1>"
+        baseURL:nil];
+    pumpApplication(0.4);
+    CHECK(nearPoint(webView.layer.frame.origin, initial.origin),
+        "first native presentation keeps a mirrored WebKit layer at its visible origin");
+    CHECK(NSEqualRects([geometry renderFrameForView:webView], initial),
+        "mirrored hit-test geometry does not inherit AppKit's parked origin");
+    [geometry setMirrored:NO forView:webView];
+    CHECK(NSEqualRects(webView.frame, initial), "startup unmirror restores the intended frame");
+    NSView *hit = [container hitTest:NSMakePoint(initial.origin.x + 10, initial.origin.y + 10)];
+    CHECK(hit == webView || [hit isDescendantOf:webView],
+        "the real AppKit hit-test reaches WebKit after unmirroring");
+
+    // A real native frame-size change synchronizes the backing layer before
+    // another draw. Input and unmirror must already use the intended origin,
+    // while retaining the native size change rather than restoring stale size.
+    [geometry setMirrored:YES forView:webView];
+    const NSRect resized = NSMakeRect(29, 31, 310, 190);
+    [geometry setRenderFrame:resized forView:webView];
+    [webView setFrameSize:NSMakeSize(311, 191)];
+    const NSRect externallyResized = NSMakeRect(29, 31, 311, 191);
+    CHECK(NSEqualRects([geometry renderFrameForView:webView], externallyResized),
+        "hit-test geometry preserves its origin and follows native size changes before drawing");
+    CHECK(NSPointInRect(NSMakePoint(339.5, 221.5), [geometry renderFrameForView:webView]),
+        "new native bounds are hittable before a redraw");
+    [geometry setMirrored:NO forView:webView];
+    CHECK(NSEqualRects(webView.frame, externallyResized),
+        "unmirror before redraw preserves the native size and visible origin");
+
+    CALayer *layer = webView.layer;
+    CAShapeLayer *mask = [CAShapeLayer layer];
+    CGPathRef maskPath = CGPathCreateWithRect(CGRectMake(5, 7, 80, 60), NULL);
+    mask.path = maskPath;
+    layer.mask = mask;
+    layer.opacity = 0.75;
+    const CGFloat scale = layer.contentsScale;
+    [geometry setMirrored:YES forView:webView];
+    // AppKit performs another backing synchronization on remove/readd.
+    [webView removeFromSuperview];
+    [container addSubview:webView];
+    webView.needsDisplay = YES;
+    [window displayIfNeeded];
+    pumpApplication(0.2);
+    CHECK(nearPoint(webView.layer.frame.origin, externallyResized.origin),
+        "native remove/readd and drawing retain the intended mirrored presentation");
+    CHECK(webView.layer == layer && layer.mask == mask && layer.opacity == 0.75 &&
+          layer.contentsScale == scale && CGPathEqualToPath(mask.path, maskPath),
+        "presentation repair preserves the renderer layer, clipping mask, opacity, and backing scale");
+    [geometry setMirrored:YES forView:webView];
+    [geometry setMirrored:NO forView:webView];
+    CHECK(NSEqualRects(webView.frame, externallyResized),
+        "repeated mirror requests never replace canonical geometry with a parked frame");
+    const NSRect interactive = NSMakeRect(41, 43, 280, 170);
+    webView.frame = interactive;
+    CHECK(NSEqualRects([geometry renderFrameForView:webView], interactive),
+        "unmirrored native layouts remain authoritative");
+    CGPathRelease(maskPath);
+    [window close];
+}
+
 int main(void)
 {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
+        testMirrorGeometry();
         GeometryWindow *window = [[GeometryWindow alloc]
             initWithContentRect:NSMakeRect(80, 80, 720, 520)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
@@ -158,7 +259,7 @@ int main(void)
         }
         [window close];
         if (!failures)
-            std::puts("PASS: macOS full-size refit, embedded Metal backing, and inspector geometry");
+            std::puts("PASS: macOS mirror presentation/input, full-size refit, embedded Metal backing, and inspector geometry");
     }
     return failures ? 1 : 0;
 }

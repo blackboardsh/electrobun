@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 #include <cmath>
+#include "mirror_geometry.h"
 
 // WKWebView otherwise activates a background window without delivering the
 // first click. Custom titlebars and ordinary page controls both need that click.
@@ -13,6 +14,12 @@
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
   (void)event;
   return YES;
+}
+- (void)viewWillDraw {
+  [super viewWillDraw];
+  // AppKit can synchronize its backing layer to our parked view after layout.
+  // Repair after that synchronization, before the visible frame is drawn.
+  electrobunRepairMirrorPresentationForView(self);
 }
 @end
 
