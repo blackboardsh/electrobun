@@ -29,7 +29,7 @@ import { updaterLifecycleBuildTarget, updaterLifecycleHutchBinary } from "./upda
 import { assertRecipeMatchesInstalled, readCompressedTarIdentity } from "./archive-recipe-test-utils.mjs";
 import { assertLifecycleInstallation, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
 import { inspectLifecycleChecksum, publishLifecycleReleaseFiles } from "./updater-lifecycle-artifacts.mjs";
-import { parseUpdaterLifecycleBackend, updaterLifecycleFixturePath, writeUpdaterLifecycleControl, updaterLifecycleRuntimeControl, updaterLifecycleLaunchEnvironment } from "./updater-lifecycle-fixture.mjs";
+import { parseUpdaterLifecycleBackend, parseWindowsLifecycleMode, updaterLifecycleFixturePath, writeUpdaterLifecycleControl, updaterLifecycleRuntimeControl, updaterLifecycleLaunchEnvironment } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
@@ -53,11 +53,12 @@ const PLAN_PATTERN = /^\.electrobun-update-([0-9a-f]{32})\.json$/;
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const backendOptions = parseUpdaterLifecycleBackend(process.argv.slice(2));
 const backend = backendOptions.backend;
-const macosOptions = parseMacosExpandedMode(backendOptions.args);
+const windowsOptions = parseWindowsLifecycleMode(backendOptions.args);
+const windowsSigning = windowsOptions.signing;
+const windowsHeadless = windowsOptions.headless;
+const macosOptions = parseMacosExpandedMode(windowsOptions.args);
 const macosExpanded = macosOptions.expanded;
 const updatePlan = expandedLifecycleUpdatePlan(macosExpanded);
-const windowsSigning = backendOptions.args.includes("--windows-signing") || process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1";
-assert.ok(!windowsSigning || process.platform === "win32", "--windows-signing requires Windows");
 const fixtureTemplate = updaterLifecycleFixturePath(packageRoot, backend);
 const packageJson = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
 const packageHutchPragma = readFileSync(
@@ -161,7 +162,8 @@ function parseFocus(args) {
 	for (const arg of args) {
 		if (arg === "--help") {
 			console.log(
-				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|cottontail|zig] [--focus=build|install|update|uninstall|full] [--windows-signing] [--macos-expanded]\n" +
+				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|cottontail|zig] [--focus=build|install|update|uninstall|full] [--windows-signing] [--windows-headless] [--macos-expanded]\n" +
+					"--windows-headless uses a signed headless installer for the initial install; requires --windows-signing.\n" +
 					"--macos-expanded verifies ad-hoc signed expanded bundles, a full first update, then a delta.\n" +
 					"Environment: ELECTROBUN_UPDATER_E2E_HUTCH=<launcher> selects a local Hutch launcher; " +
 					"HUTCH_ENGINE_BINARY=<engine> overrides its engine; " +
@@ -171,7 +173,6 @@ function parseFocus(args) {
 			);
 			process.exit(0);
 		}
-		if (arg === "--windows-signing") continue;
 		if (arg.startsWith("--focus=")) selected = arg.slice("--focus=".length);
 		else throw new Error(`unknown argument: ${arg}`);
 	}
@@ -482,6 +483,7 @@ function buildEnvironment(version, baseUrl) {
 		...lifecycleHost?.buildEnvironment,
 		...windowsTestSigner?.environment,
 		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: macosExpanded ? "1" : "0",
+		ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: windowsHeadless ? "1" : "0",
 		...(macosExpanded ? { ELECTROBUN_DEVELOPER_ID: "-" } : {}),
 		...(windowsTestSigner ? { ELECTROBUN_UPDATER_E2E_SIGNING_ICON: "1" } : {}),
 	};
@@ -582,6 +584,16 @@ async function inspectArtifacts(root, version, label, previousRelease) {
 		names.filter((name) => platform.isInstaller(name)).map((name) => join(root, name)),
 		`${label} installer`,
 	);
+	const headlessInstallerPath = windowsHeadless
+		? join(root, `${installerPrefix}${artifactAppName}-Headless-Setup.exe`)
+		: undefined;
+	if (headlessInstallerPath) {
+		assert.equal(pathExists(headlessInstallerPath), true, `${label} headless installer artifact`);
+		// Hutch embeds developer metadata before signing, then moves this final
+		// executable into artifacts. Verify those exact distributable bytes.
+		windowsTestSigner.verify([headlessInstallerPath], `${label} configured headless installer`);
+		if (version === INITIAL_VERSION) windowsTestSigner.verifyTamperRejected(headlessInstallerPath);
+	}
 	assert.doesNotMatch(
 		basename(installerPath),
 		/electrobun/i,
@@ -661,6 +673,7 @@ async function inspectArtifacts(root, version, label, previousRelease) {
 		archivePath,
 		patchPath,
 		installerPath,
+		headlessInstallerPath,
 		metadata,
 		tarIdentity,
 	};
@@ -761,6 +774,11 @@ function assertInstalledIdentity(expected, { initialExpanded = false } = {}) {
 	if (platform.uninstallManifestHasVersion) {
 		assert.equal(manifest.version, expected.metadata.version);
 	}
+	if (windowsHeadless) {
+		assert.deepEqual(readJson(join(channelRoot, "install.json")).settings,
+			{ signingFixture: { version: INITIAL_VERSION } },
+			"headless installer defaults must survive ordinary application updates");
+	}
 	return { actual, recipePath, manager, manifestPath, manifest };
 }
 
@@ -800,14 +818,53 @@ async function simulateV1InstallLayout(release) {
 }
 
 async function installInitialRelease(release) {
-	console.log(`[updater-e2e] install v1 with ${platform.name} adapter`);
-	await platform.install(release.installerPath, profile, appName, release);
+	console.log(`[updater-e2e] install v1 with ${platform.name}${windowsHeadless ? " headless" : ""} adapter`);
+	if (windowsHeadless) {
+		const requestStart = requests.length;
+		let result;
+		try {
+			result = await run(release.headlessInstallerPath, ["--json"], {
+				env: profile.environment,
+				label: "install signed headless v1",
+			});
+		} finally {
+			// Registration can finish before the installer fails or times out.
+			// Retain cleanup state even when no successful result is returned.
+			const manifestPath = join(channelRoot, ".electrobun-uninstall.json");
+			installed = existsSync(platform.uninstallerPath(channelRoot)) || existsSync(manifestPath);
+			try {
+				const manifest = readJson(manifestPath);
+				if (manifest?.identifier === identifier && manifest.channel === CHANNEL) cleanupManifest = manifest;
+			} catch {
+				// A missing or partially written manifest must not mask the
+				// installer's original error; manager/root cleanup still runs.
+			}
+		}
+		const lines = result.stdout.trim().split(/\r?\n/);
+		assert.equal(lines.length, 1, "headless --json must emit exactly one result");
+		assert.deepEqual(JSON.parse(lines[0]), {
+			schemaVersion: 1, success: true, status: "installed", identifier,
+			channel: CHANNEL, version: INITIAL_VERSION, hash: release.metadata.hash,
+			userData: channelRoot, appPath: appBundlePath,
+			launcherPath: platform.launcherPath(appBundlePath),
+			settingsPath: join(channelRoot, "install.json"),
+		});
+		for (const path of [release.updatePath, release.checksumPath, release.archivePath]) {
+			assert.ok(requests.slice(requestStart).some(request => request.pathname === `/${basename(path)}` && request.status === 200),
+				`headless installer did not download ${basename(path)}`);
+		}
+	} else {
+		await platform.install(release.installerPath, profile, appName, release);
+	}
 	await waitFor("installed uninstaller", () => pathExists(platform.uninstallerPath(channelRoot)));
 	installed = true;
 	cleanupManifest = assertInstalledIdentity(release, { initialExpanded: macosExpanded }).manifest;
 	if (macosExpanded) await verifyExpandedBundle(appBundlePath, release, "initial expanded launch");
 	verifyInstalledWindowsSignatures(`initial install ${release.metadata.version}`);
-	if (platform.installerRelaunches) {
+	if (windowsHeadless) {
+		await waitForOptional(() => recordedEvents().length > 0, 2_000);
+		assert.deepEqual(recordedEvents(), [], "headless installation must not launch the application");
+	} else if (platform.installerRelaunches) {
 		await waitFor(
 			"installer-triggered app relaunch",
 			() => eventWasRecorded("ignored-installer-relaunch"),
@@ -1739,7 +1796,7 @@ function platformAdapter() {
 }
 
 async function main() {
-	console.log(`[updater-e2e] platform=${platform.name} backend=${backend} focus=${focus}${macosExpanded ? " bundle=expanded signing=ad-hoc" : ""}`);
+	console.log(`[updater-e2e] platform=${platform.name} backend=${backend} focus=${focus}${windowsHeadless ? " installer=headless" : ""}${macosExpanded ? " bundle=expanded signing=ad-hoc" : ""}`);
 	console.log(`[updater-e2e] devkit target=${fixtureTarget.os}-${fixtureTarget.arch}; runner=${process.arch}`);
 	if (runtimeControl.runtimeVersion) console.log(`[updater-e2e] application runtime=${backend}@${runtimeControl.runtimeVersion}`);
 	console.log(`[updater-e2e] isolated root=${temporaryRoot}`);
@@ -1755,10 +1812,16 @@ async function main() {
 	});
 	const baseUrl = lifecycleHost?.baseUrl ?? await startReleaseServer();
 	const v1 = await buildRelease(INITIAL_VERSION, baseUrl, "v1");
+	if (windowsHeadless && focus !== "build") {
+		// Headless installers fetch the latest release. Install v1 while it is
+		// latest, before publishing later versions for the shared updater tests.
+		await publishRelease(v1);
+		await installInitialRelease(v1);
+	}
 	let v2;
 	let v3;
 	if (focus === "build" || focus === "update" || focus === "full") {
-		await publishRelease(v1);
+		if (!windowsHeadless || focus === "build") await publishRelease(v1);
 		v2 = await buildRelease(INTERMEDIATE_VERSION, baseUrl, "v2", v1);
 		assert.notEqual(v1.metadata.hash, v2.metadata.hash, "v1 and v2 produced the same hash");
 		await publishRelease(v2);
@@ -1792,7 +1855,7 @@ async function main() {
 		return;
 	}
 
-	await installInitialRelease(v1);
+	if (!windowsHeadless) await installInitialRelease(v1);
 	if (lifecycleHost) {
 		await probeInstalledApp(v1);
 		await lifecycleHost.afterInstall?.(lifecycleContext(v1, { release: v1 }));
@@ -1888,7 +1951,7 @@ let failure;
 try {
 	await main();
 	console.log(
-		`[updater-e2e] PASS ${platform.name} ${focus}${windowsSigning ? " with Authenticode verification" : ""}${macosExpanded ? " with ad-hoc signed expanded bundles" : ""}${uninstallVerified ? " with cleanup" : ""}`,
+		`[updater-e2e] PASS ${platform.name} ${focus}${windowsSigning ? " with Authenticode verification" : ""}${windowsHeadless ? " after headless installation" : ""}${macosExpanded ? " with ad-hoc signed expanded bundles" : ""}${uninstallVerified ? " with cleanup" : ""}`,
 	);
 } catch (error) {
 	failure = error;

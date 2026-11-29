@@ -60,6 +60,9 @@ export default {
       ? { managed: { appId: managedAppId, apiUrl: managedApiUrl } }
       : { baseUrl: required("ELECTROBUN_UPDATER_E2E_BASE_URL") }),
     generatePatch: true,
+    ...(process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "1" ? {
+      headlessInstaller: { enabled: true, defaults: { signingFixture: { version } } },
+    } : {}),
   },
   ...(insightsEnabled ? { insights: { appId: managedAppId, apiUrl: managedApiUrl, enabled: true } } : {}),
 };

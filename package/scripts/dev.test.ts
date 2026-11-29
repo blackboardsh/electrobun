@@ -453,6 +453,20 @@ assert(kitchenToolingStage?.cwd === kitchenDir, "Kitchen tooling tests should ru
 assertArray(sharedUpdaterStage?.args ?? [], ["test:updater-unit"], "Shared updater and all native SDK tests run in CI");
 assertArray(updaterStage?.args ?? [], ["test:updater-lifecycle"], "Updater lifecycle argv");
 assertArray(zigUpdaterStage?.args ?? [], ["test:updater-lifecycle:zig"], "Native Zig updater lifecycle runs alongside Bun in CI");
+assert(updaterStage?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0", "Bun lifecycle retains ordinary Setup coverage");
+assert(zigUpdaterStage?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0", "Non-Windows lifecycle must not enable Windows headless coverage");
+for (const arch of ["x64", "arm64"]) {
+	for (const windowsSigning of [false, true]) {
+		const commands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch, windowsSigning });
+		const bun = commands.find(command => command.args[0] === "test:updater-lifecycle");
+		const zig = commands.find(command => command.args[0] === "test:updater-lifecycle:zig");
+		assert(bun?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0", `${arch} Bun retains ordinary Setup whether signed or unsigned`);
+		assert(zig?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === (windowsSigning ? "1" : "0"), `${arch} signed Zig opts into headless install before the full updater lifecycle`);
+		assert(bun?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === (windowsSigning ? "1" : "0") &&
+			zig?.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === bun.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING,
+			`${arch} both installer paths honor the same signing rollout gate`);
+	}
+}
 assertArray(nativeUpdaterStage?.args ?? [], ["build", "test"], "Native updater unit test argv");
 assert(nativeUpdaterStage?.command === join(packageDir, "vendors", "zig", "zig"), "Native updater tests use the packaged Zig compiler");
 assert(nativeUpdaterStage?.cwd === join(packageDir, "src", "extractor"), "Native updater tests run from the extractor project");

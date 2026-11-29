@@ -35,6 +35,16 @@ export function parseUpdaterLifecycleBackend(args) {
 	return { backend, args: remaining };
 }
 
+/** Headless coverage deliberately exercises the signed, direct-hosted installer. */
+export function parseWindowsLifecycleMode(args, { platform = process.platform, environment = process.env } = {}) {
+	const signing = args.includes("--windows-signing") || environment.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1";
+	const headless = args.includes("--windows-headless") || environment.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "1";
+	if ((signing || headless) && platform !== "win32") throw new Error("--windows-signing and --windows-headless require Windows");
+	if (headless && !signing) throw new Error("--windows-headless requires --windows-signing or ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING=1");
+	if (headless && environment.ELECTROBUN_UPDATER_E2E_HOST_ADAPTER) throw new Error("--windows-headless requires the direct release host, not a managed host adapter");
+	return { signing, headless, args: args.filter(arg => arg !== "--windows-signing" && arg !== "--windows-headless") };
+}
+
 export function updaterLifecycleFixturePath(packageRoot, backend) {
 	return join(packageRoot, "test-apps", fixtureFor(backend).directory);
 }

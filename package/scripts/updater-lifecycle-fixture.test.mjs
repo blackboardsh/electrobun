@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import {
 	parseUpdaterLifecycleBackend,
+	parseWindowsLifecycleMode,
 	updaterLifecycleFixturePath,
 	writeUpdaterLifecycleControl,
 	updaterLifecycleRuntimeControl,
@@ -14,6 +15,25 @@ import {
 } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
+
+test("Windows headless lifecycle requires signing and preserves shared runner options", () => {
+	const windows = { platform: "win32", environment: {} };
+	assert.deepEqual(parseWindowsLifecycleMode(["--focus=full"], windows), { signing: false, headless: false, args: ["--focus=full"] });
+	assert.deepEqual(parseWindowsLifecycleMode(["--windows-signing", "--windows-headless", "--focus=update"], windows),
+		{ signing: true, headless: true, args: ["--focus=update"] });
+	assert.deepEqual(parseWindowsLifecycleMode([], { platform: "win32", environment: {
+		ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: "1", ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: "1",
+	} }), { signing: true, headless: true, args: [] });
+	assert.throws(() => parseWindowsLifecycleMode(["--windows-headless"], windows), /requires --windows-signing/);
+	assert.throws(() => parseWindowsLifecycleMode([], { platform: "win32", environment: { ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: "1" } }), /requires --windows-signing/);
+	for (const platform of ["darwin", "linux"]) {
+		assert.throws(() => parseWindowsLifecycleMode(["--windows-signing"], { platform, environment: {} }), /require Windows/);
+		assert.throws(() => parseWindowsLifecycleMode(["--windows-signing", "--windows-headless"], { platform, environment: {} }), /require Windows/);
+	}
+	assert.throws(() => parseWindowsLifecycleMode(["--windows-signing", "--windows-headless"], { platform: "win32", environment: {
+		ELECTROBUN_UPDATER_E2E_HOST_ADAPTER: "./managed-host.mjs",
+	} }), /requires the direct release host/);
+});
 
 async function waitForCommandOutput(record, timeout = 10_000) {
 	assert.ok(record, "command must retain its live output record");
@@ -269,6 +289,7 @@ test("all lifecycle backends opt into signed expanded output and postWrap only f
 		ELECTROBUN_UPDATER_E2E_MANAGED_API_URL: undefined,
 		ELECTROBUN_UPDATER_E2E_INSIGHTS: undefined,
 		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
+		ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: undefined,
 		ELECTROBUN_UPDATER_E2E_BACKEND: undefined,
 	};
 	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
@@ -296,6 +317,47 @@ test("all lifecycle backends opt into signed expanded output and postWrap only f
 			assert.equal(config.build.mac.notarize, false, "this suite checks integrity with ad-hoc signatures");
 			assert.equal(config.build.mac.createDmg, true);
 			assert.deepEqual(config.scripts, expanded ? { postWrap: "src/post-wrap.ts" } : undefined);
+		}
+	}
+});
+
+test("both lifecycle fixtures emit signed headless installers only when requested", async (t) => {
+	const values = {
+		ELECTROBUN_UPDATER_E2E_VERSION: "1.0.0",
+		ELECTROBUN_UPDATER_E2E_NAME: "SignedHeadlessFixture",
+		ELECTROBUN_UPDATER_E2E_IDENTIFIER: "dev.example.signed-headless",
+		ELECTROBUN_UPDATER_E2E_BASE_URL: "http://127.0.0.1:8787",
+		ELECTROBUN_UPDATER_E2E_MANAGED_APP_ID: undefined,
+		ELECTROBUN_UPDATER_E2E_MANAGED_API_URL: undefined,
+		ELECTROBUN_UPDATER_E2E_INSIGHTS: undefined,
+		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
+		ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: undefined,
+		ELECTROBUN_UPDATER_E2E_SIGNING_THUMBPRINT: "0123456789ABCDEF0123456789ABCDEF01234567",
+		ELECTROBUN_UPDATER_E2E_BACKEND: undefined,
+	};
+	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+	const apply = record => {
+		for (const [key, value] of Object.entries(record)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
+	t.after(() => apply(previous));
+	for (const backend of ["bun", "zig"]) {
+		for (const headless of [false, true]) {
+			apply({ ...values, ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: headless ? "1" : "0", ELECTROBUN_UPDATER_E2E_BACKEND: backend });
+			const fixture = updaterLifecycleFixturePath(fileURLToPath(new URL("../", import.meta.url)), backend);
+			const url = pathToFileURL(join(fixture, "electrobun.config.ts"));
+			url.search = `?headless-contract-${backend}-${headless}`;
+			const config = (await import(url.href)).default;
+			assert.equal(config.build.win.codesign, true);
+			assert.equal(config.build.win.signing.provider, "certificateStore");
+			assert.equal(config.build.win.signing.certificateThumbprint, values.ELECTROBUN_UPDATER_E2E_SIGNING_THUMBPRINT);
+			assert.equal(config.build.win.signing.timestampServer, false);
+			assert.deepEqual(config.release, {
+				baseUrl: values.ELECTROBUN_UPDATER_E2E_BASE_URL, generatePatch: true,
+				...(headless ? { headlessInstaller: { enabled: true, defaults: { signingFixture: { version: "1.0.0" } } } } : {}),
+			});
 		}
 	}
 });
@@ -407,6 +469,7 @@ test("the selected native fixture bundles generated JSON and keeps hosting separ
 		ELECTROBUN_UPDATER_E2E_MANAGED_API_URL: undefined,
 		ELECTROBUN_UPDATER_E2E_INSIGHTS: undefined,
 		ELECTROBUN_UPDATER_E2E_MACOS_EXPANDED: undefined,
+		ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: undefined,
 		ELECTROBUN_UPDATER_E2E_BACKEND: undefined,
 	};
 	const previous = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));

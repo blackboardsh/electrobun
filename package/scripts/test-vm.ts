@@ -23,6 +23,7 @@ type CreateVmTestCommandsOptions = {
 	macosIntelGraphicsOnly?: boolean;
 	macosWindowOnly?: boolean;
 	windowsGpuOnly?: boolean;
+	windowsSigning?: boolean;
 	reportDir?: string;
 };
 
@@ -87,6 +88,7 @@ export function createVmTestCommands({
 	macosIntelGraphicsOnly = false,
 	macosWindowOnly = false,
 	windowsGpuOnly = false,
+	windowsSigning = process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1",
 	reportDir,
 }: CreateVmTestCommandsOptions): VmTestCommand[] {
 	if ([macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly].filter(Boolean).length > 1) {
@@ -266,12 +268,22 @@ export function createVmTestCommands({
 			command: hutchBinary,
 			args: ["test:updater-lifecycle"],
 			cwd: packageDir,
+			env: {
+				ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
+				ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: "0",
+			},
 		},
 		{
 			label: "Zig install/update/uninstall lifecycle",
 			command: hutchBinary,
 			args: ["test:updater-lifecycle:zig"],
 			cwd: packageDir,
+			// Reuse the Zig lifecycle for signed headless install coverage. Bun
+			// retains the ordinary Setup path without another set of builds.
+			env: {
+				ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
+				ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: platform === "win32" && windowsSigning ? "1" : "0",
+			},
 		},
 		{
 			label: "Native updater tests",
