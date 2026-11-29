@@ -79,8 +79,15 @@ function geometryMatches(state, display) {
   const native = state.native;
   const viewport = state.viewport;
   if (!state.ready || !native?.viewPresent || !viewport) return false;
+  const sdkBounds = state.displays.find(({ id }) => id === native.screenID)?.bounds;
+  const cgBounds = native.screenCGBounds;
+  const sameBounds = sdkBounds && cgBounds &&
+    ["x", "y", "width", "height"].every((key) => sdkBounds[key] === cgBounds[key]);
+  const nativeScreenY = native.primaryCGBounds.height - native.screenFrame.y - native.screenFrame.height;
   const scale = display.backingScale;
   return native.screenID === display.id && native.backingScaleFactor === scale &&
+    sameBounds && nativeScreenY === cgBounds.y && native.screenFrame.x === cgBounds.x &&
+    native.screenFrame.width === cgBounds.width && native.screenFrame.height === cgBounds.height &&
     viewport.dpr === scale && native.viewWindowMatches && native.superviewIsContent && !native.viewHidden &&
     viewport.width === native.contentBounds.width && viewport.height === native.contentBounds.height &&
     native.viewFrame.width === native.contentBounds.width && native.viewFrame.height === native.contentBounds.height &&
@@ -196,7 +203,7 @@ try {
         assert(geometryMatches(settled, display), label + " remains stable");
         assertPresentation(settled.native);
         assert.deepEqual(settled.frame, expected, label + " uses global desktop coordinates");
-        const nativeY = primary.screenFrame.height - settled.native.windowFrame.y - settled.native.windowFrame.height;
+        const nativeY = settled.native.primaryCGBounds.height - settled.native.windowFrame.y - settled.native.windowFrame.height;
         assert.equal(nativeY, expected.y, label + " native position matches global Y");
         if (callback) {
           const event = settled[callback].at(-1);
@@ -240,8 +247,10 @@ try {
       const restoredFrame = { x: 220, y: 240, width: 600, height: 400 };
       await status(`/frame?${new URLSearchParams(restoredFrame)}`);
       await stable(primary, restoredFrame, "setFrame returns to primary", "resizes");
-      const sdkDisplay = run.stages[1].state.displays.find(({ id }) => id === virtual.id);
-      assert.deepEqual(sdkDisplay.bounds, virtual.bounds, "Screen and window coordinates use the same basis");
+      const virtualState = run.stages[1].state;
+      const sdkDisplay = virtualState.displays.find(({ id }) => id === virtual.id);
+      assert.deepEqual(sdkDisplay.bounds, virtualState.native.screenCGBounds,
+        "Screen and current WindowServer coordinates use the same basis");
       assert.equal(sdkDisplay.scaleFactor, virtual.backingScale);
       delete run.lastObserved;
       await closeApp();

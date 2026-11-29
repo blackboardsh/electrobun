@@ -117,7 +117,8 @@ static NSArray<NSDictionary *> *inventory(void) {
 }
 
 static void report(NSString *phase, NSDictionary *extra) {
-  NSMutableDictionary *value = [@{@"phase": phase, @"displays": inventory()} mutableCopy];
+  NSArray<NSDictionary *> *displays = extra[@"displays"] ?: inventory();
+  NSMutableDictionary *value = [@{@"phase": phase, @"displays": displays} mutableCopy];
   if (extra) [value addEntriesFromDictionary:extra];
   NSData *json = [NSJSONSerialization dataWithJSONObject:value
     options:NSJSONWritingSortedKeys error:nil];
@@ -246,6 +247,126 @@ static BOOL virtualDisplayHasMode(CGDirectDisplayID display, unsigned int width,
   return NO;
 }
 
+static CGRect rectFromInfo(NSDictionary *value) {
+  return CGRectMake([value[@"x"] doubleValue], [value[@"y"] doubleValue],
+    [value[@"width"] doubleValue], [value[@"height"] doubleValue]);
+}
+
+static NSDictionary *displayInfo(NSArray<NSDictionary *> *displays, CGDirectDisplayID display) {
+  for (NSDictionary *entry in displays)
+    if ([entry[@"id"] unsignedIntValue] == display) return entry;
+  return nil;
+}
+
+static BOOL screenMappingMatches(NSArray<NSDictionary *> *displays, CGDirectDisplayID primary) {
+  NSDictionary *main = displayInfo(displays, primary);
+  if (!main[@"screenFrame"] || ![main[@"main"] boolValue]) return NO;
+  CGRect mainBounds = rectFromInfo(main[@"bounds"]);
+  CGRect mainFrame = rectFromInfo(main[@"screenFrame"]);
+  for (NSDictionary *entry in displays) {
+    if (!entry[@"screenFrame"]) {
+      if ([entry[@"active"] boolValue] && [entry[@"mirrorOf"] unsignedIntValue] == 0)
+        return NO;
+      continue;
+    }
+    CGRect bounds = rectFromInfo(entry[@"bounds"]);
+    CGRect expected = CGRectMake(
+      mainFrame.origin.x + bounds.origin.x - mainBounds.origin.x,
+      CGRectGetMaxY(mainFrame) - (bounds.origin.y - mainBounds.origin.y) - bounds.size.height,
+      bounds.size.width, bounds.size.height);
+    if (!CGRectEqualToRect(rectFromInfo(entry[@"screenFrame"]), expected)) return NO;
+  }
+  return YES;
+}
+
+static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
+                                          CGDirectDisplayID primary,
+                                          unsigned int scale,
+                                          CGFloat primaryScale,
+                                          NSArray<OriginalDisplay *> *originals) {
+  // Creating a virtual display can change the original screens' modes. Derive
+  // placement from their current bounds, then wait for exact requested bounds
+  // and a stable CoreGraphics/AppKit inventory before publishing the snapshot.
+  double deadline = NSProcessInfo.processInfo.systemUptime + 5;
+  double stableSince = -1;
+  NSArray<NSDictionary *> *previous = nil;
+  NSArray<NSDictionary *> *snapshot = nil;
+  NSMutableArray<NSDictionary *> *changes = [NSMutableArray array];
+  CGRect target = CGRectZero;
+  CGRect configuredTarget = CGRectZero;
+  BOOL configured = NO;
+  NSUInteger sampleCount = 0;
+  NSUInteger configurationCount = 0;
+  while (NSProcessInfo.processInfo.systemUptime < deadline) {
+    snapshot = inventory();
+    ++sampleCount;
+    NSDictionary *main = displayInfo(snapshot, primary);
+    NSDictionary *virtual = displayInfo(snapshot, created);
+    BOOL originalsPresent = main != nil;
+    CGRect mainBounds = rectFromInfo(main[@"bounds"]);
+    CGFloat rightEdge = CGRectGetMaxX(mainBounds);
+    for (OriginalDisplay *original in originals) {
+      NSDictionary *current = displayInfo(snapshot, original.displayID);
+      if (!current) originalsPresent = NO;
+      else rightEdge = MAX(rightEdge, CGRectGetMaxX(rectFromInfo(current[@"bounds"])));
+    }
+    target = CGRectMake(rightEdge, mainBounds.origin.y, 1280, 800);
+    NSDictionary *mode = virtual[@"mode"];
+    BOOL modeDimensionsReady = [mode[@"width"] unsignedIntValue] == 1280 &&
+      [mode[@"height"] unsignedIntValue] == 800 &&
+      [mode[@"pixelWidth"] unsignedIntValue] == 1280 * scale &&
+      [mode[@"pixelHeight"] unsignedIntValue] == 800 * scale;
+    BOOL modeReady = modeDimensionsReady && [virtual[@"active"] boolValue] &&
+      [virtual[@"mirrorOf"] unsignedIntValue] == 0 &&
+      [virtual[@"backingScale"] doubleValue] == scale;
+    if (originalsPresent && modeDimensionsReady &&
+        (!configured || !CGRectEqualToRect(configuredTarget, target))) {
+      CGError error = placeDisplayToTheRight(created, target.origin.x, target.origin.y);
+      if (error != kCGErrorSuccess)
+        @throw [NSException exceptionWithName:@"DisplayConfiguration"
+          reason:[NSString stringWithFormat:@"App-only display placement failed: %d", error]
+          userInfo:nil];
+      configured = YES;
+      configuredTarget = target;
+      ++configurationCount;
+      stableSince = -1;
+      previous = nil;
+      pump(0.02);
+      continue;
+    }
+    BOOL ready = configured && originalsPresent && modeReady &&
+      [main[@"backingScale"] doubleValue] == primaryScale &&
+      snapshot.count == originals.count + 1 &&
+      CGRectEqualToRect(rectFromInfo(virtual[@"bounds"]), target) &&
+      screenMappingMatches(snapshot, primary);
+    double now = NSProcessInfo.processInfo.systemUptime;
+    BOOL unchanged = previous && [snapshot isEqual:previous];
+    if (!unchanged) {
+      if (changes.count == 16) [changes removeObjectAtIndex:0];
+      [changes addObject:@{@"uptime": @(now), @"displays": snapshot,
+        @"expectedVirtualBounds": rectInfo(target), @"ready": @(ready)}];
+    }
+    if (!ready) stableSince = -1;
+    else if (!unchanged || stableSince < 0) stableSince = now;
+    if (ready && now - stableSince >= 0.25) {
+      return @{@"displays": snapshot, @"expectedVirtualBounds": rectInfo(target),
+        @"readinessSampleCount": @(sampleCount),
+        @"readinessConfigurationCount": @(configurationCount),
+        @"readinessStableMilliseconds": @((now - stableSince) * 1000),
+        @"readinessChanges": changes};
+    }
+    previous = snapshot;
+    pump(0.02);
+  }
+  report(@"readiness-timeout", @{@"displays": snapshot ?: @[],
+    @"expectedVirtualBounds": rectInfo(target), @"readinessChanges": changes,
+    @"readinessSampleCount": @(sampleCount),
+    @"readinessConfigurationCount": @(configurationCount)});
+  @throw [NSException exceptionWithName:@"DisplayConfiguration"
+    reason:@"Virtual display placement and CoreGraphics/AppKit inventory did not settle"
+    userInfo:nil];
+}
+
 // Chromium's virtual-display tests remove two displays together for the first
 // removal: releasing a single display can stall in WindowServer. Keep this
 // workaround confined to teardown, after the packaged fixture has exited.
@@ -323,15 +444,11 @@ int main(int argc, const char *argv[]) {
     NSArray<NSDictionary *> *before = inventory();
     NSArray<OriginalDisplay *> *originals = retainOriginalDisplays();
     CGDirectDisplayID primary = CGMainDisplayID();
-    CGRect originalBounds = CGDisplayBounds(primary);
     CGFloat primaryScale = 0;
     for (NSScreen *screen in NSScreen.screens)
       if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == primary)
         primaryScale = screen.backingScaleFactor;
     unsigned int virtualScale = primaryScale == 1 ? 2 : 1;
-    CGFloat rightEdge = CGRectGetMaxX(originalBounds);
-    for (OriginalDisplay *original in originals)
-      rightEdge = MAX(rightEdge, CGRectGetMaxX(original.bounds));
     // The display must remain owned throughout the wait even in optimized
     // builds; cleanup explicitly releases it before restoring the inventory.
     __attribute__((objc_precise_lifetime)) CGVirtualDisplay *display = nil;
@@ -395,22 +512,12 @@ int main(int argc, const char *argv[]) {
                   report(@"unsupported", @{@"reason": @"Host rejected virtual display settings"});
                 } else {
                   pump(0.4);
-                  CGError configured = placeDisplayToTheRight(created, rightEdge, originalBounds.origin.y);
-                  if (configured != kCGErrorSuccess)
-                    @throw [NSException exceptionWithName:@"DisplayConfiguration"
-                      reason:[NSString stringWithFormat:@"App-only display placement failed: %d", configured]
-                      userInfo:nil];
-                  double deadline = NSProcessInfo.processInfo.systemUptime + 3;
-                  while (!virtualDisplayHasMode(created, 1280, 800, virtualScale) && NSProcessInfo.processInfo.systemUptime < deadline)
-                    pump(0.02);
-                  if (!virtualDisplayHasMode(created, 1280, 800, virtualScale))
-                    @throw [NSException exceptionWithName:@"DisplayConfiguration"
-                      reason:[NSString stringWithFormat:
-                        @"Configured display did not become a distinct active %ux screen", virtualScale]
-                      userInfo:nil];
-                  report(@"ready", @{@"virtualDisplayID": @(created),
+                  NSMutableDictionary *ready = [waitForSettledDisplay(
+                    created, primary, virtualScale, primaryScale, originals) mutableCopy];
+                  [ready addEntriesFromDictionary:@{@"virtualDisplayID": @(created),
                     @"primaryScale": @(primaryScale), @"expectedVirtualScale": @(virtualScale),
-                    @"configureError": @(configured), @"cleanupDeadlineSeconds": @45});
+                    @"configureError": @(kCGErrorSuccess), @"cleanupDeadlineSeconds": @45}];
+                  report(@"ready", ready);
                   cleanupReason = waitForCleanup();
                 }
               }

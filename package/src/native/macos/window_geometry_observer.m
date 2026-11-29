@@ -18,6 +18,7 @@ static NSDictionary *EBRect(NSRect rect) {
 
 static NSDictionary *EBWindowState(NSWindow *window) {
   NSScreen *screen = window.screen;
+  CGDirectDisplayID screenID = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
   return @{
     @"windowNumber": @(window.windowNumber),
     @"windowFrame": EBRect(window.frame),
@@ -26,6 +27,10 @@ static NSDictionary *EBWindowState(NSWindow *window) {
     @"screenName": screen.localizedName ?: @"",
     @"screenFrame": EBRect(screen.frame),
     @"screenVisibleFrame": EBRect(screen.visibleFrame),
+    // Sample WindowServer geometry alongside AppKit, rather than comparing a
+    // later app state with the display host's earlier readiness snapshot.
+    @"screenCGBounds": EBRect(NSRectFromCGRect(CGDisplayBounds(screenID))),
+    @"primaryCGBounds": EBRect(NSRectFromCGRect(CGDisplayBounds(CGMainDisplayID()))),
     @"backingScaleFactor": @(window.backingScaleFactor)
   };
 }
