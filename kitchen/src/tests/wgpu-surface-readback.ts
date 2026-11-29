@@ -28,6 +28,8 @@ export async function readSubmittedSurfacePixel(
       // Three may first submit an offscreen tone-mapping/color-space pass.
       if (copied || !surfaceAcquired) return originalSubmit.call(this, buffers);
       const texture = context.getCurrentTexture();
+      expect((Number(native.wgpuTextureGetUsage(texture.ptr)) & 0x01) !== 0,
+        "configured surface supports COPY_SRC readback").toBe(true);
       expect(Number(native.wgpuTextureGetWidth(texture.ptr)), "library surface width").toBe(width);
       expect(Number(native.wgpuTextureGetHeight(texture.ptr)), "library surface height").toBe(height);
       // Read one centre pixel with a WebGPU-aligned row stride.

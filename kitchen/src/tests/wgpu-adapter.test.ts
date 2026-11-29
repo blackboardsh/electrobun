@@ -1,9 +1,11 @@
 import { defineTest, expect, sleep } from "../test-framework/types";
 import { GpuWindow, WGPUView, WGPU, webgpu } from "electrobun/main";
+import { readSubmittedSurfacePixel } from "./wgpu-surface-readback";
 
 const WGPUNative = WGPU.native;
 
 const TextureUsage = {
+  CopySrc: 0x1,
   CopyDst: 0x2,
   TextureBinding: 0x4,
   RenderAttachment: 0x10,
@@ -11,6 +13,45 @@ const TextureUsage = {
 
 
 export const wgpuAdapterTests = [
+  defineTest({
+    name: "WebGPU adapter: same-size reconfiguration preserves requested texture usage",
+    category: "WebGPU",
+    description: "Enable native surface readback without changing its device or dimensions",
+    timeout: 15000,
+    async run({ log }) {
+      const width = 173, height = 109;
+      const win = new GpuWindow({ title: "WGPU Surface Usage", frame: { width, height } });
+      let device: any;
+      try {
+        webgpu.install();
+        const { context } = webgpu.createContext(win);
+        const adapter = await webgpu.navigator.requestAdapter({ compatibleSurface: context });
+        device = await adapter.requestDevice();
+        context.configure({ device, format: "bgra8unorm", usage: TextureUsage.RenderAttachment, size: { width, height } });
+        const clear = (red: number, green: number) => {
+          const texture = context.getCurrentTexture();
+          const encoder = device.createCommandEncoder();
+          const pass = encoder.beginRenderPass({ colorAttachments: [{
+            view: texture.createView(), clearValue: { r: red, g: green, b: 0, a: 1 },
+            loadOp: "clear", storeOp: "store",
+          }] });
+          pass.end();
+          device.queue.submit([encoder.finish()]);
+        };
+        // Submit the first configuration so the composition bridge is live
+        // before changing only its usage, with the same device and dimensions.
+        clear(0, 1);
+        const usage = TextureUsage.RenderAttachment | TextureUsage.CopySrc;
+        context.configure({ device, format: "bgra8unorm", usage, size: { width, height } });
+        const pixel = await readSubmittedSurfacePixel(device, context, width, height, () => clear(1, 0));
+        expect(pixel, "reconfigured native surface clear/readback").toEqual([0, 0, 255, 255]);
+        log(`Native surface retained COPY_SRC after same-size ${width}x${height} reconfiguration`);
+      } finally {
+        device?.destroy();
+        win.close();
+      }
+    },
+  }),
   defineTest({
     name: "WebGPU adapter: embedded view uses its frame dimensions",
     category: "WebGPU",

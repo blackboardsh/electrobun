@@ -11134,6 +11134,7 @@ struct DCompBridgeState {
     bool accessActive = false;
     std::atomic<bool> unusable{false};
     WGPUDevice wgpuDevice = nullptr;
+    WGPUTextureUsage surfaceUsage = WGPUTextureUsage_None;
     uint32_t width = 0;
     uint32_t height = 0;
 
@@ -11865,7 +11866,8 @@ ELECTROBUN_EXPORT void* wgpuCreateSurfaceForView(void* wgpuInstance, AbstractVie
 // Helper: Initialize DComp zero-copy bridge for a surface.
 // Returns true on success, false if DComp is unavailable or init fails.
 static bool initDCompBridgeForSurface(void* surface, void* devicePtr, uint32_t width, uint32_t height,
-                                      bool nativeResize = true) {
+                                      bool nativeResize = true,
+                                      WGPUTextureUsage surfaceUsage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_RenderAttachment) {
     if (!isDCompAvailable()) return false;
     if (!ensureDCompSymbols()) return false;
 
@@ -11901,6 +11903,7 @@ static bool initDCompBridgeForSurface(void* surface, void* devicePtr, uint32_t w
 
     auto bridge = makeDCompBridge();
     bridge->wgpuDevice = device;
+    bridge->surfaceUsage = surfaceUsage;
     bridge->width = width;
     bridge->height = height;
 
@@ -12077,13 +12080,18 @@ static bool initDCompBridgeForSurface(void* surface, void* devicePtr, uint32_t w
     }
     // SharedTextureMemory imported successfully
 
-    // Step 10: Create WGPUTexture from SharedTextureMemory
-    WGPUTextureUsage requestedUsage = (WGPUTextureUsage)(
-        WGPUTextureUsage_CopyDst | WGPUTextureUsage_RenderAttachment);
-    requestedUsage = (WGPUTextureUsage)(requestedUsage & props.usage);
+    // Step 10: Preserve the configured surface usage on its replacement
+    // texture. Libraries request CopySrc for readback; silently dropping it
+    // makes otherwise valid command buffers fail Dawn validation. If this
+    // shared allocation cannot support every requested bit, retain the
+    // already-configured normal HWND surface instead of a reduced-usage bridge.
+    if ((props.usage & surfaceUsage) != surfaceUsage) {
+        printf("[DComp] Shared texture cannot support configured surface usage; using normal HWND surface\n");
+        return false;
+    }
 
     WGPUTextureDescriptor wgpuTexDesc = {};
-    wgpuTexDesc.usage = requestedUsage;
+    wgpuTexDesc.usage = surfaceUsage;
     wgpuTexDesc.dimension = WGPUTextureDimension_2D;
     wgpuTexDesc.size = { width, height, 1 };
     wgpuTexDesc.format = WGPUTextureFormat_BGRA8Unorm;
@@ -12120,27 +12128,25 @@ ELECTROBUN_EXPORT void wgpuSurfaceConfigureMainThread(void* surface, void* confi
     if (!ensureWgpuSymbols()) return;
     runOnMainThreadSyncVoid([&]() { p_wgpuSurfaceConfigure(surface, config); });
 
-    // Initialize or resize DComp zero-copy bridge for this surface.
-    // WGPUSurfaceConfiguration struct layout (64-bit):
-    //   nextInChain(ptr,8) + device(ptr,8) + format(u32,4) + pad(4) + usage(u64,8) +
-    //   width(u32,4) + height(u32,4) + viewFormatCount(size_t,8) + viewFormats(ptr,8) +
-    //   alphaMode(u32,4) + presentMode(u32,4)
-    // device at offset 8, width at offset 32, height at offset 36
-    void* devicePtr = *((void**)((uint8_t*)config + 8));
-    uint32_t width = *((uint32_t*)((uint8_t*)config + 32));
-    uint32_t height = *((uint32_t*)((uint8_t*)config + 36));
+    // Initialize or resize the DComp replacement for the configured surface.
+    const auto* configuration = static_cast<const WGPUSurfaceConfiguration*>(config);
+    void* devicePtr = configuration->device;
+    uint32_t width = configuration->width;
+    uint32_t height = configuration->height;
+    WGPUTextureUsage usage = configuration->usage;
 
     if (!devicePtr || width == 0 || height == 0) return;
 
     // The bridge owns fixed-size D3D11/D3D12 textures. Reuse it only when
-    // both the dimensions and Dawn device are unchanged.
+    // dimensions, Dawn device, and requested texture usage are unchanged.
     std::shared_ptr<DCompBridgeState> staleBridge;
     {
         std::lock_guard<std::mutex> lock(g_dcompBridgeMapMutex);
         auto it = g_dcompBridges.find(surface);
         if (it != g_dcompBridges.end()) {
             if (it->second->wgpuDevice == devicePtr &&
-                it->second->width == width && it->second->height == height) {
+                it->second->width == width && it->second->height == height &&
+                it->second->surfaceUsage == usage) {
                 return;
             }
             staleBridge = std::move(it->second);
@@ -12151,7 +12157,7 @@ ELECTROBUN_EXPORT void wgpuSurfaceConfigureMainThread(void* surface, void* confi
     destroyDCompBridgeOnMainThread(std::move(staleBridge));
 
     // Try to initialize DComp bridge (graceful fallback on failure)
-    initDCompBridgeForSurface(surface, devicePtr, width, height);
+    initDCompBridgeForSurface(surface, devicePtr, width, height, true, usage);
 }
 
 ELECTROBUN_EXPORT void wgpuReleaseSurfaceForView(void* surface) {
