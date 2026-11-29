@@ -28,7 +28,10 @@ try {
     for (const partition of ["persistent", "ephemeral"]) {
       run(binary, [setting, partition], {
         stdio: "inherit", timeout: 30_000,
-        env: { ...process.env, GDK_BACKEND: "x11", G_DEBUG: "fatal-warnings",
+        // This context/sandbox fixture does not exercise accessibility. Hosted
+        // Xvfb sessions need not provide org.a11y.Bus; keep genuine GTK warnings
+        // fatal without allowing the optional AT-SPI bridge to abort startup.
+        env: { ...process.env, GDK_BACKEND: "x11", G_DEBUG: "fatal-warnings", NO_AT_BRIDGE: "1",
           XDG_DATA_HOME: join(directory, "data"), XDG_CACHE_HOME: join(directory, "cache") },
       });
       console.log(`PASS ${setting} sandbox / ${partition} partition`);
