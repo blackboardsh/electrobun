@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       windows_gpu_only:
-        description: Build fresh Windows devkits and run native texture usage, Three, and Babylon regressions with Bun and Cottontail on native and CEF renderers
+        description: Build fresh Windows devkits and run native texture usage, Three, Babylon, and depth readback regressions with Bun and Cottontail on native and CEF renderers
         type: boolean
         default: false
       linux_updater_only:

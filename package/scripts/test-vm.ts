@@ -48,6 +48,7 @@ export const VM_WINDOWS_GPU_TEST_NAMES = [
 	"WebGPU adapter: same-size reconfiguration preserves requested texture usage",
 	"Three adapter: upstream WebGPURenderer constructor and native frame",
 	"Babylon adapter: embedded view renders before and after resize",
+	"WebGPU adapter: depth attachment render pass",
 ] as const;
 
 const displayNames: Record<(typeof VM_MAIN_PROCESSES)[number], string> = {

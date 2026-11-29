@@ -310,10 +310,10 @@ assertArray(graphicsAttemptsAfterTestFailure, graphicsCommands.map(command => co
 assertArray(graphicsTestFailures.map(failure => failure.command.label), [graphicsCommands[2]!.label],
 	"Focused failures must identify the actual failing runtime");
 
-const gpuSources = ["wgpu-adapter.test.ts", "three-adapter.test.ts", "babylon-adapter.test.ts"].map(name =>
+const gpuSources = ["wgpu-adapter.test.ts", "wgpu-adapter-extended.test.ts", "three-adapter.test.ts", "babylon-adapter.test.ts"].map(name =>
 	readFileSync(new URL(`../../kitchen/src/tests/${name}`, import.meta.url), "utf8"),
 ).join("\n");
-assert(VM_WINDOWS_GPU_TEST_NAMES.length === 3, "Focus on the native usage, upstream Three, and embedded Babylon regressions");
+assert(VM_WINDOWS_GPU_TEST_NAMES.length === 4, "Focus on native usage, upstream Three, embedded Babylon, and depth attachment readback");
 for (const name of VM_WINDOWS_GPU_TEST_NAMES) {
 	assert(gpuSources.includes(`name: "${name}"`), `GPU selector must identify a registered real regression: ${name}`);
 }
@@ -329,7 +329,7 @@ for (const extra of [{ macosWindowOnly: true }, { macosIntelGraphicsOnly: true }
 }
 for (const arch of ["x64", "arm64"]) {
 	const gpuCommands = createVmTestCommands({ hutchBinary, packageDir, kitchenDir, platform: "win32", arch, windowsGpuOnly: true });
-	assert(gpuCommands.length === 18, `${arch} GPU plan must build and audit the devkit, audit four variants, and run twelve exact tests`);
+	assert(gpuCommands.length === 22, `${arch} GPU plan must build and audit the devkit, audit four variants, and run sixteen exact tests`);
 	const build = gpuCommands[0]!;
 	const devkitAudit = gpuCommands[1]!;
 	assertArray(build.args, ["dev:matrix", "--build-only", "--with=bun:system,cottontail:system,bun:cef,cottontail:cef", "--jobs=1"],
@@ -340,14 +340,14 @@ for (const arch of ["x64", "arm64"]) {
 		`${arch} must inspect actual newly built PE architecture`);
 	assert(devkitAudit.requires === build.label, "Devkit audit must depend on its successful fresh build");
 	for (const [index, variant] of ["bun:system", "cottontail:system", "bun:cef", "cottontail:cef"].entries()) {
-		const audit = gpuCommands[2 + index * 4]!;
-		const launches = gpuCommands.slice(3 + index * 4, 6 + index * 4);
+		const audit = gpuCommands[2 + index * 5]!;
+		const launches = gpuCommands.slice(3 + index * 5, 7 + index * 5);
 		const key = variant.replace(":system", "-native").replace(":", "-");
 		assertArray(audit.args, ["scripts/verify-windows-binary-architecture.mjs", `--arch=${arch}`, join(kitchenDir, "build", "matrix", key)],
 			`${variant} must inspect every packaged executable and DLL`);
 		assert(audit.requires === devkitAudit.label, `${variant} must require valid devkit binaries`);
 		assertArray(launches.map(command => command.env?.AUTO_RUN_TEST_NAME ?? ""), [...VM_WINDOWS_GPU_TEST_NAMES],
-			`${variant} must select all three exact regressions`);
+			`${variant} must select all four exact regressions`);
 		for (const launch of launches) {
 			assertArray(launch.args, ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${variant}`, "--timeout=300"],
 				`${variant} must launch its real app with a bounded timeout`);
