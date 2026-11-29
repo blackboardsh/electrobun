@@ -1,189 +1,176 @@
-// cef_response_filter.h - Cross-platform CEF response filter for preload script injection
-// Injects preload scripts into HTML responses before any page scripts execute
-// Used across Windows, macOS, and Linux CEF implementations
-//
-// This is a header-only implementation to avoid build complexity.
-// Requires CEF headers to be included before this file.
-
+// Shared CEF HTML preload injection. Include CEF response-filter declarations first.
 #ifndef ELECTROBUN_CEF_RESPONSE_FILTER_H
 #define ELECTROBUN_CEF_RESPONSE_FILTER_H
 
-#include <string>
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
+#include <string>
 #include "preload_script.h"
 
 namespace electrobun {
 
-// CEF Response Filter that injects preload scripts into HTML responses
-// Injection happens right after <head> tag to ensure scripts run before page scripts
 class ElectrobunResponseFilter : public CefResponseFilter {
-private:
-    std::string buffer_;
-    bool injected_;
-    PreloadScript electrobun_script_;
-    PreloadScript custom_script_;
-
 public:
-    // Constructor with PreloadScript structs (preferred)
-    ElectrobunResponseFilter(const PreloadScript& electrobunScript,
-                            const PreloadScript& customScript)
-        : injected_(false),
-          electrobun_script_(electrobunScript),
-          custom_script_(customScript) {}
-
-    // Constructor with raw strings (for compatibility)
-    ElectrobunResponseFilter(const std::string& electrobunScript,
-                            const std::string& customScript = "")
-        : injected_(false),
-          electrobun_script_(electrobunScript),
-          custom_script_(customScript) {}
-
-    // Single script constructor (for simpler use cases)
-    explicit ElectrobunResponseFilter(const std::string& script)
-        : injected_(false),
-          electrobun_script_(script) {}
+    ElectrobunResponseFilter(const PreloadScript& script, const PreloadScript& custom)
+        : scripts_(scriptTags(script.code, custom.code)) {}
+    explicit ElectrobunResponseFilter(const std::string& script, const std::string& custom = "")
+        : scripts_(scriptTags(script, custom)) {}
 
     bool InitFilter() override {
-        buffer_.clear();
-        injected_ = false;
+        output_.clear(); token_.clear(); outputOffset_ = 0;
+        state_ = State::Prefix; quote_ = 0; dashes_ = 0;
+        injected_ = scripts_.empty(); firstByte_ = true; expectDrainProbe_ = false;
         return true;
     }
 
-    FilterStatus Filter(void* data_in,
-                       size_t data_in_size,
-                       size_t& data_in_read,
-                       void* data_out,
-                       size_t data_out_size,
-                       size_t& data_out_written) override {
-
-        // If no scripts to inject, pass through directly
-        if (electrobun_script_.empty() && custom_script_.empty()) {
-            size_t copy_size = std::min(data_in_size, data_out_size);
-            std::memcpy(data_out, data_in, copy_size);
-            data_in_read = copy_size;
-            data_out_written = copy_size;
-            return RESPONSE_FILTER_DONE;
+    FilterStatus Filter(void* data_in, size_t data_in_size, size_t& data_in_read,
+                        void* data_out, size_t data_out_size, size_t& data_out_written) override {
+        const bool drainProbe = !data_in_size && expectDrainProbe_;
+        expectDrainProbe_ = false;
+        data_in_read = 0;
+        data_out_written = 0;
+        if (outputOffset_ == output_.size()) {
+            output_.clear(); outputOffset_ = 0;
+            // Bound retained input independently of response/chunk size. CEF
+            // presents the unconsumed remainder again after draining output.
+            data_in_read = std::min(data_in_size, size_t(65536));
+            const auto* input = static_cast<const char*>(data_in);
+            for (size_t i = 0; i < data_in_read; ++i) {
+                if (injected_) { output_.append(input + i, data_in_read - i); break; }
+                consume(input[i]);
+            }
         }
-
-        // Append incoming data to buffer
-        if (data_in_size > 0) {
-            buffer_.append(static_cast<char*>(data_in), data_in_size);
-            data_in_read = data_in_size;
-        } else {
-            data_in_read = 0;
+        if (!data_in_size && !drainProbe && !injected_) {
+            // A streamed, unfinished comment/tag cannot safely contain a
+            // script. Fail malformed HTML instead of reporting a missing preload
+            // as success after having already emitted the opening bytes.
+            if (state_ != State::Prefix) return RESPONSE_FILTER_ERROR;
+            inject();
         }
-
-        // If already injected, just output buffered data
-        if (injected_) {
-            return OutputBufferedData(data_out, data_out_size, data_out_written);
-        }
-
-        // Try to inject scripts
-        TryInjectScripts();
-
-        // Output buffered data
-        return OutputBufferedData(data_out, data_out_size, data_out_written);
+        const size_t count = std::min(output_.size() - outputOffset_, data_out_size);
+        if (count) std::memcpy(data_out, output_.data() + outputOffset_, count);
+        outputOffset_ += count;
+        data_out_written = count;
+        const auto status = injected_ && outputOffset_ == output_.size()
+            ? RESPONSE_FILTER_DONE : RESPONSE_FILTER_NEED_MORE_DATA;
+        // CEF immediately probes with empty input after a full output buffer
+        // when all input was consumed. That is distinct from its final EOF
+        // Drain(true) callback. Never finalize the prefix on such a probe.
+        // See libcef/browser/net_service/response_filter_wrapper.cc.
+        expectDrainProbe_ = status == RESPONSE_FILTER_NEED_MORE_DATA &&
+            data_in_read == data_in_size && count == data_out_size && count != 0;
+        return status;
     }
 
 private:
-    void TryInjectScripts() {
-        if (injected_) return;
+    enum class State { Prefix, Opening, Bom, OtherEncoding, Comment, Declaration, Html, Head };
+    std::string scripts_, output_, token_;
+    size_t outputOffset_ = 0;
+    State state_ = State::Prefix;
+    char quote_ = 0;
+    unsigned dashes_ = 0;
+    bool injected_ = false, firstByte_ = true, expectDrainProbe_ = false;
 
-        std::string script_tag = BuildScriptTag();
-        if (script_tag.empty()) return;
-
-        // Strategy 1: Look for <head> tag (most common case)
-        size_t head_pos = FindTagCaseInsensitive("<head>");
-        if (head_pos != std::string::npos) {
-            // Find the end of <head> or <head ...>
-            size_t insert_pos = buffer_.find('>', head_pos);
-            if (insert_pos != std::string::npos) {
-                buffer_.insert(insert_pos + 1, script_tag);
-                injected_ = true;
-                return;
-            }
+    static std::string scriptTags(const std::string& script, const std::string& custom) {
+        std::string result;
+        for (const auto* source : {&script, &custom}) {
+            if (!source->empty()) result += "<script>\n" + *source + "\n</script>\n";
         }
-
-        // Strategy 2: Look for <head with attributes (e.g., <head class="...">)
-        head_pos = FindTagCaseInsensitive("<head ");
-        if (head_pos != std::string::npos) {
-            size_t insert_pos = buffer_.find('>', head_pos);
-            if (insert_pos != std::string::npos) {
-                buffer_.insert(insert_pos + 1, script_tag);
-                injected_ = true;
-                return;
-            }
-        }
-
-        // If buffer is large enough, try fallback strategies
-        if (buffer_.size() > 1024) {
-            // Strategy 3: Look for <html> and create a <head> section
-            size_t html_pos = FindTagCaseInsensitive("<html");
-            if (html_pos != std::string::npos) {
-                size_t insert_pos = buffer_.find('>', html_pos);
-                if (insert_pos != std::string::npos) {
-                    std::string head_with_script = "<head>" + script_tag + "</head>";
-                    buffer_.insert(insert_pos + 1, head_with_script);
-                    injected_ = true;
-                    return;
-                }
-            }
-
-            // Strategy 4: Last resort - inject at the very beginning
-            buffer_.insert(0, script_tag);
-            injected_ = true;
-        }
-    }
-
-    std::string BuildScriptTag() const {
-        if (electrobun_script_.empty() && custom_script_.empty()) {
-            return "";
-        }
-
-        std::string result = "<script>\n";
-
-        if (!electrobun_script_.empty()) {
-            result += electrobun_script_.code;
-            result += "\n";
-        }
-
-        if (!custom_script_.empty()) {
-            result += custom_script_.code;
-            result += "\n";
-        }
-
-        result += "</script>\n";
         return result;
     }
-
-    // Case-insensitive tag search
-    size_t FindTagCaseInsensitive(const std::string& tag) const {
-        std::string lower_buffer = buffer_;
-        std::string lower_tag = tag;
-
-        std::transform(lower_buffer.begin(), lower_buffer.end(), lower_buffer.begin(),
-                      [](unsigned char c) { return std::tolower(c); });
-        std::transform(lower_tag.begin(), lower_tag.end(), lower_tag.begin(),
-                      [](unsigned char c) { return std::tolower(c); });
-
-        return lower_buffer.find(lower_tag);
+    static bool space(char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
     }
-
-    FilterStatus OutputBufferedData(void* data_out, size_t data_out_size, size_t& data_out_written) {
-        size_t copy_size = std::min(buffer_.size(), data_out_size);
-        if (copy_size > 0) {
-            std::memcpy(data_out, buffer_.c_str(), copy_size);
-            buffer_.erase(0, copy_size);
+    static char lower(char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; }
+    bool prefixOf(const char* value) const {
+        for (size_t i = 0; i < token_.size(); ++i) {
+            if (!value[i] || lower(token_[i]) != value[i]) return false;
         }
-        data_out_written = copy_size;
-
-        return buffer_.empty() ? RESPONSE_FILTER_DONE : RESPONSE_FILTER_NEED_MORE_DATA;
+        return true;
     }
-
+    bool openingTag(const char* name) const {
+        const size_t length = std::strlen(name);
+        if (token_.size() != length + 1) return false;
+        for (size_t i = 0; i < length; ++i) if (lower(token_[i]) != name[i]) return false;
+        const char last = token_.back();
+        return space(last) || last == '/' || last == '>';
+    }
+    void inject() { output_ += scripts_; injected_ = true; }
+    void finishTag(char c) {
+        if (quote_) { if (c == quote_) quote_ = 0; }
+        else if (c == '\'' || c == '"') quote_ = c;
+        else if (c == '>') {
+            if (state_ == State::Head) inject();
+            state_ = State::Prefix;
+        }
+    }
+    void consume(char c) {
+        if (firstByte_) {
+            firstByte_ = false;
+            if (static_cast<unsigned char>(c) == 0xef) { state_ = State::Bom; token_ += c; return; }
+            if (static_cast<unsigned char>(c) == 0xff || static_cast<unsigned char>(c) == 0xfe || c == 0) {
+                state_ = State::OtherEncoding; token_ += c; return;
+            }
+        }
+        switch (state_) {
+            case State::Bom:
+                token_ += c;
+                if (token_.size() == 3) {
+                    if (token_ != "\xef\xbb\xbf") inject();
+                    output_ += token_; token_.clear(); state_ = State::Prefix;
+                }
+                return;
+            case State::OtherEncoding:
+                token_ += c;
+                if (token_.size() == (token_[0] == 0 ? 4 : 2)) {
+                    const bool unicodeBom = token_ == "\xff\xfe" || token_ == "\xfe\xff" ||
+                        token_ == std::string("\0\0\xfe\xff", 4);
+                    // UTF-16/32 HTML needs transcoding before UTF-8 injection.
+                    // Preserve these documents unchanged, including split BOMs.
+                    if (unicodeBom) injected_ = true; else inject();
+                    output_ += token_; token_.clear(); state_ = State::Prefix;
+                }
+                return;
+            case State::Prefix:
+                if (space(c)) output_ += c;
+                else if (c == '<') { token_ = c; state_ = State::Opening; }
+                else { inject(); output_ += c; }
+                return;
+            case State::Opening:
+                token_ += c;
+                if (token_ == "<!--") {
+                    output_ += token_; token_.clear(); state_ = State::Comment; dashes_ = 0;
+                } else if (openingTag("<html") || openingTag("<head")) {
+                    state_ = openingTag("<head") ? State::Head : State::Html;
+                    output_ += token_; token_.clear(); finishTag(c);
+                } else if (prefixOf("<!--") || prefixOf("<html") || prefixOf("<head")) {
+                    // At most six ambiguous bytes are retained, even if the
+                    // following comment, doctype or attributes span megabytes.
+                } else if (token_.size() >= 2 && (token_[1] == '!' || token_[1] == '?')) {
+                    state_ = State::Declaration;
+                    output_ += token_;
+                    for (char part : token_) finishTag(part);
+                    token_.clear();
+                } else {
+                    // An omitted head is legal HTML. Insert before the first
+                    // content/body tag so the parser creates an implicit head.
+                    inject(); output_ += token_; token_.clear();
+                }
+                return;
+            case State::Comment:
+                output_ += c;
+                if (c == '>' && dashes_ >= 2) { state_ = State::Prefix; dashes_ = 0; }
+                else dashes_ = c == '-' ? std::min(dashes_ + 1, 2u) : 0;
+                return;
+            case State::Declaration:
+            case State::Html:
+            case State::Head:
+                output_ += c; finishTag(c); return;
+        }
+    }
     IMPLEMENT_REFCOUNTING(ElectrobunResponseFilter);
 };
 
 } // namespace electrobun
-
-#endif // ELECTROBUN_CEF_RESPONSE_FILTER_H
+#endif
