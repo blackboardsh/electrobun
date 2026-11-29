@@ -230,23 +230,6 @@ static CGError placeDisplayToTheRight(CGDirectDisplayID display, CGFloat rightEd
   return CGCompleteDisplayConfiguration(configuration, kCGConfigureForAppOnly);
 }
 
-static BOOL virtualDisplayHasMode(CGDirectDisplayID display, unsigned int width,
-                                 unsigned int height, unsigned int scale) {
-  if (!CGDisplayIsOnline(display) || !CGDisplayIsActive(display) ||
-      CGDisplayMirrorsDisplay(display) != kCGNullDirectDisplay) return NO;
-  CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
-  BOOL matchesScale = mode && CGDisplayModeGetWidth(mode) == width &&
-    CGDisplayModeGetHeight(mode) == height &&
-    CGDisplayModeGetPixelWidth(mode) == width * scale &&
-    CGDisplayModeGetPixelHeight(mode) == height * scale;
-  if (mode) CGDisplayModeRelease(mode);
-  if (!matchesScale) return NO;
-  for (NSScreen *screen in NSScreen.screens)
-    if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == display)
-      return screen.backingScaleFactor == scale;
-  return NO;
-}
-
 static CGRect rectFromInfo(NSDictionary *value) {
   return CGRectMake([value[@"x"] doubleValue], [value[@"y"] doubleValue],
     [value[@"width"] doubleValue], [value[@"height"] doubleValue]);
@@ -373,6 +356,7 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
 // https://chromium.googlesource.com/chromium/src/+/main/ui/display/mac/test/virtual_display_util_mac.mm
 static void createRemovalCompanion(CGVirtualDisplay *__strong *companion,
                                    CGDirectDisplayID *created) {
+  NSArray<NSNumber *> *existingDisplays = onlineDisplayIDs();
   Class descriptorClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
   Class displayClass = NSClassFromString(@"CGVirtualDisplay");
   Class settingsClass = NSClassFromString(@"CGVirtualDisplaySettings");
@@ -405,6 +389,9 @@ static void createRemovalCompanion(CGVirtualDisplay *__strong *companion,
     @throw [NSException exceptionWithName:@"DisplayCleanup"
       reason:@"Removal companion creation returned nil" userInfo:nil];
   *created = [*companion displayID];
+  if (*created == kCGNullDirectDisplay || [existingDisplays containsObject:@(*created)])
+    @throw [NSException exceptionWithName:@"DisplayCleanup"
+      reason:@"Removal companion has no distinct display ID" userInfo:nil];
   settings.hiDPI = 0;
   settings.rotation = 0;
   settings.modes = @[mode];
@@ -412,11 +399,17 @@ static void createRemovalCompanion(CGVirtualDisplay *__strong *companion,
     @throw [NSException exceptionWithName:@"DisplayCleanup"
       reason:@"Host rejected removal companion settings" userInfo:nil];
   double deadline = NSProcessInfo.processInfo.systemUptime + 3;
-  while (!virtualDisplayHasMode(*created, 1920, 1080, 1) &&
+  // This display is a lifecycle companion, not a rendering target. macOS may
+  // register it in a mirrored/inactive mode; paired removal only requires its
+  // distinct WindowServer registration. The tested display's exact mode and
+  // backing assertions above remain separate, as do final removal/restoration.
+  while (![onlineDisplayIDs() containsObject:@(*created)] &&
          NSProcessInfo.processInfo.systemUptime < deadline) pump(0.02);
-  if (!virtualDisplayHasMode(*created, 1920, 1080, 1))
+  if (![onlineDisplayIDs() containsObject:@(*created)]) {
+    report(@"removal-companion-timeout", @{@"companionDisplayID": @(*created)});
     @throw [NSException exceptionWithName:@"DisplayCleanup"
-      reason:@"Removal companion did not become an active 1920x1080 screen" userInfo:nil];
+      reason:@"Removal companion did not register with WindowServer" userInfo:nil];
+  }
 }
 
 static BOOL temporaryDisplaysRemoved(CGDirectDisplayID display, CGDirectDisplayID companion) {
