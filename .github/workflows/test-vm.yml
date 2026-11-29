@@ -538,6 +538,8 @@ jobs:
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-core-sync-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-kitchen-hang-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-macos-runtime-evidence/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-remote-template-runtime-*/*.log
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-remote-template-runtime-*/*.json
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/updater-lifecycle-e2e-*/signals/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/updater-lifecycle-e2e-diagnostics-*/**
             ${{ runner.temp }}/electrobun-macos-crash-reports/**
