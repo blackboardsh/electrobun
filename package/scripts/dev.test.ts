@@ -397,7 +397,7 @@ const vmVariants = VM_WEBVIEWS.flatMap((webview) =>
 	mainProcesses.map((main) => `${main}:${webview}`),
 );
 assert(
-	vmTestCommands.length === 11 + vmVariants.length,
+	vmTestCommands.length === 12 + vmVariants.length,
 	"VM test plan should include updater lifecycles and both hosted-template JavaScript runtimes",
 );
 const kitchenBuild = vmTestCommands[0];
@@ -563,3 +563,6 @@ for (const arch of ["x64", "arm64"]) {
 }
 
 console.log("Electrobun dev command plan passed");
+
+const hiddenInstallerStage = vmTestCommands.find(command => command.label === "Linux hidden-progress installer");
+assertArray(hiddenInstallerStage?.args ?? [], ["test:linux-hidden-installer"], "Linux VM verifies hidden-progress success and corrupt-archive failure");

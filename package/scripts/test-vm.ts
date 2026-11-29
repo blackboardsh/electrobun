@@ -308,6 +308,12 @@ export function createVmTestCommands({
 			env: { ...kitchenEnv, ELECTROBUN_REMOTE_TEMPLATE_MAIN: mainProcess },
 			requires: buildLabel,
 		})),
+		...(platform === "linux" ? [{
+			label: "Linux hidden-progress installer",
+			command: hutchBinary,
+			args: ["test:linux-hidden-installer"],
+			cwd: packageDir,
+		}] : []),
 		...(platform === "darwin" ? [{
 			label: "macOS packaged window input through OS events",
 			command: hutchBinary,

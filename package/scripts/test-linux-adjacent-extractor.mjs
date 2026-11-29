@@ -360,9 +360,11 @@ const createEmbeddedSetupFixture = (extractor, launcherBinary, fixture) => {
 					]
 				: []),
 			Buffer.from(embeddedMetadataMarker),
-			Buffer.from(JSON.stringify(payload.metadata)),
+			Buffer.from(JSON.stringify({ ...payload.metadata,
+				...(fixture.showProgress === undefined ? {} : { showProgress: fixture.showProgress }),
+			})),
 			Buffer.from(embeddedArchiveMarker),
-			readFileSync(payload.archivePath),
+			fixture.corruptArchive ? Buffer.from("invalid zstd archive") : readFileSync(payload.archivePath),
 		]),
 	);
 	chmodSync(setup, 0o755);
@@ -538,7 +540,7 @@ const writeSentinel = (path, contents = "sentinel\n") => {
 	writeFileSync(path, contents);
 };
 
-try {
+integration: try {
 	const zigBuildOptions = { timeout: 120_000 };
 	run(zig, ["build", "test"], {
 		cwd: extractorRoot,
@@ -554,6 +556,44 @@ try {
 	run(zig, ["build"], { cwd: launcherRoot, ...zigBuildOptions });
 	const launcherBinary = join(launcherRoot, "zig-out", "bin", "launcher");
 	assertExists(launcherBinary, "launcher build output is missing");
+
+	// Exercise the complete hidden-progress install path, with observable UI
+	// helpers. No progress subprocess is allowed, but errors must remain visible.
+	const progressHelpers = join(temporaryRoot, "progress helper bin");
+	mkdirSync(progressHelpers);
+	const progressLog = join(temporaryRoot, "progress calls.log");
+	writeFileSync(join(progressHelpers, "zenity"),
+		'#!/bin/sh\nprintf "%s\\n" "$@" >> "$PROGRESS_CALL_LOG"\nexit 0\n');
+	chmodSync(join(progressHelpers, "zenity"), 0o755);
+	for (const corruptArchive of [false, true]) {
+		const roots = makeRoots(`hidden progress ${corruptArchive}`);
+		const fixture = { artifact: "HiddenProgressApp", channel: corruptArchive ? "canary" : "stable",
+			version: "9.9.0", icon: false, showProgress: false, corruptArchive };
+		const setup = createEmbeddedSetupFixture(extractor, launcherBinary, fixture);
+		const paths = installPaths(uninstallIdentifier, fixture.channel, fixture.artifact, roots);
+		const runtimeLog = join(roots.home, "runtime.log");
+		writeFileSync(progressLog, "");
+		const env = { ...environmentFor(roots, progressHelpers), PROGRESS_CALL_LOG: progressLog,
+			ELECTROBUN_RUNTIME_LOG: runtimeLog };
+		if (corruptArchive) {
+			const result = runExpectingFailure(setup, [], { cwd: temporaryRoot, env });
+			assert.match(result.stderr, /fail|error/i);
+			assertMissing(paths.uninstaller);
+			assertMissing(paths.manifest);
+			assertMissing(runtimeLog);
+			assert.match(readFileSync(progressLog, "utf8"), /--error/);
+		} else {
+			run(setup, [], { cwd: temporaryRoot, env });
+			assertInstalled({ ...fixture, identifier: uninstallIdentifier, name: uninstallAppName, paths, roots });
+			assert.equal(readFileSync(progressLog, "utf8"), "");
+			run(paths.launcher, [], { env });
+			assert.equal(readFileSync(runtimeLog, "utf8"), "runtime loaded\n");
+		}
+		assert.doesNotMatch(readFileSync(progressLog, "utf8"), /--progress/);
+	}
+
+	console.log("Linux hidden-progress installer success/failure checks passed");
+	if (process.argv.includes("--hidden-progress-only")) break integration;
 
 	// A malformed self-extracting bundle that omits the thin manager must fail
 	// before creating or replacing any desktop integration.

@@ -96,6 +96,7 @@ export default {
 		"test:deployment-target": "node scripts/run-bun-test.js scripts/verify-macho-deployment-target.test.ts",
 		"test:linux-abi": "node scripts/run-bun-test.js scripts/verify-linux-elf-abi.test.ts",
 		"test:linux-extractor": "node scripts/test-linux-adjacent-extractor.mjs",
+		"test:linux-hidden-installer": "node scripts/test-linux-adjacent-extractor.mjs --hidden-progress-only",
 		"test:macos-uninstaller": "node scripts/test-macos-uninstaller.mjs",
 		"test:macos-expanded-lifecycle": "node scripts/test-updater-lifecycle.mjs --macos-expanded --backend=zig",
 		"test:macos-expanded-cottontail-lifecycle": "node scripts/test-updater-lifecycle.mjs --macos-expanded --backend=cottontail",
