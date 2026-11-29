@@ -1,0 +1,39 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+if (process.platform !== "linux") {
+  console.log("Linux WebKit partition tests: skipped on non-Linux host");
+  process.exit(0);
+}
+if (!process.env.DISPLAY) throw new Error("Linux WebKit partition tests require DISPLAY");
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { timeout: 120_000, ...options });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`${command} failed: ${result.status ?? result.signal}`);
+  return result;
+}
+const directory = mkdtempSync(join(tmpdir(), "electrobun-webkit-partitions-"));
+try {
+  const flags = run("pkg-config", ["--cflags", "--libs", "webkit2gtk-4.1"], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+  }).stdout.trim().split(/\s+/);
+  const binary = join(directory, "partitions");
+  run(process.env.CXX ?? "c++", ["-std=c++17", "-Wall", "-Wextra", "-Werror",
+    fileURLToPath(new URL("../src/native/linux/tests/webkit_partition_context_test.cpp", import.meta.url)),
+    "-o", binary, ...flags], { stdio: "inherit" });
+  for (const setting of ["enabled", "disabled"]) {
+    for (const partition of ["persistent", "ephemeral"]) {
+      run(binary, [setting, partition], {
+        stdio: "inherit", timeout: 30_000,
+        env: { ...process.env, GDK_BACKEND: "x11", G_DEBUG: "fatal-warnings",
+          XDG_DATA_HOME: join(directory, "data"), XDG_CACHE_HOME: join(directory, "cache") },
+      });
+      console.log(`PASS ${setting} sandbox / ${partition} partition`);
+    }
+  }
+} finally {
+  rmSync(directory, { recursive: true, force: true });
+}

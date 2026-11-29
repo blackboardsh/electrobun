@@ -36,6 +36,7 @@ export default {
 		"push:stable": "hutch check:release && node scripts/push-version.js stable",
 		"test:dialog-paths-native": "hutch scripts/test-dialog-paths-native.js",
 		"test:linux-cef-idle": "node scripts/test-linux-cef-idle.js",
+		"test:linux-webkit-partitions": "node scripts/test-linux-webkit-partitions.mjs",
 		"test:linux-dpi-native": "hutch scripts/test-linux-dpi-native.js",
 		"test:linux-x11-geometry-native":
 			"hutch scripts/test-linux-x11-geometry-native.js",
@@ -61,7 +62,7 @@ export default {
 			"hutch scripts/test-windows-ui-native.js --require-native-wrapper",
 		"test:installer-ui":
 			"node scripts/run-bun-test.js src/shared/windows-installer-progress.test.ts",
-		"test:unit": "node scripts/run-bun-test.js src/shared src/browser/hostSocketLimits.test.ts src/browser/ui src/sdks/main src/config src/preload && hutch test:webkit-bridge-auth && hutch test:spell-check && hutch test:dialog-paths-native && hutch test:linux-dpi-native && hutch test:linux-x11-geometry-native && hutch test:wayland-screen-capture-frame-native && hutch test:views-url-native && hutch test:webview2-permissions && hutch test:windows-ui-native && hutch test:macos-native",
+		"test:unit": "node scripts/run-bun-test.js src/shared src/browser/hostSocketLimits.test.ts src/browser/ui src/sdks/main src/config src/preload && hutch test:webkit-bridge-auth && hutch test:spell-check && hutch test:dialog-paths-native && hutch test:linux-dpi-native && hutch test:linux-x11-geometry-native && hutch test:linux-webkit-partitions && hutch test:wayland-screen-capture-frame-native && hutch test:views-url-native && hutch test:webview2-permissions && hutch test:windows-ui-native && hutch test:macos-native",
 		"test:warren": "node scripts/run-bun-test.js src/shared/warren/reactive.test.ts src/shared/warren/reactive-containment.test.ts src/shared/warren/reactive-scheduling.test.ts src/browser/ui/__tests__/dom.test.ts",
 		"test:warren:browser": "node --test scripts/warren-dom.browser.test.mjs",
 		"test:webkit-bridge-auth": "node --test scripts/webkit-bridge-auth.test.mjs",

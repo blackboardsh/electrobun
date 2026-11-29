@@ -41,6 +41,7 @@
 #include "../shared/deferred_navigation.h"
 #include "ui_focus.h"
 #include "bridge_auth.h"
+#include "webkit_partition_context.h"
 #include <gio/gio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -6871,11 +6872,11 @@ static WebKitWebContext* getContextForPartition(const char* partitionIdentifier)
                 );
             }
 
-            context = webkit_web_context_new_with_website_data_manager(dataManager);
+            context = createPartitionWebKitContext(dataManager);
             g_object_unref(dataManager);
         } else {
             WebKitWebsiteDataManager* dataManager = webkit_website_data_manager_new_ephemeral();
-            context = webkit_web_context_new_with_website_data_manager(dataManager);
+            context = createPartitionWebKitContext(dataManager);
             g_object_unref(dataManager);
         }
 
