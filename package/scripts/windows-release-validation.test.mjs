@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { nativeWindowsArchitecture, zigCompilerHostArchitecture } from "./zig-compiler-host.mjs";
 import { coreTestsCompleted, runSynchronizationProcess, synchronizationTargets } from "./core-synchronization-stress.mjs";
 import { systemTarBinary } from "./windows-tar.mjs";
+import { runWindowsSigningPowerShell } from "./windows-signing-test.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const workflow = readFileSync(resolve(packageRoot, "../.github/workflows/release.yml"), "utf8");
@@ -60,6 +61,30 @@ const coldZip = Buffer.from(
   "base64",
 );
 const nativeZipOptions = { skip: !["win32", "darwin"].includes(process.platform) && "ZIP extraction uses the Windows/macOS native bsdtar" };
+
+test("Windows signing PowerShell loads its Certificate provider despite inherited module paths", {
+  skip: process.platform !== "win32",
+}, t => {
+  const previous = Object.entries(process.env).filter(([key]) => key.toLowerCase() === "psmodulepath");
+  for (const [key] of previous) delete process.env[key];
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (key.toLowerCase() === "psmodulepath") delete process.env[key];
+    for (const [key, value] of previous) process.env[key] = value;
+  });
+  // PKI still exposes New-SelfSignedCertificate, but a fresh powershell.exe
+  // cannot resolve Cert: without its Security module. This reproduces the CI
+  // failure without creating certificates or changing any trust store.
+  const inherited = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "Modules", "PKI");
+  process.env.PsMoDuLePaTh = inherited;
+  assert.equal(runWindowsSigningPowerShell(`
+if ((Get-PSDrive Cert).Provider.Name -ne 'Certificate') { throw 'Certificate provider unavailable' }
+$null = Get-Item Cert:\\CurrentUser\\My
+$null = Get-Command New-SelfSignedCertificate, Import-Certificate
+$null = Get-AuthenticodeSignature -LiteralPath (Join-Path $PSHOME 'powershell.exe')
+Write-Output 'certificate-provider-ready'
+`), "certificate-provider-ready");
+  assert.equal(process.env.PsMoDuLePaTh, inherited, "only the signing subprocess environment should change");
+});
 
 test("cold ZIP extraction survives inherited PowerShell modules and Unicode checkout paths", nativeZipOptions, t => {
   const temporary = mkdtempSync(join(tmpdir(), "electrobun-cold-zip-"));

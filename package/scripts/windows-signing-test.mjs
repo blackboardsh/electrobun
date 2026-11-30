@@ -5,10 +5,14 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync,
 import { extname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
-function powershell(script) {
+export function runWindowsSigningPowerShell(script) {
+	// CI invokes Node through pwsh, whose module paths can hide Windows
+	// PowerShell's Certificate provider. Let powershell.exe build its own paths
+	// for certificate creation, Authenticode verification, and trust cleanup.
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "psmodulepath"));
 	const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
 		Buffer.from(`$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; ${script}`, "utf16le").toString("base64")],
-		{ encoding: "utf8", windowsHide: true, timeout: 120_000 });
+		{ env, encoding: "utf8", windowsHide: true, timeout: 120_000 });
 	assert.equal(result.error, undefined, `PowerShell failed: ${result.error?.message}`);
 	assert.equal(result.status, 0, `PowerShell failed:\n${result.stdout}\n${result.stderr}`);
 	return result.stdout.trim();
@@ -74,7 +78,7 @@ export function createWindowsTestSigner(root) {
 	const cleanupRecord = join(tmpdir(), `electrobun-signing-trust-${randomBytes(16).toString("hex")}.json`);
 	// Setup cleans its own partial state if import fails before JS receives the
 	// thumbprint. Only this freshly-created certificate is ever trusted/removed.
-	const thumbprint = powershell(`
+	const thumbprint = runWindowsSigningPowerShell(`
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Windows signing E2E requires an elevated terminal to temporarily trust its exact test certificate without an interactive root-store prompt'
@@ -125,7 +129,7 @@ try {
 				assert.equal(result.status, 0, `${label}: Authenticode verification failed:\n${result.stdout}\n${result.stderr}`);
 				const manifest = join(verificationRoot, "targets.json");
 				writeFileSync(manifest, JSON.stringify(targets));
-				powershell(`
+				runWindowsSigningPowerShell(`
 $paths = Get-Content -LiteralPath ${quote(manifest)} -Raw | ConvertFrom-Json
 foreach ($path in $paths) {
   $signature = Get-AuthenticodeSignature -LiteralPath $path
@@ -147,12 +151,12 @@ foreach ($path in $paths) {
 				const result = spawnSync(signtoolPath, ["verify", "/pa", modified], { encoding: "utf8", windowsHide: true, timeout: 120_000 });
 				assert.equal(result.error, undefined);
 				assert.notEqual(result.status, 0, "tampered executable unexpectedly retained a valid signature");
-				powershell(`if ((Get-AuthenticodeSignature -LiteralPath ${quote(modified)}).Status -ne 'HashMismatch') { throw 'Tampering did not produce an Authenticode hash mismatch' }`);
+				runWindowsSigningPowerShell(`if ((Get-AuthenticodeSignature -LiteralPath ${quote(modified)}).Status -ne 'HashMismatch') { throw 'Tampering did not produce an Authenticode hash mismatch' }`);
 			} finally { rmSync(modified, { force: true }); }
 		},
 		dispose() {
 			if (disposed) return;
-			powershell(`
+			runWindowsSigningPowerShell(`
 foreach ($store in @('LocalMachine\\Root', 'CurrentUser\\TrustedPublisher', 'CurrentUser\\My')) {
   $path = 'Cert:\\' + $store + '\\' + ${quote(thumbprint)}
   if (Test-Path -LiteralPath $path) {
