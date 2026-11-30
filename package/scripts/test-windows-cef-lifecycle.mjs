@@ -53,10 +53,12 @@ if (process.platform !== "win32") {
     symlinkSync(cachedLocales, localesJunction, "junction");
     run("cl.exe", ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT", "/DNOMINMAX", "/UNDEBUG",
       join(packageRoot, "src/native/shared/windows_cef_lifecycle_test.cpp"),
-      `/Fo${join(directory, "cef-lifecycle-regression.obj")}`, `/Fe${executable}`, "user32.lib", "ole32.lib"], env, 180_000);
+      `/Fo${join(directory, "cef-lifecycle-regression.obj")}`, `/Fe${executable}`, "user32.lib", "gdi32.lib", "ole32.lib"], env, 180_000);
     const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 120_000);
     assert.match(output, /PASS: real CEF windowed, offscreen, and pending removal drain/);
     assert.match(output, /PASS: real hidden CEF child stays hidden/);
+    assert.match(output, /PASS: delayed real CEF creation preserves queued geometry, masks, and logical sibling order/);
+    assert.match(output, /PASS: real OSR creation and resize preserve the owner region and non-client frame/);
     assert.match(output, /CefShutdown complete/);
     assert.doesNotMatch(output, /Timed out waiting/);
     assert.doesNotMatch(output, /Failed to load .*\.pak|Failed to parse extension manifest|Unable to load bitmap/);

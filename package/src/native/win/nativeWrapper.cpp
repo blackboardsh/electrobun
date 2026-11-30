@@ -4308,6 +4308,11 @@ public:
 
 // Initialize static debounce timestamp for ctrl+click handling
 
+// Private test seam: defer real browser creation while normal view operations
+// continue, so pre-ready state and out-of-order completion can be tested.
+static bool g_cefTestHoldNextCreation = false;
+static std::map<uint32_t, std::function<void()>> g_cefTestHeldCreations;
+
 // CEFView class - implements AbstractView for CEF
 class CEFView : public AbstractView {
 private:
@@ -4376,6 +4381,7 @@ public:
     }
 
     void ReleaseCEFReferencesForShutdown() {
+        g_cefTestHeldCreations.erase(webviewId);
         findSession.reset();
         if (client) {
             client->PrepareForBrowserClose();
@@ -4434,6 +4440,7 @@ public:
     }
     
     void remove() override {
+        g_cefTestHeldCreations.erase(webviewId);
         if (browser) {
             std::cout << "[CEF] CEFView::remove() called for browser ID " << browser->GetIdentifier() << std::endl;
 
@@ -4620,6 +4627,15 @@ public:
     }
     
     void resize(const RECT& frame, const char* masksJson) override {
+        // The resize queue can drain before asynchronous CEF creation finishes.
+        // Keep that state even when there is no native child to apply it to yet.
+        const bool sizeChanged = frame.right - frame.left != visualBounds.right - visualBounds.left ||
+            frame.bottom - frame.top != visualBounds.bottom - visualBounds.top;
+        visualBounds = frame;
+        const std::string nextMasks = masksJson && strcmp(masksJson, "[]") != 0
+            ? masksJson : "";
+        const bool maskChanged = nextMasks != maskJSON;
+        maskJSON = nextMasks;
         if (browser) {
             int width = frame.right - frame.left;
             int height = frame.bottom - frame.top;
@@ -4642,23 +4658,9 @@ public:
 
             // Notify CEF that the browser was resized
             browser->GetHost()->WasResized();
-            visualBounds = frame;
 
-            bool maskChanged = false;
-            // Check if masksJson is nullptr, empty, or just "[]" (empty array)
-            if (masksJson && strlen(masksJson) > 0 && strcmp(masksJson, "[]") != 0) {
-                std::string newMaskJSON = masksJson;
-                if (newMaskJSON != maskJSON) {
-                    maskJSON = newMaskJSON;
-                    maskChanged = true;
-                }
-            } else if (!maskJSON.empty()) {
-                maskJSON = "";
-                maskChanged = true;
-            }
-
-            // Only apply visual mask if mask data changed
-            if (maskChanged) {
+            // Regions use the native surface's dimensions as well as its holes.
+            if (maskChanged || sizeChanged) {
                 applyVisualMask();
             }
         }
@@ -4666,7 +4668,10 @@ public:
 
     // CEF-specific implementation of mask functionality
     void applyVisualMask() override {
-        if (!browser) {
+        // Windowless CEF returns the application owner HWND. Regions here
+        // belong only to windowed browser children; applying a client-sized
+        // region to that owner would cut off its frame and non-client chrome.
+        if (!browser || is_osr_mode) {
             return;
         }
         
@@ -4762,7 +4767,7 @@ public:
     }
     
     void removeMasks() override {
-        if (!browser) {
+        if (!browser || is_osr_mode) {
             return;
         }
         
@@ -5565,6 +5570,25 @@ public:
             } else if (view->hwnd && !view->isHidden()) {
                 SetWindowPos(view->hwnd, HWND_TOP, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    void RestoreNativeViewOrder() {
+        // Creation completion order is independent of logical insertion order.
+        // Replay bottom-to-top without moving entries in m_abstractViews, so a
+        // late host cannot cover an OOPIF that was requested after it.
+        for (auto it = m_abstractViews.rbegin(); it != m_abstractViews.rend(); ++it) {
+            AbstractView* view = it->get();
+            if (view->isHidden()) continue;
+            if (dynamic_cast<WebView2View*>(view)) {
+                BringWebView2ChildWindowToFront(view);
+            } else if (auto cefView = dynamic_cast<CEFView*>(view)) {
+                // OSR draws into the parent itself, not a sibling child HWND.
+                if (!cefView->isOSRMode()) BringCEFChildWindowToFront(view);
+            } else if (view->hwnd) {
+                SetWindowPos(view->hwnd, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
     }
@@ -7302,13 +7326,43 @@ static bool webview2KitchenTestsEnabled() {
         electrobun::getEnvironmentVariableWide(L"ELECTROBUN_KITCHEN_WEBVIEW2_TEST") == L"1";
 }
 
+static bool cefKitchenTestsEnabled() {
+    return g_electrobunChannel == "dev" ||
+        electrobun::getEnvironmentVariableWide(L"ELECTROBUN_KITCHEN_CEF_TEST") == L"1";
+}
+
+extern "C" ELECTROBUN_EXPORT bool cefTestHoldNextCreation() {
+    return MainThreadDispatcher::dispatch_sync([]() -> bool {
+        if (!cefKitchenTestsEnabled() || g_cefTestHoldNextCreation ||
+            !g_cefTestHeldCreations.empty()) return false;
+        g_cefTestHoldNextCreation = true;
+        return true;
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT bool cefTestReleaseCreation(uint32_t webviewId) {
+    return MainThreadDispatcher::dispatch_sync([webviewId]() -> bool {
+        if (!cefKitchenTestsEnabled()) return false;
+        if (webviewId == 0) {
+            const bool armed = g_cefTestHoldNextCreation;
+            g_cefTestHoldNextCreation = false;
+            return armed;
+        }
+        const auto found = g_cefTestHeldCreations.find(webviewId);
+        if (found == g_cefTestHeldCreations.end()) return false;
+        auto create = std::move(found->second);
+        g_cefTestHeldCreations.erase(found);
+        create();
+        return true;
+    });
+}
+
 // Private regression seam: inspect real CEF lifecycle state on its UI thread.
 extern "C" ELECTROBUN_EXPORT bool cefTestGetState(uint32_t webviewId, char* output, uint32_t capacity) {
     if (!output || capacity == 0) return false;
     output[0] = '\0';
     return MainThreadDispatcher::dispatch_sync([webviewId, output, capacity]() -> bool {
-        if (g_electrobunChannel != "dev" &&
-            electrobun::getEnvironmentVariableWide(L"ELECTROBUN_KITCHEN_CEF_TEST") != L"1") return false;
+        if (!cefKitchenTestsEnabled()) return false;
         std::shared_ptr<CEFView> view;
         {
             std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
@@ -7316,10 +7370,17 @@ extern "C" ELECTROBUN_EXPORT bool cefTestGetState(uint32_t webviewId, char* outp
             if (found != g_retainedAbstractViews.end()) view = std::dynamic_pointer_cast<CEFView>(found->second);
         }
         CefRefPtr<CefBrowser> browser = view ? view->getBrowser() : nullptr;
+        bool resizeQueued = false;
+        if (view) {
+            std::lock_guard<std::mutex> lock(view->pendingResizeMutex);
+            resizeQueued = view->hasPendingResize;
+        }
         std::ostringstream json;
         json << "{\"browsers\":" << g_browser_count
              << ",\"pending\":" << g_pendingCefBrowserCreations.load()
+             << ",\"held\":" << (g_cefTestHeldCreations.count(webviewId) ? "true" : "false")
              << ",\"ready\":" << (browser ? "true" : "false")
+             << ",\"resizeQueued\":" << (resizeQueued ? "true" : "false")
              << ",\"hwnd\":" << (browser ? reinterpret_cast<uintptr_t>(browser->GetHost()->GetWindowHandle()) : 0) << "}";
         const std::string result = json.str();
         if (result.size() >= capacity) return false;
@@ -8803,12 +8864,18 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
 
         ElectrobunCefClient* clientPtr = client;
         client->SetBrowserCreatedCallback(
-            [weakView, clientPtr, webviewId, mapKey, transparent, initialBounds](
+            [weakView, clientPtr, webviewId, mapKey, transparent, container](
                 CefRefPtr<CefBrowser> browser) {
                 auto readyView = weakView.lock();
                 if (!readyView ||
                     readyView->getClient().get() != clientPtr ||
                     g_eventLoopStopping.load()) {
+                    closeCreatedCEFBrowser(browser);
+                    return;
+                }
+                const auto currentContainer = g_containerViews.find(readyView->parentWindow);
+                if (currentContainer == g_containerViews.end() ||
+                    currentContainer->second.get() != container) {
                     closeCreatedCEFBrowser(browser);
                     return;
                 }
@@ -8825,42 +8892,63 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
                     mapKey,
                     transparent);
 
-                // Bring the asynchronously-created child into its requested
-                // position and apply initial window state. Load-end repeats the
-                // state in case navigation resets it.
-                readyView->resize(initialBounds, nullptr);
+                // A resize may already have drained while browser was null, or
+                // still be queued. Reconcile both, then rasterize the canonical
+                // frame at the current DPI rather than replaying stale bounds.
+                RECT bounds = readyView->visualBounds;
+                std::string pendingMasks;
+                if (readyView->consumePendingResize(bounds, pendingMasks)) {
+                    readyView->resize(bounds, pendingMasks.c_str());
+                }
+                if (readyView->fullSize) {
+                    GetClientRect(container->GetHwnd(), &bounds);
+                } else {
+                    readyView->physicalFrameForDpi(readyView->parentDpi(), bounds);
+                }
+                readyView->resize(bounds, readyView->maskJSON.c_str());
+                // The saved mask may compare equal, but this native HWND has
+                // never received a region before.
+                readyView->applyVisualMask();
                 if (readyView->pendingStartTransparent) {
                     readyView->setTransparent(true);
                 }
                 if (readyView->pendingStartPassthrough) {
                     readyView->setPassthrough(true);
                 }
+                // AddAbstractView ran before CEF had a child HWND. Restore all
+                // siblings in request order, including a host completing last.
+                container->RestoreNativeViewOrder();
             });
 
-        client->MarkInitialBrowserCreationPending();
-        const bool browserCreationStarted = CefBrowserHost::CreateBrowser(
-            windowInfo,
-            client,
-            "about:blank",
-            browserSettings,
-            extra_info,
-            requestContext);
-
-        if (!browserCreationStarted) {
-            client->ResolveInitialBrowserCreationPending();
-            client->PrepareForBrowserClose();
-            view->setClient(nullptr);
-            view->setCreationFailed(true);
-            if (auto it = g_cefViews.find(mapKey);
-                it != g_cefViews.end() && it->second == view.get()) {
-                g_cefViews.erase(it);
+        const auto startCreation = [weakView, client = CefRefPtr<ElectrobunCefClient>(client),
+                                    windowInfo, browserSettings, extra_info, requestContext, mapKey]() {
+            const auto owner = weakView.lock();
+            if (!owner || owner->getClient().get() != client.get() || g_eventLoopStopping.load()) return;
+            client->MarkInitialBrowserCreationPending();
+            const bool browserCreationStarted = CefBrowserHost::CreateBrowser(
+                windowInfo, client, "about:blank", browserSettings, extra_info, requestContext);
+            if (!browserCreationStarted) {
+                client->ResolveInitialBrowserCreationPending();
+                client->PrepareForBrowserClose();
+                owner->setClient(nullptr);
+                owner->setCreationFailed(true);
+                if (auto it = g_cefViews.find(mapKey);
+                    it != g_cefViews.end() && it->second == owner.get()) {
+                    g_cefViews.erase(it);
+                }
+                if (auto it = g_cefClients.find(mapKey);
+                    it != g_cefClients.end() && it->second.get() == client.get()) {
+                    g_cefClients.erase(it);
+                }
+                ::log("ERROR: CefBrowserHost::CreateBrowser returned false");
+                quitCEFMessageLoopWhenDrained();
             }
-            if (auto it = g_cefClients.find(mapKey);
-                it != g_cefClients.end() && it->second.get() == clientPtr) {
-                g_cefClients.erase(it);
-            }
-            ::log("ERROR: CefBrowserHost::CreateBrowser returned false");
-            quitCEFMessageLoopWhenDrained();
+        };
+        if (g_cefTestHoldNextCreation) {
+            g_cefTestHoldNextCreation = false;
+            g_cefTestHeldCreations.emplace(webviewId, startCreation);
+        } else {
+            startCreation();
         }
     });
 
