@@ -440,14 +440,12 @@ export default {
 } satisfies ElectrobunConfig;
 ```
 
-### Pending copy-glob support
+### Copy globs
 
-Copy globs are pending Hutch work and are **not included in the published
-Hutch 0.31.0-canary.8** paired with Electrobun 2.0.8-beta.16. Use literal file
-and directory keys with that release. The following describes the pending
-implementation rather than a currently available release feature.
+Copy globs require Hutch `0.31.0-canary.10` or later, paired with Electrobun
+`2.0.8-beta.17`.
 
-The pending implementation accepts project-relative globs: `*` matches within one directory,
+Copy keys accept project-relative globs: `*` matches within one directory,
 `**` crosses directories (including zero levels), `?` matches one character,
 `[ab]` matches a character class, and `{html,css}` selects alternatives. Use
 forward slashes; Windows-style separators are also accepted. Glob matching is
@@ -458,9 +456,14 @@ A glob's value is a destination directory. Paths below the source's literal
 directory prefix are preserved: `"src/**/*.{html,css}": "views"` copies
 `src/index.html` to `views/index.html` and `src/settings/theme.css` to
 `views/settings/theme.css`. Literal file keys can still rename files, and
-literal directory keys still copy their contents recursively.
+literal directory keys still copy their contents recursively. An existing file
+or directory takes precedence over glob syntax, so names containing brackets
+or braces continue to work literally. After a directory prefix, `!` is a
+literal filename character: `"assets/!*.txt"` selects names starting with `!`.
 
-Globs select files, do not traverse directory symlinks, and skip `buildFolder`,
+Globs select files and do not traverse directory symlinks. A symlink in the
+glob's literal directory prefix is rejected; accessing the project root itself
+through a symlink is supported. Glob traversal skips `buildFolder`,
 `artifactFolder`, and the current output directory. A pattern matching no files
 fails the build. Watch mode watches the literal source directory, so adding a
 new matching file triggers a rebuild without editing the configuration.

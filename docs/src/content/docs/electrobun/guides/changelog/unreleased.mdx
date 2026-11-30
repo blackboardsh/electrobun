@@ -5,8 +5,8 @@ title: "Unreleased"
 Changes since [v2.0.7](/electrobun/guides/changelog/v2-0-7/).
 
 These changes are in the 2.0.8 beta series unless explicitly marked pending.
-The current pairing is Electrobun `2.0.8-beta.16` with Hutch
-`0.31.0-canary.8`. Platform-specific fixes below do not imply that every
+The current pairing is Electrobun `2.0.8-beta.17` with Hutch
+`0.31.0-canary.10`. Platform-specific fixes below do not imply that every
 renderer or platform variant of the linked issue is complete.
 
 ## Unattended installers
@@ -197,6 +197,15 @@ for configuration and current limits.
   instead of disposable packaging output. Rebuilds and deleting `build/` retain
   the Cargo cache. Requires Hutch `0.31.0-canary.6` or later.
 - Hutch `0.31.0-canary.8` retries transient macOS disk-image creation contention.
+- Hutch `0.31.0-canary.10` adds [static asset copy globs](/electrobun/apis/cli/build-configuration/#copy-globs),
+  preserving paths below the literal source prefix and watching for newly added
+  files. Existing literal paths retain their meaning, including bracket and
+  brace characters in filenames.
+  ([#24](https://github.com/blackboardsh/electrobun/issues/24))
+- Windows CEF packaging in Hutch `0.31.0-canary.10` avoids duplicate copies of
+  large CEF binaries and data files while retaining resource packs in the
+  locations CEF needs.
+  ([#586](https://github.com/blackboardsh/electrobun/issues/586))
 - Cottontail apps use `0.7.9-canary.1` with synchronized native startup. The
   build-time Cottontail pairing remains `0.7.3`; default build scripts use Bun.
 - Windows vendoring uses the native system tar even when Git Bash's GNU tar
@@ -243,14 +252,3 @@ runtime/core pairing (#557), macOS CEF external scripts/modules (#237), the
 current Intel build pairing (#461), and main-process inspector flags (#397).
 These are compatibility checks and documentation clarifications, not newly
 implemented features or root-cause fixes for every historical report.
-
-## Pending Hutch work
-
-- `build.copy` globs ([#24](https://github.com/blackboardsh/electrobun/issues/24))
-  and Windows CEF payload deduplication
-  ([#586](https://github.com/blackboardsh/electrobun/issues/586)) were recorded
-  as local Hutch implementations in the issue worklist. They are absent from
-  the published Hutch `0.31.0-canary.8` source and are not available merely by
-  upgrading Electrobun to beta.16. Copy-glob documentation describes that
-  pending implementation; publication of the corresponding Hutch changes is
-  still required.
