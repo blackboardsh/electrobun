@@ -1,17 +1,27 @@
 ﻿name: macOS ARM Go CEF crash diagnostics
 
-# Diagnostic branch only. Preserve beta.13's native binaries and test bodies.
+# Diagnostic branch only. Optionally replace just the native wrapper, retaining
+# beta.13's core, CEF, UI, runtimes and original test bodies.
 on:
   workflow_dispatch:
+    inputs:
+      native_ref:
+        description: Optional source commit to rebuild only the macOS native wrapper
+        type: string
+        default: ''
 
 permissions:
   contents: read
   actions: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   go-cef:
     runs-on: macos-26
-    timeout-minutes: 50
+    timeout-minutes: 75
     env:
       ELECTROBUN_BUILD_ARCH: arm64
       ELECTROBUN_KITCHEN_MAIN_PROCESS: go
@@ -26,6 +36,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
+      - uses: actions/checkout@v6
+        if: inputs.native_ref != ''
+        with:
+          ref: ${{ inputs.native_ref }}
+          path: native-fix
+          persist-credentials: false
       - name: Verify native macOS ARM runner and helper syntax
         run: |
           test "$(uname -m)" = arm64
@@ -57,12 +73,24 @@ jobs:
         run: |
           python3 .github/scripts/macos_go_cef_diagnostics.py prepare
           echo "HUTCH_ELECTROBUN_DEVKIT_ROOT=$PWD/package/dist" >> "$GITHUB_ENV"
+      - name: Test native queue and rebuild only the changed wrapper
+        if: inputs.native_ref != ''
+        run: |
+          bash native-fix/package/scripts/test-macos-pending-resize.sh 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/native-regression.log"
+          python3 .github/scripts/macos_go_cef_diagnostics.py rebuild-native 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/native-build.log"
       - name: Build only the Go CEF Kitchen app
         working-directory: kitchen
         run: |
           hutch electrobun build --env=dev --no-inspect 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/build.log"
       - name: Reproduce original assertions under LLDB
         run: python3 .github/scripts/macos_go_cef_diagnostics.py run
+      - name: Restore full Go test selection and rebuild the app
+        run: |
+          python3 .github/scripts/macos_go_cef_diagnostics.py prepare-full
+          cd kitchen
+          hutch electrobun build --env=dev --no-inspect 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/full-build.log"
+      - name: Run all original automated Go CEF assertions under LLDB
+        run: python3 .github/scripts/macos_go_cef_diagnostics.py run-full
       - name: Upload text diagnostics
         if: always()
         uses: actions/upload-artifact@v6
