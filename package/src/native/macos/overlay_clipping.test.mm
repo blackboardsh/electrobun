@@ -1,6 +1,8 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include "overlay_mask.h"
 
 static int failures = 0;
@@ -24,14 +26,24 @@ static id evaluate(WKWebView *view, NSString *script) {
   return result;
 }
 
-static NSDictionary *waitForUpdate(WKWebView *view, NSInteger previousVersion) {
+static void reportSnapshot(const char *phase, NSInteger previousVersion, NSDictionary *value) {
+  NSData *json = value ? [NSJSONSerialization dataWithJSONObject:value options:0 error:nil] : nil;
+  NSString *text = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"null";
+  std::printf("OBSERVE: %s baseline=%ld snapshot=%s\n", phase, (long)previousVersion, text.UTF8String);
+}
+
+static NSDictionary *waitForUpdate(WKWebView *view, NSInteger previousVersion, const char *phase) {
   NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
   NSDictionary *value = nil;
   while (deadline.timeIntervalSinceNow > 0) {
     value = evaluate(view, @"window.overlayFixture.read()");
-    if ([value[@"version"] integerValue] > previousVersion) return value;
+    if ([value[@"version"] integerValue] > previousVersion) {
+      reportSnapshot(phase, previousVersion, value);
+      return value;
+    }
     pump();
   }
+  reportSnapshot(phase, previousVersion, value);
   CHECK(false, "layout/scroll observation updates native masks without a forced sync");
   return value;
 }
@@ -61,6 +73,14 @@ static void checkVisible(NSDictionary *value, double x, double y, bool visible, 
 int main(int argc, const char **argv) {
   @autoreleasepool {
     if (argc != 2) { std::fprintf(stderr, "Expected bundled overlay fixture path\n"); return 1; }
+    const char *forceRaceEnv = std::getenv("ELECTROBUN_OVERLAY_FORCE_STALE_NOTIFICATION");
+    const char *legacyWaitEnv = std::getenv("ELECTROBUN_OVERLAY_LEGACY_WAIT");
+    const bool forceRace = forceRaceEnv && std::strcmp(forceRaceEnv, "1") == 0;
+    const bool legacyWait = legacyWaitEnv && std::strcmp(legacyWaitEnv, "1") == 0;
+    if (legacyWait && !forceRace) {
+      std::fprintf(stderr, "Legacy wait negative control requires the forced stale notification\n");
+      return 1;
+    }
     [NSApplication sharedApplication];
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
@@ -80,34 +100,50 @@ int main(int argc, const char **argv) {
     CHECK(script != nil, "production overlay controller bundle exists");
     evaluate(view, script);
     NSDictionary *initial = evaluate(view, @"window.overlayFixture.read()");
+    reportSnapshot("initial", 0, initial);
     CHECK([initial[@"frame"][@"width"] doubleValue] == 240, "native document keeps its full 240-DIP viewport");
     checkVisible(initial, 150, 40, true, "initial child is visible inside the ancestor padding box");
     checkVisible(initial, 170, 40, false, "child cannot bleed beyond the ancestor right edge");
 
-    evaluate(view, @"window.overlayFixture.scroll(90)");
-    NSDictionary *scrolled = waitForUpdate(view, [initial[@"version"] integerValue]);
+    NSInteger scrollBaseline;
+    NSDictionary *legacySnapshot = nil;
+    if (forceRace) {
+      evaluate(view, @"window.overlayFixture.prepareScroll(90)");
+      legacySnapshot = waitForUpdate(view, [initial[@"version"] integerValue], "legacy stale snapshot");
+      CHECK([legacySnapshot[@"frame"] isEqual:initial[@"frame"]],
+            "held mutation exposes a newer notification with the unchanged frame");
+      scrollBaseline = [evaluate(view, @"window.overlayFixture.commitMutation()") integerValue];
+      CHECK(scrollBaseline >= [legacySnapshot[@"version"] integerValue],
+            "mutation baseline includes every pre-mutation notification");
+    } else {
+      scrollBaseline = [evaluate(view, @"window.overlayFixture.scroll(90)") integerValue];
+    }
+    NSDictionary *scrolled = legacyWait ? legacySnapshot : waitForUpdate(view, scrollBaseline, "scroll");
+    if (legacyWait) std::printf("NEGATIVE CONTROL: applying legacy pre-mutation snapshot to the original scroll assertions\n");
     CHECK([scrolled[@"frame"][@"x"] doubleValue] == -20, "real horizontal scrolling moves the full native frame");
     checkVisible(scrolled, 60, 40, false, "scrolled child is clipped at the left padding edge");
     checkVisible(scrolled, 80, 40, true, "visible content is preserved after scrolling");
 
-    evaluate(view, @"window.overlayFixture.resizeAncestor(100)");
-    NSDictionary *resized = waitForUpdate(view, [scrolled[@"version"] integerValue]);
+    NSInteger resizeBaseline = [evaluate(view, @"window.overlayFixture.resizeAncestor(100)") integerValue];
+    NSDictionary *resized = waitForUpdate(view, resizeBaseline, "ancestor resize");
     CHECK([resized[@"frame"] isEqual:scrolled[@"frame"]], "ancestor resizing changes masks without resizing or moving the child");
     checkVisible(resized, 160, 40, true, "ancestor resize preserves its interior");
     checkVisible(resized, 180, 40, false, "ancestor resize clips newly covered content");
 
     evaluate(view, @"window.overlayFixture.customMask()");
     NSDictionary *custom = evaluate(view, @"window.overlayFixture.read()");
+    reportSnapshot("custom mask", [resized[@"version"] integerValue], custom);
     checkVisible(custom, 100, 20, false, "explicit masks still hide content inside the clip region");
     checkVisible(custom, 60, 20, false, "overlap between explicit and ancestor masks never unmasks clipped content");
     checkVisible(custom, 130, 20, true, "custom masks retain unrelated visible pixels");
 
-    evaluate(view, @"window.overlayFixture.scroll(450)");
-    NSDictionary *outside = waitForUpdate(view, [custom[@"version"] integerValue]);
+    NSInteger outsideBaseline = [evaluate(view, @"window.overlayFixture.scroll(450)") integerValue];
+    NSDictionary *outside = waitForUpdate(view, outsideBaseline, "fully scrolled out");
     checkVisible(outside, 100, 50, false, "fully scrolled-out native child is completely masked");
 
     evaluate(view, @"window.overlayFixture.slotted()");
     NSDictionary *slotted = evaluate(view, @"window.overlayFixture.read()");
+    reportSnapshot("slotted", [outside[@"version"] integerValue], slotted);
     CHECK([slotted[@"frame"][@"width"] doubleValue] == 140, "slotted child keeps its full layout size");
     checkVisible(slotted, 70, 50, true, "slotted child remains visible inside the shadow clipper");
     checkVisible(slotted, 90, 50, false, "assigned slot traverses the shadow clipper instead of jumping to the host");
