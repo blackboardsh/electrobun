@@ -1,10 +1,13 @@
-name: Windows native C++ harness diagnostic
+name: Windows signing lifecycle diagnostics
+
+# Diagnostic branch only: test the trust-store fix with beta.13's exact native
+# binaries. Fixture apps are built normally; Electrobun and CEF are not rebuilt.
 
 on:
   workflow_dispatch:
     inputs:
       runners:
-        description: Native Windows runners to diagnose
+        description: Native Windows runners to validate
         type: choice
         default: both
         options:
@@ -14,46 +17,129 @@ on:
 
 permissions:
   contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: pwsh
 
 jobs:
-  native-harness:
+  signing-lifecycle:
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(inputs.runners == 'windows-x64' && '[{"runner":"windows-2025","arch":"x64"}]' || inputs.runners == 'windows-arm64' && '[{"runner":"windows-11-arm","arch":"arm64"}]' || '[{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 90
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
+      HUTCH_RUNTIME: bun
+      HUTCH_NO_UPDATE_CHECK: '1'
+      ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: '900000'
+      ELECTROBUN_UPDATER_E2E_DIAGNOSTICS: '1'
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: 2e10924fb375464b6bef89f03fefd93c2ebd9a36
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
           architecture: ${{ matrix.arch }}
-      - name: Verify native Windows host
-        shell: pwsh
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+      - name: Verify native host and prepare bounded diagnostics
         run: |
           $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
           if ($actual -ne $env:EXPECTED_ARCH) { throw "Expected native $env:EXPECTED_ARCH Windows host, got $actual" }
+          node -e 'if(process.platform!=="win32" || process.arch!==process.env.EXPECTED_ARCH) throw new Error("Expected native Windows Node")'
+          if ($LASTEXITCODE -ne 0) { throw 'Native Node architecture check failed' }
+          $revision = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $revision -ne '2e10924fb375464b6bef89f03fefd93c2ebd9a36') { throw 'Unexpected source revision' }
+          # Scheduled helpers validate against the original user TEMP spelling.
+          if ([string]::IsNullOrWhiteSpace($env:TEMP)) { throw 'Windows must provide its default user TEMP' }
+          "ELECTROBUN_UPDATER_E2E_WINDOWS_TEMP=$env:TEMP" >> $env:GITHUB_ENV
+          "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'windows-signing-diagnostics') | Out-Null
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - name: Test diagnostic and MSVC environment contracts
-        run: node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs
-      - name: Compile and run native C++ harnesses
+      - name: Install package dependencies
         working-directory: package
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-          ELECTROBUN_NATIVE_HARNESS_LOG_DIR: ${{ runner.temp }}/electrobun-native-harness
-        run: node scripts/test-windows-native-harness.mjs
-      - name: Retain native harness diagnostics
+        run: |
+          hutch run install 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-signing-diagnostics/package-install.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Package dependency installation failed' }
+      - name: Download original beta.13 native devkit
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46347512112
+          name: electrobun-core-win-${{ matrix.arch }}
+          path: ${{ runner.temp }}/beta13-windows-core
+      - name: Unpack and verify the exact devkit
+        id: prepare
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "beta13-windows-core/electrobun-core-win-$env:EXPECTED_ARCH.tar.gz"
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'package/dist'
+          if (Test-Path -LiteralPath $dist) { throw 'Refusing to overlay an existing devkit' }
+          New-Item -ItemType Directory -Path $dist | Out-Null
+          & "$env:SystemRoot/System32/tar.exe" -xzf $archive -C $dist
+          if ($LASTEXITCODE -ne 0) { throw 'Devkit extraction failed' }
+          @'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { copyFileSync, readFileSync, writeFileSync } from 'node:fs';
+          import { join, resolve } from 'node:path';
+          import { validateNativeDevkitManifest } from './package/scripts/validate-native-devkit.mjs';
+          import { validateWindowsReleaseArchitecture } from './package/scripts/windows-binary-architecture.mjs';
+          const coreRoot = resolve('package/dist');
+          const version = '2.0.8-beta.13';
+          const target = { os: 'win', arch: process.env.EXPECTED_ARCH };
+          assert.equal(JSON.parse(readFileSync('package/package.json', 'utf8')).version, version);
+          const manifest = validateNativeDevkitManifest({ coreRoot, expectedVersion: version, expectedTarget: target });
+          const count = validateWindowsReleaseArchitecture(coreRoot, target.arch);
+          assert.ok(count > 0, 'Devkit must contain native PE binaries');
+          const archive = join(process.env.RUNNER_TEMP, 'beta13-windows-core', `electrobun-core-win-${target.arch}.tar.gz`);
+          const reports = join(process.env.RUNNER_TEMP, 'windows-signing-diagnostics');
+          const files = [archive, join(coreRoot, 'native-devkit.json'), ...['launcher', 'headlessInstaller', 'coreLibrary'].map(key => join(coreRoot, manifest.layout.runtime[key]))];
+          const evidence = { releaseRun: 46347512112, sourceCommit: '2e10924fb375464b6bef89f03fefd93c2ebd9a36', version, target, peCount: count,
+            files: files.map(path => { const bytes = readFileSync(path); return { path, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }; }) };
+          copyFileSync(join(coreRoot, 'native-devkit.json'), join(reports, 'native-devkit.json'));
+          writeFileSync(join(reports, 'input-identity.json'), JSON.stringify(evidence, null, 2) + '\n');
+          console.log(`Verified beta.13 ${target.os}-${target.arch} devkit (${count} PE binaries)`);
+          '@ | node --input-type=module
+          if ($LASTEXITCODE -ne 0) { throw 'Devkit identity or architecture validation failed' }
+          "HUTCH_ELECTROBUN_DEVKIT_ROOT=$dist" >> $env:GITHUB_ENV
+      - name: Verify temporary signer and trust cleanup
+        id: signer
+        timeout-minutes: 5
+        working-directory: package
+        run: |
+          node --test scripts/windows-signing-test.test.mjs 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-signing-diagnostics/signer-smoke.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Temporary signer smoke failed' }
+      - name: Full signed Bun Setup lifecycle
+        timeout-minutes: 35
+        working-directory: package
+        run: |
+          node scripts/test-updater-lifecycle.mjs --backend=bun --windows-signing 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-signing-diagnostics/bun-setup-lifecycle.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Signed Bun Setup lifecycle failed' }
+      - name: Full signed Zig headless lifecycle
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.signer.outcome == 'success' }}
+        timeout-minutes: 35
+        working-directory: package
+        run: |
+          node scripts/test-updater-lifecycle.mjs --backend=zig --windows-signing --windows-headless 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'windows-signing-diagnostics/zig-headless-lifecycle.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Signed Zig headless lifecycle failed' }
+      - name: Retain signing lifecycle diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: windows-native-harness-${{ matrix.arch }}
+          name: windows-signing-lifecycle-${{ matrix.arch }}
           retention-days: 14
-          path: ${{ runner.temp }}/electrobun-native-harness/**
+          path: |
+            ${{ runner.temp }}/windows-signing-diagnostics/**
+            ${{ runner.temp }}/updater-lifecycle-e2e-diagnostics-*/**
+            ${{ runner.temp }}/updater-lifecycle-e2e-*/signals/**
+            ${{ runner.temp }}/electrobun-signing-trust-*.json
           if-no-files-found: warn
