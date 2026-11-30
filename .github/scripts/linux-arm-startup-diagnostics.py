@@ -57,6 +57,11 @@ def collect_evidence(attempt_root, report_root, cores_root):
                     if path.is_file():
                         identities.append(file_identity(path))
     (report_root / "executables.json").write_text(json.dumps(identities, indent=2))
+    expected_runtime_sha256 = os.environ.get("ELECTROBUN_DIAGNOSTIC_RUNTIME_SHA256")
+    if expected_runtime_sha256:
+        runtime_identities = [entry for entry in identities if Path(entry["path"]).name == "cottontail"]
+        if not runtime_identities or any(entry["sha256"] != expected_runtime_sha256 for entry in runtime_identities):
+            raise RuntimeError("Acceptance did not use the expected fixed Cottontail binary")
 
     cores = []
     for core in sorted(cores_root.glob("core.*")):

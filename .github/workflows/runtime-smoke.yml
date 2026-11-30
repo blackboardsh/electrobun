@@ -3,6 +3,11 @@ name: Linux ARM startup diagnostics
 # Diagnostic branch only: reuse the beta.13 release build without rebuilding it.
 on:
   workflow_dispatch:
+    inputs:
+      fixed_runtime:
+        description: Use the Cottontail startup fix validation artifact
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -61,6 +66,28 @@ jobs:
           tar -xzf "$RUNNER_TEMP/beta13-core-artifact/electrobun-core-linux-arm64.tar.gz" -C dist
           node --input-type=module -e 'import {readFileSync} from "node:fs"; const m=JSON.parse(readFileSync("dist/native-devkit.json","utf8")); if(m.product.version!=="2.0.8-beta.13" || m.target.os!=="linux" || m.target.arch!=="arm64" || m.toolchains.cottontail.defaultVersion!=="0.7.8") throw new Error("Unexpected devkit identity"); console.log(JSON.stringify({product:m.product,target:m.target,cottontail:m.toolchains.cottontail}));'
           echo "HUTCH_ELECTROBUN_DEVKIT_ROOT=$PWD/dist" >> "$GITHUB_ENV"
+      - name: Download fixed Cottontail Linux ARM runtime
+        if: inputs.fixed_runtime
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          repository: blackboardsh/cottontail
+          run-id: 46355504191
+          name: cottontail-release-linux-arm64
+          path: ${{ runner.temp }}/fixed-cottontail-artifact
+      - name: Select and fingerprint the fixed development runtime
+        if: inputs.fixed_runtime
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/fixed-cottontail-artifact"
+          sha256sum -c cottontail-0.7.8-linux-arm64.tar.gz.sha256
+          mkdir -p "$RUNNER_TEMP/fixed-cottontail"
+          tar -xzf cottontail-0.7.8-linux-arm64.tar.gz --strip-components=1 -C "$RUNNER_TEMP/fixed-cottontail"
+          runtime="$RUNNER_TEMP/fixed-cottontail/bin/cottontail"
+          test -x "$runtime"
+          "$runtime" --version
+          echo "HUTCH_ELECTROBUN_COTTONTAIL_BINARY=$runtime" >> "$GITHUB_ENV"
+          echo "ELECTROBUN_DIAGNOSTIC_RUNTIME_SHA256=$(sha256sum "$runtime" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
       - name: Run repeated native template startup with core diagnostics
         working-directory: package
         shell: bash
