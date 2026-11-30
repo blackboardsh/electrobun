@@ -73,15 +73,17 @@ jobs:
       - name: Validate original app assertions after slow display placement
         run: |
           set -o pipefail
+          export ELECTROBUN_WINDOW_DISPLAY_REPORT="$RUNNER_TEMP/macos-display-validation/slow-placement.json"
           node package/scripts/test-macos-window-display.mjs --placement-delay-ms=6000 2>&1 | tee "$RUNNER_TEMP/macos-display-validation/slow-placement.log"
       - name: Repeat original packaged display checks
         run: |
           set -o pipefail
           for attempt in $(seq 1 10); do
             echo "Display validation attempt $attempt/10"
+            export ELECTROBUN_WINDOW_DISPLAY_REPORT="$RUNNER_TEMP/macos-display-validation/display-$attempt.json"
             node package/scripts/test-macos-window-display.mjs 2>&1 | tee "$RUNNER_TEMP/macos-display-validation/display-$attempt.log"
           done
-      - name: Verify native binaries stayed unchanged
+      - name: Verify complete app coverage and unchanged native binaries
         run: |
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
@@ -90,6 +92,17 @@ jobs:
           const evidence = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/macos-display-validation/input-identity.json', 'utf8'));
           for (const [name, expected] of Object.entries(evidence.files))
             assert.equal(createHash('sha256').update(readFileSync('package/dist/' + name)).digest('hex'), expected, name);
+          for (const name of ['slow-placement', ...Array.from({ length: 10 }, (_, i) => `display-${i + 1}`)]) {
+            const report = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/macos-display-validation/' + name + '.json', 'utf8'));
+            assert.equal(report.status, 'passed', name + ': a skipped fixture is not validation');
+            assert.equal(report.originalDisplaysRestored, true, name + ': restored display inventory');
+            assert.deepEqual(report.runs.map(run => run.runtime), ['bun', 'cottontail']);
+            for (const run of report.runs) assert.equal(run.stages.length, 8, name + ': original app stages');
+            const ready = report.displayPhases.find(phase => phase.phase === 'ready');
+            assert(ready, name + ': real display was created');
+            if (name === 'slow-placement') assert(ready.placements.some(placement =>
+              placement.injectedDelayMilliseconds === 6000 && placement.placementMilliseconds >= 5900), 'slow placement was exercised');
+          }
           NODE
       - name: Upload text evidence
         if: always()
