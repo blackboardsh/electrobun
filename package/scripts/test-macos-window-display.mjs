@@ -21,6 +21,8 @@ const observerPath = join(temporary, "geometry-observer.dylib");
 const requestedRuntime = process.argv.find((arg) => arg.startsWith("--runtime="))?.slice(10);
 const runtimes = requestedRuntime ? [requestedRuntime] : ["bun", "cottontail"];
 assert(runtimes.every((runtime) => ["bun", "cottontail"].includes(runtime)));
+const placementDelay = process.argv.find((arg) => arg.startsWith("--placement-delay-ms="));
+if (placementDelay) assert.match(placementDelay, /^--placement-delay-ms=(?:[0-9]{1,4}|10000)$/);
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
 const report = { status: "running", displayPhases: [], runs: [] };
@@ -111,6 +113,8 @@ try {
   assert.equal(typeof version, "string");
   report.electrobunVersion = version;
   report.devkitManifestSha256 = sha256(join(devkit, "native-devkit.json"));
+  report["window_display_readiness.hSha256"] = sha256(join(packageDir,
+    "src/native/macos/window_display_readiness.h"));
   for (const [source, output, args] of [
     ["window_display_probe.m", helperPath, ["-framework", "CoreGraphics"]],
     ["window_geometry_observer.m", observerPath, ["-dynamiclib", "-framework", "QuartzCore"]],
@@ -144,7 +148,8 @@ try {
     bundles.set(runtime, join(build, name));
   }
   report.fixtureSha256 = sha256(join(sourceFixture, "src/main.ts"));
-  helper = spawn(helperPath, ["--execute"], { stdio: ["pipe", "pipe", "pipe"] });
+  helper = spawn(helperPath, ["--execute", ...(placementDelay ? [placementDelay] : [])],
+    { stdio: ["pipe", "pipe", "pipe"] });
   helper.on("error", (error) => { asynchronousError = error; });
   helper.stdin.on("error", (error) => { asynchronousError = error; });
   helper.stderr.on("data", (chunk) => { log += chunk; });
@@ -155,7 +160,7 @@ try {
     const result = report.displayPhases.find(({ phase }) => ["ready", "unsupported"].includes(phase));
     if (!result && helper.exitCode !== null) throw new Error(`Display helper exited ${helper.exitCode}: ${log}`);
     return result;
-  }, "temporary display creation");
+  }, "temporary display creation", 40_000);
   if (startup.phase === "unsupported") {
     report.status = "skipped";
     report.skipReason = startup.reason;

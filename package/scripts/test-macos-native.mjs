@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 // tests depend on application focus, native menus, or the shared pasteboard.
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = [
+  "test-macos-window-display-readiness.sh",
   "test-macos-pending-resize.sh",
   "test-macos-frame-policy.sh",
   "test-macos-inspector-layout.sh",

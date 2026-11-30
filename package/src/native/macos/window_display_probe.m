@@ -6,8 +6,11 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#include "window_display_readiness.h"
 
 @interface CGVirtualDisplayDescriptor : NSObject
 @property unsigned int vendorID, productID, serialNum, serialNumber;
@@ -272,21 +275,25 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
                                           CGDirectDisplayID primary,
                                           unsigned int scale,
                                           CGFloat primaryScale,
-                                          NSArray<OriginalDisplay *> *originals) {
+                                          NSArray<OriginalDisplay *> *originals,
+                                          double startupStartedAt,
+                                          unsigned int placementDelayMs) {
   // Creating a virtual display can change the original screens' modes. Derive
   // placement from their current bounds, then wait for exact requested bounds
   // and a stable CoreGraphics/AppKit inventory before publishing the snapshot.
-  double deadline = NSProcessInfo.processInfo.systemUptime + 5;
+  WindowDisplayReadinessBudget budget = windowDisplayReadinessBudget(
+    startupStartedAt, NSProcessInfo.processInfo.systemUptime);
   double stableSince = -1;
   NSArray<NSDictionary *> *previous = nil;
   NSArray<NSDictionary *> *snapshot = nil;
   NSMutableArray<NSDictionary *> *changes = [NSMutableArray array];
+  NSMutableArray<NSDictionary *> *placements = [NSMutableArray array];
   CGRect target = CGRectZero;
   CGRect configuredTarget = CGRectZero;
   BOOL configured = NO;
   NSUInteger sampleCount = 0;
   NSUInteger configurationCount = 0;
-  while (NSProcessInfo.processInfo.systemUptime < deadline) {
+  while (windowDisplayReadinessPending(&budget, NSProcessInfo.processInfo.systemUptime)) {
     snapshot = inventory();
     ++sampleCount;
     NSDictionary *main = displayInfo(snapshot, primary);
@@ -314,7 +321,21 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
     // that transition. Validate mode and AppKit agreement only after placement.
     if (originalsPresent && virtual &&
         (!configured || !CGRectEqualToRect(configuredTarget, target))) {
+      double placementStartedAt = NSProcessInfo.processInfo.systemUptime;
+      // Fixture-only fault injection reproduces a synchronous WindowServer
+      // commit outlasting the observation budget; no geometry is fabricated.
+      if (placementDelayMs) {
+        struct timespec remaining = {
+          .tv_sec = placementDelayMs / 1000,
+          .tv_nsec = (placementDelayMs % 1000) * 1000000L
+        };
+        while (nanosleep(&remaining, &remaining) != 0)
+          if (errno != EINTR)
+            @throw [NSException exceptionWithName:@"DisplayConfiguration"
+              reason:@"Could not inject the requested placement delay" userInfo:nil];
+      }
       CGError error = placeDisplayToTheRight(created, target.origin.x, target.origin.y);
+      double placementFinishedAt = NSProcessInfo.processInfo.systemUptime;
       if (error != kCGErrorSuccess)
         @throw [NSException exceptionWithName:@"DisplayConfiguration"
           reason:[NSString stringWithFormat:@"App-only display placement failed: %d", error]
@@ -325,6 +346,13 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
       stableSince = -1;
       previous = nil;
       pump(0.02);
+      double observationStartedAt = NSProcessInfo.processInfo.systemUptime;
+      [placements addObject:@{
+        @"placementMilliseconds": @((placementFinishedAt - placementStartedAt) * 1000),
+        @"eventPumpMilliseconds": @((observationStartedAt - placementFinishedAt) * 1000),
+        @"injectedDelayMilliseconds": @(placementDelayMs)
+      }];
+      windowDisplayPlacementCompleted(&budget, observationStartedAt);
       continue;
     }
     BOOL ready = configured && originalsPresent && modeReady &&
@@ -333,6 +361,7 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
       CGRectEqualToRect(rectFromInfo(virtual[@"bounds"]), target) &&
       screenMappingMatches(snapshot, primary);
     double now = NSProcessInfo.processInfo.systemUptime;
+    if (!windowDisplayReadinessPending(&budget, now)) break;
     BOOL unchanged = previous && [snapshot isEqual:previous];
     if (!unchanged) {
       if (changes.count == 16) [changes removeObjectAtIndex:0];
@@ -346,6 +375,8 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
         @"readinessSampleCount": @(sampleCount),
         @"readinessConfigurationCount": @(configurationCount),
         @"readinessStableMilliseconds": @((now - stableSince) * 1000),
+        @"startupMilliseconds": @((now - startupStartedAt) * 1000),
+        @"placements": placements,
         @"readinessChanges": changes};
     }
     previous = snapshot;
@@ -354,7 +385,9 @@ static NSDictionary *waitForSettledDisplay(CGDirectDisplayID created,
   report(@"readiness-timeout", @{@"displays": snapshot ?: @[],
     @"expectedVirtualBounds": rectInfo(target), @"readinessChanges": changes,
     @"readinessSampleCount": @(sampleCount),
-    @"readinessConfigurationCount": @(configurationCount)});
+    @"readinessConfigurationCount": @(configurationCount),
+    @"startupMilliseconds": @((NSProcessInfo.processInfo.systemUptime - startupStartedAt) * 1000),
+    @"placements": placements});
   @throw [NSException exceptionWithName:@"DisplayConfiguration"
     reason:@"Virtual display placement and CoreGraphics/AppKit inventory did not settle"
     userInfo:nil];
@@ -429,10 +462,23 @@ static BOOL temporaryDisplaysRemoved(CGDirectDisplayID display, CGDirectDisplayI
 }
 
 int main(int argc, const char *argv[]) {
-  BOOL execute = argc == 2 && strcmp(argv[1], "--execute") == 0;
+  BOOL execute = (argc == 2 || argc == 3) && strcmp(argv[1], "--execute") == 0;
   BOOL statusOnly = argc == 2 && strcmp(argv[1], "--status") == 0;
+  unsigned int placementDelayMs = 0;
+  if (execute && argc == 3) {
+    const char *prefix = "--placement-delay-ms=";
+    char *end = NULL;
+    unsigned long delay = 0;
+    if (strncmp(argv[2], prefix, strlen(prefix)) == 0) {
+      errno = 0;
+      delay = strtoul(argv[2] + strlen(prefix), &end, 10);
+    }
+    if (!end || end == argv[2] + strlen(prefix) || *end || errno || delay > 10000)
+      execute = NO;
+    else placementDelayMs = (unsigned int)delay;
+  }
   if (!execute && !statusOnly) {
-    fprintf(stderr, "Usage: %s --status | --execute\n", argv[0]);
+    fprintf(stderr, "Usage: %s --status | --execute [--placement-delay-ms=0..10000]\n", argv[0]);
     return argc == 2 && strcmp(argv[1], "--help") == 0 ? 0 : 64;
   }
   @autoreleasepool {
@@ -457,6 +503,7 @@ int main(int argc, const char *argv[]) {
     __attribute__((objc_precise_lifetime)) CGVirtualDisplay *display = nil;
     CGDirectDisplayID created = kCGNullDirectDisplay;
     NSString *cleanupReason = @"error";
+    double startupStartedAt = NSProcessInfo.processInfo.systemUptime;
     int status = 0;
     @try {
       // Drain framework autoreleases before teardown while retaining our
@@ -516,7 +563,8 @@ int main(int argc, const char *argv[]) {
                 } else {
                   pump(0.4);
                   NSMutableDictionary *ready = [waitForSettledDisplay(
-                    created, primary, virtualScale, primaryScale, originals) mutableCopy];
+                    created, primary, virtualScale, primaryScale, originals,
+                    startupStartedAt, placementDelayMs) mutableCopy];
                   [ready addEntriesFromDictionary:@{@"virtualDisplayID": @(created),
                     @"primaryScale": @(primaryScale), @"expectedVirtualScale": @(virtualScale),
                     @"configureError": @(kCGErrorSuccess), @"cleanupDeadlineSeconds": @45}];
