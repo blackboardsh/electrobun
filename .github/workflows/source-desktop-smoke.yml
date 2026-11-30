@@ -1,14 +1,13 @@
-﻿name: macOS ARM Go CEF crash diagnostics
+name: macOS Intel display setup validation
 
-# Diagnostic branch only. Optionally replace just the native wrapper, retaining
-# beta.13's core, CEF, UI, runtimes and original test bodies.
+# Diagnostic branch only. Reuse beta.15 native binaries and original assertions.
 on:
   workflow_dispatch:
     inputs:
-      native_ref:
-        description: Optional source commit to rebuild only the macOS native wrapper
+      source_ref:
+        description: Exact source commit containing the display helper fix
         type: string
-        default: ''
+        required: true
 
 permissions:
   contents: read
@@ -19,84 +18,84 @@ defaults:
     shell: bash
 
 jobs:
-  go-cef:
-    runs-on: macos-26
-    timeout-minutes: 75
+  display:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     env:
-      ELECTROBUN_BUILD_ARCH: arm64
-      ELECTROBUN_KITCHEN_MAIN_PROCESS: go
-      ELECTROBUN_KITCHEN_RENDERER: cef
+      ELECTROBUN_BUILD_ARCH: x64
       HUTCH_RUNTIME: bun
       HUTCH_NO_UPDATE_CHECK: '1'
-      ELECTROBUN_SAMPLE_WINDOW_STALLS: '1'
+      SOURCE_REF: ${{ inputs.source_ref }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.source_ref }}
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - uses: actions/checkout@v6
-        if: inputs.native_ref != ''
-        with:
-          ref: ${{ inputs.native_ref }}
-          path: native-fix
-          persist-credentials: false
-      - name: Verify native macOS ARM runner and helper syntax
+      - name: Verify exact source and native Intel runner
         run: |
-          test "$(uname -m)" = arm64
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if(process.platform!=="darwin" || process.arch!=="arm64") throw new Error("Expected native ARM64 Node")'
-          python3 -c 'import ast,pathlib; ast.parse(pathlib.Path(".github/scripts/macos_go_cef_diagnostics.py").read_text())'
-          xcrun lldb --version
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          node -e 'if(process.platform!=="darwin" || process.arch!=="x64") throw new Error("Expected native Intel Node")'
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - name: Install Kitchen dependencies
-        working-directory: kitchen
-        run: hutch run install
-      - name: Download beta.13 macOS ARM core
+      - name: Download beta.15 Intel core
         uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
-          run-id: 46347512112
-          name: electrobun-core-darwin-arm64
-          path: ${{ runner.temp }}/beta13-mac-core
-      - name: Download beta.13 macOS ARM CEF
-        uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: 46347512112
-          name: electrobun-cef-darwin-arm64
-          path: ${{ runner.temp }}/beta13-mac-cef
-      - name: Prepare exact devkit and focused test selection
+          run-id: 46371347540
+          name: electrobun-core-darwin-x64
+          path: ${{ runner.temp }}/beta15-mac-core
+      - name: Prepare and record exact devkit
         run: |
-          python3 .github/scripts/macos_go_cef_diagnostics.py prepare
+          mkdir -p package/dist "$RUNNER_TEMP/macos-display-validation"
+          tar -xzf "$RUNNER_TEMP/beta15-mac-core/electrobun-core-darwin-x64.tar.gz" -C package/dist
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const root = 'package/dist/';
+          const manifest = JSON.parse(readFileSync(root + 'native-devkit.json', 'utf8'));
+          assert.equal(manifest.product.version, '2.0.8-beta.15');
+          assert.deepEqual(manifest.target, { os: 'macos', arch: 'x64' });
+          const files = ['native-devkit.json', 'libNativeWrapper.dylib', 'libElectrobunCore.dylib'];
+          const evidence = { source: process.env.SOURCE_REF, releaseRun: 46371347540,
+            files: Object.fromEntries(files.map(name => [name,
+              createHash('sha256').update(readFileSync(root + name)).digest('hex')])) };
+          writeFileSync(process.env.RUNNER_TEMP + '/macos-display-validation/input-identity.json', JSON.stringify(evidence, null, 2));
+          NODE
           echo "HUTCH_ELECTROBUN_DEVKIT_ROOT=$PWD/package/dist" >> "$GITHUB_ENV"
-      - name: Test native queue and rebuild only the changed wrapper
-        if: inputs.native_ref != ''
+      - name: Check deterministic display timing regression
+        run: bash package/scripts/test-macos-window-display-readiness.sh
+      - name: Validate original app assertions after slow display placement
         run: |
-          bash native-fix/package/scripts/test-macos-pending-resize.sh 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/native-regression.log"
-          python3 .github/scripts/macos_go_cef_diagnostics.py rebuild-native 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/native-build.log"
-      - name: Build only the Go CEF Kitchen app
-        working-directory: kitchen
+          set -o pipefail
+          node package/scripts/test-macos-window-display.mjs --placement-delay-ms=6000 2>&1 | tee "$RUNNER_TEMP/macos-display-validation/slow-placement.log"
+      - name: Repeat original packaged display checks
         run: |
-          hutch electrobun build --env=dev --no-inspect 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/build.log"
-      - name: Reproduce original assertions under LLDB
-        run: python3 .github/scripts/macos_go_cef_diagnostics.py run
-      - name: Restore full Go test selection and rebuild the app
+          set -o pipefail
+          for attempt in $(seq 1 10); do
+            echo "Display validation attempt $attempt/10"
+            node package/scripts/test-macos-window-display.mjs 2>&1 | tee "$RUNNER_TEMP/macos-display-validation/display-$attempt.log"
+          done
+      - name: Verify native binaries stayed unchanged
         run: |
-          python3 .github/scripts/macos_go_cef_diagnostics.py prepare-full
-          cd kitchen
-          hutch electrobun build --env=dev --no-inspect 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-go-cef/reports/full-build.log"
-      - name: Run all original automated Go CEF assertions under LLDB
-        run: python3 .github/scripts/macos_go_cef_diagnostics.py run-full
-      - name: Upload text diagnostics
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          const evidence = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/macos-display-validation/input-identity.json', 'utf8'));
+          for (const [name, expected] of Object.entries(evidence.files))
+            assert.equal(createHash('sha256').update(readFileSync('package/dist/' + name)).digest('hex'), expected, name);
+          NODE
+      - name: Upload text evidence
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: macos-arm-go-cef-diagnostics
+          name: macos-intel-display-validation
           retention-days: 14
           if-no-files-found: warn
-          # No process memory, raw cores, or environment dumps.
-          path: ${{ runner.temp }}/electrobun-macos-go-cef/reports/
+          path: ${{ runner.temp }}/macos-display-validation/
