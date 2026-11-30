@@ -1,3 +1,9 @@
+> [!TIP]
+> **Support Electrobun development** by subscribing to [Dash Pro](https://electrobun.dev/dash/pricing), which includes managed Electrobun app hosting and analytics.
+
+> [!NOTE]
+> Explore apps built with Electrobun in the [App Directory](https://apps.electrobun.dev), or [add your own for free](https://dash.electrobun.dev/?listing).
+
 <p align="center">
   <a href="https://electrobun.dev/electrobun/"><img src="https://github.com/blackboardsh/electrobun/assets/75102186/8799b522-0507-45e9-86e3-c3cfded1aa7c" alt="Logo" height=170></a>
 </p>
