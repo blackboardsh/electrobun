@@ -10,10 +10,31 @@ let controller = new OverlaySyncController(element, {
 });
 controller.start();
 controller.forceSync();
+let pendingMutation: (() => void) | null = null;
+function mutate(change: () => void) {
+	// Capture the baseline in the same JavaScript invocation as the change.
+	// An observer may have published another snapshot since the native read.
+	const previousVersion = latest.version;
+	change();
+	return previousVersion;
+}
 Object.assign(window, { overlayFixture: {
 	read: () => latest,
-	scroll: (left: number) => { scroller.scrollLeft = left; },
-	resizeAncestor: (width: number) => { scroller.style.width = `${width}px`; },
+	scroll: (left: number) => mutate(() => { scroller.scrollLeft = left; }),
+	resizeAncestor: (width: number) => mutate(() => { scroller.style.width = `${width}px`; }),
+	// Hold the mutation so the regression can deterministically observe a
+	// duplicate notification before it commits the change and its baseline.
+	prepareScroll: (left: number) => {
+		if (pendingMutation) throw new Error("Overlay mutation already pending");
+		pendingMutation = () => { scroller.scrollLeft = left; };
+		controller.forceSync();
+	},
+	commitMutation: () => {
+		if (!pendingMutation) throw new Error("No overlay mutation pending");
+		const change = pendingMutation;
+		pendingMutation = null;
+		return mutate(change);
+	},
 	customMask: () => { customMasks = [{ x: 0, y: 0, width: 120, height: 40 }]; controller.forceSync(); },
 	slotted: () => {
 		controller.stop();

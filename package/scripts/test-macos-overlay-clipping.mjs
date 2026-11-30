@@ -28,6 +28,14 @@ try {
 	run("xcrun", ["clang++", "-std=c++20", "-fobjc-arc", "-fblocks", "-framework", "Cocoa",
 		"-framework", "WebKit", "-framework", "QuartzCore", "src/native/macos/overlay_clipping.test.mm", "-o", binary]);
 	run(binary, [join(scratch, "fixture.js")]);
+	const explicitObservationMode = ["ELECTROBUN_OVERLAY_FORCE_STALE_NOTIFICATION", "ELECTROBUN_OVERLAY_LEGACY_WAIT"]
+		.some((name) => Object.hasOwn(process.env, name));
+	if (!explicitObservationMode) {
+		console.log("Checking delayed mutation after a stale overlay notification");
+		run(binary, [join(scratch, "fixture.js")], {
+			env: { ...process.env, ELECTROBUN_OVERLAY_FORCE_STALE_NOTIFICATION: "1" },
+		});
+	}
 } finally {
 	rmSync(scratch, { recursive: true, force: true });
 }
