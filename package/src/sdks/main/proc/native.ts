@@ -28,7 +28,8 @@ import {
 	type Pointer,
 } from "bun:ffi";
 import { parseWebviewEventBridgeMessage } from "./eventBridge";
-import { ffiCStringToString } from "./ffiCString";
+import { CStringCallbackResult, ffiCStringToString, toCString } from "./ffiCString";
+export { toCString } from "./ffiCString";
 import type { NormalizedNotificationOptions } from "../core/notificationOptions";
 import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
@@ -1301,8 +1302,8 @@ type DarwinNativeWrapperSymbols = {
 	setWGPUPointerHandler: (handler: Pointer | null) => void;
 	setWGPUKeyHandler: (handler: Pointer | null) => void;
 	uiMeasureText: (
-		text: CString,
-		fontName: CString,
+		text: ReturnType<typeof toCString>,
+		fontName: ReturnType<typeof toCString>,
 		size: number,
 		width: Pointer,
 		height: Pointer,
@@ -3026,6 +3027,7 @@ const windowKeyCallback = new JSCallback(
 	},
 );
 
+const mimeTypeCallbackResult = new CStringCallbackResult();
 const getMimeType = new JSCallback(
 	(filePath) => {
 		const _filePath = ffiCStringToString(filePath);
@@ -3035,7 +3037,7 @@ const getMimeType = new JSCallback(
 		// otherwise it can break. eg: for html with text/javascript;charset=utf-8 browsers
 		// will tend to render the code/text instead of interpreting the html.
 
-		return toCString(mimeType.split(";")[0]!);
+		return mimeTypeCallbackResult.toPointer(mimeType.split(";")[0]!);
 	},
 	{
 		args: [FFIType.cstring],
@@ -3044,11 +3046,12 @@ const getMimeType = new JSCallback(
 	},
 );
 
+const htmlCallbackResult = new CStringCallbackResult();
 const getHTMLForWebviewSync = new JSCallback(
 	(webviewId) => {
 		const webview = BrowserView.ensureWrapped(webviewId);
 
-		return toCString(webview?.html || "");
+		return htmlCallbackResult.toPointer(webview?.html || "");
 	},
 	{
 		args: [FFIType.u32],
@@ -3780,23 +3783,6 @@ const contextMenuHandler = new JSCallback(
 		threadsafe: true,
 	},
 );
-
-// Note: When passed over FFI JS will GC the buffer/pointer. Make sure to use strdup() or something
-// on the c side to duplicate the string so objc/c++ gc can own it
-export function toCString(
-	jsString: string,
-	addNullTerminator: boolean = true,
-): CString {
-	let appendWith = "";
-
-	if (addNullTerminator && !jsString.endsWith("\0")) {
-		appendWith = "\0";
-	}
-	const buff = Buffer.from(jsString + appendWith, "utf8");
-
-	// @ts-ignore - This is valid in Bun
-	return ptr(buff);
-}
 
 type WebviewTagInitParams = {
 	url: string | null;
