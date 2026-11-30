@@ -433,7 +433,6 @@ export default {
     copy: {
       "src/mainview/index.html": "views/main/index.html",
       "assets": "assets",
-      "src/components/**/*.{html,css}": "views/components",
     },
     buildFolder: "build",
     artifactFolder: "artifacts",
@@ -441,7 +440,14 @@ export default {
 } satisfies ElectrobunConfig;
 ```
 
-Copy keys also accept project-relative globs: `*` matches within one directory,
+### Pending copy-glob support
+
+Copy globs are pending Hutch work and are **not included in the published
+Hutch 0.31.0-canary.8** paired with Electrobun 2.0.8-beta.16. Use literal file
+and directory keys with that release. The following describes the pending
+implementation rather than a currently available release feature.
+
+The pending implementation accepts project-relative globs: `*` matches within one directory,
 `**` crosses directories (including zero levels), `?` matches one character,
 `[ab]` matches a character class, and `{html,css}` selects alternatives. Use
 forward slashes; Windows-style separators are also accepted. Glob matching is
@@ -651,10 +657,12 @@ CEF. Choose it before starting the app; the transport cannot change after the
 WebView runtime initializes.
 
 ```typescript
+import type { ElectrobunConfig } from "electrobun";
+
 export default {
   app: { name: "Native RPC", identifier: "com.example.native-rpc", version: "1.0.0" },
   runtime: { rpcTransport: "native" },
-};
+} satisfies ElectrobunConfig;
 ```
 
 The choice affects Electrobun's RPC listener only. Your app, development server,
@@ -671,7 +679,7 @@ An explicit `BrowserWindow({ activate: true })` overrides that default;
 To keep focus in your editor during development and watch-mode rebuilds, while
 preserving release behavior, use:
 
-```typescript
+```typescript docs=fragment
 runtime: {
   activateOnLaunch: process.env.ELECTROBUN_BUILD_ENV !== "dev",
 },

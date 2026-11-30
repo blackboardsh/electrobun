@@ -436,6 +436,11 @@ for Go. Odin builds the configured project package directory. Hutch uses the
 matching SDK copy in `.hutch/devkit` and passes its path to those normal build
 tools; it does not generate build files or synthesize a GOPATH.
 
+With Hutch `0.31.0-canary.6` or later, Rust builds keep Cargo dependency artifacts
+in `.hutch/cache/rust`, outside the disposable packaging output. Unchanged
+dependencies can be reused across app rebuilds and after deleting `build/`.
+Projects with an older exact Hutch pin must update it to receive this fix.
+
 <Aside type="note">
 Hutch is build-time tooling. The resulting application contains its selected
 main process and Electrobun runtime files; it does not require the user's
