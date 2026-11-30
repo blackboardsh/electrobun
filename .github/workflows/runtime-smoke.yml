@@ -80,9 +80,10 @@ jobs:
         shell: bash
         run: |
           cd "$RUNNER_TEMP/fixed-cottontail-artifact"
-          sha256sum -c cottontail-0.7.8-linux-arm64.tar.gz.sha256
+          sha256sum -c cottontail-v0.7.8-linux-arm64.tar.gz.sha256
           mkdir -p "$RUNNER_TEMP/fixed-cottontail"
-          tar -xzf cottontail-0.7.8-linux-arm64.tar.gz --strip-components=1 -C "$RUNNER_TEMP/fixed-cottontail"
+          tar -xzf cottontail-v0.7.8-linux-arm64.tar.gz --strip-components=1 -C "$RUNNER_TEMP/fixed-cottontail"
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; const m=JSON.parse(readFileSync(process.env.RUNNER_TEMP+"/fixed-cottontail/cottontail-release.json","utf8")); if(m.version!=="0.7.8" || m.platform!=="linux-arm64" || m.revision!=="3ae18b7d31e0696360869bf7a0392a6dacf6a895") throw new Error("Unexpected fixed runtime identity"); console.log(JSON.stringify(m));'
           runtime="$RUNNER_TEMP/fixed-cottontail/bin/cottontail"
           test -x "$runtime"
           "$runtime" --version
