@@ -1,60 +1,100 @@
-name: Runtime smoke checks
+name: Linux ARM startup diagnostics
 
+# Diagnostic branch only: reuse the beta.13 release build without rebuilding it.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    env:
+      ELECTROBUN_BUILD_ARCH: arm64
+      ELECTROBUN_REMOTE_TEMPLATE_MAIN: cottontail
+      ELECTROBUN_REMOTE_TEMPLATE_RENDERER: native
+      ELECTROBUN_REMOTE_TEMPLATE_KEEP: '1'
+      ELECTROBUN_SAMPLE_WINDOW_STALLS: '1'
+      HUTCH_NO_UPDATE_CHECK: '1'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      WEBKIT_DISABLE_DMABUF_RENDERER: '1'
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+      - name: Check diagnostic helper syntax
+        run: python3 -c 'import ast; from pathlib import Path; ast.parse(Path(".github/scripts/linux-arm-startup-diagnostics.py").read_text()); print("Diagnostic helper syntax valid")'
+      - name: Verify native Linux ARM runner
         run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          test "$(uname -m)" = aarch64
+          node -e 'if (process.platform !== "linux" || process.arch !== "arm64") throw new Error("Expected native Linux ARM64 Node")'
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
+      - name: Install template dependencies
         working-directory: package
         run: hutch run install
-      - name: Build SDK preload dependencies
+      - name: Install desktop runtime and debugger
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 \
+            libpipewire-0.3-0 libvulkan1 mesa-vulkan-drivers \
+            xvfb xauth openbox dbus-x11 gdb file
+      - name: Download successful beta.13 Linux ARM core artifact
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46347512112
+          name: electrobun-core-linux-arm64
+          path: ${{ runner.temp }}/beta13-core-artifact
+      - name: Unpack and verify the beta.13 devkit
         working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
+        run: |
+          mkdir -p dist
+          tar -xzf "$RUNNER_TEMP/beta13-core-artifact/electrobun-core-linux-arm64.tar.gz" -C dist
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; const m=JSON.parse(readFileSync("dist/native-devkit.json","utf8")); if(m.product.version!=="2.0.8-beta.13" || m.target.os!=="linux" || m.target.arch!=="arm64" || m.toolchains.cottontail.defaultVersion!=="0.7.8") throw new Error("Unexpected devkit identity"); console.log(JSON.stringify({product:m.product,target:m.target,cottontail:m.toolchains.cottontail}));'
+          echo "HUTCH_ELECTROBUN_DEVKIT_ROOT=$PWD/dist" >> "$GITHUB_ENV"
+      - name: Run repeated native template startup with core diagnostics
         working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        shell: bash
+        run: |
+          diagnostic_root="$RUNNER_TEMP/electrobun-linux-arm-startup"
+          mkdir -p "$diagnostic_root/cores" "$diagnostic_root/reports"
+          original_core_pattern="$(cat /proc/sys/kernel/core_pattern)"
+          restore_core_pattern() {
+            printf '%s\n' "$original_core_pattern" | sudo tee /proc/sys/kernel/core_pattern > /dev/null
+          }
+          trap restore_core_pattern EXIT
+          printf '%s\n' "$diagnostic_root/cores/core.%p.%t.%E" | sudo tee /proc/sys/kernel/core_pattern > /dev/null
+          ulimit -c unlimited
+          {
+            uname -a
+            node --version
+            hutch --version
+            git rev-parse HEAD
+            printf 'core_pattern: '
+            cat /proc/sys/kernel/core_pattern
+            printf 'core_limit: '
+            ulimit -c
+            sha256sum "$RUNNER_TEMP/beta13-core-artifact/electrobun-core-linux-arm64.tar.gz"
+          } > "$diagnostic_root/reports/runner.txt"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -eo pipefail -c '
+            openbox > "$RUNNER_TEMP/electrobun-linux-arm-startup/reports/openbox.log" 2>&1 &
+            python3 ../.github/scripts/linux-arm-startup-diagnostics.py
+          '
+      - name: Upload text diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-arm-startup-diagnostics
+          retention-days: 14
+          if-no-files-found: warn
+          # The sibling cores/ and attempts/ directories are deliberately excluded.
+          path: ${{ runner.temp }}/electrobun-linux-arm-startup/reports/
