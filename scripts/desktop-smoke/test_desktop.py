@@ -918,11 +918,26 @@ class WindowsDiagnosticTests(unittest.TestCase):
 class WindowsCounterForegroundTests(unittest.TestCase):
     def exercise(self, *, owned=True, visible=True, foreign=True, activation_ok=True,
                  foreground_changes=True, changed_pid=False, foreground_ok=True,
-                 post_raise_pid=False, post_raise_invalid=False, other_pid=88, check=None):
+                 post_raise_pid=False, post_raise_invalid=False, other_pid=88, check=None,
+                 settle_states=None, settle_read_cost=0):
         target, other = 0x1234567887654321, 0x1234567887654322
         foreground = [other if foreign else target]
         raised = [False]
-        events = []
+        events, sleeps, clock, sample_index = [], [], [0.0], [0]
+        read_window_state = desktop.windows_counter_window_state
+
+        def read_state(hwnd):
+            state = read_window_state(hwnd)
+            if raised[0]:
+                if settle_states:
+                    state.update(settle_states[min(sample_index[0], len(settle_states) - 1)])
+                sample_index[0] += 1
+                clock[0] += settle_read_cost
+            return state
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
 
         def owner(hwnd, pointer):
             pointer._obj.value = (88 if changed_pid or (raised[0] and post_raise_pid) else 77) if hwnd == target else other_pid
@@ -956,7 +971,10 @@ class WindowsCounterForegroundTests(unittest.TestCase):
             guard = desktop.WindowsCounterForegroundGuard('Electrobun UI', 11, Path(directory), result)
             with patch.object(ctypes, 'windll', SimpleNamespace(user32=user), create=True), \
                     patch.object(desktop, 'windows_find_window', return_value=(target, 77)) as find, \
-                    patch.object(desktop, 'windows_process_ancestry', return_value=ownership) as ancestry:
+                    patch.object(desktop, 'windows_process_ancestry', return_value=ownership) as ancestry, \
+                    patch.object(desktop, 'windows_counter_window_state', side_effect=read_state), \
+                    patch.object(desktop.time, 'monotonic', side_effect=lambda: clock[0]), \
+                    patch.object(desktop.time, 'sleep', side_effect=sleep):
                 try:
                     (check or (lambda guard, foreground: guard.check('capture:counter')))(guard, foreground)
                 except RuntimeError as caught:
@@ -964,7 +982,7 @@ class WindowsCounterForegroundTests(unittest.TestCase):
             evidence = [json.loads(line) for line in (Path(directory) / 'counter-foreground.jsonl').read_text().splitlines()]
         self.assertEqual(result['counterForegroundReadings'], evidence)
         return SimpleNamespace(user=user, target=target, other=other, error=error, evidence=evidence,
-                               events=events, find=find, ancestry=ancestry)
+                               events=events, find=find, ancestry=ancestry, sleeps=sleeps, elapsed=clock[0])
 
     def test_foreign_prompt_raises_only_verified_visible_app_and_records_evidence(self):
         from ctypes import wintypes
@@ -1022,6 +1040,55 @@ class WindowsCounterForegroundTests(unittest.TestCase):
                 self.assertEqual(run.evidence[0]['outcome'], 'failed')
                 self.assertEqual(run.evidence[0]['activationReturns'],
                                  {'SetWindowPos': True, 'SetForegroundWindow': True})
+
+    def test_activation_waits_for_null_and_foreign_foreground_to_settle(self):
+        run = self.exercise(settle_states=[
+            {'foreground': {'hwnd': 0, 'pid': 0, 'title': ''}},
+            {'foreground': {'hwnd': 123, 'pid': 88, 'title': 'WSL update prompt'}},
+            {},
+        ])
+        self.assertIsNone(run.error)
+        self.assertEqual(run.sleeps, [0.05, 0.05])
+        self.assertEqual(run.evidence[0]['outcome'], 'restored')
+        self.assertEqual([state['foreground']['hwnd'] for state in run.evidence[0]['settleSamples']],
+                         [0, 123, run.target])
+        self.assertEqual(run.evidence[0]['after']['foreground']['pid'], 77)
+        run.user.SetForegroundWindow.assert_called_once_with(run.target)
+        run.user.SetWindowPos.assert_called_once()
+
+    def test_null_or_foreign_foreground_exhausts_bounded_observation(self):
+        for state in ({'foreground': {'hwnd': 0, 'pid': 0, 'title': ''}},
+                      {'foreground': {'hwnd': 123, 'pid': 88, 'title': 'WSL update prompt'}}):
+            with self.subTest(state=state):
+                run = self.exercise(settle_states=[state])
+                self.assertRegex(str(run.error), 'could not establish app foreground')
+                self.assertAlmostEqual(run.elapsed, 5.0)
+                self.assertEqual(run.evidence[0]['settleTimeoutSeconds'], 5.0)
+                self.assertLessEqual(len(run.evidence[0]['settleSamples']), 102)
+                self.assertTrue(all(0 < delay <= 0.05 for delay in run.sleeps))
+                run.user.SetForegroundWindow.assert_called_once_with(run.target)
+
+    def test_settling_stops_immediately_if_identity_or_visibility_changes(self):
+        pending = {'foreground': {'hwnd': 0, 'pid': 0, 'title': ''}}
+        for changed in ({'pid': 88}, {'isWindow': False}, {'visible': False}):
+            with self.subTest(changed=changed):
+                run = self.exercise(settle_states=[pending, changed, {}])
+                self.assertRegex(str(run.error), 'could not establish app foreground')
+                self.assertEqual(run.sleeps, [0.05])
+                self.assertEqual(len(run.evidence[0]['settleSamples']), 2)
+                self.assertEqual(run.evidence[0]['outcome'], 'failed')
+
+    def test_late_foreground_success_and_api_failure_cannot_pass(self):
+        late = self.exercise(settle_read_cost=5.001)
+        self.assertRegex(str(late.error), 'could not establish app foreground')
+        self.assertEqual(late.sleeps, [])
+        self.assertEqual(late.evidence[0]['after']['foreground']['hwnd'], late.target)
+        for options in ({'activation_ok': False}, {'foreground_ok': False}):
+            with self.subTest(options=options):
+                run = self.exercise(**options)
+                self.assertRegex(str(run.error), 'could not establish app foreground')
+                self.assertEqual(run.sleeps, [])
+                self.assertEqual(len(run.evidence[0]['settleSamples']), 1)
 
     def test_verified_identity_is_pinned_across_observations(self):
         def check(guard, foreground):

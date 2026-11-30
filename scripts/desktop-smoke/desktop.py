@@ -169,11 +169,23 @@ class WindowsCounterForegroundGuard:
             observation['foreignForeground'] = foreground
             activation = windows_raise_counter_window(handle)
             observation['activationReturns'] = activation
-            after = windows_counter_window_state(handle)
-            observation['after'] = after
-            if not all(activation.values()) or after['pid'] != pid or not after['isWindow'] or not after['visible'] \
-                    or after['foreground']['hwnd'] != handle or after['foreground']['pid'] != pid:
-                raise RuntimeError('Counter foreground guard could not establish app foreground')
+            # Cross-thread activation is asynchronous; GetForegroundWindow may
+            # briefly be NULL while the previous foreground loses activation.
+            # Observe one activation request without sending input or retrying it.
+            started, timeout = time.monotonic(), 5.0
+            observation['settleTimeoutSeconds'] = timeout
+            samples = observation['settleSamples'] = []
+            while True:
+                after = windows_counter_window_state(handle)
+                elapsed = time.monotonic() - started
+                observation['after'] = after
+                samples.append({'elapsedSeconds': elapsed, **after})
+                if not all(activation.values()) or after['pid'] != pid or not after['isWindow'] or not after['visible'] \
+                        or elapsed >= timeout:
+                    raise RuntimeError('Counter foreground guard could not establish app foreground')
+                if after['foreground']['hwnd'] == handle and after['foreground']['pid'] == pid:
+                    break
+                time.sleep(min(0.05, timeout - elapsed))
             observation['outcome'] = 'restored'
         except Exception as error:
             observation.update(outcome='failed', error=str(error))
