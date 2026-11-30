@@ -315,7 +315,13 @@ pub fn handoff(a: A, io: Io, staged: *Staged) !void {
         const system = try std.unicode.wtf16LeToWtf8Alloc(owned, std.os.windows.getSystemDirectoryWtf16Le());
         const plan = try windowsTaskPlan(owned, staged.transaction_id, staged.helper_path, staged.plan_path, system);
         var context = CommandContext{ .io = io };
-        try executeWindowsTask(plan, .{ .context = &context, .execute = CommandContext.execute, .io = io, .diagnostics = &staged.diagnostics });
+        executeWindowsTask(plan, .{ .context = &context, .execute = CommandContext.execute, .io = io, .diagnostics = &staged.diagnostics }) catch |err| {
+            if (context.failure_output.len != 0) {
+                staged.diagnostics.append(": ");
+                staged.diagnostics.append(context.failure_output.message());
+            }
+            return err;
+        };
     } else {
         try io.checkCancel();
         const helper_z = try a.dupeSentinel(u8, staged.helper_path, 0);
@@ -543,16 +549,36 @@ fn rollbackWindowsTask(plan: WindowsTaskPlan, executor: Executor) !void {
 }
 const CommandContext = struct {
     io: Io,
+    failure_output: Diagnostics = .{},
     fn execute(raw: *anyopaque, command: Command) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         var environment = try childEnvironment(std.heap.c_allocator);
         defer environment.deinit();
-        var child = try std.process.spawn(self.io, .{ .environ_map = &environment, .argv = command.argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true });
+        var child = try std.process.spawn(self.io, .{ .environ_map = &environment, .argv = command.argv, .stdin = .ignore, .stdout = .ignore, .stderr = .pipe, .create_no_window = true });
         defer terminateChild(self.io, &child);
+        const output_file = child.stderr.?;
+        child.stderr = null;
+        defer output_file.close(self.io);
+        var output: Diagnostics = .{};
+        var drain = try Io.concurrent(self.io, Diagnostics.drain, .{ &output, self.io, output_file });
+        defer drain.cancel(self.io) catch {};
         const term = try waitOwnedChild(self.io, &child);
-        if (term != .exited or term.exited != 0) return error.UpdateTaskCommandFailed;
+        try drain.await(self.io);
+        if (term != .exited or term.exited != 0) {
+            if (self.failure_output.len == 0) self.failure_output = output;
+            return error.UpdateTaskCommandFailed;
+        }
     }
 };
+
+test "a failed task command keeps the stderr of the first failure" {
+    var context: CommandContext = .{ .io = std.testing.io };
+    const first: Command = if (native_windows) .{ .argv = &.{ "cmd.exe", "/c", "echo Access is denied. 1>&2 & exit 1" } } else .{ .argv = &.{ "/bin/sh", "-c", "echo 'Access is denied.' >&2; exit 1" } };
+    const second: Command = if (native_windows) .{ .argv = &.{ "cmd.exe", "/c", "echo task not running 1>&2 & exit 1" } } else .{ .argv = &.{ "/bin/sh", "-c", "echo 'task not running' >&2; exit 1" } };
+    try std.testing.expectError(error.UpdateTaskCommandFailed, CommandContext.execute(&context, first));
+    try std.testing.expectError(error.UpdateTaskCommandFailed, CommandContext.execute(&context, second));
+    try std.testing.expectEqualStrings("Access is denied.", context.failure_output.message());
+}
 
 test "launcher PID validation never accepts zero, overflow, or noncanonical numbers" {
     try std.testing.expectEqual(@as(i32, 42), parseParentPid("42", 12));
