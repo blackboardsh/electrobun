@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createWindowsTestSigner, isPortableExecutable, windowsSigningTargets } from "./windows-signing-test.mjs";
+import { createWindowsTestSigner, isPortableExecutable, runWindowsSigningPowerShell, windowsSigningTargets } from "./windows-signing-test.mjs";
 import { verifyWindowsCodeSigning } from "./verify-windows-code-signing.mjs";
 
 test("PE detection finds extensionless managers and rejects misleading extensions and truncated headers", t => {
@@ -35,6 +35,15 @@ test("temporary certificate verifies exact publisher, rejects tampering, and rem
 		finally { rmSync(root, { recursive: true, force: true }); }
 	});
 	signer = createWindowsTestSigner(root);
+	// PE Authenticode verification must work without adding publisher-store
+	// trust, whose user-store writes are denied on hardened Windows ARM runners.
+	assert.deepEqual(JSON.parse(readFileSync(signer.cleanupRecord, "utf8")).stores, ["LocalMachine\\Root", "CurrentUser\\My"]);
+	runWindowsSigningPowerShell(`
+foreach ($store in @('LocalMachine\\TrustedPublisher', 'CurrentUser\\TrustedPublisher')) {
+  if (Test-Path -LiteralPath ('Cert:\\' + $store + '\\${signer.thumbprint}')) {
+    throw ('Test certificate must not require publisher-store trust: ' + $store)
+  }
+}`);
 	const executable = join(root, "fixture.exe");
 	copyFileSync(join(process.env.SystemRoot || "C:\\Windows", "System32", "whoami.exe"), executable);
 	// Break the copied system binary's catalog identity so PowerShell examines
@@ -59,6 +68,7 @@ test("temporary certificate verifies exact publisher, rejects tampering, and rem
 	assert.throws(() => verifyWindowsCodeSigning([executable]), /untimestamped/);
 	signer.verifyTamperRejected(executable);
 	signer.dispose();
+	assert.equal(existsSync(signer.cleanupRecord), false, "trust cleanup record remains after successful disposal");
 	// Disposing twice must be harmless and cannot accidentally remove a newly
 	// selected certificate from a store.
 	signer.dispose();

@@ -78,6 +78,9 @@ export function createWindowsTestSigner(root) {
 	const cleanupRecord = join(tmpdir(), `electrobun-signing-trust-${randomBytes(16).toString("hex")}.json`);
 	// Setup cleans its own partial state if import fails before JS receives the
 	// thumbprint. Only this freshly-created certificate is ever trusted/removed.
+	// Authenticode needs the trusted root; the exact publisher is checked below.
+	// Do not add TrustedPublisher trust: it is unnecessary for PE verification,
+	// and hardened Windows runners can prohibit writes to that user store.
 	const thumbprint = runWindowsSigningPowerShell(`
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -86,14 +89,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $certificate = $null
 try {
   $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject ${quote(subject)} -CertStoreLocation Cert:\\CurrentUser\\My -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(1)
-  @{ thumbprint = $certificate.Thumbprint; subject = $certificate.Subject; stores = @('LocalMachine\\Root', 'CurrentUser\\TrustedPublisher', 'CurrentUser\\My'); createdAtUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath ${quote(cleanupRecord)}
+  @{ thumbprint = $certificate.Thumbprint; subject = $certificate.Subject; stores = @('LocalMachine\\Root', 'CurrentUser\\My'); createdAtUtc = [DateTime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath ${quote(cleanupRecord)}
   Export-Certificate -Cert $certificate -FilePath ${quote(publicCertificate)} | Out-Null
   Import-Certificate -FilePath ${quote(publicCertificate)} -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null
-  Import-Certificate -FilePath ${quote(publicCertificate)} -CertStoreLocation Cert:\\CurrentUser\\TrustedPublisher | Out-Null
   Write-Output $certificate.Thumbprint
 } catch {
   if ($certificate) {
-    foreach ($store in @('LocalMachine\\Root', 'CurrentUser\\TrustedPublisher')) {
+    foreach ($store in @('LocalMachine\\Root')) {
       $path = 'Cert:\\' + $store + '\\' + $certificate.Thumbprint
       if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }
@@ -157,7 +159,7 @@ foreach ($path in $paths) {
 		dispose() {
 			if (disposed) return;
 			runWindowsSigningPowerShell(`
-foreach ($store in @('LocalMachine\\Root', 'CurrentUser\\TrustedPublisher', 'CurrentUser\\My')) {
+foreach ($store in @('LocalMachine\\Root', 'CurrentUser\\My')) {
   $path = 'Cert:\\' + $store + '\\' + ${quote(thumbprint)}
   if (Test-Path -LiteralPath $path) {
     if ($store -eq 'CurrentUser\\My') { Remove-Item -LiteralPath $path -DeleteKey -Force }
