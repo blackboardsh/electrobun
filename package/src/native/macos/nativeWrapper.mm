@@ -26,7 +26,7 @@ static bool wgpuDebugEnabled() {
   cached = (val && strcmp(val, "1") == 0) ? 1 : 0;
   return cached == 1;
 }
-#include "../shared/pending_resize_queue.h"
+#include "pending_resize_queue.h"
 #include "frame_policy.h"
 #include "cookie_properties.h"
 #include "partition_data_store.h"
@@ -988,10 +988,12 @@ void releaseObjCObject(id objcObject) {
   std::atomic<uint64_t> pendingResizeGeneration;
   uint64_t appliedResizeGeneration;
   BOOL hasPendingResize;
+  BOOL pendingResizeCancelled;
   NSRect pendingResizeFrame;
   NSArray *pendingResizeMasks;
 }
-- (void)storePendingResize:(NSRect)frame parsedMasks:(NSArray *)parsedMasks;
+- (BOOL)storePendingResize:(NSRect)frame parsedMasks:(NSArray *)parsedMasks;
+- (void)cancelPendingResize;
 - (void)applyPendingResizeIfNeeded;
 @end
 
@@ -1196,6 +1198,7 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
     pendingResizeGeneration = 0;
     appliedResizeGeneration = 0;
     hasPendingResize = NO;
+    pendingResizeCancelled = NO;
     pendingResizeFrame = NSZeroRect;
     pendingResizeMasks = nil;
   }
@@ -1474,21 +1477,33 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
   [self doesNotRecognizeSelector:_cmd];
 }
 
-- (void)storePendingResize:(NSRect)frame parsedMasks:(NSArray *)parsedMasks {
+- (BOOL)storePendingResize:(NSRect)frame parsedMasks:(NSArray *)parsedMasks {
   std::lock_guard<std::mutex> lock(pendingResizeMutex);
+  if (pendingResizeCancelled) return NO;
   pendingResizeFrame = frame;
   pendingResizeMasks = parsedMasks;
   hasPendingResize = YES;
   pendingResizeGeneration++;
+  return YES;
+}
+
+- (void)cancelPendingResize {
+  std::lock_guard<std::mutex> lock(pendingResizeMutex);
+  pendingResizeCancelled = YES;
+  hasPendingResize = NO;
+  pendingResizeMasks = nil;
 }
 
 - (void)applyPendingResizeIfNeeded {
+  // Removal and draining both run on the main thread. Retaining the queue's
+  // batch keeps the wrapper alive, but must not resize its retired resources.
+  if (self.isRemoved) return;
   NSRect frame = NSZeroRect;
   NSArray *masks = nil;
   uint64_t gen = 0;
   {
     std::lock_guard<std::mutex> lock(pendingResizeMutex);
-    if (!hasPendingResize) {
+    if (pendingResizeCancelled || !hasPendingResize) {
       return;
     }
     gen = pendingResizeGeneration.load();
@@ -1499,21 +1514,21 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
     masks = pendingResizeMasks;
     appliedResizeGeneration = gen;
     hasPendingResize = NO;
+    pendingResizeMasks = nil;
   }
   [self resizeWithFrame:frame parsedMasks:masks];
 }
 @end
 
 // Pending resize queue (cross-thread)
-static PendingResizeQueue g_pendingResizeQueue;
+static PendingViewResizeQueue g_pendingResizeQueue;
 static std::atomic<bool> g_pendingResizeScheduled{false};
 static CFRunLoopSourceRef g_pendingResizeSource = nullptr;
 
 static void drainPendingResizes() {
   g_pendingResizeScheduled.store(false);
   auto items = g_pendingResizeQueue.drain();
-  for (void *item : items) {
-    AbstractView *view = (__bridge AbstractView *)item;
+  for (AbstractView *view in items) {
     if (!view || view.isRemoved)
       continue;
     [view applyPendingResizeIfNeeded];
@@ -1639,7 +1654,8 @@ static void schedulePendingResizeDrain() {
   for (NSInteger i = 0; i < self.abstractViews.count; i++) {
     AbstractView *candidate = self.abstractViews[i];
     if (candidate.webviewId == webviewId) {
-      g_pendingResizeQueue.remove((__bridge void *)candidate);
+      [candidate cancelPendingResize];
+      g_pendingResizeQueue.remove(candidate);
       [self.abstractViews removeObjectAtIndex:i];
       break;
     }
@@ -1648,7 +1664,8 @@ static void schedulePendingResizeDrain() {
 
 - (void)dealloc {
   for (AbstractView *view in self.abstractViews) {
-    g_pendingResizeQueue.remove((__bridge void *)view);
+    [view cancelPendingResize];
+    g_pendingResizeQueue.remove(view);
   }
 }
 @end
@@ -3122,6 +3139,10 @@ static void schedulePendingResizeDrain() {
 }
 
 - (void)remove {
+  if (self.isRemoved) return;
+  self.isRemoved = YES;
+  [self cancelPendingResize];
+  g_pendingResizeQueue.remove(self);
   if (!self.webView) {
     return;
   }
@@ -4137,6 +4158,9 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
   }
   self.isRemoved = YES;
 
+  [self cancelPendingResize];
+  g_pendingResizeQueue.remove(self);
+
   // Native window closure does not wait for a threadsafe JS close callback.
   // Retire the UI attachment while its view and Metal layer are still alive.
   UIViewDestroyCallback destroy = self.uiDestroy;
@@ -4149,7 +4173,6 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
   uint32_t webviewIdForLogging = self.webviewId;
   NSView *viewToRemove = self.nsView;
   self.nsView = nil;
-  g_pendingResizeQueue.remove((__bridge void *)self);
   if (viewToRemove.superview &&
       [viewToRemove.superview isKindOfClass:[ContainerView class]]) {
     ContainerView *containerView = (ContainerView *)viewToRemove.superview;
@@ -7755,6 +7778,10 @@ private:
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  [self cancelPendingResize];
+  // Deferred CEF creation may not have attached a child to ContainerView yet.
+  // Always cancel here rather than relying on removal from that container.
+  g_pendingResizeQueue.remove(self);
   removeBrowserMappingsForWebview(self.webviewId);
 
   NSView *child = self.nsView;
@@ -8538,8 +8565,8 @@ extern "C" void wgpuViewSetFrame(AbstractView *abstractView, double x, double y,
     return;
   }
   NSRect frame = NSMakeRect(x, y, width, height);
-  [abstractView storePendingResize:frame parsedMasks:nil];
-  g_pendingResizeQueue.enqueue((__bridge void *)abstractView);
+  if (![abstractView storePendingResize:frame parsedMasks:nil]) return;
+  g_pendingResizeQueue.enqueue(abstractView);
   schedulePendingResizeDrain();
 }
 
@@ -9637,8 +9664,8 @@ extern "C" void resizeWebview(AbstractView *abstractView, double x, double y,
     }
   }
 
-  [abstractView storePendingResize:frame parsedMasks:parsedMasks];
-  g_pendingResizeQueue.enqueue((__bridge void *)abstractView);
+  if (![abstractView storePendingResize:frame parsedMasks:parsedMasks]) return;
+  g_pendingResizeQueue.enqueue(abstractView);
   schedulePendingResizeDrain();
 }
 
