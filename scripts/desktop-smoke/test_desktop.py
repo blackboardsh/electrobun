@@ -1945,6 +1945,34 @@ class SurfaceImageTests(unittest.TestCase):
         ImageDraw.Draw(frame).text((10, 10), 'Surface ready - Toggle', fill='black')
         self.assertFalse(rendered_surface(frame, [0.08, 0.25, 0.60, 0.85]))
 
+    def test_odin_lower_canvas_is_visible_without_counting_its_controls(self):
+        from PIL import Image, ImageChops, ImageStat
+        # Actual beta.17 macOS ARM capture: the fluid was rendered below the
+        # old crop while the readiness text and controls were already visible.
+        root = Path(__file__).parent
+        scenario = subprocess.run([
+            'node', '--input-type=module', '-e',
+            "import { templateScenarios } from './scenarios.mjs'; "
+            "console.log(JSON.stringify(templateScenarios.find(s => s.id === 'odin-fluid-wgpu')));",
+        ], cwd=root, text=True, capture_output=True, check=True, timeout=10)
+        region = json.loads(scenario.stdout)['gpuRegion']
+        with Image.open(root / 'fixtures' / 'macos-odin-fluid-bottom-plume.png') as source:
+            frame = source.convert('RGB')
+        self.assertFalse(rendered_surface(frame, [0.08, 0.25, 0.85, 0.65]),
+                         'The old observation crop excludes the rendered fluid')
+        self.assertTrue(rendered_surface(frame, region))
+
+        # Remove only the canvas between the original HUD and footer. A real
+        # blank GPU surface must fail even with all the original controls intact.
+        blank = frame.copy()
+        blank.paste((0, 0, 0), (0, 109, frame.width, 594))
+        changed = ImageChops.difference(frame, blank)
+        self.assertIsNone(changed.crop((0, 0, frame.width, 109)).getbbox())
+        self.assertIsNone(changed.crop((0, 594, frame.width, frame.height)).getbbox())
+        self.assertGreater(max(ImageStat.Stat(blank).stddev), 10)
+        self.assertFalse(rendered_surface(blank, region),
+                         'Visible controls cannot substitute for a rendered GPU canvas')
+
 
 class ButtonOCRTests(unittest.TestCase):
     def test_windows_rust_cursor_label_and_coordinates(self):

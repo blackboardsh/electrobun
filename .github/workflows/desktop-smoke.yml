@@ -233,7 +233,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/desktop-smoke-results"
           python scripts/desktop-smoke/preflight.py "$RUNNER_TEMP/desktop-smoke-results" 2>&1 | tee "$RUNNER_TEMP/desktop-smoke-results/preflight.log"
-          node scripts/desktop-smoke/run.mjs --version "$RELEASE_VERSION" --platform "$SMOKE_PLATFORM" --output "$RUNNER_TEMP/desktop-smoke-results" --scenarios "$SMOKE_SCENARIOS"
+          test "$SMOKE_SCENARIOS" = "odin-fluid-wgpu"
+          test "$RELEASE_VERSION" = "2.0.8-beta.17"
+          for round in $(seq 1 5); do
+            echo "Odin fluid observation round $round/5"
+            node scripts/desktop-smoke/run.mjs --version "$RELEASE_VERSION" --platform "$SMOKE_PLATFORM" --output "$RUNNER_TEMP/desktop-smoke-results/round-$round" --scenarios "$SMOKE_SCENARIOS"
+          done
       - name: Enable native UI timing diagnostics
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.native_ui_diagnostics
         shell: pwsh

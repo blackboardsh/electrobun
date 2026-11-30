@@ -10,7 +10,8 @@ export const templateScenarios = [
     { click: 'Toggle', expectText: 'Julia', expectChange: true },
     { clickAgain: true, expectText: 'Mandelbrot', expectChange: true },
   ] },
-  { id: 'odin-fluid-wgpu', title: 'Neon Fluid Lab', gpuRegion: [0.08, 0.25, 0.85, 0.65], readyText: 'Odin solver online', actions: [
+  // Include the lower canvas where the fluid is seeded, stopping above the toolbar.
+  { id: 'odin-fluid-wgpu', title: 'Neon Fluid Lab', gpuRegion: [0.08, 0.25, 0.85, 0.85], readyText: 'Odin solver online', actions: [
     { click: 'Pause', expectText: 'Resume', expectChange: true },
     { click: 'Resume', expectText: 'Pause', expectChange: true },
   ] },
