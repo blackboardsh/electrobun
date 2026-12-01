@@ -3,7 +3,7 @@ title: "Migrate to Electrobun 2.x"
 description: "Upgrade the npm dependency, run your scripts, and fix what the validator reports."
 ---
 
-Electrobun 2.x moves build orchestration to Hutch. Electrobun 2.0.7 uses Bun
+Electrobun 2.x moves build orchestration to Hutch. Electrobun 2.0.8 uses Bun
 as the default JavaScript main process; 2.0.2 defaulted to Cottontail.
 Application code and RPC schemas usually need
 little or no change, and the npm package remains the front door. There is one
@@ -231,10 +231,10 @@ reproducible builds independent of the npm dependency — create
 `hutch.config.ts`:
 
 ```ts docs=syntax
-// @hutch cli=0.30.0 cottontail=0.7.3
+// @hutch cli=0.31.0 cottontail=0.7.3
 export default {
   electrobun: {
-    version: "2.0.7",
+    version: "2.0.8",
   },
 };
 ```
