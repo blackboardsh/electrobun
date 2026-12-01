@@ -118,7 +118,7 @@ quit
     print(json.dumps(result), flush=True)
     log = (attempt_dir / 'gdb.log').read_text(errors='replace')
     print('\n'.join(log.splitlines()[-45:]), flush=True)
-    if result.get('signals') and result.get('exit_code') != 0:
+    if result.get('signals') and result.get('exited') and result.get('exit_code') != 0:
         print('FATAL_SIGNAL_REPRODUCED: retained native stack, mappings, and core.', flush=True)
         raise SystemExit(1)
     if result.get('exit_code') != 0 or not result.get('exited'):
