@@ -1,0 +1,53 @@
+name: Apple API-key notarization (#287)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - verify/issue-287-api-key-notarization
+    paths:
+      - .github/workflows/apple-api-key-notarization.yml
+      - package/scripts/test-apple-api-key-notarization.mjs
+      - package/scripts/test-apple-api-key-notarization.test.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-api-key-notarization-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  notarize:
+    name: Published 2.0.8 with App Store Connect API key
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      HUTCH_NO_UPDATE_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Check credential isolation and redaction
+        run: node --test package/scripts/test-apple-api-key-notarization.test.mjs
+      - name: Sign, notarize and verify the app and DMG
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          ELECTROBUN_DEVELOPER_ID: ${{ secrets.ELECTROBUN_DEVELOPER_ID }}
+          ELECTROBUN_APPLEAPIISSUER: ${{ secrets.ELECTROBUN_APPLEAPIISSUER }}
+          ELECTROBUN_APPLEAPIKEY: ${{ secrets.ELECTROBUN_APPLEAPIKEY }}
+          # Raw PEM contents of the downloaded App Store Connect .p8 file.
+          ELECTROBUN_APPLEAPIKEY_P8: ${{ secrets.ELECTROBUN_APPLEAPIKEY_P8 }}
+        run: node package/scripts/test-apple-api-key-notarization.mjs
+      - name: Retain notarization evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: apple-api-key-notarization-2.0.8
+          retention-days: 14
+          path: ${{ runner.temp }}/electrobun-api-key-notarization/evidence/
+          if-no-files-found: error
