@@ -1,0 +1,59 @@
+name: Namespace runner compatibility
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/namespace-runners]
+    paths: [.github/workflows/namespace-runners.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { profile: linux-x64, os: linux, arch: x64 }
+          - { profile: linux-arm, os: linux, arch: arm64 }
+          - { profile: macos-arm, os: darwin, arch: arm64 }
+          # Profile names are arbitrary: Server 2022 is an x64 host.
+          - { profile: win-arm, os: win32, arch: x64 }
+    runs-on: namespace-profile-${{ matrix.profile }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Verify native platform
+        env:
+          EXPECTED_OS: ${{ matrix.os }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: node -e "const os = require('node:os'); console.log({platform:process.platform, arch:process.arch, release:os.release(), cpus:os.cpus().length, memory:os.totalmem()}); if(process.platform !== process.env.EXPECTED_OS || process.arch !== process.env.EXPECTED_ARCH) throw new Error('Unexpected runner platform');"
+      - name: Inspect Linux image
+        if: runner.os == 'Linux'
+        run: |
+          cat /etc/os-release
+          uname -m
+          df -h /
+          command -v sudo git bash cmake python3
+      - name: Inspect macOS image and display
+        if: runner.os == 'macOS'
+        run: |
+          sw_vers
+          uname -m
+          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
+          xcode-select -p
+          xcodebuild -version
+          xcrun --show-sdk-path
+          df -h /
+          /usr/sbin/screencapture -x "$RUNNER_TEMP/namespace-display.png"
+      - name: Inspect Windows image and desktop session
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, OSArchitecture, Version
+          Get-Process -Id $PID | Select-Object ProcessName, SessionId
+          Get-PSDrive C
+          Get-Command git, bash, python, cmake
