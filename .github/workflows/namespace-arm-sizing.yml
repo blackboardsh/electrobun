@@ -35,8 +35,14 @@ jobs:
           test "$(zig version)" = 0.17.0
           mkdir -p package/vendors
           ln -s "$(dirname "$(command -v zig)")" package/vendors/zig
-      - name: Run unchanged launcher test with a cold compiler cache
-        working-directory: package
+      - name: Measure cold launcher compilation independently of the test harness
+        working-directory: package/src/launcher
         env:
           ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/namespace-sizing-cold-zig
-        run: /usr/bin/time -v node scripts/test-linux-launcher-arguments.mjs
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/namespace-sizing-cold-local
+        run: /usr/bin/time -v timeout 600 ../../vendors/zig/zig build -Doptimize=ReleaseFast --prefix "$RUNNER_TEMP/namespace-launcher"
+      - name: Run original launcher behavior assertions
+        working-directory: package
+        env:
+          ELECTROBUN_TEST_LAUNCHER: ${{ runner.temp }}/namespace-launcher/bin/launcher
+        run: timeout 180 node --test src/launcher/arguments.integration.test.mjs
