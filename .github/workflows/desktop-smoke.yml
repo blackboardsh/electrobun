@@ -70,7 +70,9 @@ jobs:
         # ARM desktop validation also uses macOS 15: the hosted macOS 26 image
         # repeatedly fails the Python/Tk real-click preflight before any app starts.
         include: ${{ fromJSON(inputs.macos_intel_only && '[{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-15","platform":"macos-arm64","python":"arm64"}]' || inputs.windows_x64_only && '[{"runner":"windows-2025","platform":"windows-x64","python":"x64"}]' || inputs.windows_only && '[{"runner":"windows-2025","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]' || inputs.linux_arm_only && '[{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"}]' || '[{"runner":"macos-15","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"},{"runner":"windows-2025","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]') }}
-    runs-on: ${{ matrix.runner }}
+    # Keep logical matrix targets stable for test selection and artifact names.
+    # Namespace supplies matching platforms; other targets retain GitHub runners.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner == 'windows-2025' && 'namespace-profile-win-arm' || matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6

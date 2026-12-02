@@ -8,7 +8,7 @@ on:
 
 jobs:
   check-and-build:
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-linux-x64
     steps:
       - uses: actions/checkout@v6
 

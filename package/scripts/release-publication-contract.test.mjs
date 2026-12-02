@@ -885,3 +885,87 @@ test("published desktop smoke rejects ARM selection combined with focused Bunny 
 		assert.throws(() => runInNewContext(script, { process: { env: { ...env, MACOS_ARM_ONLY: "true" } } }), /Bunny diagnostics require one focused runner/);
 	}
 });
+
+function evaluateWorkflowExpression(value, context) {
+	const expression = value.match(/^\$\{\{\s*(.*?)\s*\}\}$/)?.[1];
+	return expression === undefined ? value : runInNewContext(expression, {
+		startsWith: (value, prefix) => value.startsWith(prefix),
+		fromJSON: JSON.parse,
+		...context,
+	});
+}
+
+const namespaceRoutes = {
+	"ubuntu-24.04": "namespace-profile-linux-x64",
+	"ubuntu-24.04-arm": "namespace-profile-linux-arm",
+	"macos-26": "namespace-profile-macos-arm",
+	// This is the configured profile name, not the architecture of its Windows image.
+	"windows-2025": "namespace-profile-win-arm",
+};
+
+for (const filename of [
+	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml",
+	"source-desktop-smoke.yml", "template-acceptance.yml", "runtime-smoke.yml",
+	"macos-display-helper.yml", "native-installer-lifecycle.yml",
+	"launcher-stdio.yml", "windows-native-harness.yml",
+]) {
+	const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8");
+	test(`${filename} routes matrix targets without substituting unsupported native platforms`, () => {
+		let checked = 0;
+		for (const [, name] of source.matchAll(/^  ([\w-]+):\s*$/gm)) {
+			const header = job(source, name).split(/^    steps:/m)[0];
+			const routing = header.match(/^    runs-on: (.+)$/m)?.[1];
+			if (!routing || !header.includes("      matrix:")) continue;
+			const alternatives = [...header.matchAll(/'(\[\{[^']+\}\])'/g)]
+				.flatMap(([, json]) => JSON.parse(json));
+			const staticRows = [...header.matchAll(/^          - (?:\{ )?(runner|os): ([\w.-]+)/gm)]
+				.map(([, field, value]) => ({ [field]: value }));
+			const rows = [...alternatives, ...staticRows];
+			assert.ok(rows.length > 0, `${name} must have auditable matrix targets`);
+			for (const matrix of rows) {
+				const logicalRunner = matrix.runner ?? matrix.os;
+				assert.ok(logicalRunner, `${name} matrix row has no platform identity`);
+				assert.equal(evaluateWorkflowExpression(routing, { matrix }),
+					namespaceRoutes[logicalRunner] ?? logicalRunner,
+					`${name}: ${logicalRunner} must preserve native architecture and requested macOS version`);
+				checked++;
+			}
+		}
+		assert.ok(checked > 0, "the workflow's actual matrix rows must be checked");
+	});
+}
+
+test("Namespace VM routing preserves Linux navigation stress and Windows updater settings", () => {
+	const vmJob = job(windowDiagnosticWorkflow, "test");
+	const matrixExpression = vmJob.match(/^        include: (.+)$/m)[1];
+	const rows = evaluateWorkflowExpression(matrixExpression, { inputs: {} });
+	assert.equal(rows.length, 6, "full release validation must retain all six native targets");
+	const env = (name, matrix, signing = "0") => evaluateWorkflowExpression(
+		vmJob.match(new RegExp(`^      ${name}: (.+)$`, "m"))[1],
+		{ matrix, vars: { ELECTROBUN_WINDOWS_SIGNING_TESTS: signing } },
+	);
+	for (const matrix of rows) {
+		const linux = matrix.runner.startsWith("ubuntu-");
+		const windows = matrix.runner.startsWith("windows-");
+		assert.equal(env("ELECTROBUN_NAVIGATION_STRESS_ROUNDS", matrix), linux ? "30" : "1");
+		assert.equal(env("ELECTROBUN_TRACE_CEF_NAVIGATION", matrix), linux ? "1" : "0");
+		assert.equal(env("ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS", matrix), windows ? "900000" : "300000");
+		assert.equal(env("ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING", matrix), "0");
+		assert.equal(env("ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING", matrix, "1"), windows ? "1" : "0");
+	}
+});
+
+test("GitHub image cleanup never deletes toolchains or caches from Namespace runners", () => {
+	for (const filename of ["release.yml", "test-vm.yml", "source-desktop-smoke.yml"]) {
+		const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8");
+		for (const [os, platform] of [["Linux", "linux"], ["macOS", "darwin"]]) {
+			const cleanup = namedStep(source, `Free disk space (${os})`);
+			const condition = cleanup.match(/^        if: (.+)$/m)[1];
+			for (const environment of ["github-hosted", "self-hosted"]) {
+				assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, {
+					runner: { os, environment }, matrix: { platform },
+				}), environment === "github-hosted", `${filename}: ${os} cleanup on ${environment}`);
+			}
+		}
+	}
+});

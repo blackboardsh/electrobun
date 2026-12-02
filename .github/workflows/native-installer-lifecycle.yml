@@ -38,7 +38,9 @@ jobs:
             platform: windows
             arch: arm64
             target: aarch64-windows-gnu
-    runs-on: ${{ matrix.runner }}
+    # Keep logical matrix targets stable for test selection and artifact names.
+    # Namespace supplies matching platforms; other targets retain GitHub runners.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner == 'windows-2025' && 'namespace-profile-win-arm' || matrix.runner }}
     timeout-minutes: 20
     defaults:
       run:

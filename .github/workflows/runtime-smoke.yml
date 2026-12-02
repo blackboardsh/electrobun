@@ -20,7 +20,9 @@ jobs:
             arch: x64
           - runner: windows-11-arm
             arch: arm64
-    runs-on: ${{ matrix.runner }}
+    # Keep logical matrix targets stable for test selection and artifact names.
+    # Namespace supplies matching platforms; other targets retain GitHub runners.
+    runs-on: ${{ matrix.runner == 'windows-2025' && 'namespace-profile-win-arm' || matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6

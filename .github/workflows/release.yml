@@ -32,7 +32,9 @@ jobs:
           - { runner: macos-26, platform: macos-arm64 }
           - { runner: ubuntu-24.04, platform: linux-x64 }
           - { runner: windows-2025, platform: windows-x64 }
-    runs-on: ${{ matrix.runner }}
+    # Matrix labels describe the target; profiles select its execution host.
+    # Windows x64 uses Server 2022 on Namespace; native ARM64 stays on GitHub.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm' || matrix.runner == 'windows-2025' && 'namespace-profile-win-arm' || matrix.runner }}
     timeout-minutes: 20
     env:
       HUTCH_NO_UPDATE_CHECK: '1'
@@ -125,7 +127,9 @@ jobs:
             platform_name: win
             artifact_platform: win
 
-    runs-on: ${{ matrix.os }}
+    # Matrix labels describe the target; profiles select its execution host.
+    # Windows x64 uses Server 2022 on Namespace; native ARM64 stays on GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os == 'windows-2025' && 'namespace-profile-win-arm' || matrix.os }}
 
     env:
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
@@ -234,7 +238,7 @@ jobs:
           arch: ${{ matrix.arch }}
 
       - name: Free disk space (Linux)
-        if: matrix.platform == 'linux'
+        if: matrix.platform == 'linux' && runner.environment == 'github-hosted'
         run: |
           echo "Disk space before cleanup:"
           df -h /
@@ -247,7 +251,7 @@ jobs:
           df -h /
 
       - name: Free disk space (macOS)
-        if: matrix.platform == 'darwin'
+        if: matrix.platform == 'darwin' && runner.environment == 'github-hosted'
         shell: bash
         run: |
           echo "Disk space before cleanup:"
@@ -642,7 +646,7 @@ jobs:
 
   release:
     needs: [managed-services, build, test-vm, ui-core, warren]
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-x64
     permissions:
       contents: write
 
@@ -902,7 +906,7 @@ jobs:
 
   npm-publish:
     needs: [release]
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-x64
     permissions:
       contents: read
 
@@ -994,7 +998,9 @@ jobs:
           - os: windows-11-arm
             platform: windows-arm64
 
-    runs-on: ${{ matrix.os }}
+    # Matrix labels describe the target; profiles select its execution host.
+    # Windows x64 uses Server 2022 on Namespace; native ARM64 stays on GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os == 'windows-2025' && 'namespace-profile-win-arm' || matrix.os }}
 
     steps:
       - uses: actions/checkout@v6
@@ -1026,7 +1032,7 @@ jobs:
 
   publish-templates:
     needs: [npm-acceptance]
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-x64
 
     steps:
       - uses: actions/checkout@v6
@@ -1137,7 +1143,9 @@ jobs:
             platform: windows-x64
           - os: windows-11-arm
             platform: windows-arm64
-    runs-on: ${{ matrix.os }}
+    # Matrix labels describe the target; profiles select its execution host.
+    # Windows x64 uses Server 2022 on Namespace; native ARM64 stays on GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os == 'windows-2025' && 'namespace-profile-win-arm' || matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
