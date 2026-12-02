@@ -37,8 +37,8 @@ jobs:
           - os: windows-11-arm
             platform: windows-arm64
     # Keep logical matrix targets stable for test selection and artifact names.
-    # Namespace supplies matching platforms; other targets retain GitHub runners.
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os == 'windows-2025' && 'namespace-profile-win-arm' || matrix.os }}
+    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:

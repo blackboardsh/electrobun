@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
@@ -898,10 +898,23 @@ function evaluateWorkflowExpression(value, context) {
 const namespaceRoutes = {
 	"ubuntu-24.04": "namespace-profile-linux-x64",
 	"ubuntu-24.04-arm": "namespace-profile-linux-arm",
-	"macos-26": "namespace-profile-macos-arm",
-	// This is the configured profile name, not the architecture of its Windows image.
-	"windows-2025": "namespace-profile-win-arm",
 };
+
+function workflowRunnerCases(source) {
+	return [...source.matchAll(/^  ([\w-]+):\s*$/gm)].flatMap(([, name]) => {
+		const header = job(source, name).split(/^    steps:/m)[0];
+		const routing = header.match(/^    runs-on: (.+)$/m)?.[1];
+		if (!routing) return [];
+		if (!header.includes("      matrix:")) return [{ name, routing, matrix: null }];
+		const alternatives = [...header.matchAll(/'(\[\{[^']+\}\])'/g)]
+			.flatMap(([, json]) => JSON.parse(json));
+		const staticRows = [...header.matchAll(/^          - (?:\{ )?(runner|os): ([\w.-]+)/gm)]
+			.map(([, field, value]) => ({ [field]: value }));
+		const rows = [...alternatives, ...staticRows];
+		assert.ok(rows.length > 0, `${name} must have auditable matrix targets`);
+		return rows.map(matrix => ({ name, routing, matrix }));
+	});
+}
 
 for (const filename of [
 	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml",
@@ -911,29 +924,48 @@ for (const filename of [
 ]) {
 	const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8");
 	test(`${filename} routes matrix targets without substituting unsupported native platforms`, () => {
-		let checked = 0;
-		for (const [, name] of source.matchAll(/^  ([\w-]+):\s*$/gm)) {
-			const header = job(source, name).split(/^    steps:/m)[0];
-			const routing = header.match(/^    runs-on: (.+)$/m)?.[1];
-			if (!routing || !header.includes("      matrix:")) continue;
-			const alternatives = [...header.matchAll(/'(\[\{[^']+\}\])'/g)]
-				.flatMap(([, json]) => JSON.parse(json));
-			const staticRows = [...header.matchAll(/^          - (?:\{ )?(runner|os): ([\w.-]+)/gm)]
-				.map(([, field, value]) => ({ [field]: value }));
-			const rows = [...alternatives, ...staticRows];
-			assert.ok(rows.length > 0, `${name} must have auditable matrix targets`);
-			for (const matrix of rows) {
-				const logicalRunner = matrix.runner ?? matrix.os;
-				assert.ok(logicalRunner, `${name} matrix row has no platform identity`);
-				assert.equal(evaluateWorkflowExpression(routing, { matrix }),
-					namespaceRoutes[logicalRunner] ?? logicalRunner,
-					`${name}: ${logicalRunner} must preserve native architecture and requested macOS version`);
-				checked++;
-			}
+		const cases = workflowRunnerCases(source).filter(({ matrix }) => matrix);
+		assert.ok(cases.length > 0, "the workflow's actual matrix rows must be checked");
+		for (const { name, routing, matrix } of cases) {
+			const logicalRunner = matrix.runner ?? matrix.os;
+			assert.ok(logicalRunner, `${name} matrix row has no platform identity`);
+			assert.equal(evaluateWorkflowExpression(routing, { matrix }),
+				namespaceRoutes[logicalRunner] ?? logicalRunner,
+				`${name}: ${logicalRunner} must preserve native architecture and requested macOS version`);
 		}
-		assert.ok(checked > 0, "the workflow's actual matrix rows must be checked");
 	});
 }
+
+test("each native OS/architecture uses one provider across all workflows", () => {
+	const directory = new URL("../../.github/workflows/", import.meta.url);
+	const providers = new Map();
+	for (const filename of readdirSync(directory).filter(name => /\.ya?ml$/.test(name))) {
+		const source = readFileSync(new URL(filename, directory), "utf8");
+		for (const { name, routing, matrix } of workflowRunnerCases(source)) {
+			const selected = evaluateWorkflowExpression(routing, { matrix });
+			const logical = matrix?.runner ?? matrix?.os ?? selected;
+			let target;
+			if (logical.startsWith("ubuntu-") || logical.startsWith("namespace-profile-linux-")) {
+				target = /arm/.test(logical) ? "linux-arm64" : "linux-x64";
+			} else if (logical.startsWith("macos-")) {
+				target = logical.endsWith("-intel") ? "macos-x64" : "macos-arm64";
+			} else if (logical.startsWith("windows-")) {
+				target = logical.endsWith("-arm") ? "windows-arm64" : "windows-x64";
+			}
+			assert.ok(target, `${filename}/${name}: unaudited target ${logical}`);
+			const provider = selected.startsWith("namespace-") || selected.startsWith("nscloud-")
+				? "namespace" : "github";
+			const expected = target.startsWith("linux-") ? "namespace" : "github";
+			assert.equal(provider, expected, `${filename}/${name}: ${target} provider must be consistent`);
+			if (!providers.has(target)) providers.set(target, new Set());
+			providers.get(target).add(provider);
+		}
+	}
+	assert.equal(providers.size, 6, "all six native OS/architecture targets must be audited");
+	for (const [target, selected] of providers) {
+		assert.equal(selected.size, 1, `${target} must not mix providers across workflows`);
+	}
+});
 
 test("Namespace VM routing preserves Linux navigation stress and Windows updater settings", () => {
 	const vmJob = job(windowDiagnosticWorkflow, "test");
