@@ -1,0 +1,42 @@
+name: Namespace ARM sizing diagnostic
+
+on:
+  push:
+    branches: [codex/namespace-arm-sizing]
+    paths: [.github/workflows/namespace-arm-sizing.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: namespace-profile-linux-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 42e237d9c1aed16dce6068e4fad55013f3ae592a
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Verify resized native runner
+        run: |
+          node -e "const os=require('node:os'); console.log({platform:process.platform, arch:process.arch, cpus:os.cpus().length, memory:os.totalmem()}); if(process.platform !== 'linux' || process.arch !== 'arm64' || os.cpus().length < 8 || os.totalmem() < 15 * 1024 ** 3) throw new Error('Expected native ARM64 with at least 8 CPUs and 15 GiB usable memory');"
+          uname -m
+          free -h
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Expose pinned compiler at the existing test path
+        run: |
+          test "$(zig version)" = 0.17.0
+          mkdir -p package/vendors
+          ln -s "$(dirname "$(command -v zig)")" package/vendors/zig
+      - name: Run unchanged launcher test with a cold compiler cache
+        working-directory: package
+        env:
+          ZIG_GLOBAL_CACHE_DIR: ${{ runner.temp }}/namespace-sizing-cold-zig
+        run: /usr/bin/time -v node scripts/test-linux-launcher-arguments.mjs
