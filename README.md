@@ -156,7 +156,7 @@ connected Mac, Windows, and Linux machines. Dash itself is built with Electrobun
 ## Star History
 
 <p align="center">
-  <img src="./.github/assets/star-history-v1.jpg" alt="Electrobun star history four weeks after the v1 launch">
+  <img src="https://raw.githubusercontent.com/blackboardsh/electrobun/main/.github/assets/star-history-v1.jpg" alt="Electrobun star history four weeks after the v1 launch">
   <br>
   <em>star history 4 weeks after v1 launch</em>
 </p>
@@ -166,7 +166,7 @@ Electrobun is one piece of a vision I'm building. I'm optimizing for focus and e
 
 Ways to get involved:
 
-- Read the [Contribution guidelines](./CONTRIBUTING.md)
+- Read the [Contribution guidelines](https://github.com/blackboardsh/electrobun/blob/main/CONTRIBUTING.md)
 - Follow us on X for updates <a href="https://twitter.com/GetElectrobun">@GetElectrobun</a> and <a href="https://twitter.com/YoavCodes">@YoavCodes</a> or on bluesky <a href="https://bsky.app/profile/yoav.codes">@yoav.codes</a>
 - Join the conversation on <a href="https://discord.gg/ueKE4tjaCE">Discord</a>
 - Create and participate in Github issues and discussions
@@ -208,7 +208,7 @@ On Ubuntu/Debian based distros: `sudo apt install build-essential cmake pkg-conf
 
 Linux applications also require the corresponding GTK 3, WebKitGTK 4.1,
 Ayatana AppIndicator, and librsvg runtime packages on end-user systems. See the
-[cross-platform development guide](./docs/src/content/docs/electrobun/guides/cross-platform-development.mdx#linux)
+[cross-platform development guide](https://docs.electrobun.dev/electrobun/guides/cross-platform-development/#linux-runtime-packages)
 for distro-specific install commands. The launcher reports the exact missing
 shared library when these dependencies are unavailable.
 Wayland screen-region capture additionally requires a working desktop portal,

@@ -735,6 +735,9 @@ jobs:
         with:
           node-version: '24.22.1'
 
+      - name: Prepare canonical npm README
+        run: node npm/scripts/sync-bootstrap-readme.mjs
+
       - name: Preflight npm channel monotonicity
         env:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -982,6 +985,9 @@ jobs:
           EXPLICIT_PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
         run: node package/scripts/verify-release-version.mjs
 
+      - name: Prepare canonical npm README
+        run: node npm/scripts/sync-bootstrap-readme.mjs
+
       - name: Test and inspect npm bootstrap
         working-directory: npm/electrobun
         run: |
@@ -1124,6 +1130,9 @@ jobs:
         uses: ./.github/actions/install-hutch
         with:
           channel: ${{ steps.release-type.outputs.prerelease == 'true' && 'canary' || 'production' }}
+
+      - name: Prepare canonical npm README
+        run: node npm/scripts/sync-bootstrap-readme.mjs
 
       - name: Recheck npm channel before mutable publication
         shell: bash

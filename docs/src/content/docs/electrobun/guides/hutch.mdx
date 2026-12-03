@@ -306,6 +306,11 @@ toolchain, selection, project registration, lease, temporary object, and the
 Neither command touches project files or package-manager caches owned outside
 the Hutch home by npm, Bun, pnpm, Yarn, Cargo, or Go.
 
+For the npm bootstrap, `DASH_RELEASE_OFFLINE=1` prevents downloading a missing
+Hutch archive; a previously verified cached copy can still run. This flag does
+not put Hutch's built-in dependency resolver or an external package manager
+into offline mode.
+
 Offline use is limited to exact releases and managed toolchains that are already
 installed, including an exact release named by a local selection. A missing
 release or toolchain requires a fresh network lookup and download. Builds can

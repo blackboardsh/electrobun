@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { syncBootstrapReadme } from "../../scripts/sync-bootstrap-readme.mjs";
+import { systemTarBinary } from "../../../package/scripts/windows-tar.mjs";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryRoot = join(packageRoot, "..", "..");
@@ -67,8 +70,17 @@ test("shares the product release version and remains dependency-free", () => {
 	}
 });
 
-test("packs only the allowlisted bootstrap files and stays tiny", () => {
-	const packArguments = ["pack", "--dry-run", "--json", "--ignore-scripts"];
+test("packs the current canonical README with only the allowlisted bootstrap files and stays tiny", (t) => {
+	const temporary = mkdtempSync(join(tmpdir(), "electrobun-npm-readme-"));
+	t.after(() => rmSync(temporary, { recursive: true, force: true }));
+	const stagedPackage = join(temporary, "npm/electrobun");
+	mkdirSync(dirname(stagedPackage), { recursive: true });
+	cpSync(packageRoot, stagedPackage, { recursive: true });
+	const canonicalReadme = readFileSync(join(repositoryRoot, "README.md"), "utf8");
+	writeFileSync(join(temporary, "README.md"), canonicalReadme);
+	writeFileSync(join(stagedPackage, "README.md"), "Outdated npm bootstrap README\n");
+	syncBootstrapReadme(temporary);
+	const packArguments = ["pack", "--json", "--ignore-scripts"];
 	const command =
 		process.platform === "win32" ? process.env.ComSpec || "cmd.exe" : "npm";
 	const arguments_ =
@@ -76,13 +88,21 @@ test("packs only the allowlisted bootstrap files and stays tiny", () => {
 			? ["/d", "/s", "/c", ["npm.cmd", ...packArguments].join(" ")]
 			: packArguments;
 	const result = spawnSync(command, arguments_, {
-		cwd: packageRoot,
+		cwd: stagedPackage,
 		encoding: "utf8",
+		env: { ...process.env, npm_config_pack_destination: temporary },
+		timeout: 30_000,
 	});
 
 	if (result.error) throw result.error;
 	assert.equal(result.status, 0, result.stderr);
 	const [report] = JSON.parse(result.stdout);
+	const readme = spawnSync(systemTarBinary(), [
+		"-xOzf", join(temporary, report.filename), "package/README.md",
+	], { encoding: "utf8", timeout: 30_000 });
+	assert.ifError(readme.error);
+	assert.equal(readme.status, 0, readme.stderr);
+	assert.equal(readme.stdout, canonicalReadme, "the published tarball must contain the release's canonical README");
 	assert.deepEqual(
 		report.files.map(({ path }) => path).sort(),
 		[
@@ -171,6 +191,17 @@ test("publishes from the unified product release lane before templates", () => {
 		/^        run: node package\/scripts\/verify-release-version\.mjs$/m,
 	);
 	assert.match(productWorkflow, /working-directory: npm\/electrobun/g);
+	for (const [job, beforeStep] of [
+		["release", "Preflight npm channel monotonicity"],
+		["npm-publish", "Test and inspect npm bootstrap"],
+		["publish-templates", "Recheck npm channel before mutable publication"],
+	]) {
+		const section = productWorkflow.split(`\n  ${job}:\n`)[1]?.split(/\n  [\w-]+:\n/)[0];
+		assert.ok(section, `missing ${job} job`);
+		const prepare = section.indexOf("run: node npm/scripts/sync-bootstrap-readme.mjs");
+		assert.ok(prepare >= 0 && prepare < section.indexOf(`- name: ${beforeStep}`),
+			`${job} must prepare the same README before packing or comparing npm integrity`);
+	}
 	assert.match(
 		productWorkflow,
 		/npm publish --access public --tag "\$\{\{ steps\.release-type\.outputs\.dist-tag \}\}"/,
