@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/namespace-windows-focused-probe.yml
       - scripts/namespace-windows-focused-probe/**
+      - kitchen/src/tests/namespace-appdata-cors-probe.ts
   workflow_dispatch:
 
 permissions:
@@ -20,9 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: namespace-profile-win-x64, variant: namespace-baseline, bridge: '1' }
-          - { runner: namespace-profile-win-x64, variant: namespace-web-security, bridge: '1' }
-          - { runner: windows-2025, variant: github-baseline, bridge: '0' }
+          - { runner: namespace-profile-win-x64, variant: namespace-runtime-update, bridge: '1' }
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.bridge }}
       ELECTROBUN_FOCUSED_VARIANT: ${{ matrix.variant }}
@@ -75,6 +74,11 @@ jobs:
           "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - name: Install current official Evergreen WebView2 before entering the desktop session
+        if: matrix.variant == 'namespace-runtime-update'
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./.probe-harness/scripts/namespace-windows-focused-probe/install-webview2-runtime.ps1
       - name: Run unchanged focused assertions and candidate regression suites
         timeout-minutes: 95
         working-directory: package

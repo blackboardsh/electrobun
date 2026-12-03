@@ -17,10 +17,16 @@ const output = process.env.ELECTROBUN_FOCUSED_OUTPUT;
 assert.ok(output);
 mkdirSync(output, { recursive: true });
 const variant = process.env.ELECTROBUN_FOCUSED_VARIANT;
-assert.ok(['namespace-baseline', 'namespace-web-security', 'github-baseline'].includes(variant));
-const candidate = variant === 'namespace-web-security';
+assert.ok(['namespace-baseline', 'namespace-web-security', 'github-baseline', 'namespace-runtime-update'].includes(variant));
+const removeBrowserFlag = variant === 'namespace-web-security';
+const candidate = removeBrowserFlag || variant === 'namespace-runtime-update';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const report = { variant, startedAt: new Date().toISOString(), sourceRevision: 'cd50881f9e9d31760ccdce9a44c99ebff85c14e9', stages: [], runtimeProcesses: [] };
+if (variant === 'namespace-runtime-update') {
+  report.runtimeInstall = JSON.parse(readFileSync(join(output, 'runtime-install.json'), 'utf8'));
+  assert.match(report.runtimeInstall.expectedVersion, /^\d+\.\d+\.\d+\.\d+$/);
+  assert.equal(report.runtimeInstall.installedVersion, report.runtimeInstall.expectedVersion);
+}
 const save = () => writeFileSync(join(output, 'report.json'), JSON.stringify(report, null, 2));
 let sampling;
 let activeStage = 'initial';
@@ -119,7 +125,7 @@ assert.equal(originalTestIndex.split('  ...appDataProtocolTests,').length, 2);
 const originalArguments = 'options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost --disable-web-security");';
 assert.equal(originalWrapper.split(originalArguments).length, 2);
 assert.equal(hash(originalIdentity), hash(preciseIdentity.toString().replace('GetSystemTimePreciseAsFileTime', 'GetSystemTimeAsFileTime').replace('GetSystemTimePreciseAsFileTime', 'GetSystemTimeAsFileTime').replace(/    \/\/ The coarse system clock[^\n]*\n    \/\/[^\n]*\n/, '')), 'candidate must only change the selected clock and explanatory comment');
-if (candidate) writeFileSync(wrapperFile, originalWrapper.replace(originalArguments, originalArguments.replace(' --disable-web-security', '')));
+if (removeBrowserFlag) writeFileSync(wrapperFile, originalWrapper.replace(originalArguments, originalArguments.replace(' --disable-web-security', '')));
 if (candidate) writeFileSync(identityFile, preciseIdentity);
 writeFileSync(remoteFixtureFile, remoteFixture);
 writeFileSync(testIndexFile, originalTestIndex
@@ -132,6 +138,8 @@ report.inputs = {
   originalBridgeSha256: hash(readFileSync(join(root, 'scripts/namespace-windows/invoke-interactive.ps1'))),
   remoteFixtureSha256: hash(remoteFixture), originalTestIndexSha256: hash(originalTestIndex), selectedTestIndexSha256: hash(readFileSync(testIndexFile)),
   identityTestOptimization: 'Debug (same default as the original uninstaller launcher test target)',
+  removedDisableWebSecurityFlag: removeBrowserFlag,
+  updatedWebView2Runtime: variant === 'namespace-runtime-update',
 };
 const identityCache = join(output, 'identity-cache');
 const fixtureEnv = { AUTO_RUN: '', AUTO_RUN_CATEGORY: '', AUTO_RUN_WGPU: '', AUTO_RUN_TEST_NAME: 'Sandboxed iframe cannot call native bridges', HUTCH_ELECTROBUN_DEVKIT_ROOT: join(packageRoot, 'dist') };
@@ -191,6 +199,16 @@ try {
     }
   } else report.stages.push({ label: 'identity-tests', status: 'blocked', required: true, reason: 'Fresh Zig toolchain unavailable' });
   if (!report.runtimeProcesses.some(row => row.belongsToRoot && row.executablePath && row.productVersion && row.securityFlagsAvailable)) report.stages.push({ label: 'actual-webview2-runtime-evidence', required: true, status: 'failed' });
+  if (variant === 'namespace-runtime-update') {
+    for (const runtime of ['bun', 'cottontail']) {
+      const actual = report.runtimeProcesses.filter(row => row.stage === `full-native-${runtime}` && row.belongsToRoot && row.productVersion && row.securityFlagsAvailable);
+      const versions = [...new Set(actual.map(row => row.productVersion))];
+      const originalFlagObserved = actual.some(row => row.securityFlags['disable-web-security'] === true);
+      report.stages.push({ label: `updated-runtime-with-original-browser-flags-${runtime}`, required: true,
+        status: versions.length === 1 && versions[0] === report.runtimeInstall.expectedVersion && originalFlagObserved ? 'passed' : 'failed',
+        expectedVersion: report.runtimeInstall.expectedVersion, observedVersions: versions, originalFlagObserved });
+    }
+  }
 } catch (error) {
   report.stages.push({ label: 'probe-orchestration', required: true, status: 'failed', error: error.message });
 } finally {
