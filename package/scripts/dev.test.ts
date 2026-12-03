@@ -291,7 +291,7 @@ for (const [index, main] of ["bun", "cottontail"].entries()) {
 		`${main} must depend on both the fresh build and binary verification`);
 	assertArray(launch.args, ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${main}:cef`, "--timeout=1200"],
 		`${main} must launch its existing CEF variant with a bounded deadline`);
-	assert(launch.env?.AUTO_RUN_CATEGORY === "Babylon" && launch.env?.AUTO_RUN === "" && launch.env?.AUTO_RUN_TEST_NAME === "" && launch.env?.AUTO_RUN_WGPU === "",
+	assert(launch.env?.AUTO_RUN_CATEGORY === "Babylon" && launch.env?.AUTO_RUN === undefined && launch.env?.AUTO_RUN_TEST_NAME === undefined && launch.env?.AUTO_RUN_WGPU === undefined,
 		`${main} must run only the Babylon category and clear competing inherited selectors`);
 	assert(launch.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"),
 		`${main} must run against the newly built devkit`);
@@ -355,7 +355,7 @@ for (const arch of ["x64", "arm64"]) {
 			assertArray(launch.args, ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${variant}`, "--timeout=300"],
 				`${variant} must launch its real app with a bounded timeout`);
 			assert(launch.requires === audit.label, `${variant} must pass architecture verification before any launch`);
-			assert(launch.env?.AUTO_RUN === "" && launch.env?.AUTO_RUN_CATEGORY === "" && launch.env?.AUTO_RUN_WGPU === "",
+			assert(launch.env?.AUTO_RUN === undefined && launch.env?.AUTO_RUN_CATEGORY === undefined && launch.env?.AUTO_RUN_WGPU === undefined,
 				`${variant} must clear competing inherited selectors`);
 			assert(launch.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"), `${variant} must use the new native devkit`);
 		}
@@ -624,7 +624,8 @@ for (const [platform, arch, coverage] of [
 		assert(command.env?.ELECTROBUN_KITCHEN_COVERAGE === (focusedBun ? "architecture" : "full"),
 			`${target} only Bun architecture stages select the fail-closed subset`);
 		for (const selector of ["AUTO_RUN_TEST_NAME", "AUTO_RUN_CATEGORY", "AUTO_RUN_WGPU"]) {
-			assert(command.env?.[selector] === "", `${target} clears competing ${selector}`);
+			assert(Object.hasOwn(command.env ?? {}, selector) && command.env?.[selector] === undefined,
+				`${target} explicitly removes competing ${selector} instead of passing an empty named selection`);
 		}
 	}
 	assert(commands.some(command => command.args[0] === (coverage === "architecture" ? "test:unit-native" : "test:unit")), `${target} retains its required unit/native coverage`);

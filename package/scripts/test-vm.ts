@@ -166,12 +166,14 @@ export function createVmTestCommands({
 	// launch stages reuse both through the same override dev:matrix uses.
 	const kitchenEnv = { HUTCH_ELECTROBUN_DEVKIT_ROOT: join(packageDir, "dist") };
 	// A release or ordinary full run must not inherit an unrelated diagnostic
-	// selector. Only the explicit modes below may narrow the existing suite.
+	// selector. Native runtimes treat even an empty value as a named selection,
+	// so remove these keys from child environments rather than setting them blank.
+	// Only the explicit modes below may narrow the existing suite.
 	const fullKitchenSelection = {
 		AUTO_RUN: "1",
-		AUTO_RUN_TEST_NAME: "",
-		AUTO_RUN_CATEGORY: "",
-		AUTO_RUN_WGPU: "",
+		AUTO_RUN_TEST_NAME: undefined,
+		AUTO_RUN_CATEGORY: undefined,
+		AUTO_RUN_WGPU: undefined,
 		ELECTROBUN_KITCHEN_COVERAGE: "full",
 	};
 	const variants = macosIntelGraphicsOnly
@@ -237,9 +239,9 @@ export function createVmTestCommands({
 				env: {
 					...kitchenEnv,
 					...fullKitchenSelection,
-					AUTO_RUN: "",
-					AUTO_RUN_CATEGORY: "",
-					AUTO_RUN_WGPU: "",
+					AUTO_RUN: undefined,
+					AUTO_RUN_CATEGORY: undefined,
+					AUTO_RUN_WGPU: undefined,
 					AUTO_RUN_TEST_NAME: name,
 				},
 				requires: verifyLabel,
@@ -260,9 +262,9 @@ export function createVmTestCommands({
 					...(macosIntelGraphicsOnly ? {
 						// Run both Babylon tests using the real app and CEF. Clear
 						// inherited selectors so they cannot launch a second suite.
-						AUTO_RUN: "",
-						AUTO_RUN_TEST_NAME: "",
-						AUTO_RUN_WGPU: "",
+						AUTO_RUN: undefined,
+						AUTO_RUN_TEST_NAME: undefined,
+						AUTO_RUN_WGPU: undefined,
 						AUTO_RUN_CATEGORY: "Babylon",
 					} : architectureOnly && main === "bun" ? {
 						ELECTROBUN_KITCHEN_COVERAGE: "architecture",

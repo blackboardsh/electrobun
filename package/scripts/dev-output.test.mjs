@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { runCommandWithSignalForwarding } from "./dev.ts";
+import { runCommand, runCommandWithSignalForwarding } from "./dev.ts";
 
 function command(program) {
 	return {
@@ -69,4 +72,52 @@ test("a missing child executable remains a normal start failure with capture ena
 		assert.equal(error.cause.code, "ENOENT");
 		return true;
 	});
+});
+
+test("child and Kitchen grandchild omit inherited selectors while preserving explicit focused selections", { timeout: 20_000 }, async () => {
+	const directory = mkdtempSync(join(tmpdir(), "electrobun-command-environment-"));
+	const selectors = ["AUTO_RUN", "AUTO_RUN_TEST_NAME", "AUTO_RUN_CATEGORY", "AUTO_RUN_WGPU"];
+	const inherited = Object.fromEntries(selectors.map(key => [key, process.env[key]]));
+	const probe = join(directory, "probe.mjs");
+	const report = join(directory, "environment.json");
+	const matrixModule = new URL("../../kitchen/scripts/kitchen-matrix-plan.ts", import.meta.url).href;
+	writeFileSync(probe, `
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { kitchenVariantEnvironment } from ${JSON.stringify(matrixModule)};
+const keys = ${JSON.stringify([...selectors, "ELECTROBUN_KITCHEN_COVERAGE", "ELECTROBUN_ENV_EMPTY_CONTROL"])};
+const snapshot = () => Object.fromEntries(keys.map(key => [key, {
+  present: Object.hasOwn(process.env, key), value: process.env[key] ?? null,
+}]));
+if (process.argv[2] === "grandchild") {
+  writeFileSync(process.env.ELECTROBUN_ENV_REPORT, JSON.stringify(snapshot()));
+} else {
+  const expected = snapshot();
+  const child = spawnSync(process.execPath, [import.meta.filename, "grandchild"], {
+    env: kitchenVariantEnvironment(process.env, { mainProcess: "zig", renderer: "native" }), stdio: "inherit",
+  });
+  if (child.error) throw child.error;
+  if (child.status !== 0) process.exit(child.status ?? 1);
+  writeFileSync(process.env.ELECTROBUN_ENV_REPORT + ".child", JSON.stringify(expected));
+}
+`);
+	try {
+		for (const key of selectors) process.env[key] = "inherited-competing-selection";
+		for (const execute of [runCommand, runCommandWithSignalForwarding]) {
+			for (const selection of [{ AUTO_RUN: "1" }, { AUTO_RUN_TEST_NAME: "Exact native regression" }, { AUTO_RUN_CATEGORY: "Babylon" }]) {
+				const overrides = { ...Object.fromEntries(selectors.map(key => [key, undefined])), ...selection,
+					ELECTROBUN_KITCHEN_COVERAGE: "full", ELECTROBUN_ENV_EMPTY_CONTROL: "", ELECTROBUN_ENV_REPORT: report };
+				await execute({ label: "Selector inheritance regression", command: process.execPath, args: [probe], cwd: directory, env: overrides });
+				const expected = Object.fromEntries([...selectors, "ELECTROBUN_KITCHEN_COVERAGE", "ELECTROBUN_ENV_EMPTY_CONTROL"]
+					.map(key => [key, { present: overrides[key] !== undefined, value: overrides[key] ?? null }]));
+				assert.deepEqual(JSON.parse(readFileSync(report, "utf8")), expected, "the native app's environment must omit cleared selectors");
+				assert.deepEqual(JSON.parse(readFileSync(report + ".child", "utf8")), expected, "the Kitchen supervisor must receive the same selector semantics");
+			}
+		}
+	} finally {
+		for (const [key, value] of Object.entries(inherited)) {
+			if (value === undefined) delete process.env[key]; else process.env[key] = value;
+		}
+		rmSync(directory, { recursive: true, force: true });
+	}
 });
