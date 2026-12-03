@@ -215,7 +215,7 @@ test("publishes from the unified product release lane before templates", () => {
 		"macos-26",
 		"ubuntu-24.04",
 		"ubuntu-24.04-arm",
-		"windows-2025",
+		"windows-2022",
 	]) {
 		assert.match(productWorkflow, new RegExp(`- os: ${runner}`));
 	}
