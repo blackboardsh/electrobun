@@ -16,6 +16,7 @@ $verificationDirectory = Join-Path $OutputDirectory ('electrobun-bridge-verifica
 New-Item -ItemType Directory -Path $verificationDirectory -Force | Out-Null
 $verificationDirectory = (Resolve-Path -LiteralPath $verificationDirectory).Path
 $checks = [Collections.Generic.List[object]]::new()
+$scheduling = @()
 
 function Assert-BridgeCheck([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
@@ -162,6 +163,51 @@ function Get-RecordedChild([object]$Receipt) {
     }
 }
 
+Invoke-Check 'normal-process-priority' {
+    $directory = New-CaseDirectory 'normal-process-priority'
+    $body = @'
+param([switch]$Child)
+$ErrorActionPreference = 'Stop'
+$self = Get-Process -Id $PID
+$role = if ($Child) { 'ordinary-child' } else { 'command' }
+$receipt = @{
+    role = $role
+    processId = $PID
+    priorityClass = $self.PriorityClass.ToString()
+    basePriority = $self.BasePriority
+    processorAffinity = ('0x{0:x}' -f $self.ProcessorAffinity.ToInt64())
+    logicalProcessorCount = [Environment]::ProcessorCount
+}
+$path = Join-Path (Get-Location).Path ($role + '-priority.json')
+[IO.File]::WriteAllText($path, ($receipt | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+if ($Child) { exit 0 }
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = $self.Path
+$start.WorkingDirectory = (Get-Location).Path
+$start.UseShellExecute = $false
+foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-Child')) { $start.ArgumentList.Add($argument) }
+$ordinaryChild = [Diagnostics.Process]::Start($start)
+if (-not $ordinaryChild) { throw 'Priority verification child did not start.' }
+try {
+    if (-not $ordinaryChild.WaitForExit(10000)) { throw 'Priority verification child did not finish.' }
+    if ($ordinaryChild.ExitCode -ne 0) { throw "Priority verification child exited $($ordinaryChild.ExitCode)." }
+} finally {
+    if (-not $ordinaryChild.HasExited) { $ordinaryChild.Kill($true); [void]$ordinaryChild.WaitForExit(10000) }
+    $ordinaryChild.Dispose()
+}
+'@
+    $result = Invoke-BridgeCase -Directory $directory -Body $body
+    Assert-BridgeCheck ($result.ExitCode -eq 0) "Priority workload exited $($result.ExitCode)."
+    $script:scheduling = @(foreach ($role in @('command', 'ordinary-child')) {
+        Get-Content -LiteralPath (Join-Path $directory ($role + '-priority.json')) -Raw | ConvertFrom-Json
+    })
+    foreach ($receipt in $script:scheduling) {
+        Write-Host "Scheduling: $($receipt.role) PID $($receipt.processId), class $($receipt.priorityClass), base $($receipt.basePriority), affinity $($receipt.processorAffinity)"
+        Assert-BridgeCheck ($receipt.priorityClass -eq 'Normal') "$($receipt.role) priority was $($receipt.priorityClass), expected Normal."
+        Assert-BridgeCheck ($receipt.basePriority -eq 8) "$($receipt.role) base priority was $($receipt.basePriority), expected 8."
+    }
+}
+
 Invoke-Check 'exact-nonzero-exit' {
     $directory = New-CaseDirectory 'exact-nonzero-exit'
     $result = Invoke-BridgeCase -Directory $directory -Body 'exit 37'
@@ -304,10 +350,21 @@ Start-Sleep -Seconds 180
 }
 
 $failed = @($checks | Where-Object status -ne 'passed')
+$hostInformation = [ordered]@{ processLogicalProcessorCount = [Environment]::ProcessorCount }
+try {
+    $computer = Get-CimInstance -ClassName Win32_ComputerSystem -Property NumberOfLogicalProcessors, TotalPhysicalMemory -OperationTimeoutSec 10 -ErrorAction Stop
+    $hostInformation.logicalProcessorCount = $computer.NumberOfLogicalProcessors
+    $hostInformation.totalPhysicalMemoryBytes = [string]$computer.TotalPhysicalMemory
+} catch {
+    # Host capacity is diagnostic only; it does not change bridge assertions.
+    $hostInformation.error = $_.Exception.Message
+}
 $report = [ordered]@{
     schemaVersion = 1
     status = if ($failed.Count) { 'failed' } else { 'passed' }
     checks = @($checks)
+    scheduling = $scheduling
+    hostInformation = $hostInformation
 }
 Write-Utf8File (Join-Path $verificationDirectory 'summary.json') ($report | ConvertTo-Json -Depth 6)
 Write-Host "Bridge smoke checks: $($checks.Count - $failed.Count)/$($checks.Count) passed. Evidence: $verificationDirectory"

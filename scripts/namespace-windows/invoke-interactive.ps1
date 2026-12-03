@@ -81,7 +81,9 @@ try {
         $taskName = "ElectrobunCommand-$nonce"
         $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $private
         $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Highest
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        # Task Scheduler defaults to BelowNormal, which ordinary children
+        # inherit. Match the Normal CPU priority of a standard Actions shell.
+        $settings = New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit (New-TimeSpan -Seconds $TimeoutSeconds) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings | Out-Null
         $registered = $true
         $scheduler = New-Object -ComObject 'Schedule.Service'
