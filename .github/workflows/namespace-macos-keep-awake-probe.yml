@@ -1,0 +1,94 @@
+name: Namespace macOS keep-awake action lifetime
+
+on:
+  push:
+    branches: [codex/namespace-desktop-probe]
+    paths:
+      - .github/workflows/namespace-macos-keep-awake-probe.yml
+      - .github/actions/namespace-macos-keep-awake/action.yml
+      - .github/actions/namespace-macos-keep-awake/keep-awake.sh
+
+permissions:
+  contents: read
+
+jobs:
+  action-lifetime:
+    runs-on: namespace-profile-macos-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+      - name: Verify assertions survive the action step
+        shell: bash
+        run: |
+          set -euo pipefail
+          diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
+          receipt="$diagnostics/process.txt"
+          test -s "$receipt"
+          # Parse only the numeric fields; never execute the recorded text.
+          worker_pid=$(awk -F= '$1 == "worker_pid" { print $2 }' "$receipt")
+          caffeinate_pid=$(awk -F= '$1 == "caffeinate_pid" { print $2 }' "$receipt")
+          timeout_seconds=$(awk -F= '$1 == "timeout_seconds" { print $2 }' "$receipt")
+          [[ "$worker_pid" =~ ^[1-9][0-9]*$ && "$caffeinate_pid" =~ ^[1-9][0-9]*$ ]]
+          [[ "$timeout_seconds" == 21600 ]]
+          kill -0 "$worker_pid"
+          kill -0 "$caffeinate_pid"
+          read -r worker_executable <<< "$(/bin/ps -p "$worker_pid" -o comm=)"
+          case "${worker_executable##*/}" in
+            Runner.Worker|Runner.Worker.exe) ;;
+            *) echo "Recorded worker is not Runner.Worker: $worker_executable" >&2; exit 1 ;;
+          esac
+          read -r worker_uid <<< "$(/bin/ps -p "$worker_pid" -o uid=)"
+          read -r caffeinate_uid <<< "$(/bin/ps -p "$caffeinate_pid" -o uid=)"
+          [[ "$worker_uid" == "$(/usr/bin/id -u)" && "$caffeinate_uid" == "$worker_uid" ]]
+          # Prove that the recorded worker also owns this separate step.
+          ancestor_pid=$$
+          found_worker=false
+          for ((depth = 0; depth < 64; depth++)); do
+            if [[ "$ancestor_pid" == "$worker_pid" ]]; then found_worker=true; break; fi
+            read -r parent_pid <<< "$(/bin/ps -p "$ancestor_pid" -o ppid=)"
+            [[ "$parent_pid" =~ ^[0-9]+$ && "$parent_pid" -gt 1 && "$parent_pid" != "$ancestor_pid" ]] || break
+            ancestor_pid=$parent_pid
+          done
+          [[ "$found_worker" == true ]]
+          read -r caffeinate_command <<< "$(/bin/ps -p "$caffeinate_pid" -o command=)"
+          [[ "$caffeinate_command" == "/usr/bin/caffeinate -d -i -u -t 21600 -w $worker_pid" ]]
+          /bin/ps -p "$worker_pid,$caffeinate_pid" -o pid= -o ppid= -o uid= -o command= | tee "$diagnostics/next-step-processes.txt"
+          /usr/bin/pmset -g assertions | tee "$diagnostics/next-step-assertions.txt"
+          for assertion in PreventUserIdleDisplaySleep PreventUserIdleSystemSleep UserIsActive; do
+            awk -v owner="$caffeinate_pid(caffeinate):" -v assertion="$assertion" '
+              $1 == "pid" && $2 == owner && index($0, assertion) { found = 1 }
+              END { exit !found }
+            ' "$diagnostics/next-step-assertions.txt"
+          done
+          printf 'PASS: production action survives a separate step under %s (PID %s) with all three owned assertions\n' \
+            "${worker_executable##*/}" "$worker_pid" | tee "$diagnostics/lifetime-result.txt"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Run unchanged native window-input fixture
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
+          node package/scripts/test-macos-window-input.mjs 2>&1 | tee "$diagnostics/window-input.log"
+          awk '/^PASS: original drag events, titlebar preferences, Fill\/restore, and first WebKit click$/ { found = 1 } END { exit !found }' "$diagnostics/window-input.log"
+      - name: Run unchanged native shortcut-delivery fixture
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
+          bash package/scripts/test-macos-shortcut-delivery.sh 2>&1 | tee "$diagnostics/shortcut-delivery.log"
+          awk '/^PASS: AX-untrusted background app received OS global hot-key delivery$/ { found = 1 } END { exit !found }' "$diagnostics/shortcut-delivery.log"
+      - name: Retain keep-awake lifetime and input evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: namespace-macos-keep-awake-action
+          retention-days: 14
+          path: ${{ runner.temp }}/electrobun-macos-keep-awake/**
+          if-no-files-found: error
