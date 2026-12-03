@@ -1,0 +1,118 @@
+name: Namespace artifact connectivity probe
+
+on:
+  push:
+    branches: [codex/namespace-artifact-probe]
+    paths: [.github/workflows/namespace-artifact-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Artifact upload (${{ matrix.id }})
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: x64-base
+            runner: namespace-profile-linux-x64
+            mount-cache: false
+          - id: x64-tag
+            runner: namespace-profile-linux-x64;overrides.cache-tag=electrobun-artifact-probe-20261203-v1
+            mount-cache: false
+          - id: x64-tag-cache-action
+            runner: namespace-profile-linux-x64;overrides.cache-tag=electrobun-artifact-probe-20261203-v1
+            mount-cache: true
+          - id: arm64-base
+            runner: namespace-profile-linux-arm
+            mount-cache: false
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # This experiment never mounts release dependencies, compiler caches, or
+      # production cache identities. No repository checkout/build is required.
+      - name: Mount harmless diagnostic cache
+        if: matrix.mount-cache
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+        with:
+          path: .namespace-artifact-probe/cache
+
+      - name: Inspect artifact service connectivity without credentials
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          PROBE_CASE: ${{ matrix.id }}
+        with:
+          script: |
+            const { Resolver } = require('node:dns').promises;
+            const https = require('node:https');
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const report = {
+              case: process.env.PROBE_CASE,
+              arch: process.arch,
+              runId: process.env.GITHUB_RUN_ID,
+              resultsHostname: null,
+              dns: {},
+              httpsRoot: null,
+            };
+            try {
+              const endpoint = new URL(process.env.ACTIONS_RESULTS_URL);
+              report.resultsHostname = endpoint.hostname;
+              const resolver = new Resolver({ timeout: 5000, tries: 1 });
+              await Promise.all(['resolve4', 'resolve6'].map(async method => {
+                try {
+                  report.dns[method] = await resolver[method](endpoint.hostname);
+                } catch (error) {
+                  report.dns[method] = { error: error.code || 'DNS_FAILED' };
+                }
+              }));
+              if (endpoint.protocol !== 'https:') {
+                report.httpsRoot = { error: 'NON_HTTPS_ENDPOINT' };
+              } else {
+                report.httpsRoot = await new Promise(resolve => {
+                  const started = Date.now();
+                  let settled = false;
+                  let timer;
+                  const finish = result => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve({ ...result, elapsedMs: Date.now() - started });
+                  };
+                  // Only an unauthenticated HEAD to the origin root. Never
+                  // forward runtime tokens, URL paths, queries, or userinfo.
+                  const request = https.request({
+                    hostname: endpoint.hostname,
+                    port: endpoint.port || 443,
+                    path: '/',
+                    method: 'HEAD',
+                    headers: { 'User-Agent': 'electrobun-artifact-connectivity-probe' },
+                  }, response => {
+                    response.resume();
+                    finish({ statusCode: response.statusCode });
+                  });
+                  request.on('error', error => finish({ error: error.code || 'REQUEST_FAILED' }));
+                  timer = setTimeout(() => {
+                    finish({ error: 'PROBE_DEADLINE' });
+                    request.destroy();
+                  }, 15000);
+                  request.end();
+                });
+              }
+            } catch (error) {
+              report.error = error.code || 'ENDPOINT_UNAVAILABLE';
+            }
+            const output = path.join(process.env.RUNNER_TEMP, 'electrobun-artifact-probe');
+            fs.mkdirSync(output, { recursive: true });
+            fs.writeFileSync(path.join(output, 'report.json'), JSON.stringify(report, null, 2));
+            console.log(JSON.stringify(report));
+
+      - name: Upload tiny diagnostic report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: namespace-artifact-probe-${{ matrix.id }}
+          path: ${{ runner.temp }}/electrobun-artifact-probe/report.json
+          if-no-files-found: error
+          retention-days: 1
