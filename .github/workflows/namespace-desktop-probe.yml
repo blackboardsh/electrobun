@@ -87,3 +87,66 @@ jobs:
           name: namespace-windows-desktop-${{ matrix.runner }}
           retention-days: 14
           path: ${{ runner.temp }}/namespace-windows-desktop/**
+
+  windows-workload:
+    name: Windows installer in desktop (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'namespace-profile-win-x64' && '1' || '0' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [namespace-profile-win-x64, windows-2025]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: production
+      - name: Record actual host resources
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model, NumberOfLogicalProcessors, TotalPhysicalMemory | ConvertTo-Json
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version | ConvertTo-Json
+          Get-PSDrive -PSProvider FileSystem | Format-Table -AutoSize
+      - name: Verify bridge failures, streaming, environment and timeout cleanup
+        shell: pwsh
+        run: ./scripts/namespace-windows/verify-bridge.ps1 -OutputDirectory "$env:RUNNER_TEMP/namespace-windows-verification"
+      - name: Verify the Actions custom desktop shell
+        shell: node scripts/ci-desktop-shell.mjs {0} 60
+        run: |
+          if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0) { throw 'Custom Actions shell did not reach the interactive desktop' }
+          node -e 'if(process.arch!=="x64") throw new Error("Expected native x64 Node")'
+          Write-Host 'Actions custom desktop shell passed.'
+      - name: Exercise tools and real installer through desktop bridge
+        shell: pwsh
+        timeout-minutes: 15
+        env:
+          ELECTROBUN_REQUIRE_NORMAL_INSTALLER: '1'
+          ELECTROBUN_TEST_DISPOSABLE_WINDOWS_USER: '1'
+        run: |
+          $env:TMP = $env:RUNNER_TEMP
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMPDIR = $env:RUNNER_TEMP
+          ./scripts/namespace-windows/invoke-interactive.ps1 -CommandFile ./scripts/namespace-windows/validate-workload.ps1 -WorkingDirectory ./package/src/extractor -TimeoutSeconds 840 -DiagnosticsDirectory "$env:RUNNER_TEMP/namespace-windows-workload"
+          exit $LASTEXITCODE
+      - name: Retain workload results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: namespace-windows-workload-${{ matrix.runner }}
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/namespace-windows-workload/**
+            ${{ runner.temp }}/namespace-windows-verification/**
+            ${{ runner.temp }}/normal-installer-diagnostics-*/report.json
