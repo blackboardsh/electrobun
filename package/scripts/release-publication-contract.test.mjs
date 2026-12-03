@@ -986,6 +986,38 @@ test("each native OS/architecture uses one provider throughout the release workf
 	}
 });
 
+test("every Namespace Windows release job verifies archive capabilities before its workload", () => {
+	let auditedJobs = 0;
+	for (const filename of releaseWorkflowNames) {
+		const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8");
+		const cases = workflowRunnerCases(source);
+		const names = new Set(cases.filter(({ routing, matrix }) =>
+			evaluateWorkflowExpression(routing, { matrix }) === "namespace-profile-win-x64").map(({ name }) => name));
+		for (const name of names) {
+			const body = job(source, name);
+			const setup = namedStep(body, "Set up native Windows archive tooling");
+			assert.match(setup, /uses: \.\/\.github\/actions\/setup-windows-tar/);
+			const condition = setup.match(/^        if: (.+)$/m)[1];
+			for (const { matrix } of cases.filter(entry => entry.name === name)) {
+				const logical = matrix.runner ?? matrix.os;
+				const os = logical.startsWith("windows-") ? "Windows" : logical.startsWith("macos-") ? "macOS" : "Linux";
+				for (const environment of ["self-hosted", "github-hosted"]) {
+					assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, { matrix, runner: { os, environment } }),
+						logical === "windows-2022" && environment === "self-hosted",
+						`${filename}/${name}: archive setup must only affect Namespace Windows x64`);
+				}
+			}
+			const nodeSetup = body.indexOf("uses: actions/setup-node@");
+			const archiveSetup = body.indexOf("name: Set up native Windows archive tooling");
+			assert.ok(nodeSetup >= 0 && nodeSetup < archiveSetup, "archive verification needs the configured Node runtime");
+			const hutchSetup = body.indexOf("uses: ./.github/actions/install-hutch");
+			if (hutchSetup >= 0) assert.ok(archiveSetup < hutchSetup, "archive setup must precede toolchain vendoring");
+			auditedJobs++;
+		}
+	}
+	assert.equal(auditedJobs, 7, "audit all seven Namespace Windows jobs in the release graph");
+});
+
 test("Namespace VM routing preserves Linux navigation stress and Windows updater settings", () => {
 	const vmJob = job(windowDiagnosticWorkflow, "test");
 	const matrixExpression = vmJob.match(/^        include: (.+)$/m)[1];

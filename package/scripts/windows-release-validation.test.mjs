@@ -101,7 +101,7 @@ test("cold ZIP extraction survives inherited PowerShell modules and Unicode chec
   mkdirSync(join(cwd, "vendors"));
   writeFileSync(join(cwd, archive), coldZip);
   if (process.platform === "win32") {
-    assert.equal(systemTarBinary(), join(process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows", "System32", "tar.exe"));
+    assert.equal(systemTarBinary(), process.env.ELECTROBUN_WINDOWS_TAR_BINARY ?? join(process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows", "System32", "tar.exe"));
   }
   // All three production destination layouts, including Go's existing parent.
   for (const destination of ["vendors/zig-temp", "vendors", "vendors/odin-extract-temp"]) {

@@ -57,6 +57,9 @@ jobs:
           node-version: '24.22.1'
           cache: npm
           cache-dependency-path: package/package-lock.json
+      - name: Set up native Windows archive tooling
+        if: matrix.runner == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-windows-tar
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
@@ -166,6 +169,10 @@ jobs:
           node-version: '24.22.1'
           cache: npm
           cache-dependency-path: package/package-lock.json
+
+      - name: Set up native Windows archive tooling
+        if: matrix.os == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-windows-tar
 
       - name: Verify native macOS runner architecture
         if: matrix.platform == 'darwin'
@@ -1063,6 +1070,10 @@ jobs:
           node-version: '24.22.1'
           registry-url: 'https://registry.npmjs.org'
 
+      - name: Set up native Windows archive tooling
+        if: matrix.os == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-windows-tar
+
       - name: Verify exact published npm acceptance version
         id: release-type
         env:
@@ -1210,6 +1221,9 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
+      - name: Set up native Windows archive tooling
+        if: matrix.os == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-windows-tar
       - name: Verify template acceptance version
         id: release-type
         env:
