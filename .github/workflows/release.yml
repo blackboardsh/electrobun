@@ -48,6 +48,10 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
           persist-credentials: false
+
+      - name: Keep Namespace macOS desktop awake
+        if: matrix.runner == 'macos-26' && runner.os == 'macOS' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/namespace-macos-keep-awake
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
@@ -146,6 +150,10 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
           submodules: recursive
           persist-credentials: false
+
+      - name: Keep Namespace macOS desktop awake
+        if: matrix.os == 'macos-26' && runner.os == 'macOS' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/namespace-macos-keep-awake
 
       - name: Log disk space (job start)
         shell: bash
@@ -1046,6 +1054,10 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
           persist-credentials: false
 
+      - name: Keep Namespace macOS desktop awake
+        if: matrix.os == 'macos-26' && runner.os == 'macOS' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/namespace-macos-keep-awake
+
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
@@ -1191,6 +1203,10 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
           persist-credentials: false
+
+      - name: Keep Namespace macOS desktop awake
+        if: matrix.os == 'macos-26' && runner.os == 'macOS' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/namespace-macos-keep-awake
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'

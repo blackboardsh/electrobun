@@ -643,7 +643,10 @@ function validateReleaseTestGates(source) {
 	assert.ok(buildRef, "release build must select an exact source ref");
 	assert.equal(managed.match(/^          ref: (.+)$/m)?.[1], buildRef, "managed contracts must test the exact release ref");
 	assert.match(managed, /run: hutch run test:managed-services\n/);
-	assert.doesNotMatch(managed, /^\s+(?:continue-on-error|if):/m, "the managed gate cannot be optional");
+	assert.doesNotMatch(managed, /^\s+continue-on-error:/m, "the managed gate cannot ignore failures");
+	assert.doesNotMatch(managed.split(/^    steps:/m)[0], /^\s+if:/m, "the managed gate cannot be optional");
+	assert.doesNotMatch(namedStep(managed, "Test managed SDKs, native Insights, and lifecycle adapter"),
+		/^\s+if:/m, "the managed test step cannot be optional");
 	for (const platform of ["macos-arm64", "linux-x64", "windows-x64"]) {
 		assert.ok(managed.includes(`platform: ${platform}`), `managed contracts retain ${platform} coverage`);
 	}
@@ -698,6 +701,8 @@ test("test gate contract rejects early publication or premature desktop smoke", 
 		["  test-vm:\n    needs: [managed-services]", "  test-vm:"],
 		["run: hutch run test:managed-services", "run: hutch --version"],
 		["  managed-services:\n", "  managed-services:\n    continue-on-error: true\n"],
+		["  managed-services:\n", "  managed-services:\n    if: false\n"],
+		["      - name: Test managed SDKs, native Insights, and lifecycle adapter\n", "      - name: Test managed SDKs, native Insights, and lifecycle adapter\n        if: false\n"],
 		["needs: [npm-publish, publish-templates]", "needs: [npm-publish]"],
 		["needs: [npm-publish, publish-templates]", "needs: [publish-templates]"],
 	]) {

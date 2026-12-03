@@ -1,0 +1,10 @@
+name: Keep Namespace macOS desktop awake
+description: Keep the CI desktop available until its runner worker exits, for at most six hours.
+runs:
+  using: composite
+  steps:
+    - name: Hold macOS desktop power assertions for this job
+      shell: bash
+      env:
+        ELECTROBUN_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: bash "${{ github.action_path }}/keep-awake.sh"
