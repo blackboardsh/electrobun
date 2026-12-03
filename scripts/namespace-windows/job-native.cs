@@ -13,10 +13,14 @@ public sealed class ElectrobunUtf8Tail : IDisposable {
     readonly char[] chars = new char[8196];
     bool firstText = true;
     public ElectrobunUtf8Tail(string path) { stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+    public bool HasAvailableData { get { return stream.Position < stream.Length; } }
     public string ReadAvailable() {
         var result = new StringBuilder();
-        while (stream.Position < stream.Length) {
-            int count = stream.Read(bytes, 0, bytes.Length);
+        // A producer may write indefinitely. Return regularly so the parent
+        // still observes cancellation and the command's original deadline.
+        long end = Math.Min(stream.Length, stream.Position + 65536);
+        while (stream.Position < end) {
+            int count = stream.Read(bytes, 0, (int)Math.Min(bytes.Length, end - stream.Position));
             if (count == 0) break;
             int length = decoder.GetChars(bytes, 0, count, chars, 0, false);
             if (length == 0) continue;

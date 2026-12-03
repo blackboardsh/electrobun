@@ -213,6 +213,9 @@ Invoke-Check 'environment-cwd-and-github-files' {
 $ErrorActionPreference = 'Stop'
 if ($env:ELECTROBUN_BRIDGE_VERIFY_VALUE -ne ('context-東京-' + $env:ELECTROBUN_BRIDGE_VERIFY_NONCE)) { throw 'Environment value was not transferred.' }
 if (-not [string]::Equals((Get-Location).Path, $env:ELECTROBUN_BRIDGE_VERIFY_CWD, [StringComparison]::OrdinalIgnoreCase)) { throw 'Working directory was not transferred.' }
+if (-not [string]::Equals([Environment]::CurrentDirectory, $env:ELECTROBUN_BRIDGE_VERIFY_CWD, [StringComparison]::OrdinalIgnoreCase)) { throw 'Native working directory was not transferred.' }
+if (-not [string]::Equals($PSScriptRoot, $env:ELECTROBUN_BRIDGE_VERIFY_CWD, [StringComparison]::OrdinalIgnoreCase)) { throw 'The original command script root changed across the bridge.' }
+if (-not [string]::Equals($PSCommandPath, $env:ELECTROBUN_BRIDGE_VERIFY_COMMAND, [StringComparison]::OrdinalIgnoreCase)) { throw 'The original command script path changed across the bridge.' }
 $encoding = [Text.UTF8Encoding]::new($false)
 [IO.File]::AppendAllText($env:GITHUB_OUTPUT, ('bridge_output=東京-' + $env:ELECTROBUN_BRIDGE_VERIFY_NONCE + "`n"), $encoding)
 [IO.File]::AppendAllText($env:GITHUB_ENV, "BRIDGE_VERIFY_ENV=synthetic`n", $encoding)
@@ -223,6 +226,7 @@ $encoding = [Text.UTF8Encoding]::new($false)
         ELECTROBUN_BRIDGE_VERIFY_VALUE = "context-東京-$nonce"
         ELECTROBUN_BRIDGE_VERIFY_NONCE = $nonce
         ELECTROBUN_BRIDGE_VERIFY_CWD = $directory
+        ELECTROBUN_BRIDGE_VERIFY_COMMAND = (Join-Path $directory 'command.ps1')
     }
     Assert-BridgeCheck ($result.ExitCode -eq 0) "Context workload exited $($result.ExitCode)."
     foreach ($entry in @{

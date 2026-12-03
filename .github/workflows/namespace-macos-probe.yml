@@ -9,6 +9,7 @@ on:
       - scripts/namespace-macos/**
       - scripts/desktop-smoke/preflight.py
       - scripts/desktop-smoke/test_preflight.py
+      - scripts/desktop-smoke/setup-python-environment.mjs
   workflow_dispatch:
 
 permissions:
@@ -48,25 +49,41 @@ jobs:
     name: Mouse input (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'namespace-profile-win-x64' && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
-        runner: [namespace-profile-macos-arm, macos-26]
+        include:
+          - { runner: namespace-profile-macos-arm, python: arm64 }
+          - { runner: macos-26, python: arm64 }
+          - { runner: namespace-profile-win-x64, python: x64 }
+          - { runner: windows-2025, python: x64 }
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Prepare job-local macOS Python toolcache
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: node scripts/desktop-smoke/setup-python-environment.mjs prepare-toolcache
       - uses: actions/setup-python@v6
+        id: python
         with:
           python-version: '3.12'
-          architecture: arm64
-      - name: Install existing desktop driver
-        run: python -m pip install -r scripts/desktop-smoke/requirements.txt
+          architecture: ${{ matrix.python }}
+      - name: Install existing desktop driver in an isolated environment
+        env:
+          DESKTOP_BASE_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: node scripts/desktop-smoke/setup-python-environment.mjs install
       - name: Check desktop preflight regressions
         run: python scripts/desktop-smoke/test_preflight.py
       - name: Verify one real click and screenshot with original assertions
         timeout-minutes: 2
-        run: python scripts/desktop-smoke/preflight.py "$RUNNER_TEMP/namespace-macos-input"
+        shell: node scripts/ci-desktop-shell.mjs {0} 90
+        run: python scripts/desktop-smoke/preflight.py ${{ runner.temp }}/namespace-macos-input
       - uses: actions/upload-artifact@v6
         if: always()
         with:

@@ -133,7 +133,14 @@ try {
         try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop } catch { $cleanupErrors += 'scheduled-task-cleanup' }
     }
     if ($harness -and -not $attached -and -not $harness.HasExited) { try { $harness.Kill() } catch { $cleanupErrors += 'unassigned-harness-cleanup' } }
-    try { Read-CommandOutput } catch { $cleanupErrors += 'output-drain' }
+    try {
+        $drainDeadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            Read-CommandOutput
+            $remainingOutput = @($readers.Values | Where-Object { $_.HasAvailableData }).Count -gt 0
+        } while ($remainingOutput -and [DateTime]::UtcNow -lt $drainDeadline)
+        if ($remainingOutput) { $cleanupErrors += 'output-drain-limit' }
+    } catch { $cleanupErrors += 'output-drain' }
     foreach ($reader in $readers.Values) { $reader.Dispose() }
     if ($private) {
         for ($attempt = 0; $attempt -lt 20; $attempt++) {
