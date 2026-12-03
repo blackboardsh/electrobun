@@ -20,9 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: namespace-system, runner: namespace-profile-win-x64 }
-          - { mode: namespace-interactive, runner: namespace-profile-win-x64 }
-          - { mode: github-direct, runner: windows-2022 }
+          - { mode: github-direct, runner: windows-2025 }
     env:
       ELECTROBUN_RUST_PROBE_MODE: ${{ matrix.mode }}
       ELECTROBUN_BUILD_ARCH: x64
