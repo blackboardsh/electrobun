@@ -33,11 +33,11 @@ jobs:
           - { runner: macos-26, platform: macos-arm64 }
           - { runner: ubuntu-24.04, platform: linux-x64 }
           - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
-          - { runner: windows-2025, platform: windows-x64 }
+          - { runner: windows-2022, platform: windows-x64 }
           - { runner: windows-11-arm, platform: windows-arm64 }
     # Keep logical matrix targets stable for test selection and artifact names.
-    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner }}
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm' || matrix.runner == 'windows-2022' && 'namespace-profile-win-x64' || matrix.runner }}
     timeout-minutes: 45
     defaults:
       run:

@@ -64,12 +64,13 @@ jobs:
         # also fails on the hosted macOS 26 Intel image (IconServices).
         # Related runner graphics issue:
         # https://github.com/actions/runner-images/issues/14751
-        include: ${{ fromJSON((inputs.macos_intel_only || inputs.macos_intel_graphics_only) && '[{"runner":"macos-15-intel","arch":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","arch":"arm64"}]' || inputs.macos_window_only && '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"}]' || inputs.windows_arm_only && '[{"runner":"windows-11-arm","arch":"arm64"}]' || (inputs.windows_native_ui_only || inputs.windows_gpu_only) && '[{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]' || inputs.linux_updater_only && '[{"runner":"ubuntu-24.04","arch":"x64"}]' || '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"},{"runner":"ubuntu-24.04","arch":"x64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"},{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
+        include: ${{ fromJSON((inputs.macos_intel_only || inputs.macos_intel_graphics_only) && '[{"runner":"macos-15-intel","arch":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","arch":"arm64"}]' || inputs.macos_window_only && '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"}]' || inputs.windows_arm_only && '[{"runner":"windows-11-arm","arch":"arm64"}]' || (inputs.windows_native_ui_only || inputs.windows_gpu_only) && '[{"runner":"windows-2022","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]' || inputs.linux_updater_only && '[{"runner":"ubuntu-24.04","arch":"x64"}]' || '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"},{"runner":"ubuntu-24.04","arch":"x64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"},{"runner":"windows-2022","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
     # Keep logical matrix targets stable for test selection and artifact names.
-    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-vm-v1' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-vm-v1' || matrix.runner }}
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-vm-v1' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-vm-v1' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm' || matrix.runner == 'windows-2022' && 'namespace-profile-win-x64' || matrix.runner }}
     timeout-minutes: 330
     env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'windows-2022' && '1' || '0' }}
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
       # Controlled comparison: phase markers, host probes, and test deadlines
       # remain identical; only the live target-attaching phase sampler changes.
@@ -290,7 +291,7 @@ jobs:
 
       - name: Prepare Windows desktop shell
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
         run: |
           # Windows ARM images can leave first-sign-in privacy setup covering
           # all app windows and blocking Shell_NotifyIcon, even with Explorer
@@ -351,7 +352,7 @@ jobs:
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only
         timeout-minutes: 45
         working-directory: kitchen
-        shell: pwsh
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 2700
         env:
           HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
           AUTO_RUN: '1'
@@ -381,12 +382,14 @@ jobs:
         run: hutch test:vm --macos-window-only
 
       - name: Run focused Windows GPU diagnostic
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 10800
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only
         timeout-minutes: 180
         working-directory: package
         run: hutch test:vm --windows-gpu-only
 
       - name: Run full VM suite (macOS and Windows desktop)
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 18000
         timeout-minutes: 300
         if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.macos_intel_graphics_only) && !(github.event_name == 'workflow_dispatch' && inputs.macos_window_only) && !(github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only) && !(runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only)
         working-directory: package

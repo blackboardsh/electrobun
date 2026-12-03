@@ -385,7 +385,7 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 		"macos-26-intel",
 		"ubuntu-24.04",
 		"ubuntu-24.04-arm",
-		"windows-2025",
+		"windows-2022",
 		"windows-11-arm",
 	]) {
 		assert.match(matrix, new RegExp(`^          - os: ${runner}$`, "m"));

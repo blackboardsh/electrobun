@@ -18,7 +18,7 @@ on:
         type: boolean
         default: false
       macos_arm_only:
-        description: Validate only the native macOS ARM runner on macOS 15
+        description: Validate only the native macOS ARM runner on macOS 26
         type: boolean
         default: false
       windows_only:
@@ -67,13 +67,14 @@ jobs:
         # also fails on the hosted macOS 26 Intel image (IconServices).
         # Related runner graphics issue:
         # https://github.com/actions/runner-images/issues/14751
-        # ARM desktop validation also uses macOS 15: the hosted macOS 26 image
-        # repeatedly fails the Python/Tk real-click preflight before any app starts.
-        include: ${{ fromJSON(inputs.macos_intel_only && '[{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-15","platform":"macos-arm64","python":"arm64"}]' || inputs.windows_x64_only && '[{"runner":"windows-2025","platform":"windows-x64","python":"x64"}]' || inputs.windows_only && '[{"runner":"windows-2025","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]' || inputs.linux_arm_only && '[{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"}]' || '[{"runner":"macos-15","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"},{"runner":"windows-2025","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]') }}
+        # ARM desktop validation uses the Namespace macOS 26 image.
+        include: ${{ fromJSON(inputs.macos_intel_only && '[{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","platform":"macos-arm64","python":"arm64"}]' || inputs.windows_x64_only && '[{"runner":"windows-2022","platform":"windows-x64","python":"x64"}]' || inputs.windows_only && '[{"runner":"windows-2022","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]' || inputs.linux_arm_only && '[{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"}]' || '[{"runner":"macos-26","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"},{"runner":"windows-2022","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]') }}
     # Keep logical matrix targets stable for test selection and artifact names.
-    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner }}
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm' || matrix.runner == 'windows-2022' && 'namespace-profile-win-x64' || matrix.runner }}
     timeout-minutes: 120
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'windows-2022' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -106,7 +107,11 @@ jobs:
           test "$(uname -m)" = "$expected_machine"
           test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
           node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+      - name: Repair restored macOS Python framework links
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: node scripts/desktop-smoke/setup-python-environment.mjs prepare-toolcache
       - uses: actions/setup-python@v6
+        id: python
         with:
           python-version: '3.12'
           architecture: ${{ matrix.python }}
@@ -151,7 +156,9 @@ jobs:
           }
           "SMOKE_TESSERACT=$tesseract" >> $env:GITHUB_ENV
       - name: Install desktop driver
-        run: python -m pip install -r scripts/desktop-smoke/requirements.txt
+        env:
+          DESKTOP_BASE_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: node scripts/desktop-smoke/setup-python-environment.mjs install
       - name: Check desktop driver regressions
         shell: bash
         run: |
@@ -162,7 +169,7 @@ jobs:
           node --test scripts/desktop-smoke/scenarios.test.mjs scripts/desktop-smoke/bunny-diagnostics.test.mjs scripts/desktop-smoke/bunny-source-overlay.test.mjs scripts/bunny-spark.test.mjs
       - name: Prepare Windows desktop shell
         if: runner.os == 'Windows'
-        shell: powershell
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
         run: |
           # Windows ARM images can leave first-sign-in privacy setup covering
           # all app windows and blocking Shell_NotifyIcon, even with Explorer
@@ -245,7 +252,7 @@ jobs:
           "EBUI_HOST_DEBUG=1" >> $env:GITHUB_ENV
       - name: Smoke published templates (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: node scripts/ci-desktop-shell.mjs {0} 7200
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           SMOKE_PLATFORM: ${{ matrix.platform }}

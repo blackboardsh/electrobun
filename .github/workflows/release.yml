@@ -31,10 +31,10 @@ jobs:
         include:
           - { runner: macos-26, platform: macos-arm64 }
           - { runner: ubuntu-24.04, platform: linux-x64 }
-          - { runner: windows-2025, platform: windows-x64 }
+          - { runner: windows-2022, platform: windows-x64 }
     # Matrix labels describe the target; profiles select its execution host.
-    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner }}
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm' || matrix.runner == 'windows-2022' && 'namespace-profile-win-x64' || matrix.runner }}
     timeout-minutes: 20
     env:
       HUTCH_NO_UPDATE_CHECK: '1'
@@ -114,7 +114,7 @@ jobs:
             arch: arm64
             platform_name: linux
             artifact_platform: linux
-          - os: windows-2025
+          - os: windows-2022
             platform: win32
             arch: x64
             platform_name: win
@@ -128,10 +128,11 @@ jobs:
             artifact_platform: win
 
     # Matrix labels describe the target; profiles select its execution host.
-    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-build-v1' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-build-v1' || matrix.os }}
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-build-v1' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-build-v1' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os == 'windows-2022' && 'namespace-profile-win-x64' || matrix.os }}
 
     env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
       EXPECTED_HUTCH_VERSION: '0.31.0'
       # Track the compiled pair explicitly; the published template catalog must match it.
@@ -177,6 +178,12 @@ jobs:
           RELEASE_PACKAGE_JSON: package/package.json
           EXPLICIT_PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
         run: node package/scripts/verify-release-version.mjs
+
+      - name: Verify Windows desktop bridge
+        if: matrix.os == 'windows-2022'
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./scripts/namespace-windows/verify-bridge.ps1 -OutputDirectory "$env:RUNNER_TEMP/namespace-windows-bridge"
 
       - name: Log disk space (job start - Windows)
         if: matrix.platform == 'win32'
@@ -385,7 +392,7 @@ jobs:
         if: matrix.platform == 'win32'
         timeout-minutes: 10
         working-directory: package
-        shell: pwsh
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
         env:
           ELECTROBUN_REQUIRE_NORMAL_INSTALLER: '1'
           ELECTROBUN_TEST_EXTRACTOR: dist/extractor.exe
@@ -400,10 +407,13 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: normal-installer-diagnostics-${{ matrix.platform_name }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/normal-installer-diagnostics-*/report.json
+          path: |
+            ${{ runner.temp }}/normal-installer-diagnostics-*/report.json
+            ${{ runner.temp }}/namespace-windows-bridge/**
           if-no-files-found: ignore
 
       - name: Test unattended installation with native release artifacts
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
         timeout-minutes: 10
         working-directory: package
         env:
@@ -449,7 +459,7 @@ jobs:
 
       - name: Test Windows profile paths and WebView2 teardown
         if: matrix.platform == 'win32'
-        shell: pwsh
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 1200
         working-directory: package
         run: |
           node scripts/test-windows-profile-paths.mjs
@@ -463,7 +473,7 @@ jobs:
 
       - name: Test Windows release launcher identity and full exit status
         if: matrix.platform == 'win32'
-        shell: pwsh
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
         working-directory: package
         env:
           ELECTROBUN_REQUIRE_TEST_LAUNCHER: '1'
@@ -473,6 +483,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows release launcher identity tests failed" }
 
       - name: Test Windows native Threaded startup and shutdown
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 720
         if: matrix.platform == 'win32'
         timeout-minutes: 12
         run: node scripts/test-windows-threaded-shutdown.mjs
@@ -1020,14 +1031,14 @@ jobs:
             platform: linux-x64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          - os: windows-2025
+          - os: windows-2022
             platform: windows-x64
           - os: windows-11-arm
             platform: windows-arm64
 
     # Matrix labels describe the target; profiles select its execution host.
-    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os }}
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os == 'windows-2022' && 'namespace-profile-win-x64' || matrix.os }}
 
     steps:
       - uses: actions/checkout@v6
@@ -1150,6 +1161,8 @@ jobs:
   template-acceptance:
     needs: [publish-templates]
     timeout-minutes: 25
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1166,13 +1179,13 @@ jobs:
             platform: linux-x64
           - os: ubuntu-24.04-arm
             platform: linux-arm64
-          - os: windows-2025
+          - os: windows-2022
             platform: windows-x64
           - os: windows-11-arm
             platform: windows-arm64
     # Matrix labels describe the target; profiles select its execution host.
-    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os }}
+    # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os == 'windows-2022' && 'namespace-profile-win-x64' || matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1208,6 +1221,7 @@ jobs:
           --output template-acceptance-results
       - name: Accept published templates on desktop
         if: runner.os != 'Linux'
+        shell: node scripts/ci-desktop-shell.mjs {0} 1500
         run: >-
           node scripts/accept-published-template.mjs
           --version "${{ steps.release-type.outputs.version }}"

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
@@ -383,7 +383,7 @@ function validatePublicationContract(source) {
 		["macos-26-intel", "macos-x64"],
 		["ubuntu-24.04", "linux-x64"],
 		["ubuntu-24.04-arm", "linux-arm64"],
-		["windows-2025", "windows-x64"],
+		["windows-2022", "windows-x64"],
 		["windows-11-arm", "windows-arm64"],
 	]) {
 		assert.match(
@@ -746,7 +746,7 @@ function validateIntelGuiMatrices(source, intelSelector, armSelector, armTarget 
 for (const [filename, intelSelector, armSelector, armTarget] of [
 	["test-vm.yml", "(inputs.macos_intel_only || inputs.macos_intel_graphics_only)", "inputs.macos_arm_only", { runner: "macos-26", arch: "arm64" }],
 	["source-desktop-smoke.yml", "inputs.runners == 'macos-intel'"],
-	["desktop-smoke.yml", "inputs.macos_intel_only", "inputs.macos_arm_only"],
+	["desktop-smoke.yml", "inputs.macos_intel_only", "inputs.macos_arm_only", { runner: "macos-26", platform: "macos-arm64", python: "arm64" }],
 ]) {
 	const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8")
 		.replace(/\r\n/g, "\n");
@@ -794,12 +794,12 @@ test("focused Windows GPU diagnostics select native x64 and ARM while preserving
 	const expression = windowDiagnosticWorkflow.match(/^        include: \$\{\{ fromJSON\((.+)\) \}\}$/m)[1];
 	const selected = inputs => JSON.parse(runInNewContext(expression, { inputs }));
 	assert.deepEqual(selected({ windows_gpu_only: true }), [
-		{ runner: "windows-2025", arch: "x64" }, { runner: "windows-11-arm", arch: "arm64" },
+		{ runner: "windows-2022", arch: "x64" }, { runner: "windows-11-arm", arch: "arm64" },
 	]);
 	assert.deepEqual(selected({}), [
 		{ runner: "macos-26", arch: "arm64" }, { runner: "macos-15-intel", arch: "x64" },
 		{ runner: "ubuntu-24.04", arch: "x64" }, { runner: "ubuntu-24.04-arm", arch: "arm64" },
-		{ runner: "windows-2025", arch: "x64" }, { runner: "windows-11-arm", arch: "arm64" },
+		{ runner: "windows-2022", arch: "x64" }, { runner: "windows-11-arm", arch: "arm64" },
 	]);
 	const focused = namedStep(windowDiagnosticWorkflow, "Run focused Windows GPU diagnostic");
 	assert.match(focused, /if: runner\.os == 'Windows' && github\.event_name == 'workflow_dispatch' && inputs\.windows_gpu_only/);
@@ -852,25 +852,26 @@ test("Mac window and Windows GPU diagnostics use independent groups without chan
 	assert.equal(evaluate({ macos_window_only: true, disable_window_phase_sampling: true }), "test-vm-refs/heads/main-macos-window-no-phase-sampling");
 	assert.match(windowDiagnosticWorkflow, /cancel-in-progress: false/);
 });
-test("published desktop smoke uses native ARM macOS 15 in focused and full matrices", () => {
+test("published desktop smoke uses native ARM macOS 26 in focused and full matrices", () => {
 	assert.match(publishedSmokeWorkflow, /macos_arm_only:\n        description: [^\n]+\n        type: boolean\n        default: false/);
 	const expression = publishedSmokeWorkflow.match(/^        include: \$\{\{ fromJSON\((.+)\) \}\}$/m)[1];
 	const matrices = [...expression.matchAll(/'(\[[^']+\])'/g)].map(([, json]) => JSON.parse(json));
 	assert.deepEqual(matrices.at(-1), [
-		{ runner: "macos-15", platform: "macos-arm64", python: "arm64" },
+		{ runner: "macos-26", platform: "macos-arm64", python: "arm64" },
 		{ runner: "macos-15-intel", platform: "macos-x64", python: "x64" },
 		{ runner: "ubuntu-24.04", platform: "linux-x64", python: "x64" },
 		{ runner: "ubuntu-24.04-arm", platform: "linux-arm64", python: "arm64" },
-		{ runner: "windows-2025", platform: "windows-x64", python: "x64" },
+		{ runner: "windows-2022", platform: "windows-x64", python: "x64" },
 		{ runner: "windows-11-arm", platform: "windows-arm64", python: "x64" },
 	]);
-	const branch = '"runner":"macos-15","platform":"macos-arm64","python":"arm64"';
+	const branch = '"runner":"macos-26","platform":"macos-arm64","python":"arm64"';
 	const occurrences = [...publishedSmokeWorkflow.matchAll(new RegExp(branch, "g"))];
 	assert.equal(occurrences.length, 2, "check both targeted and default ARM routes");
 	for (const { index } of occurrences) {
-		for (const replacement of [branch.replace('macos-15', 'macos-26'), branch.replace('"python":"arm64"', '"python":"x64"')]) {
+		for (const replacement of [branch.replace('macos-26', 'macos-15'), branch.replace('"python":"arm64"', '"python":"x64"')]) {
 			const changed = publishedSmokeWorkflow.slice(0, index) + publishedSmokeWorkflow.slice(index).replace(branch, replacement);
-			assert.throws(() => validateIntelGuiMatrices(changed, "inputs.macos_intel_only", "inputs.macos_arm_only"), { code: "ERR_ASSERTION" });
+			assert.throws(() => validateIntelGuiMatrices(changed, "inputs.macos_intel_only", "inputs.macos_arm_only",
+				{ runner: "macos-26", platform: "macos-arm64", python: "arm64" }), { code: "ERR_ASSERTION" });
 		}
 	}
 });
@@ -895,10 +896,18 @@ function evaluateWorkflowExpression(value, context) {
 	});
 }
 
-const namespaceRoutes = {
+const standaloneNamespaceRoutes = {
 	"ubuntu-24.04": "namespace-profile-linux-x64",
 	"ubuntu-24.04-arm": "namespace-profile-linux-arm",
 };
+const namespaceRoutes = {
+	...standaloneNamespaceRoutes,
+	"macos-26": "namespace-profile-macos-arm",
+	"windows-2022": "namespace-profile-win-x64",
+};
+const releaseWorkflowNames = new Set([
+	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml", "warren.yml",
+]);
 
 function workflowRunnerCases(source) {
 	return [...source.matchAll(/^  ([\w-]+):\s*$/gm)].flatMap(([, name]) => {
@@ -923,6 +932,7 @@ for (const filename of [
 	"launcher-stdio.yml", "windows-native-harness.yml",
 ]) {
 	const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8");
+	const routes = releaseWorkflowNames.has(filename) ? namespaceRoutes : standaloneNamespaceRoutes;
 	test(`${filename} routes matrix targets without substituting unsupported native platforms`, () => {
 		const cases = workflowRunnerCases(source).filter(({ matrix }) => matrix);
 		assert.ok(cases.length > 0, "the workflow's actual matrix rows must be checked");
@@ -930,17 +940,21 @@ for (const filename of [
 			const logicalRunner = matrix.runner ?? matrix.os;
 			assert.ok(logicalRunner, `${name} matrix row has no platform identity`);
 			assert.equal(evaluateWorkflowExpression(routing, { matrix }).split(";")[0],
-				namespaceRoutes[logicalRunner] ?? logicalRunner,
-				`${name}: ${logicalRunner} must preserve native architecture and requested macOS version`);
+				routes[logicalRunner] ?? logicalRunner,
+				`${name}: ${logicalRunner} must preserve native architecture and its configured OS image`);
 		}
 	});
 }
 
-test("each native OS/architecture uses one provider across all workflows", () => {
+test("each native OS/architecture uses one provider throughout the release workflow graph", () => {
 	const directory = new URL("../../.github/workflows/", import.meta.url);
 	const providers = new Map();
-	for (const filename of readdirSync(directory).filter(name => /\.ya?ml$/.test(name))) {
+	const namespaceTargets = new Set(["linux-x64", "linux-arm64", "macos-arm64", "windows-x64"]);
+	for (const filename of releaseWorkflowNames) {
 		const source = readFileSync(new URL(filename, directory), "utf8");
+		for (const [, dependency] of source.matchAll(/^    uses: \.\/\.github\/workflows\/([^\s]+)$/gm)) {
+			assert.ok(releaseWorkflowNames.has(dependency), `${filename}: reusable workflow ${dependency} must be audited`);
+		}
 		for (const { name, routing, matrix } of workflowRunnerCases(source)) {
 			const selected = evaluateWorkflowExpression(routing, { matrix });
 			const logical = matrix?.runner ?? matrix?.os ?? selected;
@@ -955,7 +969,7 @@ test("each native OS/architecture uses one provider across all workflows", () =>
 			assert.ok(target, `${filename}/${name}: unaudited target ${logical}`);
 			const provider = selected.startsWith("namespace-") || selected.startsWith("nscloud-")
 				? "namespace" : "github";
-			const expected = target.startsWith("linux-") ? "namespace" : "github";
+			const expected = namespaceTargets.has(target) ? "namespace" : "github";
 			assert.equal(provider, expected, `${filename}/${name}: ${target} provider must be consistent`);
 			if (!providers.has(target)) providers.set(target, new Set());
 			providers.get(target).add(provider);
@@ -963,7 +977,7 @@ test("each native OS/architecture uses one provider across all workflows", () =>
 	}
 	assert.equal(providers.size, 6, "all six native OS/architecture targets must be audited");
 	for (const [target, selected] of providers) {
-		assert.equal(selected.size, 1, `${target} must not mix providers across workflows`);
+		assert.equal(selected.size, 1, `${target} must not mix providers within the release graph`);
 	}
 });
 

@@ -498,6 +498,9 @@ int main(int argc, const char *argv[]) {
       if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == primary)
         primaryScale = screen.backingScaleFactor;
     unsigned int virtualScale = primaryScale == 1 ? 2 : 1;
+    // A 1x mode needs non-Retina physical density. Advertising 220 PPI with
+    // hiDPI disabled can prevent the requested mode from becoming available.
+    const double virtualPPI = virtualScale == 2 ? 220 : 96;
     // The display must remain owned throughout the wait even in optimized
     // builds; cleanup explicitly releases it before restoring the inventory.
     __attribute__((objc_precise_lifetime)) CGVirtualDisplay *display = nil;
@@ -540,8 +543,8 @@ int main(int argc, const char *argv[]) {
               descriptor.maxPixelsWide = 1280 * virtualScale;
               descriptor.maxPixelsHigh = 800 * virtualScale;
               descriptor.sizeInMillimeters = CGSizeMake(
-                25.4 * descriptor.maxPixelsWide / 220,
-                25.4 * descriptor.maxPixelsHigh / 220);
+                25.4 * descriptor.maxPixelsWide / virtualPPI,
+                25.4 * descriptor.maxPixelsHigh / virtualPPI);
               descriptor.redPrimary = CGPointMake(0.64, 0.33);
               descriptor.greenPrimary = CGPointMake(0.30, 0.60);
               descriptor.bluePrimary = CGPointMake(0.15, 0.06);
