@@ -15,13 +15,14 @@ let finished = false;
 function finish(error?: unknown) {
 	if (finished) return;
 	finished = true;
-	writeFileSync(report, JSON.stringify({ token, checks, ok: !error, error: error ? String(error) : null, platform: process.platform, runtimeVersion: process.versions.cottontail }));
+	writeFileSync(report, JSON.stringify({ token, checks, ok: !error, error: error ? String(error) : null, platform: process.platform, runtime: "bun", runtimeVersion: process.versions.bun }));
 	Utils.quit(error ? 1 : 0);
 }
 setTimeout(() => finish(new Error("renderer/RPC deadline exceeded")), 30_000);
 
 try {
-	// These APIs must survive capability auto-detection and runtime packaging.
+	if (!process.versions.bun || process.versions.cottontail) throw new Error("Expected packaged Bun runtime");
+	// These APIs must remain available in the packaged Bun runtime.
 	if (typeof Bun.SQL !== "function") throw new Error("SQL capability missing");
 	passed("sql");
 	const db = new Database(":memory:");
@@ -29,10 +30,10 @@ try {
 	if (row.answer !== 42) throw new Error("SQLite query failed");
 	db.close();
 	passed("sqlite");
-	// Computed lookup deliberately requires the explicit hashing config override.
+	// Preserve the computed API lookup through packaging and environment delivery.
 	const Hash = (Bun as any)[process.env.ELECTROBUN_ACCEPTANCE_API!];
-	if (new Hash("sha256").update("abc").digest("hex") !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") throw new Error("explicit hashing capability failed");
-	passed("hashing-override");
+	if (new Hash("sha256").update("abc").digest("hex") !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") throw new Error("computed hashing API failed");
+	passed("hashing");
 	const rpc = BrowserView.defineRPC<AcceptanceRPC>({ handlers: {
 		requests: { challenge: ({ text }) => {
 			if (text !== "Renderer → native Ω") throw new Error("RPC request corrupted");

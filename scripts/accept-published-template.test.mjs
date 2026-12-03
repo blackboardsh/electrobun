@@ -19,10 +19,12 @@ test("acceptance rejects a stale channel or mismatched toolchain instead of test
 });
 
 test("app report must prove every check and belong to this launch", () => {
-	const report = { token: "this-launch", ok: true, checks: requiredChecks };
+	const report = { token: "this-launch", ok: true, runtime: "bun", runtimeVersion: "1.4.4", checks: requiredChecks };
 	validateReport(report, "this-launch");
 	assert.throws(() => validateReport(report, "another-launch"));
 	assert.throws(() => validateReport({ ...report, ok: false, error: "SQL failed" }, "this-launch"), /SQL failed/);
+	assert.throws(() => validateReport({ ...report, runtime: "cottontail" }, "this-launch"), /must run with Bun/);
+	assert.throws(() => validateReport({ ...report, runtimeVersion: undefined }, "this-launch"), /runtime version missing/);
 	for (const check of requiredChecks) {
 		assert.throws(() => validateReport({ ...report, checks: requiredChecks.filter(c => c !== check) }, "this-launch"));
 	}
@@ -39,6 +41,7 @@ test("isolated environment discards local runtime, catalog, and npm overrides", 
 	for (const name of Object.keys(legacyRuntimeOverrides)) assert.equal(env[name], undefined);
 	assert.equal(env.HUTCH_ENGINE_BINARY, undefined);
 	assert.equal(env.COTTONTAIL_BINARY, undefined);
+	assert.equal(env.HUTCH_RUNTIME, "bun");
 	assert.equal(env.ELECTROBUN_TEMPLATES_BASE_URL, undefined);
 	assert.equal(env.DASH_ARTIFACTS_BASE_URL, undefined);
 	assert.equal(env.DASH_HOME, undefined);

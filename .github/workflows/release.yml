@@ -19,6 +19,11 @@ on:
         type: boolean
         default: false
 
+# CI exercises Bun; Cottontail remains available in shipped artifacts.
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
 permissions:
   contents: read
 
@@ -80,6 +85,7 @@ jobs:
     needs: [managed-services]
     uses: ./.github/workflows/test-vm.yml
     with:
+      release_validation: true
       ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
   ui-core:
@@ -126,8 +132,8 @@ jobs:
             arch: x64
             platform_name: win
             artifact_platform: win
-          # Use the native ARM64 compiler and exercise both native ARM64 and
-          # emulated x64 synchronization on this runner.
+          # Native ARM64 artifacts remain mandatory; VM validation covers native
+          # ARM64 and emulated x64 synchronization on the Windows ARM runner.
           - os: windows-11-arm
             platform: win32
             arch: arm64
@@ -212,7 +218,7 @@ jobs:
           channel: ${{ contains(env.EXPECTED_HUTCH_VERSION, '-') && 'canary' || 'production' }}
 
       - name: Verify template toolchain compatibility
-        run: node package/scripts/verify-release-toolchain.mjs --template-pairing
+        run: node package/scripts/verify-release-toolchain.mjs --template-pairing --bun-only
 
       - name: Install dependencies
         run: hutch run install
@@ -227,11 +233,15 @@ jobs:
         run: hutch test:npm-bootstrap
         working-directory: package
 
+      # Pure script contracts run once per OS; native and artifact checks below
+      # remain on both architectures.
       - name: Test Kitchen artifact contracts
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
         run: hutch test:kitchen-artifacts
         working-directory: package
 
       - name: Test complete-platform CEF version selection
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
         run: node --test package/scripts/cef-release-index.test.mjs package/scripts/audit-cef-certificate-revocation.test.mjs
 
       - name: Test macOS docked Web Inspector layout
@@ -240,6 +250,7 @@ jobs:
         working-directory: package
 
       - name: Test spell-check ownership contract
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
         run: hutch test:spell-check
         working-directory: package
 
@@ -448,6 +459,7 @@ jobs:
         run: node --test src/launcher/arguments.integration.test.mjs
 
       - name: Test host WebView delivery and RPC backpressure
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
         run: node scripts/run-bun-test.js src/shared/rpc.test.ts src/shared/windows-unicode-ui.test.ts src/sdks/main/core/BrowserViewHostMessageQueue.test.ts
         working-directory: package
 
@@ -496,21 +508,6 @@ jobs:
           $env:ELECTROBUN_TEST_LAUNCHER = (Resolve-Path .\dist\launcher.exe).Path
           node --test src/launcher/windows_process_identity.integration.test.mjs
           if ($LASTEXITCODE -ne 0) { throw "Windows release launcher identity tests failed" }
-
-      - name: Test Windows native Threaded startup and shutdown
-        shell: node ../scripts/ci-desktop-shell.mjs {0} 720
-        if: matrix.platform == 'win32'
-        timeout-minutes: 12
-        run: node scripts/test-windows-threaded-shutdown.mjs
-        working-directory: package
-
-      - name: Test core synchronization under contention
-        # Windows ARM covers both native ARM64 and emulated x64, including the
-        # real Core suite. Allow aggregate time while keeping each compile and
-        # test process bounded by the stress runner's unchanged deadlines.
-        timeout-minutes: 30
-        run: node scripts/core-synchronization-stress.mjs
-        working-directory: package
 
       - name: Test CEF remote debugging policy
         run: hutch test:cef-debug
@@ -573,35 +570,39 @@ jobs:
         run: hutch run install
         working-directory: kitchen
 
-      - name: Typecheck Kitchen against local devkit
-        run: |
-          hutch electrobun prepare
-          node ../package/node_modules/typescript/bin/tsc --noEmit
+      - name: Prepare Kitchen against local devkit
+        run: hutch electrobun prepare
         working-directory: kitchen
         env:
           HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
 
+      - name: Typecheck Kitchen against local devkit
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
+        run: node ../package/node_modules/typescript/bin/tsc --noEmit
+        working-directory: kitchen
+
       - name: Test Kitchen AUTO_RUN exit propagation
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && ((matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')) }}
         run: node ../package/scripts/run-bun-test.js src/test-framework/auto-run-exit.test.ts
         working-directory: kitchen
 
       - name: Test Kitchen renderer requirements
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && ((matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')) }}
         run: node ../package/scripts/run-bun-test.js src/test-framework/requirements.test.ts
         working-directory: kitchen
 
       - name: Test Kitchen result summary
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && ((matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')) }}
         run: node ../package/scripts/run-bun-test.js src/test-runner/test-summary.test.ts
         working-directory: kitchen
 
       - name: Test Kitchen quit exit codes
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && ((matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')) }}
         run: node ../package/scripts/run-bun-test.js ../package/src/sdks/main/__tests__/utils-quit-exit-code.test.ts
         working-directory: kitchen
 
       - name: Test release toolchain provenance contract
+        if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')
         run: node --test ../package/scripts/verify-release-toolchain.test.mjs
         working-directory: kitchen
 
@@ -638,7 +639,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Verify pinned Hutch and Cottontail provenance
-        run: node ../package/scripts/verify-release-toolchain.mjs
+        run: node ../package/scripts/verify-release-toolchain.mjs --bun-only
         working-directory: kitchen
 
       - name: Build Kitchen

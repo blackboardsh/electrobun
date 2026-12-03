@@ -15,6 +15,12 @@ import {
 	scheduleAutoRunExit,
 } from "../test-framework/auto-run-exit";
 import { allTests } from "../tests";
+import {
+	architectureCoverageInventory,
+	assertArchitectureResults,
+	resolveKitchenCoverage,
+	selectArchitectureTests,
+} from "../test-framework/architecture-coverage";
 import type { TestRunnerRPC, UpdateInfo } from "../test-runner/rpc";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { dirname, join } from "path";
@@ -153,13 +159,21 @@ const broadcastUpdateStatus = () => {
 	testRunnerWindow?.webview.rpc?.send.updateStatus(updateState);
 };
 
-// Register all tests
-executor.registerTests(allTests);
+// Architecture coverage uses the same definitions and normal ordered executor.
+const coverage = resolveKitchenCoverage(process.env, buildConfig.mainProcess ?? "bun");
+const registeredTests = coverage === "architecture" ? selectArchitectureTests(allTests) : allTests;
+executor.registerTests(registeredTests);
+if (coverage === "architecture") {
+	console.log(`[kitchen:architecture-selection] ${JSON.stringify({
+		...architectureCoverageInventory(registeredTests),
+		excludedAutomated: allTests.filter((test) => !test.interactive && !registeredTests.includes(test)).length,
+	})}`);
+}
 
 // Log test registration
 const automated = executor.getAutomatedTests();
 const interactive = executor.getInteractiveTests();
-console.log(`Registered ${allTests.length} tests:`);
+console.log(`Registered ${registeredTests.length} tests:`);
 console.log(`  - ${automated.length} automated tests`);
 console.log(`  - ${interactive.length} interactive tests`);
 console.log("");
@@ -363,6 +377,14 @@ if (autoRun) {
 		let exitCode = 1;
 		try {
 			const results = await executor.runAllAutomated();
+			if (coverage === "architecture") {
+				assertArchitectureResults(registeredTests, results, buildConfig.availableRenderers);
+				console.log(`[kitchen:architecture-results] ${JSON.stringify({
+					count: results.length,
+					passed: results.filter((result) => result.status === "passed").length,
+					skipped: results.filter((result) => result.status === "skipped").length,
+				})}`);
+			}
 			exitCode = autoRunExitCode(results);
 		} catch (error) {
 			console.error("Auto-run failed unexpectedly:", error);

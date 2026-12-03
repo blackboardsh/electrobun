@@ -15,7 +15,7 @@ import { parseHutchPragma, pinPublishedTemplateConfig, releaseChannel } from "./
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const publicBase = "https://electrobun-artifacts.blackboard.sh/electrobun/templates";
-export const requiredChecks = ["sql", "sqlite", "hashing-override", "rpc-request", "webview", "rpc-roundtrip"];
+export const requiredChecks = ["sql", "sqlite", "hashing", "rpc-request", "webview", "rpc-roundtrip"];
 
 export function validateCatalog(catalog, version, pins) {
 	assert.equal(catalog.schema, 1);
@@ -29,13 +29,15 @@ export function validateCatalog(catalog, version, pins) {
 export function validateReport(report, token) {
 	assert.equal(report.token, token, "stale or unrelated app report");
 	assert.equal(report.ok, true, report.error ?? "app failed");
+	assert.equal(report.runtime, "bun", "acceptance fixture must run with Bun");
+	assert.ok(typeof report.runtimeVersion === "string" && report.runtimeVersion.length > 0, "Bun runtime version missing");
 	for (const check of requiredChecks) assert.ok(report.checks?.includes(check), `missing ${check}`);
 }
 
 export function acceptanceEnvironment(base, work, hutchSource = "production-installer") {
 	const env = Object.fromEntries(Object.entries(base).filter(([key]) =>
 		!/^(HUTCH_|COTTONTAIL_|ELECTROBUN_|DASH_RELEASE_|DASH_COTTONTAIL(?:_SELECTOR)?$|DASH_USE_LOCAL_COTTONTAIL$|DASH_LOCAL_COTTONTAIL_ROOT$|DASH_ARTIFACTS_BASE_URL$|DASH_HOME$|NPM_CONFIG_|NPM_TOKEN$|NODE_AUTH_TOKEN$|NODE_PATH$|NODE_OPTIONS$)/i.test(key)));
-	return { ...env, HUTCH_HOME: join(work, "hutch-home"), HUTCH_NO_UPDATE_CHECK: "1",
+	return { ...env, HUTCH_HOME: join(work, "hutch-home"), HUTCH_NO_UPDATE_CHECK: "1", HUTCH_RUNTIME: "bun",
 		...(hutchSource === "production-installer" ? { HUTCH_ACTIVE_CHANNEL: "production" } : {}),
 		npm_config_cache: join(work, "npm-cache"), npm_config_userconfig: join(work, "empty.npmrc"),
 		npm_config_registry: "https://registry.npmjs.org", CI: "1" };
@@ -202,7 +204,7 @@ async function fixtureCatalog(work, version, pins, revision) {
 	await new Promise((done, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", done); });
 	const base = `http://127.0.0.1:${server.address().port}`;
 	catalog = { schema: 1, kind: "electrobun-template-channel", channel: releaseChannel(version), version, revision,
-		tools: pins, templates: [{ id, name: "CI acceptance", description: "Private CI fixture", mainProcess: "cottontail",
+		tools: pins, templates: [{ id, name: "CI acceptance", description: "Private CI fixture", mainProcess: "bun",
 			archive: { url: `${base}${artifactPath}`, size: bytes.length, sha256 } }] };
 	return { base, close: () => new Promise(done => server.close(done)) };
 }
@@ -257,7 +259,7 @@ async function acceptInScratch({ version, platform, work, hutchSource, pins, scr
 	await invoke("fixture-build", ["electrobun", "build"], project, fixtureEnv);
 	await invoke("fixture-launch", ["electrobun", "run"], project, fixtureEnv, { timeout: 90_000 });
 	const report = JSON.parse(readFileSync(reportPath, "utf8")); validateReport(report, token);
-	const result = { version, platform, hutchSource, tools: pins, publicTemplate: "hello-world", checks: report.checks };
+	const result = { version, platform, hutchSource, tools: pins, publicTemplate: "hello-world", runtime: report.runtime, runtimeVersion: report.runtimeVersion, checks: report.checks };
 	writeFileSync(join(work, "result.json"), JSON.stringify(result, null, 2));
 	console.log(JSON.stringify(result, null, 2));
 	return result;

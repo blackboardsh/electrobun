@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import {
 	checkExitCode,
+	createCheckCommands,
 	createDevTestCommands,
 	createReleaseCheckCommands,
 	createTemplateTestCommands,
 	releaseCheckTasks,
+	parseSuite,
 	runCheckCommands,
 } from "./check-release.ts";
 
@@ -86,6 +88,48 @@ assertArray(
 	"Release check command order",
 );
 
+assert(parseSuite(undefined) === "release", "The default suite must retain all release checks");
+assertArray(
+	createCheckCommands(parseSuite("release"), options).map((command) => command.args[0] ?? ""),
+	expectedReleaseTasks,
+	"Explicit release selection must retain all release checks",
+);
+const vmCommands = createCheckCommands(parseSuite("release-vm"), options);
+assertArray(
+	vmCommands.map((command) => command.args[0] ?? ""),
+	expectedReleaseTasks.filter((task) => task !== "test:updater-unit"),
+	"The full VM release checks must omit only the updater stage already run by test:vm",
+);
+const architectureCommands = createCheckCommands(parseSuite("architecture"), options);
+assertArray(
+	architectureCommands.map((command) => command.args[0] ?? ""),
+	[
+		"test:core-host-transport",
+		"test:core-synchronization",
+		"test:windows-threaded-shutdown",
+		"test:native-symbol-contract",
+		"test:devkit-manifest",
+		"test:signing",
+		"test:deployment-target",
+		"test:linux-abi",
+	],
+	"Architecture checks must retain native execution and binary contracts in release order",
+);
+for (const commands of [vmCommands, architectureCommands]) {
+	assert(commands.every((command) => command.command === options.hutchBinary &&
+		command.cwd === options.packageDir && command.args.length === 1),
+		"Selected checks must use the configured Hutch and package directory");
+	for (const task of ["test:core-synchronization", "test:windows-threaded-shutdown"]) {
+		assert(commands.filter((command) => command.args[0] === task).length === 1,
+			`${task} must run exactly once within each VM check suite`);
+	}
+}
+for (const value of ["", "release_vm", "architecture-extra", "--architecture"]) {
+	let rejected = false;
+	try { parseSuite(value); } catch { rejected = true; }
+	assert(rejected, `Unknown suite ${JSON.stringify(value)} must fail closed`);
+}
+
 const devCommands = createDevTestCommands(options);
 assert(devCommands.length === 5, "dev:test should expose five independent checks");
 assertArray(
@@ -107,6 +151,11 @@ assert(
 	devCommands.some((command) => command.args.includes("scripts/hutch-launcher.test.mjs")),
 	"dev:test should exercise Hutch launcher and architecture handoff",
 );
+assertArray(
+	createCheckCommands(parseSuite("dev"), options).map((command) => command.label),
+	devCommands.map((command) => command.label),
+	"The dev suite must preserve its existing dispatch",
+);
 
 const templateCommands = createTemplateTestCommands(options);
 assert(
@@ -117,6 +166,11 @@ assert(
 	templateCommands.some((command) => command.command === "node" &&
 		command.args.includes("../scripts/bunny-spark.test.mjs")),
 	"test:templates should exercise the actual Bunny renderer with failed and healthy WebGL",
+);
+assertArray(
+	createCheckCommands(parseSuite("templates"), options).map((command) => command.label),
+	templateCommands.map((command) => command.label),
+	"The template suite must preserve its existing dispatch",
 );
 
 const attempted: string[] = [];
@@ -138,6 +192,23 @@ assertArray(
 assert(failures.length === 2, "The release runner should collect every failure");
 assert(checkExitCode(failures) === 1, "Any failure should produce a nonzero exit");
 assert(checkExitCode([]) === 0, "No failures should produce a zero exit");
+
+const architectureAttempts: string[] = [];
+const architectureFailures = await runCheckCommands(
+	architectureCommands,
+	async (command) => {
+		architectureAttempts.push(command.args[0]!);
+		if (command.args[0] === "test:core-synchronization") throw new Error("native synchronization failed");
+	},
+	() => {},
+);
+assertArray(
+	architectureAttempts,
+	architectureCommands.map((command) => command.args[0]!),
+	"A native stress failure must not hide remaining architecture check results",
+);
+assert(architectureFailures.length === 1 && checkExitCode(architectureFailures) === 1,
+	"A failed native check must fail the architecture suite");
 
 for (const status of [130, 143]) {
 	const attemptedBeforeInterrupt: string[] = [];

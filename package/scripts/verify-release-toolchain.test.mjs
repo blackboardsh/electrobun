@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -254,11 +255,18 @@ function createProvenanceFixture(t, options = {}) {
 		}
 	}
 	const selectedProjects = [];
+	const bunProjects = [];
+	const calls = [];
 	const runCommand = (command, args, cwd, env) => {
+		calls.push({ command, args, cwd, env });
 		if (command === "hutch") {
 			if (args[0] === "self") { assert.deepEqual(args, ["self", "path", environment.EXPECTED_HUTCH_VERSION]); return executables.hutch; }
 			if (args[0] === "--version") return environment.EXPECTED_HUTCH_VERSION;
-			if (args[0] === "-p") return JSON.stringify({ bun: "1.4.0" });
+			if (args[0] === "-p") {
+				assert.deepEqual(env, { HUTCH_RUNTIME: undefined }, "the default runner probe must remove an ambient forced runtime");
+				bunProjects.push(cwd);
+				return JSON.stringify(options.scriptIdentity ?? { bun: "1.4.0" });
+			}
 			assert.deepEqual(args, [join(root, "package", "scripts", "release-runtime-probe.mjs")]);
 			assert.deepEqual(env, { HUTCH_RUNTIME: "cottontail" });
 			selectedProjects.push(cwd);
@@ -280,8 +288,80 @@ function createProvenanceFixture(t, options = {}) {
 		}
 		return options.executableVersion ?? environment.EXPECTED_PAIRED_COTTONTAIL_VERSION;
 	};
-	return { root, environment, runCommand, selectedProjects };
+	return { root, environment, runCommand, selectedProjects, bunProjects, calls, executables };
 }
+
+test("Bun-only provenance executes Bun and pinned Hutch while retaining both artifact metadata and hashes", (t) => {
+	const fixture = createProvenanceFixture(t, { selectedVersion: "wrong", executableVersion: "wrong" });
+	const logs = [];
+	runReleaseToolchainCli(["--bun-only"], { ...fixture.environment, HUTCH_RUNTIME: "bun" }, {
+		...fixture,
+		runCommand(command, args, cwd, env) {
+			assert.notEqual(command, fixture.executables.cottontail, "must not execute Cottontail");
+			assert.notEqual(command, "powershell.exe", "must not execute the Windows Cottontail version wrapper");
+			assert.ok(!args.includes(join(fixture.root, "package", "scripts", "release-runtime-probe.mjs")));
+			assert.notEqual(env?.HUTCH_RUNTIME, "cottontail", "must not select Cottontail as a runtime");
+			return fixture.runCommand(command, args, cwd, env);
+		},
+		log(message) { logs.push(message); },
+	});
+	assert.deepEqual(fixture.bunProjects, ["package", "kitchen", "docs"].map(project => join(fixture.root, project)));
+	assert.deepEqual(fixture.selectedProjects, []);
+	assert.ok(fixture.calls.some(({ command, args }) => command === fixture.executables.hutch && args[0] === "--version"));
+	for (const product of ["hutch", "cottontail"]) {
+		const hash = createHash("sha256").update(`fixture-${product}`).digest("hex");
+		assert.ok(logs.some(log => log.includes(fixture.executables[product]) && log.includes(`sha256 ${hash}`)), `${product} artifact hash remains reported`);
+	}
+	assert.match(logs.at(-1), /--bun-only.*execution probes omitted/);
+});
+
+test("Bun-only mode accepts only its exact runtime override and never relaxes other overrides", (t) => {
+	const fixture = createProvenanceFixture(t);
+	const options = { ...fixture, log() {} };
+	for (const flags of [["--bun-only"], ["--template-pairing", "--bun-only"], ["--bun-only", "--template-pairing"]]) {
+		for (const runtime of [undefined, "bun"]) {
+			runReleaseToolchainCli(flags, { ...fixture.environment, HUTCH_RUNTIME: runtime }, options);
+		}
+		for (const runtime of ["", "Bun", " bun", "cottontail", "node"]) {
+			assert.throws(() => runReleaseToolchainCli(flags, { ...fixture.environment, HUTCH_RUNTIME: runtime }, options), /HUTCH_RUNTIME must be unset/);
+		}
+		for (const name of ["HUTCH_ENGINE_BINARY", "DASH_COTTONTAIL", "COTTONTAIL_BINARY", "DASH_COTTONTAIL_SELECTOR", "DASH_USE_LOCAL_COTTONTAIL", "DASH_ARTIFACTS_BASE_URL", "DASH_RELEASE_OFFLINE"]) {
+			for (const value of ["override", ""]) {
+				assert.throws(() => runReleaseToolchainCli(flags, { ...fixture.environment, HUTCH_RUNTIME: "bun", [name]: value }, options), new RegExp(`${name} must be unset`));
+			}
+		}
+	}
+	for (const flags of [[], ["--template-pairing"]]) {
+		for (const runtime of ["bun", "cottontail", ""]) {
+			assert.throws(() => runReleaseToolchainCli(flags, { ...fixture.environment, HUTCH_RUNTIME: runtime }, options), /HUTCH_RUNTIME must be unset/);
+		}
+	}
+	for (const flags of [["--bun-only", "--bun-only"], ["--template-pairing", "--template-pairing"], ["--bun-only", "--unknown"], ["--bun-only=true"]]) {
+		assert.throws(() => runReleaseToolchainCli(flags, fixture.environment, options), /usage:/);
+	}
+});
+
+test("Bun-only mode still rejects a wrong default runtime, catalog pair or artifact metadata", (t) => {
+	for (const [fixtureOptions, expectedError] of [
+		[{ scriptIdentity: { cottontail: "0.7.2-canary.7" } }, /default Bun script runner must be an exact SemVer/],
+		[{ scriptIdentity: { bun: "1.4.0", cottontail: "0.7.2-canary.7" } }, /scripts must default to Bun/],
+		[{ pairedVersion: "0.7.2-canary.6" }, /paired Cottontail release: expected/],
+		[{ missingMetadata: true }, /missing release metadata/],
+		[{ metadataVersion: "0.7.2-canary.6" }, /cottontail metadata version: expected/],
+		[{ metadataChannel: "production" }, /cottontail metadata channel: expected/],
+	]) {
+		const fixture = createProvenanceFixture(t, fixtureOptions);
+		assert.throws(() => runReleaseToolchainCli(["--bun-only"], { ...fixture.environment, HUTCH_RUNTIME: "bun" }, { ...fixture, log() {} }), expectedError);
+	}
+	const fixture = createProvenanceFixture(t);
+	const options = { ...fixture, log() {} };
+	const sourcePath = join(fixture.root, "package", "src", "shared", "cottontail-version.ts");
+	writeFileSync(sourcePath, 'export const COTTONTAIL_VERSION = "0.7.2-canary.6";\n');
+	assert.throws(() => runReleaseToolchainCli(["--bun-only"], fixture.environment, options), /source app Cottontail pin: expected/);
+	writeFileSync(sourcePath, 'export const COTTONTAIL_VERSION = "0.7.2-canary.7";\n');
+	writeFileSync(join(fixture.root, "package", "dist", "native-devkit.json"), JSON.stringify({ toolchains: { bun: { defaultVersion: "1.4.0" }, cottontail: { defaultVersion: "0.7.2-canary.6" } } }));
+	assert.throws(() => runReleaseToolchainCli(["--bun-only"], fixture.environment, options), /emitted app Cottontail pin: expected/);
+});
 
 test("release provenance accepts Hutch .9 paired with catalog Cottontail .7", (t) => {
 	const fixture = createProvenanceFixture(t);
@@ -377,6 +457,13 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 	const buildStart = workflow.indexOf("\n  build:\n");
 	assert.notEqual(buildStart, -1, "the release build job must exist");
 	const buildJob = workflow.slice(buildStart + 1).split(/\n(?=  [\w-]+:\n)/, 1)[0];
+	const primaryCondition = "(matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')";
+	const namedBuildStep = (name) => {
+		const start = buildJob.indexOf(`      - name: ${name}\n`);
+		assert.notEqual(start, -1, `Missing release build step: ${name}`);
+		const end = buildJob.indexOf("\n      - name:", start + 1);
+		return buildJob.slice(start, end === -1 ? undefined : end);
+	};
 	const matrixStart = workflow.indexOf("        include:", buildStart);
 	const matrix = workflow.slice(matrixStart, workflow.indexOf("    runs-on:", matrixStart));
 	assert.equal((matrix.match(/^          - os:/gm) ?? []).length, 6);
@@ -407,13 +494,16 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 		["Test Kitchen result summary", "src/test-runner/test-summary.test.ts"],
 		["Test Kitchen quit exit codes", "../package/src/sdks/main/__tests__/utils-quit-exit-code.test.ts"],
 	]) {
+		const step = namedBuildStep(name);
+		assert.equal(step.match(/^        if: (.+)$/m)?.[1], `\${{ !cancelled() && (${primaryCondition}) }}`,
+			`${testFile} should run on all primary OS targets even after another test fails`);
 		assert.match(
-			workflow,
+			step,
 			new RegExp(
-				`^      - name: ${name}\\n        if: \\$\\{\\{ !cancelled\\(\\) \\}\\}\\n        run: node \\.\\./package/scripts/run-bun-test\\.js ${testFile.replaceAll("/", "\\/").replaceAll(".", "\\.")}\\n        working-directory: kitchen$`,
+				`^        run: node \\.\\./package/scripts/run-bun-test\\.js ${testFile.replaceAll("/", "\\/").replaceAll(".", "\\.")}\\n        working-directory: kitchen$`,
 				"m",
 			),
-			`${testFile} should run independently on every release build platform`,
+			`${testFile} must retain its actual test command`,
 		);
 	}
 
@@ -465,15 +555,29 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 		workflow,
 		/^      - name: Install Hutch\n        uses: \.\/\.github\/actions\/install-hutch\n        with:\n          channel: \$\{\{ contains\(env\.EXPECTED_HUTCH_VERSION, '-'\) && 'canary' \|\| 'production' \}\}$/m,
 	);
-	assert.match(workflow, /^      - name: Verify template toolchain compatibility\n        run: node package\/scripts\/verify-release-toolchain\.mjs --template-pairing$/m);
+	assert.match(workflow, /^      - name: Verify template toolchain compatibility\n        run: node package\/scripts\/verify-release-toolchain\.mjs --template-pairing --bun-only$/m);
 	const templateCompatibility = workflow.indexOf("      - name: Verify template toolchain compatibility", buildStart);
 	assert.ok(templateCompatibility > workflow.indexOf("      - name: Install Hutch", buildStart));
 	assert.ok(templateCompatibility < workflow.indexOf("      - name: Install dependencies", buildStart),
 		"Hutch init's catalog contract must be verified before dependency installation and native builds");
-	assert.match(
-		workflow,
-		/^      - name: Install Kitchen dependencies\n        run: hutch run install\n        working-directory: kitchen\n\n      - name: Typecheck Kitchen against local devkit\n        run: \|\n          hutch electrobun prepare\n          node \.\.\/package\/node_modules\/typescript\/bin\/tsc --noEmit\n        working-directory: kitchen\n        env:\n          HUTCH_ELECTROBUN_DEVKIT_ROOT: \$\{\{ github\.workspace \}\}\/package\/dist$/m,
-	);
+	const installKitchen = namedBuildStep("Install Kitchen dependencies");
+	assert.match(installKitchen, /^        run: hutch run install$/m);
+	assert.match(installKitchen, /^        working-directory: kitchen$/m);
+	assert.doesNotMatch(installKitchen, /^        (?:if|continue-on-error):/m);
+	const prepareKitchen = namedBuildStep("Prepare Kitchen against local devkit");
+	assert.doesNotMatch(prepareKitchen, /^        (?:if|continue-on-error):/m,
+		"All six native Kitchen builds must prepare against their freshly built devkit");
+	assert.match(prepareKitchen, /^        run: hutch electrobun prepare$/m);
+	assert.match(prepareKitchen, /^        working-directory: kitchen$/m);
+	assert.match(prepareKitchen, /^          HUTCH_ELECTROBUN_DEVKIT_ROOT: \$\{\{ github\.workspace \}\}\/package\/dist$/m);
+	const typecheckKitchen = namedBuildStep("Typecheck Kitchen against local devkit");
+	assert.equal(typecheckKitchen.match(/^        if: (.+)$/m)?.[1], primaryCondition,
+		"Shared Kitchen typechecking belongs to the three primary OS targets");
+	assert.match(typecheckKitchen, /^        run: node \.\.\/package\/node_modules\/typescript\/bin\/tsc --noEmit$/m);
+	assert.match(typecheckKitchen, /^        working-directory: kitchen$/m);
+	assert.ok(buildJob.indexOf(installKitchen) < buildJob.indexOf(prepareKitchen));
+	assert.ok(buildJob.indexOf(prepareKitchen) < buildJob.indexOf(typecheckKitchen));
+	assert.ok(buildJob.indexOf(typecheckKitchen) < buildJob.indexOf("      - name: Build Kitchen"));
 	const macCleanupStart = workflow.indexOf(
 		"      - name: Free disk space (macOS)",
 	);
@@ -508,6 +612,7 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 	assert.match(workflow.slice(kitchenTests, workflow.indexOf("\n      - name:", kitchenTests + 1)),
 		/run: hutch test:kitchen-artifacts\n        working-directory: package/);
 	assert.ok(provenance !== -1 && provenance < build);
+	assert.match(workflow.slice(provenance, build), /run: node \.\.\/package\/scripts\/verify-release-toolchain\.mjs --bun-only\n/);
 	assert.equal(
 		workflow.slice(provenance, build).match(/^      - name:/gm)?.length,
 		1,
@@ -518,6 +623,8 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 		build,
 		workflow.indexOf("\n      - name:", build + 1),
 	);
+	assert.doesNotMatch(buildStep, /^        (?:if|continue-on-error):/m,
+		"The native Kitchen build must remain required for every matrix target");
 	assert.match(
 		buildStep,
 		/^          HUTCH_ELECTROBUN_DEVKIT_ROOT: \$\{\{ github\.workspace \}\}\/package\/dist$/m,
@@ -526,7 +633,7 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 	assert.equal(
 		(workflow.match(/HUTCH_ELECTROBUN_DEVKIT_ROOT/g) ?? []).length,
 		2,
-		"the local devkit override must remain scoped to Kitchen typechecking and building",
+		"the local devkit override must remain scoped to Kitchen preparation and building",
 	);
 });
 

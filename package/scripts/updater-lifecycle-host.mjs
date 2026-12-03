@@ -32,13 +32,21 @@ export async function loadLifecycleHost(modulePath, context) {
 
 /** The lifecycle verifies the profile identity, not installer-specific launches
  * that may have run before the test's isolated profile was selected. */
-export function assertLifecycleInstallation(events, expectedId) {
+export function assertLifecycleProfile(events, expectedId) {
 	const scoped = events.filter(event => event.event === "installation-identity");
 	assert.ok(scoped.length > 0, "installed app did not report its installation ID");
 	const id = expectedId ?? scoped[0].details?.installationId;
 	assert.match(id, /^[0-9a-f]{32}$/, "installed app must expose its persisted installation ID");
 	for (const event of scoped) {
 		assert.equal(event.details?.installationId, id, "updates must preserve the installed profile's installation ID");
+	}
+	return id;
+}
+
+/** Managed lifecycle coverage additionally requires the SDKs to share identity. */
+export function assertLifecycleInstallation(events, expectedId) {
+	const id = assertLifecycleProfile(events, expectedId);
+	for (const event of events.filter(event => event.event === "installation-identity")) {
 		assert.equal(event.details?.insightsId, id, "managed updates and Insights must share the installation ID");
 	}
 	return id;

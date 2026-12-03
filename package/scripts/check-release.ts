@@ -30,6 +30,22 @@ export const releaseCheckTasks = [
 	["Release notes tests", "test:release-notes"],
 ] as const;
 
+export type CheckSuite = "release" | "release-vm" | "architecture" | "dev" | "templates";
+type ReleaseCheckSuite = Exclude<CheckSuite, "dev" | "templates">;
+
+// Secondary architectures still execute the native transport, synchronization,
+// ABI and packaging contracts. Shared source/tooling checks remain in release.
+const architectureCheckTaskNames = new Set<(typeof releaseCheckTasks)[number][1]>([
+	"test:core-host-transport",
+	"test:core-synchronization",
+	"test:windows-threaded-shutdown",
+	"test:native-symbol-contract",
+	"test:devkit-manifest",
+	"test:signing",
+	"test:deployment-target",
+	"test:linux-abi",
+]);
+
 type CreateCheckCommandsOptions = {
 	hutchBinary: string;
 	packageDir: string;
@@ -46,8 +62,24 @@ type FailureReporter = (failure: CheckFailure) => void;
 export function createReleaseCheckCommands({
 	hutchBinary,
 	packageDir,
-}: CreateCheckCommandsOptions): DevCommand[] {
-	return releaseCheckTasks.map(([label, task]) => ({
+	suite = "release",
+}: CreateCheckCommandsOptions & { suite?: ReleaseCheckSuite }): DevCommand[] {
+	let tasks: readonly (typeof releaseCheckTasks)[number][];
+	switch (suite) {
+		case "release":
+			tasks = releaseCheckTasks;
+			break;
+		case "release-vm":
+			// test:vm already runs this complete task as its own reported stage.
+			tasks = releaseCheckTasks.filter(([, task]) => task !== "test:updater-unit");
+			break;
+		case "architecture":
+			tasks = releaseCheckTasks.filter(([, task]) => architectureCheckTaskNames.has(task));
+			break;
+		default:
+			throw new Error(`Unknown release check suite: ${suite}`);
+	}
+	return tasks.map(([label, task]) => ({
 		label,
 		command: hutchBinary,
 		args: [task],
@@ -176,12 +208,16 @@ export function checkExitCode(failures: readonly CheckFailure[]): 0 | 1 {
 	return failures.length === 0 ? 0 : 1;
 }
 
-type CheckSuite = "release" | "dev" | "templates";
-
-function parseSuite(value: string | undefined): CheckSuite {
+export function parseSuite(value: string | undefined): CheckSuite {
 	if (value === undefined || value === "release") return "release";
-	if (value === "dev" || value === "templates") return value;
+	if (value === "release-vm" || value === "architecture" || value === "dev" || value === "templates") return value;
 	throw new Error(`Unknown check suite: ${value}`);
+}
+
+export function createCheckCommands(suite: CheckSuite, options: CreateCheckCommandsOptions): DevCommand[] {
+	if (suite === "dev") return createDevTestCommands(options);
+	if (suite === "templates") return createTemplateTestCommands(options);
+	return createReleaseCheckCommands({ ...options, suite });
 }
 
 async function main(): Promise<void> {
@@ -189,12 +225,7 @@ async function main(): Promise<void> {
 	const hutchBinary = resolveHutchBinary(packageDir);
 	const suite = parseSuite(process.argv[2]);
 	const options = { hutchBinary, packageDir };
-	const commands =
-		suite === "dev"
-			? createDevTestCommands(options)
-			: suite === "templates"
-				? createTemplateTestCommands(options)
-				: createReleaseCheckCommands(options);
+	const commands = createCheckCommands(suite, options);
 	const diagnostics = createTestRunDiagnostics(`check-${suite}`, commands);
 	console.log(`[check:release] Logs and runtime details: ${diagnostics.summaryPath}`);
 	let failures: CheckFailure[];

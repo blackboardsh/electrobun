@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
@@ -636,6 +636,7 @@ function validateReleaseTestGates(source) {
 	assert.ok(dependencies(smoke).includes("npm-publish"), "desktop smoke must wait for npm");
 	assert.ok(dependencies(smoke).includes("publish-templates"), "desktop smoke must wait for templates");
 	assert.match(vm, /uses: \.\/\.github\/workflows\/test-vm\.yml/);
+	assert.match(vm, /^      release_validation: true$/m, "release must opt into primary OS and secondary architecture validation");
 	assert.match(uiCore, /uses: \.\/\.github\/workflows\/ui-core\.yml/);
 	assert.match(warren, /uses: \.\/\.github\/workflows\/warren\.yml/);
 	assert.match(smoke, /uses: \.\/\.github\/workflows\/desktop-smoke\.yml/);
@@ -703,6 +704,7 @@ test("test gate contract rejects early publication or premature desktop smoke", 
 		["  managed-services:\n", "  managed-services:\n    continue-on-error: true\n"],
 		["  managed-services:\n", "  managed-services:\n    if: false\n"],
 		["      - name: Test managed SDKs, native Insights, and lifecycle adapter\n", "      - name: Test managed SDKs, native Insights, and lifecycle adapter\n        if: false\n"],
+		["      release_validation: true", "      release_validation: false"],
 		["needs: [npm-publish, publish-templates]", "needs: [npm-publish]"],
 		["needs: [npm-publish, publish-templates]", "needs: [publish-templates]"],
 	]) {
@@ -779,9 +781,9 @@ test("focused macOS window diagnostics select both native architectures and pres
 	const focused = namedStep(windowDiagnosticWorkflow, "Run focused macOS window diagnostic");
 	assert.match(focused, /if: runner\.os == 'macOS' && github\.event_name == 'workflow_dispatch' && inputs\.macos_window_only/);
 	assert.match(focused, /run: hutch test:vm --macos-window-only/);
-	const full = namedStep(windowDiagnosticWorkflow, "Run full VM suite (macOS and Windows desktop)");
+	const full = namedStep(windowDiagnosticWorkflow, "Run VM validation (macOS and Windows desktop)");
 	assert.ok(full.includes("!(github.event_name == 'workflow_dispatch' && inputs.macos_window_only)"));
-	assert.match(full, /run: hutch test:vm\s*$/);
+	assert.match(full, /run: hutch test:vm \$\{\{ inputs\.release_validation && '--release-validation' \|\| '' \}\}/);
 	assert.match(windowDiagnosticWorkflow, /electrobun-window-diagnostic-\*\/\*\*/);
 });
 test("window diagnostic dispatch rejects conflicting runner and graphics selections", () => {
@@ -809,9 +811,9 @@ test("focused Windows GPU diagnostics select native x64 and ARM while preserving
 	const focused = namedStep(windowDiagnosticWorkflow, "Run focused Windows GPU diagnostic");
 	assert.match(focused, /if: runner\.os == 'Windows' && github\.event_name == 'workflow_dispatch' && inputs\.windows_gpu_only/);
 	assert.match(focused, /run: hutch test:vm --windows-gpu-only/);
-	const full = namedStep(windowDiagnosticWorkflow, "Run full VM suite (macOS and Windows desktop)");
+	const full = namedStep(windowDiagnosticWorkflow, "Run VM validation (macOS and Windows desktop)");
 	assert.ok(full.includes("!(github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only)"));
-	assert.match(full, /run: hutch test:vm\s*$/);
+	assert.match(full, /run: hutch test:vm \$\{\{ inputs\.release_validation && '--release-validation' \|\| '' \}\}/);
 });
 test("Windows GPU dispatch rejects every conflicting runner or diagnostic selection before setup", () => {
 	const step = namedStep(windowDiagnosticWorkflow, "Validate focused Windows GPU selection");
@@ -900,6 +902,97 @@ function evaluateWorkflowExpression(value, context) {
 		...context,
 	});
 }
+
+const releaseBuildTargets = [...job(workflow, "build").matchAll(
+	/^          - os: ([\w.-]+)\n            platform: (\w+)\n            arch: (\w+)/gm,
+)].map(([, os, platform, arch]) => ({ os, platform, arch }));
+const primaryBuildTargets = new Set(["darwin-arm64", "linux-x64", "win32-x64"]);
+
+test("release keeps six artifact builds and six published desktop acceptance targets", () => {
+	assert.deepEqual(releaseBuildTargets.map(({ platform, arch }) => `${platform}-${arch}`).sort(),
+		["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"]);
+	const smokeMatrix = job(publishedSmokeWorkflow, "smoke").match(/^        include: (.+)$/m)?.[1];
+	assert.ok(smokeMatrix);
+	const targets = evaluateWorkflowExpression(smokeMatrix, { inputs: {} });
+	assert.deepEqual(Array.from(targets, ({ platform }) => platform).sort(),
+		["linux-arm64", "linux-x64", "macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]);
+});
+
+test("release VM validation is opt-in while manual full matrices remain available", () => {
+	assert.match(windowDiagnosticWorkflow,
+		/release_validation:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+	const vm = job(windowDiagnosticWorkflow, "test");
+	const matrix = vm.match(/^        include: (.+)$/m)[1];
+	const manual = evaluateWorkflowExpression(matrix, { inputs: {} });
+	const release = evaluateWorkflowExpression(matrix, { inputs: { release_validation: true } });
+	assert.equal(manual.length, 6);
+	assert.deepEqual(JSON.parse(JSON.stringify(release)), JSON.parse(JSON.stringify(manual)),
+		"the validation tier must not remove a native architecture from the matrix");
+	for (const name of ["Run Linux desktop tests", "Run VM validation (macOS and Windows desktop)"]) {
+		const step = namedStep(vm, name);
+		const selection = step.match(/hutch test:vm (\$\{\{[^\n]+\}\})/)?.[1];
+		assert.ok(selection, `${name} must pass the release validation mode to the tested planner`);
+		assert.equal(evaluateWorkflowExpression(selection, { inputs: {} }), "");
+		assert.equal(evaluateWorkflowExpression(selection, { inputs: { release_validation: false } }), "");
+		assert.equal(evaluateWorkflowExpression(selection, { inputs: { release_validation: true } }), "--release-validation");
+		assert.doesNotMatch(step, /^\s+continue-on-error:/m);
+	}
+	assert.match(vm, /electrobun-check-architecture-\*\/\*\*/,
+		"secondary architecture failures must retain their diagnostics");
+	assert.doesNotMatch(job(workflow, "build"), /run: node scripts\/(?:core-synchronization-stress|test-windows-threaded-shutdown)\.mjs/,
+		"native synchronization coverage belongs to the required VM gate, without a duplicate build run");
+});
+
+test("pure release checks run once per OS while native and built-artifact gates retain both architectures", () => {
+	const build = job(workflow, "build");
+	for (const name of [
+		"Test Kitchen artifact contracts", "Test complete-platform CEF version selection",
+		"Test spell-check ownership contract", "Test host WebView delivery and RPC backpressure",
+		"Typecheck Kitchen against local devkit", "Test release toolchain provenance contract",
+		"Test Kitchen AUTO_RUN exit propagation", "Test Kitchen renderer requirements",
+		"Test Kitchen result summary", "Test Kitchen quit exit codes",
+	]) {
+		const condition = namedStep(build, name).match(/^        if: (.+)$/m)?.[1];
+		assert.ok(condition, `${name} must select the primary architecture on each OS`);
+		for (const matrix of releaseBuildTargets) {
+			const expression = condition.startsWith("${{") ? condition : `\${{ ${condition} }}`;
+			assert.equal(evaluateWorkflowExpression(expression, { matrix, cancelled: () => false }),
+				primaryBuildTargets.has(`${matrix.platform}-${matrix.arch}`), `${name}: ${matrix.os}`);
+			if (condition.includes("cancelled()")) {
+				assert.equal(evaluateWorkflowExpression(expression, { matrix, cancelled: () => true }), false);
+			}
+		}
+	}
+	for (const name of [
+		"Test npm bootstrap and release tooling", "Prepare Kitchen against local devkit",
+		"Test portable CEF find behavior", "Test CEF remote debugging policy",
+		"Test Rust Kitchen callback isolation", "Test Go Kitchen callback isolation",
+		"Test Zig Kitchen callback isolation", "Test unattended installation with native release artifacts",
+		"Test launcher application argument forwarding", "Verify pinned Hutch and Cottontail provenance",
+	]) {
+		assert.doesNotMatch(namedStep(build, name), /^\s+(?:if|continue-on-error):/m,
+			`${name} must still validate every built architecture`);
+	}
+});
+
+test("all CI workflows exclude Cottontail execution without removing shipped runtime provenance", () => {
+	const directory = new URL("../../.github/workflows/", import.meta.url);
+	for (const filename of readdirSync(directory).filter(name => name.endsWith(".yml"))) {
+		const source = readFileSync(new URL(filename, directory), "utf8");
+		assert.match(source, /^env:\n  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'\n  HUTCH_RUNTIME: bun$/m, filename);
+		assert.doesNotMatch(source,
+			/--with=[^\n]*cottontail:|--runtime=cottontail|--backend=cottontail|hutch test:macos-(?:runtime-regressions|expanded-cottontail-lifecycle|window-input-os)\b/,
+			`${filename} cannot explicitly launch an excluded runtime or a task that hardcodes it`);
+	}
+	assert.match(workflow, /EXPECTED_PAIRED_COTTONTAIL_VERSION:/);
+	assert.match(workflow, /name: Verify pinned Hutch and Cottontail provenance/);
+	assert.match(namedStep(job(workflow, "build"), "Verify template toolchain compatibility"),
+		/^        run: node package\/scripts\/verify-release-toolchain\.mjs --template-pairing --bun-only$/m,
+		"template pin compatibility must accept the explicit Bun CI runtime without executing Cottontail");
+	assert.match(namedStep(job(workflow, "build"), "Verify pinned Hutch and Cottontail provenance"),
+		/^        run: node \.\.\/package\/scripts\/verify-release-toolchain\.mjs --bun-only$/m,
+		"artifact provenance must use the Bun-only execution mode while retaining runtime metadata checks");
+});
 
 const standaloneNamespaceRoutes = {
 	"ubuntu-24.04": "namespace-profile-linux-x64",
@@ -1022,7 +1115,7 @@ test("Namespace VM routing preserves Linux navigation stress and Windows updater
 	const vmJob = job(windowDiagnosticWorkflow, "test");
 	const matrixExpression = vmJob.match(/^        include: (.+)$/m)[1];
 	const rows = evaluateWorkflowExpression(matrixExpression, { inputs: {} });
-	assert.equal(rows.length, 6, "full release validation must retain all six native targets");
+	assert.equal(rows.length, 6, "release validation must retain all six native targets");
 	const env = (name, matrix, signing = "0") => evaluateWorkflowExpression(
 		vmJob.match(new RegExp(`^      ${name}: (.+)$`, "m"))[1],
 		{ matrix, vars: { ELECTROBUN_WINDOWS_SIGNING_TESTS: signing } },

@@ -31,6 +31,16 @@ function fail(message) {
 	throw new Error(`Electrobun release toolchain: ${message}`);
 }
 
+function verifyRuntimeOverrides(environment, bunOnly) {
+	for (const name of forbiddenOverrides) {
+		if (environment[name] === undefined) continue;
+		if (bunOnly && name === "HUTCH_RUNTIME" && environment[name] === "bun") continue;
+		fail(`${name} must be unset for a release provenance check${
+			bunOnly && name === "HUTCH_RUNTIME" ? " (only exact HUTCH_RUNTIME=bun is allowed with --bun-only)" : ""
+		}`);
+	}
+}
+
 function assertEqual(actual, expected, label) {
 	if (actual !== expected) {
 		fail(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
@@ -178,16 +188,22 @@ function verifyReleaseMetadata({ executable, product, version, channel }) {
 	return { manifestPath, revision: manifest.revision };
 }
 
-function verifyProjectSelection({ directory, expectedHutch, expectedCottontail, runCommand = run, probePath = runtimeProbePath, log = console.log }) {
+function verifyProjectSelection({ directory, expectedHutch, expectedCottontail, bunOnly = false, runCommand = run, probePath = runtimeProbePath, log = console.log }) {
 	const selectedHutch = singleLine(
 		runCommand("hutch", ["--version"], directory),
 		`${directory} Hutch version`,
 	);
 	assertEqual(selectedHutch, expectedHutch, `${directory} selected Hutch`);
 
-  const scriptIdentity = JSON.parse(runCommand("hutch", ["-p", 'JSON.stringify({bun:process.versions.bun,cottontail:process.versions.cottontail})'], directory));
-  assertExactVersion(scriptIdentity.bun, `${directory} default Bun script runner`);
-  if (scriptIdentity.cottontail !== undefined) fail(`${directory} scripts must default to Bun`);
+	// An ambient forced Bun runner must not conceal a broken project default.
+	// spawnSync omits undefined environment values from the child environment.
+	const scriptIdentity = JSON.parse(runCommand("hutch", ["-p", 'JSON.stringify({bun:process.versions.bun,cottontail:process.versions.cottontail})'], directory, { HUTCH_RUNTIME: undefined }));
+	assertExactVersion(scriptIdentity.bun, `${directory} default Bun script runner`);
+	if (scriptIdentity.cottontail !== undefined) fail(`${directory} scripts must default to Bun`);
+	if (bunOnly) {
+		log(`${directory}: Hutch ${selectedHutch}, default Bun ${scriptIdentity.bun}; Cottontail execution probe omitted (--bun-only).`);
+		return;
+	}
 	const probeOutput = runCommand("hutch", [probePath], directory, { HUTCH_RUNTIME: "cottontail" });
 	const marker = "ELECTROBUN_RUNTIME_PROVENANCE=";
 	const probeLine = probeOutput
@@ -249,14 +265,12 @@ export function verifyTemplateToolchainCompatibility({ hutch, cottontail, paired
 }
 
 export function verifyTemplateReleaseToolchain(environment = process.env, {
-	root = repositoryRoot, runCommand = run, log = console.log,
+	root = repositoryRoot, runCommand = run, log = console.log, bunOnly = false,
 } = {}) {
 	const expectedHutch = assertExactVersion(environment.EXPECTED_HUTCH_VERSION, "EXPECTED_HUTCH_VERSION");
 	const expectedCottontail = assertExactVersion(environment.EXPECTED_COTTONTAIL_VERSION, "EXPECTED_COTTONTAIL_VERSION");
 	const expectedPairedCottontail = assertExactVersion(environment.EXPECTED_PAIRED_COTTONTAIL_VERSION, "EXPECTED_PAIRED_COTTONTAIL_VERSION");
-	for (const name of forbiddenOverrides) {
-		if (environment[name] !== undefined) fail(`${name} must be unset for a release provenance check`);
-	}
+	verifyRuntimeOverrides(environment, bunOnly);
 	if (environment.HUTCH_ACTIVE_CHANNEL !== undefined) {
 		assertEqual(environment.HUTCH_ACTIVE_CHANNEL, releaseChannel(expectedHutch, "EXPECTED_HUTCH_VERSION"), "HUTCH_ACTIVE_CHANNEL");
 	}
@@ -271,7 +285,7 @@ export function verifyTemplateReleaseToolchain(environment = process.env, {
 }
 
 export function verifyReleaseToolchain(environment = process.env, {
-	root = repositoryRoot, runCommand = run, log = console.log,
+	root = repositoryRoot, runCommand = run, log = console.log, bunOnly = false,
 } = {}) {
 	const expectedHutch = environment.EXPECTED_HUTCH_VERSION;
 	const expectedCottontail = environment.EXPECTED_COTTONTAIL_VERSION;
@@ -297,11 +311,7 @@ export function verifyReleaseToolchain(environment = process.env, {
 		);
 	}
 
-	for (const name of forbiddenOverrides) {
-		if (environment[name] !== undefined) {
-			fail(`${name} must be unset for a release provenance check`);
-		}
-	}
+	verifyRuntimeOverrides(environment, bunOnly);
 
 	const projects = ["package", "kitchen", "docs"].map((name) => ({
 		name,
@@ -356,14 +366,16 @@ export function verifyReleaseToolchain(environment = process.env, {
 		runCommand(hutchExecutable, ["cottontail", "path"], root),
 		"paired Cottontail path",
 	);
-	assertEqual(
-		singleLine(
-			cottontailVersion(cottontailExecutable, root, runCommand),
-			"Cottontail executable version",
-		),
-		expectedPairedCottontail,
-		"paired Cottontail executable",
-	);
+	if (!bunOnly) {
+		assertEqual(
+			singleLine(
+				cottontailVersion(cottontailExecutable, root, runCommand),
+				"Cottontail executable version",
+			),
+			expectedPairedCottontail,
+			"paired Cottontail executable",
+		);
+	}
 
 	const hutchMetadata = verifyReleaseMetadata({
 		executable: hutchExecutable,
@@ -389,21 +401,27 @@ export function verifyReleaseToolchain(environment = process.env, {
 			directory: project.directory,
 			expectedHutch,
 			expectedCottontail,
+			bunOnly,
 			runCommand,
 			probePath: join(root, "package", "scripts", "release-runtime-probe.mjs"),
 			log,
 		});
 	}
 
-	log("Electrobun release toolchain provenance verified.");
+	log(bunOnly
+		? "Electrobun release toolchain provenance verified (--bun-only; Cottontail pins, metadata and hashes retained, execution probes omitted)."
+		: "Electrobun release toolchain provenance verified.");
 }
 
 export function runReleaseToolchainCli(args, environment = process.env, options = {}) {
-	if (args.length === 0) return verifyReleaseToolchain(environment, options);
-	if (args.length === 1 && args[0] === "--template-pairing") {
-		return verifyTemplateReleaseToolchain(environment, options);
+	const flags = new Set(args);
+	if (flags.size !== args.length || args.some((arg) => !["--template-pairing", "--bun-only"].includes(arg))) {
+		fail("usage: verify-release-toolchain.mjs [--template-pairing] [--bun-only]");
 	}
-	fail("usage: verify-release-toolchain.mjs [--template-pairing]");
+	const mode = { ...options, bunOnly: flags.has("--bun-only") };
+	return flags.has("--template-pairing")
+		? verifyTemplateReleaseToolchain(environment, mode)
+		: verifyReleaseToolchain(environment, mode);
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : "";

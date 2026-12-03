@@ -1,4 +1,54 @@
 // @hutch cli=0.31.0 cottontail=0.7.3
+
+// Architecture validation keeps compiled harnesses, runtime FFI ownership,
+// native lifecycle contracts and security boundaries. The complete unit suite
+// remains the primary-target/default task.
+const nativeUnitTestFiles = [
+	"src/shared/menu-commands.test.ts",
+	"src/shared/cef-response-filter.test.ts",
+	"src/shared/cef-find-session.test.ts",
+	"src/shared/linux-cef-lifecycle.test.ts",
+	"src/shared/linux-ui-focus.test.ts",
+	"src/shared/linux-desktop-wm-class.test.ts",
+	"src/shared/native-cpp-harness.test.ts",
+	"src/shared/native-compile-flags.test.ts",
+	"src/shared/bridge-payload-ownership.test.ts",
+	"src/shared/partition-context.test.ts",
+	"src/shared/dialog-paths.test.ts",
+	"src/shared/windows-profile-paths.test.ts",
+	"src/shared/windows-unicode-ui.test.ts",
+	"src/shared/windows-webview2-permissions.test.ts",
+	"src/shared/windows-webview2-initialization.test.ts",
+	"src/shared/windows-webview2-lifecycle.test.ts",
+	"src/shared/windows-webview-socket-lifecycle.test.ts",
+	"src/shared/windows-webview-bounds.test.ts",
+	"src/shared/wgpu-window-close-order.test.ts",
+	"src/shared/rpc.test.ts",
+	"src/shared/rpcTransport.test.ts",
+	"src/browser/hostSocketLimits.test.ts",
+	"src/sdks/main/__tests__/ffi-contract.test.ts",
+	"src/sdks/main/__tests__/native-text-bitmap.test.ts",
+	"src/sdks/main/__tests__/utils-quit-exit-code.test.ts",
+	"src/sdks/main/proc/ffiCString.test.ts",
+	"src/sdks/main/proc/navigationRules.test.ts",
+	"src/sdks/main/proc/eventBridge.test.ts",
+	"src/sdks/main/core/SocketEncryption.test.ts",
+	"src/sdks/main/core/RpcTransportConfig.test.ts",
+	"src/sdks/main/core/BrowserViewHostMessageQueue.test.ts",
+	"src/sdks/main/core/windowActivation.test.ts",
+	"src/sdks/main/webgpuAdapter.test.ts",
+	"src/preload/encryption.test.ts",
+];
+
+// Share the entire native-fixture tail so adding a platform regression to the
+// normal unit task also adds it to architecture validation.
+const nativeUnitFixtureCommands = [
+	"test:webkit-bridge-auth", "test:spell-check", "test:dialog-paths-native",
+	"test:linux-dpi-native", "test:linux-x11-geometry-native", "test:linux-webkit-partitions",
+	"test:linux-launcher-arguments", "test:wayland-screen-capture-frame-native",
+	"test:views-url-native", "test:webview2-permissions", "test:windows-ui-native", "test:macos-native",
+].map((task) => `hutch ${task}`).join(" && ");
+
 export default {
 	packageManager: "npm",
 	scripts: {
@@ -63,7 +113,8 @@ export default {
 			"hutch scripts/test-windows-ui-native.js --require-native-wrapper",
 		"test:installer-ui":
 			"node scripts/run-bun-test.js src/shared/windows-installer-progress.test.ts",
-		"test:unit": "node scripts/run-bun-test.js src/shared src/browser/hostSocketLimits.test.ts src/browser/ui src/sdks/main src/config src/preload && hutch test:webkit-bridge-auth && hutch test:spell-check && hutch test:dialog-paths-native && hutch test:linux-dpi-native && hutch test:linux-x11-geometry-native && hutch test:linux-webkit-partitions && hutch test:linux-launcher-arguments && hutch test:wayland-screen-capture-frame-native && hutch test:views-url-native && hutch test:webview2-permissions && hutch test:windows-ui-native && hutch test:macos-native",
+		"test:unit": `node scripts/run-bun-test.js src/shared src/browser/hostSocketLimits.test.ts src/browser/ui src/sdks/main src/config src/preload && ${nativeUnitFixtureCommands}`,
+		"test:unit-native": `node scripts/run-bun-test.js ${nativeUnitTestFiles.join(" ")} && ${nativeUnitFixtureCommands}`,
 		"test:warren": "node scripts/run-bun-test.js src/shared/warren/reactive.test.ts src/shared/warren/reactive-containment.test.ts src/shared/warren/reactive-scheduling.test.ts src/browser/ui/__tests__/dom.test.ts",
 		"test:warren:browser": "node --test scripts/warren-dom.browser.test.mjs",
 		"test:webkit-bridge-auth": "node --test scripts/webkit-bridge-auth.test.mjs",
@@ -112,6 +163,8 @@ export default {
 			"hutch build:release && node scripts/test-updater-lifecycle.mjs",
 		"test:updater-lifecycle:zig":
 			"hutch build:release && node scripts/test-updater-lifecycle.mjs --backend=zig",
+		"test:updater-lifecycle:zig-install-uninstall":
+			"hutch build:release && node scripts/test-updater-lifecycle.mjs --backend=zig --focus=install-uninstall",
 		"test:npm-bootstrap":
 			"node --test ../npm/electrobun/test/bootstrap.test.mjs ../npm/electrobun/test/package.test.mjs ../npm/scripts/accept-published-bootstrap.test.mjs ../npm/scripts/check-published-bootstrap.test.mjs ../npm/scripts/stage-hutch-release-artifacts.test.mjs",
 		"test:release-notes": "node scripts/release-notes-contract.test.mjs",

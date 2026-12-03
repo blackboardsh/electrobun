@@ -14,6 +14,7 @@ import { verifyMachORelease } from '../../package/scripts/verify-macho-deploymen
 import { startBunnyDiagnostics } from './bunny-diagnostics.mjs';
 import { applyBunnySourceOverlay } from './bunny-source-overlay.mjs';
 import { kitchenDesktopPlan, runDesktopDriver } from './driver-plan.mjs';
+import { prepareSmokeTemplateRuntime } from './template-runtime.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const publicBase = 'https://electrobun-artifacts.blackboard.sh/electrobun/templates';
@@ -197,6 +198,7 @@ export async function smokeRelease(options) {
         assert.ok(config.includes(`version: "${options.version}"`), 'Project product pin differs from release');
         const projection = JSON.parse(readFileSync(join(project, '.hutch/devkit/projection.json'), 'utf8'));
         assert.equal(projection.product.version, options.version);
+        prepareSmokeTemplateRuntime({ project, output });
         if (bunnyDiagnostics || bunnyNativeOnly) {
           const sourceOverlay = bunnySourceOverlay ? applyBunnySourceOverlay({
             project, output, sourceRoot: resolve(here, '../..'), revision: process.env.GITHUB_SHA,
@@ -258,9 +260,9 @@ export async function smokeRelease(options) {
       assert.deepEqual(parseHutchPragma(kitchenConfig), catalog.tools);
       assert.ok(kitchenConfig.includes(`version: "${options.version}"`), 'Tagged Kitchen product pin differs from release');
       await run(hutch, ['run', 'install'], { cwd: kitchen, env, log: join(work, 'kitchen-install.log') });
-      await run(hutch, ['scripts/kitchen-matrix.ts', '--with=cottontail:cef', '--build-only'],
+      await run(hutch, ['scripts/kitchen-matrix.ts', '--with=bun:cef', '--build-only'],
         { cwd: kitchen, env, log: join(work, 'kitchen-build.log'), timeout: 1_200_000 });
-      const verified = verifyBuiltMacOSApp(join(kitchen, 'build', 'matrix', 'cottontail-cef'), options.platform);
+      const verified = verifyBuiltMacOSApp(join(kitchen, 'build', 'matrix', 'bun-cef'), options.platform);
       if (verified.length) writeFileSync(join(work, 'kitchen-macho-verification.json'), JSON.stringify(verified, null, 2));
       for (const scenario of selectedKitchen) {
         const output = join(work, scenario.id);

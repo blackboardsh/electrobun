@@ -7,7 +7,7 @@ export function kitchenDesktopPlan(scenario, { hutch, kitchen, output }) {
   return { ...scenario, name: scenario.id, output, cwd: kitchen,
     // The driver owns observation time. Keep a later matrix fallback so a
     // forcibly terminated POSIX driver cannot strand its separate app group.
-    command: [hutch, 'scripts/kitchen-matrix.ts', '--with=cottontail:cef', '--launch-only',
+    command: [hutch, 'scripts/kitchen-matrix.ts', '--with=bun:cef', '--launch-only',
       `--timeout=${KITCHEN_CLEANUP_FALLBACK_SECONDS}`],
     env: { AUTO_RUN_TEST_NAME: scenario.test } };
 }

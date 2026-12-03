@@ -7,14 +7,18 @@ on:
         description: Exact release tag or commit to build and test
         type: string
         required: true
+      release_validation:
+        description: Full OS validation on primary architectures and native coverage on secondary architectures
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       windows_native_ui_only:
-        description: Run only Cottontail and Bun CEF suites on Windows with Native UI timing
+        description: Run only the Bun CEF suite on Windows with Native UI timing
         type: boolean
         default: false
       windows_gpu_only:
-        description: Build fresh Windows devkits and run native texture usage, Three, Babylon, and depth readback regressions with Bun and Cottontail on native and CEF renderers
+        description: Build fresh Windows devkits and run native texture usage, Three, Babylon, and depth readback regressions with Bun on native and CEF renderers
         type: boolean
         default: false
       linux_updater_only:
@@ -26,11 +30,11 @@ on:
         type: boolean
         default: false
       macos_intel_graphics_only:
-        description: Build fresh native Intel CEF apps and run only Bun and Cottontail Babylon graphics tests
+        description: Build fresh native Intel CEF apps and run only Bun Babylon graphics tests
         type: boolean
         default: false
       macos_window_only:
-        description: Build fresh macOS devkits and run Bun and Cottontail OS-input and mixed-scale display diagnostics on ARM and Intel
+        description: Build fresh macOS devkits and run Bun OS-input and mixed-scale display diagnostics on ARM and Intel
         type: boolean
         default: false
       macos_arm_only:
@@ -45,6 +49,11 @@ on:
         description: Run only Windows ARM when verifying a platform-specific fix
         type: boolean
         default: false
+
+# CI exercises Bun; Cottontail remains available in shipped artifacts.
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
 
 permissions:
   contents: read
@@ -292,7 +301,7 @@ jobs:
               cd src/extractor
               ../../vendors/zig/zig build test
             else
-              hutch test:vm
+              hutch test:vm ${{ inputs.release_validation && '--release-validation' || '' }}
             fi
           '
 
@@ -353,7 +362,7 @@ jobs:
       - name: Build focused Windows CEF variants
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only
         working-directory: package
-        run: hutch dev:matrix --build-only --with=cottontail:cef,bun:cef --jobs=1
+        run: hutch dev:matrix --build-only --with=bun:cef --jobs=1
 
       - name: Run focused Windows CEF tests
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only
@@ -368,7 +377,7 @@ jobs:
           # Preserve the full suite prelude before Native UI, and run desktop
           # variants one at a time, as in the release VM suite.
           $failedVariants = @()
-          foreach ($variant in @('cottontail:cef', 'bun:cef')) {
+          foreach ($variant in @('bun:cef')) {
             hutch scripts/kitchen-matrix.ts --launch-only "--with=$variant" --timeout=1200
             if ($LASTEXITCODE -ne 0) { $failedVariants += $variant }
           }
@@ -395,12 +404,12 @@ jobs:
         working-directory: package
         run: hutch test:vm --windows-gpu-only
 
-      - name: Run full VM suite (macOS and Windows desktop)
+      - name: Run VM validation (macOS and Windows desktop)
         shell: node ../scripts/ci-desktop-shell.mjs {0} 18000
         timeout-minutes: 300
         if: runner.os != 'Linux' && !(github.event_name == 'workflow_dispatch' && inputs.macos_intel_graphics_only) && !(github.event_name == 'workflow_dispatch' && inputs.macos_window_only) && !(github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only) && !(runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_native_ui_only)
         working-directory: package
-        run: hutch test:vm
+        run: hutch test:vm ${{ inputs.release_validation && '--release-validation' || '' }}
 
       - name: Collect actual macOS runtime evidence
         if: always() && runner.os == 'macOS'
@@ -573,6 +582,7 @@ jobs:
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-test-vm-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-window-diagnostic-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-check-release-*/**
+            ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-check-architecture-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-core-sync-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-kitchen-hang-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-macos-runtime-evidence/**

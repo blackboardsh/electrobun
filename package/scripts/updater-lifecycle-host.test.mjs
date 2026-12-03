@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { assertLifecycleInstallation, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
+import { assertLifecycleInstallation, assertLifecycleProfile, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
 import { inspectLifecycleChecksum, publishLifecycleReleaseFiles } from "./updater-lifecycle-artifacts.mjs";
 
 async function fixture(t, source) {
@@ -154,6 +154,20 @@ test("installed profile ID remains shared across managed update versions", () =>
 	assert.throws(() => assertLifecycleInstallation([...events, { event: "installation-identity", details: { installationId: "c".repeat(32), insightsId: id } }], id), /preserve/);
 	assert.throws(() => assertLifecycleInstallation([{ event: "installation-identity", details: { installationId: id, insightsId: "d".repeat(32) } }]), /share/);
 	assert.throws(() => assertLifecycleInstallation([]), /did not report/);
+});
+
+test("direct-host smoke validates persisted profile identity without enabling Insights", () => {
+	const id = "a".repeat(32);
+	const events = [{ event: "installation-identity", details: { installationId: id, insightsId: null } }];
+	assert.equal(assertLifecycleProfile(events), id);
+	assert.equal(assertLifecycleProfile(events, id), id);
+	assert.throws(() => assertLifecycleInstallation(events), /share/,
+		"managed coverage must still require the Insights identity");
+	assert.throws(() => assertLifecycleProfile(events, "b".repeat(32)), /preserve/);
+	assert.throws(() => assertLifecycleProfile([...events,
+		{ event: "installation-identity", details: { installationId: "b".repeat(32) } }]), /preserve/);
+	assert.throws(() => assertLifecycleProfile([{ event: "installation-identity", details: { installationId: "invalid" } }]), /persisted/);
+	assert.throws(() => assertLifecycleProfile([{ event: "ignored-installer-relaunch", details: { installationId: id } }]), /did not report/);
 });
 
 test("fixture configuration keeps static updates independent from managed hosting and Insights", async t => {

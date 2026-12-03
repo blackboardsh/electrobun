@@ -27,14 +27,14 @@ import { fileURLToPath } from "node:url";
 import { systemTarBinary } from "./windows-tar.mjs";
 import { updaterLifecycleBuildTarget, updaterLifecycleHutchBinary } from "./updater-lifecycle-target.mjs";
 import { assertRecipeMatchesInstalled, readCompressedTarIdentity } from "./archive-recipe-test-utils.mjs";
-import { assertLifecycleInstallation, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
+import { assertLifecycleInstallation, assertLifecycleProfile, loadLifecycleHost } from "./updater-lifecycle-host.mjs";
 import { inspectLifecycleChecksum, publishLifecycleReleaseFiles } from "./updater-lifecycle-artifacts.mjs";
 import { parseUpdaterLifecycleBackend, parseWindowsLifecycleMode, updaterLifecycleFixturePath, writeUpdaterLifecycleControl, updaterLifecycleRuntimeControl, updaterLifecycleLaunchEnvironment } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
 
-const FOCUSES = new Set(["build", "install", "update", "uninstall", "full"]);
+const FOCUSES = new Set(["build", "install", "install-uninstall", "update", "uninstall", "full"]);
 const INITIAL_VERSION = "1.0.0";
 const INTERMEDIATE_VERSION = "2.0.0";
 const PATCH_TARGET_VERSION = "3.0.0";
@@ -162,7 +162,8 @@ function parseFocus(args) {
 	for (const arg of args) {
 		if (arg === "--help") {
 			console.log(
-				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|cottontail|zig] [--focus=build|install|update|uninstall|full] [--windows-signing] [--windows-headless] [--macos-expanded]\n" +
+				"Usage: node scripts/test-updater-lifecycle.mjs [--backend=bun|cottontail|zig] [--focus=build|install|install-uninstall|update|uninstall|full] [--windows-signing] [--windows-headless] [--macos-expanded]\n" +
+					"--focus=install-uninstall requires --backend=zig: build only the initial release, verify its installed application starts and exits, then verify uninstall cleanup without updates.\n" +
 					"--windows-headless uses a signed headless installer for the initial install; requires --windows-signing.\n" +
 					"--macos-expanded verifies ad-hoc signed expanded bundles, a full first update, then a delta.\n" +
 					"Environment: ELECTROBUN_UPDATER_E2E_HUTCH=<launcher> selects a local Hutch launcher; " +
@@ -175,6 +176,9 @@ function parseFocus(args) {
 		}
 		if (arg.startsWith("--focus=")) selected = arg.slice("--focus=".length);
 		else throw new Error(`unknown argument: ${arg}`);
+	}
+	if (selected === "install-uninstall") {
+		assert.equal(backend, "zig", "--focus=install-uninstall requires --backend=zig");
 	}
 	return selected;
 }
@@ -912,7 +916,7 @@ function launchInstalledApp(targetVersion) {
 			"utf8",
 		);
 	}
-	launch(launcher, [], {
+	return launch(launcher, [], {
 		cwd: dirname(launcher),
 		env: profile.environment,
 	});
@@ -922,7 +926,7 @@ async function probeInstalledApp(release) {
 	const probeToken = randomBytes(8).toString("hex");
 	writeFileSync(identityProbePath, JSON.stringify({ runToken: token, probeToken }));
 	try {
-		launchInstalledApp();
+		const launcher = launchInstalledApp();
 		const event = await waitFor("installed profile probe", () => recordedEvents().find(event =>
 			event.event === "installation-probed" && event.details?.probeToken === probeToken));
 		assert.equal(event.version, release.metadata.version, "probe must execute the installed release");
@@ -930,7 +934,14 @@ async function probeInstalledApp(release) {
 			try { process.kill(event.pid, 0); return false; }
 			catch (error) { if (error?.code === "ESRCH") return true; throw error; }
 		}, 30_000);
-		installationId = assertLifecycleInstallation(recordedEvents(), installationId);
+		if (focus === "install-uninstall") {
+			await waitFor("installed profile probe launcher exit", () =>
+				launcher.exitCode !== null || launcher.signalCode !== null, 30_000);
+			assert.equal(launcher.exitCode, 0, "installed application launcher must exit successfully");
+		}
+		installationId = lifecycleHost
+			? assertLifecycleInstallation(recordedEvents(), installationId)
+			: assertLifecycleProfile(recordedEvents(), installationId);
 		return installationId;
 	} finally { rmSync(identityProbePath, { force: true }); }
 }
@@ -1856,12 +1867,12 @@ async function main() {
 	}
 
 	if (!windowsHeadless) await installInitialRelease(v1);
-	if (lifecycleHost) {
+	if (lifecycleHost || focus === "install-uninstall") {
 		await probeInstalledApp(v1);
-		await lifecycleHost.afterInstall?.(lifecycleContext(v1, { release: v1 }));
+		if (lifecycleHost) await lifecycleHost.afterInstall?.(lifecycleContext(v1, { release: v1 }));
 	}
 	if (focus === "install") return;
-	if (focus === "uninstall") {
+	if (focus === "uninstall" || focus === "install-uninstall") {
 		if (lifecycleHost) await lifecycleHost.beforeUninstall?.(lifecycleContext(v1));
 		await uninstallAndVerify();
 		if (lifecycleHost) await lifecycleHost.afterUninstall?.(lifecycleContext(v1));

@@ -10,6 +10,7 @@ import { run } from '../accept-published-template.mjs';
 import { validateNativeDevkitManifest } from '../../package/scripts/validate-native-devkit.mjs';
 import { templateScenarios, kitchenScenarios, skipReason } from './scenarios.mjs';
 import { kitchenDesktopPlan, runDesktopDriver } from './driver-plan.mjs';
+import { prepareSmokeTemplateRuntime } from './template-runtime.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const output = resolve(process.argv[2]);
@@ -22,7 +23,7 @@ const pragma = readFileSync(join(root, 'package/hutch.config.ts'), 'utf8').split
 const cli = pragma.match(/cli=(\S+)/)[1];
 // A cold resolution prints download progress on stderr. Only stdout is a path.
 const hutch = (await run('hutch', ['self', 'path', cli], { cwd: join(root, 'package'), env: { ...process.env, HUTCH_DEFAULT_CLI: cli }, stdoutOnly: true })).trim();
-const env = { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: join(root, 'package/dist'), HUTCH_DEFAULT_ELECTROBUN: version, HUTCH_DEFAULT_CLI: cli, HUTCH_ENGINE_BINARY: hutch };
+const env = { ...process.env, HUTCH_RUNTIME: 'bun', HUTCH_ELECTROBUN_DEVKIT_ROOT: join(root, 'package/dist'), HUTCH_DEFAULT_ELECTROBUN: version, HUTCH_DEFAULT_CLI: cli, HUTCH_ENGINE_BINARY: hutch };
 assert.equal((await run(hutch, ['--version'], { cwd: scratch, env })).trim(), cli,
   'Source smoke must use the package-pinned Hutch, not the installed channel head');
 const results = [];
@@ -30,13 +31,14 @@ const selection = process.env.SMOKE_SCENARIOS || 'all';
 const allScenarios = [...templateScenarios, ...kitchenScenarios];
 const selected = selection === 'all' ? allScenarios.map(s => s.id) : selection.split(',');
 assert.ok(selected.length > 0 && selected.every(id => allScenarios.some(s => s.id === id)), 'Unknown source smoke scenario');
-// The other UI templates are tray utilities; verify their Cottontail builds
+// The other UI templates are tray utilities; verify their Bun smoke builds
 // without granting screen-recording permissions or opening system settings.
 for (const id of selection === 'all' ? ['ui-color-picker', 'ui-launcher'] : []) {
   const work = join(output, id), project = join(scratch, id);
   mkdirSync(work);
   try {
     cpSync(join(root, 'templates', id), project, { recursive: true, filter: path => !/(?:^|[/\\])(?:node_modules|build|artifacts|\.hutch|target)(?:[/\\]|$)/.test(path) });
+    prepareSmokeTemplateRuntime({ project, output: work });
     await run(hutch, ['run', '--if-configured', 'install'], { cwd: project, env, log: join(work, 'install.log') });
     await run(hutch, ['electrobun', 'build', '--env=dev'], { cwd: project, env, log: join(work, 'build.log'), timeout: 900_000 });
     results.push({ name: `${id} (build)`, status: 'passed' });
@@ -51,6 +53,7 @@ for (const scenario of templateScenarios.filter(s => selected.includes(s.id))) {
   mkdirSync(work);
   try {
     cpSync(join(root, 'templates', scenario.id), project, { recursive: true, filter: path => !/(?:^|[/\\])(?:node_modules|build|artifacts|\.hutch|\.zig-cache|zig-out|target)(?:[/\\]|$)/.test(path) });
+    prepareSmokeTemplateRuntime({ project, output: work });
     await run(hutch, ['run', '--if-configured', 'install'], { cwd: project, env, log: join(work, 'install.log') });
     const plan = { ...scenario, name: scenario.id, output: work, cwd: project, command: [hutch, 'run', 'dev'] };
     const planPath = join(work, 'desktop-plan.json');
@@ -77,7 +80,7 @@ try {
   mkdirSync(join(scratch, 'package/scripts'), { recursive: true });
   cpSync(join(root, 'package/scripts/hutch-launcher.mjs'), join(scratch, 'package/scripts/hutch-launcher.mjs'));
   await run(hutch, ['run', 'install'], { cwd: kitchen, env, log: join(output, 'kitchen-install.log') });
-  await run(hutch, ['scripts/kitchen-matrix.ts', '--with=cottontail:cef', '--build-only'],
+  await run(hutch, ['scripts/kitchen-matrix.ts', '--with=bun:cef', '--build-only'],
     { cwd: kitchen, env, log: join(output, 'kitchen-build.log'), timeout: 1_200_000 });
 } catch (error) { kitchenBuildError = error.message; }
 }
