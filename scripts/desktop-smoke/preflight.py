@@ -1,5 +1,6 @@
 """Fail quickly if the hosted desktop cannot capture pixels or receive input."""
 from pathlib import Path
+import ctypes
 import json
 import os
 import sys
@@ -154,11 +155,15 @@ def main(argv=None):
                 break
             time.sleep(0.05)
         state['cursorBeforeInput'] = tuple(gui.position())
-        # Fresh Xvfb sessions can leave the pointer in an emergency-stop
+        # Fresh desktop sessions can leave the pointer in an emergency-stop
         # corner. Initialize it without disabling PyAutoGUI's failsafe.
-        if sys.platform == 'linux' and state['cursorBeforeInput'] in gui.FAILSAFE_POINTS:
-            subprocess.run(['xdotool', 'mousemove', '--sync', str(target[0]), str(target[1])],
-                           check=True, timeout=3)
+        if state['cursorBeforeInput'] in gui.FAILSAFE_POINTS:
+            if sys.platform == 'linux':
+                subprocess.run(['xdotool', 'mousemove', '--sync', str(target[0]), str(target[1])],
+                               check=True, timeout=3)
+            elif sys.platform == 'win32':
+                if not ctypes.windll.user32.SetCursorPos(*target):
+                    raise OSError('Windows SetCursorPos failed to initialize the desktop pointer')
         state['status'] = 'clicking'
         # Reuse the exact integer target validated above. A new geometry read
         # here could otherwise turn an unmapped 1x1 widget into a (0, 0) click.

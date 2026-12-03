@@ -173,6 +173,7 @@ class FakeDesktop:
             click=Mock(side_effect=self.click),
             screenshot=Mock(return_value=Image.new('RGB', SCREEN, pixel_color)),
         )
+        self.user32 = SimpleNamespace(SetCursorPos=Mock(side_effect=self.move_windows))
 
     def geometry(self):
         if self.clock.now >= self.ready_at:
@@ -208,6 +209,11 @@ class FakeDesktop:
         self.cursor = target
         self.pending_click = self.deliver_click
 
+    def move_windows(self, *target):
+        self.record('SetCursorPos', target)
+        self.cursor = target
+        return 1
+
 
 class PreflightIntegrationTests(unittest.TestCase):
     def exercise(self, environment, failure=None, exception=AssertionError,
@@ -224,6 +230,8 @@ class PreflightIntegrationTests(unittest.TestCase):
                     patch.object(preflight.time, 'monotonic', side_effect=environment.clock.monotonic), \
                     patch.object(preflight.time, 'sleep', side_effect=environment.clock.sleep), \
                     patch.object(preflight.subprocess, 'run', side_effect=environment.move), \
+                    patch.object(preflight.ctypes, 'windll',
+                                 SimpleNamespace(user32=environment.user32), create=True), \
                     patch('builtins.print'):
                 if failure:
                     with self.assertRaisesRegex(exception, failure) as caught:
@@ -290,17 +298,57 @@ class PreflightIntegrationTests(unittest.TestCase):
         self.assertNotEqual(environment.events[0]['geometry'], environment.events[1]['geometry'])
         self.assertTrue(all(type(value) is int for event in environment.events for value in event['target']))
 
-    def test_real_click_callback_is_still_required(self):
-        environment = FakeDesktop(deliver_click=False)
-        result = self.exercise(environment, failure='Desktop did not deliver a real mouse click')
-        self.assertEqual([event['action'] for event in environment.events], ['xdotool', 'click'])
+    def test_windows_initializes_only_failsafe_corners_with_a_validated_target(self):
+        for cursor in [*FAILSAFE_POINTS, (300, 200)]:
+            with self.subTest(cursor=cursor):
+                environment = FakeDesktop(ready_at=4.25, cursor=cursor)
+                result = self.exercise(environment, platform='win32')
+                if cursor in FAILSAFE_POINTS:
+                    environment.user32.SetCursorPos.assert_called_once_with(240, 200)
+                    actions = ['SetCursorPos', 'click']
+                else:
+                    environment.user32.SetCursorPos.assert_not_called()
+                    actions = ['click']
+                self.assertEqual([event['action'] for event in environment.events], actions)
+                for event in environment.events:
+                    self.assertGreaterEqual(event['time'], 4.25)
+                    self.assertLess(event['time'], 10)
+                    self.assertEqual(preflight.ready_target(event['geometry'], SCREEN, FAILSAFE_POINTS),
+                                     event['target'])
+                    self.assertTrue(all(type(value) is int for value in event['target']))
+                environment.gui.click.assert_called_once_with(240, 200)
+                environment.gui.screenshot.assert_called_once()
+                self.assertEqual(result.state['status'], 'passed')
+
+    def test_windows_native_pointer_failure_stops_before_click_and_preserves_evidence(self):
+        environment = FakeDesktop()
+        environment.user32.SetCursorPos.side_effect = None
+        environment.user32.SetCursorPos.return_value = 0
+        result = self.exercise(environment, platform='win32', exception=OSError,
+                               failure='Windows SetCursorPos failed')
+        environment.user32.SetCursorPos.assert_called_once_with(240, 200)
+        environment.gui.click.assert_not_called()
         environment.gui.screenshot.assert_not_called()
-        self.assertGreaterEqual(environment.clock.now, 6)
-        self.assertLessEqual(environment.clock.now, 6.1)
+        self.assertEqual(result.state['status'], 'failed')
+        self.assertIn('Windows SetCursorPos failed', result.state['error'])
+        self.assertEqual(result.state['cursorBeforeInput'], [0, 0])
+        self.assertEqual(result.state['finalCursor'], [0, 0])
         self.assertFalse(result.screenshot_exists)
 
+    def test_real_click_callback_is_still_required(self):
+        for platform, move in [('linux', 'xdotool'), ('win32', 'SetCursorPos')]:
+            with self.subTest(platform=platform):
+                environment = FakeDesktop(deliver_click=False)
+                result = self.exercise(environment, platform=platform,
+                                       failure='Desktop did not deliver a real mouse click')
+                self.assertEqual([event['action'] for event in environment.events], [move, 'click'])
+                environment.gui.screenshot.assert_not_called()
+                self.assertGreaterEqual(environment.clock.now, 6)
+                self.assertLessEqual(environment.clock.now, 6.1)
+                self.assertFalse(result.screenshot_exists)
+
     def test_visible_probe_pixel_proof_is_still_required(self):
-        for platform in ('linux', 'darwin'):
+        for platform in ('linux', 'darwin', 'win32'):
             with self.subTest(platform=platform):
                 environment = FakeDesktop(pixel_color=(255, 0, 0))
                 result = self.exercise(environment, platform=platform,

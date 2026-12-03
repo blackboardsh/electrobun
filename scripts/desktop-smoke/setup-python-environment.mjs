@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { accessSync, appendFileSync, constants, existsSync, mkdtempSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,16 +35,47 @@ export function validateVirtualEnvironment(details, directory, executable) {
   assert.equal(normalized(details.executable), normalized(executable), 'Python must execute from the job virtual environment');
 }
 
+export function repairMacPythonCache(root, architecture) {
+  const inspected = [];
+  if (!existsSync(root)) return inspected;
+  for (const version of readdirSync(root)) {
+    if (!/^3\.12\.\d+$/.test(version)) continue;
+    const installation = join(root, version, architecture);
+    const marker = `${installation}.complete`;
+    if (!existsSync(marker)) continue;
+    const executable = join(installation, 'bin', 'python');
+    const details = { version, architecture, executable, invalidated: false };
+    try {
+      accessSync(executable, constants.X_OK);
+      details.realExecutable = realpathSync(executable);
+      const probe = spawnSync(executable, ['--version'], {
+        encoding: 'utf8', timeout: 10_000, maxBuffer: 4096,
+      });
+      details.probe = { status: probe.status, signal: probe.signal,
+        version: (probe.stdout || probe.stderr || '').trim(), error: probe.error?.code };
+      if (probe.error) throw probe.error;
+      assert.equal(probe.status, 0, 'Cached Python cannot execute');
+      assert.match(details.probe.version, /^Python 3\.12\./, 'Cached Python version does not match its cache entry');
+    } catch (error) {
+      // Remove only the validity marker. setup-python will run its normal
+      // installer to recreate the framework and its toolcache links.
+      unlinkSync(marker);
+      details.invalidated = true;
+      details.reason = error.code || String(error);
+    }
+    inspected.push(details);
+  }
+  return inspected;
+}
+
 function prepareToolcache() {
-  assert.equal(process.platform, 'darwin', 'Only macOS needs a job-local Python toolcache');
-  const toolcache = join(requiredTemporaryDirectory(), 'desktop-python-toolcache');
-  mkdirSync(toolcache, { recursive: true });
-  // GitHub's macOS installer stores framework symlinks in hostedtoolcache, but
-  // their /Library/Frameworks targets do not survive in a cache volume. Install
-  // the framework on this VM instead of accepting another VM's complete marker.
-  githubEnvironment('RUNNER_TOOL_CACHE', toolcache);
-  githubEnvironment('AGENT_TOOLSDIRECTORY', toolcache);
-  console.log(`Using job-local macOS Python toolcache: ${toolcache}`);
+  assert.equal(process.platform, 'darwin', 'This cache repair is specific to macOS');
+  // setup-python v6 forces this root on macOS even when its toolcache environment
+  // variables are overridden. Its installer caches links into /Library/Frameworks,
+  // whose targets may be absent on a fresh VM restoring the same cache volume.
+  const root = '/Users/runner/hostedtoolcache/Python';
+  console.log(JSON.stringify({ pythonToolcache: root,
+    inspected: repairMacPythonCache(root, process.arch) }));
 }
 
 function requiredTemporaryDirectory() {

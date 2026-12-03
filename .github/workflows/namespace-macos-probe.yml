@@ -1,4 +1,4 @@
-name: Namespace macOS desktop validation
+name: Namespace desktop Python and input validation
 
 on:
   push:
@@ -66,7 +66,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Prepare job-local macOS Python toolcache
+      - name: Repair restored macOS Python framework links
         if: runner.os == 'macOS' && runner.environment == 'self-hosted'
         run: node scripts/desktop-smoke/setup-python-environment.mjs prepare-toolcache
       - uses: actions/setup-python@v6
