@@ -2,10 +2,6 @@ name: Set up native Windows archive tooling
 description: Verify native UCRT64 tar with XZ and bzip2 support without replacing system tar or selecting tools from PATH
 
 inputs:
-  utf8-manifest:
-    description: Give an isolated copy of native tar a UTF-8 active code page manifest
-    required: false
-    default: 'false'
   diagnostics-directory:
     description: Optional directory for archive tool provenance and capability test output
     required: false
@@ -45,7 +41,6 @@ runs:
         ELECTROBUN_TAR_SETUP_STATE: ${{ steps.prepare.outputs.state-file }}
         ELECTROBUN_TAR_MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         ELECTROBUN_TAR_DIAGNOSTICS: ${{ inputs.diagnostics-directory }}
-        ELECTROBUN_TAR_UTF8_MANIFEST: ${{ inputs.utf8-manifest }}
       run: '& "${{ github.action_path }}/setup.ps1" -Phase Verify'
 
     - name: Restore the previous shell environment

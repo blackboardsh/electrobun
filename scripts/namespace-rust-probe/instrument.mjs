@@ -79,6 +79,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       sourceRevision: process.env.ELECTROBUN_RUST_SOURCE_SHA,
       probeRevision: process.env.GITHUB_SHA,
       vendorsInitiallyAbsent: true,
+      archiveCapabilitiesSha256: createHash('sha256').update(readFileSync(join(root, '.github/actions/setup-windows-tar/archive-capabilities.test.mjs'))).digest('hex'),
       candidates: candidates.map(({ candidate, target, sourceSha256, candidateSha256 }) => ({ candidate, target, sourceSha256, candidateSha256 })),
     }, null, 2));
     for (const { destination, contents } of candidates) writeFileSync(destination, contents);

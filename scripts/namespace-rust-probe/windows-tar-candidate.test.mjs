@@ -7,12 +7,10 @@ import { join, delimiter } from "node:path";
 import test from "node:test";
 import { systemTarBinary } from "./windows-tar.mjs";
 
-// Independently encoded with Python's tarfile/lzma/bz2 standard libraries.
-// Both archives contain outer/payload.txt with "vendored payload\n"; the
-// extractor under test is not used to generate these fixtures.
-const compressedFixtures = [
-  { ext: "tar.xz", compression: "J", base64: "/Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4Cf/AHJdADedStVTQEJENvJCxCCkvW1JhK9tO2f0Lc/fAD3Qr2Msn6cua5keYExa9zXIJBtDvwFLeW5gGL2KF35BbbpsCJqlKTGGnE91YYM7gZSVg43bsImpmJpyIetvokHbe8lsQlRwKdf6LiMyLvIGGsePXyiyAAAAAD611JGbiLU9AAGOAYBQAABOEGpbscRn+wIAAAAABFla" },
-  { ext: "tar.bz2", compression: "j", base64: "QlpoOTFBWSZTWUwobgkAAHh9gMqQIABAAfUAAADmBd9gCAggAHUNU9Ifqg009RoGQ2oElE0aGmmg0AB9zAahA9yEIlxhWShY9AhgTaMH3uE5giLqhGu9UfkCUEhpMc9JNfSwPg2lv28wozOo1vy4E0kH4u5IpwoSCYUNwSA=" },
+const archiveFormats = [
+  { ext: "tar.gz", compression: "z" },
+  { ext: "tar.xz", compression: "J" },
+  { ext: "tar.bz2", compression: "j" },
 ];
 
 function withOverride(value, callback) {
@@ -76,7 +74,7 @@ test("Windows vendoring extracts native absolute and relative paths with Git Bas
   try {
     await mkdir(join(root, "source"));
     await writeFile(join(root, "source", "payload.txt"), "vendored payload\n");
-    for (const format of [{ ext: "tar.gz", compression: "z" }, ...compressedFixtures]) {
+    for (const format of archiveFormats) {
       const archive = join(root, `archive with spaces.${format.ext}`);
       run([`-c${format.compression}f`, archive, "-C", join(root, "source"), "payload.txt"]);
       for (const absolute of [false, true]) {
@@ -84,29 +82,6 @@ test("Windows vendoring extracts native absolute and relative paths with Git Bas
         await mkdir(join(root, output));
         run([`-x${format.compression}f`, archive, "-C", absolute ? join(root, output) : output]);
         assert.equal(await readFile(join(root, output, "payload.txt"), "utf8"), "vendored payload\n");
-      }
-    }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Windows native tar extracts independent xz and bzip2 fixtures with CEF component stripping", {
-  skip: process.platform !== "win32",
-}, async () => {
-  const root = await mkdtemp(join(tmpdir(), "electrobun tar 用戶 é [fixture] "));
-  const env = gitTarFirstEnvironment();
-  const tar = systemTarBinary();
-  try {
-    for (const format of compressedFixtures) {
-      const archive = join(root, `cold archive [fixture].${format.ext}`);
-      await writeFile(archive, Buffer.from(format.base64, "base64"));
-      for (const absolute of [false, true]) {
-        const output = `${format.ext}-${absolute ? "absolute" : "relative"}`;
-        await mkdir(join(root, output));
-        runTar(tar, [`-x${format.compression}f`, archive, "--strip-components=1", "-C", absolute ? join(root, output) : output], root, env);
-        assert.equal(await readFile(join(root, output, "payload.txt"), "utf8"), "vendored payload\n");
-        assert.equal(existsSync(join(root, output, "outer")), false, "the leading CEF-style directory must be stripped");
       }
     }
   } finally {

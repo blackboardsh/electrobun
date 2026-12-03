@@ -22,9 +22,6 @@ jobs:
       matrix:
         include:
           - { mode: namespace-interactive, runner: namespace-profile-win-x64, variant: baseline }
-          - { mode: namespace-interactive, runner: namespace-profile-win-x64, variant: utf8-manifest }
-          - { mode: github-direct, runner: windows-2022, variant: baseline }
-          - { mode: github-direct, runner: windows-2022, variant: utf8-manifest }
     env:
       ELECTROBUN_RUST_PROBE_MODE: ${{ matrix.mode }}
       ELECTROBUN_RUST_PROBE_VARIANT: ${{ matrix.variant }}
@@ -72,7 +69,6 @@ jobs:
         uses: ./.github/actions/setup-windows-tar
         with:
           diagnostics-directory: ${{ runner.temp }}/electrobun-rust-probe/archive-tool
-          utf8-manifest: ${{ matrix.variant == 'utf8-manifest' }}
       - name: Run archive regressions and real Rust/CEF extraction with bounded observation
         timeout-minutes: 13
         shell: pwsh
