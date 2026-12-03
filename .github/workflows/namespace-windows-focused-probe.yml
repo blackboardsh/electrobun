@@ -1,0 +1,92 @@
+name: Namespace Windows focused VM probe
+
+on:
+  push:
+    branches: [codex/namespace-desktop-probe]
+    paths:
+      - .github/workflows/namespace-windows-focused-probe.yml
+      - scripts/namespace-windows-focused-probe/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    name: Windows focused (${{ matrix.variant }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: namespace-profile-win-x64, variant: namespace-baseline, bridge: '1' }
+          - { runner: namespace-profile-win-x64, variant: namespace-web-security, bridge: '1' }
+          - { runner: windows-2025, variant: github-baseline, bridge: '0' }
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.bridge }}
+      ELECTROBUN_FOCUSED_VARIANT: ${{ matrix.variant }}
+      ELECTROBUN_BUILD_ARCH: x64
+      ELECTROBUN_SAMPLE_WINDOW_STALLS: '1'
+      ELECTROBUN_NAVIGATION_STRESS_ROUNDS: '1'
+      ELECTROBUN_TRACE_CEF_NAVIGATION: '0'
+      ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: '900000'
+      ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: '0'
+      HUTCH_NO_UPDATE_CHECK: '1'
+    steps:
+      # The workload and bridge are exactly beta.5, independent of this
+      # diagnostic branch's earlier priority experiments.
+      - uses: actions/checkout@v6
+        with:
+          ref: cd50881f9e9d31760ccdce9a44c99ebff85c14e9
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: .probe-harness
+          sparse-checkout: |
+            scripts/namespace-windows-focused-probe
+            kitchen/src/tests
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Set up proven Namespace native archive tooling
+        if: matrix.bridge == '1'
+        uses: ./.github/actions/setup-windows-tar
+        with:
+          diagnostics-directory: ${{ runner.temp }}/electrobun-focused-probe/archive-tool
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Verify source and preserve diagnostics
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'cd50881f9e9d31760ccdce9a44c99ebff85c14e9') { throw 'Expected exact beta.5 source' }
+          $version = (& hutch --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne '0.31.0-canary.10') { throw "Unexpected Hutch bootstrap $version" }
+          "ELECTROBUN_UPDATER_E2E_WINDOWS_TEMP=$env:TEMP" >> $env:GITHUB_ENV
+          "ELECTROBUN_FOCUSED_OUTPUT=$env:RUNNER_TEMP/electrobun-focused-probe" >> $env:GITHUB_ENV
+          "ELECTROBUN_DIAGNOSTICS_TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - name: Run unchanged focused assertions and candidate regression suites
+        timeout-minutes: 95
+        working-directory: package
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 5600
+        run: |
+          node ../.probe-harness/scripts/namespace-windows-focused-probe/run.mjs
+          exit $LASTEXITCODE
+      - name: Retain all comparison outcomes and actual runtime versions
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-focused-${{ matrix.variant }}
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}/electrobun-focused-probe/**
