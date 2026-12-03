@@ -1,0 +1,41 @@
+name: Namespace Linux build cache
+description: Retain compiler inputs and outputs across release tags without retaining test results or packaged applications.
+inputs:
+  job:
+    description: Build or VM cache provenance label
+    required: true
+  ref:
+    description: Release ref checked out by this job
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Resolve compiler cache and checked-out revision
+      id: paths
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        printf 'zig-global=%s/zig\n' "${XDG_CACHE_HOME:-$HOME/.cache}" >> "$GITHUB_OUTPUT"
+        printf 'ELECTROBUN_CACHE_SHA=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+    # Runner cache tags isolate build and VM writers and remain stable across
+    # release tags. Mount parents whose children the build can safely replace.
+    - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      id: volumes
+      with:
+        path: |
+          package/vendors
+          ${{ steps.paths.outputs.zig-global }}
+          package/src/core/.zig-cache
+          package/src/ui-core/.zig-cache
+          package/src/launcher/.zig-cache
+          package/src/extractor/.zig-cache
+    - name: Validate cached dependencies and report previous provenance
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        ELECTROBUN_CACHE_JOB: ${{ inputs.job }}
+        ELECTROBUN_CACHE_REF: ${{ inputs.ref }}
+        ELECTROBUN_CACHE_MOUNT_HIT: ${{ steps.volumes.outputs.cache-hit }}
+      run: |
+        node --test package/scripts/namespace-build-cache.test.mjs
+        node package/scripts/namespace-build-cache.mjs prepare

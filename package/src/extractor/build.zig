@@ -187,6 +187,8 @@ pub fn build(b: *std.Build) void {
         unit_tests.root_module.linkSystemLibrary("comctl32", .{});
     }
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    // Persist compiler outputs without reusing a previous test execution.
+    run_unit_tests.has_side_effects = true;
 
     const subsystem_parser_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -196,6 +198,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_subsystem_parser_tests = b.addRunArtifact(subsystem_parser_tests);
+    run_subsystem_parser_tests.has_side_effects = true;
 
     const linux_uninstall_prompt_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -205,6 +208,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_linux_uninstall_prompt_tests = b.addRunArtifact(linux_uninstall_prompt_tests);
+    run_linux_uninstall_prompt_tests.has_side_effects = true;
 
     const test_step = b.step("test", "Run extractor tests");
     test_step.dependOn(&run_unit_tests.step);
@@ -220,6 +224,7 @@ pub fn build(b: *std.Build) void {
     headless_tests.root_module.addImport("updater_protocol", updater_protocol);
     // Tests cover frontend/transaction helpers without invoking GUI bridges.
     const run_headless_tests = b.addRunArtifact(headless_tests);
+    run_headless_tests.has_side_effects = true;
     test_step.dependOn(&run_headless_tests.step);
 
     if (target.result.os.tag == .windows) {
@@ -232,6 +237,7 @@ pub fn build(b: *std.Build) void {
             }),
         });
         const run_subsystem_checker = b.addRunArtifact(subsystem_checker);
+        run_subsystem_checker.has_side_effects = true;
         run_subsystem_checker.addArtifactArg(exe);
         run_subsystem_checker.addArg(if (windows_console) "3" else "2");
         test_step.dependOn(&run_subsystem_checker.step);

@@ -41,6 +41,8 @@ pub fn build(b: *std.Build) void {
     unit_tests.root_module.addCSourceFile(.{ .file = b.path("updater_spawn.c"), .flags = &.{"-std=c11"} });
 
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    // Persist compiler outputs without reusing a previous test execution.
+    run_unit_tests.has_side_effects = true;
     const test_step = b.step("test", "Run Electrobun core tests");
     test_step.dependOn(&run_unit_tests.step);
 
@@ -55,6 +57,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_managed_services_tests = b.addRunArtifact(managed_services_tests);
+    run_managed_services_tests.has_side_effects = true;
     const managed_services_step = b.step("test-managed-services", "Run native Insights and installation identity tests");
     managed_services_step.dependOn(&run_managed_services_tests.step);
 
@@ -68,6 +71,7 @@ pub fn build(b: *std.Build) void {
     });
     updater_tests.root_module.addCSourceFile(.{ .file = b.path("updater_spawn.c"), .flags = &.{"-std=c11"} });
     const run_updater_tests = b.addRunArtifact(updater_tests);
+    run_updater_tests.has_side_effects = true;
     const updater_step = b.step("test-updater", "Run native updater controller, transport, handoff, and result tests");
     updater_step.dependOn(&run_updater_tests.step);
 }

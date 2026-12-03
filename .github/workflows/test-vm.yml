@@ -67,7 +67,7 @@ jobs:
         include: ${{ fromJSON((inputs.macos_intel_only || inputs.macos_intel_graphics_only) && '[{"runner":"macos-15-intel","arch":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","arch":"arm64"}]' || inputs.macos_window_only && '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"}]' || inputs.windows_arm_only && '[{"runner":"windows-11-arm","arch":"arm64"}]' || (inputs.windows_native_ui_only || inputs.windows_gpu_only) && '[{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]' || inputs.linux_updater_only && '[{"runner":"ubuntu-24.04","arch":"x64"}]' || '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x64"},{"runner":"ubuntu-24.04","arch":"x64"},{"runner":"ubuntu-24.04-arm","arch":"arm64"},{"runner":"windows-2025","arch":"x64"},{"runner":"windows-11-arm","arch":"arm64"}]') }}
     # Keep logical matrix targets stable for test selection and artifact names.
     # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner }}
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-vm-v1' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-vm-v1' || matrix.runner }}
     timeout-minutes: 330
     env:
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
@@ -239,6 +239,13 @@ jobs:
             cmake \
             pkg-config \
             xvfb xauth openbox dbus-x11 mesa-utils mesa-vulkan-drivers vulkan-tools
+
+      - name: Configure Namespace compiler and dependency cache
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/namespace-build-cache
+        with:
+          job: vm
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Install dependencies
         working-directory: package
@@ -537,6 +544,13 @@ jobs:
           print(f"Collected {len(selected)} fresh VM crash reports; scan errors: {len(errors)}; truncated: {truncated}")
           PYTHON
 
+      - name: Record successful Namespace cache population
+        if: success() && runner.os == 'Linux'
+        env:
+          ELECTROBUN_CACHE_JOB: vm
+          ELECTROBUN_CACHE_REF: ${{ inputs.ref || github.ref }}
+        run: node package/scripts/namespace-build-cache.mjs record
+
       - name: Upload test diagnostics
         if: always()
         timeout-minutes: 10
@@ -553,6 +567,7 @@ jobs:
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-kitchen-hang-*/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-macos-runtime-evidence/**
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-linux-runner-resources/**
+            ${{ runner.temp }}/electrobun-namespace-cache/*.json
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-remote-template-runtime-*/*.log
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/electrobun-remote-template-runtime-*/*.json
             ${{ env.ELECTROBUN_DIAGNOSTICS_TEMP }}/updater-lifecycle-e2e-*/signals/**

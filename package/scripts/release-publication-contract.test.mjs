@@ -929,7 +929,7 @@ for (const filename of [
 		for (const { name, routing, matrix } of cases) {
 			const logicalRunner = matrix.runner ?? matrix.os;
 			assert.ok(logicalRunner, `${name} matrix row has no platform identity`);
-			assert.equal(evaluateWorkflowExpression(routing, { matrix }),
+			assert.equal(evaluateWorkflowExpression(routing, { matrix }).split(";")[0],
 				namespaceRoutes[logicalRunner] ?? logicalRunner,
 				`${name}: ${logicalRunner} must preserve native architecture and requested macOS version`);
 		}
@@ -1000,4 +1000,46 @@ test("GitHub image cleanup never deletes toolchains or caches from Namespace run
 			}
 		}
 	}
+});
+
+test("Namespace compiler cache identities survive tag changes and isolate concurrent job families", () => {
+	const identities = new Set();
+	for (const [source, jobName, family] of [[workflow, "build", "build"], [windowDiagnosticWorkflow, "test", "vm"]]) {
+		const routing = job(source, jobName).match(/^    runs-on: (.+)$/m)[1];
+		for (const [logical, arch] of [["ubuntu-24.04", "x64"], ["ubuntu-24.04-arm", "arm64"]]) {
+			const matrix = { runner: logical, os: logical };
+			const first = evaluateWorkflowExpression(routing, { matrix, github: { ref: "refs/tags/v2.0.9-beta.3", sha: "first" } });
+			const second = evaluateWorkflowExpression(routing, { matrix, github: { ref: "refs/tags/v2.0.9-beta.4", sha: "second" } });
+			assert.equal(first, second, "different beta tags must address the same compiler cache");
+			assert.equal(first, `${namespaceRoutes[logical]};overrides.cache-tag=electrobun-linux-${arch}-${family}-v1`);
+			identities.add(first.split(";overrides.cache-tag=")[1]);
+		}
+	}
+	assert.equal(identities.size, 4, "architectures and concurrent build/VM writers need separate cache snapshots");
+});
+
+test("Namespace cache mounting follows dependency setup and does not cache test outputs", () => {
+	const action = readFileSync(new URL("../../.github/actions/namespace-build-cache/action.yml", import.meta.url), "utf8");
+	assert.match(action, /namespacelabs\/nscloud-cache-action@[a-f0-9]{40}/);
+	const paths = action.split("        path: |\n")[1].split(/^    - /m)[0]
+		.split("\n").map(line => line.trim()).filter(Boolean);
+	assert.ok(paths.includes("package/vendors"), "mount the replaceable vendors' parent, never a vendor leaf");
+	assert.ok(paths.every(path => !path.startsWith("package/vendors/")), "vendor replacement must not remove a mount point");
+	assert.ok(paths.every(path => !/(?:^|\/)(?:dist|build|artifacts|zig-out|test-results|\.cottontail-tmp|_temp)(?:\/|$)/.test(path)), "packaged apps and test outputs must remain fresh");
+	for (const [source, jobName] of [[workflow, "build"], [windowDiagnosticWorkflow, "test"]]) {
+		const body = job(source, jobName);
+		assert.ok(body.indexOf("name: Configure Namespace compiler and dependency cache") > body.indexOf("name: Install Linux build dependencies"));
+		const setup = namedStep(body, "Configure Namespace compiler and dependency cache");
+		assert.match(setup, /if: (?:matrix\.platform == 'linux'|runner\.os == 'Linux')/);
+		assert.match(namedStep(body, "Record successful Namespace cache population"), /if: success\(\) && /);
+	}
+});
+
+test("Namespace volumes avoid duplicate archive caching and survive release cleanup", () => {
+	const build = job(workflow, "build");
+	for (const name of ["Cache CEF vendor directory", "Cache core build dependencies", "Cache process_helper binary"]) {
+		assert.match(namedStep(build, name), /if: matrix\.platform != 'linux'/);
+	}
+	const cleanup = namedStep(build, "Clean up after artifact upload");
+	assert.match(cleanup, /if \[\[ "\$RUNNER_OS" != Linux \]\]; then\s+rm -rf package\/vendors\/cef\s+fi/);
 });

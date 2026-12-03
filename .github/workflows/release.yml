@@ -129,7 +129,7 @@ jobs:
 
     # Matrix labels describe the target; profiles select its execution host.
     # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-build-v1' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-build-v1' || matrix.os }}
 
     env:
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
@@ -310,6 +310,13 @@ jobs:
             pkg-config \
             xvfb xauth dbus-x11 openbox zenity x11-utils desktop-file-utils
 
+      - name: Configure Namespace compiler and dependency cache
+        if: matrix.platform == 'linux'
+        uses: ./.github/actions/namespace-build-cache
+        with:
+          job: build
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+
       - name: Test portable CEF find behavior
         run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
         working-directory: package
@@ -327,12 +334,14 @@ jobs:
           echo "version=$CEF_VER" >> $GITHUB_OUTPUT
 
       - name: Cache CEF vendor directory
+        if: matrix.platform != 'linux'
         uses: actions/cache@v5
         with:
           path: package/vendors/cef
           key: cef-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}
 
       - name: Cache core build dependencies
+        if: matrix.platform != 'linux'
         uses: actions/cache@v5
         with:
           path: |
@@ -344,6 +353,7 @@ jobs:
           key: core-build-dependencies-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ hashFiles('package/src/shared/build-dependencies.ts') }}
 
       - name: Cache process_helper binary
+        if: matrix.platform != 'linux'
         uses: actions/cache@v5
         with:
           path: |
@@ -505,8 +515,10 @@ jobs:
           df -h . || true
           # Remove uploaded tar.gz files
           rm -f package/*.tar.gz
-          # Remove CEF vendors (very large)
-          rm -rf package/vendors/cef
+          # Namespace retains CEF on its version-checked persistent volume.
+          if [[ "$RUNNER_OS" != Linux ]]; then
+            rm -rf package/vendors/cef
+          fi
           # Remove build intermediates
           rm -rf package/build
           echo "Disk space after cleanup:"
@@ -643,6 +655,21 @@ jobs:
         run: |
           rm -rf kitchen/artifacts
           rm -rf kitchen/build
+
+      - name: Record successful Namespace cache population
+        if: success() && matrix.platform == 'linux'
+        env:
+          ELECTROBUN_CACHE_JOB: build
+          ELECTROBUN_CACHE_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+        run: node package/scripts/namespace-build-cache.mjs record
+
+      - name: Upload Namespace cache evidence
+        if: always() && matrix.platform == 'linux'
+        uses: actions/upload-artifact@v6
+        with:
+          name: namespace-cache-linux-${{ matrix.arch }}-build
+          path: ${{ runner.temp }}/electrobun-namespace-cache/*.json
+          if-no-files-found: ignore
 
   release:
     needs: [managed-services, build, test-vm, ui-core, warren]
