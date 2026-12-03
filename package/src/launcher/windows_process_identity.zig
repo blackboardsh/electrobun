@@ -7,7 +7,7 @@ extern "kernel32" fn GetProcessId(process: win.HANDLE) callconv(.winapi) u32;
 extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) win.HANDLE;
 extern "kernel32" fn GetProcessTimes(process: win.HANDLE, created: *FileTime, exited: *FileTime, kernel: *FileTime, user: *FileTime) callconv(.winapi) win.BOOL;
-extern "kernel32" fn GetSystemTimeAsFileTime(time: *FileTime) callconv(.winapi) void;
+extern "kernel32" fn GetSystemTimePreciseAsFileTime(time: *FileTime) callconv(.winapi) void;
 extern "kernel32" fn GetExitCodeProcess(process: win.HANDLE, code: *u32) callconv(.winapi) win.BOOL;
 extern "kernel32" fn DuplicateHandle(source_process: win.HANDLE, source: win.HANDLE, target_process: win.HANDLE, target: *win.HANDLE, access: u32, inherit: win.BOOL, options: u32) callconv(.winapi) win.BOOL;
 extern "kernel32" fn CloseHandle(handle: win.HANDLE) callconv(.winapi) win.BOOL;
@@ -57,7 +57,9 @@ pub fn read(process: win.HANDLE) !Identity {
 
 fn now() u64 {
     var time: FileTime = undefined;
-    GetSystemTimeAsFileTime(&time);
+    // The coarse system clock can lag a newly created process's birth FILETIME.
+    // Use precise UTC for observation timestamps without relaxing identity checks.
+    GetSystemTimePreciseAsFileTime(&time);
     return ticks(time);
 }
 
