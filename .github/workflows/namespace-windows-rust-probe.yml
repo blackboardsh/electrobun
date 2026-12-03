@@ -14,17 +14,20 @@ permissions:
 
 jobs:
   rust-vendor:
-    name: Rust setup (${{ matrix.mode }})
+    name: Rust setup (${{ matrix.mode }}, ${{ matrix.variant }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 22
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { mode: namespace-interactive, runner: namespace-profile-win-x64 }
-          - { mode: github-direct, runner: windows-2022 }
+          - { mode: namespace-interactive, runner: namespace-profile-win-x64, variant: baseline }
+          - { mode: namespace-interactive, runner: namespace-profile-win-x64, variant: utf8-manifest }
+          - { mode: github-direct, runner: windows-2022, variant: baseline }
+          - { mode: github-direct, runner: windows-2022, variant: utf8-manifest }
     env:
       ELECTROBUN_RUST_PROBE_MODE: ${{ matrix.mode }}
+      ELECTROBUN_RUST_PROBE_VARIANT: ${{ matrix.variant }}
       ELECTROBUN_BUILD_ARCH: x64
     steps:
       - uses: actions/checkout@v6
@@ -58,6 +61,10 @@ jobs:
           "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - name: Record native Windows codepages and locales without changing them
+        timeout-minutes: 1
+        shell: pwsh
+        run: ./scripts/namespace-rust-probe/record-locale.ps1 -OutputFile "$env:ELECTROBUN_RUST_PROBE_OUTPUT/setup-locale.json"
       - name: Install exact candidate helper/tests and add Rust phase markers
         shell: pwsh
         run: node scripts/namespace-rust-probe/instrument.mjs
@@ -65,6 +72,7 @@ jobs:
         uses: ./.github/actions/setup-windows-tar
         with:
           diagnostics-directory: ${{ runner.temp }}/electrobun-rust-probe/archive-tool
+          utf8-manifest: ${{ matrix.variant == 'utf8-manifest' }}
       - name: Run archive regressions and real Rust/CEF extraction with bounded observation
         timeout-minutes: 13
         shell: pwsh
@@ -73,7 +81,70 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: rust-vendor-${{ matrix.mode }}
+          name: rust-vendor-${{ matrix.mode }}-${{ matrix.variant }}
           retention-days: 14
           if-no-files-found: error
           path: ${{ runner.temp }}/electrobun-rust-probe/**
+
+  stock-tar:
+    name: Stock Windows tar (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2025, arch: x64 }
+          - { runner: windows-11-arm, arch: arm64 }
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          architecture: ${{ matrix.arch }}
+      - name: Install exact helper and regression candidates for the stock tool
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTROBUN_WINDOWS_TAR_BINARY -ErrorAction SilentlyContinue
+          $output = Join-Path $env:RUNNER_TEMP 'electrobun-stock-tar-probe'
+          New-Item -ItemType Directory -Path $output -Force | Out-Null
+          $files = @{
+            'windows-tar-candidate.mjs' = 'windows-tar.mjs'
+            'windows-tar-candidate.test.mjs' = 'windows-tar.test.mjs'
+            'windows-release-validation-candidate.test.mjs' = 'windows-release-validation.test.mjs'
+          }
+          $hashes = @{}
+          foreach ($entry in $files.GetEnumerator()) {
+            $source = Join-Path 'scripts/namespace-rust-probe' $entry.Key
+            Copy-Item -LiteralPath $source -Destination (Join-Path 'package/scripts' $entry.Value)
+            $hashes[$entry.Value] = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'candidate-hashes.json') -Encoding utf8
+          node -e 'if(process.platform!=="win32"||process.arch!==process.env.EXPECTED_ARCH)throw new Error("Expected native Windows "+process.env.EXPECTED_ARCH); if(process.env.ELECTROBUN_WINDOWS_TAR_BINARY!==undefined)throw new Error("Stock control must not override tar"); console.log(JSON.stringify({node:process.version,arch:process.arch,platform:process.platform}))' | Tee-Object -FilePath (Join-Path $output 'node-identity.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Native Node identity check failed' }
+          & "$env:SystemRoot/System32/tar.exe" --version | Tee-Object -FilePath (Join-Path $output 'tar-version.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify stock Windows tar' }
+      - name: Run all archive assertions against untouched System32 tar
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTROBUN_WINDOWS_TAR_BINARY -ErrorAction SilentlyContinue
+          $output = Join-Path $env:RUNNER_TEMP 'electrobun-stock-tar-probe'
+          node --test package/scripts/windows-tar.test.mjs 2>&1 | Tee-Object -FilePath (Join-Path $output 'tar-tests.log')
+          $tarStatus = $LASTEXITCODE
+          node --test --test-name-pattern=ZIP package/scripts/windows-release-validation.test.mjs 2>&1 | Tee-Object -FilePath (Join-Path $output 'zip-tests.log')
+          $zipStatus = $LASTEXITCODE
+          @{ tarExitCode = $tarStatus; zipExitCode = $zipStatus } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'result.json') -Encoding utf8
+          if ($tarStatus -ne 0 -or $zipStatus -ne 0) { throw 'Stock Windows archive regression failed' }
+      - name: Retain stock Windows architecture and archive evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: stock-tar-${{ matrix.runner }}-${{ matrix.arch }}
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}/electrobun-stock-tar-probe/**

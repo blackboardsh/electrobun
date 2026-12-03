@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $output = $env:ELECTROBUN_RUST_PROBE_OUTPUT
+& (Join-Path $PSScriptRoot 'record-locale.ps1') -OutputFile (Join-Path $output 'workload-locale.json')
 $current = Get-Process -Id $PID
 $isSystem = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18'
 $mode = $env:ELECTROBUN_RUST_PROBE_MODE
@@ -14,6 +15,7 @@ foreach ($name in @('INCLUDE','LIB','VCToolsInstallDir')) {
 }
 $context = [ordered]@{
     mode = $mode
+    variant = $env:ELECTROBUN_RUST_PROBE_VARIANT
     timestamp = [DateTime]::UtcNow.ToString('o')
     pid = $PID
     sessionId = $current.SessionId

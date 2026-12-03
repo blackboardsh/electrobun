@@ -80,7 +80,7 @@ test("Windows vendoring extracts native absolute and relative paths with Git Bas
       const archive = join(root, `archive with spaces.${format.ext}`);
       run([`-c${format.compression}f`, archive, "-C", join(root, "source"), "payload.txt"]);
       for (const absolute of [false, true]) {
-        const output = `${format.compression}-${absolute ? "absolute" : "relative"}`;
+        const output = `${format.ext}-${absolute ? "absolute" : "relative"}`;
         await mkdir(join(root, output));
         run([`-x${format.compression}f`, archive, "-C", absolute ? join(root, output) : output]);
         assert.equal(await readFile(join(root, output, "payload.txt"), "utf8"), "vendored payload\n");
@@ -102,7 +102,7 @@ test("Windows native tar extracts independent xz and bzip2 fixtures with CEF com
       const archive = join(root, `cold archive [fixture].${format.ext}`);
       await writeFile(archive, Buffer.from(format.base64, "base64"));
       for (const absolute of [false, true]) {
-        const output = `${format.compression}-${absolute ? "absolute" : "relative"}`;
+        const output = `${format.ext}-${absolute ? "absolute" : "relative"}`;
         await mkdir(join(root, output));
         runTar(tar, [`-x${format.compression}f`, archive, "--strip-components=1", "-C", absolute ? join(root, output) : output], root, env);
         assert.equal(await readFile(join(root, output, "payload.txt"), "utf8"), "vendored payload\n");

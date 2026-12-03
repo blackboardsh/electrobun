@@ -14,7 +14,7 @@ const powershell = process.env.ELECTROBUN_RUST_PROBE_PWSH;
 if (!powershell) throw new Error('Expected absolute Actions PowerShell executable');
 const flags = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File'];
 const started = Date.now();
-const report = { mode, startedAt: new Date().toISOString(), deadlineSeconds: 720, status: 'running' };
+const report = { mode, variant: process.env.ELECTROBUN_RUST_PROBE_VARIANT, startedAt: new Date().toISOString(), deadlineSeconds: 720, status: 'running' };
 const save = () => writeFileSync(join(output, 'report.json'), JSON.stringify(report, null, 2));
 save();
 function sample(hostDetails = false) {
