@@ -59,13 +59,29 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const output = process.env.ELECTROBUN_RUST_PROBE_OUTPUT;
     if (!output) throw new Error('Missing probe output directory');
     mkdirSync(output, { recursive: true });
+    // Install the exact proposed helper/tests only after the workflow compared
+    // the original production helper and Rust inputs against the beta4 tag.
+    const candidates = [
+      ['windows-tar-candidate.mjs', 'windows-tar.mjs'],
+      ['windows-tar-candidate.test.mjs', 'windows-tar.test.mjs'],
+      ['windows-release-validation-candidate.test.mjs', 'windows-release-validation.test.mjs'],
+    ].map(([candidate, target]) => {
+      const contents = readFileSync(join(root, 'scripts/namespace-rust-probe', candidate));
+      const destination = join(root, 'package/scripts', target);
+      const previous = readFileSync(destination);
+      return { candidate, target, destination, contents,
+        sourceSha256: createHash('sha256').update(previous).digest('hex'),
+        candidateSha256: createHash('sha256').update(contents).digest('hex') };
+    });
     writeFileSync(join(output, 'instrumentation.json'), JSON.stringify({
       sourceSha256: createHash('sha256').update(source).digest('hex'),
       instrumentedSha256: createHash('sha256').update(patched).digest('hex'),
       sourceRevision: process.env.ELECTROBUN_RUST_SOURCE_SHA,
       probeRevision: process.env.GITHUB_SHA,
       vendorsInitiallyAbsent: true,
+      candidates: candidates.map(({ candidate, target, sourceSha256, candidateSha256 }) => ({ candidate, target, sourceSha256, candidateSha256 })),
     }, null, 2));
+    for (const { destination, contents } of candidates) writeFileSync(destination, contents);
     writeFileSync(sourcePath, patched);
   }
   console.log(`Rust phase instrumentation ${dryRun ? 'validated without writing' : 'prepared'}.`);

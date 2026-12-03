@@ -41,5 +41,12 @@ Write-Host "Hutch project version: $hutchVersion; default runtime: $runtimeJson"
 if ($env:HUTCH_ACTIVE_CHANNEL -ne 'canary' -or $runtime.bun -ne '1.4.4' -or $runtime.node -ne '26.3.0' -or $runtime.platform -ne 'win32' -or $runtime.arch -ne 'x64' -or $runtime.cottontail) {
     throw 'Expected beta4 canary Hutch default script runtime: native Windows x64 Bun1.4.4 / Node26.3.0'
 }
+Write-Host 'Running independent archive fixtures with the proposed native extractor.'
+node --test scripts/windows-tar.test.mjs
+if ($LASTEXITCODE -ne 0) { throw 'Native tar archive/override regression tests failed' }
+node --test --test-name-pattern=ZIP scripts/windows-release-validation.test.mjs
+if ($LASTEXITCODE -ne 0) { throw 'Existing cold ZIP extraction regressions failed' }
 hutch build.ts --vendor-rust-only
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+node (Join-Path $PSScriptRoot 'probe-cef.mjs')
 exit $LASTEXITCODE

@@ -20,7 +20,7 @@ if ($HostDetails) {
 }
 # No arguments, environment, usernames, or recursive file traversal. CPU time
 # and I/O counters are cumulative, so successive samples show forward progress.
-$names = @('tar.exe','rustc.exe','hutch.exe','hutch-canary.exe','bun.exe','MsMpEng.exe','node.exe','pwsh.exe')
+$names = @('tar.exe','bsdtar.exe','rustc.exe','hutch.exe','hutch-canary.exe','bun.exe','MsMpEng.exe','node.exe','pwsh.exe')
 $predicate = ($names | ForEach-Object { "Name='$_'" }) -join ' OR '
 $properties = 'Name,ProcessId,ParentProcessId,SessionId,CreationDate,Priority,KernelModeTime,UserModeTime,WorkingSetSize,PrivatePageCount,ThreadCount,ReadTransferCount,WriteTransferCount'
 $sample.processes = @(Get-CimInstance -Query "SELECT $properties FROM Win32_Process WHERE $predicate" -OperationTimeoutSec 5 | ForEach-Object {

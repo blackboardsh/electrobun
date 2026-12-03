@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/namespace-windows-rust-probe.yml
       - scripts/namespace-rust-probe/**
+      - .github/actions/setup-windows-tar/**
   workflow_dispatch:
 
 permissions:
@@ -20,7 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: github-direct, runner: windows-2025 }
+          - { mode: namespace-interactive, runner: namespace-profile-win-x64 }
+          - { mode: github-direct, runner: windows-2022 }
     env:
       ELECTROBUN_RUST_PROBE_MODE: ${{ matrix.mode }}
       ELECTROBUN_BUILD_ARCH: x64
@@ -44,7 +46,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $bootstrapVersion -ne '0.31.0-canary.10') { throw "Expected beta4 Hutch bootstrap 0.31.0-canary.10, got $bootstrapVersion" }
           git fetch --no-tags --depth=1 https://github.com/blackboardsh/electrobun.git refs/tags/v2.0.9-beta.4
           if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch original production source' }
-          git diff --exit-code FETCH_HEAD -- package/build.ts package/src/shared/rust-version.ts package/src/shared/vendored-toolchain-host.ts package/scripts/windows-tar.mjs package/hutch.config.ts
+          git diff --exit-code FETCH_HEAD -- package/build.ts package/src/shared/rust-version.ts package/src/shared/vendored-toolchain-host.ts package/scripts/windows-tar.mjs package/hutch.config.ts package/src/shared/cef-version.ts
           if ($LASTEXITCODE -ne 0) { throw 'Rust probe must match beta4 production source' }
           git restore --source=FETCH_HEAD -- scripts/namespace-windows/invoke-interactive.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Cannot restore original bridge' }
@@ -56,10 +58,14 @@ jobs:
           "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-      - name: Add diagnostic phase markers without changing production operations
+      - name: Install exact candidate helper/tests and add Rust phase markers
         shell: pwsh
         run: node scripts/namespace-rust-probe/instrument.mjs
-      - name: Run the real Rust-only vendor routine with bounded observation
+      - name: Install the proposed native UCRT64 archive extractor
+        uses: ./.github/actions/setup-windows-tar
+        with:
+          diagnostics-directory: ${{ runner.temp }}/electrobun-rust-probe/archive-tool
+      - name: Run archive regressions and real Rust/CEF extraction with bounded observation
         timeout-minutes: 13
         shell: pwsh
         run: node scripts/namespace-rust-probe/run.mjs
