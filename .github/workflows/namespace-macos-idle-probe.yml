@@ -1,0 +1,48 @@
+name: Namespace macOS idle desktop validation
+
+on:
+  push:
+    branches: [codex/namespace-desktop-probe]
+    paths:
+      - .github/workflows/namespace-macos-idle-probe.yml
+      - scripts/namespace-macos/probe-idle-session.mjs
+      - scripts/namespace-macos/idle-session-state.m
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  idle-session:
+    name: Idle session (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: namespace-baseline, runner: namespace-profile-macos-arm, guard: none }
+          - { name: namespace-guarded, runner: namespace-profile-macos-arm, guard: caffeinate }
+          - { name: github-guarded, runner: macos-26, guard: caffeinate }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Verify native ARM host
+        run: test "$(uname -m)" = arm64
+      - name: Compare unchanged input tests before and after idle
+        timeout-minutes: 27
+        env:
+          IDLE_GUARD: ${{ matrix.guard }}
+        run: node scripts/namespace-macos/probe-idle-session.mjs --guard="$IDLE_GUARD" --idle-seconds=700 --output-dir="$RUNNER_TEMP/electrobun-idle-session"
+      - name: Retain session, power, and native test evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-idle-${{ matrix.name }}
+          retention-days: 14
+          path: ${{ runner.temp }}/electrobun-idle-session/**
+          if-no-files-found: error
