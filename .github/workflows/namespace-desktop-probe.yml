@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   macos:
+    if: github.event_name == 'workflow_dispatch'
     name: macOS ARM desktop (${{ matrix.variant }})
     runs-on: namespace-profile-macos-arm
     timeout-minutes: 12
@@ -65,37 +66,24 @@ jobs:
             ${{ runner.temp }}/namespace-macos-desktop/**
 
   windows:
-    name: Windows x64 desktop session
-    runs-on: namespace-profile-win-x64
+    name: Windows x64 desktop session (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [namespace-profile-win-x64, windows-2025]
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Inventory Windows sessions
+      - name: Discover and exercise interactive desktop
         shell: pwsh
-        run: |
-          $output = Join-Path $env:RUNNER_TEMP 'namespace-windows-desktop'
-          New-Item -ItemType Directory -Force -Path $output | Out-Null
-          $inventory = [ordered]@{
-            runnerName = $env:RUNNER_NAME
-            computer = $env:COMPUTERNAME
-            architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-            identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-            sessionId = (Get-Process -Id $PID).SessionId
-            userInteractive = [Environment]::UserInteractive
-            operatingSystem = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
-            consoleUser = (Get-CimInstance Win32_ComputerSystem).UserName
-            sessions = (& query.exe session 2>&1 | Out-String)
-            users = (& query.exe user 2>&1 | Out-String)
-            desktopProcesses = @(Get-Process -Name explorer,winlogon,LogonUI,dwm -ErrorAction SilentlyContinue | Select-Object Name,Id,SessionId)
-          }
-          $inventory | ConvertTo-Json -Depth 6 | Tee-Object -FilePath "$output/inventory.json"
-          $global:LASTEXITCODE = 0
+        run: ./scripts/namespace-windows/probe.ps1 -OutputDirectory "$env:RUNNER_TEMP/namespace-windows-desktop"
       - name: Retain Windows evidence
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: namespace-windows-desktop
+          name: namespace-windows-desktop-${{ matrix.runner }}
           retention-days: 14
           path: ${{ runner.temp }}/namespace-windows-desktop/**
