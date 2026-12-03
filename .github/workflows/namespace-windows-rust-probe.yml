@@ -1,0 +1,75 @@
+name: Namespace Windows Rust vendoring probe
+
+on:
+  push:
+    branches: [codex/namespace-desktop-probe]
+    paths:
+      - .github/workflows/namespace-windows-rust-probe.yml
+      - scripts/namespace-rust-probe/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-vendor:
+    name: Rust setup (${{ matrix.mode }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mode: namespace-system, runner: namespace-profile-win-x64 }
+          - { mode: namespace-interactive, runner: namespace-profile-win-x64 }
+          - { mode: github-direct, runner: windows-2022 }
+    env:
+      ELECTROBUN_RUST_PROBE_MODE: ${{ matrix.mode }}
+      ELECTROBUN_BUILD_ARCH: x64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore original beta4 bridge and verify production Rust inputs
+        shell: pwsh
+        run: |
+          $bootstrapVersion = (& hutch --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $bootstrapVersion -ne '0.31.0-canary.10') { throw "Expected beta4 Hutch bootstrap 0.31.0-canary.10, got $bootstrapVersion" }
+          git fetch --no-tags --depth=1 https://github.com/blackboardsh/electrobun.git refs/tags/v2.0.9-beta.4
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch original production source' }
+          git diff --exit-code FETCH_HEAD -- package/build.ts package/src/shared/rust-version.ts package/src/shared/vendored-toolchain-host.ts package/scripts/windows-tar.mjs package/hutch.config.ts
+          if ($LASTEXITCODE -ne 0) { throw 'Rust probe must match beta4 production source' }
+          git restore --source=FETCH_HEAD -- scripts/namespace-windows/invoke-interactive.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot restore original bridge' }
+          $sourceSha = git rev-parse FETCH_HEAD
+          if ($sourceSha -ne 'e508ea649ea48af9814f89b8e78bdfb87faced94') { throw 'Original beta4 source tag moved' }
+          "ELECTROBUN_RUST_SOURCE_SHA=$sourceSha" >> $env:GITHUB_ENV
+          "ELECTROBUN_RUST_PROBE_OUTPUT=$env:RUNNER_TEMP/electrobun-rust-probe" >> $env:GITHUB_ENV
+          "ELECTROBUN_RUST_PROBE_PWSH=$((Get-Process -Id $PID).Path)" >> $env:GITHUB_ENV
+          "TMPDIR=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - name: Add diagnostic phase markers without changing production operations
+        shell: pwsh
+        run: node scripts/namespace-rust-probe/instrument.mjs
+      - name: Run the real Rust-only vendor routine with bounded observation
+        timeout-minutes: 13
+        shell: pwsh
+        run: node scripts/namespace-rust-probe/run.mjs
+      - name: Retain incremental phases, process samples and bridge result
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rust-vendor-${{ matrix.mode }}
+          retention-days: 14
+          if-no-files-found: error
+          path: ${{ runner.temp }}/electrobun-rust-probe/**
