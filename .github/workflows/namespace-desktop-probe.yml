@@ -1,0 +1,101 @@
+name: Namespace desktop compatibility probe
+
+on:
+  push:
+    branches: [codex/namespace-desktop-probe]
+    paths:
+      - .github/workflows/namespace-desktop-probe.yml
+      - package/scripts/probe-macos-display-descriptors.mjs
+      - scripts/namespace-windows/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS ARM desktop (${{ matrix.variant }})
+    runs-on: namespace-profile-macos-arm
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, ppi96, immediate-settings, full-hd]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - name: Record native host and display configuration
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          node -e 'if(process.arch !== "arm64") throw new Error("Expected native ARM64")'
+          sw_vers
+          xcodebuild -version
+          sysctl hw.ncpu hw.memsize
+          system_profiler SPDisplaysDataType
+          df -h /
+      - name: Probe display descriptor with original lifecycle assertions
+        env:
+          PROBE_VARIANT: ${{ matrix.variant }}
+        run: node package/scripts/probe-macos-display-descriptors.mjs --variant="$PROBE_VARIANT" --output-dir="$RUNNER_TEMP/electrobun-display-descriptor/$PROBE_VARIANT"
+      - uses: actions/setup-python@v6
+        if: ${{ !cancelled() && matrix.variant == 'baseline' }}
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Install existing desktop driver
+        if: ${{ !cancelled() && matrix.variant == 'baseline' }}
+        run: python -m pip install -r scripts/desktop-smoke/requirements.txt
+      - name: Exercise real mouse input and screenshot capture
+        if: ${{ !cancelled() && matrix.variant == 'baseline' }}
+        timeout-minutes: 2
+        run: python scripts/desktop-smoke/preflight.py "$RUNNER_TEMP/namespace-macos-desktop"
+      - name: Retain macOS evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: namespace-macos-${{ matrix.variant }}
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/electrobun-display-descriptor/**
+            ${{ runner.temp }}/namespace-macos-desktop/**
+
+  windows:
+    name: Windows x64 desktop session
+    runs-on: namespace-profile-win-x64
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Inventory Windows sessions
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'namespace-windows-desktop'
+          New-Item -ItemType Directory -Force -Path $output | Out-Null
+          $inventory = [ordered]@{
+            runnerName = $env:RUNNER_NAME
+            computer = $env:COMPUTERNAME
+            architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+            identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            sessionId = (Get-Process -Id $PID).SessionId
+            userInteractive = [Environment]::UserInteractive
+            operatingSystem = Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version
+            consoleUser = (Get-CimInstance Win32_ComputerSystem).UserName
+            sessions = (& query.exe session 2>&1 | Out-String)
+            users = (& query.exe user 2>&1 | Out-String)
+            desktopProcesses = @(Get-Process -Name explorer,winlogon,LogonUI,dwm -ErrorAction SilentlyContinue | Select-Object Name,Id,SessionId)
+          }
+          $inventory | ConvertTo-Json -Depth 6 | Tee-Object -FilePath "$output/inventory.json"
+          $global:LASTEXITCODE = 0
+      - name: Retain Windows evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: namespace-windows-desktop
+          retention-days: 14
+          path: ${{ runner.temp }}/namespace-windows-desktop/**
