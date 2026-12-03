@@ -19,6 +19,8 @@ See the [hosting](https://docs.electrobun.dev/electrobun/guides/managed-deploys/
 [Insights](https://docs.electrobun.dev/electrobun/guides/insights/), and
 [migration](https://docs.electrobun.dev/electrobun/guides/migrate-to-managed-deploys/) guides.
 
+[![CI powered by Namespace](https://namespace.so/oss/badge.svg)](https://namespace.so/github-actions/?utm_source=oss&utm_campaign=electrobun)
+
 ## Get started
 
 Install Hutch on **macOS or Linux**:
