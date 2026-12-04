@@ -33,7 +33,7 @@ test("missing metadata removes stale children but preserves the mounted root and
 	const outside = join(root, "outside");
 	mkdirSync(outside);
 	writeFileSync(join(outside, "keep"), "not cache data");
-	symlinkSync(outside, join(vendors, "child-link"), "dir");
+	symlinkSync(outside, join(vendors, "child-link"), process.platform === "win32" ? "junction" : "dir");
 	const zigCaches = [join(root, "home/.cache/zig"), join(root, "package/src/core/.zig-cache")];
 	for (const path of zigCaches) {
 		mkdirSync(path, { recursive: true });

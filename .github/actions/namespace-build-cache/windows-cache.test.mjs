@@ -1,0 +1,121 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const directory = dirname(fileURLToPath(import.meta.url));
+const script = join(directory, "windows-cache.ps1");
+const powershell = process.env.ELECTROBUN_TEST_PWSH || "pwsh";
+const available = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"], { encoding: "utf8", timeout: 10_000 });
+const skip = process.platform !== "win32" && available.error?.code === "ENOENT" ? "PowerShell is unavailable on this host" : false;
+
+function runPowerShell(body, environment = {}) {
+  const temporary = mkdtempSync(join(tmpdir(), "electrobun-windows-cache-test-"));
+  try {
+    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", body], {
+      env: { ...process.env, TEST_CACHE_SCRIPT: script, TEST_CACHE_DIR: temporary, TEST_NODE: process.execPath, ...environment },
+      encoding: "utf8", timeout: 25_000, maxBuffer: 1024 * 1024,
+    });
+    assert.equal(result.error, undefined, String(result.error));
+    assert.equal(result.status, 0, result.stdout + "\n" + result.stderr);
+    return result.stdout;
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+}
+
+// Load only the real helper's pure/bounded functions. This never executes its
+// platform entry point, changes ACLs, or opens an interactive desktop.
+const functions = String.raw`
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens=$null; $errors=$null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TEST_CACHE_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+$allowed = @('Assert-CacheCondition','Invoke-CacheProcess','Assert-SamePaths','Assert-SameMounts','New-ProbeFile','Test-OwnFileOperations')
+foreach ($definition in $ast.FindAll({ param($item) $item -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+  if ($allowed -contains $definition.Name) { Invoke-Expression $definition.Extent.Text }
+}
+$utf8 = [Text.UTF8Encoding]::new($false)
+$repository = $env:TEST_CACHE_DIR
+function Assert-Refuses([scriptblock]$Action, [string]$Expected) {
+  $refused = $false
+  try { & $Action } catch {
+    $refused = $true
+    if ($_.Exception.Message -notmatch $Expected) { throw }
+  }
+  if (-not $refused) { throw "Expected refusal: $Expected" }
+}
+`;
+
+test("Windows cache scripts parse and non-CI invocation refuses before creating state", { skip }, () => {
+  runPowerShell(String.raw`
+$tokens=$null; $errors=$null
+foreach ($name in @('windows-cache.ps1','windows-cache-probe.ps1')) {
+  [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $env:TEST_CACHE_SCRIPT) $name), [ref]$tokens, [ref]$errors)
+  if ($errors.Count) { throw ($errors | Out-String) }
+}
+`);
+  const temporary = mkdtempSync(join(tmpdir(), "electrobun-windows-cache-guard-"));
+  try {
+    const result = spawnSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", script, "-Mode", "initialize"], {
+      env: { ...process.env, GITHUB_ACTIONS: "false", RUNNER_TEMP: temporary, RUNNER_NAME: "local-user-machine" },
+      encoding: "utf8", timeout: 20_000,
+    });
+    assert.equal(result.error, undefined);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /requires a Namespace Windows CI runner/);
+    assert.deepEqual(readdirSync(temporary), []);
+  } finally { rmSync(temporary, { recursive: true, force: true }); }
+});
+
+test("access sentinel operations verify content, clean up and never overwrite an existing file", { skip }, () => {
+  runPowerShell(functions + String.raw`
+Test-OwnFileOperations $env:TEST_CACHE_DIR 'owned-proof' 'system:nonce:vendors'
+Assert-CacheCondition (@(Get-ChildItem -LiteralPath $env:TEST_CACHE_DIR -Force).Count -eq 0) 'Probe left files behind.'
+$file = Join-Path $env:TEST_CACHE_DIR 'existing'
+New-ProbeFile $file 'original'
+Assert-Refuses { New-ProbeFile $file 'replacement' } 'exist'
+Assert-CacheCondition ([IO.File]::ReadAllText($file) -ceq 'original') 'Existing data changed.'
+`);
+});
+
+test("state and mount comparison reject omitted paths, replacement roots and changed junction targets", { skip }, () => {
+  runPowerShell(functions + String.raw`
+$paths = @(0..5 | ForEach-Object { @{ name = "cache-$_"; path = "C:\workspace\cache-$_"; target = "K:\cache\mounted-$_" } })
+$mounts = @{ cacheRoot='K:\cache'; paths=$paths }
+Assert-SameMounts $mounts $mounts
+Assert-Refuses { Assert-SamePaths @($paths[0..4]) $paths } 'exactly six'
+Assert-Refuses { Assert-SameMounts @{cacheRoot='K:\other';paths=$paths} $mounts } 'root changed'
+$changed = @($paths | ForEach-Object { @{name=$_.name;path=$_.path;target=$_.target} })
+$changed[3].path = 'C:\unexpected'
+Assert-Refuses { Assert-SamePaths $changed $paths } 'paths changed'
+$changed[3].path = $paths[3].path
+$changed[3].target = 'K:\cache\replacement'
+Assert-Refuses { Assert-SameMounts @{cacheRoot='K:\cache';paths=$changed} $mounts } 'target changed'
+`);
+});
+
+test("prerequisite processes preserve output and reject failed, excessive or stalled children", { skip }, () => {
+  runPowerShell(functions + String.raw`
+$value = Invoke-CacheProcess $env:TEST_NODE @('-e','process.stdout.write("bounded-output")') 5
+Assert-CacheCondition ($value -ceq 'bounded-output') 'Child output changed.'
+Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e','process.exit(23)') 5 } 'failed \(23\)'
+Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e','process.stdout.write("x".repeat(262145))') 5 } 'output exceeded'
+Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e','setInterval(() => {}, 1000)') 1 } 'deadline'
+`);
+});
+
+test("inherited pipe handles cannot extend output draining indefinitely", { skip }, () => {
+  runPowerShell(functions + String.raw`
+$childMarker = Join-Path $env:TEST_CACHE_DIR 'child.pid'
+$env:TEST_CHILD_MARKER = $childMarker
+try {
+  $program = 'const c=require("node:child_process").spawn(process.execPath,["-e","setTimeout(()=>{},15000)"],{stdio:"inherit"});require("node:fs").writeFileSync(process.env.TEST_CHILD_MARKER,String(c.pid));c.unref();process.exit(0)'
+  Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e',$program) 5 } 'drain deadline'
+} finally {
+  if (Test-Path -LiteralPath $childMarker) { Stop-Process -Id ([int][IO.File]::ReadAllText($childMarker)) -ErrorAction SilentlyContinue }
+}
+`);
+});

@@ -2,9 +2,10 @@
 // Namespace mounts vendors itself; invalidation must only remove its children.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
 export const VENDOR_INPUTS = [
@@ -16,20 +17,45 @@ export const VENDOR_INPUTS = [
 	"package/src/shared/odin-version.ts",
 ];
 export const METADATA_FILENAME = ".electrobun-ci-cache.json";
+// Keep the existing Linux input list and serialization unchanged.
+export const MACOS_VENDOR_INPUTS = [...VENDOR_INPUTS, "package/scripts/macos-release.js"];
+export const WINDOWS_VENDOR_INPUTS = [...VENDOR_INPUTS, "package/scripts/windows-msvc-environment.mjs"];
+const MACOS_IDENTITY_KEYS = ["arch", "osVersion", "osBuild", "developerDir", "xcode", "clang", "clangPath", "sdkPath", "sdkVersion", "sdkBuild", "cmake"];
+const WINDOWS_IDENTITY_KEYS = ["arch", "osBuild", "msvcToolset", "compilerVersion", "linkerVersion", "windowsSdk", "ucrtVersion", "cmake", "cmakeGenerator", "tarVersion", "tarSha256"];
 const SCHEMA = 1;
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const bounded = (value, length) => typeof value === "string" ? value.slice(0, length) : "";
 
-function toolVersion(tool) {
-	return execFileSync(tool, ["--version"], {
-		encoding: "utf8", timeout: 10_000, maxBuffer: 64 * 1024,
+function toolOutput(tool, args = ["--version"], timeout = 10_000) {
+	return execFileSync(tool, args, {
+		encoding: "utf8", timeout, maxBuffer: 64 * 1024,
 		stdio: ["ignore", "pipe", "ignore"],
 	}).trim();
 }
+const toolVersion = (tool) => toolOutput(tool);
 
 export function collectSystemIdentity() {
-	if (process.platform !== "linux") throw new Error("Namespace build caching requires Linux");
+	if (process.platform === "darwin") {
+		const clangPath = toolOutput("xcrun", ["--sdk", "macosx", "--find", "clang"]);
+		return {
+			platform: "darwin", arch: process.arch,
+			osVersion: toolOutput("sw_vers", ["-productVersion"]),
+			osBuild: toolOutput("sw_vers", ["-buildVersion"]),
+			developerDir: realpathSync(process.env.DEVELOPER_DIR || toolOutput("xcode-select", ["-p"])),
+			xcode: toolOutput("xcodebuild", ["-version"]),
+			clangPath: realpathSync(clangPath), clang: toolVersion(clangPath),
+			sdkPath: realpathSync(toolOutput("xcrun", ["--sdk", "macosx", "--show-sdk-path"])),
+			sdkVersion: toolOutput("xcrun", ["--sdk", "macosx", "--show-sdk-version"]),
+			sdkBuild: toolOutput("xcrun", ["--sdk", "macosx", "--show-sdk-build-version"]),
+			cmake: toolVersion("cmake"),
+		};
+	}
+	if (process.platform === "win32") {
+		return JSON.parse(toolOutput("pwsh", ["-NoLogo", "-NoProfile", "-File",
+			join(repository, ".github/actions/namespace-build-cache/windows-cache.ps1"), "-Mode", "identity"], 120_000));
+	}
+	if (process.platform !== "linux") throw new Error(`Unsupported Namespace cache platform: ${process.platform}`);
 	return {
 		arch: process.arch,
 		osRelease: readFileSync("/etc/os-release", "utf8"),
@@ -40,6 +66,21 @@ export function collectSystemIdentity() {
 }
 
 export function vendorFingerprint(repositoryRoot, identity) {
+	const platform = identity.platform || "linux";
+	if (platform === "darwin" || platform === "win32") {
+		const keys = platform === "darwin" ? MACOS_IDENTITY_KEYS : WINDOWS_IDENTITY_KEYS;
+		for (const key of keys) {
+			if (typeof identity[key] !== "string" || !identity[key].trim()) throw new Error(`Missing vendor cache identity: ${key}`);
+		}
+		if (platform === "win32" && !/^[a-f0-9]{64}$/.test(identity.tarSha256)) throw new Error("Invalid native tar identity");
+		const inputs = platform === "darwin" ? MACOS_VENDOR_INPUTS : WINDOWS_VENDOR_INPUTS;
+		return sha256(JSON.stringify({
+			schema: SCHEMA, platform,
+			identity: Object.fromEntries(keys.map((key) => [key, identity[key]])),
+			inputs: inputs.map((path) => [path, sha256(readFileSync(join(repositoryRoot, path)))]),
+		}));
+	}
+	if (platform !== "linux") throw new Error(`Unsupported Namespace cache platform: ${platform}`);
 	for (const key of ["arch", "osRelease", "gcc", "gxx", "cmake"]) {
 		if (typeof identity[key] !== "string" || !identity[key]) {
 			throw new Error(`Missing vendor cache identity: ${key}`);
@@ -107,19 +148,68 @@ function writeMetadata(path, value) {
 	renameSync(temporary, path);
 }
 
-export function cachedPaths(repositoryRoot, homeDirectory = homedir(), environment = process.env) {
+export function cachedPaths(repositoryRoot, homeDirectory = homedir(), environment = process.env, platform = "linux") {
+	if (platform !== "linux" && (!environment.ZIG_GLOBAL_CACHE_DIR || !isAbsolute(environment.ZIG_GLOBAL_CACHE_DIR))) {
+		throw new Error("Desktop compiler caching requires an absolute ZIG_GLOBAL_CACHE_DIR");
+	}
 	return [
 		{ name: "vendors", path: join(repositoryRoot, "package/vendors") },
-		{ name: "zig-global", path: join(environment.XDG_CACHE_HOME || join(homeDirectory, ".cache"), "zig") },
+		{ name: "zig-global", path: platform === "linux"
+			? join(environment.XDG_CACHE_HOME || join(homeDirectory, ".cache"), "zig") : environment.ZIG_GLOBAL_CACHE_DIR },
 		...["core", "ui-core", "launcher", "extractor"].map((name) => ({
 			name: `zig-${name}`, path: join(repositoryRoot, "package/src", name, ".zig-cache"),
 		})),
 	];
 }
 
-function diskUsage(path) {
+export function validateDesktopCacheRoots(paths, cacheRoot) {
+	if (!cacheRoot || !isAbsolute(cacheRoot)) throw new Error("Desktop cache requires an absolute NSC_CACHE_PATH");
+	const root = realpathSync(cacheRoot);
+	if (!statSync(root).isDirectory()) throw new Error("NSC_CACHE_PATH must resolve to a directory");
+	const resolved = paths.map(({ name, path }) => {
+		if (!lstatSync(path).isSymbolicLink()) throw new Error(`Desktop cache root must be a Namespace symlink or junction: ${name}`);
+		const resolvedPath = realpathSync(path);
+		const within = relative(root, resolvedPath);
+		if (!within || within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within) || !statSync(resolvedPath).isDirectory()) {
+			throw new Error(`Desktop cache root escapes NSC_CACHE_PATH: ${name}`);
+		}
+		return { name, path, resolvedPath };
+	});
+	for (const [index, left] of resolved.entries()) {
+		for (const right of resolved.slice(index + 1)) {
+			for (const [parent, child] of [[left, right], [right, left]]) {
+				const between = relative(parent.resolvedPath, child.resolvedPath);
+				if (!between || (between !== ".." && !between.startsWith(`..${sep}`) && !isAbsolute(between))) {
+					throw new Error(`Desktop cache targets overlap: ${left.name} and ${right.name}`);
+				}
+			}
+		}
+	}
+	return resolved;
+}
+
+function diskUsage(path, platform = "linux") {
 	try {
 		lstatSync(path);
+		if (platform === "win32") {
+			// Do not depend on Git Bash's du or traverse child junctions. Bound
+			// enumeration so evidence collection cannot dominate a build.
+			const deadline = performance.now() + 5000;
+			const pending = [path];
+			let bytes = 0;
+			while (pending.length) {
+				const directory = pending.pop();
+				for (const entry of readdirSync(directory, { withFileTypes: true })) {
+					if (performance.now() > deadline) return { bytes: null, error: "measurement-timeout" };
+					const child = join(directory, entry.name);
+					const stat = lstatSync(child);
+					if (stat.isSymbolicLink()) continue;
+					if (stat.isDirectory()) pending.push(child);
+					else if (stat.isFile()) bytes += stat.size;
+				}
+			}
+			return Number.isSafeInteger(bytes) ? { bytes } : { bytes: null, error: "unavailable" };
+		}
 		// Portable du reports allocated KiB; keep bytes numeric and the unit explicit.
 		const output = execFileSync("du", ["-sk", path], {
 			encoding: "utf8", timeout: 5000, maxBuffer: 16 * 1024,
@@ -133,31 +223,69 @@ function diskUsage(path) {
 	}
 }
 
+export function verifyDesktopZigCache(repositoryRoot, environment, paths, platform) {
+	const binary = join(repositoryRoot, "package/vendors/zig", platform === "win32" ? "zig.exe" : "zig");
+	const output = execFileSync(binary, ["env"], {
+		encoding: "utf8", env: environment, timeout: 10_000, maxBuffer: 64 * 1024,
+		stdio: ["ignore", "pipe", "ignore"],
+	});
+	// Zig 0.17 emits a Zig object; earlier releases emitted JSON. Keep the
+	// evidence parser restricted to the two fields we actually verify.
+	const value = output.trim().startsWith("{") ? JSON.parse(output) : {
+		global_cache_dir: JSON.parse(output.match(/\.global_cache_dir\s*=\s*("(?:[^"\\]|\\.)*")/)?.[1] || "null"),
+		version: JSON.parse(output.match(/\.version\s*=\s*("(?:[^"\\]|\\.)*")/)?.[1] || "null"),
+	};
+	const expected = paths.find(({ name }) => name === "zig-global");
+	if (typeof value.global_cache_dir !== "string" || typeof value.version !== "string" ||
+		realpathSync(value.global_cache_dir) !== expected.resolvedPath) {
+		throw new Error("Vendored Zig did not select the mounted global compiler cache");
+	}
+	return { binary, version: value.version, configuredPath: environment.ZIG_GLOBAL_CACHE_DIR,
+		reportedPath: value.global_cache_dir, resolvedPath: expected.resolvedPath };
+}
+
 export function runCacheCommand(command, {
 	repositoryRoot = repository,
 	environment = process.env,
-	identity = collectSystemIdentity(),
+	identity,
 	homeDirectory = homedir(),
+	verifyCompilerCache = false,
 	log = console.log,
 } = {}) {
+	const started = performance.now();
 	if (!["prepare", "record"].includes(command)) throw new Error("Usage: namespace-build-cache.mjs prepare|record");
+	identity ??= collectSystemIdentity();
+	const platform = identity.platform || "linux";
 	const fingerprint = vendorFingerprint(repositoryRoot, identity);
 	const current = provenanceFromEnvironment(environment);
 	const vendors = join(repositoryRoot, "package/vendors");
-	mkdirSync(vendors, { recursive: true });
-	if (!lstatSync(vendors).isDirectory()) throw new Error("Vendor cache root must be a directory, not a symlink");
+	let paths = cachedPaths(repositoryRoot, homeDirectory, environment, platform);
+	if (platform === "linux") {
+		mkdirSync(vendors, { recursive: true });
+		if (!lstatSync(vendors).isDirectory()) throw new Error("Vendor cache root must be a directory, not a symlink");
+	} else {
+		// Check every mount before invalidating any data. Desktop Namespace
+		// hosts use links, unlike the established Linux bind mounts.
+		paths = validateDesktopCacheRoots(paths, environment.NSC_CACHE_PATH);
+	}
 	const metadataPath = join(vendors, METADATA_FILENAME);
 	const metadata = readMetadata(metadataPath);
 	const previousSuccess = metadata.value?.lastSuccess ?? null;
-	const usage = cachedPaths(repositoryRoot, homeDirectory, environment).map(({ name, path }) => ({ name, ...diskUsage(path) }));
+	const usage = paths.map(({ name, path, resolvedPath }) => ({ name, ...diskUsage(resolvedPath || path, platform) }));
 	let status;
 	let reason;
+	let compilerCache;
 	if (command === "prepare") {
 		reason = metadata.reason || (metadata.value.status !== "complete" ? "incomplete-previous-job" :
 			metadata.value.fingerprint !== fingerprint ? "fingerprint-changed" : "fingerprint-matched");
 		status = reason === "fingerprint-matched" ? "reused" : "cold";
 		if (status === "cold") {
 			for (const entry of readdirSync(vendors)) rmSync(join(vendors, entry), { recursive: true, force: true });
+		}
+		if (platform === "win32") {
+			// build.ts intentionally downloads the latest versions of these two
+			// dependencies. Persisting their parent must not silently freeze them.
+			for (const name of ["nuget", "webview2"]) rmSync(join(vendors, name), { recursive: true, force: true });
 		}
 		// Only record may bless a completed job; a failed preparation stays cold.
 		writeMetadata(metadataPath, {
@@ -172,6 +300,9 @@ export function runCacheCommand(command, {
 		}
 		status = "recorded";
 		reason = "successful-job";
+		// The CLI enables this after the real build. Unit fixtures exercise the
+		// metadata protocol without pretending to contain a compiler binary.
+		if (platform !== "linux" && verifyCompilerCache) compilerCache = verifyDesktopZigCache(repositoryRoot, environment, paths, platform);
 		writeMetadata(metadataPath, { ...metadata.value, status: "complete", lastSuccess: current });
 	}
 	const report = {
@@ -182,8 +313,14 @@ export function runCacheCommand(command, {
 		mountHit: ["true", "false"].includes(environment.ELECTROBUN_CACHE_MOUNT_HIT)
 			? environment.ELECTROBUN_CACHE_MOUNT_HIT === "true" : null,
 		arch: identity.arch,
-		toolVersions: { gcc: bounded(identity.gcc, 8192), gxx: bounded(identity.gxx, 8192), cmake: bounded(identity.cmake, 8192) },
-		diskUsage: { phase: command === "prepare" ? "before-prepare" : "after-build", unit: "allocated bytes (du -sk)", paths: usage },
+		platform,
+		...(compilerCache ? { compilerCache } : {}),
+		toolVersions: platform === "linux"
+			? { gcc: bounded(identity.gcc, 8192), gxx: bounded(identity.gxx, 8192), cmake: bounded(identity.cmake, 8192) }
+			: Object.fromEntries(Object.entries(identity).map(([key, value]) => [key, bounded(value, 8192)])),
+		...(platform === "linux" ? {} : { mounts: paths, refreshedVendorLeaves: platform === "win32" && command === "prepare" ? ["nuget", "webview2"] : [] }),
+		diskUsage: { phase: command === "prepare" ? "before-prepare" : "after-build", unit: platform === "win32" ? "logical bytes (bounded enumeration)" : "allocated bytes (du -sk)", paths: usage },
+		durationMs: Math.round(performance.now() - started),
 	};
 	log(JSON.stringify({ kind: "namespace-build-cache", ...report }));
 	if (environment.RUNNER_TEMP) {
@@ -199,7 +336,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 		if (process.argv.length !== 3 || !["prepare", "record"].includes(process.argv[2])) {
 			throw new Error("Usage: namespace-build-cache.mjs prepare|record");
 		}
-		runCacheCommand(process.argv[2]);
+		runCacheCommand(process.argv[2], { verifyCompilerCache: true });
 	} catch (error) {
 		console.error(`Namespace build cache: ${error.message}`);
 		process.exitCode = 1;

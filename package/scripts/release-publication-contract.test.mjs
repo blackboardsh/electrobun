@@ -1172,7 +1172,7 @@ test("every Namespace Windows release job verifies archive capabilities before i
 		const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8");
 		const cases = workflowRunnerCases(source);
 		const names = new Set(cases.filter(({ routing, matrix }) =>
-			evaluateWorkflowExpression(routing, { matrix }) === "namespace-profile-win-x64").map(({ name }) => name));
+			evaluateWorkflowExpression(routing, { matrix }).split(";")[0] === "namespace-profile-win-x64").map(({ name }) => name));
 		for (const name of names) {
 			const body = job(source, name);
 			const setup = namedStep(body, "Set up native Windows archive tooling");
@@ -1233,46 +1233,157 @@ test("GitHub image cleanup never deletes toolchains or caches from Namespace run
 	}
 });
 
-test("Namespace compiler cache identities survive tag changes and isolate concurrent job families", () => {
+test("Namespace compiler caches retain Linux identities and share desktop generations across release tags", () => {
 	const identities = new Set();
 	for (const [source, jobName, family] of [[workflow, "build", "build"], [windowDiagnosticWorkflow, "test", "vm"]]) {
 		const routing = job(source, jobName).match(/^    runs-on: (.+)$/m)[1];
-		for (const [logical, arch] of [["ubuntu-24.04", "x64"], ["ubuntu-24.04-arm", "arm64"]]) {
+		for (const [logical, expectedTag] of [
+			["ubuntu-24.04", `electrobun-linux-x64-${family}-v1`],
+			["ubuntu-24.04-arm", `electrobun-linux-arm64-${family}-v1`],
+			["macos-26", "electrobun-macos-arm64-native-v1"],
+			["windows-2022", "electrobun-windows-x64-native-v1"],
+		]) {
 			const matrix = { runner: logical, os: logical };
 			const first = evaluateWorkflowExpression(routing, { matrix, github: { ref: "refs/tags/v2.0.9-beta.3", sha: "first" } });
 			const second = evaluateWorkflowExpression(routing, { matrix, github: { ref: "refs/tags/v2.0.9-beta.4", sha: "second" } });
 			assert.equal(first, second, "different beta tags must address the same compiler cache");
-			assert.equal(first, `${namespaceRoutes[logical]};overrides.cache-tag=electrobun-linux-${arch}-${family}-v1`);
+			assert.equal(first, `${namespaceRoutes[logical]};overrides.cache-tag=${expectedTag}`);
 			identities.add(first.split(";overrides.cache-tag=")[1]);
 		}
+		for (const logical of ["macos-15-intel", "windows-11-arm"]) {
+			assert.equal(evaluateWorkflowExpression(routing, { matrix: { runner: logical, os: logical } }), logical,
+				"GitHub fallback targets must not request Namespace cache volumes");
+		}
 	}
-	assert.equal(identities.size, 4, "architectures and concurrent build/VM writers need separate cache snapshots");
+	assert.equal(identities.size, 6, "preserve four Linux family tags and share one build/VM tag per desktop target");
 });
 
 test("Namespace cache mounting follows dependency setup and does not cache test outputs", () => {
 	const action = readFileSync(new URL("../../.github/actions/namespace-build-cache/action.yml", import.meta.url), "utf8");
 	assert.match(action, /namespacelabs\/nscloud-cache-action@[a-f0-9]{40}/);
-	const paths = action.split("        path: |\n")[1].split(/^    - /m)[0]
-		.split("\n").map(line => line.trim()).filter(Boolean);
-	assert.ok(paths.includes("package/vendors"), "mount the replaceable vendors' parent, never a vendor leaf");
-	assert.ok(paths.every(path => !path.startsWith("package/vendors/")), "vendor replacement must not remove a mount point");
-	assert.ok(paths.every(path => !/(?:^|\/)(?:dist|build|artifacts|zig-out|test-results|\.cottontail-tmp|_temp)(?:\/|$)/.test(path)), "packaged apps and test outputs must remain fresh");
+	const pathBlocks = [...action.matchAll(/^        path: \|\n((?:          [^\n]*\n)+)/gm)];
+	assert.equal(pathBlocks.length, 2, "audit both the legacy Linux and new desktop mount paths");
+	for (const [, block] of pathBlocks) {
+		const paths = block.split("\n").map(line => line.trim()).filter(Boolean);
+		assert.equal(paths.length, 6, "each backend mounts vendors, the global Zig cache and four local Zig caches");
+		for (const path of ["package/vendors", ...["core", "ui-core", "launcher", "extractor"].map(name => `package/src/${name}/.zig-cache`)]) {
+			assert.ok(paths.includes(path), `each backend must preserve ${path}`);
+		}
+		assert.ok(paths.every(path => !path.startsWith("package/vendors/")), "vendor replacement must not remove a mount point");
+		assert.ok(paths.every(path => !/(?:^|\/)(?:dist|build|artifacts|zig-out|test-results|\.cottontail-tmp|_temp)(?:\/|$)/.test(path)), "packaged apps and test outputs must remain fresh");
+	}
 	for (const [source, jobName] of [[workflow, "build"], [windowDiagnosticWorkflow, "test"]]) {
 		const body = job(source, jobName);
-		assert.ok(body.indexOf("name: Configure Namespace compiler and dependency cache") > body.indexOf("name: Install Linux build dependencies"));
+		const mountPosition = body.indexOf("name: Configure Namespace compiler and dependency cache");
+		for (const prerequisite of ["uses: actions/checkout@", "uses: actions/setup-node@", "uses: ilammy/msvc-dev-cmd@", "name: Install Linux build dependencies"]) {
+			const position = body.indexOf(prerequisite);
+			assert.ok(position >= 0 && position < mountPosition, `${jobName}: cache preparation requires ${prerequisite} first`);
+		}
+		const firstConsumer = body.indexOf(jobName === "build" ? "name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}" : "name: Install dependencies");
+		assert.ok(firstConsumer > mountPosition, `${jobName}: mount before native builds consume vendors and compiler caches`);
 		const setup = namedStep(body, "Configure Namespace compiler and dependency cache");
-		assert.match(setup, /if: (?:matrix\.platform == 'linux'|runner\.os == 'Linux')/);
-		assert.match(namedStep(body, "Record successful Namespace cache population"), /if: success\(\) && /);
+		const condition = setup.match(/^        if: (.+)$/m)[1];
+		for (const row of releaseBuildTargets) {
+			const matrix = { ...row, runner: row.os };
+			const os = { linux: "Linux", darwin: "macOS", win32: "Windows" }[row.platform];
+			for (const environment of ["self-hosted", "github-hosted"]) {
+				assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, { matrix, runner: { os, environment } }),
+					row.platform === "linux" || (environment === "self-hosted" && ["macos-26", "windows-2022"].includes(row.os)),
+					`${jobName}: preserve Linux behavior and only add the two Namespace desktop targets`);
+			}
+		}
 	}
+});
+
+test("desktop cache mounts pin the corrected CLI without changing the Linux backend", () => {
+	const action = readFileSync(new URL("../../.github/actions/namespace-build-cache/action.yml", import.meta.url), "utf8");
+	const steps = action.split(/^    - /m).slice(1);
+	const byId = id => {
+		const step = steps.find(step => new RegExp(`^      id: ${id}$`, "m").test(step));
+		assert.ok(step, `missing cache action step ${id}`);
+		return step;
+	};
+	const linux = byId("volumes");
+	const desktop = byId("desktop-volumes");
+	assert.doesNotMatch(linux, /spacectl-(?:version|system-binary):/, "retain the established Linux backend selection");
+	assert.match(linux, /\$\{\{ steps\.paths\.outputs\.zig-global \}\}/);
+	assert.match(desktop, /^        spacectl-version: '0\.12\.4'$/m);
+	assert.match(desktop, /^        spacectl-system-binary: ignore$/m,
+		"the Windows relative-path fix must not be bypassed by an older image binary");
+	assert.match(desktop, /\$\{\{ steps\.macos-paths\.outputs\.zig-global \|\| steps\.windows-paths\.outputs\.zig-global \}\}/);
+	for (const os of ["Linux", "macOS", "Windows"]) {
+		for (const [step, enabled] of [[linux, os === "Linux"], [desktop, os !== "Linux"]]) {
+			const condition = step.match(/^      if: (.+)$/m)[1];
+			assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, { runner: { os } }), enabled);
+		}
+		const paths = byId({ Linux: "paths", macOS: "macos-paths", Windows: "windows-paths" }[os]);
+		assert.match(paths, /ELECTROBUN_NAMESPACE_BUILD_CACHE=1/, "all participating runners mark cache ownership before cleanup");
+		assert.ok(action.indexOf(paths) < action.indexOf(os === "Linux" ? linux : desktop), "resolve platform paths before mounting");
+	}
+	const windowsAccess = steps.find(step => step.startsWith("name: Verify Windows desktop cache access\n"));
+	const windowsPrepare = steps.find(step => step.startsWith("name: Validate Windows cached dependencies and report previous provenance\n"));
+	assert.ok(windowsAccess && windowsPrepare);
+	assert.match(windowsAccess, /windows-cache\.ps1'\) -Mode grant-access/);
+	assert.ok(action.indexOf(desktop) < action.indexOf(windowsAccess) && action.indexOf(windowsAccess) < action.indexOf(windowsPrepare),
+		"the interactive Windows user must prove access to mounted paths before dependency preparation");
+});
+
+test("Namespace cache provenance records only successful workloads and retains failure receipts", () => {
+	for (const [source, jobName, family] of [[workflow, "build", "build"], [windowDiagnosticWorkflow, "test", "vm"]]) {
+		const body = job(source, jobName);
+		const record = namedStep(body, "Record successful Namespace cache population");
+		const condition = record.match(/^        if: (.+)$/m)[1];
+		assert.match(record, new RegExp(`ELECTROBUN_CACHE_JOB: ${family}`));
+		assert.match(record, /run: node package\/scripts\/namespace-build-cache\.mjs record/);
+		assert.doesNotMatch(record, /shell:.*ci-desktop-shell/, "record in the runner context that owns the mounted cache");
+		for (const platform of ["linux", "darwin", "win32"]) {
+			for (const enabled of ["", "1"]) {
+				for (const succeeded of [true, false]) {
+					assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, {
+						matrix: { platform }, runner: { os: { linux: "Linux", darwin: "macOS", win32: "Windows" }[platform] },
+						env: { ELECTROBUN_NAMESPACE_BUILD_CACHE: enabled }, success: () => succeeded,
+					}), succeeded && (platform === "linux" || enabled === "1"), `${family}: failed or unconfigured desktop jobs must not bless a cache`);
+				}
+			}
+		}
+		const recordPosition = body.indexOf("name: Record successful Namespace cache population");
+		assert.equal((body.slice(recordPosition).match(/^        run:/gm) ?? []).length, 1,
+			"cache success must be recorded after all workload commands");
+		const evidence = namedStep(body, jobName === "build" ? "Upload Namespace cache evidence" : "Upload test diagnostics");
+		assert.match(evidence, /if: always\(\)/, "failure diagnostics must still upload");
+		if (jobName === "build") {
+			const evidenceCondition = evidence.match(/^        if: (.+)$/m)[1];
+			for (const row of releaseBuildTargets) {
+				for (const environment of ["github-hosted", "self-hosted"]) {
+					assert.equal(evaluateWorkflowExpression(`\${{ ${evidenceCondition} }}`, {
+						matrix: row, runner: { environment }, always: () => true, success: () => false,
+					}), row.platform === "linux" || (environment === "self-hosted" && ["macos-26", "windows-2022"].includes(row.os)),
+					"every Namespace cache target must retain receipts even when preparation or its workload fails");
+				}
+			}
+		}
+		assert.match(evidence, /\$\{\{ runner\.temp \}\}\/electrobun-namespace-cache\/$/m,
+			"retain the complete receipt directory, including Windows access and toolchain proof");
+	}
+	assert.match(namedStep(job(workflow, "build"), "Upload Namespace cache evidence"),
+		/name: namespace-cache-\$\{\{ matrix\.platform_name \}\}-\$\{\{ matrix\.arch \}\}-build/);
 });
 
 test("Namespace volumes avoid duplicate archive caching and survive release cleanup", () => {
 	const build = job(workflow, "build");
 	for (const name of ["Cache CEF vendor directory", "Cache core build dependencies", "Cache process_helper binary"]) {
-		assert.match(namedStep(build, name), /if: matrix\.platform != 'linux'/);
+		const condition = namedStep(build, name).match(/^        if: (.+)$/m)[1];
+		for (const row of releaseBuildTargets) {
+			const enabled = ["macos-26", "windows-2022"].includes(row.os) ? "1" : "";
+			assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, {
+				matrix: row, env: { ELECTROBUN_NAMESPACE_BUILD_CACHE: enabled },
+			}), row.platform !== "linux" && enabled !== "1", `${name}: Namespace must not restore overlapping archive caches`);
+		}
 	}
 	const cleanup = namedStep(build, "Clean up after artifact upload");
-	assert.match(cleanup, /if \[\[ "\$RUNNER_OS" != Linux \]\]; then\s+rm -rf package\/vendors\/cef\s+fi/);
+	assert.match(cleanup, /if \[\[ "\$RUNNER_OS" != Linux && "\$\{ELECTROBUN_NAMESPACE_BUILD_CACHE:-0\}" != 1 \]\]; then\s+rm -rf package\/vendors\/cef\s+fi/);
+	assert.doesNotMatch(cleanup, /rm[^\n]*(?:package\/vendors(?:\s|$)|\.zig-cache|\.cache\/zig)/,
+		"cleanup must preserve cache roots and compiler-managed outputs");
 });
 
 test("Intel image changes invalidate only its compiled CEF and process helper caches", () => {
