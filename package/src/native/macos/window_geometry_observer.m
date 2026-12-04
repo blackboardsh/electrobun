@@ -5,6 +5,8 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
+#include <execinfo.h>
+#include <stdlib.h>
 
 @protocol EBGeometryNativeView <NSObject>
 - (NSView *)nsView;
@@ -51,6 +53,9 @@ static NSDictionary *EBWindowState(NSWindow *window) {
 @property(nonatomic, assign) NSUInteger backingChanges;
 @property(nonatomic, assign) NSUInteger resizes;
 @property(nonatomic, assign) NSUInteger sequence;
+@property(nonatomic, assign) BOOL captureFocusStacks;
+@property(nonatomic, assign) NSUInteger focusStacksCaptured;
+@property(nonatomic, assign) NSUInteger focusStacksSkipped;
 - (instancetype)initWithWindow:(NSWindow *)window;
 - (void)record:(NSString *)kind;
 - (void)detach;
@@ -63,6 +68,7 @@ static NSDictionary *EBWindowState(NSWindow *window) {
   self.window = window;
   self.tokens = [NSMutableArray array];
   self.events = [NSMutableArray array];
+  self.captureFocusStacks = [NSProcessInfo.processInfo.environment[@"ELECTROBUN_WINDOW_FOCUS_STACKS"] isEqualToString:@"1"];
   __weak EBGeometryObserver *weakSelf = self;
   NSArray<NSNotificationName> *names = @[
     NSWindowDidChangeScreenNotification,
@@ -110,6 +116,24 @@ static NSDictionary *EBWindowState(NSWindow *window) {
   event[@"sequence"] = @(++self.sequence);
   event[@"timestamp"] = @(NSDate.date.timeIntervalSince1970);
   event[@"uptime"] = @(NSProcessInfo.processInfo.systemUptime);
+  if (self.captureFocusStacks &&
+      ([kind isEqualToString:@"become-key"] || [kind isEqualToString:@"resign-key"])) {
+    if (self.focusStacksCaptured < 16) {
+      // Symbol lookup can perturb a millisecond-scale focus race. Capture raw
+      // addresses here and symbolize once, when a later snapshot is exported.
+      void *frames[32];
+      int frameCount = backtrace(frames, 32);
+      event[@"_focusStackAddresses"] = [NSData dataWithBytes:frames length:(NSUInteger)frameCount * sizeof(void *)];
+      event[@"stackMayBeTruncated"] = @(frameCount == 32);
+      NSEvent *current = NSApp.currentEvent;
+      event[@"currentEvent"] = @{ @"present": @(current != nil),
+        @"type": @(current.type), @"windowNumber": @(current.windowNumber),
+        @"timestamp": @(current.timestamp), @"pressedMouseButtons": @(NSEvent.pressedMouseButtons) };
+      ++self.focusStacksCaptured;
+    } else {
+      ++self.focusStacksSkipped;
+    }
+  }
   [self.events addObject:event];
   if (self.events.count > 256) [self.events removeObjectAtIndex:0];
 }
@@ -132,6 +156,39 @@ static EBGeometryObserver *EBObserverForWindow(NSWindow *window) {
     objc_setAssociatedObject(window, &EBGeometryObserverKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   }
   return observer;
+}
+
+static void EBAddFocusStackDiagnostics(NSMutableDictionary *state, EBGeometryObserver *observer) {
+  if (!observer.captureFocusStacks) return;
+  state[@"focusStackDiagnostics"] = @{
+    @"stackLimit": @16, @"frameLimit": @32,
+    @"captured": @(observer.focusStacksCaptured),
+    @"skipped": @(observer.focusStacksSkipped)
+  };
+}
+
+static NSArray<NSDictionary *> *EBEventsForSnapshot(EBGeometryObserver *observer) {
+  if (observer.captureFocusStacks) {
+    for (NSMutableDictionary *event in observer.events) {
+      NSData *addresses = event[@"_focusStackAddresses"];
+      if (!addresses) continue;
+      NSUInteger count = addresses.length / sizeof(void *);
+      void *frames[32];
+      [addresses getBytes:frames length:addresses.length];
+      char **symbols = count ? backtrace_symbols(frames, (int)count) : NULL;
+      NSMutableArray *names = [NSMutableArray array];
+      NSMutableArray *raw = [NSMutableArray array];
+      for (NSUInteger index = 0; index < count; ++index) {
+        [raw addObject:[NSString stringWithFormat:@"%p", frames[index]]];
+        if (symbols) [names addObject:[NSString stringWithUTF8String:symbols[index]] ?: @"<unavailable>"];
+      }
+      free(symbols);
+      event[@"callStackReturnAddresses"] = raw;
+      event[@"callStackSymbols"] = names;
+      [event removeObjectForKey:@"_focusStackAddresses"];
+    }
+  }
+  return [observer.events copy];
 }
 
 static const char *EBGeometrySnapshot(void *windowPointer, void *abstractViewPointer, void *peerPointer) {
@@ -157,10 +214,11 @@ static const char *EBGeometrySnapshot(void *windowPointer, void *abstractViewPoi
           @"backing": @(observer.backingChanges),
           @"resize": @(observer.resizes)
         };
-        result[@"events"] = [observer.events copy];
+        result[@"events"] = EBEventsForSnapshot(observer);
         result[@"eventCount"] = @(observer.sequence);
         result[@"eventLimit"] = @256;
         result[@"droppedEvents"] = @(observer.sequence - observer.events.count);
+        EBAddFocusStackDiagnostics(result, observer);
         // Capture both windows in the same existing main-queue snapshot. A
         // second synchronous FFI probe could itself alter activation ordering.
         NSWindow *peer = (__bridge NSWindow *)peerPointer;
@@ -169,10 +227,11 @@ static const char *EBGeometrySnapshot(void *windowPointer, void *abstractViewPoi
           NSMutableDictionary *peerState = [EBWindowState(peer) mutableCopy];
           peerState[@"timestamp"] = @(NSDate.date.timeIntervalSince1970);
           peerState[@"uptime"] = @(NSProcessInfo.processInfo.systemUptime);
-          peerState[@"events"] = [peerObserver.events copy];
+          peerState[@"events"] = EBEventsForSnapshot(peerObserver);
           peerState[@"eventCount"] = @(peerObserver.sequence);
           peerState[@"eventLimit"] = @256;
           peerState[@"droppedEvents"] = @(peerObserver.sequence - peerObserver.events.count);
+          EBAddFocusStackDiagnostics(peerState, peerObserver);
           result[@"peer"] = peerState;
         }
         result[@"viewPresent"] = @(nativeView != nil);
