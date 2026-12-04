@@ -132,14 +132,51 @@ Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e','setInterval(() => {}
 });
 
 test("inherited pipe handles cannot extend output draining indefinitely", { skip }, () => {
-  runPowerShell(functions + String.raw`
-$childMarker = Join-Path $env:TEST_CACHE_DIR 'child.pid'
+  const proof = JSON.parse(runPowerShell(functions + String.raw`
+$childMarker = Join-Path $env:TEST_CACHE_DIR 'child.json'
 $env:TEST_CHILD_MARKER = $childMarker
-try {
-  $program = 'const c=require("node:child_process").spawn(process.execPath,["-e","setTimeout(()=>{},15000)"],{stdio:"inherit"});require("node:fs").writeFileSync(process.env.TEST_CHILD_MARKER,String(c.pid));c.unref();process.exit(0)'
-  Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e',$program) 5 } 'drain deadline'
-} finally {
-  if (Test-Path -LiteralPath $childMarker) { Stop-Process -Id ([int][IO.File]::ReadAllText($childMarker)) -ErrorAction SilentlyContinue }
+$env:TEST_CHILD_PWSH = (Get-Process -Id $PID).Path
+$child = $null
+function Get-OwnedFixtureChild {
+  $owned = [IO.File]::ReadAllText($childMarker) | ConvertFrom-Json
+  $candidate = Get-Process -Id ([int]$owned.pid) -ErrorAction Stop
+  if ([string]$candidate.StartTime.ToUniversalTime().Ticks -cne $owned.started) {
+    $candidate.Dispose()
+    throw 'Fixture PID was reused; refusing to stop another process.'
+  }
+  return $candidate
 }
-`);
+try {
+  # libuv kills non-detached Windows children when their parent exits. Detach
+  # there so the fixture really retains inherited pipes after the parent exits.
+  $program = @'
+const {spawn,execFileSync}=require("node:child_process");
+const c=spawn(process.execPath,["-e","setTimeout(()=>{},15000)"],{stdio:"inherit",detached:process.platform==="win32"});
+try {
+  const query="[Diagnostics.Process]::GetProcessById("+c.pid+").StartTime.ToUniversalTime().Ticks";
+  const started=execFileSync(process.env.TEST_CHILD_PWSH,["-NoLogo","-NoProfile","-NonInteractive","-Command",query],{encoding:"utf8",timeout:3000}).trim();
+  require("node:fs").writeFileSync(process.env.TEST_CHILD_MARKER,JSON.stringify({pid:c.pid,started}));
+  c.unref();process.exit(0);
+} catch(error) { c.kill();throw error; }
+'@
+  Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e',$program) 5 } 'drain deadline'
+  $child = Get-OwnedFixtureChild
+  Assert-CacheCondition (-not $child.HasExited) 'Fixture child must survive its parent and the drain deadline.'
+} finally {
+  if (-not $child -and (Test-Path -LiteralPath $childMarker)) {
+    $child = Get-OwnedFixtureChild
+  }
+  if ($child) {
+    if (-not $child.HasExited) { Stop-Process -InputObject $child -Force -ErrorAction Stop }
+    Assert-CacheCondition ($child.WaitForExit(5000)) 'Fixture child cleanup exceeded its deadline.'
+    $child.Dispose()
+  }
+}
+[ordered]@{ windows=$IsWindows; drainDeadlineObserved=$true; retainedChildVerified=$true; cleanupVerified=$true } | ConvertTo-Json -Compress
+`));
+  assert.equal(proof.windows, process.platform === "win32");
+  assert.equal(proof.drainDeadlineObserved, true);
+  assert.equal(proof.retainedChildVerified, true);
+  assert.equal(proof.cleanupVerified, true);
+  console.log(`Inherited-pipe fixture proof: ${JSON.stringify(proof)}`);
 });
