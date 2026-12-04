@@ -13,8 +13,8 @@ permissions:
   contents: read
 
 env:
-  # Exact cache candidate commit including bounded compiler identity diagnostics.
-  ELECTROBUN_CACHE_PROBE_SOURCE_SHA: '4d4ec323a8fb07eb847414d63023b02b8a923f52'
+  # Exact cache candidate commit validating the MSVC linker help status.
+  ELECTROBUN_CACHE_PROBE_SOURCE_SHA: '1bffcaf1839ceff5d8eeedc083de59a930f924ae'
 
 jobs:
   cache-validation:
