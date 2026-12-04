@@ -14,7 +14,7 @@ permissions:
 jobs:
   action-lifetime:
     runs-on: namespace-profile-macos-arm
-    timeout-minutes: 35
+    timeout-minutes: 40
     env:
       ELECTROBUN_BUILD_ARCH: arm64
       ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
@@ -25,8 +25,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # Exact bounded focus-stack diagnostic source; product behavior is unchanged.
-          ref: 'ca3ace8383cc32b5d4d1fd046eb30bc4b2d8b78d'
+          # Exact guarded restoreWindow fix with the same bounded input diagnostics.
+          ref: '796413a72ebaa79400c2560b86bbaefd560040f8'
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/namespace-macos-keep-awake
@@ -154,6 +154,74 @@ jobs:
           done
           printf '{"completed":20,"failed":%d}\n' "$failures" > "$diagnostics/packaged-input-batch.json"
           [[ "$failures" -eq 0 ]]
+      - name: Build the strict Zig system minimize and restore fixture
+        id: zig-build
+        if: ${{ always() && !cancelled() && steps.package-build.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: kitchen
+        shell: bash
+        env:
+          HUTCH_ELECTROBUN_TARGET_ARCH: arm64
+          HUTCH_NO_UPDATE_CHECK: '1'
+        run: |
+          set -euo pipefail
+          unset AUTO_RUN AUTO_RUN_TEST_NAME AUTO_RUN_CATEGORY AUTO_RUN_WGPU ELECTROBUN_KITCHEN_COVERAGE
+          diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
+          hutch run install 2>&1 | tee "$diagnostics/zig-kitchen-install.log"
+          hutch electrobun prepare 2>&1 | tee "$diagnostics/zig-kitchen-prepare.log"
+          hutch scripts/kitchen-matrix.ts --build-only --with=zig:system --jobs=1 2>&1 | tee "$diagnostics/zig-kitchen-build.log"
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { basename, dirname, join, resolve } from 'node:path';
+          import { verifyArchitectureDevkit, verifyNativeBinaries } from '../package/scripts/verify-architecture-devkit.mjs';
+          import { findNativeSdkEntry, verifyNativeSdkReleaseCore } from '../package/scripts/test-native-sdk-architecture.mjs';
+          const devkit = process.env.HUTCH_ELECTROBUN_DEVKIT_ROOT;
+          const verified = verifyArchitectureDevkit(devkit, { platform: 'darwin', arch: 'arm64' });
+          const entry = findNativeSdkEntry(resolve('build/matrix/zig-native'), { platform: 'darwin', arch: 'arm64', coreLibrary: verified.manifest.layout.runtime.coreLibrary });
+          const binaries = verifyNativeBinaries(dirname(entry), { platform: 'darwin', arch: 'arm64', requiredPaths: ['main'] });
+          const core = verifyNativeSdkReleaseCore(entry, devkit, verified.manifest);
+          const wrapperSource = join(devkit, verified.manifest.layout.runtime.nativeWrapper);
+          const wrapperBundled = join(dirname(entry), basename(wrapperSource));
+          const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+          const wrapperSha256 = hash(wrapperSource);
+          assert.equal(hash(wrapperBundled), wrapperSha256, 'Zig fixture must bundle the freshly fixed native wrapper');
+          writeFileSync(join(process.env.RUNNER_TEMP, 'electrobun-macos-keep-awake', 'zig-fixture-provenance.json'), JSON.stringify({ entry, binaries, core, wrapper: { source: wrapperSource, bundled: wrapperBundled, sha256: wrapperSha256 } }, null, 2) + '\n');
+          NODE
+      - name: Run the strict true minimized state and restore test
+        if: ${{ always() && !cancelled() && steps.zig-build.outcome == 'success' }}
+        timeout-minutes: 2
+        working-directory: kitchen
+        shell: bash
+        env:
+          HUTCH_ELECTROBUN_TARGET_ARCH: arm64
+          HUTCH_NO_UPDATE_CHECK: '1'
+        run: |
+          set -euo pipefail
+          unset AUTO_RUN AUTO_RUN_TEST_NAME AUTO_RUN_CATEGORY AUTO_RUN_WGPU ELECTROBUN_KITCHEN_COVERAGE
+          diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
+          export AUTO_RUN_TEST_NAME='Window minimize/unminimize (Zig)'
+          set +e
+          hutch scripts/kitchen-matrix.ts --launch-only --with=zig:system --timeout=60 2>&1 | tee "$diagnostics/zig-minimize-restore.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf '{"fixtureExitStatus":%d,"logExitStatus":%d}\n' "${statuses[0]}" "${statuses[1]}" > "$diagnostics/zig-minimize-restore-status.json"
+          [[ "${statuses[0]}" -eq 0 && "${statuses[1]}" -eq 0 ]]
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const diagnostics = join(process.env.RUNNER_TEMP, 'electrobun-macos-keep-awake');
+          const text = readFileSync(join(diagnostics, 'zig-minimize-restore.log'), 'utf8').replace(/\x1b\[[0-9;]*m/g, '');
+          const markers = text.split(/\r?\n/).filter(line => line.includes('[kitchen zig]'))
+            .map(line => line.slice(line.indexOf('[kitchen zig]')).trim())
+            .filter(line => /^\[kitchen zig\] (?:auto-running test:|running test:|completed test:|auto-run complete;)/.test(line));
+          const name = 'Window minimize/unminimize (Zig)';
+          assert.deepEqual(markers, [`[kitchen zig] auto-running test: ${name}`, `[kitchen zig] running test: ${name}`,
+            `[kitchen zig] completed test: ${name} -> passed`, '[kitchen zig] auto-run complete; exiting with code 0']);
+          writeFileSync(join(diagnostics, 'zig-minimize-restore-proof.json'), JSON.stringify({ test: name, passed: true, markers }, null, 2) + '\n');
+          NODE
       - name: Compare rebuilt and packaged runtime hashes with beta15
         if: always()
         timeout-minutes: 2
@@ -186,6 +254,12 @@ jobs:
             } catch (error) { repetitions.push({ repetition, error: error.message }); }
           }
           writeFileSync(join(diagnostics, 'beta15-runtime-comparison.json'), JSON.stringify({
+            comparisonNote: 'Historical beta15 context: the native wrapper must change for the restoreWindow fix. Core hashes already vary across unchanged fresh diagnostic builds; these comparisons are observations, not parity assertions.',
+            expectedChangedFields: ['nativeWrapperSha256'],
+            priorDiagnosticCoreSha256: {
+              '47331759642': '49ac7a32257168c91fd2c14e860fa7e75cf1b77f99186210f2e645eaade543f6',
+              '47334964431': 'a63f69e8f126003ff0d504799ed718c46a79e00d1aae46dce87183cda3b78b85',
+            },
             beta15SourceSha: '6cc6d4845f3ffae305cd8cca6aa1f10382bdc28e', beta15RunId: 47325360221,
             rebuiltDevkit: compare(actual), errors, repetitions,
           }, null, 2) + '\n');
