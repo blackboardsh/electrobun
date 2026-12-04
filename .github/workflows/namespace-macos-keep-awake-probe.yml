@@ -14,18 +14,19 @@ permissions:
 jobs:
   action-lifetime:
     runs-on: namespace-profile-macos-arm
-    timeout-minutes: 30
+    timeout-minutes: 35
     env:
       ELECTROBUN_BUILD_ARCH: arm64
       ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
       ELECTROBUN_REQUIRE_OS_INPUT: '1'
+      ELECTROBUN_WINDOW_FOCUS_STACKS: '1'
       HUTCH_RUNTIME: bun
       HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
     steps:
       - uses: actions/checkout@v6
         with:
-          # Exact diagnostics-only source; product build inputs match beta15.
-          ref: '2bb1f47247e328972ffd04cee208de2e3d5f963b'
+          # Exact bounded focus-stack diagnostic source; product behavior is unchanged.
+          ref: 'ca3ace8383cc32b5d4d1fd046eb30bc4b2d8b78d'
           submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/namespace-macos-keep-awake
@@ -122,8 +123,8 @@ jobs:
         run: |
           set -euo pipefail
           hutch build.ts 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-keep-awake/package-build.log"
-      - name: Run five independent packaged Bun OS-input fixtures
-        timeout-minutes: 10
+      - name: Run twenty independent packaged Bun OS-input fixtures
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
@@ -132,10 +133,10 @@ jobs:
           printf 'repetition\tfixture_exit\tlog_exit\treport_passed\n' > "$diagnostics/packaged-input-status.tsv"
           # Fixed diagnostic sample count. Every invocation builds a fresh app
           # against this devkit; a later pass cannot erase an earlier failure.
-          for repetition in {1..5}; do
+          for repetition in {1..20}; do
             log="$diagnostics/packaged-input-$repetition.log"
             export ELECTROBUN_WINDOW_INPUT_REPORT="$diagnostics/packaged-input-$repetition.json"
-            echo "Starting packaged Bun OS-input invocation $repetition of 5"
+            echo "Starting packaged Bun OS-input invocation $repetition of 20"
             set +e
             node package/scripts/test-macos-window-input-os.mjs --runtime=bun 2>&1 | tee "$log"
             statuses=("${PIPESTATUS[@]}")
@@ -151,7 +152,7 @@ jobs:
               failures=$((failures + 1))
             fi
           done
-          printf '{"completed":5,"failed":%d}\n' "$failures" > "$diagnostics/packaged-input-batch.json"
+          printf '{"completed":20,"failed":%d}\n' "$failures" > "$diagnostics/packaged-input-batch.json"
           [[ "$failures" -eq 0 ]]
       - name: Compare rebuilt and packaged runtime hashes with beta15
         if: always()
@@ -178,7 +179,7 @@ jobs:
             catch (error) { errors.push({ name, error: error.message }); }
           }
           const repetitions = [];
-          for (let repetition = 1; repetition <= 5; repetition++) {
+          for (let repetition = 1; repetition <= 20; repetition++) {
             try {
               const report = JSON.parse(readFileSync(join(diagnostics, `packaged-input-${repetition}.json`), 'utf8'));
               repetitions.push({ repetition, passed: report.passed, comparison: compare(report) });
