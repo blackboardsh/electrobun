@@ -90,6 +90,75 @@ static bool samePixelFrame(NSRect left, NSRect right) {
     std::abs(left.size.height - right.size.height) <= 1.0;
 }
 
+static NSDictionary *frameDiagnostic(NSRect frame) {
+  return @{ @"x": @(frame.origin.x), @"y": @(frame.origin.y),
+    @"width": @(frame.size.width), @"height": @(frame.size.height) };
+}
+
+static NSDictionary *windowDiagnostic(NSWindow *window, NSString *phase, double started) {
+  NSScreen *screen = window.screen;
+  return @{ @"phase": phase,
+    @"elapsedMs": @((NSProcessInfo.processInfo.systemUptime - started) * 1000),
+    @"frame": frameDiagnostic(window.frame),
+    @"screenPresent": @(screen != nil),
+    @"screenNumber": screen.deviceDescription[@"NSScreenNumber"] ?: NSNull.null,
+    @"displayFrame": frameDiagnostic(screen ? screen.frame : NSZeroRect),
+    @"workArea": frameDiagnostic(screen ? screen.visibleFrame : NSZeroRect),
+    @"displayScale": @(screen.backingScaleFactor),
+    @"windowScale": @(window.backingScaleFactor),
+    @"key": @(window.keyWindow), @"main": @(window.mainWindow),
+    @"active": @(NSApp.active), @"visible": @(window.visible),
+    @"zoomed": @(window.zoomed), @"miniaturized": @(window.miniaturized),
+    @"inLiveResize": @(window.inLiveResize) };
+}
+
+// Buffer observations without doing I/O during native tiling transitions. This
+// observes the existing one-Fill/one-restore sequence; it does not drive it.
+class WindowGeometryDiagnostics {
+  NSWindow *__strong window;
+  NSMutableArray *__strong stages;
+  NSMutableArray *__strong events;
+  NSMutableArray *__strong observers;
+  double started;
+  NSUInteger eventCount = 0;
+  static constexpr NSUInteger eventLimit = 64;
+
+public:
+  explicit WindowGeometryDiagnostics(NSWindow *observed)
+    : window(observed), stages([NSMutableArray array]), events([NSMutableArray array]),
+      observers([NSMutableArray array]), started(NSProcessInfo.processInfo.systemUptime) {
+    for (NSString *name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification,
+      NSWindowDidChangeScreenNotification, NSWindowDidChangeBackingPropertiesNotification,
+      NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification]) {
+      id observer = [NSNotificationCenter.defaultCenter addObserverForName:name object:window
+        queue:nil usingBlock:^(NSNotification *notification) {
+          ++eventCount;
+          if (events.count < eventLimit)
+            [events addObject:windowDiagnostic(window, notification.name, started)];
+        }];
+      [observers addObject:observer];
+    }
+  }
+
+  ~WindowGeometryDiagnostics() {
+    for (id observer in observers)
+      [NSNotificationCenter.defaultCenter removeObserver:observer];
+  }
+
+  void record(NSString *phase) {
+    [stages addObject:windowDiagnostic(window, phase, started)];
+  }
+
+  void report() {
+    NSDictionary *report = @{ @"stages": stages, @"events": events,
+      @"eventCount": @(eventCount), @"eventLimit": @(eventLimit),
+      @"droppedEvents": @(eventCount - events.count) };
+    NSData *data = [NSJSONSerialization dataWithJSONObject:report options:0 error:nil];
+    NSString *json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    std::fprintf(stderr, "OBSERVE: native Fill/restore %s\n", json.UTF8String ?: "diagnostic serialization failed");
+  }
+};
+
 static NSEvent *mouse(NSWindow *window, NSEventType type, NSInteger clicks = 1,
                      NSPoint point = NSMakePoint(50, 50),
                      NSEventModifierFlags flags = 0, double age = 0) {
@@ -243,11 +312,14 @@ static void checkNativeFillRestore() {
     CHECK(waitUntil([&] { return window.keyWindow && NSApp.active; }), "Fill fixture must become key and active");
     CHECK(waitForStableFrame(window), "new window must finish registering its native geometry");
     NSRect before = window.frame;
+    WindowGeometryDiagnostics diagnostic(window);
+    diagnostic.record(@"before-fill");
     electrobun::performTitlebarDoubleClick(window, @"Fill");
     CHECK(waitUntil([&] { return window.frame.size.width > before.size.width + 50; }),
       "native Fill must enlarge the window independently of Zoom");
     CHECK(waitForStableFrame(window), "native Fill animation must settle");
     NSRect filled = window.frame;
+    diagnostic.record(@"fill-settled");
     NSRect work = window.screen.visibleFrame;
     CHECK(NSContainsRect(NSInsetRect(work, -2, -2), filled),
       "native Fill must respect the display work area");
@@ -255,11 +327,14 @@ static void checkNativeFillRestore() {
     // Previous Size command must still restore the pre-Fill geometry.
     SEL restore = NSSelectorFromString(@"_zoomUntile:");
     CHECK([window respondsToSelector:restore], "native tiling restoration must be available");
+    diagnostic.record(@"restore-dispatch");
     if ([window respondsToSelector:restore])
       reinterpret_cast<void (*)(id, SEL, id)>([window methodForSelector:restore])(
         window, restore, nil);
     CHECK(waitUntil([&] { return samePixelFrame(window.frame, before); }),
       "native Return to Previous Size must restore the original window frame");
+    diagnostic.record(@"final");
+    diagnostic.report();
   } else {
     std::printf("SKIP: native Fill action is unavailable on this macOS version\n");
   }
