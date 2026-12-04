@@ -13,8 +13,8 @@ permissions:
   contents: read
 
 env:
-  # Exact cache candidate commit containing the native Windows fixture fix.
-  ELECTROBUN_CACHE_PROBE_SOURCE_SHA: 'e839f7842d9b858b2c838bb6685e992a4dcd0dd9'
+  # Exact cache candidate commit including bounded compiler identity diagnostics.
+  ELECTROBUN_CACHE_PROBE_SOURCE_SHA: '4d4ec323a8fb07eb847414d63023b02b8a923f52'
 
 jobs:
   cache-validation:
