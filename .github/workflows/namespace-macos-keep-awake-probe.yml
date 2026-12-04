@@ -1,4 +1,4 @@
-name: Namespace macOS keep-awake action lifetime
+name: Namespace macOS native input diagnostic batch
 
 on:
   push:
@@ -14,10 +14,12 @@ permissions:
 jobs:
   action-lifetime:
     runs-on: namespace-profile-macos-arm
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
+          # Exact native input diagnostic source; every invocation compiles it fresh.
+          ref: 'd7ed5a8777899a607ba751d044372782040a7628'
           persist-credentials: false
       - uses: ./.github/actions/namespace-macos-keep-awake
       - name: Verify assertions survive the action step
@@ -68,22 +70,59 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Run unchanged native window-input fixture
-        timeout-minutes: 4
+      - name: Record bounded native host and display information
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { spawnSync } from 'node:child_process';
+          import { writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('Expected native macOS ARM64');
+          const commands = [
+            ['git', ['rev-parse', 'HEAD']],
+            ['/usr/bin/sw_vers', []],
+            ['/usr/bin/xcodebuild', ['-version']],
+            ['/usr/bin/xcrun', ['--sdk', 'macosx', '--show-sdk-version']],
+            ['/usr/sbin/system_profiler', ['SPDisplaysDataType', '-detailLevel', 'mini']],
+          ].map(([binary, args]) => {
+            const result = spawnSync(binary, args, { encoding: 'utf8', timeout: 20000, maxBuffer: 1024 * 1024 });
+            return { binary, args, status: result.status, signal: result.signal, error: result.error?.message,
+              stdout: result.stdout || '', stderr: result.stderr || '' };
+          });
+          writeFileSync(join(process.env.RUNNER_TEMP, 'electrobun-macos-keep-awake', 'host.json'),
+            JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch, commands }, null, 2) + '\n');
+          NODE
+      - name: Run ten independent fresh native window-input fixtures
+        timeout-minutes: 12
         shell: bash
         run: |
           set -euo pipefail
           diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
-          node package/scripts/test-macos-window-input.mjs 2>&1 | tee "$diagnostics/window-input.log"
-          awk '/^PASS: original drag events, titlebar preferences, Fill\/restore, and first WebKit click$/ { found = 1 } END { exit !found }' "$diagnostics/window-input.log"
-      - name: Run unchanged native shortcut-delivery fixture
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          set -euo pipefail
-          diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
-          bash package/scripts/test-macos-shortcut-delivery.sh 2>&1 | tee "$diagnostics/shortcut-delivery.log"
-          awk '/^PASS: AX-untrusted background app received OS global hot-key delivery$/ { found = 1 } END { exit !found }' "$diagnostics/shortcut-delivery.log"
+          failures=0
+          printf 'repetition\tfixture_exit\tlog_exit\tpass_marker\n' > "$diagnostics/window-input-status.tsv"
+          # Fixed diagnostic sample count: keep every failure and run every
+          # invocation from scratch; a later pass cannot erase an earlier fail.
+          for repetition in {1..10}; do
+            log="$diagnostics/window-input-$repetition.log"
+            echo "Starting fresh native window-input invocation $repetition of 10"
+            set +e
+            node package/scripts/test-macos-window-input.mjs 2>&1 | tee "$log"
+            statuses=("${PIPESTATUS[@]}")
+            set -e
+            marker=false
+            if awk '/^PASS: original drag events, titlebar preferences, Fill\/restore, and first WebKit click$/ { found = 1 } END { exit !found }' "$log"; then
+              marker=true
+            fi
+            printf '%d\t%d\t%d\t%s\n' "$repetition" "${statuses[0]}" "${statuses[1]}" "$marker" >> "$diagnostics/window-input-status.tsv"
+            printf '{"repetition":%d,"fixtureExitStatus":%d,"logExitStatus":%d,"passMarker":%s}\n' \
+              "$repetition" "${statuses[0]}" "${statuses[1]}" "$marker" > "$diagnostics/window-input-$repetition.json"
+            if [[ "${statuses[0]}" -ne 0 || "${statuses[1]}" -ne 0 || "$marker" != true ]]; then
+              failures=$((failures + 1))
+            fi
+          done
+          printf '{"completed":10,"failed":%d}\n' "$failures" > "$diagnostics/window-input-batch.json"
+          [[ "$failures" -eq 0 ]]
       - name: Retain keep-awake lifetime and input evidence
         if: always()
         uses: actions/upload-artifact@v6
