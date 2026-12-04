@@ -12,6 +12,13 @@ function Assert-CacheCondition([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
 
+function Resolve-CacheApplication([string]$Name) {
+    # Application discovery can return every PATH match. Preserve PATH order
+    # and pass one executable path, including any spaces, to ProcessStartInfo.
+    $command = Get-Command -Name $Name -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    return $command.Source
+}
+
 function Invoke-CacheProcess([string]$Executable, [string[]]$Arguments, [int]$TimeoutSeconds = 30) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Executable
@@ -131,7 +138,7 @@ Assert-CacheCondition ([Runtime.InteropServices.RuntimeInformation]::ProcessArch
     [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'X64') 'Windows cache setup requires native x64 execution.'
 $callerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ($Mode -ne 'probe') { Assert-CacheCondition ($callerSid -eq 'S-1-5-18') 'Windows cache setup must run as the Namespace SYSTEM worker.' }
-$node = (Get-Command node -CommandType Application -ErrorAction Stop).Source
+$node = Resolve-CacheApplication 'node'
 $diagnostics = Join-Path $env:RUNNER_TEMP 'electrobun-namespace-cache'
 $expectedState = [IO.Path]::GetFullPath((Join-Path $diagnostics 'windows-state.json'))
 if (-not ('NamespaceDesktopNative' -as [type])) { Add-Type -Path (Join-Path $repository 'scripts/namespace-windows/native.cs') }

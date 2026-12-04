@@ -33,7 +33,7 @@ Set-StrictMode -Version Latest
 $tokens=$null; $errors=$null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TEST_CACHE_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$allowed = @('Assert-CacheCondition','Invoke-CacheProcess','Assert-SamePaths','Assert-SameMounts','New-ProbeFile','Test-OwnFileOperations')
+$allowed = @('Assert-CacheCondition','Resolve-CacheApplication','Invoke-CacheProcess','Assert-SamePaths','Assert-SameMounts','New-ProbeFile','Test-OwnFileOperations')
 foreach ($definition in $ast.FindAll({ param($item) $item -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
   if ($allowed -contains $definition.Name) { Invoke-Expression $definition.Extent.Text }
 }
@@ -78,6 +78,30 @@ $file = Join-Path $env:TEST_CACHE_DIR 'existing'
 New-ProbeFile $file 'original'
 Assert-Refuses { New-ProbeFile $file 'replacement' } 'exist'
 Assert-CacheCondition ([IO.File]::ReadAllText($file) -ceq 'original') 'Existing data changed.'
+`);
+});
+
+test("application discovery selects one executable in PATH order, preserves spaces and rejects missing commands", { skip }, () => {
+  runPowerShell(functions + String.raw`
+$first = Join-Path $env:TEST_CACHE_DIR 'preferred tools with spaces'
+$second = Join-Path $env:TEST_CACHE_DIR 'fallback tools with spaces'
+[void](New-Item -ItemType Directory -Path $first, $second)
+$name = 'electrobun-cache-command-' + [Guid]::NewGuid().ToString('N')
+$executableName = if ($IsWindows) { $name + '.exe' } else { $name }
+$firstBinary = Join-Path $first $executableName
+$secondBinary = Join-Path $second $executableName
+Copy-Item -LiteralPath $env:TEST_NODE -Destination $firstBinary
+Copy-Item -LiteralPath $env:TEST_NODE -Destination $secondBinary
+$env:PATH = $first + [IO.Path]::PathSeparator + $second
+$matches = @(Get-Command -Name $name -CommandType Application -ErrorAction Stop)
+Assert-CacheCondition ($matches.Count -eq 2) 'Fixture must expose two real application matches.'
+$selected = Resolve-CacheApplication $name
+Assert-CacheCondition ($selected -is [string] -and $selected -ceq $firstBinary) 'Did not select one preferred PATH executable.'
+$output = Invoke-CacheProcess $selected @('-e','process.stdout.write("selected-node")') 5
+Assert-CacheCondition ($output -ceq 'selected-node') 'Selected executable with spaces did not run.'
+$env:PATH = $second + [IO.Path]::PathSeparator + $first
+Assert-CacheCondition ((Resolve-CacheApplication $name) -ceq $secondBinary) 'Selection did not follow the changed PATH order.'
+Assert-Refuses { Resolve-CacheApplication ($name + '-missing') } 'not recognized'
 `);
 });
 
