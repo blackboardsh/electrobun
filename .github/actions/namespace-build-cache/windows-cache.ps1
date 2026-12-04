@@ -103,6 +103,33 @@ function Assert-SamePaths($Actual, $Expected) {
     }
 }
 
+function Assert-SameRuntimePaths($Actual, $Expected, [bool]$Resolved = $true) {
+    Assert-CacheCondition (@($Actual).Count -eq 4 -and @($Expected).Count -eq 4) 'Expected exactly four ordinary Zig runtime directories.'
+    for ($index = 0; $index -lt 4; $index++) {
+        Assert-CacheCondition ($Actual[$index].name -ceq $Expected[$index].name) 'Zig runtime directory names changed.'
+        $keys = @('path', 'parent')
+        if ($Resolved) { $keys += @('target', 'parentTarget') }
+        foreach ($key in $keys) {
+            Assert-CacheCondition ([string]::Equals($Actual[$index].$key, $Expected[$index].$key, [StringComparison]::OrdinalIgnoreCase)) 'Zig runtime directory path or target changed.'
+        }
+    }
+}
+
+function Initialize-RuntimeDirectories($RuntimePaths) {
+    Assert-CacheCondition (@($RuntimePaths).Count -eq 4) 'Expected exactly four ordinary Zig runtime directories.'
+    foreach ($runtime in $RuntimePaths) {
+        foreach ($directory in @($runtime.parent, $runtime.path)) {
+            if (Test-Path -LiteralPath $directory) {
+                $item = Get-Item -LiteralPath $directory -Force
+                Assert-CacheCondition ($item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Zig runtime directory must be an ordinary directory.'
+            } else {
+                New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
+            }
+        }
+        Assert-CacheCondition (@(Get-ChildItem -LiteralPath $runtime.path -Force).Count -eq 0) 'Zig runtime scratch must start empty.'
+    }
+}
+
 function Read-CacheState {
     Assert-CacheCondition (-not [string]::IsNullOrWhiteSpace($StateFile)) 'A Windows cache state file is required.'
     Assert-CacheCondition ([string]::Equals([IO.Path]::GetFullPath($StateFile), $expectedState, [StringComparison]::OrdinalIgnoreCase)) 'Unexpected Windows cache state location.'
@@ -111,12 +138,15 @@ function Read-CacheState {
     $state = [IO.File]::ReadAllText($StateFile, $utf8) | ConvertFrom-Json
     Assert-CacheCondition ($state.schema -eq 1 -and $state.nonce -cmatch '^[a-f0-9]{32}$') 'Invalid Windows cache state schema or nonce.'
     Assert-CacheCondition ($state.runId -ceq $env:GITHUB_RUN_ID -and $state.runAttempt -ceq $env:GITHUB_RUN_ATTEMPT) 'Windows cache state belongs to another job.'
-    Assert-SamePaths $state.paths (Get-CachePaths 'initialize').paths
+    $expected = Get-CachePaths 'initialize'
+    Assert-SamePaths $state.paths $expected.paths
+    Assert-SameRuntimePaths $state.runtimePaths $expected.runtimePaths $false
     return $state
 }
 
 function Assert-SameMounts($Actual, $Expected) {
     Assert-SamePaths $Actual.paths $Expected.paths
+    Assert-SameRuntimePaths $Actual.runtimePaths $Expected.runtimePaths
     Assert-CacheCondition ([string]::Equals($Actual.cacheRoot, $Expected.cacheRoot, [StringComparison]::OrdinalIgnoreCase)) 'Namespace cache root changed.'
     for ($index = 0; $index -lt 6; $index++) {
         Assert-CacheCondition ([string]::Equals($Actual.paths[$index].target, $Expected.paths[$index].target, [StringComparison]::OrdinalIgnoreCase)) 'Namespace cache junction target changed.'
@@ -163,15 +193,21 @@ if ($Mode -eq 'initialize') {
     # The cache action creates the final junction. Only its ordinary parent is
     # created here; do not mount or move Hutch's managed store.
     New-Item -ItemType Directory -Path (Split-Path -Parent $paths.zigGlobal) -Force | Out-Null
+    # Zig's test scratch is cwd/.zig-cache/tmp even with --cache-dir. Compiler
+    # caches live separately; leave runtime fixtures on the ordinary workspace.
+    Initialize-RuntimeDirectories $paths.runtimePaths
+    $runtime = Get-CachePaths 'runtime-resolve'
+    Assert-SameRuntimePaths $runtime.runtimePaths $paths.runtimePaths $false
     $state = [ordered]@{ schema = 1; nonce = [Guid]::NewGuid().ToString('N'); runId = $env:GITHUB_RUN_ID;
         runAttempt = $env:GITHUB_RUN_ATTEMPT; desktopSid = $desktop.sid; desktopSession = $desktop.sessionId;
-        zigGlobal = $paths.zigGlobal; paths = @($paths.paths) }
+        zigGlobal = $paths.zigGlobal; paths = @($paths.paths); runtimePaths = @($runtime.runtimePaths) }
     Write-CacheJson $expectedState $state
     foreach ($entry in @("zig-global=$($paths.zigGlobal)", "state-file=$expectedState", "desktop-sid=$($desktop.sid)")) {
         [IO.File]::AppendAllText($env:GITHUB_OUTPUT, $entry + "`n", $utf8)
     }
     # This is a job default. Explicit per-fixture child environments still win.
     [IO.File]::AppendAllText($env:GITHUB_ENV, "ZIG_GLOBAL_CACHE_DIR=$($paths.zigGlobal)`n", $utf8)
+    [IO.File]::AppendAllText($env:GITHUB_ENV, "ZIG_LOCAL_CACHE_DIR=.zig-cache/compiler`n", $utf8)
     exit 0
 }
 
@@ -193,6 +229,7 @@ if ($Mode -eq 'identity') {
 $state = Read-CacheState
 $mounted = Get-CachePaths 'resolve'
 Assert-SamePaths $mounted.paths $state.paths
+Assert-SameRuntimePaths $mounted.runtimePaths $state.runtimePaths
 foreach ($path in $mounted.paths) {
     $item = Get-Item -LiteralPath $path.path -Force
     Assert-CacheCondition ($item.PSIsContainer -and $item.LinkType -eq 'Junction') 'Windows cache mount is not a directory junction.'
@@ -215,10 +252,16 @@ if ($Mode -eq 'probe') {
         New-ProbeFile (Join-Path $path.path "$stem.desktop-created") "created-by-desktop:$($state.nonce):$($path.name)"
         $checks += @{ name = $path.name; path = $path.path; target = $path.target; passed = $true }
     }
+    $runtimeChecks = @()
+    foreach ($runtime in $mounted.runtimePaths) {
+        Test-OwnFileOperations $runtime.path "$stem.desktop" "desktop-runtime:$($state.nonce):$($runtime.name)"
+        $runtimeChecks += @{ name = $runtime.name; path = $runtime.path; parent = $runtime.parent;
+            target = $runtime.target; parentTarget = $runtime.parentTarget; passed = $true }
+    }
     Assert-SameMounts (Get-CachePaths 'resolve') $mounted
     Write-CacheJson (Join-Path $diagnostics 'windows-desktop-access.json') @{
         schema = 1; status = 'passed'; nonce = $state.nonce; sid = $callerSid;
-        sessionId = $state.desktopSession; paths = $checks
+        sessionId = $state.desktopSession; paths = $checks; runtimePaths = $runtimeChecks
     }
     exit 0
 }
@@ -229,7 +272,8 @@ $state | Add-Member -NotePropertyName mounts -NotePropertyValue $mounted -Force
 Write-CacheJson $expectedState $state
 $receipt = [ordered]@{ schema = 1; status = 'failed'; nonce = $state.nonce; systemSid = $callerSid;
     desktopSid = $state.desktopSid; desktopSession = $state.desktopSession; cacheRoot = $mounted.cacheRoot;
-    paths = @($mounted.paths); bridgeCleanupVerified = $false; sentinelCleanupComplete = $false; cleanupComplete = $false }
+    paths = @($mounted.paths); runtimePaths = @($mounted.runtimePaths); runtimeScratchVerified = $false;
+    bridgeCleanupVerified = $false; sentinelCleanupComplete = $false; cleanupComplete = $false }
 $failure = $null
 $previousState = $env:ELECTROBUN_NAMESPACE_CACHE_STATE
 try {
@@ -245,6 +289,9 @@ try {
         Set-Acl -LiteralPath $path.target -AclObject $acl
         Test-OwnFileOperations $path.path "$stem.system" "system:$($state.nonce):$($path.name)"
         New-ProbeFile (Join-Path $path.path "$stem.from-system") "system:$($state.nonce):$($path.name)"
+    }
+    foreach ($runtime in $mounted.runtimePaths) {
+        Test-OwnFileOperations $runtime.path "$stem.system" "system-runtime:$($state.nonce):$($runtime.name)"
     }
     Assert-SameMounts (Get-CachePaths 'resolve') $mounted
     $env:ELECTROBUN_NAMESPACE_CACHE_STATE = $expectedState
@@ -265,6 +312,7 @@ try {
     Assert-CacheCondition ($proof.schema -eq 1 -and $proof.status -ceq 'passed' -and $proof.nonce -ceq $state.nonce -and
         $proof.sid -eq $state.desktopSid -and $proof.sessionId -eq $state.desktopSession) 'Desktop cache access receipt did not match this proof.'
     Assert-SamePaths $proof.paths $mounted.paths
+    Assert-SameRuntimePaths $proof.runtimePaths $mounted.runtimePaths
     Assert-SameMounts (Get-CachePaths 'resolve') $mounted
     for ($index = 0; $index -lt 6; $index++) {
         $path = $mounted.paths[$index]
@@ -278,6 +326,10 @@ try {
         Assert-CacheCondition ([IO.File]::ReadAllText($desktopCreated, $utf8) -ceq "created-by-desktop:$($state.nonce):$($path.name)") 'SYSTEM could not read a desktop-created cache file.'
         [IO.File]::Delete($desktopCreated)
     }
+    foreach ($runtime in $proof.runtimePaths) {
+        Assert-CacheCondition ($runtime.passed -eq $true) 'Desktop runtime scratch proof did not complete.'
+    }
+    $receipt.runtimeScratchVerified = $true
     $receipt.status = 'passed'
 } catch {
     $failure = $_
@@ -286,7 +338,7 @@ try {
     $env:ELECTROBUN_NAMESPACE_CACHE_STATE = $previousState
     try {
         Assert-SameMounts (Get-CachePaths 'resolve') $mounted
-        foreach ($path in $mounted.paths) {
+        foreach ($path in @($mounted.paths) + @($mounted.runtimePaths)) {
             foreach ($suffix in @('from-system','from-desktop','system.own','system.renamed','desktop.own','desktop.renamed','desktop-created')) {
                 $file = Join-Path $path.path "$stem.$suffix"
                 if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }

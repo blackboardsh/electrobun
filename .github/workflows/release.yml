@@ -145,7 +145,7 @@ jobs:
 
     # Matrix labels describe the target; profiles select its execution host.
     # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-build-v1' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-build-v1' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm;overrides.cache-tag=electrobun-macos-arm64-native-v1' || matrix.os == 'windows-2022' && 'namespace-profile-win-x64;overrides.cache-tag=electrobun-windows-x64-native-v1' || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-build-v1' || matrix.os == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-build-v1' || matrix.os == 'macos-26' && 'namespace-profile-macos-arm;overrides.cache-tag=electrobun-macos-arm64-native-v2' || matrix.os == 'windows-2022' && 'namespace-profile-win-x64;overrides.cache-tag=electrobun-windows-x64-native-v2' || matrix.os }}
 
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}

@@ -64,11 +64,18 @@ export function initializeWindowsCachePaths(environment = process.env) {
 		{ name: "vendors", path: win32.join(workspace, "package", "vendors") },
 		{ name: "zig-global", path: zigGlobal },
 		...["core", "ui-core", "launcher", "extractor"].map((name) => ({
-			name: `zig-${name}`, path: win32.join(workspace, "package", "src", name, ".zig-cache"),
+			name: `zig-${name}`, path: win32.join(workspace, "package", "src", name, ".zig-cache", "compiler"),
 		})),
 	];
+	const runtimePaths = ["core", "ui-core", "launcher", "extractor"].map((name) => {
+		const parent = win32.join(workspace, "package", "src", name, ".zig-cache");
+		return { name: `zig-${name}-tmp`, path: win32.join(parent, "tmp"), parent };
+	});
 	assertNonOverlapping(paths, "path");
-	return { schema: 1, cacheRoot: null, zigGlobal, paths };
+	assertNonOverlapping([...paths, ...runtimePaths], "path");
+	// Compiler mounts intentionally sit beneath these ordinary runtime parents.
+	assertNonOverlapping([...paths.slice(0, 2), ...runtimePaths.map(({ name, parent }) => ({ name, path: parent }))], "path");
+	return { schema: 1, cacheRoot: null, zigGlobal, paths, runtimePaths };
 }
 
 function inspect(label, operation) {
@@ -87,21 +94,48 @@ function canonicalDirectory(filesystem, path, label) {
 	return target;
 }
 
-export function resolveWindowsCachePaths(environment = process.env, filesystem = nativeFilesystem) {
+function ordinaryDirectory(filesystem, path, label) {
+	const stat = inspect(label, () => filesystem.lstatSync(path));
+	if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`${label} must be an ordinary directory`);
+	return canonicalDirectory(filesystem, path, label);
+}
+
+export function resolveWindowsRuntimePaths(environment = process.env, filesystem = nativeFilesystem) {
 	const initialized = initializeWindowsCachePaths(environment);
 	const requestedRoot = localDrivePath(requiredEnvironment(environment, "NSC_CACHE_PATH"), "NSC_CACHE_PATH");
 	const cacheRoot = canonicalDirectory(filesystem, requestedRoot, "NSC_CACHE_PATH");
-	const paths = initialized.paths.map(({ name, path }) => {
+	const workspace = localDrivePath(requiredEnvironment(environment, "GITHUB_WORKSPACE"), "GITHUB_WORKSPACE");
+	const workspaceTarget = canonicalDirectory(filesystem, workspace, "GITHUB_WORKSPACE");
+	const runtimePaths = initialized.runtimePaths.map(({ name, path, parent }) => {
+		const parentTarget = ordinaryDirectory(filesystem, parent, `${name} runtime parent`);
+		const target = ordinaryDirectory(filesystem, path, `${name} runtime path`);
+		for (const [label, value] of [["parent", parentTarget], ["path", target]]) {
+			if (!strictDescendant(value, workspaceTarget)) throw new Error(`${name} runtime ${label} must be strictly inside GITHUB_WORKSPACE`);
+			if (samePath(value, cacheRoot) || strictDescendant(value, cacheRoot) || strictDescendant(cacheRoot, value)) {
+				throw new Error(`${name} runtime ${label} must be disjoint from NSC_CACHE_PATH`);
+			}
+		}
+		if (!samePath(target, win32.join(parentTarget, "tmp"))) throw new Error(`${name} runtime path must resolve directly beneath its parent`);
+		return { name, path, parent, target, parentTarget };
+	});
+	assertNonOverlapping(runtimePaths, "parentTarget");
+	assertNonOverlapping(runtimePaths, "target");
+	return { schema: 1, cacheRoot, paths: initialized.paths, runtimePaths };
+}
+
+export function resolveWindowsCachePaths(environment = process.env, filesystem = nativeFilesystem) {
+	const runtime = resolveWindowsRuntimePaths(environment, filesystem);
+	const paths = runtime.paths.map(({ name, path }) => {
 		const stat = inspect(`${name} cache path`, () => filesystem.lstatSync(path));
 		// Node reports NTFS junctions as symbolic links. PowerShell separately
 		// verifies LinkType == Junction before changing access permissions.
 		if (!stat.isSymbolicLink()) throw new Error(`${name} cache path must be a junction`);
 		const target = canonicalDirectory(filesystem, path, `${name} cache target`);
-		if (!strictDescendant(target, cacheRoot)) throw new Error(`${name} cache target must be strictly inside NSC_CACHE_PATH`);
+		if (!strictDescendant(target, runtime.cacheRoot)) throw new Error(`${name} cache target must be strictly inside NSC_CACHE_PATH`);
 		return { name, path, target };
 	});
 	assertNonOverlapping(paths, "target");
-	return { schema: 1, cacheRoot, paths };
+	return { ...runtime, paths };
 }
 
 export function runWindowsCachePaths(command, {
@@ -111,13 +145,14 @@ export function runWindowsCachePaths(command, {
 } = {}) {
 	if (platform !== "win32") throw new Error("Windows cache path commands require Windows");
 	if (command === "initialize") return initializeWindowsCachePaths(environment);
+	if (command === "runtime-resolve") return resolveWindowsRuntimePaths(environment, filesystem);
 	if (command === "resolve") return resolveWindowsCachePaths(environment, filesystem);
-	throw new Error("Usage: windows-cache-paths.mjs initialize|resolve");
+	throw new Error("Usage: windows-cache-paths.mjs initialize|runtime-resolve|resolve");
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
 	try {
-		if (process.argv.length !== 3) throw new Error("Usage: windows-cache-paths.mjs initialize|resolve");
+		if (process.argv.length !== 3) throw new Error("Usage: windows-cache-paths.mjs initialize|runtime-resolve|resolve");
 		const result = runWindowsCachePaths(process.argv[2]);
 		process.stdout.write(`${JSON.stringify(result)}\n`);
 	} catch (error) {

@@ -1240,8 +1240,8 @@ test("Namespace compiler caches retain Linux identities and share desktop genera
 		for (const [logical, expectedTag] of [
 			["ubuntu-24.04", `electrobun-linux-x64-${family}-v1`],
 			["ubuntu-24.04-arm", `electrobun-linux-arm64-${family}-v1`],
-			["macos-26", "electrobun-macos-arm64-native-v1"],
-			["windows-2022", "electrobun-windows-x64-native-v1"],
+			["macos-26", "electrobun-macos-arm64-native-v2"],
+			["windows-2022", "electrobun-windows-x64-native-v2"],
 		]) {
 			const matrix = { runner: logical, os: logical };
 			const first = evaluateWorkflowExpression(routing, { matrix, github: { ref: "refs/tags/v2.0.9-beta.3", sha: "first" } });
@@ -1263,14 +1263,17 @@ test("Namespace cache mounting follows dependency setup and does not cache test 
 	assert.match(action, /namespacelabs\/nscloud-cache-action@[a-f0-9]{40}/);
 	const pathBlocks = [...action.matchAll(/^        path: \|\n((?:          [^\n]*\n)+)/gm)];
 	assert.equal(pathBlocks.length, 2, "audit both the legacy Linux and new desktop mount paths");
-	for (const [, block] of pathBlocks) {
+	for (const [index, [, block]] of pathBlocks.entries()) {
 		const paths = block.split("\n").map(line => line.trim()).filter(Boolean);
-		assert.equal(paths.length, 6, "each backend mounts vendors, the global Zig cache and four local Zig caches");
-		for (const path of ["package/vendors", ...["core", "ui-core", "launcher", "extractor"].map(name => `package/src/${name}/.zig-cache`)]) {
-			assert.ok(paths.includes(path), `each backend must preserve ${path}`);
-		}
+		const localPaths = ["core", "ui-core", "launcher", "extractor"].map(name =>
+			`package/src/${name}/.zig-cache${index === 0 ? "" : "/compiler"}`);
+		const globalPath = index === 0 ? "${{ steps.paths.outputs.zig-global }}"
+			: "${{ steps.macos-paths.outputs.zig-global || steps.windows-paths.outputs.zig-global }}";
+		assert.deepEqual(paths, ["package/vendors", globalPath, ...localPaths], index === 0
+			? "preserve all six legacy Linux mounts"
+			: "desktop mounts retain each complete compiler cache while keeping .zig-cache parents and runtime tmp ordinary and fresh");
 		assert.ok(paths.every(path => !path.startsWith("package/vendors/")), "vendor replacement must not remove a mount point");
-		assert.ok(paths.every(path => !/(?:^|\/)(?:dist|build|artifacts|zig-out|test-results|\.cottontail-tmp|_temp)(?:\/|$)/.test(path)), "packaged apps and test outputs must remain fresh");
+		assert.ok(paths.every(path => !/(?:^|\/)(?:dist|build|artifacts|zig-out|test-results|\.cottontail-tmp|_temp|tmp|args)(?:\/|$)/.test(path)), "packaged apps and test outputs must remain fresh");
 	}
 	for (const [source, jobName] of [[workflow, "build"], [windowDiagnosticWorkflow, "test"]]) {
 		const body = job(source, jobName);
@@ -1311,6 +1314,17 @@ test("desktop cache mounts pin the corrected CLI without changing the Linux back
 	assert.match(desktop, /^        spacectl-system-binary: ignore$/m,
 		"the Windows relative-path fix must not be bypassed by an older image binary");
 	assert.match(desktop, /\$\{\{ steps\.macos-paths\.outputs\.zig-global \|\| steps\.windows-paths\.outputs\.zig-global \}\}/);
+	assert.doesNotMatch(byId("paths"), /ZIG_LOCAL_CACHE_DIR/, "Linux compiler cache selection stays unchanged");
+	assert.match(byId("macos-paths"), /echo 'ZIG_LOCAL_CACHE_DIR=\.zig-cache\/compiler' >> "\$GITHUB_ENV"/);
+	const macRuntime = steps.find(step => step.startsWith("name: Prepare ordinary macOS runtime fixture directories\n"));
+	assert.ok(macRuntime && action.indexOf(macRuntime) < action.indexOf(desktop), "initialize ordinary macOS runtime roots before mounting compiler children");
+	assert.match(macRuntime, /initializeDesktopRuntimeRoots\(process\.cwd\(\), process\.env\.NSC_CACHE_PATH\)/);
+	assert.match(byId("windows-paths"), /windows-cache\.ps1'\) -Mode initialize/);
+	const windowsHelper = readFileSync(new URL("../../.github/actions/namespace-build-cache/windows-cache.ps1", import.meta.url), "utf8");
+	const windowsInitialize = windowsHelper.slice(windowsHelper.indexOf("if ($Mode -eq 'initialize') {"), windowsHelper.indexOf("if ($Mode -eq 'identity') {"));
+	assert.match(windowsInitialize, /Initialize-RuntimeDirectories \$paths\.runtimePaths/);
+	assert.match(windowsInitialize, /AppendAllText\(\$env:GITHUB_ENV, "ZIG_LOCAL_CACHE_DIR=\.zig-cache\/compiler`n"/,
+		"Windows must export the same relative per-project compiler path as macOS");
 	for (const os of ["Linux", "macOS", "Windows"]) {
 		for (const [step, enabled] of [[linux, os === "Linux"], [desktop, os !== "Linux"]]) {
 			const condition = step.match(/^      if: (.+)$/m)[1];

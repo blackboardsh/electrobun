@@ -29,6 +29,7 @@ runs:
         zig_cache="$HOME/.cache/zig"
         printf 'zig-global=%s\n' "$zig_cache" >> "$GITHUB_OUTPUT"
         printf 'ZIG_GLOBAL_CACHE_DIR=%s\n' "$zig_cache" >> "$GITHUB_ENV"
+        echo 'ZIG_LOCAL_CACHE_DIR=.zig-cache/compiler' >> "$GITHUB_ENV"
         printf 'ELECTROBUN_CACHE_SHA=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
         echo 'ELECTROBUN_NAMESPACE_BUILD_CACHE=1' >> "$GITHUB_ENV"
 
@@ -46,6 +47,13 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve checked-out revision' }
         "ELECTROBUN_CACHE_SHA=$revision" >> $env:GITHUB_ENV
         'ELECTROBUN_NAMESPACE_BUILD_CACHE=1' >> $env:GITHUB_ENV
+
+    - name: Prepare ordinary macOS runtime fixture directories
+      if: runner.os == 'macOS'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        node --input-type=module -e 'import { initializeDesktopRuntimeRoots } from "./package/scripts/namespace-build-cache.mjs"; initializeDesktopRuntimeRoots(process.cwd(), process.env.NSC_CACHE_PATH);'
 
     # Preserve the existing Linux backend and four family-specific cache tags.
     - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
@@ -72,10 +80,10 @@ runs:
         path: |
           package/vendors
           ${{ steps.macos-paths.outputs.zig-global || steps.windows-paths.outputs.zig-global }}
-          package/src/core/.zig-cache
-          package/src/ui-core/.zig-cache
-          package/src/launcher/.zig-cache
-          package/src/extractor/.zig-cache
+          package/src/core/.zig-cache/compiler
+          package/src/ui-core/.zig-cache/compiler
+          package/src/launcher/.zig-cache/compiler
+          package/src/extractor/.zig-cache/compiler
 
     - name: Verify Windows desktop cache access
       if: runner.os == 'Windows'

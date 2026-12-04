@@ -2,7 +2,7 @@
 // Namespace mounts vendors itself; invalidation must only remove its children.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -23,6 +23,9 @@ export const MACOS_VENDOR_INPUTS = [...VENDOR_INPUTS, "package/scripts/macos-rel
 export const WINDOWS_VENDOR_INPUTS = [...VENDOR_INPUTS, "package/scripts/windows-msvc-environment.mjs"];
 const MACOS_IDENTITY_KEYS = ["arch", "osVersion", "osBuild", "developerDir", "xcode", "clang", "clangPath", "sdkPath", "sdkVersion", "sdkBuild", "cmake"];
 const WINDOWS_IDENTITY_KEYS = ["arch", "osBuild", "msvcToolset", "compilerVersion", "linkerVersion", "windowsSdk", "ucrtVersion", "cmake", "cmakeGenerator", "tarVersion", "tarSha256"];
+const DESKTOP_LAYOUT = "per-project-compiler-v2";
+export const DESKTOP_LOCAL_CACHE = ".zig-cache/compiler";
+const LOCAL_COMPILER_PROJECTS = ["core", "ui-core", "launcher", "extractor"];
 const SCHEMA = 1;
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
@@ -100,7 +103,7 @@ export function vendorFingerprint(repositoryRoot, identity) {
 		if (platform === "win32" && !/^[a-f0-9]{64}$/.test(identity.tarSha256)) throw new Error("Invalid native tar identity");
 		const inputs = platform === "darwin" ? MACOS_VENDOR_INPUTS : WINDOWS_VENDOR_INPUTS;
 		return sha256(JSON.stringify({
-			schema: SCHEMA, platform,
+			schema: SCHEMA, platform, layout: DESKTOP_LAYOUT,
 			identity: Object.fromEntries(keys.map((key) => [key, identity[key]])),
 			inputs: inputs.map((path) => [path, sha256(readFileSync(join(repositoryRoot, path)))]),
 		}));
@@ -177,14 +180,48 @@ export function cachedPaths(repositoryRoot, homeDirectory = homedir(), environme
 	if (platform !== "linux" && (!environment.ZIG_GLOBAL_CACHE_DIR || !isAbsolute(environment.ZIG_GLOBAL_CACHE_DIR))) {
 		throw new Error("Desktop compiler caching requires an absolute ZIG_GLOBAL_CACHE_DIR");
 	}
+	if (platform !== "linux" && environment.ZIG_LOCAL_CACHE_DIR !== DESKTOP_LOCAL_CACHE) {
+		throw new Error(`Desktop compiler caching requires ZIG_LOCAL_CACHE_DIR=${DESKTOP_LOCAL_CACHE}`);
+	}
 	return [
 		{ name: "vendors", path: join(repositoryRoot, "package/vendors") },
 		{ name: "zig-global", path: platform === "linux"
 			? join(environment.XDG_CACHE_HOME || join(homeDirectory, ".cache"), "zig") : environment.ZIG_GLOBAL_CACHE_DIR },
-		...["core", "ui-core", "launcher", "extractor"].map((name) => ({
-			name: `zig-${name}`, path: join(repositoryRoot, "package/src", name, ".zig-cache"),
+		...LOCAL_COMPILER_PROJECTS.map((name) => ({
+			name: `zig-${name}`, path: join(repositoryRoot, "package/src", name,
+				platform === "linux" ? ".zig-cache" : DESKTOP_LOCAL_CACHE),
 		})),
 	];
+}
+
+function desktopRuntimeRoots(repositoryRoot, cacheRoot, initialize = false) {
+	if (!cacheRoot || !isAbsolute(cacheRoot)) throw new Error("Desktop cache requires an absolute NSC_CACHE_PATH");
+	const volume = realpathSync(cacheRoot);
+	const workspace = realpathSync(repositoryRoot);
+	return LOCAL_COMPILER_PROJECTS.map((name) => {
+		const project = join(repositoryRoot, "package/src", name);
+		const parent = join(project, ".zig-cache");
+		const path = join(parent, "tmp");
+		// Zig's std.testing.tmpDir uses this path even when a test specifies
+		// a separate compiler cache. Runtime fixtures must have real ancestors.
+		for (const entry of [project, parent, path]) {
+			if (initialize && entry !== project && !existsSync(entry)) mkdirSync(entry);
+			const stat = lstatSync(entry);
+			if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Desktop runtime fixture root must be an ordinary directory: ${entry}`);
+			const actual = realpathSync(entry);
+			const expected = join(workspace, relative(repositoryRoot, entry));
+			if (relative(expected, actual) !== "") throw new Error(`Desktop runtime fixture root has a redirected ancestor: ${entry}`);
+			const within = relative(volume, actual);
+			if (!within || (within !== ".." && !within.startsWith(`..${sep}`) && !isAbsolute(within))) {
+				throw new Error(`Desktop runtime fixture root must be outside NSC_CACHE_PATH: ${entry}`);
+			}
+		}
+		return { name: `zig-${name}-tmp`, parent, path, resolvedPath: realpathSync(path) };
+	});
+}
+
+export function initializeDesktopRuntimeRoots(repositoryRoot, cacheRoot) {
+	return desktopRuntimeRoots(repositoryRoot, cacheRoot, true);
 }
 
 export function validateDesktopCacheRoots(paths, cacheRoot) {
@@ -255,18 +292,37 @@ export function verifyDesktopZigCache(repositoryRoot, environment, paths, platfo
 		stdio: ["ignore", "pipe", "ignore"],
 	});
 	// Zig 0.17 emits a Zig object; earlier releases emitted JSON. Keep the
-	// evidence parser restricted to the two fields we actually verify.
+	// evidence parser restricted to fields needed for cache selection.
 	const value = output.trim().startsWith("{") ? JSON.parse(output) : {
 		global_cache_dir: JSON.parse(output.match(/\.global_cache_dir\s*=\s*("(?:[^"\\]|\\.)*")/)?.[1] || "null"),
 		version: JSON.parse(output.match(/\.version\s*=\s*("(?:[^"\\]|\\.)*")/)?.[1] || "null"),
+		env: { ZIG_LOCAL_CACHE_DIR: JSON.parse(output.match(/\.ZIG_LOCAL_CACHE_DIR\s*=\s*("(?:[^"\\]|\\.)*")/)?.[1] || "null") },
 	};
 	const expected = paths.find(({ name }) => name === "zig-global");
 	if (typeof value.global_cache_dir !== "string" || typeof value.version !== "string" ||
 		realpathSync(value.global_cache_dir) !== expected.resolvedPath) {
 		throw new Error("Vendored Zig did not select the mounted global compiler cache");
 	}
+	if (value.env?.ZIG_LOCAL_CACHE_DIR !== DESKTOP_LOCAL_CACHE || environment.ZIG_LOCAL_CACHE_DIR !== DESKTOP_LOCAL_CACHE) {
+		throw new Error("Vendored Zig did not recognize the per-project compiler cache setting");
+	}
+	const localCaches = LOCAL_COMPILER_PROJECTS.map((project) => {
+		const workingDirectory = join(repositoryRoot, "package/src", project);
+		const configuredPath = resolve(workingDirectory, DESKTOP_LOCAL_CACHE);
+		const mount = paths.find(({ name }) => name === `zig-${project}`);
+		if (relative(mount.resolvedPath, realpathSync(configuredPath)) !== "") {
+			throw new Error(`Vendored Zig local cache is not the expected mounted directory: ${project}`);
+		}
+		const populatedDirectories = ["h", "o", "z"].filter((name) => {
+			try { return lstatSync(join(configuredPath, name)).isDirectory() && readdirSync(join(configuredPath, name)).length > 0; }
+			catch { return false; }
+		});
+		if (populatedDirectories.length === 0) throw new Error(`Native compilation did not populate its mounted local cache: ${project}`);
+		return { project, workingDirectory, configuredPath, resolvedPath: mount.resolvedPath, populatedDirectories };
+	});
 	return { binary, version: value.version, configuredPath: environment.ZIG_GLOBAL_CACHE_DIR,
-		reportedPath: value.global_cache_dir, resolvedPath: expected.resolvedPath };
+		reportedPath: value.global_cache_dir, resolvedPath: expected.resolvedPath,
+		localEnvironmentValue: value.env.ZIG_LOCAL_CACHE_DIR, localCaches };
 }
 
 export function runCacheCommand(command, {
@@ -285,6 +341,7 @@ export function runCacheCommand(command, {
 	const current = provenanceFromEnvironment(environment);
 	const vendors = join(repositoryRoot, "package/vendors");
 	let paths = cachedPaths(repositoryRoot, homeDirectory, environment, platform);
+	let runtimePaths;
 	if (platform === "linux") {
 		mkdirSync(vendors, { recursive: true });
 		if (!lstatSync(vendors).isDirectory()) throw new Error("Vendor cache root must be a directory, not a symlink");
@@ -292,6 +349,7 @@ export function runCacheCommand(command, {
 		// Check every mount before invalidating any data. Desktop Namespace
 		// hosts use links, unlike the established Linux bind mounts.
 		paths = validateDesktopCacheRoots(paths, environment.NSC_CACHE_PATH);
+		runtimePaths = desktopRuntimeRoots(repositoryRoot, environment.NSC_CACHE_PATH);
 	}
 	const metadataPath = join(vendors, METADATA_FILENAME);
 	const metadata = readMetadata(metadataPath);
@@ -343,7 +401,8 @@ export function runCacheCommand(command, {
 		toolVersions: platform === "linux"
 			? { gcc: bounded(identity.gcc, 8192), gxx: bounded(identity.gxx, 8192), cmake: bounded(identity.cmake, 8192) }
 			: Object.fromEntries(Object.entries(identity).map(([key, value]) => [key, bounded(value, 8192)])),
-		...(platform === "linux" ? {} : { mounts: paths, refreshedVendorLeaves: platform === "win32" && command === "prepare" ? ["nuget", "webview2"] : [] }),
+		...(platform === "linux" ? {} : { layout: DESKTOP_LAYOUT, mounts: paths, runtimePaths,
+			refreshedVendorLeaves: platform === "win32" && command === "prepare" ? ["nuget", "webview2"] : [] }),
 		diskUsage: { phase: command === "prepare" ? "before-prepare" : "after-build", unit: platform === "win32" ? "logical bytes (bounded enumeration)" : "allocated bytes (du -sk)", paths: usage },
 		durationMs: Math.round(performance.now() - started),
 	};

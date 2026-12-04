@@ -33,7 +33,7 @@ Set-StrictMode -Version Latest
 $tokens=$null; $errors=$null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TEST_CACHE_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$allowed = @('Assert-CacheCondition','Resolve-CacheApplication','Invoke-CacheProcess','Write-CacheJson','Write-CacheIdentityError','Assert-SamePaths','Assert-SameMounts','New-ProbeFile','Test-OwnFileOperations')
+$allowed = @('Assert-CacheCondition','Resolve-CacheApplication','Invoke-CacheProcess','Write-CacheJson','Write-CacheIdentityError','Assert-SamePaths','Assert-SameRuntimePaths','Initialize-RuntimeDirectories','Assert-SameMounts','New-ProbeFile','Test-OwnFileOperations')
 foreach ($definition in $ast.FindAll({ param($item) $item -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
   if ($allowed -contains $definition.Name) { Invoke-Expression $definition.Extent.Text }
 }
@@ -108,16 +108,43 @@ Assert-Refuses { Resolve-CacheApplication ($name + '-missing') } 'not recognized
 test("state and mount comparison reject omitted paths, replacement roots and changed junction targets", { skip }, () => {
   runPowerShell(functions + String.raw`
 $paths = @(0..5 | ForEach-Object { @{ name = "cache-$_"; path = "C:\workspace\cache-$_"; target = "K:\cache\mounted-$_" } })
-$mounts = @{ cacheRoot='K:\cache'; paths=$paths }
+$runtimePaths = @(0..3 | ForEach-Object { @{ name = "runtime-$_"; path = "C:\workspace\project-$_\.zig-cache\tmp"; parent = "C:\workspace\project-$_\.zig-cache";
+  target = "C:\workspace\project-$_\.zig-cache\tmp"; parentTarget = "C:\workspace\project-$_\.zig-cache" } })
+$mounts = @{ cacheRoot='K:\cache'; paths=$paths; runtimePaths=$runtimePaths }
 Assert-SameMounts $mounts $mounts
 Assert-Refuses { Assert-SamePaths @($paths[0..4]) $paths } 'exactly six'
-Assert-Refuses { Assert-SameMounts @{cacheRoot='K:\other';paths=$paths} $mounts } 'root changed'
+Assert-Refuses { Assert-SameMounts @{cacheRoot='K:\other';paths=$paths;runtimePaths=$runtimePaths} $mounts } 'root changed'
 $changed = @($paths | ForEach-Object { @{name=$_.name;path=$_.path;target=$_.target} })
-$changed[3].path = 'C:\unexpected'
+$changed[2].path = 'C:\unexpected'
 Assert-Refuses { Assert-SamePaths $changed $paths } 'paths changed'
-$changed[3].path = $paths[3].path
-$changed[3].target = 'K:\cache\replacement'
-Assert-Refuses { Assert-SameMounts @{cacheRoot='K:\cache';paths=$changed} $mounts } 'target changed'
+$changed[2].path = $paths[2].path
+$changed[2].target = 'K:\cache\replacement'
+Assert-Refuses { Assert-SameMounts @{cacheRoot='K:\cache';paths=$changed;runtimePaths=$runtimePaths} $mounts } 'target changed'
+Assert-Refuses { Assert-SameRuntimePaths @($runtimePaths[0..2]) $runtimePaths } 'exactly four'
+$changedRuntime = @($runtimePaths | ForEach-Object { $_.Clone() })
+$changedRuntime[0].target = 'K:\cache\unexpected-runtime'
+Assert-Refuses { Assert-SameMounts @{cacheRoot='K:\cache';paths=$paths;runtimePaths=$changedRuntime} $mounts } 'runtime directory path or target changed'
+`);
+});
+
+test("runtime scratch initialization creates four ordinary empty directories and refuses cached or populated scratch", { skip }, () => {
+  runPowerShell(functions + String.raw`
+$runtimePaths = @(0..3 | ForEach-Object {
+  $parent = Join-Path (Join-Path $env:TEST_CACHE_DIR "project-$_") '.zig-cache'
+  @{ name = "runtime-$_"; parent=$parent; path=(Join-Path $parent 'tmp') }
+})
+Initialize-RuntimeDirectories $runtimePaths
+foreach ($runtime in $runtimePaths) {
+  Assert-CacheCondition ((Get-Item -LiteralPath $runtime.parent -Force).PSIsContainer -and (Get-Item -LiteralPath $runtime.path -Force).PSIsContainer) 'Runtime directories were not created.'
+  Test-OwnFileOperations $runtime.path 'runtime-proof' 'fresh runtime data'
+}
+New-ProbeFile (Join-Path $runtimePaths[0].path 'stale') 'old result'
+Assert-Refuses { Initialize-RuntimeDirectories $runtimePaths } 'must start empty'
+Remove-Item -LiteralPath (Join-Path $runtimePaths[0].path 'stale')
+Remove-Item -LiteralPath $runtimePaths[0].path
+$type = if ($IsWindows) { 'Junction' } else { 'SymbolicLink' }
+New-Item -ItemType $type -Path $runtimePaths[0].path -Target $runtimePaths[1].path | Out-Null
+Assert-Refuses { Initialize-RuntimeDirectories $runtimePaths } 'ordinary directory'
 `);
 });
 
