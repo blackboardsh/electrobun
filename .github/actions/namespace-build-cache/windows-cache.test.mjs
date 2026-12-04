@@ -33,7 +33,7 @@ Set-StrictMode -Version Latest
 $tokens=$null; $errors=$null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TEST_CACHE_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-$allowed = @('Assert-CacheCondition','Resolve-CacheApplication','Invoke-CacheProcess','Assert-SamePaths','Assert-SameMounts','New-ProbeFile','Test-OwnFileOperations')
+$allowed = @('Assert-CacheCondition','Resolve-CacheApplication','Invoke-CacheProcess','Write-CacheJson','Write-CacheIdentityError','Assert-SamePaths','Assert-SameMounts','New-ProbeFile','Test-OwnFileOperations')
 foreach ($definition in $ast.FindAll({ param($item) $item -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
   if ($allowed -contains $definition.Name) { Invoke-Expression $definition.Extent.Text }
 }
@@ -129,6 +129,28 @@ Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e','process.exit(23)') 5
 Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e','process.stdout.write("x".repeat(262145))') 5 } 'output exceeded'
 Assert-Refuses { Invoke-CacheProcess $env:TEST_NODE @('-e','setInterval(() => {}, 1000)') 1 } 'deadline'
 `);
+});
+
+test("identity failure receipts retain bounded child errors without serializing the environment", { skip }, () => {
+  const receipt = JSON.parse(runPowerShell(functions + String.raw`
+$diagnostics = $env:TEST_CACHE_DIR
+$env:TEST_PRIVATE_IDENTITY_VALUE = 'must-not-appear-in-receipt'
+try {
+  [void](Invoke-CacheProcess $env:TEST_NODE @('-e','process.stderr.write("identity-probe-failed:"+"x".repeat(9000));process.exit(23)') 5)
+  throw 'Fixture child unexpectedly passed.'
+} catch {
+  Assert-CacheCondition ($_.Exception.Message -match 'failed \(23\)') 'Expected the real child exit failure.'
+  Write-CacheIdentityError $_
+}
+[IO.File]::ReadAllText((Join-Path $diagnostics 'windows-identity-error.json'), $utf8)
+`));
+  assert.equal(receipt.schema, 1);
+  assert.equal(receipt.status, "failed");
+  assert.equal(receipt.stage, "collect-identity");
+  assert.match(receipt.message, /identity-probe-failed:/);
+  assert.equal(receipt.message.length, 8192);
+  assert.equal(receipt.truncated, true);
+  assert.doesNotMatch(JSON.stringify(receipt), /TEST_PRIVATE_IDENTITY_VALUE|must-not-appear-in-receipt/);
 });
 
 test("inherited pipe handles cannot extend output draining indefinitely", { skip }, () => {

@@ -64,6 +64,18 @@ function Write-CacheJson([string]$Path, $Value) {
     Move-Item -LiteralPath $pending -Destination $Path -Force
 }
 
+function Write-CacheIdentityError($Failure) {
+    # The identity probes already omit environment and tool-output dumps from
+    # their errors. Retain a bounded diagnostic even when our caller hides stderr.
+    $message = [string]$Failure.Exception.Message
+    Write-CacheJson (Join-Path $diagnostics 'windows-identity-error.json') ([ordered]@{
+        schema = 1; status = 'failed'; stage = 'collect-identity';
+        exceptionType = $Failure.Exception.GetType().FullName;
+        message = $message.Substring(0, [Math]::Min($message.Length, 8192));
+        truncated = $message.Length -gt 8192
+    })
+}
+
 function Get-CachePaths([string]$Command) {
     $json = Invoke-CacheProcess $node @((Join-Path $PSScriptRoot 'windows-cache-paths.mjs'), $Command)
     return $json | ConvertFrom-Json
@@ -165,10 +177,16 @@ if ($Mode -eq 'initialize') {
 
 if ($Mode -eq 'identity') {
     New-Item -ItemType Directory -Path $diagnostics -Force | Out-Null
-    $identity = Invoke-CacheProcess $node @((Join-Path $PSScriptRoot 'windows-cache-identity.mjs'), '--diagnostics-directory', $diagnostics) 120
-    $parsed = $identity | ConvertFrom-Json
-    Write-CacheJson (Join-Path $diagnostics 'windows-identity.json') $parsed
-    [Console]::Out.WriteLine(($parsed | ConvertTo-Json -Depth 8 -Compress))
+    try {
+        $identity = Invoke-CacheProcess $node @((Join-Path $PSScriptRoot 'windows-cache-identity.mjs'), '--diagnostics-directory', $diagnostics) 120
+        $parsed = $identity | ConvertFrom-Json
+        Write-CacheJson (Join-Path $diagnostics 'windows-identity.json') $parsed
+        [Console]::Out.WriteLine(($parsed | ConvertTo-Json -Depth 8 -Compress))
+    } catch {
+        $failure = $_
+        try { Write-CacheIdentityError $failure } catch { [Console]::Error.WriteLine('Could not write the Windows identity error receipt.') }
+        throw $failure
+    }
     exit 0
 }
 

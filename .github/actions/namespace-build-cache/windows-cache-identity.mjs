@@ -56,7 +56,7 @@ export function collectWindowsCacheIdentity({
       env: environment, encoding: "utf8", windowsHide: true, timeout: 10_000, maxBuffer: 64 * 1024,
     });
     assert.ok(!result.error && !result.signal && allowedStatuses.includes(result.status),
-      `Windows cache identity probe failed (${result.error?.code || result.signal || result.status})`);
+      `Windows cache identity probe failed: ${win32.basename(command)}${command === where ? ` ${args[0]}` : ""} (${result.error?.code || result.signal || result.status})`);
     return result;
   };
   const native = queryNativeArch({ env, run: (command, args, options) => {

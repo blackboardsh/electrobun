@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 export const VENDOR_INPUTS = [
 	"package/build.ts",
@@ -35,6 +36,31 @@ function toolOutput(tool, args = ["--version"], timeout = 10_000) {
 }
 const toolVersion = (tool) => toolOutput(tool);
 
+export function collectWindowsIdentity({
+	command = "pwsh",
+	args = ["-NoLogo", "-NoProfile", "-File",
+		join(repository, ".github/actions/namespace-build-cache/windows-cache.ps1"), "-Mode", "identity"],
+	timeout = 120_000,
+} = {}) {
+	let output;
+	try {
+		output = execFileSync(command, args, {
+			encoding: "utf8", timeout, maxBuffer: 64 * 1024,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	} catch (error) {
+		// These explicit identity probes report compiler/setup failures. Keep
+		// their diagnostic bounded without logging the environment, arguments,
+		// successful probe output, or Node's full child-process error object.
+		const bytes = Buffer.from(stripVTControlCharacters(String(error.stderr || ""))
+			.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, ""), "utf8");
+		const diagnostic = bytes.subarray(0, 8192).toString("utf8").trim();
+		const status = Number.isInteger(error.status) ? `exit ${error.status}` : error.code || error.signal || "unknown failure";
+		throw new Error(`Windows cache identity command failed (${status})${diagnostic ? `:\n${diagnostic}` : ""}${bytes.length > 8192 ? "\n[stderr truncated]" : ""}`);
+	}
+	return JSON.parse(output);
+}
+
 export function collectSystemIdentity() {
 	if (process.platform === "darwin") {
 		const clangPath = toolOutput("xcrun", ["--sdk", "macosx", "--find", "clang"]);
@@ -52,8 +78,7 @@ export function collectSystemIdentity() {
 		};
 	}
 	if (process.platform === "win32") {
-		return JSON.parse(toolOutput("pwsh", ["-NoLogo", "-NoProfile", "-File",
-			join(repository, ".github/actions/namespace-build-cache/windows-cache.ps1"), "-Mode", "identity"], 120_000));
+		return collectWindowsIdentity();
 	}
 	if (process.platform !== "linux") throw new Error(`Unsupported Namespace cache platform: ${process.platform}`);
 	return {

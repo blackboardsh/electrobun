@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { MACOS_VENDOR_INPUTS, METADATA_FILENAME, VENDOR_INPUTS, WINDOWS_VENDOR_INPUTS, runCacheCommand, vendorFingerprint } from "./namespace-build-cache.mjs";
+import { MACOS_VENDOR_INPUTS, METADATA_FILENAME, VENDOR_INPUTS, WINDOWS_VENDOR_INPUTS, collectWindowsIdentity, runCacheCommand, vendorFingerprint } from "./namespace-build-cache.mjs";
 
 const LINUX_INPUTS = [
 	"package/build.ts",
@@ -24,6 +24,20 @@ const WINDOWS_IDENTITY_KEYS = [
 	"arch", "osBuild", "msvcToolset", "compilerVersion", "linkerVersion", "windowsSdk",
 	"ucrtVersion", "cmake", "cmakeGenerator", "tarVersion", "tarSha256",
 ];
+
+test("Windows identity command preserves bounded failure diagnostics without stdout or arguments", () => {
+	const invoke = (script) => collectWindowsIdentity({ command: process.execPath, args: ["-e", script], timeout: 5_000 });
+	assert.deepEqual(invoke('process.stderr.write("unused diagnostic"); process.stdout.write(JSON.stringify({ arch: "x64" }))'), { arch: "x64" });
+	assert.throws(() => invoke('process.stdout.write("PRIVATE_STDOUT"); process.stderr.write("\\u001b[31mSelected compiler did not report its version\\u001b[0m\\n"); process.exitCode = 37; // PRIVATE_ARGUMENT'), (error) => {
+		assert.match(error.message, /^Windows cache identity command failed \(exit 37\):\nSelected compiler did not report its version$/);
+		assert.doesNotMatch(error.message, /PRIVATE_STDOUT|PRIVATE_ARGUMENT|\u001b/);
+		return true;
+	});
+	assert.throws(() => invoke('process.stderr.write("x".repeat(20_000)); process.exitCode = 2'), (error) => {
+		assert.match(error.message, /^Windows cache identity command failed \(exit 2\):\nx{8192}\n\[stderr truncated\]$/);
+		return true;
+	});
+});
 
 function directoryLink(target, path) {
 	// Windows junctions do not require symlink privileges or Developer Mode.
