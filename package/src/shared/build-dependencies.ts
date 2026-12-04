@@ -4,7 +4,7 @@ export const BUILD_DEPENDENCIES_PUBLIC_BASE_URL =
 export const ZIG_VERSION = "0.17.0";
 
 export const OWNED_BUILD_DEPENDENCY_VERSIONS = {
-	"zig-bsdiff": "0.1.26",
+	"zig-bsdiff": "0.1.27",
 	"zig-zstd": "0.1.9",
 	"zig-asar": "0.2.8",
 	"electrobun-dawn": "0.2.7",
