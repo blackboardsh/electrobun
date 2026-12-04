@@ -138,7 +138,7 @@ assertArray(
 		"scripts/dev.test.ts",
 		"scripts/dev-template.test.ts",
 		"scripts/clean-template-artifacts.test.mjs",
-		"scripts/test-run-diagnostics.test.mjs",
+		"scripts/verify-architecture-devkit.test.mjs",
 		"scripts/check-release.test.ts",
 	],
 	"Development test command order",

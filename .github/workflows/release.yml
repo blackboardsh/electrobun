@@ -86,6 +86,7 @@ jobs:
     uses: ./.github/workflows/test-vm.yml
     with:
       release_validation: true
+      primary_only: true
       ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
   ui-core:
@@ -112,7 +113,9 @@ jobs:
             arch: arm64
             platform_name: darwin
             artifact_platform: macos
-          - os: macos-26-intel
+          # Focused native desktop checks share this release build's devkit.
+          # Keep Intel on the proven desktop image used by published smokes.
+          - os: macos-15-intel
             platform: darwin
             arch: x64
             platform_name: darwin
@@ -132,8 +135,8 @@ jobs:
             arch: x64
             platform_name: win
             artifact_platform: win
-          # Native ARM64 artifacts remain mandatory; VM validation covers native
-          # ARM64 and emulated x64 synchronization on the Windows ARM runner.
+          # Native ARM64 artifacts remain mandatory; focused checks cover native
+          # ARM64 and emulated x64 synchronization on this Windows ARM runner.
           - os: windows-11-arm
             platform: win32
             arch: arm64
@@ -341,7 +344,8 @@ jobs:
             build-essential \
             cmake \
             pkg-config \
-            xvfb xauth dbus-x11 openbox zenity x11-utils desktop-file-utils
+            xvfb xauth dbus-x11 openbox zenity x11-utils desktop-file-utils \
+            mesa-utils mesa-vulkan-drivers vulkan-tools
 
       - name: Configure Namespace compiler and dependency cache
         if: matrix.platform == 'linux'
@@ -371,7 +375,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: package/vendors/cef
-          key: cef-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}
+          # Intel desktop validation moved images; its compiled CEF wrapper must
+          # be rebuilt with that image's SDK without invalidating other targets.
+          key: cef-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}${{ matrix.platform == 'darwin' && matrix.arch == 'x64' && format('-{0}', matrix.os) || '' }}
 
       - name: Cache core build dependencies
         if: matrix.platform != 'linux'
@@ -392,7 +398,7 @@ jobs:
           path: |
             package/src/native/build/process_helper
             package/src/native/build/process_helper.exe
-          key: process-helper-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}-${{ hashFiles('package/src/native/**/cef_process_helper_*', 'package/scripts/macos-release.js') }}
+          key: process-helper-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}-${{ hashFiles('package/src/native/**/cef_process_helper_*', 'package/scripts/macos-release.js') }}${{ matrix.platform == 'darwin' && matrix.arch == 'x64' && format('-{0}', matrix.os) || '' }}
 
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         run: node scripts/package-release.js
@@ -531,22 +537,6 @@ jobs:
           path: package/electrobun-cef-${{ matrix.platform_name }}-${{ matrix.arch }}.tar.gz
           if-no-files-found: ignore
 
-      - name: Clean up after artifact upload
-        shell: bash
-        run: |
-          echo "Disk space before cleanup:"
-          df -h . || true
-          # Remove uploaded tar.gz files
-          rm -f package/*.tar.gz
-          # Namespace retains CEF on its version-checked persistent volume.
-          if [[ "$RUNNER_OS" != Linux ]]; then
-            rm -rf package/vendors/cef
-          fi
-          # Remove build intermediates
-          rm -rf package/build
-          echo "Disk space after cleanup:"
-          df -h . || true
-
       - name: Install Apple Certificate
         if: matrix.platform == 'darwin'
         env:
@@ -575,6 +565,137 @@ jobs:
         working-directory: kitchen
         env:
           HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
+
+      - name: Preserve secondary Windows user temporary directory
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TEMP)) {
+            throw 'The Windows runner must provide its default user TEMP'
+          }
+          "ELECTROBUN_UPDATER_E2E_WINDOWS_TEMP=$env:TEMP" >> $env:GITHUB_ENV
+
+      - name: Set secondary diagnostics temporary directory
+        if: (matrix.platform == 'darwin' && matrix.arch == 'x64') || (matrix.platform != 'darwin' && matrix.arch == 'arm64')
+        shell: bash
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "ELECTROBUN_DIAGNOSTICS_TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Prepare secondary Windows desktop shell
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
+        run: |
+          # Windows ARM images can leave first-sign-in privacy setup covering
+          # all app windows and blocking Shell_NotifyIcon, even with Explorer
+          # running. Suppress that experience on this disposable CI machine.
+          # https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience
+          foreach ($root in @('HKLM:', 'HKCU:')) {
+            $policy = "$root\SOFTWARE\Policies\Microsoft\Windows\OOBE"
+            New-Item -Path $policy -Force | Out-Null
+            New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
+          }
+          $runnerSession = (Get-Process -Id $PID).SessionId
+          $setupProcesses = Get-Process -Name UserOOBEBroker,CloudExperienceHostBroker,WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $runnerSession
+          if ($setupProcesses) {
+            $setupProcesses | Stop-Process -Force
+            Start-Sleep -Seconds 3
+          }
+          # First-login setup can leave a Start menu flyout covering the apps.
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Seconds 1
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DesktopShell {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            public static extern IntPtr FindWindow(string className, string title);
+          }
+          '@
+          Write-Host "Runner session: $((Get-Process -Id $PID).SessionId)"
+          if ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
+            Write-Host 'Starting Explorer for notification-area tests.'
+            Start-Process "$env:WINDIR\explorer.exe"
+          }
+          $deadline = (Get-Date).AddSeconds(30)
+          while ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
+            if ((Get-Date) -gt $deadline) {
+              throw 'Windows shell notification area is unavailable in the runner session.'
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          Write-Host 'Windows shell notification area is ready.'
+
+      # Reuse the native release devkit in this build job. Primary targets keep
+      # their full independent VM suites; secondaries exercise only compatibility.
+      - name: Test secondary Linux architecture against release devkit
+        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
+        timeout-minutes: 60
+        working-directory: package
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
+            openbox > "$RUNNER_TEMP/architecture-openbox.log" 2>&1 &
+            openbox_pid=$!
+            trap "kill $openbox_pid 2>/dev/null || true" EXIT
+            vulkaninfo --summary
+            hutch scripts/test-vm.ts --architecture-only --reuse-devkit
+          '
+
+      - name: Test secondary desktop architecture against release devkit
+        if: (matrix.platform == 'darwin' && matrix.arch == 'x64') || (matrix.platform == 'win32' && matrix.arch == 'arm64')
+        timeout-minutes: 60
+        working-directory: package
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 3600
+        env:
+          ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: ${{ matrix.platform == 'win32' && '900000' || '300000' }}
+          ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: ${{ matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' || '0' }}
+        run: hutch scripts/test-vm.ts --architecture-only --reuse-devkit
+
+      - name: Upload secondary architecture diagnostics
+        if: always() && ((matrix.platform == 'darwin' && matrix.arch == 'x64') || (matrix.platform != 'darwin' && matrix.arch == 'arm64'))
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v6
+        with:
+          name: architecture-checks-${{ matrix.platform_name }}-${{ matrix.arch }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/electrobun-test-vm-*/**
+            ${{ runner.temp }}/electrobun-architecture-*/**
+            ${{ runner.temp }}/electrobun-check-architecture-*/**
+            ${{ runner.temp }}/electrobun-core-sync-*/**
+            ${{ runner.temp }}/electrobun-native-sdk-architecture-*/**
+            ${{ runner.temp }}/electrobun-kitchen-hang-*/**
+            ${{ runner.temp }}/electrobun-native-rpc-*/*.log
+            ${{ runner.temp }}/electrobun-native-rpc-*/*/*.log
+            ${{ runner.temp }}/electrobun-native-rpc-*/*/result.json
+            ${{ runner.temp }}/updater-lifecycle-e2e-*/signals/**
+            ${{ runner.temp }}/updater-lifecycle-e2e-diagnostics-*/**
+            ${{ runner.temp }}/architecture-openbox.log
+
+      - name: Clean up after artifact upload
+        shell: bash
+        run: |
+          echo "Disk space before cleanup:"
+          df -h . || true
+          # Remove uploaded tar.gz files
+          rm -f package/*.tar.gz
+          # Namespace retains CEF on its version-checked persistent volume.
+          if [[ "$RUNNER_OS" != Linux ]]; then
+            rm -rf package/vendors/cef
+          fi
+          # Remove build intermediates
+          rm -rf package/build
+          echo "Disk space after cleanup:"
+          df -h . || true
 
       - name: Typecheck Kitchen against local devkit
         if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')

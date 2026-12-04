@@ -21,6 +21,8 @@ type CreateVmTestCommandsOptions = {
 	platform?: NodeJS.Platform;
 	arch?: string;
 	releaseValidation?: boolean;
+	architectureOnly?: boolean;
+	reuseDevkit?: boolean;
 	excludeCottontail?: boolean;
 	macosIntelGraphicsOnly?: boolean;
 	macosWindowOnly?: boolean;
@@ -96,6 +98,80 @@ export type VmTestFailure = {
 type VmCommandRunner = (command: VmTestCommand) => Promise<void>;
 type VmFailureReporter = (failure: VmTestFailure) => void;
 
+// Secondary release targets validate their shipped ABI and known architecture
+// regressions. Reuse the devkit produced by this job: rebuilding a Debug devkit
+// and running whole OS behavioral suites belongs to the primary VM jobs.
+export function createArchitectureTestCommands({
+	hutchBinary, packageDir, kitchenDir = join(packageDir, "..", "kitchen"),
+	platform = process.platform, arch = process.arch,
+	windowsSigning = process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1",
+}: CreateVmTestCommandsOptions): VmTestCommand[] {
+	if (releaseVmCoverage(platform, arch) !== "architecture") {
+		throw new Error(`Focused architecture coverage is only for secondary targets: ${platform}/${arch}`);
+	}
+	const devkit = join(packageDir, "dist");
+	const environment = { HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit, HUTCH_BINARY: hutchBinary };
+	const verifyLabel = "Verify reused release devkit identity and native binaries";
+	const gpuBuildLabel = "Build two Bun GPU fixtures against release devkit";
+	const gpuTest = "WebGPU adapter: same-size reconfiguration preserves requested texture usage";
+	return [{
+		label: verifyLabel, command: "node",
+		args: ["scripts/verify-architecture-devkit.mjs"], cwd: packageDir,
+	}, {
+		label: "Bun FFI string arguments and callback ownership",
+		command: "node", args: ["scripts/run-bun-test.js", "src/sdks/main/proc/ffiCString.test.ts"],
+		cwd: packageDir, env: environment, requires: verifyLabel,
+	}, {
+		label: "Bun native and CEF startup, RPC and shutdown",
+		command: "node", args: ["scripts/test-native-rpc.mjs"], cwd: packageDir,
+		env: { ...environment, ELECTROBUN_NATIVE_RPC_MAINS: "bun", ELECTROBUN_NATIVE_RPC_RENDERERS: "native,cef" },
+		requires: verifyLabel,
+	}, {
+		label: "Native SDK architecture and callback boundaries",
+		command: "node", args: ["scripts/test-native-sdk-architecture.mjs", "--devkit", devkit],
+		cwd: packageDir, env: environment, requires: verifyLabel,
+	}, {
+		label: gpuBuildLabel, command: hutchBinary,
+		args: ["scripts/kitchen-matrix.ts", "--build-only", "--with=bun:system,bun:cef", "--jobs=1"],
+		cwd: kitchenDir, env: environment, requires: verifyLabel,
+	}, ...VM_WEBVIEWS.flatMap((webview): VmTestCommand[] => {
+		const auditLabel = `Verify Bun ${webview} GPU fixture binaries`;
+		const variantKey = kitchenVariantKey({ mainProcess: "bun", renderer: webview === "system" ? "native" : "cef" });
+		return [{
+			label: auditLabel, command: "node",
+			args: ["scripts/verify-architecture-devkit.mjs", "--binaries-only", join(kitchenDir, "build", "matrix", variantKey)],
+			cwd: packageDir, requires: gpuBuildLabel,
+		}, {
+		label: `Native GPU surface readback (${webview})`, command: hutchBinary,
+		args: ["scripts/kitchen-matrix.ts", "--launch-only", `--with=bun:${webview}`, `--timeout=${VM_GPU_TIMEOUT_SECONDS}`],
+		cwd: kitchenDir, requires: auditLabel,
+		env: {
+			...environment, AUTO_RUN: undefined, AUTO_RUN_TEST_NAME: gpuTest,
+			AUTO_RUN_CATEGORY: undefined, AUTO_RUN_WGPU: undefined,
+			ELECTROBUN_KITCHEN_COVERAGE: "full",
+		},
+		}];
+	}), {
+		label: "Native queue and callback synchronization regressions",
+		command: "node", args: ["scripts/core-synchronization-stress.mjs", "--architecture"],
+		cwd: packageDir, env: environment, requires: verifyLabel,
+	}, ...(platform === "win32" ? [{
+		label: "Windows ARM Threaded shutdown regression",
+		command: "node", args: ["scripts/test-windows-threaded-shutdown.mjs"],
+		cwd: packageDir, env: environment, requires: verifyLabel,
+	}] : []), {
+		label: `Zig ${platform === "win32" && windowsSigning ? "signed headless " : ""}install/start/uninstall smoke`,
+		command: "node", args: ["scripts/test-updater-lifecycle.mjs", "--backend=zig", "--focus=install-uninstall",
+			...(platform === "darwin" ? ["--macos-expanded"] : [])],
+		cwd: packageDir, requires: verifyLabel,
+		env: {
+			...environment,
+			ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
+			ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: platform === "win32" && windowsSigning ? "1" : "0",
+		},
+	}];
+}
+
 export function createVmTestCommands({
 	hutchBinary,
 	packageDir,
@@ -103,6 +179,8 @@ export function createVmTestCommands({
 	platform = process.platform,
 	arch = process.arch,
 	releaseValidation = false,
+	architectureOnly: explicitArchitecture = false,
+	reuseDevkit = false,
 	excludeCottontail = false,
 	macosIntelGraphicsOnly = false,
 	macosWindowOnly = false,
@@ -110,10 +188,15 @@ export function createVmTestCommands({
 	windowsSigning = process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1",
 	reportDir,
 }: CreateVmTestCommandsOptions): VmTestCommand[] {
-	if ([releaseValidation, macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly].filter(Boolean).length > 1) {
+	if ([releaseValidation, explicitArchitecture, macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly].filter(Boolean).length > 1) {
 		throw new Error("Release validation cannot be combined with a focused VM diagnostic; select only one mode.");
 	}
-	const architectureOnly = releaseValidation && releaseVmCoverage(platform, arch) === "architecture";
+	if (releaseValidation) releaseVmCoverage(platform, arch); // Reject undeclared release targets.
+	if (explicitArchitecture) {
+		if (!reuseDevkit) throw new Error("Secondary architecture checks require --reuse-devkit in the release build job.");
+		return createArchitectureTestCommands({ hutchBinary, packageDir, kitchenDir, platform, arch, windowsSigning });
+	}
+	if (reuseDevkit) throw new Error("--reuse-devkit is only valid for secondary architecture checks.");
 	const javascriptRuntimes = excludeCottontail ? ["bun"] as const : ["bun", "cottontail"] as const;
 	if (windowsGpuOnly && (platform !== "win32" || !["x64", "arm64"].includes(arch))) {
 		throw new Error("The focused Windows GPU diagnostic requires native Windows x64 or arm64.");
@@ -247,7 +330,7 @@ export function createVmTestCommands({
 				requires: verifyLabel,
 			}))];
 			return [...verification, {
-				label: `Kitchen ${macosIntelGraphicsOnly ? "Babylon diagnostic" : architectureOnly && main === "bun" ? "architecture tests" : "automated tests"} (${variantName})`,
+				label: `Kitchen ${macosIntelGraphicsOnly ? "Babylon diagnostic" : "automated tests"} (${variantName})`,
 				command: hutchBinary,
 				args: [
 					"scripts/kitchen-matrix.ts",
@@ -266,8 +349,6 @@ export function createVmTestCommands({
 						AUTO_RUN_TEST_NAME: undefined,
 						AUTO_RUN_WGPU: undefined,
 						AUTO_RUN_CATEGORY: "Babylon",
-					} : architectureOnly && main === "bun" ? {
-						ELECTROBUN_KITCHEN_COVERAGE: "architecture",
 					} : {}),
 					// Preserve AppKit transition evidence in the normal VM job.
 					...(platform === "darwin" ? { ELECTROBUN_DEBUG_FULLSCREEN: "1" } : {}),
@@ -283,17 +364,17 @@ export function createVmTestCommands({
 			// Includes the desktop-only native tests (dialogs, DPI, X11 geometry,
 			// Wayland capture, views URLs, WebView2, Windows UI) that need a real
 			// session; they skip themselves on other platforms.
-			label: architectureOnly ? "Native unit and platform fixtures" : "Unit and native tests",
+			label: "Unit and native tests",
 			command: hutchBinary,
-			args: [architectureOnly ? "test:unit-native" : "test:unit"],
+			args: ["test:unit"],
 			cwd: packageDir,
 		},
-		...(!architectureOnly ? [{
+		{
 			label: "Kitchen tooling tests",
 			command: hutchBinary,
 			args: ["test:tooling"],
 			cwd: kitchenDir,
-		}] : []),
+		},
 		{
 			label: "Shared updater and SDK tests",
 			command: hutchBinary,
@@ -311,12 +392,9 @@ export function createVmTestCommands({
 			},
 		},
 		{
-			label: architectureOnly && platform === "win32"
-				? `Zig ${windowsSigning ? "signed headless " : ""}install/start/uninstall smoke`
-				: "Zig install/update/uninstall lifecycle",
+			label: "Zig install/update/uninstall lifecycle",
 			command: hutchBinary,
-			args: [architectureOnly && platform === "win32"
-				? "test:updater-lifecycle:zig-install-uninstall" : "test:updater-lifecycle:zig"],
+			args: ["test:updater-lifecycle:zig"],
 			cwd: packageDir,
 			// Reuse the Zig lifecycle for signed headless install coverage. Bun
 			// retains the ordinary Setup path without another set of builds.
@@ -342,7 +420,7 @@ export function createVmTestCommands({
 			label: "Release checks",
 			command: hutchBinary,
 			args: releaseValidation
-				? ["scripts/check-release.ts", architectureOnly ? "architecture" : "release-vm"]
+				? ["scripts/check-release.ts", "release-vm"]
 				: ["check:release"],
 			cwd: packageDir,
 		},
@@ -419,20 +497,32 @@ export function createVmTestCommands({
 	];
 }
 
-export function parseVmTestArgs(args: string[]): { releaseValidation: boolean; macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean; windowsGpuOnly: boolean } {
+export function parseVmTestArgs(args: string[]): {
+	releaseValidation: boolean; architectureOnly: boolean; reuseDevkit: boolean;
+	macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean; windowsGpuOnly: boolean;
+} {
 	for (const arg of args) {
-		if (arg !== "--release-validation" && arg !== "--macos-intel-graphics-only" && arg !== "--macos-window-only" && arg !== "--windows-gpu-only") {
+		if (!["--release-validation", "--architecture-only", "--reuse-devkit", "--macos-intel-graphics-only", "--macos-window-only", "--windows-gpu-only"].includes(arg)) {
 			throw new Error(`Unknown VM test argument: ${arg}`);
 		}
 	}
 	const selection = {
 		releaseValidation: args.includes("--release-validation"),
+		architectureOnly: args.includes("--architecture-only"),
+		reuseDevkit: args.includes("--reuse-devkit"),
 		macosIntelGraphicsOnly: args.includes("--macos-intel-graphics-only"),
 		macosWindowOnly: args.includes("--macos-window-only"),
 		windowsGpuOnly: args.includes("--windows-gpu-only"),
 	};
-	if (Object.values(selection).filter(Boolean).length > 1) {
+	if ([selection.releaseValidation, selection.architectureOnly, selection.macosIntelGraphicsOnly,
+		selection.macosWindowOnly, selection.windowsGpuOnly].filter(Boolean).length > 1) {
 		throw new Error("Release validation cannot be combined with a focused VM diagnostic; select only one mode.");
+	}
+	if (selection.architectureOnly && !selection.reuseDevkit) {
+		throw new Error("--architecture-only requires --reuse-devkit from the release build job.");
+	}
+	if (selection.reuseDevkit && !selection.architectureOnly) {
+		throw new Error("--reuse-devkit requires architecture release validation.");
 	}
 	return selection;
 }
@@ -504,8 +594,8 @@ async function main(): Promise<void> {
 		: undefined;
 	const excludeCottontail = process.env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL === "1";
 	const commands = createVmTestCommands({ hutchBinary, packageDir, ...selection, excludeCottontail, reportDir });
-	if (selection.releaseValidation) {
-		console.log(`[test:vm] Release coverage: ${releaseVmCoverage(process.platform, process.arch)} (${process.platform}/${process.arch})`);
+	if (selection.releaseValidation || selection.architectureOnly) {
+		console.log(`[test:vm] Release coverage: ${selection.architectureOnly ? "architecture" : "full"} (${process.platform}/${process.arch})`);
 	}
 	const diagnostics = createTestRunDiagnostics("test-vm", commands);
 	console.log(`[test:vm] Logs and runtime details: ${diagnostics.summaryPath}`);

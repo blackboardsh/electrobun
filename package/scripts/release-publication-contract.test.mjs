@@ -79,7 +79,7 @@ function validatePublicationContract(source) {
 	const npmAcceptance = job(source, "npm-acceptance");
 	const mutablePublication = job(source, "publish-templates");
 	const templateAcceptance = job(source, "template-acceptance");
-	assert.match(build, /- os: macos-26-intel\n            platform: darwin\n            arch: x64\n            platform_name: darwin\n            artifact_platform: macos/);
+	assert.match(build, /- os: macos-15-intel\n            platform: darwin\n            arch: x64\n            platform_name: darwin\n            artifact_platform: macos/);
 	assert.match(build, /name: Verify native macOS runner architecture/);
 	assert.match(release, /--expect macos-arm64,macos-x64,linux-arm64,linux-x64,windows-x64,windows-arm64/);
 	assert.match(templateAcceptance, /^    needs: \[publish-templates\]$/m);
@@ -490,9 +490,9 @@ test("Kitchen cleanup cannot move before uploads or select a different release c
 	assert.throws(() => validatePublicationContract(moved), { code: "ERR_ASSERTION" });
 });
 
-test("contract keeps Intel build and CLI acceptance on 26 and app acceptance on 15", () => {
+test("contract keeps Intel build and app acceptance on 15 while CLI acceptance stays on 26", () => {
 	for (const [name, before, after] of [
-		["build", "macos-26-intel", "macos-15-intel"],
+		["build", "macos-15-intel", "macos-26-intel"],
 		["npm-acceptance", "macos-26-intel", "macos-15-intel"],
 		["template-acceptance", "macos-15-intel", "macos-26-intel"],
 	]) {
@@ -636,7 +636,8 @@ function validateReleaseTestGates(source) {
 	assert.ok(dependencies(smoke).includes("npm-publish"), "desktop smoke must wait for npm");
 	assert.ok(dependencies(smoke).includes("publish-templates"), "desktop smoke must wait for templates");
 	assert.match(vm, /uses: \.\/\.github\/workflows\/test-vm\.yml/);
-	assert.match(vm, /^      release_validation: true$/m, "release must opt into primary OS and secondary architecture validation");
+	assert.match(vm, /^      release_validation: true$/m, "release must opt into release validation");
+	assert.match(vm, /^      primary_only: true$/m, "release must reserve full VM suites for primary architectures");
 	assert.match(uiCore, /uses: \.\/\.github\/workflows\/ui-core\.yml/);
 	assert.match(warren, /uses: \.\/\.github\/workflows\/warren\.yml/);
 	assert.match(smoke, /uses: \.\/\.github\/workflows\/desktop-smoke\.yml/);
@@ -705,6 +706,7 @@ test("test gate contract rejects early publication or premature desktop smoke", 
 		["  managed-services:\n", "  managed-services:\n    if: false\n"],
 		["      - name: Test managed SDKs, native Insights, and lifecycle adapter\n", "      - name: Test managed SDKs, native Insights, and lifecycle adapter\n        if: false\n"],
 		["      release_validation: true", "      release_validation: false"],
+		["      primary_only: true", "      primary_only: false"],
 		["needs: [npm-publish, publish-templates]", "needs: [npm-publish]"],
 		["needs: [npm-publish, publish-templates]", "needs: [publish-templates]"],
 	]) {
@@ -733,6 +735,16 @@ function validateIntelGuiMatrices(source, intelSelector, armSelector, armTarget 
 			assert.equal(expression.slice(alternatives[0].index + alternatives[0][0].length, alternatives[1].index).trim(), `|| ${armSelector} &&`);
 			assert.deepEqual(matrix, [armTarget],
 				"only the explicit ARM-only selection may omit Intel macOS coverage");
+			continue;
+		}
+		const selector = index > 0
+			? expression.slice(alternatives[index - 1].index + alternatives[index - 1][0].length, alternatives[index].index).trim()
+			: "";
+		if (selector === "|| inputs.primary_only &&") {
+			assert.deepEqual(matrix, [armTarget,
+				{ runner: "ubuntu-24.04", arch: "x64" },
+				{ runner: "windows-2022", arch: "x64" },
+			], "the primary release matrix delegates secondary checks to their release builds");
 			continue;
 		}
 		const macOS = matrix.filter(({ runner }) => runner.startsWith("macos-"));
@@ -918,16 +930,24 @@ test("release keeps six artifact builds and six published desktop acceptance tar
 		["linux-arm64", "linux-x64", "macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]);
 });
 
-test("release VM validation is opt-in while manual full matrices remain available", () => {
+test("release runs three primary VM suites while standalone full matrices remain available", () => {
 	assert.match(windowDiagnosticWorkflow,
 		/release_validation:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+	assert.match(windowDiagnosticWorkflow,
+		/primary_only:\n        description: [^\n]+\n        type: boolean\n        default: false/);
 	const vm = job(windowDiagnosticWorkflow, "test");
 	const matrix = vm.match(/^        include: (.+)$/m)[1];
 	const manual = evaluateWorkflowExpression(matrix, { inputs: {} });
-	const release = evaluateWorkflowExpression(matrix, { inputs: { release_validation: true } });
+	const standaloneRelease = evaluateWorkflowExpression(matrix, { inputs: { release_validation: true } });
+	const release = evaluateWorkflowExpression(matrix, { inputs: { release_validation: true, primary_only: true } });
 	assert.equal(manual.length, 6);
-	assert.deepEqual(JSON.parse(JSON.stringify(release)), JSON.parse(JSON.stringify(manual)),
-		"the validation tier must not remove a native architecture from the matrix");
+	assert.deepEqual(JSON.parse(JSON.stringify(standaloneRelease)), JSON.parse(JSON.stringify(manual)),
+		"callers must explicitly opt into the primary-only matrix");
+	assert.deepEqual(JSON.parse(JSON.stringify(release)), [
+		{ runner: "macos-26", arch: "arm64" },
+		{ runner: "ubuntu-24.04", arch: "x64" },
+		{ runner: "windows-2022", arch: "x64" },
+	]);
 	for (const name of ["Run Linux desktop tests", "Run VM validation (macOS and Windows desktop)"]) {
 		const step = namedStep(vm, name);
 		const selection = step.match(/hutch test:vm (\$\{\{[^\n]+\}\})/)?.[1];
@@ -940,7 +960,74 @@ test("release VM validation is opt-in while manual full matrices remain availabl
 	assert.match(vm, /electrobun-check-architecture-\*\/\*\*/,
 		"secondary architecture failures must retain their diagnostics");
 	assert.doesNotMatch(job(workflow, "build"), /run: node scripts\/(?:core-synchronization-stress|test-windows-threaded-shutdown)\.mjs/,
-		"native synchronization coverage belongs to the required VM gate, without a duplicate build run");
+		"native synchronization belongs to the selected validation plan, without a duplicate build run");
+});
+
+function validateSecondaryBuildChecks(source) {
+	const build = job(source, "build");
+	const names = [
+		"Test secondary Linux architecture against release devkit",
+		"Test secondary desktop architecture against release devkit",
+	];
+	for (const name of names) {
+		const step = namedStep(build, name);
+		assert.match(step, /hutch scripts\/test-vm\.ts --architecture-only --reuse-devkit/);
+		assert.match(step, /^        working-directory: package$/m);
+		assert.doesNotMatch(step, /^\s+continue-on-error:/m);
+		for (const prerequisite of ["Build for ${{ matrix.platform_name }}-${{ matrix.arch }}", "Install Apple Certificate", "Prepare Kitchen against local devkit"]) {
+			assert.ok(build.indexOf(`name: ${name}\n`) > build.indexOf(`name: ${prerequisite}\n`), `${name} must reuse the prepared release devkit`);
+		}
+		assert.ok(build.indexOf(`name: ${name}\n`) < build.indexOf("name: Clean up after artifact upload\n"), `${name} needs the current build's tools`);
+		assert.ok(build.indexOf(`name: ${name}\n`) < build.indexOf("name: Build Kitchen\n"), `${name} must pass before publication artifacts are staged`);
+	}
+	for (const matrix of releaseBuildTargets) {
+		const selected = names.filter(name => {
+			const condition = namedStep(build, name).match(/^        if: (.+)$/m)?.[1];
+			assert.ok(condition);
+			return evaluateWorkflowExpression(`\${{ ${condition} }}`, { matrix });
+		});
+		assert.equal(selected.length, primaryBuildTargets.has(`${matrix.platform}-${matrix.arch}`) ? 0 : 1,
+			`${matrix.os} needs exactly its full VM or focused build validation`);
+	}
+	const linux = namedStep(build, names[0]);
+	assert.match(linux, /dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24'/);
+	assert.match(linux, /openbox > "\$RUNNER_TEMP\/architecture-openbox\.log"/);
+	assert.match(linux, /LIBGL_ALWAYS_SOFTWARE: '1'/);
+	assert.match(linux, /WEBKIT_DISABLE_DMABUF_RENDERER: '1'/);
+	assert.match(linux, /vulkaninfo --summary/);
+	assert.match(namedStep(build, "Install Linux build dependencies"), /mesa-utils mesa-vulkan-drivers vulkan-tools/);
+	const desktop = namedStep(build, names[1]);
+	assert.match(desktop, /shell: node \.\.\/scripts\/ci-desktop-shell\.mjs \{0\} 3600/);
+	assert.match(desktop, /ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: \$\{\{ matrix\.platform == 'win32' && vars\.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' \|\| '0' \}\}/);
+	assert.match(namedStep(build, "Preserve secondary Windows user temporary directory"), /ELECTROBUN_UPDATER_E2E_WINDOWS_TEMP=\$env:TEMP/);
+	const desktopSetup = namedStep(build, "Prepare secondary Windows desktop shell");
+	const runBody = step => step.slice(step.indexOf("        run: |")).split(/\n      #/)[0].trimEnd();
+	assert.equal(runBody(desktopSetup),
+		runBody(namedStep(windowDiagnosticWorkflow, "Prepare Windows desktop shell")),
+		"secondary Windows checks need the same real notification-area desktop as VM validation");
+	const diagnostics = namedStep(build, "Upload secondary architecture diagnostics");
+	assert.match(diagnostics, /^        if: always\(\) && /m);
+	assert.match(diagnostics, /name: architecture-checks-\$\{\{ matrix\.platform_name \}\}-\$\{\{ matrix\.arch \}\}/);
+	assert.match(diagnostics, /electrobun-test-vm-\*\/\*\*/);
+	assert.match(diagnostics, /electrobun-native-sdk-architecture-\*\/\*\*/);
+	assert.match(diagnostics, /updater-lifecycle-e2e-diagnostics-\*\/\*\*/);
+	for (const matrix of releaseBuildTargets) {
+		const condition = diagnostics.match(/^        if: (.+)$/m)[1];
+		assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, { matrix, always: () => true }),
+			!primaryBuildTargets.has(`${matrix.platform}-${matrix.arch}`));
+	}
+}
+
+test("secondary architecture checks reuse each release build and preserve desktop execution and diagnostics", () => {
+	validateSecondaryBuildChecks(workflow);
+	for (const [before, after] of [
+		["--architecture-only --reuse-devkit", "--architecture-only"],
+		["if: matrix.platform == 'linux' && matrix.arch == 'arm64'", "if: false"],
+		["shell: node ../scripts/ci-desktop-shell.mjs {0} 3600", "shell: pwsh"],
+		["name: architecture-checks-${{ matrix.platform_name }}-${{ matrix.arch }}", "name: architecture-checks"],
+	]) {
+		assert.throws(() => validateSecondaryBuildChecks(workflow.replace(before, after)), { code: "ERR_ASSERTION" });
+	}
 });
 
 test("pure release checks run once per OS while native and built-artifact gates retain both architectures", () => {
@@ -1186,4 +1273,25 @@ test("Namespace volumes avoid duplicate archive caching and survive release clea
 	}
 	const cleanup = namedStep(build, "Clean up after artifact upload");
 	assert.match(cleanup, /if \[\[ "\$RUNNER_OS" != Linux \]\]; then\s+rm -rf package\/vendors\/cef\s+fi/);
+});
+
+test("Intel image changes invalidate only its compiled CEF and process helper caches", () => {
+	const build = job(workflow, "build");
+	const format = (template, value) => template.replace("{0}", value);
+	for (const name of ["Cache CEF vendor directory", "Cache process_helper binary"]) {
+		const key = namedStep(build, name).match(/^          key: (.+)$/m)?.[1];
+		assert.ok(key);
+		const suffix = key.match(/(\$\{\{ matrix\.platform == 'darwin'[^\n]+\}\})$/)?.[1];
+		assert.ok(suffix, `${name} must distinguish the Intel image`);
+		for (const matrix of releaseBuildTargets) {
+			assert.equal(evaluateWorkflowExpression(suffix, { matrix, format }),
+				matrix.platform === "darwin" && matrix.arch === "x64" ? `-${matrix.os}` : "",
+				`${name}: unrelated targets must keep their existing cache identity`);
+		}
+		const intel = releaseBuildTargets.find(matrix => matrix.platform === "darwin" && matrix.arch === "x64");
+		assert.notEqual(evaluateWorkflowExpression(suffix, { matrix: intel, format }),
+			evaluateWorkflowExpression(suffix, { matrix: { ...intel, os: "macos-26-intel" }, format }));
+	}
+	assert.doesNotMatch(namedStep(build, "Cache core build dependencies"), /matrix\.os/,
+		"pinned downloaded dependencies do not need image invalidation");
 });
