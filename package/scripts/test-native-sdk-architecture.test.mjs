@@ -26,21 +26,54 @@ test("selected native child receives only the exact selector, never inherited fu
   assert.ok(!Object.hasOwn(nativeSdkEnvironment(env, root), "AUTO_RUN_TEST_NAME"));
 });
 
-test("packaged native entry discovery ignores compiler intermediates and rejects missing or duplicate apps", (t) => {
+function packagedFixture(root, target, bundle = "ElectrobunKitchenSink(zig-native)-dev") {
+  const os = { darwin: "macos", linux: "linux", win32: "win" }[target.platform];
+  const targetRoot = join(root, `dev-${os}-${target.arch}`);
+  const contents = target.platform === "darwin" ? join(targetRoot, `${bundle}.app`, "Contents") : join(targetRoot, bundle);
+  const executables = join(contents, target.platform === "darwin" ? "MacOS" : "bin");
+  mkdirSync(executables, { recursive: true });
+  const entry = join(executables, target.platform === "win32" ? "main.exe" : "main");
+  const launcher = join(executables, target.platform === "win32" ? "launcher.exe" : "launcher");
+  const core = join(executables, target.coreLibrary);
+  writeFileSync(entry, "packaged");
+  writeFileSync(launcher, "launcher");
+  writeFileSync(core, "release Core");
+  return { targetRoot, entry, launcher, core };
+}
+
+test("packaged entry discovery distinguishes actual Zig install/bin output on Linux and Windows", (t) => {
   const root = fixture(t);
-  for (const [platform, folder, name] of [["darwin", "Example.app/Contents/MacOS", "main"], ["linux", "Example/bin", "main"], ["win32", "Example/bin", "main.exe"]]) {
+  for (const platform of ["linux", "win32", "darwin"]) {
     const variant = join(root, platform);
-    mkdirSync(join(variant, ".compiler-cache"), { recursive: true });
-    writeFileSync(join(variant, ".compiler-cache", name), "intermediate");
-    assert.throws(() => findNativeSdkEntry(variant, platform), /found 0/);
-    const app = join(variant, folder);
-    mkdirSync(app, { recursive: true });
-    writeFileSync(join(app, name), "packaged");
-    assert.equal(findNativeSdkEntry(variant, platform), join(app, name));
-    mkdirSync(join(variant, "duplicate", folder), { recursive: true });
-    writeFileSync(join(variant, "duplicate", folder, name), "duplicate");
-    assert.throws(() => findNativeSdkEntry(variant, platform), /found 2/);
+    const target = { platform, arch: "arm64", coreLibrary: { darwin: "libElectrobunCore.dylib", linux: "libElectrobunCore.so", win32: "ElectrobunCore.dll" }[platform] };
+    const os = { darwin: "macos", linux: "linux", win32: "win" }[platform];
+    // Exact retained compiler install layout from Hutch buildZigMainExecutable.
+    const staging = join(variant, `dev-${os}-arm64`, ".electrobun-zig-main", `${os}-arm64`, "install", "bin");
+    mkdirSync(staging, { recursive: true });
+    writeFileSync(join(staging, platform === "win32" ? "main.exe" : "main"), "compiler output");
+    assert.throws(() => findNativeSdkEntry(variant, target), /found 0/);
+    const { entry } = packagedFixture(variant, target);
+    assert.equal(findNativeSdkEntry(variant, target), entry);
+    // A second real bundle must still fail; selecting the first is not safe.
+    packagedFixture(variant, target, "DuplicateApp-dev");
+    assert.throws(() => findNativeSdkEntry(variant, target), /found 2/);
   }
+});
+
+test("packaged entry discovery requires the requested target, launcher and manifest-named Core", (t) => {
+  const root = fixture(t);
+  const target = { platform: "linux", arch: "arm64", coreLibrary: "libElectrobunCore.so" };
+  packagedFixture(root, { ...target, arch: "x64" });
+  assert.throws(() => findNativeSdkEntry(root, target), /dev-linux-arm64/);
+  const { entry, launcher, core } = packagedFixture(root, target);
+  assert.equal(findNativeSdkEntry(root, target), entry);
+  for (const path of [launcher, core]) {
+    const original = readFileSync(path, "utf8");
+    rmSync(path);
+    assert.throws(() => findNativeSdkEntry(root, target), /found 0/);
+    writeFileSync(path, original);
+  }
+  assert.throws(() => findNativeSdkEntry(root, { ...target, coreLibrary: "unrelated.so" }), /found 0/);
 });
 
 test("release Core provenance rejects a missing or different bundled library", (t) => {

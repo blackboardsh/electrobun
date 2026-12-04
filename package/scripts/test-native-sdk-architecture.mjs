@@ -33,21 +33,29 @@ export function nativeSdkEnvironment(environment, devkit, testName) {
   return result;
 }
 
-export function findNativeSdkEntry(root, platform) {
+export function findNativeSdkEntry(root, { platform, arch, coreLibrary }) {
+  const operatingSystems = { darwin: "macos", linux: "linux", win32: "win" };
+  assert.ok(Object.hasOwn(operatingSystems, platform) && ["x64", "arm64"].includes(arch),
+    `Unsupported packaged native target: ${platform}-${arch}`);
+  const targetRoot = join(root, `dev-${operatingSystems[platform]}-${arch}`);
   const name = platform === "win32" ? "main.exe" : "main";
+  const launcher = platform === "win32" ? "launcher.exe" : "launcher";
+  assert.ok(typeof coreLibrary === "string" && coreLibrary.length > 0, "Expected the validated devkit's Core library path");
   const matches = [];
-  const visit = (directory) => {
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) visit(path);
-      // Compiler intermediates also contain a binary called main. Only the
-      // packaged executable beside Core is the app the launcher will run.
-      else if (entry.isFile() && entry.name === name &&
-        basename(directory) === (platform === "darwin" ? "MacOS" : "bin")) matches.push(path);
-    }
-  };
-  visit(root);
-  assert.equal(matches.length, 1, `Expected exactly one native ${name} in ${root}; found ${matches.length}`);
+  // Hutch places each bundle immediately inside dev-<os>-<arch>. Zig also
+  // retains .electrobun-zig-main/<os>-<arch>/install/bin/main here; recursively
+  // looking for bin/main mistakes that compiler output for a second app.
+  for (const entry of readdirSync(targetRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const contents = platform === "darwin" ? join(targetRoot, entry.name, "Contents") : join(targetRoot, entry.name);
+    const path = join(contents, platform === "darwin" ? "MacOS" : "bin", name);
+    // A packaged host has the launcher and the manifest's Core beside main;
+    // compiler output alone cannot establish which app will actually run.
+    if (existsSync(path) && existsSync(join(dirname(path), launcher)) &&
+      existsSync(join(dirname(path), basename(coreLibrary)))) matches.push(path);
+  }
+  assert.equal(matches.length, 1,
+    `Expected exactly one packaged native ${name} in ${targetRoot}; found ${matches.length}: ${JSON.stringify(matches)}`);
   return matches[0];
 }
 
@@ -145,7 +153,7 @@ export async function runNativeSdkArchitecture({ devkit = process.env.HUTCH_ELEC
         { cwd: kitchenRoot, env: variantEnvironment, log: join(diagnostics, `${variant.key}-build.log`), timeoutMs: 10 * 60_000 });
       assert.equal(build.exitCode, 0, `${variant.key}: native SDK build failed`);
       assert.equal(build.signal, null, `${variant.key}: native SDK build terminated by a signal`);
-      const entry = findNativeSdkEntry(directory, target.platform);
+      const entry = findNativeSdkEntry(directory, { ...target, coreLibrary: manifest.layout.runtime.coreLibrary });
       const launcher = join(dirname(entry), target.platform === "win32" ? "launcher.exe" : "launcher");
       assert.ok(existsSync(launcher), `Compiled native host is missing its launcher: ${launcher}`);
       const architecture = verifyNativeBinaries(dirname(entry), { ...target, requiredPaths: [basename(entry)] });
