@@ -1,4 +1,4 @@
-name: Namespace macOS native input diagnostic batch
+name: Namespace macOS packaged Bun input diagnostic batch
 
 on:
   push:
@@ -14,12 +14,19 @@ permissions:
 jobs:
   action-lifetime:
     runs-on: namespace-profile-macos-arm
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      ELECTROBUN_BUILD_ARCH: arm64
+      ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+      ELECTROBUN_REQUIRE_OS_INPUT: '1'
+      HUTCH_RUNTIME: bun
+      HUTCH_ELECTROBUN_DEVKIT_ROOT: ${{ github.workspace }}/package/dist
     steps:
       - uses: actions/checkout@v6
         with:
-          # Exact native input diagnostic source; every invocation compiles it fresh.
-          ref: 'd7ed5a8777899a607ba751d044372782040a7628'
+          # Exact diagnostics-only source; product build inputs match beta15.
+          ref: '2bb1f47247e328972ffd04cee208de2e3d5f963b'
+          submodules: recursive
           persist-credentials: false
       - uses: ./.github/actions/namespace-macos-keep-awake
       - name: Verify assertions survive the action step
@@ -70,17 +77,28 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
+      - name: Set the same diagnostics temporary directory as VM validation
+        shell: bash
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "ELECTROBUN_DIAGNOSTICS_TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
       - name: Record bounded native host and display information
         timeout-minutes: 2
         shell: bash
         run: |
           node --input-type=module <<'NODE'
           import { spawnSync } from 'node:child_process';
-          import { writeFileSync } from 'node:fs';
+          import { readFileSync, writeFileSync } from 'node:fs';
           import { join } from 'node:path';
           if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('Expected native macOS ARM64');
           const commands = [
             ['git', ['rev-parse', 'HEAD']],
+            ['hutch', ['--version']],
             ['/usr/bin/sw_vers', []],
             ['/usr/bin/xcodebuild', ['-version']],
             ['/usr/bin/xcrun', ['--sdk', 'macosx', '--show-sdk-version']],
@@ -91,38 +109,86 @@ jobs:
               stdout: result.stdout || '', stderr: result.stderr || '' };
           });
           writeFileSync(join(process.env.RUNNER_TEMP, 'electrobun-macos-keep-awake', 'host.json'),
-            JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch, commands }, null, 2) + '\n');
+            JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch, hutchPragma: readFileSync('package/hutch.config.ts', 'utf8').split(/\r?\n/, 1)[0], commands }, null, 2) + '\n');
           NODE
-      - name: Run ten independent fresh native window-input fixtures
-        timeout-minutes: 12
+      - name: Install package dependencies as in VM validation
+        working-directory: package
+        run: hutch run install
+      - name: Build the matching ordinary VM package devkit
+        id: package-build
+        timeout-minutes: 15
+        working-directory: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          hutch build.ts 2>&1 | tee "$RUNNER_TEMP/electrobun-macos-keep-awake/package-build.log"
+      - name: Run five independent packaged Bun OS-input fixtures
+        timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
           diagnostics="$RUNNER_TEMP/electrobun-macos-keep-awake"
           failures=0
-          printf 'repetition\tfixture_exit\tlog_exit\tpass_marker\n' > "$diagnostics/window-input-status.tsv"
-          # Fixed diagnostic sample count: keep every failure and run every
-          # invocation from scratch; a later pass cannot erase an earlier fail.
-          for repetition in {1..10}; do
-            log="$diagnostics/window-input-$repetition.log"
-            echo "Starting fresh native window-input invocation $repetition of 10"
+          printf 'repetition\tfixture_exit\tlog_exit\treport_passed\n' > "$diagnostics/packaged-input-status.tsv"
+          # Fixed diagnostic sample count. Every invocation builds a fresh app
+          # against this devkit; a later pass cannot erase an earlier failure.
+          for repetition in {1..5}; do
+            log="$diagnostics/packaged-input-$repetition.log"
+            export ELECTROBUN_WINDOW_INPUT_REPORT="$diagnostics/packaged-input-$repetition.json"
+            echo "Starting packaged Bun OS-input invocation $repetition of 5"
             set +e
-            node package/scripts/test-macos-window-input.mjs 2>&1 | tee "$log"
+            node package/scripts/test-macos-window-input-os.mjs --runtime=bun 2>&1 | tee "$log"
             statuses=("${PIPESTATUS[@]}")
             set -e
-            marker=false
-            if awk '/^PASS: original drag events, titlebar preferences, Fill\/restore, and first WebKit click$/ { found = 1 } END { exit !found }' "$log"; then
-              marker=true
+            report_passed=false
+            if node --input-type=module -e 'import { readFileSync } from "node:fs"; const report = JSON.parse(readFileSync(process.env.ELECTROBUN_WINDOW_INPUT_REPORT, "utf8")); if (report.passed !== true || report.runtime !== "bun" || report.pointerBefore?.trusted !== true || report.pointerBefore?.postEvents !== true) throw new Error("Packaged OS-input assertions or required native permissions did not pass");'; then
+              report_passed=true
             fi
-            printf '%d\t%d\t%d\t%s\n' "$repetition" "${statuses[0]}" "${statuses[1]}" "$marker" >> "$diagnostics/window-input-status.tsv"
-            printf '{"repetition":%d,"fixtureExitStatus":%d,"logExitStatus":%d,"passMarker":%s}\n' \
-              "$repetition" "${statuses[0]}" "${statuses[1]}" "$marker" > "$diagnostics/window-input-$repetition.json"
-            if [[ "${statuses[0]}" -ne 0 || "${statuses[1]}" -ne 0 || "$marker" != true ]]; then
+            printf '%d\t%d\t%d\t%s\n' "$repetition" "${statuses[0]}" "${statuses[1]}" "$report_passed" >> "$diagnostics/packaged-input-status.tsv"
+            printf '{"repetition":%d,"fixtureExitStatus":%d,"logExitStatus":%d,"reportPassed":%s}\n' \
+              "$repetition" "${statuses[0]}" "${statuses[1]}" "$report_passed" > "$diagnostics/packaged-input-status-$repetition.json"
+            if [[ "${statuses[0]}" -ne 0 || "${statuses[1]}" -ne 0 || "$report_passed" != true ]]; then
               failures=$((failures + 1))
             fi
           done
-          printf '{"completed":10,"failed":%d}\n' "$failures" > "$diagnostics/window-input-batch.json"
+          printf '{"completed":5,"failed":%d}\n' "$failures" > "$diagnostics/packaged-input-batch.json"
           [[ "$failures" -eq 0 ]]
+      - name: Compare rebuilt and packaged runtime hashes with beta15
+        if: always()
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const diagnostics = join(process.env.RUNNER_TEMP, 'electrobun-macos-keep-awake');
+          mkdirSync(diagnostics, { recursive: true });
+          const expected = {
+            coreSha256: '3caa22e88fac8c50be8d4e92d24e44770dcbcf19a57de61408042e52e177b9df',
+            nativeWrapperSha256: '10d7ac61933e27dbbba958de611c1b8a159d6dd2783edf4dc5e09167b6fd6e95',
+            preloadSha256: '387d155a39cc62b102c1525177e5f6faa3ad28d2c534125cdf59cb339252abc1',
+          };
+          const compare = values => Object.fromEntries(Object.entries(expected).map(([key, sha256]) =>
+            [key, { expected: sha256, actual: values[key] ?? null, matches: values[key] === sha256 }]));
+          const actual = {};
+          const errors = [];
+          for (const [key, name] of Object.entries({ coreSha256: 'libElectrobunCore.dylib', nativeWrapperSha256: 'libNativeWrapper.dylib', preloadSha256: 'preload-full.js' })) {
+            try { actual[key] = createHash('sha256').update(readFileSync(join('package/dist', name))).digest('hex'); }
+            catch (error) { errors.push({ name, error: error.message }); }
+          }
+          const repetitions = [];
+          for (let repetition = 1; repetition <= 5; repetition++) {
+            try {
+              const report = JSON.parse(readFileSync(join(diagnostics, `packaged-input-${repetition}.json`), 'utf8'));
+              repetitions.push({ repetition, passed: report.passed, comparison: compare(report) });
+            } catch (error) { repetitions.push({ repetition, error: error.message }); }
+          }
+          writeFileSync(join(diagnostics, 'beta15-runtime-comparison.json'), JSON.stringify({
+            beta15SourceSha: '6cc6d4845f3ffae305cd8cca6aa1f10382bdc28e', beta15RunId: 47325360221,
+            rebuiltDevkit: compare(actual), errors, repetitions,
+          }, null, 2) + '\n');
+          NODE
       - name: Retain keep-awake lifetime and input evidence
         if: always()
         uses: actions/upload-artifact@v6
