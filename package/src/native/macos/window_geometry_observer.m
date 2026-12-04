@@ -21,6 +21,14 @@ static NSDictionary *EBWindowState(NSWindow *window) {
   CGDirectDisplayID screenID = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
   return @{
     @"windowNumber": @(window.windowNumber),
+    @"windowClass": NSStringFromClass(window.class),
+    @"key": @(window.keyWindow), @"main": @(window.mainWindow),
+    @"visible": @(window.visible), @"miniaturized": @(window.miniaturized),
+    @"canBecomeKey": @(window.canBecomeKeyWindow),
+    @"canBecomeMain": @(window.canBecomeMainWindow),
+    @"appActive": @(NSApp.active),
+    @"appKeyWindowNumber": @(NSApp.keyWindow.windowNumber),
+    @"appMainWindowNumber": @(NSApp.mainWindow.windowNumber),
     @"windowFrame": EBRect(window.frame),
     @"contentBounds": EBRect(window.contentView.bounds),
     @"screenID": screen.deviceDescription[@"NSScreenNumber"] ?: @0,
@@ -59,15 +67,27 @@ static NSDictionary *EBWindowState(NSWindow *window) {
   NSArray<NSNotificationName> *names = @[
     NSWindowDidChangeScreenNotification,
     NSWindowDidChangeBackingPropertiesNotification,
-    NSWindowDidResizeNotification
+    NSWindowDidResizeNotification,
+    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification,
+    NSWindowDidBecomeMainNotification, NSWindowDidResignMainNotification
   ];
-  NSArray<NSString *> *kinds = @[@"screen", @"backing", @"resize"];
+  NSArray<NSString *> *kinds = @[@"screen", @"backing", @"resize",
+    @"become-key", @"resign-key", @"become-main", @"resign-main"];
   for (NSUInteger i = 0; i < names.count; ++i) {
     NSString *kind = kinds[i];
     id token = [NSNotificationCenter.defaultCenter addObserverForName:names[i]
       object:window queue:nil usingBlock:^(NSNotification *notification) {
         (void)notification;
         [weakSelf record:kind];
+      }];
+    [self.tokens addObject:token];
+  }
+  for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification,
+    NSApplicationDidResignActiveNotification]) {
+    id token = [NSNotificationCenter.defaultCenter addObserverForName:name object:NSApp
+      queue:nil usingBlock:^(NSNotification *notification) {
+        [weakSelf record:[notification.name isEqualToString:NSApplicationDidBecomeActiveNotification]
+          ? @"app-active" : @"app-inactive"];
       }];
     [self.tokens addObject:token];
   }
@@ -105,8 +125,16 @@ static NSDictionary *EBWindowState(NSWindow *window) {
 static char EBGeometryObserverKey;
 static NSData *EBGeometryLastJSON;
 
-__attribute__((visibility("default")))
-const char *electrobunGeometrySnapshot(void *windowPointer, void *abstractViewPointer) {
+static EBGeometryObserver *EBObserverForWindow(NSWindow *window) {
+  EBGeometryObserver *observer = objc_getAssociatedObject(window, &EBGeometryObserverKey);
+  if (!observer) {
+    observer = [[EBGeometryObserver alloc] initWithWindow:window];
+    objc_setAssociatedObject(window, &EBGeometryObserverKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  return observer;
+}
+
+static const char *EBGeometrySnapshot(void *windowPointer, void *abstractViewPointer, void *peerPointer) {
   __block NSString *jsonText = nil;
   void (^snapshot)(void) = ^{
     @autoreleasepool {
@@ -116,11 +144,7 @@ const char *electrobunGeometrySnapshot(void *windowPointer, void *abstractViewPo
           jsonText = @"{\"error\":\"Expected a live NSWindow pointer\"}";
           return;
         }
-        EBGeometryObserver *observer = objc_getAssociatedObject(window, &EBGeometryObserverKey);
-        if (!observer) {
-          observer = [[EBGeometryObserver alloc] initWithWindow:window];
-          objc_setAssociatedObject(window, &EBGeometryObserverKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
+        EBGeometryObserver *observer = EBObserverForWindow(window);
         id abstractView = (__bridge id)abstractViewPointer;
         NSView *nativeView = nil;
         if (abstractView && [abstractView respondsToSelector:@selector(nsView)])
@@ -134,6 +158,23 @@ const char *electrobunGeometrySnapshot(void *windowPointer, void *abstractViewPo
           @"resize": @(observer.resizes)
         };
         result[@"events"] = [observer.events copy];
+        result[@"eventCount"] = @(observer.sequence);
+        result[@"eventLimit"] = @256;
+        result[@"droppedEvents"] = @(observer.sequence - observer.events.count);
+        // Capture both windows in the same existing main-queue snapshot. A
+        // second synchronous FFI probe could itself alter activation ordering.
+        NSWindow *peer = (__bridge NSWindow *)peerPointer;
+        if (peer && [peer isKindOfClass:NSWindow.class]) {
+          EBGeometryObserver *peerObserver = EBObserverForWindow(peer);
+          NSMutableDictionary *peerState = [EBWindowState(peer) mutableCopy];
+          peerState[@"timestamp"] = @(NSDate.date.timeIntervalSince1970);
+          peerState[@"uptime"] = @(NSProcessInfo.processInfo.systemUptime);
+          peerState[@"events"] = [peerObserver.events copy];
+          peerState[@"eventCount"] = @(peerObserver.sequence);
+          peerState[@"eventLimit"] = @256;
+          peerState[@"droppedEvents"] = @(peerObserver.sequence - peerObserver.events.count);
+          result[@"peer"] = peerState;
+        }
         result[@"viewPresent"] = @(nativeView != nil);
         if ([abstractView respondsToSelector:@selector(mirrorModeEnabled)])
           result[@"mirrorModeEnabled"] = @([(id<EBGeometryNativeView>)abstractView mirrorModeEnabled]);
@@ -179,4 +220,14 @@ const char *electrobunGeometrySnapshot(void *windowPointer, void *abstractViewPo
   [terminated appendBytes:&terminator length:1];
   EBGeometryLastJSON = terminated;
   return (const char *)EBGeometryLastJSON.bytes;
+}
+
+__attribute__((visibility("default")))
+const char *electrobunGeometrySnapshot(void *windowPointer, void *abstractViewPointer) {
+  return EBGeometrySnapshot(windowPointer, abstractViewPointer, NULL);
+}
+
+__attribute__((visibility("default")))
+const char *electrobunGeometrySnapshotWithPeer(void *windowPointer, void *abstractViewPointer, void *peerPointer) {
+  return EBGeometrySnapshot(windowPointer, abstractViewPointer, peerPointer);
 }
