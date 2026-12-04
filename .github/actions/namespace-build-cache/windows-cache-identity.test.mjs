@@ -120,6 +120,36 @@ test("CMake identity retains bounded vendor suffixes and rejects malformed versi
   }
 });
 
+test("MSVC linker help permits informational status only with one Microsoft version banner and no diagnostic errors", () => {
+  const banner = "Microsoft (R) Incremental Linker Version 14.44.35229.0";
+  const withLinker = result => fixture({ response: (command, args) =>
+    command.endsWith("link.exe") && args[0] === "/?" ? result : null }).options;
+  for (const status of [0, 1100]) {
+    for (const stream of ["stdout", "stderr"]) {
+      const result = collectWindowsCacheIdentity(withLinker({ status, [stream]: `${banner}\r\nCopyright (C) Microsoft Corporation. All rights reserved.\r\nusage: LINK [options] [files] [@commandfile]\r\n` }));
+      assert.equal(result.identity.linkerVersion, "14.44.35229.0");
+      assert.deepEqual(result.linkerProbe, { schema: 1, status: "validated", exitCode: status, banner, version: "14.44.35229.0" });
+    }
+  }
+  for (const status of [1, 2, 128, 1104, 1120]) {
+    assert.throws(() => collectWindowsCacheIdentity(withLinker({ status, stdout: banner })), /probe failed: link.exe/);
+  }
+  for (const status of [0, 1100]) {
+    for (const output of ["", "link (GNU coreutils) 9.7", "Incremental Linker Version 14.44.35229.0",
+      `${banner} garbage`, `${banner}\n${banner}`, `${banner}\nLINK : fatal error LNK1104: cannot open file`,
+      `${banner}\nerror LNK1100: failed`, `${banner}\nLINK : error LNK1100: failed`,
+      `${banner}\nfoo.obj : error LNK2001: unresolved symbol`, `${banner}\nlink.exe : fatal error LNK1100: failed`,
+      `Microsoft (R) Incremental Linker Version 14.44.${"9".repeat(130)}.0`]) {
+      assert.throws(() => collectWindowsCacheIdentity(withLinker({ status, stdout: output })), /Microsoft version banner|diagnostic error/);
+    }
+  }
+  for (const commandName of ["cl.exe", "cmake.exe", "tar.exe"]) {
+    const f = fixture({ response: command => command.endsWith(commandName)
+      ? { status: 1100, stdout: banner } : null });
+    assert.throws(() => collectWindowsCacheIdentity(f.options), /probe failed/, `${commandName} must not inherit the linker exception`);
+  }
+});
+
 test("unsupported process or native machine fails before tool discovery", () => {
   for (const changes of [{ platform: "darwin" }, { processArch: "arm64" }]) {
     const f = fixture();

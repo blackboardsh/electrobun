@@ -95,10 +95,19 @@ export function collectWindowsCacheIdentity({
   const compilerBanner = `${compilerResult.stdout || ""}\n${compilerResult.stderr || ""}`;
   const compilerMatch = compilerBanner.match(/Compiler Version (\d+(?:\.\d+){1,3}) for (x64|ARM64)\b/iu);
   assert.equal(compilerMatch?.[2].toLowerCase(), "x64", "Selected compiler must identify the x64 target");
-  const linkerResult = run(linker, ["/?"], localized);
-  const linkerMatch = `${linkerResult.stdout || ""}\n${linkerResult.stderr || ""}`
-    .match(/Incremental Linker Version (\d+(?:\.\d+){1,3})\b/iu);
-  assert.ok(linkerMatch, "Selected linker did not report its version");
+  // MSVC's informational help exits 1100; this exception applies only to
+  // this help query, and still requires one Microsoft banner without errors.
+  // https://dart.googlesource.com/native.git/+/9d35138f/pkgs/native_toolchain_c/lib/src/native_toolchain/msvc.dart
+  const linkerResult = run(linker, ["/?"], localized, [0, 1100]);
+  const linkerOutput = `${linkerResult.stdout || ""}\n${linkerResult.stderr || ""}`;
+  assert.ok(!/(?:\b(?:fatal\s+)?error\s+LNK\d+\b|^\s*(?:LINK\s*:\s*)?(?:fatal\s+)?error\b)/imu.test(linkerOutput),
+    "Selected linker help reported a diagnostic error");
+  const linkerMatches = [...linkerOutput.matchAll(/^Microsoft \(R\) Incremental Linker Version (\d+(?:\.\d+){1,3})[ \t]*\r?$/gmu)];
+  assert.ok(linkerMatches.length === 1 && linkerMatches[0][0].trim().length <= 128,
+    "Selected linker did not report exactly one bounded Microsoft version banner");
+  const linkerVersion = linkerMatches[0][1];
+  const linkerProbe = { schema: 1, status: "validated", exitCode: linkerResult.status,
+    banner: linkerMatches[0][0].trim(), version: linkerVersion };
   const cmakeResult = run(cmake, ["--version"]);
   // Visual Studio ships versions such as 3.31.6-msvc6. Preserve that vendor
   // identity rather than treating its build as the upstream numeric release.
@@ -117,13 +126,13 @@ export function collectWindowsCacheIdentity({
     platform: "win32", arch: "x64", osBuild,
     msvcToolset: numericVersion(value(configured, "VCToolsVersion"), "MSVC toolset"),
     compilerVersion: numericVersion(compilerMatch[1], "Compiler"),
-    linkerVersion: numericVersion(linkerMatch[1], "Linker"),
+    linkerVersion: numericVersion(linkerVersion, "Linker"),
     windowsSdk: numericVersion(value(configured, "WindowsSDKVersion"), "Windows SDK"),
     ucrtVersion: numericVersion(value(configured, "UCRTVersion"), "UCRT"),
     cmake: cmakeMatch[1], cmakeGenerator: "NMake Makefiles",
     tarVersion, tarSha256: createHash("sha256").update(readFile(tar)).digest("hex"),
   };
-  return { identity, diagnostics: { where, powershell, locator, installation, vcvars, compiler, linker, cmake, tar } };
+  return { identity, diagnostics: { where, powershell, locator, installation, vcvars, compiler, linker, cmake, tar }, linkerProbe };
 }
 
 export function parseIdentityArguments(args, env = process.env) {
@@ -138,10 +147,11 @@ export function parseIdentityArguments(args, env = process.env) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const options = parseIdentityArguments(process.argv.slice(2));
-  const { identity, diagnostics } = collectWindowsCacheIdentity();
+  const { identity, diagnostics, linkerProbe } = collectWindowsCacheIdentity();
   if (options.diagnosticsDirectory) {
     mkdirSync(options.diagnosticsDirectory, { recursive: true });
     writeFileSync(win32.join(options.diagnosticsDirectory, "windows-tool-paths.json"), `${JSON.stringify(diagnostics, null, 2)}\n`);
+    writeFileSync(win32.join(options.diagnosticsDirectory, "windows-linker-probe.json"), `${JSON.stringify(linkerProbe, null, 2)}\n`);
   }
   process.stdout.write(`${JSON.stringify(identity)}\n`);
 }
