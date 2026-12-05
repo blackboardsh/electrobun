@@ -1,0 +1,76 @@
+name: Windows OCR pixel replay
+
+on:
+  push:
+    branches: [codex/windows-arm-ocr]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-ocr-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  replay:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-11-arm, platform: windows-arm64 }
+          - { runner: namespace-profile-win-x64, platform: windows-x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install exact Pillow version
+        run: python -m pip install --disable-pip-version-check Pillow==11.3.0
+      - name: Install baseline OCR
+        shell: pwsh
+        run: |
+          choco install tesseract --version=5.5.3.20260724 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline Tesseract install failed' }
+          $tesseract = 'C:\Program Files\Tesseract-OCR\tesseract.exe'
+          & $tesseract --version
+          if ($LASTEXITCODE -ne 0) { throw 'Baseline Tesseract cannot execute' }
+          "SMOKE_TESSERACT=$tesseract" >> $env:GITHUB_ENV
+          "SMOKE_TESSDATA_DIR=C:\Program Files\Tesseract-OCR\tessdata" >> $env:GITHUB_ENV
+      - name: Install native ARM OCR comparison
+        if: matrix.platform == 'windows-arm64'
+        uses: ./.github/actions/setup-native-arm64-tesseract
+      - name: Download successful cold-run pixels
+        uses: actions/download-artifact@v6
+        with:
+          run-id: '47488392870'
+          github-token: ${{ github.token }}
+          name: smoke-screenshots-windows-arm64
+          path: ${{ runner.temp }}/ocr-cold
+      - name: Download failed focused-run pixels
+        uses: actions/download-artifact@v6
+        with:
+          run-id: '47491922872'
+          github-token: ${{ github.token }}
+          name: smoke-screenshots-windows-arm64
+          path: ${{ runner.temp }}/ocr-focused
+      - name: Replay unchanged pixels and OCR regions
+        shell: pwsh
+        run: |
+          python scripts/desktop-smoke/ocr-replay.py --cold "$env:RUNNER_TEMP/ocr-cold" --focused "$env:RUNNER_TEMP/ocr-focused" --output "$env:RUNNER_TEMP/ocr-replay" --timeout 150
+          exit $LASTEXITCODE
+      - name: Upload measurements including failures
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ocr-replay-${{ matrix.platform }}
+          path: ${{ runner.temp }}/ocr-replay/
+          if-no-files-found: warn
+          retention-days: 14
