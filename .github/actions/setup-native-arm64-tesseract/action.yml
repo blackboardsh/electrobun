@@ -1,22 +1,43 @@
-name: Set up native ARM64 Tesseract for replay
-description: Compare a native OCR executable with Chocolatey using identical installed language data.
+name: Set up native ARM64 Tesseract for desktop diagnostics
+description: Verify a native OCR executable using the identical Chocolatey language models without changing application tooling.
+inputs:
+  diagnostics-directory:
+    description: Directory for the executable and language-model verification receipt
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
+    - name: Preserve the existing shell environment
+      id: prepare
+      shell: pwsh
+      run: '& "${{ github.action_path }}/verify.ps1" -Phase Prepare'
+
     - name: Install native ARM64 OCR executable
       id: msys2
       uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
       with:
         msystem: CLANGARM64
+        path-type: minimal
+        location: ${{ steps.prepare.outputs.location }}
         update: true
         cache: false
         install: mingw-w64-clang-aarch64-tesseract-ocr
+      env:
+        MSYS2_PATH_TYPE: minimal
 
     - name: Verify native OCR architecture and shared language model
+      id: verify
       shell: pwsh
       env:
         MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
-        OCR_ACTION_PATH: ${{ github.action_path }}
-      run: |
-        & (Join-Path $env:OCR_ACTION_PATH 'verify.ps1')
-        if ($LASTEXITCODE -ne 0) { throw 'Native OCR setup verification failed' }
+        OCR_SETUP_STATE: ${{ steps.prepare.outputs.state-file }}
+        OCR_DIAGNOSTICS_DIRECTORY: ${{ inputs.diagnostics-directory }}
+      run: '& "${{ github.action_path }}/verify.ps1" -Phase Verify'
+
+    - name: Restore the previous shell environment
+      if: always() && steps.prepare.outputs.state-file != ''
+      shell: pwsh
+      env:
+        OCR_SETUP_STATE: ${{ steps.prepare.outputs.state-file }}
+      run: '& "${{ github.action_path }}/verify.ps1" -Phase Restore'

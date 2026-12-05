@@ -41,6 +41,10 @@ on:
         description: Log native UI lock, frame, and dispatch timing on Windows
         type: boolean
         default: false
+      native_arm_ocr:
+        description: Diagnose native ARM OCR with the same language model and passive resource counters
+        type: boolean
+        default: false
       bunny_diagnostics:
         description: Trace the generated Bunny app on one selected Intel macOS or Windows x64 runner
         type: boolean
@@ -80,6 +84,7 @@ jobs:
     timeout-minutes: 120
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'windows-2022' && '1' || '0' }}
+      SMOKE_RESOURCE_MONITOR: ${{ github.event_name == 'workflow_dispatch' && inputs.native_arm_ocr && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -171,6 +176,17 @@ jobs:
             Start-Sleep -Seconds (20 * $attempt)
           }
           "SMOKE_TESSERACT=$tesseract" >> $env:GITHUB_ENV
+      - name: Install native ARM OCR diagnostic
+        if: github.event_name == 'workflow_dispatch' && inputs.native_arm_ocr && matrix.runner == 'windows-11-arm'
+        uses: ./.github/actions/setup-native-arm64-tesseract
+        with:
+          diagnostics-directory: ${{ runner.temp }}/desktop-smoke-results
+      - name: Select verified native ARM OCR diagnostic
+        if: github.event_name == 'workflow_dispatch' && inputs.native_arm_ocr && matrix.runner == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          if ($env:SMOKE_NATIVE_TESSERACT_READY -ne '1') { throw 'Native OCR did not verify its exact language model' }
+          "SMOKE_TESSERACT=$env:SMOKE_NATIVE_TESSERACT" >> $env:GITHUB_ENV
       - name: Install desktop driver
         env:
           DESKTOP_BASE_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -278,10 +294,21 @@ jobs:
         run: |
           $output = Join-Path $env:RUNNER_TEMP 'desktop-smoke-results'
           New-Item -ItemType Directory -Force -Path $output | Out-Null
-          python scripts/desktop-smoke/preflight.py "$output" 2>&1 | Tee-Object -FilePath "$output/preflight.log"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node scripts/desktop-smoke/run.mjs --version "$env:RELEASE_VERSION" --platform "$env:SMOKE_PLATFORM" --output "$output" --scenarios "$env:SMOKE_SCENARIOS"
-          exit $LASTEXITCODE
+          $monitor = $null
+          $smokeExit = 1
+          try {
+            if ($env:SMOKE_RESOURCE_MONITOR -eq '1') {
+              $monitorArguments = '"{0}" --output "{1}" --duration 1800 --interval 5' -f (Join-Path $env:GITHUB_WORKSPACE 'scripts/desktop-smoke/windows-resource-monitor.py'), (Join-Path $output 'windows-resources.jsonl')
+              $monitor = Start-Process -FilePath $env:SMOKE_PYTHON -ArgumentList $monitorArguments -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $output 'resource-monitor.stderr.log')
+            }
+            python scripts/desktop-smoke/preflight.py "$output" 2>&1 | Tee-Object -FilePath "$output/preflight.log"
+            if ($LASTEXITCODE -ne 0) { throw 'Desktop preflight failed' }
+            node scripts/desktop-smoke/run.mjs --version "$env:RELEASE_VERSION" --platform "$env:SMOKE_PLATFORM" --output "$output" --scenarios "$env:SMOKE_SCENARIOS"
+            $smokeExit = $LASTEXITCODE
+          } finally {
+            if ($monitor -and -not $monitor.HasExited) { Stop-Process -Id $monitor.Id -Force }
+          }
+          exit $smokeExit
       - name: Upload screenshots and logs
         if: always()
         id: artifact

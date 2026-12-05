@@ -1,9 +1,11 @@
 name: Windows OCR pixel replay
 
 on:
-  push:
-    branches: [codex/windows-arm-ocr]
   workflow_dispatch:
+
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
 
 permissions:
   contents: read

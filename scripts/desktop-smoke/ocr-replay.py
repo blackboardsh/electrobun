@@ -78,9 +78,18 @@ def replay(groups, *, command, tessdata, encoding, timeout, expected, must_be_pr
                 # Every transport variant must preserve all exact source pixels.
                 validation_started = time.perf_counter()
                 for path, source in zip(paths, images):
-                    with Image.open(path) as decoded:
-                        if digest_image(decoded.convert(source.mode)) != digest_image(source):
+                    decoded = Image.open(path)
+                    converted = None
+                    try:
+                        converted = decoded.convert(source.mode)
+                        if digest_image(converted) != digest_image(source):
                             raise RuntimeError(f'Encoding changed pixels: {encoding}, {path.name}')
+                    finally:
+                        if converted is not None:
+                            converted.close()
+                        # BMP's plugin retains its file on Windows after load;
+                        # explicit close also releases that secondary handle.
+                        decoded.close()
                 detail['pixelValidationSeconds'] = time.perf_counter() - validation_started
                 input_path = paths[0]
                 if len(paths) > 1:
