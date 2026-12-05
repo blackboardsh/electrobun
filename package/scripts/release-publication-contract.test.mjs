@@ -911,6 +911,8 @@ function evaluateWorkflowExpression(value, context) {
 	return expression === undefined ? value : runInNewContext(expression, {
 		startsWith: (value, prefix) => value.startsWith(prefix),
 		fromJSON: JSON.parse,
+		format: (pattern, ...values) => pattern.replace(/\{(\d+)\}/g, (_, index) => String(values[Number(index)])),
+		github: {}, inputs: {},
 		...context,
 	});
 }
@@ -1269,7 +1271,7 @@ test("UI and desktop smoke cache families survive release tag changes without sh
 			["ubuntu-24.04", "linux-x64"], ["ubuntu-24.04-arm", "linux-arm64"],
 			["macos-26", "macos-arm64"], ["windows-2022", "windows-x64"],
 		]) {
-			const matrix = { runner: logical };
+			const matrix = { runner: logical, platform: target };
 			const contexts = [
 				{ ref: "refs/tags/v2.0.9-beta.18", sha: "first" },
 				{ ref: "refs/tags/v2.0.9-beta.19", sha: "second" },
@@ -1288,6 +1290,47 @@ test("UI and desktop smoke cache families survive release tag changes without sh
 		}
 	}
 	assert.equal(identities.size, 8, "each of the four Namespace targets needs separate UI and smoke cache families");
+});
+
+function validateDesktopSmokeCacheRouting(source) {
+	const body = job(source, "smoke");
+	const routing = body.match(/^    runs-on: (.+)$/m)[1];
+	const rows = evaluateWorkflowExpression(body.match(/^        include: (.+)$/m)[1], { inputs: {} });
+	const cases = [
+		{ name: "release tag", event: "push", inputs: { version: "2.0.9-beta.20" } },
+		{ name: "full manual", event: "workflow_dispatch", inputs: { scenarios: "all" } },
+		{ name: "manual default", event: "workflow_dispatch", inputs: {} },
+		{ name: "manual empty", event: "workflow_dispatch", inputs: { scenarios: "" } },
+		{ name: "manually dispatched release calling reusable smoke", event: "workflow_dispatch", inputs: { version: "2.0.9-beta.20" } },
+		{ name: "non-manual subset input", event: "push", inputs: { scenarios: "kitchen-native-ui" } },
+		{ name: "focused Kitchen", event: "workflow_dispatch", inputs: { scenarios: "kitchen-native-ui" }, focused: true },
+		{ name: "focused compiler templates", event: "workflow_dispatch", inputs: { scenarios: "zig-wgpu,go-maze-wgpu" }, focused: true },
+	];
+	assert.equal(rows.length, 6, "exercise all four Namespace targets and both GitHub fallbacks");
+	for (const matrix of rows) {
+		for (const scenario of cases) {
+			const selected = evaluateWorkflowExpression(routing, { matrix, inputs: scenario.inputs,
+				github: { event_name: scenario.event, ref: "refs/tags/v2.0.9-beta.20" } });
+			const profile = namespaceRoutes[matrix.runner];
+			const expected = profile
+				? `${profile};overrides.cache-tag=electrobun-${matrix.platform}-smoke${scenario.focused ? "-focused" : ""}-v1`
+				: matrix.runner;
+			assert.equal(selected, expected, `${scenario.name}: ${matrix.platform} must select its intended cache family`);
+		}
+	}
+}
+
+test("focused manual smoke diagnostics cannot update full-suite cache generations", () => {
+	validateDesktopSmokeCacheRouting(publishedSmokeWorkflow);
+});
+
+test("focused smoke routing rejects treating absent reusable inputs as a subset", () => {
+	const changed = publishedSmokeWorkflow.replace(
+		"github.event_name == 'workflow_dispatch' && inputs.scenarios && inputs.scenarios != 'all'",
+		"github.event_name == 'workflow_dispatch' && inputs.scenarios != 'all'",
+	);
+	assert.notEqual(changed, publishedSmokeWorkflow);
+	assert.throws(() => validateDesktopSmokeCacheRouting(changed), { code: "ERR_ASSERTION" });
 });
 
 test("UI caching selects one cache backend and preserves fresh test execution", () => {
