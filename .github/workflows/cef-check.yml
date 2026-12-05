@@ -6,9 +6,14 @@ on:
     - cron: '0 9 * * 1'
   workflow_dispatch: # Allow manual trigger
 
+# CI exercises Bun; Cottontail remains available in shipped artifacts.
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
 jobs:
   check-and-build:
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-linux-x64
     steps:
       - uses: actions/checkout@v6
 

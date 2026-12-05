@@ -12,6 +12,11 @@ on:
           - macos-arm64
           - macos-intel
 
+# CI exercises Bun; Cottontail remains available in shipped artifacts.
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
 permissions:
   contents: read
 

@@ -94,7 +94,8 @@ class FakeWidget:
     def __init__(self, environment, name):
         self.environment = environment
         self.name = name
-        self.title = Mock()
+        self.title = Mock(return_value='Electrobun smoke desktop preflight')
+        self.focus_force = Mock()
         self.geometry = Mock()
         self.configure = Mock()
         self.attributes = Mock()
@@ -138,7 +139,7 @@ class FailsafeGui(SimpleNamespace):
 
 class FakeDesktop:
     def __init__(self, ready_at=0, deliver_click=True, pixel_color=(19, 201, 87),
-                 mutate_on_move=False, cursor=(0, 0)):
+                 mutate_on_move=False, cursor=(0, 0), app_active_at=0, key_window_at=0):
         self.clock = FakeClock()
         self.ready_at = ready_at
         self.deliver_click = deliver_click
@@ -152,6 +153,19 @@ class FakeDesktop:
         self.root = FakeWidget(self, 'root')
         self.button = FakeWidget(self, 'button')
         self.tk = SimpleNamespace(Tk=Mock(return_value=self.root), Button=Mock(side_effect=self.make_button))
+        self.native_window = SimpleNamespace(title=self.root.title,
+                                             makeKeyAndOrderFront_=Mock())
+        self.native_window.isKeyWindow = Mock(
+            side_effect=lambda: self.native_window.makeKeyAndOrderFront_.called and
+            self.clock.now >= key_window_at)
+        self.other_window = SimpleNamespace(title=lambda: 'Unrelated window',
+                                             makeKeyAndOrderFront_=Mock())
+        self.app = SimpleNamespace(windows=Mock(return_value=[self.other_window, self.native_window]),
+                                   activateIgnoringOtherApps_=Mock())
+        self.app.isActive = Mock(side_effect=lambda: self.app.activateIgnoringOtherApps_.called and
+                                 self.clock.now >= app_active_at)
+        self.appkit = SimpleNamespace(
+            NSApplication=SimpleNamespace(sharedApplication=Mock(return_value=self.app)))
         size = namedtuple('Size', 'width height')(*SCREEN)
         self.gui = FailsafeGui(
             FAILSAFE=True, FAILSAFE_POINTS=list(FAILSAFE_POINTS),
@@ -159,6 +173,7 @@ class FakeDesktop:
             click=Mock(side_effect=self.click),
             screenshot=Mock(return_value=Image.new('RGB', SCREEN, pixel_color)),
         )
+        self.user32 = SimpleNamespace(SetCursorPos=Mock(side_effect=self.move_windows))
 
     def geometry(self):
         if self.clock.now >= self.ready_at:
@@ -194,6 +209,11 @@ class FakeDesktop:
         self.cursor = target
         self.pending_click = self.deliver_click
 
+    def move_windows(self, *target):
+        self.record('SetCursorPos', target)
+        self.cursor = target
+        return 1
+
 
 class PreflightIntegrationTests(unittest.TestCase):
     def exercise(self, environment, failure=None, exception=AssertionError,
@@ -203,12 +223,15 @@ class PreflightIntegrationTests(unittest.TestCase):
         if diagnostics is not None:
             diagnostic_mock.side_effect = diagnostics
         with tempfile.TemporaryDirectory() as directory:
-            with patch.dict(sys.modules, {'tkinter': environment.tk, 'pyautogui': environment.gui}), \
+            with patch.dict(sys.modules, {'tkinter': environment.tk, 'pyautogui': environment.gui,
+                                           'AppKit': environment.appkit}), \
                     patch.object(preflight.sys, 'platform', platform), \
                     patch.object(preflight, 'capture_failure_diagnostics', diagnostic_mock), \
                     patch.object(preflight.time, 'monotonic', side_effect=environment.clock.monotonic), \
                     patch.object(preflight.time, 'sleep', side_effect=environment.clock.sleep), \
                     patch.object(preflight.subprocess, 'run', side_effect=environment.move), \
+                    patch.object(preflight.ctypes, 'windll',
+                                 SimpleNamespace(user32=environment.user32), create=True), \
                     patch('builtins.print'):
                 if failure:
                     with self.assertRaisesRegex(exception, failure) as caught:
@@ -275,21 +298,64 @@ class PreflightIntegrationTests(unittest.TestCase):
         self.assertNotEqual(environment.events[0]['geometry'], environment.events[1]['geometry'])
         self.assertTrue(all(type(value) is int for event in environment.events for value in event['target']))
 
-    def test_real_click_callback_is_still_required(self):
-        environment = FakeDesktop(deliver_click=False)
-        result = self.exercise(environment, failure='Desktop did not deliver a real mouse click')
-        self.assertEqual([event['action'] for event in environment.events], ['xdotool', 'click'])
+    def test_windows_initializes_only_failsafe_corners_with_a_validated_target(self):
+        for cursor in [*FAILSAFE_POINTS, (300, 200)]:
+            with self.subTest(cursor=cursor):
+                environment = FakeDesktop(ready_at=4.25, cursor=cursor)
+                result = self.exercise(environment, platform='win32')
+                if cursor in FAILSAFE_POINTS:
+                    environment.user32.SetCursorPos.assert_called_once_with(240, 200)
+                    actions = ['SetCursorPos', 'click']
+                else:
+                    environment.user32.SetCursorPos.assert_not_called()
+                    actions = ['click']
+                self.assertEqual([event['action'] for event in environment.events], actions)
+                for event in environment.events:
+                    self.assertGreaterEqual(event['time'], 4.25)
+                    self.assertLess(event['time'], 10)
+                    self.assertEqual(preflight.ready_target(event['geometry'], SCREEN, FAILSAFE_POINTS),
+                                     event['target'])
+                    self.assertTrue(all(type(value) is int for value in event['target']))
+                environment.gui.click.assert_called_once_with(240, 200)
+                environment.gui.screenshot.assert_called_once()
+                self.assertEqual(result.state['status'], 'passed')
+
+    def test_windows_native_pointer_failure_stops_before_click_and_preserves_evidence(self):
+        environment = FakeDesktop()
+        environment.user32.SetCursorPos.side_effect = None
+        environment.user32.SetCursorPos.return_value = 0
+        result = self.exercise(environment, platform='win32', exception=OSError,
+                               failure='Windows SetCursorPos failed')
+        environment.user32.SetCursorPos.assert_called_once_with(240, 200)
+        environment.gui.click.assert_not_called()
         environment.gui.screenshot.assert_not_called()
-        self.assertGreaterEqual(environment.clock.now, 6)
-        self.assertLessEqual(environment.clock.now, 6.1)
+        self.assertEqual(result.state['status'], 'failed')
+        self.assertIn('Windows SetCursorPos failed', result.state['error'])
+        self.assertEqual(result.state['cursorBeforeInput'], [0, 0])
+        self.assertEqual(result.state['finalCursor'], [0, 0])
         self.assertFalse(result.screenshot_exists)
 
+    def test_real_click_callback_is_still_required(self):
+        for platform, move in [('linux', 'xdotool'), ('win32', 'SetCursorPos')]:
+            with self.subTest(platform=platform):
+                environment = FakeDesktop(deliver_click=False)
+                result = self.exercise(environment, platform=platform,
+                                       failure='Desktop did not deliver a real mouse click')
+                self.assertEqual([event['action'] for event in environment.events], [move, 'click'])
+                environment.gui.screenshot.assert_not_called()
+                self.assertGreaterEqual(environment.clock.now, 6)
+                self.assertLessEqual(environment.clock.now, 6.1)
+                self.assertFalse(result.screenshot_exists)
+
     def test_visible_probe_pixel_proof_is_still_required(self):
-        environment = FakeDesktop(pixel_color=(255, 0, 0))
-        result = self.exercise(environment, failure='Desktop capture does not contain the visible probe')
-        environment.gui.click.assert_called_once()
-        environment.gui.screenshot.assert_called_once()
-        self.assertTrue(result.screenshot_exists)
+        for platform in ('linux', 'darwin', 'win32'):
+            with self.subTest(platform=platform):
+                environment = FakeDesktop(pixel_color=(255, 0, 0))
+                result = self.exercise(environment, platform=platform,
+                                       failure='Desktop capture does not contain the visible probe')
+                environment.gui.click.assert_called_once()
+                environment.gui.screenshot.assert_called_once()
+                self.assertTrue(result.screenshot_exists)
 
     def test_macos_failure_snapshot_cannot_turn_a_missing_click_into_success(self):
         environment = FakeDesktop(deliver_click=False, cursor=(300, 200))
@@ -300,12 +366,77 @@ class PreflightIntegrationTests(unittest.TestCase):
         environment.gui.screenshot.assert_not_called()
         self.assertEqual(result.state['status'], 'failed')
         self.assertEqual(result.state['failureDiagnostics']['exitCode'], 0)
+        self.assertGreaterEqual(environment.clock.now, 6)
+        self.assertLessEqual(environment.clock.now, 6.1)
         self.assertFalse(result.screenshot_exists)
 
     def test_macos_success_does_not_run_diagnostics(self):
-        result = self.exercise(FakeDesktop(cursor=(300, 200)), platform='darwin')
+        environment = FakeDesktop(cursor=(300, 200))
+        result = self.exercise(environment, platform='darwin')
         result.diagnostics.assert_not_called()
         self.assertNotIn('failureDiagnostics', result.state)
+        environment.app.activateIgnoringOtherApps_.assert_called_once_with(True)
+        environment.native_window.makeKeyAndOrderFront_.assert_called_once_with(None)
+        environment.other_window.makeKeyAndOrderFront_.assert_not_called()
+        environment.root.focus_force.assert_called_once_with()
+        environment.gui.click.assert_called_once_with(240, 200)
+        self.assertEqual(result.state['focus'], {'applicationActive': True, 'keyWindow': True})
+        self.assertGreaterEqual(environment.events[0]['time'], 3)
+        self.assertLess(environment.events[0]['time'], 3.1)
+
+    def test_macos_waits_for_both_application_and_own_window_focus(self):
+        for focus in ('app_active_at', 'key_window_at'):
+            with self.subTest(focus=focus):
+                environment = FakeDesktop(cursor=(300, 200), **{focus: 4.25})
+                self.exercise(environment, platform='darwin')
+                self.assertEqual([event['action'] for event in environment.events], ['click'])
+                self.assertEqual(environment.events[0]['time'], 4.25)
+                environment.app.activateIgnoringOtherApps_.assert_called_once_with(True)
+                environment.native_window.makeKeyAndOrderFront_.assert_called_once_with(None)
+                environment.root.focus_force.assert_called_once_with()
+
+    def test_macos_focus_does_not_extend_readiness_deadline_or_retry_input(self):
+        for focus_ready_at in (10, float('inf')):
+            with self.subTest(focus_ready_at=focus_ready_at):
+                environment = FakeDesktop(ready_at=9.5, key_window_at=focus_ready_at,
+                                          cursor=(300, 200))
+                result = self.exercise(environment, platform='darwin', failure='within 10 seconds')
+                self.assertEqual(environment.clock.now, 10)
+                environment.app.activateIgnoringOtherApps_.assert_called_once_with(True)
+                environment.gui.click.assert_not_called()
+                environment.gui.screenshot.assert_not_called()
+                self.assertIsNone(result.state['target'])
+                self.assertFalse(result.state['focus']['keyWindow'])
+
+    def test_macos_activation_cannot_carry_input_past_readiness_deadline(self):
+        environment = FakeDesktop(cursor=(300, 200))
+        environment.root.focus_force.side_effect = lambda: environment.clock.sleep(10)
+        self.exercise(environment, platform='darwin', failure='within 10 seconds')
+        self.assertEqual(environment.clock.now, 10)
+        environment.gui.click.assert_not_called()
+        environment.gui.screenshot.assert_not_called()
+
+    def test_macos_focus_requires_exactly_one_of_our_own_probe_windows(self):
+        for windows in ([], ['duplicate']):
+            with self.subTest(windows=windows):
+                environment = FakeDesktop(cursor=(300, 200))
+                environment.app.windows.return_value = (
+                    [environment.native_window, environment.native_window] if windows else
+                    [environment.other_window])
+                self.exercise(environment, platform='darwin', failure='exactly one native window')
+                environment.app.activateIgnoringOtherApps_.assert_not_called()
+                environment.root.focus_force.assert_not_called()
+                environment.gui.click.assert_not_called()
+                environment.gui.screenshot.assert_not_called()
+
+    def test_other_platforms_do_not_activate_macos_windows(self):
+        for platform in ('linux', 'win32'):
+            with self.subTest(platform=platform):
+                environment = FakeDesktop(cursor=(300, 200))
+                self.exercise(environment, platform=platform)
+                environment.appkit.NSApplication.sharedApplication.assert_not_called()
+                environment.root.focus_force.assert_not_called()
+                environment.gui.click.assert_called_once_with(240, 200)
 
     def test_macos_diagnostic_failure_preserves_original_input_exception(self):
         original = RuntimeError('original input failure')

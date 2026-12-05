@@ -1,11 +1,14 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createDevCommands, parseDevArgs } from "./dev.ts";
 import { createMatrixDevCommands } from "./dev-matrix.ts";
+import packageConfig from "../hutch.config.ts";
+import { createReleaseCheckCommands } from "./check-release.ts";
 import {
 	createVmTestCommands,
 	parseVmTestArgs,
+	releaseVmCoverage,
 	validateWindowDiagnosticReport,
 	runVmTestCommands,
 	VM_MAIN_PROCESSES,
@@ -288,7 +291,7 @@ for (const [index, main] of ["bun", "cottontail"].entries()) {
 		`${main} must depend on both the fresh build and binary verification`);
 	assertArray(launch.args, ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${main}:cef`, "--timeout=1200"],
 		`${main} must launch its existing CEF variant with a bounded deadline`);
-	assert(launch.env?.AUTO_RUN_CATEGORY === "Babylon" && launch.env?.AUTO_RUN === "" && launch.env?.AUTO_RUN_TEST_NAME === "" && launch.env?.AUTO_RUN_WGPU === "",
+	assert(launch.env?.AUTO_RUN_CATEGORY === "Babylon" && launch.env?.AUTO_RUN === undefined && launch.env?.AUTO_RUN_TEST_NAME === undefined && launch.env?.AUTO_RUN_WGPU === undefined,
 		`${main} must run only the Babylon category and clear competing inherited selectors`);
 	assert(launch.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"),
 		`${main} must run against the newly built devkit`);
@@ -352,7 +355,7 @@ for (const arch of ["x64", "arm64"]) {
 			assertArray(launch.args, ["scripts/kitchen-matrix.ts", "--launch-only", `--with=${variant}`, "--timeout=300"],
 				`${variant} must launch its real app with a bounded timeout`);
 			assert(launch.requires === audit.label, `${variant} must pass architecture verification before any launch`);
-			assert(launch.env?.AUTO_RUN === "" && launch.env?.AUTO_RUN_CATEGORY === "" && launch.env?.AUTO_RUN_WGPU === "",
+			assert(launch.env?.AUTO_RUN === undefined && launch.env?.AUTO_RUN_CATEGORY === undefined && launch.env?.AUTO_RUN_WGPU === undefined,
 				`${variant} must clear competing inherited selectors`);
 			assert(launch.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"), `${variant} must use the new native devkit`);
 		}
@@ -580,3 +583,130 @@ console.log("Electrobun dev command plan passed");
 
 const hiddenInstallerStage = vmTestCommands.find(command => command.label === "Linux hidden-progress installer");
 assertArray(hiddenInstallerStage?.args ?? [], ["test:linux-hidden-installer"], "Linux VM verifies hidden-progress success and corrupt-archive failure");
+
+// Release coverage is an explicit policy for all six native targets. Default
+// standalone plans remain complete, while CI may independently omit Cottontail.
+assert(!parseVmTestArgs([]).releaseValidation, "Standalone VM validation remains full by default");
+assert(parseVmTestArgs(["--release-validation"]).releaseValidation, "Release validation is opt-in");
+for (const flag of ["--macos-window-only", "--macos-intel-graphics-only", "--windows-gpu-only"]) {
+	let rejected = false;
+	try { parseVmTestArgs(["--release-validation", flag]); } catch { rejected = true; }
+	assert(rejected, `Release validation must reject conflicting diagnostic selector ${flag}`);
+}
+for (const [platform, arch] of [["freebsd", "x64"], ["linux", "riscv64"], ["darwin", "ia32"]] as const) {
+	let rejected = false;
+	try { createVmTestCommands({ hutchBinary, packageDir, platform, arch, releaseValidation: true }); } catch { rejected = true; }
+	assert(rejected, `A new target needs an explicit coverage policy: ${platform}/${arch}`);
+}
+
+for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"], ["win32", "x64"]] as const) {
+	const target = `${platform}/${arch}`;
+	assert(releaseVmCoverage(platform, arch) === "full", `${target} owns full OS behavior`);
+	const commands = createVmTestCommands({ hutchBinary, packageDir, platform, arch,
+		releaseValidation: true, excludeCottontail: true, windowsSigning: true });
+	assert(!JSON.stringify(commands).toLowerCase().includes("cottontail"), `${target} excludes Cottontail CI execution`);
+	for (const task of ["test:unit", "test:tooling", "test:updater-unit", "test:updater-lifecycle", "test:updater-lifecycle:zig"]) {
+		assert(commands.filter(command => command.args[0] === task).length === 1, `${target} retains full ${task}`);
+	}
+	const launches = commands.filter(command => command.args.includes("--launch-only"));
+	assert(launches.length === 10, `${target} retains all five supported SDKs on both renderers`);
+	for (const launch of launches) {
+		assert(launch.env?.AUTO_RUN === "1" && launch.env?.ELECTROBUN_KITCHEN_COVERAGE === "full", `${target} runs complete Kitchen suites`);
+		for (const selector of ["AUTO_RUN_TEST_NAME", "AUTO_RUN_CATEGORY", "AUTO_RUN_WGPU"]) {
+			assert(Object.hasOwn(launch.env ?? {}, selector) && launch.env?.[selector] === undefined, `${target} removes inherited ${selector}`);
+		}
+	}
+	assertArray(commands.find(command => command.label === "Release checks")!.args,
+		["scripts/check-release.ts", "release-vm"], `${target} retains full release VM checks`);
+	assert(commands.find(command => command.args[0] === "test:native-rpc")?.env?.ELECTROBUN_NATIVE_RPC_MAINS === "bun", `${target} retains Bun renderer RPC`);
+}
+
+assert(parseVmTestArgs(["--architecture-only", "--reuse-devkit"]).architectureOnly, "Explicit architecture mode reuses the current release devkit");
+for (const args of [["--architecture-only"], ["--reuse-devkit"], ["--architecture-only", "--reuse-devkit", "--windows-gpu-only"]]) {
+	let rejected = false;
+	try { parseVmTestArgs(args); } catch { rejected = true; }
+	assert(rejected, `Reject ambiguous/incomplete architecture mode: ${args}`);
+}
+for (const [platform, arch] of [["linux", "arm64"], ["darwin", "x64"], ["win32", "arm64"]] as const) {
+	const target = `${platform}/${arch}`;
+	assert(releaseVmCoverage(platform, arch) === "architecture", `${target} is a secondary target`);
+	const explicitFull = createVmTestCommands({ hutchBinary, packageDir, platform, arch, releaseValidation: true });
+	assert(explicitFull.some(command => command.args[0] === "test:unit"), `${target} an independent full release validation remains available`);
+	const commands = createVmTestCommands({ hutchBinary, packageDir, kitchenDir, platform, arch,
+		architectureOnly: true, reuseDevkit: true, excludeCottontail: true, windowsSigning: true });
+	const serialized = JSON.stringify(commands);
+	for (const forbidden of ["dev:matrix", "test:unit", "test:tooling", "test:updater-unit", "check-release.ts", "cottontail"]) {
+		assert(!serialized.includes(forbidden), `${target} architecture checks must exclude broad ${forbidden}`);
+	}
+	assert(!commands.some(command => command.env?.AUTO_RUN === "1"), `${target} never launches a whole Kitchen suite`);
+	assert(commands[0]!.args[0] === "scripts/verify-architecture-devkit.mjs", `${target} verifies the current release devkit first`);
+	const attempted: string[] = [];
+	const failures = await runVmTestCommands(commands, async command => {
+		attempted.push(command.label);
+		if (command === commands[0]) throw new Error("devkit identity/architecture mismatch");
+	}, () => {});
+	assertArray(attempted, [commands[0]!.label], `${target} an invalid devkit blocks all dependent builds/launches`);
+	assert(failures.length === commands.length, `${target} every blocked stage is reported as failure`);
+	const gpuBuild = commands.find(command => command.args.includes("--build-only"))!;
+	assert(gpuBuild.args.includes("--with=bun:system,bun:cef"), `${target} builds only two Bun GPU fixtures against release outputs`);
+	const launches = commands.filter(command => command.args.includes("--launch-only"));
+	assert(launches.length === 2, `${target} keeps one strict GPU readback per renderer`);
+	for (const launch of launches) {
+		assert(launch.env?.AUTO_RUN_TEST_NAME === "WebGPU adapter: same-size reconfiguration preserves requested texture usage", `${target} selects the real native surface pixel assertion`);
+		assert(launch.env?.AUTO_RUN === undefined && launch.env?.AUTO_RUN_CATEGORY === undefined && launch.env?.AUTO_RUN_WGPU === undefined, `${target} removes competing GPU selectors`);
+		assert(launch.env?.ELECTROBUN_KITCHEN_COVERAGE === "full", `${target} clears legacy architecture selectors before exact selection`);
+	}
+	const smoke = commands.find(command => command.args[0] === "scripts/test-updater-lifecycle.mjs")!;
+	assertArray(smoke.args, ["scripts/test-updater-lifecycle.mjs", "--backend=zig", "--focus=install-uninstall",
+		...(platform === "darwin" ? ["--macos-expanded"] : [])], `${target} installs/starts/uninstalls one version without rebuilding package or exercising update behavior`);
+	assert(smoke.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"), `${target} lifecycle uses shipped native binaries`);
+	assert(smoke.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === (platform === "win32" ? "1" : "0"), `${target} retains Windows signing rollout gate`);
+	assert(commands.some(command => command.args.join(" ") === "scripts/core-synchronization-stress.mjs --architecture"), `${target} explicitly narrows repeated Core tests`);
+	const standalone = createVmTestCommands({ hutchBinary, packageDir, platform, arch, excludeCottontail: true });
+	assert(standalone.some(command => command.args[0] === "test:unit") && standalone.some(command => command.args[0] === "test:tooling"), `${target} ordinary standalone VM validation remains full`);
+}
+for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"], ["win32", "x64"]] as const) {
+	let rejected = false;
+	try { createVmTestCommands({ hutchBinary, packageDir, platform, arch, architectureOnly: true, reuseDevkit: true }); } catch { rejected = true; }
+	assert(rejected, `${platform}/${arch} cannot substitute architecture-only checks for full release coverage`);
+}
+const unsignedArchitectureCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "win32", arch: "arm64",
+	architectureOnly: true, reuseDevkit: true, windowsSigning: false });
+const unsignedArchitectureSmoke = unsignedArchitectureCommands.find(command => command.args[0] === "scripts/test-updater-lifecycle.mjs")!;
+assert(unsignedArchitectureSmoke.label === "Zig install/start/uninstall smoke" &&
+	unsignedArchitectureSmoke.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "0" &&
+	unsignedArchitectureSmoke.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0",
+	"An unsigned smoke must not claim signed/headless coverage");
+
+for (const options of [
+	{ platform: "darwin", arch: "x64", macosIntelGraphicsOnly: true },
+	{ platform: "darwin", arch: "arm64", macosWindowOnly: true },
+	{ platform: "win32", arch: "arm64", windowsGpuOnly: true },
+] as const) {
+	const commands = createVmTestCommands({ hutchBinary, packageDir, ...options, excludeCottontail: true });
+	assert(!JSON.stringify(commands).toLowerCase().includes("cottontail"), "Focused CI diagnostics also exclude Cottontail variants");
+	assert(commands.length > 2, "Cottontail exclusion cannot leave an empty focused diagnostic");
+	assert(commands.filter(command => command.args.includes("--launch-only")).every(command => command.env?.ELECTROBUN_KITCHEN_COVERAGE === "full"), "Focused diagnostics clear inherited architecture selection before applying their explicit test/category");
+}
+
+const fullUnitCommands = packageConfig.scripts["test:unit"].split(" && ");
+const nativeUnitCommands = packageConfig.scripts["test:unit-native"].split(" && ");
+assertArray(nativeUnitCommands.slice(1), fullUnitCommands.slice(1), "Architecture unit validation preserves the entire platform-native fixture tail");
+const nativeUnitFiles = nativeUnitCommands[0]!.split(" ").slice(2);
+for (const file of nativeUnitFiles) {
+	assert(file.endsWith(".test.ts") && existsSync(new URL(`../${file}`, import.meta.url)), `Native unit selection must name an existing test file: ${file}`);
+}
+for (const file of [
+	"src/shared/menu-commands.test.ts", "src/shared/cef-response-filter.test.ts",
+	"src/shared/linux-ui-focus.test.ts", "src/shared/linux-desktop-wm-class.test.ts",
+	"src/shared/linux-cef-lifecycle.test.ts", "src/shared/cef-find-session.test.ts",
+	"src/sdks/main/__tests__/ffi-contract.test.ts", "src/sdks/main/__tests__/native-text-bitmap.test.ts",
+	"src/sdks/main/proc/ffiCString.test.ts", "src/sdks/main/core/SocketEncryption.test.ts",
+	"src/sdks/main/proc/navigationRules.test.ts", "src/sdks/main/proc/eventBridge.test.ts",
+	"src/browser/hostSocketLimits.test.ts",
+]) assert(nativeUnitFiles.includes(file), `Architecture units retain native execution and security boundary ${file}`);
+assert(new Set(nativeUnitFiles).size === nativeUnitFiles.length, "Native unit selection must not execute a fixture twice");
+assert(packageConfig.scripts["test:updater-lifecycle:zig-install-uninstall"] ===
+	"hutch build:release && node scripts/test-updater-lifecycle.mjs --backend=zig --focus=install-uninstall",
+	"Secondary Windows Zig smoke builds a fresh native devkit before install/start/uninstall");
+console.log("Electrobun release VM coverage policy passed");

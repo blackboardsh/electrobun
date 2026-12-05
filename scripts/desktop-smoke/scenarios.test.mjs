@@ -16,7 +16,7 @@ const testsDir = join(kitchenSrc, "tests");
 test("Kitchen cleanup fallback cannot interrupt the driver's observation budget", async () => {
 	const scenario = kitchenScenarios.find(({ id }) => id === "kitchen-native-ui");
 	const plan = kitchenDesktopPlan(scenario, { hutch: "/tools/hutch", kitchen: "/source/kitchen", output: "/evidence" });
-	assert.deepEqual(plan.command, ["/tools/hutch", "scripts/kitchen-matrix.ts", "--with=cottontail:cef", "--launch-only", "--timeout=930"]);
+	assert.deepEqual(plan.command, ["/tools/hutch", "scripts/kitchen-matrix.ts", "--with=bun:cef", "--launch-only", "--timeout=930"]);
 	assert.deepEqual(plan.env, { AUTO_RUN_TEST_NAME: scenario.test });
 	assert.equal(plan.cwd, "/source/kitchen");
 	assert.equal(plan.output, "/evidence");

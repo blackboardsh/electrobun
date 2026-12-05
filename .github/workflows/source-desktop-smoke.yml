@@ -23,6 +23,11 @@ on:
         type: boolean
         default: false
 
+# CI exercises Bun; Cottontail remains available in shipped artifacts.
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
 permissions:
   contents: read
 
@@ -39,7 +44,9 @@ jobs:
         # Related runner graphics issue:
         # https://github.com/actions/runner-images/issues/14751
         include: ${{ fromJSON(inputs.runners == 'macos-intel' && '[{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"}]' || inputs.runners == 'linux-arm64' && '[{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"}]' || inputs.runners == 'windows' && '[{"runner":"windows-2025","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]' || inputs.runners == 'macos-linux' && '[{"runner":"macos-14","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"}]' || inputs.runners == 'macos-windows' && '[{"runner":"macos-14","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"windows-2025","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]' || '[{"runner":"macos-14","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"},{"runner":"windows-2025","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]') }}
-    runs-on: ${{ matrix.runner }}
+    # Keep logical matrix targets stable for test selection and artifact names.
+    # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v6
@@ -65,7 +72,7 @@ jobs:
           python-version: '3.12'
           architecture: ${{ matrix.python }}
       - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           echo "Disk space before cleanup:"
           df -h /
@@ -78,7 +85,7 @@ jobs:
           df -h /
 
       - name: Free disk space (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment == 'github-hosted'
         shell: bash
         run: |
           echo "Disk space before cleanup:"

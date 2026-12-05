@@ -1,0 +1,123 @@
+name: Namespace build cache
+description: Retain compiler inputs and outputs across release tags without retaining test results or packaged applications.
+inputs:
+  job:
+    description: Build or VM cache provenance label
+    required: true
+  ref:
+    description: Release ref checked out by this job
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Resolve compiler cache and checked-out revision
+      if: runner.os == 'Linux'
+      id: paths
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        printf 'zig-global=%s/zig\n' "${XDG_CACHE_HOME:-$HOME/.cache}" >> "$GITHUB_OUTPUT"
+        printf 'ELECTROBUN_CACHE_SHA=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+        echo 'ELECTROBUN_NAMESPACE_BUILD_CACHE=1' >> "$GITHUB_ENV"
+
+    - name: Resolve macOS compiler cache and checked-out revision
+      if: runner.os == 'macOS'
+      id: macos-paths
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        zig_cache="$HOME/.cache/zig"
+        printf 'zig-global=%s\n' "$zig_cache" >> "$GITHUB_OUTPUT"
+        printf 'ZIG_GLOBAL_CACHE_DIR=%s\n' "$zig_cache" >> "$GITHUB_ENV"
+        echo 'ZIG_LOCAL_CACHE_DIR=.zig-cache/compiler' >> "$GITHUB_ENV"
+        printf 'ELECTROBUN_CACHE_SHA=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+        echo 'ELECTROBUN_NAMESPACE_BUILD_CACHE=1' >> "$GITHUB_ENV"
+
+    - name: Resolve Windows compiler cache and desktop identity
+      if: runner.os == 'Windows'
+      id: windows-paths
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      env:
+        CACHE_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        & (Join-Path $env:CACHE_ACTION_PATH 'windows-cache.ps1') -Mode initialize
+        if ($LASTEXITCODE -ne 0) { throw 'Windows cache initialization failed' }
+        $revision = git rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve checked-out revision' }
+        "ELECTROBUN_CACHE_SHA=$revision" >> $env:GITHUB_ENV
+        'ELECTROBUN_NAMESPACE_BUILD_CACHE=1' >> $env:GITHUB_ENV
+
+    - name: Prepare ordinary macOS runtime fixture directories
+      if: runner.os == 'macOS'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        node --input-type=module -e 'import { initializeDesktopRuntimeRoots } from "./package/scripts/namespace-build-cache.mjs"; initializeDesktopRuntimeRoots(process.cwd(), process.env.NSC_CACHE_PATH);'
+
+    # Preserve the existing Linux backend and four family-specific cache tags.
+    - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      if: runner.os == 'Linux'
+      id: volumes
+      with:
+        path: |
+          package/vendors
+          ${{ steps.paths.outputs.zig-global }}
+          package/src/core/.zig-cache
+          package/src/ui-core/.zig-cache
+          package/src/launcher/.zig-cache
+          package/src/extractor/.zig-cache
+
+    # Desktop mounts are links. Pin the backend with its Windows relative-path
+    # fix instead of silently selecting an older image-provided binary.
+    - name: Mount desktop compiler and vendor caches
+      if: runner.os == 'macOS' || runner.os == 'Windows'
+      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      id: desktop-volumes
+      with:
+        spacectl-version: '0.12.4'
+        spacectl-system-binary: ignore
+        path: |
+          package/vendors
+          ${{ steps.macos-paths.outputs.zig-global || steps.windows-paths.outputs.zig-global }}
+          package/src/core/.zig-cache/compiler
+          package/src/ui-core/.zig-cache/compiler
+          package/src/launcher/.zig-cache/compiler
+          package/src/extractor/.zig-cache/compiler
+
+    - name: Verify Windows desktop cache access
+      if: runner.os == 'Windows'
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      env:
+        CACHE_ACTION_PATH: ${{ github.action_path }}
+        CACHE_STATE_FILE: ${{ steps.windows-paths.outputs.state-file }}
+      run: |
+        & (Join-Path $env:CACHE_ACTION_PATH 'windows-cache.ps1') -Mode grant-access -StateFile $env:CACHE_STATE_FILE
+        if ($LASTEXITCODE -ne 0) { throw 'Windows desktop cache access verification failed' }
+
+    - name: Validate cached dependencies and report previous provenance
+      if: runner.os != 'Windows'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        ELECTROBUN_CACHE_JOB: ${{ inputs.job }}
+        ELECTROBUN_CACHE_REF: ${{ inputs.ref }}
+        ELECTROBUN_CACHE_MOUNT_HIT: ${{ steps.volumes.outputs.cache-hit || steps.desktop-volumes.outputs.cache-hit }}
+      run: |
+        node --test package/scripts/namespace-build-cache.test.mjs package/scripts/namespace-build-cache-desktop.test.mjs
+        node package/scripts/namespace-build-cache.mjs prepare
+
+    - name: Validate Windows cached dependencies and report previous provenance
+      if: runner.os == 'Windows'
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      env:
+        ELECTROBUN_CACHE_JOB: ${{ inputs.job }}
+        ELECTROBUN_CACHE_REF: ${{ inputs.ref }}
+        ELECTROBUN_CACHE_MOUNT_HIT: ${{ steps.desktop-volumes.outputs.cache-hit }}
+      run: |
+        node --test package/scripts/namespace-build-cache.test.mjs package/scripts/namespace-build-cache-desktop.test.mjs .github/actions/namespace-build-cache/windows-cache-identity.test.mjs .github/actions/namespace-build-cache/windows-cache-paths.test.mjs .github/actions/namespace-build-cache/windows-cache.test.mjs
+        if ($LASTEXITCODE -ne 0) { throw 'Namespace cache regression checks failed' }
+        node package/scripts/namespace-build-cache.mjs prepare
+        if ($LASTEXITCODE -ne 0) { throw 'Namespace cache preparation failed' }

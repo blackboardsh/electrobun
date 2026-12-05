@@ -54,6 +54,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    // Persist compiler outputs without reusing a previous test execution.
+    run_unit_tests.has_side_effects = true;
 
     const automation_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -63,6 +65,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_automation_tests = b.addRunArtifact(automation_tests);
+    run_automation_tests.has_side_effects = true;
 
     const cottontail_environment_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -71,6 +74,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const run_cottontail_environment_tests = b.addRunArtifact(cottontail_environment_tests);
+    run_cottontail_environment_tests.has_side_effects = true;
 
     const arguments_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -80,6 +85,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_arguments_tests = b.addRunArtifact(arguments_tests);
+    run_arguments_tests.has_side_effects = true;
 
     const windows_spawn_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -89,6 +95,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_windows_spawn_tests = b.addRunArtifact(windows_spawn_tests);
+    run_windows_spawn_tests.has_side_effects = true;
 
     const windows_stdio_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -98,6 +105,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_windows_stdio_tests = b.addRunArtifact(windows_stdio_tests);
+    run_windows_stdio_tests.has_side_effects = true;
 
     const process_identity_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -107,6 +115,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_process_identity_tests = b.addRunArtifact(process_identity_tests);
+    run_process_identity_tests.has_side_effects = true;
     const identity_test_step = b.step("test:process-identity", "Test real launcher child identity and exit reporting");
     identity_test_step.dependOn(&run_process_identity_tests.step);
 
@@ -118,6 +127,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_uninstall_tests = b.addRunArtifact(uninstall_tests);
+    run_uninstall_tests.has_side_effects = true;
 
     const runtime_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -126,11 +136,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const run_runtime_tests = b.addRunArtifact(runtime_tests);
+    run_runtime_tests.has_side_effects = true;
     const test_step = b.step("test", "Run launcher tests");
-    test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+    test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_automation_tests.step);
-    test_step.dependOn(&b.addRunArtifact(cottontail_environment_tests).step);
+    test_step.dependOn(&run_cottontail_environment_tests.step);
     test_step.dependOn(&run_arguments_tests.step);
     test_step.dependOn(&run_windows_spawn_tests.step);
     test_step.dependOn(&run_windows_stdio_tests.step);

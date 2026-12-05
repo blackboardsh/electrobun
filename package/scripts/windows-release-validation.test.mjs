@@ -101,7 +101,7 @@ test("cold ZIP extraction survives inherited PowerShell modules and Unicode chec
   mkdirSync(join(cwd, "vendors"));
   writeFileSync(join(cwd, archive), coldZip);
   if (process.platform === "win32") {
-    assert.equal(systemTarBinary(), join(process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows", "System32", "tar.exe"));
+    assert.equal(systemTarBinary(), process.env.ELECTROBUN_WINDOWS_TAR_BINARY ?? join(process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows", "System32", "tar.exe"));
   }
   // All three production destination layouts, including Go's existing parent.
   for (const destination of ["vendors/zig-temp", "vendors", "vendors/odin-extract-temp"]) {
@@ -244,19 +244,27 @@ test("real WebView2 ownership and presentation assertion regressions gate Window
   assert.match(webview2Runner, /assert\.equal\(fixed\.status, 0/);
 });
 
-test("Core synchronization must pass on every release target before artifacts can publish", () => {
+test("Core synchronization must pass on every release target before the public release can publish", () => {
   const buildJob = workflow.slice(workflow.indexOf("  build:"), workflow.indexOf("\n  release:"));
-  const start = buildJob.indexOf("      - name: Test core synchronization under contention");
-  const upload = buildJob.indexOf("      - name: Upload core artifact");
-  assert.ok(start > buildJob.indexOf("        run: node scripts/package-release.js"));
-  assert.ok(upload > start, "Synchronization stress must gate the first core artifact upload");
-  const section = buildJob.slice(start, buildJob.indexOf("      - name:", start + 12));
-  assert.match(section, /^        run: node scripts\/core-synchronization-stress\.mjs\s*$/m);
-  assert.match(section, /^        working-directory: package\s*$/m);
-  assert.doesNotMatch(section, /^        (?:if|continue-on-error):/m, "No target may skip or ignore this gate");
-  const deadline = section.match(/^        timeout-minutes: (\d+)\s*$/m);
-  assert.ok(deadline && Number(deadline[1]) > 0 && Number(deadline[1]) <= 30,
-    "A deadlocked test process must not leave the release job waiting indefinitely");
+  assert.doesNotMatch(buildJob, /run: node scripts\/core-synchronization-stress\.mjs/,
+    "The build must not duplicate synchronization stress owned by VM validation");
+  const vmCaller = workflow.slice(workflow.indexOf("\n  test-vm:\n"), workflow.indexOf("\n  ui-core:\n"));
+  assert.match(vmCaller, /uses: \.\/\.github\/workflows\/test-vm\.yml/);
+  assert.match(vmCaller, /^      release_validation: true$/m);
+  assert.doesNotMatch(vmCaller, /^    (?:if|continue-on-error):/m,
+    "Every release must wait for native VM validation");
+  const releaseJob = workflow.slice(workflow.indexOf("\n  release:\n"), workflow.indexOf("\n  npm-publish:\n"));
+  assert.match(releaseJob, /^    needs: \[[^\]\n]*\bbuild\b[^\]\n]*\btest-vm\b[^\]\n]*\]$/m,
+    "Public release publication must require both built artifacts and successful native VM checks");
+  const vmWorkflow = readFileSync(resolve(packageRoot, "../.github/workflows/test-vm.yml"), "utf8");
+  assert.equal((vmWorkflow.match(/hutch test:vm \$\{\{ inputs\.release_validation && '--release-validation' \|\| '' \}\}/g) ?? []).length, 2,
+    "Linux and desktop VM commands must both receive release validation selection");
+  const deadline = vmWorkflow.match(/^    timeout-minutes: (\d+)\s*$/m);
+  assert.ok(deadline && Number(deadline[1]) > 0 && Number(deadline[1]) <= 330,
+    "The full VM job must retain a finite outer deadline");
+  const stressRunner = readFileSync(resolve(packageRoot, "scripts/core-synchronization-stress.mjs"), "utf8");
+  assert.match(stressRunner, /timeoutMs: 20_000, coreTimeoutMs: 120_000, compileTimeoutMs: 240_000/,
+    "Moving synchronization to VM validation must not increase its process deadlines");
   for (const arch of ["x64", "arm64"]) {
     assert.match(buildJob, new RegExp(`platform: win32\\s+arch: ${arch}\\b`));
   }

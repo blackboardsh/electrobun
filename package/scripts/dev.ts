@@ -105,11 +105,18 @@ function formatExitStatus(status: number | null) {
 		: String(value);
 }
 
+function commandEnvironment(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	// An undefined override removes an inherited selector. An empty string is
+	// still present to native getenv callers and must retain its distinct meaning.
+	return Object.fromEntries(Object.entries({ ...process.env, ...overrides })
+		.filter(([, value]) => value !== undefined));
+}
+
 export function runCommand(command: DevCommand): void {
 	console.log(`[dev] ${command.label}...`);
 	const result = spawnSync(command.command, command.args, {
 		cwd: command.cwd,
-		env: command.env ? { ...process.env, ...command.env } : process.env,
+		env: commandEnvironment(command.env),
 		stdio: "inherit",
 	});
 
@@ -144,7 +151,7 @@ export async function runCommandWithSignalForwarding(
 	console.log(`[dev] ${command.label}...`);
 	const child = spawn(command.command, command.args, {
 		cwd: command.cwd,
-		env: command.env ? { ...process.env, ...command.env } : process.env,
+		env: commandEnvironment(command.env),
 		stdio: options.onOutput ? ["inherit", "pipe", "pipe"] : "inherit",
 	});
 	let outputError: Error | null = null;

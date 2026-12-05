@@ -106,8 +106,30 @@ test("Kitchen matrix uses the projected devkit without an npm package bridge", (
 		releaseWorkflow,
 		/HUTCH_ELECTROBUN_DEVKIT_ROOT: \$\{\{ github\.workspace \}\}\/package\/dist/,
 	);
-	assert.match(
-		releaseWorkflow,
-		/- name: Typecheck Kitchen against local devkit[\s\S]*?hutch electrobun prepare[\s\S]*?node \.\.\/package\/node_modules\/typescript\/bin\/tsc --noEmit/,
-	);
+	const steps = releaseWorkflow.split(/^      - /m);
+	const step = (name) => {
+		const matches = steps.filter((source) => source.startsWith(`name: ${name}\n`));
+		assert.equal(matches.length, 1, `Expected one ${name} step`);
+		return matches[0];
+	};
+	const install = step("Install Kitchen dependencies");
+	const prepare = step("Prepare Kitchen against local devkit");
+	const typecheck = step("Typecheck Kitchen against local devkit");
+	const build = step("Build Kitchen");
+	// Preparing the projection is required by every native artifact build;
+	// only the pure TypeScript check is consolidated onto the primary targets.
+	for (const source of [install, prepare, build]) {
+		assert.doesNotMatch(source, /^        if:/m);
+		assert.match(source, /^        working-directory: kitchen$/m);
+	}
+	assert.match(install, /^        run: hutch run install$/m);
+	assert.match(prepare, /^        run: hutch electrobun prepare$/m);
+	assert.match(prepare, /^          HUTCH_ELECTROBUN_DEVKIT_ROOT: \$\{\{ github\.workspace \}\}\/package\/dist$/m);
+	assert.match(typecheck, /^        run: node \.\.\/package\/node_modules\/typescript\/bin\/tsc --noEmit$/m);
+	assert.match(typecheck, /^        working-directory: kitchen$/m);
+	assert.equal(typecheck.match(/^        if: (.+)$/m)?.[1],
+		"(matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')");
+	assert.ok(steps.indexOf(install) < steps.indexOf(prepare));
+	assert.ok(steps.indexOf(prepare) < steps.indexOf(typecheck));
+	assert.ok(steps.indexOf(typecheck) < steps.indexOf(build));
 });

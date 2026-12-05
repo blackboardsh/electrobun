@@ -4,7 +4,9 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { assertLifecycleInstallation, assertLifecycleProfile } from "./updater-lifecycle-host.mjs";
 import {
 	parseUpdaterLifecycleBackend,
 	parseWindowsLifecycleMode,
@@ -15,6 +17,105 @@ import {
 } from "./updater-lifecycle-fixture.mjs";
 import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePlan, writeExpandedPostWrapHook } from "./updater-lifecycle-macos.mjs";
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
+
+// Exercise the real runner's orchestration with fake expensive build/desktop
+// operations. Importing the executable directly would start a native lifecycle.
+const lifecycleSource = readFileSync(new URL("./test-updater-lifecycle.mjs", import.meta.url), "utf8");
+function lifecycleFunction(start, end) {
+	const from = lifecycleSource.indexOf(start);
+	const to = lifecycleSource.indexOf(end, from);
+	assert.ok(from >= 0 && to > from, `missing lifecycle function boundary: ${start}`);
+	return lifecycleSource.slice(from, to);
+}
+
+test("install-uninstall focus rejects JavaScript fixtures without a direct-host probe", () => {
+	for (const backend of ["bun", "cottontail", "zig"]) {
+		for (const fromEnvironment of [false, true]) {
+			const parse = runInNewContext(`${lifecycleFunction("function parseFocus(args)", "\nfunction pathExists")}\nparseFocus`, {
+				assert, backend, process: { env: fromEnvironment ? { ELECTROBUN_UPDATER_E2E_FOCUS: "install-uninstall" } : {} },
+			});
+			const args = fromEnvironment ? [] : ["--focus=install-uninstall"];
+			if (backend === "zig") assert.equal(parse(args), "install-uninstall");
+			else assert.throws(() => parse(args), /requires --backend=zig/);
+			assert.equal(parse(["--focus=full"]), "full", "existing full lifecycle must retain every backend");
+		}
+	}
+});
+
+test("install-uninstall focus builds only v1 and requires launch before cleanup", async () => {
+	for (const windowsHeadless of [false, true]) {
+		for (const failedOperation of [undefined, "probe", "uninstall"]) {
+			const calls = [];
+			const record = name => async () => {
+				calls.push(name);
+				if (failedOperation === name) throw new Error(`${name} failed`);
+			};
+			const environment = {
+				console: { log() {} }, process: { arch: "arm64", env: {} }, assert,
+				platform: { name: "Windows", updatePlatform: "win", updateArch: "arm64" },
+				fixtureTarget: { os: "windows", arch: "arm64" }, backend: "zig",
+				focus: "install-uninstall", windowsHeadless, windowsSigning: true, macosExpanded: false,
+				runtimeControl: {}, temporaryRoot: "/fixture", identifier: "dev.fixture", appName: "Fixture",
+				CHANNEL: "stable", INITIAL_VERSION: "1.0.0", requests: [],
+				prepareHutch: record("prepare"), windowsTestSigner: undefined,
+				createWindowsTestSigner() { calls.push("signer"); return { thumbprint: "fixture" }; },
+				lifecycleHost: undefined, loadLifecycleHost: async () => null,
+				startReleaseServer: async () => "http://fixture.invalid",
+				buildRelease: async version => {
+					assert.equal(version, "1.0.0", "smoke must not build update versions");
+					calls.push("build-v1"); return { metadata: { version } };
+				},
+				publishRelease: record("publish"), installInitialRelease: record("install"),
+				probeInstalledApp: record("probe"), uninstallAndVerify: record("uninstall"),
+			};
+			const main = runInNewContext(`${lifecycleFunction("async function main()", "\nlet failure;")}\nmain`, environment);
+			if (failedOperation) await assert.rejects(main(), new RegExp(`${failedOperation} failed`));
+			else await main();
+			assert.deepEqual(calls, ["prepare", "signer", "build-v1", ...(windowsHeadless ? ["publish"] : []),
+				"install", "probe", ...(failedOperation === "probe" ? [] : ["uninstall"])]);
+		}
+	}
+});
+
+test("installed smoke probe requires matching version, clean exit and native profile identity", async () => {
+	const id = "a".repeat(32);
+	for (const scenario of ["direct", "managed", "wrong-version", "nonzero-exit", "signal-exit", "missing-identity"]) {
+		let control;
+		let removed = false;
+		const waits = [];
+		const environment = {
+			assert, randomBytes: () => Buffer.from("12345678"), token: "test-token", identityProbePath: "/probe",
+			writeFileSync(_path, value) { control = JSON.parse(value); },
+			rmSync() { removed = true; },
+			launchInstalledApp: () => ({ exitCode: scenario === "nonzero-exit" ? 23 : scenario === "signal-exit" ? null : 0,
+				signalCode: scenario === "signal-exit" ? "SIGTERM" : null }),
+			recordedEvents: () => [
+				...(scenario === "missing-identity" ? [] : [{ event: "installation-identity", details: { installationId: id, insightsId: null } }]),
+				{ event: "installation-probed", pid: 99, version: scenario === "wrong-version" ? "2.0.0" : "1.0.0",
+					details: { probeToken: control.probeToken } },
+			],
+			waitFor: async (description, predicate, limit) => {
+				waits.push([description, limit]);
+				const value = await predicate();
+				assert.ok(value, `probe did not complete: ${description}`); return value;
+			},
+			process: { kill() { throw Object.assign(new Error("exited"), { code: "ESRCH" }); } },
+			focus: "install-uninstall", lifecycleHost: scenario === "managed" ? {} : null,
+			installationId: undefined, assertLifecycleInstallation, assertLifecycleProfile,
+		};
+		const probe = runInNewContext(`${lifecycleFunction("async function probeInstalledApp(release)", "\nasync function finishManagedRelaunch")}\nprobeInstalledApp`, environment);
+		if (scenario === "direct") {
+			assert.equal(await probe({ metadata: { version: "1.0.0" } }), id);
+			assert.deepEqual(waits, [["installed profile probe", undefined], ["installed profile probe exit", 30_000],
+				["installed profile probe launcher exit", 30_000]]);
+		} else {
+			const expected = scenario === "managed" ? /Insights/ : scenario === "wrong-version" ? /installed release/
+				: scenario === "missing-identity" ? /installation ID/ : /exit successfully/;
+			await assert.rejects(probe({ metadata: { version: "1.0.0" } }), expected);
+		}
+		assert.equal(removed, true, `probe control must be cleaned after ${scenario}`);
+	}
+});
 
 test("Windows headless lifecycle requires signing and preserves shared runner options", () => {
 	const windows = { platform: "win32", environment: {} };

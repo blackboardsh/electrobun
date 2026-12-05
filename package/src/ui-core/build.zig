@@ -81,6 +81,8 @@ pub fn build(b: *std.Build) void {
     const test_filters: []const []const u8 = if (b.option([]const u8, "test-filter", "Only run tests whose name contains this")) |f| b.dupeStrings(&.{f}) else &.{};
     const tests = b.addTest(.{ .root_module = mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);
+    // Persist compiler outputs without reusing a previous test execution.
+    run_tests.has_side_effects = true;
     // run the suite against the pure-Zig SVG rasterizer on macOS too
     if (b.option(bool, "portable-svg", "Use the pure-Zig SVG rasterizer on macOS (tests)") orelse false) {
         run_tests.setEnvironmentVariable("ELECTROBUN_UI_PORTABLE_SVG", "1");

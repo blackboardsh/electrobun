@@ -12,6 +12,11 @@ on:
           - windows-x64
           - windows-arm64
 
+# CI exercises Bun; Cottontail remains available in shipped artifacts.
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
 permissions:
   contents: read
 

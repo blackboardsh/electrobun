@@ -16,6 +16,8 @@ import { selectHutchBinary } from "./hutch-launcher.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const zig = process.env.ZIG_BINARY || join(packageRoot, "vendors", "zig", process.platform === "win32" ? "zig.exe" : "zig");
+// Keep local cross-runtime coverage; CI deliberately exercises Bun only.
+const runtimeNames = process.env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL === "1" ? ["Bun"] : ["Bun", "Cottontail"];
 
 test("core validates initial navigation policies before creating a view", () => {
   const result = spawnSync(zig, ["test", join(packageRoot, "src/core/navigation_rules.zig"), "-O", "ReleaseFast"], {
@@ -166,9 +168,10 @@ before(async () => {
   // first, then compile once per actual runtime architecture with its own bound;
   // each transport test below retains its independent 90-second deadline.
   fixtureDirectory = await mkdtemp(join(tmpdir(), "electrobun-core-transport-"));
-  const runtimes = [["Bun", bunRuntimeBinary()], ["Cottontail", runtimeBinary()]].map(([name, binary]) => ({
-    name, binary, arch: process.platform === "win32" ? windowsBinaryArchitecture(binary) : process.arch,
-  }));
+  const runtimes = runtimeNames.map(name => {
+    const binary = name === "Bun" ? bunRuntimeBinary() : runtimeBinary();
+    return { name, binary, arch: process.platform === "win32" ? windowsBinaryArchitecture(binary) : process.arch };
+  });
   const builds = await Promise.allSettled([...new Set(runtimes.map(runtime => runtime.arch))].map(async arch => {
     const directory = join(fixtureDirectory, arch);
     await mkdir(directory);
@@ -294,7 +297,7 @@ async function rawUpgrade(port, { token, webviewId = 2, origin = "https://untrus
   });
 }
 
-for (const runtime of ["Bun", "Cottontail"]) {
+for (const runtime of runtimeNames) {
 test(`${runtime}: native-only RPC initializes without binding a listener and retains native message queues`, { timeout: 90_000 }, async () => {
   const occupiedPort = createServer();
   await new Promise((resolve, reject) => {
@@ -387,6 +390,7 @@ test(`${runtime}: oversized frame lengths are rejected before allocating or rece
 });
 }
 
+if (runtimeNames.includes("Cottontail")) {
 test("readiness survives idle periods and closing its stream preserves core draining", { timeout: 90_000, skip: process.platform === "win32" }, async () => {
   let peer, socket;
   try {
@@ -412,8 +416,9 @@ test("readiness survives idle periods and closing its stream preserves core drai
     await peer?.stop();
   }
 });
+}
 
-for (const runtime of ["Bun", "Cottontail"]) {
+for (const runtime of runtimeNames) {
 test(`${runtime}: two native cores own distinct loopback ports and decrypt only their own webview RPC`, { timeout: 90_000 }, async () => {
   const peers = [];
   const sockets = [];

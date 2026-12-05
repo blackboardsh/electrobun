@@ -17,7 +17,9 @@ function run(command, args, options = {}) {
   if (result.status !== 0) throw new Error(`${command} failed: ${result.status ?? result.signal}`);
 }
 try {
-  run(join(packageRoot, "vendors/zig/zig"), ["build", "-Doptimize=ReleaseFast", "--prefix", directory], { cwd: source });
+  // Cold ARM compilation can exceed the runtime test budget. Bound fixture
+  // preparation separately; the integration process keeps its 180-second limit.
+  run(join(packageRoot, "vendors/zig/zig"), ["build", "-Doptimize=ReleaseFast", "--prefix", directory], { cwd: source, timeout: 300_000 });
   run(process.execPath, ["--test", join(source, "arguments.integration.test.mjs")], {
     env: { ...process.env, ELECTROBUN_TEST_LAUNCHER: join(directory, "bin/launcher") },
   });

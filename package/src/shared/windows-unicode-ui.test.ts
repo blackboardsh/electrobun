@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import hutchConfig from "../../hutch.config";
 
 const nativeWrapper = readFileSync(
 	join(import.meta.dirname, "../native/win/nativeWrapper.cpp"),
@@ -12,10 +13,6 @@ const browserView = readFileSync(
 );
 const packageBuild = readFileSync(
 	join(import.meta.dirname, "../../build.ts"),
-	"utf8",
-);
-const hutchConfig = readFileSync(
-	join(import.meta.dirname, "../../hutch.config.ts"),
 	"utf8",
 );
 const nativeUiTestScript = readFileSync(
@@ -86,10 +83,15 @@ describe("Windows Unicode native UI source contract", () => {
 	});
 
 	test("wires native Unicode UI coverage without compiling it off Windows", () => {
-		const task = hutchConfig.match(/"test:windows-ui-native": "([^"\r\n]+)"/)?.[1] ?? "";
+		const task = hutchConfig.scripts["test:windows-ui-native"];
 		expect(task).toContain("node --test scripts/windows-msvc-environment.test.mjs");
 		expect(task).toContain("&& hutch scripts/test-windows-ui-native.js");
-		expect(hutchConfig).toContain("hutch test:windows-ui-native");
+		for (const unitTask of ["test:unit", "test:unit-native"] as const) {
+			const nativeUiInvocations = hutchConfig.scripts[unitTask]
+				.split(" && ")
+				.filter((command) => command === "hutch test:windows-ui-native");
+			expect(nativeUiInvocations).toHaveLength(1);
+		}
 		expect(nativeUiTestScript).toContain(
 			'if (process.platform !== "win32")',
 		);

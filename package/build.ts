@@ -43,6 +43,7 @@ import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } f
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
 import { systemTarBinary } from "./scripts/windows-tar.mjs";
+import { missingBsdiffPackageFiles, stageBsdiffPackage } from "./scripts/bsdiff-package.mjs";
 import {
 	NATIVE_DEVKIT_MANIFEST_FILENAME,
 	createNativeDevkitManifest,
@@ -809,9 +810,8 @@ async function copyToDist() {
 		OS === "win" ? "ElectrobunUI.dll" : OS === "macos" ? "libElectrobunUI.dylib" : "libElectrobunUI.so";
 	// like the core, Zig installs the Windows DLL in bin (lib holds the import library)
 	cpSync(join("src", "ui-core", "zig-out", coreLibSourceDir, uiLibName), join("dist", uiLibName), { force: true });
-	// Copy bsdiff/bspatch from vendored zig-bsdiff
-	cpSync(`vendors/zig-bsdiff/bsdiff${binExt}`, `dist/bsdiff${binExt}`, { force: true });
-	cpSync(`vendors/zig-bsdiff/bspatch${binExt}`, `dist/bspatch${binExt}`, { force: true });
+	// Keep the producer's libsais and, where linked, OpenMP notices in the devkit.
+	stageBsdiffPackage("vendors/zig-bsdiff", "dist", OS, ARCH);
 	// Copy zig-zstd from vendored zig-zstd
 	cpSync(`vendors/zig-zstd/zig-zstd${binExt}`, `dist/zig-zstd${binExt}`, { force: true });
 
@@ -1460,8 +1460,7 @@ async function vendorBsdiff() {
 	const versionFile = join(bsdiffDir, ".version");
 
 	if (
-		existsSync(bsdiffBin) &&
-		existsSync(bspatchBin) &&
+		missingBsdiffPackageFiles(bsdiffDir, OS, ARCH).length === 0 &&
 		existsSync(versionFile) &&
 		readFileSync(versionFile, "utf8").trim() === buildKey
 	) {
@@ -1482,8 +1481,9 @@ async function vendorBsdiff() {
 		);
 		runInherited(systemTarBinary(), ["-xzf", tempTarball, "-C", "vendors/zig-bsdiff"]);
 
-		if (!existsSync(bsdiffBin) || !existsSync(bspatchBin)) {
-			throw new Error(`Binaries not found after extraction: ${bsdiffDir}`);
+		const missing = missingBsdiffPackageFiles(bsdiffDir, OS, ARCH);
+		if (missing.length) {
+			throw new Error(`Incomplete zig-bsdiff extraction: ${missing.join(", ")}`);
 		}
 
 		if (OS !== "win") {

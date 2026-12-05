@@ -1,5 +1,6 @@
 """Fail quickly if the hosted desktop cannot capture pixels or receive input."""
 from pathlib import Path
+import ctypes
 import json
 import os
 import sys
@@ -87,6 +88,21 @@ def ready_target(geometry, screen, failsafe_points):
     return target
 
 
+def activate_macos_probe(root):
+    """Prepare our own probe window so the one test click exercises its button."""
+    import AppKit
+
+    app = AppKit.NSApplication.sharedApplication()
+    windows = [window for window in app.windows() if str(window.title()) == root.title()]
+    if len(windows) != 1:
+        raise AssertionError('Expected exactly one native window for the desktop probe')
+    window = windows[0]
+    app.activateIgnoringOtherApps_(True)
+    window.makeKeyAndOrderFront_(None)
+    root.focus_force()
+    return app, window
+
+
 def main(argv=None):
     import tkinter as tk
     import pyautogui as gui
@@ -104,6 +120,7 @@ def main(argv=None):
     button.pack(padx=80, pady=80)
     state = {'status': 'waiting-for-layout', 'target': None}
     try:
+        macos_focus = None
         started = time.monotonic()
         deadline = started + 10
         while True:
@@ -116,20 +133,37 @@ def main(argv=None):
             target = ready_target(state['geometry'], state['screen'], gui.FAILSAFE_POINTS)
             now = time.monotonic()
             if now >= deadline:
-                raise AssertionError('Desktop preflight has no mapped interior click target within 10 seconds')
+                raise AssertionError('Desktop preflight has no ready interior click target within 10 seconds')
+            focus_ready = True
+            if sys.platform == 'darwin' and target is not None:
+                # A visible Tk window can still be inactive/non-key on macOS.
+                # Set up focus once; do not spend the test click activating it.
+                if macos_focus is None:
+                    macos_focus = activate_macos_probe(root)
+                app, window = macos_focus
+                state['focus'] = {'applicationActive': bool(app.isActive()),
+                                  'keyWindow': bool(window.isKeyWindow())}
+                focus_ready = all(state['focus'].values())
             # Preserve the original initial event-pump period for compositing,
-            # but require mapped geometry before clicking a delayed Tk window.
-            if target is not None and now - started >= 3:
+            # and bound geometry/focus readiness by the same ten-second budget.
+            now = time.monotonic()
+            if now >= deadline:
+                raise AssertionError('Desktop preflight has no ready interior click target within 10 seconds')
+            if target is not None and focus_ready and now - started >= 3:
                 state['target'] = target
                 state['layoutElapsedSeconds'] = now - started
                 break
             time.sleep(0.05)
         state['cursorBeforeInput'] = tuple(gui.position())
-        # Fresh Xvfb sessions can leave the pointer in an emergency-stop
+        # Fresh desktop sessions can leave the pointer in an emergency-stop
         # corner. Initialize it without disabling PyAutoGUI's failsafe.
-        if sys.platform == 'linux' and state['cursorBeforeInput'] in gui.FAILSAFE_POINTS:
-            subprocess.run(['xdotool', 'mousemove', '--sync', str(target[0]), str(target[1])],
-                           check=True, timeout=3)
+        if state['cursorBeforeInput'] in gui.FAILSAFE_POINTS:
+            if sys.platform == 'linux':
+                subprocess.run(['xdotool', 'mousemove', '--sync', str(target[0]), str(target[1])],
+                               check=True, timeout=3)
+            elif sys.platform == 'win32':
+                if not ctypes.windll.user32.SetCursorPos(*target):
+                    raise OSError('Windows SetCursorPos failed to initialize the desktop pointer')
         state['status'] = 'clicking'
         # Reuse the exact integer target validated above. A new geometry read
         # here could otherwise turn an unmapped 1x1 widget into a (0, 0) click.

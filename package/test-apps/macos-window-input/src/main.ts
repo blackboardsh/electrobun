@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 
 const observerPath = process.env.ELECTROBUN_WINDOW_GEOMETRY_OBSERVER;
 const geometry = observerPath ? dlopen(observerPath, {
-  electrobunGeometrySnapshot: { args: ["ptr", "ptr"], returns: "cstring" },
+  electrobunGeometrySnapshotWithPeer: { args: ["ptr", "ptr", "ptr"], returns: "cstring" },
 }) : undefined;
 const readyPath = process.env.ELECTROBUN_WINDOW_INPUT_READY_FILE;
 if (!readyPath) throw new Error("ELECTROBUN_WINDOW_INPUT_READY_FILE is required");
@@ -28,6 +28,17 @@ let focused = false;
 let viewport: Record<string, unknown> | undefined;
 const moves: Array<Record<string, unknown>> = [];
 const resizes: Array<Record<string, unknown>> = [];
+// Keep SDK callbacks independently of DOM events, which /reset intentionally
+// clears. Do not call native getters from callbacks or change their ordering.
+const focusTimeline: Array<Record<string, unknown>> = [];
+const focusTimelineLimit = 64;
+let focusSequence = 0;
+let peerFocused = false;
+function recordFocus(window: "target" | "peer", type: "focus" | "blur", id: number) {
+  focusTimeline.push({ sequence: ++focusSequence, timestamp: Date.now(),
+    monotonicMs: performance.now(), window, type, id });
+  if (focusTimeline.length > focusTimelineLimit) focusTimeline.shift();
+}
 let target: BrowserWindow;
 let peer: BrowserWindow;
 const server = Bun.serve({
@@ -58,10 +69,11 @@ const server = Bun.serve({
       setTimeout(() => Utils.quit(), 100);
     }
     return Response.json({ ready, focused, frame: target?.getFrame(), minimized: target?.isMinimized(), events,
-      viewport, moves, resizes,
+      viewport, moves, resizes, peerFocused,
+      focusTimeline, focusSequence, focusTimelineLimit,
       peerFrame: peer?.getFrame(),
       native: geometry && target ? JSON.parse(String(
-        geometry.symbols.electrobunGeometrySnapshot(target.ptr, target.webview.ptr))) : undefined,
+        geometry.symbols.electrobunGeometrySnapshotWithPeer(target.ptr, target.webview.ptr, peer?.ptr ?? null))) : undefined,
       displays: geometry ? Screen.getAllDisplays() : undefined,
       pid: process.pid, runtime: process.versions.cottontail ? "cottontail" : "bun" },
       { headers: { "Access-Control-Allow-Origin": "*" } });
@@ -93,8 +105,8 @@ target = new BrowserWindow({
     }
     </script>`,
 });
-target.on("focus", () => { focused = true; });
-target.on("blur", () => { focused = false; });
+target.on("focus", () => { focused = true; recordFocus("target", "focus", target.id); });
+target.on("blur", () => { focused = false; recordFocus("target", "blur", target.id); });
 target.on("move", (event: any) => { if (geometry) moves.push(event.data); });
 target.on("resize", (event: any) => { if (geometry) resizes.push(event.data); });
 peer = new BrowserWindow({
@@ -102,5 +114,7 @@ peer = new BrowserWindow({
   frame: peerFrame,
   html: "<!doctype html><h1>Focus peer</h1>",
 });
+peer.on("focus", () => { peerFocused = true; recordFocus("peer", "focus", peer.id); });
+peer.on("blur", () => { peerFocused = false; recordFocus("peer", "blur", peer.id); });
 writeFileSync(readyPath, JSON.stringify({ origin, pid: process.pid }));
 setTimeout(() => Utils.quit(), 120_000);

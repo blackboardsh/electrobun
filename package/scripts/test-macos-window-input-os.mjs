@@ -28,7 +28,20 @@ let app;
 let origin;
 let pointer;
 let log = "";
-const report = { runtime, os: execFileSync("sw_vers", ["-productVersion"], { encoding: "utf8" }).trim(), checks: [] };
+const report = { runtime, os: execFileSync("sw_vers", ["-productVersion"], { encoding: "utf8" }).trim(),
+  checks: [], commandReceipts: [], commandReceiptLimit: 16 };
+let commandSequence = 0;
+function focusReceipt(state) {
+  const nativeState = (native) => native && Object.fromEntries([
+    "windowNumber", "windowClass", "key", "main", "visible", "miniaturized",
+    "canBecomeKey", "canBecomeMain", "appActive", "appKeyWindowNumber", "appMainWindowNumber",
+    "windowFrame", "timestamp", "uptime", "eventCount", "droppedEvents", "error",
+  ].filter((key) => key in native).map((key) => [key, native[key]]));
+  return { focused: state.focused, peerFocused: state.peerFocused,
+    frame: state.frame, peerFrame: state.peerFrame, minimized: state.minimized,
+    focusSequence: state.focusSequence,
+    native: nativeState(state.native), peerNative: nativeState(state.native?.peer) };
+}
 try {
   execFileSync("xcrun", ["clang", "-framework", "ApplicationServices",
     join(packageDir, "src/native/macos/window_input_injector.m"), "-o", injector]);
@@ -95,11 +108,29 @@ try {
       try { origin = JSON.parse(readFileSync(readyFile, "utf8")).origin; return Boolean(origin); } catch { return false; }
     }, "app startup");
     const status = async (path = "/status") => {
-      const response = await fetch(origin + path, { signal: AbortSignal.timeout(5000) });
-      assert(response.ok);
-      const state = await response.json();
-      report.lastObserved = state;
-      return state;
+      const receipt = path === "/reset" || path === "/background"
+        ? { sequence: ++commandSequence, path, requestedAt: Date.now(), startedMs: performance.now() } : undefined;
+      if (receipt) {
+        report.commandReceipts.push(receipt);
+        if (report.commandReceipts.length > report.commandReceiptLimit) report.commandReceipts.shift();
+      }
+      try {
+        const response = await fetch(origin + path, { signal: AbortSignal.timeout(5000) });
+        if (receipt) receipt.status = response.status;
+        assert(response.ok);
+        const state = await response.json();
+        report.lastObserved = state;
+        if (receipt) receipt.state = focusReceipt(state);
+        return state;
+      } catch (error) {
+        if (receipt) receipt.error = String(error);
+        throw error;
+      } finally {
+        if (receipt) {
+          receipt.completedAt = Date.now();
+          receipt.durationMs = performance.now() - receipt.startedMs;
+        }
+      }
     };
     await until(async () => (await status()).ready, "real WebKit document ready");
     for (const [dx, dy] of [[140, 90], [-80, 60]]) {

@@ -7541,7 +7541,7 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
 
 static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions() {
             auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-            options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost --disable-web-security");
+            options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
 
             // Get the interface that supports custom scheme registration
             Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions4> options4;
@@ -8243,10 +8243,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         }).Get(),
                                     nullptr);
                                 
-                                // Add file dialog handler for <input type="file">
-                                // Note: WebView2 generally handles file dialogs automatically,
-                                // but we can enhance support by enabling the necessary permissions
-                                // in the AdditionalBrowserArguments (already done above with --disable-web-security)
+                                // Add file dialog handler only if custom behavior is needed;
+                                // WebView2 handles standard <input type="file"> dialogs automatically.
 
                                 // Add download handler - requires ICoreWebView2_4
                                 Microsoft::WRL::ComPtr<ICoreWebView2_4> webview4;

@@ -14,9 +14,22 @@ import { verifyMachORelease } from '../../package/scripts/verify-macho-deploymen
 import { startBunnyDiagnostics } from './bunny-diagnostics.mjs';
 import { applyBunnySourceOverlay } from './bunny-source-overlay.mjs';
 import { kitchenDesktopPlan, runDesktopDriver } from './driver-plan.mjs';
+import { prepareSmokeTemplateRuntime } from './template-runtime.mjs';
+import { createToolchainCache } from './toolchain-cache.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const publicBase = 'https://electrobun-artifacts.blackboard.sh/electrobun/templates';
+
+export function createSmokeScratch(temporaryDirectory, cached = false) {
+  if (cached) {
+    // Stable input paths let Zig reuse compilation across ephemeral runners.
+    // mkdir is exclusive: no app, release, or registration state is reused.
+    const stable = join(temporaryDirectory, 'ebs-cache');
+    try { mkdirSync(stable); return stable; }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
+  return mkdtempSync(join(temporaryDirectory, 'ebs-'));
+}
 
 // Desktop launch on a newer runner cannot prove the app still supports the
 // release's minimum macOS version. Validate generated language-SDK binaries as
@@ -125,19 +138,19 @@ export function startBunnyNativeOnlyDiagnostics({ project, output, devkitRoot })
   } };
 }
 
-export async function prepareRelease({ version, platform, output }) {
+export async function prepareRelease({ version, platform, output }, timePhase = async (_name, action) => action()) {
   validateRunnerPlatform(platform);
   const channel = releaseChannel(version);
   const work = resolve(output);
   mkdirSync(work, { recursive: true });
   // Keep Win32 resource-update paths below MAX_PATH. Kitchen's variant
   // workspace adds several directories after this root. Artifacts stay in work.
-  const scratch = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'ebs-'));
+  const scratch = createSmokeScratch(process.env.RUNNER_TEMP || tmpdir(), Boolean(process.env.SMOKE_TOOLCHAIN_CACHE));
   writeFileSync(join(scratch, 'empty.npmrc'), '');
   const env = acceptanceEnvironment(process.env, scratch);
   // Keep tooling paths, but no developer devkit/runtime/catalog overrides.
   if (process.env.SMOKE_TESSERACT) env.SMOKE_TESSERACT = process.env.SMOKE_TESSERACT;
-  const response = await fetch(`${publicBase}/channels/${channel}.json`, { cache: 'no-store', signal: AbortSignal.timeout(30_000) });
+  const response = await timePhase('release.catalog', () => fetch(`${publicBase}/channels/${channel}.json`, { cache: 'no-store', signal: AbortSignal.timeout(30_000) }));
   assert.ok(response.ok, `Catalog HTTP ${response.status}`);
   const catalog = await response.json();
   validateCatalog(catalog, version, catalog.tools);
@@ -146,25 +159,51 @@ export async function prepareRelease({ version, platform, output }) {
   mkdirSync(bootstrap);
   writeFileSync(join(bootstrap, 'package.json'), JSON.stringify({ private: true }));
   const npm = npmInvocation(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', `electrobun@${version}`]);
-  await run(npm.command, npm.args, { cwd: bootstrap, env, log: join(work, 'npm-install.log') });
+  await timePhase('release.npm-install', () => run(npm.command, npm.args, { cwd: bootstrap, env, log: join(work, 'npm-install.log') }));
   const resolver = createRequire(import.meta.url)(join(bootstrap, 'node_modules/electrobun/bin/resolve-hutch.cjs'));
   assert.equal(resolver.ELECTROBUN_VERSION, version);
   assert.equal(resolver.PAIRED_HUTCH_VERSION, catalog.tools.hutch, 'npm and template catalog disagree on Hutch');
-  const hutch = await resolver.resolveHutchBinary({ environment: env });
+  const hutch = await timePhase('release.hutch-download', () => resolver.resolveHutchBinary({ environment: env }));
   const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH';
   env[pathKey] = `${dirname(hutch)}${delimiter}${env[pathKey] ?? ''}`;
   assert.equal((await run(hutch, ['--version'], { env, cwd: scratch })).trim(), catalog.tools.hutch);
-  return { work, scratch, env, hutch, catalog, channel };
+  let toolchainCache;
+  try {
+    toolchainCache = createToolchainCache({ root: process.env.SMOKE_TOOLCHAIN_CACHE, platform,
+      hutchVersion: catalog.tools.hutch, hutchHome: env.HUTCH_HOME, output: work, env,
+      provenance: { runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+        ref: process.env.GITHUB_REF, revision: process.env.GITHUB_SHA, version, scratch } });
+    if (toolchainCache) await timePhase('cache.restore', () => toolchainCache.restore());
+  } catch (error) {
+    console.warn(`[desktop-smoke cache] cache preparation unavailable: ${error.message}; continuing with fresh installation`);
+  }
+  return { work, scratch, env, hutch, catalog, channel, toolchainCache };
 }
 
 export async function smokeRelease(options) {
   const results = [];
   const work = resolve(options.output);
   mkdirSync(work, { recursive: true });
+  const timings = [];
+  async function timePhase(name, action) {
+    const started = performance.now();
+    let status = 'passed';
+    try { return await action(); }
+    catch (error) { status = 'failed'; throw error; }
+    finally {
+      const seconds = Math.round((performance.now() - started) / 10) / 100;
+      timings.push({ name, seconds, status });
+      writeFileSync(join(work, 'timings.json'), JSON.stringify(timings, null, 2) + '\n');
+      console.log(`[desktop-smoke timing] ${name}: ${seconds}s (${status})`);
+    }
+  }
+  let toolchainCache;
   let preparationError;
   let selected = [];
   try {
-    const { scratch, env, hutch, catalog, channel } = await prepareRelease(options);
+    const prepared = await prepareRelease(options, timePhase);
+    const { scratch, env, hutch, catalog, channel } = prepared;
+    toolchainCache = prepared.toolchainCache;
     const python = process.env.SMOKE_PYTHON || 'python';
     const allScenarios = [...templateScenarios, ...kitchenScenarios];
     const selection = options.scenarios || options.templates || 'all';
@@ -191,12 +230,13 @@ export async function smokeRelease(options) {
           projectName, version: options.version, log: join(output, 'picker.log') };
         const pickerPath = join(output, 'picker-plan.json');
         writeFileSync(pickerPath, JSON.stringify(picker));
-        await run(python, [join(here, 'picker.py'), pickerPath], { env, cwd: scratch, log: join(output, 'init-driver.log'), timeout: 920_000 });
+        await timePhase(`${scenario.id}.init`, () => run(python, [join(here, 'picker.py'), pickerPath], { env, cwd: scratch, log: join(output, 'init-driver.log'), timeout: 920_000 }));
         const config = readFileSync(join(project, 'hutch.config.ts'), 'utf8');
         assert.deepEqual(parseHutchPragma(config), catalog.tools);
         assert.ok(config.includes(`version: "${options.version}"`), 'Project product pin differs from release');
         const projection = JSON.parse(readFileSync(join(project, '.hutch/devkit/projection.json'), 'utf8'));
         assert.equal(projection.product.version, options.version);
+        prepareSmokeTemplateRuntime({ project, output });
         if (bunnyDiagnostics || bunnyNativeOnly) {
           const sourceOverlay = bunnySourceOverlay ? applyBunnySourceOverlay({
             project, output, sourceRoot: resolve(here, '../..'), revision: process.env.GITHUB_SHA,
@@ -217,7 +257,8 @@ export async function smokeRelease(options) {
           ...(bunnyNativeOnly ? { nativeOnlyDiagnostics: true } : {}) };
         const planPath = join(output, 'desktop-plan.json');
         writeFileSync(planPath, JSON.stringify(plan));
-        await runDesktopDriver(python, join(here, 'desktop.py'), planPath, { env, cwd: scratch, log: join(output, 'desktop-driver.log') });
+        await timePhase(`${scenario.id}.build-and-desktop`, async () =>
+          await runDesktopDriver(python, join(here, 'desktop.py'), planPath, { env, cwd: scratch, log: join(output, 'desktop-driver.log') }));
         const verified = verifyBuiltMacOSApp(join(project, 'build'), options.platform);
         if (verified.length) writeFileSync(join(output, 'macho-verification.json'), JSON.stringify(verified, null, 2));
         const result = JSON.parse(readFileSync(join(output, 'result.json'), 'utf8'));
@@ -257,10 +298,10 @@ export async function smokeRelease(options) {
       const kitchenConfig = readFileSync(join(kitchen, 'hutch.config.ts'), 'utf8');
       assert.deepEqual(parseHutchPragma(kitchenConfig), catalog.tools);
       assert.ok(kitchenConfig.includes(`version: "${options.version}"`), 'Tagged Kitchen product pin differs from release');
-      await run(hutch, ['run', 'install'], { cwd: kitchen, env, log: join(work, 'kitchen-install.log') });
-      await run(hutch, ['scripts/kitchen-matrix.ts', '--with=cottontail:cef', '--build-only'],
-        { cwd: kitchen, env, log: join(work, 'kitchen-build.log'), timeout: 1_200_000 });
-      const verified = verifyBuiltMacOSApp(join(kitchen, 'build', 'matrix', 'cottontail-cef'), options.platform);
+      await timePhase('kitchen.install', () => run(hutch, ['run', 'install'], { cwd: kitchen, env, log: join(work, 'kitchen-install.log') }));
+      await timePhase('kitchen.build', () => run(hutch, ['scripts/kitchen-matrix.ts', '--with=bun:cef', '--build-only'],
+        { cwd: kitchen, env, log: join(work, 'kitchen-build.log'), timeout: 1_200_000 }));
+      const verified = verifyBuiltMacOSApp(join(kitchen, 'build', 'matrix', 'bun-cef'), options.platform);
       if (verified.length) writeFileSync(join(work, 'kitchen-macho-verification.json'), JSON.stringify(verified, null, 2));
       for (const scenario of selectedKitchen) {
         const output = join(work, scenario.id);
@@ -270,7 +311,8 @@ export async function smokeRelease(options) {
           const plan = kitchenDesktopPlan(scenario, { hutch, kitchen, output });
           const planPath = join(output, 'desktop-plan.json');
           writeFileSync(planPath, JSON.stringify(plan));
-          await runDesktopDriver(python, join(here, 'desktop.py'), planPath, { cwd: scratch, env, log: join(output, 'desktop-driver.log') });
+          await timePhase(`${scenario.id}.desktop`, async () =>
+            await runDesktopDriver(python, join(here, 'desktop.py'), planPath, { cwd: scratch, env, log: join(output, 'desktop-driver.log') }));
           const result = JSON.parse(readFileSync(join(output, 'result.json'), 'utf8'));
           assert.equal(result.ok, true);
           results.push({ ...result, status: 'passed' });
@@ -286,6 +328,10 @@ export async function smokeRelease(options) {
     preparationError = error.message;
     throw error;
   } finally {
+    if (toolchainCache) {
+      try { await timePhase('cache.save', () => toolchainCache.save()); }
+      catch (error) { console.warn(`[desktop-smoke cache] cache save unavailable: ${error.message}`); }
+    }
     for (const id of selected) {
       if (!results.some(result => result.name === id)) {
         results.push({ name: id, status: 'not-run', reason: preparationError || 'Scenario did not finish' });

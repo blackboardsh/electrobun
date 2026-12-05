@@ -9422,7 +9422,11 @@ extern "C" void minimizeWindow(NSWindow *window) {
 
 extern "C" void restoreWindow(NSWindow *window) {
   runOnMainThreadSyncVoid(^{
-    [window deminiaturize:nil];
+    // AppKit can complete an unnecessary Dock restoration later and take
+    // focus back from a different window. Restoring an open window is a no-op.
+    if ([window isMiniaturized]) {
+      [window deminiaturize:nil];
+    }
   });
 }
 

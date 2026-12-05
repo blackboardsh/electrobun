@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { machine, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ZIG_VERSION } from "../src/shared/build-dependencies.ts";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 import { zigCompilerHostArchitecture } from "./zig-compiler-host.mjs";
+import { assertCoreArchitectureResults, coreArchitectureFilterArgs, CORE_ARCHITECTURE_TESTS } from "./core-architecture-coverage.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const success = "PASS: contention=8000000 broadcast=4 idle-queue=1000";
@@ -56,28 +57,47 @@ export function runSynchronizationProcess(command, args, directory, timeoutMs) {
   });
 }
 
-async function main() {
+export function parseSynchronizationOptions(args, platform = process.platform) {
   // The real Core executable also includes the Insights persistence/integration
   // tests beyond the original queue tests. Its intentional
   // waits and durable file writes need a separate whole-suite budget. Keep the
   // focused synchronization adapter's deadline unchanged, and bound both.
-  const options = { repetitions: process.platform === "win32" ? 100 : 10,
+  const options = { repetitions: platform === "win32" ? 100 : 10,
     coreRepetitions: 5, timeoutMs: 20_000, coreTimeoutMs: 120_000, compileTimeoutMs: 240_000 };
-  for (let index = 2; index < process.argv.length; index++) {
-    const option = process.argv[index];
+  const explicit = new Set();
+  for (let index = 0; index < args.length; index++) {
+    const option = args[index];
     if (option === "--negative-control") options.negativeControl = true;
-    else {
+    else if (option === "--architecture") {
+      assert.ok(!options.architecture, "Duplicate --architecture option");
+      options.architecture = true;
+    } else {
       const key = { "--zig": "zig", "--target": "target", "--output-dir": "outputDirectory", "--repetitions": "repetitions",
         "--core-repetitions": "coreRepetitions", "--timeout-ms": "timeoutMs", "--core-timeout-ms": "coreTimeoutMs",
         "--compile-timeout-ms": "compileTimeoutMs" }[option];
-      assert.ok(key && process.argv[index + 1], `Unknown or incomplete option: ${option}`);
-      options[key] = process.argv[++index];
+      assert.ok(key && args[index + 1], `Unknown or incomplete option: ${option}`);
+      options[key] = args[++index];
+      explicit.add(key);
     }
   }
   for (const key of ["repetitions", "coreRepetitions", "timeoutMs", "coreTimeoutMs", "compileTimeoutMs"]) {
     options[key] = Number(options[key]);
     assert.ok(Number.isSafeInteger(options[key]) && options[key] > 0, `${key} must be a positive integer`);
   }
+  if (options.architecture) {
+    assert.ok(!options.negativeControl, "Architecture coverage cannot use the negative control");
+    for (const key of ["target", "repetitions", "coreRepetitions", "timeoutMs", "coreTimeoutMs", "compileTimeoutMs"]) {
+      assert.ok(!explicit.has(key), `Architecture coverage preserves the default ${key}`);
+    }
+  }
+  return options;
+}
+
+async function main() {
+  const options = parseSynchronizationOptions(process.argv.slice(2));
+  const coreFilters = options.architecture
+    ? coreArchitectureFilterArgs(await readFile(join(packageRoot, "src", "core", "main.zig"), "utf8"))
+    : [];
   const targets = synchronizationTargets({ target: options.target });
   const zig = options.zig || process.env.ZIG_BINARY || join(packageRoot, "vendors", "zig", process.platform === "win32" ? "zig.exe" : "zig");
   const directory = options.outputDirectory ? resolve(options.outputDirectory) : await mkdtemp(join(tmpdir(), "electrobun-core-sync-"));
@@ -89,6 +109,8 @@ async function main() {
   }
 
   const report = { targets, platform: process.platform, processArch: process.arch, machine: machine(),
+    coverage: options.architecture ? "architecture" : "full",
+    coreTests: options.architecture ? CORE_ARCHITECTURE_TESTS : null,
     negativeControl: Boolean(options.negativeControl), repetitions: options.repetitions, coreRepetitions: options.coreRepetitions,
     timeoutMs: options.timeoutMs, coreTimeoutMs: options.coreTimeoutMs,
     startedAt: new Date().toISOString(), builds: [], runs: [], status: "running" };
@@ -115,7 +137,7 @@ async function main() {
               ...moduleOptions, `-Mcore_synchronization=${implementation}`]
             : ["test", join(packageRoot, "src", "core", "main.zig"), "-cflags", "-std=c11", "--",
               join(packageRoot, "src", "core", "updater_spawn.c"), "-lc", "--test-no-exec", `-femit-bin=${executable}`,
-              "--cache-dir", join(directory, "cache"), ...moduleOptions];
+              "--cache-dir", join(directory, "cache"), ...moduleOptions, ...coreFilters];
           console.log(`Building Core synchronization: ${label}`);
           const build = await runSynchronizationProcess(zig, args, directory, options.compileTimeoutMs);
           report.builds.push({ target, optimize, fixture, ...build });
@@ -138,6 +160,7 @@ async function main() {
             assert.ok(!result.timedOut, `${label} iteration ${iteration} exceeded its ${timeoutMs}ms whole-process deadline (possible synchronization deadlock): ${result.stderr}`);
             assert.equal(result.code, 0, `${label} iteration ${iteration}: ${result.stderr}`);
             if (fixture === "adapter") assert.ok(result.stderr.includes(success), `${label} did not complete all stress phases: ${result.stderr}`);
+            else if (options.architecture) assertCoreArchitectureResults(result.stderr);
             else assert.ok(coreTestsCompleted(result.stderr), `${label} did not finish the Core tests: ${result.stderr}`);
           }
           console.log(`Passed ${repetitions} Core synchronization runs: ${label}`);
