@@ -1374,6 +1374,11 @@ def inspect_app(plan):
         with (output / 'dev.log').open('w', encoding='utf-8') as log:
             process = subprocess.Popen(plan['command'], cwd=plan['cwd'], env={**os.environ, **plan.get('env', {})},
                                        stdout=log, stderr=subprocess.STDOUT, start_new_session=sys.platform != 'win32')
+            if sys.platform == 'win32' and os.environ.get('SMOKE_OBSERVER_NORMAL_PRIORITY') == '1':
+                # Launch the app with its original scheduling first. Software
+                # rendering must not starve screenshots and OCR of CPU time.
+                from windows_observer import normalize_observer_priority
+                normalize_observer_priority(process, result)
             counter_guard = counter_foreground_guard(plan, process, output, result)
             sibling_minimized = not plan.get('minimizeWindow')
             deadline = time.monotonic() + plan.get('startupTimeout', 600)
