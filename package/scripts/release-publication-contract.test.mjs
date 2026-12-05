@@ -1258,6 +1258,87 @@ test("Namespace compiler caches retain Linux identities and share desktop genera
 	assert.equal(identities.size, 6, "preserve four Linux family tags and share one build/VM tag per desktop target");
 });
 
+test("UI and desktop smoke cache families survive release tag changes without sharing snapshots", () => {
+	const identities = new Set();
+	for (const [filename, jobName, family] of [
+		["ui-core.yml", "test", "ui"], ["desktop-smoke.yml", "smoke", "smoke"],
+	]) {
+		const source = readFileSync(new URL(`../../.github/workflows/${filename}`, import.meta.url), "utf8");
+		const routing = job(source, jobName).match(/^    runs-on: (.+)$/m)[1];
+		for (const [logical, target] of [
+			["ubuntu-24.04", "linux-x64"], ["ubuntu-24.04-arm", "linux-arm64"],
+			["macos-26", "macos-arm64"], ["windows-2022", "windows-x64"],
+		]) {
+			const matrix = { runner: logical };
+			const contexts = [
+				{ ref: "refs/tags/v2.0.9-beta.18", sha: "first" },
+				{ ref: "refs/tags/v2.0.9-beta.19", sha: "second" },
+				{ ref: "refs/heads/cache-validation", sha: "third" },
+			];
+			const selected = contexts.map(github => evaluateWorkflowExpression(routing, { matrix, github }));
+			const expected = `${namespaceRoutes[logical]};overrides.cache-tag=electrobun-${target}-${family}-v1`;
+			assert.ok(selected.every(value => value === expected),
+				`${filename}: ${target} must reuse one explicit cache across tags and diagnostic branches`);
+			assert.ok(!identities.has(expected), "concurrent UI and smoke jobs must retain independent cache snapshots");
+			identities.add(expected);
+		}
+		for (const logical of ["macos-15-intel", "windows-11-arm"]) {
+			assert.equal(evaluateWorkflowExpression(routing, { matrix: { runner: logical } }), logical,
+				`${filename}: unsupported Namespace targets must keep their GitHub runners`);
+		}
+	}
+	assert.equal(identities.size, 8, "each of the four Namespace targets needs separate UI and smoke cache families");
+});
+
+test("UI caching selects one cache backend and preserves fresh test execution", () => {
+	const source = readFileSync(new URL("../../.github/workflows/ui-core.yml", import.meta.url), "utf8");
+	const body = job(source, "test");
+	const setup = stepsUsingPattern(body, /^mlugg\/setup-zig@/)[0];
+	const mount = namedStep(body, "Reuse Namespace UI compiler work");
+	const archiveCache = setup.match(/^          use-cache: (.+)$/m)[1];
+	const volumeCache = mount.match(/^        if: (.+)$/m)[1];
+	for (const name of ["nsc-runner-example", "GitHub Actions 12", "other-self-hosted-runner"]) {
+		const context = { runner: { name } };
+		assert.equal(evaluateWorkflowExpression(archiveCache, context), !name.startsWith("nsc-runner-"));
+		assert.equal(evaluateWorkflowExpression(`\${{ ${volumeCache} }}`, context), name.startsWith("nsc-runner-"));
+	}
+	assert.ok(body.indexOf(setup) < body.indexOf(mount),
+		"Namespace cache paths must be selected after setup-zig exports its own path defaults");
+	const tests = namedStep(body, "Test");
+	assert.doesNotMatch(tests, /^        if:/m, "warm compiler caches must not skip the test step");
+	const build = readFileSync(new URL("../src/ui-core/build.zig", import.meta.url), "utf8");
+	assert.match(build, /run_tests\.has_side_effects\s*=\s*true\s*;/,
+		"Zig must execute the test binary even when compiler outputs are reusable");
+	const record = namedStep(body, "Record successful UI compiler cache");
+	const condition = record.match(/^        if: (.+)$/m)[1];
+	for (const name of ["nsc-runner-example", "GitHub Actions 12"]) {
+		for (const succeeded of [true, false]) {
+			assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, { runner: { name }, success: () => succeeded }),
+				succeeded && name.startsWith("nsc-runner-"), "failed tests must not mark a cache population successful");
+		}
+	}
+	assert.ok(body.indexOf(record) > body.indexOf(namedStep(body, "Build release library")),
+		"cache success requires both the test and library build to finish");
+});
+
+test("published desktop cache setup is limited to the four Namespace targets", () => {
+	const body = job(publishedSmokeWorkflow, "smoke");
+	const mount = namedStep(body, "Cache desktop compiler toolchains on Namespace");
+	const condition = mount.match(/^        if: (.+)$/m)[1];
+	const targets = evaluateWorkflowExpression(body.match(/^        include: (.+)$/m)[1], { inputs: {} });
+	for (const matrix of targets) {
+		for (const environment of ["self-hosted", "github-hosted"]) {
+			assert.equal(evaluateWorkflowExpression(`\${{ ${condition} }}`, { matrix, runner: { environment } }),
+				environment === "self-hosted" && Object.hasOwn(namespaceRoutes, matrix.runner),
+				`${matrix.platform}: the cache must not change GitHub acceptance jobs`);
+		}
+	}
+	for (const platform of ["Linux", "macOS", "Windows"]) {
+		assert.ok(body.indexOf(mount) < body.indexOf(namedStep(body, `Smoke published templates (${platform})`)),
+			`${platform}: mount compiler inputs before running the fresh published-app scenarios`);
+	}
+});
+
 test("Namespace cache mounting follows dependency setup and does not cache test outputs", () => {
 	const action = readFileSync(new URL("../../.github/actions/namespace-build-cache/action.yml", import.meta.url), "utf8");
 	assert.match(action, /namespacelabs\/nscloud-cache-action@[a-f0-9]{40}/);

@@ -1,0 +1,46 @@
+name: Namespace desktop smoke cache
+description: Retain compiler toolchains while published apps and their release inputs stay fresh.
+runs:
+  using: composite
+  steps:
+    - name: Resolve desktop toolchain cache
+      id: paths
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        node --input-type=module <<'JS'
+        import { appendFileSync } from 'node:fs';
+        import { isAbsolute, join } from 'node:path';
+        if (!process.env.NSC_CACHE_PATH || !isAbsolute(process.env.NSC_CACHE_PATH)) {
+          throw new Error('Namespace desktop caching requires a cache volume');
+        }
+        const base = process.platform === 'win32' ? process.env.ProgramData : process.env.GITHUB_WORKSPACE;
+        if (!base || !isAbsolute(base)) throw new Error('Missing absolute cache parent');
+        const path = process.platform === 'win32'
+          ? join(base, 'Electrobun-CI-Cache', 'desktop-smoke')
+          : join(base, '.namespace-cache', 'desktop-smoke');
+        appendFileSync(process.env.GITHUB_OUTPUT, `path=${path}\n`);
+        appendFileSync(process.env.GITHUB_ENV, `SMOKE_TOOLCHAIN_CACHE=${path}\n`);
+        JS
+
+    - name: Mount Linux desktop toolchain cache
+      if: runner.os == 'Linux'
+      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      with:
+        path: ${{ steps.paths.outputs.path }}
+
+    - name: Mount macOS and Windows desktop toolchain cache
+      if: runner.os == 'macOS' || runner.os == 'Windows'
+      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      with:
+        spacectl-version: '0.12.4'
+        spacectl-system-binary: ignore
+        path: ${{ steps.paths.outputs.path }}
+
+    - name: Verify Windows desktop toolchain cache access
+      if: runner.os == 'Windows'
+      shell: pwsh
+      working-directory: ${{ github.workspace }}
+      run: |
+        ./scripts/desktop-smoke/namespace-cache-access.ps1 -CachePath "$env:SMOKE_TOOLCHAIN_CACHE"
+        if ($LASTEXITCODE -ne 0) { throw 'Desktop toolchain cache access verification failed' }
