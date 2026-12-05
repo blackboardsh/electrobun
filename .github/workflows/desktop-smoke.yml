@@ -89,7 +89,6 @@ jobs:
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'windows-2022' && '1' || '0' }}
       SMOKE_RESOURCE_MONITOR: ${{ github.event_name == 'workflow_dispatch' && (inputs.native_arm_ocr || inputs.observer_normal_priority) && '1' || '0' }}
-      SMOKE_OBSERVER_NORMAL_PRIORITY: ${{ github.event_name == 'workflow_dispatch' && inputs.observer_normal_priority && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -296,6 +295,7 @@ jobs:
           SMOKE_SCENARIOS: ${{ github.event_name == 'workflow_dispatch' && inputs.scenarios || 'all' }}
           SMOKE_BUNNY_DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.bunny_diagnostics && '1' || '0' }}
           SMOKE_BUNNY_NATIVE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.bunny_native_only && '1' || '0' }}
+          SMOKE_OBSERVER_NORMAL_PRIORITY: ${{ github.event_name == 'workflow_dispatch' && inputs.observer_normal_priority && '1' || '0' }}
         run: |
           $output = Join-Path $env:RUNNER_TEMP 'desktop-smoke-results'
           New-Item -ItemType Directory -Force -Path $output | Out-Null
