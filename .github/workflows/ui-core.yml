@@ -42,7 +42,9 @@ jobs:
           - { runner: windows-11-arm, platform: windows-arm64 }
     # Keep logical matrix targets stable for test selection and artifact names.
     # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
-    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm' || matrix.runner == 'windows-2022' && 'namespace-profile-win-x64' || matrix.runner }}
+    # Separate UI caches prevent unrelated concurrent jobs from replacing the
+    # warm compiler cache; the stable tag also survives release-tag changes.
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64;overrides.cache-tag=electrobun-linux-x64-ui-v1' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm;overrides.cache-tag=electrobun-linux-arm64-ui-v1' || matrix.runner == 'macos-26' && 'namespace-profile-macos-arm;overrides.cache-tag=electrobun-macos-arm64-ui-v1' || matrix.runner == 'windows-2022' && 'namespace-profile-win-x64;overrides.cache-tag=electrobun-windows-x64-ui-v1' || matrix.runner }}
     timeout-minutes: 45
     defaults:
       run:
@@ -59,27 +61,35 @@ jobs:
         uses: ./.github/actions/namespace-macos-keep-awake
 
       - uses: actions/setup-node@v6
-        if: matrix.runner == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
         with:
           node-version: '24.22.1'
+          package-manager-cache: false
       - name: Set up native Windows archive tooling
         if: matrix.runner == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
         uses: ./.github/actions/setup-windows-tar
 
       # Same pinned version as package/build.ts vendors (ZIG_VERSION).
-      # setup-zig caches the Zig global cache between runs.
+      # Retain setup-zig's archive cache on GitHub only. Namespace uses volumes
+      # below, avoiding GitHub's release-tag cache scope and remote transfer.
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
+          use-cache: ${{ !startsWith(runner.name, 'nsc-runner-') }}
+
+      - name: Reuse Namespace UI compiler work
+        if: startsWith(runner.name, 'nsc-runner-')
+        uses: ./.github/actions/namespace-ui-cache
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Test
         # print which system fonts resolved and the measured image diffs
         env:
           ELECTROBUN_UI_TEST_VERBOSE: "1"
-        run: zig build test --summary all
+        run: node ../../../.github/actions/namespace-ui-cache/cache.mjs run test
 
       - name: Build release library
-        run: zig build -Dtools=false -Doptimize=ReleaseSmall --prefix zig-out-small
+        run: node ../../../.github/actions/namespace-ui-cache/cache.mjs run library
 
       - name: Report library size
         run: |
@@ -92,3 +102,9 @@ jobs:
               echo "| $(basename "$f") | $(wc -c < "$f" | tr -d ' ') |"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record successful UI compiler cache
+        if: success() && startsWith(runner.name, 'nsc-runner-')
+        env:
+          ELECTROBUN_UI_CACHE_REF: ${{ inputs.ref || github.ref }}
+        run: node ../../../.github/actions/namespace-ui-cache/cache.mjs finish

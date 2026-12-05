@@ -1,0 +1,34 @@
+name: Namespace UI compiler cache
+description: Persist UI compiler work across release tags while running tests and producing libraries afresh.
+inputs:
+  ref:
+    description: Exact source ref tested by this job
+    required: true
+runs:
+  using: composite
+  steps:
+    # setup-zig sets both Zig cache environment variables even with its cache
+    # disabled. This action must run after setup-zig to select persistent paths.
+    - name: Prepare UI compiler cache paths
+      id: paths
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: node .github/actions/namespace-ui-cache/cache.mjs initialize
+
+    - name: Mount UI compiler caches
+      id: volumes
+      uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
+      with:
+        spacectl-version: '0.12.4'
+        spacectl-system-binary: ignore
+        path: |
+          ${{ steps.paths.outputs.zig-global }}
+          ${{ steps.paths.outputs.zig-local }}
+
+    - name: Report UI compiler cache provenance
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        ELECTROBUN_UI_CACHE_REF: ${{ inputs.ref }}
+        ELECTROBUN_UI_CACHE_MOUNT_HIT: ${{ steps.volumes.outputs.cache-hit }}
+      run: node .github/actions/namespace-ui-cache/cache.mjs prepare
