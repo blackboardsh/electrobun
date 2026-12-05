@@ -45,6 +45,10 @@ on:
         description: Diagnose native ARM OCR with the same language model and passive resource counters
         type: boolean
         default: false
+      observer_normal_priority:
+        description: Diagnose normal observer priority after launching the unchanged app
+        type: boolean
+        default: false
       bunny_diagnostics:
         description: Trace the generated Bunny app on one selected Intel macOS or Windows x64 runner
         type: boolean
@@ -84,7 +88,8 @@ jobs:
     timeout-minutes: 120
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'windows-2022' && '1' || '0' }}
-      SMOKE_RESOURCE_MONITOR: ${{ github.event_name == 'workflow_dispatch' && inputs.native_arm_ocr && '1' || '0' }}
+      SMOKE_RESOURCE_MONITOR: ${{ github.event_name == 'workflow_dispatch' && (inputs.native_arm_ocr || inputs.observer_normal_priority) && '1' || '0' }}
+      SMOKE_OBSERVER_NORMAL_PRIORITY: ${{ github.event_name == 'workflow_dispatch' && inputs.observer_normal_priority && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
         with:

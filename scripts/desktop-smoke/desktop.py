@@ -19,6 +19,43 @@ def diagnostic_error(result, label, error):
     result.setdefault('diagnosticErrors', []).append({'label': label, 'error': str(error)})
 
 
+def diagnose_normal_observer_priority(app_process, result):
+    """Change only this observer after the app inherited its original priority."""
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetPriorityClass.argtypes = [wintypes.HANDLE]
+    kernel.GetPriorityClass.restype = wintypes.DWORD
+    kernel.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.SetPriorityClass.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    observer = kernel.GetCurrentProcess()
+    # Query-only access cannot change the app's priority or affinity.
+    app = kernel.OpenProcess(0x1000, False, app_process.pid)
+    if not app:
+        raise ctypes.WinError(ctypes.get_last_error())
+    receipt = {'observerPid': os.getpid(), 'appCommandPid': app_process.pid,
+               'startedAtEpochSeconds': time.time()}
+    result['observerPriorityDiagnostic'] = receipt
+    try:
+        receipt.update(observerBefore=kernel.GetPriorityClass(observer),
+                       appBefore=kernel.GetPriorityClass(app))
+        if receipt['observerBefore'] != 0x4000 or receipt['appBefore'] != 0x4000:
+            raise AssertionError('Expected both observer and launched app to inherit BELOW_NORMAL priority')
+        if not kernel.SetPriorityClass(observer, 0x20):  # NORMAL_PRIORITY_CLASS
+            raise ctypes.WinError(ctypes.get_last_error())
+        receipt.update(observerAfter=kernel.GetPriorityClass(observer),
+                       appAfter=kernel.GetPriorityClass(app))
+        if receipt['observerAfter'] != 0x20 or receipt['appAfter'] != receipt['appBefore']:
+            raise AssertionError('Observer priority change did not preserve app priority')
+    finally:
+        kernel.CloseHandle(app)
+
+
 def windows_find_window(title):
     """Find the diagnostic candidate once, without activation or geometry changes."""
     from ctypes import wintypes
@@ -1248,6 +1285,7 @@ def inspect_app(plan):
     rect = None
     process = None
     counter_guard = None
+    scheduling_diagnostics = sys.platform == 'win32' and os.environ.get('SMOKE_OBSERVER_NORMAL_PRIORITY') == '1'
     active_diagnostics = bool(plan.get('diagnostics')) and not plan.get('nativeOnlyDiagnostics')
     window_diagnostics = WindowsWindowDiagnostics(output, result) if active_diagnostics and sys.platform == 'win32' else None
 
@@ -1289,12 +1327,18 @@ def inspect_app(plan):
         rect = current
 
     def capture(label):
+        timing = {'startedAtEpochSeconds': time.time()} if scheduling_diagnostics else None
+        started = time.monotonic() if timing is not None else None
         refresh_bounds()
+        bounds_finished = time.monotonic() if timing is not None else None
         record_pointer('capture:' + label)
         guard_counter_foreground('capture:' + label)
+        acquire_started = time.monotonic() if timing is not None else None
         image = gui.screenshot()
+        acquired = time.monotonic() if timing is not None else None
         label = f'{len(shots) + 1:02d}-{label}'
         image.save(output / f'{label}.png')
+        full_saved = time.monotonic() if timing is not None else None
         shots.append(f'{label}.png')
         # Convert logical desktop coordinates to screenshot pixels (Retina).
         scale = image.width / gui.size().width
@@ -1302,6 +1346,16 @@ def inspect_app(plan):
         box = tuple(round(n * scale) for n in (x, y, x + w, y + h))
         crop = image.crop(box)
         crop.save(output / f'{label}-window.png')
+        if timing is not None:
+            finished = time.monotonic()
+            timing.update(screenshot=f'{label}.png', windowScreenshot=f'{label}-window.png',
+                          boundsSeconds=bounds_finished - started,
+                          guardsSeconds=acquire_started - bounds_finished,
+                          screenshotAcquireSeconds=acquired - acquire_started,
+                          fullPngSaveSeconds=full_saved - acquired,
+                          cropAndSaveSeconds=finished - full_saved,
+                          totalSeconds=finished - started)
+            result.setdefault('captureTimings', []).append(timing)
         return crop
 
     def capture_bunny(label, sample):
@@ -1374,6 +1428,8 @@ def inspect_app(plan):
         with (output / 'dev.log').open('w', encoding='utf-8') as log:
             process = subprocess.Popen(plan['command'], cwd=plan['cwd'], env={**os.environ, **plan.get('env', {})},
                                        stdout=log, stderr=subprocess.STDOUT, start_new_session=sys.platform != 'win32')
+            if scheduling_diagnostics:
+                diagnose_normal_observer_priority(process, result)
             counter_guard = counter_foreground_guard(plan, process, output, result)
             sibling_minimized = not plan.get('minimizeWindow')
             deadline = time.monotonic() + plan.get('startupTimeout', 600)
