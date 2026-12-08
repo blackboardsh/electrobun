@@ -63,12 +63,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Runner architecture mismatch" }
           if ((zig version).Trim() -ne '0.17.0') { throw "Unexpected Zig version" }
       - name: Build and test native launcher
+        # Lifecycle mode exercises the verified beta.21 launcher in its devkit.
+        if: ${{ !inputs.windows_updater_lifecycle }}
         run: |
           zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe -j2 --summary all
           if ($LASTEXITCODE -ne 0) { throw "Launcher build failed" }
           zig build test -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe -j2 --summary all
           if ($LASTEXITCODE -ne 0) { throw "Launcher native tests failed" }
       - name: Verify redirected stdin, arguments, and full exit status
+        if: ${{ !inputs.windows_updater_lifecycle }}
         env:
           ELECTROBUN_REQUIRE_TEST_LAUNCHER: '1'
         run: |
