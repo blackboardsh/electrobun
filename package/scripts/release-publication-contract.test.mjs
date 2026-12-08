@@ -170,8 +170,17 @@ function validatePublicationContract(source) {
 		1,
 		"only the audited signing build may request an OIDC token",
 	);
-	assert.match(windowsSigningIdentity, /^        if: matrix\.platform == 'win32' && vars\.ELECTROBUN_WINDOWS_CODESIGN == '1'$/m);
+	assert.match(build, /^    environment: release$/m,
+		"release signing must use an environment subject shared by all version tags");
+	assert.match(windowsSigningIdentity, /^        if: matrix\.platform == 'win32'$/m);
 	assert.match(windowsSigningIdentity, /^        uses: azure\/login@v2$/m);
+	assert.match(kitchenBuild, /ELECTROBUN_WINDOWS_CODESIGN: \$\{\{ matrix\.platform == 'win32' && '1' \|\| '' \}\}/,
+		"every Windows release must opt into signing, independently of repository rollout variables");
+	const packagedWindowsInstaller = namedStep(build, "Verify packaged Windows Kitchen installer");
+	assert.match(packagedWindowsInstaller, /^        if: matrix\.platform == 'win32'$/m);
+	assert.match(packagedWindowsInstaller, /Expand-Archive[\s\S]*verify-windows-code-signing\.mjs/);
+	assert.ok(build.indexOf("- name: Verify packaged Windows Kitchen installer") < build.indexOf("- name: Stage Kitchen artifacts"),
+		"verify the actual installer ZIP before uploading release artifacts");
 	assert.match(
 		release,
 		/^    permissions:\n      contents: write\n\n    steps:$/m,
@@ -565,15 +574,17 @@ test("contract rejects broad credentials and cross-platform Apple secrets", () =
 	);
 });
 
-test("contract confines build OIDC to opted-in Windows signing without repository writes", () => {
+test("contract requires Windows release signing with environment OIDC and no repository writes", () => {
 	const build = job(workflow, "build");
 	const identity = namedStep(build, "Authenticate Windows signing identity");
 	for (const changed of [
 		build.replace("      contents: read", "      contents: write"),
 		build.replace("      id-token: write\n", ""),
 		build.replace("      id-token: write", "      id-token: write\n      packages: write"),
-		build.replace(identity, identity.replace("matrix.platform == 'win32' && ", "")),
-		build.replace(identity, identity.replace(" && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'", "")),
+		build.replace("    environment: release\n", ""),
+		build.replace(identity, identity.replace("if: matrix.platform == 'win32'", "if: always()")),
+		build.replace(identity, identity.replace("if: matrix.platform == 'win32'", "if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'")),
+		build.replace("matrix.platform == 'win32' && '1' || ''", "matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN || ''"),
 	]) {
 		assert.notEqual(changed, build);
 		assert.throws(() => validatePublicationContract(workflow.replace(build, changed)), {

@@ -3,7 +3,8 @@ param(
         Join-Path $env:RUNNER_TEMP 'electrobun-windows-signing'
     } else {
         Join-Path ([IO.Path]::GetTempPath()) 'electrobun-windows-signing'
-    })
+    }),
+    [switch]$InstallAzureCli
 )
 
 $ErrorActionPreference = 'Stop'
@@ -103,3 +104,28 @@ if ($LASTEXITCODE -ne 0 -or -not ($runtimeList -match ('^Microsoft.NETCore.App '
 Set-BuildEnvironment 'ELECTROBUN_WINDOWS_SIGNTOOL' $signtool
 Set-BuildEnvironment 'ELECTROBUN_WINDOWS_SIGNING_DLIB' $dlibPath
 Write-Host "Prepared Artifact Signing client $clientVersion with x64 SignTool and .NET $runtimeChannel."
+
+if ($InstallAzureCli) {
+    # The portable x64 CLI also runs on Windows ARM64 and avoids relying on
+    # Azure CLI being preinstalled on a self-hosted runner. It needs no MSI/UAC.
+    $azureCliVersion = '2.94.1'
+    $azureCliSha256 = '105BAEC398C3D4026AEFCA78642D9023D2CD9973C1735986F729131742BDDF62'
+    $azureCliArchive = Join-Path $ToolsRoot "azure-cli-$azureCliVersion-x64.zip"
+    Invoke-WebRequest -UseBasicParsing -Uri "https://azcliprod.blob.core.windows.net/zip/azure-cli-$azureCliVersion-x64.zip" -OutFile $azureCliArchive
+    if ((Get-FileHash -LiteralPath $azureCliArchive -Algorithm SHA256).Hash -ne $azureCliSha256) {
+        throw 'Azure CLI archive SHA-256 does not match the pinned release.'
+    }
+    $azureCliRoot = Join-Path $ToolsRoot "azure-cli-$azureCliVersion"
+    Expand-Archive -LiteralPath $azureCliArchive -DestinationPath $azureCliRoot -Force
+    $azureCliBin = Join-Path $azureCliRoot 'bin'
+    $azureCli = Join-Path $azureCliBin 'az.cmd'
+    $azureCliInfo = & $azureCli version --output json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $azureCliInfo.'azure-cli' -ne $azureCliVersion) {
+        throw 'Azure CLI installation verification failed.'
+    }
+    $env:PATH = "$azureCliBin;$env:PATH"
+    if ($env:GITHUB_PATH) {
+        [IO.File]::AppendAllText($env:GITHUB_PATH, "$azureCliBin`n", [Text.UTF8Encoding]::new($false))
+    }
+    Write-Host "Prepared Azure CLI $azureCliVersion for GitHub OIDC authentication."
+}

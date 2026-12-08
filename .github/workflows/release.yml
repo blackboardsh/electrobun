@@ -101,6 +101,7 @@ jobs:
 
   build:
     needs: [managed-services]
+    environment: release
     permissions:
       contents: read
       id-token: write
@@ -727,10 +728,10 @@ jobs:
         run: node --test ../package/scripts/verify-release-toolchain.test.mjs
         working-directory: kitchen
 
-      # Enable only after publishing/pinning a Hutch release with Windows
-      # signing support. Published Kitchen artifacts never use a test certificate.
+      # Every Windows release uses the Azure Public Trust identity. Missing
+      # credentials or failed verification must stop publication.
       - name: Validate Windows signing settings
-        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        if: matrix.platform == 'win32'
         shell: pwsh
         env:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
@@ -742,17 +743,21 @@ jobs:
         run: |
           foreach ($name in @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ELECTROBUN_AZURE_SIGNING_ENDPOINT', 'ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME', 'ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME')) {
             if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
-              throw "Windows signing is enabled but repository variable $name is missing."
+              throw "Windows releases require repository variable $name."
             }
           }
 
       - name: Prepare Windows signing tools
-        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        if: matrix.platform == 'win32'
         shell: pwsh
-        run: ./package/scripts/setup-windows-signing.ps1
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/electrobun-azure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+        run: |
+          "AZURE_CONFIG_DIR=$env:AZURE_CONFIG_DIR" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          ./package/scripts/setup-windows-signing.ps1 -InstallAzureCli
 
       - name: Authenticate Windows signing identity
-        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        if: matrix.platform == 'win32'
         uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -772,15 +777,30 @@ jobs:
           ELECTROBUN_APPLEID: ${{ matrix.platform == 'darwin' && secrets.ELECTROBUN_APPLEID || '' }}
           ELECTROBUN_APPLEIDPASS: ${{ matrix.platform == 'darwin' && secrets.ELECTROBUN_APPLEIDPASS || '' }}
           ELECTROBUN_TEAMID: ${{ matrix.platform == 'darwin' && secrets.ELECTROBUN_TEAMID || '' }}
-          ELECTROBUN_WINDOWS_CODESIGN: ${{ matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN || '' }}
+          ELECTROBUN_WINDOWS_CODESIGN: ${{ matrix.platform == 'win32' && '1' || '' }}
           ELECTROBUN_WINDOWS_CERTIFICATE_THUMBPRINT: ''
           ELECTROBUN_AZURE_SIGNING_ENDPOINT: ${{ vars.ELECTROBUN_AZURE_SIGNING_ENDPOINT }}
           ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME }}
           ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME }}
 
       - name: Verify Windows Kitchen signatures
-        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_CODESIGN == '1'
+        if: matrix.platform == 'win32'
         run: node package/scripts/verify-windows-code-signing.mjs kitchen/build/${{ steps.release-type.outputs.env }}-win-${{ matrix.arch }}
+
+      - name: Verify packaged Windows Kitchen installer
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        env:
+          KITCHEN_CHANNEL: ${{ steps.release-type.outputs.env }}
+          KITCHEN_ARCH: ${{ matrix.arch }}
+        run: |
+          $prefix = if ($env:KITCHEN_CHANNEL -eq 'stable') { "win-$env:KITCHEN_ARCH" } else { "canary-win-$env:KITCHEN_ARCH" }
+          $archives = @(Get-ChildItem -LiteralPath kitchen/artifacts -Filter "$prefix-*.zip" -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one Kitchen installer ZIP.' }
+          $installerRoot = Join-Path $env:RUNNER_TEMP "kitchen-signed-installer-$env:KITCHEN_ARCH"
+          Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $installerRoot
+          node package/scripts/verify-windows-code-signing.mjs $installerRoot
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Kitchen installer signature verification failed.' }
 
       - name: Validate Kitchen artifacts
         run: >-

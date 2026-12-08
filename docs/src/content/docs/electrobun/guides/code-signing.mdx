@@ -390,11 +390,10 @@ publisher trust and must not be used for public Kitchen or app releases.
 
 ### Kitchen Release CI
 
-The repository's release workflow supports Azure signing for both Windows
-Kitchen architectures. It remains disabled until the repository variable
-`ELECTROBUN_WINDOWS_CODESIGN` is set to `1`. Do not enable it until a Hutch
-release containing this feature has been published and pinned in the repository
-and the Azure signing identity is ready.
+The repository's release workflow requires Azure signing for both Windows
+Kitchen architectures. Missing Azure settings or a signing/verification failure
+stops publication. The workflow sets `ELECTROBUN_WINDOWS_CODESIGN=1` for Windows
+builds; a repository rollout variable cannot silently disable release signing.
 
 The VM workflow has a separate temporary rollout variable:
 `ELECTROBUN_WINDOWS_SIGNING_TESTS=1` enables the self-signed Windows Bun and Zig
@@ -410,7 +409,6 @@ Configure these GitHub Actions **repository variables**:
 
 | Variable | Value |
 | --- | --- |
-| `ELECTROBUN_WINDOWS_CODESIGN` | `1` to enable signing |
 | `ELECTROBUN_AZURE_SIGNING_ENDPOINT` | Regional endpoint of the signing account |
 | `ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME` | Artifact Signing account name |
 | `ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME` | Public Trust profile name |
@@ -418,8 +416,12 @@ Configure these GitHub Actions **repository variables**:
 | `AZURE_TENANT_ID` | Microsoft Entra tenant ID |
 | `AZURE_SUBSCRIPTION_ID` | Subscription containing the signing account |
 
-Create a federated credential for the GitHub release job's actual OIDC subject,
-including the tag ref used by releases. Assign the identity the Artifact Signing
+The build job uses the GitHub environment `release`, giving all version tags
+the same OIDC subject: `repo:blackboardsh/electrobun:environment:release`.
+Create a federated credential for that subject, issuer
+`https://token.actions.githubusercontent.com`, and audience
+`api://AzureADTokenExchange`. Restrict the GitHub environment to the `main`
+branch and `v*` release tags. Assign the identity the Artifact Signing
 Certificate Profile Signer role for the intended profile. The workflow uses
 `azure/login` with OIDC and does not require a client secret. See
 [Azure's GitHub OIDC setup](https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-openid-connect)
@@ -427,13 +429,17 @@ for federation configuration.
 
 The setup script downloads the hash-pinned Artifact Signing client and its
 required x64 .NET runtime, then selects x64 SignTool from the installed Windows
-SDK. This matches the client's x64 Dlib on both x64 and ARM64 runners. It exports
-the tool paths and runtime location for the Kitchen build. GitHub-hosted Windows
+SDK. With `-InstallAzureCli`, it also installs a hash-pinned portable x64 Azure
+CLI for OIDC authentication on hosted and self-hosted runners. This matches the
+client's x64 Dlib on both x64 and ARM64 runners. It exports the tool paths and
+runtime location for the Kitchen build. GitHub-hosted Windows
 build runners already provide the Visual C++ runtime; self-hosted runners must
 install it as well as Windows SDK 10.0.22621.0 or newer.
 
-When enabled, missing settings, authentication errors, or signing failures stop
-the release. The release workflow uses only the configured Azure Public Trust
+Missing settings, authentication errors, or signing failures stop
+the release. Both the build output and the installer extracted from its final
+ZIP must pass timestamped Authenticode verification before upload. The release
+workflow uses only the configured Azure Public Trust
 identity; the self-signed test certificate belongs exclusively to the separate
 end-to-end test.
 
@@ -449,24 +455,20 @@ To bootstrap Azure signing:
 
 1. Configure the six Azure repository variables listed above. For example,
    `ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME=blackboard-technologies`.
-   The smoke workflow enables signing for its own build, so leave the release
-   variable `ELECTROBUN_WINDOWS_CODESIGN` disabled until validation succeeds.
 2. Give the build identity the **Artifact Signing Certificate Profile Signer**
    role on the Public Trust certificate profile.
 3. Add a GitHub Actions federated credential to that identity for organization
-   `blackboardsh`, repository `electrobun`, entity type **Branch**, value `main`.
-   Its subject is `repo:blackboardsh/electrobun:ref:refs/heads/main`, issuer is
+   `blackboardsh`, repository `electrobun`, entity type **Environment**, value `release`.
+   Its subject is `repo:blackboardsh/electrobun:environment:release`, issuer is
    `https://token.actions.githubusercontent.com`, and audience is
    `api://AzureADTokenExchange`. Forks must use their own organization/repository.
 4. In GitHub Actions, run **Kitchen Windows signing smoke** from `main`. Download
    `kitchen-windows-x64-signed` from the successful run; its summary shows the
    verified publisher and timestamp authority.
 
-No client secret or certificate download is needed. This branch credential
-authenticates the manual smoke. Normal tag-triggered releases have a different
-OIDC subject, `repo:blackboardsh/electrobun:ref:refs/tags/<tag>`, and need matching
-trust before enabling release signing. Standard Entra federated credentials do
-not support tag wildcards. A manually dispatched release uses the ref selected
-for the workflow run, even when its `tag` input checks out a different tag. See
+No client secret or certificate download is needed. The smoke and release
+builds use the same environment credential, so the manual smoke validates the
+Azure trust used for tag releases. This changes authentication only; the smoke
+app retains Kitchen's usual application identity and update feed. See
 [Microsoft's federation setup](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-create-trust)
 for the supported trust configuration.

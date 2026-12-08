@@ -3,6 +3,10 @@ name: Kitchen Windows signing smoke
 on:
   workflow_dispatch:
 
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
 permissions:
   contents: read
   id-token: write
@@ -13,10 +17,10 @@ concurrency:
 
 jobs:
   sign:
+    environment: release
     runs-on: windows-2022
     timeout-minutes: 45
     env:
-      HUTCH_RUNTIME: bun
       HUTCH_NO_UPDATE_CHECK: '1'
       AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
       AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
@@ -50,7 +54,11 @@ jobs:
 
       - name: Prepare Windows signing tools
         shell: pwsh
-        run: ./package/scripts/setup-windows-signing.ps1
+        env:
+          AZURE_CONFIG_DIR: ${{ runner.temp }}/electrobun-azure-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          "AZURE_CONFIG_DIR=$env:AZURE_CONFIG_DIR" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          ./package/scripts/setup-windows-signing.ps1 -InstallAzureCli
 
       - name: Authenticate Windows signing identity
         uses: azure/login@v2
