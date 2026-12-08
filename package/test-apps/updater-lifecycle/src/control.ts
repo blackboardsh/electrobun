@@ -23,6 +23,7 @@ export type UpdaterLifecycleControl = {
 	readonly bootstrapVerificationPath: string;
 	readonly identityProbePath: string;
 	readonly managedExitPath: string;
+	readonly windowsRetryPath: string;
 	readonly managedServices: boolean;
 };
 

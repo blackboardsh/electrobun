@@ -10,6 +10,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { app, Insights, Updater, Utils, type UpdateStatusEntry } from "electrobun/bun";
 import { control } from "../control";
 import { assertLifecycleRuntime } from "../runtime";
+import { holdRequestedInstance } from "../held-instance";
 
 type FixtureEvent = {
 	time: string;
@@ -18,6 +19,10 @@ type FixtureEvent = {
 	version?: string;
 	details?: unknown;
 };
+
+type BlockedRecovery = { transactionId: string; sourceHash: string; targetHash: string };
+let expectedBlockedRecovery: BlockedRecovery | undefined;
+let expectedPreviousFailure: BlockedRecovery | undefined;
 
 const normalizePath = (path: string) => {
 	const normalized = resolve(path).replaceAll("\\", "/");
@@ -63,6 +68,15 @@ const reconciledComplete = new Promise<UpdateStatusEntry>((resolvePromise) => {
 const recordStatus = (entry: UpdateStatusEntry) => {
 	appendEvent("updater-status", runningVersion, entry);
 	if (entry.status === "error") {
+		const expected = expectedBlockedRecovery || expectedPreviousFailure;
+		if (expected && runningVersion === control.patchTargetVersion &&
+			entry.details?.currentHash === expected.sourceHash &&
+			entry.details?.latestHash === expected.targetHash &&
+			entry.message.startsWith(`Update to ${control.fallbackTargetVersion} failed during swapping: `) &&
+			/\bAccessDenied\b/.test(entry.details?.errorMessage || "")) {
+			appendEvent("expected-update-failure", runningVersion, { transactionId: expected.transactionId, status: entry });
+			return;
+		}
 		fail(new Error(`Updater reported failure: ${entry.message}`), runningVersion);
 		return;
 	}
@@ -88,6 +102,19 @@ const waitForReconciledComplete = async (): Promise<UpdateStatusEntry> => {
 
 const run = async () => {
 	const runtime = assertLifecycleRuntime(control.mainProcess, control.runtimeVersion);
+	if (await holdRequestedInstance({ appendEvent, writeJsonAtomically })) return;
+	if (process.platform === "win32" && existsSync(control.updateActivationPath)) {
+		const activation = JSON.parse(readFileSync(control.updateActivationPath, "utf8"));
+		if (activation.blockedRecovery || activation.expectedPreviousFailure) {
+			const recovery = (activation.blockedRecovery || activation.expectedPreviousFailure) as BlockedRecovery;
+			if (activation.runToken !== control.runToken || activation.targetVersion !== control.fallbackTargetVersion ||
+				!/^\w+$/.test(recovery.sourceHash) || !/^\w+$/.test(recovery.targetHash) || !/^[0-9a-f]{32}$/.test(recovery.transactionId)) {
+				throw new Error("Invalid blocked-update recovery activation");
+			}
+			if (activation.blockedRecovery) expectedBlockedRecovery = recovery;
+			else expectedPreviousFailure = recovery;
+		}
+	}
 	Updater.onStatusChange(recordStatus);
 	const localInfo = await Updater.getLocalInfo();
 	if (localInfo.version !== control.builtVersion) {
@@ -372,6 +399,22 @@ const run = async () => {
 		});
 	}
 
+	if (expectedBlockedRecovery) {
+		const { transactionId, sourceHash, targetHash } = expectedBlockedRecovery;
+		const result = JSON.parse(readFileSync(join(control.channelRoot, `.electrobun-update-${transactionId}.result.json`), "utf8"));
+		if (localInfo.hash !== sourceHash || result.transaction_id !== transactionId || result.success !== false ||
+			result.phase !== "swapping" || !/\bAccessDenied\b/.test(result.message) || result.hash !== targetHash ||
+			result.identifier !== control.identifier || result.channel !== control.channel) {
+			throw new Error(`The blocked apply did not recover its original application: ${JSON.stringify(result)}`);
+		}
+		if (existsSync(join(control.channelRoot, "self-extraction", ".electrobun-prepared-update.json")) ||
+			existsSync(`${control.appBundlePath}.prepared-${targetHash}`)) {
+			throw new Error("Failed apply left a prepared pointer or stage before recovery");
+		}
+		appendEvent("failed-update-recovery-started", localInfo.version, expectedBlockedRecovery);
+	}
+	// Recovery deliberately starts preparation immediately. Waiting for the
+	// harness first would conceal a helper that relaunched us while still locked.
 	const available = await Updater.checkForUpdate();
 	if (available.error) throw new Error(available.error);
 	if (
@@ -392,6 +435,19 @@ const run = async () => {
 		throw new Error(`update was not prepared: ${JSON.stringify(prepared)}`);
 	}
 	appendEvent("download-completed", localInfo.version, prepared);
+	if (expectedBlockedRecovery) {
+		appendEvent("failed-update-reprepared", localInfo.version, expectedBlockedRecovery);
+		const deadline = Date.now() + 60_000;
+		for (;;) {
+			if (existsSync(control.windowsRetryPath)) {
+				const retry = JSON.parse(readFileSync(control.windowsRetryPath, "utf8"));
+				if (retry.runToken === control.runToken && retry.transactionId === expectedBlockedRecovery.transactionId) break;
+				throw new Error("Mismatched blocked-update retry acknowledgment");
+			}
+			if (Date.now() >= deadline) throw new Error("The harness did not release the Windows update blocker");
+			await new Promise(resolve => setTimeout(resolve, 100));
+		}
+	}
 
 	await Updater.applyUpdate();
 	appendEvent("apply-returned", localInfo.version);
