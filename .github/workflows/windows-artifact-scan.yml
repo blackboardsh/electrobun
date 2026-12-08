@@ -1,0 +1,151 @@
+name: Windows artifact Defender scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Source workflow run ID in this repository'
+        required: true
+        type: string
+      artifact_name:
+        description: 'Kitchen artifact containing installer ZIP and update tar.zst'
+        required: true
+        default: kitchen-windows-x64-signed
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scan:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      EVIDENCE_ROOT: ${{ github.workspace }}/scan-evidence
+      SOURCE_RUN_ID: ${{ inputs.run_id }}
+      SOURCE_ARTIFACT_NAME: ${{ inputs.artifact_name }}
+    steps:
+      - name: Prepare Defender and update security intelligence
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:SCAN_ROOT = Join-Path $env:RUNNER_TEMP 'electrobun-artifact-scan'
+          "SCAN_ROOT=$env:SCAN_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Path $env:EVIDENCE_ROOT, $env:SCAN_ROOT -Force | Out-Null
+          if ($env:SOURCE_RUN_ID -notmatch '^[1-9][0-9]*$') { throw 'run_id must be a positive integer.' }
+          # Native stdout redirection preserves binary bytes from PowerShell 7.4.
+          if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ is required for artifact download.' }
+          $platformRoot = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
+          $platforms = @(Get-ChildItem -LiteralPath $platformRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+(-\d+)?$' } |
+            Sort-Object { [version]($_.Name.Split('-')[0]) } -Descending)
+          $scanner = $null
+          foreach ($platform in $platforms) {
+            $candidate = Join-Path $platform.FullName 'MpCmdRun.exe'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $scanner = $candidate; break }
+          }
+          if (-not $scanner) { $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe' }
+          if (-not (Test-Path -LiteralPath $scanner -PathType Leaf)) { throw 'Microsoft Defender scanner is unavailable.' }
+          "DEFENDER_SCANNER=$scanner" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $scanner -SignatureUpdate -MMPC 2>&1 | Tee-Object -FilePath "$env:EVIDENCE_ROOT/defender-update.txt"
+          $updateExit = $LASTEXITCODE
+          $updateExit | Set-Content -LiteralPath "$env:EVIDENCE_ROOT/defender-update-exit.txt"
+          if ($updateExit -ne 0) { throw "Defender signature update failed with exit code $updateExit." }
+          Get-MpComputerStatus | Select-Object AMServiceEnabled, AMRunningMode, AMEngineVersion,
+            AMProductVersion, AntivirusEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated,
+            RealTimeProtectionEnabled | ConvertTo-Json | Set-Content -LiteralPath "$env:EVIDENCE_ROOT/defender-status.json"
+
+      - name: Download exact artifact and verify its GitHub digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read source workflow run.' }
+          $listing = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN_ID/artifacts?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read source artifacts.' }
+          $matches = @($listing.artifacts | Where-Object { $_.name -ceq $env:SOURCE_ARTIFACT_NAME })
+          if ($matches.Count -ne 1) { throw 'Expected exactly one matching artifact in the source run.' }
+          $artifact = $matches[0]
+          if ($artifact.expired -or $artifact.digest -notmatch '^sha256:[a-fA-F0-9]{64}$') {
+            throw 'Artifact is expired or has no verifiable SHA-256 digest.'
+          }
+          $archive = Join-Path $env:SCAN_ROOT 'github-artifact.zip'
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($artifact.id)/zip" > $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact archive download failed.' }
+          $digest = 'sha256:' + (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -cne $artifact.digest.ToLowerInvariant()) { throw 'Downloaded artifact digest does not match GitHub.' }
+          @{
+            repository = $env:GITHUB_REPOSITORY; runId = $run.id; runUrl = $run.html_url
+            sourceCommit = $run.head_sha; sourceBranch = $run.head_branch
+            artifactId = $artifact.id; artifactName = $artifact.name; artifactSize = $artifact.size_in_bytes
+            expectedDigest = $artifact.digest; downloadedDigest = $digest
+          } | ConvertTo-Json | Tee-Object -FilePath "$env:EVIDENCE_ROOT/source.json"
+          Expand-Archive -LiteralPath $archive -DestinationPath "$env:SCAN_ROOT/files"
+
+      - name: Extract installer and update payload without running them
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction Stop).Source
+          $files = Join-Path $env:SCAN_ROOT 'files'
+          $installers = @(Get-ChildItem -LiteralPath $files -Filter '*.zip' -File)
+          $updates = @(Get-ChildItem -LiteralPath $files -Filter '*.tar.zst' -File)
+          if ($installers.Count -eq 0 -or $updates.Count -eq 0) { throw 'Expected installer ZIP and update tar.zst artifacts.' }
+          $index = 0
+          foreach ($archive in @($installers) + @($updates)) {
+            $destination = Join-Path $env:SCAN_ROOT "expanded/$index"
+            & $sevenZip x $archive.FullName "-o$destination" -y -bd 2>&1 |
+              Tee-Object -FilePath "$env:EVIDENCE_ROOT/extraction.txt" -Append
+            if ($LASTEXITCODE -ne 0) { throw "Archive extraction failed: $($archive.Name)" }
+            if ($archive.Name.EndsWith('.tar.zst')) {
+              $tars = @(Get-ChildItem -LiteralPath $destination -Filter '*.tar' -File)
+              if ($tars.Count -ne 1) { throw 'Expected one tar inside the zstd update archive.' }
+              & $sevenZip x $tars[0].FullName "-o$destination/payload" -y -bd 2>&1 |
+                Tee-Object -FilePath "$env:EVIDENCE_ROOT/extraction.txt" -Append
+              if ($LASTEXITCODE -ne 0) { throw 'Update payload tar extraction failed.' }
+            }
+            $index++
+          }
+          $hashes = @(Get-ChildItem -LiteralPath $env:SCAN_ROOT -Recurse -File | ForEach-Object {
+            @{ path = [IO.Path]::GetRelativePath($env:SCAN_ROOT, $_.FullName); bytes = $_.Length
+              sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+          })
+          $hashes | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$env:EVIDENCE_ROOT/files.json"
+
+      - name: Scan archives and extracted files with Microsoft Defender
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          # This custom scan ignores file exclusions and scans archives without remediation.
+          # Hosted runner defaults include drive exclusions; no global settings are changed.
+          # https://learn.microsoft.com/en-us/defender-endpoint/command-line-arguments-microsoft-defender-antivirus
+          & $env:DEFENDER_SCANNER -Scan -ScanType 3 -File $env:SCAN_ROOT -DisableRemediation 2>&1 |
+            Tee-Object -FilePath "$env:EVIDENCE_ROOT/defender-scan.txt"
+          $scanExit = $LASTEXITCODE
+          @{ exitCode = $scanExit; completedAt = [DateTime]::UtcNow.ToString('o') } |
+            ConvertTo-Json | Set-Content -LiteralPath "$env:EVIDENCE_ROOT/scan-result.json"
+          if ($scanExit -ne 0) {
+            throw "Defender returned ${scanExit}: a detection or scan error occurred; inspect defender-scan.txt."
+          }
+          @(
+            '### Microsoft Defender artifact scan',
+            "Source run: $env:SOURCE_RUN_ID; artifact: $env:SOURCE_ARTIFACT_NAME",
+            'GitHub artifact SHA-256 matched; archives and extracted installer/update files were scanned.',
+            'Defender completed without a detection. This does not establish a Google Safe Browsing verdict.',
+            'Provenance, file hashes, engine/signature versions, and scan output are attached as evidence.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload scan evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-artifact-scan-evidence
+          path: scan-evidence/*
+          if-no-files-found: error
+          retention-days: 14
