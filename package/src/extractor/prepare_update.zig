@@ -383,6 +383,7 @@ const Engine = struct {
     staging_name: []const u8,
     staging_path: []const u8,
     stage_owned: bool = false,
+    download_timeout_ms: u32 = 600_000,
 
     fn clearStage(self: *Engine) !void {
         if (!self.stage_owned) return;
@@ -594,7 +595,7 @@ const Engine = struct {
             defer patch_file.close(self.io);
             const remote_name = try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}.patch", .{ self.request.channel, self.request.platform, self.request.arch, hash });
             const url = try artifactUrl(a, self.request.downloadBaseUrl(), remote_name, self.request.transaction_id);
-            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id });
+            try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms });
             var memory: patch.MemorySource = .{ .bytes = old_tar };
             var reader: patch.PatchReader = undefined;
             try reader.init(self.allocator, self.io, patch_file, memory.source());
@@ -645,7 +646,7 @@ const Engine = struct {
         errdefer if (context.result) |*record| record.deinit();
         const url = try artifactUrl(self.allocator, self.request.downloadBaseUrl(), self.request.artifact_file, self.request.transaction_id);
         defer self.allocator.free(url);
-        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id });
+        try http.fetch(self.allocator, self.io, url, &context, Context.consume, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms });
         var identity = try self.stageIdentity(context.result.?.value);
         defer identity.deinit();
         try self.validateFinal(context.result.?.value, identity.value);
@@ -654,6 +655,12 @@ const Engine = struct {
 };
 
 pub fn run(allocator: A, io: Io, environ_map: *const std.process.Environ.Map, request_path: []const u8) !void {
+    return runWithDownloadTimeout(allocator, io, environ_map, request_path, 600_000);
+}
+
+// A private parameter keeps short regression deadlines out of the on-disk
+// request protocol and the application environment.
+fn runWithDownloadTimeout(allocator: A, io: Io, environ_map: *const std.process.Environ.Map, request_path: []const u8, timeout_ms: u32) !void {
     try requireCanonical(allocator, request_path);
     var request_parent = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(request_path) orelse return error.InvalidUpdatePath, .{ .follow_symlinks = false });
     defer request_parent.close(io);
@@ -691,6 +698,7 @@ pub fn run(allocator: A, io: Io, environ_map: *const std.process.Environ.Map, re
         .temporary_path = try std.fs.path.join(a, &.{ app_parent_path, temporary_name }),
         .staging_name = staging_name,
         .staging_path = try std.fs.path.join(a, &.{ app_parent_path, staging_name }),
+        .download_timeout_ms = timeout_ms,
     };
     defer engine.clearStage() catch {};
     try engine.pruneSupersededStage();
@@ -834,7 +842,7 @@ const TestServer = struct {
     responses: []const Response = &.{},
     closed: bool = false,
     installation_id: ?[]const u8 = null,
-    const Response = struct { path: []const u8, body: []const u8, code: u16 = 200 };
+    const Response = struct { path: []const u8, body: []const u8, code: u16 = 200, stall_until_disconnect: bool = false };
 
     fn init() !TestServer {
         const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -871,6 +879,18 @@ const TestServer = struct {
                 try std.testing.expectEqualStrings(self.installation_id orelse return error.UnexpectedInstallationHeader, std.mem.trim(u8, header[colon + 1 ..], " \r\n"));
             }
             try std.testing.expectEqual(self.installation_id != null, id_seen);
+            if (response.stall_until_disconnect) {
+                // The next request is accepted only after the timed-out
+                // transfer has really closed its connection.
+                if (reader.interface.takeByte()) |_| return error.UnexpectedRequestBody else |err| switch (err) {
+                    error.EndOfStream => {},
+                    error.ReadFailed => switch (reader.err.?) {
+                        error.ConnectionResetByPeer => {},
+                        else => return reader.err.?,
+                    },
+                }
+                continue;
+            }
             var output_buffer: [4096]u8 = undefined;
             var writer = connection.writer(io, &output_buffer);
             try writer.interface.print("HTTP/1.1 {d} Response\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ response.code, response.body.len });
@@ -1121,6 +1141,33 @@ test "native preparation falls back from missing patch and rejects wrong full ar
         }
         try serving.await(io);
     }
+}
+
+test "native preparation closes a stalled patch transfer then verifies the full fallback" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try TestServer.init();
+    defer server.deinit();
+    const base = try server.baseUrl(a);
+    defer a.free(base);
+    var fixture = try TestFixture.init(base);
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    const compressed = try testZstd(arena, fixture.new_tar);
+    server.responses = &.{
+        .{ .path = try std.fmt.allocPrint(arena, "/stable-{s}-{s}-base123.patch", .{ nativePlatform(), nativeArch() }), .body = "", .stall_until_disconnect = true },
+        .{ .path = try std.fmt.allocPrint(arena, "/{s}", .{fixture.request.artifact_file}), .body = compressed },
+    };
+    var serving = try io.concurrent(TestServer.serve, .{&server});
+    defer serving.cancel(io) catch {};
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    try runWithDownloadTimeout(a, io, &fixture.environment, fixture.request_path, 5_000);
+    const elapsed = started.durationTo(.now(io, .awake)).raw.toMilliseconds();
+    try std.testing.expect(elapsed >= 4_500);
+    try std.testing.expect(elapsed < 20_000);
+    try serving.await(io);
+    try fixture.expectPrepared();
+    try fixture.expectNoIntermediateArtifacts();
 }
 
 test "managed preparation uses one flat patch and full-download folder while retaining installed authority" {

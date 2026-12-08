@@ -9,8 +9,8 @@ const Io = std.Io;
 const native_windows = builtin.os.tag == .windows;
 // Last-resort process boundary: allow a ten-minute delta transfer, a fresh
 // ten-minute full-download fallback, and five minutes of local preparation.
-// Transfer deadlines alone cannot contain a native DNS/TLS call that ignores
-// cancellation. The whole preparation (including diagnostic EOF) stays finite.
+// Transfer deadlines alone cannot contain networking tasks whose cancellation
+// gets stuck. The whole preparation (including diagnostic EOF) stays finite.
 const preparation_timeout_ms: u32 = 25 * 60 * 1000;
 extern "c" fn electrobun_updater_spawn(helper: [*:0]const u8, plan: [*:0]const u8, child_pid: *c_int) c_int;
 extern "c" fn getsid(pid: c_int) c_int;
