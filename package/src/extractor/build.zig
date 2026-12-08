@@ -245,8 +245,23 @@ pub fn build(b: *std.Build) void {
         http_worker.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
         const options = b.addOptions();
         options.addOptionPath("worker_path", http_worker.getEmittedBin());
+        if (target.result.cpu.arch == .aarch64) {
+            const emulated_worker = b.addExecutable(.{ .name = "update-http-test-worker-x64", .root_module = b.createModule(.{
+                .root_source_file = b.path("update_http_test_worker.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .cpu_model = .baseline, .os_tag = .windows, .abi = .gnu }),
+                .optimize = optimize,
+                .link_libc = true,
+            }) });
+            emulated_worker.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
+            // Spawn directly from the native test controller: Windows ARM64
+            // supports x64 emulation even though Build.Run labels it foreign.
+            options.addOptionPath("emulated_worker_path", emulated_worker.getEmittedBin());
+        }
         unit_tests.root_module.addOptions("update_http_test_options", options);
         headless_tests.root_module.addOptions("update_http_test_options", options);
+        const install_http_worker = b.addInstallArtifact(http_worker, .{});
+        const build_http_worker = b.step("build-update-http-test-worker", "Build the isolated HTTP test worker for direct native/emulated execution");
+        build_http_worker.dependOn(&install_http_worker.step);
         const https_smoke = b.addRunArtifact(http_worker);
         https_smoke.addArg("--update-http-https-smoke");
         https_smoke.has_side_effects = true;

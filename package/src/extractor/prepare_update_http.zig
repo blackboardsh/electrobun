@@ -862,3 +862,11 @@ test "Windows worker job terminates its worker when the preparation owner dies" 
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try @import("update_http_owner_death_test.zig").run(@import("update_http_test_options").worker_path);
 }
+
+test "Windows disposable completion preserves cleanup and status without joining a stuck global pool" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try @import("update_process_exit_test.zig").run(@import("update_http_test_options").worker_path);
+    if (builtin.cpu.arch == .aarch64) {
+        try @import("update_process_exit_test.zig").run(@import("update_http_test_options").emulated_worker_path);
+    }
+}

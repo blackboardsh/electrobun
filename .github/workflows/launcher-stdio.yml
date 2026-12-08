@@ -110,6 +110,18 @@ jobs:
           zig build test-update-http-https -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseFast -j2 --summary all
           if ($LASTEXITCODE -ne 0) { throw "Supervised Windows HTTPS download failed" }
 
+      - name: Verify x64 HTTPS process shutdown under ARM64 emulation
+        if: inputs.windows_updater_lifecycle && matrix.arch == 'arm64'
+        working-directory: package/src/extractor
+        timeout-minutes: 10
+        run: |
+          zig build build-update-http-test-worker -Dtarget=x86_64-windows-gnu -Dcpu=baseline -Doptimize=ReleaseFast -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { throw "Emulated x64 HTTP fixture build failed" }
+          $fixture = (Resolve-Path zig-out/bin/update-http-test-worker.exe).Path
+          $diagnostics = Join-Path $env:RUNNER_TEMP 'windows-http-emulation'
+          node ../../scripts/test-windows-http-process-exit.mjs "--executable=$fixture" "--output=$diagnostics"
+          if ($LASTEXITCODE -ne 0) { throw "Emulated x64 HTTPS process exit checks failed" }
+
       - name: Build native Core and test updater handoff
         if: inputs.windows_updater_lifecycle
         working-directory: package/src/core
@@ -130,7 +142,7 @@ jobs:
         if: inputs.windows_updater_lifecycle
         working-directory: .
         run: |
-          node --test package/scripts/prepare-updater-lifecycle-devkit.test.mjs package/scripts/updater-lifecycle-windows-blocker.test.mjs
+          node --test package/scripts/prepare-updater-lifecycle-devkit.test.mjs package/scripts/updater-lifecycle-windows-blocker.test.mjs package/scripts/test-windows-http-process-exit.test.mjs
           if ($LASTEXITCODE -ne 0) { throw "Updater lifecycle tooling tests failed" }
 
       - name: Prepare verified development updater devkit
@@ -170,6 +182,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           path: |
+            ${{ runner.temp }}/windows-http-emulation/**
             ${{ runner.temp }}/updater-lifecycle-devkit-${{ matrix.arch }}/overlay-provenance.json
             ${{ runner.temp }}/updater-lifecycle-e2e-*/signals/**
             ${{ runner.temp }}/updater-lifecycle-e2e-diagnostics-*/**

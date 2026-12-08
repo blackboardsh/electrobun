@@ -8693,8 +8693,34 @@ fn bootstrapMacosInstall(
     bootstrapTrace("macos: complete");
 }
 
+const UpdateHelperResult = struct { result: anyerror!void };
+
+fn runUpdateHelperArguments(allocator: std.mem.Allocator, args: *std.process.Args.Iterator, prepare: bool) !void {
+    const path = args.next() orelse return error.InvalidArguments;
+    const quiet = args.next() orelse return error.InvalidArguments;
+    if (!std.mem.eql(u8, quiet, "--quiet") or args.next() != null) return error.InvalidArguments;
+    if (prepare) {
+        try prepare_update.run(allocator, g_io, g_environ_map, path);
+    } else {
+        try runApplyUpdateManager(allocator, path);
+    }
+}
+
+fn dispatchUpdateHelper(init: std.process.Init) !?UpdateHelperResult {
+    var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
+    defer args.deinit();
+    _ = args.next() orelse return error.InvalidArguments;
+    const mode = args.next() orelse return null;
+    const prepare = std.mem.eql(u8, mode, "--prepare-update");
+    if (!prepare and !std.mem.eql(u8, mode, "--apply-update")) return null;
+    // Store the error result rather than propagating it: recognized helpers
+    // take the same final process boundary on success and failure, after both
+    // operation-owned resources and this argument iterator are cleaned up.
+    return .{ .result = runUpdateHelperArguments(init.gpa, &args, prepare) };
+}
+
 pub fn main(init: std.process.Init) !void {
-    if (@import("prepare_update_http.zig").workerDispatch(init)) |code| std.process.exit(code);
+    if (@import("prepare_update_http.zig").workerDispatch(init)) |code| @import("update_process_exit.zig").finish(code);
     g_io = init.io;
     g_environ_map = init.environ_map;
     g_bootstrap_trace_enabled = g_environ_map.get("ELECTROBUN_BOOTSTRAP_TRACE") != null;
@@ -8703,28 +8729,10 @@ pub fn main(init: std.process.Init) !void {
 
     // The update helper is always a unique temporary copy of the installed
     // manager. Dispatch it before preview or normal uninstall-manager modes.
-    {
-        var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, allocator);
-        defer args.deinit();
-        _ = args.next() orelse return error.InvalidArguments;
-        if (args.next()) |first_arg| {
-            if (std.mem.eql(u8, first_arg, "--prepare-update")) {
-                const request_path = args.next() orelse return error.InvalidArguments;
-                const quiet = args.next() orelse return error.InvalidArguments;
-                if (!std.mem.eql(u8, quiet, "--quiet") or args.next() != null) return error.InvalidArguments;
-                try prepare_update.run(allocator, g_io, g_environ_map, request_path);
-                return;
-            }
-            if (std.mem.eql(u8, first_arg, "--apply-update")) {
-                const plan_path = args.next() orelse return error.InvalidArguments;
-                const quiet = args.next() orelse return error.InvalidArguments;
-                if (!std.mem.eql(u8, quiet, "--quiet") or args.next() != null) {
-                    return error.InvalidArguments;
-                }
-                try runApplyUpdateManager(allocator, plan_path);
-                return;
-            }
-        }
+    if (try dispatchUpdateHelper(init)) |handled| {
+        if (builtin.os.tag == .windows) @import("update_process_exit.zig").finishResult(handled.result);
+        try handled.result;
+        return;
     }
 
     // Hidden manual QA entrypoint. It exercises the real platform adapters but

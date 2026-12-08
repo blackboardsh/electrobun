@@ -327,7 +327,13 @@ fn install(init: std.process.Init, options: Options, phase: *Phase) !void {
 }
 
 pub fn main(original_init: std.process.Init) u8 {
-    if (http.workerDispatch(original_init)) |code| return code;
+    if (http.workerDispatch(original_init)) |code| @import("update_process_exit.zig").finish(code);
+    const code = runInstallerCommand(original_init);
+    if (builtin.os.tag == .windows) @import("update_process_exit.zig").finish(code);
+    return code;
+}
+
+fn runInstallerCommand(original_init: std.process.Init) u8 {
     var arena: std.heap.ArenaAllocator = .init(original_init.gpa);
     defer arena.deinit();
     var init = original_init;

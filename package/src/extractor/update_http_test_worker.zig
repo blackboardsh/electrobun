@@ -16,35 +16,48 @@ extern "c" fn electrobun_http_terminate(child: *NativeChild) void;
 extern "c" fn electrobun_http_close(child: *NativeChild) void;
 
 pub fn main(init: std.process.Init) u8 {
-    if (http.workerDispatch(init)) |code| return code;
-    var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return 2;
+    if (http.workerDispatch(init)) |code| @import("update_process_exit.zig").finish(code);
+    return switch (runFixture(init)) {
+        .normal => |code| code,
+        .complete => |code| @import("update_process_exit.zig").finish(code),
+        .result => |result| @import("update_process_exit.zig").finishResult(result),
+    };
+}
+
+const Completion = union(enum) { normal: u8, complete: u8, result: anyerror!void };
+
+fn runFixture(init: std.process.Init) Completion {
+    var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return .{ .complete = 2 };
     defer args.deinit();
     _ = args.next();
-    const mode = args.next() orelse return 2;
-    if (args.next() != null) return 2;
+    const mode = args.next() orelse return .{ .complete = 2 };
+    if (args.next() != null) return .{ .complete = 2 };
+    if (@import("update_process_exit_fixture.zig").dispatch(init, mode)) |handled| {
+        if (handled.normal_return) {
+            handled.result catch return .{ .normal = 1 };
+            return .{ .normal = 0 };
+        }
+        return .{ .result = handled.result };
+    }
     if (std.mem.eql(u8, mode, "--update-http-worker-owner")) {
-        ownerDeathFixture(init) catch return 2;
-        return 2;
+        ownerDeathFixture(init) catch return .{ .complete = 2 };
+        return .{ .complete = 2 };
     }
     if (std.mem.eql(u8, mode, "--update-http-https-smoke")) {
-        @import("update_http_https_smoke.zig").run(init) catch |err| {
-            std.debug.print("Windows update HTTPS worker smoke failed: {s}\n", .{@errorName(err)});
-            return 1;
-        };
-        return 0;
+        return .{ .result = @import("update_http_https_smoke.zig").run(init) };
     }
     if (std.mem.eql(u8, mode, "--update-http-worker-stall")) {
-        std.Io.File.stdout().writeStreamingAll(init.io, "ready") catch return 2;
+        std.Io.File.stdout().writeStreamingAll(init.io, "ready") catch return .{ .complete = 2 };
         // An actual uncancellable wait, like a wedged networking task.
         Sleep(std.math.maxInt(u32));
-        return 2;
+        return .{ .complete = 2 };
     }
     if (std.mem.eql(u8, mode, "--update-http-worker-exit-failure")) {
-        std.Io.File.stdout().writeStreamingAll(init.io, "complete body") catch return 2;
-        std.Io.File.stderr().writeStreamingAll(init.io, "ELECTROBUN_UPDATE_HTTP_RESULT_V1:OK\n") catch return 2;
-        return 1;
+        std.Io.File.stdout().writeStreamingAll(init.io, "complete body") catch return .{ .complete = 2 };
+        std.Io.File.stderr().writeStreamingAll(init.io, "ELECTROBUN_UPDATE_HTTP_RESULT_V1:OK\n") catch return .{ .complete = 2 };
+        return .{ .complete = 1 };
     }
-    return 2;
+    return .{ .complete = 2 };
 }
 
 fn ownerDeathFixture(init: std.process.Init) !void {
