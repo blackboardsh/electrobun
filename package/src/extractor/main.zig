@@ -8070,12 +8070,31 @@ fn applyUpdatePreparedStateMatchesPlan(
         (if (plan.recipe_sha256) |digest| std.mem.eql(u8, parsed.value.recipe_sha256.?, digest) else true);
 }
 
-fn cleanupInvalidApplyUpdatePayloadState(
+fn applyUpdatePreparedStageIsMissing(plan: ApplyUpdatePlan) !bool {
+    const stage_path = plan.staging_path orelse return error.InvalidUpdatePlan;
+    const parent_path = std.fs.path.dirname(stage_path) orelse return error.InvalidUpdatePath;
+    var parent = try std.Io.Dir.openDirAbsolute(g_io, parent_path, .{ .follow_symlinks = false });
+    defer parent.close(g_io);
+    _ = parent.statFile(g_io, std.fs.path.basename(stage_path), .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    return false;
+}
+
+fn cleanupFailedApplyUpdatePayloadState(
     allocator: std.mem.Allocator,
     plan: ApplyUpdatePlan,
     phase: ApplyUpdatePhase,
 ) !void {
-    if (!shouldInvalidateApplyUpdatePayload(phase)) return;
+    const invalidate_payload = shouldInvalidateApplyUpdatePayload(phase);
+    // A failed schema-2 swap removes its owned staged tree even when the
+    // payload was valid. Do not leave a prepared pointer to that missing tree.
+    // Retain recipes and archives: rollback may still need them as its base.
+    const missing_prepared_stage = !invalidate_payload and plan.schema_version == 2 and
+        phase != .validating and phase != .complete and
+        try applyUpdatePreparedStageIsMissing(plan);
+    if (!invalidate_payload and !missing_prepared_stage) return;
     const payload_path = try applyUpdatePayloadPath(plan);
     const extraction_path = std.fs.path.dirname(payload_path) orelse
         return error.InvalidUpdatePath;
@@ -8088,8 +8107,8 @@ fn cleanupInvalidApplyUpdatePayloadState(
     var iterator = extraction_dir.iterate();
     while (try iterator.next(g_io)) |entry| {
         if (entry.kind != .file) continue;
-        const remove = std.mem.eql(u8, entry.name, retained_tar_name) or
-            isApplyUpdateHashTransientName(entry.name, plan.hash) or
+        const remove = (invalidate_payload and (std.mem.eql(u8, entry.name, retained_tar_name) or
+            isApplyUpdateHashTransientName(entry.name, plan.hash))) or
             (isApplyUpdatePreparedStateName(entry.name) and
                 applyUpdatePreparedStateMatchesPlan(allocator, extraction_path, entry.name, plan));
         if (!remove) continue;
@@ -8146,6 +8165,44 @@ fn cleanupCommittedApplyUpdateState(
     _ = allocator;
 }
 
+const ApplyUpdateManagerCleanup = struct {
+    plan: ApplyUpdatePlan,
+    plan_path: []const u8,
+    phase: *ApplyUpdatePhase,
+    parent_exited: *bool,
+    recovery_error: ?anyerror = null,
+    windows_lock: ?WindowsUninstallLock = null,
+    channel_dir: ?std.Io.Dir = null,
+    lifecycle_lock: ?std.Io.File = null,
+    cleanup_transport: bool = false,
+    helper_path: ?[]u8 = null,
+
+    fn finish(
+        self: *@This(),
+        allocator: std.mem.Allocator,
+        comptime recover: @TypeOf(recoverApplyUpdateFailure),
+    ) void {
+        if (self.helper_path) |helper_path| {
+            cleanupApplyUpdateHelper(allocator, helper_path);
+            allocator.free(helper_path);
+        }
+        if (self.cleanup_transport) {
+            removeApplyUpdateWindowsTask(allocator, self.plan.transaction_id);
+            std.Io.Dir.cwd().deleteFile(g_io, self.plan_path) catch {};
+        }
+        if (self.lifecycle_lock) |lock| lock.close(g_io);
+        if (self.channel_dir) |dir| dir.close(g_io);
+        if (builtin.os.tag == .windows) {
+            if (self.windows_lock) |*lock| lock.release();
+        }
+        // The recovered app can immediately prepare another update. Finish all
+        // old transaction cleanup and release both locks before starting it.
+        if (self.recovery_error) |err| {
+            recover(allocator, self.plan, self.phase.*, self.parent_exited.*, err);
+        }
+    }
+};
+
 fn runApplyUpdateManager(
     allocator: std.mem.Allocator,
     plan_path: []const u8,
@@ -8155,6 +8212,13 @@ fn runApplyUpdateManager(
     const plan = document.parsed.value;
     var phase: ApplyUpdatePhase = .validating;
     var parent_exited = false;
+    var cleanup = ApplyUpdateManagerCleanup{
+        .plan = plan,
+        .plan_path = plan_path,
+        .phase = &phase,
+        .parent_exited = &parent_exited,
+    };
+    defer cleanup.finish(allocator, recoverApplyUpdateFailure);
     var validation_progress: ApplyUpdateValidationProgress = .{};
     var context = validateApplyUpdatePlanAndPaths(
         allocator,
@@ -8201,35 +8265,25 @@ fn runApplyUpdateManager(
             );
             return err;
         };
-        recoverApplyUpdateFailure(allocator, plan, phase, parent_exited, err);
+        cleanup.recovery_error = err;
         return err;
     };
     defer context.deinit(allocator);
     // Hold the lifecycle lock through result publication and obsolete-state
     // cleanup as well as the swap. Releasing at the end of the swap would let
     // cleanup delete a concurrently installed app's new recipe/rollback copy.
-    var windows_lock: ?WindowsUninstallLock = null;
-    defer if (builtin.os.tag == .windows) {
-        if (windows_lock) |*held_lock| held_lock.release();
-    };
-    if (builtin.os.tag == .windows) windows_lock = try acquireWindowsUninstallLock(allocator, plan.channel_root);
-    var channel_dir = try std.Io.Dir.openDirAbsolute(g_io, plan.channel_root, .{ .follow_symlinks = false });
-    defer channel_dir.close(g_io);
-    const lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, channel_dir);
-    defer lifecycle_lock.close(g_io);
-    defer {
-        removeApplyUpdateWindowsTask(allocator, plan.transaction_id);
-        std.Io.Dir.cwd().deleteFile(g_io, plan_path) catch {};
-    }
+    if (builtin.os.tag == .windows) cleanup.windows_lock = try acquireWindowsUninstallLock(allocator, plan.channel_root);
+    cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, plan.channel_root, .{ .follow_symlinks = false });
+    cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
+    cleanup.cleanup_transport = true;
 
     const helper_path = validateApplyUpdateHelper(allocator, plan.transaction_id) catch |err| {
         publishApplyUpdateResult(allocator, plan, false, phase, @errorName(err)) catch {};
-        cleanupInvalidApplyUpdatePayloadState(allocator, plan, phase) catch {};
-        recoverApplyUpdateFailure(allocator, plan, phase, parent_exited, err);
+        cleanupFailedApplyUpdatePayloadState(allocator, plan, phase) catch {};
+        cleanup.recovery_error = err;
         return err;
     };
-    defer allocator.free(helper_path);
-    defer cleanupApplyUpdateHelper(allocator, helper_path);
+    cleanup.helper_path = helper_path;
 
     var commit = performApplyUpdateTransaction(
         allocator,
@@ -8243,10 +8297,10 @@ fn runApplyUpdateManager(
         publishApplyUpdateResult(allocator, plan, false, phase, @errorName(err)) catch |result_error| {
             std.debug.print("ERROR: Could not publish update failure result: {}\n", .{result_error});
         };
-        cleanupInvalidApplyUpdatePayloadState(allocator, plan, phase) catch |cleanup_error| {
+        cleanupFailedApplyUpdatePayloadState(allocator, plan, phase) catch |cleanup_error| {
             std.debug.print("Warning: Could not invalidate failed update payload: {}\n", .{cleanup_error});
         };
-        recoverApplyUpdateFailure(allocator, plan, phase, parent_exited, err);
+        cleanup.recovery_error = err;
         return err;
     };
     defer commit.deinit(allocator);
@@ -10465,6 +10519,98 @@ test "committed recipe update retains only new recipe and removes legacy archive
     }
 }
 
+test "failed recipe swap clears only matching pointers after its stage is removed" {
+    g_io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(g_io, "self-extraction", .default_dir);
+    try tmp.dir.createDir(g_io, "app.prepared-newhash", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(g_io, ".", allocator);
+    const stage_path = try std.fs.path.join(allocator, &.{ root, "app.prepared-newhash" });
+    const plan: ApplyUpdatePlan = .{
+        .schema_version = 2,
+        .transaction_id = "0123456789abcdef0123456789abcdef",
+        .identifier = "dev.example.application",
+        .channel = "stable",
+        .platform = expectedApplyUpdatePlatform(),
+        .arch = expectedApplyUpdateArch(),
+        .version = "2.0.0",
+        .hash = "newhash",
+        .channel_root = root,
+        .app_bundle_path = try std.fs.path.join(allocator, &.{ root, "app" }),
+        .staging_path = stage_path,
+        .recipe_path = try std.fs.path.join(allocator, &.{ root, "self-extraction", "newhash.recipe.json" }),
+        .recipe_sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        .parent_pid = 1,
+        .result_path = root,
+    };
+    const record: ApplyUpdatePreparedRecord = .{
+        .schema_version = plan.schema_version,
+        .identifier = plan.identifier,
+        .channel = plan.channel,
+        .platform = plan.platform,
+        .arch = plan.arch,
+        .version = plan.version,
+        .hash = plan.hash,
+        .staging_path = plan.staging_path,
+        .recipe_path = plan.recipe_path,
+        .recipe_sha256 = plan.recipe_sha256,
+    };
+    const json = try std.json.Stringify.valueAlloc(allocator, record, .{});
+    const prepared_path = "self-extraction/" ++ APPLY_UPDATE_PREPARED_FILE;
+    try tmp.dir.writeFile(g_io, .{ .sub_path = prepared_path, .data = json });
+    try tmp.dir.writeFile(g_io, .{ .sub_path = prepared_path ++ ".partial", .data = json });
+    var unrelated = record;
+    unrelated.version = "different-version";
+    const unrelated_json = try std.json.Stringify.valueAlloc(allocator, unrelated, .{});
+    try tmp.dir.writeFile(g_io, .{ .sub_path = prepared_path ++ ".previous", .data = unrelated_json });
+    const retained_assets = [_][]const u8{ "newhash.recipe.json", "basehash.recipe.json", "basehash.tar", "newhash.tar" };
+    for (retained_assets) |name| {
+        try tmp.dir.writeFile(g_io, .{
+            .sub_path = try std.fs.path.join(allocator, &.{ "self-extraction", name }),
+            .data = "retained asset",
+        });
+    }
+
+    // A present tree, even an incomplete one, must not be treated as absent.
+    try cleanupFailedApplyUpdatePayloadState(allocator, plan, .swapping);
+    try tmp.dir.access(g_io, prepared_path, .{});
+    // This is the same stage removal performed when a swap fails and unwinds.
+    try removePlainApplyUpdateDirectoryIfPresent(stage_path);
+    try cleanupFailedApplyUpdatePayloadState(allocator, plan, .validating);
+    try tmp.dir.access(g_io, prepared_path, .{});
+    try cleanupFailedApplyUpdatePayloadState(allocator, plan, .swapping);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(g_io, prepared_path, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(g_io, prepared_path ++ ".partial", .{}));
+    const unchanged = try tmp.dir.readFileAlloc(g_io, prepared_path ++ ".previous", allocator, .limited(4096));
+    try std.testing.expectEqualStrings(unrelated_json, unchanged);
+    for (retained_assets) |name| {
+        const contents = try tmp.dir.readFileAlloc(g_io, try std.fs.path.join(allocator, &.{ "self-extraction", name }), allocator, .limited(64));
+        try std.testing.expectEqualStrings("retained asset", contents);
+    }
+
+    // Unexpected filesystem entries and missing parents do not prove that the
+    // owned stage was removed, so preserve metadata for diagnosis/recovery.
+    try tmp.dir.writeFile(g_io, .{ .sub_path = prepared_path, .data = json });
+    try tmp.dir.writeFile(g_io, .{ .sub_path = "app.prepared-newhash", .data = "unexpected file" });
+    try cleanupFailedApplyUpdatePayloadState(allocator, plan, .swapping);
+    try tmp.dir.access(g_io, prepared_path, .{});
+    try tmp.dir.deleteFile(g_io, "app.prepared-newhash");
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(g_io, "missing-target", "app.prepared-newhash", .{ .is_directory = true });
+        try cleanupFailedApplyUpdatePayloadState(allocator, plan, .swapping);
+        try tmp.dir.access(g_io, prepared_path, .{});
+        try tmp.dir.deleteFile(g_io, "app.prepared-newhash");
+    }
+    var missing_parent_plan = plan;
+    missing_parent_plan.staging_path = try std.fs.path.join(allocator, &.{ root, "missing-parent", "stage" });
+    try std.testing.expectError(error.FileNotFound, cleanupFailedApplyUpdatePayloadState(allocator, missing_parent_plan, .swapping));
+    try tmp.dir.access(g_io, prepared_path, .{});
+}
+
 test "staged update rejects recipe edits before interpreting filesystem mappings" {
     g_io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -10602,7 +10748,7 @@ test "invalid payload cleanup removes only the failed hash and matching prepared
         .data = previous_json,
     });
 
-    try cleanupInvalidApplyUpdatePayloadState(
+    try cleanupFailedApplyUpdatePayloadState(
         std.testing.allocator,
         plan,
         .validating_payload,
@@ -10725,6 +10871,87 @@ test "apply-update failure recovery never duplicates or launches uncertain state
         ApplyUpdateFailureRecovery.none,
         applyUpdateFailureRecovery(.integrating, true, error.UpdateRollbackFailed),
     );
+}
+
+test "apply-update recovery starts after transport cleanup and lifecycle lock release" {
+    g_io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(g_io, ".", allocator);
+    defer allocator.free(root);
+    const plan_name = ".electrobun-update-0123456789abcdef0123456789abcdef.json";
+    const plan_path = try std.fs.path.join(allocator, &.{ root, plan_name });
+    defer allocator.free(plan_path);
+    const result_path = try std.fs.path.join(allocator, &.{ root, ".electrobun-update-0123456789abcdef0123456789abcdef.result.json" });
+    defer allocator.free(result_path);
+    const plan = ApplyUpdatePlan{
+        .schema_version = 1,
+        .transaction_id = "0123456789abcdef0123456789abcdef",
+        .identifier = "dev.example.application",
+        .channel = "stable",
+        .platform = expectedApplyUpdatePlatform(),
+        .arch = expectedApplyUpdateArch(),
+        .version = "2.0.0",
+        .hash = "newhash",
+        .channel_root = root,
+        .app_bundle_path = root,
+        .retained_tar_path = root,
+        .parent_pid = 1,
+        .result_path = result_path,
+    };
+    const RecoveryProbe = struct {
+        var calls: usize = 0;
+        var failure: ?anyerror = null;
+
+        fn recover(a: std.mem.Allocator, p: ApplyUpdatePlan, phase: ApplyUpdatePhase, parent_exited: bool, update_error: anyerror) void {
+            calls += 1;
+            check(a, p, phase, parent_exited, update_error) catch |err| {
+                failure = err;
+            };
+        }
+
+        fn check(a: std.mem.Allocator, p: ApplyUpdatePlan, phase: ApplyUpdatePhase, parent_exited: bool, update_error: anyerror) !void {
+            try std.testing.expectEqual(ApplyUpdatePhase.swapping, phase);
+            try std.testing.expect(parent_exited);
+            try std.testing.expectEqual(error.AccessDenied, update_error);
+            var channel = try std.Io.Dir.openDirAbsolute(g_io, p.channel_root, .{});
+            defer channel.close(g_io);
+            // Simulate the recovered app immediately preparing another update.
+            const lock = try headless_backend.acquireLifecycleLock(g_io, channel);
+            defer lock.close(g_io);
+            try std.testing.expectError(error.FileNotFound, channel.access(g_io, plan_name, .{}));
+            const contents = try channel.readFileAlloc(g_io, std.fs.path.basename(p.result_path), a, .limited(4096));
+            defer a.free(contents);
+            const result = try std.json.parseFromSlice(ApplyUpdateResult, a, contents, .{});
+            defer result.deinit();
+            try std.testing.expect(!result.value.success);
+            try std.testing.expectEqualStrings("swapping", result.value.phase);
+            try std.testing.expectEqualStrings("AccessDenied", result.value.message);
+        }
+    };
+    RecoveryProbe.calls = 0;
+    RecoveryProbe.failure = null;
+    var phase: ApplyUpdatePhase = .swapping;
+    var parent_exited = true;
+    {
+        var cleanup = ApplyUpdateManagerCleanup{
+            .plan = plan,
+            .plan_path = plan_path,
+            .phase = &phase,
+            .parent_exited = &parent_exited,
+        };
+        defer cleanup.finish(allocator, RecoveryProbe.recover);
+        cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, root, .{});
+        cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
+        try std.testing.expectError(error.InstallationBusy, headless_backend.acquireLifecycleLock(g_io, tmp.dir));
+        try tmp.dir.writeFile(g_io, .{ .sub_path = plan_name, .data = "failed transaction" });
+        cleanup.cleanup_transport = true;
+        try publishApplyUpdateResult(allocator, plan, false, phase, "AccessDenied");
+        cleanup.recovery_error = error.AccessDenied;
+    }
+    try std.testing.expectEqual(@as(usize, 1), RecoveryProbe.calls);
+    if (RecoveryProbe.failure) |err| return err;
 }
 
 test "successful apply-update result uses the complete phase" {

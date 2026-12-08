@@ -78,6 +78,11 @@ jobs:
           # Match the extractor target settings shipped by package/build.ts.
           zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseFast -j2 --summary all
           if ($LASTEXITCODE -ne 0) { throw "Extractor and unattended installer build failed" }
+      - name: Test native extractor and unattended installer
+        working-directory: package/src/extractor
+        run: |
+          zig build test -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { throw "Extractor and unattended installer native tests failed" }
       - name: Verify unattended installation with native binaries
         working-directory: package/src/extractor
         env:

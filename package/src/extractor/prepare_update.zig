@@ -532,12 +532,25 @@ const Engine = struct {
         if (!std.mem.eql(u8, &digest, old.recipe_sha256)) return error.PreparedRecipeHashMismatch;
         var recipe = try archive.parse(a, recipe_bytes);
         defer recipe.deinit();
+        _ = self.app_parent.statFile(self.io, stage_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => {
+                // A failed apply removes its private stage even when it keeps
+                // the prepared record. Retire only this validated pointer;
+                // missing files inside a surviving stage still fail below.
+                // Remove the pointer first so interruption cannot leave it
+                // referencing a recipe that this cleanup already deleted.
+                try self.extraction.deleteFile(self.io, prepared_name);
+                try self.extraction.deleteFile(self.io, recipe_name);
+                return;
+            },
+            else => return err,
+        };
         var identity = try self.stageIdentityAt(recipe.value, stage_name, true);
         defer identity.deinit();
         if (!std.mem.eql(u8, identity.value.hash, old.hash) or !std.mem.eql(u8, identity.value.version, old.version)) return error.InvalidPreparedUpdate;
         try self.app_parent.deleteTree(self.io, stage_name);
-        try self.extraction.deleteFile(self.io, recipe_name);
         try self.extraction.deleteFile(self.io, prepared_name);
+        try self.extraction.deleteFile(self.io, recipe_name);
     }
     fn pruneObsoleteArchives(self: *Engine) !void {
         var directory = try self.extraction.openDir(self.io, ".", .{ .iterate = true });
@@ -1564,7 +1577,7 @@ test "flat-folder contract preserves missing-patch full fallback with optional a
     }
 }
 
-test "native preparation replaces superseded staged payload and prunes obsolete tars" {
+fn testSupersededStageReplacement(remove_failed_stage: bool) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var server = try TestServer.init();
@@ -1583,6 +1596,11 @@ test "native preparation replaces superseded staged payload and prunes obsolete 
         try run(a, io, &fixture.environment, fixture.request_path);
         try serving.await(io);
     }
+    if (remove_failed_stage) {
+        // Apply removes its stage on swap failure, while older managers leave
+        // the valid prepared record and recipe pointing to that missing tree.
+        try Io.Dir.cwd().deleteTree(io, old_stage_path);
+    }
     fixture.request.hash = "last123";
     fixture.request.version = "3.0.0";
     fixture.new_tar = try testTar(arena, fixture.root_name, .{ .identifier = fixture.request.identifier, .channel = "stable", .version = "3.0.0", .hash = "last123", .baseUrl = base });
@@ -1596,7 +1614,10 @@ test "native preparation replaces superseded staged payload and prunes obsolete 
     var extraction = try Io.Dir.openDirAbsolute(io, fixture.extraction_path, .{});
     defer extraction.close(io);
     try extraction.writeFile(io, .{ .sub_path = "obsolete123.tar", .data = "obsolete tar" });
-    server.responses = &.{.{ .path = remote, .body = try testLiteralPatch(arena, fixture.new_tar) }};
+    server.responses = if (remove_failed_stage) &.{
+        .{ .path = remote, .body = "missing", .code = 404 },
+        .{ .path = try std.fmt.allocPrint(arena, "/{s}", .{fixture.request.artifact_file}), .body = try testZstd(arena, fixture.new_tar) },
+    } else &.{.{ .path = remote, .body = try testLiteralPatch(arena, fixture.new_tar) }};
     var serving = try io.concurrent(TestServer.serve, .{&server});
     defer serving.cancel(io) catch {};
     try run(a, io, &fixture.environment, fixture.request_path);
@@ -1605,6 +1626,99 @@ test "native preparation replaces superseded staged payload and prunes obsolete 
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, old_stage_path, .{}));
     try std.testing.expectError(error.FileNotFound, extraction.access(io, "next123.recipe.json", .{}));
     try std.testing.expectError(error.FileNotFound, extraction.access(io, "obsolete123.tar", .{}));
+}
+
+test "native preparation replaces superseded staged payload and prunes obsolete tars" {
+    try testSupersededStageReplacement(false);
+}
+
+test "native preparation recovers superseded state after failed apply removes its stage" {
+    try testSupersededStageReplacement(true);
+}
+
+test "superseded stage recovery preserves invalid pointers and incomplete surviving stages" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Damage = enum { identity, stage_path, recipe_path, recipe_digest, recipe_contents, inner_bundle, inner_file };
+    for (std.meta.tags(Damage)) |damage| {
+        var server = try TestServer.init();
+        defer server.deinit();
+        const base = try server.baseUrl(a);
+        defer a.free(base);
+        var fixture = try TestFixture.init(base);
+        defer fixture.deinit();
+        const arena = fixture.arena.allocator();
+        server.responses = &.{.{
+            .path = try std.fmt.allocPrint(arena, "/stable-{s}-{s}-base123.patch", .{ nativePlatform(), nativeArch() }),
+            .body = try testLiteralPatch(arena, fixture.new_tar),
+        }};
+        {
+            var serving = try io.concurrent(TestServer.serveAndClose, .{&server});
+            defer serving.cancel(io) catch {};
+            try run(a, io, &fixture.environment, fixture.request_path);
+            try serving.await(io);
+        }
+        var extraction = try Io.Dir.openDirAbsolute(io, fixture.extraction_path, .{});
+        defer extraction.close(io);
+        const prepared_bytes = try readFile(arena, io, extraction, prepared_name, 64 * 1024);
+        var prepared_record = try std.json.parseFromSlice(Prepared, arena, prepared_bytes, .{});
+        defer prepared_record.deinit();
+        const old = &prepared_record.value;
+        const bundle_path = try std.fs.path.join(arena, &.{ fixture.stage_path, fixture.root_name });
+        if (damage != .inner_bundle and damage != .inner_file) try Io.Dir.cwd().deleteTree(io, fixture.stage_path);
+        const expected_error: anyerror = switch (damage) {
+            .identity => blk: {
+                old.identifier = "dev.example.other";
+                break :blk error.InvalidPreparedUpdate;
+            },
+            .stage_path => blk: {
+                old.staging_path = fixture.request.app_bundle_path;
+                break :blk error.InvalidPreparedUpdate;
+            },
+            .recipe_path => blk: {
+                old.recipe_path = try std.fs.path.join(arena, &.{ fixture.extraction_path, "base123.recipe.json" });
+                break :blk error.InvalidPreparedUpdate;
+            },
+            .recipe_digest => blk: {
+                old.recipe_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+                break :blk error.PreparedRecipeHashMismatch;
+            },
+            .recipe_contents => blk: {
+                const bytes = try readFile(arena, io, extraction, "next123.recipe.json", archive.max_recipe_bytes);
+                var recipe = try archive.parse(arena, bytes);
+                defer recipe.deinit();
+                recipe.value.schema_version = 999;
+                const invalid = try std.json.Stringify.valueAlloc(arena, recipe.value, .{});
+                try extraction.writeFile(io, .{ .sub_path = "next123.recipe.json", .data = invalid });
+                old.recipe_sha256 = try arena.dupe(u8, &sha256(invalid));
+                break :blk error.InvalidRecipe;
+            },
+            .inner_bundle => blk: {
+                try Io.Dir.cwd().deleteTree(io, bundle_path);
+                break :blk error.InvalidUpdateStage;
+            },
+            .inner_file => blk: {
+                const launcher = try std.fs.path.join(arena, &.{ bundle_path, if (builtin.os.tag == .macos) "Contents/MacOS/launcher" else if (builtin.os.tag == .windows) "bin/launcher.exe" else "bin/launcher" });
+                try Io.Dir.cwd().deleteFile(io, launcher);
+                break :blk error.FileNotFound;
+            },
+        };
+        const modified_prepared = try std.json.Stringify.valueAlloc(arena, old.*, .{});
+        try extraction.writeFile(io, .{ .sub_path = prepared_name, .data = modified_prepared });
+        const saved_recipe = try readFile(arena, io, extraction, "next123.recipe.json", archive.max_recipe_bytes);
+        fixture.request.hash = "last123";
+        fixture.request.version = "3.0.0";
+        try fixture.writeRequest();
+        try std.testing.expectError(expected_error, run(a, io, &fixture.environment, fixture.request_path));
+        try std.testing.expectEqualStrings(modified_prepared, try readFile(arena, io, extraction, prepared_name, 64 * 1024));
+        try std.testing.expectEqualStrings(saved_recipe, try readFile(arena, io, extraction, "next123.recipe.json", archive.max_recipe_bytes));
+        if (damage == .inner_bundle or damage == .inner_file) try Io.Dir.cwd().access(io, fixture.stage_path, .{});
+        var installed = try Io.Dir.openDirAbsolute(io, fixture.request.app_bundle_path, .{});
+        defer installed.close(io);
+        var identity = try readIdentity(arena, io, installed);
+        defer identity.deinit();
+        try std.testing.expectEqualStrings("base123", identity.value.hash);
+    }
 }
 
 test "expanded bundles without an extraction baseline prepare a full update and record its recipe" {
