@@ -1,9 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Utils } from "electrobun/bun";
 import { control } from "./control";
 
-const normalize = (path: string) => resolve(path).replaceAll("\\", "/").toLowerCase();
+const normalize = (path: string) => realpathSync.native(path).replaceAll("\\", "/").toLowerCase();
 
 /** Keep a real installed runtime and its launcher alive without starting an update. */
 export async function holdRequestedInstance({

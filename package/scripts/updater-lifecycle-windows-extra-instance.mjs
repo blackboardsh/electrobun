@@ -1,29 +1,50 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
-const normalize = path => resolve(path).replaceAll("\\", "/").toLowerCase();
+const normalize = path => realpathSync.native(path).replaceAll("\\", "/").toLowerCase();
 
-async function processesAtImages(imagePaths, environment) {
+export async function windowsProcessesAtImages(imagePaths, environment) {
+  const expected = imagePaths.map(path => {
+    try { return normalize(path); }
+    catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      // A helper can remove its executable before the exit poll. Preserve its
+      // exact filename under the physical TEMP directory instead of requiring
+      // the already-cleaned leaf to still exist.
+      return join(realpathSync.native(dirname(path)), basename(path)).replaceAll("\\", "/").toLowerCase();
+    }
+  });
   const { stdout } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
     "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-    "$images = @(ConvertFrom-Json $env:ELECTROBUN_E2E_INSTANCE_IMAGES); " +
-    "@(Get-CimInstance Win32_Process | Where-Object { $candidate = $_.ExecutablePath; " +
-    "$candidate -and @($images | Where-Object { [string]::Equals($_, $candidate, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0 } | " +
+    // CIM commonly reports a long path while TEMP contains its 8.3 alias.
+    // Filter only after resolving both physical paths, never by a prefix or
+    // basename that could accidentally include another installed application.
+    "@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath } | " +
     "ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; parentPid = [int]$_.ParentProcessId; imagePath = $_.ExecutablePath; createdAt = $_.CreationDate.ToUniversalTime().ToString('o') } }) | ConvertTo-Json -Compress"], {
-    env: { ...environment, ELECTROBUN_E2E_INSTANCE_IMAGES: JSON.stringify(imagePaths.map(path => resolve(path))) },
+    env: environment,
     windowsHide: true, timeout: 15_000, maxBuffer: 1024 * 1024, encoding: "utf8",
   });
   const parsed = stdout.trim() ? JSON.parse(stdout) : [];
-  const entries = Array.isArray(parsed) ? parsed : [parsed];
-  for (const entry of entries) {
+  const entries = [];
+  for (const entry of Array.isArray(parsed) ? parsed : [parsed]) {
+    let physical;
+    try { physical = realpathSync.native(entry.imagePath); }
+    catch (error) {
+      // Unrelated protected processes and processes exiting during the CIM
+      // snapshot need not expose a readable image to this disposable user.
+      if (["ENOENT", "EACCES", "EPERM"].includes(error.code)) continue;
+      throw error;
+    }
+    if (!expected.includes(physical.replaceAll("\\", "/").toLowerCase())) continue;
+    entry.imagePath = physical;
     assert.ok(Number.isSafeInteger(entry.pid) && entry.pid > 0, "CIM returned an invalid instance PID");
-    assert.ok(imagePaths.some(path => normalize(path) === normalize(entry.imagePath)),
-      "CIM returned an image outside the isolated installation");
     assert.equal(typeof entry.createdAt, "string", "CIM must report a process creation time");
+    entries.push(entry);
   }
   return entries;
 }
@@ -63,7 +84,7 @@ export async function startWindowsExtraInstance({
     assert.equal(normalize(ready.appBundlePath), normalize(appBundlePath));
     assert.equal(normalize(dirname(ready.executablePath)), normalize(join(appBundlePath, "bin")));
     const images = [launcherPath, ready.executablePath];
-    const processes = await processesAtImages(images, environment);
+    const processes = await windowsProcessesAtImages(images, environment);
     const launcherIdentity = processes.find(entry => entry.pid === launcher.pid && normalize(entry.imagePath) === normalize(launcherPath));
     const runtimeIdentity = processes.find(entry => entry.pid === ready.pid && normalize(entry.imagePath) === normalize(ready.executablePath));
     assert.ok(launcherIdentity, "The extra launcher must execute from the real installation");
@@ -85,8 +106,8 @@ export async function assertOnlyHeldWindowsInstance({
   assert.equal(process.platform, "win32");
   assert.equal(result.success, false, "The extra-instance check requires an actual failed apply");
   await waitFor("failed native helper exit before counting recovered instances", async () =>
-    !(await processesAtImages([helperPath], environment)).some(entry => entry.pid === helperPid), 30_000);
-  const processes = await processesAtImages(instance.images, environment);
+    !(await windowsProcessesAtImages([helperPath], environment)).some(entry => entry.pid === helperPid), 30_000);
+  const processes = await windowsProcessesAtImages(instance.images, environment);
   assert.ok(Number.isSafeInteger(eventStart) && eventStart >= 0, "Capture the event offset after the original parent exits");
   const extraLaunches = recordedEvents().slice(eventStart).filter(event => event.event === "launched" && event.pid !== instance.pid);
   const proofPath = join(signalDirectory, "windows-extra-instance-recovery.json");

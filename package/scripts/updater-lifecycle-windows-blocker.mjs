@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,7 +101,8 @@ export async function startWindowsUpdateBlocker({
       try {
         const ready = JSON.parse(await readFile(readyPath, "utf8"));
         assert.equal(ready.pid, child.pid, "blocker readiness came from a different process");
-        assert.equal(resolve(ready.path).toLowerCase(), target.toLowerCase(), "blocker opened a different path");
+        assert.equal(realpathSync.native(ready.path).toLowerCase(), realpathSync.native(target).toLowerCase(),
+          "blocker opened a different path");
         assert.ok(ready.kind === "file" || ready.kind === "directory", "blocker did not report a filesystem handle");
         assert.equal(ready.shareMode, 3, "blocker must allow shared reads and writes only");
         assert.equal(ready.shareDelete, false, "blocker must withhold delete sharing");

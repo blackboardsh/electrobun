@@ -3,6 +3,7 @@ import {
 	existsSync,
 	mkdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	writeFileSync,
 } from "node:fs";
@@ -25,7 +26,7 @@ let expectedBlockedRecovery: BlockedRecovery | undefined;
 let expectedPreviousFailure: BlockedRecovery | undefined;
 
 const normalizePath = (path: string) => {
-	const normalized = resolve(path).replaceAll("\\", "/");
+	const normalized = (process.platform === "win32" ? realpathSync.native(path) : resolve(path)).replaceAll("\\", "/");
 	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 };
 

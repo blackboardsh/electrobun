@@ -35,7 +35,7 @@ import { parseMacosExpandedMode, snapshotMacosBundle, expandedLifecycleUpdatePla
 import { runLifecycleCommand, snapshotLifecycleTree } from "./updater-lifecycle-diagnostics.mjs";
 import { createWindowsTestSigner, windowsSigningTargets } from "./windows-signing-test.mjs";
 import { startWindowsUpdateBlocker } from "./updater-lifecycle-windows-blocker.mjs";
-import { assertOnlyHeldWindowsInstance, startWindowsExtraInstance } from "./updater-lifecycle-windows-extra-instance.mjs";
+import { assertOnlyHeldWindowsInstance, startWindowsExtraInstance, windowsProcessesAtImages } from "./updater-lifecycle-windows-extra-instance.mjs";
 
 const FOCUSES = new Set(["build", "install", "install-uninstall", "update", "uninstall", "full"]);
 const INITIAL_VERSION = "1.0.0";
@@ -1010,12 +1010,7 @@ async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
 	onPlan(plan);
 	const helperPath = join(profile.environment.TEMP, `electrobun-update-${plan.transaction_id}.exe`);
 	const helper = await waitFor("native Windows apply helper process", async () => {
-		const { stdout } = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-			"$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $env:UPDATER_LIFECYCLE_HELPER, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [Console]::WriteLine($_.ProcessId) }"], {
-			env: { ...profile.environment, UPDATER_LIFECYCLE_HELPER: helperPath },
-			label: "find the fixture's native apply helper", timeout: 10_000,
-		});
-		const pids = stdout.trim().split(/\s+/).filter(Boolean).map(Number);
+		const pids = (await windowsProcessesAtImages([helperPath], profile.environment)).map(entry => entry.pid);
 		if (!pids.length) return false;
 		return exactlyOne(pids, "native apply helper process");
 	}, 30_000);
