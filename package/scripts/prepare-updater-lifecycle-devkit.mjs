@@ -13,7 +13,11 @@ import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.m
 
 const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
 const releaseRoot = "https://github.com/blackboardsh/electrobun/releases/download";
-const replacements = ["extractor.exe", "headless-installer.exe"];
+const replacements = [
+  { name: "extractor.exe", project: "extractor", runtimeKey: "extractor" },
+  { name: "headless-installer.exe", project: "extractor", runtimeKey: "headlessInstaller" },
+  { name: "ElectrobunCore.dll", project: "core", runtimeKey: "coreLibrary" },
+];
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
 
 async function download(url, maximumBytes, fetchImpl) {
@@ -52,6 +56,9 @@ export async function prepareUpdaterLifecycleDevkit({
   env = process.env, fetchImpl = fetch, run = execFileSync,
 } = {}) {
   assert.equal(platform, "win32", "Updater lifecycle overlays must be prepared on Windows");
+  const packageJsonPath = join(root, "package/package.json");
+  const sourceVersion = JSON.parse(readFileSync(packageJsonPath, "utf8")).version;
+  baseVersion ??= sourceVersion;
   assert.ok(isStrictSemVer(baseVersion), "--base-version must be an exact release version");
   assert.ok(arch === "x64" || arch === "arm64", "--arch must be x64 or arm64");
   assert.ok(typeof output === "string" && output.length > 0, "--output must name a fresh directory");
@@ -62,24 +69,24 @@ export async function prepareUpdaterLifecycleDevkit({
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  const packageJsonPath = join(root, "package/package.json");
-  assert.equal(JSON.parse(readFileSync(packageJsonPath, "utf8")).version, baseVersion,
+  assert.equal(sourceVersion, baseVersion,
     "Source package version must match the baseline; validate before bumping the release version");
   const systemRoot = env.SystemRoot ?? env.SYSTEMROOT;
   assert.ok(typeof systemRoot === "string" && win32.isAbsolute(systemRoot) && win32.parse(systemRoot).root.length > 1,
     "SystemRoot must identify an absolute Windows installation");
   const nativeTar = win32.join(systemRoot, "System32", "tar.exe");
-  const built = replacements.map(name => {
-    const path = join(root, "package/src/extractor/zig-out/bin", name);
+  const built = replacements.map(({ name, project, runtimeKey }) => {
+    const sourcePath = `package/src/${project}/zig-out/bin/${name}`;
+    const path = join(root, sourcePath);
     assert.ok(lstatSync(path).isFile(), `Replacement must be a regular file: ${path}`);
     assertWindowsBinaryArchitecture(path, arch);
     const bytes = readFileSync(path);
-    return { name, bytes, sha256: sha256(bytes), size: bytes.length };
+    return { name, runtimeKey, sourcePath, bytes, sha256: sha256(bytes), size: bytes.length };
   });
   const gitOptions = { cwd: root, encoding: "utf8", timeout: 30_000 };
   const sourceCommit = run("git", ["rev-parse", "HEAD"], gitOptions).trim();
   assert.match(sourceCommit, /^[a-f0-9]{40}$/, "Source checkout must identify an exact commit");
-  const sourceDirty = run("git", ["status", "--porcelain=v1", "--", "package/src/extractor"], gitOptions).trim() !== "";
+  const sourceDirty = run("git", ["status", "--porcelain=v1", "--", "package/src/extractor", "package/src/core"], gitOptions).trim() !== "";
   const indexUrl = `${releaseRoot}/v${baseVersion}/electrobun-artifacts.json`;
   const indexBytes = await download(indexUrl, 1024 * 1024, fetchImpl);
   const archive = selectArchive(JSON.parse(indexBytes.toString("utf8")), baseVersion, arch);
@@ -98,9 +105,8 @@ export async function prepareUpdaterLifecycleDevkit({
     const manifestPath = join(output, "native-devkit.json");
     const manifestBytes = readFileSync(manifestPath);
     const { manifest } = verifyArchitectureDevkit(output, { platform, arch, packageJsonPath });
-    assert.equal(manifest.layout.runtime.extractor, "extractor.exe", "Unexpected baseline extractor path");
-    assert.equal(manifest.layout.runtime.headlessInstaller, "headless-installer.exe", "Unexpected baseline unattended installer path");
     for (const replacement of built) {
+      assert.equal(manifest.layout.runtime[replacement.runtimeKey], replacement.name, `Unexpected baseline ${replacement.runtimeKey} path`);
       const path = join(output, replacement.name);
       assert.ok(lstatSync(path).isFile(), `Baseline replacement path must be a regular file: ${path}`);
       writeFileSync(path, replacement.bytes);
@@ -110,10 +116,10 @@ export async function prepareUpdaterLifecycleDevkit({
     const provenance = {
       schemaVersion: 1,
       kind: "mixed-development-overlay",
-      description: "Published baseline dependencies with locally rebuilt extractor binaries; not a published Electrobun release.",
+      description: "Published baseline dependencies with locally rebuilt Core and extractor binaries; not a published Electrobun release.",
       sourceCommit, sourceDirty, target: { os: "win", arch },
       baseline: { version: baseVersion, indexUrl, indexSha256: sha256(indexBytes), archiveUrl: archive.url, archiveSize: archive.size, archiveSha256: archive.sha256, manifestSha256: sha256(manifestBytes) },
-      replacements: built.map(({ name, sha256, size }) => ({ path: name, sha256, size })),
+      replacements: built.map(({ name, sourcePath, sha256, size }) => ({ path: name, sourcePath, sha256, size })),
     };
     writeFileSync(join(output, "overlay-provenance.json"), `${JSON.stringify(provenance, null, 2)}\n`);
     return { output, provenance };

@@ -661,6 +661,20 @@ for (const [platform, arch] of [["linux", "arm64"], ["darwin", "x64"], ["win32",
 		...(platform === "darwin" ? ["--macos-expanded"] : [])], `${target} installs/starts/uninstalls one version without rebuilding package or exercising update behavior`);
 	assert(smoke.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"), `${target} lifecycle uses shipped native binaries`);
 	assert(smoke.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === (platform === "win32" ? "1" : "0"), `${target} retains Windows signing rollout gate`);
+	const lifecycleCommands = commands.filter(command => command.args[0] === "scripts/test-updater-lifecycle.mjs");
+	assert(lifecycleCommands.length === (platform === "win32" ? 2 : 1), `${target} adds update regressions only to secondary Windows coverage`);
+	if (platform === "win32") {
+		const update = lifecycleCommands.find(command => command.args.includes("--backend=bun"))!;
+		assertArray(update.args, ["scripts/test-updater-lifecycle.mjs", "--backend=bun", "--focus=update"],
+			`${target} runs the canonical Bun update scenarios without opt-in regression selectors`);
+		assert(update.command === "node" && update.cwd === packageDir,
+			`${target} runs the lifecycle directly without rebuilding or fetching a different devkit`);
+		assert(update.env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist") && update.env?.HUTCH_BINARY === hutchBinary,
+			`${target} update fixtures use the current release binaries and selected Hutch`);
+		assert(update.requires === commands[0]!.label, `${target} update execution requires verified release identity and architecture`);
+		assert(update.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1" && update.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0",
+			`${target} Bun retains normal signed Setup while Zig separately covers headless installation`);
+	}
 	assert(commands.some(command => command.args.join(" ") === "scripts/core-synchronization-stress.mjs --architecture"), `${target} explicitly narrows repeated Core tests`);
 	const standalone = createVmTestCommands({ hutchBinary, packageDir, platform, arch, excludeCottontail: true });
 	assert(standalone.some(command => command.args[0] === "test:unit") && standalone.some(command => command.args[0] === "test:tooling"), `${target} ordinary standalone VM validation remains full`);
@@ -677,6 +691,10 @@ assert(unsignedArchitectureSmoke.label === "Zig install/start/uninstall smoke" &
 	unsignedArchitectureSmoke.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "0" &&
 	unsignedArchitectureSmoke.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0",
 	"An unsigned smoke must not claim signed/headless coverage");
+const unsignedArchitectureUpdate = unsignedArchitectureCommands.find(command => command.args.includes("--backend=bun") && command.args.includes("--focus=update"))!;
+assert(unsignedArchitectureUpdate.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "0" &&
+	unsignedArchitectureUpdate.env?.ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS === "0",
+	"Unsigned secondary Windows still runs real update regressions through normal Setup");
 
 for (const options of [
 	{ platform: "darwin", arch: "x64", macosIntelGraphicsOnly: true },

@@ -169,7 +169,18 @@ export function createArchitectureTestCommands({
 			ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: platform === "win32" && windowsSigning ? "1" : "0",
 			ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: platform === "win32" && windowsSigning ? "1" : "0",
 		},
-	}];
+	}, ...(platform === "win32" ? [{
+		// Run the same real app/helper update regressions as the primary Windows
+		// VM suite, using this ARM64 release's verified Core and extractor.
+		label: "Windows ARM Bun update lifecycle regressions",
+		command: "node", args: ["scripts/test-updater-lifecycle.mjs", "--backend=bun", "--focus=update"],
+		cwd: packageDir, requires: verifyLabel,
+		env: {
+			...environment,
+			ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: windowsSigning ? "1" : "0",
+			ELECTROBUN_UPDATER_E2E_WINDOWS_HEADLESS: "0",
+		},
+	}] : [])];
 }
 
 export function createVmTestCommands({

@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       windows_updater_lifecycle:
-        description: Exercise Windows update recovery with rebuilt extractors over the verified beta.21 devkit
+        description: Exercise Windows update recovery with rebuilt Core and extractors over the verified source-version devkit
         type: boolean
         default: false
 
@@ -63,7 +63,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Runner architecture mismatch" }
           if ((zig version).Trim() -ne '0.17.0') { throw "Unexpected Zig version" }
       - name: Build and test native launcher
-        # Lifecycle mode exercises the verified beta.21 launcher in its devkit.
+        # Lifecycle mode exercises the verified source-version launcher in its devkit.
         if: ${{ !inputs.windows_updater_lifecycle }}
         run: |
           zig build -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe -j2 --summary all
@@ -101,6 +101,16 @@ jobs:
           node --test headless-installer.integration.test.mjs
           if ($LASTEXITCODE -ne 0) { throw "Unattended installer integration failed" }
 
+      - name: Build native Core and test updater handoff
+        if: inputs.windows_updater_lifecycle
+        working-directory: package/src/core
+        run: |
+          # Match the Core target and release optimization in package/build.ts.
+          zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSmall -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { throw "Native Core build failed" }
+          zig build test-updater -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseSafe -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { throw "Native updater handoff tests failed" }
+
       - name: Install Hutch for updater lifecycle
         if: inputs.windows_updater_lifecycle
         uses: ./.github/actions/install-hutch
@@ -119,7 +129,7 @@ jobs:
         working-directory: .
         run: |
           $devkit = Join-Path $env:RUNNER_TEMP 'updater-lifecycle-devkit-${{ matrix.arch }}'
-          node package/scripts/prepare-updater-lifecycle-devkit.mjs --base-version=2.0.9-beta.21 --arch=${{ matrix.arch }} "--output=$devkit"
+          node package/scripts/prepare-updater-lifecycle-devkit.mjs --arch=${{ matrix.arch }} "--output=$devkit"
           if ($LASTEXITCODE -ne 0) { throw "Development updater devkit preparation failed" }
           "HUTCH_ELECTROBUN_DEVKIT_ROOT=$devkit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 

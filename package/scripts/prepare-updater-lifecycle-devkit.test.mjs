@@ -6,8 +6,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { prepareUpdaterLifecycleDevkit } from "./prepare-updater-lifecycle-devkit.mjs";
 
-const version = "2.0.9-beta.21";
-const releaseRoot = `https://github.com/blackboardsh/electrobun/releases/download/v${version}`;
+const version = "2.0.9-beta.23";
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 
 function pe(arch, marker = 0) {
@@ -19,7 +18,8 @@ function pe(arch, marker = 0) {
   return bytes;
 }
 
-function fixture(t, arch = "x64") {
+function fixture(t, arch = "x64", sourceVersion = version) {
+  const releaseRoot = `https://github.com/blackboardsh/electrobun/releases/download/v${sourceVersion}`;
   const directory = mkdtempSync(join(tmpdir(), "updater-devkit-overlay-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const root = join(directory, "source");
@@ -29,9 +29,9 @@ function fixture(t, arch = "x64") {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, contents);
   }
-  write(join(root, "package/package.json"), JSON.stringify({ version }));
+  write(join(root, "package/package.json"), JSON.stringify({ version: sourceVersion }));
   const manifest = JSON.parse(readFileSync(new URL("./fixtures/native-devkit.macos-arm64.json", import.meta.url), "utf8"));
-  manifest.product.version = version;
+  manifest.product.version = sourceVersion;
   manifest.target = { os: "win", arch };
   for (const [key, value] of Object.entries(manifest.layout.runtime)) {
     if (["main", "preloadFull", "preloadSandboxed"].includes(key)) {
@@ -39,7 +39,7 @@ function fixture(t, arch = "x64") {
       continue;
     }
     const windowsPath = path => path.endsWith(".dylib") ? path.replace(/\.dylib$/, ".dll") : `${path}.exe`;
-    const paths = [value].flat().map(windowsPath);
+    const paths = key === "coreLibrary" ? ["ElectrobunCore.dll"] : [value].flat().map(windowsPath);
     manifest.layout.runtime[key] = Array.isArray(value) ? paths : paths[0];
     for (const path of paths) write(join(baseline, path), pe(arch));
   }
@@ -56,12 +56,13 @@ function fixture(t, arch = "x64") {
   const built = join(root, "package/src/extractor/zig-out/bin");
   write(join(built, "extractor.exe"), pe(arch, 1));
   write(join(built, "headless-installer.exe"), pe(arch, 2));
+  write(join(root, "package/src/core/zig-out/bin/ElectrobunCore.dll"), pe(arch, 3));
   const state = {
     archiveBytes: Buffer.from("fixture published archive"), downloads: [], commands: [],
     sourceDirty: false, extractionError: false,
   };
   const index = {
-    schemaVersion: 1, product: { name: "electrobun", version },
+    schemaVersion: 1, product: { name: "electrobun", version: sourceVersion },
     devkit: { manifest: "native-devkit.json", schemaVersion: 1 }, abi: manifest.abi,
     platforms: { [`windows-${arch}`]: {
       target: { os: "win", arch },
@@ -69,7 +70,7 @@ function fixture(t, arch = "x64") {
     } },
   };
   const options = {
-    baseVersion: version, arch, output, root, platform: "win32", env: { SystemRoot: "C:\\Windows" },
+    baseVersion: sourceVersion, arch, output, root, platform: "win32", env: { SystemRoot: "C:\\Windows" },
     fetchImpl: async url => {
       state.downloads.push(url);
       if (url === `${releaseRoot}/electrobun-artifacts.json`) return new Response(JSON.stringify(index));
@@ -98,18 +99,32 @@ for (const arch of ["x64", "arm64"]) test(`creates a verified ${arch} developmen
   assert.deepEqual(readFileSync(join(f.output, "native-devkit.json")), originalManifest);
   assert.deepEqual(readFileSync(join(f.output, "launcher.exe")), readFileSync(join(f.baseline, "launcher.exe")));
   assert.deepEqual(readFileSync(join(f.baseline, "extractor.exe")), pe(arch));
+  assert.deepEqual(readFileSync(join(f.baseline, "ElectrobunCore.dll")), pe(arch));
+  assert.deepEqual(provenance.replacements.map(({ path }) => path), ["extractor.exe", "headless-installer.exe", "ElectrobunCore.dll"]);
   for (const replacement of provenance.replacements) {
     const bytes = readFileSync(join(f.output, replacement.path));
-    assert.deepEqual(bytes, readFileSync(join(f.built, replacement.path)));
+    assert.deepEqual(bytes, readFileSync(join(f.root, replacement.sourcePath)));
     assert.equal(replacement.sha256, digest(bytes));
   }
   assert.equal(provenance.kind, "mixed-development-overlay");
   assert.equal(provenance.sourceCommit, "a".repeat(40));
   assert.equal(provenance.sourceDirty, true);
+  assert.ok(f.state.commands.some(({ command, args }) => command === "git" &&
+    args.join(" ") === "status --porcelain=v1 -- package/src/extractor package/src/core"));
   assert.equal(provenance.baseline.archiveSha256, digest(f.state.archiveBytes));
   assert.equal(provenance.baseline.manifestSha256, digest(originalManifest));
   assert.deepEqual(JSON.parse(readFileSync(join(f.output, "overlay-provenance.json"), "utf8")), provenance);
   assert.ok(!readdirSync(f.directory).some(name => name.startsWith(".updater-devkit-download-")));
+});
+
+test("derives the exact published baseline from the source version without a stale workflow pin", async t => {
+  for (const sourceVersion of ["2.0.9-beta.23", "2.1.0-beta.7"]) {
+    const f = fixture(t, "x64", sourceVersion);
+    delete f.options.baseVersion;
+    const { provenance } = await prepareUpdaterLifecycleDevkit(f.options);
+    assert.equal(provenance.baseline.version, sourceVersion);
+    assert.equal(f.state.downloads[0], `https://github.com/blackboardsh/electrobun/releases/download/v${sourceVersion}/electrobun-artifacts.json`);
+  }
 });
 
 test("rejects a mismatching source version before downloading or creating output", async t => {
@@ -137,7 +152,7 @@ test("rejects untrusted baseline index identity, target, URL, and integrity fiel
     index => { index.abi.core.version = 2; },
     index => { index.platforms["windows-x64"].target.arch = "arm64"; },
     index => { index.platforms["windows-x64"].core.url = "https://attacker.example/core.tar.gz"; },
-    index => { index.platforms["windows-x64"].core.url = `${releaseRoot}/electrobun-core-win-arm64.tar.gz`; },
+    index => { index.platforms["windows-x64"].core.url = index.platforms["windows-x64"].core.url.replace("win-x64", "win-arm64"); },
     index => { index.platforms["windows-x64"].core.sha256 = "not a digest"; },
     index => { index.platforms["windows-x64"].core.size = -1; },
   ]) {
@@ -161,13 +176,27 @@ test("archive byte tampering and wrong size fail before tar can execute", async 
 });
 
 test("rejects wrong-architecture and malformed rebuilt binaries before downloading", async t => {
-  for (const [name, bytes] of [["extractor.exe", pe("arm64")], ["headless-installer.exe", pe("arm64")], ["extractor.exe", Buffer.from("not an executable")]]) {
+  for (const [project, name, bytes] of [
+    ["extractor", "extractor.exe", pe("arm64")],
+    ["extractor", "headless-installer.exe", pe("arm64")],
+    ["extractor", "extractor.exe", Buffer.from("not an executable")],
+    ["core", "ElectrobunCore.dll", pe("arm64")],
+    ["core", "ElectrobunCore.dll", Buffer.from("not a library")],
+  ]) {
     const f = fixture(t);
-    writeFileSync(join(f.built, name), bytes);
+    writeFileSync(join(f.root, "package/src", project, "zig-out/bin", name), bytes);
     await assert.rejects(prepareUpdaterLifecycleDevkit(f.options), /Expected x64, found arm64|Invalid Windows executable/);
     assert.equal(f.state.downloads.length, 0);
     assert.equal(existsSync(f.output), false);
   }
+});
+
+test("requires the rebuilt Core library instead of silently retaining published handoff code", async t => {
+  const f = fixture(t);
+  rmSync(join(f.root, "package/src/core/zig-out/bin/ElectrobunCore.dll"));
+  await assert.rejects(prepareUpdaterLifecycleDevkit(f.options), /ENOENT/);
+  assert.equal(f.state.downloads.length, 0);
+  assert.equal(existsSync(f.output), false);
 });
 
 test("invalid extracted baseline and failed extraction remove only the newly created overlay", async t => {
