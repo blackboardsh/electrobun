@@ -2081,21 +2081,29 @@ test "native preparation cleans its partial stage after ENOSPC and preserves uno
     // extracted. All filesystem, network, locking and cleanup operations use
     // the real testing Io; both delta and full extraction encounter ENOSPC.
     const FullStage = struct {
+        var faults: usize = 0;
         fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
             const original: Io = .{ .userdata = userdata, .vtable = std.testing.io.vtable };
             if (operation == .file_write_streaming) {
                 var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                // The Windows HTTP worker also writes a request to a pipe.
+                // Only inject disk failures into the staged launcher; handles
+                // without a filesystem path retain their real I/O behavior.
                 const length = operation.file_write_streaming.file.realPath(original, &path_buffer) catch
-                    return .{ .file_write_streaming = error.InputOutput };
+                    return original.operate(operation);
                 const path = path_buffer[0..length];
                 const launcher = if (builtin.os.tag == .windows) "launcher.exe" else "launcher";
                 if (std.mem.indexOf(u8, path, ".prepare-0123456789abcdef0123456789abcdef") != null and
                     std.mem.eql(u8, std.fs.path.basename(path), launcher))
+                {
+                    faults += 1;
                     return .{ .file_write_streaming = error.NoSpaceLeft };
+                }
             }
             return original.operate(operation);
         }
     };
+    FullStage.faults = 0;
     var full_stage_vtable = io.vtable.*;
     full_stage_vtable.operate = FullStage.operate;
     const full_stage_io: Io = .{ .userdata = io.userdata, .vtable = &full_stage_vtable };
@@ -2108,6 +2116,7 @@ test "native preparation cleans its partial stage after ENOSPC and preserves uno
     var serving = try io.concurrent(TestServer.serve, .{&server});
     defer serving.cancel(io) catch {};
     try std.testing.expectError(error.NoSpaceLeft, run(a, full_stage_io, &fixture.environment, fixture.request_path));
+    try std.testing.expectEqual(@as(usize, 2), FullStage.faults);
     try serving.await(io);
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, temporary_path, .{}));
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, fixture.stage_path, .{}));
