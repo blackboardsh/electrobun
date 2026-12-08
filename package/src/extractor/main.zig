@@ -228,7 +228,7 @@ const APPLY_UPDATE_RESULT_SUFFIX = ".result.json";
 const APPLY_UPDATE_HELPER_PREFIX = "electrobun-update-";
 const APPLY_UPDATE_PREPARED_FILE = ".electrobun-prepared-update.json";
 const APPLY_UPDATE_PARENT_WAIT_MILLISECONDS: u64 = 120_000;
-const APPLY_UPDATE_WINDOWS_RENAME_RETRIES: usize = 60;
+const APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS: u64 = 30_000;
 const APPLY_UPDATE_WINDOWS_RENAME_RETRY_MILLISECONDS: u64 = 500;
 
 const macos_uninstall_ui = if (builtin.os.tag == .macos) struct {
@@ -6850,13 +6850,84 @@ const ValidatedApplyUpdateContext = struct {
     display_name: []u8,
     install_root_name: []u8,
     had_uninstall_manifest: bool,
+    installed_version_identity: ApplyUpdateFileIdentity,
+    prepared_snapshot: ?ApplyUpdatePreparedSnapshot,
 
     fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
         allocator.free(self.display_name);
         allocator.free(self.install_root_name);
+        if (self.prepared_snapshot) |*snapshot| snapshot.deinit();
         self.* = undefined;
     }
 };
+
+const ApplyUpdateFileIdentity = struct {
+    inode: std.Io.File.INode,
+    size: u64,
+    mtime: std.Io.Timestamp,
+    ctime: std.Io.Timestamp,
+
+    fn fromStat(stat: std.Io.File.Stat) @This() {
+        return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime };
+    }
+
+    fn eql(self: @This(), other: @This()) bool {
+        return std.meta.eql(self, other);
+    }
+};
+
+const ApplyUpdatePreparedSnapshot = struct {
+    file: std.Io.File,
+    identity: ApplyUpdateFileIdentity,
+
+    fn open(extraction_dir: []const u8, allocator: std.mem.Allocator, plan: ApplyUpdatePlan) !@This() {
+        const path = try std.fs.path.join(allocator, &.{ extraction_dir, APPLY_UPDATE_PREPARED_FILE });
+        defer allocator.free(path);
+        // Windows opens allow delete sharing. Keep the old file identity alive
+        // without preventing another transaction from atomically replacing it.
+        const file = try std.Io.Dir.openFileAbsolute(g_io, path, .{ .allow_directory = false, .follow_symlinks = false });
+        errdefer file.close(g_io);
+        const stat = try file.stat(g_io);
+        if (stat.kind != .file) return error.InvalidPreparedUpdate;
+        if (!applyUpdatePreparedFileMatchesPlan(allocator, file, plan)) return error.InvalidPreparedUpdate;
+        if (!ApplyUpdateFileIdentity.fromStat(stat).eql(.fromStat(try file.stat(g_io)))) return error.StalePreparedUpdate;
+        return .{ .file = file, .identity = .fromStat(stat) };
+    }
+
+    fn deinit(self: *@This()) void {
+        self.file.close(g_io);
+        self.* = undefined;
+    }
+};
+
+fn validateQueuedApplyUpdateContext(initial: ValidatedApplyUpdateContext, current: ValidatedApplyUpdateContext) !void {
+    if (!initial.installed_version_identity.eql(current.installed_version_identity)) return error.UpdateTargetChanged;
+    if (initial.prepared_snapshot) |previous| {
+        const latest = current.prepared_snapshot orelse return error.StalePreparedUpdate;
+        if (!previous.identity.eql(latest.identity)) return error.StalePreparedUpdate;
+    } else if (current.prepared_snapshot != null) return error.StalePreparedUpdate;
+}
+
+fn applyUpdatePathIdentityChanged(path: []const u8, initial: ApplyUpdateFileIdentity) !bool {
+    const stat = std.Io.Dir.cwd().statFile(g_io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    return stat.kind != .file or !initial.eql(.fromStat(stat));
+}
+
+fn applyUpdateInputsChanged(allocator: std.mem.Allocator, plan: ApplyUpdatePlan, initial: ValidatedApplyUpdateContext) !bool {
+    const version_path = try applyUpdateBundleResourcePath(allocator, plan.app_bundle_path, "version.json");
+    defer allocator.free(version_path);
+    if (try applyUpdatePathIdentityChanged(version_path, initial.installed_version_identity)) return true;
+    if (initial.prepared_snapshot) |snapshot| {
+        const extraction_path = std.fs.path.dirname(try applyUpdatePayloadPath(plan)) orelse return error.InvalidUpdatePath;
+        const prepared_path = try std.fs.path.join(allocator, &.{ extraction_path, APPLY_UPDATE_PREPARED_FILE });
+        defer allocator.free(prepared_path);
+        if (try applyUpdatePathIdentityChanged(prepared_path, snapshot.identity)) return true;
+    }
+    return false;
+}
 
 const ApplyUpdateValidationProgress = struct {
     plan_path_safe: bool = false,
@@ -6883,6 +6954,7 @@ fn applyUpdateValidationFailureActions(
 const CurrentApplyUpdateIdentity = struct {
     name: []u8,
     display_name: ?[]u8,
+    version_identity: ApplyUpdateFileIdentity,
 
     fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -6908,6 +6980,7 @@ fn currentApplyUpdateIdentity(
         .follow_symlinks = false,
     });
     defer file.close(g_io);
+    const version_identity = ApplyUpdateFileIdentity.fromStat(try file.stat(g_io));
     var read_buffer: [4096]u8 = undefined;
     var reader = file.reader(g_io, &read_buffer);
     const contents = reader.interface.allocRemaining(allocator, .limited(1024 * 1024)) catch |err| switch (err) {
@@ -6955,6 +7028,7 @@ fn currentApplyUpdateIdentity(
     errdefer allocator.free(name);
     return .{
         .name = name,
+        .version_identity = version_identity,
         .display_name = if (parsed.value.displayName) |display_name|
             try allocator.dupe(u8, display_name)
         else
@@ -7042,6 +7116,8 @@ fn validateApplyUpdatePlanAndPaths(
     plan: ApplyUpdatePlan,
     progress: *ApplyUpdateValidationProgress,
 ) !ValidatedApplyUpdateContext {
+    var prepared_snapshot: ?ApplyUpdatePreparedSnapshot = null;
+    errdefer if (prepared_snapshot) |*snapshot| snapshot.deinit();
     if ((plan.schema_version != APPLY_UPDATE_PLAN_SCHEMA_VERSION and plan.schema_version != 2) or
         !isApplyUpdateTransactionId(plan.transaction_id) or
         !isBuildChannel(plan.channel) or
@@ -7153,8 +7229,7 @@ fn validateApplyUpdatePlanAndPaths(
         if (!try applyUpdatePathsEqual(allocator, staging_path, expected_stage)) return error.InvalidUpdatePath;
         const parent = std.fs.path.dirname(plan.app_bundle_path) orelse return error.InvalidUpdatePath;
         try requirePhysicalApplyUpdateChild(allocator, parent, staging_path, .directory);
-        if (!applyUpdatePreparedStateMatchesPlan(allocator, extraction_dir, APPLY_UPDATE_PREPARED_FILE, plan))
-            return error.InvalidPreparedUpdate;
+        prepared_snapshot = try ApplyUpdatePreparedSnapshot.open(extraction_dir, allocator, plan);
     }
 
     var display_name: []u8 = undefined;
@@ -7309,6 +7384,8 @@ fn validateApplyUpdatePlanAndPaths(
         .display_name = display_name,
         .install_root_name = install_root_name,
         .had_uninstall_manifest = had_uninstall_manifest,
+        .installed_version_identity = current_identity.version_identity,
+        .prepared_snapshot = prepared_snapshot,
     };
 }
 
@@ -7587,36 +7664,57 @@ fn renameCurrentApplyUpdateBundle(
     destination_path: []const u8,
 ) !void {
     if (builtin.os.tag != .windows) return renameApplyUpdatePath(source_path, destination_path);
-    var attempt: usize = 0;
-    while (attempt < APPLY_UPDATE_WINDOWS_RENAME_RETRIES) : (attempt += 1) {
-        renameApplyUpdatePath(source_path, destination_path) catch |err| {
-            if (attempt + 1 == APPLY_UPDATE_WINDOWS_RENAME_RETRIES) return err;
-            g_io.sleep(
-                .fromMilliseconds(APPLY_UPDATE_WINDOWS_RENAME_RETRY_MILLISECONDS),
-                .awake,
-            ) catch {};
-            continue;
-        };
-        return;
-    }
-    unreachable;
+    const Operation = struct {
+        source: []const u8,
+        destination: []const u8,
+
+        fn run(self: @This()) !void {
+            try renameApplyUpdatePath(self.source, self.destination);
+        }
+    };
+    try retryWindowsApplyUpdateOperation(
+        Operation{ .source = source_path, .destination = destination_path },
+        ApplyUpdateRetryClock{},
+    );
 }
 
 fn removeRollbackApplyUpdateBundle(path: []const u8) !void {
     if (builtin.os.tag != .windows) return removePlainApplyUpdateDirectoryIfPresent(path);
-    var attempt: usize = 0;
-    while (attempt < APPLY_UPDATE_WINDOWS_RENAME_RETRIES) : (attempt += 1) {
-        removePlainApplyUpdateDirectoryIfPresent(path) catch |err| {
-            if (attempt + 1 == APPLY_UPDATE_WINDOWS_RENAME_RETRIES) return err;
-            g_io.sleep(
-                .fromMilliseconds(APPLY_UPDATE_WINDOWS_RENAME_RETRY_MILLISECONDS),
-                .awake,
-            ) catch {};
+    const Operation = struct {
+        path: []const u8,
+
+        fn run(self: @This()) !void {
+            try removePlainApplyUpdateDirectoryIfPresent(self.path);
+        }
+    };
+    try retryWindowsApplyUpdateOperation(Operation{ .path = path }, ApplyUpdateRetryClock{});
+}
+
+const ApplyUpdateRetryClock = struct {
+    fn now(_: @This()) i128 {
+        return std.Io.Clock.awake.now(g_io).toMilliseconds();
+    }
+
+    fn sleep(_: @This(), milliseconds: u64) void {
+        g_io.sleep(.fromMilliseconds(@intCast(milliseconds)), .awake) catch {};
+    }
+};
+
+fn retryWindowsApplyUpdateOperation(operation: anytype, clock: anytype) !void {
+    const started = clock.now();
+    while (true) {
+        operation.run() catch |err| {
+            // Zig also retries Windows sharing/access failures internally.
+            // Count that time, rather than multiplying its retries by ours.
+            const elapsed = clock.now() - started;
+            if (elapsed >= APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS) return err;
+            const remaining = APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS - elapsed;
+            clock.sleep(@intCast(@min(remaining, APPLY_UPDATE_WINDOWS_RENAME_RETRY_MILLISECONDS)));
+            if (clock.now() - started >= APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS) return err;
             continue;
         };
         return;
     }
-    unreachable;
 }
 
 fn applyUpdateIntegrationMetadata(
@@ -7920,6 +8018,13 @@ fn performApplyUpdateTransaction(
     return .{ .previous_path = previous_path };
 }
 
+fn applyUpdateFailureMessage(phase: ApplyUpdatePhase, update_error: anyerror) []const u8 {
+    if (builtin.os.tag == .windows and phase == .swapping and update_error == error.AccessDenied) {
+        return "Windows could not replace the application folder (AccessDenied). Close File Explorer windows or other applications using the installation folder, then retry the update.";
+    }
+    return @errorName(update_error);
+}
+
 fn publishApplyUpdateResult(
     allocator: std.mem.Allocator,
     plan: ApplyUpdatePlan,
@@ -8040,6 +8145,14 @@ fn applyUpdatePreparedStateMatchesPlan(
         .follow_symlinks = false,
     }) catch return false;
     defer file.close(g_io);
+    return applyUpdatePreparedFileMatchesPlan(allocator, file, plan);
+}
+
+fn applyUpdatePreparedFileMatchesPlan(
+    allocator: std.mem.Allocator,
+    file: std.Io.File,
+    plan: ApplyUpdatePlan,
+) bool {
     const stat = file.stat(g_io) catch return false;
     if (stat.kind != .file or stat.size > 64 * 1024) return false;
     var read_buffer: [4096]u8 = undefined;
@@ -8175,6 +8288,7 @@ const ApplyUpdateManagerCleanup = struct {
     channel_dir: ?std.Io.Dir = null,
     lifecycle_lock: ?std.Io.File = null,
     cleanup_transport: bool = false,
+    cleanup_plan: bool = false,
     helper_path: ?[]u8 = null,
 
     fn finish(
@@ -8188,6 +8302,8 @@ const ApplyUpdateManagerCleanup = struct {
         }
         if (self.cleanup_transport) {
             removeApplyUpdateWindowsTask(allocator, self.plan.transaction_id);
+        }
+        if (self.cleanup_plan) {
             std.Io.Dir.cwd().deleteFile(g_io, self.plan_path) catch {};
         }
         if (self.lifecycle_lock) |lock| lock.close(g_io);
@@ -8202,6 +8318,30 @@ const ApplyUpdateManagerCleanup = struct {
         }
     }
 };
+
+const ApplyUpdateValidationRecovery = enum { unowned, recover, already_applied };
+
+fn acquireApplyUpdateValidationLocks(allocator: std.mem.Allocator, plan: ApplyUpdatePlan, cleanup: *ApplyUpdateManagerCleanup) !void {
+    if (builtin.os.tag == .windows) cleanup.windows_lock = try acquireWindowsInstallLock(allocator, plan.channel_root);
+    cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, plan.channel_root, .{ .follow_symlinks = false });
+    cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
+}
+
+// Caller has validated the recovery target and holds both lifecycle gates.
+fn inspectApplyUpdateValidationRecovery(allocator: std.mem.Allocator, plan: ApplyUpdatePlan) !ApplyUpdateValidationRecovery {
+    const version_path = try applyUpdateBundleResourcePath(allocator, plan.app_bundle_path, "version.json");
+    defer allocator.free(version_path);
+    var metadata = try readBootstrapMetadata(allocator, version_path);
+    defer metadata.deinit(allocator);
+    if (!std.mem.eql(u8, metadata.identifier, plan.identifier) or
+        !installedChannelMatches(metadata.channel, plan.channel)) return .unowned;
+    const hash = metadata.hash orelse return .unowned;
+    if (std.mem.eql(u8, hash, plan.hash)) return .already_applied;
+    const extraction_path = std.fs.path.dirname(try applyUpdatePayloadPath(plan)) orelse return error.InvalidUpdatePath;
+    var snapshot = ApplyUpdatePreparedSnapshot.open(extraction_path, allocator, plan) catch return .unowned;
+    defer snapshot.deinit();
+    return .recover;
+}
 
 fn runApplyUpdateManager(
     allocator: std.mem.Allocator,
@@ -8236,7 +8376,16 @@ fn runApplyUpdateManager(
             removeApplyUpdateWindowsTask(allocator, plan.transaction_id);
             defer cleanupApplyUpdateHelper(allocator, helper_path);
         }
-        if (actions.publish_result) {
+        var recovery: ApplyUpdateValidationRecovery = .unowned;
+        if (actions.publish_result) recovery_check: {
+            // Do not wait behind an active winner or relaunch it because an
+            // old plan no longer validates. An exact prepared record is the
+            // ownership evidence available in both supported plan schemas.
+            acquireApplyUpdateValidationLocks(allocator, plan, &cleanup) catch break :recovery_check;
+            validateApplyUpdateRecoveryTarget(allocator, plan) catch break :recovery_check;
+            recovery = inspectApplyUpdateValidationRecovery(allocator, plan) catch .unowned;
+        }
+        if (actions.publish_result and recovery != .already_applied) {
             publishApplyUpdateResult(
                 allocator,
                 plan,
@@ -8258,17 +8407,13 @@ fn runApplyUpdateManager(
                 );
             };
         }
-        validateApplyUpdateRecoveryTarget(allocator, plan) catch |recovery_validation_error| {
-            std.debug.print(
-                "Warning: Refusing to relaunch an unvalidated update target: {}\n",
-                .{recovery_validation_error},
-            );
-            return err;
-        };
-        cleanup.recovery_error = err;
+        if (recovery == .recover) cleanup.recovery_error = err;
         return err;
     };
     defer context.deinit(allocator);
+    // An untrusted helper invocation cannot publish state or relaunch an app.
+    const helper_path = try validateApplyUpdateHelper(allocator, plan.transaction_id);
+    cleanup.helper_path = helper_path;
     // Hold the lifecycle lock through result publication and obsolete-state
     // cleanup as well as the swap. Releasing at the end of the swap would let
     // cleanup delete a concurrently installed app's new recipe/rollback copy.
@@ -8276,25 +8421,37 @@ fn runApplyUpdateManager(
     cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, plan.channel_root, .{ .follow_symlinks = false });
     cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
     cleanup.cleanup_transport = true;
+    cleanup.cleanup_plan = true;
 
-    const helper_path = validateApplyUpdateHelper(allocator, plan.transaction_id) catch |err| {
-        publishApplyUpdateResult(allocator, plan, false, phase, @errorName(err)) catch {};
-        cleanupFailedApplyUpdatePayloadState(allocator, plan, phase) catch {};
-        cleanup.recovery_error = err;
+    // Another helper or installer may have completed while we waited for the
+    // Windows mutex. Revalidate under both locks before owning any stage or
+    // failure cleanup. Same-hash preparation can replace the pointer with
+    // identical JSON, so also compare the retained file identity.
+    var locked_progress: ApplyUpdateValidationProgress = .{};
+    var locked_context = validateApplyUpdatePlanAndPaths(allocator, plan_path, plan, &locked_progress) catch |err| {
+        cleanup.cleanup_plan = locked_progress.plan_path_safe;
+        const stale = applyUpdateInputsChanged(allocator, plan, context) catch false;
+        if (locked_progress.result_path_safe and !stale) publishApplyUpdateResult(allocator, plan, false, phase, @errorName(err)) catch {};
+        // The winner may already have launched. A stale helper owns only its
+        // own transport, not the current app, prepared tree, or recovery launch.
         return err;
     };
-    cleanup.helper_path = helper_path;
+    defer locked_context.deinit(allocator);
+    validateQueuedApplyUpdateContext(context, locked_context) catch |err| {
+        std.debug.print("Ignoring a superseded update transaction: {}\n", .{err});
+        return err;
+    };
 
     var commit = performApplyUpdateTransaction(
         allocator,
         plan,
-        context.display_name,
-        context.install_root_name,
-        context.had_uninstall_manifest,
+        locked_context.display_name,
+        locked_context.install_root_name,
+        locked_context.had_uninstall_manifest,
         &phase,
         &parent_exited,
     ) catch |err| {
-        publishApplyUpdateResult(allocator, plan, false, phase, @errorName(err)) catch |result_error| {
+        publishApplyUpdateResult(allocator, plan, false, phase, applyUpdateFailureMessage(phase, err)) catch |result_error| {
             std.debug.print("ERROR: Could not publish update failure result: {}\n", .{result_error});
         };
         cleanupFailedApplyUpdatePayloadState(allocator, plan, phase) catch |cleanup_error| {
@@ -10834,6 +10991,214 @@ test "apply-update rollback restores the previous application tree" {
     );
 }
 
+test "Windows update retries count time spent inside filesystem calls" {
+    const Fixture = struct {
+        elapsed: i128 = 0,
+        attempts: usize = 0,
+        failures: usize,
+        operation_milliseconds: u64,
+
+        fn run(self: *@This()) !void {
+            self.attempts += 1;
+            self.elapsed += self.operation_milliseconds;
+            if (self.attempts <= self.failures) return error.AccessDenied;
+        }
+
+        fn now(self: *@This()) i128 {
+            return self.elapsed;
+        }
+
+        fn sleep(self: *@This(), milliseconds: u64) void {
+            self.elapsed += milliseconds;
+        }
+    };
+    // Match Zig's internal Windows AccessDenied backoff. A persistent blocker
+    // must exhaust our elapsed budget, rather than multiplying it by 60 calls.
+    var blocked = Fixture{ .failures = 100, .operation_milliseconds = 4095 };
+    try std.testing.expectError(error.AccessDenied, retryWindowsApplyUpdateOperation(&blocked, &blocked));
+    try std.testing.expect(blocked.elapsed >= APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS);
+    try std.testing.expect(blocked.elapsed < APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS + 4095);
+    try std.testing.expectEqual(@as(usize, 7), blocked.attempts);
+
+    // Releasing an Explorer/antivirus handle while a retry is pending succeeds.
+    var released = Fixture{ .failures = 2, .operation_milliseconds = 4095 };
+    try retryWindowsApplyUpdateOperation(&released, &released);
+    try std.testing.expectEqual(@as(usize, 3), released.attempts);
+
+    // Do not start another call when the first call already used the budget.
+    var slow = Fixture{ .failures = 100, .operation_milliseconds = 35_000 };
+    try std.testing.expectError(error.AccessDenied, retryWindowsApplyUpdateOperation(&slow, &slow));
+    try std.testing.expectEqual(@as(usize, 1), slow.attempts);
+    try std.testing.expectEqual(@as(i128, 35_000), slow.elapsed);
+}
+
+test "queued updates reject replaced same-hash preparation without mutating the winner" {
+    g_io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(g_io, ".", allocator);
+    defer allocator.free(root);
+    const plan: ApplyUpdatePlan = .{
+        .schema_version = 2,
+        .transaction_id = "0123456789abcdef0123456789abcdef",
+        .identifier = "dev.example.application",
+        .channel = "stable",
+        .platform = expectedApplyUpdatePlatform(),
+        .arch = expectedApplyUpdateArch(),
+        .version = "2.0.0",
+        .hash = "samehash",
+        .channel_root = root,
+        .app_bundle_path = root,
+        .staging_path = root,
+        .recipe_path = root,
+        .recipe_sha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        .parent_pid = 1,
+        .result_path = root,
+    };
+    const pointer_contents = try std.json.Stringify.valueAlloc(allocator, ApplyUpdatePreparedRecord{
+        .schema_version = plan.schema_version,
+        .identifier = plan.identifier,
+        .channel = plan.channel,
+        .platform = plan.platform,
+        .arch = plan.arch,
+        .version = plan.version,
+        .hash = plan.hash,
+        .staging_path = plan.staging_path,
+        .recipe_path = plan.recipe_path,
+        .recipe_sha256 = plan.recipe_sha256,
+    }, .{});
+    defer allocator.free(pointer_contents);
+    try tmp.dir.writeFile(g_io, .{ .sub_path = APPLY_UPDATE_PREPARED_FILE, .data = pointer_contents });
+    try tmp.dir.writeFile(g_io, .{ .sub_path = "version.json", .data = "installed identity" });
+    try tmp.dir.createDir(g_io, "app.prepared-samehash", .default_dir);
+    try tmp.dir.writeFile(g_io, .{ .sub_path = "app.prepared-samehash/payload", .data = "winner payload" });
+    var initial_snapshot = try ApplyUpdatePreparedSnapshot.open(root, allocator, plan);
+    defer initial_snapshot.deinit();
+    const initial: ValidatedApplyUpdateContext = .{
+        // This validator borrows the context; the snapshots own their handles.
+        .display_name = @constCast("Example"),
+        .install_root_name = @constCast("stable"),
+        .had_uninstall_manifest = true,
+        .installed_version_identity = .fromStat(try tmp.dir.statFile(g_io, "version.json", .{})),
+        .prepared_snapshot = initial_snapshot,
+    };
+    var unchanged_snapshot = try ApplyUpdatePreparedSnapshot.open(root, allocator, plan);
+    defer unchanged_snapshot.deinit();
+    var unchanged = initial;
+    unchanged.prepared_snapshot = unchanged_snapshot;
+    try validateQueuedApplyUpdateContext(initial, unchanged);
+
+    // Preparation publishes atomically. Replacing it must work even while a
+    // queued Windows helper holds its old snapshot open (delete sharing).
+    var replacement = try tmp.dir.createFileAtomic(g_io, APPLY_UPDATE_PREPARED_FILE, .{ .replace = true });
+    defer replacement.deinit(g_io);
+    try replacement.file.writeStreamingAll(g_io, pointer_contents);
+    try replacement.replace(g_io);
+    var current_snapshot = try ApplyUpdatePreparedSnapshot.open(root, allocator, plan);
+    defer current_snapshot.deinit();
+    var current = initial;
+    current.prepared_snapshot = current_snapshot;
+    try std.testing.expectError(error.StalePreparedUpdate, validateQueuedApplyUpdateContext(initial, current));
+    const pointer = try tmp.dir.readFileAlloc(g_io, APPLY_UPDATE_PREPARED_FILE, allocator, .limited(1024));
+    defer allocator.free(pointer);
+    try std.testing.expectEqualStrings(pointer_contents, pointer);
+    const payload = try tmp.dir.readFileAlloc(g_io, "app.prepared-samehash/payload", allocator, .limited(1024));
+    defer allocator.free(payload);
+    try std.testing.expectEqualStrings("winner payload", payload);
+
+    // A queued helper also cannot replace or relaunch an app installed by the
+    // lock's previous owner, even if its prepared pointer is still unchanged.
+    current = unchanged;
+    current.installed_version_identity.inode += 1;
+    try std.testing.expectError(error.UpdateTargetChanged, validateQueuedApplyUpdateContext(initial, current));
+
+    // Validation reads the retained handle, not a separately opened pathname.
+    // A replaced pointer with a different target must fail at capture time.
+    try tmp.dir.writeFile(g_io, .{ .sub_path = APPLY_UPDATE_PREPARED_FILE, .data = "{}" });
+    try std.testing.expectError(error.InvalidPreparedUpdate, ApplyUpdatePreparedSnapshot.open(root, allocator, plan));
+}
+
+test "Windows blocked-swap diagnostics retain the error and explain retry" {
+    const message = applyUpdateFailureMessage(.swapping, error.AccessDenied);
+    try std.testing.expect(std.mem.indexOf(u8, message, "AccessDenied") != null);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expect(std.mem.indexOf(u8, message, "installation folder") != null);
+        try std.testing.expect(std.mem.indexOf(u8, message, "retry") != null);
+    }
+    try std.testing.expectEqualStrings("FileNotFound", applyUpdateFailureMessage(.swapping, error.FileNotFound));
+    try std.testing.expectEqualStrings("AccessDenied", applyUpdateFailureMessage(.validating, error.AccessDenied));
+}
+
+test "validation failure recovery requires an owned pointer and idle lifecycle gates" {
+    g_io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(g_io, ".", allocator);
+    const resources = if (builtin.os.tag == .macos) "Contents/Resources" else "Resources";
+    try tmp.dir.createDirPath(g_io, resources);
+    try tmp.dir.createDir(g_io, "self-extraction", .default_dir);
+    const version_path = try std.fs.path.join(allocator, &.{ resources, "version.json" });
+    const old_version = "{\"version\":\"1.0.0\",\"identifier\":\"dev.example.application\",\"name\":\"Example\",\"channel\":\"stable\",\"hash\":\"basehash\"}";
+    const new_version = "{\"version\":\"2.0.0\",\"identifier\":\"dev.example.application\",\"name\":\"Example\",\"channel\":\"stable\",\"hash\":\"newhash\"}";
+    const prepared_path = "self-extraction/" ++ APPLY_UPDATE_PREPARED_FILE;
+    for ([_]u32{ 1, 2 }) |schema| {
+        const plan: ApplyUpdatePlan = .{
+            .schema_version = schema,
+            .transaction_id = "0123456789abcdef0123456789abcdef",
+            .identifier = "dev.example.application",
+            .channel = "stable",
+            .platform = expectedApplyUpdatePlatform(),
+            .arch = expectedApplyUpdateArch(),
+            .version = "2.0.0",
+            .hash = "newhash",
+            .channel_root = root,
+            .app_bundle_path = root,
+            .retained_tar_path = if (schema == 1) try std.fs.path.join(allocator, &.{ root, "self-extraction", "newhash.tar" }) else "",
+            .staging_path = if (schema == 2) root else null,
+            .recipe_path = if (schema == 2) try std.fs.path.join(allocator, &.{ root, "self-extraction", "newhash.recipe.json" }) else null,
+            .recipe_sha256 = if (schema == 2) "0000000000000000000000000000000000000000000000000000000000000000" else null,
+            .parent_pid = 1,
+            .result_path = root,
+        };
+        try tmp.dir.writeFile(g_io, .{ .sub_path = version_path, .data = old_version });
+        try std.testing.expectEqual(ApplyUpdateValidationRecovery.unowned, try inspectApplyUpdateValidationRecovery(allocator, plan));
+        try tmp.dir.writeFile(g_io, .{ .sub_path = prepared_path, .data = "{}" });
+        try std.testing.expectEqual(ApplyUpdateValidationRecovery.unowned, try inspectApplyUpdateValidationRecovery(allocator, plan));
+        const json = try std.json.Stringify.valueAlloc(allocator, ApplyUpdatePreparedRecord{
+            .schema_version = schema,
+            .identifier = plan.identifier,
+            .channel = plan.channel,
+            .platform = plan.platform,
+            .arch = plan.arch,
+            .version = plan.version,
+            .hash = plan.hash,
+            .retained_tar_path = plan.retained_tar_path,
+            .staging_path = plan.staging_path,
+            .recipe_path = plan.recipe_path,
+            .recipe_sha256 = plan.recipe_sha256,
+        }, .{});
+        try tmp.dir.writeFile(g_io, .{ .sub_path = prepared_path, .data = json });
+        try std.testing.expectEqual(ApplyUpdateValidationRecovery.recover, try inspectApplyUpdateValidationRecovery(allocator, plan));
+        var phase: ApplyUpdatePhase = .validating;
+        var parent_exited = false;
+        {
+            var cleanup = ApplyUpdateManagerCleanup{ .plan = plan, .plan_path = root, .phase = &phase, .parent_exited = &parent_exited };
+            defer cleanup.finish(allocator, recoverApplyUpdateFailure);
+            const held = try headless_backend.acquireLifecycleLock(g_io, tmp.dir);
+            defer held.close(g_io);
+            try std.testing.expectError(error.InstallationBusy, acquireApplyUpdateValidationLocks(allocator, plan, &cleanup));
+            try std.testing.expect(cleanup.recovery_error == null);
+        }
+        try tmp.dir.writeFile(g_io, .{ .sub_path = version_path, .data = new_version });
+        try tmp.dir.deleteFile(g_io, prepared_path);
+        try std.testing.expectEqual(ApplyUpdateValidationRecovery.already_applied, try inspectApplyUpdateValidationRecovery(allocator, plan));
+    }
+}
+
 test "apply-update failure recovery never duplicates or launches uncertain state" {
     try std.testing.expectEqual(
         ApplyUpdateFailureRecovery.wait_then_relaunch,
@@ -10947,6 +11312,7 @@ test "apply-update recovery starts after transport cleanup and lifecycle lock re
         try std.testing.expectError(error.InstallationBusy, headless_backend.acquireLifecycleLock(g_io, tmp.dir));
         try tmp.dir.writeFile(g_io, .{ .sub_path = plan_name, .data = "failed transaction" });
         cleanup.cleanup_transport = true;
+        cleanup.cleanup_plan = true;
         try publishApplyUpdateResult(allocator, plan, false, phase, "AccessDenied");
         cleanup.recovery_error = error.AccessDenied;
     }

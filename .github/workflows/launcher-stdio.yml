@@ -7,6 +7,10 @@ on:
         description: Exact source commit or ref to validate
         required: true
         type: string
+      windows_updater_lifecycle:
+        description: Exercise Windows update recovery with rebuilt extractors over the verified beta.21 devkit
+        type: boolean
+        default: false
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
@@ -34,7 +38,7 @@ jobs:
             arch: arm64
             target: aarch64-windows-gnu
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.windows_updater_lifecycle && 60 || 20 }}
     defaults:
       run:
         shell: pwsh
@@ -93,3 +97,57 @@ jobs:
           $env:ELECTROBUN_TEST_EXTRACTOR = (Resolve-Path zig-out/bin/extractor.exe).Path
           node --test headless-installer.integration.test.mjs
           if ($LASTEXITCODE -ne 0) { throw "Unattended installer integration failed" }
+
+      - name: Install Hutch for updater lifecycle
+        if: inputs.windows_updater_lifecycle
+        uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+
+      - name: Test updater lifecycle verification tools
+        if: inputs.windows_updater_lifecycle
+        working-directory: .
+        run: |
+          node --test package/scripts/prepare-updater-lifecycle-devkit.test.mjs package/scripts/updater-lifecycle-windows-blocker.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Updater lifecycle tooling tests failed" }
+
+      - name: Prepare verified development updater devkit
+        if: inputs.windows_updater_lifecycle
+        working-directory: .
+        run: |
+          $devkit = Join-Path $env:RUNNER_TEMP 'updater-lifecycle-devkit-${{ matrix.arch }}'
+          node package/scripts/prepare-updater-lifecycle-devkit.mjs --base-version=2.0.9-beta.21 --arch=${{ matrix.arch }} "--output=$devkit"
+          if ($LASTEXITCODE -ne 0) { throw "Development updater devkit preparation failed" }
+          "HUTCH_ELECTROBUN_DEVKIT_ROOT=$devkit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify Windows blocked-update recovery and retry
+        if: inputs.windows_updater_lifecycle
+        working-directory: package
+        timeout-minutes: 40
+        env:
+          ELECTROBUN_UPDATER_E2E_KEEP: '1'
+          ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: '900000'
+        run: |
+          # Scheduled helpers validate the original user TEMP; fixture builds
+          # and retained diagnostics use the runner's separate scratch space.
+          if ([string]::IsNullOrWhiteSpace($env:TEMP)) { throw 'Windows user TEMP is required' }
+          $env:ELECTROBUN_UPDATER_E2E_WINDOWS_TEMP = $env:TEMP
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          $env:TMPDIR = $env:RUNNER_TEMP
+          $env:ELECTROBUN_DIAGNOSTICS_TEMP = $env:RUNNER_TEMP
+          node scripts/test-updater-lifecycle.mjs --backend=bun --focus=update
+          if ($LASTEXITCODE -ne 0) { throw "Windows updater recovery lifecycle failed" }
+
+      - name: Retain updater lifecycle evidence
+        if: always() && inputs.windows_updater_lifecycle
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-updater-lifecycle-${{ matrix.arch }}
+          retention-days: 14
+          include-hidden-files: true
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/updater-lifecycle-devkit-${{ matrix.arch }}/overlay-provenance.json
+            ${{ runner.temp }}/updater-lifecycle-e2e-*/signals/**
+            ${{ runner.temp }}/updater-lifecycle-e2e-diagnostics-*/**
