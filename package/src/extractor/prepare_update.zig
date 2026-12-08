@@ -1,5 +1,6 @@
 //! Prepares archive-free updates while leaving the running app untouched.
-//! Exact archive recipes reconstruct one immutable old tar in RAM. TRDIFF10
+//! Exact archive recipes reconstruct one immutable old tar on disk, falling
+//! back to RAM when snapshot storage is insufficient. TRDIFF10
 //! output and full-download fallback stream directly into a private sibling
 //! stage; only a validated stage and its recipe are published for activation.
 const std = @import("std");
@@ -7,11 +8,16 @@ const builtin = @import("builtin");
 const archive = @import("archive_recipe.zig");
 const patch = @import("stream_patch.zig");
 const http = @import("prepare_update_http.zig");
+const snapshot_space = @import("update_snapshot_space.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const max_archive_bytes = 16 * 1024 * 1024 * 1024;
 const prepared_name = ".electrobun-prepared-update.json";
 const prepare_lock_name = ".electrobun-prepare.lock";
+const snapshot_prefix = ".baseline-";
+const snapshot_suffix = ".partial";
+const snapshot_headroom = 64 * 1024 * 1024;
+const SpaceProbe = *const fn (Io, Io.Dir) error{Canceled}!?snapshot_space.VolumeSpace;
 const test_installation_id = "abcdef0123456789abcdef0123456789";
 
 fn sha256(bytes: []const u8) [64]u8 {
@@ -270,6 +276,51 @@ fn readFile(a: A, io: Io, directory: Io.Dir, name: []const u8, limit: usize) ![]
     var reader = file.reader(io, &buffer);
     return reader.interface.allocRemaining(a, .limited(limit));
 }
+
+fn isSnapshotName(name: []const u8) bool {
+    if (name.len != snapshot_prefix.len + 32 + snapshot_suffix.len or
+        !std.mem.startsWith(u8, name, snapshot_prefix) or !std.mem.endsWith(u8, name, snapshot_suffix)) return false;
+    for (name[snapshot_prefix.len..][0..32]) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    return true;
+}
+
+fn isPatchPartialName(name: []const u8) bool {
+    const prefix = ".patch-";
+    if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, snapshot_suffix) or
+        name.len < prefix.len + 32 + 1 + 1 + snapshot_suffix.len) return false;
+    for (name[prefix.len..][0..32]) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    if (name[prefix.len + 32] != '-') return false;
+    const index = name[prefix.len + 33 .. name.len - snapshot_suffix.len];
+    if (index.len > 2 or (index.len > 1 and index[0] == '0')) return false;
+    for (index) |c| if (!std.ascii.isDigit(c)) return false;
+    return (std.fmt.parseInt(u8, index, 10) catch return false) < 64;
+}
+
+/// The prepare lock proves that no other helper owns a snapshot in this
+/// channel. Reclaim only exact private names, without following links.
+fn pruneInterruptedArtifacts(a: A, io: Io, extraction: Io.Dir) !void {
+    var directory = try extraction.openDir(io, ".", .{ .iterate = true });
+    defer directory.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| a.free(name);
+        names.deinit(a);
+    }
+    var iterator = directory.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (!isSnapshotName(entry.name) and !isPatchPartialName(entry.name)) continue;
+        if ((try directory.statFile(io, entry.name, .{ .follow_symlinks = false })).kind != .file)
+            return error.InvalidInterruptedUpdateArtifact;
+        const name = try a.dupe(u8, entry.name);
+        errdefer a.free(name);
+        try names.append(a, name);
+    }
+    for (names.items) |name| {
+        if ((try directory.statFile(io, name, .{ .follow_symlinks = false })).kind != .file)
+            return error.InvalidInterruptedUpdateArtifact;
+        try directory.deleteFile(io, name);
+    }
+}
 fn readIdentity(a: A, io: Io, root: Io.Dir) !std.json.Parsed(Identity) {
     const bytes = try readFile(a, io, root, if (builtin.os.tag == .macos) "Contents/Resources/version.json" else "Resources/version.json", 1024 * 1024);
     defer a.free(bytes);
@@ -372,6 +423,36 @@ fn artifactUrl(a: A, base: []const u8, file: []const u8, transaction: []const u8
     return result.toOwnedSlice(a);
 }
 
+const Snapshot = struct {
+    allocator: A,
+    io: Io,
+    directory: Io.Dir,
+    name: []const u8,
+    size: u64,
+    storage: union(enum) { disk: patch.FileSource, memory: patch.MemorySource },
+
+    // PatchReader retains this address until deinit; call only after the
+    // returned Snapshot has reached its stable place in the patch loop.
+    fn source(self: *Snapshot) patch.Source {
+        return switch (self.storage) {
+            .disk => |*file| file.source(self.size),
+            .memory => |*memory| memory.source(),
+        };
+    }
+
+    fn deinit(self: *Snapshot) void {
+        switch (self.storage) {
+            .disk => |file| {
+                file.file.close(self.io);
+                self.directory.deleteFile(self.io, self.name) catch |err|
+                    std.debug.print("Could not remove private update snapshot: {s}\n", .{@errorName(err)});
+            },
+            .memory => |memory| self.allocator.free(memory.bytes),
+        }
+        self.* = undefined;
+    }
+};
+
 const Engine = struct {
     allocator: A,
     io: Io,
@@ -382,8 +463,10 @@ const Engine = struct {
     temporary_path: []const u8,
     staging_name: []const u8,
     staging_path: []const u8,
+    snapshot_name: []const u8,
     stage_owned: bool = false,
     download_timeout_ms: u32 = 600_000,
+    space_probe: SpaceProbe = snapshot_space.query,
 
     fn clearStage(self: *Engine) !void {
         if (!self.stage_owned) return;
@@ -413,8 +496,29 @@ const Engine = struct {
         defer old.close(self.io);
         return archive.index(self.allocator, self.io, old);
     }
-    fn snapshot(self: *Engine, record: archive.Recipe, root_path: []const u8) ![]u8 {
-        if (record.archive_size > max_archive_bytes) return error.UpdateArchiveTooLarge;
+    fn snapshot(self: *Engine, record: archive.Recipe, root_path: []const u8, next_size: u64) !Snapshot {
+        if (record.archive_size > max_archive_bytes or next_size > max_archive_bytes) return error.UpdateArchiveTooLarge;
+        if (!try self.preferMemory(record.archive_size, next_size)) {
+            return self.diskSnapshot(record, root_path) catch |err| switch (err) {
+                error.NoSpaceLeft, error.DiskQuota => self.memorySnapshot(record, root_path),
+                else => return err,
+            };
+        }
+        return self.memorySnapshot(record, root_path);
+    }
+    fn preferMemory(self: *Engine, size: u64, next_size: u64) !bool {
+        const available = try self.space_probe(self.io, self.extraction) orelse return false;
+        const destination = try self.space_probe(self.io, self.app_parent);
+        const distinct_volumes = available.volume_id != null and destination != null and
+            destination.?.volume_id != null and available.volume_id.? != destination.?.volume_id.?;
+        // The patch is already downloaded, so the probe includes its actual
+        // occupancy. Unknown volume identities conservatively share a budget.
+        // This is advisory: concurrent writes and filesystem overhead can still
+        // exhaust space, and actual snapshot ENOSPC has its own RAM fallback.
+        const reserve: u64 = if (distinct_volumes) 0 else @max(size, next_size) + snapshot_headroom;
+        return available.available_bytes < size + reserve;
+    }
+    fn memorySnapshot(self: *Engine, record: archive.Recipe, root_path: []const u8) !Snapshot {
         const size = std.math.cast(usize, record.archive_size) orelse return error.UpdateArchiveTooLarge;
         const bytes = try self.allocator.alloc(u8, size);
         errdefer self.allocator.free(bytes);
@@ -423,7 +527,33 @@ const Engine = struct {
         defer root.close(self.io);
         try archive.reconstruct(self.allocator, self.io, record, root, &output);
         if (output.end != size) return error.ArchiveSizeMismatch;
-        return bytes;
+        return .{ .allocator = self.allocator, .io = self.io, .directory = self.extraction, .name = self.snapshot_name, .size = record.archive_size, .storage = .{ .memory = .{ .bytes = bytes } } };
+    }
+    fn diskSnapshot(self: *Engine, record: archive.Recipe, root_path: []const u8) !Snapshot {
+        const file = try self.extraction.createFile(self.io, self.snapshot_name, .{
+            .read = true,
+            .exclusive = true,
+            .permissions = permissions(0o600),
+        });
+        self.writeDiskSnapshot(file, record, root_path) catch |err| {
+            // Windows requires closing before unlink. Remove all partial data
+            // before a space error can retry the exact reconstruction in RAM.
+            file.close(self.io);
+            try self.extraction.deleteFile(self.io, self.snapshot_name);
+            return err;
+        };
+        return .{ .allocator = self.allocator, .io = self.io, .directory = self.extraction, .name = self.snapshot_name, .size = record.archive_size, .storage = .{ .disk = .{ .io = self.io, .file = file } } };
+    }
+    fn writeDiskSnapshot(self: *Engine, file: Io.File, record: archive.Recipe, root_path: []const u8) !void {
+        var root = try Io.Dir.openDirAbsolute(self.io, root_path, .{ .follow_symlinks = false });
+        defer root.close(self.io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var output = file.writerStreaming(self.io, &buffer);
+        archive.reconstruct(self.allocator, self.io, record, root, &output.interface) catch |err|
+            return if (err == error.WriteFailed) output.err orelse err else err;
+        output.interface.flush() catch |err| return output.err orelse err;
+        try file.sync(self.io);
+        if ((try file.stat(self.io)).size != record.archive_size) return error.ArchiveSizeMismatch;
     }
     fn migrateBaseline(self: *Engine, record: archive.Recipe) !void {
         const name = try self.recipeName(self.request.base_hash);
@@ -583,12 +713,6 @@ const Engine = struct {
             try self.io.checkCancel();
             if (visited.contains(hash)) return error.UpdatePatchCycle;
             try visited.put(a, hash, {});
-            const old_tar = try self.snapshot(current.value, source_path);
-            defer self.allocator.free(old_tar);
-            if (index == 0) try self.migrateBaseline(current.value);
-            // Once reconstructed, no subsequent patch read depends on this
-            // intermediate stage. Delete it before writing the next stage.
-            try self.clearStage();
             const patch_name = try std.fmt.allocPrint(a, ".patch-{s}-{d}.partial", .{ self.request.transaction_id, index });
             const patch_file = try self.extraction.createFile(self.io, patch_name, .{ .read = true, .exclusive = true, .permissions = permissions(0o600) });
             defer self.extraction.deleteFile(self.io, patch_name) catch {};
@@ -596,9 +720,18 @@ const Engine = struct {
             const remote_name = try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}.patch", .{ self.request.channel, self.request.platform, self.request.arch, hash });
             const url = try artifactUrl(a, self.request.downloadBaseUrl(), remote_name, self.request.transaction_id);
             try http.download(self.allocator, self.io, url, patch_file, .{ .installation_id = self.request.installation_id, .timeout_ms = self.download_timeout_ms });
-            var memory: patch.MemorySource = .{ .bytes = old_tar };
+            // Network stalls never retain a full baseline in memory. Space
+            // selection also accounts for this downloaded patch's actual size.
+            const next_size = try patch.outputSize(self.io, patch_file);
+            if (next_size > max_archive_bytes) return error.UpdateArchiveTooLarge;
+            var old_tar = try self.snapshot(current.value, source_path, next_size);
+            defer old_tar.deinit();
+            if (index == 0) try self.migrateBaseline(current.value);
+            // The immutable snapshot now owns all source bytes, including for
+            // intermediate hops whose extracted stage is about to be removed.
+            try self.clearStage();
             var reader: patch.PatchReader = undefined;
-            try reader.init(self.allocator, self.io, patch_file, memory.source());
+            try reader.init(self.allocator, self.io, patch_file, old_tar.source());
             defer reader.deinit();
             if (reader.expectedSize() > max_archive_bytes) return error.UpdateArchiveTooLarge;
             var stage = try self.createStage();
@@ -661,6 +794,10 @@ pub fn run(allocator: A, io: Io, environ_map: *const std.process.Environ.Map, re
 // A private parameter keeps short regression deadlines out of the on-disk
 // request protocol and the application environment.
 fn runWithDownloadTimeout(allocator: A, io: Io, environ_map: *const std.process.Environ.Map, request_path: []const u8, timeout_ms: u32) !void {
+    return runConfigured(allocator, io, environ_map, request_path, timeout_ms, snapshot_space.query);
+}
+
+fn runConfigured(allocator: A, io: Io, environ_map: *const std.process.Environ.Map, request_path: []const u8, timeout_ms: u32, space_probe: SpaceProbe) !void {
     try requireCanonical(allocator, request_path);
     var request_parent = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(request_path) orelse return error.InvalidUpdatePath, .{ .follow_symlinks = false });
     defer request_parent.close(io);
@@ -680,6 +817,7 @@ fn runWithDownloadTimeout(allocator: A, io: Io, environ_map: *const std.process.
     root.createDir(io, "self-extraction", permissions(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
     var extraction = try root.openDir(io, "self-extraction", .{ .follow_symlinks = false });
     defer extraction.close(io);
+    try pruneInterruptedArtifacts(allocator, io, extraction);
     const app_parent_path = std.fs.path.dirname(request.app_bundle_path) orelse return error.InvalidUpdatePath;
     var parent = try Io.Dir.openDirAbsolute(io, app_parent_path, .{ .follow_symlinks = false });
     defer parent.close(io);
@@ -698,7 +836,9 @@ fn runWithDownloadTimeout(allocator: A, io: Io, environ_map: *const std.process.
         .temporary_path = try std.fs.path.join(a, &.{ app_parent_path, temporary_name }),
         .staging_name = staging_name,
         .staging_path = try std.fs.path.join(a, &.{ app_parent_path, staging_name }),
+        .snapshot_name = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ snapshot_prefix, request.transaction_id, snapshot_suffix }),
         .download_timeout_ms = timeout_ms,
+        .space_probe = space_probe,
     };
     defer engine.clearStage() catch {};
     try engine.pruneSupersededStage();
@@ -834,6 +974,32 @@ fn testLiteralPatch(a: A, target_tar: []const u8) ![]u8 {
     std.mem.writeInt(u64, header[8..16], control_frame.len, .little);
     std.mem.writeInt(u64, header[16..24], diff_frame.len, .little);
     std.mem.writeInt(u64, header[24..32], target_tar.len, .little);
+    return std.mem.concat(a, u8, &.{ &header, control_frame, diff_frame, extra_frame });
+}
+
+/// Both records read real old bytes; the first seeks backwards before the
+/// second. A literal-only patch would never exercise a disk snapshot reader.
+fn testDiffPatch(a: A, old: []const u8, target: []const u8) ![]u8 {
+    const split = @min(@as(usize, 512), target.len);
+    var control: [48]u8 = @splat(0);
+    std.mem.writeInt(u64, control[0..8], split, .little);
+    std.mem.writeInt(u64, control[16..24], split, .little);
+    control[23] |= 0x80;
+    std.mem.writeInt(u64, control[24..32], target.len - split, .little);
+    const differences = try a.alloc(u8, target.len);
+    defer a.free(differences);
+    for (target, 0..) |byte, index| {
+        const old_index = if (index < split) index else index - split;
+        differences[index] = byte -% (if (old_index < old.len) old[old_index] else @as(u8, 0));
+    }
+    const control_frame = try testZstd(a, &control);
+    const diff_frame = try testZstd(a, differences);
+    const extra_frame = try testZstd(a, "");
+    var header: [32]u8 = @splat(0);
+    @memcpy(header[0..8], "TRDIFF10");
+    std.mem.writeInt(u64, header[8..16], control_frame.len, .little);
+    std.mem.writeInt(u64, header[16..24], diff_frame.len, .little);
+    std.mem.writeInt(u64, header[24..32], target.len, .little);
     return std.mem.concat(a, u8, &.{ &header, control_frame, diff_frame, extra_frame });
 }
 
@@ -1007,6 +1173,22 @@ const TestFixture = struct {
         const json = try std.json.Stringify.valueAlloc(a, self.request, .{});
         try Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = self.request_path, .data = json });
     }
+    fn addPayload(self: *TestFixture, size: usize) !void {
+        const a = self.arena.allocator();
+        const bytes = try a.alloc(u8, size);
+        @memset(bytes, 0x79);
+        var entry: Io.Writer.Allocating = .init(a);
+        defer entry.deinit();
+        try testTarEntry(&entry.writer, try std.fmt.allocPrint(a, "{s}/payload", .{self.root_name}), '0', bytes);
+        const trailer: [1024]u8 = @splat(0);
+        self.old_tar = try std.mem.concat(a, u8, &.{ self.old_tar[0 .. self.old_tar.len - 1024], entry.written(), &trailer });
+        self.new_tar = try std.mem.concat(a, u8, &.{ self.new_tar[0 .. self.new_tar.len - 1024], entry.written(), &trailer });
+        try Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ self.request.app_bundle_path, "payload" }), .data = bytes });
+        try Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ self.extraction_path, "base123.tar" }), .data = self.old_tar });
+        self.request.tar_size = self.new_tar.len;
+        self.request.tar_sha256 = try a.dupe(u8, &sha256(self.new_tar));
+        try self.writeRequest();
+    }
     fn expectPrepared(self: *TestFixture) !void {
         const a = self.arena.allocator();
         const io = std.testing.io;
@@ -1036,7 +1218,7 @@ const TestFixture = struct {
         try std.testing.expectError(error.FileNotFound, extraction.access(io, try std.fmt.allocPrint(a, "{s}.tar", .{self.request.hash}), .{}));
     }
 
-    fn expectNoIntermediateArtifacts(self: *TestFixture) !void {
+    fn expectNoIntermediateArtifacts(self: *TestFixture, baseline: enum { recipe, legacy_tar }) !void {
         const a = self.arena.allocator();
         const io = std.testing.io;
         const app_name = std.fs.path.basename(self.request.app_bundle_path);
@@ -1053,18 +1235,19 @@ const TestFixture = struct {
         }
         var extraction = try Io.Dir.openDirAbsolute(io, self.extraction_path, .{ .iterate = true });
         defer extraction.close(io);
-        const baseline_recipe = try std.fmt.allocPrint(a, "{s}.recipe.json", .{self.request.base_hash});
+        const baseline_name = try std.fmt.allocPrint(a, "{s}{s}", .{ self.request.base_hash, if (baseline == .recipe) ".recipe.json" else ".tar" });
         const final_recipe = try std.fmt.allocPrint(a, "{s}.recipe.json", .{self.request.hash});
         var artifacts = extraction.iterate();
         var count: usize = 0;
         while (try artifacts.next(io)) |entry| {
             try std.testing.expectEqual(.file, entry.kind);
             try std.testing.expect(std.mem.eql(u8, entry.name, prepared_name) or
-                std.mem.eql(u8, entry.name, baseline_recipe) or
+                std.mem.eql(u8, entry.name, baseline_name) or
                 std.mem.eql(u8, entry.name, final_recipe));
             count += 1;
         }
         try std.testing.expectEqual(@as(usize, 3), count);
+        if (baseline == .legacy_tar) try std.testing.expectEqualSlices(u8, self.old_tar, try readFile(a, io, extraction, baseline_name, self.old_tar.len));
     }
 };
 
@@ -1167,7 +1350,7 @@ test "native preparation closes a stalled patch transfer then verifies the full 
     try std.testing.expect(elapsed < 20_000);
     try serving.await(io);
     try fixture.expectPrepared();
-    try fixture.expectNoIntermediateArtifacts();
+    try fixture.expectNoIntermediateArtifacts(.legacy_tar);
 }
 
 test "managed preparation uses one flat patch and full-download folder while retaining installed authority" {
@@ -1389,7 +1572,7 @@ test "native preparation identifies version metadata split across USTAR name and
         try run(a, io, &fixture.environment, fixture.request_path);
         try serving.await(io);
         try fixture.expectPrepared();
-        try fixture.expectNoIntermediateArtifacts();
+        try fixture.expectNoIntermediateArtifacts(if (full_fallback) .legacy_tar else .recipe);
     }
 }
 
@@ -1424,7 +1607,7 @@ test "native preparation follows four patch hops and publishes only the exact fi
     try run(a, io, &fixture.environment, fixture.request_path);
     try serving.await(io);
     try fixture.expectPrepared();
-    try fixture.expectNoIntermediateArtifacts();
+    try fixture.expectNoIntermediateArtifacts(.recipe);
 }
 
 test "native preparation falls back to the final full archive when a second or later patch is missing" {
@@ -1470,7 +1653,7 @@ test "native preparation falls back to the final full archive when a second or l
         try run(a, io, &fixture.environment, fixture.request_path);
         try serving.await(io);
         try fixture.expectPrepared();
-        try fixture.expectNoIntermediateArtifacts();
+        try fixture.expectNoIntermediateArtifacts(.recipe);
     }
 }
 
@@ -1514,7 +1697,7 @@ test "native preparation bounds self and two-hash patch cycles before full fallb
         try run(a, io, &fixture.environment, fixture.request_path);
         try serving.await(io);
         try fixture.expectPrepared();
-        try fixture.expectNoIntermediateArtifacts();
+        try fixture.expectNoIntermediateArtifacts(.recipe);
     }
 }
 
@@ -1806,7 +1989,10 @@ test "modified installed files force full download without deleting an unverifie
     const arena = fixture.arena.allocator();
     const launcher_path = try std.fs.path.join(arena, &.{ fixture.request.app_bundle_path, if (builtin.os.tag == .macos) "Contents/MacOS/launcher" else if (builtin.os.tag == .windows) "bin/launcher.exe" else "bin/launcher" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = launcher_path, .data = "modified launcher" });
-    server.responses = &.{.{ .path = try std.fmt.allocPrint(arena, "/{s}", .{fixture.request.artifact_file}), .body = try testZstd(arena, fixture.new_tar) }};
+    server.responses = &.{
+        .{ .path = try std.fmt.allocPrint(arena, "/stable-{s}-{s}-base123.patch", .{ nativePlatform(), nativeArch() }), .body = try testLiteralPatch(arena, fixture.new_tar) },
+        .{ .path = try std.fmt.allocPrint(arena, "/{s}", .{fixture.request.artifact_file}), .body = try testZstd(arena, fixture.new_tar) },
+    };
     var serving = try io.concurrent(TestServer.serve, .{&server});
     defer serving.cancel(io) catch {};
     try run(a, io, &fixture.environment, fixture.request_path);
@@ -1814,7 +2000,7 @@ test "modified installed files force full download without deleting an unverifie
     try fixture.expectPrepared();
     var extraction = try Io.Dir.openDirAbsolute(io, fixture.extraction_path, .{});
     defer extraction.close(io);
-    try extraction.access(io, "base123.tar", .{});
+    try fixture.expectNoIntermediateArtifacts(.legacy_tar);
     const installed = try Io.Dir.cwd().readFileAlloc(io, launcher_path, arena, .limited(1024));
     try std.testing.expectEqualStrings("modified launcher", installed);
 }
@@ -1949,4 +2135,244 @@ test "native preparation cleans its partial stage after ENOSPC and preserves uno
     try run(a, io, &fixture.environment, fixture.request_path);
     try retry_serving.await(io);
     try fixture.expectPrepared();
+}
+
+// Fault only the new private snapshot's actual filesystem calls. Every other
+// operation, including HTTP, installed-file verification and cleanup, is real.
+const TestSnapshotIo = struct {
+    const Fault = enum { none, create, partial_write, flush, sync, quota, denied, input_output, canceled };
+    var fault: Fault = .none;
+    var creates: usize = 0;
+    var written: usize = 0;
+    var reads: usize = 0;
+    var faults: usize = 0;
+
+    fn reset(value: Fault) void {
+        fault = value;
+        creates = 0;
+        written = 0;
+        reads = 0;
+        faults = 0;
+    }
+    fn isSnapshot(file: Io.File) bool {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const size = file.realPath(std.testing.io, &buffer) catch return false;
+        return isSnapshotName(std.fs.path.basename(buffer[0..size]));
+    }
+    fn create(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.CreateFileOptions) Io.File.OpenError!Io.File {
+        if (isSnapshotName(path)) {
+            creates += 1;
+            if (fault == .create) {
+                faults += 1;
+                return error.NoSpaceLeft;
+            }
+        }
+        return std.testing.io.vtable.dirCreateFile(userdata, dir, path, options);
+    }
+    fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const original: Io = .{ .userdata = userdata, .vtable = std.testing.io.vtable };
+        if (operation == .file_write_streaming and isSnapshot(operation.file_write_streaming.file)) {
+            if (fault == .flush or (fault == .partial_write and written > 0) or fault == .quota or
+                fault == .denied or fault == .input_output or fault == .canceled)
+            {
+                faults += 1;
+                if (fault == .canceled) return error.Canceled;
+                return .{ .file_write_streaming = switch (fault) {
+                    .quota => error.DiskQuota,
+                    .denied => error.AccessDenied,
+                    .input_output => error.InputOutput,
+                    else => error.NoSpaceLeft,
+                } };
+            }
+            const result = try original.operate(operation);
+            if (result.file_write_streaming) |count| {
+                written += count;
+            } else |_| {}
+            return result;
+        }
+        return original.operate(operation);
+    }
+    fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        if (fault == .sync and isSnapshot(file)) {
+            faults += 1;
+            return error.NoSpaceLeft;
+        }
+        return std.testing.io.vtable.fileSync(userdata, file);
+    }
+    fn read(userdata: ?*anyopaque, file: Io.File, buffers: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+        if (isSnapshot(file)) reads += 1;
+        return std.testing.io.vtable.fileReadPositional(userdata, file, buffers, offset);
+    }
+    fn vtable() Io.VTable {
+        var result = std.testing.io.vtable.*;
+        result.dirCreateFile = create;
+        result.operate = operate;
+        result.fileSync = sync;
+        result.fileReadPositional = read;
+        return result;
+    }
+    fn plenty(_: Io, _: Io.Dir) error{Canceled}!?snapshot_space.VolumeSpace {
+        return .{ .available_bytes = 64 * 1024 * 1024 * 1024, .volume_id = 1 };
+    }
+};
+
+test "disk baseline preparation reads real backward-seek deltas within a smaller memory budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try TestServer.init();
+    defer server.deinit();
+    const base = try server.baseUrl(a);
+    defer a.free(base);
+    var fixture = try TestFixture.init(base);
+    defer fixture.deinit();
+    try fixture.addPayload(4 * 1024 * 1024);
+    const arena = fixture.arena.allocator();
+    server.responses = &.{.{ .path = try std.fmt.allocPrint(arena, "/stable-{s}-{s}-base123.patch", .{ nativePlatform(), nativeArch() }), .body = try testDiffPatch(arena, fixture.old_tar, fixture.new_tar) }};
+    var serving = try io.concurrent(TestServer.serveAndClose, .{&server});
+    defer serving.cancel(io) catch {};
+    TestSnapshotIo.reset(.none);
+    var vtable = TestSnapshotIo.vtable();
+    const tracked: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+    const budget = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(budget);
+    var fixed: std.heap.FixedBufferAllocator = .init(budget);
+    try runConfigured(fixed.allocator(), tracked, &fixture.environment, fixture.request_path, 600_000, TestSnapshotIo.plenty);
+    try serving.await(io);
+    try std.testing.expectEqual(@as(usize, 1), TestSnapshotIo.creates);
+    try std.testing.expectEqual(fixture.old_tar.len, TestSnapshotIo.written);
+    try std.testing.expect(TestSnapshotIo.reads > 1);
+    try fixture.expectPrepared();
+    try fixture.expectNoIntermediateArtifacts(.recipe);
+}
+
+test "snapshot create partial-write flush sync and quota exhaustion retry verified delta in RAM" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]TestSnapshotIo.Fault{ .create, .partial_write, .flush, .sync, .quota }) |fault| {
+        var server = try TestServer.init();
+        defer server.deinit();
+        const base = try server.baseUrl(a);
+        defer a.free(base);
+        var fixture = try TestFixture.init(base);
+        defer fixture.deinit();
+        if (fault == .partial_write) try fixture.addPayload(256 * 1024);
+        const arena = fixture.arena.allocator();
+        server.responses = &.{.{ .path = try std.fmt.allocPrint(arena, "/stable-{s}-{s}-base123.patch", .{ nativePlatform(), nativeArch() }), .body = try testDiffPatch(arena, fixture.old_tar, fixture.new_tar) }};
+        var serving = try io.concurrent(TestServer.serveAndClose, .{&server});
+        defer serving.cancel(io) catch {};
+        TestSnapshotIo.reset(fault);
+        var vtable = TestSnapshotIo.vtable();
+        const fault_io: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+        try runConfigured(a, fault_io, &fixture.environment, fixture.request_path, 600_000, TestSnapshotIo.plenty);
+        try serving.await(io);
+        try std.testing.expectEqual(@as(usize, 1), TestSnapshotIo.faults);
+        try std.testing.expectEqual(@as(usize, 0), TestSnapshotIo.reads);
+        if (fault == .partial_write) try std.testing.expect(TestSnapshotIo.written > 0 and TestSnapshotIo.written < fixture.old_tar.len);
+        if (fault == .sync) try std.testing.expectEqual(fixture.old_tar.len, TestSnapshotIo.written);
+        try fixture.expectPrepared();
+        try fixture.expectNoIntermediateArtifacts(.recipe);
+    }
+}
+
+fn testSnapshotEngine(fixture: *TestFixture, io: Io, extraction: Io.Dir, parent: Io.Dir) Engine {
+    return .{ .allocator = std.testing.allocator, .io = io, .request = fixture.request, .extraction = extraction, .app_parent = parent, .temporary_name = "unused", .temporary_path = "unused", .staging_name = "unused", .staging_path = "unused", .snapshot_name = ".baseline-0123456789abcdef0123456789abcdef.partial", .space_probe = TestSnapshotIo.plenty };
+}
+
+test "snapshot fallback preserves non-space errors cancellation and baseline hash verification" {
+    const io = std.testing.io;
+    for ([_]TestSnapshotIo.Fault{ .denied, .input_output, .canceled, .create }) |fault| {
+        var fixture = try TestFixture.init("https://example.test/releases");
+        defer fixture.deinit();
+        var extraction = try Io.Dir.openDirAbsolute(io, fixture.extraction_path, .{});
+        defer extraction.close(io);
+        var parent = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(fixture.request.app_bundle_path).?, .{});
+        defer parent.close(io);
+        TestSnapshotIo.reset(fault);
+        var vtable = TestSnapshotIo.vtable();
+        const fault_io: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+        var engine = testSnapshotEngine(&fixture, fault_io, extraction, parent);
+        var recipe = try engine.baseline();
+        defer recipe.deinit();
+        if (fault == .create) {
+            // ENOSPC must not make RAM reconstruction trust modified source bytes.
+            const launcher = try std.fs.path.join(fixture.arena.allocator(), &.{ fixture.request.app_bundle_path, if (builtin.os.tag == .macos) "Contents/MacOS/launcher" else if (builtin.os.tag == .windows) "bin/launcher.exe" else "bin/launcher" });
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = launcher, .data = "Launcher fixture bytes" });
+        }
+        const expected = switch (fault) {
+            .denied => error.AccessDenied,
+            .input_output => error.InputOutput,
+            .canceled => error.Canceled,
+            else => error.FileHashMismatch,
+        };
+        try std.testing.expectError(expected, engine.snapshot(recipe.value, fixture.request.app_bundle_path, engine.request.tar_size.?));
+        try std.testing.expectError(error.FileNotFound, extraction.access(io, engine.snapshot_name, .{}));
+        try std.testing.expectEqualSlices(u8, fixture.old_tar, try readFile(fixture.arena.allocator(), io, extraction, "base123.tar", fixture.old_tar.len));
+        try std.testing.expectError(error.FileNotFound, extraction.access(io, "base123.recipe.json", .{}));
+    }
+}
+
+test "snapshot capacity reserves target stage only on shared or unknown volumes" {
+    const io = std.testing.io;
+    const Scenario = enum { low_shared, low_distinct, unknown_space, unknown_volume, low_target };
+    const Probe = struct {
+        var scenario: Scenario = .low_shared;
+        var calls: usize = 0;
+        var base_size: u64 = 0;
+        fn query(_: Io, _: Io.Dir) error{Canceled}!?snapshot_space.VolumeSpace {
+            calls += 1;
+            if (scenario == .unknown_space) return null;
+            return .{ .available_bytes = if (scenario == .low_target) base_size * 2 + snapshot_headroom else base_size + 1, .volume_id = if (scenario == .unknown_volume) null else if (scenario == .low_distinct and calls % 2 == 0) 2 else 1 };
+        }
+    };
+    for ([_]Scenario{ .low_shared, .low_distinct, .unknown_space, .unknown_volume, .low_target }) |scenario| {
+        var fixture = try TestFixture.init("https://example.test/releases");
+        defer fixture.deinit();
+        var extraction = try Io.Dir.openDirAbsolute(io, fixture.extraction_path, .{});
+        defer extraction.close(io);
+        var parent = try Io.Dir.openDirAbsolute(io, std.fs.path.dirname(fixture.request.app_bundle_path).?, .{});
+        defer parent.close(io);
+        var engine = testSnapshotEngine(&fixture, io, extraction, parent);
+        engine.space_probe = Probe.query;
+        var recipe = try engine.baseline();
+        defer recipe.deinit();
+        Probe.scenario = scenario;
+        Probe.calls = 0;
+        Probe.base_size = recipe.value.archive_size;
+        if (scenario == .low_target) engine.request.tar_size = recipe.value.archive_size * 4;
+        var snapshot = try engine.snapshot(recipe.value, fixture.request.app_bundle_path, engine.request.tar_size.?);
+        defer snapshot.deinit();
+        try std.testing.expectEqual(scenario == .low_distinct or scenario == .unknown_space, snapshot.storage == .disk);
+        var buffer: [512]u8 = undefined;
+        const source = snapshot.source();
+        try source.read_at(source.context, 0, &buffer);
+        try std.testing.expectEqualSlices(u8, fixture.old_tar[0..512], &buffer);
+    }
+}
+
+test "interrupted snapshot and patch cleanup owns only exact regular-file names" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const owned = [_][]const u8{ ".baseline-0123456789abcdef0123456789abcdef.partial", ".patch-0123456789abcdef0123456789abcdef-0.partial", ".patch-ffffffffffffffffffffffffffffffff-63.partial" };
+    const unowned = [_][]const u8{ ".baseline-user.partial", ".patch-0123456789abcdef0123456789abcdef-64.partial", ".patch-0123456789abcdef0123456789abcdef-01.partial", ".patch-0123456789abcdef0123456789abcdef-.partial", prepare_lock_name };
+    for (owned) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "interrupted" });
+    for (unowned) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "keep" });
+    try pruneInterruptedArtifacts(a, io, tmp.dir);
+    for (owned) |name| try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, name, .{}));
+    for (unowned) |name| {
+        const bytes = try tmp.dir.readFileAlloc(io, name, a, .limited(16));
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings("keep", bytes);
+    }
+    try tmp.dir.createDir(io, owned[0], .default_dir);
+    try std.testing.expectError(error.InvalidInterruptedUpdateArtifact, pruneInterruptedArtifacts(a, io, tmp.dir));
+    try tmp.dir.deleteDir(io, owned[0]);
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.symLink(io, unowned[0], owned[0], .{});
+        try std.testing.expectError(error.InvalidInterruptedUpdateArtifact, pruneInterruptedArtifacts(a, io, tmp.dir));
+        const bytes = try tmp.dir.readFileAlloc(io, unowned[0], a, .limited(16));
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings("keep", bytes);
+    }
 }

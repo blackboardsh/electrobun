@@ -129,9 +129,10 @@ clients from discovering new releases.
 
 The metadata names the exact `.tar.zst` artifact. When Hutch can reach the
 previous release it also creates a patch named after that release's bundle
-hash. The updater reconstructs the current release's tar in RAM from the
+hash. After downloading a patch, the updater reconstructs the current release's tar from the
 installed files and a small archive recipe, preserving its original headers,
-entry order, and padding byte for byte. It applies
+entry order, and padding byte for byte. It prefers a temporary disk file and
+falls back to RAM when disk space is insufficient. It applies
 `<channel>-<os>-<arch>-<current-hash>.patch` and streams the result into a staged
 application. It reads the next hash from that stage and follows the chain until
 it reaches the manifest's target hash.

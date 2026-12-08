@@ -75,7 +75,7 @@ startup or passed an application-specific health check.
 It does nothing until a prepared download is ready.
 
 Starting with Electrobun 2.0.6, `downloadUpdate()` uses a native helper to
-reconstruct the exact current tar in RAM from installed file contents and an
+reconstruct the exact current tar from installed file contents and an
 archive recipe. Original tar headers, ordering, and padding come from the
 recipe, so filesystem timestamps and tar tool differences do not change the
 patch input. File and archive digests must
@@ -87,6 +87,13 @@ output directly into a staged app. It follows intermediate hashes until it
 reaches the target release. A missing recipe, changed source file, unavailable
 patch, or failed patch attempt falls back to streaming the full archive into
 staging. The installed app remains untouched during preparation.
+
+On Windows, each download runs in an owned worker process with a ten-minute
+deadline. The helper can stop a stuck networking task by terminating that
+worker, then attempt the normal full-download fallback. Core also supervises
+the complete preparation with a 25-minute limit, including diagnostic cleanup.
+A preparation timeout leaves the installed app intact and reports an error so
+the application can offer a retry.
 
 <Aside type="note">
 The `dev` channel and `release.updateAuthority: "external"` or `"none"` disable
@@ -101,19 +108,26 @@ The updater retains `<hash>.recipe.json` under the installed channel's
 an older installation, it removes the cached tar only after publishing a recipe
 and verifying that the installed app reproduces the original archive.
 
-Delta preparation holds one reconstructed source tar in RAM, plus recipe
-metadata and decoder buffers. This allocation is based on the uncompressed tar
-size, not the smaller patch download. It writes the downloaded patch and one
-replacement app to disk; it does not accumulate the new tar in a second RAM
-buffer.
-Between patch-chain hops, the intermediate app is reconstructed into RAM and
-removed before the next stage is extracted. If allocating the source buffer
-fails, the helper attempts full-download fallback, which needs decoder buffers
-but no complete source-tar buffer.
+Delta preparation downloads the patch first, then reconstructs its source tar
+into a private temporary file. It checks available space and reserves room for
+the replacement app when both use the same volume. If space is insufficient,
+or writing the temporary source runs out of space, it removes that partial file
+and reconstructs the same verified archive in RAM instead. Other I/O and
+integrity errors retain the normal full-download fallback behavior.
+
+The disk path needs only recipe metadata, patch and decoder buffers in memory.
+The RAM fallback additionally allocates the complete uncompressed source tar,
+which can be much larger than the downloaded patch. Each patch-chain hop keeps
+one source snapshot and removes the previous intermediate app before extracting
+the next stage. Temporary source files are removed after use; they are not a
+permanent archive cache. If the RAM allocation fails, full-download fallback
+does not need a complete source-tar buffer.
 
 Full downloads stream through decompression into the staged app, without keeping
 a complete compressed or uncompressed archive on disk. Both paths still need
 space for the replacement app, while the old app remains available for rollback.
+Free-space checks are advisory: other processes can consume disk space during
+preparation, and using RAM does not remove the replacement app's disk requirement.
 Preparation can fail if the disk remains full; do not treat a
 completed download as an applied update. Observe `updateReady`, status events,
 and `error`, and confirm the new version after relaunch.

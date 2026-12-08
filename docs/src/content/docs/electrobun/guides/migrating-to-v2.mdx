@@ -111,9 +111,10 @@ checksum sidecars, and patches. The original 2.0.6 toolchain, paired with Hutch
 adopting the single-manifest fix, follow the [cleanup steps above](#returning-to-a-single-update-manifest)
 so those old v2 files do not hide subsequent updates.
 
-Apps built with 2.0.6 reconstruct the original release tar in memory from the
-installed files and an archive recipe, then stream patch output into a staged
-replacement. The application-side `Updater` API stays the same. An older
+The updater introduced in 2.0.6 reconstructs the original release tar from the
+installed files and an archive recipe, then streams patch output into a staged
+replacement. Current builds prefer a temporary source file, with RAM fallback
+when disk space is insufficient. The application-side `Updater` API stays the same. An older
 installed app still uses its older updater to receive this release; test a
 subsequent update from the new installation to exercise the new path. See
 [Updates](/electrobun/guides/updates/) for the hosting contract and

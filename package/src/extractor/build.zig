@@ -225,6 +225,15 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     }) });
     headless_tests.root_module.addImport("updater_protocol", updater_protocol);
+    if (target.result.os.tag != .windows) {
+        for ([_]*std.Build.Module{ exe.root_module, headless.root_module, unit_tests.root_module, headless_tests.root_module }) |module| {
+            module.addCSourceFile(.{ .file = b.path("update_snapshot_space.c"), .flags = &.{} });
+        }
+    }
+    if (target.result.os.tag == .macos) {
+        headless_tests.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ macos_sdk.?, "usr", "lib" }) });
+        headless_tests.root_module.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ macos_sdk.?, "usr", "include" }) });
+    }
     if (target.result.os.tag == .windows) {
         headless_tests.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
         const http_worker = b.addExecutable(.{ .name = "update-http-test-worker", .root_module = b.createModule(.{

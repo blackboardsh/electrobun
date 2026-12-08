@@ -42,9 +42,16 @@ pub const Source = struct {
     read_at: *const fn (context: *anyopaque, offset: u64, destination: []u8) anyerror!void,
 };
 
-const FileSource = struct {
+/// Keep this value and its immutable file alive until the consuming reader is
+/// deinitialized. The size must come from the verified baseline recipe: using
+/// a truncated file's current length would allow BSDiff's out-of-range zeros.
+pub const FileSource = struct {
     io: Io,
     file: Io.File,
+
+    pub fn source(self: *FileSource, expected_size: u64) Source {
+        return .{ .context = self, .size = expected_size, .read_at = readAt };
+    }
 
     fn readAt(context: *anyopaque, offset: u64, destination: []u8) !void {
         const self: *FileSource = @ptrCast(@alignCast(context));
@@ -85,11 +92,7 @@ pub fn outputSize(io: Io, patch_file: Io.File) !u64 {
 
 pub fn apply(allocator: Allocator, io: Io, patch_file: Io.File, old_file: Io.File, old_size: u64, output: *Io.Writer) !u64 {
     var context: FileSource = .{ .io = io, .file = old_file };
-    return applySource(allocator, io, patch_file, .{
-        .context = &context,
-        .size = old_size,
-        .read_at = FileSource.readAt,
-    }, output);
+    return applySource(allocator, io, patch_file, context.source(old_size), output);
 }
 
 pub const MemorySource = struct {
@@ -575,6 +578,60 @@ test "stream patch pull reader preserves unread bytes across segment boundaries"
     try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
     try std.testing.expect(reader.finished);
     try std.testing.expect(reader.err == null);
+}
+
+test "stream patch file source pulls backward diff reads across segment boundaries and validates EOF" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try testPatch(allocator, &.{ .{ 3, 2, -3 }, .{ 3, 0, 0 } }, &.{ 1, 0, 255, 0, 0, 0 }, "!?", 8, true);
+    defer allocator.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "patch", .data = bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "baseline", .data = "abc" });
+    const patch_file = try tmp.dir.openFile(io, "patch", .{});
+    defer patch_file.close(io);
+    const baseline_file = try tmp.dir.openFile(io, "baseline", .{});
+    defer baseline_file.close(io);
+    var source: FileSource = .{ .io = io, .file = baseline_file };
+    var reader: PatchReader = undefined;
+    try reader.init(allocator, io, patch_file, source.source(3));
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(u64, 8), reader.expectedSize());
+    try std.testing.expectEqual(@as(u8, 'b'), try reader.interface.takeByte());
+    // The final 'a' requires a positional read back to the beginning of the
+    // real baseline file while unread diff/literal output is still buffered.
+    try std.testing.expectEqualStrings("bb!?a", try reader.interface.take(5));
+    try std.testing.expectEqualStrings("bc", try reader.interface.take(2));
+    try std.testing.expect(!reader.finished);
+    try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+    try std.testing.expect(reader.finished);
+    try std.testing.expect(reader.err == null);
+}
+
+test "stream patch file source rejects a truncated baseline instead of zero padding its missing bytes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try testPatch(allocator, &.{.{ 4, 0, 0 }}, &.{ 0, 0, 0, 0 }, "", 4, true);
+    defer allocator.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "patch", .data = bytes });
+    // The recipe describes four bytes; the retained file has lost its last
+    // byte. Advertising its observed length would incorrectly accept abc\x00.
+    try tmp.dir.writeFile(io, .{ .sub_path = "baseline", .data = "abc" });
+    const patch_file = try tmp.dir.openFile(io, "patch", .{});
+    defer patch_file.close(io);
+    const baseline_file = try tmp.dir.openFile(io, "baseline", .{});
+    defer baseline_file.close(io);
+    var source: FileSource = .{ .io = io, .file = baseline_file };
+    var reader: PatchReader = undefined;
+    try reader.init(allocator, io, patch_file, source.source(4));
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(u64, 4), reader.source.size);
+    try std.testing.expectError(error.ReadFailed, reader.interface.take(4));
+    try std.testing.expectEqual(error.TruncatedPatchSource, reader.err.?);
+    try std.testing.expect(!reader.finished);
 }
 
 test "stream patch is compatible with compressed output from zig-bsdiff 0.1.26" {
