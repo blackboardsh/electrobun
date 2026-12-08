@@ -4,6 +4,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Write-Output "Snapshot UTC: $([DateTime]::UtcNow.ToString('o'))"
+[pscustomobject]@{
+  User = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  SessionId = (Get-Process -Id $PID).SessionId
+  UserInteractive = [Environment]::UserInteractive
+  Temp = $env:TEMP
+} | ConvertTo-Json -Compress
 
 # Only inspect this generated fixture's transactions and processes.
 $transactionIds = @($TransactionIdsCsv.Split(',') | Where-Object { $_ -match '^[a-f0-9]{32}$' } | Select-Object -First 32)
@@ -18,21 +24,6 @@ Get-ChildItem -LiteralPath $ChannelRoot -File -ErrorAction SilentlyContinue |
     } else {
       Write-Output "Transaction contents omitted: too large or a reparse point"
     }
-  }
-}
-foreach ($id in ($transactionIds | Select-Object -Unique -First 32)) {
-  $taskName = 'ApplicationUpdate_' + $id.Substring(0, 24)
-  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-  if ($task) {
-    $info = $task | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
-    [pscustomobject]@{
-      TaskName = $taskName; State = [string]$task.State
-      LastRunTime = $info.LastRunTime; LastTaskResult = $info.LastTaskResult
-      Actions = @($task.Actions | Select-Object Execute, Arguments, WorkingDirectory)
-      Principal = $task.Principal | Select-Object UserId, LogonType, RunLevel
-    } | ConvertTo-Json -Depth 5
-  } else {
-    Write-Output "Task no longer registered: $taskName"
   }
 }
 $rootPrefix = $ChannelRoot.TrimEnd('\') + '\'
@@ -58,3 +49,22 @@ for ($depth = 0; $depth -lt 4 -and $ownedProcesses.Count -lt 32; $depth++) {
 $ownedProcesses | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath,
   @{Name='CommandLine';Expression={ if ($_.CommandLine.Length -gt 8192) { $_.CommandLine.Substring(0,8192) } else { $_.CommandLine } }},
   CreationDate | ConvertTo-Json -Depth 3
+
+# Capture scoped process descendants before querying a possibly stalled scheduler.
+foreach ($id in ($transactionIds | Select-Object -Unique -First 32)) {
+  $helperPath = [IO.Path]::Combine($env:TEMP, ('electrobun-update-' + $id + '.exe'))
+  [pscustomobject]@{ HelperPath = $helperPath; HelperExists = [IO.File]::Exists($helperPath) } | ConvertTo-Json -Compress
+  $taskName = 'ApplicationUpdate_' + $id.Substring(0, 24)
+  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  if ($task) {
+    $info = $task | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+    [pscustomobject]@{
+      TaskName = $taskName; State = [string]$task.State
+      LastRunTime = $info.LastRunTime; LastTaskResult = $info.LastTaskResult
+      Actions = @($task.Actions | Select-Object Execute, Arguments, WorkingDirectory)
+      Principal = $task.Principal | Select-Object UserId, LogonType, RunLevel
+    } | ConvertTo-Json -Depth 5
+  } else {
+    Write-Output "Task no longer registered: $taskName"
+  }
+}

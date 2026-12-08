@@ -152,6 +152,7 @@ const expectedBrowserProfileRoot =
 const requests = [];
 const backgroundChildren = new Set();
 const windowsBlockers = new Set();
+const pendingWindowsSnapshots = new Set();
 let launcherFailure;
 let installed = false;
 let uninstallVerified = false;
@@ -382,10 +383,10 @@ async function logWindowsUpdateDiagnostics(description, { force = false } = {}) 
 			"-File", join(packageRoot, "scripts", "updater-windows-diagnostics.ps1"),
 			"-ChannelRoot", channelRoot,
 			...(completedUpdateResults.length ? ["-TransactionIdsCsv", completedUpdateResults.map(result => result.transaction_id).join(",")] : []),
-		], { timeout: 20_000, echo: true, label: "Windows updater task/process snapshot" });
+		], { env: profile.environment, timeout: 20_000, echo: true, label: "Windows updater task/process snapshot" });
 	} catch (error) {
 		console.error(`[updater-e2e] Diagnostic snapshot failed: ${error.message}`);
-		return { error: error.message };
+		return { error: error.message, ...(error.commandResult ? { command: error.commandResult } : {}) };
 	}
 }
 
@@ -482,6 +483,7 @@ function createFixtureProject(projectRoot, builtVersion) {
 		identityProbePath,
 		managedExitPath,
 		windowsRetryPath,
+		windowsFixtureLifetimeMs: 2 * timeoutMs + 120_000,
 		managedServices: Boolean(lifecycleHost),
 	};
 	writeUpdaterLifecycleControl(projectRoot, backend, control);
@@ -983,7 +985,7 @@ function resultFiles() {
 async function createWindowsBlocker(label) {
 	const blocker = await startWindowsUpdateBlocker({
 		path: join(appBundlePath, "bin"), signalDirectory, label,
-		environment: profile.environment, timeoutMs: 180_000,
+		environment: profile.environment, timeoutMs: 2 * timeoutMs + 120_000,
 	});
 	windowsBlockers.add(blocker);
 	return blocker;
@@ -1009,13 +1011,47 @@ async function waitForWindowsApplyHandoff(launcher, target, onPlan = () => {}) {
 	// Configure recovery before slow process inspection can consume retry time.
 	onPlan(plan);
 	const helperPath = join(profile.environment.TEMP, `electrobun-update-${plan.transaction_id}.exe`);
-	const helper = await waitFor("native Windows apply helper process", async () => {
-		const pids = (await windowsProcessesAtImages([helperPath], profile.environment)).map(entry => entry.pid);
-		if (!pids.length) return false;
-		return exactlyOne(pids, "native apply helper process");
-	}, 30_000);
-	await waitFor("source launcher clean exit before Windows swap", () => launcher.exitCode !== null, 30_000);
-	assert.equal(launcher.exitCode, 0);
+	writeSignalJson(join(signalDirectory, `windows-apply-${plan.transaction_id}.plan.json`), plan);
+	const waitingSince = Date.now();
+	const captureHandoff = async (label, suffix) => {
+		const snapshot = await logWindowsUpdateDiagnostics(label, { force: true });
+		writeSignalJson(join(signalDirectory, `windows-apply-${plan.transaction_id}.${suffix}.json`), {
+			plan, helperPath, snapshot, capturedAt: new Date().toISOString(), elapsedMs: Date.now() - waitingSince,
+			launcher: { pid: launcher.pid, exitCode: launcher.exitCode, signalCode: launcher.signalCode },
+		});
+	};
+	let startupSnapshotTaken = false;
+	let helper;
+	try {
+		helper = await waitFor("native Windows apply helper process", async () => {
+			const pids = (await windowsProcessesAtImages([helperPath], profile.environment)).map(entry => entry.pid);
+			if (!pids.length) {
+				if (!startupSnapshotTaken && Date.now() - waitingSince >= 30_000) {
+					startupSnapshotTaken = true;
+					// Scheduler diagnostics can be slow. Keep observing the helper so
+					// the transient blocker can be released as soon as handoff finishes.
+					const pending = captureHandoff("Windows apply handoff startup after 30 seconds", "startup")
+						.catch(error => console.error(`[updater-e2e] Could not preserve startup snapshot: ${error.message}`))
+						.finally(() => pendingWindowsSnapshots.delete(pending));
+					pendingWindowsSnapshots.add(pending);
+				}
+				return false;
+			}
+			return exactlyOne(pids, "native apply helper process");
+		}, timeoutMs);
+	} catch (error) {
+		// Capture transport children and Task Scheduler state before the caller
+		// releases its blocker or cleanup terminates the original application.
+		await captureHandoff("Apply handoff stalled before helper discovery", "handoff");
+		throw error;
+	}
+	try {
+		await waitFor("source launcher clean exit before Windows swap", () => launcher.exitCode !== null, timeoutMs);
+		assert.equal(launcher.exitCode, 0);
+	} catch (error) {
+		await captureHandoff("Source launcher did not exit after native handoff", "parent-exit");
+		throw error;
+	}
 	return { plan, helperPid: helper, exitedAt: launcher.lifecycleExitedAt };
 }
 
@@ -2150,13 +2186,15 @@ try {
 	);
 } catch (error) {
 	failure = error;
+	// Finish background snapshot writes before copying the failure artifacts.
+	await Promise.allSettled(pendingWindowsSnapshots);
 	const uninstallSnapshot = uninstallAttempt && !uninstallVerified ? {
 		capturedAt: new Date().toISOString(),
 		attempt: uninstallAttempt,
 		expectedManifest: cleanupManifest,
 		tree: snapshotLifecycleTree(channelRoot),
 	} : null;
-	const windowsSnapshot = await logWindowsUpdateDiagnostics("Failure before cleanup", { force: uninstallSnapshot !== null });
+	const windowsSnapshot = await logWindowsUpdateDiagnostics("Failure before cleanup", { force: true });
 	console.error(`[updater-e2e] FAIL: ${error.stack || error}`);
 	console.error(`[updater-e2e] Artifact requests:\n${JSON.stringify(requests, null, 2)}`);
 	// Cleanup removes the fixture tree. Preserve bounded diagnostics separately
@@ -2166,6 +2204,7 @@ try {
 			const diagnosticsRoot = mkdtempSync(join(temporaryBase, "updater-lifecycle-e2e-diagnostics-"));
 			cpSync(signalDirectory, join(diagnosticsRoot, "signals"), { recursive: true });
 			writeFileSync(join(diagnosticsRoot, "artifact-requests.json"), `${JSON.stringify(requests, null, 2)}\n`);
+			if (windowsSnapshot) writeSignalJson(join(diagnosticsRoot, "windows-update-snapshot.json"), windowsSnapshot);
 			if (uninstallSnapshot) {
 				writeFileSync(join(diagnosticsRoot, "uninstall-snapshot.json"), `${JSON.stringify({ ...uninstallSnapshot, windows: windowsSnapshot }, null, 2)}\n`);
 				console.error(`[updater-e2e] Uninstall snapshot:\n${JSON.stringify(uninstallSnapshot, null, 2)}`);
@@ -2203,6 +2242,9 @@ try {
 	}
 } finally {
 	try {
+		// Success must not delay blocker release, but snapshots must finish before
+		// cleanup removes their signal directory and terminates fixture processes.
+		await Promise.allSettled(pendingWindowsSnapshots);
 		await bestEffortCleanup();
 	} catch (cleanupError) {
 		if (failure) {

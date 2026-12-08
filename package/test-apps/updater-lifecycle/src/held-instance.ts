@@ -44,7 +44,10 @@ export async function holdRequestedInstance({
 	};
 	appendEvent("extra-instance-ready", metadata.version, ready);
 	writeJsonAtomically(readyPath, ready);
-	const deadline = Date.now() + 180_000;
+	if (!Number.isSafeInteger(control.windowsFixtureLifetimeMs) || control.windowsFixtureLifetimeMs < 10_000) {
+		throw new Error("Invalid held-instance lifetime");
+	}
+	const deadline = Date.now() + control.windowsFixtureLifetimeMs;
 	for (;;) {
 		if (existsSync(releasePath)) {
 			const request = JSON.parse(readFileSync(releasePath, "utf8"));

@@ -24,6 +24,7 @@ export type UpdaterLifecycleControl = {
 	readonly identityProbePath: string;
 	readonly managedExitPath: string;
 	readonly windowsRetryPath: string;
+	readonly windowsFixtureLifetimeMs: number;
 	readonly managedServices: boolean;
 };
 
