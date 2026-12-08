@@ -74,7 +74,7 @@ export default {
 		"build:docs:release": "cd ../docs && hutch run build",
 		typecheck:
 			"hutch src/preload/build.ts && node node_modules/typescript/bin/tsc --noEmit",
-		"typecheck:kitchen": "hutch test scripts/typecheck-kitchen.test.ts ../kitchen/src/tests/rpc-harness-readiness.test.ts && hutch scripts/typecheck-kitchen.ts",
+		"typecheck:kitchen": "hutch test scripts/typecheck-kitchen.test.ts ../kitchen/src/tests/rpc-harness-readiness.test.ts ../kitchen/src/test-runner/update-notice.test.ts && hutch scripts/typecheck-kitchen.ts",
 		"test:kitchen-artifacts": "node scripts/run-bun-test.js ../scripts/validate-kitchen-artifacts.test.ts ../scripts/upload-kitchen-artifacts.test.ts ../scripts/cleanup-kitchen-legacy-manifests.test.ts",
 		"check:release": ["hutch", "scripts/check-release.ts"],
 		"pin:latest":

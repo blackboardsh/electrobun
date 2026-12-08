@@ -3,6 +3,9 @@ import type { TestRunnerRPC, TestInfo, UpdateInfo, UpdateStatusEntry } from "./r
 import type { TestResult, TestStatus } from "../test-framework/types";
 import { groupTestsForDisplay } from "./test-order";
 import { summarizeTestResults } from "./test-summary";
+import { UpdateNotice } from "./update-notice";
+
+const updateNotice = new UpdateNotice();
 
 // RPC setup
 const rpc = Electroview.defineRPC<TestRunnerRPC>({
@@ -38,6 +41,8 @@ const rpc = Electroview.defineRPC<TestRunnerRPC>({
         console.log(`Update status: ${info.status}, current=${info.currentVersion}, new=${info.newVersion || 'n/a'}`);
       },
       updateStatusEntry: (entry) => {
+        updateNotice.observe(entry);
+        renderUpdateNotice();
         addStatusEntryToUI(entry);
       },
     },
@@ -92,6 +97,7 @@ async function init() {
     setTimeout(init, 100);
     return;
   }
+  renderUpdateNotice();
 
   // Setup event handlers
   btnRunAll.addEventListener('click', runAllAutomated);
@@ -132,6 +138,8 @@ async function init() {
   try {
     const history = await electrobun.rpc?.request.getUpdateStatusHistory({});
     if (history) {
+      updateNotice.seedHistory(history);
+      renderUpdateNotice();
       historyList.innerHTML = '';
       for (const entry of history) addStatusEntryToUI(entry);
     }
@@ -652,10 +660,15 @@ async function applyUpdate() {
 }
 
 function showUpdateError(message: string) {
+  updateNotice.show(message);
+  renderUpdateNotice();
+}
+
+function renderUpdateNotice() {
   const notice = document.getElementById('update-error-notice');
   if (!notice) return;
-  notice.textContent = message;
-  notice.style.display = message ? 'block' : 'none';
+  notice.textContent = updateNotice.message;
+  notice.style.display = updateNotice.message ? 'block' : 'none';
 }
 
 // Status History Panel
@@ -694,10 +707,6 @@ async function clearStatusHistory() {
 }
 
 function addStatusEntryToUI(entry: UpdateStatusEntry) {
-  // Checking/downloading again must not immediately hide the reason the
-  // previous attempt failed. Keep it visible until retry or success.
-  if (entry.status === 'error') showUpdateError(entry.message);
-  else if (entry.status === 'complete') showUpdateError('');
   if (!historyList) return;
 
   const entryEl = document.createElement('div');
