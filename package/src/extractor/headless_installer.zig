@@ -327,6 +327,7 @@ fn install(init: std.process.Init, options: Options, phase: *Phase) !void {
 }
 
 pub fn main(original_init: std.process.Init) u8 {
+    if (http.workerDispatch(original_init)) |code| return code;
     var arena: std.heap.ArenaAllocator = .init(original_init.gpa);
     defer arena.deinit();
     var init = original_init;

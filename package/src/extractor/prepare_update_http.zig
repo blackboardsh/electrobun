@@ -1,6 +1,7 @@
 //! Verified-TLS, bounded, deadline-limited update bodies. A consumer sees the
 //! live response stream, so full archives need no compressed temporary file.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const max_redirects = 5;
@@ -43,6 +44,14 @@ pub fn checkedUri(url: []const u8) !std.Uri {
 pub fn fetch(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume: Consumer, options: Options) !void {
     _ = try checkedUri(url);
     if (options.installation_id) |id| if (!validInstallationId(id)) return error.InvalidInstallationId;
+    if (builtin.os.tag == .windows) {
+        const executable = if (builtin.is_test)
+            try allocator.dupe(u8, @import("update_http_test_options").worker_path)
+        else
+            try std.process.executablePathAlloc(io, allocator);
+        defer allocator.free(executable);
+        return fetchWorker(allocator, io, executable, worker_mode, url, context, consume, options);
+    }
     const Transfer = struct {
         result: anyerror!void,
         finished_at: Io.Clock.Timestamp,
@@ -65,6 +74,191 @@ pub fn fetch(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume
         .transfer => |transfer| if (transfer.finished_at.compare(.gte, deadline.deadline)) error.UpdateDownloadTimeout else transfer.result,
         .timer => error.UpdateDownloadTimeout,
     };
+}
+
+const worker_mode = "--update-http-worker";
+const result_prefix = "ELECTROBUN_UPDATE_HTTP_RESULT_V1:";
+const WorkerRequest = struct { url: []const u8, options: Options };
+
+/// Both extractor and headless installer dispatch this before their normal CLI.
+/// This process owns network state whose tasks can stall during cancellation. Its
+/// parent enforces the deadline by terminating the exact process/job instead.
+pub fn workerDispatch(init: std.process.Init) ?u8 {
+    var args = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return null;
+    defer args.deinit();
+    _ = args.next();
+    const mode = args.next() orelse return null;
+    if (!std.mem.eql(u8, mode, worker_mode)) return null;
+    const result = if (args.next() != null) error.InvalidArguments else workerRun(init);
+    const name = if (result) |_| "OK" else |err| @errorName(err);
+    var buffer: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buffer, result_prefix ++ "{s}\n", .{name}) catch return 1;
+    Io.File.stderr().writeStreamingAll(init.io, line) catch return 1;
+    return if (result) |_| 0 else |_| 1;
+}
+
+fn workerRun(init: std.process.Init) !void {
+    // A single newline-delimited JSON request avoids command-line disclosure
+    // and bounds IPC parsing even if this private entry is invoked directly.
+    var buffer: [16 * 1024]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(init.io, &buffer);
+    const bytes = try input.interface.takeDelimiterExclusive('\n');
+    var request = try std.json.parseFromSlice(WorkerRequest, init.gpa, bytes, .{});
+    defer request.deinit();
+    _ = try checkedUri(request.value.url);
+    if (request.value.options.installation_id) |id| if (!validInstallationId(id)) return error.InvalidInstallationId;
+    const Output = struct {
+        io: Io,
+        fn consume(pointer: *anyopaque, reader: *Io.Reader) !void {
+            const self: *@This() = @ptrCast(@alignCast(pointer));
+            var chunk: [64 * 1024]u8 = undefined;
+            while (true) {
+                const count = try reader.readSliceShort(&chunk);
+                if (count == 0) return;
+                try Io.File.stdout().writeStreamingAll(self.io, chunk[0..count]);
+            }
+        }
+    };
+    var output: Output = .{ .io = init.io };
+    // Deliberately bypass fetch: the supervising process owns the timer and
+    // worker lifetime; recursively spawning another worker would lose that.
+    try exchange(init.gpa, init.io, request.value.url, &output, Output.consume, request.value.options);
+}
+
+const NativeChild = extern struct {
+    process: ?*anyopaque = null,
+    job: ?*anyopaque = null,
+    input: ?*anyopaque = null,
+    output: ?*anyopaque = null,
+    err: ?*anyopaque = null,
+};
+extern "c" fn electrobun_http_spawn(executable: [*:0]const u16, mode: [*:0]const u16, child: *NativeChild) u32;
+extern "c" fn electrobun_http_poll(process: *anyopaque, exit_code: *u32) u32;
+extern "c" fn electrobun_http_terminate(child: *NativeChild) void;
+extern "c" fn electrobun_http_close(child: *NativeChild) void;
+
+const WorkerDiagnostics = struct {
+    buffer: [1024]u8 = undefined,
+    len: usize = 0,
+    fn drain(self: *WorkerDiagnostics, io: Io, file: Io.File) !void {
+        var bytes: [1024]u8 = undefined;
+        while (true) {
+            const count = file.readStreaming(io, &.{&bytes}) catch |err| switch (err) {
+                error.EndOfStream => return,
+                else => return err,
+            };
+            if (count == 0) return;
+            const kept = @min(self.len, self.buffer.len - count);
+            std.mem.copyForwards(u8, self.buffer[0..kept], self.buffer[self.len - kept .. self.len]);
+            @memcpy(self.buffer[kept..][0..count], bytes[0..count]);
+            self.len = kept + count;
+        }
+    }
+    fn result(self: *const WorkerDiagnostics, exit_code: u32) !void {
+        const text = std.mem.trimEnd(u8, self.buffer[0..self.len], "\r\n");
+        const offset = std.mem.lastIndexOf(u8, text, result_prefix) orelse return error.UpdateHttpWorkerFailed;
+        if (offset != 0 and text[offset - 1] != '\n') return error.UpdateHttpWorkerFailed;
+        const name = text[offset + result_prefix.len ..];
+        if (std.mem.eql(u8, name, "OK")) return if (exit_code == 0) {} else error.UpdateHttpWorkerFailed;
+        if (exit_code == 0) return error.UpdateHttpWorkerFailed;
+        inline for (.{
+            error.UpdateArtifactNotFound,        error.UpdateHttpStatus,        error.UpdateDownloadTooLarge,
+            error.EmptyUpdateDownload,           error.TruncatedUpdateDownload, error.TooManyUpdateRedirects,
+            error.UpdateRedirectLocationMissing, error.InvalidUpdateRedirect,   error.UpdateRedirectDowngrade,
+            error.UnsafeUpdateRedirect,          error.InvalidUpdateUrl,        error.InsecureUpdateUrl,
+            error.InvalidInstallationId,         error.UpdateDownloadTimeout,
+        }) |err| if (std.mem.eql(u8, name, @errorName(err))) return err;
+        if (name.len > 0 and name.len <= 128) {
+            for (name) |byte| if (!std.ascii.isAlphanumeric(byte)) return error.UpdateHttpWorkerFailed;
+            std.debug.print("Update transport failed ({s}).\n", .{name});
+        }
+        return error.UpdateHttpWorkerFailed;
+    }
+};
+
+fn fetchWorker(a: A, io: Io, executable: []const u8, mode: []const u8, url: []const u8, context: *anyopaque, consume: Consumer, options: Options) !void {
+    try io.checkCancel();
+    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(options.timeout_ms), .clock = .awake } }).toDeadline(io);
+    const request = try std.json.Stringify.valueAlloc(a, WorkerRequest{ .url = url, .options = options }, .{});
+    defer a.free(request);
+    if (request.len >= 16 * 1024) return error.InvalidUpdateUrl;
+    const wide_executable = try std.unicode.wtf8ToWtf16LeAllocZ(a, executable);
+    defer a.free(wide_executable);
+    const wide_mode = try std.unicode.wtf8ToWtf16LeAllocZ(a, mode);
+    defer a.free(wide_mode);
+    var child: NativeChild = .{};
+    const spawn_error = electrobun_http_spawn(wide_executable, wide_mode, &child);
+    if (spawn_error != 0) {
+        std.debug.print("Could not start update HTTP worker (Windows error {d}).\n", .{spawn_error});
+        return error.UpdateHttpWorkerSpawnFailed;
+    }
+    defer electrobun_http_close(&child);
+    const Transfer = struct {
+        result: anyerror!void,
+        fn run(transfer_io: Io, input: Io.File, output: Io.File, json: []const u8, pointer: *anyopaque, consumer: Consumer) @This() {
+            return .{ .result = execute(transfer_io, input, output, json, pointer, consumer) };
+        }
+        fn execute(transfer_io: Io, input: Io.File, output: Io.File, json: []const u8, pointer: *anyopaque, consumer: Consumer) !void {
+            try input.writeStreamingAll(transfer_io, json);
+            try input.writeStreamingAll(transfer_io, "\n");
+            var buffer: [64 * 1024]u8 = undefined;
+            var reader = output.readerStreaming(transfer_io, &buffer);
+            try consumer(pointer, &reader.interface);
+            _ = try reader.interface.discardRemaining();
+        }
+    };
+    const Process = struct {
+        fn wait(process_io: Io, handle: *anyopaque) !u32 {
+            while (true) {
+                var exit_code: u32 = 0;
+                switch (electrobun_http_poll(handle, &exit_code)) {
+                    0 => return exit_code,
+                    1 => try Io.sleep(process_io, .fromMilliseconds(10), .awake),
+                    else => return error.UpdateHttpWorkerWaitFailed,
+                }
+            }
+        }
+    };
+    const Outcome = union(enum) { transfer: Transfer, diagnostics: anyerror!void, process: anyerror!u32, timer: Io.Cancelable!void };
+    var buffer: [4]Outcome = undefined;
+    var select = Io.Select(Outcome).init(io, &buffer);
+    defer select.cancelDiscard();
+    // Execute this BEFORE joining pipe tasks. Killing the exact job closes the
+    // worker's pipes even when network-task cancellation cannot complete.
+    // Keep all handles alive until those tasks have joined, then close them.
+    defer electrobun_http_terminate(&child);
+    var diagnostics: WorkerDiagnostics = .{};
+    try select.concurrent(.transfer, Transfer.run, .{ io, Io.File{ .handle = @ptrCast(child.input.?), .flags = .{ .nonblocking = false } }, Io.File{ .handle = @ptrCast(child.output.?), .flags = .{ .nonblocking = false } }, request, context, consume });
+    try select.concurrent(.diagnostics, WorkerDiagnostics.drain, .{ &diagnostics, io, Io.File{ .handle = @ptrCast(child.err.?), .flags = .{ .nonblocking = false } } });
+    try select.concurrent(.process, Process.wait, .{ io, child.process.? });
+    try select.concurrent(.timer, Io.Timeout.sleep, .{ deadline, io });
+    var transferred = false;
+    var drained = false;
+    var exit_code: ?u32 = null;
+    var consumer_error: ?anyerror = null;
+    while (!transferred or !drained or exit_code == null) {
+        switch (try select.await()) {
+            .timer => return error.UpdateDownloadTimeout,
+            .transfer => |transfer| {
+                transfer.result catch |err| {
+                    consumer_error = err;
+                    // Stop promptly when extraction/disk writes fail. Retain
+                    // the child's result channel: structured consumers may
+                    // instead have rejected EOF from a genuine HTTP failure.
+                    electrobun_http_terminate(&child);
+                };
+                transferred = true;
+            },
+            .diagnostics => |result| {
+                try result;
+                drained = true;
+            },
+            .process => |result| exit_code = try result,
+        }
+        if (Io.Clock.Timestamp.now(io, .awake).compare(.gte, deadline.deadline)) return error.UpdateDownloadTimeout;
+    }
+    diagnostics.result(exit_code.?) catch |err| return if (err == error.UpdateHttpWorkerFailed) consumer_error orelse err else err;
+    if (consumer_error) |err| return err;
 }
 
 fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume: Consumer, options: Options) !void {
@@ -284,12 +478,16 @@ test "redirect destinations resolve relative references and preserve HTTPS" {
 const TestServer = struct {
     listener: Io.net.Server,
     steps: []const Step = &.{},
+    requests: std.atomic.Value(usize) = .init(0),
+    body_bytes: std.atomic.Value(usize) = .init(0),
     const Step = struct {
         path: []const u8,
         status: u16 = 200,
         location: ?[]const u8 = null,
         body: []const u8 = "",
         delay_ms: u32 = 0,
+        body_delay_ms: u32 = 0,
+        byte_delay_ms: u32 = 0,
         installation_id: ?[]const u8 = null,
     };
     fn init() !TestServer {
@@ -324,14 +522,25 @@ const TestServer = struct {
                 try std.testing.expectEqualStrings(step.installation_id orelse return error.UnexpectedInstallationHeader, std.mem.trim(u8, header[colon + 1 ..], " \r\n"));
             }
             try std.testing.expectEqual(step.installation_id != null, id_seen);
+            _ = self.requests.fetchAdd(1, .release);
             if (step.delay_ms != 0) try Io.sleep(io, .fromMilliseconds(step.delay_ms), .awake);
             var write_buffer: [4096]u8 = undefined;
             var writer = connection.writer(io, &write_buffer);
             try writer.interface.print("HTTP/1.1 {d} Response\r\nContent-Length: {d}\r\nConnection: close\r\n", .{ step.status, step.body.len });
             if (step.location) |location| try writer.interface.print("Location: {s}\r\n", .{location});
             try writer.interface.writeAll("\r\n");
-            try writer.interface.writeAll(step.body);
             try writer.interface.flush();
+            if (step.body_delay_ms != 0) try Io.sleep(io, .fromMilliseconds(step.body_delay_ms), .awake);
+            if (step.byte_delay_ms == 0) {
+                try writer.interface.writeAll(step.body);
+                try writer.interface.flush();
+                _ = self.body_bytes.fetchAdd(step.body.len, .release);
+            } else for (step.body) |byte| {
+                try writer.interface.writeByte(byte);
+                try writer.interface.flush();
+                _ = self.body_bytes.fetchAdd(1, .release);
+                try Io.sleep(io, .fromMilliseconds(step.byte_delay_ms), .awake);
+            }
         }
     }
 };
@@ -522,4 +731,134 @@ test "a delayed timer cannot accept a transfer completed past the deadline" {
     const result = testDownloadWithIo(&server, start, .{ .timeout_ms = 100 }, io);
     defer if (result) |bytes| allocator.free(bytes) else |_| {};
     try std.testing.expectError(error.UpdateDownloadTimeout, result);
+}
+
+const WorkerTestConsumer = struct {
+    received: std.atomic.Value(usize) = .init(0),
+    fn consume(pointer: *anyopaque, reader: *Io.Reader) !void {
+        const self: *@This() = @ptrCast(@alignCast(pointer));
+        var bytes: [256]u8 = undefined;
+        while (true) {
+            var slices = [_][]u8{&bytes};
+            const count = reader.readVec(&slices) catch |err| switch (err) {
+                error.EndOfStream => return,
+                else => return err,
+            };
+            _ = self.received.fetchAdd(count, .release);
+        }
+    }
+};
+
+fn expectBounded(started: Io.Clock.Timestamp, milliseconds: u32) !void {
+    const latest = started.addDuration(.{ .raw = .fromMilliseconds(milliseconds), .clock = .awake });
+    try std.testing.expect(Io.Clock.Timestamp.now(std.testing.io, .awake).compare(.lt, latest));
+}
+
+test "Windows worker hard deadline kills a noncooperative native wait and permits retry" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var context: WorkerTestConsumer = .{};
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.UpdateDownloadTimeout, fetchWorker(a, io, @import("update_http_test_options").worker_path, "--update-http-worker-stall", "https://example.test/never-contacted", &context, WorkerTestConsumer.consume, .{ .timeout_ms = 3000 }));
+    try expectBounded(started, 8000);
+    try std.testing.expectEqual(@as(usize, 5), context.received.load(.acquire));
+    var server = try TestServer.init();
+    defer server.deinit();
+    const url = try server.url("/retry");
+    defer a.free(url);
+    server.steps = &.{.{ .path = "/retry", .body = "retry succeeded" }};
+    const body = try testDownload(&server, url, .{ .timeout_ms = 5000 });
+    defer a.free(body);
+    try std.testing.expectEqualStrings("retry succeeded", body);
+}
+
+test "Windows worker deadline covers stalled headers body and continuous trickles" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const trickle: [100]u8 = @splat('x');
+    for ([_]TestServer.Step{
+        .{ .path = "/stall", .body = "payload", .delay_ms = 10000 },
+        .{ .path = "/stall", .body = "payload", .body_delay_ms = 10000 },
+        .{ .path = "/stall", .body = &trickle, .byte_delay_ms = 100 },
+    }) |step| {
+        var server = try TestServer.init();
+        defer server.deinit();
+        const url = try server.url("/stall");
+        defer a.free(url);
+        server.steps = &.{step};
+        const started = Io.Clock.Timestamp.now(std.testing.io, .awake);
+        try std.testing.expectError(error.UpdateDownloadTimeout, testDownload(&server, url, .{ .timeout_ms = 3000 }));
+        try expectBounded(started, 8000);
+        try std.testing.expectEqual(@as(usize, 1), server.requests.load(.acquire));
+        if (step.byte_delay_ms != 0) try std.testing.expect(server.body_bytes.load(.acquire) > 0);
+    }
+}
+
+test "Windows worker requires successful exit after a complete body" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var context: WorkerTestConsumer = .{};
+    try std.testing.expectError(error.UpdateHttpWorkerFailed, fetchWorker(std.testing.allocator, std.testing.io, @import("update_http_test_options").worker_path, "--update-http-worker-exit-failure", "https://example.test/never-contacted", &context, WorkerTestConsumer.consume, .{ .timeout_ms = 5000 }));
+    try std.testing.expectEqual(@as(usize, 13), context.received.load(.acquire));
+}
+
+test "Windows worker preserves HTTP errors when archive consumer rejects EOF" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const ConsumerFixture = struct {
+        fn consume(_: *anyopaque, reader: *Io.Reader) !void {
+            _ = try reader.takeArray(512);
+            return error.UnexpectedArchiveBody;
+        }
+    };
+    var context: u8 = 0;
+    var server = try TestServer.init();
+    defer server.deinit();
+    const url = try server.url("/missing");
+    defer a.free(url);
+    server.steps = &.{.{ .path = "/missing", .status = 404 }};
+    var serving = try io.concurrent(TestServer.serve, .{&server});
+    defer serving.cancel(io) catch {};
+    try std.testing.expectError(error.UpdateArtifactNotFound, fetch(a, io, url, &context, ConsumerFixture.consume, .{ .timeout_ms = 5000 }));
+    try serving.await(io);
+}
+
+test "Windows worker cancellation joins an uncancellable child before returning" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var context: WorkerTestConsumer = .{};
+    var transfer = try io.concurrent(fetchWorker, .{ std.testing.allocator, io, @import("update_http_test_options").worker_path, "--update-http-worker-stall", "https://example.test/never-contacted", &context, WorkerTestConsumer.consume, Options{ .timeout_ms = 10000 } });
+    var joined = false;
+    defer if (!joined) transfer.cancel(io) catch {};
+    const ready_deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } }).toDeadline(io);
+    while (context.received.load(.acquire) == 0) {
+        if (Io.Clock.Timestamp.now(io, .awake).compare(.gte, ready_deadline.deadline)) return error.WorkerDidNotStart;
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    const started = Io.Clock.Timestamp.now(io, .awake);
+    const result = transfer.cancel(io);
+    joined = true;
+    try std.testing.expectError(error.Canceled, result);
+    try expectBounded(started, 5000);
+}
+
+test "Windows worker deadline includes a blocked stdin request" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var url: [8100]u8 = @splat('x');
+    const prefix = "https://example.test/";
+    @memcpy(url[0..prefix.len], prefix);
+    var context: WorkerTestConsumer = .{};
+    const started = Io.Clock.Timestamp.now(std.testing.io, .awake);
+    // The fixture never reads stdin. This request exceeds the pipe capacity,
+    // so a write performed before the supervisor starts would hang forever.
+    try std.testing.expectError(error.UpdateDownloadTimeout, fetchWorker(a, std.testing.io, @import("update_http_test_options").worker_path, "--update-http-worker-stall", &url, &context, WorkerTestConsumer.consume, .{ .timeout_ms = 3000 }));
+    try expectBounded(started, 8000);
+    try std.testing.expectEqual(@as(usize, 0), context.received.load(.acquire));
+}
+
+test "Windows worker job terminates its worker when the preparation owner dies" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try @import("update_http_owner_death_test.zig").run(@import("update_http_test_options").worker_path);
 }

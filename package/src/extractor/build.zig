@@ -66,6 +66,7 @@ pub fn build(b: *std.Build) void {
     }
 
     if (target.result.os.tag == .windows) {
+        exe.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
         exe.root_module.addCSourceFile(.{
             .file = b.path("windows_uninstall_prompt.c"),
             .flags = &.{},
@@ -116,6 +117,7 @@ pub fn build(b: *std.Build) void {
         if (target.result.cpu.arch == .x86_64) headless.headerpad_size = 0x1000;
     }
     if (target.result.os.tag == .windows) {
+        headless.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
         headless.subsystem = .console;
         headless.entry = .{ .symbol_name = "mainCRTStartup" };
         headless.root_module.addCSourceFile(.{ .file = b.path("windows_uninstall_prompt.c"), .flags = &.{} });
@@ -177,6 +179,7 @@ pub fn build(b: *std.Build) void {
         unit_tests.root_module.linkFramework("AppKit", .{});
     }
     if (target.result.os.tag == .windows) {
+        unit_tests.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
         // Build.TestOptions does not expose this field yet, but tests link the
         // same TaskDialog bridge and therefore need the same activation context.
         unit_tests.win32_manifest = windows_manifest;
@@ -222,6 +225,25 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     }) });
     headless_tests.root_module.addImport("updater_protocol", updater_protocol);
+    if (target.result.os.tag == .windows) {
+        headless_tests.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
+        const http_worker = b.addExecutable(.{ .name = "update-http-test-worker", .root_module = b.createModule(.{
+            .root_source_file = b.path("update_http_test_worker.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        http_worker.root_module.addCSourceFile(.{ .file = b.path("windows_update_http.c"), .flags = &.{} });
+        const options = b.addOptions();
+        options.addOptionPath("worker_path", http_worker.getEmittedBin());
+        unit_tests.root_module.addOptions("update_http_test_options", options);
+        headless_tests.root_module.addOptions("update_http_test_options", options);
+        const https_smoke = b.addRunArtifact(http_worker);
+        https_smoke.addArg("--update-http-https-smoke");
+        https_smoke.has_side_effects = true;
+        const https_step = b.step("test-update-http-https", "Exercise Windows updater worker against the public Kitchen HTTPS feed");
+        https_step.dependOn(&https_smoke.step);
+    }
     // Tests cover frontend/transaction helpers without invoking GUI bridges.
     const run_headless_tests = b.addRunArtifact(headless_tests);
     run_headless_tests.has_side_effects = true;

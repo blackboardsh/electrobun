@@ -101,6 +101,15 @@ jobs:
           node --test headless-installer.integration.test.mjs
           if ($LASTEXITCODE -ne 0) { throw "Unattended installer integration failed" }
 
+      - name: Validate production HTTP scheduling and real HTTPS
+        if: inputs.windows_updater_lifecycle
+        working-directory: package/src/extractor
+        run: |
+          zig build test -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseFast -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { throw "ReleaseFast extractor regressions failed" }
+          zig build test-update-http-https -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseFast -j2 --summary all
+          if ($LASTEXITCODE -ne 0) { throw "Supervised Windows HTTPS download failed" }
+
       - name: Build native Core and test updater handoff
         if: inputs.windows_updater_lifecycle
         working-directory: package/src/core

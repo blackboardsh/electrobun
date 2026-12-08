@@ -8694,6 +8694,7 @@ fn bootstrapMacosInstall(
 }
 
 pub fn main(init: std.process.Init) !void {
+    if (@import("prepare_update_http.zig").workerDispatch(init)) |code| std.process.exit(code);
     g_io = init.io;
     g_environ_map = init.environ_map;
     g_bootstrap_trace_enabled = g_environ_map.get("ELECTROBUN_BOOTSTRAP_TRACE") != null;
