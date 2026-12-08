@@ -1,0 +1,112 @@
+name: Kitchen Windows signing smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: kitchen-windows-signing-smoke
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      HUTCH_RUNTIME: bun
+      HUTCH_NO_UPDATE_CHECK: '1'
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ELECTROBUN_AZURE_SIGNING_ENDPOINT: ${{ vars.ELECTROBUN_AZURE_SIGNING_ENDPOINT }}
+      ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME }}
+      ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME }}
+    steps:
+      - name: Validate signing configuration
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -ne 'refs/heads/main') {
+            throw 'Dispatch this workflow from main to match the Azure federated credential.'
+          }
+          foreach ($name in @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'ELECTROBUN_AZURE_SIGNING_ENDPOINT', 'ELECTROBUN_AZURE_SIGNING_ACCOUNT_NAME', 'ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Repository variable $name is required for the signing smoke."
+            }
+          }
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+
+      - name: Prepare Windows signing tools
+        shell: pwsh
+        run: ./package/scripts/setup-windows-signing.ps1
+
+      - name: Authenticate Windows signing identity
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Kitchen dependencies
+        working-directory: kitchen
+        run: hutch run install
+
+      # Use the published version pinned by kitchen/hutch.config.ts. This smoke
+      # exercises the shipped signing path without rebuilding the native devkit.
+      - name: Prepare Kitchen against published devkit
+        working-directory: kitchen
+        run: hutch electrobun prepare
+
+      - name: Build signed Kitchen canary
+        working-directory: kitchen
+        run: hutch electrobun build --env=canary
+        env:
+          ELECTROBUN_WINDOWS_CODESIGN: '1'
+          ELECTROBUN_WINDOWS_CERTIFICATE_THUMBPRINT: ''
+
+      - name: Verify Kitchen payload signatures and timestamps
+        run: node package/scripts/verify-windows-code-signing.mjs kitchen/build/canary-win-x64
+
+      - name: Verify packaged installer signature and publisher
+        shell: pwsh
+        run: |
+          $archives = @(Get-ChildItem -LiteralPath kitchen/artifacts -Filter 'canary-win-x64-*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one Kitchen installer ZIP.' }
+          $installerRoot = Join-Path $env:RUNNER_TEMP 'kitchen-signed-installer'
+          Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath $installerRoot
+          node package/scripts/verify-windows-code-signing.mjs $installerRoot
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Kitchen installer signature verification failed.' }
+          $installers = @(Get-ChildItem -LiteralPath $installerRoot -Recurse -Filter '*-Setup-canary.exe' -File)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one signed Setup executable.' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installers[0].FullName
+          if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+            throw 'The packaged installer must have a valid, timestamped Authenticode signature.'
+          }
+          @(
+            '### Signed Kitchen Windows x64 installer',
+            "Publisher: $($signature.SignerCertificate.Subject)",
+            "Certificate thumbprint: $($signature.SignerCertificate.Thumbprint)",
+            "Timestamp authority: $($signature.TimeStamperCertificate.Subject)",
+            'The installer ZIP and update artifacts are attached to this run. No release was published.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload signed Kitchen artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: kitchen-windows-x64-signed
+          path: kitchen/artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

@@ -436,3 +436,37 @@ When enabled, missing settings, authentication errors, or signing failures stop
 the release. The release workflow uses only the configured Azure Public Trust
 identity; the self-signed test certificate belongs exclusively to the separate
 end-to-end test.
+
+### First signed Kitchen build
+
+The **Kitchen Windows signing smoke** workflow builds a Windows x64 Kitchen
+canary with the published Electrobun version pinned in `kitchen/hutch.config.ts`.
+It verifies signatures and timestamps on the payload and the packaged Setup
+executable, then uploads the installer ZIP and update artifacts to the workflow
+run. It does not publish a release or change the public update channel.
+
+To bootstrap Azure signing:
+
+1. Configure the six Azure repository variables listed above. For example,
+   `ELECTROBUN_AZURE_SIGNING_CERTIFICATE_PROFILE_NAME=blackboard-technologies`.
+   The smoke workflow enables signing for its own build, so leave the release
+   variable `ELECTROBUN_WINDOWS_CODESIGN` disabled until validation succeeds.
+2. Give the build identity the **Artifact Signing Certificate Profile Signer**
+   role on the Public Trust certificate profile.
+3. Add a GitHub Actions federated credential to that identity for organization
+   `blackboardsh`, repository `electrobun`, entity type **Branch**, value `main`.
+   Its subject is `repo:blackboardsh/electrobun:ref:refs/heads/main`, issuer is
+   `https://token.actions.githubusercontent.com`, and audience is
+   `api://AzureADTokenExchange`. Forks must use their own organization/repository.
+4. In GitHub Actions, run **Kitchen Windows signing smoke** from `main`. Download
+   `kitchen-windows-x64-signed` from the successful run; its summary shows the
+   verified publisher and timestamp authority.
+
+No client secret or certificate download is needed. This branch credential
+authenticates the manual smoke. Normal tag-triggered releases have a different
+OIDC subject, `repo:blackboardsh/electrobun:ref:refs/tags/<tag>`, and need matching
+trust before enabling release signing. Standard Entra federated credentials do
+not support tag wildcards. A manually dispatched release uses the ref selected
+for the workflow run, even when its `tag` input checks out a different tag. See
+[Microsoft's federation setup](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-create-trust)
+for the supported trust configuration.
