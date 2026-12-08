@@ -46,6 +46,14 @@ body {
   background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);
 }
 
+.update-error-notice {
+  padding: 10px 20px;
+  background: #450a0a;
+  color: #fecaca;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
 .update-message {
   display: flex;
   align-items: center;

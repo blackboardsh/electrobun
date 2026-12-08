@@ -127,6 +127,17 @@ async function init() {
 
   // Wait for RPC to be ready and get tests
   await loadTests();
+  // A failed apply is reconciled before this window is ready. Show that
+  // failure even when the automatic check has already prepared another try.
+  try {
+    const history = await electrobun.rpc?.request.getUpdateStatusHistory({});
+    if (history) {
+      historyList.innerHTML = '';
+      for (const entry of history) addStatusEntryToUI(entry);
+    }
+  } catch (err) {
+    console.error('Failed to load update status history:', err);
+  }
 }
 
 async function loadTests(retries = 10): Promise<void> {
@@ -626,11 +637,25 @@ function updateUpdateUI(info: UpdateInfo) {
 }
 
 async function applyUpdate() {
+  const button = document.getElementById('update-btn') as HTMLButtonElement | null;
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  showUpdateError('');
   try {
     await electrobun.rpc?.request.applyUpdate({});
   } catch (err) {
     console.error('Failed to apply update:', err);
+    showUpdateError(err instanceof Error ? err.message : String(err));
+  } finally {
+    if (button) button.disabled = false;
   }
+}
+
+function showUpdateError(message: string) {
+  const notice = document.getElementById('update-error-notice');
+  if (!notice) return;
+  notice.textContent = message;
+  notice.style.display = message ? 'block' : 'none';
 }
 
 // Status History Panel
@@ -662,12 +687,17 @@ async function clearStatusHistory() {
   try {
     await electrobun.rpc?.request.clearUpdateStatusHistory({});
     historyList.innerHTML = '';
+    showUpdateError('');
   } catch (err) {
     console.error('Failed to clear status history:', err);
   }
 }
 
 function addStatusEntryToUI(entry: UpdateStatusEntry) {
+  // Checking/downloading again must not immediately hide the reason the
+  // previous attempt failed. Keep it visible until retry or success.
+  if (entry.status === 'error') showUpdateError(entry.message);
+  else if (entry.status === 'complete') showUpdateError('');
   if (!historyList) return;
 
   const entryEl = document.createElement('div');

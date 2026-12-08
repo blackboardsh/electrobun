@@ -261,7 +261,7 @@ const testRunnerRPC = BrowserView.defineRPC<TestRunnerRPC>({
 
 			applyUpdate: () => {
 				console.log("Applying update...");
-				Updater.applyUpdate();
+				return Updater.applyUpdate();
 			},
 
 			getUpdateStatusHistory: () => {
