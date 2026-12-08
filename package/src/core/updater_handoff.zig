@@ -7,6 +7,11 @@ const protocol = @import("updater_protocol.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const native_windows = builtin.os.tag == .windows;
+// Last-resort process boundary: allow a ten-minute delta transfer, a fresh
+// ten-minute full-download fallback, and five minutes of local preparation.
+// Transfer deadlines alone cannot contain a native DNS/TLS call that ignores
+// cancellation. The whole preparation (including diagnostic EOF) stays finite.
+const preparation_timeout_ms: u32 = 25 * 60 * 1000;
 extern "c" fn electrobun_updater_spawn(helper: [*:0]const u8, plan: [*:0]const u8, child_pid: *c_int) c_int;
 extern "c" fn getsid(pid: c_int) c_int;
 
@@ -45,6 +50,10 @@ pub fn prepare(a: A, io: Io, config: *const protocol.Config, manifest: protocol.
 }
 
 pub fn prepareWithDiagnostics(a: A, io: Io, config: *const protocol.Config, manifest: protocol.Manifest, download_base_url: ?[]const u8, installation_id: ?[]const u8, diagnostics: *Diagnostics) !void {
+    return prepareWithTimeout(a, io, config, manifest, download_base_url, installation_id, diagnostics, preparation_timeout_ms);
+}
+
+fn prepareWithTimeout(a: A, io: Io, config: *const protocol.Config, manifest: protocol.Manifest, download_base_url: ?[]const u8, installation_id: ?[]const u8, diagnostics: *Diagnostics, timeout_ms: u32) !void {
     try protocol.validateManifest(a, manifest, config.local, protocol.native_platform, protocol.native_arch);
     if (config.local.updateAuthority != .direct or std.mem.eql(u8, config.local.channel, "dev")) return error.DirectUpdatesDisabled;
     if (config.local.managed == null and (download_base_url != null or installation_id != null)) return error.InvalidManagedUpdateConfiguration;
@@ -82,7 +91,7 @@ pub fn prepareWithDiagnostics(a: A, io: Io, config: *const protocol.Config, mani
     // Windows resolves the installed bundled manager only after it gains .exe.
     const helper = if (native_windows) try copyHelper(owned, io, config.channel_root, config.app_bundle_path, &transaction, true, null) else source;
     defer if (native_windows) removeUncancelable(io, helper);
-    try executePreparationWithDiagnostics(io, helper, request_path, diagnostics);
+    try executePreparationWithTimeout(io, helper, request_path, diagnostics, timeout_ms);
     const prepared = try protocol.loadPrepared(a, io, config.*);
     defer prepared.deinit();
     if (prepared.value.schema_version != 2 or !preparedMatchesManifest(prepared.value, manifest)) return error.NativePreparationDidNotPublishRequestedUpdate;
@@ -155,6 +164,10 @@ pub fn executePreparation(io: Io, helper: []const u8, request_path: []const u8) 
 }
 
 fn executePreparationWithDiagnostics(io: Io, helper: []const u8, request_path: []const u8, diagnostics: *Diagnostics) !void {
+    return executePreparationWithTimeout(io, helper, request_path, diagnostics, preparation_timeout_ms);
+}
+
+fn executePreparationWithTimeout(io: Io, helper: []const u8, request_path: []const u8, diagnostics: *Diagnostics, timeout_ms: u32) !void {
     var environment = try childEnvironment(std.heap.c_allocator);
     defer environment.deinit();
     var child = try std.process.spawn(io, .{
@@ -166,20 +179,71 @@ fn executePreparationWithDiagnostics(io: Io, helper: []const u8, request_path: [
         .create_no_window = native_windows,
     });
     defer terminateChild(io, &child);
-    const diagnostics_file = child.stderr.?;
-    child.stderr = null;
-    defer diagnostics_file.close(io);
+    try supervisePreparationChild(io, &child, diagnostics, timeout_ms);
+}
+
+// Only the worker touches Child while running. Its cleanup kills and joins the
+// exact spawned process before cancelling its diagnostic reader. The caller
+// joins this worker before touching diagnostics or removing the plan/helper.
+fn supervisePreparationChild(io: Io, child: *std.process.Child, diagnostics: *Diagnostics, timeout_ms: u32) !void {
+    defer terminateChild(io, child); // Also covers failure to start the worker.
+    const Completion = struct { result: anyerror!std.process.Child.Term, finished_at: Io.Clock.Timestamp };
+    const Worker = struct {
+        fn run(worker_io: Io, worker_child: *std.process.Child, output: *Diagnostics) Completion {
+            const result = waitPreparationAndDiagnostics(worker_io, worker_child, output);
+            return .{ .result = result, .finished_at = .now(worker_io, .awake) };
+        }
+    };
     diagnostics.len = 0;
-    var drain = try Io.concurrent(io, Diagnostics.drain, .{ diagnostics, io, diagnostics_file });
-    defer drain.cancel(io) catch {};
-    const term = try waitOwnedChild(io, &child);
-    try drain.await(io);
+    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } }).toDeadline(io);
+    const Outcome = union(enum) { child: Completion, timer: Io.Cancelable!void };
+    const outcome = blk: {
+        var buffer: [2]Outcome = undefined;
+        var select = Io.Select(Outcome).init(io, &buffer);
+        defer select.cancelDiscard();
+        try select.concurrent(.child, Worker.run, .{ io, child, diagnostics });
+        try select.concurrent(.timer, Io.Timeout.sleep, .{ deadline, io });
+        break :blk try select.await();
+    };
+    const term = switch (outcome) {
+        .child => |completion| blk: {
+            if (completion.finished_at.compare(.gte, deadline.deadline)) return preparationTimedOut(diagnostics, timeout_ms);
+            break :blk try completion.result;
+        },
+        .timer => |result| {
+            try result;
+            return preparationTimedOut(diagnostics, timeout_ms);
+        },
+    };
     if (term != .exited or term.exited != 0) {
         var prefix: [128]u8 = undefined;
         diagnostics.prepend(std.fmt.bufPrint(&prefix, "Native update preparation failed ({f}): ", .{term}) catch "Native update preparation failed: ");
         return error.NativeUpdatePreparationFailed;
     }
     if (diagnostics.len != 0) std.log.warn("Native update preparation: {s}", .{diagnostics.message()});
+}
+
+fn preparationTimedOut(diagnostics: *Diagnostics, timeout_ms: u32) error{NativeUpdatePreparationTimeout} {
+    var prefix: [256]u8 = undefined;
+    diagnostics.prepend(std.fmt.bufPrint(&prefix, "Native update preparation timed out after {d} seconds. The preparation helper was stopped; retry the update. ", .{timeout_ms / 1000}) catch "Native update preparation timed out. The preparation helper was stopped; retry the update. ");
+    return error.NativeUpdatePreparationTimeout;
+}
+
+fn waitPreparationAndDiagnostics(io: Io, child: *std.process.Child, diagnostics: *Diagnostics) !std.process.Child.Term {
+    defer terminateChild(io, child);
+    const diagnostics_file = child.stderr.?;
+    child.stderr = null;
+    defer diagnostics_file.close(io);
+    var drain = try Io.concurrent(io, Diagnostics.drain, .{ diagnostics, io, diagnostics_file });
+    defer {
+        // Never wait for pipe cancellation while a stubborn helper is alive.
+        // In particular, cancellation must finish before Core unloads its DLL.
+        terminateChild(io, child);
+        drain.cancel(io) catch {};
+    }
+    const term = try waitOwnedChild(io, child);
+    try drain.await(io);
+    return term;
 }
 
 // Zig 0.17's POSIX childWait clears Child.id even when interrupted by
@@ -830,6 +894,191 @@ test "preparation waits can be cancelled and the helper is joined before Core un
     try std.testing.expectEqual(@as(c_int, -1), getsid(started.?));
     var status: c_int = 0;
     try std.testing.expectEqual(@as(c_int, -1), std.c.waitpid(started.?, &status, 0));
+}
+
+// These fixtures use a real, single child process with no cooperative Core Io
+// cancellation. Windows retains a duplicate of the exact process handle, so
+// exit assertions cannot accidentally inspect a reused PID.
+const PreparationProcessWitness = struct {
+    id: std.process.Child.Id,
+    const win = std.os.windows;
+    extern "kernel32" fn DuplicateHandle(win.HANDLE, win.HANDLE, win.HANDLE, *win.HANDLE, win.DWORD, win.BOOL, win.DWORD) callconv(.winapi) win.BOOL;
+    fn retain(child: *const std.process.Child) !PreparationProcessWitness {
+        if (!native_windows) return .{ .id = child.id.? };
+        var handle: win.HANDLE = undefined;
+        if (DuplicateHandle(win.GetCurrentProcess(), child.id.?, win.GetCurrentProcess(), &handle, 0, .FALSE, win.DUPLICATE_SAME_ACCESS) == .FALSE) return error.DuplicateProcessHandleFailed;
+        return .{ .id = handle };
+    }
+    fn deinit(self: PreparationProcessWitness) void {
+        if (native_windows) win.CloseHandle(self.id);
+    }
+    fn expectExited(self: PreparationProcessWitness) !void {
+        if (native_windows) {
+            const timeout: win.LARGE_INTEGER = 0;
+            try std.testing.expectEqual(win.NTSTATUS.WAIT_0, win.ntdll.NtWaitForSingleObject(self.id, .FALSE, &timeout));
+        } else {
+            try std.testing.expectEqual(@as(c_int, -1), getsid(self.id));
+            var status: c_int = 0;
+            try std.testing.expectEqual(@as(c_int, -1), std.c.waitpid(self.id, &status, 0));
+            try std.testing.expectEqual(std.posix.E.CHILD, std.posix.errno(-1));
+        }
+    }
+    fn expectRunning(self: PreparationProcessWitness) !void {
+        if (native_windows) {
+            const timeout: win.LARGE_INTEGER = 0;
+            try std.testing.expectEqual(win.NTSTATUS.TIMEOUT, win.ntdll.NtWaitForSingleObject(self.id, .FALSE, &timeout));
+        } else try std.testing.expect(getsid(self.id) >= 0);
+    }
+};
+
+fn spawnPreparationTestChild(a: A, io: Io, marker: []const u8, stubborn: bool) !std.process.Child {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var environment = try childEnvironment(owned);
+    defer environment.deinit();
+    const argv: []const []const u8 = if (native_windows) blk: {
+        const system_root = (try getEnvironment(owned, "SystemRoot")) orelse return error.MissingSystemRoot;
+        const powershell = try std.fs.path.join(owned, &.{ system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe" });
+        const script = try std.fmt.allocPrint(owned, "$ErrorActionPreference='Stop'; {s} [IO.File]::WriteAllText({s}, 'ready'); {s}", .{
+            if (stubborn) "[Console]::Error.WriteLine('blocked-in-native-call');" else "",
+            try powershellLiteral(owned, marker),
+            if (stubborn) "[Threading.Thread]::Sleep(60000)" else "exit 0",
+        });
+        const utf16 = try std.unicode.utf8ToUtf16LeAlloc(owned, script);
+        const raw = std.mem.sliceAsBytes(utf16);
+        const encoded = try owned.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+        _ = std.base64.standard.Encoder.encode(encoded, raw);
+        break :blk try owned.dupe([]const u8, &.{ powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded });
+    } else &.{ "/bin/sh", "-c", if (stubborn) "trap '' TERM; printf 'blocked-in-native-call\\n' >&2; printf ready > \"$1\"; exec /bin/sleep 60" else "printf ready > \"$1\"; exit 0", "preparation-fixture", marker };
+    return std.process.spawn(io, .{ .environ_map = &environment, .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .pipe, .create_no_window = native_windows });
+}
+
+fn waitPreparationTestChildReady(io: Io, marker: []const u8) !void {
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    while (Io.Clock.awake.now(io).nanoseconds - start < 10 * std.time.ns_per_s) {
+        _ = Io.Dir.cwd().statFile(io, marker, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                try Io.sleep(io, .fromMilliseconds(5), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+    return error.PreparationFixtureDidNotStart;
+}
+
+test "preparation supervisor times out a real stubborn child and permits a clean retry" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.config.arena.allocator();
+    const io = std.testing.io;
+    const marker = try std.fs.path.join(a, &.{ f.temp_root, "stubborn-ready" });
+    var child = try spawnPreparationTestChild(a, io, marker, true);
+    defer terminateChild(io, &child);
+    const witness = try PreparationProcessWitness.retain(&child);
+    defer witness.deinit();
+    try waitPreparationTestChildReady(io, marker);
+    var diagnostics: Diagnostics = .{};
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.NativeUpdatePreparationTimeout, supervisePreparationChild(io, &child, &diagnostics, 100));
+    try std.testing.expect(Io.Clock.awake.now(io).nanoseconds - start < 5 * std.time.ns_per_s);
+    try std.testing.expect(child.id == null);
+    try witness.expectExited();
+    try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "timed out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "retry the update") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "blocked-in-native-call") != null);
+
+    const retry_marker = try std.fs.path.join(a, &.{ f.temp_root, "retry-ready" });
+    var retry = try spawnPreparationTestChild(a, io, retry_marker, false);
+    defer terminateChild(io, &retry);
+    try waitPreparationTestChildReady(io, retry_marker);
+    try supervisePreparationChild(io, &retry, &diagnostics, 5_000);
+    try std.testing.expect(retry.id == null);
+    try std.testing.expectEqual(@as(usize, 0), diagnostics.len);
+}
+
+test "preparation supervisor cancellation joins only its owned child" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.config.arena.allocator();
+    const io = std.testing.io;
+    const marker = try std.fs.path.join(a, &.{ f.temp_root, "owned-ready" });
+    const control_marker = try std.fs.path.join(a, &.{ f.temp_root, "unrelated-ready" });
+    var child = try spawnPreparationTestChild(a, io, marker, true);
+    defer terminateChild(io, &child);
+    var control = try spawnPreparationTestChild(a, io, control_marker, true);
+    defer terminateChild(io, &control);
+    const witness = try PreparationProcessWitness.retain(&child);
+    defer witness.deinit();
+    const control_witness = try PreparationProcessWitness.retain(&control);
+    defer control_witness.deinit();
+    try waitPreparationTestChildReady(io, marker);
+    try waitPreparationTestChildReady(io, control_marker);
+    var diagnostics: Diagnostics = .{};
+    var future = try Io.concurrent(io, supervisePreparationChild, .{ io, &child, &diagnostics, preparation_timeout_ms });
+    defer future.cancel(io) catch {};
+    try Io.sleep(io, .fromMilliseconds(20), .awake);
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.Canceled, future.cancel(io));
+    try std.testing.expect(Io.Clock.awake.now(io).nanoseconds - start < 5 * std.time.ns_per_s);
+    try std.testing.expect(child.id == null);
+    try witness.expectExited();
+    try control_witness.expectRunning();
+}
+
+test "preparation supervisor deadline includes a diagnostic pipe held open after child exit" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.config.arena.allocator();
+    const io = std.testing.io;
+    const marker = try std.fs.path.join(a, &.{ f.temp_root, "exited-ready" });
+    const writer_marker = try std.fs.path.join(a, &.{ f.temp_root, "pipe-writer-ready" });
+    var child = try spawnPreparationTestChild(a, io, marker, false);
+    defer terminateChild(io, &child);
+    var writer = try spawnPreparationTestChild(a, io, writer_marker, true);
+    defer terminateChild(io, &writer);
+    const witness = try PreparationProcessWitness.retain(&child);
+    defer witness.deinit();
+    const writer_witness = try PreparationProcessWitness.retain(&writer);
+    defer writer_witness.deinit();
+    try waitPreparationTestChildReady(io, marker);
+    try waitPreparationTestChildReady(io, writer_marker);
+    // Model a writer inherited by another live process, without giving the
+    // supervisor ownership of that process or depending on shell descendants.
+    child.stderr.?.close(io);
+    child.stderr = writer.stderr;
+    writer.stderr = null;
+    var diagnostics: Diagnostics = .{};
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    try std.testing.expectError(error.NativeUpdatePreparationTimeout, supervisePreparationChild(io, &child, &diagnostics, 100));
+    try std.testing.expect(Io.Clock.awake.now(io).nanoseconds - start < 5 * std.time.ns_per_s);
+    try std.testing.expect(child.id == null);
+    try witness.expectExited();
+    try writer_witness.expectRunning();
+}
+
+test "timed out native preparation removes its request after joining the helper" {
+    if (native_windows) return error.SkipZigTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.config.arena.allocator();
+    const io = std.testing.io;
+    const manifest: protocol.Manifest = .{ .schemaVersion = 1, .identifier = f.prepared.identifier, .channel = f.prepared.channel, .version = f.prepared.version, .hash = f.prepared.hash, .platform = f.prepared.platform, .arch = f.prepared.arch, .artifact = .{ .file = f.prepared.artifact_file } };
+    const marker = try std.fs.path.join(a, &.{ f.temp_root, "timed-out.pid" });
+    try writeFixture(io, f.bundled, try std.fmt.allocPrint(a, "#!/bin/sh\ntrap '' TERM\necho $$ > '{s}'\necho blocked-in-native-call >&2\nexec /bin/sleep 60\n", .{marker}));
+    var diagnostics: Diagnostics = .{};
+    try std.testing.expectError(error.NativeUpdatePreparationTimeout, prepareWithTimeout(std.testing.allocator, io, &f.config, manifest, null, null, &diagnostics, 1_000));
+    const bytes = try protocol.readBounded(a, io, f.temp_root, marker, 32);
+    const pid = try std.fmt.parseInt(i32, std.mem.trim(u8, bytes, " \r\n"), 10);
+    try (PreparationProcessWitness{ .id = pid }).expectExited();
+    const root = try Io.Dir.openDirAbsolute(io, f.config.channel_root, .{ .iterate = true });
+    defer root.close(io);
+    var iterator = root.iterate();
+    while (try iterator.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".electrobun-prepare-"));
+    _ = try Io.Dir.cwd().statFile(io, f.bundled, .{});
+    _ = try Io.Dir.cwd().statFile(io, f.prepared.retained_tar_path, .{});
 }
 
 test "native prepare request validates disabled builds before launching helpers" {
