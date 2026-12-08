@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <tlhelp32.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -518,6 +519,191 @@ int electrobun_read_windows_file_exact(
     }
     CloseHandle(file);
     return 1;
+}
+
+enum { ELECTROBUN_WINDOWS_IMAGE_PATH_CAPACITY = 32768 };
+
+static const wchar_t *windows_image_basename(const wchar_t *path) {
+    const wchar_t *name = path;
+    for (; *path != L'\0'; ++path) {
+        if (*path == L'\\' || *path == L'/') name = path + 1;
+    }
+    return name;
+}
+
+static void remember_windows_process_error(DWORD *first_error, DWORD error) {
+    if (*first_error == ERROR_SUCCESS) {
+        *first_error = error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error;
+    }
+}
+
+static wchar_t *canonical_windows_image_path(
+    const wchar_t *path,
+    DWORD *error_code) {
+    HANDLE file;
+    wchar_t *canonical;
+    DWORD length;
+    DWORD error;
+
+    file = CreateFileW(
+        path, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        *error_code = GetLastError();
+        return NULL;
+    }
+    canonical = (wchar_t *)HeapAlloc(
+        GetProcessHeap(), 0,
+        ELECTROBUN_WINDOWS_IMAGE_PATH_CAPACITY * sizeof(wchar_t));
+    if (canonical == NULL) {
+        CloseHandle(file);
+        *error_code = ERROR_NOT_ENOUGH_MEMORY;
+        return NULL;
+    }
+    length = GetFinalPathNameByHandleW(
+        file, canonical, ELECTROBUN_WINDOWS_IMAGE_PATH_CAPACITY,
+        FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+    error = length == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
+    CloseHandle(file);
+    if (length == 0 || length >= ELECTROBUN_WINDOWS_IMAGE_PATH_CAPACITY) {
+        HeapFree(GetProcessHeap(), 0, canonical);
+        *error_code = error;
+        return NULL;
+    }
+    return canonical;
+}
+
+/* Recovery only observes processes; it never terminates or waits for an app.
+   Return 1 for a live exact image, 0 for verified absence, and -1 when absence
+   cannot be established. A positive match wins over unrelated query failures. */
+int electrobun_windows_image_process_state(
+    const wchar_t *expected_image,
+    DWORD *error_code) {
+    wchar_t *expected = NULL;
+    wchar_t *image = NULL;
+    HANDLE snapshot = INVALID_HANDLE_VALUE;
+    PROCESSENTRY32W entry = {0};
+    DWORD first_error = ERROR_SUCCESS;
+    DWORD error = ERROR_SUCCESS;
+    DWORD length;
+    int result = 0;
+    BOOL more;
+
+    if (error_code == NULL) return -1;
+    *error_code = ERROR_SUCCESS;
+    if (expected_image == NULL || expected_image[0] == L'\0') {
+        *error_code = ERROR_INVALID_PARAMETER;
+        return -1;
+    }
+    expected = canonical_windows_image_path(expected_image, &first_error);
+    if (expected == NULL) goto cleanup;
+    image = (wchar_t *)HeapAlloc(
+        GetProcessHeap(), 0,
+        ELECTROBUN_WINDOWS_IMAGE_PATH_CAPACITY * sizeof(wchar_t));
+    if (image == NULL) {
+        remember_windows_process_error(&first_error, ERROR_NOT_ENOUGH_MEMORY);
+        goto cleanup;
+    }
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        remember_windows_process_error(&first_error, GetLastError());
+        goto cleanup;
+    }
+    entry.dwSize = sizeof(entry);
+    more = Process32FirstW(snapshot, &entry);
+    while (more) {
+        const wchar_t *names[] = {
+            windows_image_basename(expected_image),
+            windows_image_basename(expected),
+        };
+        HANDLE process;
+        wchar_t *candidate;
+        DWORD wait;
+        int matches_name = 0;
+        int comparison;
+        size_t index;
+
+        for (index = 0; index < ARRAYSIZE(names); ++index) {
+            if (names[index][0] == L'\0') continue;
+            comparison = CompareStringOrdinal(
+                entry.szExeFile, -1, names[index], -1, TRUE);
+            if (comparison == CSTR_EQUAL) matches_name = 1;
+            if (comparison == 0) {
+                remember_windows_process_error(&first_error, GetLastError());
+            }
+        }
+        if (!matches_name) goto next_process;
+        process = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            FALSE, entry.th32ProcessID);
+        if (process == NULL) {
+            error = GetLastError();
+            /* A snapshot entry may disappear before its handle is opened. */
+            if (error != ERROR_INVALID_PARAMETER) {
+                remember_windows_process_error(&first_error, error);
+            }
+            goto next_process;
+        }
+        wait = WaitForSingleObject(process, 0);
+        if (wait != WAIT_TIMEOUT) {
+            if (wait != WAIT_OBJECT_0) {
+                remember_windows_process_error(
+                    &first_error, wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE);
+            }
+            CloseHandle(process);
+            goto next_process;
+        }
+        length = ELECTROBUN_WINDOWS_IMAGE_PATH_CAPACITY;
+        if (!QueryFullProcessImageNameW(process, 0, image, &length)) {
+            error = GetLastError();
+            if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+                remember_windows_process_error(&first_error, error);
+            }
+            CloseHandle(process);
+            goto next_process;
+        }
+        candidate = canonical_windows_image_path(image, &error);
+        if (candidate == NULL) {
+            if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+                remember_windows_process_error(&first_error, error);
+            }
+            CloseHandle(process);
+            goto next_process;
+        }
+        /* Resolve both paths through file handles, including junctions and
+           short directory names. NT volume paths also normalize drive aliases.
+           Full Unicode path equality excludes sibling installations. */
+        comparison = CompareStringOrdinal(expected, -1, candidate, -1, TRUE);
+        error = comparison == 0 ? GetLastError() : ERROR_SUCCESS;
+        HeapFree(GetProcessHeap(), 0, candidate);
+        if (comparison == 0) remember_windows_process_error(&first_error, error);
+        if (comparison == CSTR_EQUAL) {
+            /* Keep the queried process handle until this final liveness check.
+               Reusing its PID cannot substitute a different process here. */
+            wait = WaitForSingleObject(process, 0);
+            if (wait == WAIT_TIMEOUT) result = 1;
+            else if (wait != WAIT_OBJECT_0) {
+                remember_windows_process_error(
+                    &first_error, wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE);
+            }
+        }
+        CloseHandle(process);
+        if (result == 1) goto cleanup;
+
+next_process:
+        more = Process32NextW(snapshot, &entry);
+    }
+    error = GetLastError();
+    if (error != ERROR_NO_MORE_FILES) remember_windows_process_error(&first_error, error);
+
+cleanup:
+    if (snapshot != INVALID_HANDLE_VALUE) CloseHandle(snapshot);
+    if (image != NULL) HeapFree(GetProcessHeap(), 0, image);
+    if (expected != NULL) HeapFree(GetProcessHeap(), 0, expected);
+    if (result == 1) return 1;
+    *error_code = first_error;
+    return first_error == ERROR_SUCCESS ? 0 : -1;
 }
 
 enum {

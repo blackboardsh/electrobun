@@ -271,6 +271,10 @@ const windows_uninstall_sync = if (builtin.os.tag == .windows) struct {
 } else struct {};
 
 const windows_uninstall_ui = if (builtin.os.tag == .windows) struct {
+    extern fn electrobun_windows_image_process_state(
+        expected_image: [*:0]const u16,
+        error_code: *u32,
+    ) callconv(.c) c_int;
     extern fn electrobun_show_windows_uninstall_prompt(app_name: [*:0]const u16) callconv(.c) c_int;
     extern fn electrobun_preview_windows_uninstall_prompt(app_name: [*:0]const u16) callconv(.c) c_int;
     extern fn electrobun_atomic_copy_windows_manager(
@@ -7850,12 +7854,53 @@ fn recoverApplyUpdateFailure(
         },
         .relaunch => {},
     }
+    if (builtin.os.tag == .windows) {
+        const launcher_path = applyUpdateLauncherPath(allocator, plan.app_bundle_path) catch |err| {
+            std.debug.print("Warning: Could not locate the recovery launcher: {}\n", .{err});
+            return;
+        };
+        defer allocator.free(launcher_path);
+        const observation = windowsImageProcessState(allocator, launcher_path) catch |err| {
+            std.debug.print("Warning: Could not check for an existing launcher; skipping automatic recovery launch: {}\n", .{err});
+            return;
+        };
+        switch (observation.state) {
+            .absent => {},
+            .running => {
+                std.debug.print("The installed launcher is still running; skipping duplicate recovery launch.\n", .{});
+                return;
+            },
+            .unknown => {
+                std.debug.print("Warning: Could not determine whether the installed launcher is running (Windows error {d}); skipping automatic recovery launch.\n", .{observation.error_code});
+                return;
+            },
+        }
+    }
     launchAppliedUpdate(allocator, plan.app_bundle_path) catch |launch_error| {
         std.debug.print(
             "Warning: Could not relaunch the previous application after update failure: {}\n",
             .{launch_error},
         );
     };
+}
+
+const WindowsImageProcessState = enum { absent, running, unknown };
+
+fn windowsImageProcessState(allocator: std.mem.Allocator, image_path: []const u8) !struct {
+    state: WindowsImageProcessState,
+    error_code: u32,
+} {
+    if (builtin.os.tag != .windows) unreachable;
+    const image_path_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, image_path);
+    defer allocator.free(image_path_w);
+    var error_code: u32 = 0;
+    const state: WindowsImageProcessState = switch (windows_uninstall_ui.electrobun_windows_image_process_state(image_path_w.ptr, &error_code)) {
+        0 => .absent,
+        1 => .running,
+        -1 => .unknown,
+        else => return error.InvalidWindowsProcessObservation,
+    };
+    return .{ .state = state, .error_code = error_code };
 }
 
 fn performApplyUpdateTransaction(
@@ -11128,6 +11173,30 @@ test "Windows blocked-swap diagnostics retain the error and explain retry" {
     }
     try std.testing.expectEqualStrings("FileNotFound", applyUpdateFailureMessage(.swapping, error.FileNotFound));
     try std.testing.expectEqualStrings("AccessDenied", applyUpdateFailureMessage(.validating, error.AccessDenied));
+}
+
+test "Windows recovery process probe matches the exact live image, not its basename" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    g_io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const self_path = try std.process.executablePathAlloc(g_io, allocator);
+    defer allocator.free(self_path);
+    const live = try windowsImageProcessState(allocator, self_path);
+    try std.testing.expectEqual(WindowsImageProcessState.running, live.state);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const basename = std.fs.path.basename(self_path);
+    try tmp.dir.writeFile(g_io, .{ .sub_path = basename, .data = "different file with the same executable basename" });
+    const other_path = try tmp.dir.realPathFileAlloc(g_io, basename, allocator);
+    defer allocator.free(other_path);
+    const unrelated = try windowsImageProcessState(allocator, other_path);
+    try std.testing.expectEqual(WindowsImageProcessState.absent, unrelated.state);
+
+    try tmp.dir.deleteFile(g_io, basename);
+    const missing = try windowsImageProcessState(allocator, other_path);
+    try std.testing.expectEqual(WindowsImageProcessState.unknown, missing.state);
+    try std.testing.expect(missing.error_code != 0);
 }
 
 test "validation failure recovery requires an owned pointer and idle lifecycle gates" {
