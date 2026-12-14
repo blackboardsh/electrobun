@@ -112,3 +112,83 @@ assert.ok(hit)
 reader.ui.scroll(130)
 assert.ok(!frame().equals(first))
 console.log('Independent document, link hit testing and scroll passed')
+
+// Layout bounds share the GPU UI coordinate space even on a Retina canvas.
+for (const [w, h, s] of [
+  [300, 216, 1],
+  [650, 442, 2],
+]) {
+  ui.draw(w * s, h * s, s)
+  const rect = (tag) => {
+    const id = ui.findView(...copy(tag))
+    assert.ok(id)
+    const p = ui.viewBounds(id)
+    assert.ok(p)
+    return [...new Float32Array(ui.memory.buffer, p, 4)]
+  }
+  const [x, y, width, height] = rect('gpuview')
+  const [left, top, ww, wh] = rect('webview')
+  assert.ok(
+    width > 100 &&
+      height > 100 &&
+      ww > width &&
+      left > x + width &&
+      left + ww <= w,
+  )
+  assert.ok(y === top && height === wh && top + wh <= h)
+}
+const { cube } = await import('./cube.js')
+let animate, cancelled
+const points = []
+const noop = () => {}
+const ctx = {
+  clearRect: () => (points.length = 0),
+  beginPath: noop,
+  lineTo: (x, y) => points.push(x, y),
+  closePath: noop,
+  fill: noop,
+  stroke: noop,
+}
+Object.assign(globalThis, {
+  document: { createElement: () => ({ style: {}, getContext: () => ctx }) },
+  devicePixelRatio: 2,
+  requestAnimationFrame: (fn) => {
+    animate = fn
+    return 7
+  },
+  cancelAnimationFrame: (id) => (cancelled = id),
+})
+const host = {
+  style: {},
+  dataset: {},
+  append: noop,
+  setAttribute: noop,
+  closest: () => null,
+  clientWidth: 220,
+  clientHeight: 300,
+  setPointerCapture: noop,
+}
+const dispose = cube(host, null)
+animate(0)
+const initial = points.slice()
+assert.equal(initial.length, 48)
+animate(30)
+assert.notDeepEqual(points, initial)
+const dragStart = points.slice()
+const start = {
+  clientX: 55,
+  clientY: 60,
+  button: 0,
+  timeStamp: 30,
+  pointerId: 1,
+}
+host.onpointerdown(start)
+animate(60)
+assert.deepEqual(points, dragStart)
+host.onpointermove({ ...start, clientX: 120, clientY: 42, timeStamp: 60 })
+animate(80)
+assert.notDeepEqual(points, dragStart)
+host.onpointerup()
+dispose()
+assert.equal(cancelled, 7)
+console.log('Surface sizes, cube spin, drag, release and disposal passed')

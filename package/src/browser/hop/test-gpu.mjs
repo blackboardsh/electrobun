@@ -1,12 +1,21 @@
-import { create, globals } from 'webgpu'
-import fs from 'node:fs'
-import { strict as assert } from 'node:assert'
 import { pipeline, gpuCanvas } from '../gpu-ui/webgpu.js'
-Object.assign(globalThis, globals)
-navigator.gpu = create([])
+const assert = {
+  ok(value, message) {
+    if (!value) throw Error(message || 'GPU assertion failed')
+  },
+  equal(actual, expected) {
+    if (actual !== expected) throw Error(actual?.message ?? String(actual))
+  },
+}
 const root = new URL('../../', import.meta.url)
-const read = (p) => fs.readFileSync(new URL(p, root))
-const gpu = await pipeline(read('ui-core/src/render/ui.wgsl').toString())
+const read = async (p) => {
+  const r = await fetch(new URL(p, root))
+  if (!r.ok) throw Error('Missing ' + p)
+  return new Uint8Array(await r.arrayBuffer())
+}
+const gpu = await pipeline(
+  new TextDecoder().decode(await read('ui-core/src/render/ui.wgsl')),
+)
 if (!gpu) throw Error('No WebGPU adapter')
 const { device, format } = gpu
 console.log(format, device.adapterInfo)
@@ -32,16 +41,16 @@ const c = gpuCanvas(
 )
 const { surface } = await import('../gpu-ui/surface.js')
 const { ui, copy } = surface(
-  await WebAssembly.compile(read('ui-core/zig-out/browser/ui.wasm')),
-  read('ui-core/testdata/fonts/Roboto-Subset.ttf'),
+  await WebAssembly.compile(await read('ui-core/zig-out/browser/ui.wasm')),
+  await read('ui-core/testdata/fonts/Roboto-Subset.ttf'),
   () => {},
   c.upload,
 )
 ui.number(...copy('count'), 42)
 const theme = ui.number(...copy('dark'), 0)
 ui.mount(
-  ...copy(read('sdks/hop/starter/view.html')),
-  ...copy(read('sdks/hop/starter/style.css')),
+  ...copy(await read('sdks/hop/starter/view.html')),
+  ...copy(await read('sdks/hop/starter/style.css')),
 )
 async function render() {
   const n = ui.draw(400, 300, 1)
@@ -58,12 +67,10 @@ async function render() {
   )
   device.queue.submit([enc.finish()])
   await b.mapAsync(GPUMapMode.READ)
-  const img = Buffer.from(b.getMappedRange()),
-    raw = Buffer.concat(
-      Array.from({ length: 300 }, (_, y) =>
-        img.subarray(y * 1792, y * 1792 + 1600),
-      ),
-    )
+  const img = new Uint8Array(b.getMappedRange())
+  const raw = new Uint8Array(400 * 300 * 4)
+  for (let y = 0; y < 300; y++)
+    raw.set(img.subarray(y * 1792, y * 1792 + 1600), y * 1600)
   if (format === 'bgra8unorm')
     for (let i = 0; i < raw.length; i += 4) {
       const r = raw[i]
@@ -91,10 +98,7 @@ assert.ok(
   night.some((value, i) => i % 4 === 0 && value > 230),
   'Expected light text',
 )
-if (process.env.HOP_FRAME) fs.writeFileSync(process.env.HOP_FRAME, night)
 tex.destroy()
 assert.equal(await device.popErrorScope(), null)
-console.log('Browser shader pipeline and GPU readback passed')
 c.dispose()
 device.destroy()
-process.exit(0)

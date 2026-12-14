@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Hop GPU readback</title>
+<pre>Testing the browser WebGPU adapter…</pre>
+<script type="module">
+  const result = document.querySelector('pre')
+  try {
+    await import('./test-gpu.mjs')
+    result.textContent = 'WebGPU light and dark readback passed'
+  } catch (error) {
+    result.textContent = String(error)
+    throw error
+  }
+</script>

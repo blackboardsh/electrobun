@@ -108,3 +108,23 @@ export fn linkAt(x: f32, y: f32) u32 {
 export fn scroll(dy: f32) void {
     _ = ui.ix.scrollBy(ui.doc.documentElement(), 0, dy);
 }
+
+// The host composites child surfaces using the same content origin as desktop.
+var bounds: [4]f32 = undefined;
+export fn findView(p: [*]const u8, len: usize) u32 {
+    const id = @import("style.zig").querySelector(ui.doc, ui.doc.root, p[0..len]) catch return 0;
+    return if (id == @import("dom.zig").null_id) 0 else id;
+}
+export fn viewBounds(id: u32) ?*[4]f32 {
+    const origin = ui.ix.contentOrigin(id) orelse return null;
+    const box = @import("layout.zig").boxOfNode(ui.doc.node(id)) orelse return null;
+    const content = box.contentBox();
+    bounds = .{ origin[0], origin[1], content.w, content.h };
+    return &bounds;
+}
+export fn viewSource(id: u32, out: [*]u8, capacity: usize) usize {
+    const src = ui.doc.getAttribute(id, "src") orelse return 0;
+    if (src.len > capacity) return 0;
+    @memcpy(out[0..src.len], src);
+    return src.len;
+}

@@ -1,3 +1,4 @@
+import { mountViews } from './views.js'
 import { surface } from '../gpu-ui/surface.js'
 import { gpuCanvas, pipeline } from '../gpu-ui/webgpu.js'
 
@@ -41,6 +42,7 @@ export function prepare(runtime, compiled, files, onFault) {
   const signals = new Map(),
     handlers = new Map()
   let view,
+    layers,
     ui,
     copy,
     timer,
@@ -71,6 +73,7 @@ export function prepare(runtime, compiled, files, onFault) {
     clearTimeout(timer)
     cancelAnimationFrame(raf)
     observer?.disconnect()
+    layers?.dispose()
     view?.dispose()
     root.remove()
   }
@@ -115,6 +118,7 @@ export function prepare(runtime, compiled, files, onFault) {
     update(commands)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
+    layers = mountViews(root, view, runtime)
     paint(400, 270, 1)
   }
   function update(commands) {
@@ -146,6 +150,7 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   function paint(w, h, scale) {
     run.renderer = view.paint(w, h, scale)
+    layers.layout()
   }
   function repaint() {
     if (dead || raf) return
@@ -162,6 +167,7 @@ export function prepare(runtime, compiled, files, onFault) {
     })
   }
   function attach() {
+    layers.attach()
     observer = new ResizeObserver(repaint)
     observer.observe(root)
     const input = (kind, x = 0, y = 0) => {
@@ -179,6 +185,7 @@ export function prepare(runtime, compiled, files, onFault) {
       'pointerleave',
     ].entries()) {
       root.addEventListener(type, (e) => {
+        if (e.target.closest('.webview,.gpuview')) return
         if (i === 1) {
           root.focus()
           root.setPointerCapture(e.pointerId)
@@ -189,6 +196,7 @@ export function prepare(runtime, compiled, files, onFault) {
     }
     root.onblur = () => input(7)
     root.onkeydown = (e) => {
+      if (e.target !== root) return
       if (e.key === 'Tab') {
         e.preventDefault()
         input(4, +e.shiftKey)
@@ -199,6 +207,7 @@ export function prepare(runtime, compiled, files, onFault) {
       }
     }
     root.onkeyup = (e) => {
+      if (e.target !== root) return
       if (e.key === 'Enter' || e.key === ' ') input(6)
     }
     repaint()
