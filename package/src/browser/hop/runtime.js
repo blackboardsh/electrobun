@@ -1,0 +1,232 @@
+import { surface } from '../gpu-ui/surface.js'
+import { gpuCanvas, pipeline } from '../gpu-ui/webgpu.js'
+
+export async function loadRuntime() {
+  async function asset(name) {
+    const response = await fetch(name)
+    if (!response.ok) throw Error('Missing asset ' + name)
+    return response
+  }
+  const [module, font, graphics, guest, sdk] = await Promise.all([
+    asset('ui.wasm')
+      .then((r) => r.arrayBuffer())
+      .then((b) => WebAssembly.compile(b)),
+    asset('Roboto-Subset.ttf').then((r) => r.arrayBuffer()),
+    asset('ui.wgsl')
+      .then((r) => r.text())
+      .then(pipeline)
+      .catch((e) => {
+        console.warn(e)
+        return null
+      }),
+    asset('guest.js').then((r) => r.blob()),
+    asset('sdk.ts').then((r) => r.text()),
+  ])
+  // Keep the worker script available for fresh runs while offline.
+  const url = URL.createObjectURL(
+    new Blob([guest], { type: 'text/javascript' }),
+  )
+  return { module, font: new Uint8Array(font), graphics, url, sdk }
+}
+
+export function prepare(runtime, compiled, files, onFault) {
+  const worker = new Worker(runtime.url, { type: 'module' })
+  const root = document.createElement('div')
+  root.tabIndex = 0
+  root.setAttribute(
+    'aria-label',
+    'Hop app. Tab to focus the button, Enter to activate, Escape to return to code.',
+  )
+  root.className = 'surface'
+  const hardware = document.createElement('canvas')
+  const software = document.createElement('canvas')
+  root.append(hardware, software)
+  const signals = new Map(),
+    handlers = new Map()
+  let gpu,
+    ui,
+    copy,
+    timer,
+    raf,
+    observer,
+    dead = false,
+    pending = 0
+  const run = { root, title: 'Hop', tray: '', dispose, ready: null, attach }
+  let resolve, reject
+  run.ready = new Promise((ok, fail) => {
+    resolve = ok
+    reject = fail
+  })
+  function dispose() {
+    dead = true
+    worker.terminate()
+    clearTimeout(timer)
+    cancelAnimationFrame(raf)
+    observer?.disconnect()
+    gpu?.dispose()
+    gpu = null
+    root.remove()
+  }
+  function fail(error) {
+    if (dead) return
+    if (resolve) {
+      reject(error)
+      dispose()
+    } else {
+      worker.terminate()
+      clearTimeout(timer)
+      onFault(error)
+    }
+  }
+  function send(event, module) {
+    if (dead || pending >= 16) return
+    if (!pending++)
+      timer = setTimeout(
+        () => fail(Error('App stopped after 2 seconds without a response')),
+        2000,
+      )
+    worker.postMessage({ event, module })
+  }
+  function bind(commands) {
+    if (runtime.graphics) {
+      try {
+        gpu = gpuCanvas(hardware, runtime.graphics)
+      } catch (e) {
+        console.warn(e)
+      }
+    }
+    const view = surface(
+      runtime.module,
+      runtime.font,
+      (id) => send(handlers.get(id)),
+      (...args) => gpu.upload(...args),
+    )
+    ui = view.ui
+    copy = view.copy
+    for (const match of files['view.html'].matchAll(
+      /\bonclick\s*=\s*\{\s*(\w+)\s*\}/g,
+    )) {
+      const name = match[1],
+        id = handlers.size + 1
+      if (
+        !WebAssembly.Module.exports(compiled).some(
+          (e) => e.kind === 'function' && e.name === name,
+        )
+      )
+        throw Error('view.html references missing handler ' + name)
+      if (!ui.handler(...copy(name), id)) throw Error('Unable to bind ' + name)
+      handlers.set(id, name)
+    }
+    update(commands)
+    if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
+      throw Error('Check view.html and style.css')
+    paint(400, 270, 1)
+  }
+  function update(commands) {
+    for (const { kind, name, value } of commands) {
+      if (kind === 'window') run.title = name
+      if (kind === 'tray') run.tray = name
+      if (kind !== 'signal') continue
+      if (!Number.isFinite(value)) throw Error('Non-finite signal value')
+      if (!signals.has(name)) {
+        if (signals.size >= 128) throw Error('Too many signals')
+        const id = ui.number(...copy(name), value)
+        if (!id) throw Error('Failed to create signal')
+        signals.set(name, id)
+      } else ui.set(signals.get(name), value)
+    }
+  }
+  function paint(w, h, scale) {
+    const n = gpu && ui.draw(w, h, scale)
+    const canvas = n ? hardware : software
+    hardware.hidden = !n
+    software.hidden = !!n
+    if (canvas.width !== w) canvas.width = w
+    if (canvas.height !== h) canvas.height = h
+    if (n) {
+      gpu.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), scale)
+    } else {
+      const p = ui.frame(w, h, scale)
+      if (!p) throw Error('GPU UI frame failed')
+      const pixels = new Uint8ClampedArray(ui.memory.buffer, p, w * h * 4)
+      software.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0)
+    }
+    run.renderer = n ? 'WebGPU' : 'CPU'
+  }
+  function repaint() {
+    if (dead || raf) return
+    raf = requestAnimationFrame(() => {
+      raf = 0
+      const { clientWidth: w, clientHeight: h } = root
+      if (!w || !h) return
+      const s = Math.min(devicePixelRatio, 2, 2048 / Math.max(w, h))
+      try {
+        paint(Math.round(w * s), Math.round(h * s), s)
+      } catch (e) {
+        fail(e)
+      }
+    })
+  }
+  function attach() {
+    observer = new ResizeObserver(repaint)
+    observer.observe(root)
+    const input = (kind, x = 0, y = 0) => {
+      try {
+        ui.input(kind, x, y)
+        repaint()
+      } catch (e) {
+        fail(e)
+      }
+    }
+    for (const [i, type] of [
+      'pointermove',
+      'pointerdown',
+      'pointerup',
+      'pointerleave',
+    ].entries()) {
+      root.addEventListener(type, (e) => {
+        if (i === 1) {
+          root.focus()
+          root.setPointerCapture(e.pointerId)
+        }
+        const r = root.getBoundingClientRect()
+        input(i, e.clientX - r.left, e.clientY - r.top)
+      })
+    }
+    root.onblur = () => input(7)
+    root.onkeydown = (e) => {
+      if (e.key === 'Tab') {
+        e.preventDefault()
+        input(4, +e.shiftKey)
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault()
+        input(5)
+      }
+    }
+    root.onkeyup = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') input(6)
+    }
+    repaint()
+  }
+  worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
+  worker.onmessage = ({ data }) => {
+    if (dead) return
+    if (!--pending) clearTimeout(timer)
+    try {
+      if (data.error) throw Error(data.error)
+      if (resolve) {
+        bind(data.commands)
+        resolve(run)
+        resolve = null
+      } else {
+        update(data.commands)
+        repaint()
+      }
+    } catch (e) {
+      fail(e)
+    }
+  }
+  send('start', compiled)
+  return run
+}

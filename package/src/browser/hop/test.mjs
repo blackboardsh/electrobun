@@ -1,0 +1,68 @@
+import { readFileSync } from 'node:fs'
+import { strict as assert } from 'node:assert'
+import { compile } from './compiler.js'
+import { launch } from './guest.js'
+import { surface } from '../gpu-ui/surface.js'
+
+const read = (path, encoding) =>
+  readFileSync(new URL(path, import.meta.url), encoding)
+const starter = (name) => read('../../sdks/hop/starter/' + name, 'utf8')
+const sdk = read('../../sdks/hop/index.ts', 'utf8')
+const source = starter('main.ts')
+const app = async (code) =>
+  launch(await WebAssembly.compile(await compile(code, sdk)))
+await assert.rejects(app(source + '\nlet oops = ;'), /main.ts/)
+const invoke = await app(source)
+const commands = invoke('start')
+assert.deepEqual(
+  commands.map((c) => c.kind),
+  ['window', 'tray', 'signal'],
+)
+const assets = '../../ui-core/zig-out/browser/'
+let uploads = 0,
+  clicked = 0
+const { ui, copy } = surface(
+  await WebAssembly.compile(read(assets + 'ui.wasm')),
+  read(assets + 'Roboto-Subset.ttf'),
+  (id) => (clicked = id),
+  () => uploads++,
+)
+const signal = ui.number(...copy(commands[2].name), commands[2].value)
+assert.ok(signal)
+assert.ok(ui.handler(...copy('bump'), 7))
+assert.ok(
+  ui.mount(...copy(starter('view.html')), ...copy(starter('style.css'))),
+)
+const draw = () => ui.draw(400, 300, 1)
+assert.ok(draw() > 0 && uploads > 0)
+function pixels() {
+  const ptr = ui.frame(400, 300, 1)
+  assert.ok(ptr)
+  return new Uint8Array(ui.memory.buffer, ptr, 400 * 300 * 4).slice()
+}
+pixels()
+for (let y = 0; y < 300 && !clicked; y += 5) {
+  ui.input(1, 60, y)
+  ui.input(2, 60, y)
+}
+assert.equal(clicked, 7)
+const [update] = invoke('bump')
+assert.equal(update.value, 1)
+ui.input(3, 0, 0)
+ui.input(7, 0, 0)
+const before = pixels()
+ui.set(signal, update.value)
+const after = pixels()
+assert.ok(before.some((byte, i) => byte !== after[i]))
+clicked = 0
+ui.input(4, 0, 0)
+ui.input(5, 0, 0)
+ui.input(6, 0, 0)
+assert.equal(clicked, 7)
+assert.ok(ui.draw(800, 600, 2) > 0)
+const edited = await app(source.replace('+= 1', '+= 5'))
+edited('start')
+assert.equal(edited('bump')[0].value, 5)
+console.log(
+  'Starter compile, bad save, click, redraw, resize and edited relaunch passed',
+)

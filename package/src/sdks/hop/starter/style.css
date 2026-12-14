@@ -1,0 +1,22 @@
+body {
+  margin: 0;
+  background: #fffaf1;
+  color: #252039;
+  font-family: Roboto, sans-serif;
+}
+
+main { padding: 34px; }
+.tag { font-size: 12px; color: #7850cc; font-weight: 700; }
+h1 { margin: 12px 0 4px; font-size: 34px; }
+p { margin: 0 0 24px; color: #635d72; }
+button {
+  background: #663acf;
+  color: white;
+  border: 0;
+  border-radius: 10px;
+  padding: 12px 24px;
+  font-weight: 700;
+  font-size: 16px;
+}
+button:hover { background: #5124ad; }
+button:active { background: #381878; }
