@@ -6,7 +6,7 @@ export async function compile(source, sdk) {
   let binary
   const files = new Map([
     ['main.ts', source],
-    ['node_modules/hop/index.ts', sdk],
+    ['node_modules/electrobun/index.ts', sdk],
   ])
   const result = await asc.main(
     ['main.ts', '--outFile', 'app.wasm', '--maximumMemory', '256'],

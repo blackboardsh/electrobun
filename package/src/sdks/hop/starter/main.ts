@@ -1,4 +1,4 @@
-import { window, tray, trayItem, trayCheckbox, signal } from "hop"
+import { window, tray, trayItem, trayCheckbox, signal } from "electrobun"
 
 let count: i32 = 0
 let dark = false

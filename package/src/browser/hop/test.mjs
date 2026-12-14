@@ -14,6 +14,7 @@ const app = async (code) =>
 await assert.rejects(app(source + '\nlet oops = ;'), /main.ts/)
 const invoke = await app(source)
 const commands = invoke('start')
+assert.match(source, /from "electrobun"/)
 assert.deepEqual(
   commands.map((c) => c.kind),
   ['window', 'tray', 'menu', 'signal', 'menu', 'signal'],
