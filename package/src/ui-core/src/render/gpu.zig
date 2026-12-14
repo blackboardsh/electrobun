@@ -3,6 +3,8 @@
 //! renderer (render/sdf.zig). Text uses a glyph atlas, gradients a LUT
 //! texture, and opacity/filter groups render into offscreen layers. Frames are
 //! drawn into a persistent offscreen target and then blitted to the surface.
+const web = @import("builtin").target.cpu.arch == .wasm32;
+extern "surface" fn upload(kind: u32, x: u32, y: u32, w: u32, h: u32, p: [*]const u8) void;
 const std = @import("std");
 const wgpu = @import("wgpu.zig");
 const geom = @import("../geom.zig");
@@ -143,6 +145,27 @@ pub const Renderer = struct {
     height: u32 = 0,
     scale: f32 = 1,
     frame_count: u64 = 0,
+
+    /// WebGPU lives in the browser. Only the frame builder and font atlases
+    /// are used here. Native Dawn handles are never accessed by this path.
+    pub fn initBrowser(gpa: Allocator, fonts: font.Backend) Renderer {
+        const atlas = Atlas{ .tex = undefined, .view = undefined, .size = 1024, .format_bpp = 1 };
+        return .{ .gpa = gpa, .fonts = fonts, .atlas = atlas, .color_atlas = .{ .tex = undefined, .view = undefined, .size = 1024, .format_bpp = 4 }, .api = undefined, .ctx = undefined, .format = 0, .pipeline = undefined, .blur_pipeline = undefined, .blit_pipeline = undefined, .bgl0 = undefined, .bgl1 = undefined, .blur_bgl = undefined, .sampler = undefined, .nearest = undefined, .uniforms = undefined, .blur_uniforms = undefined, .lut = undefined, .lut_view = undefined, .dummy = undefined };
+    }
+
+    pub fn browserFrame(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) ![]const u8 {
+        // Multi-pass compositing and image textures still use the CPU twin.
+        for (dl.cmds.items) |cmd| switch (cmd) {
+            .push_layer, .image, .surface => return error.RequiresCPU,
+            else => {},
+        };
+        r.width = w;
+        r.height = h;
+        r.scale = scale;
+        try r.buildFrame(dl);
+        if (r.lut_rows > 0) upload(2, 0, 0, 256, r.lut_rows, r.lut_data.items.ptr);
+        return std.mem.sliceAsBytes(r.prims.items);
+    }
 
     pub fn init(gpa: Allocator, api: *const wgpu.Api, ctx: wgpu.Context, fonts: font.Backend, format: u32) !*Renderer {
         const r = try gpa.create(Renderer);
@@ -371,9 +394,9 @@ pub const Renderer = struct {
                 buf[i * 4 + 2] = bm.pixels[i * 4 + 0];
                 buf[i * 4 + 3] = bm.pixels[i * 4 + 3];
             }
-            r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, buf.ptr, buf.len, &.{ .bytes_per_row = bm.width * 4, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
+            if (web) upload(1, pos[0], pos[1], bm.width, bm.height, buf.ptr) else r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, buf.ptr, buf.len, &.{ .bytes_per_row = bm.width * 4, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
         } else {
-            r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, bm.pixels.ptr, @as(usize, bm.width) * bm.height, &.{ .bytes_per_row = bm.width, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
+            if (web) upload(0, pos[0], pos[1], bm.width, bm.height, bm.pixels.ptr) else r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, bm.pixels.ptr, @as(usize, bm.width) * bm.height, &.{ .bytes_per_row = bm.width, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
         }
         const g = AtlasGlyph{ .x = @intCast(pos[0]), .y = @intCast(pos[1]), .w = @intCast(bm.width), .h = @intCast(bm.height), .left = bm.left, .top = bm.top, .color = color, .empty = false };
         r.glyphs.put(r.gpa, key, g) catch {};
@@ -473,7 +496,7 @@ pub const Renderer = struct {
     }
 
     fn kindBits(k: Kind) f32 {
-        return @floatFromInt(@intFromEnum(k));
+        return @floatFromInt(@backingInt(k));
     }
 
     fn lutRow(r: *Renderer, g: style_mod.Gradient, rect: Rect) !u32 {
@@ -610,6 +633,7 @@ pub const Renderer = struct {
                 }
             },
             .image => |c| {
+                if (web) return error.RequiresCPU;
                 const img = r.textureFor(c.image) orelse continue;
                 try b.setBind(img.bind);
                 const iw: f32 = @floatFromInt(img.w);
@@ -635,6 +659,7 @@ pub const Renderer = struct {
             },
             .pop_transform => _ = b.transforms.pop(),
             .push_layer => |l| {
+                if (web) return error.RequiresCPU;
                 if (l.backdrop.len > 0) try r.backdrop(&b, l.bounds, l.radii, l.backdrop);
                 try b.flush();
                 const layer = try r.acquireLayer();
@@ -644,6 +669,7 @@ pub const Renderer = struct {
                 b.pending_bind = null;
             },
             .pop_layer => {
+                if (web) return error.RequiresCPU;
                 try b.flush();
                 const top = b.layer_stack.pop() orelse continue;
                 const layer = b.target;
