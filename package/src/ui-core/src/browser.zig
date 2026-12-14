@@ -88,3 +88,23 @@ export fn draw(w: u32, h: u32, scale: f32) usize {
 export fn data() [*]const u8 {
     return primitives.ptr;
 }
+
+// Reader pages use inert HTML, never the reactive template compiler.
+// The host owns the URL table and supplies only numeric link handles.
+export fn document(p: [*]const u8, len: usize, css: [*]const u8, n: usize) bool {
+    ui.addCss(css[0..n]) catch return false;
+    ui.setHtml(p[0..len]) catch return false;
+    return true;
+}
+export fn linkAt(x: f32, y: f32) u32 {
+    var id = ui.ix.hitTest(x, y);
+    while (id != @import("dom.zig").null_id) : (id = ui.doc.node(id).parent) {
+        if (ui.doc.getAttribute(id, "data-link")) |value| {
+            return std.fmt.parseInt(u32, value, 10) catch 0;
+        }
+    }
+    return 0;
+}
+export fn scroll(dy: f32) void {
+    _ = ui.ix.scrollBy(ui.doc.documentElement(), 0, dy);
+}

@@ -81,3 +81,34 @@ assert.equal(edited('bump')[0].value, 5)
 console.log(
   'Starter compile, bad save, click, redraw, resize and edited relaunch passed',
 )
+
+const reader = surface(
+  await WebAssembly.compile(read(assets + 'ui.wasm')),
+  read(assets + 'Roboto-Subset.ttf'),
+  () => assert.fail('Unexpected app callback'),
+  () => {},
+)
+assert.ok(
+  reader.ui.document(
+    ...reader.copy(
+      '<body><a data-link="7">Open page</a>' +
+        '<p>More</p>'.repeat(32) +
+        '</body>',
+    ),
+    ...reader.copy('html { height:100vh; overflow:auto; }'),
+  ),
+)
+const frame = () => {
+  const pointer = reader.ui.frame(320, 200, 1)
+  return Buffer.from(
+    new Uint8Array(reader.ui.memory.buffer, pointer, 320 * 200 * 4),
+  )
+}
+const first = frame()
+let hit = false
+for (let y = 0; y < 100; y += 3)
+  for (let x = 0; x < 200; x += 5) if (reader.ui.linkAt(x, y) === 7) hit = true
+assert.ok(hit)
+reader.ui.scroll(130)
+assert.ok(!frame().equals(first))
+console.log('Independent document, link hit testing and scroll passed')

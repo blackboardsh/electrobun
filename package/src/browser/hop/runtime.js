@@ -38,12 +38,9 @@ export function prepare(runtime, compiled, files, onFault) {
     'Hop app. Tab to focus the button, Enter to activate, Escape to return to code.',
   )
   root.className = 'surface'
-  const hardware = document.createElement('canvas')
-  const software = document.createElement('canvas')
-  root.append(hardware, software)
   const signals = new Map(),
     handlers = new Map()
-  let gpu,
+  let view,
     ui,
     copy,
     timer,
@@ -74,8 +71,7 @@ export function prepare(runtime, compiled, files, onFault) {
     clearTimeout(timer)
     cancelAnimationFrame(raf)
     observer?.disconnect()
-    gpu?.dispose()
-    gpu = null
+    view?.dispose()
     root.remove()
   }
   function fail(error) {
@@ -99,19 +95,7 @@ export function prepare(runtime, compiled, files, onFault) {
     worker.postMessage({ event, module })
   }
   function bind(commands) {
-    if (runtime.graphics) {
-      try {
-        gpu = gpuCanvas(hardware, runtime.graphics)
-      } catch (e) {
-        console.warn(e)
-      }
-    }
-    const view = surface(
-      runtime.module,
-      runtime.font,
-      (id) => send(handlers.get(id)),
-      (...args) => gpu.upload(...args),
-    )
+    view = createSurface(runtime, root, (id) => send(handlers.get(id)))
     ui = view.ui
     copy = view.copy
     for (const match of files['view.html'].matchAll(
@@ -161,21 +145,7 @@ export function prepare(runtime, compiled, files, onFault) {
     }
   }
   function paint(w, h, scale) {
-    const n = gpu && ui.draw(w, h, scale)
-    const canvas = n ? hardware : software
-    hardware.hidden = !n
-    software.hidden = !!n
-    if (canvas.width !== w) canvas.width = w
-    if (canvas.height !== h) canvas.height = h
-    if (n) {
-      gpu.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), scale)
-    } else {
-      const p = ui.frame(w, h, scale)
-      if (!p) throw Error('GPU UI frame failed')
-      const pixels = new Uint8ClampedArray(ui.memory.buffer, p, w * h * 4)
-      software.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0)
-    }
-    run.renderer = n ? 'WebGPU' : 'CPU'
+    run.renderer = view.paint(w, h, scale)
   }
   function repaint() {
     if (dead || raf) return
@@ -253,4 +223,58 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   send('start', compiled)
   return run
+}
+
+// A document surface has its own UI instance and a shared graphics device.
+// No application Worker or template bindings are needed for a static page.
+export function createSurface(runtime, root, dispatch = () => {}) {
+  const hardware = document.createElement('canvas')
+  const software = document.createElement('canvas')
+  root.append(hardware, software)
+
+  let gpu
+  if (runtime.graphics) {
+    try {
+      gpu = gpuCanvas(hardware, runtime.graphics)
+    } catch (e) {
+      console.warn(e)
+    }
+  }
+  let view
+  try {
+    view = surface(runtime.module, runtime.font, dispatch, (...args) =>
+      gpu.upload(...args),
+    )
+  } catch (e) {
+    gpu?.dispose()
+    throw e
+  }
+  const { ui } = view
+  function paint(w, h, scale) {
+    const n = gpu && ui.draw(w, h, scale)
+    const canvas = n ? hardware : software
+    hardware.hidden = !n
+    software.hidden = !!n
+    if (canvas.width !== w) canvas.width = w
+    if (canvas.height !== h) canvas.height = h
+    if (n) {
+      gpu.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), scale)
+    } else {
+      const p = ui.frame(w, h, scale)
+      if (!p) throw Error('GPU UI frame failed')
+      const pixels = new Uint8ClampedArray(ui.memory.buffer, p, w * h * 4)
+      software.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0)
+    }
+    return n ? 'WebGPU' : 'CPU'
+  }
+
+  return {
+    ...view,
+    paint,
+    dispose() {
+      gpu?.dispose()
+      hardware.remove()
+      software.remove()
+    },
+  }
 }
