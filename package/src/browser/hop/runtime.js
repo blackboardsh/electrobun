@@ -51,7 +51,18 @@ export function prepare(runtime, compiled, files, onFault) {
     observer,
     dead = false,
     pending = 0
-  const run = { root, title: 'Hop', tray: '', dispose, ready: null, attach }
+  const run = {
+    root,
+    title: 'Hop',
+    tray: '',
+    menu: new Map(),
+    select(handler) {
+      if (run.menu.has(handler)) send(handler)
+    },
+    dispose,
+    ready: null,
+    attach,
+  }
   let resolve, reject
   run.ready = new Promise((ok, fail) => {
     resolve = ok
@@ -126,6 +137,19 @@ export function prepare(runtime, compiled, files, onFault) {
     for (const { kind, name, value } of commands) {
       if (kind === 'window') run.title = name
       if (kind === 'tray') run.tray = name
+      if (kind === 'menu') {
+        const { handler, checked } = value
+        if (
+          !WebAssembly.Module.exports(compiled).some(
+            (e) => e.kind === 'function' && e.name === handler,
+          )
+        )
+          throw Error('Missing tray handler: ' + handler)
+        if (!run.menu.has(handler) && run.menu.size >= 32)
+          throw Error('Too many tray menu items')
+        run.menu.set(handler, { label: name, checked })
+        run.onMenuChange?.()
+      }
       if (kind !== 'signal') continue
       if (!Number.isFinite(value)) throw Error('Non-finite signal value')
       if (!signals.has(name)) {

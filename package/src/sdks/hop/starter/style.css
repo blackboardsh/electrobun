@@ -5,7 +5,7 @@ body {
   font-family: Roboto, sans-serif;
 }
 
-main { padding: 34px; }
+main { min-height: 100vh; padding: 34px; }
 .tag { font-size: 12px; color: #7850cc; font-weight: 700; }
 h1 { margin: 12px 0 4px; font-size: 34px; }
 p { margin: 0 0 24px; color: #635d72; }
@@ -20,3 +20,10 @@ button {
 }
 button:hover { background: #5124ad; }
 button:active { background: #381878; }
+
+main.dark { background: #211c32; color: #fffaf1; }
+.dark .tag { color: #c3a8ff; }
+.dark p { color: #cfc7e2; }
+.dark button { color: #211c32; background: #c6abff; }
+.dark button:hover { background: #e0cdff; }
+.dark button:active { background: #ad87f6; }

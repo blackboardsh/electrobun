@@ -16,6 +16,9 @@ export function launch(module) {
   const hop = {
     window: (p) => send('window', p),
     tray: (p) => send('tray', p),
+    trayItem: (p, handler) => send('menu', p, { handler: string(handler) }),
+    trayCheckbox: (p, handler, checked) =>
+      send('menu', p, { handler: string(handler), checked: !!checked }),
     signal: (p, value) => send('signal', p, value),
   }
   for (const i of WebAssembly.Module.imports(module)) {

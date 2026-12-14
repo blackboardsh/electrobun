@@ -38,45 +38,60 @@ const { ui, copy } = surface(
   c.upload,
 )
 ui.number(...copy('count'), 42)
+const theme = ui.number(...copy('dark'), 0)
 ui.mount(
   ...copy(read('sdks/hop/starter/view.html')),
   ...copy(read('sdks/hop/starter/style.css')),
 )
-const n = ui.draw(400, 300, 1)
-c.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), 1)
-const b = device.createBuffer({
-  size: 1792 * 300,
-  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-})
-const enc = device.createCommandEncoder()
-enc.copyTextureToBuffer(
-  { texture: tex },
-  { buffer: b, bytesPerRow: 1792 },
-  [400, 300],
-)
-device.queue.submit([enc.finish()])
-await b.mapAsync(GPUMapMode.READ)
-const img = Buffer.from(b.getMappedRange()),
-  raw = Buffer.concat(
-    Array.from({ length: 300 }, (_, y) =>
-      img.subarray(y * 1792, y * 1792 + 1600),
-    ),
+async function render() {
+  const n = ui.draw(400, 300, 1)
+  c.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), 1)
+  const b = device.createBuffer({
+    size: 1792 * 300,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  })
+  const enc = device.createCommandEncoder()
+  enc.copyTextureToBuffer(
+    { texture: tex },
+    { buffer: b, bytesPerRow: 1792 },
+    [400, 300],
   )
-if (format === 'bgra8unorm')
-  for (let i = 0; i < raw.length; i += 4) {
-    const r = raw[i]
-    raw[i] = raw[i + 2]
-    raw[i + 2] = r
-  }
-if (process.env.HOP_FRAME) fs.writeFileSync(process.env.HOP_FRAME, raw)
-assert.ok(n > 0)
-assert.ok(raw[0] > 230 && raw[1] > 230, 'Expected cream background')
+  device.queue.submit([enc.finish()])
+  await b.mapAsync(GPUMapMode.READ)
+  const img = Buffer.from(b.getMappedRange()),
+    raw = Buffer.concat(
+      Array.from({ length: 300 }, (_, y) =>
+        img.subarray(y * 1792, y * 1792 + 1600),
+      ),
+    )
+  if (format === 'bgra8unorm')
+    for (let i = 0; i < raw.length; i += 4) {
+      const r = raw[i]
+      raw[i] = raw[i + 2]
+      raw[i + 2] = r
+    }
+  assert.ok(n > 0)
+  b.unmap()
+  b.destroy()
+  return raw
+}
+const day = await render()
+assert.ok(day[0] > 230 && day[1] > 230, 'Expected cream background')
 assert.ok(
-  raw.some((value, i) => i % 4 === 0 && value < 100),
+  day.some((value, i) => i % 4 === 0 && value < 100),
   'Expected dark text',
 )
-b.unmap()
-b.destroy()
+ui.set(theme, 1)
+const night = await render()
+assert.ok(
+  night[0] < 60 && night[night.length - 4] < 60,
+  'Expected dark background',
+)
+assert.ok(
+  night.some((value, i) => i % 4 === 0 && value > 230),
+  'Expected light text',
+)
+if (process.env.HOP_FRAME) fs.writeFileSync(process.env.HOP_FRAME, night)
 tex.destroy()
 assert.equal(await device.popErrorScope(), null)
 console.log('Browser shader pipeline and GPU readback passed')

@@ -16,7 +16,7 @@ const invoke = await app(source)
 const commands = invoke('start')
 assert.deepEqual(
   commands.map((c) => c.kind),
-  ['window', 'tray', 'signal'],
+  ['window', 'tray', 'menu', 'signal', 'menu', 'signal'],
 )
 const assets = '../../ui-core/zig-out/browser/'
 let uploads = 0,
@@ -27,7 +27,9 @@ const { ui, copy } = surface(
   (id) => (clicked = id),
   () => uploads++,
 )
-const signal = ui.number(...copy(commands[2].name), commands[2].value)
+const signal = ui.number(...copy('count'), 0)
+const theme = ui.number(...copy('dark'), 0)
+assert.equal(commands[2].value.checked, false)
 assert.ok(signal)
 assert.ok(ui.handler(...copy('bump'), 7))
 assert.ok(
@@ -54,6 +56,18 @@ const before = pixels()
 ui.set(signal, update.value)
 const after = pixels()
 assert.ok(before.some((byte, i) => byte !== after[i]))
+const [item, dark] = invoke(commands[2].value.handler)
+assert.equal(item.value.checked, true)
+ui.set(theme, dark.value)
+const night = pixels()
+assert.ok(night[0] < 60 && night[night.length - 4] < 60)
+assert.ok(draw() > 0)
+const [unchecked, light] = invoke(item.value.handler)
+assert.equal(unchecked.value.checked, false)
+ui.set(theme, light.value)
+assert.ok(pixels().every((v, i) => v === after[i]))
+assert.equal(invoke('bump')[0].value, 2)
+assert.equal(invoke(commands[4].value.handler)[0].value, 0)
 clicked = 0
 ui.input(4, 0, 0)
 ui.input(5, 0, 0)
