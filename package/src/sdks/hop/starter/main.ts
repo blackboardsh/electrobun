@@ -1,3 +1,5 @@
+import { setup } from "./cube"
+export { frame } from "./cube"
 import { window, tray, trayItem, trayCheckbox, signal } from "electrobun"
 
 let count: i32 = 0
@@ -5,6 +7,7 @@ let dark = false
 
 export function start(): void {
   window("Hello Hop")
+  setup()
   tray("Show Hello Hop")
   updateTheme()
   trayItem("Reset Counter", "reset")

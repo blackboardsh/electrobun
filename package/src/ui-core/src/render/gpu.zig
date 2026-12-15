@@ -103,6 +103,8 @@ const Op = union(enum) {
 };
 
 pub const Renderer = struct {
+    atlas_upload: ?*const fn (u32, u32, u32, u32, u32, [*]const u8) callconv(.c) void = null,
+
     gpa: Allocator,
     api: *const wgpu.Api,
     ctx: wgpu.Context,
@@ -146,6 +148,18 @@ pub const Renderer = struct {
     scale: f32 = 1,
     frame_count: u64 = 0,
 
+    fn sendAtlas(r: *Renderer, kind: u32, x: u32, y: u32, w: u32, h: u32, data: [*]const u8) void {
+        if (web) upload(kind, x, y, w, h, data) else r.atlas_upload.?(kind, x, y, w, h, data);
+    }
+
+    pub fn deinitSinglePass(r: *Renderer) void {
+        r.glyphs.deinit(r.gpa);
+        r.prims.deinit(r.gpa);
+        r.ops.deinit(r.gpa);
+        r.blur_params.deinit(r.gpa);
+        r.lut_data.deinit(r.gpa);
+    }
+
     /// WebGPU lives in the browser. Only the frame builder and font atlases
     /// are used here. Native Dawn handles are never accessed by this path.
     pub fn initBrowser(gpa: Allocator, fonts: font.Backend) Renderer {
@@ -163,7 +177,7 @@ pub const Renderer = struct {
         r.height = h;
         r.scale = scale;
         try r.buildFrame(dl);
-        if (r.lut_rows > 0) upload(2, 0, 0, 256, r.lut_rows, r.lut_data.items.ptr);
+        if (r.lut_rows > 0) r.sendAtlas(2, 0, 0, 256, r.lut_rows, r.lut_data.items.ptr);
         return std.mem.sliceAsBytes(r.prims.items);
     }
 
@@ -394,9 +408,9 @@ pub const Renderer = struct {
                 buf[i * 4 + 2] = bm.pixels[i * 4 + 0];
                 buf[i * 4 + 3] = bm.pixels[i * 4 + 3];
             }
-            if (web) upload(1, pos[0], pos[1], bm.width, bm.height, buf.ptr) else r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, buf.ptr, buf.len, &.{ .bytes_per_row = bm.width * 4, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
+            if (web or r.atlas_upload != null) r.sendAtlas(1, pos[0], pos[1], bm.width, bm.height, buf.ptr) else r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, buf.ptr, buf.len, &.{ .bytes_per_row = bm.width * 4, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
         } else {
-            if (web) upload(0, pos[0], pos[1], bm.width, bm.height, bm.pixels.ptr) else r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, bm.pixels.ptr, @as(usize, bm.width) * bm.height, &.{ .bytes_per_row = bm.width, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
+            if (web or r.atlas_upload != null) r.sendAtlas(0, pos[0], pos[1], bm.width, bm.height, bm.pixels.ptr) else r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = atlas.tex, .origin = .{ .x = pos[0], .y = pos[1] } }, bm.pixels.ptr, @as(usize, bm.width) * bm.height, &.{ .bytes_per_row = bm.width, .rows_per_image = bm.height }, &.{ .width = bm.width, .height = bm.height });
         }
         const g = AtlasGlyph{ .x = @intCast(pos[0]), .y = @intCast(pos[1]), .w = @intCast(bm.width), .h = @intCast(bm.height), .left = bm.left, .top = bm.top, .color = color, .empty = false };
         r.glyphs.put(r.gpa, key, g) catch {};

@@ -8,7 +8,8 @@ const out = resolve('../../../dist/api/hop')
 mkdirSync(out, { recursive: true })
 cpSync('../../ui-core/zig-out/browser', out, { recursive: true })
 cpSync('../../sdks/hop/starter', out + '/starter', { recursive: true })
-cpSync('../../sdks/hop/index.ts', out + '/sdk.ts')
+for (const name of ['index', 'thumper', 'thunder'])
+  cpSync('../../sdks/hop/' + name + '.ts', out + '/' + name + '.ts')
 await build({
   entryPoints: {
     compiler: 'compiler-worker.js',

@@ -21,7 +21,8 @@ export async function loadRuntime() {
         return null
       }),
     asset('guest.js').then((r) => r.blob()),
-    asset('sdk.ts').then((r) => r.text()),
+    Promise.all(['index.ts', 'thumper.ts', 'thunder.ts'].map(async name =>
+      [name, await (await asset(name)).text()])).then(Object.fromEntries),
   ])
   // Keep the worker script available for fresh runs while offline.
   const url = URL.createObjectURL(
@@ -88,14 +89,14 @@ export function prepare(runtime, compiled, files, onFault) {
       onFault(error)
     }
   }
-  function send(event, module) {
+  function send(event, module, args) {
     if (dead || pending >= 16) return
     if (!pending++)
       timer = setTimeout(
         () => fail(Error('App stopped after 2 seconds without a response')),
         2000,
       )
-    worker.postMessage({ event, module })
+    worker.postMessage({ event, module, args })
   }
   function bind(commands) {
     view = createSurface(runtime, root, (id) => send(handlers.get(id)))
@@ -118,11 +119,17 @@ export function prepare(runtime, compiled, files, onFault) {
     update(commands)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
-    layers = mountViews(root, view, runtime)
+    const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
+    layers = mountViews(root, view, runtime, animate && ((...args) => {
+      if (dead || pending) return false
+      send('frame', undefined, args)
+      return true
+    }))
     paint(400, 270, 1)
   }
   function update(commands) {
     for (const { kind, name, value } of commands) {
+      if (kind === 'frame') layers.draw(value)
       if (kind === 'window') run.title = name
       if (kind === 'tray') run.tray = name
       if (kind === 'menu') {
@@ -224,7 +231,7 @@ export function prepare(runtime, compiled, files, onFault) {
         resolve = null
       } else {
         update(data.commands)
-        repaint()
+        if (data.commands.some(c => c.kind !== 'frame')) repaint()
       }
     } catch (e) {
       fail(e)

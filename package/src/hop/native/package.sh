@@ -17,6 +17,8 @@ mkdir -p "$HUTCH_HOME/toolchains/bun" "$stage/app/src/hop"
 cp -Rc "$cache/toolchains/bun/1.4.4" "$HUTCH_HOME/toolchains/bun/"
 cp -Rc "$cache/releases/electrobun/2.0.8-beta.17/macos-arm64" "$stage/devkit"
 cp "$WORK/launcher/bin/launcher" "$host/"* "$stage/devkit/"
+# Use the standalone runner, before the direct fixture sealed it as its main executable.
+cp "$WORK/zig-out/bin/hop" "$stage/devkit/hop"
 cd "$stage/app"
 cp "$here"/fixture/*.ts .
 cp -R "$WORK/Hop.iconset" .

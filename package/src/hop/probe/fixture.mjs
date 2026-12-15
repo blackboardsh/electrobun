@@ -4,7 +4,7 @@ import { launch } from '../../browser/hop/guest.js'
 const read = (p) =>
   readFileSync(new URL('../../sdks/hop/' + p, import.meta.url), 'utf8')
 const sdk = read('index.ts'),
-  starter = read('starter/main.ts')
+  starter = read('starter/main.ts').replace(/^.*from "\.\/cube".*$/gm, '').replace('  setup()', '')
 for (const [name, src] of Object.entries({
   hello: starter,
   compute:

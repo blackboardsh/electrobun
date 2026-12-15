@@ -9,6 +9,6 @@ export default {
 	build: {
 		mainProcess: "hop",
 		hop: { entrypoint: "src/hop/main.wasm" },
-		mac: { bundleCEF: false, bundleWGPU: true, icons: "Hop.iconset" },
+		mac: { bundleCEF: false, bundleWGPU: false, icons: "Hop.iconset" },
 	},
 } satisfies ElectrobunConfig;

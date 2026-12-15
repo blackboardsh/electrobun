@@ -3,12 +3,12 @@ let last
 self.onmessage = async ({ data: { revision, source, sdk } }) => {
   const start = performance.now()
   try {
-    if (source !== last?.source || sdk !== last.sdk) {
+    const key = JSON.stringify([source, sdk])
+    if (key !== last?.key) {
       const bytes = await compile(source, sdk)
       const digest = await crypto.subtle.digest('SHA-256', bytes)
       last = {
-        source,
-        sdk,
+        key,
         module: await WebAssembly.compile(bytes),
         hash: Array.from(new Uint8Array(digest), (b) =>
           b.toString(16).padStart(2, '0'),

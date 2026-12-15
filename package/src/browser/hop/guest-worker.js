@@ -1,9 +1,10 @@
 import { launch } from './guest.js'
 let invoke
-self.onmessage = ({ data: { module, event } }) => {
+self.onmessage = ({ data: { module, event, args } }) => {
   try {
     if (module) invoke = launch(module)
-    self.postMessage({ commands: invoke(event) })
+    const commands = invoke(event, args)
+    self.postMessage({ commands }, commands.filter(c => c.kind === 'frame').map(c => c.value.buffer))
   } catch (e) {
     self.postMessage({ error: e.message })
   }

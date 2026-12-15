@@ -1,7 +1,7 @@
-import { cube } from './cube.js'
+import { thunder } from './thunder.js'
 
 // The template stays in GPU UI. Only the host can create compositor layers.
-export function mountViews(root, view, runtime) {
+export function mountViews(root, view, runtime, tick) {
   const { ui, copy } = view
   const layers = []
   for (const tag of ['gpuview', 'webview']) {
@@ -20,6 +20,7 @@ export function mountViews(root, view, runtime) {
     layers.push({ host, id, src, tag })
   }
   return {
+    draw(data) { for (const layer of layers) layer.surface?.draw(data) },
     layout() {
       for (const { host, id } of layers) {
         const p = ui.viewBounds(id)
@@ -40,8 +41,10 @@ export function mountViews(root, view, runtime) {
     attach() {
       for (const layer of layers) {
         const { host, src, tag } = layer
-        if (tag === 'gpuview' && src === 'cube')
-          layer.dispose = cube(host, runtime.graphics)
+        if (tag === 'gpuview') {
+          layer.surface = thunder(host, runtime.graphics, tick)
+          layer.dispose = layer.surface.dispose
+        }
         else if (tag === 'webview' && runtime.webview)
           layer.dispose = runtime.webview(host, src)
         else host.textContent = 'Unsupported ' + tag

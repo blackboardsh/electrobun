@@ -7,10 +7,10 @@ import { surface } from '../gpu-ui/surface.js'
 const read = (path, encoding) =>
   readFileSync(new URL(path, import.meta.url), encoding)
 const starter = (name) => read('../../sdks/hop/starter/' + name, 'utf8')
-const sdk = read('../../sdks/hop/index.ts', 'utf8')
+const sdk = Object.fromEntries(['index.ts','thumper.ts','thunder.ts'].map(n => [n,read('../../sdks/hop/'+n,'utf8')]))
 const source = starter('main.ts')
 const app = async (code) =>
-  launch(await WebAssembly.compile(await compile(code, sdk)))
+  launch(await WebAssembly.compile(await compile({'main.ts':code,'cube.ts':starter('cube.ts')},sdk)))
 await assert.rejects(app(source + '\nlet oops = ;'), /main.ts/)
 const invoke = await app(source)
 const commands = invoke('start')
@@ -137,7 +137,7 @@ for (const [w, h, s] of [
   )
   assert.ok(y === top && height === wh && top + wh <= h)
 }
-const { cube } = await import('./cube.js')
+const { thunder } = await import('./thunder.js')
 let animate, cancelled
 const points = []
 const noop = () => {}
@@ -168,10 +168,16 @@ const host = {
   clientHeight: 300,
   setPointerCapture: noop,
 }
-const dispose = cube(host, null)
+const output = thunder(host, null, (...args) => {
+  const [command] = invoke('frame',args)
+  assert.equal(command.kind,'frame')
+  output.draw(command.value)
+  return true
+})
+const dispose = output.dispose
 animate(0)
 const initial = points.slice()
-assert.equal(initial.length, 48)
+assert.equal(initial.length, 72)
 animate(30)
 assert.notDeepEqual(points, initial)
 const dragStart = points.slice()
@@ -192,3 +198,16 @@ host.onpointerup()
 dispose()
 assert.equal(cancelled, 7)
 console.log('Surface sizes, cube spin, drag, release and disposal passed')
+
+// Imported project files, SDK isolation, and the frame boundary.
+const nested = await compile({
+  'main.ts': 'export { run } from "./lib/test"',
+  'lib/test.ts': 'export function run(): i32 {return 7}'
+},sdk)
+assert.equal((await WebAssembly.instantiate(nested)).instance.exports.run(),7)
+await assert.rejects(compile({'node_modules/electrobun/thunder.ts':'', 'main.ts':''},sdk),/Invalid source path/)
+for (const expr of ['0,1','1,3','0,49155','-4,3']) {
+  const bad = await app('@external("hop","submit") declare function submit(p:i32,n:i32):void; export function frame():void { submit('+expr+') }')
+  assert.throws(() => bad('frame', []))
+}
+console.log('Nested sources and rejected Thunder submissions passed')

@@ -16,7 +16,7 @@ The build stages a browser-only kit at package/dist/api/hop. Point the local Das
 
 ## Current boundary
 
-The compiler Worker uses the stock AssemblyScript frontend with a virtual resolver for main.ts and the Hop SDK. The guest Worker receives a compiled module. It can import only the window, tray, numeric signal and abort functions. The guest has a 16 MiB memory maximum and a two-second response deadline. Each launch owns a disposable guest and a separate UI engine instance. This is for trusted local edits. The shell still processes templates and CSS on its own thread.
+The compiler Worker uses the stock AssemblyScript frontend with a virtual resolver for project .ts files and the Hop SDK. The guest Worker receives a compiled module. It can import only the window, tray, numeric signal, Thunder submission and abort functions. The guest has a 16 MiB memory maximum and a two-second response deadline. Each launch owns a disposable guest and a separate UI engine instance. This is for trusted local edits. The shell still processes templates and CSS on its own thread.
 
 The host mounts view.html and style.css. Use onclick={bump} with a named zero-argument export. The SDK uses AssemblyScript's UTF-16 strings. The guest writes numeric state through signal(name, value). A headless module can omit the Hop SDK entirely. There is no npm resolution, general-purpose filesystem or async task scheduler.
 
@@ -24,7 +24,7 @@ GPU UI uses the same Zig template engine, portable text backend, frame builder a
 
 ## Embedded views
 
-The starter declares one `<gpuview src="cube"></gpuview>` and one `<webview src="https://en.wikipedia.org/wiki/Special:Random"></webview>`. The GPU UI layout supplies their content boxes in logical pixels. The cube uses browser WebGPU with a Canvas 2D fallback. Its scene is a host example in cube.js. The host supplies runtime.webview and returns a cleanup function. Views attach after launch and dispose on relaunch. This first version supports one of each, static sources and rectangular placement without transforms.
+The starter declares one `<gpuview id="scene"></gpuview>` and one `<webview src="https://en.wikipedia.org/wiki/Special:Random"></webview>`. The GPU UI layout supplies their content boxes in logical pixels. The cube uses browser WebGPU with a Canvas 2D fallback. The app owns its scene in starter/cube.ts. See [Thunder and Thumper](../../sdks/hop/README.md). The host supplies runtime.webview and returns a cleanup function. Views attach after launch and dispose on relaunch. This first version supports one of each, static sources and rectangular placement without transforms.
 
 ## Tray actions
 

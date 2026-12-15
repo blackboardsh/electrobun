@@ -13,7 +13,16 @@ export function launch(module) {
     if (commands.length >= 256) throw Error('Too many UI commands in one event')
     commands.push({ kind, name: string(ptr), value })
   }
+  let rendering = false
   const hop = {
+    submit(ptr, count) {
+      if (!rendering || count < 0 || count > 49152 || count % 3 || ptr % 4)
+        throw Error('Invalid Thunder submission')
+      rendering = false
+      const value = new Float32Array(guest.memory.buffer, ptr, count * 7).slice()
+      if (!value.every(Number.isFinite)) throw Error('Invalid vertex')
+      commands.push({ kind: 'frame', value })
+    },
     window: (p) => send('window', p),
     tray: (p) => send('tray', p),
     trayItem: (p, handler) => send('menu', p, { handler: string(handler) }),
@@ -38,11 +47,13 @@ export function launch(module) {
       },
     },
   }).exports
-  return (name) => {
+  return (name, args) => {
     commands = []
     if (typeof guest[name] !== 'function')
       throw Error('Missing exported function: ' + name)
-    guest[name]()
+    rendering = name === 'frame' && Array.isArray(args)
+    guest[name](...(args || []))
+    rendering = false
     return commands
   }
 }

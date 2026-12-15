@@ -47,6 +47,31 @@ fn fail() void {
     failed = true;
 }
 
+const thunder = @import("thunder.zig");
+extern fn thunderUpload(data: [*]const thunder.Vertex, count: u32) bool;
+var accepting_frame = false;
+var animated = false;
+
+fn submit(c: *Caller, ptr: i32, count: i32) void {
+    if (!accepting_frame) return fail();
+    accepting_frame = false;
+    const memory = (c.memory() orelse return fail()).slice();
+    const frame = thunder.Frame.fromWasm(memory, ptr, count) catch return fail();
+    frame.submit(thunderUpload) catch fail();
+}
+
+export fn thunderFrame(dt: f32, aspect: f32, dx: f32, dy: f32, down: i32) bool {
+    if (!animated or failed) return false;
+    guest.setFuel(50000000);
+    accepting_frame = true;
+    defer accepting_frame = false;
+    guest.typedFunc(fn (f32, f32, f32, f32, i32) void, "frame").call(.{ dt, aspect, dx, dy, down }) catch |err| {
+        std.log.err("Thunder frame: {s}", .{@errorName(err)});
+        return false;
+    };
+    return !failed;
+}
+
 fn window(c: *Caller, p: i32) void {
     title = string(c, p) catch return fail();
 }
@@ -154,10 +179,10 @@ fn attach(view: ?*anyopaque) callconv(.c) void {
     mountView(view.?) catch |e| fatal(e);
 }
 
+const presenter = @import("presenter.zig");
 fn mountView(view: *anyopaque) !void {
-    const dawn = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ paths.exe_dir, eb.wgpu_library_name }, 0);
     const id = ui.capi.ebui_create();
-    if (id == 0 or !ui.host_electrobun.ebui_attach_wgpu_view(id, view, dawn.ptr)) return error.AttachFailed;
+    if (id == 0 or !presenter.attach(id, view)) return error.AttachFailed;
     {
         ui.capi.lock();
         defer ui.capi.unlock();
@@ -240,13 +265,14 @@ pub fn main(init: std.process.Init) !void {
     if (launched and !eq(try std.fs.path.resolve(a, &.{args[1]}), try std.fs.path.resolve(a, &.{module_path}))) return error.UnexpectedModule;
     var mod = try engine.compile(try read("main.wasm"));
     var linker = zw.Linker.init(&engine);
-    inline for (.{ .{ "hop", "window", window }, .{ "hop", "tray", tray }, .{ "hop", "trayItem", menu }, .{ "hop", "trayCheckbox", checkbox }, .{ "hop", "signal", signal }, .{ "env", "abort", abortGuest } }) |spec| {
+    inline for (.{ .{ "hop", "submit", submit }, .{ "hop", "window", window }, .{ "hop", "tray", tray }, .{ "hop", "trayItem", menu }, .{ "hop", "trayCheckbox", checkbox }, .{ "hop", "signal", signal }, .{ "env", "abort", abortGuest } }) |spec| {
         try linker.defineFunc(spec[0], spec[1], @TypeOf(spec[2]), spec[2]);
     }
     guest = try linker.instantiate(&mod, .{ .max_memory_pages = .{ .limited = 256 }, .fuel = .{ .limited = 50000000 } });
+    animated = guest.exportFuncSig("frame") != null;
     const exports = try mod.exports(a);
     for (exports.items) |*item| {
-        if (eq(item.name, "start") or guest.exportFuncSig(item.name) == null) continue;
+        if (eq(item.name, "frame") or eq(item.name, "start") or guest.exportFuncSig(item.name) == null) continue;
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
     dispatch_async_f(&_dispatch_main_q, null, begin);

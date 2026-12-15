@@ -8,8 +8,9 @@ E=$(cd ../../.. && pwd)
 : "${WORK:=$(mktemp -d)}"
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)
-xcrun clang++ -mmacosx-version-min=14 -std=c++20 -fobjc-arc -O2 -c cube.mm -o "$WORK/cube.o"
-cp build.zig* main.zig surfaces.zig "$WORK/"
+python3 shader.py "$WORK"
+xcrun clang++ -mmacosx-version-min=14 -std=c++20 -fobjc-arc -O2 -I"$WORK" -c thunder.mm -o "$WORK/thunder.o"
+cp ../../sdks/zig/thunder.zig build.zig* main.zig presenter.zig surfaces.zig "$WORK/"
 cd "$WORK"
 revision=1b638b7b067ae08f6ec25216f51e065cd29cf55b
 if [ ! -d zwasm ]; then
@@ -22,11 +23,13 @@ test "$(git -C zwasm rev-parse HEAD)" = "$revision"
 (cd "$E/src/launcher" && "$ZIG" build -Doptimize=ReleaseSmall -p "$WORK/launcher")
 app="$WORK/Hello Hop.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
+# An existing scratch directory may contain the previous host's Dawn library.
+rm -f "$app/MacOS/libwebgpu_dawn.dylib"
 (cd "$E/src/core" && "$ZIG" build -Doptimize=ReleaseSmall -p "$WORK/core")
 if [[ ! -f libNativeWrapper.dylib || -n "$(find "$E/src/native/macos" "$E/src/native/shared" -newer libNativeWrapper.dylib -print -quit)" ]]; then
   "$E/src/hop/native/wrapper.sh" "$WORK/libNativeWrapper.dylib"
 fi
-cp zig-out/bin/hop "$WORK/core/lib/libElectrobunCore.dylib" libNativeWrapper.dylib "$VENDORS/zig-asar/libasar.dylib" "$VENDORS/wgpu/macos-arm64/lib/libwebgpu_dawn.dylib" "$app/MacOS/"
+cp zig-out/bin/hop "$WORK/core/lib/libElectrobunCore.dylib" libNativeWrapper.dylib "$VENDORS/zig-asar/libasar.dylib" "$app/MacOS/"
 cp "$E"/src/sdks/hop/starter/{view.html,style.css,icon.png} "$app/Resources/"
 cp "$wasm" "$app/Resources/main.wasm"
 cp "$E/src/hop/native/Info.plist" "$app/"

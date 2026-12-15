@@ -1,17 +1,23 @@
 import asc from 'assemblyscript/asc'
 
-// Only the project entry point and the SDK can be resolved. In particular,
+// Only project sources and the SDK can be resolved. In particular,
 // import paths never turn into fetches or access to the build machine.
 export async function compile(source, sdk) {
   let binary
-  const files = new Map([
-    ['main.ts', source],
-    ['node_modules/electrobun/index.ts', sdk],
-  ])
+  const files = new Map()
+  if (typeof source === 'string') source = { 'main.ts': source }
+  if (typeof sdk === 'string') sdk = { 'index.ts': sdk }
+  for (const [name, code] of Object.entries(source)) {
+    if (typeof code !== 'string' || !/^(?:[\w-]+\/)*[\w.-]+\.ts$/.test(name) ||
+        name.split('/').includes('node_modules')) throw Error('Invalid source path ' + name)
+    files.set(name, code)
+  }
+  for (const [name, code] of Object.entries(sdk))
+    files.set('node_modules/electrobun/' + name, code)
   const result = await asc.main(
     ['main.ts', '--outFile', 'app.wasm', '--maximumMemory', '256'],
     {
-      readFile: (path) => files.get(path) ?? null,
+      readFile: (path) => files.get(path.replace(/^[/]/, "")) ?? null,
       listFiles: () => [],
       writeFile(path, bytes) {
         if (path === 'app.wasm') binary = bytes

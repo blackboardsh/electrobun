@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    exe.root_module.addObjectFile(b.path("cube.o"));
+    exe.root_module.addObjectFile(b.path("thunder.o"));
     const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = @as(enum { interp }, .interp) });
     exe.root_module.addImport("zwasm", zw.module("zwasm"));
     b.installArtifact(exe);
