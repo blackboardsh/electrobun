@@ -1,12 +1,12 @@
-import { window, value, setValue, signal, text } from "electrobun"
+import { window, size as windowSize, value, setValue, signal, text } from "electrobun"
 
 class Task {
   constructor(public label: string, public done: bool = false) {}
 }
 const tasks: Task[] = [
-  new Task("Create a Hop app", true),
-  new Task("Edit the template"),
-  new Task("Run the desktop build"),
+  new Task("Bake fine-grained reactivity into the core"),
+  new Task("Render straight to the GPU", true),
+  new Task("Ship a tiny binary"),
 ]
 const rows: i32[] = []
 const perPage = 5
@@ -14,6 +14,7 @@ let filter = 0, offset = 0, dark = false
 
 export function start(): void {
   window("Todos")
+  windowSize(640, 620)
   render()
 }
 
@@ -27,6 +28,8 @@ function render(): void {
   }
   const pages = max(1,(rows.length + perPage-1)/perPage)
   offset = min((pages-1)*perPage,max(0,offset))
+  signal("single",pages == 1 ? 1 : 0)
+  signal("populated",rows.length > 0 ? 1 : 0)
   signal("page",offset/perPage+1)
   signal("pages",pages)
   signal("remaining",remaining)
@@ -39,7 +42,6 @@ function render(): void {
     const task = offset+i < rows.length ? tasks[rows[offset+i]] : null
     signal("hidden"+suffix,task ? 0 : 1)
     signal("done"+suffix,task && task.done ? 1 : 0)
-    text("action"+suffix,task && task.done ? "Undo" : "Done")
     text("title"+suffix,task ? task.label : "")
   }
 }
@@ -47,9 +49,11 @@ function render(): void {
 export function add(): void {
   const draft = value("draft").trim()
   if (!draft.length || draft.length > 1024) return
-  tasks.unshift(new Task(draft))
+  tasks.push(new Task(draft))
+  offset = (tasks.length-1)/perPage*perPage
   setValue("draft","")
-  showAll()
+  filter = 0
+  render()
 }
 
 export function showAll(): void { offset = 0; filter = 0; render() }

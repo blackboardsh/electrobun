@@ -7,7 +7,7 @@ let answer = ""
 export function start(): void {
   window("Quick Launch")
   tray("Show Quick Launch")
-  size(510, 478)
+  size(620, 372)
   transparent(true)
   alwaysOnTop(true)
   shortcut("CommandOrControl+Shift+Space", "reveal")

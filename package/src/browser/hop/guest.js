@@ -11,9 +11,12 @@ export function launch(module) {
       new Uint8Array(buffer, ptr, length),
     )
   }
-  function send(kind, ptr, value) {
+  function enqueue(command) {
     if (commands.length >= 256) throw Error('Too many UI commands in one event')
-    commands.push({ kind, name: string(ptr), value })
+    commands.push(command)
+  }
+  function send(kind, ptr, value) {
+    enqueue({ kind, name: string(ptr), value })
   }
   let rendering = false, keys = 0
   const pointer = new Float32Array(2)
@@ -25,7 +28,7 @@ export function launch(module) {
     indexed(...args) {
       const value = gpu.indexed(...args)
       rendering = false
-      commands.push({ kind: 'frame', value })
+      enqueue({ kind: 'frame', value })
     },
     submit(ptr, count) {
       if (!rendering || count < 0 || count > 49152 || count % 3 || ptr % 4)
@@ -33,7 +36,7 @@ export function launch(module) {
       rendering = false
       const value = new Float32Array(guest.memory.buffer, ptr, count * 7).slice()
       if (!value.every(Number.isFinite)) throw Error('Invalid vertex')
-      commands.push({ kind: 'frame', value })
+      enqueue({ kind: 'frame', value })
     },
     readValue(p, dest, capacity) {
       const bytes = fields?.get(string(p))
@@ -47,9 +50,16 @@ export function launch(module) {
       send('setValue', p, text)
     },
     navigate: (p) => send('navigate', p),
-    back: () => commands.push({kind:'back'}),
-    forward: () => commands.push({kind:'forward'}),
-    reload: () => commands.push({kind:'reload'}),
+    back: () => enqueue({kind:'back'}),
+    forward: () => enqueue({kind:'forward'}),
+    reload: () => enqueue({kind:'reload'}),
+    transparent: enabled => enqueue({ kind: 'transparent', value: !!enabled }),
+    alwaysOnTop: enabled => enqueue({ kind: 'alwaysOnTop', value: !!enabled }),
+    size: (w, h) => {
+      if (!(w >= 64 && w <= 8192 && h >= 64 && h <= 8192)) throw Error('Invalid window size')
+      enqueue({ kind: 'size', value: [w, h] })
+    },
+    openExternal: p => send('openExternal', p),
     window: (p) => send('window', p),
     tray: (p) => send('tray', p),
     trayItem: (p, handler) => send('menu', p, { handler: string(handler) }),

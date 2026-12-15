@@ -1,12 +1,13 @@
 import { setup } from "./cube"
 export { frame } from "./cube"
-import { window, tray, trayItem, trayCheckbox, signal } from "electrobun"
+import { window, size as windowSize, tray, trayItem, trayCheckbox, signal } from "electrobun"
 
 let count: i32 = 0
 let dark = false
 
 export function start(): void {
   window("Hop QA")
+  windowSize(1180, 820)
   setup()
   tray("Show Hop QA")
   updateTheme()

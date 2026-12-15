@@ -1,4 +1,4 @@
-import { window, signal, text, navigate, reload, back, forward, value, setValue } from "electrobun"
+import { window, size as windowSize, signal, text, navigate, reload, back, forward, value, setValue } from "electrobun"
 
 const homePage = "https://example.com/"
 const tabs: string[] = [homePage, "https://electrobun.dev/", "https://en.wikipedia.org/"]
@@ -8,6 +8,7 @@ let pinned = homePage
 
 export function start(): void {
   window("Tab Browser")
+  windowSize(1400, 900)
   updateTabs()
 }
 

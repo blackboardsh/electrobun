@@ -1,14 +1,38 @@
-body { margin: 0; color: #1d2139; font-family: Roboto, sans-serif; background: #f6f6fa; }
-main { padding: 24px; min-height: 100vh; }
-h1 { margin: 0; flex: 1; font-size: 24px; }
-.bar, .item { display: flex; gap: 10px; align-items: center; margin: 0 0 14px; }
-.item { padding: 9px; border-radius: 10px; background: white; }
-.label, input { flex: 1; }
-input { padding: 10px; border: 1px solid #ccc9df; border-radius: 8px; background: white; color: #2d1f40; }
-button { color: #553d91; background: #e9e4fb; border: 0; border-radius: 8px; font-size: 14px; padding: 9px 14px; }
-button:hover { background: #dbd2ff; }
-button:active, button.active, button.primary { background: #6642c7; color: white; }
-.hidden { display: none; }
-.done { text-decoration: line-through; color: #706d7e; }
-.dark { background: #201f36; color: #e9e5f7; }
-.dark .item { background: #34314a; }
+:root { --bg: #f4f5f9; --card: #fff; --ink: #1f2430; --muted: #8a90a2; --line: #eceef3; --brand: oklch(58% 0.2 265); }
+@media (prefers-color-scheme: dark) { :root { --bg: #0f1117; --card: #171a22; --ink: #e8eaf0; --muted: #7c8296; --line: #232733; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px system-ui; }
+.app { max-width: 560px; margin: 0 auto; padding: 40px 20px; }
+h1 { margin: 0; font-size: 44px; font-weight: 800; letter-spacing: -1.5px; color: var(--brand); }
+.sub { margin: 4px 0 20px; color: var(--muted); font-size: 13px; }
+.card { background: var(--card); border-radius: 16px; box-shadow: 0 1px 2px rgba(0,0,0,.06), 0 12px 32px rgba(20,24,40,.08); overflow: hidden; }
+.new { display: flex; gap: 10px; padding: 16px; border-bottom: 1px solid var(--line); }
+.draft { flex: 1; width: auto; font-size: 15px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); }
+.draft:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+button { font: inherit; cursor: pointer; }
+.primary { background: var(--brand); color: white; border: none; border-radius: 10px; padding: 0 18px; font-weight: 600; transition: opacity .15s, transform .15s; }
+.primary:hover { transform: translateY(-1px); }
+.primary:disabled { opacity: .45; cursor: default; transform: none; }
+.list { list-style: none; margin: 0; padding: 0; }
+.item { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line); transition: background-color .15s; }
+.item:hover { background: color-mix(in srgb, var(--bg) 60%, transparent); background: rgba(99,102,241,.04); }
+.item.hidden { display: none; }
+.check { position: relative; width: 20px; height: 20px; }
+.check input { position: absolute; inset: 0; width: 20px; height: 20px; margin: 0; opacity: 0; }
+.box { position: absolute; inset: 0; border: 2px solid #c5c9d6; border-radius: 6px; transition: background-color .15s, border-color .15s; pointer-events: none; }
+.done .box { background: var(--brand); border-color: var(--brand); }
+.done .box::after { content: ""; position: absolute; left: 5px; top: 1px; width: 5px; height: 10px; border: solid white; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.title { flex: 1; transition: color .2s; }
+.done .title { color: var(--muted); text-decoration: line-through; }
+.remove { opacity: 0; border: none; background: transparent; color: #e5484d; font-size: 20px; line-height: 1; padding: 0 4px; transition: opacity .15s; }
+.item:hover .remove { opacity: 1; }
+.empty { text-align: center; color: var(--muted); padding: 28px; margin: 0; }
+footer { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; font-size: 13px; color: var(--muted); }
+nav { display: flex; gap: 4px; }
+nav button { border: 1px solid transparent; background: transparent; color: var(--muted); border-radius: 8px; padding: 4px 10px; }
+nav button:hover { border-color: var(--line); }
+nav button.active { border-color: var(--brand); color: var(--brand); }
+.link { border: none; background: none; color: var(--muted); padding: 0; }
+.link:hover { color: var(--ink); text-decoration: underline; }
+.hidden { display:none; }
+.pages { padding: 10px; text-align:center; }

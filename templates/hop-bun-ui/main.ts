@@ -1,25 +1,19 @@
-import { window, value, setValue, signal, text } from "electrobun"
+import { window, size as windowSize, value, setValue, signal, text } from "electrobun"
 
 class Task {
-  constructor(public label: string, public done: bool = false) {}
+  constructor(public label: string, public done: bool = false, public priority: string = "normal") {}
 }
 const tasks: Task[] = [
-  new Task("Create a Hop app", true),
-  new Task("Edit the template"),
-  new Task("Run the desktop build"),
+  new Task("Read the Electrobun UI guide", true),
+  new Task("Style it with plain CSS", false, "high"),
+  new Task("Ship a GPU-rendered app"),
 ]
 const rows: i32[] = []
 const perPage = 5
 let filter = 0, offset = 0, dark = false
-const levels: string[] = ["Normal","High","Low"]
-let level = 0
-export function priority(): void {
-  level = (level + 1) % levels.length
-  text("level", levels[level])
-}
-
 export function start(): void {
   window("Task Tracker")
+  windowSize(640, 620)
   render()
 }
 
@@ -33,6 +27,8 @@ function render(): void {
   }
   const pages = max(1,(rows.length + perPage-1)/perPage)
   offset = min((pages-1)*perPage,max(0,offset))
+  signal("single",pages == 1 ? 1 : 0)
+  signal("populated",rows.length > 0 ? 1 : 0)
   signal("page",offset/perPage+1)
   signal("pages",pages)
   signal("remaining",remaining)
@@ -40,13 +36,14 @@ function render(): void {
   signal("active",filter == 1 ? 1 : 0)
   signal("finished",filter == 2 ? 1 : 0)
   signal("dark",dark ? 1 : 0)
-  text("level", levels[level])
   for (let i = 0; i < perPage; i++) {
     const suffix = i.toString()
     const task = offset+i < rows.length ? tasks[rows[offset+i]] : null
     signal("hidden"+suffix,task ? 0 : 1)
     signal("done"+suffix,task && task.done ? 1 : 0)
-    text("action"+suffix,task && task.done ? "Undo" : "Done")
+    signal("normal"+suffix,task && task.priority=="normal" ? 1 : 0)
+    signal("high"+suffix,task && task.priority=="high" ? 1 : 0)
+    text("priority"+suffix,task ? task.priority : "")
     text("title"+suffix,task ? task.label : "")
   }
 }
@@ -54,9 +51,12 @@ function render(): void {
 export function add(): void {
   const draft = value("draft").trim()
   if (!draft.length || draft.length > 1024) return
-  tasks.unshift(new Task(levels[level] + " · " + draft))
+  const priority = value("priority")
+  tasks.push(new Task(draft, false, priority.length ? priority : "normal"))
+  offset = (tasks.length-1)/perPage*perPage
   setValue("draft","")
-  showAll()
+  filter = 0
+  render()
 }
 
 export function showAll(): void { offset = 0; filter = 0; render() }

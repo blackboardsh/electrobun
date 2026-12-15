@@ -8,7 +8,7 @@ let hex = "", rgb = "", rgba = "", hsl = ""
 export function start(): void {
   window("Color Picker")
   tray("Show Color Picker")
-  size(496, 298)
+  size(512, 336)
   transparent(true)
   alwaysOnTop(true)
   shortcut("CommandOrControl+Shift+C", "pick")

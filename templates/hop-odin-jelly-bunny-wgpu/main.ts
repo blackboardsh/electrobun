@@ -1,4 +1,4 @@
-import { window } from "electrobun"
+import { window, size as windowSize } from "electrobun"
 import { pointerX, pointerY } from "electrobun/thunder"
 import * as THREE from "electrobun/thumper"
 
@@ -20,6 +20,7 @@ function part(x: f32, y:f32, z:f32, w:f32, h:f32, d:f32, color:u32): THREE.Mesh 
 
 export function start(): void {
   window("Jelly Bunny")
+  windowSize(1100, 760)
   scene.background = 0x252044
   scene.add(new THREE.AmbientLight(0xffe6fc,.53))
   const sun = new THREE.DirectionalLight(0xffefde,.81)

@@ -6,6 +6,22 @@ import { compile } from '../package/src/browser/hop/compiler.js'
 import { launch } from '../package/src/browser/hop/guest.js'
 import { portableTemplates } from './hop-catalog.mjs'
 
+// Reference window sizes before the virtual desktop clamps them to fit.
+// Bunny uses a fixed size inside the original range. Launcher starts expanded.
+const referenceSizes = {
+  all: [1180,820], 'bun-ui': [640,620], 'zig-ui': [640,620], bunny: [260,260],
+  'go-maze-wgpu': [1120,740], 'hello-world': [800,800], 'multi-window': [700,600],
+  'multitab-browser': [1400,900], 'notes-app': [900,650], 'odin-alchemy-wgpu': [1160,760],
+  'odin-fluid-wgpu': [1180,760], 'odin-jelly-bunny-wgpu': [1100,760],
+  'odin-particles-wgpu': [1080,740], 'odin-tree-wgpu': [1120,740],
+  'photo-booth': [1000,700], 'remote-web-app': [1100,760], 'rust-flock-wgpu': [800,540],
+  'sqlite-crud': [700,600], 'ui-color-picker': [512,336], 'ui-launcher': [620,372],
+  'ui-wgpu': [900,560], 'wgpu-babylon': [960,540], 'wgpu-mlp': [1040,780],
+  'wgpu-threejs': [920,640], wgpu: [640,640], 'zig-wgpu': [1040,720],
+}
+for (const name of ['angular','react-tailwind-vite','solid','svelte','tailwind-vanilla','vanilla-vite','vue'])
+  referenceSizes[name] = [900,700]
+
 // Exercise the native-only bindings in a harness. The browser sandbox must
 // reject these imports even when the guest never invokes them.
 function desktopTest(id, module) {
@@ -40,12 +56,13 @@ function desktopTest(id, module) {
     },
   }).exports
   guest.start()
+  assert.deepEqual(calls.find(([op]) => op === 'size')?.slice(1), referenceSizes[id])
   if (id === 'multi-window') {
     guest.first()
     guest.second()
     guest.closeFirst()
     guest.closeSecond()
-    assert.deepEqual(calls.filter(([event]) => event !== 'window'), [
+    assert.deepEqual(calls.filter(([event]) => !['window','size'].includes(event)), [
       ['open', 'Canvas', 'views://mainview/canvas.html'],
       ['open', 'Inspector', 'views://mainview/inspector.html'],
       ['close', 'Canvas'], ['close','Inspector'],
@@ -90,6 +107,7 @@ for (const slug of legacy) {
     assert.match(read(dir, 'electrobun.config.ts'), /mainProcess:\s*"hop"/)
     const sources = { 'main.ts': read(dir, 'main.ts') }
     if (existsSync(join(root,dir,'cube.ts'))) sources['cube.ts'] = read(dir,'cube.ts')
+    if (existsSync(join(root,dir,'artwork.ts'))) sources['artwork.ts'] = read(dir,'artwork.ts')
     const binary = await compile(sources, sdk)
     const module = new WebAssembly.Module(binary)
     const exports = WebAssembly.Module.exports(module).map(e => e.name)
@@ -103,7 +121,12 @@ for (const slug of legacy) {
     }
     const invoke = launch(module)
     const startup = invoke('start')
-    assert.ok(startup.some(c => c.kind === 'window'))
+    assert.deepEqual(startup.find(c => c.kind === 'size')?.value, referenceSizes[slug])
+    if (slug === 'tray-app') {
+      assert.ok(!startup.some(c => c.kind === 'window'))
+      assert.deepEqual(startup.filter(c => c.kind === 'menu').map(c => c.name), ['Electrobun Docs','Colab','Electrobun Github'])
+      assert.equal(invoke('docs')[0].name, 'https://electrobun.dev')
+    } else assert.ok(startup.some(c => c.kind === 'window'))
     const draw = () => {
       const frame = invoke('frame', [1 / 60, 1.4, 3, 5, 1]).find(c => c.kind === 'frame')
       assert.ok(frame)
@@ -118,7 +141,8 @@ for (const slug of legacy) {
     }
     if (portableTemplates.some(t => t.id === dir)) {
       assert.doesNotMatch(html, /views:\/\//)
-      if (slug !== 'hello-world') assert.doesNotMatch(sources['main.ts'], /from "\.\//, 'Must ship one self-contained file')
+      if (slug !== 'hello-world') for (const [, name] of sources['main.ts'].matchAll(/from "\.\/(\w+)"/g))
+        assert.ok(sources[name + '.ts'], 'Missing module ' + name)
     }
     console.log(dir, binary.length, 'bytes')
   } catch (error) {

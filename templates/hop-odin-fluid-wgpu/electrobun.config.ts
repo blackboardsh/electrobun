@@ -2,7 +2,7 @@ import type { ElectrobunConfig } from "electrobun";
 
 export default {
 	app: {
-		name: "Neon Fluid",
+		name: "Neon Fluid Lab",
 		identifier: "dev.electrobun.hop.odin-fluid-wgpu",
 		version: "0.0.1",
 	},

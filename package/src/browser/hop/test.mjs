@@ -17,7 +17,7 @@ const commands = invoke('start')
 assert.match(source, /from "electrobun"/)
 assert.deepEqual(
   commands.map((c) => c.kind),
-  ['window', 'tray', 'menu', 'signal', 'menu', 'signal'],
+  ['window', 'size', 'tray', 'menu', 'signal', 'menu', 'signal'],
 )
 const assets = '../../ui-core/zig-out/browser/'
 let uploads = 0,
@@ -35,7 +35,7 @@ assert.ok(message)
 assert.equal(message, ui.textValue(...copy('message'), ...copy('')))
 const signal = ui.number(...copy('count'), 0)
 const theme = ui.number(...copy('dark'), 0)
-assert.equal(commands[2].value.checked, false)
+assert.equal(commands[3].value.checked, false)
 assert.ok(signal)
 assert.ok(ui.handler(...copy('bump'), 7))
 assert.ok(
@@ -62,7 +62,7 @@ const before = pixels()
 ui.set(signal, update.value)
 const after = pixels()
 assert.ok(before.some((byte, i) => byte !== after[i]))
-const [item, dark] = invoke(commands[2].value.handler)
+const [item, dark] = invoke(commands[3].value.handler)
 assert.equal(item.value.checked, true)
 ui.set(theme, dark.value)
 const night = pixels()
@@ -73,7 +73,7 @@ assert.equal(unchecked.value.checked, false)
 ui.set(theme, light.value)
 assert.ok(pixels().every((v, i) => v === after[i]))
 assert.equal(invoke('bump')[0].value, 2)
-assert.equal(invoke(commands[4].value.handler)[0].value, 0)
+assert.equal(invoke(commands[5].value.handler)[0].value, 0)
 clicked = 0
 ui.input(4, 0, 0)
 ui.input(5, 0, 0)

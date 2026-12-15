@@ -53,6 +53,9 @@ export fn set(id: u32, v: f64) void {
     rt.set(id, .{ .number = v }) catch return;
     rt.flush();
 }
+export fn setTransparent(enabled: bool) void {
+    ui.transparent = enabled;
+}
 export fn mount(p: [*]const u8, len: usize, css: [*]const u8, n: usize) bool {
     const body = @import("html.zig").ensureBody(ui.doc) catch return false;
     ui.addCss(css[0..n]) catch return false;

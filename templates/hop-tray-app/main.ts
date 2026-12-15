@@ -1,29 +1,13 @@
-import { window, tray, trayCheckbox, trayItem, signal } from "electrobun"
+import { tray, trayItem, openExternal } from "electrobun"
 
-let focus = false
-let count = 0
-
+// Omit window() to run only in the system tray. The host supplies Quit.
 export function start(): void {
-  window("Tray App")
-  tray("Show Tray App")
-  refresh()
-  trayItem("Reset sessions", "reset")
+  tray("Tray App")
+  trayItem("Electrobun Docs", "docs")
+  trayItem("Colab", "colab")
+  trayItem("Electrobun Github", "github")
 }
 
-function refresh(): void {
-  trayCheckbox("Focus mode", "toggle", focus)
-  signal("focus", focus ? 1 : 0)
-  signal("count", count)
-}
-
-export function toggle(): void {
-  if (focus) count++
-  focus = !focus
-  refresh()
-}
-
-export function reset(): void {
-  count = 0
-  focus = false
-  refresh()
-}
+export function docs(): void { openExternal("https://electrobun.dev") }
+export function colab(): void { openExternal("https://blackboard.sh/colab/") }
+export function github(): void { openExternal("https://github.com/blackboardsh/electrobun") }

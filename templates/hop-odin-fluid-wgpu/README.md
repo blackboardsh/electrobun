@@ -1,6 +1,6 @@
-# Neon Fluid · Hop
+# Neon Fluid Lab · Hop
 
-Drag to stir the dye.
+Paint RGB dye, stir a vortex, add heat or erase the flow. Adjust the six sliders while the simulation runs.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
 

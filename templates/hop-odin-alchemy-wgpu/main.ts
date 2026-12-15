@@ -1,5 +1,5 @@
 const W = 160, H = 90
-import { window, text } from "electrobun"
+import { window, size as windowSize, text } from "electrobun"
 import { IndexedGeometry, Texture, RenderPass, pointerX, pointerY } from "electrobun/thunder"
 
 // One retained quad. Only the RGBA texture changes with the simulation.
@@ -53,6 +53,7 @@ function random(): u32 {
 
 export function start(): void {
   window("Alchemy")
+  windowSize(1160, 760)
   setupQuad()
   reset()
 }

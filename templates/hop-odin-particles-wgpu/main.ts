@@ -1,10 +1,11 @@
-import { window, text } from "electrobun"
+import { window, size as windowSize, text } from "electrobun"
 import { Frame, pointerX, pointerY } from "electrobun/thunder"
 
 const batch = new Frame()
 
 export function start(): void {
   window("Particles")
+  windowSize(1080, 740)
   text("pattern", "Burst")
 }
 

@@ -1,4 +1,5 @@
-import { window, text } from "electrobun"
+import { unpackLogo } from "./artwork"
+import { window, size as windowSize, text } from "electrobun"
 import { pointerX, pointerY } from "electrobun/thunder"
 import * as T from "electrobun/thumper"
 
@@ -37,35 +38,15 @@ function random(): f32 {
   return f32(seed >> 8) / 16777216
 }
 
-// Pixel art generated once. A single cached texture is shared across all cubes.
+// Stamp the original Electrobun logo onto the shared block texture.
 function stamp(): T.DataTexture {
-  const image = new Uint8Array(32 * 32 * 4)
-  const bunny = [
-    "..##......##..",
-    "..###....###..",
-    "..###....###..",
-    "...##....##...",
-    "...########...",
-    "..##########..",
-    ".############.",
-    "##############",
-    "###..####..###",
-    "###..####..###",
-    "##############",
-    ".#####..#####.",
-    "..##########..",
-    "....######....",
-  ]
-  for (let y = 0; y < 32; y++)
-    for (let x = 0; x < 32; x++) {
-      const i = (y * 32 + x) * 4
-      const edge = min(min(x, 31 - x), min(y, 31 - y))
-      let value: u8 = edge == 0 ? 133 : edge == 1 ? 230 : 255
-      if (edge >= 2 && bunny[(y - 2) / 2].charAt((x - 2) / 2) == "#") value = 63
-      image[i] = image[i + 1] = image[i + 2] = value
-      image[i + 3] = 255
-    }
-  return new T.DataTexture(32, 32, image)
+  const image = unpackLogo()
+  const words = Uint32Array.wrap(image.buffer)
+  for (let i=0; i<words.length; i++) {
+    const ink = unchecked(words[i]) >> 24
+    unchecked(words[i] = 0xff000000 | (255 - ink*3/4) * 0x10101)
+  }
+  return new T.DataTexture(500, 500, image)
 }
 
 function stage(): void {
@@ -96,6 +77,7 @@ function stage(): void {
 
 export function start(): void {
   window("Physics Playground")
+  windowSize(920, 640)
   stage()
   reset()
   labels()

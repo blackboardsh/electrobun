@@ -9,7 +9,7 @@ const sdk = Object.fromEntries(['index.ts', 'thumper.ts', 'thunder.ts'].map(name
   [name, read('../package/src/sdks/hop/' + name)]))
 
 async function run(name) {
-  const source = read('./hop-wgpu-' + name + '/main.ts')
+  const source = Object.fromEntries(['main.ts','artwork.ts'].map(file => [file, read('./hop-wgpu-' + name + '/' + file)]))
   const module = await WebAssembly.compile(await compile(source,sdk,undefined,{optimize:true}))
   const invoke = launch(module)
   invoke('start')

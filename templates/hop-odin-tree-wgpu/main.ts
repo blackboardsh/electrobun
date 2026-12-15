@@ -1,10 +1,11 @@
-import { window, signal } from "electrobun"
+import { window, size as windowSize, signal } from "electrobun"
 import { Frame } from "electrobun/thunder"
 
 const batch = new Frame()
 
 export function start(): void {
   window("Tree Studio")
+  windowSize(1120, 740)
 }
 
 function line(x: f32, y: f32, a: f32, b: f32, width: f32, color: u32): void {

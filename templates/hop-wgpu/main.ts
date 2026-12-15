@@ -1,10 +1,11 @@
-import { window, signal } from "electrobun"
+import { window, size as windowSize, signal } from "electrobun"
 import { Frame } from "electrobun/thunder"
 
 const batch = new Frame()
 
 export function start(): void {
   window("Triangle")
+  windowSize(640, 640)
 }
 
 let angle: f32 = 0

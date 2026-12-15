@@ -91,7 +91,7 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   // Snapshot editable fields only on actions. The guest runs in a worker
   // and cannot synchronously query the UI document.
-  const fieldIds = Array.from(files['view.html'].matchAll(/<(?:input|textarea)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
+  const fieldIds = Array.from(files['view.html'].matchAll(/<(?:input|textarea|select)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   let buffer
   function snapshot() {
     if (!ui || !fieldIds.length) return
@@ -118,7 +118,7 @@ export function prepare(runtime, compiled, files, onFault) {
     ui = view.ui
     copy = view.copy
     for (const match of files['view.html'].matchAll(
-      /\bon(?:click|input|change)\s*=\s*\{\s*(\w+)\s*\}/g,
+      /\bon(?:click|input|change|dblclick)\s*=\s*\{\s*(\w+)\s*\}/g,
     )) {
       const name = match[1],
         id = handlers.size + 1
@@ -132,6 +132,9 @@ export function prepare(runtime, compiled, files, onFault) {
       handlers.set(id, name)
     }
     update(commands)
+    run.trayOnly = !!run.tray && !commands.some(c => c.kind === 'window')
+    if (run.trayOnly) run.title = run.tray
+    if (run.transparent) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
     const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
@@ -147,6 +150,10 @@ export function prepare(runtime, compiled, files, onFault) {
       if (kind === 'frame') layers.draw(value)
       if (kind === 'setValue') ui.setField(...copy(name), ...copy(value))
       if (['navigate', 'back', 'forward', 'reload'].includes(kind)) layers?.navigate(kind, name)
+      if (kind === 'openExternal' && name.startsWith('https://')) runtime.openExternal?.(name)
+      if (kind === 'size') run.size = value
+      if (kind === 'transparent') run.transparent = value
+      if (kind === 'alwaysOnTop') run.alwaysOnTop = value
       if (kind === 'window') run.title = name
       if (kind === 'tray') run.tray = name
       if (kind === 'menu') {

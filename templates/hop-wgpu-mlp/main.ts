@@ -1,10 +1,11 @@
-import { window, signal } from "electrobun"
+import { window, size as windowSize, signal } from "electrobun"
 import { Frame } from "electrobun/thunder"
 
 const batch = new Frame()
 
 export function start(): void {
   window("Neural Classifier")
+  windowSize(1040, 780)
   setup()
 }
 

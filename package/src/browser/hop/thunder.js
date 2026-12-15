@@ -134,6 +134,9 @@ export function thunder(host, graphics, tick) {
       pointerY = 1 - 2*(e.clientY - rect.top)/rect.height
     }
   }
+  // A floating scene can follow the pointer throughout its virtual desktop.
+  const desktop = host.closest?.('.window.floating')?.closest?.('.desktop')
+  desktop?.addEventListener('pointermove', track, true)
   host.style.touchAction = 'none'
   host.onpointerdown = e => {
     if (e.button !== 0 || drag) return
@@ -168,6 +171,7 @@ export function thunder(host, graphics, tick) {
   return {
     draw: renderer.draw,
     dispose() {
+      desktop?.removeEventListener('pointermove', track, true)
       cancelAnimationFrame(frame)
       renderer.dispose()
       host.onblur = host.onkeydown = host.onkeyup = null

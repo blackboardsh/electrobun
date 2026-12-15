@@ -1,7 +1,5 @@
 # Tray App · Hop
 
-The window and system tray share a focus mode toggle and a session counter.
+Open the tray menu to visit Electrobun Docs, Colab or GitHub. Choose Quit to stop the app.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
-
-Edit `main.ts` for the AssemblyScript main process, `view.html` for the GPU UI template and `style.css` for its layout.

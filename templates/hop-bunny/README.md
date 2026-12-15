@@ -1,6 +1,6 @@
 # Bunny · Hop
 
-Drag to turn the bunny.
+Move the pointer around the floating Electrobun logo. Drag to reposition it on the virtual desktop.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
 

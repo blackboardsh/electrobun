@@ -391,12 +391,31 @@ fn read(name: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), try resource(name), a, .limited(16 << 20));
 }
 
+fn installTray() !void {
+    if (show.len > 0) {
+        if (title.len > 0) try items.insert(a, 0, .{ .label = show, .action = "@show" });
+        try items.append(a, .{ .label = "Quit", .action = "@quit" });
+        const icon = if (@import("builtin").os.tag == .windows) "icon.ico" else "icon.png";
+        tray_id = core.symbols.create_tray("", (try resource(icon)).ptr, false, 22, 22, onTray);
+        if (tray_id == 0 and (title.len == 0 or @import("builtin").os.tag == .macos)) return error.NoTray;
+        dirty = true;
+        try refresh();
+    }
+}
+
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
     surfaces.init(&core);
     try invoke("start");
+    if (title.len == 0 and show.len != 0) {
+        try core.setExitOnLastWindowClosed(false);
+        try installTray();
+        std.debug.print("Hop tray ready\n", .{});
+        if (smoke) onTray(0, "@quit");
+        return;
+    }
     const frame = window_frame;
-    window_id = try core.createWindow(.{ .title = title, .frame = frame, .centered = true, .transparent = translucent, .title_bar_style = if (translucent) "hidden" else "default" });
+    window_id = try core.createWindow(.{ .title = title, .frame = frame, .centered = true, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
     if (topmost) try core.setWindowAlwaysOnTop(window_id, true);
     view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
@@ -413,6 +432,7 @@ const presenter = @import("presenter.zig");
 fn mountView(view: *anyopaque) !void {
     const id = ui.capi.ebui_create();
     if (id == 0 or !presenter.attach(id, view)) return error.AttachFailed;
+    if (translucent) ui.capi.ebui_set_transparent(id, true);
     {
         ui.capi.lock();
         defer ui.capi.unlock();
@@ -424,15 +444,7 @@ fn mountView(view: *anyopaque) !void {
         mounted = true;
         try surfaces.watch(&core, window_id, view_id, id, smoke);
     }
-    if (show.len > 0) {
-        try items.insert(a, 0, .{ .label = show, .action = "@show" });
-        try items.append(a, .{ .label = "Quit", .action = "@quit" });
-        const icon = if (@import("builtin").os.tag == .windows) "icon.ico" else "icon.png";
-        tray_id = core.symbols.create_tray("", (try resource(icon)).ptr, false, 22, 22, onTray);
-        if (tray_id == 0 and @import("builtin").os.tag == .macos) return error.NoTray;
-        dirty = true;
-        try refresh();
-    }
+    try installTray();
     if (shortcuts.items.len != 0) {
         try core.setGlobalShortcutCallback(onShortcut);
         for (shortcuts.items) |binding| {

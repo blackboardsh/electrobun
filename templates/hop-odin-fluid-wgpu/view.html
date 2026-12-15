@@ -1,10 +1,23 @@
 <main>
   <div class="bar">
-    <h1>Neon Fluid</h1>
-    <button onclick={swirl}>Vortex</button>
-    <button onclick={palette}>Palette</button>
-    <button onclick={clear}>Clear</button>
+    <div class="identity"><h1>Neon Fluid Lab</h1><span>{tool} · Drag to paint</span></div>
+    <div class="hud">{fps} FPS　 144 × 72　 {active} ACTIVE</div>
+    <button onclick={pause}>{pause}</button><button onclick={reset}>Reset</button>
   </div>
   <gpuview id="scene"></gpuview>
-  <div class="hint">Drag to stir the dye</div>
+  <div class="dock">
+    <div class="tools">
+      <button onclick={ink}>Ink</button><button onclick={vortex}>Vortex</button>
+      <button onclick={heat}>Heat</button><button onclick={erase}>Erase</button>
+      <button onclick={palette}>{palette}</button>
+    </div>
+    <div class="tools">
+      <div class="control"><span>Hue {hue}</span><input type="range" id="hue" min="0" max="100" value="54" oninput={tune}></div>
+      <div class="control"><span>Radius {radius}</span><input type="range" id="radius" min="2" max="18" value="8" oninput={tune}></div>
+      <div class="control"><span>Force {force}</span><input type="range" id="force" min="5" max="100" value="68" oninput={tune}></div>
+      <div class="control"><span>Swirl {swirl}</span><input type="range" id="swirl" min="0" max="100" value="42" oninput={tune}></div>
+      <div class="control"><span>Viscosity {viscosity}</span><input type="range" id="viscosity" min="0" max="100" value="12" oninput={tune}></div>
+      <div class="control"><span>Fade {fade}</span><input type="range" id="fade" min="0" max="100" value="18" oninput={tune}></div>
+    </div>
+  </div>
 </main>

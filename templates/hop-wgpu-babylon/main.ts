@@ -1,4 +1,5 @@
-import { window, signal, text } from "electrobun"
+import { unpackLogo } from "./artwork"
+import { window, size as windowSize, signal, text } from "electrobun"
 import { Key, keyDown, pointerX } from "electrobun/thunder"
 import * as T from "electrobun/thumper"
 
@@ -7,7 +8,6 @@ const renderer = new T.ThunderRenderer()
 const camera = new T.PerspectiveCamera(40, 1, 0.1, 60)
 const focus = new T.Vector3()
 const bunny = new T.Group()
-const ears = new T.Group()
 const spring = new T.Group()
 const sky = new T.Group()
 const platforms: T.Group[] = []
@@ -57,25 +57,12 @@ function bake(group: T.Group): T.Mesh {
 }
 
 function buildBunny(): void {
-  // All parts use local coordinates, with the origin at the bunny's feet.
-  part(bunny, ball, cream, 0, 0.4, 0, 0.35, 0.39, 0.33)
-  part(bunny, ball, cream, 0, 0.81, 0.06, 0.43, 0.38, 0.37)
-  part(bunny, ball, pink, 0, 0.76, 0.44, 0.048, 0.035, 0.032)
-  part(bunny, ball, cream, -0.34, 0.32, -0.15, 0.15, 0.15, 0.15)
-  ears.position.y = 0.98
-
-  for (let i = -1; i <= 1; i += 2) {
-    const side = f32(i)
-    part(ears, ball, cream, side * 0.18, 0.27, 0.01, 0.117, 0.39, 0.11).rotation.z = -side * 0.23
-    part(ears, ball, pink, side * 0.19, 0.31, 0.084, 0.062, 0.27, 0.045).rotation.z = -side * 0.23
-    part(bunny, ball, dark, side * 0.16, 0.85, 0.408, 0.044, 0.066, 0.032)
-    part(bunny, ball, pink, side * 0.248, 0.733, 0.358, 0.06, 0.034, 0.025)
-    part(bunny, ball, cream, side * 0.22, 0.112, 0.15, 0.17, 0.115, 0.21)
-    part(bunny, ball, cream, side * 0.31, 0.45, 0.15, 0.1, 0.16, 0.11)
-  }
-  bake(bunny)
-  bake(ears)
-  bunny.add(ears)
+  const material = new T.MeshBasicMaterial()
+  material.map = new T.DataTexture(500, 500, unpackLogo())
+  material.transparent = true
+  const sprite = new T.Mesh(new T.PlaneGeometry(2.2, 2.2), material)
+  sprite.position.y = .95
+  bunny.add(sprite)
   scene.add(bunny)
 }
 
@@ -165,6 +152,7 @@ let queued = 0
 
 export function start(): void {
   window("Sky Hop")
+  windowSize(960, 540)
   const sun = new T.DirectionalLight(0xffefdc, 0.66)
   sun.position.set(-4, 8, 5)
   scene.add(sun).add(new T.AmbientLight(0xffeeff, 0.65))
@@ -272,7 +260,6 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   bunny.scale.set(scale * (1 + squash), scale * (1 - squash), scale)
   bunny.rotation.y = T.MathUtils.damp(bunny.rotation.y, f32(facing) * 0.48, 14, dt)
   bunny.rotation.z = -arc * f32(facing) * 0.14
-  ears.rotation.z = f32(facing) * arc * 0.42 + Mathf.sin(time * 3) * 0.05
   for (let i = 0; i < carrots.length; i++) {
     carrots[i].position.y = 0.78 + Mathf.sin(time * 3 + f32(i)) * 0.09
     carrots[i].rotation.z = 0.25 * Mathf.sin(time * 2 + f32(i))

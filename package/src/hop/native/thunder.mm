@@ -166,6 +166,17 @@ static void draw(void *view, double time) {
     double w,h,scale;
     metrics(view,&w,&h,&scale);
     if (w < 1 || h < 1) return;
+    // Transparent widgets follow the cursor even beyond the view bounds.
+    if ([layer.delegate isKindOfClass:NSView.class]) {
+        NSView *surface = (NSView *)layer.delegate;
+        NSWindow *window = surface.window;
+        if (window && !window.opaque) {
+            NSPoint p = [surface convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+            sceneInput.x = p.x;
+            sceneInput.y = surface.isFlipped ? p.y : h - p.y;
+            sceneInput.moved = true;
+        }
+    }
     sceneInput.width = w;
     sceneInput.height = h;
     FrameScope frameScope;
@@ -282,6 +293,7 @@ extern "C" bool hopThunder(void *view, void *handle) {
     layer = (__bridge CAMetalLayer *)handle;
     auto destroy = (void (*)(void *, void *, void (*)(void *)))dlsym(RTLD_DEFAULT, "wgpuViewSetUIDestroyHandler");
     if (!layer || !destroy) return false;
+    layer.opaque = NO;
     if (forceSoftware() || !layer.device || !initMetalScene())
         sceneBitmap = bitmapLayer(layer);
     destroy(view,view,releaseScene);
