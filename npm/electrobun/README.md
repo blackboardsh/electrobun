@@ -1,9 +1,3 @@
-> [!TIP]
-> **Support Electrobun development** by subscribing to [Dash Pro](https://electrobun.dev/dash/pricing), which includes managed Electrobun app hosting and analytics.
-
-> [!NOTE]
-> Explore apps built with Electrobun in the [App Directory](https://apps.electrobun.dev), or [add your own for free](https://dash.electrobun.dev/?listing).
-
 <p align="center">
   <a href="https://electrobun.dev/electrobun/"><img src="https://github.com/blackboardsh/electrobun/assets/75102186/8799b522-0507-45e9-86e3-c3cfded1aa7c" alt="Logo" height=170></a>
 </p>
@@ -13,11 +7,18 @@
 Build fast, compact, cross-platform desktop apps with TypeScript, Zig, Rust, Go,
 or Odin.
 
-Host your app's releases on [any static HTTPS host](https://docs.electrobun.dev/electrobun/guides/updates/#static-release-hosting),
-or use [Electrobun's managed hosting and analytics platform](https://electrobun.dev/electrobun/hosting/).
-See the [hosting](https://docs.electrobun.dev/electrobun/guides/managed-deploys/),
-[Insights](https://docs.electrobun.dev/electrobun/guides/insights/), and
-[migration](https://docs.electrobun.dev/electrobun/guides/migrate-to-managed-deploys/) guides.
+[**Quick start**](https://docs.electrobun.dev/electrobun/guides/quick-start/) ·
+[Documentation](https://docs.electrobun.dev/electrobun/) ·
+[**Sponsor Electrobun**](https://github.com/sponsors/YoavCodes)
+
+- **[Electrobun Cloud](https://electrobun.dev/cloud/)** — Publish updates from CI and see which app versions people use on each platform. [Compare plans](https://electrobun.dev/pricing/).
+- **[App Directory](https://apps.electrobun.dev/)** — Explore apps built with Electrobun or [list yours for free](https://cloud.electrobun.dev/apps/new/directory).
+- **[Enterprise Support](https://electrobun.dev/enterprise/)** — Get priority review for bug reports and feature requests on any plan.
+
+You can ship updates from [any static HTTPS host](https://docs.electrobun.dev/electrobun/guides/updates/#static-release-hosting)
+or use [Managed Deploys](https://docs.electrobun.dev/electrobun/guides/managed-deploys/).
+[Insights](https://docs.electrobun.dev/electrobun/guides/insights/) works with either option.
+Already shipping? See the [migration guide](https://docs.electrobun.dev/electrobun/guides/migrate-to-managed-deploys/).
 
 [![CI powered by Namespace](https://namespace.so/oss/badge.svg)](https://namespace.so/github-actions/?utm_source=oss&utm_campaign=electrobun)
 
@@ -93,10 +94,11 @@ Don't miss our:
 
 ## Develop with Dash
 
-[Dash](https://electrobun.dev/dash/) is our general-purpose IDE for building any
-kind of software, with a workflow designed for Electrobun apps. Keep code,
-terminals, Git, scripts, and coding agents together, and build and test on your
-connected Mac, Windows, and Linux machines. Dash itself is built with Electrobun.
+[Dash](https://electrobun.dev/dash/) is an optional workspace built with
+Electrobun. Connect your macOS, Windows, or Linux machines with Dash Desktop,
+then use [Dash Web](https://dash.electrobun.dev/) to access their files, Git,
+terminals, and coding agents from your browser. You can manage apps directly in
+[Electrobun Cloud](https://cloud.electrobun.dev/apps) with any editor or CI setup.
 
 ## Apps Built with Electrobun
 
