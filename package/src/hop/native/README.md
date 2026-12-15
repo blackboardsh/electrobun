@@ -6,6 +6,7 @@ This development bundle launches a Zig main process directly. It loads
 Resources/main.wasm using zwasm, registers the Hop imports and binds guest
 exports to the Electrobun GPU UI template. HTML and CSS are runtime resources.
 Thunder presents GPU UI and the app’s own geometry on separate Metal surfaces.
+When Metal is unavailable the host uses [software rendering](VM.md#software-rendering).
 The WGSL UI shader is translated to Metal at build time. A sandboxed system WKWebView renders the HTTPS pane. No Bun,
 compiler or browser engine is bundled.
 

@@ -6,6 +6,23 @@ sandboxed system webview. The animated child renders triangles with a depth
 buffer. For the root UI, Windows and Linux upload premultiplied RGBA pixels
 from the Electrobun UI CPU renderer. macOS uses the Metal UI pipeline.
 
+## Software rendering
+
+The Hop host selects a presenter independently for each surface. When GPU
+initialization fails it sends the UI engine's CPU image to Core Animation,
+Windows GDI or X11. Thunder v1 triangles use a software depth buffer and
+perspective-correct colors. This path skips triangles crossing the eye
+plane and limits scene buffers to 32 megapixels. System webviews retain
+their own renderer. A working desktop session is still required.
+
+To test this path, set `HOP_FORCE_CPU=1` in the environment before starting
+the fixture or the smoke command (`$env:HOP_FORCE_CPU='1'` in PowerShell).
+Look for both `Thunder CPU UI` and `Thunder CPU scene` followed by
+`Hop smoke passed`. Unset the variable for normal selection. On Linux
+you can also set `VK_DRIVER_FILES=/nonexistent` without forcing CPU to
+test recovery from a missing Vulkan driver. Run the rasterizer checks in
+this directory with `c++ -std=c++17 software_test.cpp -o /tmp/hop-raster && /tmp/hop-raster`.
+
 ## Build the fixture
 
 Start in the Electrobun checkout. The matching Git branch for Electrobun,
@@ -40,8 +57,8 @@ python package/src/hop/native/build-target.py --devkit "C:/path/to/windows-devki
 
 ### Linux
 
-Use X11 or XWayland with a working DISPLAY, GTK, system WebKit, and
-libvulkan.so.1 with an Xlib-capable ICD. Mesa lavapipe can provide software
+Use X11 or XWayland with a working DISPLAY, GTK and system WebKit.
+For Vulkan, install libvulkan.so.1 with an Xlib-capable ICD. Mesa lavapipe can provide software
 Vulkan in a VM. The smoke command sets GDK_BACKEND=x11. Native Wayland
 surfaces are outside this first pass. Install naga-cli 30.0.2 for the
 build-time WGSL to SPIR-V translation.
