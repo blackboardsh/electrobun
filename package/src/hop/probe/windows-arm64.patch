@@ -1,0 +1,17 @@
+diff --git a/src/platform/signal.zig b/src/platform/signal.zig
+index 04822aa..c77f3fa 100644
+--- a/src/platform/signal.zig
++++ b/src/platform/signal.zig
+@@ -141,9 +141,10 @@ const win_impl = if (builtin.os.tag == .windows) struct {
+             exception_info.ExceptionRecord.NumberParameters >= 2)
+         {
+             const fault_addr: usize = exception_info.ExceptionRecord.ExceptionInformation[1];
+-            const rip: usize = @intCast(exception_info.ContextRecord.Rip);
++            const pc = if (builtin.cpu.arch == .aarch64) &exception_info.ContextRecord.Pc else &exception_info.ContextRecord.Rip;
++            const rip: usize = @intCast(pc.*);
+             if (trap_registry.classify(fault_addr, rip)) |stub| {
+-                exception_info.ContextRecord.Rip = stub;
++                pc.* = stub;
+                 return EXCEPTION_CONTINUE_EXECUTION;
+             }
+         }

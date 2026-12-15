@@ -1,0 +1,1 @@
+.{ .name = .hop_probe, .version = "0.0.1", .fingerprint = 0x8b5773ba9c2e4f6, .dependencies = .{ .zwasm = .{ .path = "zwasm" } }, .paths = .{""} }
