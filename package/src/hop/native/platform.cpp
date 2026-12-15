@@ -107,6 +107,8 @@ struct Presenter {
         // WebKitGTK can block in EGL initialization on a driverless system.
         // The root presenter is attached before the first webview is created.
         if (!geometry) {
+            // Mesa may otherwise select Zink, which still needs Vulkan.
+            setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
             setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
             setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
         }
