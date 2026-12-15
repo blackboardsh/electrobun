@@ -12,7 +12,7 @@ or Odin.
 [**Sponsor Electrobun**](https://github.com/sponsors/YoavCodes)
 
 - **[Electrobun Cloud](https://electrobun.dev/cloud/)** — Publish updates from CI and see which app versions people use on each platform. [Compare plans](https://electrobun.dev/pricing/).
-- **[App Directory](https://apps.electrobun.dev/)** — Explore apps built with Electrobun or [list yours for free](https://cloud.electrobun.dev/apps/new/directory).
+- **[App Directory](https://apps.electrobun.dev/)** — Explore apps built with Electrobun or [list yours for free](https://apps.electrobun.dev/).
 - **[Enterprise Support](https://electrobun.dev/enterprise/)** — Get priority review for bug reports and feature requests on any plan.
 
 You can ship updates from [any static HTTPS host](https://docs.electrobun.dev/electrobun/guides/updates/#static-release-hosting)
@@ -21,6 +21,15 @@ or use [Managed Deploys](https://docs.electrobun.dev/electrobun/guides/managed-d
 Already shipping? See the [migration guide](https://docs.electrobun.dev/electrobun/guides/migrate-to-managed-deploys/).
 
 [![CI powered by Namespace](https://namespace.so/oss/badge.svg)](https://namespace.so/github-actions/?utm_source=oss&utm_campaign=electrobun)
+
+## Sponsors and backers
+
+<!-- electrobun:sponsors:start -->
+<!-- electrobun:sponsors:end -->
+
+Thank you to [our backers](https://github.com/blackboardsh/electrobun/blob/main/BACKERS.md)
+and everyone who supports Electrobun privately. [Sponsor Electrobun on GitHub](https://github.com/sponsors/YoavCodes)
+to help fund bug fixes, cross-platform testing, and documentation.
 
 ## Get started
 
