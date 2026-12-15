@@ -224,9 +224,9 @@ fn checkView(expected: []const u8, dark: bool) !void {
 var original_width: f64 = 0;
 var startup_retries: u32 = 0;
 fn testWindow(_: ?*anyopaque) callconv(.c) void {
-    // Cold WARP initialization can outlast the first timer. Wait for the
+    // Cold renderer initialization can outlast the first timer. Wait for the
     // child windows and their frames before dispatching any test input.
-    if (@import("builtin").os.tag == .windows and !surfaces.ready() and startup_retries < 100) {
+    if (!surfaces.ready() and startup_retries < 100) {
         startup_retries += 1;
         loop.post(100, null, testWindow);
         return;

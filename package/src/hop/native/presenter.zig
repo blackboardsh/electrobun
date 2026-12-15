@@ -2,6 +2,7 @@
 const std = @import("std");
 const ui = @import("electrobun_ui");
 const alloc = std.heap.c_allocator;
+extern fn thunderUISoftware() bool;
 extern fn thunderUIInit(*anyopaque) bool;
 extern fn thunderAtlas(u32, u32, u32, u32, u32, [*]const u8) void;
 extern fn thunderUIRender(u32, u32, f32, [*]const u8, usize, bool) bool;
@@ -22,9 +23,7 @@ fn release() void {
 }
 
 fn draw(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
-    // First Vulkan and D3D12 pass uses the UI CPU twin for the root window.
-    // The app's independent gpuview always submits its own geometry to the GPU.
-    if (@import("builtin").os.tag != .macos) return drawRaster(engine, w, h, scale);
+    if (@import("builtin").os.tag != .macos or thunderUISoftware()) return drawRaster(engine, w, h, scale);
     if (renderer == null) {
         renderer = ui.gpu.Renderer.initBrowser(alloc, engine.fonts);
         renderer.?.atlas_upload = thunderAtlas;
@@ -35,7 +34,7 @@ fn draw(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
         },
         else => return err,
     };
-    if (!thunderUIRender(w, h, scale, bytes.ptr, bytes.len, false)) return error.GPUPresent;
+    if (!thunderUIRender(w, h, scale, bytes.ptr, bytes.len, false)) return drawRaster(engine, w, h, scale);
 }
 
 fn drawRaster(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {

@@ -368,16 +368,20 @@ struct Surface {
         }
         return true;
     }
+    bool transient;
     bool draw(unsigned w, unsigned h, const void *data, unsigned n) {
         if (!w || !h || w > 16384 || h > 16384)
             return false;
+        transient = false;
         VkSurfaceCapabilitiesKHR caps;
         VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps));
         VkExtent2D extent = caps.currentExtent;
         if (extent.width == UINT32_MAX)
             extent = {w, h};
-        if (!extent.width || !extent.height)
+        if (!extent.width || !extent.height) {
+            transient = true;
             return false;
+        }
         if (extent.width != size.width || extent.height != size.height)
             if (!resize(extent, caps))
                 return false;
@@ -386,6 +390,7 @@ struct Surface {
         uint32_t index = 0;
         auto result = vkAcquireNextImageKHR(dev, swap, 1000000000ull, acquired, nullptr, &index);
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
+            transient = true;
             discard();
             return false;
         }
@@ -468,6 +473,7 @@ struct Surface {
         vkDestroyFramebuffer(dev, fb, nullptr);
         vkDestroyImageView(dev, color, nullptr);
         if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+            transient = true;
             discard();
             return result == VK_SUBOPTIMAL_KHR;
         }

@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
 
     exe.root_module.addObjectFile(b.path("thunder.o"));
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "user32", "dxgi", "d3d12", "d3dcompiler_47" }) |lib|
+        for ([_][]const u8{ "user32", "gdi32" }) |lib|
             exe.root_module.linkSystemLibrary(lib, .{});
     }
     const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = @as(enum { interp }, .interp) });

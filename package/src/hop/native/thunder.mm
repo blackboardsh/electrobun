@@ -2,6 +2,42 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include "software.h"
+
+static CALayer *bitmapLayer(CAMetalLayer *parent) {
+    CALayer *bitmap = [CALayer layer];
+    bitmap.frame = parent.bounds;
+    bitmap.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    [parent addSublayer:bitmap];
+    return bitmap;
+}
+
+static bool presentBitmap(CALayer *bitmap, unsigned w, unsigned h, const void *rgba) {
+    // Core Animation can retain the frame beyond the lifetime of the Zig image.
+    auto data = CFDataCreate(nullptr, (const UInt8 *)rgba, size_t(w)*h*4);
+    if (!data) return false;
+    auto provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!provider) return false;
+    auto space = CGColorSpaceCreateDeviceRGB();
+    auto image = CGImageCreate(w, h, 8, 32, w*4, space,
+        kCGBitmapByteOrder32Big | (CGBitmapInfo)kCGImageAlphaPremultipliedLast,
+        provider, nullptr, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    if (!image) return false;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    bitmap.contents = (__bridge id)image;
+    [CATransaction commit];
+    CGImageRelease(image);
+    return true;
+}
+
+static CALayer *sceneBitmap;
+static SoftwareScene scene;
+static NSData *cpuVertices;
+static unsigned uiFrames;
 
 static NSString *const shader = @R"metal(
 #include <metal_stdlib>
@@ -35,6 +71,11 @@ static unsigned frames;
 extern "C" bool thunderFrame(float,float,float,float,int32_t);
 
 extern "C" bool thunderUpload(const void *data, uint32_t n) {
+    if (sceneBitmap) {
+        cpuVertices = [NSData dataWithBytes:data length:n*28];
+        count = n;
+        return cpuVertices != nil;
+    }
     count = n;
     vertices = n ? [layer.device newBufferWithBytes:data length:n*28 options:MTLResourceStorageModeShared] : nil;
     return !n || vertices;
@@ -56,6 +97,15 @@ static void draw(void *view, double time) {
     dx = dy = 0;
     lastTick = time;
     CGSize pixels = CGSizeMake(round(w*scale),round(h*scale));
+    if (sceneBitmap) {
+        if (scene.render(pixels.width, pixels.height, (const float *)cpuVertices.bytes, count) &&
+            presentBitmap(sceneBitmap, pixels.width, pixels.height, scene.rgba) && count) {
+            if (!frames) fprintf(stderr, "Thunder CPU scene\n");
+            frames++;
+        }
+        requestFrame(view);
+        return;
+    }
     if (!depth || !CGSizeEqualToSize(pixels,layer.drawableSize) ||
         depth.width != pixels.width || depth.height != pixels.height) {
         layer.drawableSize = pixels;
@@ -91,12 +141,7 @@ static void draw(void *view, double time) {
     requestFrame(view);
 }
 
-extern "C" bool hopThunder(void *view, void *handle) {
-    auto handlers = (SetHandlers)dlsym(RTLD_DEFAULT,"wgpuViewSetUIHandlers");
-    metrics = (Metrics)dlsym(RTLD_DEFAULT,"wgpuViewGetMetrics");
-    requestFrame = (void (*)(void *))dlsym(RTLD_DEFAULT,"wgpuViewRequestFrame");
-    if (!handlers || !metrics || !requestFrame) return false;
-    layer = (__bridge CAMetalLayer *)handle;
+static bool initMetalScene() {
     layer.presentsWithTransaction = NO;
     layer.allowsNextDrawableTimeout = YES;
     id<MTLDevice> device = layer.device;
@@ -115,16 +160,47 @@ extern "C" bool hopThunder(void *view, void *handle) {
     state.depthWriteEnabled = YES;
     state.depthCompareFunction = MTLCompareFunctionLess;
     depthState = [device newDepthStencilStateWithDescriptor:state];
+    return depthState != nil;
+}
+
+static void releaseScene(void *) {
+    [sceneBitmap removeFromSuperlayer];
+    sceneBitmap = nil;
+    cpuVertices = nil;
+    scene.close();
+    layer = nil;
+    vertices = nil;
+    depth = nil;
+    depthState = nil;
+    pipeline = nil;
+    queue = nil;
+    count = frames = 0;
+}
+
+extern "C" bool hopThunder(void *view, void *handle) {
+    auto handlers = (SetHandlers)dlsym(RTLD_DEFAULT,"wgpuViewSetUIHandlers");
+    metrics = (Metrics)dlsym(RTLD_DEFAULT,"wgpuViewGetMetrics");
+    requestFrame = (void (*)(void *))dlsym(RTLD_DEFAULT,"wgpuViewRequestFrame");
+    if (!handlers || !metrics || !requestFrame) return false;
+    layer = (__bridge CAMetalLayer *)handle;
+    auto destroy = (void (*)(void *, void *, void (*)(void *)))dlsym(RTLD_DEFAULT, "wgpuViewSetUIDestroyHandler");
+    if (!layer || !destroy) return false;
+    if (forceSoftware() || !layer.device || !initMetalScene())
+        sceneBitmap = bitmapLayer(layer);
+    destroy(view,view,releaseScene);
     handlers(view,view,pointer,nullptr,nullptr,draw);
     requestFrame(view);
     return true;
 }
 
+extern "C" bool hopThunderReady() { return uiFrames && frames > 1; }
+
 extern "C" bool hopThunderTest() {
     pointer(nullptr,1,40,40,0,0,0);
     pointer(nullptr,0,75,60,0,0,0);
     pointer(nullptr,2,75,60,0,0,0);
-    return frames > 1 && dx > 0 && !dragging;
+    fprintf(stderr, "Thunder presented %u UI frames, %u scene frames\n", uiFrames, frames);
+    return hopThunderReady() && dx > 0 && !dragging;
 }
 
 #include "presenter.mm"

@@ -91,14 +91,69 @@ using SetHandlers = void (*)(void *, void *, Pointer, void *, void *, void (*)(v
 using Handle = void *(*)(void *);
 static void (*requestFrame)(void *);
 static void (*metrics)(void *, double *, double *, double *);
-static Surface root, scene;
+#include "software.h"
+#include "bitmap.h"
+
+struct Presenter {
+    Surface gpu;
+    SoftwareScene scene;
+    void *window, *display;
+    bool geometry, software, reported;
+
+    void fallback() {
+        gpu.close();
+        software = true;
+    }
+
+    bool init(void *win, void *dpy, bool mesh) {
+        window = win;
+        display = dpy;
+        geometry = mesh;
+        if (forceSoftware() || !gpu.init(win, dpy, mesh))
+            fallback();
+        return true;
+    }
+
+    bool draw(unsigned w, unsigned h, const void *data, unsigned n) {
+        if (!w || !h || w > 16384 || h > 16384)
+            return false;
+        if (!software) {
+            if (gpu.draw(w, h, data, n))
+                return true;
+#ifndef _WIN32
+            if (gpu.transient)
+                return false;
+#endif
+            fallback();
+        }
+        if (geometry) {
+            if (!scene.render(w, h, (const float *)data, n))
+                return false;
+            data = scene.rgba;
+        }
+        if (!presentBitmap(window, display, w, h, data))
+            return false;
+        if (!reported) {
+            fprintf(stderr, "Thunder CPU %s\n", geometry ? "scene" : "UI");
+            reported = true;
+        }
+        return true;
+    }
+    void close() {
+        if (!software)
+            gpu.close();
+        scene.close();
+        *this = {};
+    }
+};
+static Presenter root, scene;
 static unsigned frames, uiFrames, count;
 static float *vertices;
 static double lastX, lastY, dx, dy, lastTime;
 static bool pressed;
 extern "C" bool thunderFrame(float, float, float, float, int32_t);
 
-static bool init(Surface &surface, void *view, bool geometry) {
+static bool init(Presenter &surface, void *view, bool geometry) {
     auto handle = (Handle)symbol("wgpuViewGetNativeHandle");
     auto display = (Handle)symbol("wgpuViewGetNativeDisplay");
     if (!handle || !handle(view))

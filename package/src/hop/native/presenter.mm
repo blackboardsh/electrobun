@@ -3,6 +3,8 @@ static NSString *const uiShader =
 #include "ui.inc"
 ;
 static CAMetalLayer *uiLayer;
+static CALayer *uiBitmap;
+extern "C" bool thunderUISoftware() { return uiBitmap != nil; }
 static id<MTLCommandQueue> uiQueue;
 static id<MTLRenderPipelineState> uiPipeline, blitPipeline;
 static id<MTLSamplerState> uiSampler;
@@ -18,6 +20,9 @@ static id<MTLTexture> atlasTexture(unsigned w, unsigned h, bool mono) {
 
 extern "C" void thunderUIRelease() {
     for (auto &tex : maps) tex = nil;
+    [uiBitmap removeFromSuperlayer];
+    uiBitmap = nil;
+    uiFrames = 0;
     uiLayer = nil;
     uiQueue = nil;
     uiPipeline = nil;
@@ -25,10 +30,7 @@ extern "C" void thunderUIRelease() {
     uiSampler = nil;
 }
 
-extern "C" bool thunderUIInit(void *view) {
-    auto handle = (void *(*)(void *))dlsym(RTLD_DEFAULT, "wgpuViewGetNativeHandle");
-    if (!handle) return false;
-    uiLayer = (__bridge CAMetalLayer *)handle(view);
+static bool initMetalUI() {
     uiLayer.presentsWithTransaction = NO;
     id<MTLDevice> device = uiLayer.device;
     uiQueue = [device newCommandQueue];
@@ -55,9 +57,19 @@ extern "C" bool thunderUIInit(void *view) {
     maps[3] = atlasTexture(1,1,false);
     if (!uiPipeline || !blitPipeline || !uiQueue || !uiSampler) {
         NSLog(@"Thunder UI pipeline: %@",error);
-        thunderUIRelease();
         return false;
     }
+    for (auto tex : maps) if (!tex) return false;
+    return true;
+}
+
+extern "C" bool thunderUIInit(void *view) {
+    auto handle = (void *(*)(void *))dlsym(RTLD_DEFAULT, "wgpuViewGetNativeHandle");
+    if (!handle) return false;
+    uiLayer = (__bridge CAMetalLayer *)handle(view);
+    if (!uiLayer) return false;
+    if (forceSoftware() || !uiLayer.device || !initMetalUI())
+        uiBitmap = bitmapLayer(uiLayer);
     return true;
 }
 
@@ -67,9 +79,17 @@ extern "C" void thunderAtlas(unsigned i,unsigned x,unsigned y,unsigned w,unsigne
 }
 
 extern "C" bool thunderUIRender(unsigned w,unsigned h,float scale,const void *bytes,size_t len,bool raster) {
+    if (uiBitmap) {
+        if (!raster || len != size_t(w)*h*4 || !presentBitmap(uiBitmap,w,h,bytes)) return false;
+        if (!uiFrames++) fprintf(stderr, "Thunder CPU UI\n");
+        return true;
+    }
     if (!CGSizeEqualToSize(uiLayer.drawableSize,CGSizeMake(w,h))) uiLayer.drawableSize=CGSizeMake(w,h);
     auto surface = [uiLayer nextDrawable];
-    if (!surface) return false;
+    if (!surface) {
+        uiBitmap = bitmapLayer(uiLayer);
+        return raster && thunderUIRender(w,h,scale,bytes,len,true);
+    }
     auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = surface.texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -101,5 +121,6 @@ extern "C" bool thunderUIRender(unsigned w,unsigned h,float scale,const void *by
     [enc endEncoding];
     [cmd presentDrawable:surface];
     [cmd commit];
+    uiFrames++;
     return true;
 }

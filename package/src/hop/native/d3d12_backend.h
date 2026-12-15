@@ -34,13 +34,25 @@ struct Surface {
     static constexpr DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     bool init(void *window, void *, bool mesh) {
+        // Software presentation must also work on systems missing DirectX DLLs.
+        static auto dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static auto d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static auto compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!dxgi || !d3d || !compiler)
+            return false;
+        static auto createFactory = (decltype(&CreateDXGIFactory1))GetProcAddress(dxgi, "CreateDXGIFactory1");
+        static auto createDevice = (decltype(&D3D12CreateDevice))GetProcAddress(d3d, "D3D12CreateDevice");
+        static auto serialize = (decltype(&D3D12SerializeRootSignature))GetProcAddress(d3d, "D3D12SerializeRootSignature");
+        static auto compile = (decltype(&D3DCompile))GetProcAddress(compiler, "D3DCompile");
+        if (!createFactory || !createDevice || !serialize || !compile)
+            return false;
         geometry = mesh;
         IDXGIFactory4 *factory = nullptr;
-        HR(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-        if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) {
+        HR(createFactory(IID_PPV_ARGS(&factory)));
+        if (FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) {
             IDXGIAdapter *warp = nullptr;
             HR(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
-            HR(D3D12CreateDevice(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
+            HR(createDevice(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
             drop(warp);
             fprintf(stderr, "Thunder using WARP\n");
         }
@@ -77,7 +89,7 @@ struct Surface {
         D3D12_ROOT_SIGNATURE_DESC signature = {};
         signature.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         ID3DBlob *blob = nullptr, *vs = nullptr, *ps = nullptr;
-        HR(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
+        HR(serialize(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
         HR(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                     IID_PPV_ARGS(&rootSignature)));
         drop(blob);
@@ -86,9 +98,9 @@ struct Surface {
             V vertex(float4 p:POSITION,float3 c:COLOR) { V v; v.p=p; v.c=c; return v; }
             float4 pixel(V v):SV_TARGET { return float4(v.c,1); }
         )";
-        HR(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vertex", "vs_5_0", 0, 0,
+        HR(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vertex", "vs_5_0", 0, 0,
                       &vs, nullptr));
-        HR(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "pixel", "ps_5_0", 0, 0, &ps,
+        HR(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "pixel", "ps_5_0", 0, 0, &ps,
                       nullptr));
         const D3D12_INPUT_ELEMENT_DESC layout[] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
                                                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
