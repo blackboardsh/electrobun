@@ -103,6 +103,14 @@ struct Presenter {
     void fallback() {
         gpu.close();
         software = true;
+#ifndef _WIN32
+        // WebKitGTK can block in EGL initialization on a driverless system.
+        // The root presenter is attached before the first webview is created.
+        if (!geometry) {
+            setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
+            setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
+        }
+#endif
     }
 
     bool init(void *win, void *dpy, bool mesh) {

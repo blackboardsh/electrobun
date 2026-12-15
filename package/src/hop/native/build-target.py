@@ -88,6 +88,11 @@ def main():
     run("node", "compile-starter.mjs", resources / "main.wasm")
     for name in ["view.html", "style.css", "icon.ico" if win else "icon.png"]:
         shutil.copy2(SRC / "sdks/hop/starter" / name, resources)
+    if args.os == "macos":
+        # The direct fixture only uses this PNG in the tray. Older devkits
+        # let AppKit measure its intrinsic size before sizing the status item.
+        run("sips", "-z", "44", "44", "-s", "dpiHeight", "144", "-s", "dpiWidth", "144",
+            SRC / "sdks/hop/starter/icon.png", "--out", resources / "icon.png")
     print(binary / exe, flush=True)
     if not args.devkit:
         return
@@ -103,8 +108,12 @@ def main():
         if args.os == "linux":
             env["GDK_BACKEND"] = "x11"
             env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, [str(binary), env.get("LD_LIBRARY_PATH")]))
-        result = subprocess.run([str(binary / exe), "--smoke"], cwd=binary, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        try:
+            result = subprocess.run([str(binary / exe), "--smoke"], cwd=binary, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            sys.stdout.buffer.write(exc.stdout or b"")
+            sys.exit("Native smoke timed out")
         sys.stdout.buffer.write(result.stdout)
         if result.returncode or b"Hop smoke passed" not in result.stdout:
             sys.exit("Native smoke failed or quit before the resize check")
