@@ -161,6 +161,12 @@ fn offline(_: ?*anyopaque) callconv(.c) void {
     ) catch |err| std.log.err("Offline view: {s}", .{@errorName(err)});
 }
 
+extern fn hopThunderReady() bool;
+
+pub fn ready() bool {
+    return web.id != 0 and gpu.id != 0 and web.frame != null and gpu.frame != null and hopThunderReady();
+}
+
 pub fn testPanes() !f64 {
     if (web.id == 0 or gpu.id == 0 or web.frame == null or gpu.frame == null) return error.MissingSurface;
     if (!hopThunderTest()) return error.ThunderNotDrawing;

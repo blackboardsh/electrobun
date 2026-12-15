@@ -28,6 +28,10 @@ into a private fixture. It rebuilds Electrobun Core from this checkout.
 Use a current Windows desktop with the WebView2 runtime. The D3D12
 backend tries WARP if creating a default device fails. The D3D shader
 uses the system D3DCompiler_47 library.
+The Windows tray uses the starter's `icon.ico`. The smoke run waits up to
+ten additional seconds for both panes and frame delivery on a cold start.
+It minimizes the window and invokes the tray's Show action. Look for
+`Tray restore passed` before `Hop smoke passed`.
 
 ```powershell
 npm ci --prefix package/src/browser/hop
@@ -55,7 +59,7 @@ Select --os windows or --os linux and --arch aarch64 or --arch x86_64. For
 macOS targets run on a Mac with Xcode tools and naga-cli installed.
 The fixture is under package/src/hop/native/build/targets/TARGET/fixture.
 The bin directory holds the host libraries and executable. Resources holds
-main.wasm, view.html, style.css and icon.png. These fixtures are for
+main.wasm, view.html, style.css and icon.ico on Windows or icon.png elsewhere. These fixtures are for
 development, with no signing, installer, or deployment step.
 
 ## Verify

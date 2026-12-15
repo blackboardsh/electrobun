@@ -171,10 +171,11 @@ extern "C" bool hopThunder(void *view, void *) {
     requestFrame(view);
     return true;
 }
+extern "C" bool hopThunderReady() { return uiFrames > 0 && frames > 1; }
 extern "C" bool hopThunderTest() {
     pointer(nullptr, 1, 40, 40, 0, 0, 0);
     pointer(nullptr, 0, 75, 60, 0, 0, 0);
     pointer(nullptr, 2, 75, 60, 0, 0, 0);
     fprintf(stderr, "Thunder presented %u UI frames, %u scene frames\n", uiFrames, frames);
-    return uiFrames > 0 && frames > 1 && dx > 0 && !pressed;
+    return hopThunderReady() && dx > 0 && !pressed;
 }

@@ -86,7 +86,7 @@ def main():
     shutil.copy2(dest / "zig-out/bin" / exe, binary)
     shutil.copy2(dest / "core" / ("bin" if win else "lib") / core, binary)
     run("node", "compile-starter.mjs", resources / "main.wasm")
-    for name in ["view.html", "style.css", "icon.png"]:
+    for name in ["view.html", "style.css", "icon.ico" if win else "icon.png"]:
         shutil.copy2(SRC / "sdks/hop/starter" / name, resources)
     print(binary / exe, flush=True)
     if not args.devkit:

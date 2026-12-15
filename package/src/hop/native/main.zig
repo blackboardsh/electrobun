@@ -144,6 +144,9 @@ fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
     }
     if (name.len == 0) return;
     if (eq(name, "@show")) {
+        // Activating a visible HWND does not restore it from the taskbar.
+        if (@import("builtin").os.tag == .windows and core.isWindowMinimized(window_id))
+            core.restoreWindow(window_id) catch |e| fatal(e);
         core.showWindow(window_id, true) catch |e| fatal(e);
         return;
     }
@@ -198,7 +201,8 @@ fn mountView(view: *anyopaque) !void {
     if (show.len > 0) {
         try items.insert(a, 0, .{ .label = show, .action = "@show" });
         try items.append(a, .{ .label = "Quit", .action = "@quit" });
-        tray_id = core.symbols.create_tray("", (try resource("icon.png")).ptr, false, 22, 22, onTray);
+        const icon = if (@import("builtin").os.tag == .windows) "icon.ico" else "icon.png";
+        tray_id = core.symbols.create_tray("", (try resource(icon)).ptr, false, 22, 22, onTray);
         if (tray_id == 0 and @import("builtin").os.tag == .macos) return error.NoTray;
         dirty = true;
         try refresh();
@@ -218,7 +222,15 @@ fn checkView(expected: []const u8, dark: bool) !void {
 }
 
 var original_width: f64 = 0;
+var startup_retries: u32 = 0;
 fn testWindow(_: ?*anyopaque) callconv(.c) void {
+    // Cold WARP initialization can outlast the first timer. Wait for the
+    // child windows and their frames before dispatching any test input.
+    if (@import("builtin").os.tag == .windows and !surfaces.ready() and startup_retries < 100) {
+        startup_retries += 1;
+        loop.post(100, null, testWindow);
+        return;
+    }
     {
         ui.capi.lock();
         defer ui.capi.unlock();
@@ -244,6 +256,29 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
 }
 fn finish(_: ?*anyopaque) callconv(.c) void {
     surfaces.testResize(original_width) catch |e| fatal(e);
+    if (@import("builtin").os.tag == .windows) {
+        if (tray_id == 0) fatal(error.NoTray);
+        core.minimizeWindow(window_id) catch |e| fatal(e);
+        loop.post(300, null, testRestore);
+        return;
+    }
+    pass();
+}
+
+fn testRestore(_: ?*anyopaque) callconv(.c) void {
+    if (!core.isWindowMinimized(window_id)) fatal(error.NotMinimized);
+    onTray(0, "@show");
+    loop.post(500, null, checkRestore);
+}
+
+fn checkRestore(_: ?*anyopaque) callconv(.c) void {
+    if (core.isWindowMinimized(window_id)) fatal(error.NotRestored);
+    _ = surfaces.testPanes() catch |e| fatal(e);
+    std.debug.print("Tray restore passed\n", .{});
+    pass();
+}
+
+fn pass() void {
     std.debug.print("Hop smoke passed\n", .{});
     onTray(0, "@quit");
 }

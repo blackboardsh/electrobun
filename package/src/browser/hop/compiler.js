@@ -17,7 +17,8 @@ export async function compile(source, sdk) {
   const result = await asc.main(
     ['main.ts', '--outFile', 'app.wasm', '--maximumMemory', '256'],
     {
-      readFile: (path) => files.get(path.replace(/^[/]/, "")) ?? null,
+      // Node's AssemblyScript resolver uses native separators on Windows.
+      readFile: (path) => files.get(path.replaceAll('\\', '/').replace(/^\//, '')) ?? null,
       listFiles: () => [],
       writeFile(path, bytes) {
         if (path === 'app.wasm') binary = bytes
