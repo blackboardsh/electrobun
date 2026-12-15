@@ -39,4 +39,6 @@ for size in 16 32 128 256 512; do
   done
 done
 iconutil -c icns Hop.iconset -o "$app/Resources/Hop.icns"
+/usr/bin/codesign --force --sign - "$WORK/Hello Hop.app"
+/usr/bin/codesign --verify --deep --strict "$WORK/Hello Hop.app"
 echo "$app/MacOS/hop"

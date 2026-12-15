@@ -34,7 +34,10 @@ declare one static gpuview with src="cube" and one HTTPS webview. Both follow
 the GPU UI layout watches. This Zig host calls Core directly and does not
 provide the TypeScript BrowserView API. The first navigation has a 12 second
 fallback with a Wikipedia link. The direct build skips the launcher. Use the
-Hutch steps below for the regular launch path. No distribution signing.
+Hutch steps below for the regular launch path. Both macOS dev paths apply
+an ad hoc signature to the finished bundle and verify it with codesign.
+This seals the resources but does not authenticate a developer. Gatekeeper can
+still reject browser downloads without Developer ID signing and notarization.
 
 ## Package with the local Hutch branch
 
