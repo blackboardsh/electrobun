@@ -1,5 +1,7 @@
 # Hello Hop on macOS ARM64
 
+For Windows, Linux and cross-builds see [Thunder VM checks](VM.md).
+
 This development bundle launches a Zig main process directly. It loads
 Resources/main.wasm using zwasm, registers the Hop imports and binds guest
 exports to the Electrobun GPU UI template. HTML and CSS are runtime resources.

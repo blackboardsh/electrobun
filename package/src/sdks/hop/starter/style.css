@@ -9,8 +9,10 @@ main { min-height: 100vh; padding: 14px; }
 .intro, .panes { display: flex; gap: 12px; }
 .intro { align-items: center; height: 48px; margin-bottom: 12px; }
 h1 { margin: 0; font-size: 23px; }
-gpuview, webview { display: block; height: calc(100vh - 88px); }
-gpuview { flex: 2; }
+.stage, webview { display: block; height: calc(100vh - 88px); }
+.stage { flex: 2; background: #251e45; border-radius: 12px; }
+gpuview { display: block; width: 100%; height: calc(100vh - 114px); }
+.hint { height: 26px; color: #e3d9ff; font-size: 12px; text-align: center; }
 webview { flex: 3; }
 button {
   background: #663acf;

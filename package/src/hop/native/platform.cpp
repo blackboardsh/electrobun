@@ -1,0 +1,168 @@
+// NativeWrapper owns the event loop and both native child windows.
+// The renderer owns one swapchain per view, with one frame in flight.
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+using Task = void (*)(void *);
+struct Job {
+    Task callback;
+    void *context;
+};
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+static void *symbol(const char *name) {
+    return (void *)GetProcAddress(GetModuleHandleW(L"libNativeWrapper.dll"), name);
+}
+// SetTimer allocates IDs on the current message thread. Use the allocated
+// ID to retrieve the job, including when scheduling from a running callback.
+struct Timer {
+    UINT_PTR id;
+    Job job;
+};
+static Timer timers[32];
+static void CALLBACK runJob(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    for (auto &timer : timers)
+        if (timer.id == id) {
+            auto job = timer.job;
+            timer = {};
+            job.callback(job.context);
+            return;
+        }
+}
+extern "C" bool hopSchedule(uint32_t ms, void *ctx, Task fn) {
+    for (auto &timer : timers)
+        if (!timer.id) {
+            timer = {SetTimer(nullptr, 0, ms, runJob), {fn, ctx}};
+            return timer.id != 0;
+        }
+    return false;
+}
+#include "d3d12_backend.h"
+#else
+#include <dlfcn.h>
+static void *symbol(const char *name) {
+    static void *wrapper = dlopen("libNativeWrapper.so", RTLD_LAZY | RTLD_NOLOAD);
+    return dlsym(wrapper ? wrapper : RTLD_DEFAULT, name);
+}
+static int runJob(void *ctx) {
+    Job job = *(Job *)ctx;
+    free(ctx);
+    job.callback(job.context);
+    return 0;
+}
+extern "C" bool hopSchedule(uint32_t ms, void *ctx, Task fn) {
+    using Add = unsigned (*)(unsigned, int (*)(void *), void *);
+    static void *glib = dlopen("libglib-2.0.so.0", RTLD_NOW);
+    static Add add = glib ? (Add)dlsym(glib, "g_timeout_add") : nullptr;
+    if (!add)
+        return false;
+    auto job = (Job *)malloc(sizeof(Job));
+    if (!job)
+        return false;
+    *job = {fn, ctx};
+    if (add(ms, runJob, job))
+        return true;
+    free(job);
+    return false;
+}
+#include "vulkan_backend.h"
+#endif
+
+using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);
+using SetHandlers = void (*)(void *, void *, Pointer, void *, void *, void (*)(void *, double));
+using Handle = void *(*)(void *);
+static void (*requestFrame)(void *);
+static void (*metrics)(void *, double *, double *, double *);
+static Surface root, scene;
+static unsigned frames, uiFrames, count;
+static float *vertices;
+static double lastX, lastY, dx, dy, lastTime;
+static bool pressed;
+extern "C" bool thunderFrame(float, float, float, float, int32_t);
+
+static bool init(Surface &surface, void *view, bool geometry) {
+    auto handle = (Handle)symbol("wgpuViewGetNativeHandle");
+    auto display = (Handle)symbol("wgpuViewGetNativeDisplay");
+    if (!handle || !handle(view))
+        return false;
+    return surface.init(handle(view), display ? display(view) : nullptr, geometry);
+}
+extern "C" bool thunderUIInit(void *view) { return init(root, view, false); }
+extern "C" bool thunderUIRender(unsigned w, unsigned h, float, const void *pixels, size_t len,
+                                bool raster) {
+    if (!raster || !w || !h || len != size_t(w) * h * 4 || !root.draw(w, h, pixels, 0))
+        return false;
+    uiFrames++;
+    return true;
+}
+extern "C" void thunderUIRelease() { root.close(); }
+extern "C" bool thunderUpload(const void *data, uint32_t n) {
+    if (n > 49152 || n % 3)
+        return false;
+    if (n > count) {
+        auto next = (float *)realloc(vertices, n * 28);
+        if (!next)
+            return false;
+        vertices = next;
+    }
+    if (n)
+        memcpy(vertices, data, n * 28);
+    count = n;
+    return true;
+}
+static void pointer(void *, uint32_t kind, double x, double y, double button, double, uint32_t) {
+    if (kind == 1 && button == 0)
+        pressed = true;
+    if (kind == 0 && pressed) {
+        dx += x - lastX;
+        dy += y - lastY;
+    }
+    if (kind == 2)
+        pressed = false;
+    lastX = x;
+    lastY = y;
+}
+static void draw(void *view, double now) {
+    double w, h, scale;
+    metrics(view, &w, &h, &scale);
+    if (w >= 1 && h >= 1 && scale > 0) {
+        if (!thunderFrame(fmin(.05, fmax(0., now - lastTime)), w / h, dx, dy, pressed))
+            return;
+        lastTime = now;
+        dx = dy = 0;
+        if (scene.draw(lround(w * scale), lround(h * scale), vertices, count) && count)
+            frames++;
+    }
+    requestFrame(view);
+}
+static void release(void *) {
+    scene.close();
+    free(vertices);
+    vertices = nullptr;
+    count = 0;
+}
+extern "C" bool hopThunder(void *view, void *) {
+    auto handlers = (SetHandlers)symbol("wgpuViewSetUIHandlers");
+    auto destroy = (void (*)(void *, void *, Task))symbol("wgpuViewSetUIDestroyHandler");
+    metrics = (void (*)(void *, double *, double *, double *))symbol("wgpuViewGetMetrics");
+    requestFrame = (Task)symbol("wgpuViewRequestFrame");
+    if (!handlers || !destroy || !metrics || !requestFrame || !init(scene, view, true))
+        return false;
+    handlers(view, view, pointer, nullptr, nullptr, draw);
+    destroy(view, view, release);
+    requestFrame(view);
+    return true;
+}
+extern "C" bool hopThunderTest() {
+    pointer(nullptr, 1, 40, 40, 0, 0, 0);
+    pointer(nullptr, 0, 75, 60, 0, 0, 0);
+    pointer(nullptr, 2, 75, 60, 0, 0, 0);
+    fprintf(stderr, "Thunder presented %u UI frames, %u scene frames\n", uiFrames, frames);
+    return uiFrames > 0 && frames > 1 && dx > 0 && !pressed;
+}

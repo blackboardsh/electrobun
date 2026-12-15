@@ -25,7 +25,7 @@ const WindowsDynamicLibrary = struct {
         _ = FreeLibrary(self.module);
     }
 
-    fn lookup(self: *WindowsDynamicLibrary, comptime T: type, name: [:0]const u8) ?T {
+    pub fn lookup(self: *WindowsDynamicLibrary, comptime T: type, name: [:0]const u8) ?T {
         const address = GetProcAddress(self.module, name.ptr) orelse return null;
         return @ptrCast(@alignCast(address));
     }

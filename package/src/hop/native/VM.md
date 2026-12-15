@@ -1,0 +1,78 @@
+# Thunder VM checks
+
+The first Linux and Windows backends run the same Hop module as macOS.
+Use a graphical session. The host creates two native child views and a
+sandboxed system webview. The animated child renders triangles with a depth
+buffer. For the root UI, Windows and Linux upload premultiplied RGBA pixels
+from the Electrobun UI CPU renderer. macOS uses the Metal UI pipeline.
+
+## Build the fixture
+
+Start in the Electrobun checkout. The matching Git branch for Electrobun,
+Hutch and Dash Cloud is `hop/thunder-vm`. Only Electrobun is needed for the
+direct smoke test. Use Zig 0.17.0, Git, Python 3.9 or newer, Node 24 and npm.
+The build uses ZIG, then zig on PATH, then package/vendors/zig. Git fetches
+the pinned zwasm source and, on Linux targets, the Vulkan headers into an
+ignored build directory. The Windows ARM64 build applies the zwasm probe's
+existing exception-context patch to that private copy.
+
+Use a local devkit for the **same OS and architecture** as the VM. Select
+the directory containing libNativeWrapper.so or libNativeWrapper.dll.
+The wrapper must expose the GPU UI callbacks, including wgpuViewSetUIHandlers
+and wgpuViewGetMetrics. Keep its dependency libraries available to the
+system loader. The build copies the wrapper and common adjacent dependencies
+into a private fixture. It rebuilds Electrobun Core from this checkout.
+
+### Windows
+
+Use a current Windows desktop with the WebView2 runtime. The D3D12
+backend tries WARP if creating a default device fails. The D3D shader
+uses the system D3DCompiler_47 library.
+
+```powershell
+npm ci --prefix package/src/browser/hop
+python package/src/hop/native/build-target.py --devkit "C:/path/to/windows-devkit" --smoke
+```
+
+### Linux
+
+Use X11 or XWayland with a working DISPLAY, GTK, system WebKit, and
+libvulkan.so.1 with an Xlib-capable ICD. Mesa lavapipe can provide software
+Vulkan in a VM. The smoke command sets GDK_BACKEND=x11. Native Wayland
+surfaces are outside this first pass. Install naga-cli 30.0.2 for the
+build-time WGSL to SPIR-V translation.
+
+```sh
+cargo install naga-cli --version 30.0.2 --locked
+npm ci --prefix package/src/browser/hop
+python3 package/src/hop/native/build-target.py --devkit /path/to/linux-devkit --smoke
+```
+
+### Cross-build
+
+Omit --smoke and --devkit to build the runner, core and app resources only.
+Select --os windows or --os linux and --arch aarch64 or --arch x86_64. For
+macOS targets run on a Mac with Xcode tools and naga-cli installed.
+The fixture is under package/src/hop/native/build/targets/TARGET/fixture.
+The bin directory holds the host libraries and executable. Resources holds
+main.wasm, view.html, style.css and icon.png. These fixtures are for
+development, with no signing, installer, or deployment step.
+
+## Verify
+
+1. The smoke run must log `Hop ready`, two pane sizes, counter and theme
+   changes, `Surface resize passed` and `Hop smoke passed`. On Windows and
+   Linux check the UI and scene frame counts. The smoke test checks input
+   dispatch and presentation. Visual inspection still matters.
+2. Run the fixture's bin/hop or bin/hop.exe without arguments for interactive
+   testing. On Linux keep GDK_BACKEND=x11 and put the fixture's bin directory
+   on LD_LIBRARY_PATH. Verify the dark panel, drag hint, cube orientation,
+   inertia and hidden faces. Resize, minimize and restore. Check the counter,
+   tray checkbox, and system webview. Offline navigation can use the fallback.
+3. Record the VM architecture, graphics driver, wrapper version, and first
+   failing log line. For X11 failures check that both XID and Display are
+   available. For Windows check the HWND and the DXGI presentation result.
+   Driver errors include a source line and VkResult or HRESULT.
+4. For integration with Dash, return to the matching Dash Cloud checkout
+   and follow unkernal/README.md. The authenticated local download service
+   currently packages macOS ARM64 only.

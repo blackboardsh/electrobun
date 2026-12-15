@@ -12,6 +12,8 @@ No scene names are registered in the host.
 a small Three.js-inspired API. A Scene contains meshes. Each Mesh combines
 indexed positions with a flat material and has scale, XYZ Euler rotation
 in radians and translation. Each face color covers two consecutive triangles.
+Set material.doubleSided to draw both sides. Thumper culls back faces by
+default. Scene.background accepts an RGB integer, with -1 for no backdrop.
 The camera looks down negative Z. The renderer transforms indexed positions
 in Wasm and emits a single batch in clip space. The shipped module includes
 only the library code reachable from the app. No npm packages are resolved.
@@ -48,5 +50,6 @@ vertex buffer and a size-dependent depth texture until the surface closes.
 
 This version has a fixed opaque pipeline. Canvas 2D approximates occlusion
 using triangle order and uses the first vertex color. Persistent mesh
-handles, programmable shaders, textures, multiple surfaces, Vulkan and
-D3D12 remain future work.
+handles, programmable shaders, textures and multiple app surfaces remain
+future work. The Linux Vulkan and Windows D3D12 backends are experimental.
+See [Thunder VM checks](../../hop/native/VM.md).

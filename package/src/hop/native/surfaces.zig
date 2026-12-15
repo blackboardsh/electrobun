@@ -1,15 +1,11 @@
 // Native child views are positioned by the same CSS layout as the browser.
 // Watches are sampled under the UI lock. Native calls run after unlocking.
+const loop = @import("loop.zig");
 const std = @import("std");
 const ui = @import("electrobun_ui");
 const eb = @import("electrobun");
 extern fn hopThunder(view: *anyopaque, metal: *anyopaque) bool;
 extern fn hopThunderTest() bool;
-extern var _dispatch_main_q: opaque {};
-const Work = *const fn (?*anyopaque) callconv(.c) void;
-extern fn dispatch_async_f(*anyopaque, ?*anyopaque, Work) void;
-extern fn dispatch_time(u64, i64) u64;
-extern fn dispatch_after_f(u64, *anyopaque, ?*anyopaque, Work) void;
 var core: *eb.Core = undefined;
 var window: u32 = 0;
 var root: u32 = 0;
@@ -36,7 +32,7 @@ const Pane = struct {
             if (self.id == 0) {
                 if (is_gpu) {
                     self.id = try core.createWGPUView(.{ .window_id = window, .frame = frame, .auto_resize = false });
-                    dispatch_async_f(&_dispatch_main_q, null, attachThunder);
+                    loop.post(0, null, attachThunder);
                 } else {
                     try core.setWebviewHostTransportEnabled(false);
                     if (!core.symbols.configure_webview_runtime(0, "", "")) return error.NoWebRuntime;
@@ -58,7 +54,7 @@ const Pane = struct {
                         .allowed_protocols = .{ .views = false },
                         .callbacks = .{ .event = webEvent },
                     });
-                    dispatch_after_f(dispatch_time(0, 12000000000), &_dispatch_main_q, null, offline);
+                    loop.post(12000, null, offline);
                 }
             } else {
                 if (is_gpu) try core.setWGPUViewFrame(self.id, frame) else try core.resizeWebview(self.id, frame, "[]");
@@ -97,7 +93,7 @@ pub fn watch(host: *eb.Core, window_id: u32, id: u32, smoke: bool) !void {
 fn wake(_: ?*anyopaque) callconv(.c) void {
     if (pending) return;
     pending = true;
-    dispatch_async_f(&_dispatch_main_q, null, syncViews);
+    loop.post(0, null, syncViews);
 }
 
 fn syncViews(_: ?*anyopaque) callconv(.c) void {
@@ -129,7 +125,7 @@ fn attachThunder(_: ?*anyopaque) callconv(.c) void {
 fn webEvent(_: u32, event: [*:0]const u8, url: [*:0]const u8) callconv(.c) void {
     if (std.mem.eql(u8, std.mem.span(event), "did-commit-navigation")) {
         committed = true;
-        if (testing) std.debug.print("WebKit committed {s}\n", .{url});
+        if (testing) std.debug.print("Webview committed {s}\n", .{url});
     }
 }
 
@@ -151,6 +147,6 @@ pub fn testPanes() !f64 {
 pub fn testResize(width: f64) !void {
     const l = gpu.frame orelse return error.NoThunder;
     const r = web.frame orelse return error.NoWebview;
-    if (width == l.width or r.x < l.x + l.width or r.height != l.height) return error.BadSurfaceLayout;
-    if (testing) std.debug.print("Surface resize passed, WebKit committed={}\n", .{committed});
+    if (width == l.width or r.x < l.x + l.width or r.height <= 0 or l.height <= 0) return error.BadSurfaceLayout;
+    if (testing) std.debug.print("Surface resize passed, Webview committed={}\n", .{committed});
 }

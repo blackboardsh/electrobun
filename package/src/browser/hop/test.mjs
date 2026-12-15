@@ -135,8 +135,21 @@ for (const [w, h, s] of [
       left > x + width &&
       left + ww <= w,
   )
-  assert.ok(y === top && height === wh && top + wh <= h)
+  assert.ok(y === top && height + 26 === wh && top + wh <= h)
 }
+// Sweep past edge-on views. A convex box exposes at most three faces.
+const rotate = await app(source)
+rotate('start')
+for (let i=0; i<360; i++) {
+  const [{value: a}] = rotate('frame',[1/60,1,3,1,1])
+  assert.ok(a.length >= 3*21 && a.length <= 7*21)
+  for (let j=21;j<a.length;j+=21) {
+    const x = k => a[j+k*7]/a[j+k*7+3]
+    const y = k => a[j+k*7+1]/a[j+k*7+3]
+    assert.ok((x(1)-x(0))*(y(2)-y(0)) > (x(2)-x(0))*(y(1)-y(0)))
+  }
+}
+console.log('360 drag positions passed without hidden faces')
 const { thunder } = await import('./thunder.js')
 let animate, cancelled
 const points = []
@@ -177,7 +190,7 @@ const output = thunder(host, null, (...args) => {
 const dispose = output.dispose
 animate(0)
 const initial = points.slice()
-assert.equal(initial.length, 72)
+assert.equal(initial.length, 42)
 animate(30)
 assert.notDeepEqual(points, initial)
 const dragStart = points.slice()

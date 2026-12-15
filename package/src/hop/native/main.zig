@@ -1,6 +1,7 @@
-//! Single-window macOS Hop prototype. The guest and reactive tree live for
-//! the process lifetime. Input and Wasm dispatch run on the AppKit queue.
+//! Single-window Hop prototype. The guest and reactive tree live for
+//! the process lifetime. Input and Wasm dispatch run on the native event thread.
 const surfaces = @import("surfaces.zig");
+const loop = @import("loop.zig");
 const std = @import("std");
 const eb = @import("electrobun");
 const ui = @import("electrobun_ui");
@@ -172,7 +173,7 @@ fn launch() !void {
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
     // NativeWrapper queues CAMetalLayer creation on the main queue.
     // Enqueue attachment behind it instead of racing it on this turn.
-    dispatch_async_f(&_dispatch_main_q, view, attach);
+    loop.post(0, view, attach);
 }
 
 fn attach(view: ?*anyopaque) callconv(.c) void {
@@ -197,15 +198,13 @@ fn mountView(view: *anyopaque) !void {
         try items.insert(a, 0, .{ .label = show, .action = "@show" });
         try items.append(a, .{ .label = "Quit", .action = "@quit" });
         tray_id = core.symbols.create_tray("", (try resource("icon.png")).ptr, false, 22, 22, onTray);
-        if (tray_id == 0) return error.NoTray;
+        if (tray_id == 0 and @import("builtin").os.tag == .macos) return error.NoTray;
         dirty = true;
         try refresh();
     }
     std.debug.print("Hop ready\n", .{});
-    if (smoke) dispatch_after_f(dispatch_time(0, 1000000000), &_dispatch_main_q, null, testWindow);
+    if (smoke) loop.post(1000, null, testWindow);
 }
-extern fn dispatch_time(u64, i64) u64;
-extern fn dispatch_after_f(u64, *anyopaque, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) void;
 fn checkView(expected: []const u8, dark: bool) !void {
     const doc = mount.ui.doc;
     var html: std.ArrayList(u8) = .empty;
@@ -222,9 +221,11 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
     {
         ui.capi.lock();
         defer ui.capi.unlock();
-        const bounds = core.getTrayBounds(tray_id) catch |e| fatal(e);
-        std.debug.print("Tray bounds {d} x {d}\n", .{ bounds.width, bounds.height });
-        if (bounds.width > 44) fatal(error.OversizeTray);
+        if (tray_id != 0 and @import("builtin").os.tag == .macos) {
+            const bounds = core.getTrayBounds(tray_id) catch |e| fatal(e);
+            std.debug.print("Tray bounds {d} x {d}\n", .{ bounds.width, bounds.height });
+            if (bounds.width > 44) fatal(error.OversizeTray);
+        }
         checkView("Hops: 0", false) catch |e| fatal(e);
         mount.ui.ix.pointerDown(48, 38, 0, .{});
         mount.ui.ix.pointerUp(48, 38, 0, .{});
@@ -238,7 +239,7 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
     if (!items.items[1].checked) fatal(error.Unchecked);
     original_width = surfaces.testPanes() catch |e| fatal(e);
     core.setWindowSize(window_id, 760, 520) catch |e| fatal(e);
-    dispatch_after_f(dispatch_time(0, 1500000000), &_dispatch_main_q, null, finish);
+    loop.post(1500, null, finish);
 }
 fn finish(_: ?*anyopaque) callconv(.c) void {
     surfaces.testResize(original_width) catch |e| fatal(e);
@@ -249,8 +250,6 @@ fn finish(_: ?*anyopaque) callconv(.c) void {
 fn begin(_: ?*anyopaque) callconv(.c) void {
     launch() catch |e| fatal(e);
 }
-extern var _dispatch_main_q: opaque {};
-extern fn dispatch_async_f(*anyopaque, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) void;
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const launched = args.len > 1 and std.mem.endsWith(u8, args[1], ".wasm");
@@ -275,7 +274,7 @@ pub fn main(init: std.process.Init) !void {
         if (eq(item.name, "frame") or eq(item.name, "start") or guest.exportFuncSig(item.name) == null) continue;
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
-    dispatch_async_f(&_dispatch_main_q, null, begin);
+    loop.post(0, null, begin);
     if (launched) {
         const info = try eb.resolveAppInfoFromBundle(a, &paths);
         try core.runMainThread(info.borrowed());

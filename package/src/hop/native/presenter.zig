@@ -22,22 +22,28 @@ fn release() void {
 }
 
 fn draw(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
+    // First Vulkan and D3D12 pass uses the UI CPU twin for the root window.
+    // The app's independent gpuview always submits its own geometry to the GPU.
+    if (@import("builtin").os.tag != .macos) return drawRaster(engine, w, h, scale);
     if (renderer == null) {
         renderer = ui.gpu.Renderer.initBrowser(alloc, engine.fonts);
         renderer.?.atlas_upload = thunderAtlas;
     }
     const bytes = renderer.?.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
         error.RequiresCPU => {
-            var raster = ui.cpu.Renderer.init(alloc, engine.fonts);
-            defer raster.deinit();
-            raster.store = &engine.images;
-            var image = try ui.cpu.Image.init(alloc, w, h);
-            defer image.deinit(alloc);
-            try raster.render(&engine.dl, &image, scale);
-            if (!thunderUIRender(w, h, scale, image.px.ptr, image.px.len, true)) return error.RasterPresent;
-            return;
+            return drawRaster(engine, w, h, scale);
         },
         else => return err,
     };
     if (!thunderUIRender(w, h, scale, bytes.ptr, bytes.len, false)) return error.GPUPresent;
+}
+
+fn drawRaster(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
+    var raster = ui.cpu.Renderer.init(alloc, engine.fonts);
+    defer raster.deinit();
+    raster.store = &engine.images;
+    var image = try ui.cpu.Image.init(alloc, w, h);
+    defer image.deinit(alloc);
+    try raster.render(&engine.dl, &image, scale);
+    if (!thunderUIRender(w, h, scale, image.px.ptr, image.px.len, true)) return error.RasterPresent;
 }

@@ -26,6 +26,20 @@ export class Frame {
     this.used = i
   }
 
+  // Reject clockwise triangles in homogeneous coordinates. Retain triangles
+  // crossing the eye plane so the GPU can clip them before rasterization.
+  cullBackFace(): void {
+    const a = this.data
+    const i = this.used - 21
+    assert(i >= 0 && this.used % 21 == 0)
+    const j = i + 7, k = i + 14
+    const w0 = a[i+3], w1 = a[j+3], w2 = a[k+3]
+    if (w0 <= 0 || w1 <= 0 || w2 <= 0) return
+    const x = a[i]/w0, y = a[i+1]/w0
+    const area = (a[j]/w1-x)*(a[k+1]/w2-y) - (a[k]/w2-x)*(a[j+1]/w1-y)
+    if (area <= 0) this.used = i
+  }
+
   present(): void {
     assert(this.used % 21 == 0)
     submit(this.data.dataStart, this.used / 7)

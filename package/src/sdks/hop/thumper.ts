@@ -33,6 +33,7 @@ export class BoxGeometry extends BufferGeometry {
 }
 
 export class MeshBasicMaterial {
+  doubleSided: bool = false
   faceColors: u32[] = []
   constructor(public color: u32 = 0xffffff) {}
 }
@@ -45,6 +46,7 @@ export class Mesh {
 }
 
 export class Scene {
+  background: i32 = -1
   children: Mesh[] = []
   add(mesh: Mesh): void { this.children.push(mesh) }
   remove(mesh: Mesh): void {
@@ -62,6 +64,13 @@ export class PerspectiveCamera {
 export class Renderer {
   private frame: Frame = new Frame()
   render(scene: Scene, camera: PerspectiveCamera): void {
+    if (scene.background >= 0) {
+      // One oversized triangle covers the viewport behind all scene geometry.
+      const color = u32(scene.background)
+      this.frame.vertex(-1, -1, 0.99999994, 1, color)
+      this.frame.vertex(3, -1, 0.99999994, 1, color)
+      this.frame.vertex(-1, 3, 0.99999994, 1, color)
+    }
     const f: f32 = 1 / Mathf.tan(camera.fov * Mathf.PI / 360)
     const depth = camera.far / (camera.far - camera.near)
     for (let m = 0; m < scene.children.length; m++) {
@@ -82,6 +91,7 @@ export class Renderer {
         const w = camera.position.z - mesh.position.z - (sx*b + cx*c)
         this.frame.vertex(px*f/camera.aspect, py*f, (w-camera.near)*depth, w,
           i/6 < colors.length ? colors[i/6] : mesh.material.color)
+        if (i%3 == 2 && !mesh.material.doubleSided) this.frame.cullBackFace()
       }
     }
     this.frame.present()
