@@ -10155,10 +10155,12 @@ extern "C" NSStatusItem *createTray(uint32_t trayId, const char *title,
     NSStatusItem *statusItem = [[NSStatusBar systemStatusBar]
         statusItemWithLength:NSVariableStatusItemLength];
     if (pathToImageString.length > 0) {
-      statusItem.button.image =
-          [[NSImage alloc] initWithContentsOfFile:pathToImageString];
-      [statusItem.button.image setTemplate:isTemplate];
-      statusItem.button.image.size = NSMakeSize(width, height);
+      // AppKit calculates the variable status item width when the image
+      // is assigned. Give it the point size before it sees the source PNG.
+      NSImage *image = [[NSImage alloc] initWithContentsOfFile:pathToImageString];
+      [image setTemplate:isTemplate];
+      image.size = NSMakeSize(width, height);
+      statusItem.button.image = image;
     }
 
     if (titleString.length > 0) {
