@@ -780,7 +780,7 @@ for a cross-platform hook.
 | Field | Default | Purpose |
 | --- | --- | --- |
 | `baseUrl` | Unset | Artifact folder for a static host; optional verified custom HTTPS origin for managed hosting. |
-| `managed.appId` | Unset | Opt into Electrobun Managed Deploys with the app ID from Dash. |
+| `managed.appId` | Unset | Enable Managed Deploys with the public app ID from [Electrobun Cloud](https://cloud.electrobun.dev/apps). |
 | `managed.apiUrl` | `https://api.electrobun.dev` | Advanced management API override for staging/local testing. |
 | `updateAuthority` | `"direct"` | `"external"` or `"none"` disables the direct updater; neither implements a store update integration. |
 | `generatePatch` | `true` | Generate a delta from the previously published full archive. Set `false` to skip downloading and diffing it during a local packaged build. |
@@ -830,7 +830,7 @@ hosting and is off by default on every channel.
 
 | Field | Default | Purpose |
 | --- | --- | --- |
-| `insights.appId` | Required when `insights` is present | Public app ID from Dash; use the same ID as managed hosting when both are configured. |
+| `insights.appId` | Required when `insights` is present | Public app ID from [Electrobun Cloud](https://cloud.electrobun.dev/apps). Use the same ID for Insights and managed hosting. |
 | `insights.enabled` | `false` | Initial collection preference. A persisted runtime `setEnabled` choice overrides this build default. |
 | `insights.apiUrl` | Hosted API, or the matching managed custom origin | Advanced ingestion API override for staging/local testing. |
 

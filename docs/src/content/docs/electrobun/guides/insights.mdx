@@ -3,34 +3,33 @@ title: "Electrobun Insights"
 description: "Opt into app lifecycle analytics and custom events through Electrobun's native core."
 ---
 
-Electrobun Insights is a preview analytics service managed through your Dash
-account. It reports app opens, approximate open duration, OS/architecture, and
-app versions/builds, and accepts custom events from your app.
+[Electrobun Cloud](https://cloud.electrobun.dev/apps) shows how many installations
+use each platform, version, and build. Insights records app opens, approximate
+open duration, and custom events you choose to send.
 
-Insights is **off by default**. It uses its own ingestion endpoint and does
-not piggyback on update checks. You can use it with
-[Managed Deploys](/electrobun/guides/managed-deploys/), a self-hosted release
-folder, or a build that disables Electrobun's direct updater. Hosting, Insights,
-and directory registration are independent choices. Hosting and Insights
-require Dash Pro during the preview; directory publishing is free with a Dash
-account and does not use a paid app allowance.
+Insights is **off by default**. It sends events independently of update checks.
+Use it with [Managed Deploys](/electrobun/guides/managed-deploys/), your own
+release host, or an app with direct updates disabled. You can keep your
+App Directory listing private or publish one for free.
 
-## Set up the service in Dash
+<span id="set-up-the-service-in-dash"></span>
 
-1. Sign in to [Electrobun Apps in Dash](https://dash.electrobun.dev/?electrobun=apps).
-   If you do not have Dash Pro, subscribe through **Account and billing**.
-2. Create an app, or open the app you already use for Managed Deploys. Pro
-   includes one app with hosting and Insights; enabling both for that app
-   uses the same allowance. Additional apps have their own subscriptions.
-3. Open the app's **Insights** section and enable the service. You can leave
-   hosting and the directory listing off.
-4. Copy the app ID for the configuration below. A deploy key is not needed to
-   send analytics and must never be included in the packaged app.
+## Set up Insights in Electrobun Cloud
 
-Enabling the service in Dash does not start collection in installed apps.
-Your app must also configure the client and explicitly enable collection.
-See [app subscriptions](https://docs.electrobun.dev/dash/electrobun-apps/#app-subscriptions)
-for managing the included app and additional apps.
+1. Sign in to [Cloud](https://cloud.electrobun.dev/apps). Choose Pro or Team
+   in [Plan & billing](https://cloud.electrobun.dev/billing) or accept an
+   invitation to a Team seat.
+2. In **Apps**, choose **Add app** or open an existing app. If you already use
+   Managed Deploys, use that app so both services share one managed app slot.
+3. Open **Insights** and choose **Turn on Insights**. You can leave hosting off.
+4. Copy the app ID from the app header. The SDK needs only this public ID
+   to send events to Cloud. Keep deploy keys out of your packaged app.
+
+Turning on the service in Cloud leaves collection off in installed apps until
+you also configure the SDK and enable collection. See
+[plans and app capacity](https://docs.electrobun.dev/dash/electrobun-apps/#plans-and-app-capacity)
+for shared limits and [Cloud pricing](https://electrobun.dev/pricing/) for
+current USD prices.
 
 ## Configure Insights without starting collection
 
@@ -125,9 +124,9 @@ While collection is enabled, the Zig core records:
 - `electrobun.app.interrupted` on the next launch when the previous run did not
   record a clean end.
 
-Open duration does not measure foreground attention. An interrupted session is
-not a crash diagnosis: a process kill, power loss, or another unclean shutdown
-can produce it. There is no crash-report upload in this preview.
+Open duration does not measure foreground attention. A process kill, power
+loss, or another unclean shutdown can all produce an interrupted session.
+Insights does not upload crash reports.
 
 One app-open period is one session. Your app does not need user accounts or a
 sign-in integration for this data. Signing in is not an automatic analytics
@@ -198,17 +197,17 @@ not required to test Insights.
 4. Quit normally, then reopen while online and allow queued events to be
    delivered. Normal shutdown records the close event locally; the next
    launch delivers it along with its original session times.
-5. In Dash, open the same app's **Insights**, choose **Canary** and **7 days**,
+5. In Cloud, open the same app's **Insights**, choose **Canary** and **7 days**,
    then **Refresh**. Check the installation's platform and version, approximate
    open duration, and your event's line in the custom-event chart. Delivery is
    asynchronous, so refresh again if it has not arrived yet. The view also
    refreshes every 15 minutes while visible.
 6. Turn collection off through your app's setting and restart it. Confirm the
    saved choice remains off and `track` returns `false`. This disables both
-   basic and custom collection. Previously received history remains in Dash,
+   basic and custom collection. Previously received history remains in Cloud,
    and requests sent before opting out may still finish.
 
-If data is missing, check the app ID, that Insights is enabled in Dash, the
+If data is missing, check the app ID, that Insights is enabled in Cloud, the
 local collection choice, network access, and the dashboard's channel/date
 filters. For custom events, also check the return value, payload limits, and
 available custom-event allowance. An accepted event is queued locally; it is
@@ -221,15 +220,15 @@ installation ID in an About/Help menu or settings. It works independently of
 Insights and returns the same identity used by managed updates and prerelease
 routing.
 
-The ID is randomly generated and persisted in the local app profile; it is not
-a hardware serial number, a Dash account, or an authenticated app user. Restarts
-and updates retain it. Separate profiles have separate IDs; deleting local
-data can create a new ID, and copying a profile can copy its ID.
+Each local app profile gets a random installation ID. The ID is independent
+of hardware serial numbers, Cloud accounts, and your own app's user accounts.
+Restarts and updates retain it. Deleting the local profile can create a new
+ID, and copying a profile can copy its ID.
 
 ## Offline delivery and local storage
 
 The shared core owns queuing, session recovery, and delivery for every SDK.
-The current preview keeps at most 128 queued events or 512 KiB of event payload,
+The core keeps at most 128 queued events or 512 KiB of event payload,
 expires queued events after 30 days, and drops oldest queued entries when the
 queue fills. The persisted active-session journal is additional to that event
 queue. The service also discards events outside its retained detail window.
@@ -248,23 +247,25 @@ directory can overwrite queued state. Use separate profiles for those instances.
 
 ## Collection policy and dashboard data
 
-In Dash, use the app's Insights view to inspect installation activity, approximate
-duration, OS/architecture, version/build adoption, and custom events. Queued
-delivery and interrupted-session recovery mean these are approximate, eventually
-received observations rather than an exact count of people currently online.
-See the [Dash Insights dashboard guide](https://docs.electrobun.dev/dash/electrobun-apps/#understand-usage-with-insights)
-for chart controls, channel and date filters, and refreshing the view.
+In Cloud, open your app's **Insights** tab to see installation activity,
+estimated open time, OS and architecture, version adoption, and custom events.
+Offline delivery and interrupted-session recovery can delay the numbers.
+See the [dashboard guide](https://docs.electrobun.dev/dash/electrobun-apps/#understand-usage-with-insights)
+for chart controls, channel filters, and date ranges.
 
-While the app has locally enabled collection, basic lifecycle, duration,
-version, and platform collection continues when the developer's custom-event
-allowance is exhausted or the paid subscription expires. Analytics responses
-carry `collection.customEvents`; the core persists that server policy and drops
-disabled custom events without blocking basic events. A subsequent ordinary
-response can reactivate custom events. This policy controls only custom events;
-it cannot start basic or custom collection when the app has disabled Insights
-locally. There is no separate policy-polling endpoint or hourly heartbeat.
+**If the monthly custom-event allowance runs out**, Cloud still accepts basic
+lifecycle, duration, version, and platform data while the app has paid access.
+The core saves the `collection.customEvents` policy from Insights responses
+and drops disabled custom events. A later response can re-enable custom events.
+There is no separate polling endpoint or hourly heartbeat.
 
-Use the app's dashboard for its current service limits and retention.
+**If paid access ends**, Cloud stops accepting new basic and custom events
+for the affected apps. Existing reports remain subject to normal retention.
+Check the app's **Settings → App capacity** if collection stops after a plan
+or seat change.
+
+**If someone opts out in your app**, the SDK stops all collection and clears
+pending telemetry. Cloud cannot override that choice.
 
 ## Endpoint configuration
 

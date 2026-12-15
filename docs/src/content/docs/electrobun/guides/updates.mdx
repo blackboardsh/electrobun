@@ -16,13 +16,16 @@ building them for every platform. The application-side API lives in the
 
 ## Configure The Release Host
 
-### Electrobun Managed Deploys preview
+<span id="electrobun-managed-deploys-preview"></span>
 
-[Electrobun Managed Deploys](/electrobun/guides/managed-deploys/) stages each
-runner's ordinary artifacts and lets you review and publish a release through
-Dash. Upload discovers the version, channel, and platforms; a separate publish
-step selects the release for prerelease installs or the public audience.
-The client keeps the same flat update filenames and patch-chain behavior.
+### Electrobun Managed Deploys
+
+[Managed Deploys](/electrobun/guides/managed-deploys/) stages the files each
+runner uploads. Review and publish a release in
+[Electrobun Cloud](https://cloud.electrobun.dev/apps) or automate both steps
+with Hutch. Upload detects the version, channel, and platforms. Publishing
+selects the release for prerelease installs or everyone. The client keeps the
+same flat update filenames and patch-chain behavior.
 
 Already using a static host? The
 [migration guide](/electrobun/guides/migrate-to-managed-deploys/) walks through
@@ -35,7 +38,9 @@ Managed hosting includes an app-scoped URL automatically. For your own
 hostname, see [custom domains](/electrobun/guides/managed-deploys/#custom-domains)
 for app binding, DNS verification, HTTPS, and configuration.
 
-### Electrobun Insights preview
+<span id="electrobun-insights-preview"></span>
+
+### Electrobun Insights
 
 [Electrobun Insights](/electrobun/guides/insights/) is an independent, optional
 analytics service. It is off by default and uses a separate endpoint from

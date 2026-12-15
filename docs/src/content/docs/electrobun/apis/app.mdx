@@ -69,8 +69,9 @@ Insights just to retrieve it.
 
 ## Identity lifetime
 
-The ID contains 128 random bits and is scoped to the application's local profile. It is not a
-hardware serial number, a Dash account ID, or an authenticated application user.
+The ID contains 128 random bits and belongs to the local app profile.
+It is independent of hardware serial numbers, Electrobun Cloud accounts,
+and your app's user accounts.
 Normal restarts and app updates retain it. Different profiles have independent
 IDs; deleting the application's local data can create a new one. Copying an
 existing profile can copy its ID too. Managed routing always scopes the ID to

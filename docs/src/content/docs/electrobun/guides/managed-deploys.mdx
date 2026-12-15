@@ -1,18 +1,17 @@
 ---
 title: "Electrobun Managed Deploys"
-description: "Upload each runner's artifacts, review a release in Dash, and publish to prerelease installs or everyone."
+description: "Upload from each build runner, review a release in Electrobun Cloud, and publish to prerelease installs or everyone."
 ---
 
-Electrobun Managed Deploys is a preview hosting service managed through your
-Dash account. It stages the files Hutch builds, lets you review the accumulated
-release, and publishes them through Electrobun's ordinary update URLs.
+Managed Deploys hosts your Electrobun releases. Build with Hutch on your
+existing machines or CI runners, upload each platform's files, then publish
+from [Electrobun Cloud](https://cloud.electrobun.dev/apps) or the CLI.
+You can keep your usual editor and build tools.
 
-Managed Deploys, [Electrobun Insights](/electrobun/guides/insights/), and an app's
-directory listing are independent services. Enable the ones you want in
-[Electrobun Apps in Dash](https://docs.electrobun.dev/dash/electrobun-apps/).
-Managed Deploys and Insights require Dash Pro during the preview. Directory
-listings are free with a Dash account and do not use a paid app allowance.
-Hosting does not enable analytics or create a public directory listing.
+Hosting, [Insights](/electrobun/guides/insights/), and an
+[App Directory listing](https://cloud.electrobun.dev/apps/new/directory) are
+independent. Turning on hosting does not start collection or publish a listing.
+Directory listings are free, including for apps you host yourself.
 
 Your app controls Insights collection and any consent/settings UI, including
 different canary and stable defaults. Neither publishing a release nor adding
@@ -27,14 +26,38 @@ Already shipping from a static host? Follow
 [Move an existing app to Managed Deploys](/electrobun/guides/migrate-to-managed-deploys/)
 to test the new destination and migrate installed apps with a bridge release.
 
+## Plans and app capacity
+
+Each app uses one managed app slot whether you turn on hosting, Insights, or
+both. Registering an app or publishing a directory listing alone uses no slot.
+
+| Cloud plan | Monthly price (USD) | Seats | Managed apps | Release storage | Monthly custom events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pro | $25 | 1 | 3 | 20 GiB | 100,000 |
+| Team | $149 | 5 | 15 | 100 GiB | 500,000 |
+
+Team members share these limits and manage their own apps. The billing owner
+[assigns seats](https://cloud.electrobun.dev/seats) by email and needs a seat
+to use managed services themselves. If your app slots are full, check the
+app's **Settings → App capacity** or ask the billing owner to add a slot in
+[Plan & billing](https://cloud.electrobun.dev/billing). See
+[Cloud pricing](https://electrobun.dev/pricing/) for add-ons.
+
+If paid access ends, Cloud pauses uploads, publishing, hosted downloads,
+updates, and new Insights collection. Your releases and previous reports stay
+in your account, subject to normal retention. Free listings and external links
+keep working. See [when paid access ends](https://docs.electrobun.dev/dash/electrobun-apps/#when-paid-access-ends).
+
 ## Configure an app
 
-Sign in to [Dash](https://dash.electrobun.dev/?electrobun=apps) and subscribe to
-[Dash Pro](https://electrobun.dev/dash/pricing/) if needed. Open **Electrobun
-Apps** from Quick Access, create an app, and enable Managed Deploys. Assign
-your included Pro app allowance, or activate an additional app from its
-settings if that allowance is already in use. Copy the app ID into your
-existing `electrobun.config.ts`:
+1. Sign in to [Electrobun Cloud](https://cloud.electrobun.dev/apps). Choose
+   Pro or Team in [Plan & billing](https://cloud.electrobun.dev/billing) or
+   accept an invitation to a Team seat.
+2. In **Apps**, choose **Add app** and enter its name, or open your existing app.
+   Register once for both stable and canary releases.
+3. Open **Releases** and choose **Turn on hosting**.
+4. Copy the app ID from the app header into `release.managed.appId` in
+   `electrobun.config.ts`. Keep your existing `app.identifier` unchanged.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -60,9 +83,10 @@ no separate canary identity to configure.
 
 ## Build and upload on each runner
 
-Create an app-scoped deploy key in Dash and store it in your CI secrets or local
-shell environment as `ELECTROBUN_API_KEY`. Never put it in app configuration,
-source code, or the packaged application.
+In the app's **Settings → Deploy keys**, enter a label and choose **Create key**.
+Cloud shows the secret once. Store it in your CI secrets or local shell
+environment as `ELECTROBUN_API_KEY`. Never put it in app configuration, source
+code, or the packaged application.
 
 Run these commands on each OS/architecture you ship:
 
@@ -109,7 +133,8 @@ The release ID is `<channel>-<version>`, also printed by upload. The publish
 job reads and validates the release already stored on the server; it needs no
 local artifact folder or project checkout. The service checks the files it
 has, while your CI dependencies determine when all intended runners are done.
-You can also review and publish the same release in Dash.
+To publish in Cloud, open **Releases**, select the staged release, review the
+platforms and files, and choose **Publish to everyone**.
 
 Once published to either audience, a release no longer accepts uploads or
 replacement files. Use a new app version for a changed managed build. This
@@ -127,9 +152,9 @@ integration. Enabling hosting does not schedule update checks inside the app.
 
 ### Verify your first release and update
 
-Copy each platform's installer URL from the release view in Dash and install
-it on a test machine. Confirm the packaged app opens and its update check
-succeeds. Then increment your app version, build and upload every intended
+In **Releases**, choose **Copy installer URL** for each published platform.
+Install the build on a test machine. Confirm the packaged app opens and its
+update check succeeds. Then increment your app version, build and upload every intended
 target, and publish again. Use the installed app's updater to apply that
 second release and check that it relaunches with the new version and existing
 app data. A first release may have no patch; later builds can generate one
@@ -151,8 +176,8 @@ with `--env=stable` on each intended runner.
 
 1. Show [`app.getInstallationId()`](/electrobun/apis/app/) in your app's About,
    Help, or settings screen, ideally with a copy action.
-2. Register those installation IDs in the app's **Prerelease installs** group
-   in Dash. Labels can help you recognize them later.
+2. In Cloud, open **Releases → Prerelease installs**. Add each installation ID
+   with an optional label.
 3. Publish the uploaded release to that group:
 
 ```sh
@@ -176,12 +201,12 @@ retrieving it does not enable analytics. It is a routing hint, not a password
 or private-download credential. The app ID in the URL, or the verified custom
 hostname, selects the app before installation membership is checked.
 
-This preview does not provide percentage rollouts or automated smoke tests.
+Managed Deploys does not provide percentage rollouts or automated smoke tests.
 Use a new version for forward fixes.
 
 ## Pause release downloads
 
-Open a public or prerelease release in Dash and choose **Pause release
+In Cloud, open a published release under **Releases**. Choose **Pause release
 downloads** to stop serving every file in that release, across all its
 platforms. This includes update metadata, installers, archives, checksums,
 patches, and direct versioned file URLs. Other releases and channels stay
@@ -239,7 +264,7 @@ origin. Self-hosted update requests do not acquire this managed header.
 
 ## Storage and cleanup
 
-Dash groups original artifact filenames by channel and version. For each
+Cloud groups original artifact filenames by channel and version. For each
 platform, the service keeps the files for its current and previous public
 release and its selected prerelease. As that platform advances, older
 unreferenced full downloads and metadata can be retired while patches remain
@@ -258,8 +283,9 @@ automatically promote an older release into the vacated selection.
 
 ## Custom domains
 
-Register and verify a custom hostname in the app's Dash settings, then set its
-HTTPS origin alongside the managed app ID:
+If **Custom domain** is available under **Settings → Advanced**, register and
+verify your hostname there. Once it is active, set its HTTPS origin alongside
+the managed app ID in `electrobun.config.ts`.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -281,10 +307,10 @@ For managed hosting, `baseUrl` is an HTTPS origin on the standard port, with no
 path, credentials, query, or fragment. Files are requested from its root, such
 as `https://updates.example.com/stable-macos-arm64-update.json`.
 
-Dash provides the DNS ownership proof and CNAME target. A CNAME maps a hostname,
-not a URL folder; the service must also verify the app binding and activate
-HTTPS. Each hostname serves only its bound app. The default app-scoped hosted
-URL remains available.
+Cloud provides the DNS ownership proof and CNAME target. Once you add the
+records, choose **Verify** and wait for **Active** before shipping your build.
+Each hostname serves only its bound app. The default app-scoped hosted URL
+remains available.
 
 If Insights is configured with the same app ID and no explicit
 `insights.apiUrl`, it uses this origin at

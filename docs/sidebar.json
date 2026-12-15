@@ -120,7 +120,7 @@
             "link": "/electrobun/guides/updates/"
           },
           {
-            "label": "Managed Deploys (Preview)",
+            "label": "Managed Deploys",
             "link": "/electrobun/guides/managed-deploys/"
           },
           {
@@ -128,7 +128,7 @@
             "link": "/electrobun/guides/migrate-to-managed-deploys/"
           },
           {
-            "label": "Insights (Preview)",
+            "label": "Insights",
             "link": "/electrobun/guides/insights/"
           }
         ]

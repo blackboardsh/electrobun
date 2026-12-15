@@ -25,16 +25,16 @@ for your own app; these are not Electrobun SDK version numbers.
 
 ## 1. Prepare your account and test machines
 
-1. Sign in to [Dash](https://dash.electrobun.dev/?electrobun=apps) and subscribe
-   to [Dash Pro](https://electrobun.dev/dash/pricing/) if needed. Pro includes
-   one app with managed hosting and Insights. Additional paid apps are enabled
-   from that app's settings; check the current pricing and allowance there.
-2. Open **Electrobun Apps**, create an app, and enable **Managed Deploys**.
-   Assign the included Pro allowance, or activate an additional app if that
-   allowance is already in use.
-3. Copy the app ID and create an app-scoped deploy key. Store the key in your
-   CI secret store or local environment as `ELECTROBUN_API_KEY`. It must never
-   be included in your app configuration or packaged application.
+1. Sign in to [Electrobun Cloud](https://cloud.electrobun.dev/apps). Hosting
+   requires [Pro or Team](/electrobun/guides/managed-deploys/#plans-and-app-capacity).
+   Choose a plan in [Plan & billing](https://cloud.electrobun.dev/billing) or
+   accept an invitation to a Team seat.
+2. Open your app in **Apps** or choose **Add app**. Under **Releases**, choose
+   **Turn on hosting**. If you already use Insights, enable hosting on that
+   same app so both services use a single slot.
+3. Copy the Cloud app ID. Under **Settings → Deploy keys**, enter a label and
+   choose **Create key**. Store the secret in CI or your local environment as
+   `ELECTROBUN_API_KEY`. Keep it out of the app configuration and packaged app.
 4. Keep an installation of the currently shipped app on a separate machine,
    VM, or snapshot for the bridge test. Use another installation to test
    managed releases: a new stable installer can replace the existing app and
@@ -92,8 +92,8 @@ hutch electrobun upload --dry-run
 hutch electrobun upload
 ```
 
-Review the accumulated `stable-2.1.0` release in Dash. Once every intended
-runner succeeds, publish from Dash or a final CI job:
+Open **Releases** in Cloud and review `stable-2.1.0`. Once every intended
+runner succeeds, choose **Publish to everyone** or publish from a final CI job.
 
 ```sh
 hutch electrobun publish --app=YOUR_APP_ID --release=stable-2.1.0 --audience=public
@@ -141,8 +141,8 @@ files from every runner into that flat folder without renaming them:
 `hutch electrobun upload` uploads to Managed Deploys. It does not upload to
 your old static host. Copy the retained runner artifacts there with the same
 storage upload tools you used before migration. If you no longer have those
-artifacts, retrieve the exact release files through Dash; do not rebuild the
-same version just to recreate them.
+artifacts, open **Releases** in Cloud and use **Copy URL** next to each file
+to download the exact build. Rebuilding may change the files.
 
 Do not change the embedded managed configuration back to the old URL for
 this upload. The bridge is downloaded from the old host but contains the
@@ -186,8 +186,8 @@ update your website's download links when the migration is ready.
 ## Channels and platforms
 
 Repeat the process for every target you support. Publishing three platforms
-does not migrate or replace the other three. Dash's release view shows which
-version each target currently serves.
+does not migrate or replace the other three. In Cloud, **Releases → Current update
+versions** shows which version each target currently serves.
 
 Stable and canary are separate builds, never interchangeable artifacts.
 For an existing canary app, check its packaged identity before planning an
