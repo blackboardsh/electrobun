@@ -8,7 +8,8 @@ E=$(cd ../../.. && pwd)
 : "${WORK:=$(mktemp -d)}"
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)
-cp build.zig* main.zig "$WORK/"
+xcrun clang++ -mmacosx-version-min=14 -std=c++20 -fobjc-arc -O2 -c cube.mm -o "$WORK/cube.o"
+cp build.zig* main.zig surfaces.zig "$WORK/"
 cd "$WORK"
 revision=1b638b7b067ae08f6ec25216f51e065cd29cf55b
 if [ ! -d zwasm ]; then

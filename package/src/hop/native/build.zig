@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
             std.mem.trim(u8, b.run(&.{ "xcrun", "--show-sdk-path" }), " \n");
         electrobun_ui.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
         electrobun_ui.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
-        for ([_][]const u8{ "CoreText", "CoreGraphics", "CoreFoundation", "ImageIO" }) |fw| {
+        for ([_][]const u8{ "CoreText", "CoreGraphics", "CoreFoundation", "ImageIO", "Metal", "Cocoa", "QuartzCore" }) |fw| {
             electrobun_ui.linkFramework(fw, .{});
         }
     }
@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    exe.root_module.addObjectFile(b.path("cube.o"));
     const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = @as(enum { interp }, .interp) });
     exe.root_module.addImport("zwasm", zw.module("zwasm"));
     b.installArtifact(exe);

@@ -3,7 +3,9 @@
 This development bundle launches a Zig main process directly. It loads
 Resources/main.wasm using zwasm, registers the Hop imports and binds guest
 exports to the Electrobun GPU UI template. HTML and CSS are runtime resources.
-The desktop renderer uses Dawn. There is no browser, Bun or compiler in the app.
+The GPU UI renderer uses Dawn. The cube draws directly into a second Metal
+surface. A sandboxed system WKWebView renders the HTTPS pane. No Bun,
+compiler or browser engine is bundled.
 
 Run from this directory with the Electrobun macOS ARM64 vendor dependencies,
 Xcode command line tools, Git and the local Dash compiler on port 48175.
@@ -23,12 +25,16 @@ Use a dedicated WORK directory. The script stages source and builds there.
 Another option is to pass hello.wasm from the sibling probe. The smoke test
 requires a graphical session. It simulates pointer input in the GPU UI tree,
 checks reactive text, calls the tray handlers, verifies the checked menu
-model and dark class, and exits. It does not drive the macOS menu bar.
+model and dark class, exercises cube drag and verifies that the two pane
+rectangles change when the window resizes. WebKit network success is optional. It does not drive the macOS menu bar.
 
 This prototype assumes the trusted starter contract, a single window and one
-tray. Its resources and VM live for the life of the process. The two embedded
-surfaces are still pending. This script bypasses Hutch and the usual launcher
-until Hop main-process support lands. There is no distribution signing.
+tray. Its resources and VM live for the life of the process. The initial template can
+declare one static gpuview with src="cube" and one HTTPS webview. Both follow
+the GPU UI layout watches. This Zig host calls Core directly and does not
+provide the TypeScript BrowserView API. The first navigation has a 12 second
+fallback with a Wikipedia link. The direct build skips the launcher. Use the
+Hutch steps below for the regular launch path. No distribution signing.
 
 ## Package with the local Hutch branch
 

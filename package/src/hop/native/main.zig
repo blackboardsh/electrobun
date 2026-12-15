@@ -1,5 +1,6 @@
 //! Single-window macOS Hop prototype. The guest and reactive tree live for
 //! the process lifetime. Input and Wasm dispatch run on the AppKit queue.
+const surfaces = @import("surfaces.zig");
 const std = @import("std");
 const eb = @import("electrobun");
 const ui = @import("electrobun_ui");
@@ -140,7 +141,7 @@ fn read(name: []const u8) ![]u8 {
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
     try invoke("start");
-    const frame: eb.Rect = .{ .x = 0, .y = 0, .width = 420, .height = 90 };
+    const frame: eb.Rect = .{ .x = 0, .y = 0, .width = 940, .height = 610 };
     window_id = try core.createWindow(.{ .title = title, .frame = frame, .centered = true });
     const view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
@@ -165,11 +166,12 @@ fn mountView(view: *anyopaque) !void {
         const tpl = try ui.template.compile(a, try read("view.html"), null);
         mount = .{ .gpa = a, .ui = engine, .rt = &rt };
         _ = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
+        try surfaces.watch(&core, window_id, id, smoke);
     }
     if (show.len > 0) {
         try items.insert(a, 0, .{ .label = show, .action = "@show" });
         try items.append(a, .{ .label = "Quit", .action = "@quit" });
-        tray_id = core.symbols.create_tray("", (try resource("icon.png")).ptr, false, 18, 18, onTray);
+        tray_id = core.symbols.create_tray("", (try resource("icon.png")).ptr, false, 22, 22, onTray);
         if (tray_id == 0) return error.NoTray;
         dirty = true;
         try refresh();
@@ -190,6 +192,7 @@ fn checkView(expected: []const u8, dark: bool) !void {
     }
 }
 
+var original_width: f64 = 0;
 fn testWindow(_: ?*anyopaque) callconv(.c) void {
     {
         ui.capi.lock();
@@ -208,6 +211,12 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
     checkView("Hops: 0", true) catch |e| fatal(e);
     ui.capi.unlock();
     if (!items.items[1].checked) fatal(error.Unchecked);
+    original_width = surfaces.testPanes() catch |e| fatal(e);
+    core.setWindowSize(window_id, 760, 520) catch |e| fatal(e);
+    dispatch_after_f(dispatch_time(0, 1500000000), &_dispatch_main_q, null, finish);
+}
+fn finish(_: ?*anyopaque) callconv(.c) void {
+    surfaces.testResize(original_width) catch |e| fatal(e);
     std.debug.print("Hop smoke passed\n", .{});
     onTray(0, "@quit");
 }
