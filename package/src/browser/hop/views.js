@@ -1,0 +1,54 @@
+import { cube } from './cube.js'
+
+// The template stays in GPU UI. Only the host can create compositor layers.
+export function mountViews(root, view, runtime) {
+  const { ui, copy } = view
+  const layers = []
+  for (const tag of ['gpuview', 'webview']) {
+    const id = ui.findView(...copy(tag))
+    if (!id) continue
+    const ptr = ui.alloc(2048)
+    const n = ui.viewSource(id, ptr, 2048)
+    const src = new TextDecoder().decode(
+      new Uint8Array(ui.memory.buffer, ptr, n),
+    )
+    const host = document.createElement('div')
+    host.className = tag
+    host.style.cssText = 'position:absolute;overflow:hidden;border-radius:12px'
+    host.hidden = true
+    root.append(host)
+    layers.push({ host, id, src, tag })
+  }
+  return {
+    layout() {
+      for (const { host, id } of layers) {
+        const p = ui.viewBounds(id)
+        if (!p) {
+          host.hidden = true
+          continue
+        }
+        const [x, y, w, h] = new Float32Array(ui.memory.buffer, p, 4)
+        host.hidden = w <= 0 || h <= 0
+        Object.assign(host.style, {
+          left: x + 'px',
+          top: y + 'px',
+          width: w + 'px',
+          height: h + 'px',
+        })
+      }
+    },
+    attach() {
+      for (const layer of layers) {
+        const { host, src, tag } = layer
+        if (tag === 'gpuview' && src === 'cube')
+          layer.dispose = cube(host, runtime.graphics)
+        else if (tag === 'webview' && runtime.webview)
+          layer.dispose = runtime.webview(host, src)
+        else host.textContent = 'Unsupported ' + tag
+      }
+    },
+    dispose() {
+      for (const layer of layers) layer.dispose?.()
+    },
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "@electrobun/hop-browser",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "assemblyscript": "0.28.21"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  }
+}

@@ -435,9 +435,10 @@ pub fn main(init: std.process.Init) !void {
             const main_binary_path = try std.fs.path.join(arena_alloc, &.{ exe_dir, main_binary_name });
             command = &[_][]const u8{main_binary_path};
         },
-        .bun, .cottontail => {
-            const main_script = try std.fs.path.join(arena_alloc, &.{ exe_dir, "..", "Resources", "main.js" });
+        .bun, .cottontail, .hop => {
+            const main_script = try std.fs.path.join(arena_alloc, &.{ exe_dir, "..", "Resources", if (main_process == .hop) "main.wasm" else "main.js" });
             const runtime_name = switch (main_process) {
+                .hop => if (builtin.os.tag == .windows) "hop.exe" else "hop",
                 .bun => if (builtin.os.tag == .windows) "bun.exe" else "bun",
                 .cottontail => if (builtin.os.tag == .windows) "cottontail.exe" else "cottontail",
                 else => unreachable,

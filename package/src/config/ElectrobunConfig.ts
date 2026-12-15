@@ -203,6 +203,7 @@ export interface ElectrobunConfig {
 		 * Main process implementation to build and package.
 		 * - "bun": bundle and run the Bun main process entrypoint
 		 * - "cottontail": bundle and run the experimental Cottontail main process entrypoint
+		 * - "hop": package a compiled Wasm entrypoint with the Hop runtime
 		 * - "zig": run the project-owned root `build.zig` and package its
 		 *   `main` artifact
 		 * - "rust": build and run a Cargo binary target
@@ -210,7 +211,13 @@ export interface ElectrobunConfig {
 		 * - "odin": compile and run the Odin main process entrypoint
 		 * @default "bun"
 		 */
-		mainProcess?: "bun" | "cottontail" | "zig" | "rust" | "go" | "odin";
+		mainProcess?: "hop" | "bun" | "cottontail" | "zig" | "rust" | "go" | "odin";
+
+		/** Precompiled Wasm alongside view.html, style.css and icon.png. */
+		hop?: {
+			/** @default "src/hop/main.wasm" */
+			entrypoint?: string;
+		};
 
 		/**
 		 * Bun main process build configuration.

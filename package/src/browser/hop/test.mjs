@@ -1,0 +1,194 @@
+import { readFileSync } from 'node:fs'
+import { strict as assert } from 'node:assert'
+import { compile } from './compiler.js'
+import { launch } from './guest.js'
+import { surface } from '../gpu-ui/surface.js'
+
+const read = (path, encoding) =>
+  readFileSync(new URL(path, import.meta.url), encoding)
+const starter = (name) => read('../../sdks/hop/starter/' + name, 'utf8')
+const sdk = read('../../sdks/hop/index.ts', 'utf8')
+const source = starter('main.ts')
+const app = async (code) =>
+  launch(await WebAssembly.compile(await compile(code, sdk)))
+await assert.rejects(app(source + '\nlet oops = ;'), /main.ts/)
+const invoke = await app(source)
+const commands = invoke('start')
+assert.match(source, /from "electrobun"/)
+assert.deepEqual(
+  commands.map((c) => c.kind),
+  ['window', 'tray', 'menu', 'signal', 'menu', 'signal'],
+)
+const assets = '../../ui-core/zig-out/browser/'
+let uploads = 0,
+  clicked = 0
+const { ui, copy } = surface(
+  await WebAssembly.compile(read(assets + 'ui.wasm')),
+  read(assets + 'Roboto-Subset.ttf'),
+  (id) => (clicked = id),
+  () => uploads++,
+)
+const signal = ui.number(...copy('count'), 0)
+const theme = ui.number(...copy('dark'), 0)
+assert.equal(commands[2].value.checked, false)
+assert.ok(signal)
+assert.ok(ui.handler(...copy('bump'), 7))
+assert.ok(
+  ui.mount(...copy(starter('view.html')), ...copy(starter('style.css'))),
+)
+const draw = () => ui.draw(400, 300, 1)
+assert.ok(draw() > 0 && uploads > 0)
+function pixels() {
+  const ptr = ui.frame(400, 300, 1)
+  assert.ok(ptr)
+  return new Uint8Array(ui.memory.buffer, ptr, 400 * 300 * 4).slice()
+}
+pixels()
+for (let y = 0; y < 300 && !clicked; y += 5) {
+  ui.input(1, 60, y)
+  ui.input(2, 60, y)
+}
+assert.equal(clicked, 7)
+const [update] = invoke('bump')
+assert.equal(update.value, 1)
+ui.input(3, 0, 0)
+ui.input(7, 0, 0)
+const before = pixels()
+ui.set(signal, update.value)
+const after = pixels()
+assert.ok(before.some((byte, i) => byte !== after[i]))
+const [item, dark] = invoke(commands[2].value.handler)
+assert.equal(item.value.checked, true)
+ui.set(theme, dark.value)
+const night = pixels()
+assert.ok(night[0] < 60 && night[night.length - 4] < 60)
+assert.ok(draw() > 0)
+const [unchecked, light] = invoke(item.value.handler)
+assert.equal(unchecked.value.checked, false)
+ui.set(theme, light.value)
+assert.ok(pixels().every((v, i) => v === after[i]))
+assert.equal(invoke('bump')[0].value, 2)
+assert.equal(invoke(commands[4].value.handler)[0].value, 0)
+clicked = 0
+ui.input(4, 0, 0)
+ui.input(5, 0, 0)
+ui.input(6, 0, 0)
+assert.equal(clicked, 7)
+assert.ok(ui.draw(800, 600, 2) > 0)
+const edited = await app(source.replace('+= 1', '+= 5'))
+edited('start')
+assert.equal(edited('bump')[0].value, 5)
+console.log(
+  'Starter compile, bad save, click, redraw, resize and edited relaunch passed',
+)
+
+const reader = surface(
+  await WebAssembly.compile(read(assets + 'ui.wasm')),
+  read(assets + 'Roboto-Subset.ttf'),
+  () => assert.fail('Unexpected app callback'),
+  () => {},
+)
+assert.ok(
+  reader.ui.document(
+    ...reader.copy(
+      '<body><a data-link="7">Open page</a>' +
+        '<p>More</p>'.repeat(32) +
+        '</body>',
+    ),
+    ...reader.copy('html { height:100vh; overflow:auto; }'),
+  ),
+)
+const frame = () => {
+  const pointer = reader.ui.frame(320, 200, 1)
+  return Buffer.from(
+    new Uint8Array(reader.ui.memory.buffer, pointer, 320 * 200 * 4),
+  )
+}
+const first = frame()
+let hit = false
+for (let y = 0; y < 100; y += 3)
+  for (let x = 0; x < 200; x += 5) if (reader.ui.linkAt(x, y) === 7) hit = true
+assert.ok(hit)
+reader.ui.scroll(130)
+assert.ok(!frame().equals(first))
+console.log('Independent document, link hit testing and scroll passed')
+
+// Layout bounds share the GPU UI coordinate space even on a Retina canvas.
+for (const [w, h, s] of [
+  [300, 216, 1],
+  [650, 442, 2],
+]) {
+  ui.draw(w * s, h * s, s)
+  const rect = (tag) => {
+    const id = ui.findView(...copy(tag))
+    assert.ok(id)
+    const p = ui.viewBounds(id)
+    assert.ok(p)
+    return [...new Float32Array(ui.memory.buffer, p, 4)]
+  }
+  const [x, y, width, height] = rect('gpuview')
+  const [left, top, ww, wh] = rect('webview')
+  assert.ok(
+    width > 100 &&
+      height > 100 &&
+      ww > width &&
+      left > x + width &&
+      left + ww <= w,
+  )
+  assert.ok(y === top && height === wh && top + wh <= h)
+}
+const { cube } = await import('./cube.js')
+let animate, cancelled
+const points = []
+const noop = () => {}
+const ctx = {
+  clearRect: () => (points.length = 0),
+  beginPath: noop,
+  lineTo: (x, y) => points.push(x, y),
+  closePath: noop,
+  fill: noop,
+  stroke: noop,
+}
+Object.assign(globalThis, {
+  document: { createElement: () => ({ style: {}, getContext: () => ctx }) },
+  devicePixelRatio: 2,
+  requestAnimationFrame: (fn) => {
+    animate = fn
+    return 7
+  },
+  cancelAnimationFrame: (id) => (cancelled = id),
+})
+const host = {
+  style: {},
+  dataset: {},
+  append: noop,
+  setAttribute: noop,
+  closest: () => null,
+  clientWidth: 220,
+  clientHeight: 300,
+  setPointerCapture: noop,
+}
+const dispose = cube(host, null)
+animate(0)
+const initial = points.slice()
+assert.equal(initial.length, 48)
+animate(30)
+assert.notDeepEqual(points, initial)
+const dragStart = points.slice()
+const start = {
+  clientX: 55,
+  clientY: 60,
+  button: 0,
+  timeStamp: 30,
+  pointerId: 1,
+}
+host.onpointerdown(start)
+animate(60)
+assert.deepEqual(points, dragStart)
+host.onpointermove({ ...start, clientX: 120, clientY: 42, timeStamp: 60 })
+animate(80)
+assert.notDeepEqual(points, dragStart)
+host.onpointerup()
+dispose()
+assert.equal(cancelled, 7)
+console.log('Surface sizes, cube spin, drag, release and disposal passed')
