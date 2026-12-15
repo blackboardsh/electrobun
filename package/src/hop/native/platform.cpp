@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "indexed.h"
+#include "scene_input.h"
 using Task = void (*)(void *);
 struct Job {
     Task callback;
@@ -87,7 +89,7 @@ extern "C" bool hopRepaintAfterResize(uint32_t id) {
 #endif
 
 using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);
-using SetHandlers = void (*)(void *, void *, Pointer, void *, void *, void (*)(void *, double));
+using SetHandlers = void (*)(void *, void *, Pointer, SceneKey, void *, void (*)(void *, double));
 using Handle = void *(*)(void *);
 static void (*requestFrame)(void *);
 static void (*metrics)(void *, double *, double *, double *);
@@ -137,8 +139,9 @@ struct Presenter {
             fallback();
         }
         if (geometry) {
-            if (!scene.render(w, h, (const float *)data, n))
-                return false;
+            const bool ok = retained.active ? retained.render(scene, w, h) :
+                scene.render(w, h, (const float *)data, n);
+            if (!ok) return false;
             data = scene.rgba;
         }
         if (!presentBitmap(window, display, w, h, data))
@@ -157,6 +160,9 @@ struct Presenter {
     }
 };
 static Presenter root, scene;
+static void freeGPUResource(unsigned slot) {
+    if (!scene.software) scene.gpu.releaseResource(slot);
+}
 static unsigned frames, uiFrames, count;
 static float *vertices;
 static double lastX, lastY, dx, dy, lastTime;
@@ -204,21 +210,29 @@ static void pointer(void *, uint32_t kind, double x, double y, double button, do
         pressed = false;
     lastX = x;
     lastY = y;
+    sceneInput.x = x;
+    sceneInput.y = y;
+    sceneInput.moved = true;
 }
 static void draw(void *view, double now) {
     double w, h, scale;
     metrics(view, &w, &h, &scale);
     if (w >= 1 && h >= 1 && scale > 0) {
+        sceneInput.width = w;
+        sceneInput.height = h;
+        FrameScope frameScope;
         if (!thunderFrame(fmin(.05, fmax(0., now - lastTime)), w / h, dx, dy, pressed))
             return;
         lastTime = now;
         dx = dy = 0;
-        if (scene.draw(lround(w * scale), lround(h * scale), vertices, count) && count)
+        if (scene.draw(lround(w * scale), lround(h * scale), vertices, count) && (retained.active || count))
             frames++;
     }
     requestFrame(view);
 }
 static void release(void *) {
+    sceneInput = {};
+    retained.close();
     scene.close();
     free(vertices);
     vertices = nullptr;
@@ -231,7 +245,7 @@ extern "C" bool hopThunder(void *view, void *) {
     requestFrame = (Task)symbol("wgpuViewRequestFrame");
     if (!handlers || !destroy || !metrics || !requestFrame || !init(scene, view, true))
         return false;
-    handlers(view, view, pointer, nullptr, nullptr, draw);
+    handlers(view, view, pointer, sceneKey, nullptr, draw);
     destroy(view, view, release);
     requestFrame(view);
     return true;

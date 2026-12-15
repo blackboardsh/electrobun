@@ -1,0 +1,32 @@
+body {
+  margin: 0;
+  background: #fffaf1;
+  color: #252039;
+  font-family: Roboto, sans-serif;
+}
+
+main { min-height: 100vh; padding: 14px; }
+.intro, .panes { display: flex; gap: 12px; }
+.intro { align-items: center; height: 48px; margin-bottom: 12px; }
+h1 { margin: 0; font-size: 23px; }
+.stage, webview { display: block; height: calc(100vh - 88px); }
+.stage { flex: 2; background: #251e45; border-radius: 12px; }
+gpuview { display: block; width: 100%; height: calc(100vh - 114px); }
+.hint { height: 26px; color: #e3d9ff; font-size: 12px; text-align: center; }
+webview { flex: 3; }
+button {
+  background: #663acf;
+  color: white;
+  border: 0;
+  border-radius: 10px;
+  padding: 10px 16px;
+  font-weight: 700;
+  font-size: 16px;
+}
+button:hover { background: #5124ad; }
+button:active { background: #381878; }
+
+main.dark { background: #211c32; color: #fffaf1; }
+.dark button { color: #211c32; background: #c6abff; }
+.dark button:hover { background: #e0cdff; }
+.dark button:active { background: #ad87f6; }

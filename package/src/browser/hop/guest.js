@@ -1,10 +1,12 @@
+import { retained } from './indexed.js'
+
 // This adapter runs in the guest Worker, never on the UI thread.
 export function launch(module) {
-  let guest, commands
+  let guest, commands, fields
   function string(ptr) {
     const buffer = guest.memory.buffer
     const length = new DataView(buffer).getUint32(ptr - 4, true)
-    if (length > 2048 || length % 2) throw Error('Invalid Hop string')
+    if (length > 8192 || length % 2) throw Error('Invalid Hop string')
     return new TextDecoder('utf-16le').decode(
       new Uint8Array(buffer, ptr, length),
     )
@@ -13,8 +15,18 @@ export function launch(module) {
     if (commands.length >= 256) throw Error('Too many UI commands in one event')
     commands.push({ kind, name: string(ptr), value })
   }
-  let rendering = false
+  let rendering = false, keys = 0
+  const pointer = new Float32Array(2)
+  const pointerBits = new Int32Array(pointer.buffer)
+  const gpu = retained(() => guest.memory.buffer, () => rendering)
   const hop = {
+    input: channel => channel === 2 ? keys : pointerBits[channel] ?? 0,
+    resource: gpu.resource,
+    indexed(...args) {
+      const value = gpu.indexed(...args)
+      rendering = false
+      commands.push({ kind: 'frame', value })
+    },
     submit(ptr, count) {
       if (!rendering || count < 0 || count > 49152 || count % 3 || ptr % 4)
         throw Error('Invalid Thunder submission')
@@ -23,11 +35,27 @@ export function launch(module) {
       if (!value.every(Number.isFinite)) throw Error('Invalid vertex')
       commands.push({ kind: 'frame', value })
     },
+    readValue(p, dest, capacity) {
+      const bytes = fields?.get(string(p))
+      if (!bytes || bytes.length > capacity) return 0
+      new Uint8Array(guest.memory.buffer, dest, bytes.length).set(bytes)
+      return bytes.length
+    },
+    setValue(p, value) {
+      const text = string(value)
+      fields?.set(string(p), new TextEncoder().encode(text))
+      send('setValue', p, text)
+    },
+    navigate: (p) => send('navigate', p),
+    back: () => commands.push({kind:'back'}),
+    forward: () => commands.push({kind:'forward'}),
+    reload: () => commands.push({kind:'reload'}),
     window: (p) => send('window', p),
     tray: (p) => send('tray', p),
     trayItem: (p, handler) => send('menu', p, { handler: string(handler) }),
     trayCheckbox: (p, handler, checked) =>
       send('menu', p, { handler: string(handler), checked: !!checked }),
+    text: (p, value) => send('signal', p, string(value)),
     signal: (p, value) => send('signal', p, value),
   }
   for (const i of WebAssembly.Module.imports(module)) {
@@ -47,13 +75,20 @@ export function launch(module) {
       },
     },
   }).exports
-  return (name, args) => {
+  return (name, args, inputs) => {
+    fields = inputs
     commands = []
     if (typeof guest[name] !== 'function')
       throw Error('Missing exported function: ' + name)
     rendering = name === 'frame' && Array.isArray(args)
+    if (rendering) {
+      pointer[0] = args[5] ?? 0
+      pointer[1] = args[6] ?? 0
+      keys = args[7] ?? 0
+    }
     guest[name](...(args || []))
     rendering = false
+    gpu.flushReleases(commands)
     return commands
   }
 }

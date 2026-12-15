@@ -115,6 +115,7 @@ export interface QaRuntime {
 }
 
 export type OrchestratorOptions = {
+	hopOnly?: boolean;
 	projectRoot: string;
 	selectedVersion: string;
 	hutchExecutable?: string;
@@ -181,6 +182,7 @@ export function selectedTemplateQaRelease(
 export function parseTemplateCatalog(
 	value: unknown,
 	expectedChannel: CatalogChannel,
+	hopOnly = false,
 ): TemplateCatalog {
 	const root = requireRecord(value, "catalog");
 	if (root.schema !== 1 || root.kind !== "electrobun-template-channel") {
@@ -225,7 +227,8 @@ export function parseTemplateCatalog(
 		}
 		if (seen.has(id)) throw new Error(`duplicate template id ${id}`);
 		seen.add(id);
-		if (id === META_TEMPLATE_ID) continue;
+		if (id === META_TEMPLATE_ID || id === "hop-all") continue;
+		if (hopOnly && template.mainProcess !== "hop") continue;
 		templates.push({
 			id,
 			name: requireString(template, "name", `template ${id}`),
@@ -462,6 +465,7 @@ function resultDescription(result: ProcessResult): string {
 
 export class TemplateQaOrchestrator {
 	private readonly runtime: QaRuntime;
+	private readonly hopOnly: boolean;
 	private readonly projectRoot: string;
 	private readonly selectedVersion: string;
 	private readonly channel: CatalogChannel;
@@ -487,6 +491,7 @@ export class TemplateQaOrchestrator {
 
 	constructor(runtime: QaRuntime, options: OrchestratorOptions) {
 		this.runtime = runtime;
+		this.hopOnly = options.hopOnly ?? false;
 		this.projectRoot = options.projectRoot;
 		this.selectedVersion = options.selectedVersion;
 		this.channel = catalogChannelForVersion(options.selectedVersion);
@@ -515,6 +520,7 @@ export class TemplateQaOrchestrator {
 		const catalog = parseTemplateCatalog(
 			await this.runtime.loadCatalog(this.channel),
 			this.channel,
+			this.hopOnly,
 		);
 		if (catalog.version !== this.selectedVersion) {
 			const betaFlag = this.channel === "beta" ? " --beta" : "";

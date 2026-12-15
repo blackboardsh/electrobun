@@ -1,0 +1,80 @@
+// Portable CPU and lifetime checks for the native indexed scene.
+#include "indexed.h"
+#include "scene_input.h"
+#include <assert.h>
+
+static unsigned freed;
+static void freeGPUResource(unsigned slot) {
+    assert(slot > 0 && slot <= maxResources);
+    ++freed;
+}
+
+int main() {
+    (void)forceSoftware();
+    assert(thunderInput(0) == 0 && thunderInput(1) == 0);
+    sceneInput = {true, 75, 25, 100, 100, 0};
+    assert(thunderInput(0) == .5f && thunderInput(1) == .5f);
+    assert(sceneKey(nullptr, 123, 0, 1, 0, "", ""));
+    assert(sceneKey(nullptr, 0, 0, 1, 0, " ", " "));
+    assert(thunderInput(2) == 17);
+    assert(sceneKey(nullptr, 0, 0, 0, 0, "", "ArrowLeft"));
+    assert(sceneKey(nullptr, 49, 0, 0, 0, "", ""));
+    assert(!thunderInput(2));
+    const float vertices[] = {
+        -1, -1, .5, 1, 1, 1, 0, 0, 1, 0, 1, 1,  -1, .5, 1, 1, 1, 0, 0, 1, 1, 1,
+        1,  1,  .5, 1, 1, 1, 0, 0, 1, 1, 0, -1, 1,  .5, 1, 1, 1, 0, 0, 1, 0, 0,
+    };
+    const uint32_t elements[] = {0, 1, 2, 0, 2, 3};
+    const uint8_t pixels[] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+    SoftwareScene cpu = {};
+    int mesh = thunderCreate(vertices, sizeof(vertices), elements, 6, 0, 0);
+    int tex = thunderCreate(pixels, sizeof(pixels), nullptr, 0, 2, 2);
+    assert(mesh && tex && mesh != tex);
+    float draws[3 * 48] = {};
+    for (unsigned i = 0; i < 3; ++i) {
+        float *d = draws + i * 48;
+        d[0] = .5f;
+        d[5] = d[10] = d[15] = 1;
+        d[12] = i == 1 ? .5f : -.5f;
+        d[16] = d[21] = d[26] = 1;
+        d[30] = 1;
+        d[31] = i == 2 ? .5f : 1;
+        d[35] = i == 2;
+        d[36] = d[37] = d[38] = 1;
+        d[40] = d[41] = d[42] = 1;
+        d[44] = float(mesh);
+        d[45] = i == 2 ? 0 : float(tex);
+        d[14] = i == 2 ? -.1f : 0;
+    }
+    thunderBegin();
+    {
+        FrameScope frame;
+        assert(thunderIndexed(draws, 3, 0));
+        assert(retained.instances(0) == 2 && retained.instances(2) == 1);
+        assert(thunderRelease(tex));
+        assert(!thunderRelease(tex));
+        assert(thunderRelease(mesh));
+        assert(!freed);
+        assert(retained.render(cpu, 16, 8));
+        // Each half is its own instance. The white overlay must cover
+        // every sample on the shared diagonal exactly once.
+        for (unsigned y = 0; y < 8; ++y) {
+            for (unsigned x = 0; x < 8; ++x) {
+                unsigned t = 4 * ((x >= 4) + 2 * (y >= 4));
+                for (unsigned k = 0; k < 3; ++k) {
+                    unsigned src = pixels[t + k];
+                    assert(((cpu.rgba[y * 16 + x] >> (8 * k)) & 255) == (src ? 255 : 128));
+                    assert(((cpu.rgba[y * 16 + x + 8] >> (8 * k)) & 255) == src);
+                }
+            }
+        }
+    }
+    assert(freed == 2 && !retained.bytes);
+    assert(!thunderIndexed(draws, 3, 0));
+    draws[44] = .5f;
+    assert(!thunderIndexed(draws, 3, 0));
+    assert(!thunderIndexed(draws, maxDraws + 1, 0));
+    assert(!thunderRelease(-1) && !thunderRelease(0));
+    cpu.close();
+    retained.close();
+}

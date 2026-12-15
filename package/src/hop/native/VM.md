@@ -102,3 +102,37 @@ development, with no signing, installer, or deployment step.
 4. For integration with Dash, return to the matching Dash Cloud checkout
    and follow unkernal/README.md. The authenticated local download service
    currently packages macOS ARM64 only.
+
+## Indexed rendering checks
+
+In a checkout with the browser SDK dependencies installed, run the following
+from `package/src/hop/native`. Supply an existing fixture built for the
+current system. Use a scratch copy so the starter stays available.
+
+```sh
+c++ -std=c++17 indexed_test.cpp -o /tmp/hop-indexed && /tmp/hop-indexed
+node ../../browser/hop/test-indexed.mjs /tmp/texture.wasm /tmp/layers.wasm
+cp -R "$FIXTURE" /tmp/hop-indexed-fixture
+cp /tmp/layers.wasm /tmp/hop-indexed-fixture/Resources/main.wasm
+cd /tmp/hop-indexed-fixture/bin
+export GDK_BACKEND=x11 LD_LIBRARY_PATH="$PWD"
+./hop --smoke
+HOP_FORCE_CPU=1 ./hop --smoke
+```
+
+Launch the same guest without `--smoke` in each mode. It draws two instances
+of one textured square. The right instance has red, green, blue and pink
+quadrants. The left instance has the same pattern under a translucent
+white layer. The shader lights both with half-strength green. Check that the
+shared diagonal has no seam and the two instances stay separate on resize.
+The texture guest draws a single square, reads the pointer and arrow/space
+keys, and disposes and reuploads resources while pressed.
+
+For WebGPU pixel checks, serve `package/src/browser/hop` on localhost with
+the texture guest as `texture.wasm`. From a page at that origin run the
+following in the developer console.
+
+```js
+const { verifyIndexedGPU } = await import('/test-indexed-gpu.mjs')
+await verifyIndexedGPU(await (await fetch('/texture.wasm')).arrayBuffer())
+```

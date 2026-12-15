@@ -1,0 +1,10 @@
+body { margin: 0; background: #151629; color: #faf9ff; font-family: Roboto, sans-serif; }
+main { padding: 0 18px; }
+.bar { display: flex; align-items: center; height: 68px; gap: 10px; }
+h1 { margin: 0; flex: 1; font-size: 21px; }
+button { background: #3c3863; border: 0; border-radius: 9px; color: white; padding: 9px 13px; font-size: 14px; }
+button:hover { background: #57508a; }
+button:active { background: #6760bc; }
+gpuview { display: block; width: 100%; height: calc(100vh - 112px); }
+.hint { margin-top: 12px; color: #c0bfdc; font-size: 14px; }
+.score { color: #ffae65; font-size: 17px; margin-right: 10px; }

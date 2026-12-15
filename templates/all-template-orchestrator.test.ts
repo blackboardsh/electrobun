@@ -24,6 +24,7 @@ import {
 	sanitizedTemplateQaEnv,
 	selectedTemplateQaRelease,
 	type CatalogChannel,
+	type CatalogTemplate,
 	type CommandSpec,
 	type ManagedProcess,
 	type ProcessResult,
@@ -310,6 +311,14 @@ describe("Template QA catalog and readiness contracts", () => {
 		);
 		expect(stable.channel).toBe("stable");
 		expect(stable.version).toBe("2.0.0");
+	});
+
+	test("filters Hop projects without recursively launching either QA template", () => {
+		const source = catalog(["all", "hop-all", "vue", "hop-vue"]) as { templates: CatalogTemplate[] };
+		for (const item of source.templates) if (item.id.startsWith("hop-")) item.mainProcess = "hop";
+		expect(parseTemplateCatalog(source, "beta").templates.map(t => t.id)).toEqual(["vue", "hop-vue"]);
+		expect(parseTemplateCatalog(source, "beta", true).templates.map(t => t.id)).toEqual(["hop-vue"]);
+		expect(() => parseTemplateCatalog(catalog(), "beta", true)).toThrow(/no runnable templates/);
 	});
 
 	test("derives the channel from an exact product version", () => {

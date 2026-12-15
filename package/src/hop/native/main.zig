@@ -54,6 +54,43 @@ extern fn thunderUpload(data: [*]const thunder.Vertex, count: u32) bool;
 var accepting_frame = false;
 var animated = false;
 
+extern fn thunderCreate(data: [*]const u8, bytes: u32, indices: [*]const u32, count: u32, width: u32, height: u32) i32;
+extern fn thunderRelease(handle: i32) bool;
+extern fn thunderIndexed(records: [*]const f32, count: u32, background: i32) bool;
+extern fn thunderBegin() void;
+extern fn thunderInput(channel: i32) f32;
+
+// Marshal the f32 bits through i32 because the pinned zwasm host
+// marshaler cannot widen float results to its internal value type.
+fn gpuInput(_: *Caller, channel: i32) i32 {
+    const value = thunderInput(channel);
+    return if (channel == 2) @intFromFloat(value) else @bitCast(value);
+}
+
+fn gpuResource(c: *Caller, kind: i32, ptr: i32, n: i32, ip: i32, m: i32) i32 {
+    if (kind > 0) {
+        if (!thunderRelease(kind)) fail();
+        return 0;
+    }
+    if (!accepting_frame or failed) return 0;
+    const memory = (c.memory() orelse return 0).slice();
+    const upload = thunder.UploadData.fromWasm(memory, kind, ptr, n, ip, m) catch {
+        fail();
+        return 0;
+    };
+    const handle = thunderCreate(upload.data.ptr, @intCast(upload.data.len), upload.indices.ptr, @intCast(upload.indices.len), upload.width, upload.height);
+    if (handle <= 0) fail();
+    return handle;
+}
+
+fn indexed(c: *Caller, ptr: i32, n: i32, background: i32) void {
+    if (!accepting_frame or failed) return fail();
+    accepting_frame = false;
+    const memory = (c.memory() orelse return fail()).slice();
+    const records = thunder.drawsFromWasm(memory, ptr, n) catch return fail();
+    if (!thunderIndexed(records.ptr, @intCast(n), background)) fail();
+}
+
 fn submit(c: *Caller, ptr: i32, count: i32) void {
     if (!accepting_frame) return fail();
     accepting_frame = false;
@@ -63,8 +100,9 @@ fn submit(c: *Caller, ptr: i32, count: i32) void {
 }
 
 export fn thunderFrame(dt: f32, aspect: f32, dx: f32, dy: f32, down: i32) bool {
-    if (!animated or failed) return false;
+    if (!@import("hop_options").thunder or !animated or failed) return false;
     guest.setFuel(50000000);
+    thunderBegin();
     accepting_frame = true;
     defer accepting_frame = false;
     guest.typedFunc(fn (f32, f32, f32, f32, i32) void, "frame").call(.{ dt, aspect, dx, dy, down }) catch |err| {
@@ -98,6 +136,191 @@ fn checkbox(c: *Caller, p: i32, h: i32, v: i32) void {
         return;
     };
     items.append(a, item) catch fail();
+}
+
+extern fn hopApplicationNames(dest: [*]u8, capacity: u32) i32;
+extern fn hopLaunchApplication(name: [*]const u8, count: usize) void;
+
+fn destination(c: *Caller, dest: i32, capacity: i32) ?[]u8 {
+    if (dest < 0 or capacity < 0) return null;
+    const mem = (c.memory() orelse return null).slice();
+    const start: usize = @intCast(dest);
+    const n: usize = @intCast(capacity);
+    if (start > mem.len or n > mem.len - start) return null;
+    return mem[start..][0..n];
+}
+
+fn applications(c: *Caller, dest: i32, capacity: i32) i32 {
+    if (@import("builtin").os.tag != .macos) return 0;
+    const out = destination(c, dest, capacity) orelse return 0;
+    return hopApplicationNames(out.ptr, @intCast(out.len));
+}
+
+fn launchApplication(c: *Caller, p: i32) void {
+    if (@import("builtin").os.tag != .macos) return;
+    const name = string(c, p) catch return fail();
+    defer a.free(name);
+    hopLaunchApplication(name.ptr, name.len);
+}
+
+fn clipboardWriteText(c: *Caller, p: i32) void {
+    const data = string(c, p) catch return fail();
+    defer a.free(data);
+    core.clipboardWriteText(data) catch fail();
+}
+
+fn openExternal(c: *Caller, p: i32) void {
+    const url = string(c, p) catch return fail();
+    defer a.free(url);
+    if (!std.mem.startsWith(u8, url, "https://")) return;
+    _ = core.openExternal(url) catch return fail();
+}
+
+fn asset(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
+    const name = string(c, p) catch return 0;
+    defer a.free(name);
+    var parts = std.mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or part[0] == '.' or std.mem.indexOfAny(u8, part, "\\:") != null) return 0;
+    }
+    const path = std.fs.path.join(a, &.{ paths.resources_dir, "app", "assets", name }) catch return 0;
+    defer a.free(path);
+    const io = eb.defaultIo();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return 0;
+    defer file.close(io);
+    const size = file.length(io) catch return 0;
+    if (size > 8 << 20) return 0;
+    if (capacity == 0) return @intCast(size);
+    const out = destination(c, dest, capacity) orelse return 0;
+    if (out.len != size) return 0;
+    return @intCast(file.readPositionalAll(io, out, 0) catch return 0);
+}
+
+var window_frame: eb.Rect = .{ .x = 0, .y = 0, .width = 940, .height = 610 };
+var topmost = false;
+var translucent = false;
+fn alwaysOnTop(_: *Caller, enabled: i32) void {
+    topmost = enabled != 0;
+}
+fn transparent(_: *Caller, enabled: i32) void {
+    translucent = enabled != 0;
+}
+fn setSize(_: *Caller, w: f32, h: f32) void {
+    if (!(w >= 64 and w <= 8192 and h >= 64 and h <= 8192)) return fail();
+    window_frame.width = w;
+    window_frame.height = h;
+}
+fn showMain(_: ?*anyopaque) callconv(.c) void {
+    onTray(0, "@show");
+}
+fn hideMain(_: ?*anyopaque) callconv(.c) void {
+    core.hideWindow(window_id) catch return;
+}
+fn showApp(_: *Caller) void {
+    loop.post(0, null, showMain);
+}
+fn hideApp(_: *Caller) void {
+    loop.post(0, null, hideMain);
+}
+const Shortcut = struct { keys: []const u8, action: []const u8 };
+var shortcuts: std.ArrayList(Shortcut) = .empty;
+fn shortcut(c: *Caller, p: i32, v: i32) void {
+    if (mounted or shortcuts.items.len >= 16) return fail();
+    const keys = string(c, p) catch return fail();
+    const action = string(c, v) catch return fail();
+    shortcuts.append(a, .{ .keys = keys, .action = action }) catch fail();
+}
+fn dispatchShortcut(ctx: ?*anyopaque) callconv(.c) void {
+    const key: *Shortcut = @ptrCast(@alignCast(ctx.?));
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    invoke(key.action) catch |err| std.log.err("Hop shortcut: {s}", .{@errorName(err)});
+}
+fn onShortcut(keys: [*:0]const u8) callconv(.c) void {
+    for (shortcuts.items) |*binding| {
+        if (eq(binding.keys, std.mem.span(keys))) loop.post(0, binding, dispatchShortcut);
+    }
+}
+
+extern fn hopSampleColor(callback: *const fn (i32) callconv(.c) void) void;
+var sample_action: ?[]u8 = null;
+fn sampleColor(c: *Caller, p: i32) void {
+    if (!mounted or sample_action != null) return;
+    sample_action = string(c, p) catch return fail();
+    loop.post(0, null, beginSample);
+}
+fn beginSample(_: ?*anyopaque) callconv(.c) void {
+    if (@import("builtin").os.tag == .macos) return hopSampleColor(deliverColor);
+    const point = core.getCursorScreenPoint() catch return deliverColor(-1);
+    const bytes = core.captureScreenRegion(.{ .x = point.x, .y = point.y, .width = 1, .height = 1 }) catch return deliverColor(-1);
+    defer a.free(bytes);
+    deliverColor((@as(i32, bytes[0]) << 16) | (@as(i32, bytes[1]) << 8) | bytes[2]);
+}
+fn deliverColor(rgb: i32) callconv(.c) void {
+    const action = sample_action orelse return;
+    sample_action = null;
+    defer a.free(action);
+    if (rgb < 0) return;
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32) void, action).call(.{rgb}) catch |err| std.log.err("Hop color: {s}", .{@errorName(err)});
+}
+
+fn openWindow(c: *Caller, p: i32, url: i32) void {
+    const name = string(c, p) catch return fail();
+    const address = string(c, url) catch {
+        a.free(name);
+        return fail();
+    };
+    surfaces.Request.post(.{ .action = .open, .name = name, .url = address });
+}
+fn closeWindow(c: *Caller, p: i32) void {
+    surfaces.Request.post(.{ .action = .close, .name = string(c, p) catch return fail() });
+}
+fn navigate(c: *Caller, p: i32) void {
+    surfaces.Request.post(.{ .action = .navigate, .url = string(c, p) catch return fail() });
+}
+fn back(_: *Caller) void {
+    surfaces.Request.post(.{ .action = .back });
+}
+fn forward(_: *Caller) void {
+    surfaces.Request.post(.{ .action = .forward });
+}
+fn reload(_: *Caller) void {
+    surfaces.Request.post(.{ .action = .reload });
+}
+var mounted = false;
+fn setValue(c: *Caller, p: i32, v: i32) void {
+    if (!mounted or accepting_frame) return;
+    const name = string(c, p) catch return fail();
+    defer a.free(name);
+    const id = mount.ui.doc.elementById(name);
+    if (id == ui.dom.null_id) return;
+    const value = string(c, v) catch return fail();
+    defer a.free(value);
+    mount.ui.ix.setValue(id, value) catch fail();
+}
+
+fn readValue(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
+    if (!mounted or accepting_frame or dest < 0 or capacity < 0) return 0;
+    const name = string(c, p) catch return 0;
+    defer a.free(name);
+    const id = mount.ui.doc.elementById(name);
+    if (id == ui.dom.null_id) return 0;
+    const bytes = mount.ui.ix.value(id);
+    const out = destination(c, dest, capacity) orelse return 0;
+    if (bytes.len > out.len) return 0;
+    @memcpy(out[0..bytes.len], bytes);
+    return @intCast(bytes.len);
+}
+
+fn text(c: *Caller, p: i32, v: i32) void {
+    const name = string(c, p) catch return fail();
+    defer a.free(name);
+    const value = string(c, v) catch return fail();
+    defer a.free(value);
+    _ = rt.defineValue(scope, name, .{ .string = value }) catch return fail();
 }
 
 fn signal(c: *Caller, p: i32, v: f64) void {
@@ -170,9 +393,11 @@ fn read(name: []const u8) ![]u8 {
 
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
+    surfaces.init(&core);
     try invoke("start");
-    const frame: eb.Rect = .{ .x = 0, .y = 0, .width = 940, .height = 610 };
-    window_id = try core.createWindow(.{ .title = title, .frame = frame, .centered = true });
+    const frame = window_frame;
+    window_id = try core.createWindow(.{ .title = title, .frame = frame, .centered = true, .transparent = translucent, .title_bar_style = if (translucent) "hidden" else "default" });
+    if (topmost) try core.setWindowAlwaysOnTop(window_id, true);
     view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
     // NativeWrapper queues CAMetalLayer creation on the main queue.
@@ -196,6 +421,7 @@ fn mountView(view: *anyopaque) !void {
         const tpl = try ui.template.compile(a, try read("view.html"), null);
         mount = .{ .gpa = a, .ui = engine, .rt = &rt };
         _ = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
+        mounted = true;
         try surfaces.watch(&core, window_id, view_id, id, smoke);
     }
     if (show.len > 0) {
@@ -206,6 +432,13 @@ fn mountView(view: *anyopaque) !void {
         if (tray_id == 0 and @import("builtin").os.tag == .macos) return error.NoTray;
         dirty = true;
         try refresh();
+    }
+    if (shortcuts.items.len != 0) {
+        try core.setGlobalShortcutCallback(onShortcut);
+        for (shortcuts.items) |binding| {
+            if (!(core.registerGlobalShortcut(binding.keys) catch false))
+                std.log.warn("Shortcut unavailable: {s}", .{binding.keys});
+        }
     }
     std.debug.print("Hop ready\n", .{});
     if (smoke) loop.post(1000, null, testWindow);
@@ -293,6 +526,7 @@ pub fn main(init: std.process.Init) !void {
     smoke = args.len > first and eq(args[first], "--smoke");
     core = try eb.Core.load(a);
     paths = try eb.resolveBundlePaths(a);
+    if (!launched) try std.process.setCurrentPath(eb.defaultIo(), paths.exe_dir);
     rt = Runtime.init(a);
     scope = try rt.scope(0);
     var engine = try zw.Engine.init(a, .{});
@@ -300,7 +534,40 @@ pub fn main(init: std.process.Init) !void {
     if (launched and !eq(try std.fs.path.resolve(a, &.{args[1]}), try std.fs.path.resolve(a, &.{module_path}))) return error.UnexpectedModule;
     var mod = try engine.compile(try read("main.wasm"));
     var linker = zw.Linker.init(&engine);
-    inline for (.{ .{ "hop", "submit", submit }, .{ "hop", "window", window }, .{ "hop", "tray", tray }, .{ "hop", "trayItem", menu }, .{ "hop", "trayCheckbox", checkbox }, .{ "hop", "signal", signal }, .{ "env", "abort", abortGuest } }) |spec| {
+    if (@import("hop_options").thunder) {
+        inline for (.{ .{ "hop", "submit", submit }, .{ "hop", "resource", gpuResource }, .{ "hop", "indexed", indexed }, .{ "hop", "input", gpuInput } }) |spec| {
+            try linker.defineFunc(spec[0], spec[1], @TypeOf(spec[2]), spec[2]);
+        }
+    }
+    inline for (.{
+        .{ "hop", "show", showApp },
+        .{ "hop", "hide", hideApp },
+        .{ "hop", "alwaysOnTop", alwaysOnTop },
+        .{ "hop", "transparent", transparent },
+        .{ "hop", "size", setSize },
+        .{ "hop", "shortcut", shortcut },
+        .{ "hop", "sampleColor", sampleColor },
+        .{ "hop", "applications", applications },
+        .{ "hop", "launchApplication", launchApplication },
+        .{ "hop", "openExternal", openExternal },
+        .{ "hop", "clipboardWriteText", clipboardWriteText },
+        .{ "hop", "asset", asset },
+        .{ "hop", "openWindow", openWindow },
+        .{ "hop", "closeWindow", closeWindow },
+        .{ "hop", "readValue", readValue },
+        .{ "hop", "setValue", setValue },
+        .{ "hop", "navigate", navigate },
+        .{ "hop", "back", back },
+        .{ "hop", "forward", forward },
+        .{ "hop", "reload", reload },
+        .{ "hop", "window", window },
+        .{ "hop", "tray", tray },
+        .{ "hop", "trayItem", menu },
+        .{ "hop", "trayCheckbox", checkbox },
+        .{ "hop", "signal", signal },
+        .{ "hop", "text", text },
+        .{ "env", "abort", abortGuest },
+    }) |spec| {
         try linker.defineFunc(spec[0], spec[1], @TypeOf(spec[2]), spec[2]);
     }
     guest = try linker.instantiate(&mod, .{ .max_memory_pages = .{ .limited = 256 }, .fuel = .{ .limited = 50000000 } });

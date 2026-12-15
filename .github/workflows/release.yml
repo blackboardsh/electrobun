@@ -401,6 +401,13 @@ jobs:
             package/src/native/build/process_helper.exe
           key: process-helper-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}-${{ hashFiles('package/src/native/**/cef_process_helper_*', 'package/scripts/macos-release.js') }}${{ matrix.platform == 'darwin' && matrix.arch == 'x64' && format('-{0}', matrix.os) || '' }}
 
+      - name: Install the Hop compiler dependencies
+        run: npm ci --prefix package/src/browser/hop
+
+      - name: Install the Thunder shader translator
+        if: runner.os != 'Windows'
+        run: cargo install naga-cli --version 30.0.2 --locked
+
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         run: node scripts/package-release.js
         working-directory: package

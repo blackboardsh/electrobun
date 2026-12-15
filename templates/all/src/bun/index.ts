@@ -273,6 +273,7 @@ const electrobunDevkitRoot = resolveTemplateQaElectrobunDevkitRoot({
 	loadHutchStatus: () => loadHutchStatus(hutchExecutable, projectRoot),
 });
 const orchestrator = new TemplateQaOrchestrator(runtime, {
+	hopOnly: process.env.ELECTROBUN_QA_HOP_ONLY === "1",
 	projectRoot,
 	selectedVersion: selectedRelease.version,
 	hutchExecutable,

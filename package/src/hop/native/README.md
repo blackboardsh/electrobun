@@ -43,6 +43,19 @@ an ad hoc signature to the finished bundle and verify it with codesign.
 This seals the resources but does not authenticate a developer. Gatekeeper can
 still reject browser downloads without Developer ID signing and notarization.
 
+## Stage a Hop devkit
+
+With the package vendor Zig toolchain, Node, Python, Git and naga-cli installed, run
+`npm ci --prefix ../../browser/hop` then `python3 build-target.py --stage-devkit /path/to/devkit`.
+Use an existing target devkit containing the matching launcher, core and native wrapper.
+The script adds the host compiler and two runners. Hutch selects one per app.
+For Windows builds naga-cli is unnecessary.
+
+The compiler accepts AssemblyScript modules beside or below the entrypoint.
+Hutch can also package precompiled Wasm. The root window supports reactive
+text, input fields, one embedded browser and one optional scene. Child windows
+use local `views://` resources. See the [SDK](../../sdks/hop/README.md).
+
 ## Package with the local Hutch build
 
 Build Hutch in the hutch checkout using its patched Zig toolchain

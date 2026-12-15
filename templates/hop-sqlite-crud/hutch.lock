@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "hop-sqlite-crud",
+      "dependencies": {
+        "sql.js": "1.13.0",
+      },
+    },
+  },
+  "packages": {
+    "sql.js": ["sql.js@1.13.0", "https://registry.npmjs.org/sql.js/-/sql.js-1.13.0.tgz", {}, "sha512-RJbVP1HRDlUUXahJ7VMTcu9Rm1Nzw+EBpoPr94vnbD4LwR715F3CcxE2G2k45PewcaZ57pjetYa+LoSJLAASgA=="],
+  }
+}

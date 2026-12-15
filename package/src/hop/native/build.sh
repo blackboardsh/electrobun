@@ -19,7 +19,9 @@ if [ ! -d zwasm ]; then
  git -C zwasm checkout -q --detach FETCH_HEAD
 fi
 test "$(git -C zwasm rev-parse HEAD)" = "$revision"
-"$ZIG" build -Doptimize=ReleaseSmall -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig"
+"$ZIG" build -Doptimize=ReleaseFast -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig"
+"$ZIG" build -Doptimize=ReleaseSmall -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig" -Dbundle-thunder=false
+node "$E/src/browser/hop/build-compiler.mjs" "$WORK/hop-compiler.mjs"
 (cd "$E/src/launcher" && "$ZIG" build -Doptimize=ReleaseSmall -p "$WORK/launcher")
 app="$WORK/Hello Hop.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"

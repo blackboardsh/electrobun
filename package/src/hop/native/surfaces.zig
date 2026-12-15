@@ -33,29 +33,11 @@ const Pane = struct {
             if (testing) std.debug.print("surface {s} {d}x{d} at {d},{d}\n", .{ if (is_gpu) "gpu" else "web", frame.width, frame.height, frame.x, frame.y });
             if (self.id == 0) {
                 if (is_gpu) {
+                    if (!@import("hop_options").thunder) return error.ThunderDisabled;
                     self.id = try core.createWGPUView(.{ .window_id = window, .frame = frame, .auto_resize = false });
                     loop.post(0, null, attachThunder);
                 } else {
-                    try core.setWebviewHostTransportEnabled(false);
-                    if (!core.symbols.configure_webview_runtime(0, "", "")) return error.NoWebRuntime;
-                    // Core expects a comma-separated AES key even for sandboxed webviews.
-                    var bytes: [32]u8 = undefined;
-                    try eb.defaultIo().randomSecure(&bytes);
-                    var key: [128]u8 = undefined;
-                    var used: usize = 0;
-                    for (bytes) |byte| {
-                        used += (try std.fmt.bufPrint(key[used..], "{d},", .{byte})).len;
-                    }
-                    self.id = try core.createWebview(.{
-                        .window_id = window,
-                        .url = source,
-                        .frame = frame,
-                        .auto_resize = false,
-                        .sandbox = true,
-                        .secret_key = key[0 .. used - 1],
-                        .allowed_protocols = .{ .views = false },
-                        .callbacks = .{ .event = webEvent },
-                    });
+                    self.id = try makeWebview(window, frame, source, false);
                     loop.post(12000, null, offline);
                 }
             } else {
@@ -69,6 +51,127 @@ const Pane = struct {
         if (is_gpu) try core.setWGPUViewHidden(self.id, value) else try core.setWebviewHidden(self.id, value);
     }
 };
+
+const Child = struct { id: u32 = 0, name: []const u8 = "" };
+var children: [32]Child = @splat(.{});
+
+pub fn init(host: *eb.Core) void {
+    core = host;
+}
+
+fn closed(id: u32) callconv(.c) void {
+    for (&children) |*child| {
+        if (child.id == id) {
+            std.heap.c_allocator.free(child.name);
+            child.* = .{};
+            return;
+        }
+    }
+}
+
+fn makeWebview(parent: u32, frame: eb.Rect, url: []const u8, child: bool) !u32 {
+    try core.setWebviewHostTransportEnabled(false);
+    if (!core.symbols.configure_webview_runtime(0, "", "")) return error.NoWebRuntime;
+    var bytes: [32]u8 = undefined;
+    try eb.defaultIo().randomSecure(&bytes);
+    var key: [128]u8 = undefined;
+    var used: usize = 0;
+    for (bytes) |byte| used += (try std.fmt.bufPrint(key[used..], "{d},", .{byte})).len;
+    const id = try core.createWebview(.{
+        .window_id = parent,
+        .url = url,
+        .frame = frame,
+        .auto_resize = child,
+        .sandbox = true,
+        .secret_key = key[0 .. used - 1],
+        .allowed_protocols = .{ .views = std.mem.startsWith(u8, url, "views://") },
+        .callbacks = .{ .event = if (child) eb.noopWebviewEvent else webEvent },
+    });
+    if (id == 0) return error.NoWebview;
+    return id;
+}
+
+// Run Core calls outside the UI lock and the current Wasm invocation.
+pub const Action = enum { open, close, navigate, back, forward, reload };
+pub const Request = struct {
+    action: Action,
+    name: ?[]u8 = null,
+    url: ?[]u8 = null,
+    const allocator = std.heap.c_allocator;
+    var pending_count: usize = 0;
+
+    pub fn post(self: Request) void {
+        if (pending_count >= 64) return self.clear();
+        const req = allocator.create(Request) catch return self.clear();
+        req.* = self;
+        pending_count += 1;
+        loop.post(0, req, dispatch);
+    }
+
+    fn clear(self: Request) void {
+        if (self.name) |v| allocator.free(v);
+        if (self.url) |v| allocator.free(v);
+    }
+
+    fn dispatch(ctx: ?*anyopaque) callconv(.c) void {
+        const req: *Request = @ptrCast(@alignCast(ctx.?));
+        defer allocator.destroy(req);
+        defer req.clear();
+        pending_count -= 1;
+        req.perform() catch |e| std.log.err("Hop window: {s}", .{@errorName(e)});
+    }
+
+    fn perform(self: Request) !void {
+        switch (self.action) {
+            .open, .close => {
+                const name = self.name.?;
+                for (children) |child| {
+                    if (child.id != 0 and std.mem.eql(u8, child.name, name)) {
+                        if (self.action == .close) return core.closeWindow(child.id);
+                        return core.showWindow(child.id, true);
+                    }
+                }
+                if (self.action == .close) return;
+                const url = self.url.?;
+                if (!std.mem.startsWith(u8, url, "views://")) return error.ExpectedBundledView;
+                for (&children, 0..) |*child, i| {
+                    if (child.id != 0) continue;
+                    const offset: f64 = @floatFromInt(24 * (i % 10));
+                    const title = try allocator.dupe(u8, name);
+                    errdefer allocator.free(title);
+                    const id = try core.createWindow(.{ .title = name, .frame = .{ .x = 160 + offset, .y = 140 + offset, .width = 540, .height = 420 }, .callbacks = .{ .close = closed } });
+                    if (id == 0) return error.NoWindow;
+                    errdefer core.closeWindow(id) catch {};
+                    _ = try makeWebview(id, .{ .x = 0, .y = 0, .width = 540, .height = 420 }, url, true);
+                    child.* = .{ .id = id, .name = title };
+                    return;
+                }
+                return error.WindowLimit;
+            },
+            else => if (web.id == 0) return,
+        }
+        switch (self.action) {
+            .navigate => {
+                const url = self.url.?;
+                if (!supportedView(url)) return error.UnsupportedUrl;
+                if (std.mem.startsWith(u8, source, "views://") != std.mem.startsWith(u8, url, "views://")) return error.MixedViewOrigins;
+                try core.loadURLInWebview(web.id, url);
+            },
+            .back => try core.webviewGoBack(web.id),
+            .forward => try core.webviewGoForward(web.id),
+            .reload => try core.reloadWebview(web.id),
+            else => unreachable,
+        }
+    }
+};
+
+fn supportedView(src: []const u8) bool {
+    if (std.mem.startsWith(u8, src, "https://") or std.mem.startsWith(u8, src, "views://")) return true;
+    const uri = std.Uri.parse(src) catch return false;
+    if (!std.mem.eql(u8, uri.scheme, "http") or uri.user != null or uri.password != null) return false;
+    const host = (uri.host orelse return false).percent_encoded;
+    return std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "localhost");
+}
 
 pub fn watch(host: *eb.Core, window_id: u32, view_id: u32, id: u32, smoke: bool) !void {
     root_view = view_id;
@@ -84,7 +187,7 @@ pub fn watch(host: *eb.Core, window_id: u32, view_id: u32, id: u32, smoke: bool)
         const src = doc.getAttribute(node, "src") orelse "";
         if (std.mem.eql(u8, tag, "gpuview") and gpu.node == 0) {
             gpu.node = node;
-        } else if (std.mem.eql(u8, tag, "webview") and std.mem.startsWith(u8, src, "https://") and web.node == 0) {
+        } else if (std.mem.eql(u8, tag, "webview") and supportedView(src) and web.node == 0) {
             web.node = node;
             source = try doc.gpa.dupe(u8, src);
         } else continue;
@@ -164,12 +267,13 @@ fn offline(_: ?*anyopaque) callconv(.c) void {
 extern fn hopThunderReady() bool;
 
 pub fn ready() bool {
+    if (!@import("hop_options").thunder) return false;
     return web.id != 0 and gpu.id != 0 and web.frame != null and gpu.frame != null and hopThunderReady();
 }
 
 pub fn testPanes() !f64 {
     if (web.id == 0 or gpu.id == 0 or web.frame == null or gpu.frame == null) return error.MissingSurface;
-    if (!hopThunderTest()) return error.ThunderNotDrawing;
+    if (!@import("hop_options").thunder or !hopThunderTest()) return error.ThunderNotDrawing;
     return gpu.frame.?.width;
 }
 

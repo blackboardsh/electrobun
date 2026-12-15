@@ -1,0 +1,20 @@
+<main>
+  <div class="bar">
+    <h1>Alchemy</h1>
+    <button onclick={sand}>Sand</button>
+    <button onclick={water}>Water</button>
+    <button onclick={fire}>Fire</button>
+    <button onclick={wall}>Stone</button>
+    <button onclick={oil}>Oil</button>
+    <button onclick={seed}>Seeds</button>
+    <button onclick={erase}>Erase</button>
+  </div>
+  <gpuview id="scene"></gpuview>
+  <div class="bar">
+    <div class="hint">{tool} · Drag to paint</div>
+    <button onclick={radius}>Brush {radius}</button>
+    <button onclick={pause}>{pause}</button>
+    <button onclick={step}>Step</button>
+    <button onclick={reset}>Reset</button>
+  </div>
+</main>

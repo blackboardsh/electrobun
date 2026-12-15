@@ -21,6 +21,19 @@ export function mountViews(root, view, runtime, tick) {
   }
   return {
     draw(data) { for (const layer of layers) layer.surface?.draw(data) },
+    navigate(kind, url) {
+      const layer = layers.find(x => x.tag === 'webview')
+      if (!layer || !runtime.webview) return
+      if (kind === 'navigate') {
+        if (!url.startsWith('https://')) return
+        layer.history.splice(++layer.position, Infinity, url)
+      } else if (kind === 'back' && layer.position) layer.position--
+      else if (kind === 'forward' && layer.position + 1 < layer.history.length) layer.position++
+      else if (kind !== 'reload') return
+      layer.dispose?.()
+      layer.host.replaceChildren()
+      layer.dispose = runtime.webview(layer.host, layer.history[layer.position])
+    },
     layout() {
       for (const { host, id } of layers) {
         const p = ui.viewBounds(id)
@@ -45,8 +58,11 @@ export function mountViews(root, view, runtime, tick) {
           layer.surface = thunder(host, runtime.graphics, tick)
           layer.dispose = layer.surface.dispose
         }
-        else if (tag === 'webview' && runtime.webview)
+        else if (tag === 'webview' && runtime.webview) {
+          layer.history = [src]
+          layer.position = 0
           layer.dispose = runtime.webview(host, src)
+        }
         else host.textContent = 'Unsupported ' + tag
       }
     },

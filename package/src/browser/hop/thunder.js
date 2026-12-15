@@ -1,3 +1,5 @@
+import { indexedGPU, indexedCPU } from './indexed-renderer.js'
+
 const shader = `
 struct Out { @builtin(position) pos:vec4f, @location(0) color:vec3f }
 @vertex fn vs(@location(0) p:vec4f,@location(1) color:vec3f)->Out {
@@ -23,10 +25,11 @@ function gpuRenderer(canvas, { device, format }) {
     depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
     fragment: { module, entryPoint: 'fs', targets: [{ format }] },
   })
-  let buffer, depth
+  let buffer, depth, indexed
   return {
     draw(data) {
-      if (!buffer || buffer.size < data.byteLength) {
+      if (data.releases) return indexed?.release(data.releases)
+      if (!data.draws && (!buffer || buffer.size < data.byteLength)) {
         buffer?.destroy()
         buffer = device.createBuffer({
           size: Math.max(1024, data.byteLength),
@@ -38,23 +41,31 @@ function gpuRenderer(canvas, { device, format }) {
         depth = device.createTexture({ size: [canvas.width,canvas.height],
           format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT })
       }
-      device.queue.writeBuffer(buffer, 0, data)
+      const bg = data.background
+      const clearValue = bg >= 0 ? [(bg>>16&255)/255, (bg>>8&255)/255, (bg&255)/255, 1] : [0,0,0,0]
+      if (!data.draws) device.queue.writeBuffer(buffer, 0, data)
       const encoder = device.createCommandEncoder()
       const pass = encoder.beginRenderPass({
         colorAttachments: [{ view: ctx.getCurrentTexture().createView(),
-          loadOp: 'clear', clearValue: [0,0,0,0], storeOp: 'store' }],
+          loadOp: 'clear', clearValue, storeOp: 'store' }],
         depthStencilAttachment: { view: depth.createView(), depthLoadOp: 'clear',
           depthClearValue: 1, depthStoreOp: 'discard' },
       })
-      pass.setPipeline(pipeline)
-      pass.setVertexBuffer(0, buffer)
-      pass.draw(data.length / 7)
+      if (data.draws) {
+        if (!indexed) indexed = indexedGPU(device, format)
+        indexed.draw(pass, data)
+      } else {
+        pass.setPipeline(pipeline)
+        pass.setVertexBuffer(0, buffer)
+        pass.draw(data.length / 7)
+      }
       pass.end()
       device.queue.submit([encoder.finish()])
     },
     dispose() {
       buffer?.destroy()
       depth?.destroy()
+      indexed?.dispose()
       ctx.unconfigure()
     },
   }
@@ -63,8 +74,11 @@ function gpuRenderer(canvas, { device, format }) {
 // Approximate painter's order on devices without WebGPU.
 function software(canvas) {
   const ctx = canvas.getContext('2d')
+  const indexed = indexedCPU(ctx, canvas)
   return {
     draw(a) {
+      if (a.releases) return indexed.release(a.releases)
+      if (a.draws) return indexed.draw(a)
       ctx.clearRect(0, 0, canvas.width, canvas.height)
       const triangles = []
       for (let i = 0; i < a.length; i += 21) {
@@ -85,7 +99,7 @@ function software(canvas) {
         ctx.stroke()
       }
     },
-    dispose() {},
+    dispose: indexed.dispose,
   }
 }
 
@@ -102,14 +116,36 @@ export function thunder(host, graphics, tick) {
   canvas.style.cssText = 'width:100%;height:100%;display:block'
   host.append(canvas)
   let frame, last = 0, dx = 0, dy = 0, drag
+  let pointerX = 0, pointerY = 0, keys = 0
+  const keyMask = { ArrowLeft: 1, ArrowRight: 2, ArrowUp: 4, ArrowDown: 8, ' ': 16 }
+  host.tabIndex = 0
+  host.onkeydown = host.onkeyup = e => {
+    const bit = keyMask[e.key]
+    if (!bit) return
+    keys = e.type === 'keydown' ? keys | bit : keys & ~bit
+    e.preventDefault()
+    e.stopPropagation()
+  }
+  host.onblur = () => { keys = 0; drag = null }
+  function track(e) {
+    const rect = host.getBoundingClientRect?.()
+    if (rect?.width && rect.height) {
+      pointerX = 2*(e.clientX - rect.left)/rect.width - 1
+      pointerY = 1 - 2*(e.clientY - rect.top)/rect.height
+    }
+  }
   host.style.touchAction = 'none'
   host.onpointerdown = e => {
     if (e.button !== 0 || drag) return
+    track(e)
+    host.focus?.({ preventScroll: true })
     host.setPointerCapture(e.pointerId)
     drag = e
   }
   host.onpointermove = e => {
-    if (!drag || e.pointerId !== drag.pointerId) return
+    if (drag && e.pointerId !== drag.pointerId) return
+    track(e)
+    if (!drag) return
     dx += e.clientX - drag.clientX
     dy += e.clientY - drag.clientY
     drag = e
@@ -123,7 +159,7 @@ export function thunder(host, graphics, tick) {
     const width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale))
     if (width !== canvas.width) canvas.width = width
     if (height !== canvas.height) canvas.height = height
-    if (tick(Math.min(.05,(now-last)/1000), w/h, dx, dy, +!!drag)) {
+    if (tick(Math.min(.05,(now-last)/1000), w/h, dx, dy, +!!drag, pointerX, pointerY, keys)) {
       last = now
       dx = dy = 0
     }
@@ -134,6 +170,7 @@ export function thunder(host, graphics, tick) {
     dispose() {
       cancelAnimationFrame(frame)
       renderer.dispose()
+      host.onblur = host.onkeydown = host.onkeyup = null
       host.onpointerdown = host.onpointermove = host.onpointerup =
         host.onpointercancel = host.onlostpointercapture = null
     },

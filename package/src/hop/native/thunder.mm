@@ -2,7 +2,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
-#include "software.h"
+#include "indexed.h"
+#include "scene_input.h"
+#include "applications.mm"
 
 static CALayer *bitmapLayer(CAMetalLayer *parent) {
     CALayer *bitmap = [CALayer layer];
@@ -48,20 +50,88 @@ vertex Output projectVertex(uint id [[vertex_id]], device const Vertex *v [[buff
     return { float4(v[id].position), float3(v[id].color) };
 }
 fragment float4 shade(Output v [[stage_in]]) { return float4(v.color,1); }
+
+struct MeshVertex { packed_float3 p, rgb, normal; packed_float2 uv; };
+struct Draw {
+    float4x4 mvp;
+    float4 n0, n1, n2, dir, ambient, light, tint, flags;
+};
+struct Lit {
+    float4 position [[position]];
+    float3 rgb;
+    float2 uv;
+    float2 size [[flat]];
+    float alpha [[flat]];
+};
+vertex Lit meshVertex(uint id [[vertex_id]], device const MeshVertex *mesh [[buffer(0)]],
+                      device const Draw *draws [[buffer(1)]], uint instance [[instance_id]]) {
+    const auto d = draws[instance];
+    auto v = mesh[id];
+    auto normal = float3x3(d.n0.xyz, d.n1.xyz, d.n2.xyz) * float3(v.normal);
+    normal *= rsqrt(max(1.e-12f,dot(normal,normal)));
+    float diffuse = max(0.f,dot(normal,d.dir.xyz));
+    auto color = d.n0.w != 0 ? normal*.5f+.5f :
+        float3(v.rgb) * d.tint.xyz * (d.ambient.xyz + diffuse * d.light.xyz);
+    return { d.mvp * float4(float3(v.p),1), color, float2(v.uv), float2(d.light.w,d.tint.w), d.ambient.w != 0 ? d.dir.w : -1.f };
+}
+fragment float4 meshPixel(Lit v [[stage_in]], device const uchar4 *pixels [[buffer(0)]]) {
+    uint2 xy = min(uint2(saturate(v.uv)*v.size), uint2(v.size)-1);
+    float4 tex = float4(pixels[xy.y*uint(v.size.x)+xy.x])/255.f;
+    float alpha = v.alpha < 0 ? 1 : tex.w * v.alpha;
+    return float4(v.rgb * tex.xyz * alpha, alpha);
+}
 )metal";
 
 using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);
 using Frame = void (*)(void *, double);
-using SetHandlers = void (*)(void *, void *, Pointer, void *, void *, Frame);
+using SetHandlers = void (*)(void *, void *, Pointer, SceneKey, void *, Frame);
 using Metrics = void (*)(void *, double *, double *, double *);
 static Metrics metrics;
 static void (*requestFrame)(void *);
 static CAMetalLayer *layer;
 
 static id<MTLCommandQueue> queue;
-static id<MTLRenderPipelineState> pipeline;
+static id<MTLRenderPipelineState> pipeline, indexedPipeline, transparentPipeline;
+static id<MTLDepthStencilState> depthState, transparentDepth;
+static id<MTLBuffer> resources[maxResources + 1];
 
-static id<MTLDepthStencilState> depthState;
+static void freeGPUResource(unsigned slot) { resources[slot] = nil; }
+
+static id<MTLBuffer> bufferFor(unsigned slot) {
+    if (!resources[slot]) {
+        const Resource &r = retained.slots[slot];
+        const uint32_t white = 0xffffffff;
+        resources[slot] = [layer.device newBufferWithBytes:slot ? r.data : &white
+            length:slot ? r.size() : 4 options:MTLResourceStorageModeShared];
+    }
+    return resources[slot];
+}
+
+static bool drawIndexed(id<MTLRenderCommandEncoder> enc) {
+    if (!retained.count) return true;
+    auto draws = [layer.device newBufferWithBytes:retained.draws length:retained.count*sizeof(DrawRecord)
+        options:MTLResourceStorageModeShared];
+    if (!draws) return false;
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    for (unsigned i = 0; i < retained.count;) {
+        const DrawRecord &d = retained.draws[i];
+        const Resource &geometry = retained.slots[d.geometry()];
+        id<MTLBuffer> mesh = bufferFor(d.geometry()), pixels = bufferFor(d.texture());
+        if (!mesh || !pixels) return false;
+        [enc setRenderPipelineState:d.transparent() ? transparentPipeline : indexedPipeline];
+        [enc setDepthStencilState:d.transparent() ? transparentDepth : depthState];
+        [enc setCullMode:d.value[46] ? MTLCullModeNone : MTLCullModeBack];
+        [enc setVertexBuffer:mesh offset:0 atIndex:0];
+        [enc setVertexBuffer:draws offset:i*sizeof(d) atIndex:1];
+        unsigned instances = retained.instances(i);
+        [enc setFragmentBuffer:pixels offset:0 atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:geometry.indexCount
+            indexType:MTLIndexTypeUInt32 indexBuffer:mesh indexBufferOffset:geometry.bytes instanceCount:instances];
+        i += instances;
+    }
+    return true;
+}
+
 static id<MTLTexture> depth;
 static id<MTLBuffer> vertices;
 static uint32_t count;
@@ -87,19 +157,27 @@ static void pointer(void *, uint32_t kind, double x, double y, double button, do
     else if (kind == 2) dragging = false;
     x0 = x;
     lastY = y;
+    sceneInput.x = x;
+    sceneInput.y = y;
+    sceneInput.moved = true;
 }
 
 static void draw(void *view, double time) {
     double w,h,scale;
     metrics(view,&w,&h,&scale);
     if (w < 1 || h < 1) return;
+    sceneInput.width = w;
+    sceneInput.height = h;
+    FrameScope frameScope;
     if (!thunderFrame(fmin(.05,fmax(0.,time-lastTick)),w/h,dx,dy,dragging)) return;
     dx = dy = 0;
     lastTick = time;
     CGSize pixels = CGSizeMake(round(w*scale),round(h*scale));
     if (sceneBitmap) {
-        if (scene.render(pixels.width, pixels.height, (const float *)cpuVertices.bytes, count) &&
-            presentBitmap(sceneBitmap, pixels.width, pixels.height, scene.rgba) && count) {
+        bool drawn = retained.active ? retained.render(scene, pixels.width, pixels.height) :
+            scene.render(pixels.width, pixels.height, (const float *)cpuVertices.bytes, count);
+        if (drawn && presentBitmap(sceneBitmap, pixels.width, pixels.height, scene.rgba) &&
+            (retained.active || count)) {
             if (!frames) fprintf(stderr, "Thunder CPU scene\n");
             frames++;
         }
@@ -120,7 +198,9 @@ static void draw(void *view, double time) {
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
+        const float *bg = retained.clear;
+        pass.colorAttachments[0].clearColor = retained.active ?
+            MTLClearColorMake(bg[0], bg[1], bg[2], bg[3]) : MTLClearColorMake(0,0,0,0);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.depthAttachment.texture = depth;
         pass.depthAttachment.loadAction = MTLLoadActionClear;
@@ -129,7 +209,9 @@ static void draw(void *view, double time) {
         auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
         [enc setRenderPipelineState:pipeline];
         [enc setDepthStencilState:depthState];
-        if (vertices && count) {
+        if (retained.active) {
+            if (drawIndexed(enc)) frames++;
+        } else if (vertices && count) {
             [enc setVertexBuffer:vertices offset:0 atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:count];
             frames++;
@@ -155,12 +237,21 @@ static bool initMetalScene() {
     desc.colorAttachments[0].pixelFormat = layer.pixelFormat;
     desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!pipeline || !queue) { NSLog(@"Thunder pipeline: %@",error); return false; }
+    desc.vertexFunction = [lib newFunctionWithName:@"meshVertex"];
+    desc.fragmentFunction = [lib newFunctionWithName:@"meshPixel"];
+    indexedPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    auto color = desc.colorAttachments[0];
+    color.blendingEnabled = YES;
+    color.destinationRGBBlendFactor = color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    transparentPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!transparentPipeline || !indexedPipeline || !pipeline || !queue) { NSLog(@"Thunder pipeline: %@",error); return false; }
     auto state = [MTLDepthStencilDescriptor new];
     state.depthWriteEnabled = YES;
     state.depthCompareFunction = MTLCompareFunctionLess;
     depthState = [device newDepthStencilStateWithDescriptor:state];
-    return depthState != nil;
+    state.depthWriteEnabled = NO;
+    transparentDepth = [device newDepthStencilStateWithDescriptor:state];
+    return depthState && transparentDepth;
 }
 
 static void releaseScene(void *) {
@@ -168,6 +259,12 @@ static void releaseScene(void *) {
     sceneBitmap = nil;
     cpuVertices = nil;
     scene.close();
+    sceneInput = {};
+    retained.close();
+    resources[0] = nil;
+    indexedPipeline = nil;
+    transparentPipeline = nil;
+    transparentDepth = nil;
     layer = nil;
     vertices = nil;
     depth = nil;
@@ -188,7 +285,7 @@ extern "C" bool hopThunder(void *view, void *handle) {
     if (forceSoftware() || !layer.device || !initMetalScene())
         sceneBitmap = bitmapLayer(layer);
     destroy(view,view,releaseScene);
-    handlers(view,view,pointer,nullptr,nullptr,draw);
+    handlers(view,view,pointer,sceneKey,nullptr,draw);
     requestFrame(view);
     return true;
 }

@@ -1,0 +1,18 @@
+<main>
+  <div class="bar">
+    <button class="primary" onclick={pick}>Pick from screen</button>
+    <button onclick={image}>Image…</button>
+    <div class="drag"></div>
+    <button onclick={dismiss}>Hide</button>
+  </div>
+  <div class="bar">
+    <div class="swatch" style:background-color={hex}></div>
+    <div class="values">
+      <button onclick={copyHex}>{hex}</button>
+      <button onclick={copyRGB}>{rgb}</button>
+      <button onclick={copyRGBA}>{rgba}</button>
+      <button onclick={copyHSL}>{hsl}</button>
+    </div>
+  </div>
+  <div class="hint">{hint}</div>
+</main>

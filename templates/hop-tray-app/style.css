@@ -1,0 +1,4 @@
+body { margin: 0; background: #151629; color: #f8f7ff; font-family: Roboto, sans-serif; }
+main { height: 100vh; padding: 48px; }
+main.focus { background: #195558; }
+button { border: 0; border-radius: 10px; background: #ccf9e9; color: #151629; padding: 12px; margin: 18px 8px 0 0; }

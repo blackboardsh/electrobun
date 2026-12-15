@@ -1,0 +1,21 @@
+<main>
+  <div class="bar">
+    <button class:active={active0} class:hidden={hidden0} onclick={first}>{tab0}</button>
+    <button class:active={active1} class:hidden={hidden1} onclick={second}>{tab1}</button>
+    <button class:active={active2} class:hidden={hidden2} onclick={third}>{tab2}</button>
+    <button onclick={add}>+</button>
+    <button onclick={closeTab}>Close</button>
+    <div class="label">{counter}</div>
+    <button onclick={bookmark}>Pin</button>
+    <button onclick={restore}>Open pin</button>
+  </div>
+  <div class="bar">
+    <button onclick={home}>Home</button>
+    <button onclick={prev}>Back</button>
+    <button onclick={next}>Forward</button>
+    <button onclick={refresh}>Reload</button>
+    <input id="address" value="https://example.com/" placeholder="HTTPS address">
+    <button class="primary" onclick={go}>Go</button>
+  </div>
+  <webview src="https://example.com/"></webview>
+</main>

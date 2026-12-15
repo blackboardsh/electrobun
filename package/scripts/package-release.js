@@ -74,6 +74,19 @@ if (!fs.existsSync(distPath)) {
 	process.exit(1);
 }
 
+// Keep the host-side AssemblyScript compiler in the devkit. Hutch selects
+// one runner at package time and leaves the compiler out of applications.
+const packageRoot = path.join(__dirname, "..");
+execFileSync(platform === "win32" ? "python" : "python3", [
+	"src/hop/native/build-target.py",
+	"--arch", archName === "arm64" ? "aarch64" : "x86_64",
+	"--stage-devkit", distPath,
+], {
+	cwd: packageRoot,
+	stdio: "inherit",
+	env: { ...process.env, ZIG: path.join(packageRoot, "vendors", "zig", platform === "win32" ? "zig.exe" : "zig") },
+});
+
 if (platform === "darwin") {
 	const deploymentVerifier = path.join(
 		__dirname,

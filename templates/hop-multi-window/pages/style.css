@@ -1,0 +1,6 @@
+body { margin: 0; padding: 20px; color: #25223e; font: 16px system-ui; }
+ol { list-style: none; padding: 0; height: calc(100vh - 190px); overflow: auto; }
+li { padding: 10px; border-bottom: 1px solid #dedbed; overflow-wrap: anywhere; }
+form { display: flex; gap: 12px; }
+input { flex: 1; border: 1px solid #bfbfd5; padding: 10px; border-radius: 8px; }
+button { color: white; background: #6542c2; padding: 12px 22px; border-radius: 8px; border: none; }

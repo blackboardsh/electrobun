@@ -46,3 +46,106 @@ export class Frame {
     this.used = 0
   }
 }
+
+// Thunder v2. Upload immutable geometry and textures lazily on first use.
+// Later frames transfer only the draw records (48 floats per object).
+@external("hop", "resource")
+declare function resource(kind: i32, data: usize, count: i32, indices: usize, length: i32): i32
+@external("hop", "indexed")
+declare function indexed(data: usize, count: i32, background: i32): void
+
+export class IndexedGeometry {
+  private id: i32 = 0
+  // Interleaved xyz, linear RGB, normal xyz and UV, in that order.
+  constructor(public vertices: Float32Array, public indices: Uint32Array) {
+    assert(vertices.length > 0 && vertices.length % 11 == 0 && vertices.length <= 65536 * 11)
+    assert(indices.length > 0 && indices.length % 3 == 0 && indices.length <= 393216)
+  }
+  handle(): i32 {
+    if (this.id == 0) {
+      this.id = resource(0, this.vertices.dataStart, this.vertices.length / 11, this.indices.dataStart, this.indices.length)
+      assert(this.id > 0)
+    }
+    return this.id
+  }
+  dispose(): void {
+    if (this.id) resource(this.id, 0, 0, 0, 0)
+    this.id = 0
+  }
+}
+
+export class Texture {
+  private id: i32 = 0
+  // RGBA8, row-major, top left origin. The opaque pass uses RGB.
+  constructor(public width: i32, public height: i32, public rgba: Uint8Array) {
+    assert(width > 0 && width <= 2048 && height > 0 && height <= 2048)
+    assert(rgba.length == width * height * 4)
+  }
+  handle(): i32 {
+    if (this.id == 0) {
+      assert(this.rgba.length == this.width * this.height * 4)
+      this.id = resource(-1, this.rgba.dataStart, this.width, 0, this.height)
+      assert(this.id > 0)
+    }
+    return this.id
+  }
+  dispose(): void {
+    if (this.id) resource(this.id, 0, 0, 0, 0)
+    this.id = 0
+  }
+}
+
+export class RenderPass {
+  private data: Float32Array = new Float32Array(48 * 4)
+  private used: i32 = 0
+  constructor(public background: i32 = -1) {}
+
+  // Matrices are column-major. A light contains the world-space direction
+  // toward the light, ambient RGB and directional RGB (three floats each).
+  draw(geometry: IndexedGeometry, mvp: Float32Array, color: u32 = 0xffffff,
+       doubleSided: bool = false, normalMatrix: Float32Array | null = null,
+       light: Float32Array | null = null, texture: Texture | null = null,
+       opacity: f32 = 1, transparent: bool = false, showNormals: bool = false): void {
+    assert(mvp.length == 16)
+    if (normalMatrix) assert(normalMatrix.length == 9)
+    if (light) assert(light.length == 9)
+    if (this.used == this.data.length) {
+      assert(this.used < 1024 * 48)
+      const next = new Float32Array(this.used * 2)
+      next.set(this.data)
+      this.data = next
+    }
+    const a = this.data
+    const p = this.used
+    a.set(mvp, p)
+    for (let k = 0; k < 9; k++) {
+      const lane = k + k / 3
+      a[p + 16 + lane] = normalMatrix ? normalMatrix[k] : (k % 4 == 0 ? 1 : 0)
+      a[p + 28 + lane] = light ? light[k] : (k >= 3 && k < 6 ? 1 : 0)
+    }
+    a[p+19] = showNormals ? 1 : 0
+    a[p+31] = Mathf.min(1, Mathf.max(0, opacity))
+    a[p+35] = transparent || opacity < 1 ? 1 : 0
+    a[p+40] = f32(color >> 16 & 255) / 255
+    a[p+41] = f32(color >> 8 & 255) / 255
+    a[p+42] = f32(color & 255) / 255
+    a[p+44] = f32(geometry.handle())
+    a[p+45] = texture ? f32(texture.handle()) : 0
+    a[p+46] = doubleSided ? 1 : 0
+    this.used += 48
+  }
+
+  present(): void {
+    indexed(this.data.dataStart, this.used / 48, this.background)
+    this.used = 0
+  }
+}
+
+// Read the same input snapshot throughout a frame. Coordinates span -1 to 1
+// over the view, +Y up. A captured pointer may move outside the view.
+@external("hop", "input")
+declare function sample(channel: i32): i32
+export function pointerX(): f32 { return reinterpret<f32>(sample(0)) }
+export function pointerY(): f32 { return reinterpret<f32>(sample(1)) }
+export enum Key { Left = 1, Right = 2, Up = 4, Down = 8, Space = 16 }
+export function keyDown(key: Key): bool { return (sample(2) & i32(key)) != 0 }

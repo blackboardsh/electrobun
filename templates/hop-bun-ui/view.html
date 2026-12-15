@@ -1,0 +1,48 @@
+<main class:dark={dark}>
+  <div class="bar">
+    <h1>Task Tracker</h1>
+    <span>{remaining} left</span>
+    <button onclick={theme}>Theme</button>
+  </div>
+  <div class="bar">
+    <input id="draft" placeholder="What needs to be done?">
+    <button onclick={priority}>{level}</button>
+    <button class="primary" onclick={add}>Add</button>
+  </div>
+  <div class="bar">
+    <button class:active={all} onclick={showAll}>All</button>
+    <button class:active={active} onclick={showActive}>Active</button>
+    <button class:active={finished} onclick={showFinished}>Completed</button>
+    <button onclick={clear}>Clear completed</button>
+  </div>
+  <div class="item" class:hidden={hidden0}>
+    <button onclick={toggle0}>{action0}</button>
+    <span class="label" class:done={done0}>{title0}</span>
+    <button onclick={remove0}>Remove</button>
+  </div>
+  <div class="item" class:hidden={hidden1}>
+    <button onclick={toggle1}>{action1}</button>
+    <span class="label" class:done={done1}>{title1}</span>
+    <button onclick={remove1}>Remove</button>
+  </div>
+  <div class="item" class:hidden={hidden2}>
+    <button onclick={toggle2}>{action2}</button>
+    <span class="label" class:done={done2}>{title2}</span>
+    <button onclick={remove2}>Remove</button>
+  </div>
+  <div class="item" class:hidden={hidden3}>
+    <button onclick={toggle3}>{action3}</button>
+    <span class="label" class:done={done3}>{title3}</span>
+    <button onclick={remove3}>Remove</button>
+  </div>
+  <div class="item" class:hidden={hidden4}>
+    <button onclick={toggle4}>{action4}</button>
+    <span class="label" class:done={done4}>{title4}</span>
+    <button onclick={remove4}>Remove</button>
+  </div>
+  <div class="bar">
+    <button onclick={previous}>Previous</button>
+    <span>{page} / {pages}</span>
+    <button onclick={next}>Next</button>
+  </div>
+</main>

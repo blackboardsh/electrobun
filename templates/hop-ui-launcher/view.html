@@ -1,0 +1,17 @@
+<main>
+  <div class="bar">
+    <h1>Quick Launch</h1>
+    <button onclick={refresh}>Refresh apps</button>
+    <button onclick={dismiss}>Hide</button>
+  </div>
+  <div class="bar">
+    <input id="query" placeholder="App name or calculation" autofocus oninput={search}>
+    <button class="primary" onclick={search}>Search</button>
+  </div>
+  <p>{status}</p>
+  <button class="result" class:hidden={hidden0} onclick={open0}>{label0}</button>
+  <button class="result" class:hidden={hidden1} onclick={open1}>{label1}</button>
+  <button class="result" class:hidden={hidden2} onclick={open2}>{label2}</button>
+  <button class="result" class:hidden={hidden3} onclick={open3}>{label3}</button>
+  <button class="result" class:hidden={hidden4} onclick={open4}>{label4}</button>
+</main>

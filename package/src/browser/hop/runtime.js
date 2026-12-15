@@ -89,6 +89,21 @@ export function prepare(runtime, compiled, files, onFault) {
       onFault(error)
     }
   }
+  // Snapshot editable fields only on actions. The guest runs in a worker
+  // and cannot synchronously query the UI document.
+  const fieldIds = Array.from(files['view.html'].matchAll(/<(?:input|textarea)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
+  let buffer
+  function snapshot() {
+    if (!ui || !fieldIds.length) return
+    buffer ??= ui.alloc(8192)
+    if (!buffer) throw Error('Unable to read fields')
+    const fields = new Map()
+    for (const id of fieldIds) {
+      const n = ui.fieldValue(...copy(id), buffer, 8192)
+      fields.set(id, new Uint8Array(ui.memory.buffer, buffer, n).slice())
+    }
+    return fields
+  }
   function send(event, module, args) {
     if (dead || pending >= 16) return
     if (!pending++)
@@ -96,14 +111,14 @@ export function prepare(runtime, compiled, files, onFault) {
         () => fail(Error('App stopped after 2 seconds without a response')),
         2000,
       )
-    worker.postMessage({ event, module, args })
+    worker.postMessage({ event, module, args, fields: event === 'frame' ? undefined : snapshot() })
   }
   function bind(commands) {
     view = createSurface(runtime, root, (id) => send(handlers.get(id)))
     ui = view.ui
     copy = view.copy
     for (const match of files['view.html'].matchAll(
-      /\bonclick\s*=\s*\{\s*(\w+)\s*\}/g,
+      /\bon(?:click|input|change)\s*=\s*\{\s*(\w+)\s*\}/g,
     )) {
       const name = match[1],
         id = handlers.size + 1
@@ -130,6 +145,8 @@ export function prepare(runtime, compiled, files, onFault) {
   function update(commands) {
     for (const { kind, name, value } of commands) {
       if (kind === 'frame') layers.draw(value)
+      if (kind === 'setValue') ui.setField(...copy(name), ...copy(value))
+      if (['navigate', 'back', 'forward', 'reload'].includes(kind)) layers?.navigate(kind, name)
       if (kind === 'window') run.title = name
       if (kind === 'tray') run.tray = name
       if (kind === 'menu') {
@@ -146,9 +163,15 @@ export function prepare(runtime, compiled, files, onFault) {
         run.onMenuChange?.()
       }
       if (kind !== 'signal') continue
+      if (!signals.has(name) && signals.size >= 128) throw Error('Too many signals')
+      if (typeof value === 'string') {
+        const id = ui.textValue(...copy(name), ...copy(value))
+        if (!id) throw Error('Failed to update text')
+        signals.set(name, id)
+        continue
+      }
       if (!Number.isFinite(value)) throw Error('Non-finite signal value')
       if (!signals.has(name)) {
-        if (signals.size >= 128) throw Error('Too many signals')
         const id = ui.number(...copy(name), value)
         if (!id) throw Error('Failed to create signal')
         signals.set(name, id)
@@ -204,6 +227,16 @@ export function prepare(runtime, compiled, files, onFault) {
     root.onblur = () => input(7)
     root.onkeydown = (e) => {
       if (e.target !== root) return
+      if (e.key !== 'Tab' && !e.isComposing && !e.altKey) {
+        const primary = e.metaKey || e.ctrlKey
+        const printable = !primary && [...e.key].length === 1
+        if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','Enter'].includes(e.key) || (primary && e.key === 'a')) &&
+            ui.editKey(...copy(e.key), e.shiftKey, primary, printable)) {
+          e.preventDefault()
+          repaint()
+          return
+        }
+      }
       if (e.key === 'Tab') {
         e.preventDefault()
         input(4, +e.shiftKey)

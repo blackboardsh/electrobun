@@ -1,0 +1,11 @@
+body { margin: 0; background: transparent; font-family: Roboto, sans-serif; }
+main { background: #f6f6fa; border-radius: 16px; padding: 18px; min-height: 100vh; }
+.bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; }
+.drag, .swatch { flex: 1; -webkit-app-region: drag; height: 30px; }
+.swatch { height: 168px; border-radius: 12px; }
+.values { display: flex; flex-direction: column; width: 235px; gap: 8px; }
+button { border: 0; border-radius: 9px; padding: 9px 14px; background: #e9e4fb; color: #43307e; font-size: 14px; }
+.values button { background: white; text-align: left; }
+button:hover, .values button:hover { background: #dbd2ff; }
+button.primary, button:active { color: white; background: #6642c7; }
+.hint { font-size: 14px; color: #766d89; }

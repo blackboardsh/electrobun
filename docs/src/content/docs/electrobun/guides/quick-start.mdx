@@ -46,7 +46,10 @@ the project. Templates range from a minimal hello-world to full app skeletons
 with React, Solid, Vue, Svelte, or GPU-rendered UI — the picker is a nice way
 to browse what exists.
 
-Already know what you want? Skip the picker:
+In the Hop preview catalog, the first option is [Hello Hop](/electrobun/guides/hello-world-hop/).
+To select it directly, use `hutch electrobun init my-app --template=hop-hello-world`.
+
+For the original Hello World template, run
 
 ```bash
 hutch electrobun init my-app --template=hello-world
@@ -119,7 +122,9 @@ parent `hutch.config.ts` exact pin and syncs the app. Hand-written projects may
 omit the pin; those use an npm-launched command's paired default or the active
 direct-Hutch channel.
 
-A typical project looks like this:
+Hop projects keep the main process in `main.ts` and the GPU UI in `view.html` and `style.css`. The [Hop guide](/electrobun/guides/hello-world-hop/) walks through the counter and GPU scene.
+
+A typical Bun project has this layout.
 
 ```text
 my-app/

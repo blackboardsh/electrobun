@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Color Picker</title>
+<style>
+  body { margin: 32px; color: #1f2137; background: #f5f5fb; font: 15px system-ui; }
+  section, header { display: flex; gap: 14px; align-items: center; margin-bottom: 18px; }
+  input[type=color] { width: 54px; height: 44px; border: none; }
+  label, button { background: white; border: 1px solid #dadbe8; border-radius: 10px; cursor: pointer; font: inherit; padding: 10px 14px; }
+  label:hover, button:hover { background: #e9e7fd; }
+  section button { flex: 1; text-align: left; font-family: monospace; }
+  #swatch { height: 180px; border-radius: 16px; margin-bottom: 18px; }
+  #sample { max-width: 100%; max-height: 330px; cursor: crosshair; }
+  #loupe { image-rendering: pixelated; width: 165px; border-radius: 10px; }
+  #status { color: #5a5572; }
+</style>
+<header>
+  <input id="color" type="color" aria-label="Color">
+  <button id="eye" hidden>Eyedropper</button>
+  <label>Open image<input id="file" type="file" accept="image/*" hidden></label>
+  <span id="status" aria-live="polite"></span>
+</header>
+<div id="swatch"></div>
+<section><button id="hex"></button><button id="rgb"></button><button id="hsl"></button></section>
+<section>
+  <canvas id="sample" hidden></canvas>
+  <canvas id="loupe" width="11" height="11" hidden></canvas>
+</section>
+<script type="module">
+const $ = id => document.getElementById(id)
+function display(hex) {
+  $('swatch').style.background = $('color').value = hex
+  const raw = hex.slice(1).match(/../g).map(x => parseInt(x,16))
+  const [r,g,b] = raw.map(x => x/255)
+  const high = Math.max(r,g,b), low = Math.min(r,g,b), delta = high-low, l = (high+low)/2
+  const h = !delta ? 0 : high === r ? (g-b)/delta : high === g ? (b-r)/delta+2 : (r-g)/delta+4
+  const s = delta ? delta/(1-Math.abs(2*l-1)) : 0
+  $('hex').textContent = hex.toUpperCase()
+  $('rgb').textContent = 'rgb(' + raw.join(', ') + ')'
+  $('hsl').textContent = 'hsl(' + (Math.round(h*60)+360)%360 + ', ' + Math.round(s*100) + '%, ' + Math.round(l*100) + '%)'
+  localStorage.setItem('picker-color',hex)
+}
+display(localStorage.getItem('picker-color') || '#6653d4')
+$('color').oninput = e => display(e.target.value)
+if (window.EyeDropper) {
+  $('eye').hidden = false
+  $('eye').onclick = async () => {
+    try { display((await new EyeDropper().open()).sRGBHex) }
+    catch (err) { if (err.name !== 'AbortError') $('status').textContent = 'Eyedropper unavailable' }
+  }
+}
+for (const id of ['hex','rgb','hsl']) $(id).onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($(id).textContent)
+    $('status').textContent = 'Copied'
+  } catch {
+    getSelection().selectAllChildren($(id))
+    $('status').textContent = document.execCommand('copy') ? 'Copied' : 'Use the Copy shortcut'
+  }
+}
+const sample = $('sample'), ctx = sample.getContext('2d', {willReadFrequently:true})
+$('file').onchange = async e => {
+  const file = e.target.files[0]
+  if (!file) return
+  const img = new Image()
+  img.src = URL.createObjectURL(file)
+  try {
+    await img.decode()
+    if (img.naturalWidth * img.naturalHeight > 24e6) throw Error('Image too large')
+    sample.width = img.naturalWidth
+    sample.height = img.naturalHeight
+    ctx.drawImage(img,0,0)
+    $('swatch').hidden = sample.hidden = false
+    $('swatch').style.height = '60px'
+    $('status').textContent = 'Click a pixel to sample'
+  } catch { $('status').textContent = 'Choose a smaller image' }
+  finally { URL.revokeObjectURL(img.src) }
+}
+sample.onpointermove = sample.onclick = e => {
+  const r = sample.getBoundingClientRect()
+  const x = Math.floor((e.clientX-r.left)/r.width*sample.width)
+  const y = Math.floor((e.clientY-r.top)/r.height*sample.height)
+  const loupe = $('loupe')
+  loupe.hidden = false
+  loupe.getContext('2d').putImageData(ctx.getImageData(x-5,y-5,11,11),0,0)
+  if (e.type === 'click') {
+    const rgb = ctx.getImageData(x,y,1,1).data.slice(0,3)
+    display('#'+Array.from(rgb,n => n.toString(16).padStart(2,'0')).join(''))
+  }
+}
+</script>
+</html>

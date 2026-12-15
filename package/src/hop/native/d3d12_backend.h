@@ -2,13 +2,13 @@
 #include <dxgi1_4.h>
 #include <d3d12.h>
 #include <d3dcompiler.h>
-#define HR(call)                                                                                         \
-    do {                                                                                                 \
-        HRESULT result = (call);                                                                         \
-        if (FAILED(result)) {                                                                            \
-            fprintf(stderr, "Thunder D3D12 line %d: %08lx\n", __LINE__, (unsigned long)result);          \
-            return false;                                                                                \
-        }                                                                                                \
+#define HR(call)                                                                                        \
+    do {                                                                                                \
+        HRESULT result = (call);                                                                        \
+        if (FAILED(result)) {                                                                           \
+            fprintf(stderr, "Thunder D3D12 line %d: %08lx\n", __LINE__, (unsigned long)result);         \
+            return false;                                                                               \
+        }                                                                                               \
     } while (0)
 template <class T> static void drop(T *&p) {
     if (p)
@@ -25,7 +25,8 @@ struct Surface {
     HANDLE event;
     UINT64 serial;
     ID3D12RootSignature *rootSignature;
-    ID3D12PipelineState *pipeline;
+    ID3D12PipelineState *pipeline, *indexedPipeline, *transparentPipeline;
+    ID3D12Resource *resources[maxResources + 1];
     ID3D12DescriptorHeap *rtv, *dsv;
     ID3D12Resource *depth, *upload;
     size_t capacity;
@@ -37,12 +38,16 @@ struct Surface {
         // Software presentation must also work on systems missing DirectX DLLs.
         static auto dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         static auto d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        static auto compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static auto compiler =
+            LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dxgi || !d3d || !compiler)
             return false;
-        static auto createFactory = (decltype(&CreateDXGIFactory1))GetProcAddress(dxgi, "CreateDXGIFactory1");
-        static auto createDevice = (decltype(&D3D12CreateDevice))GetProcAddress(d3d, "D3D12CreateDevice");
-        static auto serialize = (decltype(&D3D12SerializeRootSignature))GetProcAddress(d3d, "D3D12SerializeRootSignature");
+        static auto createFactory =
+            (decltype(&CreateDXGIFactory1))GetProcAddress(dxgi, "CreateDXGIFactory1");
+        static auto createDevice =
+            (decltype(&D3D12CreateDevice))GetProcAddress(d3d, "D3D12CreateDevice");
+        static auto serialize =
+            (decltype(&D3D12SerializeRootSignature))GetProcAddress(d3d, "D3D12SerializeRootSignature");
         static auto compile = (decltype(&D3DCompile))GetProcAddress(compiler, "D3DCompile");
         if (!createFactory || !createDevice || !serialize || !compile)
             return false;
@@ -87,6 +92,14 @@ struct Surface {
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
         HR(dev->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&dsv)));
         D3D12_ROOT_SIGNATURE_DESC signature = {};
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[0].Descriptor.ShaderRegister = 1;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        signature.NumParameters = 2;
+        signature.pParameters = params;
         signature.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         ID3DBlob *blob = nullptr, *vs = nullptr, *ps = nullptr;
         HR(serialize(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr));
@@ -98,10 +111,10 @@ struct Surface {
             V vertex(float4 p:POSITION,float3 c:COLOR) { V v; v.p=p; v.c=c; return v; }
             float4 pixel(V v):SV_TARGET { return float4(v.c,1); }
         )";
-        HR(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vertex", "vs_5_0", 0, 0,
-                      &vs, nullptr));
+        HR(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "vertex", "vs_5_0", 0, 0, &vs,
+                   nullptr));
         HR(compile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, "pixel", "ps_5_0", 0, 0, &ps,
-                      nullptr));
+                   nullptr));
         const D3D12_INPUT_ELEMENT_DESC layout[] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0,
                                                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
                                                    {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 16,
@@ -131,8 +144,117 @@ struct Surface {
         HR(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&pipeline)));
         drop(vs);
         drop(ps);
+        const char indexedShader[] = R"(
+            struct Draw {
+                column_major float4x4 mvp;
+                float4 n0, n1, n2, dir, ambient, light, tint, flags;
+            };
+            StructuredBuffer<Draw> draws : register(t1);
+            ByteAddressBuffer pixels : register(t0);
+            struct Out {
+                float4 p:SV_POSITION;
+                float3 rgb:COLOR;
+                float2 uv:TEXCOORD0;
+                nointerpolation float4 params:TEXCOORD1;
+            };
+            Out vertex(float3 p:POSITION, float3 rgb:COLOR, float3 normal:NORMAL, float2 uv:TEXCOORD0, uint iid:SV_InstanceID) {
+                Draw d = draws[iid];
+                float3 n = d.n0.xyz*normal.x + d.n1.xyz*normal.y + d.n2.xyz*normal.z;
+                n *= rsqrt(max(1e-12,dot(n,n)));
+                float diffuse = max(0.,dot(n,d.dir.xyz));
+                Out v;
+                v.p = mul(d.mvp,float4(p,1));
+                v.rgb = d.n0.w != 0 ? n*.5+.5 : rgb*d.tint.xyz*(d.ambient.xyz + diffuse*d.light.xyz);
+                v.uv = uv;
+                v.params = float4(d.light.w, d.tint.w, d.flags.w, d.ambient.w != 0 ? d.dir.w : -1.);
+                return v;
+            }
+            float4 pixel(Out v, bool front:SV_IsFrontFace):SV_TARGET {
+                if (!front && v.params.z == 0.) discard;
+                uint2 size = (uint2)v.params.xy;
+                uint2 xy = min((uint2)(saturate(v.uv)*v.params.xy), size-1);
+                uint rgba = pixels.Load((xy.y*size.x+xy.x)*4);
+                float alpha = v.params.w < 0 ? 1 : v.params.w*(rgba>>24)/255.;
+                return float4(v.rgb*float3(rgba&255,(rgba>>8)&255,(rgba>>16)&255)*alpha/255.,alpha);
+            }
+        )";
+        HR(compile(indexedShader, sizeof(indexedShader) - 1, nullptr, nullptr, nullptr, "vertex",
+                   "vs_5_0", 0, 0, &vs, nullptr));
+        HR(compile(indexedShader, sizeof(indexedShader) - 1, nullptr, nullptr, nullptr, "pixel",
+                   "ps_5_0", 0, 0, &ps, nullptr));
+        const D3D12_INPUT_ELEMENT_DESC attrs[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
+             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+             0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+             0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 36, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+             0},
+        };
+        p.InputLayout = {attrs, 4};
+        p.RasterizerState.FrontCounterClockwise = TRUE;
+        p.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        p.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        HR(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&indexedPipeline)));
+        p.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        blend.BlendEnable = TRUE;
+        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        HR(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&transparentPipeline)));
+        drop(vs);
+        drop(ps);
         return true;
     }
+
+    void releaseResource(unsigned slot) { drop(resources[slot]); }
+
+    bool prepare(unsigned slot) {
+        if (resources[slot])
+            return true;
+        const Resource &r = retained.slots[slot];
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = slot ? r.size() : 4;
+        d.Height = d.DepthOrArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        HR(dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
+                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                        IID_PPV_ARGS(&resources[slot])));
+        D3D12_RANGE reads = {};
+        void *dst = nullptr;
+        HR(resources[slot]->Map(0, &reads, &dst));
+        if (slot)
+            memcpy(dst, r.data, r.size());
+        else
+            memset(dst, 255, 4);
+        resources[slot]->Unmap(0, nullptr);
+        return true;
+    }
+
+    void drawIndexed() {
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        for (unsigned i = 0; i < retained.count;) {
+            const DrawRecord &record = retained.draws[i];
+            const Resource &geo = retained.slots[record.geometry()];
+            auto base = resources[record.geometry()]->GetGPUVirtualAddress();
+            D3D12_VERTEX_BUFFER_VIEW verts = {base, geo.bytes, 44};
+            D3D12_INDEX_BUFFER_VIEW indices = {base + geo.bytes, geo.indexCount * 4,
+                                               DXGI_FORMAT_R32_UINT};
+            cmd->SetPipelineState(record.transparent() ? transparentPipeline : indexedPipeline);
+            cmd->SetGraphicsRootShaderResourceView(0,
+                                                   upload->GetGPUVirtualAddress() + i * sizeof(record));
+            cmd->SetGraphicsRootShaderResourceView(1,
+                                                   resources[record.texture()]->GetGPUVirtualAddress());
+            cmd->IASetVertexBuffers(0, 1, &verts);
+            cmd->IASetIndexBuffer(&indices);
+            unsigned instances = retained.instances(i);
+            cmd->DrawIndexedInstanced(geo.indexCount, instances, 0, 0, 0);
+            i += instances;
+        }
+    }
+
     bool sync() {
         HR(queue->Signal(fence, ++serial));
         HR(fence->SetEventOnCompletion(serial, event));
@@ -168,8 +290,19 @@ struct Surface {
             return false;
         if ((width != w || height != h) && !resize(w, h))
             return false;
+        const bool indexed = geometry && retained.active;
+        if (indexed) {
+            for (unsigned i = 0; i < retained.count; ++i) {
+                const DrawRecord &d = retained.draws[i];
+                if (!prepare(d.geometry()) || !prepare(d.texture()))
+                    return false;
+            }
+            data = retained.draws;
+        }
         UINT pitch = (w * 4 + 255) & ~255u;
-        size_t size = geometry ? n * 28 : size_t(h) * pitch;
+        size_t size = indexed    ? retained.count * sizeof(DrawRecord)
+                      : geometry ? n * 28
+                                 : size_t(h) * pitch;
         if (size > capacity) {
             drop(upload);
             D3D12_HEAP_PROPERTIES heap = {};
@@ -196,7 +329,7 @@ struct Surface {
             upload->Unmap(0, nullptr);
         }
         HR(allocator->Reset());
-        HR(cmd->Reset(allocator, pipeline));
+        HR(cmd->Reset(allocator, indexed ? indexedPipeline : pipeline));
         ID3D12Resource *back = nullptr;
         HR(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)));
         D3D12_RESOURCE_BARRIER barrier = {};
@@ -211,14 +344,16 @@ struct Surface {
             dev->CreateRenderTargetView(back, nullptr, color);
             cmd->OMSetRenderTargets(1, &color, FALSE, &z);
             const float clear[] = {0, 0, 0, 1};
-            cmd->ClearRenderTargetView(color, clear, 0, nullptr);
+            cmd->ClearRenderTargetView(color, indexed ? retained.clear : clear, 0, nullptr);
             cmd->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
             D3D12_VIEWPORT viewport = {0, 0, float(w), float(h), 0, 1};
             D3D12_RECT scissor = {0, 0, LONG(w), LONG(h)};
             cmd->RSSetViewports(1, &viewport);
             cmd->RSSetScissorRects(1, &scissor);
             cmd->SetGraphicsRootSignature(rootSignature);
-            if (n) {
+            if (indexed)
+                drawIndexed();
+            else if (n) {
                 D3D12_VERTEX_BUFFER_VIEW v = {upload->GetGPUVirtualAddress(), n * 28, 28};
                 cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 cmd->IASetVertexBuffers(0, 1, &v);
@@ -252,6 +387,10 @@ struct Surface {
         drop(depth);
         drop(dsv);
         drop(rtv);
+        for (auto &resource : resources)
+            drop(resource);
+        drop(transparentPipeline);
+        drop(indexedPipeline);
         drop(pipeline);
         drop(rootSignature);
         drop(cmd);

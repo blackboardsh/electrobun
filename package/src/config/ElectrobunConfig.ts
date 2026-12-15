@@ -203,20 +203,22 @@ export interface ElectrobunConfig {
 		 * Main process implementation to build and package.
 		 * - "bun": bundle and run the Bun main process entrypoint
 		 * - "cottontail": bundle and run the experimental Cottontail main process entrypoint
-		 * - "hop": package a compiled Wasm entrypoint with the Hop runtime
+		 * - "hop": compile AssemblyScript or package a Wasm entrypoint with the Hop runtime
 		 * - "zig": run the project-owned root `build.zig` and package its
 		 *   `main` artifact
 		 * - "rust": build and run a Cargo binary target
 		 * - "go": compile and run the Go main process entrypoint
 		 * - "odin": compile and run the Odin main process entrypoint
-		 * @default "bun"
+		 * Defaults to Hop with a hop section, otherwise Bun for legacy projects.
 		 */
 		mainProcess?: "hop" | "bun" | "cottontail" | "zig" | "rust" | "go" | "odin";
 
-		/** Precompiled Wasm alongside view.html, style.css and icon.png. */
+		/** Hop source or precompiled Wasm alongside view.html, style.css and an icon. */
 		hop?: {
-			/** @default "src/hop/main.wasm" */
+			/** @default "src/hop/main.ts" */
 			entrypoint?: string;
+			/** GPU UI template path relative to the project. Defaults to view.html beside the entrypoint. */
+			view?: string;
 		};
 
 		/**
@@ -481,6 +483,11 @@ export interface ElectrobunConfig {
 			 */
 			bundleWGPU?: boolean;
 
+			/** Include Thunder app surfaces in the Hop runner. GPU UI remains available.
+			 * @default true
+			 */
+			bundleThunder?: boolean;
+
 
 			/**
 			 * Default renderer for webviews when not explicitly specified
@@ -560,6 +567,11 @@ export interface ElectrobunConfig {
 			 */
 			bundleWGPU?: boolean;
 
+			/** Include Thunder app surfaces in the Hop runner. GPU UI remains available.
+			 * @default true
+			 */
+			bundleThunder?: boolean;
+
 
 			/**
 			 * Default renderer for webviews when not explicitly specified
@@ -626,6 +638,11 @@ export interface ElectrobunConfig {
 			 * @default false
 			 */
 			bundleWGPU?: boolean;
+
+			/** Include Thunder app surfaces in the Hop runner. GPU UI remains available.
+			 * @default true
+			 */
+			bundleThunder?: boolean;
 
 
 			/**

@@ -1,0 +1,14 @@
+<main>
+  <div class="intro">
+    <button onclick={palette}>Palette {count}</button>
+    <button onclick={zoom}>Zoom in</button>
+    <button onclick={reset}>Reset</button>
+  </div>
+  <div class="panes">
+    <div class="stage">
+      <gpuview id="scene"></gpuview>
+      <div class="hint">Drag to pan</div>
+    </div>
+    <webview src="https://en.wikipedia.org/wiki/Mandelbrot_set"></webview>
+  </div>
+</main>

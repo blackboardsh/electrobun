@@ -38,6 +38,14 @@ export fn handler(p: [*]const u8, len: usize, id: u32) bool {
     rt.defineHandler(scope, p[0..len], .{ .func = emit, .ctx = @ptrFromInt(id) }) catch return false;
     return true;
 }
+// Consume the temporary UTF-8 copy. Reactive values own their strings.
+export fn textValue(p: [*]u8, len: usize, v: [*]u8, n: usize) u32 {
+    defer a.free(p[0..@max(1, len)]);
+    defer a.free(v[0..@max(1, n)]);
+    const id = rt.defineValue(scope, p[0..len], .{ .string = v[0..n] }) catch return 0;
+    rt.flush();
+    return id;
+}
 export fn number(p: [*]const u8, len: usize, v: f64) u32 {
     return rt.defineValue(scope, p[0..len], .{ .number = v }) catch 0;
 }
@@ -127,4 +135,34 @@ export fn viewSource(id: u32, out: [*]u8, capacity: usize) usize {
     if (src.len > capacity) return 0;
     @memcpy(out[0..src.len], src);
     return src.len;
+}
+
+export fn fieldValue(p: [*]u8, len: usize, out: [*]u8, capacity: usize) usize {
+    defer a.free(p[0..@max(1, len)]);
+    const id = ui.doc.elementById(p[0..len]);
+    if (id == 0) return 0;
+    const bytes = ui.ix.value(id);
+    if (bytes.len > capacity) return 0;
+    @memcpy(out[0..bytes.len], bytes);
+    return bytes.len;
+}
+export fn setField(p: [*]u8, len: usize, v: [*]u8, n: usize) void {
+    defer a.free(p[0..@max(1, len)]);
+    defer a.free(v[0..@max(1, n)]);
+    const id = ui.doc.elementById(p[0..len]);
+    if (id != 0) ui.ix.setValue(id, v[0..n]) catch return;
+}
+export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: bool) bool {
+    defer a.free(p[0..@max(1, len)]);
+    const id = ui.doc.focused;
+    if (id == 0) return false;
+    const tag = ui.doc.tagName(id);
+    if (!std.mem.eql(u8, tag, "input") and !std.mem.eql(u8, tag, "textarea")) return false;
+    if (printable) {
+        ui.ix.textInput(p[0..len]);
+    } else {
+        ui.ix.keyDown(p[0..len], .{ .shift = shift, .ctrl = primary });
+        ui.ix.keyUp(p[0..len], .{ .shift = shift, .ctrl = primary });
+    }
+    return true;
 }

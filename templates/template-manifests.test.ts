@@ -227,7 +227,22 @@ describe("Electrobun template package boundaries", () => {
 		}
 
 		expect(invalidManifests).toEqual([]);
-		expect(packageFreeTemplates).toEqual([...expectedPackageFreeTemplates].sort());
+		const hopWithPackages = new Set([
+			"hop-angular", "hop-react-tailwind-vite", "hop-solid", "hop-sqlite-crud",
+			"hop-svelte", "hop-tailwind-vanilla", "hop-vanilla-vite", "hop-vue",
+		]);
+		const hopNames = templateNames.filter(name => !name.startsWith("hop-")).map(name => "hop-" + name);
+		expect(templateNames.filter(name => name.startsWith("hop-"))).toEqual(hopNames.sort());
+		for (const name of hopNames) {
+			const config = readFileSync(join(templatesRoot, name, "electrobun.config.ts"), "utf8");
+			expect(config).toContain('mainProcess: "hop"');
+			for (const file of ["main.ts", "view.html", "style.css", "icon.png", "icon.ico"])
+				expect(existsSync(join(templatesRoot, name, file))).toBe(true);
+		}
+		expect(packageFreeTemplates).toEqual([
+			...expectedPackageFreeTemplates,
+			...hopNames.filter(name => !hopWithPackages.has(name)),
+		].sort());
 	});
 
 	test("Bun is a first-class package-manager and lockfile selection", () => {
@@ -612,6 +627,13 @@ describe("Electrobun template package boundaries", () => {
      const configPath = join(templatesRoot, entry.name, "electrobun.config.ts");
      if (!existsSync(configPath)) continue;
      const { default: config } = await import(configPath);
+     if (entry.name.startsWith("hop-")) {
+       expect(config.build.mainProcess).toBe("hop");
+       expect(config.build.hop.entrypoint).toBe("main.ts");
+       expect(config.build.bun).toBeUndefined();
+       expect(config.build.cottontail).toBeUndefined();
+       continue;
+     }
      if (["zig", "rust", "go", "odin"].includes(config.build.mainProcess)) continue;
      const runtime = entry.name.startsWith("ui-") ? "cottontail" : "bun";
      expect(config.build.mainProcess).toBe(runtime);

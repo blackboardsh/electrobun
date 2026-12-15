@@ -28,6 +28,11 @@ const { ui, copy } = surface(
   (id) => (clicked = id),
   () => uploads++,
 )
+const setText = await app('import { text } from "electrobun"; export function start(): void { text("message", "Hello 🐇") }')
+assert.deepEqual(setText('start'), [{kind:'signal', name:'message', value:'Hello 🐇'}])
+const message = ui.textValue(...copy('message'), ...copy('Hello 🐇'))
+assert.ok(message)
+assert.equal(message, ui.textValue(...copy('message'), ...copy('')))
 const signal = ui.number(...copy('count'), 0)
 const theme = ui.number(...copy('dark'), 0)
 assert.equal(commands[2].value.checked, false)
@@ -224,3 +229,32 @@ for (const expr of ['0,1','1,3','0,49155','-4,3']) {
   assert.throws(() => bad('frame', []))
 }
 console.log('Nested sources and rejected Thunder submissions passed')
+
+{
+  const { ui, copy } = surface(
+    await WebAssembly.compile(read(assets + 'ui.wasm')), read(assets + 'Roboto-Subset.ttf'),
+    () => {}, () => {},
+  )
+  assert.ok(ui.mount(...copy('<input id="field" placeholder="Type">'), ...copy('input{width:260px;height:80px}')))
+  assert.ok(ui.frame(320, 160, 1))
+  ui.input(1, 30, 30)
+  ui.input(2, 30, 30)
+  assert.ok(ui.editKey(...copy('rabbit🐇'), 0, 0, 1))
+  const ptr = ui.alloc(8192)
+  const length = ui.fieldValue(...copy('field'), ptr, 8192)
+  const bytes = new Uint8Array(ui.memory.buffer, ptr, length).slice()
+  assert.equal(new TextDecoder().decode(bytes), 'rabbit🐇')
+  const handler = await app(`
+    import { text, value, setValue } from 'electrobun'
+    export function start(): void {
+      text('result', value('field'))
+      setValue('field', '')
+    }
+  `)
+  assert.deepEqual(handler('start', undefined, new Map([['field', bytes]])), [
+    {kind:'signal', name:'result', value:'rabbit🐇'}, {kind:'setValue', name:'field', value:''},
+  ])
+  ui.setField(...copy('field'), ...copy(''))
+  assert.equal(ui.fieldValue(...copy('field'), ptr, 8192), 0)
+  console.log('UTF-8 input, guest field reads and programmatic reset passed')
+}

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import {
 	parseHutchPragma,
+	compareTemplates,
 	assertRepositoryTemplateConfig,
 	pinPublishedTemplateConfig,
 	publishTemplates,
@@ -229,9 +230,16 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 
 	assert.equal(catalog.revision, checkedOutHead);
 	assert.notEqual(catalog.revision, spoofedRevision);
-	assert.equal(catalog.templates.length, 34);
+	const hop = catalog.templates.filter(t => t.mainProcess === "hop");
+	assert.equal(catalog.templates[0].id, "hop-hello-world");
+	assert.equal(catalog.templates[0].name, "Hello Hop");
+	assert.match(catalog.templates[0].description, /counter/);
+	assert.ok(hop.every(t => t.name.includes("Hop")));
+	assert.deepEqual(hop.map(t => t.id).sort(),
+		catalog.templates.filter(t => t.mainProcess !== "hop").map(t => "hop-" + t.id).sort());
+	assert.equal(catalog.templates.length, 68);
 	const javascriptTemplates = catalog.templates.filter(
-		({ mainProcess }) => !["zig", "rust", "go", "odin"].includes(mainProcess),
+		({ mainProcess }) => !["hop", "zig", "rust", "go", "odin"].includes(mainProcess),
 	);
 	assert.equal(javascriptTemplates.length, 25);
 	for (const { id, mainProcess } of javascriptTemplates) {
@@ -306,4 +314,11 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 			/(?:^|[{,]\s*)(?:electrobun|["']electrobun["'])\s*:/s,
 		);
 	}
+});
+
+test("new apps start with Hello Hop and retain every legacy template", () => {
+	assert.deepEqual(
+		["angular", "hello-world", "hop-angular", "hop-hello-world"].sort(compareTemplates),
+		["hop-hello-world", "hop-angular", "angular", "hello-world"],
+	);
 });

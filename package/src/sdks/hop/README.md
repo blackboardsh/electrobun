@@ -8,15 +8,86 @@ No scene names are registered in the host.
 
 ## Thumper
 
-`import * as THREE from "electrobun/thumper"` gives an AssemblyScript app
-a small Three.js-inspired API. A Scene contains meshes. Each Mesh combines
-indexed positions with a flat material and has scale, XYZ Euler rotation
-in radians and translation. Each face color covers two consecutive triangles.
-Set material.doubleSided to draw both sides. Thumper culls back faces by
-default. Scene.background accepts an RGB integer, with -1 for no backdrop.
-The camera looks down negative Z. The renderer transforms indexed positions
-in Wasm and emits a single batch in clip space. The shipped module includes
-only the library code reachable from the app. No npm packages are resolved.
+Import `electrobun/thumper` to build a scene in AssemblyScript. The starter
+uses `Renderer` for solid triangles. Use `ThunderRenderer` for retained meshes,
+textures, instancing, transparency and lighting. Both render the scene into
+the app's GPU view. See [the Thumper guide](THUMPER.md) for an interactive
+torus knot, camera controls, picking, keyframes and GLB loading.
+
+## Thunder v2
+
+Use `IndexedGeometry` for meshes that survive across frames. This example
+uploads one triangle on the first frame and draws it twice, with a different
+tint and position per instance. Add `<gpuview id="scene"></gpuview>` and
+export `frame` from your app.
+
+```ts
+import { IndexedGeometry, RenderPass, pointerX, pointerY } from "electrobun/thunder"
+
+const pass = new RenderPass(0x14192b)
+const vertices = new Float32Array(33)
+const elements = new Uint32Array(3)
+const mvp = new Float32Array(16)
+const mesh = new IndexedGeometry(vertices, elements)
+
+export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
+  if (!mvp[15]) {
+    const data: f32[] = [
+      // x, y, z,       RGB,       normal,       UV
+      -.26,-.3,.5,      1,1,1,     0,0,1,        0,1,
+       .26,-.3,.5,      1,1,1,     0,0,1,        1,1,
+       0,   .3,.5,      1,1,1,     0,0,1,       .5,0,
+    ]
+    for (let i = 0; i < data.length; i++) vertices[i] = data[i]
+    elements[1] = 1
+    elements[2] = 2
+    mvp[5] = mvp[10] = mvp[15] = 1
+  }
+  mvp[0] = 1 / Mathf.max(1, aspect)
+  mvp[12] = -.4 + .2 * pointerX()
+  mvp[13] = .3 * pointerY()
+  pass.draw(mesh, mvp, 0x8971ff)
+  mvp[12] += .8
+  pass.draw(mesh, mvp, 0x52ebcd)
+  pass.present()
+}
+```
+
+- The matrix is column-major and transforms model space to clip space.
+  Depth ranges from zero to `w`. Front faces wind counterclockwise.
+  Pass `true` for the fourth argument to draw both sides.
+- `draw` snapshots its parameters. For directional lighting pass a column-major
+  3×3 normal matrix and a nine-float light array containing the normalized
+  direction toward the light, ambient RGB and directional RGB. These vectors
+  use the same coordinate space. Omit the light for unlit color, or pass
+  `true` for the final `showNormals` argument to visualize normals.
+- `Texture(width, height, rgba)` takes an RGBA8 `Uint8Array`. UVs start at
+  the top left. Sampling clamps to the edge and uses the nearest texel.
+  The next two parameters after the texture are opacity (default 1) and
+  transparency (default false). Set transparency to use texture alpha.
+  Either transparency or opacity below 1 selects source-over blending with
+  depth tests and no depth writes. Submit opaque objects first and transparent
+  objects back to front.
+- Each adjacent sequence of draws with matching mesh, texture, culling and
+  blend state shares one hardware draw. Each object transfers 192 bytes per
+  frame. The vertex, index and texture data are copied on first use. Call
+  `dispose()` on the geometry and textures after their last `present()`.
+  Drawing a disposed resource again uploads the current array contents.
+  Avoid modifying or disposing a resource between `draw` and `present`.
+- In `frame`, `pointerX()` and `pointerY()` return the last observed position,
+  initially (0, 0). The view spans −1 to 1 with positive Y up. Captured drags
+  can extend outside the view. Click the surface to focus it, then use
+  `keyDown(Key.Left)`, `Key.Right`, `Key.Up`, `Key.Down` or `Key.Space`.
+- The v2 CPU fallback uses a software depth buffer, perspective-correct
+  interpolation and the same texture, lighting and alpha inputs. It skips
+  triangles crossing the eye plane. For native testing set `HOP_FORCE_CPU=1`.
+
+One surface accepts one `present()` per frame, using either v1 or v2.
+V2 permits 1,024 resident resources totaling 32 MiB, 65,536 vertices and
+393,216 indices per mesh, 2,048 × 2,048 texels per texture, and 1,024 draws
+totaling 1,048,576 indices per frame. The guest's Wasm memory limit can
+constrain the actual asset size further. Both pipelines use fixed shaders.
+Custom shaders, compute, render targets and multisampling remain future work.
 
 ## Thunder v1
 
@@ -49,7 +120,6 @@ Metal command buffers retain submitted resources. WebGPU reuses a growing
 vertex buffer and a size-dependent depth texture until the surface closes.
 
 This version has a fixed opaque pipeline. Canvas 2D approximates occlusion
-using triangle order and uses the first vertex color. Persistent mesh
-handles, programmable shaders, textures and multiple app surfaces remain
-future work. The Linux Vulkan and Windows D3D12 backends are experimental.
+using triangle order and uses the first vertex color. Use v2 for retained
+geometry, textures, lighting, transparency and a depth-tested CPU fallback.
 See [Thunder VM checks](../../hop/native/VM.md).

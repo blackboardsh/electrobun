@@ -37,7 +37,11 @@ def main():
     parser.add_argument("--out", type=Path, default=HERE / "build/targets")
     parser.add_argument("--devkit", type=Path, help="Target directory containing libNativeWrapper and its dependencies")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--stage-devkit", type=Path,
+                        help="Stage host compiler and both target runners without creating a fixture")
     args = parser.parse_args()
+    if args.stage_devkit and (args.smoke or args.devkit):
+        parser.error("--stage-devkit cannot be combined with a fixture devkit or smoke test")
     if args.smoke and (not args.devkit or (args.os, args.arch) != (SYSTEM, ARCH)):
         parser.error("--smoke requires a native target and --devkit")
     if args.os == "macos" and SYSTEM != "macos":
@@ -72,8 +76,22 @@ def main():
             "-fno-rtti", "-fno-threadsafe-statics", "-nostdinc++", *includes, "-I", dest,
             "-c", "platform.cpp", "-o", dest / "thunder.o")
     flags = ["-Dtarget=" + target, "-Doptimize=ReleaseSmall"]
-    run(ZIG, "build", *flags, "-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
+    # On Metal, optimizing the interpreter for speed keeps both 3D starters
+    # near 60 fps. Keep the smaller build for UI-only apps.
+    scene_flags = [flags[0], "-Doptimize=ReleaseFast"] if args.os == "macos" else flags
+    run(ZIG, "build", *scene_flags, "-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
         "-Dui=" + str(SRC / "ui-core/src/root.zig"), cwd=dest)
+    if args.stage_devkit:
+        stage = args.stage_devkit.resolve()
+        stage.mkdir(parents=True, exist_ok=True)
+        run(ZIG, "build", *flags, "-Dbundle-thunder=false",
+            "-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
+            "-Dui=" + str(SRC / "ui-core/src/root.zig"), cwd=dest)
+        for name in ["hop", "hop-ui"]:
+            exe = name + (".exe" if win else "")
+            shutil.copy2(dest / "zig-out/bin" / exe, stage / exe)
+        run("node", SRC / "browser/hop/build-compiler.mjs", stage / "hop-compiler.mjs")
+        return
     run(ZIG, "build", *flags, "-p", dest / "core", cwd=SRC / "core")
     folder = dest / "fixture"
     binary = folder / "bin"

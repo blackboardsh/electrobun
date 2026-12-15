@@ -36,8 +36,11 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    const thunder = b.option(bool, "bundle-thunder", "Include app-controlled Thunder scenes") orelse true;
+    const options = b.addOptions();
+    options.addOption(bool, "thunder", thunder);
     const exe = b.addExecutable(.{
-        .name = "hop",
+        .name = if (thunder) "hop" else "hop-ui",
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = target,
@@ -50,6 +53,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    exe.root_module.addOptions("hop_options", options);
     exe.root_module.addObjectFile(b.path("thunder.o"));
     if (target.result.os.tag == .windows) {
         for ([_][]const u8{ "user32", "gdi32" }) |lib|

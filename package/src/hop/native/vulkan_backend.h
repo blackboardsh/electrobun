@@ -7,28 +7,31 @@ typedef unsigned long Window, VisualID;
 #include "shader.inc"
 
 // Resolve the system loader at runtime so cross builds need headers only.
-#define FUNCTIONS(F)                                                                                     \
-    F(CreateInstance)                                                                                    \
-    F(DestroyInstance) F(CreateXlibSurfaceKHR) F(DestroySurfaceKHR) F(EnumeratePhysicalDevices) F(       \
-        GetPhysicalDeviceQueueFamilyProperties) F(GetPhysicalDeviceMemoryProperties)                     \
-        F(GetPhysicalDeviceSurfaceSupportKHR) F(GetPhysicalDeviceSurfaceCapabilitiesKHR) F(              \
-            GetPhysicalDeviceSurfaceFormatsKHR) F(CreateDevice) F(DestroyDevice) F(GetDeviceQueue)       \
-            F(DeviceWaitIdle) F(QueueSubmit) F(CreateCommandPool) F(DestroyCommandPool) F(               \
-                AllocateCommandBuffers) F(ResetCommandPool) F(BeginCommandBuffer) F(EndCommandBuffer)    \
-                F(CreateSemaphore) F(DestroySemaphore) F(CreateSwapchainKHR) F(DestroySwapchainKHR) F(   \
-                    GetSwapchainImagesKHR) F(AcquireNextImageKHR) F(QueuePresentKHR) F(CreateImageView)  \
-                    F(DestroyImageView) F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements)     \
-                        F(BindImageMemory) F(CreateBuffer) F(DestroyBuffer)                              \
-                            F(GetBufferMemoryRequirements) F(BindBufferMemory) F(AllocateMemory)         \
-                                F(FreeMemory) F(MapMemory) F(UnmapMemory) F(CreateRenderPass)            \
-                                    F(DestroyRenderPass) F(CreateFramebuffer) F(DestroyFramebuffer)      \
-                                        F(CreateShaderModule) F(DestroyShaderModule)                     \
-                                            F(CreatePipelineLayout) F(DestroyPipelineLayout)             \
-                                                F(CreateGraphicsPipelines) F(DestroyPipeline)            \
-                                                    F(CmdPipelineBarrier) F(CmdCopyBufferToImage)        \
-                                                        F(CmdBeginRenderPass) F(CmdEndRenderPass)        \
-                                                            F(CmdBindPipeline) F(CmdBindVertexBuffers)   \
-                                                                F(CmdDraw)
+#define FUNCTIONS(F)                                                                                    \
+    F(CreateInstance)                                                                                   \
+    F(DestroyInstance)                                                                                  \
+    F(CreateXlibSurfaceKHR) F(DestroySurfaceKHR) F(EnumeratePhysicalDevices) F(                         \
+        GetPhysicalDeviceQueueFamilyProperties) F(GetPhysicalDeviceMemoryProperties)                    \
+        F(GetPhysicalDeviceSurfaceSupportKHR) F(GetPhysicalDeviceSurfaceCapabilitiesKHR) F(             \
+            GetPhysicalDeviceSurfaceFormatsKHR) F(CreateDevice) F(DestroyDevice) F(GetDeviceQueue)      \
+            F(DeviceWaitIdle) F(QueueSubmit) F(CreateCommandPool) F(DestroyCommandPool) F(              \
+                AllocateCommandBuffers) F(ResetCommandPool) F(BeginCommandBuffer) F(EndCommandBuffer)   \
+                F(CreateSemaphore) F(DestroySemaphore) F(CreateSwapchainKHR) F(DestroySwapchainKHR) F(  \
+                    GetSwapchainImagesKHR) F(AcquireNextImageKHR) F(QueuePresentKHR) F(CreateImageView) \
+                    F(DestroyImageView) F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements) F( \
+                        BindImageMemory) F(CreateBuffer) F(DestroyBuffer)                               \
+                        F(GetBufferMemoryRequirements) F(BindBufferMemory) F(AllocateMemory) F(         \
+                            FreeMemory) F(MapMemory) F(UnmapMemory) F(CreateRenderPass)                 \
+                            F(DestroyRenderPass) F(CreateFramebuffer) F(DestroyFramebuffer) F(          \
+                                CreateShaderModule) F(DestroyShaderModule) F(CreatePipelineLayout)      \
+                                F(DestroyPipelineLayout) F(CreateGraphicsPipelines) F(DestroyPipeline)  \
+                                    F(CmdPipelineBarrier) F(CmdCopyBufferToImage) F(CmdBeginRenderPass) \
+                                        F(CmdEndRenderPass) F(CmdBindPipeline) F(CmdBindVertexBuffers)  \
+                                            F(CmdDraw) F(CmdDrawIndexed) F(CmdBindIndexBuffer) F(       \
+                                                CmdBindDescriptorSets) F(CreateDescriptorSetLayout)     \
+                                                F(DestroyDescriptorSetLayout) F(CreateDescriptorPool)   \
+                                                    F(DestroyDescriptorPool) F(AllocateDescriptorSets)  \
+                                                        F(FreeDescriptorSets) F(UpdateDescriptorSets)
 #define DECL(name) static PFN_vk##name vk##name;
 FUNCTIONS(DECL)
 #undef DECL
@@ -38,21 +41,21 @@ static bool loadVulkan() {
         fprintf(stderr, "Thunder: %s\n", dlerror());
         return false;
     }
-#define LOAD(name)                                                                                       \
-    if (!(vk##name = (PFN_vk##name)dlsym(lib, "vk" #name)))                                              \
+#define LOAD(name)                                                                                      \
+    if (!(vk##name = (PFN_vk##name)dlsym(lib, "vk" #name)))                                             \
         return false;
     FUNCTIONS(LOAD)
 #undef LOAD
     return true;
 }
 #undef FUNCTIONS
-#define VK(call)                                                                                         \
-    do {                                                                                                 \
-        VkResult r = (call);                                                                             \
-        if (r != VK_SUCCESS) {                                                                           \
-            fprintf(stderr, "Thunder Vulkan line %d: %d\n", __LINE__, int(r));                           \
-            return false;                                                                                \
-        }                                                                                                \
+#define VK(call)                                                                                        \
+    do {                                                                                                \
+        VkResult r = (call);                                                                            \
+        if (r != VK_SUCCESS) {                                                                          \
+            fprintf(stderr, "Thunder Vulkan line %d: %d\n", __LINE__, int(r));                          \
+            return false;                                                                               \
+        }                                                                                               \
     } while (0)
 
 struct Surface {
@@ -75,7 +78,14 @@ struct Surface {
     size_t capacity;
     VkRenderPass pass;
     VkPipelineLayout layout;
-    VkPipeline pipeline;
+    VkPipeline pipeline, indexedPipeline, transparentPipeline;
+    VkDescriptorSetLayout textureLayout;
+    VkDescriptorPool descriptorPool;
+    struct Buffer {
+        VkBuffer handle;
+        VkDeviceMemory memory;
+        VkDescriptorSet descriptor;
+    } resources[maxResources + 1];
     bool geometry;
 
     bool init(void *window, void *display, bool mesh) {
@@ -175,7 +185,8 @@ struct Surface {
             VK(vkCreateBuffer(dev, &b, nullptr, &upload));
             VkMemoryRequirements req;
             vkGetBufferMemoryRequirements(dev, upload, &req);
-            if (!allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            if (!allocate(req,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                           &uploadMem))
                 return false;
             VK(vkBindBufferMemory(dev, upload, uploadMem, 0));
@@ -207,7 +218,99 @@ struct Surface {
         VK(vkCreateImageView(dev, &v, nullptr, out));
         return true;
     }
+    bool createDescriptors() {
+        if (textureLayout)
+            return true;
+        VkDescriptorSetLayoutBinding binding = {};
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo lc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        lc.bindingCount = 1;
+        lc.pBindings = &binding;
+        VK(vkCreateDescriptorSetLayout(dev, &lc, nullptr, &textureLayout));
+        VkDescriptorPoolSize slots = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, maxResources + 1};
+        VkDescriptorPoolCreateInfo pc = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        pc.poolSizeCount = 1;
+        pc.pPoolSizes = &slots;
+        pc.maxSets = slots.descriptorCount;
+        VK(vkCreateDescriptorPool(dev, &pc, nullptr, &descriptorPool));
+        return true;
+    }
+
+    void releaseResource(unsigned slot) {
+        Buffer &b = resources[slot];
+        if (!b.handle)
+            return;
+        if (b.descriptor)
+            vkFreeDescriptorSets(dev, descriptorPool, 1, &b.descriptor);
+        vkDestroyBuffer(dev, b.handle, nullptr);
+        vkFreeMemory(dev, b.memory, nullptr);
+        b = {};
+    }
+
+    bool prepare(unsigned slot) {
+        Buffer &b = resources[slot];
+        if (b.handle)
+            return true;
+        const Resource &r = retained.slots[slot];
+        VkBufferCreateInfo bc = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bc.size = slot ? r.size() : 4;
+        bc.usage = r.indexCount ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+                                : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VK(vkCreateBuffer(dev, &bc, nullptr, &b.handle));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, b.handle, &req);
+        if (!allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &b.memory))
+            return false;
+        VK(vkBindBufferMemory(dev, b.handle, b.memory, 0));
+        void *dst = nullptr;
+        VK(vkMapMemory(dev, b.memory, 0, bc.size, 0, &dst));
+        if (slot)
+            memcpy(dst, r.data, r.size());
+        else
+            memset(dst, 255, 4);
+        vkUnmapMemory(dev, b.memory);
+        if (!r.indexCount) {
+            VkDescriptorSetAllocateInfo a = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            a.descriptorPool = descriptorPool;
+            a.descriptorSetCount = 1;
+            a.pSetLayouts = &textureLayout;
+            VK(vkAllocateDescriptorSets(dev, &a, &b.descriptor));
+            VkDescriptorBufferInfo info = {b.handle, 0, bc.size};
+            VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = b.descriptor;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &info;
+            vkUpdateDescriptorSets(dev, 1, &write, 0, nullptr);
+        }
+        return true;
+    }
+
+    void drawIndexed() {
+        for (unsigned i = 0; i < retained.count;) {
+            const DrawRecord &draw = retained.draws[i];
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              draw.transparent() ? transparentPipeline : indexedPipeline);
+            const Resource &geo = retained.slots[draw.geometry()];
+            VkBuffer buffers[] = {resources[draw.geometry()].handle, upload};
+            VkDeviceSize offsets[] = {0, VkDeviceSize(i) * sizeof(draw)};
+            vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+            vkCmdBindIndexBuffer(cmd, buffers[0], geo.bytes, VK_INDEX_TYPE_UINT32);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+                                    &resources[draw.texture()].descriptor, 0, nullptr);
+            unsigned instances = retained.instances(i);
+            vkCmdDrawIndexed(cmd, geo.indexCount, instances, 0, 0, 0);
+            i += instances;
+        }
+    }
+
     bool createPipeline() {
+        if (!createDescriptors())
+            return false;
         VkImageCreateInfo d = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         d.imageType = VK_IMAGE_TYPE_2D;
         d.format = VK_FORMAT_D32_SFLOAT;
@@ -298,6 +401,8 @@ struct Surface {
         colors.attachmentCount = 1;
         colors.pAttachments = &blend;
         VkPipelineLayoutCreateInfo lc = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        lc.setLayoutCount = 1;
+        lc.pSetLayouts = &textureLayout;
         VK(vkCreatePipelineLayout(dev, &lc, nullptr, &layout));
         VkGraphicsPipelineCreateInfo p = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         p.stageCount = 2;
@@ -314,9 +419,44 @@ struct Surface {
         auto result = vkCreateGraphicsPipelines(dev, nullptr, 1, &p, nullptr, &pipeline);
         vkDestroyShaderModule(dev, module, nullptr);
         VK(result);
+
+        // One immutable mesh and a separate stream of per-object transforms.
+        VkVertexInputBindingDescription buffers[] = {
+            {0, 44, VK_VERTEX_INPUT_RATE_VERTEX},
+            {1, sizeof(DrawRecord), VK_VERTEX_INPUT_RATE_INSTANCE}};
+        VkVertexInputAttributeDescription attrs[16] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+                                                       {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+                                                       {2, 0, VK_FORMAT_R32G32B32_SFLOAT, 24},
+                                                       {3, 0, VK_FORMAT_R32G32_SFLOAT, 36}};
+        for (unsigned i = 0; i < 12; ++i)
+            attrs[4 + i] = {4 + i, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16 * i};
+        input.vertexBindingDescriptionCount = 2;
+        input.pVertexBindingDescriptions = buffers;
+        input.vertexAttributeDescriptionCount = 16;
+        input.pVertexAttributeDescriptions = attrs;
+        raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        code.pCode = indexedShader;
+        code.codeSize = sizeof(indexedShader);
+        VK(vkCreateShaderModule(dev, &code, nullptr, &module));
+        for (auto &s : stages)
+            s.module = module;
+        result = vkCreateGraphicsPipelines(dev, nullptr, 1, &p, nullptr, &indexedPipeline);
+        if (result == VK_SUCCESS) {
+            depthState.depthWriteEnable = VK_FALSE;
+            blend.blendEnable = VK_TRUE;
+            blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            result = vkCreateGraphicsPipelines(dev, nullptr, 1, &p, nullptr, &transparentPipeline);
+        }
+        vkDestroyShaderModule(dev, module, nullptr);
+        VK(result);
         return true;
     }
     void discard() {
+        vkDestroyPipeline(dev, transparentPipeline, nullptr);
+        transparentPipeline = nullptr;
+        vkDestroyPipeline(dev, indexedPipeline, nullptr);
+        indexedPipeline = nullptr;
         vkDestroyPipeline(dev, pipeline, nullptr);
         pipeline = nullptr;
         vkDestroyPipelineLayout(dev, layout, nullptr);
@@ -385,7 +525,16 @@ struct Surface {
         if (extent.width != size.width || extent.height != size.height)
             if (!resize(extent, caps))
                 return false;
-        if (!stage(data, geometry ? n * 28 : size_t(w) * h * 4))
+        const bool indexed = geometry && retained.active;
+        if (indexed) {
+            for (unsigned i = 0; i < retained.count; ++i) {
+                const DrawRecord &draw = retained.draws[i];
+                if (!prepare(draw.geometry()) || !prepare(draw.texture()))
+                    return false;
+            }
+            if (!stage(retained.draws, retained.count * sizeof(DrawRecord)))
+                return false;
+        } else if (!stage(data, geometry ? n * 28 : size_t(w) * h * 4))
             return false;
         uint32_t index = 0;
         auto result = vkAcquireNextImageKHR(dev, swap, 1000000000ull, acquired, nullptr, &index);
@@ -416,7 +565,10 @@ struct Surface {
             fc.layers = 1;
             VK(vkCreateFramebuffer(dev, &fc, nullptr, &fb));
             VkClearValue clear[2] = {};
-            clear[0].color.float32[3] = 1;
+            if (indexed)
+                memcpy(clear[0].color.float32, retained.clear, sizeof(retained.clear));
+            else
+                clear[0].color.float32[3] = 1;
             clear[1].depthStencil.depth = 1;
             VkRenderPassBeginInfo info = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
             info.renderPass = pass;
@@ -425,8 +577,10 @@ struct Surface {
             info.clearValueCount = 2;
             info.pClearValues = clear;
             vkCmdBeginRenderPass(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-            if (n) {
+            if (indexed)
+                drawIndexed();
+            else if (n) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                 VkDeviceSize offset = 0;
                 vkCmdBindVertexBuffers(cmd, 0, 1, &upload, &offset);
                 vkCmdDraw(cmd, n, 1, 0, 0);
@@ -484,6 +638,10 @@ struct Surface {
         if (dev) {
             vkDeviceWaitIdle(dev);
             discard();
+            for (unsigned i = 0; i <= maxResources; ++i)
+                releaseResource(i);
+            vkDestroyDescriptorPool(dev, descriptorPool, nullptr);
+            vkDestroyDescriptorSetLayout(dev, textureLayout, nullptr);
             vkDestroyBuffer(dev, upload, nullptr);
             vkFreeMemory(dev, uploadMem, nullptr);
             vkDestroySemaphore(dev, complete, nullptr);
