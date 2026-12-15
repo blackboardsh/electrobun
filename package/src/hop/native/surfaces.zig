@@ -6,9 +6,11 @@ const ui = @import("electrobun_ui");
 const eb = @import("electrobun");
 extern fn hopThunder(view: *anyopaque, metal: *anyopaque) bool;
 extern fn hopThunderTest() bool;
+extern fn hopRepaintAfterResize(id: u32) bool;
 var core: *eb.Core = undefined;
 var window: u32 = 0;
 var root: u32 = 0;
+var root_view: u32 = 0;
 var pending = false;
 var testing = false;
 var committed = false;
@@ -68,7 +70,8 @@ const Pane = struct {
     }
 };
 
-pub fn watch(host: *eb.Core, window_id: u32, id: u32, smoke: bool) !void {
+pub fn watch(host: *eb.Core, window_id: u32, view_id: u32, id: u32, smoke: bool) !void {
+    root_view = view_id;
     core = host;
     window = window_id;
     root = id;
@@ -105,15 +108,35 @@ fn syncViews(_: ?*anyopaque) callconv(.c) void {
     };
     const left = gpu.measure(inst);
     const right = web.measure(inst);
+    const bounds = eb.Rect{ .x = 0, .y = 0, .width = inst.ui.width, .height = inst.ui.height };
     // The only queued C ABI events in this host are rect notifications.
     inst.queue.clearRetainingCapacity();
     ui.capi.unlock();
-    tryPlace(left, right) catch |err| std.log.err("Hop surfaces: {s}", .{@errorName(err)});
+    tryPlace(bounds, left, right) catch |err| std.log.err("Hop surfaces: {s}", .{@errorName(err)});
 }
 
-fn tryPlace(left: ?eb.Rect, right: ?eb.Rect) !void {
+fn tryPlace(bounds: eb.Rect, left: ?eb.Rect, right: ?eb.Rect) !void {
+    const changed = !std.meta.eql(left, gpu.frame) or !std.meta.eql(right, web.frame);
     try gpu.place(left, true);
     try web.place(right, false);
+    // The root X11 drawing and input windows sit above GTK's WebKit widget.
+    // Exclude both panes so raising the root on resize cannot swallow drags.
+    if (@import("builtin").os.tag == .linux and changed) {
+        var holes: [2]eb.Rect = undefined;
+        var n: usize = 0;
+        for ([_]?eb.Rect{ left, right }) |pane| {
+            if (pane) |rect| {
+                holes[n] = rect;
+                n += 1;
+            }
+        }
+        const masks = try std.json.Stringify.valueAlloc(std.heap.c_allocator, holes[0..n], .{});
+        defer std.heap.c_allocator.free(masks);
+        try core.resizeWGPUView(root_view, bounds, masks);
+        // The layout frame was presented through the previous X11 shape.
+        // Repaint pixels exposed by the queued mask update, even when idle.
+        if (!hopRepaintAfterResize(root)) return error.RepaintUnavailable;
+    }
 }
 
 fn attachThunder(_: ?*anyopaque) callconv(.c) void {

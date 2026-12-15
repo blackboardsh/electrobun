@@ -21,6 +21,7 @@ var show: []const u8 = "";
 var items: std.ArrayList(Item) = .empty;
 var window_id: u32 = 0;
 var tray_id: u32 = 0;
+var view_id: u32 = 0;
 var dirty = false;
 var failed = false;
 var smoke = false;
@@ -169,7 +170,7 @@ fn launch() !void {
     try invoke("start");
     const frame: eb.Rect = .{ .x = 0, .y = 0, .width = 940, .height = 610 };
     window_id = try core.createWindow(.{ .title = title, .frame = frame, .centered = true });
-    const view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
+    view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
     // NativeWrapper queues CAMetalLayer creation on the main queue.
     // Enqueue attachment behind it instead of racing it on this turn.
@@ -192,7 +193,7 @@ fn mountView(view: *anyopaque) !void {
         const tpl = try ui.template.compile(a, try read("view.html"), null);
         mount = .{ .gpa = a, .ui = engine, .rt = &rt };
         _ = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
-        try surfaces.watch(&core, window_id, id, smoke);
+        try surfaces.watch(&core, window_id, view_id, id, smoke);
     }
     if (show.len > 0) {
         try items.insert(a, 0, .{ .label = show, .action = "@show" });

@@ -72,6 +72,18 @@ extern "C" bool hopSchedule(uint32_t ms, void *ctx, Task fn) {
     return false;
 }
 #include "vulkan_backend.h"
+extern "C" void ebui_request_frame(uint32_t);
+extern "C" bool hopRepaintAfterResize(uint32_t id) {
+    // NativeWrapper drains resize requests at GLib idle priority. A regular
+    // frame timer can run first, while X11 still clips to the old shape.
+    using Idle = unsigned (*)(int (*)(void *), void *);
+    static void *glib = dlopen("libglib-2.0.so.0", RTLD_NOW);
+    static Idle idle = glib ? (Idle)dlsym(glib, "g_idle_add") : nullptr;
+    return idle && idle([](void *ctx) {
+        ebui_request_frame((uint32_t)(uintptr_t)ctx);
+        return 0;
+    }, (void *)(uintptr_t)id);
+}
 #endif
 
 using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);

@@ -69,6 +69,11 @@ development, with no signing, installer, or deployment step.
    on LD_LIBRARY_PATH. Verify the dark panel, drag hint, cube orientation,
    inertia and hidden faces. Resize, minimize and restore. Check the counter,
    tray checkbox, and system webview. Offline navigation can use the fallback.
+   On Linux, click a link in the right pane. A navigation commit alone can
+   pass while the root X11 window still covers WebKit. Shrink and grow the
+   window without moving the pointer over the controls. Check that the gap,
+   drag hint and bottom margin repaint without another click, and drag the
+   cube again to verify that the root input window does not intercept it.
 3. Record the VM architecture, graphics driver, wrapper version, and first
    failing log line. For X11 failures check that both XID and Display are
    available. For Windows check the HWND and the DXGI presentation result.
