@@ -29,3 +29,24 @@ This prototype assumes the trusted starter contract, a single window and one
 tray. Its resources and VM live for the life of the process. The two embedded
 surfaces are still pending. This script bypasses Hutch and the usual launcher
 until Hop main-process support lands. There is no distribution signing.
+
+## Package with the local Hutch branch
+
+Build Hutch in the hutch-unkernal checkout using its patched Zig toolchain
+with `zig build -Doptimize=ReleaseSmall`. After the host build above, run
+
+```sh
+export HUTCH_BIN=/absolute/path/to/hutch-unkernal/zig-out/bin
+./package.sh "$WORK/main.wasm"
+```
+
+The last line gives the app path. Run its `Contents/MacOS/launcher --smoke`
+for the end-to-end check. The fixture uses a private copy of the cached
+macOS ARM64 2.0.8-beta.17 devkit and Bun 1.4.4 for Hutch build helpers.
+The script adds the new launcher, runner and native libraries only in that
+copy. Each invocation creates a fresh project under WORK. Use a local APFS
+volume for the clone operations. No release credentials are needed.
+
+Hutch copies the compiled entrypoint and its three sibling resources into
+Resources. The launcher selects hop from build.json, passes main.wasm and
+forwards application arguments. The devkit provides the target executable.

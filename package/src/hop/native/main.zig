@@ -194,6 +194,9 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
     {
         ui.capi.lock();
         defer ui.capi.unlock();
+        const bounds = core.getTrayBounds(tray_id) catch |e| fatal(e);
+        std.debug.print("Tray bounds {d} x {d}\n", .{ bounds.width, bounds.height });
+        if (bounds.width > 44) fatal(error.OversizeTray);
         checkView("Hops: 0", false) catch |e| fatal(e);
         mount.ui.ix.pointerDown(48, 38, 0, .{});
         mount.ui.ix.pointerUp(48, 38, 0, .{});
@@ -216,12 +219,16 @@ extern var _dispatch_main_q: opaque {};
 extern fn dispatch_async_f(*anyopaque, ?*anyopaque, *const fn (?*anyopaque) callconv(.c) void) void;
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    smoke = args.len > 1 and eq(args[1], "--smoke");
+    const launched = args.len > 1 and std.mem.endsWith(u8, args[1], ".wasm");
+    const first: usize = if (launched) 2 else 1;
+    smoke = args.len > first and eq(args[first], "--smoke");
     core = try eb.Core.load(a);
     paths = try eb.resolveBundlePaths(a);
     rt = Runtime.init(a);
     scope = try rt.scope(0);
     var engine = try zw.Engine.init(a, .{});
+    const module_path = try resource("main.wasm");
+    if (launched and !eq(try std.fs.path.resolve(a, &.{args[1]}), try std.fs.path.resolve(a, &.{module_path}))) return error.UnexpectedModule;
     var mod = try engine.compile(try read("main.wasm"));
     var linker = zw.Linker.init(&engine);
     inline for (.{ .{ "hop", "window", window }, .{ "hop", "tray", tray }, .{ "hop", "trayItem", menu }, .{ "hop", "trayCheckbox", checkbox }, .{ "hop", "signal", signal }, .{ "env", "abort", abortGuest } }) |spec| {
@@ -234,5 +241,10 @@ pub fn main(init: std.process.Init) !void {
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
     dispatch_async_f(&_dispatch_main_q, null, begin);
+    if (launched) {
+        const info = try eb.resolveAppInfoFromBundle(a, &paths);
+        try core.runMainThread(info.borrowed());
+        return;
+    }
     try core.runMainThread(.{ .identifier = "dev.electrobun.hello-hop", .name = "Hello Hop", .channel = "dev" });
 }

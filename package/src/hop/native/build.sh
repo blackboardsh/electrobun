@@ -18,6 +18,7 @@ if [ ! -d zwasm ]; then
 fi
 test "$(git -C zwasm rev-parse HEAD)" = "$revision"
 "$ZIG" build -Doptimize=ReleaseSmall -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig"
+(cd "$E/src/launcher" && "$ZIG" build -Doptimize=ReleaseSmall -p "$WORK/launcher")
 app="$WORK/Hello Hop.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 (cd "$E/src/core" && "$ZIG" build -Doptimize=ReleaseSmall -p "$WORK/core")
