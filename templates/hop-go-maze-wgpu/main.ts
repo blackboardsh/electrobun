@@ -1,21 +1,45 @@
 import { window, size as windowSize, signal } from "electrobun"
-import { Frame } from "electrobun/thunder"
+const W = 125, H = 77, N = W*H
+import { IndexedGeometry, Texture, RenderPass } from "electrobun/thunder"
 
-const batch = new Frame()
+// One retained quad. Only the RGBA texture changes when the scene changes.
+const positions = new Float32Array(4 * 11)
+const indices = new Uint32Array(6)
+const quad = new IndexedGeometry(positions, indices)
+const mvp = new Float32Array(16)
+const pass = new RenderPass()
+const pixels = new Uint8Array(W * H * 4)
+const texture = new Texture(W, H, pixels)
+
+function setupQuad(): void {
+  for (let i = 0; i < 4; i++) {
+    const p = i * 11
+    const u = f32(i % 2), v = f32(i / 2)
+    positions[p] = 2 * u - 1
+    positions[p + 1] = 1 - 2 * v
+    positions[p + 2] = .5
+    positions[p + 3] = positions[p + 4] = positions[p + 5] = positions[p + 8] = 1
+    positions[p + 9] = u
+    positions[p + 10] = v
+    mvp[i * 5] = 1
+  }
+  indices[0] = 0; indices[1] = 2; indices[2] = 1
+  indices[3] = 1; indices[4] = 2; indices[5] = 3
+}
+
+const words = Uint32Array.wrap(pixels.buffer)
+
+function present(changed: bool): void {
+  if (changed) texture.dispose()
+  pass.draw(quad, mvp, 0xffffffff, true, null, null, texture)
+  pass.present()
+}
 
 export function start(): void {
   window("Maze Solver")
   windowSize(1120, 740)
+  setupQuad()
   setup()
-}
-
-function rect(x: f32, y: f32, w: f32, h: f32, color: u32, z: f32 = 0.5): void {
-  batch.vertex(x, y, z, 1, color)
-  batch.vertex(x+w, y, z, 1, color)
-  batch.vertex(x+w, y+h, z, 1, color)
-  batch.vertex(x, y, z, 1, color)
-  batch.vertex(x+w, y+h, z, 1, color)
-  batch.vertex(x, y+h, z, 1, color)
 }
 
 let seed: u32 = 1327
@@ -26,7 +50,7 @@ function random(): f32 {
   return f32(seed >> 8) / 16777216
 }
 
-const W = 43, H = 25, N = W*H
+
 const startCell = W+1, finishCell = N-W-2
 const offsets: i32[] = [1, W, -1, -W]
 const open = new Uint8Array(N)
@@ -94,12 +118,14 @@ function step(): void {
 }
 
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
-  for (let k = 0; k < 3 && head < tail && !solved; k++) step()
-  const h = Mathf.min(2/<f32>H, 2*aspect/<f32>W), w = h/aspect
-  for (let i = 0; i < N; i++) {
-    const c: u32 = i == finishCell ? 0xff956a : i == startCell ? 0xffffff :
-      open[i] == 3 ? 0x58f3c4 : open[i] == 2 ? 0x7360d1 : open[i] == 1 ? 0x372e60 : 0x141425
-    rect((f32(i%W)-f32(W)*.5)*w, (f32(H)*.5-1-f32(i/W))*h, w,h,c)
+  const changed = !solved && head < tail
+  for (let k = 0; k < 22 && head < tail && !solved; k++) step()
+  const ratio: f32 = f32(W)/f32(H)
+  mvp[0] = Mathf.min(1, ratio/aspect)
+  mvp[5] = Mathf.min(1, aspect/ratio)
+  if (changed) for (let i = 0; i < N; i++) {
+    words[i] = i == finishCell ? 0xff6a95ff : i == startCell ? 0xffffffff :
+      open[i] == 3 ? 0xffc4f358 : open[i] == 2 ? 0xffd16073 : open[i] == 1 ? 0xff602e37 : 0xff251414
   }
-  batch.present()
+  present(changed)
 }

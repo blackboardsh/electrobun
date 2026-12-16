@@ -26,12 +26,21 @@ function ticks(n, keys) {
     }
   }
 }
-ticks(60,1)
+function hops(count, dir) {
+  for (let i=0; i<count; i++) {
+    ticks(16,dir | 16)
+    ticks(4,0)
+  }
+}
+ticks(3,1)
+assert.equal(score,0)
+sky('reset')
+hops(6,1)
 assert.equal(score,6)
-ticks(120,2)
+hops(12,2)
 assert.equal(score,12)
 assert.equal(won,false)
-ticks(60,1)
+hops(6,1)
 assert.equal(won,true)
 ticks(105,0)
 assert.equal(score,0)

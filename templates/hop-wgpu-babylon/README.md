@@ -1,8 +1,6 @@
 # Sky Hop · Hop
 
-Collect twelve carrots, then land on the pink spring. Hold either side of the
-scene to keep hopping in that direction. After focusing the scene, use the
-arrow keys to move or press Space to hop. The on-screen buttons work too.
+Collect twelve carrots, then land on the pink spring. Focus the scene and use the arrow keys to walk. Press Space or Up to jump. Steer in midair to land on the next island. The on-screen buttons work too.
 
 Run `hutch run dev` to play and `hutch run build` to package the app.
 

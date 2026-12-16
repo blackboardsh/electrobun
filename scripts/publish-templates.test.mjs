@@ -235,9 +235,9 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 	assert.equal(catalog.templates[0].name, "Hello Hop");
 	assert.match(catalog.templates[0].description, /counter/);
 	assert.ok(hop.every(t => t.name.includes("Hop")));
-	assert.deepEqual(hop.map(t => t.id).sort(),
+	assert.deepEqual(hop.filter(t => t.id !== "hop-clouds").map(t => t.id).sort(),
 		catalog.templates.filter(t => t.mainProcess !== "hop").map(t => "hop-" + t.id).sort());
-	assert.equal(catalog.templates.length, 68);
+	assert.equal(catalog.templates.length, 69);
 	const javascriptTemplates = catalog.templates.filter(
 		({ mainProcess }) => !["hop", "zig", "rust", "go", "odin"].includes(mainProcess),
 	);

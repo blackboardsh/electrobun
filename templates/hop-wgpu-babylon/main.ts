@@ -63,6 +63,11 @@ function buildBunny(): void {
   const sprite = new T.Mesh(new T.PlaneGeometry(2.2, 2.2), material)
   sprite.position.y = .95
   bunny.add(sprite)
+  const flipped = new T.PlaneGeometry(2.2, 2.2)
+  for (let i = 0; i < flipped.uvs.length; i++) flipped.uvs[i].x = 1 - flipped.uvs[i].x
+  const mirror = new T.Mesh(flipped, material)
+  mirror.position.y = sprite.position.y
+  bunny.add(mirror)
   scene.add(bunny)
 }
 
@@ -138,17 +143,10 @@ function buildLevel(): void {
   }
 }
 
-let time: f32 = 0,
-  progress: f32 = 1,
-  bounce: f32 = 0
-let from = CENTER,
-  to = CENTER,
-  facing = 1,
-  score = 0
-let countdown: f32 = 0
-let down = false
+let time: f32 = 0, bounce: f32 = 0, velocity: f32 = 0
+let to = CENTER, facing = 1, score = 0
+let countdown: f32 = 0, walk: f32 = 0, buffer: f32 = 0, grace: f32 = 0
 let hopHeld = false
-let queued = 0
 
 export function start(): void {
   window("Sky Hop")
@@ -164,9 +162,9 @@ export function start(): void {
 }
 
 export function reset(): void {
-  from = to = CENTER
-  progress = 1
-  score = queued = 0
+  to = CENTER
+  velocity = walk = buffer = grace = 0
+  score = 0
   bounce = countdown = 0
   facing = 1
   for (let i = 0; i < carrots.length; i++) carrots[i].visible = true
@@ -177,27 +175,45 @@ export function reset(): void {
   text("goal", "Collect 12 carrots and return to the pink spring")
 }
 
-export function left(): void {
-  hop(-1)
-}
-export function right(): void {
-  hop(1)
-}
-export function jump(): void {
-  hop(facing)
-}
+export function left(): void { facing = -1; walk = .24 }
+export function right(): void { facing = 1; walk = .24 }
+export function jump(): void { buffer = .12 }
 
-function hop(direction: i32): void {
-  if (countdown > 0) return
-  if (progress < 1) {
-    queued = direction
-    return
+function move(dt: f32, direction: i32): void {
+  const pos = bunny.position
+  if (direction != 0) facing = direction
+  if (to >= 0) grace = .085
+  if (buffer > 0 && grace > 0) {
+    velocity = 8
+    to = -1
+    grace = buffer = 0
   }
-  if (to + direction < 0 || to + direction > TOTAL) direction = -direction
-  facing = direction
-  from = to
-  to += direction
-  progress = 0
+  grace -= dt
+  buffer -= dt
+  pos.x += f32(direction)*3.125*dt
+  const prev = pos.y
+  velocity -= 22*dt
+  pos.y += velocity*dt
+  // Only a downward crossing of the top face can land a jump.
+  let floor = -1
+  if (velocity <= 0) for (let i = 0; i <= TOTAL; i++) {
+    const at = platforms[i].position
+    const top:f32 = i == CENTER ? 0 : at.y
+    if (Mathf.abs(pos.x-at.x) > (i == CENTER ? 1.18 : .97) || prev < top || pos.y > top) continue
+    pos.y = top
+    velocity = 0
+    floor = i
+    break
+  }
+  const landed = floor >= 0 && floor != to
+  to = floor
+  if (landed) land()
+  if (pos.y < -4) {
+    pos.set(0,0,0)
+    velocity = 0
+    to = CENTER
+    land()
+  }
 }
 
 function land(): void {
@@ -217,30 +233,19 @@ function land(): void {
         score == TOTAL ? "Return to the pink spring" : "Collect 12 carrots and return to the pink spring",
       )
     }
-    if (to == 0 || to == TOTAL) facing = -facing
+
   }
 }
 
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
   time += dt
-  const space = keyDown(Key.Space) || keyDown(Key.Up)
-  if (pressed && !down) hop(pointerX() < 0 ? -1 : 1)
+  const space = keyDown(Key.Space) || keyDown(Key.Up) || pressed != 0
   if (space && !hopHeld) jump()
-  down = pressed != 0
   hopHeld = space
-  if (progress >= 1 && countdown <= 0) {
-    if (queued) {
-      const d = queued
-      queued = 0
-      hop(d)
-    } else if (keyDown(Key.Left)) left()
-    else if (keyDown(Key.Right)) right()
-    else if (pressed && Mathf.abs(pointerX()) > 0.12) hop(pointerX() < 0 ? -1 : 1)
-  }
-  if (progress < 1) {
-    progress = Mathf.min(1, progress + dt / 0.46)
-    if (progress == 1) land()
-  }
+  const keys = i32(keyDown(Key.Right)) - i32(keyDown(Key.Left))
+  const dir = keys ? keys : pressed && Mathf.abs(pointerX()) > .12 ? (pointerX() < 0 ? -1 : 1) : walk > 0 ? facing : 0
+  walk -= dt
+  for (let t:f32 = dt; t > 0 && countdown <= 0; t -= .008) move(Mathf.min(t,.008),dir)
   if (countdown > 0) {
     const last = i32(Mathf.ceil(countdown))
     countdown -= dt
@@ -250,11 +255,9 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   }
   bounce = Mathf.max(0, bounce - dt * 4)
   spring.position.y = countdown > 0 ? -0.55 + 0.14 * Mathf.cos(time * 8) : to == CENTER ? -0.18 * bounce : 0
-  const a = platforms[from].position,
-    b = platforms[to].position
-  const arc: f32 = 4 * progress * (1 - progress)
-  bunny.position.copy(a).lerp(b, progress)
-  bunny.position.y += arc * 1.23
+  const arc:f32 = to < 0 ? 1 : 0
+  bunny.children[0].visible = facing == 1
+  bunny.children[1].visible = facing == -1
   const scale: f32 = 0.82 + f32(score) * 0.024
   const squash: f32 = bounce * 0.22 + 0.024 * Mathf.sin(time * 4)
   bunny.scale.set(scale * (1 + squash), scale * (1 - squash), scale)
@@ -265,7 +268,7 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
     carrots[i].rotation.z = 0.25 * Mathf.sin(time * 2 + f32(i))
   }
   camera.position.x = T.MathUtils.damp(camera.position.x, bunny.position.x, 8, dt)
-  camera.position.y = T.MathUtils.damp(camera.position.y, b.y * 0.65 + 2, 5, dt)
+  camera.position.y = T.MathUtils.damp(camera.position.y, (to < 0 ? Mathf.max(0, bunny.position.y - 1) : bunny.position.y) * 0.65 + 2, 5, dt)
   camera.position.z = 9 / Mathf.min(1, aspect / 1.28)
   camera.aspect = aspect
   camera.lookAt(focus.set(camera.position.x, camera.position.y - 1, 0))

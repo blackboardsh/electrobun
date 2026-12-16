@@ -1,5 +1,5 @@
 import { window, size as windowSize, signal } from "electrobun"
-import { Frame } from "electrobun/thunder"
+import { Frame, pointerX, pointerY } from "electrobun/thunder"
 
 const batch = new Frame()
 
@@ -21,7 +21,7 @@ const limit = 160
 const x = new Float32Array(limit), y = new Float32Array(limit)
 const u = new Float32Array(limit), v = new Float32Array(limit)
 let n = 0
-let targetX: f32 = 0, targetY: f32 = 0, time: f32 = 0
+
 
 function setup(): void { reset() }
 export function reset(): void {
@@ -48,14 +48,9 @@ export function scatter(): void {
 }
 
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
-  time += dt
-  if (pressed) {
-    targetX = Mathf.min(.9, Mathf.max(-.9, targetX + dx*.004))
-    targetY = Mathf.min(.9, Mathf.max(-.9, targetY - dy*.004))
-  } else {
-    targetX = .68*Mathf.sin(time*.67)
-    targetY = .57*Mathf.cos(time*.95)
-  }
+  // The cursor stays live outside the surface. Gather at the nearest edge.
+  const targetX = Mathf.min(.95, Mathf.max(-.95, pointerX()))
+  const targetY = Mathf.min(.95, Mathf.max(-.95, pointerY()))
   for (let i = 0; i < n; i++) {
     let ax: f32 = 0, ay: f32 = 0, neighbors: f32 = 0
     for (let j = 0; j < n; j++) {
@@ -69,12 +64,12 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
       ay += b*pull + (v[j]-v[i])*2
       neighbors++
     }
-    u[i] += dt * (ax / Mathf.max(neighbors, 1) + (targetX-x[i])*.8)
-    v[i] += dt * (ay / Mathf.max(neighbors, 1) + (targetY-y[i])*.8)
+    u[i] += dt * (ax / Mathf.max(neighbors, 1) + (targetX-x[i])*12 - u[i]*4)
+    v[i] += dt * (ay / Mathf.max(neighbors, 1) + (targetY-y[i])*12 - v[i]*4)
     const speed = Mathf.max(.01, Mathf.sqrt(u[i]*u[i] + v[i]*v[i]))
     const a = u[i]/speed, b = v[i]/speed
-    u[i] = a*Mathf.min(.6, Mathf.max(.18, speed))
-    v[i] = b*Mathf.min(.6, Mathf.max(.18, speed))
+    u[i] = a*Mathf.min(2.2, Mathf.max(.085, speed))
+    v[i] = b*Mathf.min(2.2, Mathf.max(.085, speed))
     x[i] += u[i]*dt
     y[i] += v[i]*dt
     if (Mathf.abs(x[i]) > .95) u[i] = x[i] > 0 ? -.24 : .24

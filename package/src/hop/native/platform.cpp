@@ -214,10 +214,34 @@ static void pointer(void *, uint32_t kind, double x, double y, double button, do
     sceneInput.y = y;
     sceneInput.moved = true;
 }
+// Sample against the child surface even when the cursor is over another
+// window. Keep drag deltas and button state scoped to actual view events.
+static void sampleCursor(double scale) {
+    if (!scene.window) return;
+#ifdef _WIN32
+    POINT point;
+    if (!GetCursorPos(&point) || !ScreenToClient((HWND)scene.window, &point)) return;
+    sceneInput.x = point.x / scale;
+    sceneInput.y = point.y / scale;
+#else
+    using Query = int (*)(Display *, Window, Window *, Window *, int *, int *, int *, int *, unsigned *);
+    static void *lib = dlopen("libX11.so.6", RTLD_NOW);
+    static auto query = lib ? (Query)dlsym(lib, "XQueryPointer") : nullptr;
+    Window root, child;
+    int rx, ry, x, y;
+    unsigned mask;
+    if (!query || !scene.display || !query((Display *)scene.display, (Window)scene.window,
+            &root, &child, &rx, &ry, &x, &y, &mask)) return;
+    sceneInput.x = x / scale;
+    sceneInput.y = y / scale;
+#endif
+    sceneInput.moved = true;
+}
 static void draw(void *view, double now) {
     double w, h, scale;
     metrics(view, &w, &h, &scale);
     if (w >= 1 && h >= 1 && scale > 0) {
+        sampleCursor(scale);
         sceneInput.width = w;
         sceneInput.height = h;
         FrameScope frameScope;

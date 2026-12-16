@@ -1,9 +1,12 @@
-body { margin: 0; background: #151629; color: #faf9ff; font-family: Roboto, sans-serif; }
-main { padding: 0 18px; }
-.bar { display: flex; align-items: center; height: 68px; gap: 10px; }
-h1 { margin: 0; flex: 1; font-size: 21px; }
-button { background: #3c3863; border: 0; border-radius: 9px; color: white; padding: 9px 13px; font-size: 14px; }
-button:hover { background: #57508a; }
-button:active { background: #6760bc; }
-gpuview { display: block; width: 100%; height: calc(100vh - 112px); }
-.hint { margin-top: 12px; color: #c0bfdc; font-size: 14px; }
+body { margin: 0; background: #0b0d12; color: #e6e8ee; font-family: Roboto, sans-serif; }
+main { padding: 20px; }
+h1 { margin: 0; font-size: 20px; }
+p { color: #9aa3b2; font-size: 14px; }
+.row { display: flex; align-items: center; gap: 3%; margin: 10px 0; }
+.row > div { width: 48.5%; }
+.digits { display:flex; gap: 2px; }
+button { background:#252c3b; color:white; border:0; border-radius:6px; padding:8px; font-size:14px; margin-right:4px; }
+.digits button { flex:1; padding:7px 0; margin-right:0; }
+button:hover { background:#435275; }
+.prediction { color:#86edcb; font-size:21px; }
+gpuview { display:block; width:100%; height:calc(100vh - 245px); }

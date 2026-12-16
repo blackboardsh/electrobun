@@ -1,10 +1,26 @@
 <main>
-  <div class="bar">
-    <h1>Neural Classifier</h1>
-    <button onclick={train}>Train / pause</button>
-    <button onclick={data}>New data</button>
-    <button onclick={reset}>Reset</button>
-  </div>
+  <h1>GPU MLP Digit Demo</h1>
+  <p>Draw a digit (0–9). Train on the left, test on the right.</p>
+  <div class="row"><div>Training Canvas</div><div>Inference Canvas</div></div>
   <gpuview id="scene"></gpuview>
-  <div class="hint">A hidden layer learns to separate the two rings</div>
+  <div class="row">
+    <div class="digits">
+      <button onclick={digit0}>0</button>
+      <button onclick={digit1}>1</button>
+      <button onclick={digit2}>2</button>
+      <button onclick={digit3}>3</button>
+      <button onclick={digit4}>4</button>
+      <button onclick={digit5}>5</button>
+      <button onclick={digit6}>6</button>
+      <button onclick={digit7}>7</button>
+      <button onclick={digit8}>8</button>
+      <button onclick={digit9}>9</button>
+    </div>
+    <div class="prediction">Prediction　{guess}</div>
+  </div>
+  <div class="row">
+    <div><button onclick={save}>Save Sample</button></div>
+    <div><button onclick={clearTest}>Clear test</button><button onclick={clear}>Clear both</button></div>
+  </div>
+  <p>{status}</p>
 </main>

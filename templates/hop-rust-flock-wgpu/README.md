@@ -1,6 +1,6 @@
 # Flocking · Hop
 
-Drag to steer the flock.
+Move the cursor across the desktop. The flock follows it even outside the window.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
 

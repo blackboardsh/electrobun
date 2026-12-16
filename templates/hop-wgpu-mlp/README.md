@@ -1,6 +1,6 @@
 # Neural Classifier · Hop
 
-A hidden layer learns to separate the two rings.
+Draw a digit on the left, choose its label and save the sample. Test on the right. Like the original, this compares 32 × 32 samples with seven-segment templates using cosine similarity. Hop scores them in Wasm and renders the pads with Thunder. Examples last for this session.
 
 Run `hutch run dev` to launch and `hutch run build` to package.
 

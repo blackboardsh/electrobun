@@ -12,7 +12,7 @@ const quad = new IndexedGeometry(vertices, indices)
 
 export function start(): void {
   window("Bunny")
-  size(260, 260)
+  size(160, 160)
   transparent(true)
   alwaysOnTop(true)
   tray("Show Bunny")

@@ -166,11 +166,11 @@ static void draw(void *view, double time) {
     double w,h,scale;
     metrics(view,&w,&h,&scale);
     if (w < 1 || h < 1) return;
-    // Transparent widgets follow the cursor even beyond the view bounds.
+    // GPU surfaces follow the cursor even beyond the view bounds.
     if ([layer.delegate isKindOfClass:NSView.class]) {
         NSView *surface = (NSView *)layer.delegate;
         NSWindow *window = surface.window;
-        if (window && !window.opaque) {
+        if (window) {
             NSPoint p = [surface convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
             sceneInput.x = p.x;
             sceneInput.y = surface.isFlipped ? p.y : h - p.y;

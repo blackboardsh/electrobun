@@ -6,15 +6,17 @@ after reopening. Check both native windows and the Dash desktop where available.
 A smaller desktop may constrain the frame. Test with a large desktop first.
 
 `node templates/test-hop.mjs` checks the requested dimensions, startup and
-handler execution. Dash’s `node unkernal/tests/templates.mjs` launches the 20
+handler execution. Dash’s `node unkernal/tests/templates.mjs` launches the 21
 portable starters and checks Bunny tracking and tray-only startup. Neither
 suite establishes visual equivalence.
+
+Clouds is a Hop-only starter. Exercise dragging, release, feeding and idle animation independently.
 
 ## Outstanding comparisons
 
 | Original | What to compare |
 | --- | --- |
-| bunny | Logo edges, tilt and spring, drag versus click. Restore sparks, click destination and randomized size and placement. Hop currently uses 260 square. |
+| bunny | Logo edges, tilt and spring, drag versus click. Restore sparks, click destination and randomized size and placement. Hop currently uses 160 square. |
 | odin-fluid-wgpu | Draw a fast arc, change tools and palettes, adjust all six sliders and reset. Replace the fixed 144 × 72 grid with adaptive detail and compare glow and native frame times. |
 | bun-ui, zig-ui | Compare task creation, edit, keyboard submit, focus, filters, completion and long lists. Hop paginates. |
 | tray-app | Confirm no window, order, links, tray icon and quit on each OS. |

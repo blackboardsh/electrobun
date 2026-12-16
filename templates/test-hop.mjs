@@ -9,7 +9,7 @@ import { portableTemplates } from './hop-catalog.mjs'
 // Reference window sizes before the virtual desktop clamps them to fit.
 // Bunny uses a fixed size inside the original range. Launcher starts expanded.
 const referenceSizes = {
-  all: [1180,820], 'bun-ui': [640,620], 'zig-ui': [640,620], bunny: [260,260],
+  clouds: [980,600], all: [1180,820], 'bun-ui': [640,620], 'zig-ui': [640,620], bunny: [160,160],
   'go-maze-wgpu': [1120,740], 'hello-world': [800,800], 'multi-window': [700,600],
   'multitab-browser': [1400,900], 'notes-app': [900,650], 'odin-alchemy-wgpu': [1160,760],
   'odin-fluid-wgpu': [1180,760], 'odin-jelly-bunny-wgpu': [1100,760],
@@ -99,7 +99,7 @@ const sdk = Object.fromEntries(['index.ts','thunder.ts','thumper.ts'].map(file =
 const legacy = readdirSync(root).filter(name =>
   !name.startsWith('hop-') && existsSync(join(root, name, 'electrobun.config.ts')))
 const broken = []
-for (const slug of legacy) {
+for (const slug of [...legacy, "clouds"]) {
   const dir = 'hop-' + slug
   if (process.argv.length > 2 && !process.argv.slice(2).includes(slug)) continue
   try {
@@ -127,6 +127,35 @@ for (const slug of legacy) {
       assert.deepEqual(startup.filter(c => c.kind === 'menu').map(c => c.name), ['Electrobun Docs','Colab','Electrobun Github'])
       assert.equal(invoke('docs')[0].name, 'https://electrobun.dev')
     } else assert.ok(startup.some(c => c.kind === 'window'))
+    const tick = (x, y, down = 0) => invoke('frame', [.04,1.6,0,0,down,x,y,0])
+    if (slug === 'wgpu-mlp') {
+      // Label a diagonal as 7, then draw it on the independent test pad.
+      invoke('digit7')
+      for (const offset of [0,340]) {
+        tick((offset+60)/330-1,.7,1)
+        tick((offset+260)/330-1,-.7,1)
+        const result = tick(0,0)
+        if (!offset) assert.match(invoke('save').find(c => c.name === 'status').value,/Saved 7/)
+        else assert.equal(result.find(c => c.name === 'guess').value,'7')
+      }
+      assert.equal(invoke('clearTest').find(c => c.name === 'guess').value,'–')
+    }
+    if (slug === 'clouds') {
+      tick(0,.6,1)
+      let eaten = false
+      for (let i = 0; i < 60 && !eaten; i++)
+        eaten = tick(0,.6).some(c => c.name === 'fed' && c.value === 1)
+      assert.ok(eaten,'A sheep must reach the dropped apple')
+    }
+    if (slug === 'rust-flock-wgpu') {
+      for (const side of [-1,1]) {
+        let vertices
+        for (let i = 0; i < 70; i++) vertices = tick(1.5*side,.35).find(c => c.kind === 'frame').value
+        let sum = 0
+        for (let i = 0; i < vertices.length; i += 7) sum += vertices[i]
+        assert.ok(side*sum*7/vertices.length > .65,'Follow a cursor beyond the surface without dragging')
+      }
+    }
     const draw = () => {
       const frame = invoke('frame', [1 / 60, 1.4, 3, 5, 1]).find(c => c.kind === 'frame')
       assert.ok(frame)
