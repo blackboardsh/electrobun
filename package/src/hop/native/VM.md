@@ -136,3 +136,17 @@ following in the developer console.
 const { verifyIndexedGPU } = await import('/test-indexed-gpu.mjs')
 await verifyIndexedGPU(await (await fetch('/texture.wasm')).arrayBuffer())
 ```
+
+## Experimental Apple silicon JIT
+
+Use `--hop-jit` with `build-target.py --os macos --arch aarch64`, or set
+`HOP_JIT=true` for `build.sh`. This patches the pinned zwasm checkout in
+the build directory to let the linker dispatch typed host imports and
+call the five-argument Thunder frame export. Use a separate output
+directory for the experiment. The UI-only runner stays interpreted.
+
+For a matched Flocking comparison use the same optimized main.wasm,
+2,600 agents, the same window size and a fixed pointer. Count completed
+updates when the simulation cursor wraps. The on-screen redraw count
+can include partial neighbor scans. Test local development builds only.
+Hardened distribution signing and JIT entitlements have not been verified.

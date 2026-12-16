@@ -39,6 +39,7 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--stage-devkit", type=Path,
                         help="Stage host compiler and both target runners without creating a fixture")
+    parser.add_argument("--hop-jit", action="store_true", help="Experimental Apple silicon JIT runner")
     args = parser.parse_args()
     if args.stage_devkit and (args.smoke or args.devkit):
         parser.error("--stage-devkit cannot be combined with a fixture devkit or smoke test")
@@ -51,6 +52,13 @@ def main():
     dest = args.out.resolve() / target
     dest.mkdir(parents=True, exist_ok=True)
     checkout(dest / "zwasm", "zwasm/zwasm", ZWASM)
+    if args.hop_jit:
+        if target != "aarch64-macos":
+            parser.error("--hop-jit requires macos aarch64")
+        patch = HERE / "zwasm-hop-jit.patch"
+        if subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
+                          cwd=dest / "zwasm", stderr=subprocess.DEVNULL).returncode:
+            run("git", "apply", patch, cwd=dest / "zwasm")
     if win and args.arch == "aarch64":
         patch = HERE.parent / "probe/windows-arm64.patch"
         if subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
@@ -79,6 +87,8 @@ def main():
     # On Metal, optimizing the interpreter for speed keeps both 3D starters
     # near 60 fps. Keep the smaller build for UI-only apps.
     scene_flags = [flags[0], "-Doptimize=ReleaseFast"] if args.os == "macos" else flags
+    if args.hop_jit:
+        scene_flags.append("-Dhop-jit=true")
     run(ZIG, "build", *scene_flags, "-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
         "-Dui=" + str(SRC / "ui-core/src/root.zig"), cwd=dest)
     if args.stage_devkit:

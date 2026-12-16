@@ -19,7 +19,11 @@ if [ ! -d zwasm ]; then
  git -C zwasm checkout -q --detach FETCH_HEAD
 fi
 test "$(git -C zwasm rev-parse HEAD)" = "$revision"
-"$ZIG" build -Doptimize=ReleaseFast -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig"
+if [ "${HOP_JIT:-false}" = true ]; then
+ patch="$E/src/hop/native/zwasm-hop-jit.patch"
+ git -C zwasm apply --reverse --check "$patch" 2>/dev/null || git -C zwasm apply "$patch"
+fi
+"$ZIG" build -Dhop-jit="${HOP_JIT:-false}" -Doptimize=ReleaseFast -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig"
 "$ZIG" build -Doptimize=ReleaseSmall -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig" -Dbundle-thunder=false
 node "$E/src/browser/hop/build-compiler.mjs" "$WORK/hop-compiler.mjs"
 (cd "$E/src/launcher" && "$ZIG" build -Doptimize=ReleaseSmall -p "$WORK/launcher")

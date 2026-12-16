@@ -1,0 +1,92 @@
+diff --git a/src/api/instance.zig b/src/api/instance.zig
+index a545bc9..31fc758 100644
+--- a/src/api/instance.zig
++++ b/src/api/instance.zig
+@@ -1296,4 +1296,8 @@ fn collectFuncImportTargets(
+         if (i >= bindings.len or bindings[i] != .func) return error.Unsupported;
+         const hc = bindings[i].func.host_call;
++        if (hc.jit_dispatch != 0) {
++            try out.append(ta, .{ .idx = func_idx, .dispatch_ptr = hc.jit_dispatch, .payload = 0 });
++            continue;
++        }
+         if (hc.fn_ptr != hostFuncThunk) return error.Unsupported; // cross-module / non-embedder
+         const payload: *HostFuncPayload = @ptrCast(@alignCast(hc.ctx));
+diff --git a/src/engine/codegen/shared/entry.zig b/src/engine/codegen/shared/entry.zig
+index 6e57966..64819ec 100644
+--- a/src/engine/codegen/shared/entry.zig
++++ b/src/engine/codegen/shared/entry.zig
+@@ -3458,2 +3458,7 @@ test "jit_cohort_clobbers covers every pool GPR the active convention makes call
+     }
+ }
++
++pub fn callVoid_4f32_i32(module: linker.JitModule, idx: u32, rt: *JitRuntime, args: [4]f32, last: u32) Error!void {
++    const Fn = *const fn (*const JitRuntime, f32, f32, f32, f32, u32) callconv(.c) void;
++    return invokeAndCheckVoid(rt, module.entry(idx, Fn), .{ args[0], args[1], args[2], args[3], last });
++}
+diff --git a/src/engine/runner.zig b/src/engine/runner.zig
+index 5a6249b..8ee5857 100644
+--- a/src/engine/runner.zig
++++ b/src/engine/runner.zig
+@@ -1520,4 +1520,13 @@ pub const JitInstance = struct {
+         const run_as_void = sig.results.len == 0 or ref_result;
+
++        if (sig.results.len == 0 and args.len == 5 and
++            sig.params[0] == .f32 and sig.params[1] == .f32 and sig.params[2] == .f32 and
++            sig.params[3] == .f32 and sig.params[4] == .i32)
++        {
++            var values: [4]f32 = undefined;
++            inline for (0..4) |k| values[k] = @bitCast(@as(u32, @truncate(args[k])));
++            try entry.callVoid_4f32_i32(m, func_idx, r, values, @truncate(args[4]));
++            return null;
++        }
+         if (sig.params.len == 0) {
+             if (run_as_void) {
+diff --git a/src/runtime/runtime.zig b/src/runtime/runtime.zig
+index 200149d..3665e93 100644
+--- a/src/runtime/runtime.zig
++++ b/src/runtime/runtime.zig
+@@ -96,4 +96,5 @@ inline fn rawFreeOwned(alloc: Allocator, comptime T: type, slice: []T) void {
+ /// entries; ctx is typically a `*wasi.Host`.
+ pub const HostCall = struct {
++    jit_dispatch: usize = 0,
+     fn_ptr: *const fn (*Runtime, *anyopaque) anyerror!void,
+     ctx: *anyopaque,
+diff --git a/src/zwasm/linker.zig b/src/zwasm/linker.zig
+index ca5cd7e..e19eaa1 100644
+--- a/src/zwasm/linker.zig
++++ b/src/zwasm/linker.zig
+@@ -144,4 +144,5 @@ pub const Linker = struct {
+
+     pub const HostFuncEntry = struct {
++        jit_dispatch: usize = 0,
+         thunk_fn: *const fn (*_runtime.Runtime, *anyopaque) anyerror!void,
+         ctx: *anyopaque,
+@@ -196,4 +197,6 @@ pub const Linker = struct {
+     };
+
++    pub const JitRuntime = @import("../engine/codegen/shared/jit_abi.zig").JitRuntime;
++
+     pub fn init(engine: *_engine.Engine) Linker {
+         return .{ .engine = engine };
+@@ -686,5 +689,5 @@ pub const Linker = struct {
+                                 bindings_list.append(scratch, .{
+                                     .func = .{
+-                                        .host_call = .{ .fn_ptr = host.thunk_fn, .ctx = host.ctx },
++                                        .host_call = .{ .fn_ptr = host.thunk_fn, .ctx = host.ctx, .jit_dispatch = host.jit_dispatch },
+                                         .source = .wasi,
+                                     },
+@@ -851,10 +854,8 @@ pub const Linker = struct {
+         // a start trap (its rich LinkError covers the import-resolution failures);
+         // surfacing a start trap here is a follow-up if a consumer needs it (D-275).
+-        // ADR-0200 / D-496 — the Linker path stays INTERP-pinned even after the
+-        // `.auto`→JIT flip: cross-module func/global/table/memory aliasing +
+-        // component graph wiring are interp-runtime invariants (the JIT instance
+-        // exposes accessors but not the cross-instance aliasing the Linker builds).
+-        // Engine selection on the Linker is a separate follow-up slice.
+-        const inst_ptr = _api_instance.instantiateInternal(mod.c_store, mod.c_handle, pre.asBuilder(), null, limits, .interp) orelse return error.InstantiateFailed;
++        // Hop registers only scalar callbacks with matching C ABI adapters.
++        // Keep other Linker uses, including cross-module aliases, interpreter-only.
++        const mode: _api_instance.EngineKind = if (opts.engine == .jit) .jit else .interp;
++        const inst_ptr = _api_instance.instantiateInternal(mod.c_store, mod.c_handle, pre.asBuilder(), null, limits, mode) orelse return error.InstantiateFailed;
+         return .{ .handle = inst_ptr, .c_store = mod.c_store };
+     }

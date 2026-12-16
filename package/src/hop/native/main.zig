@@ -6,7 +6,55 @@ const std = @import("std");
 const eb = @import("electrobun");
 const ui = @import("electrobun_ui");
 const zw = @import("zwasm");
-const Caller = zw.Caller;
+const Caller = struct { bytes: ?[]u8 };
+
+// Both backends derive their argument types from the same native callback.
+// Acquire a fresh memory view on each call because Wasm memory can grow.
+fn Bridge(comptime Context: type, comptime abi: std.builtin.CallingConvention, comptime callback: anytype) type {
+    const info = @typeInfo(@TypeOf(callback)).@"fn";
+    const P = info.param_types;
+    const R = info.return_type.?;
+    return struct {
+        fn memory(ctx: *Context) Caller {
+            if (Context == zw.Caller) return .{ .bytes = if (ctx.memory()) |mem| mem.slice() else null };
+            return .{ .bytes = if (ctx.mem_limit > 0) ctx.vm_base[0..ctx.mem_limit] else null };
+        }
+        fn call0(ctx: *Context) callconv(abi) R {
+            var c = memory(ctx);
+            return callback(&c);
+        }
+        fn call1(ctx: *Context, p1: P[1].?) callconv(abi) R {
+            var c = memory(ctx);
+            return callback(&c, p1);
+        }
+        fn call2(ctx: *Context, p1: P[1].?, p2: P[2].?) callconv(abi) R {
+            var c = memory(ctx);
+            return callback(&c, p1, p2);
+        }
+        fn call3(ctx: *Context, p1: P[1].?, p2: P[2].?, p3: P[3].?) callconv(abi) R {
+            var c = memory(ctx);
+            return callback(&c, p1, p2, p3);
+        }
+        fn call4(ctx: *Context, p1: P[1].?, p2: P[2].?, p3: P[3].?, p4: P[4].?) callconv(abi) R {
+            var c = memory(ctx);
+            return callback(&c, p1, p2, p3, p4);
+        }
+        fn call5(ctx: *Context, p1: P[1].?, p2: P[2].?, p3: P[3].?, p4: P[4].?, p5: P[5].?) callconv(abi) R {
+            var c = memory(ctx);
+            return callback(&c, p1, p2, p3, p4, p5);
+        }
+        const call = @field(@This(), std.fmt.comptimePrint("call{d}", .{P.len - 1}));
+    };
+}
+
+fn bind(linker: *zw.Linker, module: []const u8, name: []const u8, comptime callback: anytype) !void {
+    const interp = Bridge(zw.Caller, .auto, callback);
+    try linker.defineFunc(module, name, @TypeOf(interp.call), interp.call);
+    if (@import("hop_options").jit) {
+        const jit = Bridge(zw.Linker.JitRuntime, .c, callback);
+        linker.entries.items[linker.entries.items.len - 1].payload.host_func.jit_dispatch = @intFromPtr(&jit.call);
+    }
+}
 const a = std.heap.c_allocator;
 const Runtime = ui.reactive.Runtime;
 const Item = struct { label: []const u8, action: []const u8, checked: bool = false, enabled: bool = true };
@@ -32,7 +80,7 @@ fn eq(x: []const u8, y: []const u8) bool {
 // AssemblyScript references point past a little-endian byte length.
 // Copy strings before returning to Wasm, which may grow or reuse memory.
 fn string(c: *Caller, offset: i32) ![]u8 {
-    const mem = (c.memory() orelse return error.NoMemory).slice();
+    const mem = c.bytes orelse return error.NoMemory;
     const p: usize = @as(u32, @bitCast(offset));
     if (p < 4 or p > mem.len or p % 2 != 0) return error.InvalidPointer;
     const len = std.mem.readInt(u32, mem[p - 4 ..][0..4], .little);
@@ -73,7 +121,7 @@ fn gpuResource(c: *Caller, kind: i32, ptr: i32, n: i32, ip: i32, m: i32) i32 {
         return 0;
     }
     if (!accepting_frame or failed) return 0;
-    const memory = (c.memory() orelse return 0).slice();
+    const memory = c.bytes orelse return 0;
     const upload = thunder.UploadData.fromWasm(memory, kind, ptr, n, ip, m) catch {
         fail();
         return 0;
@@ -86,7 +134,7 @@ fn gpuResource(c: *Caller, kind: i32, ptr: i32, n: i32, ip: i32, m: i32) i32 {
 fn indexed(c: *Caller, ptr: i32, n: i32, background: i32) void {
     if (!accepting_frame or failed) return fail();
     accepting_frame = false;
-    const memory = (c.memory() orelse return fail()).slice();
+    const memory = c.bytes orelse return fail();
     const records = thunder.drawsFromWasm(memory, ptr, n) catch return fail();
     if (!thunderIndexed(records.ptr, @intCast(n), background)) fail();
 }
@@ -94,7 +142,7 @@ fn indexed(c: *Caller, ptr: i32, n: i32, background: i32) void {
 fn submit(c: *Caller, ptr: i32, count: i32) void {
     if (!accepting_frame) return fail();
     accepting_frame = false;
-    const memory = (c.memory() orelse return fail()).slice();
+    const memory = c.bytes orelse return fail();
     const frame = thunder.Frame.fromWasm(memory, ptr, count) catch return fail();
     frame.submit(thunderUpload) catch fail();
 }
@@ -143,7 +191,7 @@ extern fn hopLaunchApplication(name: [*]const u8, count: usize) void;
 
 fn destination(c: *Caller, dest: i32, capacity: i32) ?[]u8 {
     if (dest < 0 or capacity < 0) return null;
-    const mem = (c.memory() orelse return null).slice();
+    const mem = c.bytes orelse return null;
     const start: usize = @intCast(dest);
     const n: usize = @intCast(capacity);
     if (start > mem.len or n > mem.len - start) return null;
@@ -548,7 +596,7 @@ pub fn main(init: std.process.Init) !void {
     var linker = zw.Linker.init(&engine);
     if (@import("hop_options").thunder) {
         inline for (.{ .{ "hop", "submit", submit }, .{ "hop", "resource", gpuResource }, .{ "hop", "indexed", indexed }, .{ "hop", "input", gpuInput } }) |spec| {
-            try linker.defineFunc(spec[0], spec[1], @TypeOf(spec[2]), spec[2]);
+            try bind(&linker, spec[0], spec[1], spec[2]);
         }
     }
     inline for (.{
@@ -580,9 +628,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "text", text },
         .{ "env", "abort", abortGuest },
     }) |spec| {
-        try linker.defineFunc(spec[0], spec[1], @TypeOf(spec[2]), spec[2]);
+        try bind(&linker, spec[0], spec[1], spec[2]);
     }
-    guest = try linker.instantiate(&mod, .{ .max_memory_pages = .{ .limited = 256 }, .fuel = .{ .limited = 50000000 } });
+    guest = try linker.instantiate(&mod, .{ .engine = if (@import("hop_options").jit) .jit else .interp, .max_memory_pages = .{ .limited = 256 }, .fuel = .{ .limited = 50000000 } });
+    if (smoke) std.debug.print("engine {s}\n", .{@tagName(guest.engine())});
     animated = guest.exportFuncSig("frame") != null;
     const exports = try mod.exports(a);
     for (exports.items) |*item| {

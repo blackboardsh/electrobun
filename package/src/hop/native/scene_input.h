@@ -14,6 +14,8 @@ static SceneInput sceneInput;
 
 extern "C" float thunderInput(int32_t channel) {
     if (channel == 2) return float(sceneInput.keys);
+    if (channel == 3) return float(sceneInput.width);
+    if (channel == 4) return float(sceneInput.height);
     if (!sceneInput.moved || sceneInput.width <= 0 || sceneInput.height <= 0) return 0;
     if (channel == 0) return float(2 * sceneInput.x / sceneInput.width - 1);
     if (channel == 1) return float(1 - 2 * sceneInput.y / sceneInput.height);

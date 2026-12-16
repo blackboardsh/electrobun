@@ -37,7 +37,11 @@ pub fn build(b: *std.Build) void {
     }
 
     const thunder = b.option(bool, "bundle-thunder", "Include app-controlled Thunder scenes") orelse true;
+    const jit = b.option(bool, "hop-jit", "Experimental Hop JIT for Apple silicon") orelse false;
+    if (jit and (!thunder or target.result.os.tag != .macos or target.result.cpu.arch != .aarch64))
+        @panic("Hop JIT requires the macOS arm64 Thunder runner");
     const options = b.addOptions();
+    options.addOption(bool, "jit", jit);
     options.addOption(bool, "thunder", thunder);
     const exe = b.addExecutable(.{
         .name = if (thunder) "hop" else "hop-ui",
@@ -59,7 +63,7 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "user32", "gdi32" }) |lib|
             exe.root_module.linkSystemLibrary(lib, .{});
     }
-    const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = @as(enum { interp }, .interp) });
+    const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = if (jit) @as(enum { interp, both }, .both) else .interp });
     exe.root_module.addImport("zwasm", zw.module("zwasm"));
     b.installArtifact(exe);
 }
