@@ -19,6 +19,8 @@ await build({
     runtime: 'runtime.js',
   },
   bundle: true,
+  // Bundled workers also run inside opaque preview frames as classic blob scripts.
+  define: { 'import.meta.url': 'self.location.href' },
   format: 'esm',
   platform: 'browser',
   outdir: out,

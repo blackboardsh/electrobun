@@ -2,9 +2,9 @@ import { mountViews } from './views.js'
 import { surface } from '../gpu-ui/surface.js'
 import { gpuCanvas, pipeline } from '../gpu-ui/webgpu.js'
 
-export async function loadRuntime() {
+export async function loadRuntime(fetchAsset = fetch) {
   async function asset(name) {
-    const response = await fetch(name)
+    const response = await fetchAsset(name)
     if (!response.ok) throw Error('Missing asset ' + name)
     return response
   }
@@ -32,7 +32,7 @@ export async function loadRuntime() {
 }
 
 export function prepare(runtime, compiled, files, onFault) {
-  const worker = new Worker(runtime.url, { type: 'module' })
+  const worker = new Worker(runtime.url, { type: runtime.workerType ?? 'module' })
   const passes = WebAssembly.Module.imports(compiled).some(i => i.module === 'hop' && i.name === 'pass')
   const root = document.createElement('div')
   root.tabIndex = 0

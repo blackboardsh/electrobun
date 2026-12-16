@@ -1,16 +1,16 @@
 import { compile } from './compiler.js'
 let last
-self.onmessage = async ({ data: { revision, source, sdk } }) => {
+self.onmessage = async ({ data: { revision, source, sdk, previewOnly = false } }) => {
   const start = performance.now()
   try {
-    const key = JSON.stringify([source, sdk])
+    const key = JSON.stringify([source, sdk, previewOnly])
     if (key !== last?.key) {
       const bytes = await compile(source, sdk)
-      const digest = await crypto.subtle.digest('SHA-256', bytes)
+      const digest = previewOnly ? null : await crypto.subtle.digest('SHA-256', bytes)
       last = {
         key,
         module: await WebAssembly.compile(bytes),
-        hash: Array.from(new Uint8Array(digest), (b) =>
+        hash: digest && Array.from(new Uint8Array(digest), (b) =>
           b.toString(16).padStart(2, '0'),
         ).join(''),
       }
