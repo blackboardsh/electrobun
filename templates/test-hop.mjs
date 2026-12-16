@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 // Run with node after installing package/src/browser/hop's pinned dependencies.
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
@@ -14,7 +15,7 @@ const referenceSizes = {
   'multitab-browser': [1400,900], 'notes-app': [900,650], 'odin-alchemy-wgpu': [1160,760],
   'odin-fluid-wgpu': [1180,760], 'odin-jelly-bunny-wgpu': [1100,760],
   'odin-particles-wgpu': [1080,740], 'odin-tree-wgpu': [1120,740],
-  'photo-booth': [1000,700], 'remote-web-app': [1100,760], 'rust-flock-wgpu': [800,540],
+  'photo-booth': [1000,700], 'remote-web-app': [1100,760], 'rust-flock-wgpu': [1120,740],
   'sqlite-crud': [700,600], 'ui-color-picker': [512,336], 'ui-launcher': [620,372],
   'ui-wgpu': [900,560], 'wgpu-babylon': [960,540], 'wgpu-mlp': [1040,780],
   'wgpu-threejs': [920,640], wgpu: [640,640], 'zig-wgpu': [1040,720],
@@ -132,34 +133,48 @@ for (const slug of [...legacy, "clouds"]) {
       // Label a diagonal as 7, then draw it on the independent test pad.
       invoke('digit7')
       for (const offset of [0,340]) {
-        tick((offset+60)/330-1,.7,1)
-        tick((offset+260)/330-1,-.7,1)
+        tick((offset+60)/404-1,.7,1)
+        tick((offset+260)/404-1,-.7,1)
         const result = tick(0,0)
-        if (!offset) assert.match(invoke('save').find(c => c.name === 'status').value,/Saved 7/)
+        if (!offset) assert.match(invoke('save').findLast(c => c.name === 'status').value,/Saved 7/)
         else assert.equal(result.find(c => c.name === 'guess').value,'7')
       }
       assert.equal(invoke('clearTest').find(c => c.name === 'guess').value,'–')
     }
     if (slug === 'clouds') {
-      tick(0,.6,1)
-      let eaten = false
-      for (let i = 0; i < 60 && !eaten; i++)
-        eaten = tick(0,.6).some(c => c.name === 'fed' && c.value === 1)
-      assert.ok(eaten,'A sheep must reach the dropped apple')
+      let result
+      for(let i=0;i<8;i++) result=tick(0,0)
+      const ops=result.find(c=>c.kind==='frame').value.passes
+      const digest=slot=>createHash('sha256').update(ops.find(o=>o.op===1&&o.slot===slot).data).digest('hex')
+      // Cloud Lab ca81df11 cells.dat and buildForm('cumulus',18).data
+      assert.equal(digest(0),'1f62e8a3113dd96e9e565e914339633fea536b6f9561971172fab699b1928daf')
+      assert.equal(digest(1),'fcca218d91ffe13df0048a9dbff10edd98c67c6c859945461f86d3b73a5c59ca')
+      assert.deepEqual(ops.filter(o=>o.op===4).map(o=>o.slot),[0,1,2,3])
+      const steady=tick(0,0).find(c=>c.kind==='frame').value.passes
+      assert.ok(steady.every(o=>o.op===3 || o.op===4))
+      assert.deepEqual(steady.filter(o=>o.op===4).map(o=>o.slot),[2,3])
+      assert.equal(invoke('toggle')[0].value,'Fly')
+      tick(0,0)
+      assert.deepEqual(tick(0,0),[])
+      assert.equal(invoke('toggle')[0].value,'Pause')
     }
     if (slug === 'rust-flock-wgpu') {
-      for (const side of [-1,1]) {
-        let vertices
-        for (let i = 0; i < 70; i++) vertices = tick(1.5*side,.35).find(c => c.kind === 'frame').value
-        let sum = 0
-        for (let i = 0; i < vertices.length; i += 7) sum += vertices[i]
-        assert.ok(side*sum*7/vertices.length > .65,'Follow a cursor beyond the surface without dragging')
-      }
+      const birds = (x,y) => tick(x,y).find(c => c.kind === 'frame').value
+      const first = birds(0,0)
+      assert.equal(first.length,2600*3*7)
+      // The original highlights the repulsion zone and leaves distant birds blue.
+      let hot = 0
+      for (let i=0; i<first.length; i+=21) if (first[i+4]>.6) hot++
+      assert.ok(hot>10 && hot<500)
+      for (let i=0;i<10;i++) birds(1.15,0)
+      const outside = birds(1.15,0)
+      assert.ok(outside.some((v,i) => i%21===4 && v>.6))
+      assert.ok(outside.filter((v,i) => i%21===0 && v<0).length>900)
     }
     const draw = () => {
       const frame = invoke('frame', [1 / 60, 1.4, 3, 5, 1]).find(c => c.kind === 'frame')
       assert.ok(frame)
-      assert.ok(frame.value.length || frame.value.draws?.length)
+      assert.ok(frame.value.length || frame.value.draws?.length || frame.value.passes?.length)
       return frame
     }
     const graphics = html.includes('<gpuview')

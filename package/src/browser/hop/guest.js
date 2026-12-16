@@ -1,3 +1,4 @@
+import { encoder } from './passes.js'
 import { retained } from './indexed.js'
 
 // This adapter runs in the guest Worker, never on the UI thread.
@@ -19,10 +20,18 @@ export function launch(module) {
     enqueue({ kind, name: string(ptr), value })
   }
   let rendering = false, keys = 0
-  const pointer = new Float32Array(2)
+  const pointer = new Float32Array(8)
   const pointerBits = new Int32Array(pointer.buffer)
   const gpu = retained(() => guest.memory.buffer, () => rendering)
+  const encode = encoder(() => guest.memory.buffer, value => {
+    rendering = false
+    enqueue({ kind: 'frame', value })
+  })
   const hop = {
+    pass(...args) {
+      if (!rendering) throw Error('Thunder passes require a frame')
+      encode(...args)
+    },
     input: channel => channel === 2 ? keys : pointerBits[channel] ?? 0,
     resource: gpu.resource,
     indexed(...args) {
@@ -94,6 +103,11 @@ export function launch(module) {
     if (rendering) {
       pointer[0] = args[5] ?? 0
       pointer[1] = args[6] ?? 0
+      pointer[3] = args[8] ?? 0
+      pointer[4] = args[9] ?? 0
+      pointer[5] = args[10] ?? 0
+      pointer[6] = args[11] ?? 0
+      pointer[7] = args[12] ?? 0
       keys = args[7] ?? 0
     }
     guest[name](...(args || []))

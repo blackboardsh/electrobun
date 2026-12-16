@@ -1,10 +1,16 @@
 <main>
-  <div class="bar">
-    <h1>Flocking</h1>
-    <button onclick={scatter}>Scatter</button>
-    <button onclick={more}>Add birds</button>
-    <button onclick={reset}>Reset</button>
+  <div class="stage">
+    <div class="topbar"><div><h1>Flocking</h1><p>{count} agents</p></div><div><span>FPS</span><strong>{fps}</strong></div></div>
+    <gpuview id="scene"></gpuview>
   </div>
-  <gpuview id="scene"></gpuview>
-  <div class="hint">Move the pointer anywhere on the desktop</div>
+  <div class="controls">
+    <div>Agents<input id="agents" type="range" min="400" max="5000" step="100" value="2600" oninput={tune}></div>
+    <div>Repel<input id="repel" type="range" min="0" max="40" value="26" oninput={tune}></div>
+    <div>Speed<input id="speed" type="range" min="40" max="260" step="5" value="145" oninput={tune}></div>
+    <div>Cohesion<input id="cohesion" type="range" min="0" max="40" value="13" oninput={tune}></div>
+    <div>Separation<input id="separation" type="range" min="0" max="40" value="22" oninput={tune}></div>
+    <div><span>SURFACE</span><strong>{surface}</strong></div>
+    <div><span>GPU VIEW</span><strong>Thunder</strong></div>
+    <div><span>CURSOR</span><strong>{cursor}</strong></div>
+  </div>
 </main>

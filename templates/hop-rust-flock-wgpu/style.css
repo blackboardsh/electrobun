@@ -1,9 +1,13 @@
-body { margin: 0; background: #151629; color: #faf9ff; font-family: Roboto, sans-serif; }
-main { padding: 0 18px; }
-.bar { display: flex; align-items: center; height: 68px; gap: 10px; }
-h1 { margin: 0; flex: 1; font-size: 21px; }
-button { background: #3c3863; border: 0; border-radius: 9px; color: white; padding: 9px 13px; font-size: 14px; }
-button:hover { background: #57508a; }
-button:active { background: #6760bc; }
-gpuview { display: block; width: 100%; height: calc(100vh - 112px); }
-.hint { margin-top: 12px; color: #c0bfdc; font-size: 14px; }
+body { margin:0; background:#101114; color:#f3f6f8; font-family:Roboto,sans-serif; }
+main { display:flex; height:100vh; }
+.stage { flex:1; min-width:0; background:#111216; }
+.topbar { display:flex; align-items:center; justify-content:space-between; padding:18px 20px 14px; height:44px; }
+h1 { font-size:18px; margin:0; }
+p { margin:4px 0 0; color:#aab4bf; font-size:13px; }
+strong, span { display:block; }
+strong { font-size:16px; color:#f3f6f8; }
+span { font-size:11px; color:#8f9aa5; margin-bottom:2px; }
+.controls { width:220px; max-width:38%; padding:20px; background:#171a1f; color:#d8dee5; font-size:13px; }
+.controls div { margin-bottom:16px; }
+input { display:block; width:100%; height:18px; margin-top:6px; accent-color:#46d6a8; }
+gpuview { display:block; width:100%; height:calc(100vh - 76px); }

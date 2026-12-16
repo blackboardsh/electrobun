@@ -82,7 +82,9 @@ export function transfers(commands) {
   const list = []
   for (const { kind, value } of commands) {
     if (kind !== 'frame' || value.releases) continue
-    if (!value.draws) list.push(value.buffer)
+    if (value.passes) {
+      for (const op of value.passes) if (op.data instanceof Uint8Array) list.push(op.data.buffer)
+    } else if (!value.draws) list.push(value.buffer)
     else {
       list.push(value.draws.buffer)
       for (const update of value.updates) {

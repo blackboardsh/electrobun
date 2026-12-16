@@ -1,7 +1,7 @@
 import { thunder } from './thunder.js'
 
 // The template stays in GPU UI. Only the host can create compositor layers.
-export function mountViews(root, view, runtime, tick) {
+export function mountViews(root, view, runtime, tick, passes) {
   const { ui, copy } = view
   const layers = []
   for (const tag of ['gpuview', 'webview']) {
@@ -16,6 +16,13 @@ export function mountViews(root, view, runtime, tick) {
     host.className = tag
     host.style.cssText = 'position:absolute;overflow:hidden;border-radius:12px'
     host.hidden = true
+    if (passes && tag === 'gpuview') {
+      host.style.borderRadius = '0'
+      for (const canvas of root.querySelectorAll(':scope > canvas')) {
+        canvas.style.pointerEvents = 'none'
+        canvas.style.zIndex = '1'
+      }
+    }
     root.append(host)
     layers.push({ host, id, src, tag })
   }
@@ -55,7 +62,7 @@ export function mountViews(root, view, runtime, tick) {
       for (const layer of layers) {
         const { host, src, tag } = layer
         if (tag === 'gpuview') {
-          layer.surface = thunder(host, runtime.graphics, tick)
+          layer.surface = thunder(host, runtime.graphics, tick, passes)
           layer.dispose = layer.surface.dispose
         }
         else if (tag === 'webview' && runtime.webview) {

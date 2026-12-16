@@ -33,6 +33,7 @@ export async function loadRuntime() {
 
 export function prepare(runtime, compiled, files, onFault) {
   const worker = new Worker(runtime.url, { type: 'module' })
+  const passes = WebAssembly.Module.imports(compiled).some(i => i.module === 'hop' && i.name === 'pass')
   const root = document.createElement('div')
   root.tabIndex = 0
   root.setAttribute(
@@ -134,7 +135,7 @@ export function prepare(runtime, compiled, files, onFault) {
     update(commands)
     run.trayOnly = !!run.tray && !commands.some(c => c.kind === 'window')
     if (run.trayOnly) run.title = run.tray
-    if (run.transparent) ui.setTransparent(true)
+    if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
     const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
@@ -142,7 +143,7 @@ export function prepare(runtime, compiled, files, onFault) {
       if (dead || pending) return false
       send('frame', undefined, args)
       return true
-    }))
+    }), passes)
     paint(400, 270, 1)
   }
   function update(commands) {
@@ -222,8 +223,8 @@ export function prepare(runtime, compiled, files, onFault) {
       'pointerleave',
     ].entries()) {
       root.addEventListener(type, (e) => {
-        if (e.target.closest('.webview,.gpuview')) return
-        if (i === 1) {
+        if (e.target.closest(passes ? '.webview' : '.webview,.gpuview')) return
+        if (i === 1 && !passes) {
           root.focus()
           root.setPointerCapture(e.pointerId)
         }

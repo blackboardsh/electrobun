@@ -1,26 +1,27 @@
 <main>
   <h1>GPU MLP Digit Demo</h1>
-  <p>Draw a digit (0–9). Train on the left, test on the right.</p>
-  <div class="row"><div>Training Canvas</div><div>Inference Canvas</div></div>
+  <p>Draw a digit (0–9) in the box.</p>
+  <div class="row labels"><div>Training Canvas</div><div>Inference Canvas</div><span>Downsampled</span></div>
   <gpuview id="scene"></gpuview>
   <div class="row">
-    <div class="digits">
-      <button onclick={digit0}>0</button>
-      <button onclick={digit1}>1</button>
-      <button onclick={digit2}>2</button>
-      <button onclick={digit3}>3</button>
-      <button onclick={digit4}>4</button>
-      <button onclick={digit5}>5</button>
-      <button onclick={digit6}>6</button>
-      <button onclick={digit7}>7</button>
-      <button onclick={digit8}>8</button>
-      <button onclick={digit9}>9</button>
+    <div class="pad">
+      <div class="digits"><button class:active={chosen0} onclick={digit0}>0</button><button class:active={chosen1} onclick={digit1}>1</button><button class:active={chosen2} onclick={digit2}>2</button><button class:active={chosen3} onclick={digit3}>3</button><button class:active={chosen4} onclick={digit4}>4</button></div>
+      <div class="digits"><button class:active={chosen5} onclick={digit5}>5</button><button class:active={chosen6} onclick={digit6}>6</button><button class:active={chosen7} onclick={digit7}>7</button><button class:active={chosen8} onclick={digit8}>8</button><button class:active={chosen9} onclick={digit9}>9</button></div>
+      <button class="save" class:hidden={unselected} onclick={save}>Save Sample</button>
     </div>
-    <div class="prediction">Prediction　{guess}</div>
+    <div class="pad">
+      <div class="prediction">Prediction<strong>{guess}</strong></div>
+    </div>
+    <div class="controls">
+      <button onclick={clear}>Clear</button>
+      <p>{status}</p>
+    </div>
   </div>
-  <div class="row">
-    <div><button onclick={save}>Save Sample</button></div>
-    <div><button onclick={clearTest}>Clear test</button><button onclick={clear}>Clear both</button></div>
+  <div class="notes">
+    <div class="guide"><h2>HOW THIS WORKS</h2>
+      <p>Draw on the left, choose the digit and save a sample. Draw on the right to see the prediction.</p>
+      <h2>LOG OUTPUT</h2><p>Each score measures the match to a digit. The highest score wins.</p>
+    </div>
+    <div class="scores"><span>{score0}</span><span>{score1}</span><span>{score2}</span><span>{score3}</span><span>{score4}</span><span>{score5}</span><span>{score6}</span><span>{score7}</span><span>{score8}</span><span>{score9}</span></div>
   </div>
-  <p>{status}</p>
 </main>

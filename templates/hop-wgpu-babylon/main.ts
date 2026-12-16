@@ -256,8 +256,8 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   bounce = Mathf.max(0, bounce - dt * 4)
   spring.position.y = countdown > 0 ? -0.55 + 0.14 * Mathf.cos(time * 8) : to == CENTER ? -0.18 * bounce : 0
   const arc:f32 = to < 0 ? 1 : 0
-  bunny.children[0].visible = facing == 1
-  bunny.children[1].visible = facing == -1
+  bunny.children[0].visible = facing == -1
+  bunny.children[1].visible = facing == 1
   const scale: f32 = 0.82 + f32(score) * 0.024
   const squash: f32 = bounce * 0.22 + 0.024 * Mathf.sin(time * 4)
   bunny.scale.set(scale * (1 + squash), scale * (1 - squash), scale)

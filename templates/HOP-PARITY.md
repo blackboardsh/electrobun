@@ -10,7 +10,7 @@ handler execution. Dash’s `node unkernal/tests/templates.mjs` launches the 21
 portable starters and checks Bunny tracking and tray-only startup. Neither
 suite establishes visual equivalence.
 
-Clouds is a Hop-only starter. Exercise dragging, release, feeding and idle animation independently.
+Clouds ports Cloud Lab’s Sun gate example. Check the reference volume hashes, matched camera frames, Pause and Fly in web Dash. Native programmable passes remain outstanding.
 
 ## Outstanding comparisons
 

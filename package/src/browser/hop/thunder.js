@@ -1,3 +1,4 @@
+import { fullscreen } from './passes.js'
 import { indexedGPU, indexedCPU } from './indexed-renderer.js'
 
 const shader = `
@@ -103,20 +104,22 @@ function software(canvas) {
   }
 }
 
-export function thunder(host, graphics, tick) {
+export function thunder(host, graphics, tick, passes = false) {
   let canvas = document.createElement('canvas'), renderer
-  if (graphics) try {
+  if (passes) renderer = fullscreen(canvas)
+  else if (graphics) try {
     renderer = gpuRenderer(canvas, graphics)
   } catch (e) {
     console.warn(e)
     canvas = document.createElement('canvas')
   }
-  host.dataset.renderer = renderer ? 'WebGPU' : 'Canvas 2D'
+  host.dataset.renderer = passes ? 'WebGL 2' : renderer ? 'WebGPU' : 'Canvas 2D'
   if (!renderer) renderer = software(canvas)
   canvas.style.cssText = 'width:100%;height:100%;display:block'
   host.append(canvas)
   let frame, last = 0, dx = 0, dy = 0, drag
   let pointerX = 0, pointerY = 0, keys = 0
+  const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')
   const keyMask = { ArrowLeft: 1, ArrowRight: 2, ArrowUp: 4, ArrowDown: 8, ' ': 16 }
   host.tabIndex = 0
   host.onkeydown = host.onkeyup = e => {
@@ -158,11 +161,11 @@ export function thunder(host, graphics, tick) {
     frame = requestAnimationFrame(animate)
     const w = host.clientWidth, h = host.clientHeight
     if (!w || !h || host.closest('[inert]')) return
-    const scale = Math.min(devicePixelRatio, 2, 2048 / Math.max(w,h))
+    const scale = Math.min(devicePixelRatio, passes ? Math.sqrt(1e6/(w*h)) : 2, 2048 / Math.max(w,h))
     const width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale))
     if (width !== canvas.width) canvas.width = width
     if (height !== canvas.height) canvas.height = height
-    if (tick(Math.min(.05,(now-last)/1000), w/h, dx, dy, +!!drag, pointerX, pointerY, keys)) {
+    if (tick(Math.min(passes ? .1 : .05,(now-last)/1000), w/h, dx, dy, +!!drag, pointerX, pointerY, keys, w, h, +!!reducedMotion?.matches, width, height)) {
       last = now
       dx = dy = 0
     }

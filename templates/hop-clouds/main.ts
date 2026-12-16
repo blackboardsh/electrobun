@@ -1,232 +1,352 @@
-const W = 840, H = 480
-import { window, size, signal } from "electrobun"
-import { IndexedGeometry, Texture, RenderPass, pointerX, pointerY } from "electrobun/thunder"
+// Sun gate, a Hop / Thunder port of Lovis Odin's Cloud Lab.
+// https://github.com/lovisdotio/cloud-lab/blob/ca81df11147cdfc32b9a65cac83fc8c7dc6e5ba3/examples/index.html
+// See artwork.ts for the original GLSL, cumulus seed data and MIT license.
+import { window, size, text } from "electrobun"
+import { Pass, pixelWidth, pixelHeight, prefersReducedMotion } from "electrobun/thunder"
+import { volume, bake, trace, finish, lobes } from "./artwork"
 
-// One retained quad. Keep geometry fixed and update the RGBA pixels.
-const positions = new Float32Array(4 * 11)
-const indices = new Uint32Array(6)
-const quad = new IndexedGeometry(positions, indices)
-const mvp = new Float32Array(16)
-const pass = new RenderPass()
-const pixels = new Uint8Array(W * H * 4)
-const texture = new Texture(W, H, pixels)
-
-function setupQuad(): void {
-  for (let i = 0; i < 4; i++) {
-    const p = i * 11
-    const u = f32(i % 2), v = f32(i / 2)
-    positions[p] = 2 * u - 1
-    positions[p + 1] = 1 - 2 * v
-    positions[p + 2] = .5
-    positions[p + 3] = positions[p + 4] = positions[p + 5] = positions[p + 8] = 1
-    positions[p + 9] = u
-    positions[p + 10] = v
-    mvp[i * 5] = 1
+// Reproduce engine/noise.mjs locally. Only the seven small lattices are
+// random. The seamless 96³ RGBA8 volume is identical across runs.
+let seed: u32 = 773134
+function lattice(n: i32, channels: i32): Float32Array {
+  const a = new Float32Array(n * n * n * channels)
+  for (let i = 0; i < a.length; i++) {
+    seed = 1664525 * seed + 1013904223
+    unchecked((a[i] = f32(f64(seed) / 4294967296)))
   }
-  indices[0] = 0; indices[1] = 2; indices[2] = 1
-  indices[3] = 1; indices[4] = 2; indices[5] = 3
+  return a
 }
-
-const words = Uint32Array.wrap(pixels.buffer)
-
-function present(changed: bool): void {
-  if (changed) texture.dispose()
-  pass.draw(quad, mvp, 0xffffffff, true, null, null, texture)
-  pass.present()
+const f4 = lattice(4, 1),
+  f8 = lattice(8, 1),
+  f16 = lattice(16, 1),
+  f32s = lattice(32, 1)
+const w5 = lattice(5, 3),
+  w11 = lattice(11, 3),
+  w23 = lattice(23, 3)
+function smooth(t: f64): f64 {
+  return t * t * (3 - 2 * t)
 }
-
-const sky = new Uint32Array(W*H)
-const field = new Uint32Array(W*H)
-let seed:u32 = 741
-function random(n:i32):i32 {
-  seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5
-  return i32(seed % u32(n))
+function lerp(a: f64, b: f64, t: f64): f64 {
+  return a + t * (b - a)
 }
-function mix(a:u32,b:u32,t:f32):u32 {
-  const k = u32(Mathf.max(0,Mathf.min(1,t))*256)
-  return ((((a&0xff00ff)*(256-k)+(b&0xff00ff)*k)>>8)&0xff00ff) |
-    ((((a&0xff00)*(256-k)+(b&0xff00)*k)>>8)&0xff00)
+function field(a: Float32Array, n: i32, x: f64, y: f64, z: f64): f64 {
+  x *= n
+  y *= n
+  z *= n
+  const i = i32(x),
+    j = i32(y),
+    k = i32(z),
+    m = (i + 1) % n
+  const u = smooth(x - i),
+    v = smooth(y - j),
+    w = smooth(z - k)
+  const p = (k * n + j) * n,
+    q = (k * n + ((j + 1) % n)) * n,
+    r = (((k + 1) % n) * n + j) * n,
+    s = (((k + 1) % n) * n + ((j + 1) % n)) * n
+  return lerp(
+    lerp(lerp(a[p + i], a[p + m], u), lerp(a[q + i], a[q + m], u), v),
+    lerp(lerp(a[r + i], a[r + m], u), lerp(a[s + i], a[s + m], u), v),
+    w,
+  )
 }
-function rgba(c:u32):u32 { return 0xff000000 | (c<<16) | (c&0xff00) | (c>>16) }
-function oval(x:i32,y:i32,w:i32,h:i32,c:u32):void {
-  const color = rgba(c)
-  for (let j = max(-h,-y); j <= min(h,H-1-y); j++) {
-    const r = i32(f32(w)*Mathf.sqrt(1-f32(j*j)/f32(h*h)))
-    const a = max(0,x-r), b = min(W,x+r+1)
-    if (b > a) words.fill(color,(y+j)*W+a,(y+j)*W+b)
-  }
-}
-
-// Build a bank from overlapping soft spheres, each lit from the upper left.
-function puff(x:i32,y:i32,r:i32):void {
-  for (let j = max(-r,-y); j <= min(r,H-1-y); j++) {
-    for (let i = -r; i <= r; i++) {
-      const z = f32(1) - f32(i*i+j*j)/f32(r*r)
-      if (z <= 0) continue
-      const k = (y+j)*W+(W+x+i)%W
-      const light = -f32(i+j*2)/f32(r*3) + Mathf.sqrt(z)*.22
-      const tint = mix(0xab7e9b,0xffb48b,light+.45)
-      const color = mix(tint,0xfff5c7,(light-.32)*2)
-      sky[k] = 0xff000000 | mix(sky[k],rgba(color),z*1.7)
+function cell(a: Float32Array, n: i32, x: f64, y: f64, z: f64): f64 {
+  x *= n
+  y *= n
+  z *= n
+  const i = i32(x),
+    j = i32(y),
+    k = i32(z)
+  let r: f64 = 1
+  for (let c = k - 1; c <= k + 1; c++)
+    for (let b = j - 1; b <= j + 1; b++) {
+      const row = (((c + n) % n) * n + ((b + n) % n)) * n
+      for (let d = i - 1; d <= i + 1; d++) {
+        const q = 3 * (row + ((d + n) % n))
+        const px = d - x + unchecked(a[q]),
+          py = b - y + unchecked(a[q + 1]),
+          pz = c - z + unchecked(a[q + 2])
+        r = Math.min(r, px * px + py * py + pz * pz)
+      }
     }
-  }
+  return 1 - Math.sqrt(r)
 }
-function landscape():void {
-  for (let y = 0; y < H; y++) {
-    const t = f32(y)/300
-    const tint = t < .6 ? mix(0x5274a1,0xf6a197,t/.6) : mix(0xf6a197,0xffde90,(t-.6)*2.5)
-    sky.fill(rgba(tint),y*W,(y+1)*W)
-  }
-  oval(620,224,42,42,0xfff9c9)
-  const horizon = new Int32Array(W)
-  horizon.fill(H)
-  for (let l = 4; l >= 0; l--) {
-    const shades = new Uint32Array(256)
-    const c:u32 = l == 0 ? 0xc2828a : l == 1 ? 0xa16d75 : l == 2 ? 0x67646a : l == 3 ? 0x888451 : 0xb6a149
-    for (let k = 0; k < 256; k++) shades[k] = rgba(mix(c,0x304b3d,f32(k)/110))
-    for (let x = 0; x < W; x++) {
-      const y = 265+l*26+i32(f32(19)*Mathf.sin(f32(x)*.012+f32(l)*2)+f32(9)*Mathf.cos(f32(x)*.021))
-      for (let j = y; j < horizon[x]; j++) words[j*W+x] = shades[j-y]
-      horizon[x] = min(y,horizon[x])
-    }
-  }
-  for (let i = 0; i < 1800; i++) {
-    const x = random(W), y = 357+random(123)
-    oval(x,y,1,random(4)+1,i%2 ? 0x77904a : 0xbbaa56)
-    if (i%12 == 0) oval(x,y-4,2,1,i%24 ? 0xffdb8c : 0xffeca5)
-  }
-  field.set(words)
-  // Record the sun and hill spans so only bulk copies are needed during flight.
-  for (let y = 175; y < 300; y++) {
-    let x = 0
-    while (x < W) {
-      if (!field[y*W+x]) { x++; continue }
-      const start = x
-      while (x < W && field[y*W+x]) x++
-      spans.push((y*W+start)*4)
-      spans.push((x-start)*4)
-    }
-  }
+const cells = new Uint8ClampedArray(96 * 96 * 96 * 4)
+function noise(first: i32, end: i32): void {
+  let p = first * 96 * 96 * 4
+  for (let z = first; z < end; z++)
+    for (let y = 0; y < 96; y++)
+      for (let x = 0; x < 96; x++) {
+        const q = (x + 0.5) / 96,
+          r = (y + 0.5) / 96,
+          s = (z + 0.5) / 96
+        cells[p++] = i32(
+          nearest(
+            (0.58 * field(f4, 4, q, r, s) +
+              0.25 * field(f8, 8, q, r, s) +
+              0.12 * field(f16, 16, q, r, s) +
+              0.05 * field(f32s, 32, q, r, s)) *
+              255,
+          ),
+        )
+        cells[p++] = i32(nearest(cell(w5, 5, q, r, s) * 255))
+        cells[p++] = i32(nearest(cell(w11, 11, q, r, s) * 255))
+        cells[p++] = i32(nearest(cell(w23, 23, q, r, s) * 255))
+      }
 }
 
-const spans:i32[] = []
-let layer = 0
-function clouds():void {
-  // Only build one cluster per frame. Completed clouds stay in the sky texture.
-  if (layer >= 12) return
-  const x = random(W), y = 40 + random(185)
-  const r = 25+random(36)
-  for (let i = 0; i < 16; i++) {
-    const dx = random(4*r)-2*r
-    const h = r - abs(dx)/3
-    puff(x+dx,y-random(h),h/2+random(h/2))
-  }
-  for (let i = 0; i < 32; i++) {
-    const dx = random(4*r)-2*r
-    puff(x+dx,y+random(14)-7,6+random(15))
-  }
-  layer++
-}
-
-const count = 5
-const xs = new Float32Array(count), ys = new Float32Array(count)
-const face = new Int32Array(count), chew = new Float32Array(count)
-const apples = new Float32Array(8), heights = new Float32Array(8)
-let elapsed:f32 = 0, held = -1, next = 0, eaten = 0
-let down = false
-export function start():void {
-  window("Clouds")
-  size(980,600)
-  setupQuad()
-  landscape()
-  signal("fed",0)
-  apples.fill(-1)
-  for (let i = 0; i < count; i++) {
-    xs[i] = 105+150*f32(i)
-    ys[i] = ground(i)
-    face[i] = i%2 ? -1 : 1
-  }
-}
-function ground(i:i32):f32 { return 363+f32(i)*17 }
-function sheep(x:i32,y:i32,d:i32,stride:i32,eating:bool):void {
-  const black:u32 = 0x3a3041
-  for (let j = -1; j <= 1; j += 2) oval(x+j*12,y+13+j*stride,3,10,black)
-  oval(x-d*25,y-2,6,6,0xffdfa8)
-  oval(x,y,24,16,0xe9a47f)
-  for (let i = -2; i <= 2; i++) {
-    oval(x+i*8,y-11+i*i*2,10,10,0xfff2cd)
-    oval(x+i*8,y+5-i*i,9,9,0xffd6a0)
-  }
-  oval(x,y-4,20,12,0xffeac0)
-  x += d*21
-  y += eating ? 9 : -3
-  oval(x-d*7,y-6,9,4,black)
-  oval(x,y,10,12,black)
-  oval(x,y-10,9,5,0xfff2cd)
-  oval(x+d*4,y-2,2,2,0xfffaf5)
-  oval(x+d*5,y+4,3,1,0xf6a299)
-}
-
-export function frame(dt:f32,aspect:f32,dx:f32,dy:f32,pressed:i32):void {
-  elapsed += dt
-  const x = Mathf.max(25,Mathf.min(f32(W)-25,(pointerX()+1)*420))
-  const y = Mathf.max(20,Mathf.min(f32(H)-24,(f32(1)-pointerY())*240))
-  if (pressed && !down) {
-    for (let i = count-1; i >= 0; i--) {
-      if (Mathf.abs(xs[i]-x)<33 && Mathf.abs(ys[i]-y)<25) { held = i; break }
-    }
-    if (held < 0) {
-      apples[next] = x; heights[next] = Mathf.min(y,418)
-      next = (next+1)%8
-    }
-  }
-  down = pressed != 0
-  if (!down) held = -1
-  clouds()
-  const wind = i32(elapsed*7)%W
-  for (let j = 0; j < 300; j++) {
-    const start = j*W
-    memory.copy(words.dataStart+(start+wind)*4,sky.dataStart+start*4,(W-wind)*4)
-    memory.copy(words.dataStart+start*4,sky.dataStart+(start+W-wind)*4,wind*4)
-
-  }
-  for (let k = 0; k < spans.length; k+=2)
-    memory.copy(words.dataStart+spans[k],field.dataStart+spans[k],spans[k+1])
-  memory.copy(words.dataStart+300*W*4,field.dataStart+300*W*4,(H-300)*W*4)
-  for (let k = 0; k < 8; k++) if (apples[k] >= 0) {
-    heights[k] = Mathf.min(418,heights[k]+dt*330)
-    const ax = i32(apples[k]), ay = i32(heights[k])
-    oval(ax,ay,8,8,0xc63741)
-    oval(ax-3,ay-3,3,3,0xff9766)
-    oval(ax+3,ay-9,4,2,0x464d22)
-  }
-  for (let i = 0; i < count; i++) {
-    let closest = -1, dist:f32 = f32(W)
-    for (let k = 0; k < 8; k++) if (apples[k] >= 0 && heights[k] >= 410) {
-      const gap = Mathf.abs(apples[k]-xs[i])
-      if (gap < dist) { closest = k; dist = gap }
-    }
-    chew[i] = Mathf.max(0,chew[i]-dt)
-    let speed:f32 = 0
-    if (i == held) { xs[i] = x; ys[i] = y }
-    else {
-      const target:f32 = closest >= 0 ? 403 : ground(i)
-      ys[i] += Mathf.max(-90*dt,Mathf.min(350*dt,target-ys[i]))
-      if (closest >= 0 && chew[i] <= 0) {
-        face[i] = apples[closest] < xs[i] ? -1 : 1
-        if (dist > 22) speed = 96
-        else if (Mathf.abs(ys[i]-target)<5) {
-          apples[closest] = -1
-          signal("fed",++eaten)
-          chew[i] = .9
+// Scaffold the same signed distance field as engine/forms.mjs.
+function scaffold(): Uint8Array {
+  const data = new Uint8Array(112 * 80 * 112)
+  const sx = 112 / 11.6,
+    sy = 80 / 7.5,
+    gain = 127.5 / 0.84
+  for (let p = 0; p < lobes.length; p += 7) {
+    const cx = lobes[p] * sx + 55.5,
+      cy = (lobes[p + 1] - 2) * sy + 39.5,
+      cz = lobes[p + 2] * sx + 55.5
+    const rx = lobes[p + 3],
+      ry = lobes[p + 4],
+      rz = lobes[p + 5],
+      width = lobes[p + 6] * gain
+    const ax = rx * sx,
+      ay = ry * sy,
+      az = rz * sx,
+      r = Math.min(rx, Math.min(ry, rz)),
+      rel = 1 + Math.min(0.86, 0.49 / r)
+    const x0 = max(0, i32(Math.floor(cx - ax * rel))),
+      x1 = min(112, i32(Math.ceil(cx + ax * rel)) + 1)
+    const y0 = max(0, i32(Math.floor(cy - ay * rel))),
+      y1 = min(80, i32(Math.ceil(cy + ay * rel)) + 1)
+    const z0 = max(0, i32(Math.floor(cz - az * rel))),
+      z1 = min(112, i32(Math.ceil(cz + az * rel)) + 1)
+    for (let z = z0; z < z1; z++)
+      for (let y = y0; y < y1; y++) {
+        const dy = (y - cy) / ay,
+          dz = (z - cz) / az,
+          d = dy * dy + dz * dz
+        if (d > rel * rel) continue
+        for (let x = x0; x < x1; x++) {
+          const dx = (x - cx) / ax,
+            dist = d + dx * dx
+          if (dist > rel * rel) continue
+          const i = (z * 80 + y) * 112 + x,
+            v = 127.5 + gain * r * (1 - Math.sqrt(dist))
+          const b = f64(data[i]),
+            t = Math.max(0, width - Math.abs(b - v))
+          data[i] = u8(Math.min(255, Math.max(v, b) + (0.25 * t * t) / width + 0.5))
         }
-      } else if (!chew[i]) speed = 9+6*Mathf.sin(elapsed+f32(i))
-      if (xs[i] < 29 && face[i] < 0 || xs[i] > f32(W)-29 && face[i] > 0) face[i] = -face[i]
-      xs[i] += f32(face[i])*speed*dt
-    }
-    const step = Mathf.sin(elapsed*(speed>20 ? 15 : 5)+f32(i))
-    oval(i32(xs[i]),i32(ground(i))+21,23,4,0x425438)
-    sheep(i32(xs[i]),i32(ys[i]+Mathf.abs(step)*2),face[i],i32(step*3),chew[i]>0)
+      }
   }
-  present(true)
+  return data
+}
+
+// Camera.flight for the 54-second cumulus loop in examples/camera.mjs.
+const keys: f64[] = [
+  0.17,
+  0,
+  0,
+  0,
+  0.035,
+  40.5,
+  -0.25,
+  1.52,
+  -5.76,
+  0.14,
+  0.035 * 0.63,
+  48,
+  -0.11,
+  2.45,
+  -3.45,
+  0.38,
+  0.08 * 0.22,
+  56,
+  0.36,
+  1.97,
+  -1.26,
+  0.53,
+  0.08,
+  65,
+  0.75,
+  2.25,
+  0.34,
+  -0.48,
+  0.155,
+  66,
+  2.22,
+  2.61,
+  1.67,
+  -2.04,
+  -0.095,
+  61,
+  3.71,
+  3.04,
+  4.7,
+  -2.47,
+  -0.16,
+  54,
+  0.98,
+  3.74,
+  7.3,
+  -3.01,
+  -0.29,
+  49,
+  -4.63,
+  4.78,
+  5.84,
+  -3.83,
+  -0.39,
+  51,
+  -7.77,
+  4.49,
+  0.07,
+  -4.71,
+  -0.31,
+  47,
+  -6.61,
+  3.08,
+  -4.85,
+  -5.32,
+  -0.13,
+  45,
+  -3.57,
+  1.64,
+  -8,
+  -5.84,
+  0.035 * 0.81,
+  43,
+]
+function at(j: i32, l: i32): f64 {
+  return keys[((j + 12) % 12) * 6 + l] - (l == 3 ? 2 * Math.PI * Math.floor(f64(j) / 12) : 0)
+}
+function key(k: f64, l: i32): f64 {
+  const i = i32(k),
+    t = k - i,
+    a = at(i - 1, l),
+    b = at(i, l),
+    c = at(i + 1, l),
+    d = at(i + 2, l)
+  return b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)))
+}
+const rad = Math.PI / 180
+const sx = Math.sin(56 * rad) * Math.cos(13 * rad),
+  sy = Math.sin(13 * rad),
+  sz = Math.cos(56 * rad) * Math.cos(13 * rad)
+function uniform(name: string, x: f64, y: f64 = 0, z: f64 = 0): void {
+  Pass.uniform(name, f32(x), f32(y), f32(z))
+}
+function prepare(): void {
+  const header = "#version 300 es\n"
+  Pass.program(0, header + "#define BUILD_FIELD\n" + volume + bake)
+  Pass.program(1, header + volume + bake)
+  Pass.program(2, header + volume + trace)
+  Pass.program(3, header + finish)
+  Pass.volume(0, 96, 96, 96, 4, 1, Uint8Array.wrap(cells.buffer))
+  Pass.volume(1, 112, 80, 112, 1, 0, scaffold())
+  Pass.volume(2, 160, 112, 160, 2)
+  Pass.volume(3, 96, 72, 96, 4)
+  Pass.target(4)
+  Pass.target(5)
+  Pass.draw(0, 2)
+  Pass.draw(1, 3)
+}
+let time: f64 = 0,
+  playing = true,
+  ready = false,
+  row = 0,
+  changed = false
+let oldAspect: f32 = 0,
+  oldWidth: f32 = 0,
+  oldHeight: f32 = 0
+export function start(): void {
+  window("Cloud Lab · Sun gate")
+  size(980, 600)
+  text("label", "Preparing the sky…")
+}
+export function toggle(): void {
+  if (!ready) return
+  playing = !playing
+  changed = true
+  text("label", playing ? "Pause" : "Fly")
+}
+export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
+  if (row < 96) {
+    noise(row, row + 12)
+    row += 12
+    if (row < 96) return
+  }
+  if (!ready) {
+    playing = !prefersReducedMotion()
+    text("label", playing ? "Pause" : "Fly")
+  }
+  const w = pixelWidth(),
+    h = pixelHeight()
+  if (ready && !changed && !playing && aspect == oldAspect && w == oldWidth && h == oldHeight) return
+  if (ready && playing && !changed) time += dt
+  changed = false
+  oldWidth = w
+  oldHeight = h
+  oldAspect = aspect
+  const distance = 9.27 * Math.pow(Math.max(1, 1.53 / aspect), 0.68)
+  keys[1] = 1.94 - distance * Math.sin(0.035)
+  keys[2] = -distance * Math.cos(0.035)
+  const k = (((time + 7.4) % 54) * 12) / 54
+  const yaw = key(k, 3),
+    pitch = key(k, 4),
+    fov = key(k, 5) * rad
+  uniform("span", 11.6, 7.5, 11.6)
+  uniform("kind", 0)
+  uniform("origin", 0, 2, 0)
+  uniform("offset", 0.39816198823973536, 0.6033986730035394, 0.5262760161422193)
+  uniform("sun", sx, sy, sz)
+  uniform("extinction", 36)
+  uniform("erosion", 1.38)
+  uniform("cells", 0)
+  uniform("form", 1)
+  uniform("field", 2)
+  uniform("lighting", 3)
+  uniform("history", 5)
+  if (!ready) {
+    prepare()
+    ready = true
+  }
+  uniform("zenith", 0.009, 0.061, 0.185)
+  uniform("horizon", 0.96, 0.69, 0.49)
+  uniform("below", 0.047, 0.121, 0.248)
+  uniform("direct", 4.84, 2.27, 0.89)
+  uniform("sky", 0.24, 0.37, 0.65)
+  uniform("bounce", 0.089, 0.105, 0.152)
+  uniform("halo", 0.92)
+  uniform("angles", yaw, pitch)
+  uniform("eye", key(k, 0), key(k, 1), key(k, 2))
+  uniform("fov", fov)
+  uniform("subpixel", 0, 0)
+  uniform("sequence", 0)
+  uniform("blend", 0)
+  uniform("quality", playing ? 0 : 2)
+  uniform("roll", 0)
+  uniform("flow", 0.36, 0.6, 0.32)
+  uniform("diagnostic", 0)
+  uniform("reveal", 1)
+  uniform("cutPlane", 0)
+  uniform("seconds", time * 1.6)
+  uniform("scattering", 1)
+  uniform("rays", 1)
+  uniform("haze", 1.04)
+  uniform("exposure", 0)
+  Pass.draw(2, 4)
+  const horizontal = sx * Math.sin(yaw) + sz * Math.cos(yaw)
+  const depth = horizontal * Math.cos(pitch) + sy * Math.sin(pitch)
+  const q = Math.max(0.01, depth) * 2 * Math.tan(fov * 0.5)
+  const ratio = w > 0 && h > 0 ? f64(w) / h : f64(aspect)
+  const u = 0.5 + (sx * Math.cos(yaw) - sz * Math.sin(yaw)) / (ratio * q)
+  const v = 0.5 + (sy * Math.cos(pitch) - horizontal * Math.sin(pitch)) / q
+  const edge = Math.min(Math.min(u, v), Math.min(1 - u, 1 - v))
+  const energy = depth > 0 ? Math.min(1, Math.max(0, edge * 8)) * 0.92 * 1.54 : 0
+  uniform("imageTex", 4)
+  uniform("emitter", u, v)
+  uniform("filtering", playing ? 0.74 : 0)
+  uniform("shaft", Math.sqrt(4.84) * energy, Math.sqrt(2.27) * energy, Math.sqrt(0.89) * energy)
+  Pass.draw(3)
+  Pass.present()
 }

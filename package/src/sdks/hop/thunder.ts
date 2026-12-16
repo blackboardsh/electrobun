@@ -149,3 +149,60 @@ export function pointerX(): f32 { return reinterpret<f32>(sample(0)) }
 export function pointerY(): f32 { return reinterpret<f32>(sample(1)) }
 export enum Key { Left = 1, Right = 2, Up = 4, Down = 8, Space = 16 }
 export function keyDown(key: Key): bool { return (sample(2) & i32(key)) != 0 }
+// Logical dimensions of this GPU view, independent of the backing scale.
+export function surfaceWidth(): f32 { return reinterpret<f32>(sample(3)) }
+export function surfaceHeight(): f32 { return reinterpret<f32>(sample(4)) }
+
+// Programmable fullscreen passes for the browser renderer. Slots 0–7 are
+// texture units. Render target -1 selects the surface. Each pass
+// draws a fullscreen triangle or successive groups of four volume slices.
+@external("hop","pass")
+declare function encode(op: i32, slot: i32, ptr: usize, len: i32, a: f32, b: f32, c: f32, d: f32): void
+export function prefersReducedMotion(): bool {
+  return sample(5) != 0
+}
+export function pixelWidth(): f32 {
+  return reinterpret<f32>(sample(6))
+}
+export function pixelHeight(): f32 {
+  return reinterpret<f32>(sample(7))
+}
+export namespace Pass {
+  export function program(slot: i32, fragment: string): void {
+    encode(0, slot, changetype<usize>(fragment), fragment.length, 0, 0, 0, 0)
+  }
+  // The storage format is R8, RG8 or RGBA8. wrap 0 clamps, 1 repeats,
+  // 2 mirrors the horizontal axes. Renderable volumes include mip levels.
+  export function volume(
+    slot: i32,
+    w: i32,
+    h: i32,
+    depth: i32,
+    channels: i32,
+    wrap: i32 = 0,
+    data: Uint8Array | null = null,
+  ): void {
+    encode(
+      1,
+      slot,
+      data ? data.dataStart : 0,
+      data ? data.length : 0,
+      f32(w),
+      f32(h),
+      f32(depth),
+      f32(channels + wrap * 8),
+    )
+  }
+  export function target(slot: i32): void {
+    encode(2, slot, 0, 0, 0, 0, 0, 0)
+  }
+  export function uniform(name: string, x: f32, y: f32 = 0, z: f32 = 0, w: f32 = 0): void {
+    encode(3, 0, changetype<usize>(name), name.length, x, y, z, w)
+  }
+  export function draw(program: i32, output: i32 = -1): void {
+    encode(4, program, 0, 0, f32(output), 0, 0, 0)
+  }
+  export function present(): void {
+    encode(5, 0, 0, 0, 0, 0, 0, 0)
+  }
+}
