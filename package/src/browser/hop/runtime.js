@@ -52,7 +52,37 @@ export function prepare(runtime, compiled, files, onFault) {
     observer,
     dead = false,
     pending = 0
+  let capture
+  // WebGPU invalidates the current textures after presentation. Read the
+  // UI and Thunder layers in the same turn, immediately after submission.
+  function flushCapture() {
+    const request = capture
+    capture = null
+    if (!request) return
+    try {
+      const { clientWidth: w, clientHeight: h } = root
+      const scale = Math.min(devicePixelRatio, 2, 2048 / Math.max(w, h))
+      view.paint(Math.round(w * scale), Math.round(h * scale), scale)
+      request.resolve(request.read(root))
+    } catch (error) {
+      request.reject(error)
+    }
+  }
   const run = {
+    captureFrame(read) {
+      return new Promise((resolve, reject) => {
+        if (dead || capture || !root.isConnected) return reject(Error("Preview not ready"))
+        capture = { read, resolve, reject }
+        if (!root.querySelector('[data-renderer="WebGPU"]')) return flushCapture()
+        const request = capture
+        setTimeout(() => {
+          if (request === capture) {
+            capture = null
+            reject(Error("No active GPU frame"))
+          }
+        }, 2500)
+      })
+    },
     root,
     title: 'Hop',
     tray: '',
@@ -71,6 +101,8 @@ export function prepare(runtime, compiled, files, onFault) {
   })
   function dispose() {
     dead = true
+    capture?.reject(Error("Preview closed"))
+    capture = null
     worker.terminate()
     clearTimeout(timer)
     cancelAnimationFrame(raf)
@@ -274,6 +306,7 @@ export function prepare(runtime, compiled, files, onFault) {
         resolve = null
       } else {
         update(data.commands)
+        if (capture && data.commands.some(c => c.kind === 'frame')) flushCapture()
         if (data.commands.some(c => c.kind !== 'frame')) repaint()
       }
     } catch (e) {
