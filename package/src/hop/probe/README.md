@@ -1,7 +1,7 @@
-# Hop desktop engine probe
+# Spark desktop engine probe
 
 Use zwasm's interpreter for the first native window. It builds with Zig for
-all six targets, exposes typed imports and did well on Hello Hop's event path.
+all six targets, exposes typed imports and did well on Hello Spark's event path.
 Keep the engine behind the host interface. WAMR's fast interpreter is worth
 retesting with representative compute-heavy apps.
 
@@ -42,8 +42,8 @@ The two engines count work differently.
 
 The pinned [Zig linker](https://github.com/zwasm/zwasm/blob/1b638b7b067ae08f6ec25216f51e065cd29cf55b/src/zwasm/linker.zig#L853-L858)
 uses the interpreter. A temporary experiment forcing JIT at that call site
-failed to instantiate the Hop fixture. The pure JIT control has no imports.
-Do not use its time to predict performance for a Hop app.
+failed to instantiate the Spark fixture. The pure JIT control has no imports.
+Do not use its time to predict performance for a Spark app.
 
 These executables expect trusted test fixtures with specific exports and
 labels. They are development probes only. A shipping runner needs real

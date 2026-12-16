@@ -1,0 +1,50 @@
+<main class="app">
+  <header>
+    <h1>todos</h1>
+    <p class="sub">Spark state · HTML template · CSS · rendered by Thunder</p>
+  </header>
+  <div class="card">
+    <div class="new">
+      <input class="draft" placeholder="What needs to be done?" id="draft" autofocus>
+      <button class="primary" onclick={add}>Add</button>
+    </div>
+    <ul class="list">
+      <li class="item" class:done={done0} class:hidden={hidden0}>
+        <label class="check"><input type="checkbox" checked={done0} onchange={toggle0}><span class="box"></span></label>
+        <span class="title" ondblclick={toggle0}>{title0}</span>
+        <button class="remove" onclick={remove0} title="Remove">×</button>
+      </li>
+      <li class="item" class:done={done1} class:hidden={hidden1}>
+        <label class="check"><input type="checkbox" checked={done1} onchange={toggle1}><span class="box"></span></label>
+        <span class="title" ondblclick={toggle1}>{title1}</span>
+        <button class="remove" onclick={remove1} title="Remove">×</button>
+      </li>
+      <li class="item" class:done={done2} class:hidden={hidden2}>
+        <label class="check"><input type="checkbox" checked={done2} onchange={toggle2}><span class="box"></span></label>
+        <span class="title" ondblclick={toggle2}>{title2}</span>
+        <button class="remove" onclick={remove2} title="Remove">×</button>
+      </li>
+      <li class="item" class:done={done3} class:hidden={hidden3}>
+        <label class="check"><input type="checkbox" checked={done3} onchange={toggle3}><span class="box"></span></label>
+        <span class="title" ondblclick={toggle3}>{title3}</span>
+        <button class="remove" onclick={remove3} title="Remove">×</button>
+      </li>
+      <li class="item" class:done={done4} class:hidden={hidden4}>
+        <label class="check"><input type="checkbox" checked={done4} onchange={toggle4}><span class="box"></span></label>
+        <span class="title" ondblclick={toggle4}>{title4}</span>
+        <button class="remove" onclick={remove4} title="Remove">×</button>
+      </li>
+    </ul>
+    <p class="empty" class:hidden={populated}>Nothing to do. Enjoy the day ☀️</p>
+    <footer>
+      <span>{remaining} {remaining == 1 ? 'item' : 'items'} left</span>
+      <nav>
+        <button class:active={all} onclick={showAll}>All</button>
+        <button class:active={active} onclick={showActive}>Active</button>
+        <button class:active={finished} onclick={showFinished}>Completed</button>
+      </nav>
+      <button class="link" onclick={clear}>Clear completed</button>
+    </footer>
+    <div class="pages" class:hidden={single}><button onclick={previous}>Previous</button> {page} / {pages} <button onclick={next}>Next</button></div>
+  </div>
+</main>

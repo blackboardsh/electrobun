@@ -307,13 +307,13 @@ function stageTemplate({ templateId, version, stageRoot, archiveRoot }) {
 	const checksum = sha256(archive);
 	const artifactKey = templateArtifactKey(checksum);
 	const metadata = templateMetadata(templateId, manifest);
-	if (mainProcess === "hop") {
+	if (mainProcess === "spark") {
 		// Keep the original ID for scripts. Show the example's actual name
 		// in the picker, even when its predecessor used another language.
 		const readme = readFileSync(join(destination, "README.md"), "utf8");
 		const [heading, summary] = readme.trim().split(/\r?\n\s*\r?\n/);
-		const title = heading.replace(/^# +/, "").replace(/ · Hop$/, "");
-		metadata.name = /\bHop\b/.test(title) ? title : title + " · Hop";
+		const title = heading.replace(/^# +/, "").replace(/ · Spark$/, "");
+		metadata.name = /\bSpark\b/.test(title) ? title : title + " · Spark";
 		if (summary) metadata.description = summary.split(/(?<=\.)\s+/)[0];
 	}
 
@@ -334,7 +334,7 @@ function stageTemplate({ templateId, version, stageRoot, archiveRoot }) {
 }
 
 export function compareTemplates(a, b) {
-	const rank = (id) => id === "hop-hello-world" ? 0 : id.startsWith("hop-") ? 1 : 2;
+	const rank = (id) => id === "spark-hello-world" ? 0 : id.startsWith("spark-") ? 1 : 2;
 	return rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0);
 }
 

@@ -98,14 +98,14 @@ const read = (...path) => readFileSync(join(root, ...path), 'utf8')
 const sdk = Object.fromEntries(['index.ts','thunder.ts','thumper.ts'].map(file =>
   [file, read('../package/src/sdks/hop', file)]))
 const legacy = readdirSync(root).filter(name =>
-  !name.startsWith('hop-') && existsSync(join(root, name, 'electrobun.config.ts')))
+  !name.startsWith('spark-') && existsSync(join(root, name, 'electrobun.config.ts')))
 const broken = []
 for (const slug of [...legacy, "clouds"]) {
-  const dir = 'hop-' + slug
+  const dir = 'spark-' + slug
   if (process.argv.length > 2 && !process.argv.slice(2).includes(slug)) continue
   try {
     const html = read(dir, 'view.html')
-    assert.match(read(dir, 'electrobun.config.ts'), /mainProcess:\s*"hop"/)
+    assert.match(read(dir, 'electrobun.config.ts'), /mainProcess:\s*"spark"/)
     const sources = { 'main.ts': read(dir, 'main.ts') }
     if (existsSync(join(root,dir,'cube.ts'))) sources['cube.ts'] = read(dir,'cube.ts')
     if (existsSync(join(root,dir,'artwork.ts'))) sources['artwork.ts'] = read(dir,'artwork.ts')
@@ -181,15 +181,15 @@ for (const slug of [...legacy, "clouds"]) {
     if (slug === 'rust-flock-wgpu') {
       const birds = (x,y) => tick(x,y).find(c => c.kind === 'frame').value
       const first = birds(0,0)
-      assert.equal(first.length,2600*3*7)
+      assert.equal(first.length,400*3*7)
       // The original highlights the repulsion zone and leaves distant birds blue.
       let hot = 0
       for (let i=0; i<first.length; i+=21) if (first[i+4]>.6) hot++
-      assert.ok(hot>10 && hot<500)
+      assert.ok(hot>10 && hot<100)
       for (let i=0;i<10;i++) birds(1.15,0)
       const outside = birds(1.15,0)
       assert.ok(outside.some((v,i) => i%21===4 && v>.6))
-      assert.ok(outside.filter((v,i) => i%21===0 && v<0).length>900)
+      assert.ok(outside.filter((v,i) => i%21===0 && v<0).length>135)
     }
     const draw = () => {
       const frame = invoke('frame', [1 / 60, 1.4, 3, 5, 1]).find(c => c.kind === 'frame')

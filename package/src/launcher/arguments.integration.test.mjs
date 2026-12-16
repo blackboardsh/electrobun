@@ -29,7 +29,7 @@ const reportScript = `
 `;
 
 const channels = ["dev", "canary"];
-for (const [mainProcess, channel] of ["zig", "rust", "go", "odin", "bun", "cottontail", "hop"]
+for (const [mainProcess, channel] of ["zig", "rust", "go", "odin", "bun", "cottontail", "spark", "hop"]
   .flatMap(runtime => channels.map(channel => [runtime, channel]))) {
   test(`${channel} launcher forwards exact arguments and stdin to ${mainProcess}, including launches without input`, {
     skip: !launcher, timeout: 60_000,
@@ -38,7 +38,7 @@ for (const [mainProcess, channel] of ["zig", "rust", "go", "odin", "bun", "cotto
     try {
       const bin = join(directory, "bin");
       const resources = join(directory, "Resources");
-      const isScript = mainProcess === "bun" || mainProcess === "cottontail" || mainProcess === "hop";
+      const isScript = mainProcess === "bun" || mainProcess === "cottontail" || (mainProcess === "spark" || mainProcess === "hop");
       await Promise.all([mkdir(bin), mkdir(resources)]);
       await Promise.all([
         copyFile(launcher, join(bin, `launcher${extension}`)),
@@ -52,7 +52,7 @@ for (const [mainProcess, channel] of ["zig", "rust", "go", "odin", "bun", "cotto
         ...process.env,
         ARGUMENTS_OFFSET: isScript ? "2" : "1",
       };
-      if (mainProcess === "hop") {
+      if ((mainProcess === "spark" || mainProcess === "hop")) {
         // Node is the stand-in runtime. Inspect argv and stdin before its
         // module loader tries to execute the guest as a Node Wasm module.
         const preload = join(resources, "report.cjs");

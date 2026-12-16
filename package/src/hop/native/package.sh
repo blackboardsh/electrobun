@@ -5,7 +5,7 @@ set -eu
 : "${HUTCH_BIN:?Absolute path to the local Hutch zig-out/bin}"
 wasm=$(realpath "${1:?Pass the path to the compiled starter Wasm}")
 here=$(cd "$(dirname "$0")" && pwd)
-host="$WORK/Hello Hop.app/Contents/MacOS"
+host="$WORK/Hello Spark.app/Contents/MacOS"
 test -x "$host/hop"
 cache="${HUTCH_HOME:-$HOME/.hutch}"
 stage=$(mktemp -d "$WORK/package.XXXXXX")
@@ -25,7 +25,7 @@ cp -R "$WORK/Hop.iconset" .
 cp "$here"/../../sdks/hop/starter/{view.html,style.css,icon.png} src/hop/
 cp "$wasm" src/hop/main.wasm
 "$HUTCH_BIN/hutch" electrobun build --env=dev
-app="$PWD/build/dev-macos-arm64/Hello Hop-dev.app"
+app="$PWD/build/dev-macos-arm64/Hello Spark-dev.app"
 cmp "$wasm" "$app/Contents/Resources/main.wasm"
 for file in bun main main.js; do
   test ! -e "$app/Contents/MacOS/$file"

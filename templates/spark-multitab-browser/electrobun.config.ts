@@ -1,0 +1,13 @@
+import type { ElectrobunConfig } from "electrobun";
+
+export default {
+	app: {
+		name: "Tab Browser",
+		identifier: "dev.electrobun.spark.multitab-browser",
+		version: "0.0.1",
+	},
+	build: {
+		mainProcess: "spark",
+		spark: { entrypoint: "main.ts" },
+	},
+} satisfies ElectrobunConfig;

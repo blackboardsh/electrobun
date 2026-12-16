@@ -228,14 +228,14 @@ describe("Electrobun template package boundaries", () => {
 
 		expect(invalidManifests).toEqual([]);
 		const hopWithPackages = new Set([
-			"hop-angular", "hop-react-tailwind-vite", "hop-solid", "hop-sqlite-crud",
-			"hop-svelte", "hop-tailwind-vanilla", "hop-vanilla-vite", "hop-vue",
+			"spark-angular", "spark-react-tailwind-vite", "spark-solid", "spark-sqlite-crud",
+			"spark-svelte", "spark-tailwind-vanilla", "spark-vanilla-vite", "spark-vue",
 		]);
-		const hopNames = templateNames.filter(name => !name.startsWith("hop-")).map(name => "hop-" + name);
-		expect(templateNames.filter(name => name.startsWith("hop-"))).toEqual(hopNames.sort());
+		const hopNames = templateNames.filter(name => !name.startsWith("spark-")).map(name => "spark-" + name).concat("spark-clouds");
+		expect(templateNames.filter(name => name.startsWith("spark-"))).toEqual(hopNames.sort());
 		for (const name of hopNames) {
 			const config = readFileSync(join(templatesRoot, name, "electrobun.config.ts"), "utf8");
-			expect(config).toContain('mainProcess: "hop"');
+			expect(config).toContain('mainProcess: "spark"');
 			for (const file of ["main.ts", "view.html", "style.css", "icon.png", "icon.ico"])
 				expect(existsSync(join(templatesRoot, name, file))).toBe(true);
 		}
@@ -627,9 +627,9 @@ describe("Electrobun template package boundaries", () => {
      const configPath = join(templatesRoot, entry.name, "electrobun.config.ts");
      if (!existsSync(configPath)) continue;
      const { default: config } = await import(configPath);
-     if (entry.name.startsWith("hop-")) {
-       expect(config.build.mainProcess).toBe("hop");
-       expect(config.build.hop.entrypoint).toBe("main.ts");
+     if (entry.name.startsWith("spark-")) {
+       expect(config.build.mainProcess).toBe("spark");
+       expect(config.build.spark.entrypoint).toBe("main.ts");
        expect(config.build.bun).toBeUndefined();
        expect(config.build.cottontail).toBeUndefined();
        continue;

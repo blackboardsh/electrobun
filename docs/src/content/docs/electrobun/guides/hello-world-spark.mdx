@@ -1,0 +1,59 @@
+---
+title: Hello Spark
+description: Build a desktop app with AssemblyScript, GPU UI and a WebAssembly main process.
+---
+
+Spark apps use AssemblyScript for application logic. Hutch compiles that code to WebAssembly and packages it with a small native runner. The desktop app uses the operating system's webview and Electrobun's GPU UI.
+
+## Start a project
+
+Use a Spark-enabled Hutch build, template catalog and matching Electrobun devkit. This preview is under development. If your catalog lacks `spark-hello-world`, the following commands require a newer catalog.
+
+```sh
+hutch electrobun init my-app --template=spark-hello-world
+cd my-app
+hutch run dev
+```
+
+Click the counter, drag the cube, then toggle Dark Mode from the tray menu. Change the heading in `view.html` and save to rebuild.
+
+## Connect the view to the main process
+
+The button in `view.html` names an exported function and reads a signal.
+
+```html
+<button onclick={bump}>Sparks: {count}</button>
+```
+
+In `main.ts`, change the increment and save. Each click now adds two.
+
+```ts
+export function bump(): void {
+  count += 2
+  signal("count", count)
+}
+```
+
+The template imports `signal` from `"electrobun"`. The compiler supplies that SDK. Use relative imports for your own AssemblyScript modules. TypeScript packages that depend on JavaScript objects, Node APIs or the DOM cannot run directly in the guest.
+
+## Choose what to bundle
+
+The Hello Spark template uses `build.mainProcess: "spark"` and `build.spark.entrypoint: "main.ts"`. Keep `style.css`, `view.html` and the platform icons beside the entrypoint. Hutch also accepts a precompiled `.wasm` entrypoint.
+
+The cube lives in `cube.ts`. Thumper builds the scene and Thunder draws it into the template's `<gpuview>`. The adjacent `<webview>` hosts a web page. For an app with only standard GPU UI controls, remove the GPU view, scene setup and frame export. Then select the smaller runner on each platform you target.
+
+```ts
+build: {
+  mainProcess: "spark",
+  spark: { entrypoint: "main.ts" },
+  mac: { bundleThunder: false },
+  win: { bundleThunder: false },
+  linux: { bundleThunder: false },
+}
+```
+
+GPU UI stays available in both runners, including software rendering. Spark scenes do not require Dawn or `bundleWGPU`.
+
+## Build locally
+
+Run `hutch electrobun build --env=dev` and inspect the app under `build/`. The compiler stays in the devkit. Distribution builds still use your own platform signing credentials.

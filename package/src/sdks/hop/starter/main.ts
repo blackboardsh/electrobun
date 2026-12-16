@@ -6,10 +6,10 @@ let count: i32 = 0
 let dark = false
 
 export function start(): void {
-  window("Hello Hop")
+  window("Hello Spark")
   windowSize(800, 800)
   setup()
-  tray("Show Hello Hop")
+  tray("Show Hello Spark")
   updateTheme()
   trayItem("Reset Counter", "reset")
   signal("count", count)

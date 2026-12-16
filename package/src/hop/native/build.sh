@@ -1,6 +1,6 @@
 #!/bin/bash
 set -eu
-wasm=$(realpath "${1:?Pass the path to Hello Hop main.wasm}")
+wasm=$(realpath "${1:?Pass the path to Hello Spark main.wasm}")
 : "${VENDORS:?Set VENDORS to the absolute path to Electrobun vendors}"
 cd "$(dirname "$0")"
 E=$(cd ../../.. && pwd)
@@ -27,7 +27,7 @@ fi
 "$ZIG" build -Doptimize=ReleaseSmall -Delectrobun-sdk="$E/src/sdks/zig/electrobun.zig" -Dui="$E/src/ui-core/src/root.zig" -Dbundle-thunder=false
 node "$E/src/browser/hop/build-compiler.mjs" "$WORK/hop-compiler.mjs"
 (cd "$E/src/launcher" && "$ZIG" build -Doptimize=ReleaseSmall -p "$WORK/launcher")
-app="$WORK/Hello Hop.app/Contents"
+app="$WORK/Hello Spark.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources"
 # An existing scratch directory may contain the previous host's Dawn library.
 rm -f "$app/MacOS/libwebgpu_dawn.dylib"
@@ -48,6 +48,6 @@ for size in 16 32 128 256 512; do
   done
 done
 iconutil -c icns Hop.iconset -o "$app/Resources/Hop.icns"
-/usr/bin/codesign --force --sign - "$WORK/Hello Hop.app"
-/usr/bin/codesign --verify --deep --strict "$WORK/Hello Hop.app"
+/usr/bin/codesign --force --sign - "$WORK/Hello Spark.app"
+/usr/bin/codesign --verify --deep --strict "$WORK/Hello Spark.app"
 echo "$app/MacOS/hop"

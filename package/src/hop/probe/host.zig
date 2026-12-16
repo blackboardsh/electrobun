@@ -1,4 +1,4 @@
-// A headless contract test for the actual Hello Hop module. Validate every
+// A headless contract test for the actual Hello Spark module. Validate every
 // command, including both names of each menu item and the numeric signals.
 const std = @import("std");
 const Kind = enum { window, tray, menu, checkbox, signal };
@@ -15,8 +15,8 @@ pub const Host = struct {
     commands: usize = 0,
     pub fn record(self: *Host, m: []const u8, kind: Kind, p: u32, h: u32, v: f64) void {
         const ok = switch (self.commands) {
-            0 => kind == .window and matches(m, p, "Hello Hop"),
-            1 => kind == .tray and matches(m, p, "Show Hello Hop"),
+            0 => kind == .window and matches(m, p, "Hello Spark"),
+            1 => kind == .tray and matches(m, p, "Show Hello Spark"),
             2, 7 => kind == .checkbox and matches(m, p, "Dark Mode") and matches(m, h, "toggleDark") and v == @as(f64, if (self.commands == 2) 0 else 1),
             3, 8 => kind == .signal and matches(m, p, "dark") and v == @as(f64, if (self.commands == 3) 0 else 1),
             4 => kind == .menu and matches(m, p, "Reset Counter") and matches(m, h, "reset"),

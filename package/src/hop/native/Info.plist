@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>hop</string>
-<key>CFBundleName</key><string>Hello Hop</string>
-<key>CFBundleIdentifier</key><string>dev.electrobun.hello-hop</string>
+<key>CFBundleName</key><string>Hello Spark</string>
+<key>CFBundleIdentifier</key><string>dev.electrobun.hello-spark</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Hop.icns</string>
 <key>NSHighResolutionCapable</key><true/>

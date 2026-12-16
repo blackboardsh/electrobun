@@ -66,7 +66,7 @@ to run your app.
 ## What is Electrobun?
 
 Electrobun aims to be a complete **solution-in-a-box** for building, updating, and shipping fast, compact, cross-platform desktop applications written in TypeScript.
-The [Hello Hop preview](templates/hop-hello-world) is the first starter in the Hop-enabled catalog. Use a matching Hutch and Electrobun devkit to build an AssemblyScript main process with native GPU UI, Thunder and Thumper.
+The [Hello Spark preview](templates/spark-hello-world) is the first starter in the Spark-enabled catalog. Use a matching Hutch and Electrobun devkit to build an AssemblyScript main process with native GPU UI, Thunder and Thumper.
 
 Hutch is the native build and workspace CLI. Bun is Electrobun's default JavaScript runtime. Cottontail is an experimental JSC-based alternative. Electrobun's platform layer combines Zig, Objective-C, and C++.
 

@@ -227,8 +227,8 @@ export function parseTemplateCatalog(
 		}
 		if (seen.has(id)) throw new Error(`duplicate template id ${id}`);
 		seen.add(id);
-		if (id === META_TEMPLATE_ID || id === "hop-all") continue;
-		if (hopOnly && template.mainProcess !== "hop") continue;
+		if (id === META_TEMPLATE_ID || id === "spark-all") continue;
+		if (hopOnly && template.mainProcess !== "spark") continue;
 		templates.push({
 			id,
 			name: requireString(template, "name", `template ${id}`),

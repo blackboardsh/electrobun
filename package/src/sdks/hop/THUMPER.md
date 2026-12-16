@@ -1,12 +1,12 @@
-# Thumper for Hop
+# Thumper for Spark
 
 Thumper is a Three.js-inspired AssemblyScript library. Import it from
-`electrobun/thumper`. The Hop compiler includes reachable SDK code in your
+`electrobun/thumper`. The Spark compiler includes reachable SDK code in your
 app's Wasm. It does not load npm packages at runtime.
 
 ## Render a scene
 
-To try this in Hello Hop, replace `cube.ts` with the following code. Keep
+To try this in Hello Spark, replace `cube.ts` with the following code. Keep
 the existing `<gpuview id="scene"></gpuview>` and the frame export in
 `main.ts`.
 
@@ -137,7 +137,7 @@ skinning are outside this implementation.
 
 ## Import static GLB geometry
 
-In a native Hop project, add a copy mapping under `build` in
+In a native Spark project, add a copy mapping under `build` in
 `electrobun.config.ts`.
 
 ```ts
@@ -178,7 +178,7 @@ arrays and retained upload buffers all share the guest's memory budget.
 ## Check behavior
 
 From the Electrobun repository root, run `node package/src/browser/hop/test-thumper.mjs`
-after installing the browser Hop dependencies. Append `--three` to compare
+after installing the browser Spark dependencies. Append `--three` to compare
 the Wasm world, view, normal and projection matrices against the installed
-Three.js version in `kitchen`. The test harness uses the actual Hop compiler,
+Three.js version in `kitchen`. The test harness uses the actual Spark compiler,
 guest boundary and CPU rasterizer.

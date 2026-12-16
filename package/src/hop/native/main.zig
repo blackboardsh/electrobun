@@ -532,15 +532,15 @@ fn testWindow(_: ?*anyopaque) callconv(.c) void {
             std.debug.print("Tray bounds {d} x {d}\n", .{ bounds.width, bounds.height });
             if (bounds.width > 44) fatal(error.OversizeTray);
         }
-        checkView("Hops: 0", false) catch |e| fatal(e);
+        checkView("Sparks: 0", false) catch |e| fatal(e);
         mount.ui.ix.pointerDown(48, 38, 0, .{});
         mount.ui.ix.pointerUp(48, 38, 0, .{});
-        checkView("Hops: 1", false) catch |e| fatal(e);
+        checkView("Sparks: 1", false) catch |e| fatal(e);
     }
     onTray(0, "toggleDark");
     onTray(0, "reset");
     ui.capi.lock();
-    checkView("Hops: 0", true) catch |e| fatal(e);
+    checkView("Sparks: 0", true) catch |e| fatal(e);
     ui.capi.unlock();
     if (!items.items[1].checked) fatal(error.Unchecked);
     original_width = surfaces.testPanes() catch |e| fatal(e);
@@ -644,5 +644,5 @@ pub fn main(init: std.process.Init) !void {
         try core.runMainThread(info.borrowed());
         return;
     }
-    try core.runMainThread(.{ .identifier = "dev.electrobun.hello-hop", .name = "Hello Hop", .channel = "dev" });
+    try core.runMainThread(.{ .identifier = "dev.electrobun.hello-spark", .name = "Hello Spark", .channel = "dev" });
 }

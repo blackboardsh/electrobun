@@ -29,8 +29,8 @@
             "label": "Hello World",
             "items": [
               {
-                "label": "Hop",
-                "link": "/electrobun/guides/hello-world-hop/"
+                "label": "Spark",
+                "link": "/electrobun/guides/hello-world-spark/"
               },
               {
                 "label": "Cottontail",

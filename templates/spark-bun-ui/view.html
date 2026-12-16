@@ -1,0 +1,63 @@
+<div class="eb-app shell" class:eb-dark={dark}>
+  <header>
+    <h1 class="eb-title">Tasks</h1><span class="eb-badge">{remaining} left</span>
+    <div class="spacer"></div>
+    <label class="eb-check-row"><span class="eb-switch"><input type="checkbox" checked={dark} onchange={theme}><span></span></span>Dark</label>
+  </header>
+  <main>
+    <div class="add">
+      <label class="eb-field"><span class="eb-label">New task</span>
+        <input id="draft" class="eb-input" placeholder="What needs doing?">
+      </label>
+      <select id="priority" class="eb-select" style="width: 120px">
+        <option value="low">Low</option><option value="normal" selected>Normal</option><option value="high">High</option>
+      </select>
+      <button class="eb-btn" onclick={add}>Add</button>
+    </div>
+    <div class="toolbar">
+      <div class="eb-tabs">
+        <button class="eb-tab" class:active={all} onclick={showAll}>All</button>
+        <button class="eb-tab" class:active={active} onclick={showActive}>Active</button>
+        <button class="eb-tab" class:active={finished} onclick={showFinished}>Done</button>
+      </div>
+      <button class="eb-btn outline sm" onclick={clear}>Clear completed</button>
+    </div>
+    <div class="eb-card tasks">
+      <div class="eb-list">
+        <div class="eb-list-item task" class:done={done0} class:hidden={hidden0}>
+          <input class="eb-checkbox" type="checkbox" checked={done0} onchange={toggle0}>
+          <span class="text">{title0}</span>
+          <span class="eb-badge" class:primary={normal0} class:danger={high0}>{priority0}</span>
+          <button class="eb-btn ghost sm" onclick={remove0}>×</button>
+        </div>
+        <div class="eb-list-item task" class:done={done1} class:hidden={hidden1}>
+          <input class="eb-checkbox" type="checkbox" checked={done1} onchange={toggle1}>
+          <span class="text">{title1}</span>
+          <span class="eb-badge" class:primary={normal1} class:danger={high1}>{priority1}</span>
+          <button class="eb-btn ghost sm" onclick={remove1}>×</button>
+        </div>
+        <div class="eb-list-item task" class:done={done2} class:hidden={hidden2}>
+          <input class="eb-checkbox" type="checkbox" checked={done2} onchange={toggle2}>
+          <span class="text">{title2}</span>
+          <span class="eb-badge" class:primary={normal2} class:danger={high2}>{priority2}</span>
+          <button class="eb-btn ghost sm" onclick={remove2}>×</button>
+        </div>
+        <div class="eb-list-item task" class:done={done3} class:hidden={hidden3}>
+          <input class="eb-checkbox" type="checkbox" checked={done3} onchange={toggle3}>
+          <span class="text">{title3}</span>
+          <span class="eb-badge" class:primary={normal3} class:danger={high3}>{priority3}</span>
+          <button class="eb-btn ghost sm" onclick={remove3}>×</button>
+        </div>
+        <div class="eb-list-item task" class:done={done4} class:hidden={hidden4}>
+          <input class="eb-checkbox" type="checkbox" checked={done4} onchange={toggle4}>
+          <span class="text">{title4}</span>
+          <span class="eb-badge" class:primary={normal4} class:danger={high4}>{priority4}</span>
+          <button class="eb-btn ghost sm" onclick={remove4}>×</button>
+        </div>
+      </div>
+      <div class="empty" class:hidden={populated}>Nothing here.</div>
+    </div>
+    <div class="pages" class:hidden={single}><button onclick={previous}>Previous</button> {page} / {pages} <button onclick={next}>Next</button></div>
+  </main>
+  <footer>Rendered by Electrobun UI from a Spark main process.</footer>
+</div>

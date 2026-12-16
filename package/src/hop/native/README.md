@@ -1,4 +1,4 @@
-# Hello Hop on macOS ARM64
+# Hello Spark on macOS ARM64
 
 For Windows, Linux and cross-builds see [Thunder VM checks](VM.md).
 
@@ -21,8 +21,8 @@ node -e 'const fs=require("node:fs"); const src={}; for(const f of ["main.ts","c
   curl --fail --data-binary @- \
   http://127.0.0.1:48175/compile -o "$WORK/main.wasm"
 ./build.sh "$WORK/main.wasm"
-"$WORK/Hello Hop.app/Contents/MacOS/hop" --smoke
-open "$WORK/Hello Hop.app"
+"$WORK/Hello Spark.app/Contents/MacOS/hop" --smoke
+open "$WORK/Hello Spark.app"
 ```
 
 Use a dedicated WORK directory. The script stages source and builds there.

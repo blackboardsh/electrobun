@@ -207,11 +207,11 @@ Windows and Linux URL schemes and file associations are not yet implemented.
 
 ## Main Process
 
-`build.mainProcess` selects the runtime and compiler. A `build.hop` block implies `"hop"` when the selector is omitted. Otherwise the default is `"bun"`.
+`build.mainProcess` selects the runtime and compiler. A `build.spark` block implies `"spark"` when the selector is omitted. Otherwise the default is `"bun"`.
 
 | Value | Configuration | Project build input |
 | --- | --- | --- |
-| [`hop`](/electrobun/guides/hello-world-hop/) | `build.hop` | `src/hop/main.ts` or configured `.ts` or `.wasm` entrypoint |
+| [`spark`](/electrobun/guides/hello-world-spark/) | `build.spark` | `main.ts` or configured `.ts` or `.wasm` entrypoint |
 | `cottontail` | `build.cottontail` | `src/bun/index.ts` |
 | `bun` | `build.bun` | `src/bun/index.ts` |
 | `zig` | `build.zig` | project `build.zig` |
@@ -507,7 +507,7 @@ export default {
 | `bundleMode` | `"self-extracting" \| "expanded"` | `"self-extracting"` |
 | `notarize` | `boolean` | `false` |
 | `bundleCEF` | `boolean` | `false` |
-| `bundleThunder` | `boolean` | `true` for Hop. Set to `false` for GPU UI without a scene surface. |
+| `bundleThunder` | `boolean` | `true` for Spark. Set to `false` for GPU UI without a scene surface. |
 | `bundleWGPU` | `boolean` | `false` |
 | `defaultRenderer` | `"native" \| "cef"` | `"native"` |
 | `chromiumFlags` | `Record<string, string \| boolean>` | none |
@@ -528,7 +528,7 @@ Signing](/electrobun/guides/code-signing).
 | `codesign` | `boolean` | `false` |
 | `signing` | certificate-store or Azure signing configuration | none |
 | `bundleCEF` | `boolean` | `false` |
-| `bundleThunder` | `boolean` | `true` for Hop. Set to `false` for GPU UI without a scene surface. |
+| `bundleThunder` | `boolean` | `true` for Spark. Set to `false` for GPU UI without a scene surface. |
 | `bundleWGPU` | `boolean` | `false` |
 | `defaultRenderer` | `"native" \| "cef"` | `"native"` |
 | `chromiumFlags` | `Record<string, string \| boolean>` | none |
@@ -564,7 +564,7 @@ for complete examples, build-machine setup, and local test instructions.
 | Field | Type | Default |
 | --- | --- | --- |
 | `bundleCEF` | `boolean` | `false` |
-| `bundleThunder` | `boolean` | `true` for Hop. Set to `false` for GPU UI without a scene surface. |
+| `bundleThunder` | `boolean` | `true` for Spark. Set to `false` for GPU UI without a scene surface. |
 | `bundleWGPU` | `boolean` | `false` |
 | `defaultRenderer` | `"native" \| "cef"` | `"native"` |
 | `chromiumFlags` | `Record<string, string \| boolean>` | none |
