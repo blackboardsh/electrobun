@@ -40,7 +40,7 @@ try {
     h = 270
   await page.evaluate(
     async ([w, h]) => {
-      const { createCloudRenderer } = await import('/engine/index.mjs')
+      const { createCloudRenderer, clouds, lighting, scene } = await import('/engine/index.mjs')
       const { Camera } = await import('/examples/camera.mjs')
       const { recipe } = await import('/examples/experiences.mjs')
       const { fullscreen } = await import('/passes.js')
@@ -51,11 +51,45 @@ try {
         renderer = fullscreen(b)
       const rig = new Camera('cumulus', w / h)
       rig.setMode('fly', 'passage')
-      window.compare = (passes, time, quality) => {
+      window.compare = (
+        passes,
+        time,
+        quality,
+        index = -1,
+        fly = false,
+        tour = null,
+        diagnostic = 0,
+      ) => {
         for (const op of passes)
-          if (op.op === 1 && op.data) op.data = Uint8Array.from(atob(op.data), (c) => c.charCodeAt(0))
-        rig.seek(time)
-        lab.draw(recipe('passage'), rig.view, time, { quality, accumulate: false })
+          if ((op.op === 1 || op.op === 7) && op.data)
+            op.data = Uint8Array.from(atob(op.data), (c) => c.charCodeAt(0))
+        if (time === null) {
+          renderer.draw({ passes })
+          return
+        }
+        let options = recipe('passage')
+        if (tour) {
+          options = recipe(tour)
+          rig.reset(options.cloud)
+          rig.setMode('fly', tour)
+          rig.seek(5 * options.pace)
+        } else if (index >= 0) {
+          const cloud = Object.keys(clouds)[index]
+          options = scene({
+            ...options,
+            cloud,
+            lighting: Object.keys(lighting)[index % 7],
+            ...lighting[Object.keys(lighting)[index % 7]],
+          })
+          rig.reset(cloud)
+          if (fly) {
+            rig.setMode('fly')
+            rig.seek(9)
+          }
+        } else rig.seek(time)
+        options.pass = diagnostic
+        options.slice = diagnostic === 1 ? 0.5 : diagnostic === 6 ? 0.435 : diagnostic === 2 ? 0.43 : 0
+        lab.draw(options, rig.view, time, { quality, accumulate: false })
         renderer.draw({ passes })
         const read = (canvas) => {
           const gl = canvas.getContext('webgl2'),
@@ -82,6 +116,15 @@ try {
     invoke('frame', [dt, w / h, 0, 0, press, -0.8, -0.7, 0, w, h]).find((c) => c.kind === 'frame')
       ?.value.passes
   for (let i = 0; i < 7; i++) tick(0)
+  async function compare(passes, time, ...params) {
+    for (const op of passes)
+      if (op.data instanceof Uint8Array) op.data = Buffer.from(op.data).toString('base64')
+    const result = await page.evaluate((args) => window.compare(...args), [passes, time, ...params])
+    if (time !== null) {
+      console.log({ params, ...result })
+      assert.equal(result.different, 0)
+    }
+  }
   let last = 0
   for (const [t, quality] of [
     [0, 0],
@@ -92,13 +135,46 @@ try {
     [48, 2],
   ]) {
     if (quality) invoke('toggle')
-    const passes = tick(t - last)
+    await compare(tick(t - last), t, quality)
     last = t
-    for (const op of passes)
-      if (op.data instanceof Uint8Array) op.data = Buffer.from(op.data).toString('base64')
-    const result = await page.evaluate((args) => window.compare(...args), [passes, t, quality])
-    console.log(result)
-    assert.equal(result.different, 0)
+  }
+  for (let i = 0; i < 8; i++) {
+    invoke('cloud' + i)
+    invoke('lamp' + (i % 7))
+    await compare(tick(0), i ? 9 : 48, 2, i, false)
+    invoke('fly')
+    tick(0)
+    tick(9)
+    invoke('toggle')
+    await compare(tick(0), 9, 2, i, true)
+  }
+  const tours = {
+    gate: 'passage',
+    updraft: 'thermal',
+    vortex: 'vortex',
+    tide: 'tide',
+    wave: 'wave',
+    vault: 'vault',
+  }
+  for (const [fn, tour] of Object.entries(tours)) {
+    invoke(fn)
+    // Process the new volume uploads before sampling a later frame.
+    await compare(tick(0), null)
+    tick(5)
+    invoke('toggle')
+    await compare(tick(0), tour === 'tide' ? 7 : 5, 2, -1, false, tour)
+  }
+  for (const [pass, fn] of [
+    'composite',
+    'distanceField',
+    'erosionPass',
+    'shadows',
+    'scatteringPass',
+    'ellipsoids',
+    'voxels',
+  ].entries()) {
+    invoke(fn)
+    await compare(tick(0), 5, 2, -1, false, 'vault', pass)
   }
 } finally {
   await browser.close()

@@ -121,15 +121,28 @@ export function thunder(host, graphics, tick, passes = false) {
   let pointerX = 0, pointerY = 0, keys = 0
   const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')
   const keyMask = { ArrowLeft: 1, ArrowRight: 2, ArrowUp: 4, ArrowDown: 8, ' ': 16 }
+  let pressedKeys = 0, wheel = 0, secondary = false, press = false, secondaryPress = false
+  if (passes) {
+    Object.assign(keyMask, { w:32, a:64, s:128, d:256, q:512, e:1024, Shift:2048,
+      o:4096, l:8192, g:16384, r:32768, n:65536 })
+    host.onwheel = e => {
+      e.preventDefault()
+      e.stopPropagation()
+      wheel += e.deltaY * (e.deltaMode ? 15.142857 : 1)
+    }
+    host.oncontextmenu = e => e.preventDefault()
+  }
   host.tabIndex = 0
   host.onkeydown = host.onkeyup = e => {
-    const bit = keyMask[e.key]
+    if (e.type === 'keydown' && (e.metaKey || e.ctrlKey)) return
+    const bit = keyMask[e.key.length === 1 ? e.key.toLowerCase() : e.key]
     if (!bit) return
+    if (passes && e.type === 'keydown' && !e.repeat) pressedKeys |= bit
     keys = e.type === 'keydown' ? keys | bit : keys & ~bit
     e.preventDefault()
     e.stopPropagation()
   }
-  host.onblur = () => { keys = 0; drag = null }
+  host.onblur = () => { keys = pressedKeys = 0; drag = null; secondary = press = secondaryPress = false }
   function track(e) {
     const rect = host.getBoundingClientRect?.()
     if (rect?.width && rect.height) {
@@ -142,7 +155,12 @@ export function thunder(host, graphics, tick, passes = false) {
   desktop?.addEventListener('pointermove', track, true)
   host.style.touchAction = 'none'
   host.onpointerdown = e => {
-    if (e.button !== 0 || drag) return
+    if (drag || (e.button !== 0 && !(passes && e.button === 2))) return
+    if (passes) {
+      secondary = e.button === 2 || e.altKey
+      press = true
+      secondaryPress = secondary
+    }
     track(e)
     host.focus?.({ preventScroll: true })
     host.setPointerCapture(e.pointerId)
@@ -156,7 +174,7 @@ export function thunder(host, graphics, tick, passes = false) {
     dy += e.clientY - drag.clientY
     drag = e
   }
-  host.onpointerup = host.onlostpointercapture = host.onpointercancel = () => { drag = null }
+  host.onpointerup = host.onlostpointercapture = host.onpointercancel = () => { drag = null; secondary = false }
   function animate(now) {
     frame = requestAnimationFrame(animate)
     const w = host.clientWidth, h = host.clientHeight
@@ -165,9 +183,10 @@ export function thunder(host, graphics, tick, passes = false) {
     const width = Math.max(1,Math.round(w*scale)), height = Math.max(1,Math.round(h*scale))
     if (width !== canvas.width) canvas.width = width
     if (height !== canvas.height) canvas.height = height
-    if (tick(Math.min(passes ? .1 : .05,(now-last)/1000), w/h, dx, dy, +!!drag, pointerX, pointerY, keys, w, h, +!!reducedMotion?.matches, width, height)) {
+    if (tick(Math.min(passes ? .1 : .05,(now-last)/1000), w/h, dx, dy, +(!!drag || press), pointerX, pointerY, keys | pressedKeys, w, h, +!!reducedMotion?.matches, width, height, wheel, +(secondary || secondaryPress))) {
       last = now
-      dx = dy = 0
+      dx = dy = wheel = pressedKeys = 0
+      press = secondaryPress = false
     }
   }
   if (tick) frame = requestAnimationFrame(animate)
@@ -177,6 +196,7 @@ export function thunder(host, graphics, tick, passes = false) {
       desktop?.removeEventListener('pointermove', track, true)
       cancelAnimationFrame(frame)
       renderer.dispose()
+      if (passes) host.onwheel = host.oncontextmenu = null
       host.onblur = host.onkeydown = host.onkeyup = null
       host.onpointerdown = host.onpointermove = host.onpointerup =
         host.onpointercancel = host.onlostpointercapture = null

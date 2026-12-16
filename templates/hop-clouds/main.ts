@@ -1,9 +1,37 @@
-// Sun gate, a Hop / Thunder port of Lovis Odin's Cloud Lab.
+// A Hop / Thunder port of Lovis Odin's Cloud Lab.
 // https://github.com/lovisdotio/cloud-lab/blob/ca81df11147cdfc32b9a65cac83fc8c7dc6e5ba3/examples/index.html
-// See artwork.ts for the original GLSL, cumulus seed data and MIT license.
-import { window, size, text } from "electrobun"
-import { Pass, pixelWidth, pixelHeight, prefersReducedMotion } from "electrobun/thunder"
-import { volume, bake, trace, finish, lobes } from "./artwork"
+// See artwork.ts for the original GLSL, formation recipes and MIT license.
+import { window, size, text, signal, value, setValue } from "electrobun"
+import {
+  Pass,
+  pixelWidth,
+  pixelHeight,
+  prefersReducedMotion,
+  pointerX,
+  pointerY,
+  surfaceWidth,
+  surfaceHeight,
+  wheelDelta,
+  secondaryDown,
+  keyDown,
+  Key,
+} from "electrobun/thunder"
+import {
+  volume,
+  bake,
+  trace,
+  finish,
+  pointVertex,
+  pointFragment,
+  lobes,
+  generate,
+  offset,
+  families,
+  lamps,
+  paths,
+  names,
+  lights,
+} from "./artwork"
 
 // Reproduce engine/noise.mjs locally. Only the seven small lattices are
 // random. The seamless 96³ RGBA8 volume is identical across runs.
@@ -98,20 +126,21 @@ function noise(first: i32, end: i32): void {
 // Scaffold the same signed distance field as engine/forms.mjs.
 function scaffold(): Uint8Array {
   const data = new Uint8Array(112 * 80 * 112)
-  const sx = 112 / 11.6,
-    sy = 80 / 7.5,
+  const sx = 112 / family[0],
+    sy = 80 / family[1],
+    sz = 112 / family[2],
     gain = 127.5 / 0.84
   for (let p = 0; p < lobes.length; p += 7) {
     const cx = lobes[p] * sx + 55.5,
-      cy = (lobes[p + 1] - 2) * sy + 39.5,
-      cz = lobes[p + 2] * sx + 55.5
+      cy = (lobes[p + 1] - family[3]) * sy + 39.5,
+      cz = lobes[p + 2] * sz + 55.5
     const rx = lobes[p + 3],
       ry = lobes[p + 4],
       rz = lobes[p + 5],
       width = lobes[p + 6] * gain
     const ax = rx * sx,
       ay = ry * sy,
-      az = rz * sx,
+      az = rz * sz,
       r = Math.min(rx, Math.min(ry, rz)),
       rel = 1 + Math.min(0.86, 0.49 / r)
     const x0 = max(0, i32(Math.floor(cx - ax * rel))),
@@ -141,81 +170,12 @@ function scaffold(): Uint8Array {
   return data
 }
 
-// Camera.flight for the 54-second cumulus loop in examples/camera.mjs.
-const keys: f64[] = [
-  0.17,
-  0,
-  0,
-  0,
-  0.035,
-  40.5,
-  -0.25,
-  1.52,
-  -5.76,
-  0.14,
-  0.035 * 0.63,
-  48,
-  -0.11,
-  2.45,
-  -3.45,
-  0.38,
-  0.08 * 0.22,
-  56,
-  0.36,
-  1.97,
-  -1.26,
-  0.53,
-  0.08,
-  65,
-  0.75,
-  2.25,
-  0.34,
-  -0.48,
-  0.155,
-  66,
-  2.22,
-  2.61,
-  1.67,
-  -2.04,
-  -0.095,
-  61,
-  3.71,
-  3.04,
-  4.7,
-  -2.47,
-  -0.16,
-  54,
-  0.98,
-  3.74,
-  7.3,
-  -3.01,
-  -0.29,
-  49,
-  -4.63,
-  4.78,
-  5.84,
-  -3.83,
-  -0.39,
-  51,
-  -7.77,
-  4.49,
-  0.07,
-  -4.71,
-  -0.31,
-  47,
-  -6.61,
-  3.08,
-  -4.85,
-  -5.32,
-  -0.13,
-  45,
-  -3.57,
-  1.64,
-  -8,
-  -5.84,
-  0.035 * 0.81,
-  43,
-]
+// Camera.flight from examples/camera.mjs. Reframe the home knot on resize.
+let kind = 0,
+  cloudSeed: u32 = 18
+let family = families[kind],
+  lamp = lamps[3],
+  keys = paths[kind]
 function at(j: i32, l: i32): f64 {
   return keys[((j + 12) % 12) * 6 + l] - (l == 3 ? 2 * Math.PI * Math.floor(f64(j) / 12) : 0)
 }
@@ -229,9 +189,6 @@ function key(k: f64, l: i32): f64 {
   return b + 0.5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)))
 }
 const rad = Math.PI / 180
-const sx = Math.sin(56 * rad) * Math.cos(13 * rad),
-  sy = Math.sin(13 * rad),
-  sz = Math.cos(56 * rad) * Math.cos(13 * rad)
 function uniform(name: string, x: f64, y: f64 = 0, z: f64 = 0): void {
   Pass.uniform(name, f32(x), f32(y), f32(z))
 }
@@ -242,99 +199,625 @@ function prepare(): void {
   Pass.program(2, header + volume + trace)
   Pass.program(3, header + finish)
   Pass.volume(0, 96, 96, 96, 4, 1, Uint8Array.wrap(cells.buffer))
-  Pass.volume(1, 112, 80, 112, 1, 0, scaffold())
-  Pass.volume(2, 160, 112, 160, 2)
-  Pass.volume(3, 96, 72, 96, 4)
   Pass.target(4)
   Pass.target(5)
-  Pass.draw(0, 2)
-  Pass.draw(1, 3)
 }
-let time: f64 = 0,
+
+const ORBIT = 0,
+  SUN = 1,
+  FLY = 2
+let mode = FLY,
+  guided = true,
+  pristine = false,
   playing = true,
   ready = false,
-  row = 0,
-  changed = false
+  row = 0
+let pointReady = false,
+  uploadPoints = true,
+  assembly: f64 = 1
+let sequence = 0
+let changed = false,
+  rebuild = true,
+  relight = true,
+  panel = 0
+let time: f64 = 0,
+  clock: f64 = 0,
+  lead: f64 = 7.4,
+  bearing: f64 = 56,
+  elevation: f64 = 13
+let wind: f64 = 1.6,
+  lift: f64 = 0.6,
+  shear: f64 = 0.36,
+  swirl: f64 = 0.32,
+  density: f64 = 1,
+  erosion: f64 = 1.38,
+  exposure: f64 = 0
+let x: f64 = 0,
+  y: f64 = 0,
+  z: f64 = 0,
+  yaw: f64 = 0,
+  pitch: f64 = 0,
+  fov: f64 = 0
 let oldAspect: f32 = 0,
   oldWidth: f32 = 0,
   oldHeight: f32 = 0
+let previous = 0,
+  blockDrag = false,
+  wasDown = false
+function clamp(n: f64, a: f64, b: f64): f64 {
+  return Math.min(b, Math.max(n, a))
+}
+function radius(): f64 {
+  const a = family[4] - x,
+    b = family[5] - y,
+    c = family[6] - z
+  return Math.sqrt(a * a + b * b + c * c)
+}
+function orbitAt(r: f64): void {
+  x = family[4] - r * Math.sin(yaw) * Math.cos(pitch)
+  y = family[5] - r * Math.sin(pitch)
+  z = family[6] - r * Math.cos(yaw) * Math.cos(pitch)
+}
+function home(): void {
+  pristine = true
+  yaw = 0
+  pitch = family[8]
+  fov = family[9] * rad
+  orbitAt(family[7] * Math.pow(Math.max(1, 1.53 / Math.max(0.01, oldAspect)), 0.68))
+}
+function camera(): void {
+  const r = family[7] * Math.pow(Math.max(1, 1.53 / oldAspect), 0.68)
+  if (pan != 0) {
+    const phase = (clock * Math.PI) / 27
+    yaw = pan * Math.sin(phase)
+    pitch = family[8] + 0.063 * Math.sin(phase)
+    fov = family[9] * rad
+    orbitAt(r * (0.97 + 0.048 * Math.cos(phase)))
+    return
+  }
+  keys[1] = family[5] - r * Math.sin(family[8])
+  keys[2] = family[6] - r * Math.cos(family[8])
+  const k = (((clock + lead) % 54) * 12) / 54
+  x = key(k, 0)
+  y = key(k, 1)
+  z = key(k, 2)
+  yaw = key(k, 3)
+  pitch = key(k, 4)
+  fov = key(k, 5) * rad
+}
+function menu(n: i32): void {
+  panel = n
+  syncControls(n)
+  for (let i = 1; i <= 7; i++) signal("hide" + i.toString(), i == n ? 0 : 1)
+}
+function switchMode(n: i32): void {
+  mode = n
+  menu(0)
+  changed = true
+  signal("orbiting", n == ORBIT ? 1 : 0)
+  signal("aiming", n == SUN ? 1 : 0)
+  signal("flying", n == FLY ? 1 : 0)
+}
+export function reset(): void {
+  guided = false
+  home()
+  switchMode(ORBIT)
+}
+export function orbit(): void {
+  guided = false
+  const a = family[4] - x,
+    b = family[5] - y,
+    c = family[6] - z
+  if (radius() < 0.35) home()
+  else {
+    yaw = Math.atan2(a, c)
+    pitch = Math.atan2(b, Math.sqrt(a * a + c * c))
+  }
+  switchMode(ORBIT)
+}
+export function sun(): void {
+  guided = false
+  switchMode(SUN)
+}
+export function fly(): void {
+  phase = clock = time = pan = 0
+  playing = true
+  text("label", "Pause")
+  lead = 0
+  guided = true
+  pristine = false
+  switchMode(FLY)
+}
+function move(forward: f64, side: f64, up: f64): void {
+  pristine = guided = false
+  if ((side != 0 || up != 0 || radius() - forward < 0.32 || mode != ORBIT) && mode != FLY)
+    switchMode(FLY)
+  x = clamp(x + forward * Math.sin(yaw) * Math.cos(pitch) + side * Math.cos(yaw), -47, 47)
+  y = clamp(y + forward * Math.sin(pitch) + up, -47, 47)
+  z = clamp(z + forward * Math.cos(yaw) * Math.cos(pitch) - side * Math.sin(yaw), -47, 47)
+  changed = true
+}
+function aim(): void {
+  const s = Math.tan(fov * 0.5),
+    u = pointerX() * oldAspect * s,
+    v = pointerY() * s
+  const az = yaw + Math.atan2(u, Math.cos(pitch) - v * Math.sin(pitch))
+  const alt = Math.asin(
+    clamp((Math.sin(pitch) + v * Math.cos(pitch)) / Math.sqrt(1 + u * u + v * v), -1, 1),
+  )
+  const a = Math.round((Math.atan2(Math.sin(az), Math.cos(az)) / rad) * 10) / 10
+  const b = Math.round(clamp(alt / rad, -35, 89) * 10) / 10
+  if (a != bearing || b != elevation) {
+    bearing = a
+    elevation = b
+    relight = changed = true
+  }
+}
+function handleInput(dt: f64, dx: f64, dy: f64, down: bool): void {
+  const shortcuts =
+    (keyDown(Key.Space) ? 1 : 0) |
+    (keyDown(Key.O) ? 2 : 0) |
+    (keyDown(Key.L) ? 4 : 0) |
+    (keyDown(Key.G) ? 8 : 0) |
+    (keyDown(Key.R) ? 16 : 0) |
+    (keyDown(Key.N) ? 32 : 0)
+  const taps = shortcuts & ~previous
+  previous = shortcuts
+  if (taps & 1) toggle()
+  if (taps & 2) orbit()
+  if (taps & 4) sun()
+  if (taps & 8) fly()
+  if (taps & 16) reset()
+  if (taps & 32) shuffle()
+  const px = (pointerX() + 1) * surfaceWidth() * 0.5,
+    py = (pointerY() + 1) * surfaceHeight() * 0.5
+  if (down && !wasDown) {
+    blockDrag = (py < 78 && px < 453) || (py > surfaceHeight() - 104 && px < 590) || panel != 0
+    if (panel != 0 && (px > 490 || (px < 175 && panel >= 3)) && py > 86 && py < surfaceHeight() - 104)
+      menu(0)
+  }
+  wasDown = down
+  if (!blockDrag) {
+    if (secondaryDown() || (mode == SUN && down)) aim()
+    else if (dx != 0 || dy != 0) {
+      const scale = (mode == ORBIT ? 3.4 : 1.74) / Math.max(1, surfaceHeight()),
+        r = radius()
+      yaw += scale * dx
+      pitch = clamp(pitch - scale * dy, -1.553, 1.553)
+      if (mode == ORBIT) orbitAt(r)
+      pristine = guided = false
+      changed = true
+    }
+  }
+  if (!down) blockDrag = false
+  if (wheelDelta() != 0)
+    move(
+      clamp(-wheelDelta() * 0.0035, -0.68, 0.68) *
+        (mode == ORBIT ? Math.max(0.4, radius() * 0.24) : 0.84),
+      0,
+      0,
+    )
+  const f = i32(keyDown(Key.W)) - i32(keyDown(Key.S)),
+    r = i32(keyDown(Key.D)) - i32(keyDown(Key.A)),
+    u = i32(keyDown(Key.E)) - i32(keyDown(Key.Q))
+  if (f || r || u) {
+    if (mode != FLY) switchMode(FLY)
+    const step = (dt * (keyDown(Key.Shift) ? 4.0 : 1.02) * family[7]) / 8.92
+    move(step * f, step * r, step * u)
+  }
+}
 export function start(): void {
-  window("Cloud Lab · Sun gate")
+  window("Cloud Lab")
   size(980, 600)
-  text("label", "Preparing the sky…")
+  switchMode(FLY)
+  text("label", "Pause")
+  text("cloud", names[kind])
+  text("lighting", lights[3])
+  text("seed", cloudSeed.toString())
 }
 export function toggle(): void {
   if (!ready) return
   playing = !playing
   changed = true
-  text("label", playing ? "Pause" : "Fly")
+  text("label", playing ? "Pause" : "Play")
 }
+export function clouds(): void {
+  menu(panel == 1 ? 0 : 1)
+}
+export function openLights(): void {
+  menu(panel == 2 ? 0 : 2)
+}
+export function adjust(): void {
+  menu(panel == 3 ? 0 : 3)
+}
+export function shuffle(): void {
+  cloudSeed = 1664525 * cloudSeed + 1013904223
+  text("seed", cloudSeed.toString())
+  rebuild = changed = true
+}
+function choose(n: i32): void {
+  kind = n
+  family = families[n]
+  keys = paths[n]
+  text("cloud", names[n])
+  rebuild = true
+  reset()
+}
+function lightAt(n: i32): void {
+  lamp = lamps[n]
+  bearing = lamp[0]
+  elevation = lamp[1]
+  text("lighting", lights[n])
+  menu(0)
+  relight = changed = true
+}
+// Sun gate, Updraft, Mesocyclone, Solar tide, Standing wave and Cathedral.
+// Values follow Cloud Lab's examples/experiences.mjs.
+const tours: f64[][] = [
+  // family, light, wind, lift, shear, swirl, lead, pan, pace, phase
+  [0, 3, 1.6, 0.6, 0.36, 0.32, 7.4, 0, 1, 0],
+  [1, 2, 18, 1.85, 1.6, 0.75, 0, 0.31, 1, 0],
+  [6, 5, 10, 0.42, 0.7, 1.85, 0, -0.45, 1, 0],
+  [7, 4, 4.6, 1.36, 1.78, 0.19, 1.8, 0, 2.85, 2],
+  [3, 6, 8, 1.7, 0.6, 0.7, 2, 0, 1, 0],
+  [4, 3, 2.5, 0.85, 0.5, 1.3, 3.7, 0, 1, 0],
+]
+let phase: f64 = 0,
+  pan: f64 = 0,
+  pace: f64 = 1,
+  rays: f64 = 1,
+  haze: f64 = 1,
+  scattering: f64 = 1
+let diagnostic = 0,
+  section: f64 = 0,
+  compare: f64 = 1
+function tour(index: i32): void {
+  const t = tours[index]
+  cloudSeed = 18
+  text("seed", "18")
+  choose(i32(t[0]))
+  lightAt(i32(t[1]))
+  fly()
+  wind = t[2]
+  lift = t[3]
+  shear = t[4]
+  swirl = t[5]
+  lead = t[6]
+  pan = t[7]
+  pace = t[8]
+  phase = t[9] * wind
+  time = phase
+  density = 1
+  erosion = 1.38
+  exposure = 0
+  haze = 1
+  rays = 1
+  scattering = 1
+  if (index == 2) {
+    bearing = -55
+    elevation = 15
+    exposure = 0.52
+  }
+  signal("inspecting", 0)
+  diagnostic = 0
+  compare = assembly = 1
+  section = 0
+}
+export function motion(): void {
+  menu(panel == 4 ? 0 : 4)
+}
+export function gate(): void {
+  tour(0)
+}
+export function updraft(): void {
+  tour(1)
+}
+export function vortex(): void {
+  tour(2)
+}
+export function tide(): void {
+  tour(3)
+}
+export function wave(): void {
+  tour(4)
+}
+export function vault(): void {
+  tour(5)
+}
+export function seek(): void {
+  if (panel != 4) return
+  clock = clamp(range("timeline", clock * 100) * 0.01, 0, 54)
+  time = (clock * wind) / pace + phase
+  playing = false
+  guided = true
+  pristine = false
+  mode = FLY
+  changed = true
+  text("label", "Play")
+  signal("orbiting", 0)
+  signal("aiming", 0)
+  signal("flying", 1)
+}
+export function flow(): void {
+  menu(panel == 5 ? 0 : 5)
+}
+export function illumination(): void {
+  menu(panel == 6 ? 0 : 6)
+}
+export function inspect(): void {
+  menu(panel == 7 ? 0 : 7)
+}
+function inspectPass(n: i32): void {
+  diagnostic = n
+  compare = 1
+  section = n == 1 ? 0.5 : n == 6 ? 0.435 : n == 2 ? 0.43 : 0
+  signal("inspecting", n == 0 ? 0 : 1)
+  changed = true
+  menu(n == 0 ? 0 : 7)
+}
+export function ellipsoids(): void {
+  inspectPass(5)
+}
+export function voxels(): void {
+  inspectPass(6)
+}
+export function distanceField(): void {
+  inspectPass(1)
+}
+export function erosionPass(): void {
+  inspectPass(2)
+}
+export function shadows(): void {
+  inspectPass(3)
+}
+export function scatteringPass(): void {
+  inspectPass(4)
+}
+export function composite(): void {
+  inspectPass(0)
+}
+function setRange(name: string, v: f64): void {
+  setValue(name, i32(Math.round(v)).toString())
+}
+function syncControls(n: i32): void {
+  if (n == 3) {
+    setRange("density", density * 100)
+    setRange("erosion", erosion * 100)
+    setRange("wind", wind * 10)
+    setRange("exposure", exposure * 100)
+    setValue("seedField", cloudSeed.toString())
+  }
+  if (n == 4) setRange("timeline", (clock % 54) * 100)
+  if (n == 5) {
+    setRange("pace", pace * 100)
+    setRange("shear", shear * 100)
+    setRange("lift", lift * 100)
+    setRange("swirl", swirl * 100)
+  }
+  if (n == 6) {
+    setRange("haze", haze * 100)
+    setRange("rays", rays * 100)
+    setRange("scattering", scattering * 100)
+    setRange("bearing", bearing * 10)
+    setRange("elevation", elevation * 10)
+  }
+  if (n == 7) {
+    setRange("compare", compare * 100)
+    setRange("section", section * 1000)
+    setRange("assembly", assembly * 100)
+  }
+}
+export function setSeed(): void {
+  const s = value("seedField")
+  if (s.length == 0 || s.length > 10) return
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) < 48 || s.charCodeAt(i) > 57) return
+  const next = U64.parseInt(s)
+  if (next > 4294967295) return
+  cloudSeed = u32(next)
+  text("seed", cloudSeed.toString())
+  rebuild = changed = true
+}
+
+function range(name: string, prev: f64): f64 {
+  const val = F64.parseFloat(value(name))
+  return isFinite(val) ? val : prev
+}
+export function tune(): void {
+  changed = true
+  if (panel == 5) {
+    pace = range("pace", pace * 100) * 0.01
+    lift = range("lift", lift * 100) * 0.01
+    shear = range("shear", shear * 100) * 0.01
+    swirl = range("swirl", swirl * 100) * 0.01
+    return
+  }
+  if (panel == 6) {
+    rays = range("rays", rays * 100) * 0.01
+    haze = range("haze", haze * 100) * 0.01
+    scattering = range("scattering", scattering * 100) * 0.01
+    const a = range("bearing", bearing * 10) * 0.1,
+      b = range("elevation", elevation * 10) * 0.1
+    if (a != bearing || b != elevation) relight = true
+    bearing = a
+    elevation = b
+    return
+  }
+  if (panel == 7) {
+    compare = range("compare", compare * 100) * 0.01
+    section = range("section", section * 1000) * 0.001
+    assembly = range("assembly", assembly * 100) * 0.01
+    return
+  }
+  const d = range("density", density * 100) * 0.01,
+    e = range("erosion", erosion * 100) * 0.01
+  if (e != erosion) rebuild = true
+  if (d != density) relight = true
+  density = d
+  erosion = e
+  wind = range("wind", wind * 10) * 0.1
+  exposure = range("exposure", exposure * 100) * 0.01
+  changed = true
+}
+export function cloud0(): void {
+  choose(0)
+}
+export function cloud1(): void {
+  choose(1)
+}
+export function cloud2(): void {
+  choose(2)
+}
+export function cloud3(): void {
+  choose(3)
+}
+export function cloud4(): void {
+  choose(4)
+}
+export function cloud5(): void {
+  choose(5)
+}
+export function cloud6(): void {
+  choose(6)
+}
+export function cloud7(): void {
+  choose(7)
+}
+export function lamp0(): void {
+  lightAt(0)
+}
+export function lamp1(): void {
+  lightAt(1)
+}
+export function lamp2(): void {
+  lightAt(2)
+}
+export function lamp3(): void {
+  lightAt(3)
+}
+export function lamp4(): void {
+  lightAt(4)
+}
+export function lamp5(): void {
+  lightAt(5)
+}
+export function lamp6(): void {
+  lightAt(6)
+}
+
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
   if (row < 96) {
     noise(row, row + 12)
     row += 12
     if (row < 96) return
   }
-  if (!ready) {
-    playing = !prefersReducedMotion()
-    text("label", playing ? "Pause" : "Fly")
-  }
   const w = pixelWidth(),
     h = pixelHeight()
-  if (ready && !changed && !playing && aspect == oldAspect && w == oldWidth && h == oldHeight) return
-  if (ready && playing && !changed) time += dt
-  changed = false
+  if (!ready) {
+    playing = !prefersReducedMotion()
+    text("label", playing ? "Pause" : "Play")
+  }
+  const resized = aspect != oldAspect || w != oldWidth || h != oldHeight
+  oldAspect = aspect
   oldWidth = w
   oldHeight = h
-  oldAspect = aspect
-  const distance = 9.27 * Math.pow(Math.max(1, 1.53 / aspect), 0.68)
-  keys[1] = 1.94 - distance * Math.sin(0.035)
-  keys[2] = -distance * Math.cos(0.035)
-  const k = (((time + 7.4) % 54) * 12) / 54
-  const yaw = key(k, 3),
-    pitch = key(k, 4),
-    fov = key(k, 5) * rad
-  uniform("span", 11.6, 7.5, 11.6)
-  uniform("kind", 0)
-  uniform("origin", 0, 2, 0)
-  uniform("offset", 0.39816198823973536, 0.6033986730035394, 0.5262760161422193)
+  if (pristine && resized) home()
+  if (ready) handleInput(dt, dx, dy, pressed != 0)
+  // Jitter and accumulate stationary frames, clearing history on interaction.
+  if (changed || resized || (guided && playing)) sequence = 0
+  if (!playing && sequence >= 16) return
+  const write = 4 + (sequence % 2)
+  const quality = playing ? (guided || changed ? 0 : 1) : 2
+  if (ready && playing && !changed) {
+    time += dt * wind
+    clock += dt * pace
+  }
+  if (guided) camera()
+  if (panel == 4 && playing) setRange("timeline", (clock % 54) * 100)
+  changed = false
+  const sx = Math.sin(bearing * rad) * Math.cos(elevation * rad),
+    sy = Math.sin(elevation * rad),
+    sz = Math.cos(bearing * rad) * Math.cos(elevation * rad)
+  if (rebuild) {
+    generate(kind, cloudSeed)
+    uploadPoints = true
+  }
+  uniform("span", family[0], family[1], family[2])
+  uniform("kind", kind)
+  uniform("origin", 0, family[3], 0)
+  uniform("offset", offset[0], offset[1], offset[2])
   uniform("sun", sx, sy, sz)
-  uniform("extinction", 36)
-  uniform("erosion", 1.38)
+  uniform("extinction", family[10] * density)
+  uniform("erosion", erosion)
   uniform("cells", 0)
   uniform("form", 1)
   uniform("field", 2)
   uniform("lighting", 3)
-  uniform("history", 5)
+  uniform("history", 9 - write)
   if (!ready) {
     prepare()
     ready = true
   }
-  uniform("zenith", 0.009, 0.061, 0.185)
-  uniform("horizon", 0.96, 0.69, 0.49)
-  uniform("below", 0.047, 0.121, 0.248)
-  uniform("direct", 4.84, 2.27, 0.89)
-  uniform("sky", 0.24, 0.37, 0.65)
-  uniform("bounce", 0.089, 0.105, 0.152)
-  uniform("halo", 0.92)
+  if (rebuild) {
+    const wrap = kind == 5 || kind == 7 ? 2 : 0
+    Pass.volume(1, 112, 80, 112, 1, 0, scaffold())
+    Pass.volume(2, 160, 112, 160, 2, wrap)
+    Pass.volume(3, 96, 72, 96, 4, wrap)
+    Pass.draw(0, 2)
+    rebuild = false
+    relight = true
+  }
+  if (relight) {
+    Pass.draw(1, 3)
+    relight = false
+  }
+  uniform("zenith", lamp[2], lamp[3], lamp[4])
+  uniform("horizon", lamp[5], lamp[6], lamp[7])
+  uniform("below", lamp[8], lamp[9], lamp[10])
+  uniform("direct", lamp[11], lamp[12], lamp[13])
+  uniform("sky", lamp[14], lamp[15], lamp[16])
+  uniform("bounce", lamp[17], lamp[18], lamp[19])
+  uniform("halo", lamp[21])
   uniform("angles", yaw, pitch)
-  uniform("eye", key(k, 0), key(k, 1), key(k, 2))
+  uniform("eye", x, y, z)
   uniform("fov", fov)
-  uniform("subpixel", 0, 0)
-  uniform("sequence", 0)
-  uniform("blend", 0)
-  uniform("quality", playing ? 0 : 2)
+  uniform(
+    "subpixel",
+    ((sequence * 0.754877666 + 0.5) % 1) - 0.5,
+    ((sequence * 0.56984029 + 0.5) % 1) - 0.5,
+  )
+  uniform("sequence", (sequence * 0.61803398875) % 1)
+  uniform(
+    "blend",
+    Math.min(playing ? Math.max(0.18, 0.91 - 0.037 * wind) : 1, f64(sequence) / (sequence + 1)),
+  )
+  uniform("quality", quality)
   uniform("roll", 0)
-  uniform("flow", 0.36, 0.6, 0.32)
-  uniform("diagnostic", 0)
-  uniform("reveal", 1)
-  uniform("cutPlane", 0)
-  uniform("seconds", time * 1.6)
-  uniform("scattering", 1)
-  uniform("rays", 1)
-  uniform("haze", 1.04)
-  uniform("exposure", 0)
-  Pass.draw(2, 4)
+  uniform("flow", shear, lift, swirl)
+  uniform("diagnostic", diagnostic)
+  uniform("reveal", compare)
+  uniform("cutPlane", section)
+  uniform("seconds", time)
+  uniform("scattering", scattering)
+  uniform("rays", rays)
+  uniform("haze", haze * lamp[20])
+  uniform("exposure", exposure)
+  Pass.draw(2, write)
+  if (diagnostic >= 5) {
+    if (!pointReady) {
+      const header = "#version 300 es\n"
+      Pass.pointProgram(4, header + volume + pointVertex, header + pointFragment)
+      pointReady = true
+    }
+    if (uploadPoints) {
+      const points = new Float32Array(lobes.length)
+      for (let i = 0; i < lobes.length; i++) points[i] = f32(lobes[i])
+      Pass.instances(0, points, 7, 3, 3)
+      uploadPoints = false
+    }
+    uniform("assembly", assembly)
+    if (diagnostic == 5) Pass.additivePoints(4, write, 0, 14 * 160, lobes.length / 7)
+    else Pass.additivePoints(4, write, 0, 160 * 112 * 160, 1)
+  }
   const horizontal = sx * Math.sin(yaw) + sz * Math.cos(yaw)
   const depth = horizontal * Math.cos(pitch) + sy * Math.sin(pitch)
   const q = Math.max(0.01, depth) * 2 * Math.tan(fov * 0.5)
@@ -342,11 +825,20 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   const u = 0.5 + (sx * Math.cos(yaw) - sz * Math.sin(yaw)) / (ratio * q)
   const v = 0.5 + (sy * Math.cos(pitch) - horizontal * Math.sin(pitch)) / q
   const edge = Math.min(Math.min(u, v), Math.min(1 - u, 1 - v))
-  const energy = depth > 0 ? Math.min(1, Math.max(0, edge * 8)) * 0.92 * 1.54 : 0
-  uniform("imageTex", 4)
+  const energy =
+    depth > 0 && (diagnostic == 0 || compare < 1)
+      ? rays * haze * Math.min(1, Math.max(0, edge * 8)) * lamp[21] * 1.54
+      : 0
+  uniform("imageTex", write)
   uniform("emitter", u, v)
-  uniform("filtering", playing ? 0.74 : 0)
-  uniform("shaft", Math.sqrt(4.84) * energy, Math.sqrt(2.27) * energy, Math.sqrt(0.89) * energy)
+  uniform("filtering", quality == 0 ? 0.74 : 0)
+  uniform(
+    "shaft",
+    Math.sqrt(lamp[11]) * energy,
+    Math.sqrt(lamp[12]) * energy,
+    Math.sqrt(lamp[13]) * energy,
+  )
   Pass.draw(3)
   Pass.present()
+  sequence++
 }

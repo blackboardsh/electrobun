@@ -20,7 +20,7 @@ export function launch(module) {
     enqueue({ kind, name: string(ptr), value })
   }
   let rendering = false, keys = 0
-  const pointer = new Float32Array(8)
+  const pointer = new Float32Array(10)
   const pointerBits = new Int32Array(pointer.buffer)
   const gpu = retained(() => guest.memory.buffer, () => rendering)
   const encode = encoder(() => guest.memory.buffer, value => {
@@ -108,6 +108,8 @@ export function launch(module) {
       pointer[5] = args[10] ?? 0
       pointer[6] = args[11] ?? 0
       pointer[7] = args[12] ?? 0
+      pointer[8] = args[13] ?? 0
+      pointer[9] = args[14] ?? 0
       keys = args[7] ?? 0
     }
     guest[name](...(args || []))

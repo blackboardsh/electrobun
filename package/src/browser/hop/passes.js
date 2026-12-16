@@ -8,18 +8,18 @@ export function encoder(memory, submit) {
       slot < 0 ||
       slot > 7 ||
       op < 0 ||
-      op > 5 ||
+      op > 7 ||
       len < 0 ||
       ops.length >= 256 ||
       !args.every(Number.isFinite)
     )
       throw Error('Invalid Thunder pass')
     let data
-    if (op === 0 || op === 3) {
-      if (len > (op === 0 ? 65536 : 96)) throw Error('Thunder shader or name too long')
+    if (op === 0 || op === 3 || op === 6) {
+      if (len > (op === 3 ? 96 : 65536)) throw Error('Thunder shader or name too long')
       data = new TextDecoder('utf-16le').decode(new Uint8Array(memory(), ptr, len * 2))
     }
-    if (op === 1 && len) {
+    if ((op === 1 || op === 7) && len) {
       if ((bytes += len) > 8388608) throw Error('Thunder upload limit')
       data = new Uint8Array(memory(), ptr, len).slice()
     }
@@ -54,10 +54,12 @@ export function fullscreen(canvas) {
 void main(){
   gl_Position=vec4(gl_VertexID==1 ? 3. : -1.,gl_VertexID==2 ? 3. : -1.,0.,1.);
 }`
+  const vertices = [],
+    instances = []
   function compile(slot, fragment) {
     const program = gl.createProgram()
     for (const [type, src] of [
-      [gl.VERTEX_SHADER, vertex],
+      [gl.VERTEX_SHADER, vertices[slot] ?? vertex],
       [gl.FRAGMENT_SHADER, fragment],
     ]) {
       const sh = gl.createShader(type)
@@ -138,7 +140,40 @@ void main(){
       }
     }
   }
-  function draw(slot, out) {
+  // Instanced screen-space points. Two optional per-instance attributes
+  // start at locations 0 and 1. Retain the buffer until the next upload.
+  function upload(slot, data, [stride, a, b]) {
+    if (
+      ![stride, a, b].every(Number.isInteger) ||
+      stride < a + b ||
+      stride > 63 ||
+      a < 1 ||
+      a > 4 ||
+      b < 0 ||
+      b > 4 ||
+      !data?.length ||
+      data.length % (stride * 4) ||
+      data.length > 1024 * 1024
+    )
+      throw Error('Invalid Thunder instance layout')
+    let item = instances[slot]
+    if (!item) item = instances[slot] = { vao: gl.createVertexArray(), buffer: gl.createBuffer() }
+    item.count = data.length / (4 * stride)
+    gl.bindVertexArray(item.vao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, item.buffer)
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
+    for (const [location, width] of [a, b].entries()) {
+      if (!width) {
+        gl.disableVertexAttribArray(location)
+        continue
+      }
+      gl.enableVertexAttribArray(location)
+      gl.vertexAttribPointer(location, width, gl.FLOAT, false, 4 * stride, location * 4 * a)
+      gl.vertexAttribDivisor(location, 1)
+    }
+    gl.bindVertexArray(null)
+  }
+  function draw(slot, out, points, count, source) {
     const { program, uniforms } = programs[slot]
     const target = textures[out]
     if (out !== -1 && !target) throw Error('Missing Thunder target')
@@ -174,7 +209,26 @@ void main(){
       }
       if (!z && gl.checkFramebufferStatus(F) !== gl.FRAMEBUFFER_COMPLETE)
         throw Error('Invalid Thunder framebuffer')
-      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      if (points) {
+        const item = instances[source]
+        if (
+          volume ||
+          !item ||
+          !Number.isInteger(points) ||
+          !Number.isInteger(count) ||
+          points < 1 ||
+          count < 1 ||
+          count > item.count ||
+          points * count > 4194304
+        )
+          throw Error('Invalid Thunder point count')
+        gl.bindVertexArray(item.vao)
+        gl.enable(gl.BLEND)
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE)
+        gl.drawArraysInstanced(gl.POINTS, 0, points, count)
+        gl.disable(gl.BLEND)
+        gl.bindVertexArray(null)
+      } else gl.drawArrays(gl.TRIANGLES, 0, 3)
     }
     gl.bindFramebuffer(F, null)
     if (target) {
@@ -189,13 +243,15 @@ void main(){
           texture(slot, T, canvas.width, canvas.height)
       let draws = 0
       for (const { op, slot, data, args } of passes) {
+        if (op === 6) vertices[slot] = data
+        if (op === 7) upload(slot, data, args)
         if (op === 0) compile(slot, data)
         if (op === 1) texture(slot, V, ...args, data)
         if (op === 2) texture(slot, T, canvas.width, canvas.height)
         if (op === 3) values.set(data, args)
         if (op === 4) {
           if (++draws > 12) throw Error('Thunder pass limit')
-          draw(slot, args[0])
+          draw(slot, ...args)
         }
       }
       values.clear()
@@ -203,6 +259,11 @@ void main(){
     dispose() {
       for (const t of textures) if (t) gl.deleteTexture(t.id)
       for (const p of programs) if (p) gl.deleteProgram(p.program)
+      for (const item of instances)
+        if (item) {
+          gl.deleteVertexArray(item.vao)
+          gl.deleteBuffer(item.buffer)
+        }
       gl.deleteFramebuffer(fb)
       gl.deleteFramebuffer(layers)
     },

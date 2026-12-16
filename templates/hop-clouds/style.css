@@ -1,3 +1,25 @@
-body { margin:0; background:transparent; color:white; font:14px Roboto,sans-serif; }
+body { margin:0; background:transparent; color:white; font-family:Roboto,sans-serif; font-size:14px; }
 gpuview { display:block; width:100vw; height:100vh; }
-button { color:white; border:0; position:absolute; left:24px; bottom:24px; padding:12px 20px; border-radius:32px; background:#141721bb; font-size:14px; }
+.top,.tray { position:absolute; left:20px; display:flex; gap:10px; }
+.top { top:20px; }
+.tray { bottom:54px; }
+.glass,.panel { background:#101624ce; padding:5px; border:1px solid #ffffff38; border-radius:24px; }
+.glass { display:flex; align-items:center; gap:2px; }
+button { background:transparent; color:white; border:0; padding:9px 15px; border-radius:20px; font-size:14px; }
+button:hover { background:#ffffff21; }
+button.active { background:#f7f9ff; color:#202332; }
+.panel { position:absolute; left:20px; bottom:110px; width:205px; padding:10px; background:#101624ef; border-radius:18px; }
+.panel button { display:block; width:100%; text-align:left; padding:8px 12px; }
+strong { display:block; font-size:12px; color:#afbacf; margin:6px 12px 10px; }
+.light { left:125px; }
+.settings { left:180px; width:242px; }
+.settings div { padding:6px 12px; }
+input { display:block; width:100%; margin:6px 0; }
+.panel.hidden { display:none; }
+.motion { left:220px; }
+.tabs { display:flex; gap:8px; }
+.tabs button { width:90px; background:#ffffff12; }
+input.seed { background:#ffffff16; color:white; border:1px solid #ffffff30; padding:4px 8px; border-radius:6px; }
+
+.debug button { padding:5px 12px; }
+.debug div { padding:3px 12px; }

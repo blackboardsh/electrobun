@@ -234,7 +234,8 @@ export function prepare(runtime, compiled, files, onFault) {
     }
     root.onblur = () => input(7)
     root.onkeydown = (e) => {
-      if (e.target !== root) return
+      const overlay = passes && e.target.closest('.gpuview')
+      if (e.target !== root && !overlay) return
       if (e.key !== 'Tab' && !e.isComposing && !e.altKey) {
         const primary = e.metaKey || e.ctrlKey
         const printable = !primary && [...e.key].length === 1
@@ -245,6 +246,7 @@ export function prepare(runtime, compiled, files, onFault) {
           return
         }
       }
+      if (overlay) return
       if (e.key === 'Tab') {
         e.preventDefault()
         input(4, +e.shiftKey)

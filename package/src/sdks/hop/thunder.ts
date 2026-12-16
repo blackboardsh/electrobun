@@ -147,7 +147,12 @@ export class RenderPass {
 declare function sample(channel: i32): i32
 export function pointerX(): f32 { return reinterpret<f32>(sample(0)) }
 export function pointerY(): f32 { return reinterpret<f32>(sample(1)) }
-export enum Key { Left = 1, Right = 2, Up = 4, Down = 8, Space = 16 }
+export enum Key { Left = 1, Right = 2, Up = 4, Down = 8, Space = 16,
+  W = 32, A = 64, S = 128, D = 256, Q = 512, E = 1024, Shift = 2048,
+  O = 4096, L = 8192, G = 16384, R = 32768, N = 65536 }
+// Additional input for interactive fullscreen passes in the browser.
+export function wheelDelta(): f32 { return reinterpret<f32>(sample(8)) }
+export function secondaryDown(): bool { return sample(9) != 0 }
 export function keyDown(key: Key): bool { return (sample(2) & i32(key)) != 0 }
 // Logical dimensions of this GPU view, independent of the backing scale.
 export function surfaceWidth(): f32 { return reinterpret<f32>(sample(3)) }
@@ -201,6 +206,18 @@ export namespace Pass {
   }
   export function draw(program: i32, output: i32 = -1): void {
     encode(4, program, 0, 0, f32(output), 0, 0, 0)
+  }
+  // Custom point shaders can use gl_VertexID and gl_InstanceID. Attribute
+  // widths and interleaved stride are expressed in floats, not bytes.
+  export function pointProgram(slot:i32, vertex:string, fragment:string):void {
+    encode(6,slot,changetype<usize>(vertex),vertex.length,0,0,0,0)
+    program(slot,fragment)
+  }
+  export function instances(slot:i32,data:Float32Array,stride:i32,first:i32,second:i32=0):void {
+    encode(7,slot,data.dataStart,data.byteLength,f32(stride),f32(first),f32(second),0)
+  }
+  export function additivePoints(program:i32,output:i32,source:i32,points:i32,count:i32):void {
+    encode(4,program,0,0,f32(output),f32(points),f32(count),f32(source))
   }
   export function present(): void {
     encode(5, 0, 0, 0, 0, 0, 0, 0)

@@ -1,2 +1,92 @@
 <gpuview id="scene"></gpuview>
-<button onclick={toggle}>{label}</button>
+<div class="top">
+  <div class="glass">
+    <button class:active={orbiting} onclick={orbit}>Orbit</button>
+    <button class:active={aiming} onclick={sun}>Sun</button>
+    <button class:active={flying} onclick={fly}>Fly</button>
+  </div>
+  <div class="glass">
+    <button onclick={toggle}>{label}</button>
+    <button onclick={reset}>Reset</button>
+    <button class:active={inspecting} onclick={inspect}>Inspect</button>
+  </div>
+</div>
+<div class="tray">
+  <div class="glass">
+    <button class="choice" onclick={clouds}>{cloud}</button>
+    <button class="choice" onclick={openLights}>{lighting}</button>
+    <button onclick={shuffle}>Seed  {seed}</button>
+    <button onclick={motion}>Motion</button>
+    <button onclick={adjust}>Adjust</button>
+  </div>
+</div>
+<div class="panel" class:hidden={hide1}>
+  <strong>Clouds</strong>
+  <button onclick={cloud0}>Cumulus</button>
+  <button onclick={cloud1}>Cumulonimbus</button>
+  <button onclick={cloud2}>Cirrus</button>
+  <button onclick={cloud3}>Lenticular</button>
+  <button onclick={cloud4}>Mammatus</button>
+  <button onclick={cloud5}>Stratocumulus</button>
+  <button onclick={cloud6}>Supercell</button>
+  <button onclick={cloud7}>Sea of clouds</button>
+</div>
+<div class="panel light" class:hidden={hide2}>
+  <strong>Lighting</strong>
+  <button onclick={lamp0}>High altitude</button>
+  <button onclick={lamp1}>Silver lining</button>
+  <button onclick={lamp2}>Pastel dawn</button>
+  <button onclick={lamp3}>Golden hour</button>
+  <button onclick={lamp4}>Afterglow</button>
+  <button onclick={lamp5}>Storm light</button>
+  <button onclick={lamp6}>Moonlight</button>
+</div>
+<div class="panel settings" class:hidden={hide3}>
+  <strong>Adjust</strong>
+  <div>Seed<input class="seed" id="seedField" value="18" oninput={setSeed}></div>
+  <div>Density<input type="range" id="density" min="10" max="300" step="1" value="100" oninput={tune}></div>
+  <div>Erosion<input type="range" id="erosion" min="0" max="250" step="1" value="138" oninput={tune}></div>
+  <div>Wind<input type="range" id="wind" min="0" max="240" step="1" value="16" oninput={tune}></div>
+  <div>Exposure<input type="range" id="exposure" min="-150" max="150" step="1" value="0" oninput={tune}></div>
+  <div class="tabs"><button onclick={flow}>Airflow</button><button onclick={illumination}>Light</button></div>
+</div>
+<div class="panel motion" class:hidden={hide4}>
+  <strong>Experiences</strong>
+  <input type="range" id="timeline" min="0" max="5400" value="0" oninput={seek}>
+  <button onclick={gate}>Sun gate</button>
+  <button onclick={updraft}>Updraft</button>
+  <button onclick={vortex}>Mesocyclone</button>
+  <button onclick={tide}>Solar tide</button>
+  <button onclick={wave}>Standing wave</button>
+  <button onclick={vault}>Cathedral</button>
+</div>
+<div class="panel settings" class:hidden={hide5}>
+  <strong>Airflow</strong>
+  <div>Flight speed<input type="range" id="pace" min="25" max="600" step="1" value="100" oninput={tune}></div>
+  <div>Shear<input type="range" id="shear" min="-200" max="200" step="1" value="36" oninput={tune}></div>
+  <div>Updraft<input type="range" id="lift" min="0" max="200" step="1" value="60" oninput={tune}></div>
+  <div>Swirl<input type="range" id="swirl" min="0" max="200" step="1" value="32" oninput={tune}></div>
+  <button onclick={adjust}>Back</button>
+</div>
+<div class="panel settings" class:hidden={hide6}>
+  <strong>Light</strong>
+  <div>Azimuth<input type="range" id="bearing" min="-1800" max="1800" step="1" value="560" oninput={tune}></div>
+  <div>Elevation<input type="range" id="elevation" min="-350" max="890" step="1" value="130" oninput={tune}></div>
+  <div>Scattering<input type="range" id="scattering" min="12" max="200" step="1" value="100" oninput={tune}></div>
+  <div>Shafts<input type="range" id="rays" min="0" max="300" step="1" value="100" oninput={tune}></div>
+  <div>Haze<input type="range" id="haze" min="0" max="250" step="1" value="100" oninput={tune}></div>
+  <button onclick={adjust}>Back</button>
+</div>
+<div class="panel settings debug" class:hidden={hide7}>
+  <strong>Inspect</strong>
+  <button onclick={ellipsoids}>Ellipsoids</button>
+  <button onclick={voxels}>Voxels</button>
+  <button onclick={distanceField}>Distance</button>
+  <button onclick={erosionPass}>Erosion</button>
+  <button onclick={shadows}>Shadows</button>
+  <button onclick={scatteringPass}>Scattering</button>
+  <button onclick={composite}>Composite</button>
+  <div>Assembly<input type="range" id="assembly" min="0" max="100" value="100" oninput={tune}></div>
+  <div>Section<input type="range" id="section" min="0" max="1000" step="1" value="0" oninput={tune}></div>
+  <div>Compare<input type="range" id="compare" min="0" max="100" step="1" value="100" oninput={tune}></div>
+</div>

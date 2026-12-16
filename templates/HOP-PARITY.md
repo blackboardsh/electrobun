@@ -10,7 +10,7 @@ handler execution. Dash’s `node unkernal/tests/templates.mjs` launches the 21
 portable starters and checks Bunny tracking and tray-only startup. Neither
 suite establishes visual equivalence.
 
-Clouds ports Cloud Lab’s Sun gate example. Check the reference volume hashes, matched camera frames, Pause and Fly in web Dash. Native programmable passes remain outstanding.
+Clouds ports Cloud Lab’s interactive renderer. Check the reference volume hashes, formation and tour frames, inspection passes and camera controls in web Dash. Native programmable passes remain outstanding.
 
 ## Outstanding comparisons
 

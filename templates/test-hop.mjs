@@ -153,10 +153,30 @@ for (const slug of [...legacy, "clouds"]) {
       const steady=tick(0,0).find(c=>c.kind==='frame').value.passes
       assert.ok(steady.every(o=>o.op===3 || o.op===4))
       assert.deepEqual(steady.filter(o=>o.op===4).map(o=>o.slot),[2,3])
-      assert.equal(invoke('toggle')[0].value,'Fly')
-      tick(0,0)
+      assert.equal(invoke('toggle')[0].value,'Play')
+      for(let i=0;i<16;i++){
+        const frame=tick(0,0).find(c=>c.kind==='frame').value.passes
+        assert.equal(frame.find(o=>o.op===4).args[0],4+i%2)
+      }
       assert.deepEqual(tick(0,0),[])
       assert.equal(invoke('toggle')[0].value,'Pause')
+      const input = (dx=0,dy=0,keys=0,wheel=0,pressed=0) => {
+        const events = invoke('frame',[1/60,1.6,dx,dy,pressed,.25,.2,keys,960,600,0,960,600,wheel])
+        return events.find(c=>c.kind==='frame').value.passes
+      }
+      const vec = (ops,name) => ops.find(o=>o.op===3 && o.data===name).args.slice(0,3)
+      invoke('reset')
+      const base = input()
+      const rotated = input(96,30,0,0,1)
+      assert.notDeepEqual(vec(base,'eye'),vec(rotated,'eye'))
+      const zoomed = input(0,0,0,-90)
+      assert.notDeepEqual(vec(rotated,'eye'),vec(zoomed,'eye'))
+      invoke('sun')
+      const lit = input(0,0,0,0,1)
+      assert.notDeepEqual(vec(zoomed,'sun'),vec(lit,'sun'))
+      assert.deepEqual(lit.filter(o=>o.op===4).map(o=>o.slot),[1,2,3])
+      const moved = input(0,0,32)
+      assert.notDeepEqual(vec(lit,'eye'),vec(moved,'eye'))
     }
     if (slug === 'rust-flock-wgpu') {
       const birds = (x,y) => tick(x,y).find(c => c.kind === 'frame').value
@@ -181,6 +201,10 @@ for (const slug of [...legacy, "clouds"]) {
     if (graphics) for (let i = 0; i < 4; i++) draw()
     for (const [, fn] of html.matchAll(/on(?:click|input)=\{(\w+)\}/g)) {
       invoke(fn)
+      if (slug === 'clouds' && fn === 'toggle') {
+        draw()
+        invoke(fn)
+      }
       if (graphics) draw()
     }
     if (portableTemplates.some(t => t.id === dir)) {
