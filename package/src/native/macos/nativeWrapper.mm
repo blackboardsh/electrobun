@@ -10614,8 +10614,10 @@ extern "C" const char *sessionGetCookies(const char *partitionIdentifier,
   NSString *filterStr =
       filterJson ? [NSString stringWithUTF8String:filterJson] : @"{}";
 
-  __block char *result = strdup("[]");
-  waitForMainThreadAsyncCompletion(
+  // A late callback must never free or modify the buffer handed to the
+  // caller. Keep completion state owned by the block until it signals.
+  __block NSString *result = nil;
+  const bool completed = waitForMainThreadAsyncCompletion(
       5 * NSEC_PER_SEC, ^(dispatch_semaphore_t completionSemaphore) {
         @autoreleasepool {
           NSData *filterData =
@@ -10680,18 +10682,16 @@ extern "C" const char *sessionGetCookies(const char *partitionIdentifier,
                                                 options:0
                                                   error:&error];
             if (!error) {
-              NSString *resultJson =
+              result =
                   [[NSString alloc] initWithData:jsonData
                                         encoding:NSUTF8StringEncoding];
-              free(result);
-              result = strdup([resultJson UTF8String]);
             }
 
             dispatch_semaphore_signal(completionSemaphore);
           }];
         }
       });
-  return result;
+  return completed && result ? strdup(result.UTF8String) : nullptr;
 }
 
 // Set a cookie for a partition (WKWebView)
