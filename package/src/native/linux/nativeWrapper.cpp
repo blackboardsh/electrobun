@@ -8590,7 +8590,9 @@ static void uiScheduleFrame(WGPUViewImpl* view) {
     if (!uiHandlersOf(view).frame) return;
     view->ui.frameRequested = true;
     const double wait = view->ui.lastFrameStart + uiRefreshInterval() - uiMonotonicSeconds();
-    const guint ms = wait > 0 ? (guint)std::ceil(wait * 1000.0) : 0;
+    // An overdue frame must still yield to GTK. A continuously ready default
+    // priority timeout starves resize and layout on slower renderers.
+    const guint ms = wait > 0 ? (guint)std::ceil(wait * 1000.0) : 1;
     view->ui.frameSource = g_timeout_add_full(
         G_PRIORITY_DEFAULT, ms, uiFrameTick, GUINT_TO_POINTER(view->webviewId), nullptr);
 }
