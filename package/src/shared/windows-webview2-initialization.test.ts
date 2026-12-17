@@ -48,8 +48,9 @@ describe("Windows WebView2 asynchronous initialization source contracts", () => 
 		const resize = view.slice(view.indexOf("void resize(const RECT& frame"));
 		precedes(resize, "if (removed) return;", "visualBounds = frame;");
 		precedes(resize, "visualBounds = frame;", "if (!controller) return;");
-		precedes(resize, "maskJSON = newMaskJSON;", "if (!controller) return;");
-		precedes(resize, "maskJSON.clear();", "if (!controller) return;");
+		precedes(resize, "if (masksJson)", 'maskJSON = next == "[]" ? "" : next;');
+		precedes(resize, 'maskJSON = next == "[]" ? "" : next;', "if (!controller) return;");
+		precedes(resize, "controller->put_Bounds(frame)", "if (clipRequested.load()) applyVisualMask();");
 		precedes(resize, "if (!controller) return;", "controller->put_Bounds(frame)");
 		expect(resize).not.toContain("MainThreadDispatcher::dispatch_async");
 		expect(resize).not.toContain("Controller is NULL, cannot resize");

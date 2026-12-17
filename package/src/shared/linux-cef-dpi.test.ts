@@ -27,7 +27,8 @@ describe("Linux CEF child-view DPI bounds", () => {
 			"ELECTROBUN_EXPORT void resizeWebview",
 			1_000,
 		);
-		const maskParser = sectionFrom(linuxWrapper, "struct MaskRect", 4_000);
+		const maskRect = readFileSync(join(import.meta.dirname, "../native/linux/webkit_mask_region.h"), "utf8");
+		const maskParser = sectionFrom(linuxWrapper, "std::vector<MaskRect> parseMaskJson", 4_000);
 
 		expectOverlayDipContract("linux");
 		expect(abstractView).toContain("LogicalRect pendingResizeFrame");
@@ -35,7 +36,7 @@ describe("Linux CEF child-view DPI bounds", () => {
 		expect(abstractView).toContain("storePendingResize(const LogicalRect& frame");
 		expect(resizeExport).toContain("LogicalRect frame");
 		expect(resizeExport).not.toContain("GdkRectangle frame");
-		expect(maskParser).toContain("double x, y, width, height");
+		expect(maskRect).toContain("double x, y, width, height");
 		expect(maskParser).toContain("strtod(");
 	});
 
