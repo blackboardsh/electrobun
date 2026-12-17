@@ -44,6 +44,18 @@ try {
       console.log(`PASS ${setting} sandbox / ${partition} partition`);
     }
   }
+  for (const fixture of ["webkit_mask_region", "webkit_mask"]) {
+    const test = join(directory, fixture);
+    run(process.env.CXX ?? "c++", ["-std=c++17", "-Wall", "-Wextra", "-Werror",
+      fileURLToPath(new URL(`../src/native/linux/tests/${fixture}_test.cpp`, import.meta.url)),
+      "-o", test, ...flags, "-lX11"], { stdio: "inherit" });
+    run(test, [], {
+      stdio: "inherit", timeout: 30_000,
+      env: { ...process.env, GDK_BACKEND: "x11", NO_AT_BRIDGE: "1", G_DEBUG: "fatal-warnings",
+        XDG_DATA_HOME: join(directory, "data"), XDG_CACHE_HOME: join(directory, "cache") },
+    });
+    console.log(`PASS ${fixture}`);
+  }
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }

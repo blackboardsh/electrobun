@@ -43,6 +43,7 @@
 #include "ui_focus.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
+#include "webkit_mask.h"
 #include <gio/gio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -395,11 +396,6 @@ void applyApplicationMenuToX11Window(X11Window* x11win);
 
 // Use parseMenuJson from shared/json_menu_parser.h
 using electrobun::parseMenuJson;
-
-// Mask rectangle structure for X11 regions
-struct MaskRect {
-    double x, y, width, height;
-};
 
 // Parse maskJSON string into rectangles
 std::vector<MaskRect> parseMaskJson(const std::string& jsonStr) {
@@ -2883,7 +2879,9 @@ public:
 
     void storePendingResize(const LogicalRect& frame, const char* masksJson) {
         std::lock_guard<std::mutex> lock(pendingResizeMutex);
-        pendingResizeFrame = frame;
+        // A mask-only update must not overwrite a queued frame change.
+        if (!hasPendingResize || frame.width != -1 || frame.height != -1)
+            pendingResizeFrame = frame;
         pendingResizeMasks = masksJson ? masksJson : "";
         hasPendingResize = true;
         pendingResizeGeneration++;
@@ -2915,7 +2913,13 @@ static void drainPendingResizes() {
         LogicalRect frame = {};
         std::string masks;
         if (view->consumePendingResize(frame, masks)) {
-            view->resizeLogical(frame, masks.c_str());
+            if (frame.width == -1 && frame.height == -1) {
+                view->maskJSON = masks;
+                if (masks.empty() || masks == "[]") view->removeMasks();
+                else view->applyVisualMask();
+            } else {
+                view->resizeLogical(frame, masks.c_str());
+            }
         }
     }
 }
@@ -3387,7 +3391,11 @@ public:
         if (webview) {
             // Non-null means still alive (weak pointer). Stop tracking it and
             // hold a reference until the deferred destroy below.
-            GtkWidget* widget_to_destroy = webview;
+            // Remove the entire positioned layer. Leaving the GtkFixed alive
+            // also leaves its native shape intercepting input above siblings.
+            auto* wrapper = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(webview), "wrapper"));
+            GtkWidget* widget_to_destroy = wrapper && wrapper == gtk_widget_get_parent(webview)
+                ? wrapper : webview;
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
             webview = nullptr;  // Clear our reference immediately
             
@@ -3522,29 +3530,18 @@ public:
             visualBounds = frame;
         }
         maskJSON = masksJson ? masksJson : "";
-        
-        // Store maskJSON for potential future use, but masking is not implemented for WebKit
-        // See applyVisualMask() method for technical details on why WebKit masking isn't feasible
+        applyVisualMask();
     }
-    
+
     void applyVisualMask() override {
-        // NOTE: WebKit masking is not implemented due to architectural limitations.
-        // WebKit webviews in GTK have their own complex rendering and event handling
-        // pipeline that doesn't support the "hole cutting" pattern used by CEF.
-        // 
-        // WebKit alternatives that were tried:
-        // 1. X11 XShape masking - Conflicts with GTK rendering, causes visual artifacts
-        // 2. GTK input shape masking - WebKit's internal event handling bypasses GTK input shapes
-        // 3. CSS clipping - Would affect visual rendering, not just mouse events
-        // 
-        // Recommendation: Use CEF for webviews that require maskJSON functionality
-        // on Linux, as CEF provides direct window management that supports masking.
+        if (webview) WebKitMask::update(webview, parseMaskJson(maskJSON), isMousePassthroughEnabled);
     }
-    
+
     void removeMasks() override {
-        // NOTE: WebKit masking is not implemented - see applyVisualMask() for details
+        maskJSON.clear();
+        applyVisualMask();
     }
-    
+
     void toggleMirrorMode(bool enable) override {
         if (mirrorModeEnabled == enable) {
             return;
@@ -3576,25 +3573,10 @@ public:
     }
     
     void setPassthrough(bool enable) override {
-        AbstractView::setPassthrough(enable); // Set the flag
-        
-        if (webview) {
-            // For GTK WebKit, we use input shape to make it pass through mouse events
-            GdkWindow* window = gtk_widget_get_window(webview);
-            if (window) {
-                if (enable) {
-                    // Make the webview pass through mouse events
-                    cairo_region_t* region = cairo_region_create();
-                    gdk_window_input_shape_combine_region(window, region, 0, 0);
-                    cairo_region_destroy(region);
-                } else {
-                    // Reset to receive mouse events normally
-                    gdk_window_input_shape_combine_region(window, NULL, 0, 0);
-                }
-            }
-        }
+        AbstractView::setPassthrough(enable);
+        applyVisualMask();
     }
-    
+
     // Static callback functions
 
     static void onConsoleMessage(WebKitUserContentManager* manager, WebKitJavascriptResult* js_result, gpointer user_data) {
@@ -7079,7 +7061,8 @@ void resizeAutoSizingWebviewsInWindow(uint32_t windowId, int width, int height) 
             
             // For auto-resize, typically want to fill the entire window starting from (0,0)
             GdkRectangle frame = { 0, 0, width, height };
-            webview->resize(frame, "");
+            const std::string masks = webview->maskJSON;
+            webview->resize(frame, masks.c_str());
         }
     }
 }
