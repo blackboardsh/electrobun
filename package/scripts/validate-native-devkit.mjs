@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import {
 	isExactOdinRelease,
@@ -309,4 +309,17 @@ export function validateNativeDevkitManifest(options) {
 	}
 
 	return manifest;
+}
+
+// Hutch and Dash extract the core without following links. The optional
+// Chromium distribution has a separate archive and packaging contract.
+export function validateCoreEntries(root, entries) {
+	for (const name of entries) {
+		const path = resolve(root, name);
+		const info = lstatSync(path);
+		if (name === "node_modules" || (!info.isFile() && !info.isDirectory())) {
+			throw new Error("Unsupported native SDK entry: " + path);
+		}
+		if (info.isDirectory()) validateCoreEntries(path, readdirSync(path));
+	}
 }

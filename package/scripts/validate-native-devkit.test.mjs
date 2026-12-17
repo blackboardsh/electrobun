@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -14,6 +15,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import {
 	NATIVE_DEVKIT_MANIFEST_FILENAME,
+	validateCoreEntries,
 	validateNativeDevkitManifest,
 } from "./validate-native-devkit.mjs";
 
@@ -527,4 +529,18 @@ test("rejects compiler channels and ranges in release metadata", () => {
 	} finally {
 		rmSync(leadingZeroRoot, { recursive: true, force: true });
 	}
+});
+
+test("native SDK excludes build dependencies and linked entries", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "electrobun-core-"));
+	t.after(() => rmSync(root, { force: true, recursive: true }));
+	const api = join(root, "api", "browser");
+	mkdirSync(api, { recursive: true });
+	writeFileSync(join(api, "index.ts"), "");
+	validateCoreEntries(root, ["api"]);
+	mkdirSync(join(api, "node_modules"));
+	assert.throws(() => validateCoreEntries(root, ["api"]), /node_modules/);
+	rmSync(join(api, "node_modules"), { recursive: true });
+	symlinkSync(root, join(api, "linked"), "junction");
+	assert.throws(() => validateCoreEntries(root, ["api"]), /linked/);
 });

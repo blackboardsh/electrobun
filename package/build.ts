@@ -744,7 +744,16 @@ async function copyApiFiles() {
 	// same across Windows and Unix shells.
 	mkdirSync("dist/api/sdks", { recursive: true });
 	cpSync("src/sdks/main", "dist/api/sdks/main", { recursive: true, force: true });
-	cpSync("src/browser", "dist/api/browser", { recursive: true, force: true });
+	// The Spark compiler workspace ships separately as a bundled kit. Its
+	// build dependencies can contain symlinks into the build machine.
+	rmSync("dist/api/browser/hop", { recursive: true, force: true });
+	mkdirSync("dist/api/browser", { recursive: true });
+	for (const name of readdirSync("src/browser")) {
+		if (name === "hop" || name === "node_modules") continue;
+		cpSync(join("src/browser", name), join("dist/api/browser", name), {
+			recursive: true, force: true,
+		});
+	}
 	cpSync("src/shared", "dist/api/shared", { recursive: true, force: true });
 	cpSync("src/config", "dist/api/config", { recursive: true, force: true });
 	cpSync("src/preload", "dist/api/preload", { recursive: true, force: true });

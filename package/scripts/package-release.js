@@ -6,7 +6,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import process from "process";
 import { MACOS_DEPLOYMENT_TARGET } from "./macos-release.js";
-import { validateNativeDevkitManifest } from "./validate-native-devkit.mjs";
+import { validateCoreEntries, validateNativeDevkitManifest } from "./validate-native-devkit.mjs";
 import { parseAppCottontailVersion } from "./verify-release-toolchain.mjs";
 import { validateWindowsReleaseArchitecture } from "./windows-binary-architecture.mjs";
 import { selectHutchBinary } from "./hutch-launcher.mjs";
@@ -176,6 +176,7 @@ async function createTarballs() {
 		.readdirSync(distPath)
 		.filter((file) => file !== "cef");
 
+	validateCoreEntries(distPath, coreFiles);
 	if (coreFiles.length > 0) {
 		console.log(`Creating core binaries tarball: ${coreOutputFile}`);
 
