@@ -932,6 +932,7 @@ void releaseObjCObject(id objcObject) {
 @property(nonatomic, assign) BOOL pendingSpellCheckConfigured;
 @property(nonatomic, assign) BOOL pendingSpellCheckEnabled;
 @property(nonatomic, strong) CALayer *storedLayerMask;
+@property(nonatomic, copy) NSArray *overlayCutouts;
 @property(nonatomic, strong) NSArray<NSString *> *navigationRules;
 @property(atomic, assign) uint32_t resizeGeneration;
 
@@ -1360,6 +1361,9 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
         parsedMasks = nil;
     }
   }
+  // Internal full-size refits carry no new masking instruction. An
+  // explicit [] from a caller still clears the previous cutouts.
+  if (!masksJson || !*masksJson) parsedMasks = self.overlayCutouts;
   [self resizeWithFrame:frame parsedMasks:parsedMasks];
 }
 
@@ -1384,6 +1388,7 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
       NSMakeRect(adjustedX, adjustedY, adjustedWidth, adjustedHeight)
       forView:subview];
 
+  self.overlayCutouts = parsedMasks;
   self.nsView.layer.mask = electrobun::createOverlayMask(
       self.nsView.layer.bounds, self.nsView.layer.geometryFlipped, parsedMasks);
 
@@ -1480,7 +1485,9 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
 - (BOOL)storePendingResize:(NSRect)frame parsedMasks:(NSArray *)parsedMasks {
   std::lock_guard<std::mutex> lock(pendingResizeMutex);
   if (pendingResizeCancelled) return NO;
-  pendingResizeFrame = frame;
+  // A mask-only change must not overwrite a coalesced explicit frame.
+  if (!hasPendingResize || !NSEqualRects(frame, NSZeroRect))
+    pendingResizeFrame = frame;
   pendingResizeMasks = parsedMasks;
   hasPendingResize = YES;
   pendingResizeGeneration++;
@@ -1515,6 +1522,10 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
     appliedResizeGeneration = gen;
     hasPendingResize = NO;
     pendingResizeMasks = nil;
+  }
+  if (NSEqualRects(frame, NSZeroRect)) {
+    frame = [self renderFrame];
+    frame.origin.y = self.nsView.superview.bounds.size.height - NSMaxY(frame);
   }
   [self resizeWithFrame:frame parsedMasks:masks];
 }
@@ -1595,7 +1606,7 @@ static void schedulePendingResizeDrain() {
 
   for (AbstractView *abstractView in self.abstractViews) {
     NSView *subview = abstractView.nsView;
-    if (abstractView.isRemoved || !subview || subview.superview != self)
+    if (abstractView.isRemoved || !subview || subview.hidden || subview.superview != self)
       continue;
     [abstractView repairMirrorPresentation];
 
@@ -9645,6 +9656,9 @@ extern "C" void getWindowFrame(NSWindow *window, double *outX, double *outY,
 extern "C" void resizeWebview(AbstractView *abstractView, double x, double y,
                               double width, double height,
                               const char *masksJson) {
+  // A Spark mask update uses (-1, -1) dimensions to retain the
+  // webview's live content bounds, including AppKit-driven resizes.
+  const bool maskOnly = width == -1 && height == -1 && masksJson && *masksJson;
   // Validate frame values - use defaults if NaN or invalid
   if (isnan(x) || isinf(x))
     x = 0;
@@ -9675,6 +9689,7 @@ extern "C" void resizeWebview(AbstractView *abstractView, double x, double y,
     }
   }
 
+  if (maskOnly) frame = NSZeroRect;
   if (![abstractView storePendingResize:frame parsedMasks:parsedMasks]) return;
   g_pendingResizeQueue.enqueue(abstractView);
   schedulePendingResizeDrain();

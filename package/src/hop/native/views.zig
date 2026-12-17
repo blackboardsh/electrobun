@@ -23,6 +23,7 @@ const View = struct {
     token: [64]u8 = @splat(0),
     local: bool = false,
     partition: []const u8 = "",
+    masks: []const u8 = "[]",
 
     fn release(self: *View) void {
         for (&deadlines) |*d| {
@@ -30,6 +31,7 @@ const View = struct {
         }
         a.free(self.handler);
         a.free(self.partition);
+        if (self.masks.len > 2) a.free(self.masks);
         self.* = .{};
     }
 };
@@ -208,6 +210,19 @@ fn frame(text: []const u8) !eb.Rect {
     if (parts.next() != null or values[2] <= 0 or values[3] <= 0 or values[2] > 16384 or values[3] > 16384) return error.InvalidRect;
     return .{ .x = values[0], .y = values[1], .width = values[2], .height = values[3] };
 }
+const Cutout = struct { x: i32, y: i32, width: i32, height: i32 };
+fn validMask(json: []const u8) bool {
+    if (json.len > 4096) return false;
+    const parsed = std.json.parseFromSlice([]const Cutout, a, json, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value.len > 32) return false;
+    for (parsed.value) |r| {
+        if (@abs(r.x) > 32768 or @abs(r.y) > 32768 or
+            r.width <= 0 or r.height <= 0 or r.width > 32768 or r.height > 32768) return false;
+    }
+    return true;
+}
+
 const Action = struct {
     op: i32,
     handle: i32,
@@ -220,7 +235,16 @@ const Action = struct {
         if (id == 0) return error.MissingWebview;
         const flag = self.param != 0;
         switch (self.op) {
-            1 => try core.resizeWebview(id, try frame(self.arg), "[]"),
+            1 => try core.resizeWebview(id, try frame(self.arg), v.masks),
+            28 => {
+                // Preserve the current native frame, including any pending
+                // setFrame or auto-resize. A frame query can race both.
+                const masks = if (self.arg.len > 2) try a.dupe(u8, self.arg) else "[]";
+                errdefer if (masks.len > 2) a.free(masks);
+                try core.resizeWebview(id, .{ .x = 0, .y = 0, .width = -1, .height = -1 }, masks);
+                if (v.masks.len > 2) a.free(v.masks);
+                v.masks = masks;
+            },
             2 => try core.loadURLInWebview(id, self.arg),
             3 => try core.webviewGoBack(id),
             4 => try core.webviewGoForward(id),
@@ -311,6 +335,8 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         18 => return 1,
         19, 20, 22, 25, 26 => if (!v.local) return 0,
         27 => return @intFromBool(v.local and rpcDeadline(id, arg, param)),
+
+        28 => if (!validMask(arg)) return 0,
         24 => {
             const parsed = std.json.parseFromSlice([]const []const u8, a, arg, .{}) catch return 0;
             defer parsed.deinit();
@@ -437,4 +463,21 @@ fn checkRpc(_: ?*anyopaque) callconv(.c) void {
         if (slot.view != 0) return loop.post(25, null, checkRpc);
     }
     polling = false;
+}
+
+test "BrowserView masks accept bounded negative offsets and reject malformed sizes" {
+    try std.testing.expect(validMask("[]"));
+    try std.testing.expect(validMask(
+        \\[{"x":-4,"y":32,"width":48,"height":64}]
+    ));
+    for ([_][]const u8{
+        "{}",
+        "[1]",
+        \\[{"x":0,"y":0,"width":-1,"height":40}]
+        ,
+        \\[{"x":32769,"y":1,"width":5,"height":2}]
+        ,
+        \\[{"x":0,"y":0,"width":1.25,"height":8}]
+        ,
+    }) |bad| try std.testing.expect(!validMask(bad));
 }
