@@ -50,3 +50,11 @@ node scripts/test-spark-kitchen.mjs package/dist --test-views --session-check --
 The session fixture uses dedicated Kitchen profiles and a reserved example
 domain. It verifies cookie creation, per-profile isolation, removal and
 rejection of invalid operations without contacting a website.
+
+## Check typed RPC
+
+Run `node scripts/test-spark-kitchen.mjs package/dist --rpc-check` from
+the repository root. A separate guest opens a bundled page in the native
+system webview. Both sides send concurrent requests. The guest quits after
+the page confirms its checks and the guest verifies Unicode and boolean
+round trips, an unknown method, an invalid reply type and a timeout.

@@ -80,3 +80,86 @@ Spark OS renders a static subset of the markup. Reloading restores the original 
 Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPreload`. The preload applies on future navigations. The native bridge runs in the top-level bundled document. HTTPS views have no Spark messaging or script API. Create another view to switch between bundled content and HTTPS. Use `setNavigationRules` with a JSON array of Electrobun glob rules to further restrict navigation.
 
 Spell checking and developer tools depend on the platform's system webview. Spark OS can preview bundled pages and a subset of remote sites. Test scripts, messaging, custom partitions and platform-specific features in native builds.
+
+## Typed requests and replies
+
+Use `SparkRPC` when a bundled page needs a reply from the main process or
+the main process needs a result from a page. Create one instance per view.
+Call `dispatch` in that view’s event callback so requests, replies and
+timeouts reach their handlers. This example serves a typed method and asks
+the page for its title after it loads.
+
+```ts
+import {
+  window, onReady, BrowserView, SparkRPC, RpcMethod, RpcResult, setTitle
+} from "electrobun"
+
+let page!: BrowserView
+let rpc!: SparkRPC
+
+export function start(): void {
+  window("Workspace")
+  onReady("openPage")
+}
+
+export function openPage(): void {
+  page = new BrowserView(0, "views://mainview/details.html", "onPage")
+  rpc = new SparkRPC(page)
+  rpc.handle(new RpcMethod<i32, i32>("double"), double)
+}
+
+function double(n: i32): RpcResult<i32> {
+  if (n < 0 || n > 100) return new RpcResult<i32>(0, "out-of-range")
+  return new RpcResult<i32>(n * 2)
+}
+
+export function onPage(id: i32): void {
+  if (rpc.dispatch(id)) return
+  if (BrowserView.eventName(id) == "dom-ready") {
+    rpc.request(new RpcMethod<string, string>("title"), "Project", showTitle, 3000)
+  }
+}
+
+function showTitle(reply: RpcResult<string>): void {
+  setTitle(reply.ok ? reply.value : "Could not read title")
+}
+```
+
+In `pages/details.html`, register handlers before the page finishes loading.
+A page handler can return a value or a promise. The main-process handler
+returns an immediate `RpcResult`.
+
+```html
+<title>Details</title>
+<output id="result"></output>
+<script>
+  const rpc = window.Spark.rpc
+  rpc.handle("title", prefix => prefix + " · " + document.title)
+  const output = document.querySelector("#result")
+  rpc.request("double", 21, 3000)
+    .then(value => { output.textContent = String(value) })
+    .catch(error => { output.textContent = error.message })
+</script>
+```
+
+The method type specifies the input and output in that order. Each can be a
+`string`, `bool` or signed `i32`. Use the corresponding JavaScript primitive
+on the page. An invalid input returns `invalid-value` before invoking the
+AssemblyScript handler. The main process also checks the type of a page
+reply. Check `reply.ok` before reading `reply.value`. The `error` field
+contains the rejection reason, such as `unknown-method` or `timeout`.
+
+- Each side allows 32 outstanding requests per instance. The native host
+  has 128 deadline slots across all views.
+- The timeout defaults to 5000 ms. Choose 1 through 60000 ms. A timeout
+  ends the wait. Work already started by a handler can still finish.
+- Method names begin with an ASCII letter and can contain letters, digits,
+  periods, underscores and hyphens, up to 63 characters. Packets including
+  their header are limited to 4000 UTF-16 code units. Avoid null characters.
+- Call `rpc.dispose()` before removing or replacing a view and when its
+  parent closes. This releases handlers and ends pending calls with `closed`.
+
+Only top-level bundled `views://` pages receive this native bridge. Keep
+third-party scripts out of these pages and validate application-level values
+before taking actions. HTTPS views and Spark OS static page previews have
+no RPC bridge.

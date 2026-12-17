@@ -879,3 +879,147 @@ export function captureScreenRegion(x: i32, y: i32, width: i32, height: i32): Ui
 declare function dockIcon(command: i32): i32
 export function setDockIconVisible(visible: bool): bool { return dockIcon(visible ? 1 : 0) == 1 }
 export function isDockIconVisible(): bool { return dockIcon(2) == 1 }
+
+// The page bridge has a small, explicit wire vocabulary. Validate the type on
+// both legs before exposing a value to a typed AssemblyScript callback.
+export class RpcMethod<P, R> {
+  constructor(public name: string) {}
+}
+export class RpcResult<T> {
+  constructor(public value: T, public error: string = "") {}
+  get ok(): bool { return this.error.length == 0 }
+}
+function rpcDefault<T>(): T {
+  if (isString<T>()) return changetype<T>("")
+  return <T>0
+}
+function rpcEncode<T>(value: T): string {
+  if (isString<T>()) return "s" + changetype<string>(value)
+  if (isBoolean<T>()) return value ? "b1" : "b0"
+  if (isInteger<T>() && isSigned<T>() && sizeof<T>() == 4) return "i" + value.toString()
+  ERROR("Spark RPC supports string, bool or i32")
+}
+function rpcDecode<T>(wire: string): RpcResult<T> {
+  const data = wire.slice(1)
+  if (isString<T>()) {
+    if (wire.startsWith("s")) return new RpcResult<T>(changetype<T>(data))
+  } else if (isBoolean<T>()) {
+    if (wire == "b0" || wire == "b1") return new RpcResult<T>(<T>(wire == "b1"))
+  } else if (isInteger<T>() && isSigned<T>() && sizeof<T>() == 4) {
+    const n = I32.parseInt(data)
+    if (wire.startsWith("i") && n.toString() == data) return new RpcResult<T>(<T>n)
+  } else ERROR("Spark RPC supports string, bool or i32")
+  return new RpcResult<T>(rpcDefault<T>(), "invalid-value")
+}
+function rpcName(name: string): bool {
+  if (name.length == 0 || name.length > 63) return false
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i)
+    if (c >= 65 && c <= 90 || c >= 97 && c <= 122) continue
+    if (!i || !(c >= 48 && c <= 57 || c == 95 || c == 46 || c == 45)) return false
+  }
+  return true
+}
+
+abstract class RpcEndpoint {
+  abstract call(wire: string): string
+}
+class RpcHandler<P,R> extends RpcEndpoint {
+  constructor(private fn: (input: P) => RpcResult<R>) { super() }
+  call(wire: string): string {
+    const input = rpcDecode<P>(wire)
+    if (!input.ok) return "einvalid-value"
+    const output = this.fn(input.value)
+    return output.ok ? "r" + rpcEncode<R>(output.value) : "e" + output.error
+  }
+}
+abstract class RpcPending {
+  abstract finish(wire: string, error: string): void
+}
+class RpcCallback<R> extends RpcPending {
+  constructor(private fn: (reply: RpcResult<R>) => void) { super() }
+  finish(wire: string, error: string): void {
+    this.fn(error.length ? new RpcResult<R>(rpcDefault<R>(), error) : rpcDecode<R>(wire))
+  }
+}
+
+export class SparkRPC {
+  private handlers: Map<string, RpcEndpoint> = new Map<string, RpcEndpoint>()
+  private pending: Map<string, RpcPending> = new Map<string, RpcPending>()
+  private serial: i32 = 0
+  private closed: bool = false
+
+  constructor(private view: BrowserView) {}
+
+  handle<P,R>(method: RpcMethod<P,R>, fn: (input: P) => RpcResult<R>): bool {
+    if (this.closed || !rpcName(method.name)) return false
+    this.handlers.set(method.name, new RpcHandler<P,R>(fn))
+    return true
+  }
+
+  request<P,R>(method: RpcMethod<P,R>, input: P, fn: (reply: RpcResult<R>) => void, timeout: i32 = 5000): void {
+    const cb = new RpcCallback<R>(fn)
+    if (this.closed) return cb.finish("", "closed")
+    if (!rpcName(method.name)) return cb.finish("", "invalid-method")
+    if (timeout < 1 || timeout > 60000) return cb.finish("", "invalid-timeout")
+    if (this.pending.size >= 32) return cb.finish("", "busy")
+    this.serial = this.serial == i32.MAX_VALUE ? 1 : this.serial + 1
+    const key = this.serial.toString()
+    const packet = "q" + key + ":" + method.name + ":" + rpcEncode<P>(input)
+    if (packet.length > 4000) return cb.finish("", "too-large")
+    if (packet.includes("\0")) return cb.finish("", "invalid-value")
+    if (!browserView(27, this.view.id, key, timeout)) return cb.finish("", "unavailable")
+    if (!browserView(26, this.view.id, packet, 0)) {
+      browserView(27, this.view.id, key, 0)
+      return cb.finish("", "unavailable")
+    }
+    this.pending.set(key, cb)
+  }
+
+  // Call from the owning view's exported event handler.
+  dispatch(id: i32): bool {
+    if (this.closed || id != this.view.id) return false
+    const event = BrowserView.eventName(id)
+    if (event != "rpc" && event != "rpc-timeout") return false
+    const packet = BrowserView.eventDetail(id)
+    if (event == "rpc-timeout") {
+      this.finish(packet, "", "timeout")
+      return true
+    }
+    const end = packet.indexOf(":")
+    if (end < 2 || end > 11 || packet.length > 4000 || packet.includes("\0")) return true
+    const key = packet.slice(1, end)
+    const n = I32.parseInt(key)
+    if (n <= 0 || n.toString() != key) return true
+    const body = packet.slice(end + 1)
+    const kind = packet.charAt(0)
+    if (kind == "q") {
+      const sep = body.indexOf(":")
+      const name = body.slice(0, sep)
+      const data = sep > 0 && this.handlers.has(name)
+        ? this.handlers.get(name).call(body.slice(sep + 1)) : "eunknown-method"
+      let reply = data.charAt(0) + key + ":" + data.slice(1)
+      if (reply.length > 4000 || reply.includes("\0")) reply = "e" + key + ":invalid-value"
+      browserView(26, id, reply, 0)
+    } else if (kind == "r" || kind == "e") {
+      this.finish(key, body, kind == "e" ? (body.length ? body : "handler-error") : "")
+    }
+    return true
+  }
+
+  private finish(key: string, value: string, error: string): void {
+    if (!this.pending.has(key)) return
+    const cb = this.pending.get(key)
+    this.pending.delete(key)
+    browserView(27, this.view.id, key, 0)
+    cb.finish(value, error)
+  }
+
+  dispose(): void {
+    if (this.closed) return
+    this.closed = true
+    this.handlers.clear()
+    const keys = this.pending.keys()
+    for (let i = 0; i < keys.length; i++) this.finish(keys[i], "", "closed")
+  }
+}

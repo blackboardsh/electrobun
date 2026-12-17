@@ -10,7 +10,7 @@ mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)
 python3 shader.py "$WORK"
 xcrun clang++ -mmacosx-version-min=14 -std=c++20 -fobjc-arc -O2 -I"$WORK" -c thunder.mm -o "$WORK/thunder.o"
-cp ../../sdks/zig/thunder.zig *.zig build.zig.zon "$WORK/"
+cp ../../sdks/zig/thunder.zig *.zig rpc.js build.zig.zon "$WORK/"
 cd "$WORK"
 revision=1b638b7b067ae08f6ec25216f51e065cd29cf55b
 if [ ! -d zwasm ]; then

@@ -55,8 +55,12 @@ try {
     assert.equal(hits, 2, 'Kitchen must exercise the HTTP client')
     if (cpu) assert.match(stderr + stdout, /Thunder CPU UI/)
   }
-  for (const fixture of ['session-check', 'window-check']) {
+  for (const fixture of ['session-check', 'window-check', 'rpc-check']) {
     if (!process.argv.includes('--' + fixture)) continue
+    if (fixture === 'rpc-check') copyFileSync(
+      fileURLToPath(new URL('../kitchen/src/spark/pages/rpc.html', import.meta.url)),
+      join(resources, 'app/views/mainview/rpc.html'),
+    )
     const source = fileURLToPath(new URL('../kitchen/src/spark/' + fixture + '.ts', import.meta.url))
     execFileSync(process.execPath, [join(kit, 'hop-compiler.mjs'), source,
       join(resources, 'main.wasm')], { stdio: 'inherit', timeout: 120000 })

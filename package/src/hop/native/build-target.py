@@ -64,7 +64,7 @@ def main():
         if subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=dest / "zwasm", stderr=subprocess.DEVNULL).returncode:
             run("git", "apply", patch, cwd=dest / "zwasm")
-    for source in [*HERE.glob("*.zig"), HERE / "build.zig.zon"]:
+    for source in [*HERE.glob("*.zig"), HERE / "rpc.js", HERE / "build.zig.zon"]:
         shutil.copyfile(source, dest / source.name)
     shutil.copyfile(SRC / "sdks/zig/thunder.zig", dest / "thunder.zig")
 

@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Spark RPC</title>
+<p id="state">Checking Spark RPC…</p>
+<script>
+  const rpc = window.Spark.rpc
+  rpc.handle("echo", async value => value)
+  rpc.handle("invert", value => !value)
+  rpc.handle("wrongType", () => 42)
+  rpc.handle("never", () => new Promise(() => {}))
+  async function test() {
+    if (await rpc.request("double", 21) !== 42) throw Error("wrong reply")
+    for (const [name, data, expected] of [
+      ["double", "21", "invalid-value"],
+      ["missing", "anything", "unknown-method"],
+      ["denied", "anything", "denied"]
+    ]) {
+      try { await rpc.request(name, data) }
+      catch (e) { if (e.message === expected) continue; throw e }
+      throw Error("Unexpected success")
+    }
+    window.Spark.postMessage("page-passed")
+  }
+  test().catch(error => { document.getElementById("state").textContent = error.message })
+</script>

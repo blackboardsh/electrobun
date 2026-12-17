@@ -416,7 +416,7 @@ jobs:
         if: runner.os != 'Linux'
         shell: node scripts/ci-desktop-shell.mjs {0} 360
         timeout-minutes: 7
-        run: node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check
+        run: node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check --rpc-check
 
       - name: Test Spark Kitchen with the Linux release devkit
         if: runner.os == 'Linux'
@@ -425,7 +425,7 @@ jobs:
           dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
             openbox > "$RUNNER_TEMP/spark-openbox.log" 2>&1 &
             trap "kill $! 2>/dev/null || true" EXIT
-            node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check
+            node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check --rpc-check
           '
 
       - name: Build portable Spark browser kit
@@ -435,6 +435,7 @@ jobs:
           node package/src/browser/hop/test-compiler.mjs
           node package/src/browser/hop/test-bindings.mjs
           node package/src/browser/hop/test-surface.mjs
+          node package/src/hop/native/test-rpc.mjs
           ZIG="$PWD/package/vendors/zig/zig" node package/src/hop/native/test-sockets.mjs
           (
             cd package/src/hop/native

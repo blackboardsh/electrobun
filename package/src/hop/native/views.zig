@@ -25,6 +25,9 @@ const View = struct {
     partition: []const u8 = "",
 
     fn release(self: *View) void {
+        for (&deadlines) |*d| {
+            if (d.view == self.handle) d.view = 0;
+        }
         a.free(self.handler);
         a.free(self.partition);
         self.* = .{};
@@ -79,7 +82,9 @@ fn bootstrap(token: []const u8) ![]u8 {
         ,
         token,
         \\"}}));
-        \\ Object.defineProperty(window,"Spark",{value:Object.freeze({postMessage(text){post("message",String(text))}})});
+        ,
+        @embedFile("rpc.js"),
+        \\ Object.defineProperty(window,"Spark",{value:Object.freeze({rpc,postMessage(text){post("message",String(text))}})});
         \\ window.addEventListener("load",()=>post("dom-ready",location.href),{once:true});
         \\})();
         \\}
@@ -161,7 +166,7 @@ const Event = struct {
             defer parsed.deinit();
             const payload = parsed.value.payload;
             if (!std.mem.eql(u8, payload.token, &v.token)) return;
-            if (std.mem.eql(u8, payload.eventName, "message") or std.mem.eql(u8, payload.eventName, "dom-ready"))
+            if (std.mem.eql(u8, payload.eventName, "rpc") or std.mem.eql(u8, payload.eventName, "message") or std.mem.eql(u8, payload.eventName, "dom-ready"))
                 emit(v, payload.eventName, payload.detail);
             return;
         }
@@ -169,7 +174,7 @@ const Event = struct {
 };
 fn onEvent(native: u32, name: [*:0]const u8, data: [*:0]const u8) callconv(.c) void {
     const event_name = std.mem.span(name);
-    if (event_name.len == 0 or std.mem.eql(u8, event_name, "message") or std.mem.eql(u8, event_name, "dom-ready")) return;
+    if (event_name.len == 0 or std.mem.eql(u8, event_name, "rpc") or std.mem.eql(u8, event_name, "rpc-timeout") or std.mem.eql(u8, event_name, "message") or std.mem.eql(u8, event_name, "dom-ready")) return;
     Event.post(native, event_name, std.mem.span(data)) catch {};
 }
 fn onBridge(native: u32, data: [*:0]const u8) callconv(.c) void {
@@ -236,15 +241,16 @@ const Action = struct {
                 else => try core.toggleWebviewDevTools(id),
             },
             14 => if (!try core.setWebviewSpellCheck(id, flag)) return error.UnsupportedSpellCheck,
-            19, 20, 22, 25 => {
+            19, 20, 22, 25, 26 => {
                 if (!v.local) return error.LocalOnly;
                 const js = if (self.op == 25) blk: {
                     const html = try std.json.Stringify.valueAlloc(a, self.arg, .{});
                     defer a.free(html);
                     break :blk try std.mem.concat(a, u8, &.{ guard, "document.documentElement.innerHTML=", html, ";}" });
-                } else if (self.op == 20) blk: {
+                } else if (self.op == 20 or self.op == 26) blk: {
                     const message = try std.json.Stringify.valueAlloc(a, self.arg, .{});
                     defer a.free(message);
+                    if (self.op == 26) break :blk try std.mem.concat(a, u8, &.{ guard, "window.__sparkDeliverRpc(", message, ");}" });
                     break :blk try std.mem.concat(a, u8, &.{ guard, "window.dispatchEvent(new MessageEvent('message',{data:", message, "}));}" });
                 } else try std.mem.concat(a, u8, &.{ guard, self.arg, "\n}" });
                 defer a.free(js);
@@ -303,7 +309,8 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         16 => return @intFromBool(v.native != 0 and core.canWebviewGoForward(v.native)),
         17 => return if (v.native == 0) 0 else @intFromFloat(core.getWebviewPageZoom(v.native) * 1000),
         18 => return 1,
-        19, 20, 22, 25 => if (!v.local) return 0,
+        19, 20, 22, 25, 26 => if (!v.local) return 0,
+        27 => return @intFromBool(v.local and rpcDeadline(id, arg, param)),
         24 => {
             const parsed = std.json.parseFromSlice([]const []const u8, a, arg, .{}) catch return 0;
             defer parsed.deinit();
@@ -350,8 +357,10 @@ test "BrowserView validates frame command fields" {
 test "view bridge rejects other pages, stale handles, unrecognized event names and mismatched credentials" {
     const Probe = struct {
         var hits: usize = 0;
+        var rpc_hits: usize = 0;
         fn receive(handler: []const u8, id: i32) void {
             var buf: [64]u8 = undefined;
+            if (id == 1 and event(1, 0, &buf) == 3 and std.mem.eql(u8, buf[0..3], "rpc")) rpc_hits += 1;
             if (id == 1 and std.mem.eql(u8, handler, "callback") and event(1, 0, &buf) == 7 and std.mem.eql(u8, buf[0..7], "message") and event(1, 1, &buf) == 5 and std.mem.eql(u8, buf[0..5], "hello")) hits += 1;
         }
         fn send(native: u32, msg: []const u8) !void {
@@ -365,15 +374,67 @@ test "view bridge rejects other pages, stale handles, unrecognized event names a
     const token: [64]u8 = @splat(48);
     const message = "{\"payload\":{\"token\":\"" ++ token ++ "\",\"eventName\":\"message\",\"detail\":\"hello\"}}";
     views[0] = .{ .native = 42, .parent = 12, .handle = 1, .local = false, .handler = try a.dupe(u8, "callback"), .token = token };
+    const rpc = "{\"payload\":{\"token\":\"" ++ token ++ "\",\"eventName\":\"rpc\",\"detail\":\"q1:example:b1\"}}";
     try Probe.send(42, message);
+    try Probe.send(42, rpc);
+    try std.testing.expectEqual(@as(i32, 0), command(26, 1, "q1:example:b1", 0));
+    try std.testing.expectEqual(@as(i32, 0), command(27, 1, "1", 100));
     views[0].local = true;
     try Probe.send(43, message);
+    try Probe.send(43, rpc);
+    try Probe.send(42, "{\"payload\":{\"token\":\"unknown\",\"eventName\":\"rpc\",\"detail\":\"q1:example:b1\"}}");
+    try std.testing.expectEqual(@as(usize, 0), Probe.rpc_hits);
+    try Probe.send(42, rpc);
     try Probe.send(42, "{\"payload\":{\"token\":\"unknown\",\"eventName\":\"message\",\"detail\":\"hello\"}}");
     try Probe.send(42, "{\"payload\":{\"token\":\"" ++ token ++ "\",\"eventName\":\"quit\",\"detail\":\"hello\"}}");
     try std.testing.expectEqual(@as(usize, 0), Probe.hits);
     try Probe.send(42, message);
     removeForWindow(12);
+    try Probe.send(42, rpc);
+    try std.testing.expectEqual(@as(usize, 1), Probe.rpc_hits);
     try Probe.send(42, message);
     try std.testing.expectEqual(@as(usize, 1), Probe.hits);
     try std.testing.expectEqual(@as(u32, 0), Event.in_flight.load(.monotonic));
+}
+
+// One native timer serves all outstanding requests. Queueing individual
+// OS timers here could exhaust the Windows dispatch pool.
+const Deadline = struct { view: i32 = 0, request: i32 = 0, due: i64 = 0 };
+var deadlines: [128]Deadline = @splat(.{});
+var polling = false;
+fn rpcDeadline(id: i32, text: []const u8, delay: i32) bool {
+    const request = std.fmt.parseInt(i32, text, 10) catch return false;
+    if (request <= 0 or delay < 0 or delay > 60000) return false;
+    var available: ?*Deadline = null;
+    for (&deadlines) |*slot| {
+        if (slot.view == id and slot.request == request) {
+            if (delay != 0) return false;
+            slot.view = 0;
+            return true;
+        }
+        if (slot.view == 0) available = slot;
+    }
+    if (delay == 0) return false;
+    const slot = available orelse return false;
+    slot.* = .{ .view = id, .request = request, .due = std.Io.Clock.awake.now(eb.defaultIo()).toMilliseconds() + delay };
+    if (!polling) {
+        polling = true;
+        loop.post(25, null, checkRpc);
+    }
+    return true;
+}
+fn checkRpc(_: ?*anyopaque) callconv(.c) void {
+    const now = std.Io.Clock.awake.now(eb.defaultIo()).toMilliseconds();
+    for (&deadlines) |*slot| {
+        if (slot.view == 0 or slot.due > now) continue;
+        const id = slot.view;
+        slot.view = 0;
+        var buf: [16]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d}", .{slot.request}) catch unreachable;
+        if (lookup(id)) |v| emit(v, "rpc-timeout", text);
+    }
+    for (deadlines) |slot| {
+        if (slot.view != 0) return loop.post(25, null, checkRpc);
+    }
+    polling = false;
 }
