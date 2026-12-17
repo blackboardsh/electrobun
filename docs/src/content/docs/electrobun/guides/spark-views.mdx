@@ -132,12 +132,42 @@ The constructor takes a window ID, URL, optional event handler, partition name a
 | Task | Methods |
 | --- | --- |
 | Navigate | `loadURL`, `canGoBack`, `goBack`, `canGoForward`, `goForward`, `reload` |
-| Layout | `setFrame`, `setHidden`, `setTransparent`, `setPassthrough` |
+| Layout | `setFrame`, `setMask`, `clearMask`, `setHidden`, `setTransparent`, `setPassthrough` |
 | Reading | `setPageZoom`, `getPageZoom`, `findInPage`, `stopFind`, `setSpellCheck` |
 | Inspect | `openDevTools`, `toggleDevTools`, `closeDevTools` |
 | Lifetime | `onEvent`, `exists`, `remove` |
 
 Changes are queued on the desktop event loop. A successful command means it was accepted. A query made immediately afterward can still see the earlier state. A creation failure returns a zero handle or delivers an `error` event. Removing a view leaves its parent open. Closing a window releases its views. The native host supports up to 32 explicit views per process.
+
+## Show a menu above a webview
+
+A `BrowserView` sits above the UI beneath it. Use a rectangular cutout
+to reveal a menu drawn by GPU UI or by another webview. The revealed UI
+receives pointer events inside the cutout. Outside it, the page stays
+visible and interactive.
+
+```ts
+import { BrowserView, Rect } from "electrobun"
+
+function updateMenu(tab: BrowserView, open: bool): bool {
+  // The tab starts at y=48 in the window. The menu extends from
+  // window y=40 through y=160, covering 112 pixels of the tab.
+  return open ? tab.setMask([new Rect(24, 0, 180, 112)]) : tab.clearMask()
+}
+```
+
+Coordinates are whole logical pixels from the top left of the view.
+Each call replaces the previous list of up to 32 cutouts. Their union is
+clipped to the view. Offsets may be negative. Width and height must be
+positive. The maximum size and absolute offset are 32,768 pixels per axis.
+
+Masks belong to individual views and survive resizing. If the menu moves
+relative to the tab, recompute its overlap. Clear the previous tab's mask
+before switching tabs. Use `setHidden(true)` to hide inactive tabs.
+
+On Linux the native cutout path targets WebKitGTK on X11 with opaque
+windows. Use a layout that reserves space for the menu when targeting
+native Wayland or transparent GTK windows.
 
 ## Replace page content
 
