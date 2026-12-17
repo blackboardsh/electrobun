@@ -717,10 +717,14 @@ const DesktopHost = struct {
             guest.setFuel(50000000);
             guest.typedFunc(fn (i32) void, name).call(.{v}) catch |err| {
                 std.log.err("Spark desktop callback {s}: {s}", .{ name, @errorName(err) });
+                if (kitchen_test) fatal(err);
                 return;
             };
             refresh() catch |err| fatal(err);
-        } else invoke(name) catch |err| std.log.err("Spark desktop callback {s}: {s}", .{ name, @errorName(err) });
+        } else invoke(name) catch |err| {
+            std.log.err("Spark desktop callback {s}: {s}", .{ name, @errorName(err) });
+            if (kitchen_test) fatal(err);
+        };
     }
 };
 const desktop = @import("desktop.zig").Desktop(Caller, DesktopHost);

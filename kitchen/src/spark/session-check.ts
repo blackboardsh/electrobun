@@ -5,8 +5,8 @@ const profile = Session.fromPartition("persist:spark-kitchen-check")
 const other = Session.fromPartition("persist:spark-kitchen-empty")
 const url = "https://kitchen.example.test/"
 const filter = '{"url":"https://kitchen.example.test/"}'
-// WebView2 closes its temporary controller after each offline operation.
-// Test an explicitly persistent cookie across those separate lifetimes.
+// The offline WebView2 controller is temporary. Request an explicit lifetime
+// so the test cookie also survives controller expiry.
 const cookie = '{"url":"https://kitchen.example.test/","domain":"kitchen.example.test","path":"/","name":"kitchen","value":"fixture-token","secure":true,"expirationDate":2051222400}'
 let pending = 0
 function queue(id: i32): void {

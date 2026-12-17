@@ -46,7 +46,9 @@ any response inside the callback. Requests run in order, with up to 32 queued.
 | `clearStorageData(typesJson, handler)` | Pass an explicit list such as `'["cookies","localStorage"]'`. Storage types depend on the system webview. |
 
 WebView2 may open a temporary controller for a partition with no active
-view. A session cookie can disappear when that controller closes. Keep a
+view. Windows retains up to four idle controllers for adjacent calls on the
+same profile, releasing them after about five seconds of inactivity.
+A session cookie can disappear when its controller closes. Keep a
 view open if you need session cookies across calls. To test persistence
 after closing a view, supply an explicit future `expirationDate` in Unix
 seconds and remove the test cookie afterwards.
