@@ -9,9 +9,13 @@ let firstView!: app.BrowserView
 let secondView!: app.BrowserView
 
 let retained = false
+let typed = false
 export function tabProbe(id: i32): void {
   if (app.BrowserView.eventName(id) == "message") {
-    if (id != firstView.id || app.BrowserView.eventDetail(id) != "first tab") unreachable()
+    if (id != firstView.id) unreachable()
+    const msg = app.BrowserView.eventDetail(id)
+    if (msg == "typed") { typed = true; return }
+    if (!typed || msg != "first tab") unreachable()
     retained = true
   } else pageEvent(id)
 }
@@ -25,7 +29,9 @@ export function verifyTabs(): void {
   if (++polls > 500) unreachable()
   const tab = tabs[selected]
   const view = tab.view
-  if (!view || tab.loading || !view.exists()) return
+  // WebView2 can commit history before NavigationCompleted. Wait for each
+  // initial page, then verify history and the document itself independently.
+  if (!view || !view.exists() || ((step == 0 || step == 2) && tab.loading)) return
   if (step == 0) {
     const bounds = primary.getContentBounds()
     if (!bounds || bounds.width <= 0 || bounds.height <= chromeHeight) unreachable()
@@ -35,8 +41,11 @@ export function verifyTabs(): void {
   } else if (step == 1) {
     if (!view.canGoBack()) return
     if (tab.url != detail || app.value("address") != detail) unreachable()
-    if (!view.onEvent("tabProbe") ||
-        !view.executeJavascript("document.querySelector('input').value='first tab'")) unreachable()
+    if (!typed) {
+      if (!view.onEvent("tabProbe") ||
+          !view.executeJavascript("if(document.title==='detail'){document.querySelector('input').value='first tab';window.Spark.postMessage('typed')}")) unreachable()
+      return
+    }
     toggleMenu()
     if (!menuOpen) unreachable()
     bookmark()
