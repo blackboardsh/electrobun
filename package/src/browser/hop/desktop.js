@@ -66,6 +66,16 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     dialogPath: (ptr, cap) => readText(dialogPath, ptr, cap),
     // The lightweight viewer has no webview profile. Never borrow Dash cookies.
     sessionRequest: () => 0,
+    buildInfo(field, ptr, cap) {
+      const values = ['dev', '', '', '', 'browser', 'wasm32']
+      return readText(values[field] || '', ptr, cap)
+    },
+    installationId: () => 0,
+    captureScreenRegion: () => 0,
+    dockIcon: () => 0,
+    requestQuit: () => send('requestQuit'),
+    onQuitRequested: p => send('onQuitRequested', string(p)),
+    setExitOnLastWindowClosed: enabled => send('exitOnLastWindow', '', !!enabled),
     sessionResult: () => -1,
     updater: () => 0,
     insights: () => 0,
@@ -74,7 +84,16 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     onOpenURL: (handler) => send('onOpenURL', string(handler)),
     openedURL: (ptr, cap) => readText(openedURL, ptr, cap),
     windowState: () => metrics?.flags ?? 0,
-    clipboardFormats: (ptr, cap) => readText(clipboard ? 'text' : '', ptr, cap),
+    clipboardFormats: (ptr, cap) => readText(clipboard instanceof Uint8Array ? 'image' : clipboard ? 'text' : '', ptr, cap),
+    clipboardImage(put, ptr, size) {
+      if (!put) return clipboard instanceof Uint8Array ? (size ? write(clipboard, ptr, size) : clipboard.length) : 0
+      if (size < 8 || size > (16 << 20) || ptr < 0 || ptr > memory().byteLength - size) return 0
+      const bytes = new Uint8Array(memory(), ptr, size)
+      if (![137,80,78,71,13,10,26,10].every((v,i) => bytes[i] === v)) return 0
+      clipboard = bytes.slice()
+      send('clipboardWriteImage', '', clipboard)
+      return 1
+    },
     displays: (ptr, capacity) =>
       capacity > 0 && capacity <= 32 ? record(ptr, metrics?.display) : 0,
     windowFrame: (ptr) => record(ptr, metrics?.window),
@@ -97,7 +116,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
       clipboard = string(p)
       send('clipboardWriteText', clipboard)
     },
-    clipboardReadText: (ptr, cap) => write(encoder.encode(clipboard), ptr, cap),
+    clipboardReadText: (ptr, cap) => typeof clipboard === 'string' ? write(encoder.encode(clipboard), ptr, cap) : 0,
     clipboardClear() {
       clipboard = ''
       send('clipboardClear')

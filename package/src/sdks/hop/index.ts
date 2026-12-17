@@ -112,6 +112,17 @@ export function clipboardReadText(): string {
   const n = readClipboard(buffer.dataStart, buffer.length)
   return n > 0 ? String.UTF8.decodeUnsafe(buffer.dataStart, n) : ""
 }
+@external("hop", "clipboardImage")
+declare function clipboardImage(write: i32, ptr: usize, capacity: i32): i32
+export function clipboardReadImage(): Uint8Array | null {
+  const n = clipboardImage(0, 0, 0)
+  if (n <= 0 || n > 16 << 20) return null
+  const png = new Uint8Array(n)
+  return clipboardImage(0, png.dataStart, n) == n ? png : null
+}
+export function clipboardWriteImage(png: Uint8Array): bool {
+  return clipboardImage(1, png.dataStart, png.length) == 1
+}
 @external("hop", "clipboardClear")
 export declare function clipboardClear(): void
 
@@ -501,6 +512,19 @@ export class BrowserWindow {
     return this.id >= 0 ? windowCommand(op, this.id, text, a, b) : 0
   }
   close(): void { this.send(1) }
+  requestClose(): void { this.send(17) }
+  setFrame(x: i32, y: i32, width: i32, height: i32): bool {
+    if (width < 64 || height < 64 || width > 8192 || height > 8192) return false
+    return this.send(18, width.toString() + "," + height.toString(), x, y) != 0
+  }
+  setVisibleOnAllWorkspaces(enabled: bool): bool { return this.send(19, "", i32(enabled)) != 0 }
+  isVisibleOnAllWorkspaces(): bool { return this.send(20) == 1 }
+  setWindowButtonPosition(x: i32, y: i32): bool { return this.send(21, "", x, y) != 0 }
+  getWindowButtonPosition(): Point | null {
+    const data = new Float64Array(2)
+    if (!this.send(22, "", i32(data.dataStart))) return null
+    return new Point(data[0], data[1])
+  }
   show(): void { this.send(2) }
   hide(): void { this.send(3) }
   focus(): void { this.send(4) }
@@ -548,6 +572,8 @@ export class BrowserView {
   setFrame(x: i32, y: i32, width: i32, height: i32): bool {
     return this.call(1, x.toString() + "," + y.toString() + "," + width.toString() + "," + height.toString())
   }
+  // Replace trusted markup in a ready bundled page without changing its URL.
+  setHTML(html: string): bool { return this.call(25, html) }
   loadURL(url: string): bool { return this.call(2, url) }
   goBack(): bool { return this.call(3) }
   goForward(): bool { return this.call(4) }
@@ -630,6 +656,7 @@ export function showNotification(title: string, body: string = "", subtitle: str
 @external("hop", "trayCommand")
 declare function trayCommand(op: i32, title: string): void
 export function showTray(): void { trayCommand(1, "") }
+export function removeTray(): void { trayCommand(4, "") }
 export function hideTray(): void { trayCommand(2, "") }
 export function setTrayTitle(title: string): void { trayCommand(3, title) }
 @external("hop", "trayBounds")
@@ -714,3 +741,56 @@ export function systemPath(name: string): string {
   const bytes = new Uint8Array(n)
   return readSystemDir(name, bytes.dataStart, n) == n ? String.UTF8.decode(bytes.buffer) : ""
 }
+
+// A request can be deferred to save work. quit() always completes the exit.
+@external("hop", "onQuitRequested")
+export declare function onQuitRequested(handler: string): void
+@external("hop", "requestQuit")
+export declare function requestQuit(): void
+@external("hop", "setExitOnLastWindowClosed")
+export declare function setExitOnLastWindowClosed(enabled: bool): void
+
+@external("hop", "buildInfo")
+declare function buildInfo(field: i32, ptr: usize, cap: i32): i32
+
+export class BuildConfig {
+  private static read(field: i32): string {
+    const n = buildInfo(field, 0, 0)
+    if (n <= 0 || n > 65536) return ""
+    const data = new Uint8Array(n)
+    if (buildInfo(field, data.dataStart, n) != n) return ""
+    return String.UTF8.decodeUnsafe(data.dataStart, n)
+  }
+  static get mainProcess(): string { return "spark" }
+  static get channel(): string { return BuildConfig.read(0) }
+  static get isPackaged(): bool {
+    const channel = BuildConfig.channel
+    return channel == "stable" || channel == "canary"
+  }
+  static get identifier(): string { return BuildConfig.read(1) }
+  static get name(): string { return BuildConfig.read(2) }
+  static get version(): string { return BuildConfig.read(3) }
+  static get platform(): string { return BuildConfig.read(4) }
+  static get arch(): string { return BuildConfig.read(5) }
+}
+
+@external("hop", "installationId")
+declare function installationId(ptr: usize, cap: i32): i32
+export function getInstallationId(): string | null {
+  const out = new Uint8Array(1024)
+  const n = installationId(out.dataStart, out.length)
+  return n > 0 ? String.UTF8.decodeUnsafe(out.dataStart, n) : null
+}
+
+@external("hop", "captureScreenRegion")
+declare function captureRgba(x: i32, y: i32, width: i32, height: i32, out: usize): i32
+export function captureScreenRegion(x: i32, y: i32, width: i32, height: i32): Uint8Array | null {
+  if (width <= 0 || height <= 0 || i64(width) * height > 2097152) return null
+  const pixels = new Uint8Array(width * height * 4)
+  return captureRgba(x, y, width, height, pixels.dataStart) == 1 ? pixels : null
+}
+
+@external("hop", "dockIcon")
+declare function dockIcon(command: i32): i32
+export function setDockIconVisible(visible: bool): bool { return dockIcon(visible ? 1 : 0) == 1 }
+export function isDockIconVisible(): bool { return dockIcon(2) == 1 }

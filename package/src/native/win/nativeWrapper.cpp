@@ -14680,6 +14680,25 @@ ELECTROBUN_EXPORT const uint8_t* clipboardReadImage(size_t* outSize) {
 
         const uint8_t* result = nullptr;
 
+        // Prefer the registered PNG format written by Electrobun. Keep the
+        // legacy DIB path for clients that understand native bitmap data.
+        const UINT png = RegisterClipboardFormatW(L"PNG");
+        HANDLE encoded = png ? GetClipboardData(png) : nullptr;
+        if (encoded) {
+            const SIZE_T length = GlobalSize(encoded);
+            const void* src = GlobalLock(encoded);
+            if (src) {
+                auto* bytes = static_cast<uint8_t*>(malloc(length));
+                if (bytes) {
+                    memcpy(bytes, src, length);
+                    if (outSize) *outSize = length;
+                }
+                GlobalUnlock(encoded);
+                CloseClipboard();
+                return bytes;
+            }
+        }
+
         // Try CF_DIB format (Device Independent Bitmap)
         HANDLE hData = GetClipboardData(CF_DIB);
         if (hData) {
@@ -14690,8 +14709,10 @@ ELECTROBUN_EXPORT const uint8_t* clipboardReadImage(size_t* outSize) {
                 // TODO: Implement proper PNG conversion using GDI+ or similar
                 size_t dataSize = GlobalSize(hData);
                 uint8_t* buffer = static_cast<uint8_t*>(malloc(dataSize));
-                memcpy(buffer, bmi, dataSize);
-                if (outSize) *outSize = dataSize;
+                if (buffer) {
+                    memcpy(buffer, bmi, dataSize);
+                    if (outSize) *outSize = dataSize;
+                }
                 result = buffer;
                 GlobalUnlock(hData);
             }
@@ -14700,6 +14721,10 @@ ELECTROBUN_EXPORT const uint8_t* clipboardReadImage(size_t* outSize) {
         CloseClipboard();
         return result;
     });
+}
+
+ELECTROBUN_EXPORT void clipboardFreeImage(const void* data) {
+    free(const_cast<void*>(data));
 }
 
 // clipboardWriteImage - Write PNG image data to clipboard
@@ -14719,11 +14744,14 @@ ELECTROBUN_EXPORT void clipboardWriteImage(const uint8_t* pngData, size_t size) 
         HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, size);
         if (hMem) {
             void* data = GlobalLock(hMem);
-            memcpy(data, pngData, size);
-            GlobalUnlock(hMem);
-            // Register a custom format for PNG data
-            UINT pngFormat = RegisterClipboardFormatA("PNG");
-            SetClipboardData(pngFormat, hMem);
+            if (data) {
+                memcpy(data, pngData, size);
+                GlobalUnlock(hMem);
+                UINT pngFormat = RegisterClipboardFormatA("PNG");
+                if (!pngFormat || !SetClipboardData(pngFormat, hMem)) GlobalFree(hMem);
+            } else {
+                GlobalFree(hMem);
+            }
         }
 
         CloseClipboard();
@@ -14749,7 +14777,8 @@ ELECTROBUN_EXPORT const char* clipboardAvailableFormats() {
         }
 
         bool hasText = false;
-        bool hasImage = false;
+        const UINT png = RegisterClipboardFormatW(L"PNG");
+        bool hasImage = png && IsClipboardFormatAvailable(png);
         bool hasFiles = false;
         bool hasHtml = false;
         UINT htmlFormat = RegisterClipboardFormatA("HTML Format");

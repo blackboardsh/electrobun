@@ -29,6 +29,10 @@
             "label": "Spark SDK",
             "items": [
               {
+                "label": "Choosing Spark",
+                "link": "/electrobun/guides/spark-compatibility/"
+              },
+              {
                 "label": "Desktop APIs",
                 "link": "/electrobun/guides/spark-desktop/"
               },

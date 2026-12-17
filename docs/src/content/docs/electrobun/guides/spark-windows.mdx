@@ -72,11 +72,15 @@ and `isAlwaysOnTop()` report the latest state. Native window managers can
 complete transitions asynchronously.
 
 - Set the title with `setTitle(title)` and position with `move(x, y)` or `center()`.
+- Use `setFrame(x, y, width, height)` to move and resize in a single request.
+- On macOS, use `setVisibleOnAllWorkspaces(enabled)` and
+  `isVisibleOnAllWorkspaces()` for Spaces. Use `setWindowButtonPosition(x, y)`
+  and `getWindowButtonPosition()` for the window controls.
 - Resize using `resize(width, height)`. Both dimensions must be between 64
   and 8192 logical pixels. The default size is 640 by 480.
 - Manage presentation with `show()`, `hide()`, `focus()`, `minimize()`,
   `maximize()`, `restore()`, `fullscreen(enabled)` and `alwaysOnTop(enabled)`.
-- Call `close()` when finished. A handle can no longer control a window after
+- Use `requestClose()` to request a close through the window manager. Call `close()` when finished. A handle can no longer control a window after
   it closes. Save any changes before closing the last window.
 
 A project can open up to 32 additional BrowserWindows at once. A negative

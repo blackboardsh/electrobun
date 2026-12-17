@@ -45,6 +45,12 @@ any response inside the callback. Requests run in order, with up to 32 queued.
 | `clearCookies(handler)` | Clear cookies for this partition. |
 | `clearStorageData(typesJson, handler)` | Pass an explicit list such as `'["cookies","localStorage"]'`. Storage types depend on the system webview. |
 
+WebView2 may open a temporary controller for a partition with no active
+view. A session cookie can disappear when that controller closes. Keep a
+view open if you need session cookies across calls. To test persistence
+after closing a view, supply an explicit future `expirationDate` in Unix
+seconds and remove the test cookie afterwards.
+
 Cookie responses are limited to 1 MiB. Treat them as credentials and keep
 them out of logs and page messages. These operations affect the app's native
 webview profile. They do not configure the separate Spark HTTP client.

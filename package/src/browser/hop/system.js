@@ -46,7 +46,7 @@ export function systemImports(
       appDataPath: () => 0,
       systemPath: () => 0,
       trayCommand(op, p) {
-        if (op >= 1 && op <= 3)
+        if (op >= 1 && op <= 4)
           send('trayCommand', op === 3 ? string(p) : '', op)
       },
       trayBounds: (ptr) => record(ptr, metrics()?.tray),

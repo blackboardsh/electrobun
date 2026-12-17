@@ -12,6 +12,8 @@ const Window = struct {
 const Message = struct {
     id: i32,
     op: i32,
+    width: i32 = 0,
+    height: i32 = 0,
     text: []const u8 = "",
     x: i32 = 0,
     y: i32 = 0,
@@ -139,6 +141,10 @@ fn apply(m: Message) !void {
         11 => try core.setWindowAlwaysOnTop(id, m.x != 0),
         12 => try core.setWindowTitle(id, m.text),
         13 => try core.centerWindow(id),
+        17 => try core.requestWindowClose(id),
+        18 => try core.setWindowFrame(id, .{ .x = @floatFromInt(m.x), .y = @floatFromInt(m.y), .width = @floatFromInt(m.width), .height = @floatFromInt(m.height) }),
+        19 => try core.setWindowVisibleOnAllWorkspaces(id, m.x != 0),
+        21 => try core.setWindowButtonPosition(id, @floatFromInt(m.x), @floatFromInt(m.y)),
         else => unreachable,
     }
 }
@@ -161,7 +167,16 @@ pub fn command(op: i32, handle: i32, text: []const u8, x: i32, y: i32, out: ?[]u
         @memcpy(dest, std.mem.asBytes(&values));
         return 1;
     }
-    if (op < 0 or op > 14 or queue.items.len >= 1024) return if (op == 0) -1 else 0;
+    if (op >= 19 and @import("builtin").os.tag != .macos) return 0;
+    if (op == 20) return @intFromBool(core.isWindowVisibleOnAllWorkspaces(resolve(handle) orelse return 0));
+    if (op == 22) {
+        const dest = out orelse return 0;
+        const point = core.getWindowButtonPosition(resolve(handle) orelse return 0) catch return 0;
+        const values = [2]f64{ point.x, point.y };
+        @memcpy(dest, std.mem.asBytes(&values));
+        return 1;
+    }
+    if (op < 0 or op > 21 or queue.items.len >= 1024) return if (op == 0) -1 else 0;
     if (op == 0) {
         for (&children) |*w| {
             if (w.id != -1) continue;
@@ -177,6 +192,14 @@ pub fn command(op: i32, handle: i32, text: []const u8, x: i32, y: i32, out: ?[]u
         return -1;
     }
     const w = lookup(handle) orelse return 0;
+    if (op == 18) {
+        const comma = std.mem.indexOfScalar(u8, text, ',') orelse return 0;
+        const width = std.fmt.parseInt(i32, text[0..comma], 10) catch return 0;
+        const height = std.fmt.parseInt(i32, text[comma + 1 ..], 10) catch return 0;
+        if (width < 64 or height < 64 or width > 8192 or height > 8192) return 0;
+        post(.{ .id = handle, .op = op, .x = x, .y = y, .width = width, .height = height });
+        return 1;
+    }
     if (op == 14) {
         const handler = a.dupe(u8, text) catch return 0;
         a.free(w.handler);

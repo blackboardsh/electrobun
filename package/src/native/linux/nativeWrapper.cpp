@@ -11344,6 +11344,10 @@ const uint8_t* clipboardReadImage(size_t* outSize) {
     });
 }
 
+ELECTROBUN_EXPORT void clipboardFreeImage(const void* data) {
+    free(const_cast<void*>(data));
+}
+
 // clipboardWriteImage - Write PNG image data to clipboard
 ELECTROBUN_EXPORT void clipboardWriteImage(const uint8_t* pngData, size_t size) {
     if (!pngData || size == 0) return;

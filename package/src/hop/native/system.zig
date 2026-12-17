@@ -53,6 +53,10 @@ pub fn System(comptime Caller: type, comptime Host: type) type {
                             1 => try core.showTray(id),
                             2 => try core.hideTray(id),
                             3 => try core.setTrayTitle(id, first),
+                            4 => {
+                                try core.removeTray(id);
+                                Host.tray.* = 0;
+                            },
                             else => return error.InvalidCommand,
                         }
                     },

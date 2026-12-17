@@ -11,6 +11,13 @@ let ready = false
 let testing = false
 
 export function start(): void {
+  if (testURL.length) {
+    if (app.BuildConfig.channel != "dev" || app.BuildConfig.isPackaged) unreachable()
+    if (app.BuildConfig.platform == "browser") {
+      if (app.BuildConfig.arch != "wasm32" || app.BuildConfig.identifier.length) unreachable()
+    } else if (!app.BuildConfig.identifier.length || !app.BuildConfig.name.length ||
+        (app.BuildConfig.arch != "x64" && app.BuildConfig.arch != "arm64")) unreachable()
+  }
   app.window(title)
   app.size(886, 604)
   app.onReady("mounted")
@@ -167,6 +174,7 @@ let aboutView: app.BrowserView | null = null
 let closing = false
 let enlarged = false
 let waitingForReply = false
+let checkingMarkup = false
 
 export function about(): void {
   const current = aboutWindow
@@ -243,7 +251,16 @@ export function pageEvent(id: i32): void {
       status("Reply from child · " + data)
       return
     }
-    if (!waitingForReply || data != "Received Kitchen · 東京") unreachable()
+    if (!waitingForReply) unreachable()
+    if (!checkingMarkup) {
+      if (data != "Received Kitchen · 東京") unreachable()
+      checkingMarkup = true
+      if (!view.setHTML("<body><p id='reply'>Inline · 東京</p></body>")) unreachable()
+      if (!view.executeJavascript("window.Spark.postMessage(document.getElementById('reply').textContent)")) unreachable()
+      return
+    }
+    if (data != "Inline · 東京") unreachable()
+    checkingMarkup = false
     waitingForReply = false
   } else return
 

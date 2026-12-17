@@ -4724,6 +4724,22 @@ export fn clipboardReadImage(out_size: *u64) ?*const anyopaque {
     return clipboard_read_image(out_size);
 }
 
+// Keep ownership within the allocating wrapper, including Windows static CRT builds.
+export fn clipboardCopyPNG(dest: ?[*]u8, capacity: usize) usize {
+    const release = lookupOptionalNativeSymbol(*const fn (*const anyopaque) callconv(.c) void, "clipboardFreeImage") orelse return 0;
+    var size: u64 = 0;
+    const ptr = clipboardReadImage(&size) orelse return 0;
+    defer release(ptr);
+    if (size < 8 or size > 16 << 20) return 0;
+    const bytes = @as([*]const u8, @ptrCast(ptr))[0..@as(usize, @intCast(size))];
+    if (!std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return 0;
+    if (dest) |out| {
+        if (capacity < bytes.len) return 0;
+        @memcpy(out[0..bytes.len], bytes);
+    }
+    return bytes.len;
+}
+
 export fn clipboardWriteImage(data: ?*const anyopaque, size: u64) void {
     const ClipboardWriteImageFn = *const fn (?*const anyopaque, u64) callconv(.c) void;
     const clipboard_write_image = lookupNativeSymbol(ClipboardWriteImageFn, "clipboardWriteImage") orelse return;

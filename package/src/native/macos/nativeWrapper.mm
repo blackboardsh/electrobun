@@ -10000,6 +10000,10 @@ extern "C" const uint8_t *clipboardReadImage(size_t *outSize) {
   return result;
 }
 
+extern "C" void clipboardFreeImage(const void* data) {
+    free(const_cast<void*>(data));
+}
+
 // clipboardWriteImage - Write PNG image data to clipboard
 extern "C" void clipboardWriteImage(const uint8_t *pngData, size_t size) {
   if (!pngData || size == 0)

@@ -447,7 +447,7 @@ fn viewDispatch(action: []const u8, handle: i32) void {
 fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32) i32 {
     const payload = string(c, text_ptr) catch return if (op == 0) -1 else 0;
     defer a.free(payload);
-    return windows.command(op, handle, payload, x, y, if (op == 16) destination(c, x, 32) else null);
+    return windows.command(op, handle, payload, x, y, if (op == 16) destination(c, x, 32) else if (op == 22) destination(c, x, 16) else null);
 }
 
 fn windowEvent(action: []const u8, handle: i32, event: i32) void {
@@ -575,6 +575,81 @@ fn httpRelease(_: *Caller, id: i32) void {
     network.release(id);
 }
 
+var quit_handler: ?[]u8 = null;
+var last_window_override: ?bool = null;
+fn onQuitRequested(c: *Caller, p: i32) void {
+    const name = string(c, p) catch return fail();
+    if (quit_handler) |old| a.free(old);
+    quit_handler = if (name.len == 0) null else name;
+    if (name.len == 0) a.free(name);
+    core.setQuitRequestedHandler(if (quit_handler != null) requestExit else null) catch fail();
+}
+fn requestExit() callconv(.c) void {
+    loop.post(0, null, deliverQuit);
+}
+fn requestQuit(_: *Caller) void {
+    requestExit();
+}
+fn deliverQuit(_: ?*anyopaque) callconv(.c) void {
+    if (quit_handler) |name| {
+        const action = a.dupe(u8, name) catch return fail();
+        defer a.free(action);
+        DesktopHost.dispatch(action, null);
+    } else quitApp(null);
+}
+fn exitOnLastWindow(_: *Caller, enabled: i32) void {
+    last_window_override = enabled != 0;
+    core.setExitOnLastWindowClosed(enabled != 0) catch fail();
+}
+var app_info: eb.AppInfo = .{ .identifier = "dev.electrobun.hello-spark", .name = "Hello Spark", .channel = "dev" };
+var app_version: []const u8 = "";
+
+fn buildInfo(c: *Caller, field: i32, ptr: i32, cap: i32) i32 {
+    const value = switch (field) {
+        0 => app_info.channel,
+        1 => app_info.identifier,
+        2 => app_info.name,
+        3 => app_version,
+        4 => @as([]const u8, switch (@import("builtin").os.tag) {
+            .macos => "macos",
+            .windows => "windows",
+            .linux => "linux",
+            else => "unknown",
+        }),
+        5 => @as([]const u8, if (@import("builtin").cpu.arch == .aarch64) "arm64" else "x64"),
+        else => return 0,
+    };
+    if (cap == 0) return @intCast(value.len);
+    const out = destination(c, ptr, cap) orelse return 0;
+    if (value.len > out.len) return 0;
+    @memcpy(out[0..value.len], value);
+    return @intCast(value.len);
+}
+
+fn installationId(c: *Caller, ptr: i32, cap: i32) i32 {
+    const out = destination(c, ptr, cap) orelse return 0;
+    const id = (core.getInstallationId() catch return 0) orelse return 0;
+    defer a.free(id);
+    if (id.len > out.len) return 0;
+    @memcpy(out[0..id.len], id);
+    return @intCast(id.len);
+}
+fn captureRegion(c: *Caller, x: i32, y: i32, w: i32, h: i32, ptr: i32) i32 {
+    if (w <= 0 or h <= 0 or @as(i64, w) * h > 2097152 or accepting_frame) return 0;
+    const out = destination(c, ptr, w * h * 4) orelse return 0;
+    const rgba = core.captureScreenRegion(.{ .x = @floatFromInt(x), .y = @floatFromInt(y), .width = @floatFromInt(w), .height = @floatFromInt(h) }) catch return 0;
+    defer a.free(rgba);
+    if (out.len != rgba.len) return 0;
+    @memcpy(out, rgba);
+    return 1;
+}
+fn dockIcon(_: *Caller, command: i32) i32 {
+    if (@import("builtin").os.tag != .macos) return 0;
+    if (command == 2) return @intFromBool(core.isDockIconVisible());
+    core.setDockIconVisible(command != 0) catch return 0;
+    return 1;
+}
+
 fn quit(_: *Caller) void {
     loop.post(0, null, quitApp);
 }
@@ -593,6 +668,18 @@ fn clipboardReadText(c: *Caller, ptr: i32, capacity: i32) i32 {
     if (data.len > out.len) return 0;
     @memcpy(out[0..data.len], data);
     return @intCast(data.len);
+}
+fn clipboardImage(c: *Caller, write: i32, ptr: i32, capacity: i32) i32 {
+    if (capacity < 0 or capacity > 16 << 20) return 0;
+    const bytes = destination(c, ptr, capacity) orelse return 0;
+    if (write != 0) {
+        if (!std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return 0;
+        const put = core.lib.lookup(*const fn (*const anyopaque, usize) callconv(.c) void, "clipboardWriteImage") orelse return 0;
+        put(bytes.ptr, bytes.len);
+        return 1;
+    }
+    const copy = core.lib.lookup(*const fn (?[*]u8, usize) callconv(.c) usize, "clipboardCopyPNG") orelse return 0;
+    return @intCast(copy(if (capacity == 0) null else bytes.ptr, bytes.len));
 }
 fn clipboardClear(_: *Caller) void {
     core.clipboardClear() catch fail();
@@ -758,6 +845,7 @@ fn handler(ctx: ?*anyopaque, _: *Runtime, _: u32, _: ?*anyopaque) void {
 fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
     const name = std.mem.span(action);
     if (eq(name, "@quit")) {
+        if (quit_handler != null) return requestExit();
         // The native loop schedules shutdown on this same main queue.
         core.stopEventLoop() catch |e| fatal(e);
         return;
@@ -807,7 +895,7 @@ fn launch() !void {
     views.init(&core, viewDispatch);
     try invoke("start");
     if (title.len == 0 and (show.len != 0 or windows.hasChildren())) {
-        if (show.len != 0) try core.setExitOnLastWindowClosed(false);
+        if (show.len != 0 and last_window_override == null) try core.setExitOnLastWindowClosed(false);
         try installTray();
         desktop.didMount();
         std.debug.print("Hop {s} ready\n", .{if (show.len != 0) "tray" else "windows"});
@@ -978,6 +1066,13 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "socketWrite", socketWrite },
         .{ "hop", "socketClose", socketClose },
         .{ "hop", "quit", quit },
+        .{ "hop", "requestQuit", requestQuit },
+        .{ "hop", "onQuitRequested", onQuitRequested },
+        .{ "hop", "setExitOnLastWindowClosed", exitOnLastWindow },
+        .{ "hop", "buildInfo", buildInfo },
+        .{ "hop", "installationId", installationId },
+        .{ "hop", "captureScreenRegion", captureRegion },
+        .{ "hop", "dockIcon", dockIcon },
         .{ "hop", "minimize", minimize },
         .{ "hop", "maximize", maximize },
         .{ "hop", "restore", restore },
@@ -1007,6 +1102,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "unregisterShortcut", desktop.unregisterShortcut },
         .{ "hop", "unregisterAllShortcuts", desktop.unregisterAllShortcuts },
         .{ "hop", "clipboardReadText", clipboardReadText },
+        .{ "hop", "clipboardImage", clipboardImage },
         .{ "hop", "clipboardClear", clipboardClear },
         .{ "hop", "show", showApp },
         .{ "hop", "hide", hideApp },
@@ -1061,10 +1157,13 @@ pub fn main(init: std.process.Init) !void {
     loop.post(0, null, begin);
     if (launched) {
         const info = try eb.resolveAppInfoFromBundle(a, &paths);
-        storage.configure(info.borrowed());
-        try core.runMainThread(info.borrowed());
-        return;
+        app_info = info.borrowed();
+        const metadata = try read("version.json");
+        defer a.free(metadata);
+        const parsed = try std.json.parseFromSlice(struct { version: []const u8 = "" }, a, metadata, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        app_version = try a.dupe(u8, parsed.value.version);
     }
-    storage.configure(.{ .identifier = "dev.electrobun.hello-spark", .name = "Hello Spark", .channel = "dev" });
-    try core.runMainThread(.{ .identifier = "dev.electrobun.hello-spark", .name = "Hello Spark", .channel = "dev" });
+    storage.configure(app_info);
+    try core.runMainThread(app_info);
 }

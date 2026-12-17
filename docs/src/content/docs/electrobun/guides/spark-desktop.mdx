@@ -173,3 +173,33 @@ export function launchSelection(): void {
 Two apps with identical display names share one entry. The host chooses the
 first match. The list uses a 64 KiB buffer. Windows and Linux stop at a whole
 name when the list exceeds this limit. Remix OS has no application registry.
+
+## Closing a desktop app
+
+Use `onQuitRequested("beforeExit")` to handle a quit request, for example
+to ask whether to save a document. `requestQuit()` follows the same path.
+Call `quit()` when your app is ready to exit. Passing an empty handler name
+restores the default behavior. `setExitOnLastWindowClosed(false)` lets a
+native app keep running after its last window closes. Keep a tray menu
+available so users can still quit. Stopping the preview from Dash always
+terminates the guest.
+
+## Native desktop access
+
+- `getInstallationId()` returns the configured installation ID, or
+  `null` when unavailable. Spark OS does not supply a machine identifier.
+- `captureScreenRegion(x, y, width, height)` returns row-major RGBA bytes
+  for a native desktop rectangle or `null` on failure. Ask the user before
+  capturing their screen. Capture outside the animation callback. The limit
+  is 2,097,152 logical pixels. Operating system permissions still apply.
+  Spark OS cannot capture the host desktop.
+- `setDockIconVisible(enabled)` and `isDockIconVisible()` manage the
+  macOS Dock icon. Other targets return false.
+
+## Clipboard images
+
+Use `clipboardWriteImage(png)` with a PNG byte array up to 16 MiB.
+It returns whether the host accepted the request. `clipboardReadImage()`
+returns PNG bytes or `null`. Windows reads the registered PNG format.
+A clipboard with only a Windows device-independent bitmap yields `null`.
+Spark OS keeps clipboard data inside the desktop session.

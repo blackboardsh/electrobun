@@ -236,9 +236,13 @@ const Action = struct {
                 else => try core.toggleWebviewDevTools(id),
             },
             14 => if (!try core.setWebviewSpellCheck(id, flag)) return error.UnsupportedSpellCheck,
-            19, 20, 22 => {
+            19, 20, 22, 25 => {
                 if (!v.local) return error.LocalOnly;
-                const js = if (self.op == 20) blk: {
+                const js = if (self.op == 25) blk: {
+                    const html = try std.json.Stringify.valueAlloc(a, self.arg, .{});
+                    defer a.free(html);
+                    break :blk try std.mem.concat(a, u8, &.{ guard, "document.documentElement.innerHTML=", html, ";}" });
+                } else if (self.op == 20) blk: {
                     const message = try std.json.Stringify.valueAlloc(a, self.arg, .{});
                     defer a.free(message);
                     break :blk try std.mem.concat(a, u8, &.{ guard, "window.dispatchEvent(new MessageEvent('message',{data:", message, "}));}" });
@@ -299,7 +303,7 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         16 => return @intFromBool(v.native != 0 and core.canWebviewGoForward(v.native)),
         17 => return if (v.native == 0) 0 else @intFromFloat(core.getWebviewPageZoom(v.native) * 1000),
         18 => return 1,
-        19, 20, 22 => if (!v.local) return 0,
+        19, 20, 22, 25 => if (!v.local) return 0,
         24 => {
             const parsed = std.json.parseFromSlice([]const []const u8, a, arg, .{}) catch return 0;
             defer parsed.deinit();

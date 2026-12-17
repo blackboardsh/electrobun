@@ -85,6 +85,7 @@ may decline it later. All three require an existing regular file.
 Create a tray item with `tray("Show")` in `start()`. Use `setTrayTitle("Ready")`,
 `hideTray()` and `showTray()` to change it. Read `getTrayBounds()` after
 startup. It returns `null` when the platform cannot report a position.
+Use `removeTray()` to discard the tray for the rest of the run. Keep another way to exit the app.
 
 `showNotification("Import finished", "12 documents", "Library", true)`
 sets a title, body, subtitle and silent preference. Only the title is

@@ -1,6 +1,6 @@
 // Standalone windows intentionally share a title and have no primary GPU UI.
 // Completion requires real window callbacks, never a timer-only success path.
-import { BrowserWindow, WindowEvent, setTimeout, quit } from "electrobun"
+import { BrowserWindow, WindowEvent, setTimeout, quit, requestQuit, onQuitRequested, setExitOnLastWindowClosed, captureScreenRegion } from "electrobun"
 
 let first!: BrowserWindow
 let second!: BrowserWindow
@@ -10,6 +10,9 @@ let closing = false
 let attempts = 0
 
 export function start(): void {
+  if (captureScreenRegion(0, 0, 0, 1) != null) unreachable()
+  setExitOnLastWindowClosed(true)
+  onQuitRequested("beforeExit")
   first = new BrowserWindow("Inspector", 300, 240, "changed")
   second = new BrowserWindow("Inspector", 310, 250, "changed")
   if (first.id <= 0 || second.id <= 0 || first.id == second.id) unreachable()
@@ -31,7 +34,7 @@ export function changed(id: i32, event: i32): void {
     }
   } else if (event == WindowEvent.Closed) {
     if (!closing || id != first.id || first.exists() || first.getFrame() || !second.exists()) unreachable()
-    quit()
+    requestQuit()
   }
 }
 
@@ -44,5 +47,11 @@ export function checkLayout(): void {
   }
   second.show()
   closing = true
-  first.close()
+  first.requestClose()
+}
+
+export function beforeExit(): void {
+  if (!closing || first.exists() || !second.exists()) unreachable()
+  onQuitRequested("")
+  quit()
 }

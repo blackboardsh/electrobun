@@ -69,6 +69,12 @@ The constructor takes a window ID, URL, optional event handler, partition name a
 
 Changes are queued on the desktop event loop. A successful command means it was accepted. A query made immediately afterward can still see the earlier state. A creation failure returns a zero handle or delivers an `error` event. Removing a view leaves its parent open. Closing a window releases its views. The native host supports up to 32 explicit views per process.
 
+## Replace page content
+
+Call `setHTML(markup)` after a bundled page sends `dom-ready`. This replaces the document element's contents at the current URL. It keeps the window bridge and does not add a history entry. Attach listeners to the new elements after replacement. Use trusted markup only. Inline event handlers can execute with the page's privileges. For untrusted text, send a message and assign the value to `textContent`.
+
+Spark OS renders a static subset of the markup. Reloading restores the original page.
+
 ## Content and platform limits
 
 Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPreload`. The preload applies on future navigations. The native bridge runs in the top-level bundled document. HTTPS views have no Spark messaging or script API. Create another view to switch between bundled content and HTTPS. Use `setNavigationRules` with a JSON array of Electrobun glob rules to further restrict navigation.

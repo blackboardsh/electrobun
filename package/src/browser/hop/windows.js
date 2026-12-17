@@ -42,7 +42,16 @@ export function windowImports(string, enqueue, record, readText, snapshot) {
           windows.set(id, { flags: 3, frame: [0, 0, a, b] })
         }
         const win = windows.get(id)
-        if (!win || op < 0 || op > 16) return 0
+        if (!win || op < 0 || op > 18) return 0
+        if (op === 17) op = 1
+        if (op === 18) {
+          const [width, height] = string(p).split(',').map(Number)
+          if (![width,height].every(n => Number.isInteger(n) && n >= 64 && n <= 8192)) return 0
+          win.frame = [a,b,width,height]
+          enqueue({kind: 'windowCommand', value: { op: 5, id, text: '', a, b }})
+          enqueue({kind: 'windowCommand', value: { op: 6, id, text: '', a: width, b: height }})
+          return 1
+        }
         if (op === 15) return win.flags
         if (op === 16) return record(a, win.frame)
         if (op === 1 && id) {
@@ -64,8 +73,8 @@ export function windowImports(string, enqueue, record, readText, snapshot) {
         return op === 0 ? id : 1
       },
       browserView(op, id, p, param) {
-        if (op < 0 || op > 22 || [13, 14, 19, 20, 22].includes(op)) return 0
-        const text = [0, 1, 2, 11, 21].includes(op) ? string(p) : ''
+        if (op < 0 || (op > 22 && op !== 25) || [13, 14, 19, 20, 22].includes(op)) return 0
+        const text = [0, 1, 2, 11, 21, 25].includes(op) ? string(p) : ''
         if ((op === 0 || op === 2) && !supported(text)) return 0
         if (op === 0) {
           if (!windows.has(id) || views.size >= 32) return 0
@@ -80,7 +89,7 @@ export function windowImports(string, enqueue, record, readText, snapshot) {
           })
         }
         const view = views.get(id)
-        if (!view) return 0
+        if (!view || (op === 25 && !view.local)) return 0
         if (op === 1 && !/^-?\d+,-?\d+,\d+,\d+$/.test(text)) return 0
         if (op === 1) {
           const [x, y, w, h] = text.split(',').map(Number)
