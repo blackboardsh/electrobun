@@ -5,6 +5,76 @@ description: Address a webview by handle, send messages to a bundled page and re
 
 Use a `BrowserView` when your app needs to control individual webviews. Each view belongs to a window. Two views can navigate independently, even if they have the same URL.
 
+## Build the entire window with HTML
+
+A native Spark app can use HTML, CSS and JavaScript for all of its UI.
+Create a `BrowserWindow` in `start()` and attach the system webview when
+that window is ready. With no call to `window()`, this app creates no
+primary GPU UI window.
+
+```ts
+import { BrowserWindow, BrowserView, WindowEvent } from "electrobun"
+
+let shell!: BrowserWindow
+let page!: BrowserView
+
+export function start(): void {
+  shell = new BrowserWindow("Inbox", 960, 680, "changed")
+}
+
+export function changed(id: i32, event: i32): void {
+  if (event == WindowEvent.Ready) {
+    page = new BrowserView(id, "views://mainview/index.html")
+  }
+}
+```
+
+Map `pages` to `views/mainview` with `build.copy` and put the page in
+`pages/index.html`. The view resizes with its window by default. Select
+`bundleThunder: false` in each target's build settings if your app uses
+no programmable Thunder scenes. The smaller runner still supports GPU UI.
+
+### Place a web menu over a live tab
+
+Create the bundled chrome view first. Give each tab its own `BrowserView`
+in the same window with `autoResize` set to `false`. Switch tabs with
+`setHidden` to preserve their pages and histories. The system webview
+engine controls how renderer processes are shared.
+
+In the chrome page, lay out an empty element for the active tab. Measure it
+together with any overlapping menus, then forward the result to Spark.
+
+```js
+const slot = document.querySelector("#tab-content")
+function syncTab() {
+  Spark.postMessage(Spark.measureWebview(slot, ".open-menu"))
+}
+new ResizeObserver(syncTab).observe(slot)
+window.addEventListener("scroll", syncTab, true)
+```
+
+Call `syncTab()` after showing or hiding a menu, switching tabs, or moving
+the slot. For a hidden or empty slot, hide the native view instead.
+Use the chrome view's event handler to choose the destination.
+
+```ts
+export function onChrome(id: i32): void {
+  if (id == chrome.id && BrowserView.eventName(id) == "message") {
+    activeTab.applyLayout(BrowserView.eventDetail(id))
+  }
+}
+```
+
+Here `chrome` and `activeTab` are handles owned by the main process.
+The native update moves the tab and cuts out up to 32 overlapping
+rectangles in one operation. Pointer input inside the cutouts goes to
+the UI underneath. With no matching overlays the cutouts clear.
+For GPU UI chrome use `setMask([new Rect(x, y, width, height)])` with
+logical coordinates relative to the tab, then `clearMask()` when the menu closes.
+
+Use a native build for this pattern. Spark OS prioritizes GPU UI apps and
+its limited page renderer doesn't run this bundled page bridge.
+
 ## Open a bundled page
 
 Copy the page into the app with `build.copy` in `electrobun.config.ts`.
