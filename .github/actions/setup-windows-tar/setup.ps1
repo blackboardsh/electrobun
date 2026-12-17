@@ -91,7 +91,15 @@ $download = Join-Path $downloadDirectory $packageFile
 $client = [Net.Http.HttpClient]::new()
 try {
     $client.Timeout = [TimeSpan]::FromSeconds(120)
-    $bytes = $client.GetByteArrayAsync($packageUrl).GetAwaiter().GetResult()
+    # A regional mirror can return 502 even when the upstream file exists.
+    # Retry transport errors only. A digest mismatch below is always fatal.
+    try {
+        $bytes = $client.GetByteArrayAsync($packageUrl).GetAwaiter().GetResult()
+    } catch {
+        Write-Warning "MSYS2 mirror unavailable. Retrying the pinned archive from repo.msys2.org."
+        $packageUrl = "https://repo.msys2.org/mingw/ucrt64/$packageFile"
+        $bytes = $client.GetByteArrayAsync($packageUrl).GetAwaiter().GetResult()
+    }
     [IO.File]::WriteAllBytes($download, $bytes)
     $downloadHash = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($downloadHash -ne $packageSha256) { throw "Pinned libarchive package SHA256 mismatch: $downloadHash" }
