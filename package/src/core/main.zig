@@ -3629,6 +3629,13 @@ export fn getWindowFrame(
     get_window_frame(window, x, y, width, height);
 }
 
+export fn getWindowContentSize(window_id: u32, width: *f64, height: *f64) void {
+    const GetWindowContentSizeFn = *const fn (WindowPtr, *f64, *f64) callconv(.c) void;
+    const window = requireWindowPtr(window_id) orelse return;
+    const size = lookupNativeSymbol(GetWindowContentSizeFn, "getWindowContentSize") orelse return;
+    size(window, width, height);
+}
+
 export fn getWindowContentOrigin(window_id: u32, x: *f64, y: *f64) void {
     const GetWindowContentOriginFn = *const fn (WindowPtr, *f64, *f64) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;

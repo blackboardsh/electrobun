@@ -129,7 +129,6 @@ const expectedDirectWrapperDarwinSymbols = [
 	"wgpuViewSetAlphaBlending",
 ].sort();
 const expectedDirectWrapperWindowsSymbols = [
-	"getWindowContentSize",
 	"setWindowTextHandler",
 ].sort();
 

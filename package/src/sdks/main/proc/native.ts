@@ -281,6 +281,10 @@ const core = (() => {
 				args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
 				returns: FFIType.void,
 			},
+			getWindowContentSize: {
+				args: [FFIType.u32, FFIType.ptr, FFIType.ptr],
+				returns: FFIType.void,
+			},
 			getWindowContentOrigin: {
 				args: [FFIType.u32, FFIType.ptr, FFIType.ptr],
 				returns: FFIType.void,
@@ -857,10 +861,6 @@ export const native = (() => {
 				: {}),
 			...(process.platform === "win32"
 				? {
-					getWindowContentSize: {
-						args: [FFIType.ptr, FFIType.ptr, FFIType.ptr],
-						returns: FFIType.void,
-					},
 					setWindowTextHandler: {
 						args: [FFIType.ptr],
 						returns: FFIType.void,
@@ -1321,11 +1321,6 @@ type DarwinNativeWrapperSymbols = {
 };
 
 type WindowsNativeWrapperSymbols = {
-	getWindowContentSize: (
-		window: Pointer,
-		width: Pointer,
-		height: Pointer,
-	) => void;
 	setWindowTextHandler: (handler: Pointer | null) => void;
 };
 
@@ -1951,26 +1946,9 @@ const _ffiImpl = {
 			const windowPtr = getWindowPtr(winId);
 			if (!windowPtr) return { width: 0, height: 0 };
 
-			const getContentSize =
-				getWindowsNativeWrapperSymbols().getWindowContentSize;
-			if (process.platform !== "win32" || typeof getContentSize !== "function") {
-				const xBuf = new Float64Array(1);
-				const yBuf = new Float64Array(1);
-				const widthBuf = new Float64Array(1);
-				const heightBuf = new Float64Array(1);
-				core_.symbols.getWindowFrame(
-					winId,
-					ptr(xBuf),
-					ptr(yBuf),
-					ptr(widthBuf),
-					ptr(heightBuf),
-				);
-				return { width: widthBuf[0]!, height: heightBuf[0]! };
-			}
-
 			const widthBuf = new Float64Array(1);
 			const heightBuf = new Float64Array(1);
-			getContentSize(windowPtr, ptr(widthBuf), ptr(heightBuf));
+			core_.symbols.getWindowContentSize(winId, ptr(widthBuf), ptr(heightBuf));
 			return { width: widthBuf[0]!, height: heightBuf[0]! };
 		},
 		createWebview: (params: {

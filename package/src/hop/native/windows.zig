@@ -182,6 +182,15 @@ fn state(id: u32) i32 {
 pub fn command(op: i32, handle: i32, text: []const u8, x: i32, y: i32, out: ?[]u8) i32 {
     if ((op == 0 or op == 6) and (x < 64 or y < 64 or x > 8192 or y > 8192)) return if (op == 0) -1 else 0;
     if (op == 15) return state(resolve(handle) orelse return 0);
+    if (op == 23) {
+        const dest = out orelse return 0;
+        const size = core.lib.lookup(*const fn (u32, *f64, *f64) callconv(.c) void, "getWindowContentSize") orelse return 0;
+        var values = [4]f64{ 0, 0, 0, 0 };
+        size(resolve(handle) orelse return 0, &values[2], &values[3]);
+        if (values[2] <= 0 or values[3] <= 0) return 0;
+        @memcpy(dest, std.mem.asBytes(&values));
+        return 1;
+    }
     if (op == 16) {
         const dest = out orelse return 0;
         const rect = core.getWindowFrame(resolve(handle) orelse return 0) catch return 0;

@@ -174,10 +174,36 @@ const Event = struct {
         }
     }
 };
+// WKWebView and WebKitGTK report a URL string. WebView2 wraps the same
+// value in a JSON object. Expose one format for history and address bars.
+const Navigation = struct { url: []const u8 };
+fn navigationURL(name: []const u8, data: []const u8) ?std.json.Parsed(Navigation) {
+    if (!std.mem.startsWith(u8, data, "{")) return null;
+    if (!std.mem.eql(u8, name, "did-commit-navigation") and !std.mem.eql(u8, name, "did-navigate")) return null;
+    return std.json.parseFromSlice(Navigation, a, data, .{ .ignore_unknown_fields = true }) catch null;
+}
+
+test "navigation callbacks unpack WebView2 URL envelopes only on navigation" {
+    const envelope =
+        \\{"url":"views://mainview/detail.html","extra":true}
+    ;
+    for ([_][]const u8{ "did-navigate", "did-commit-navigation" }) |name| {
+        const parsed = navigationURL(name, envelope) orelse return error.NoURL;
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("views://mainview/detail.html", parsed.value.url);
+        try std.testing.expect(navigationURL(name, "https://example.org/") == null);
+        try std.testing.expect(navigationURL(name, "{") == null);
+    }
+    try std.testing.expect(navigationURL("will-navigate", envelope) == null);
+}
+
 fn onEvent(native: u32, name: [*:0]const u8, data: [*:0]const u8) callconv(.c) void {
     const event_name = std.mem.span(name);
     if (event_name.len == 0 or std.mem.eql(u8, event_name, "rpc") or std.mem.eql(u8, event_name, "rpc-timeout") or std.mem.eql(u8, event_name, "message") or std.mem.eql(u8, event_name, "dom-ready")) return;
-    Event.post(native, event_name, std.mem.span(data)) catch {};
+    const detail = std.mem.span(data);
+    const nav = navigationURL(event_name, detail);
+    defer if (nav) |parsed| parsed.deinit();
+    Event.post(native, event_name, if (nav) |parsed| parsed.value.url else detail) catch {};
 }
 fn onBridge(native: u32, data: [*:0]const u8) callconv(.c) void {
     Event.post(native, "", std.mem.span(data)) catch {};

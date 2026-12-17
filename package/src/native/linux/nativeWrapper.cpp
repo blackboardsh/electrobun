@@ -12629,6 +12629,31 @@ ELECTROBUN_EXPORT void getWindowFrame(void* window, double* outX, double* outY, 
     });
 }
 
+ELECTROBUN_EXPORT void getWindowContentSize(void* window, double* outWidth, double* outHeight) {
+    if (!outWidth || !outHeight) return;
+    *outWidth = 0;
+    *outHeight = 0;
+    if (!window) return;
+
+    dispatch_sync_main_void([&]() {
+        if (GTK_IS_WIDGET(window)) {
+            auto* widget = static_cast<GtkWidget*>(window);
+            if (!GTK_IS_WINDOW(widget)) return;
+            gint w = 0, h = 0;
+            gtk_window_get_size(GTK_WINDOW(widget), &w, &h);
+            *outWidth = w;
+            *outHeight = h;
+            return;
+        }
+        auto* x11 = static_cast<X11Window*>(window);
+        XWindowAttributes attrs{};
+        if (x11->display && x11->window && XGetWindowAttributes(x11->display, x11->window, &attrs)) {
+            *outWidth = attrs.width;
+            *outHeight = attrs.height;
+        }
+    });
+}
+
 // Return the drawable client area's screen-space origin. Unlike
 // getWindowFrame(), this intentionally excludes window-manager decorations so
 // screen-space pointer coordinates can be translated into content coordinates.

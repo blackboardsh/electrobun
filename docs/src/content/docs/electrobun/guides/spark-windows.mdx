@@ -122,7 +122,11 @@ its initial `Ready` event.
 | Focus, Blur | The window gains or loses focus. |
 | Move, Resize | The window changes position or size. Read `getFrame()` for the latest outer bounds. |
 
-Use `getFrame()` to read a `Rect` or `null` if the window is unavailable.
+Use `getFrame()` for the outer window in screen coordinates. To lay out a
+`BrowserView` inside the window, use `getContentBounds()`. Its `Rect` starts
+at `(0, 0)` and gives the drawable width and height in logical pixels,
+excluding window decorations. Query it when the window is ready and again
+on `Resize`. Both methods return `null` if the window is unavailable.
 `exists()`, `isVisible()`, `isMinimized()`, `isMaximized()`, `isFullscreen()`
 and `isAlwaysOnTop()` report the latest state. Native window managers can
 complete transitions asynchronously.

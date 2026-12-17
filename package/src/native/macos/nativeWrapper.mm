@@ -9640,6 +9640,15 @@ extern "C" void setWindowFrame(NSWindow *window, double x, double y,
   });
 }
 
+extern "C" void getWindowContentSize(NSWindow *window, double *outWidth,
+                                     double *outHeight) {
+  runOnMainThreadSyncVoid(^{
+    NSSize size = window.contentView.bounds.size;
+    *outWidth = size.width;
+    *outHeight = size.height;
+  });
+}
+
 extern "C" void getWindowFrame(NSWindow *window, double *outX, double *outY,
                                double *outWidth, double *outHeight) {
   __block NSRect frame = NSZeroRect;

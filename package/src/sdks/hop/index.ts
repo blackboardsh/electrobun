@@ -596,6 +596,12 @@ export class BrowserWindow {
   isMaximized(): bool { return (this.send(15) & 8) != 0 }
   isFullscreen(): bool { return (this.send(15) & 16) != 0 }
   isAlwaysOnTop(): bool { return (this.send(15) & 32) != 0 }
+  // Origin (0, 0), dimensions in logical pixels without window decorations.
+  getContentBounds(): Rect | null {
+    const data = new Float64Array(4)
+    if (!this.send(23, "", i32(data.dataStart))) return null
+    return new Rect(data[0], data[1], data[2], data[3])
+  }
   getFrame(): Rect | null {
     const data = new Float64Array(4)
     if (!this.send(16, "", i32(data.dataStart))) return null

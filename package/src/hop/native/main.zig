@@ -459,7 +459,7 @@ fn handleDispatch(action: []const u8, handle: i32) void {
 fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32) i32 {
     const payload = string(c, text_ptr) catch return if (op == 0) -1 else 0;
     defer a.free(payload);
-    return windows.command(op, handle, payload, x, y, if (op == 16) destination(c, x, 32) else if (op == 22) destination(c, x, 16) else null);
+    return windows.command(op, handle, payload, x, y, if (op == 16 or op == 23) destination(c, x, 32) else if (op == 22) destination(c, x, 16) else null);
 }
 
 fn windowEvent(action: []const u8, handle: i32, event: i32) void {
