@@ -2,6 +2,7 @@
 // their payload before returning and re-enter the guest on the event thread.
 const std = @import("std");
 const loop = @import("loop.zig");
+const eb = @import("electrobun");
 const storage = @import("storage.zig");
 const a = std.heap.c_allocator;
 
@@ -14,6 +15,74 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
         var last_path: []const u8 = "";
         var last_url: []const u8 = "";
         var ready = false;
+
+        // Share one native wakeup. In particular, Win32's scheduler also
+        // handles frame, menu, network and window work on this same thread.
+        const Timer = struct { id: i32, action: []u8, due: i64, period: i32 };
+        var timers: [64]?Timer = @splat(null);
+        var next_id: i32 = 0;
+        var ticking = false;
+
+        fn now() i64 {
+            return std.Io.Clock.awake.now(eb.defaultIo()).toMilliseconds();
+        }
+
+        pub fn scheduleTimer(c: *Caller, ptr: i32, delay: i32, repeat: i32) i32 {
+            if (delay < 0) return 0;
+            for (&timers) |*slot| {
+                if (slot.* != null) continue;
+                const action = Host.read(c, ptr) catch return 0;
+                if (action.len == 0 or action.len > 256) {
+                    a.free(action);
+                    return 0;
+                }
+                next_id = if (next_id == std.math.maxInt(i32)) 1 else next_id + 1;
+                const interval = @max(delay, 10);
+                slot.* = .{ .id = next_id, .action = action, .due = now() + interval, .period = if (repeat != 0) interval else 0 };
+                if (!ticking) {
+                    ticking = true;
+                    loop.post(10, null, tick);
+                }
+                return next_id;
+            }
+            return 0;
+        }
+
+        pub fn cancelTimer(_: *Caller, id: i32) void {
+            for (&timers) |*slot| {
+                const item = slot.* orelse continue;
+                if (item.id != id) continue;
+                a.free(item.action);
+                slot.* = null;
+                return;
+            }
+        }
+
+        fn tick(_: ?*anyopaque) callconv(.c) void {
+            const time = now();
+            if (ready) {
+                for (&timers) |*slot| {
+                    const item = slot.* orelse continue;
+                    if (item.due > time) continue;
+                    // A callback may cancel itself or replace another timer.
+                    var name: [256]u8 = undefined;
+                    @memcpy(name[0..item.action.len], item.action);
+                    if (item.period == 0) {
+                        slot.* = null;
+                        a.free(item.action);
+                    } else slot.*.?.due = time + item.period;
+                    Host.dispatch(name[0..item.action.len], null);
+                }
+            }
+            ticking = false;
+            var delay: i64 = 50;
+            for (timers) |entry| {
+                const item = entry orelse continue;
+                ticking = true;
+                delay = @min(delay, item.due - time);
+            }
+            if (ticking) loop.post(@intCast(@max(10, delay)), null, tick);
+        }
 
         fn replace(target: *?[]u8, c: *Caller, ptr: i32) void {
             const name = Host.read(c, ptr) catch return Host.invalid();

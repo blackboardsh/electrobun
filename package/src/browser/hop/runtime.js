@@ -314,6 +314,10 @@ export function prepare(runtime, compiled, files, onFault) {
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
   worker.onmessage = ({ data }) => {
     if (dead) return
+    if (data.timerComplete && desktop) {
+      send('@timer', undefined, [data.timerComplete], true)
+      return
+    }
     if (data.httpComplete && desktop) {
       const { handler, id } = data.httpComplete
       // Keep the normal guest watchdog and field snapshot behavior. Allow

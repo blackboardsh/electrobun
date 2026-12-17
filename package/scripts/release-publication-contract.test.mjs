@@ -1104,7 +1104,7 @@ const namespaceRoutes = {
 	"windows-2022": "namespace-profile-win-x64",
 };
 const releaseWorkflowNames = new Set([
-	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml", "warren.yml",
+	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml", "spark-cross-bundle.yml", "warren.yml",
 ]);
 
 function workflowRunnerCases(source) {
@@ -1124,7 +1124,7 @@ function workflowRunnerCases(source) {
 }
 
 for (const filename of [
-	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml",
+	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml", "spark-cross-bundle.yml",
 	"source-desktop-smoke.yml", "template-acceptance.yml", "runtime-smoke.yml",
 	"macos-display-helper.yml", "native-installer-lifecycle.yml",
 	"launcher-stdio.yml", "windows-native-harness.yml",
@@ -1208,7 +1208,7 @@ test("every Namespace Windows release job verifies archive capabilities before i
 			auditedJobs++;
 		}
 	}
-	assert.equal(auditedJobs, 7, "audit all seven Namespace Windows jobs in the release graph");
+	assert.equal(auditedJobs, 8, "audit all eight Namespace Windows jobs in the release graph");
 });
 
 test("Namespace VM routing preserves Linux navigation stress and Windows updater settings", () => {

@@ -21,8 +21,9 @@ const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex'
 function node(...args) { execFileSync(process.execPath, args, { stdio: 'inherit', timeout: 120000 }) }
 function download(name) {
   const file = join(work, name)
-  execFileSync('gh', ['release', 'download', tag, '--repo', 'blackboardsh/electrobun',
-    '--pattern', name, '--output', file], { stdio: 'inherit', timeout: 120000 })
+  execFileSync('curl', ['--fail', '--silent', '--show-error', '--location', '--retry', '4',
+    '--output', file, 'https://github.com/blackboardsh/electrobun/releases/download/' + tag + '/' + name],
+    { stdio: 'inherit', timeout: 120000 })
   return file
 }
 function kitTarget(kit) {

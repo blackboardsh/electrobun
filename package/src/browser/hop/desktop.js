@@ -26,7 +26,26 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     values.forEach((v, i) => out.setFloat64(i * 8, v, true))
     return 1
   }
+  const timers = new Map()
+  let nextId = 0
+  function arm(id, delay) {
+    return setTimeout(() => self.postMessage({ timerComplete: id }), delay)
+  }
   const methods = {
+    scheduleTimer(p, delay, repeat) {
+      if (timers.size >= 64 || delay < 0) return 0
+      const handler = string(p)
+      if (!handler || encoder.encode(handler).length > 256) return 0
+      do { nextId = nextId === 2147483647 ? 1 : nextId + 1 } while (timers.has(nextId))
+      const ms = Math.max(delay, 10)
+      timers.set(nextId, { handler, repeat, ms, timeout: arm(nextId, ms) })
+      return nextId
+    },
+    cancelTimer(id) {
+      const timer = timers.get(id)
+      if (timer) clearTimeout(timer.timeout)
+      timers.delete(id)
+    },
     ...storageImports(memory, string, enqueue, snapshot),
     setApplicationMenu: (p) => send('setApplicationMenu', string(p)),
     showContextMenu: (p) => send('showContextMenu', string(p)),
@@ -117,6 +136,13 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     methods[action] = () => send(action)
   return {
     methods,
+    takeTimer(id) {
+      const timer = timers.get(id)
+      if (!timer) return
+      if (timer.repeat) timer.timeout = arm(id, timer.ms)
+      else timers.delete(id)
+      return timer.handler
+    },
     sync(state) {
       if (!state) return
       metrics = state.metrics

@@ -879,6 +879,8 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "openFileDialog", desktop.openFileDialog },
         .{ "hop", "dialogPath", desktop.dialogPath },
         .{ "hop", "onReady", desktop.onReady },
+        .{ "hop", "scheduleTimer", desktop.scheduleTimer },
+        .{ "hop", "cancelTimer", desktop.cancelTimer },
         .{ "hop", "onOpenURL", desktop.onOpenURL },
         .{ "hop", "onReopen", desktop.onReopen },
         .{ "hop", "openedURL", desktop.openedURL },

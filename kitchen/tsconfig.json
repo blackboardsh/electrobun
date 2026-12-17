@@ -20,5 +20,5 @@
     "noUncheckedIndexedAccess": true
   },
   "include": ["src/**/*"],
-  "exclude": ["node_modules", "dist", "build", "../package/dist", "src/tests"]
+  "exclude": ["node_modules", "dist", "build", "../package/dist", "src/tests", "src/spark"]
 }

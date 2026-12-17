@@ -78,3 +78,32 @@ console.log(
   'Spark SDK import names checked against native registrations and browser linker',
 )
 await import('./test-storage.mjs')
+
+// Delivery goes back through the worker queue. A timeout can be cancelled
+// after waking up but before that queue reaches its callback.
+const timerModule = await compile(`
+import { setTimeout, clearTimeout, setInterval, clearInterval, signal } from "electrobun"
+let interval = 0
+let once = 0
+export function start(): void {
+  once = setTimeout("stale", 1)
+  interval = setInterval("tick", 1)
+}
+export function cancel(): void { clearTimeout(once) }
+export function stale(): void { unreachable() }
+export function tick(): void {
+  clearInterval(interval)
+  signal("tick", 1)
+}`, { 'index.ts': read('../../sdks/hop/index.ts') })
+const timers = launch(await WebAssembly.compile(timerModule), { assets: new Map() })
+const fired = []
+globalThis.self = { postMessage({ timerComplete }) { fired.push(timerComplete) } }
+timers('start')
+await new Promise(resolve => setTimeout(resolve, 40))
+assert.deepEqual(fired, [1, 2])
+timers('cancel')
+assert.deepEqual(timers('@timer', [1]), [])
+assert.equal(timers('@timer', [2])[0].name, 'tick')
+await new Promise(resolve => setTimeout(resolve, 40))
+assert.deepEqual(fired, [1, 2])
+delete globalThis.self

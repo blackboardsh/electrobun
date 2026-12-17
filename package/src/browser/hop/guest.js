@@ -101,6 +101,11 @@ export function launch(module, snapshot) {
     },
   }).exports
   return (name, args, inputs, state) => {
+    if (desktop && name === '@timer') {
+      name = desktop.takeTimer(args[0])
+      if (!name) return []
+      args = undefined
+    }
     desktop?.sync(state)
     fields = inputs
     commands = []

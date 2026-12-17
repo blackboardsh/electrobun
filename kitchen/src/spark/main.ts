@@ -41,9 +41,23 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   draw(dt, aspect, dx, dy, paused || pressed != 0)
   if (testURL.length && ready && !testing) {
     testing = true
-    checkHost()
+    const cancelled = app.setTimeout("unexpected", 10)
+    if (!cancelled) unreachable()
+    app.clearTimeout(cancelled)
+    interval = app.setInterval("tick", 10)
+    if (!interval) unreachable()
   }
 }
+let interval = 0
+let ticks = 0
+export function unexpected(): void { unreachable() }
+export function tick(): void {
+  if (++ticks == 1) return
+  if (ticks != 2) unreachable()
+  app.clearInterval(interval)
+  if (!app.setTimeout("runChecks", 20)) unreachable()
+}
+export function runChecks(): void { checkHost() }
 export function checked(id: i32): void { checkResponse(id) }
 export function acknowledged(id: i32): void { acknowledge(id) }
 

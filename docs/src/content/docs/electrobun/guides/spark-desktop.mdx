@@ -117,3 +117,32 @@ currently deliver these events through the native wrapper.
 `clipboardFormats()` returns an array of available formats. Check for
 `"text"` before calling `clipboardReadText()`. Spark OS has a separate,
 text-only clipboard scoped to the desktop tab.
+
+## Timers
+
+Use an exported function name for work that should run after the UI is ready.
+A timer runs on the event loop, so keep the callback short.
+
+```ts
+import { setInterval, clearInterval, signal } from "electrobun"
+
+let count = 0
+let clock = 0
+export function beginCounting(): void {
+  if (!clock) clock = setInterval("tick", 1000)
+}
+export function tick(): void {
+  signal("seconds", ++count)
+  if (count >= 60) {
+    clearInterval(clock)
+    clock = 0
+    count = 0
+  }
+}
+```
+
+Use `setTimeout("handler", delay)` for a single callback and
+`clearTimeout(id)` to cancel it. Delays use milliseconds with a minimum
+of 10 ms. Scheduling returns zero for a negative delay, an empty handler
+or a full table of 64 timers. Timing is approximate. Background browser tabs
+can throttle callbacks. For animation, use the frame callback.

@@ -458,3 +458,17 @@ export function updaterNextEvent(afterSequence: u64 = 0): UpdateEvent | null {
   event.error = reply.field()
   return event
 }
+
+// Handlers are zero-argument exports and run on the desktop event loop.
+@external("hop", "scheduleTimer")
+declare function scheduleTimer(handler: string, delay: i32, repeat: bool): i32
+@external("hop", "cancelTimer")
+declare function cancelTimer(id: i32): void
+export function setTimeout(handler: string, delay: i32): i32 {
+  return scheduleTimer(handler, delay, false)
+}
+export function setInterval(handler: string, delay: i32): i32 {
+  return scheduleTimer(handler, delay, true)
+}
+export function clearInterval(id: i32): void { cancelTimer(id) }
+export function clearTimeout(id: i32): void { cancelTimer(id) }
