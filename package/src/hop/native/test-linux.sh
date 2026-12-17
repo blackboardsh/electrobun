@@ -7,6 +7,6 @@ export ZIG
 node test-rpc.mjs
 node test-sockets.mjs
 sh test-applications.sh
-for module in sessions storage updates insights views notifications; do
+for module in sessions storage updates insights views notifications trays; do
   "$ZIG" test --dep electrobun -Mroot="$module.zig" -Melectrobun=../../sdks/zig/electrobun.zig -lc
 done
