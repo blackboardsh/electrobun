@@ -183,20 +183,6 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
                 if (self.kind == .menu) return core.setApplicationMenuJson(json, menuAction);
                 try core.showContextMenuJson(json, menuAction);
             }
-            fn validMenu(value: std.json.Value, depth: u8) bool {
-                if (depth > 8 or value != .array) return false;
-                for (value.array.items) |item| {
-                    if (item != .object) return false;
-                    if (item.object.get("submenu")) |sub| if (!validMenu(sub, depth + 1)) return false;
-                    for ([_][]const u8{ "type", "role", "label", "action", "accelerator" }) |key| {
-                        if (item.object.get(key)) |v| if (v != .string) return false;
-                    }
-                    for ([_][]const u8{ "enabled", "hidden", "checked" }) |key| {
-                        if (item.object.get(key)) |v| if (v != .bool) return false;
-                    }
-                }
-                return true;
-            }
             fn message(self: *Request) !i32 {
                 var buttons: [8][]const u8 = undefined;
                 var len: usize = 0;
@@ -326,4 +312,19 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             return @intFromBool(core.isGlobalShortcutRegistered(keys) catch false);
         }
     };
+}
+
+pub fn validMenu(value: std.json.Value, depth: u8) bool {
+    if (depth > 8 or value != .array) return false;
+    for (value.array.items) |item| {
+        if (item != .object) return false;
+        if (item.object.get("submenu")) |sub| if (!validMenu(sub, depth + 1)) return false;
+        for ([_][]const u8{ "type", "role", "label", "action", "accelerator" }) |key| {
+            if (item.object.get(key)) |v| if (v != .string) return false;
+        }
+        for ([_][]const u8{ "enabled", "hidden", "checked" }) |key| {
+            if (item.object.get(key)) |v| if (v != .bool) return false;
+        }
+    }
+    return true;
 }

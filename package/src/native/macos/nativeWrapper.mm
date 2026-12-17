@@ -10227,8 +10227,13 @@ extern "C" void setTrayImage(NSStatusItem *statusItem, const char *image) {
   if (statusItem) {
     NSString *imgPath = [NSString stringWithUTF8String:image ?: ""];
     runOnMainThreadAsyncVoid(^{
-      statusItem.button.image =
-          [[NSImage alloc] initWithContentsOfFile:imgPath];
+      NSImage *replacement = [[NSImage alloc] initWithContentsOfFile:imgPath];
+      NSImage *previous = statusItem.button.image;
+      if (previous && replacement) {
+        replacement.size = previous.size;
+        [replacement setTemplate:previous.isTemplate];
+      }
+      if (replacement) statusItem.button.image = replacement;
     });
   }
 }
@@ -10270,6 +10275,7 @@ extern "C" void removeTray(NSStatusItem *statusItem) {
   if (statusItem) {
     runOnMainThreadAsyncVoid(^{
       [[NSStatusBar systemStatusBar] removeStatusItem:statusItem];
+      releaseObjCObject(statusItem);
     });
   }
 }

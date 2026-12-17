@@ -65,3 +65,10 @@ The multi-UI fixture opens two independent GPU UI windows with identical
 templates. It checks separate reactive range values, Unicode edits, close
 notifications and stale handles. A replacement window must start with fresh
 state while the surviving window keeps its edits.
+
+## Check independent trays
+
+Run `node scripts/test-spark-kitchen.mjs package/dist --tray-check` on a
+desktop with tray support. The fixture starts a tray-only app, sets menus
+on two independent trays alongside the original tray, changes a bundled
+image, hides and restores a tray, and checks stale handles after removal.

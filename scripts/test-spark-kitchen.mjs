@@ -55,8 +55,12 @@ try {
     assert.equal(hits, 2, 'Kitchen must exercise the HTTP client')
     if (cpu) assert.match(stderr + stdout, /Thunder CPU UI/)
   }
-  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'rpc-check', 'web-chrome-check']) {
+  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'rpc-check', 'tray-check', 'web-chrome-check']) {
     if (!process.argv.includes('--' + fixture)) continue
+    if (fixture === 'tray-check') {
+      const ext = process.platform === 'win32' ? 'ico' : 'png'
+      copyFileSync(join(resources, 'icon.' + ext), join(resources, 'app/assets/alternate.' + ext))
+    }
     if (fixture === 'rpc-check') copyFileSync(
       fileURLToPath(new URL('../kitchen/src/spark/pages/rpc.html', import.meta.url)),
       join(resources, 'app/views/mainview/rpc.html'),

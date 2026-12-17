@@ -255,6 +255,14 @@ fn insights(c: *Caller, op: i32, p: i32, v: i32, ptr: i32, capacity: i32) i32 {
     return @import("insights.zig").handle(&core, op, name, value, out) catch 0;
 }
 
+const trays = @import("trays.zig").Trays(Caller, struct {
+    pub const backend = &core;
+    pub const paths_ptr = &paths;
+    pub const read = string;
+    pub const output = destination;
+    pub const dispatch = handleDispatch;
+});
+
 const SystemHost = struct {
     pub const backend = &core;
     pub const tray = &tray_id;
@@ -437,12 +445,12 @@ fn browserView(c: *Caller, op: i32, id: i32, arg: i32, param: i32) i32 {
 fn browserViewEvent(c: *Caller, id: i32, field: i32, ptr: i32, cap: i32) i32 {
     return views.event(id, field, destination(c, ptr, cap) orelse return 0);
 }
-fn viewDispatch(action: []const u8, handle: i32) void {
+fn handleDispatch(action: []const u8, handle: i32) void {
     ui.capi.lock();
     defer ui.capi.unlock();
     guest.setFuel(50000000);
     guest.typedFunc(fn (i32) void, action).call(.{handle}) catch |err| {
-        std.log.err("Spark webview callback {s}: {s}", .{ action, @errorName(err) });
+        std.log.err("Spark desktop callback {s}: {s}", .{ action, @errorName(err) });
         return;
     };
     refresh() catch |err| fatal(err);
@@ -660,7 +668,7 @@ fn quit(_: *Caller) void {
 }
 fn quitApp(_: ?*anyopaque) callconv(.c) void {
     if (kitchen_test) {
-        if (failed or (!mounted and !windows.hasOpenChildren())) fatal(error.IncompleteKitchenTest);
+        if (failed or (!mounted and !windows.hasOpenChildren() and tray_id == 0 and !trays.hasTrays())) fatal(error.IncompleteKitchenTest);
         std.debug.print("Spark guest quit requested\n", .{});
     }
     core.stopEventLoop() catch |e| fatal(e);
@@ -902,13 +910,14 @@ fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
     surfaces.init(&core);
     windows.init(&core, windowEvent, windowCleanup);
-    views.init(&core, viewDispatch);
+    views.init(&core, handleDispatch);
     try invoke("start");
-    if (title.len == 0 and (show.len != 0 or windows.hasChildren())) {
-        if (show.len != 0 and last_window_override == null) try core.setExitOnLastWindowClosed(false);
+    const tray_app = show.len != 0 or trays.hasTrays();
+    if (title.len == 0 and (tray_app or windows.hasChildren())) {
+        if (tray_app and last_window_override == null) try core.setExitOnLastWindowClosed(false);
         try installTray();
         desktop.didMount();
-        std.debug.print("Hop {s} ready\n", .{if (show.len != 0) "tray" else "windows"});
+        std.debug.print("Hop {s} ready\n", .{if (tray_app) "tray" else "windows"});
         if (smoke) onTray(0, "@quit");
         return;
     }
@@ -1135,6 +1144,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "shellPath", system_api.shellPath },
         .{ "hop", "trayCommand", system_api.trayCommand },
         .{ "hop", "trayBounds", system_api.trayBounds },
+        .{ "hop", "createTray", trays.create },
+        .{ "hop", "trayAction", trays.action },
+        .{ "hop", "trayFrame", trays.frame },
+        .{ "hop", "trayEventAction", trays.eventAction },
         .{ "hop", "showNotification", system_api.showNotification },
         .{ "hop", "notificationCapabilities", notifications.capabilities },
         .{ "hop", "showNotificationWithOptions", notifications.show },

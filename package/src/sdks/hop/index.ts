@@ -1039,3 +1039,38 @@ export class SparkRPC {
     for (let i = 0; i < keys.length; i++) this.finish(keys[i], "", "closed")
   }
 }
+
+// Independent trays coexist with the original tray() convenience API.
+@external("hop", "createTray")
+declare function createTray(title: string, handler: string, image: string, template: bool, size: i32): i32
+@external("hop", "trayAction")
+declare function trayAction(id: i32, op: i32, value: string): bool
+@external("hop", "trayFrame")
+declare function trayFrame(id: i32, dest: usize): bool
+@external("hop", "trayEventAction")
+declare function trayEventAction(id: i32, dest: usize, capacity: i32): i32
+
+export class Tray {
+  readonly id: i32
+  constructor(title: string, handler: string = "", image: string = "", template: bool = false, size: i32 = 22) {
+    this.id = createTray(title, handler, image, template, size)
+  }
+  exists(): bool { return trayAction(this.id, 0, "") }
+  show(): bool { return trayAction(this.id, 1, "") }
+  hide(): bool { return trayAction(this.id, 2, "") }
+  setTitle(title: string): bool { return trayAction(this.id, 3, title) }
+  remove(): bool { return trayAction(this.id, 4, "") }
+  setImage(image: string): bool { return trayAction(this.id, 5, image) }
+  setMenu(json: string): bool { return trayAction(this.id, 6, json) }
+  getBounds(): Rect | null {
+    const data = new Float64Array(4)
+    return trayFrame(this.id, data.dataStart) ? rectAt(data, 0) : null
+  }
+  static action(id: i32): string {
+    const length = trayEventAction(id, 0, 0)
+    if (length <= 0) return ""
+    const bytes = new Uint8Array(length)
+    if (trayEventAction(id, bytes.dataStart, length) != length) return ""
+    return String.UTF8.decodeUnsafe(bytes.dataStart, length)
+  }
+}

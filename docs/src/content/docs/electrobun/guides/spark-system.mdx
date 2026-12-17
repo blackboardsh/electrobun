@@ -91,6 +91,57 @@ Use `removeTray()` to discard the tray for the rest of the run. Keep another way
 sets a title, body, subtitle and silent preference. Only the title is
 required. Delivery and presentation depend on system settings.
 
+### Multiple trays
+
+Use a `Tray` instance when each item needs its own menu, title, image or
+click handler. Instances work alongside the original `tray()` API. The
+functions `hideTray()`, `setTrayTitle()` and `removeTray()` still affect
+only the tray created with `tray()`.
+
+```ts
+import { Tray, quit } from "electrobun"
+
+let sync!: Tray
+let jobs!: Tray
+
+export function start(): void {
+  sync = new Tray("Sync", "clicked")
+  jobs = new Tray("Jobs", "clicked")
+  if (!sync.exists() || !jobs.exists()) {
+    quit()
+    return
+  }
+  sync.setMenu('[{"label":"Pause sync","action":"pause"},{"label":"Quit","action":"quit"}]')
+  jobs.setMenu('[{"label":"Hide jobs","action":"hide"}]')
+}
+
+export function clicked(id: i32): void {
+  const action = Tray.action(id)
+  if (id == sync.id && action == "quit") quit()
+  if (id == sync.id && action == "pause") sync.setTitle("Paused")
+  if (id == jobs.id && action == "hide") jobs.hide()
+}
+```
+
+The handler receives the tray ID. Read `Tray.action(id)` inside the handler
+to get the selected menu action. A direct click without an action returns
+an empty string. Some Linux desktops only expose menu selections.
+
+- `new Tray(title, handler, image, template, size)` accepts a title and
+  optional handler name, image path, macOS template flag and icon size.
+  The default size is 22. Valid sizes range from 8 to 128. The host
+  supports up to 16 independent trays. A failed creation has ID zero.
+- Use a bundled asset path like `"tray/sync.png"` for the image. Use ICO
+  files on Windows and PNG on macOS and Linux. `setImage("")` restores
+  the app icon. Title and bounds support varies by desktop.
+- `hide()` keeps the tray's settings for `show()`. `getBounds()` returns
+  `null` while hidden or when position information is unavailable.
+  `remove()` releases the tray permanently. Subsequent commands return
+  `false`, even when another tray takes its place.
+- Creating trays without declaring a window in `start()` launches a
+  tray-only app. Give users a way to call `quit()` before removing or
+  hiding the last visible tray.
+
 ## Handle notification clicks
 
 On macOS, Windows and Linux, register a named export to respond to clicks while your app is
