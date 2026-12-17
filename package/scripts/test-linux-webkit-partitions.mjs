@@ -20,6 +20,13 @@ try {
   const flags = run("pkg-config", ["--cflags", "--libs", "webkit2gtk-4.1"], {
     encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
   }).stdout.trim().split(/\s+/);
+  // The Linux notification wrapper uses the same JavaScriptCore and GIO
+  // headers. Its fixture starts a private bus before loading the controller.
+  const notifications = join(directory, "notifications");
+  run(process.env.CXX ?? "c++", ["-std=c++17", "-Wall", "-Wextra", "-Werror",
+    fileURLToPath(new URL("../src/native/linux/tests/notifications_test.cpp", import.meta.url)),
+    "-o", notifications, ...flags], { stdio: "inherit" });
+  run(notifications, [], { stdio: "inherit", timeout: 15_000 });
   const binary = join(directory, "partitions");
   run(process.env.CXX ?? "c++", ["-std=c++17", "-Wall", "-Wextra", "-Werror",
     fileURLToPath(new URL("../src/native/linux/tests/webkit_partition_context_test.cpp", import.meta.url)),

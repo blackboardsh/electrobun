@@ -4,6 +4,7 @@
 #include <webkit2/webkit2.h>
 #include <libsoup/soup.h>
 #include <jsc/jsc.h>
+#include "notifications.h"
 #ifndef NO_APPINDICATOR
 #include <libayatana-appindicator/app-indicator.h>
 #endif
@@ -11064,6 +11065,27 @@ ELECTROBUN_EXPORT bool openPath(const char* pathString) {
     return result;
 }
 
+static electrobun::notifications::Controller notificationController;
+
+ELECTROBUN_EXPORT void setNotificationHandler(electrobun::notifications::Handler handler) {
+    notificationController.listen(g_eventLoopStopping.load() ? nullptr : handler);
+}
+
+ELECTROBUN_EXPORT bool showNotificationWithOptions(const char *json) {
+    if (g_eventLoopStopping.load() || !json) return false;
+    return dispatch_sync_main([&]() {
+        if (g_eventLoopStopping.load()) return false;
+        GList *windows = gtk_window_list_toplevels();
+        bool focused = false;
+        for (GList *it = windows; it; it = it->next) {
+            if (gtk_window_is_active(GTK_WINDOW(it->data))) { focused = true; break; }
+        }
+        g_list_free(windows);
+        return notificationController.submit(json,
+            g_electrobunName.empty() ? "Electrobun" : g_electrobunName.c_str(), focused);
+    });
+}
+
 // Show a native desktop notification using notify-send
 void showNotification(const char* title, const char* body, const char* subtitle, bool silent) {
     if (!title) {
@@ -11661,9 +11683,11 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         return;
     }
     g_shuttingDown.store(true);
+    notificationController.listen(nullptr);
     printf("[stopEventLoop] Initiating clean event loop exit\n");
 
     runOnMainThreadAsyncVoid([]() {
+        notificationController.stop();
         wayland_screen_capture::shutdown();
         if (g_cefInitialized.load()) {
             beginCEFShutdownOnMainThread();
