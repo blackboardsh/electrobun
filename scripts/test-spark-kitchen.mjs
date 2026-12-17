@@ -55,23 +55,49 @@ try {
     assert.equal(hits, 2, 'Kitchen must exercise the HTTP client')
     if (cpu) assert.match(stderr + stdout, /Thunder CPU UI/)
   }
-  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'rpc-check']) {
+  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'rpc-check', 'web-chrome-check']) {
     if (!process.argv.includes('--' + fixture)) continue
     if (fixture === 'rpc-check') copyFileSync(
       fileURLToPath(new URL('../kitchen/src/spark/pages/rpc.html', import.meta.url)),
       join(resources, 'app/views/mainview/rpc.html'),
     )
+    const webOnly = fixture === 'web-chrome-check'
+    if (webOnly) {
+      copyFileSync(join(kit, 'hop-ui' + suffix), join(bin, 'hop-ui' + suffix))
+      copyFileSync(fileURLToPath(new URL('../kitchen/src/spark/pages/chrome.html', import.meta.url)),
+        join(resources, 'app/views/mainview/chrome.html'))
+      for (const tab of ['a', 'b']) writeFileSync(join(resources, 'app/views/mainview/tab-' + tab + '.html'),
+        '<!doctype html><body style="background:' + (tab === 'a' ? 'orange' : 'cyan') + '">Tab ' + tab)
+    }
     const source = fileURLToPath(new URL('../kitchen/src/spark/' + fixture + '.ts', import.meta.url))
     execFileSync(process.execPath, [join(kit, 'hop-compiler.mjs'), source,
       join(resources, 'main.wasm')], { stdio: 'inherit', timeout: 120000 })
-    writeFileSync(join(resources, 'view.html'), '<main>Testing Spark</main>')
-    writeFileSync(join(resources, 'style.css'), '')
-    const { stderr } = await promisify(execFile)(runner, ['--kitchen-test'], {
-      cwd: bin, env: { ...process.env, GDK_BACKEND: 'x11', LD_LIBRARY_PATH:
-        [bin, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') },
+    if (webOnly) {
+      for (const file of ['view.html', 'style.css']) rmSync(join(resources, file), { force: true })
+    } else {
+      writeFileSync(join(resources, 'view.html'), '<main>Testing Spark</main>')
+      writeFileSync(join(resources, 'style.css'), '')
+    }
+    const env = { ...process.env, GDK_BACKEND: 'x11', LD_LIBRARY_PATH:
+      [bin, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') }
+    const testHit = webOnly && process.platform === 'darwin'
+    if (testHit) {
+      const dylib = join(temp, 'hit.dylib')
+      execFileSync('xcrun', ['clang++', '-std=c++20', '-dynamiclib', '-fobjc-arc',
+        '-framework', 'Cocoa', '-framework', 'WebKit',
+        fileURLToPath(new URL('../package/src/native/macos/spark_mask_hit_test.mm', import.meta.url)), '-o', dylib])
+      env.DYLD_INSERT_LIBRARIES = dylib
+    }
+    const executable = webOnly ? join(bin, 'hop-ui' + suffix) : runner
+    const { stderr } = await promisify(execFile)(executable, ['--kitchen-test'], {
+      cwd: bin, env,
       timeout: 45000, killSignal: 'SIGKILL',
     })
     assert.match(stderr, /^Spark guest quit requested\r?$/m)
+    if (webOnly) assert.doesNotMatch(stderr, /Thunder CPU UI|Hop ready/)
+    if (testHit) for (const state of ['open A', 'closed A', 'open B', 'closed B']) {
+      assert.ok(stderr.includes('Spark hit test passed: Web chrome: ' + state + '\n'), stderr)
+    }
     console.log(fixture, 'passed')
   }
   console.log('Spark Kitchen passed')

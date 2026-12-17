@@ -3,7 +3,7 @@ import { strict as assert } from 'node:assert'
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { readdirSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve, basename } from 'node:path'
@@ -75,6 +75,9 @@ async function run() {
   execFileSync('tar', ['-xzf', tar, '-C', work])
   const root = join(work, app.name + (os === 'macos' ? '.app/Contents' : ''))
   const bin = join(root, os === 'macos' ? 'MacOS' : 'bin')
+  const dawn = readdirSync(root, { recursive: true }).filter(file =>
+    /^(?:lib)?(?:webgpu_)?dawn(?:[._-]|$)/i.test(basename(file)))
+  assert.deepEqual(dawn, [], 'Spark bundles must run without Dawn')
   assert.equal(sha(join(root, 'Resources/main.wasm')), receipt.wasm)
   const hits = []
   const server = createServer((req, res) => {

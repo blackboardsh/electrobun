@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin:0; font:16px system-ui; background:#f8fafc }
+  nav { height:48px; display:flex; align-items:center; gap:8px; padding:0 12px }
+  button { font:inherit; border:0; border-radius:6px; padding:6px 14px; cursor:pointer }
+  [aria-selected=true] { background:#1854bc; color:white }
+  #menu { position:absolute; left:24px; top:40px; width:180px; height:120px;
+          background:#172554; color:white; border-radius:0 }
+</style>
+<nav><button id="toggle">Menu</button><button id="a" aria-selected="true">Tab A</button>
+<button id="b" aria-selected="false">Tab B</button></nav>
+<button id="menu" hidden>Close menu</button>
+<script>
+  const menu = document.querySelector('#menu')
+  const a = document.querySelector('#a'), b = document.querySelector('#b')
+  function display(open) {
+    menu.hidden = !open
+    if (!open) return Spark.postMessage('close')
+    // Translate the DOM menu into the overlapping part of the tab in logical pixels.
+    const r = menu.getBoundingClientRect()
+    const top = document.querySelector('nav').getBoundingClientRect().bottom
+    const y = Math.max(top, r.top)
+    Spark.postMessage(['mask', r.left, y - top, r.width, r.bottom - y].join(','))
+  }
+  document.querySelector('#toggle').onclick = () => display(menu.hidden)
+  menu.onclick = () => display(false)
+  for (const button of [a, b]) button.onclick = () => {
+    for (const tab of [a, b]) tab.setAttribute('aria-selected', String(tab === button))
+    Spark.postMessage(button.id)
+  }
+  addEventListener('message', ({ data }) => document.getElementById(data).click())
+</script>
