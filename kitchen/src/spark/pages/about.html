@@ -3,11 +3,21 @@
 <meta charset="utf-8">
 <title>About Spark Kitchen</title>
 <style>
-  body { background: #172738; color: #edf7ff; margin: 10%; font: 18px/1.5 system-ui; }
+  body { background: #172738; color: #edf7ff; margin: 7%; font: 18px/1.5 system-ui; }
   small { color: #75efd0; font-weight: bold; }
+  output { display: block; color: #75efd0; overflow-wrap: anywhere; }
 </style>
 <small>ELECTROBUN</small>
 <h1>Spark Kitchen</h1>
 <p>This child window loads a local HTML file bundled with the app.
 The main window uses Electrobun GPU UI and a Thumper scene.</p>
+<output id="reply"></output>
+<script>
+  window.addEventListener('message', event => {
+    if (typeof event.data !== 'string') return
+    const result = 'Received ' + event.data
+    document.getElementById('reply').textContent = result
+    window.Spark.postMessage(result)
+  })
+</script>
 </html>

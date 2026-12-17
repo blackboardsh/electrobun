@@ -1,0 +1,54 @@
+---
+title: Spark webview sessions
+description: Use profiles for separate logins and manage cookies and storage from a native Spark main process.
+---
+
+A session selects a webview profile. Use the same partition name in the
+`BrowserView` constructor and `Session.fromPartition()`. A name beginning
+with `persist:` requests a persistent profile. `Session.defaultSession()`
+uses `persist:default`. Use a distinct profile when two windows need separate
+sign-ins.
+
+```ts
+import { Session, text } from "electrobun"
+
+const account = Session.fromPartition("persist:work")
+
+export function signOut(): void {
+  if (!Session.available()) {
+    text("status", "Open the native app to sign out")
+    return
+  }
+  const id = account.clearCookies("signedOut")
+  if (!id) text("status", "Could not queue sign-out")
+}
+
+export function signedOut(id: i32): void {
+  text("status", Session.succeeded(id) ? "Cookies cleared" : "Could not clear cookies")
+}
+```
+
+Clearing local cookies does not invalidate a server-side session. Use your
+service's logout endpoint when required.
+
+## Operations
+
+Each request returns a positive ID or zero if it could not be queued.
+The exported callback receives that ID. Read `Session.succeeded(id)` and
+any response inside the callback. Requests run in order, with up to 32 queued.
+
+| Call | Behavior |
+| --- | --- |
+| `getCookies(filterJson, handler)` | Use a filter such as `'{"url":"https://example.com/"}'`. Read the JSON array with `Session.cookiesJson(id)`. |
+| `setCookie(cookieJson, handler)` | Supply a JSON object with name, value, domain or URL, and any needed path or security attributes. |
+| `removeCookie(url, name, handler)` | Remove a cookie by URL and name. |
+| `clearCookies(handler)` | Clear cookies for this partition. |
+| `clearStorageData(typesJson, handler)` | Pass an explicit list such as `'["cookies","localStorage"]'`. Storage types depend on the system webview. |
+
+Cookie responses are limited to 1 MiB. Treat them as credentials and keep
+them out of logs and page messages. These operations affect the app's native
+webview profile. They do not configure the separate Spark HTTP client.
+
+Spark OS does not expose Dash's browser profile. `Session.available()`
+returns false there and requests return zero. Remix OS rejects the session
+imports.

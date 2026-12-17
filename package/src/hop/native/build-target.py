@@ -64,8 +64,8 @@ def main():
         if subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=dest / "zwasm", stderr=subprocess.DEVNULL).returncode:
             run("git", "apply", patch, cwd=dest / "zwasm")
-    for name in ["build.zig", "build.zig.zon", "loop.zig", "main.zig", "storage.zig", "network.zig", "desktop.zig", "updates.zig", "insights.zig", "presenter.zig", "surfaces.zig"]:
-        shutil.copyfile(HERE / name, dest / name)
+    for source in [*HERE.glob("*.zig"), HERE / "build.zig.zon"]:
+        shutil.copyfile(source, dest / source.name)
     shutil.copyfile(SRC / "sdks/zig/thunder.zig", dest / "thunder.zig")
 
     if args.os == "macos":

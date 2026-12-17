@@ -1,3 +1,5 @@
+import { windowImports } from './windows.js'
+import { systemImports } from './system.js'
 import { storageImports } from './storage.js'
 // Worker-side snapshot. No host objects, browser globals or network access
 // cross the app boundary. The shell owns the virtual clipboard and registry.
@@ -26,12 +28,15 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     values.forEach((v, i) => out.setFloat64(i * 8, v, true))
     return 1
   }
+  const system = systemImports(string, send, snapshot, readText, record, () => metrics)
   const timers = new Map()
   let nextId = 0
   function arm(id, delay) {
     return setTimeout(() => self.postMessage({ timerComplete: id }), delay)
   }
+  const handles = windowImports(string, enqueue, record, readText, snapshot)
   const methods = {
+    ...handles.methods,
     scheduleTimer(p, delay, repeat) {
       if (timers.size >= 64 || delay < 0) return 0
       const handler = string(p)
@@ -46,6 +51,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
       if (timer) clearTimeout(timer.timeout)
       timers.delete(id)
     },
+    ...system.methods,
     ...storageImports(memory, string, enqueue, snapshot),
     setApplicationMenu: (p) => send('setApplicationMenu', string(p)),
     showContextMenu: (p) => send('showContextMenu', string(p)),
@@ -58,6 +64,9 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     openFileDialog: (handler, types) =>
       send('openFileDialog', string(handler), string(types)),
     dialogPath: (ptr, cap) => readText(dialogPath, ptr, cap),
+    // The lightweight viewer has no webview profile. Never borrow Dash cookies.
+    sessionRequest: () => 0,
+    sessionResult: () => -1,
     updater: () => 0,
     insights: () => 0,
     onReady: (handler) => send('onReady', string(handler)),
@@ -145,7 +154,9 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     },
     sync(state) {
       if (!state) return
+      system.sync(state)
       metrics = state.metrics
+      handles.sync(state.handles)
       if (state.dialogPath !== undefined) dialogPath = state.dialogPath
       if (state.openedURL !== undefined) openedURL = state.openedURL
       if (state.clipboard !== undefined) clipboard = state.clipboard

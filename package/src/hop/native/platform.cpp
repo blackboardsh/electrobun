@@ -309,3 +309,5 @@ extern "C" bool hopThunderTest() {
     fprintf(stderr, "Thunder presented %u UI frames, %u scene frames\n", uiFrames, frames);
     return hopThunderReady() && dx > 0 && !pressed;
 }
+
+#include "applications.h"

@@ -1,0 +1,76 @@
+---
+title: BrowserView in Spark
+description: Address a webview by handle, send messages to a bundled page and respond to native events.
+---
+
+Use a `BrowserView` when your app needs to control individual webviews. Each view belongs to a window. Two views can navigate independently, even if they have the same URL.
+
+## Open a bundled page
+
+Copy the page into the app with `build.copy` in `electrobun.config.ts`.
+
+```ts
+copy: { "pages": "views/mainview" }
+```
+
+Create the view when its parent window is ready. Keep the handle if you want to send messages or resize the view later.
+
+```ts
+import { window, BrowserWindow, WindowEvent, BrowserView } from "electrobun"
+
+let details: BrowserWindow | null = null
+let page: BrowserView | null = null
+
+export function start(): void {
+  window("Workspace")
+  details = new BrowserWindow("Details", 520, 360, "onWindow")
+}
+
+export function onWindow(id: i32, event: i32): void {
+  if (event == WindowEvent.Ready) {
+    page = new BrowserView(id, "views://mainview/details.html", "onPage")
+  }
+  if (event == WindowEvent.Closed) page = null
+}
+
+export function onPage(id: i32): void {
+  if (!page || page!.id != id) return
+  const name = BrowserView.eventName(id)
+  if (name == "dom-ready") page!.sendMessage("Hello from Spark")
+  if (name == "message") details!.setTitle(BrowserView.eventDetail(id))
+}
+```
+
+In `pages/details.html`, handle the string and send a reply to the main process.
+
+```html
+<p id="message"></p>
+<script>
+  window.addEventListener("message", event => {
+    document.getElementById("message").textContent = event.data
+    window.Spark.postMessage("Message received")
+  })
+</script>
+```
+
+The main process receives the view ID as an `i32`. Read `eventName` and `eventDetail` during the callback. The bridge accepts strings. Validate the contents before acting on them. Keep third-party scripts out of trusted pages.
+
+## Control a view
+
+The constructor takes a window ID, URL, optional event handler, partition name and automatic resizing flag. The default partition is `persist:default`. Pass `false` as the fifth argument to position a view manually with `setFrame(x, y, width, height)`. For the primary window, use window ID zero after `onReady`.
+
+| Task | Methods |
+| --- | --- |
+| Navigate | `loadURL`, `canGoBack`, `goBack`, `canGoForward`, `goForward`, `reload` |
+| Layout | `setFrame`, `setHidden`, `setTransparent`, `setPassthrough` |
+| Reading | `setPageZoom`, `getPageZoom`, `findInPage`, `stopFind`, `setSpellCheck` |
+| Inspect | `openDevTools`, `toggleDevTools`, `closeDevTools` |
+| Lifetime | `onEvent`, `exists`, `remove` |
+
+Changes are queued on the desktop event loop. A successful command means it was accepted. A query made immediately afterward can still see the earlier state. A creation failure returns a zero handle or delivers an `error` event. Removing a view leaves its parent open. Closing a window releases its views. The native host supports up to 32 explicit views per process.
+
+## Content and platform limits
+
+Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPreload`. The preload applies on future navigations. The native bridge runs in the top-level bundled document. HTTPS views have no Spark messaging or script API. Create another view to switch between bundled content and HTTPS. Use `setNavigationRules` with a JSON array of Electrobun glob rules to further restrict navigation.
+
+Spell checking and developer tools depend on the platform's system webview. Spark OS can preview bundled pages and a subset of remote sites. Test scripts, messaging, custom partitions and platform-specific features in native builds.

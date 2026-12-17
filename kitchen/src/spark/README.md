@@ -10,6 +10,14 @@ Use Hutch with a matching Electrobun devkit that includes the current Spark SDK.
 - **Desktop** — Center and maximize the window, open the local child page, try both dialog responses and pause the animation from the tray. Drag the stack to rotate it. The pause control and tray checkmark should agree.
 - **Inspector** — Move or resize the window and refresh the measurements. The preview reports the virtual desktop. Updater information requires a configured native build.
 
+## Exercise a second window
+
+In **Desktop**, choose **Open child**. A separate window should show the bundled About page. Move it away from the primary window and try **Open child** again. The same window should regain focus. Resize it and choose **Zoom child** twice. The page should enlarge and return to its original size while the main scene keeps animating.
+
+In a native build, put a short note in **Workspace**, return to **Desktop**, then choose **Send note to child**. The child displays the text and replies to the main window. The status line should show the reply, including non-ASCII characters. Spark OS renders a static preview of the bundled page and doesn't run the page's script.
+
+Close the child from its title bar. Reopen it and use **Close child** from the main window. Each time the primary window and its scene should remain active.
+
 ## Test a staged devkit
 
 From the repository root, run the following in a graphical desktop session with Node 22 or newer.
@@ -20,6 +28,25 @@ node scripts/test-spark-kitchen.mjs package/dist
 
 The directory must contain the target runner, native libraries and `hop-compiler.mjs`. The test builds a throwaway copy with a loopback HTTP endpoint. The checked-in app has no test endpoint and stays interactive. Release checks exercise normal graphics selection and forced CPU rendering.
 
-The guest waits for the ready callback and a scene frame. It checks display and window bounds, bundled resources, private text and binary files, path rejection, updater availability, an HTTP round trip and UTF-8 field access. Only a successful run sends the second request to `/ping/passed`. The guest validates that response before asking the host to quit. A missing frame, failed assertion or broken callback prevents completion.
+The guest waits for the ready callback and a scene frame. It checks display and window bounds, bundled resources, private text and binary files, path rejection, updater availability, timers, an HTTP round trip and UTF-8 field access. It creates a separate window, verifies its frame, waits for the local page to load, removes the view and confirms the window still exists. It then closes the child and checks that the primary window survived. Only a successful run sends the second request to `/ping/passed`. The guest validates that response before asking the host to quit. A missing frame, failed assertion or broken callback prevents completion.
+
+To check native page messaging as well, run the following on a machine with a system webview.
+
+```sh
+node scripts/test-spark-kitchen.mjs package/dist --test-views
+```
+
+The guest sends `Kitchen · 東京` to the local page. It waits for the exact reply before removing the view. No remote page or external service is needed.
 
 The automated suite leaves native dialogs, menu interaction, notifications, clipboard writes and color sampling to the interactive checks above.
+
+To exercise native messaging, profile isolation and windows without a primary
+GPU UI window in the same run, use the extended checks.
+
+```sh
+node scripts/test-spark-kitchen.mjs package/dist --test-views --session-check --window-check
+```
+
+The session fixture uses dedicated Kitchen profiles and a reserved example
+domain. It verifies cookie creation, per-profile isolation, removal and
+rejection of invalid operations without contacting a website.

@@ -33,6 +33,26 @@
                 "link": "/electrobun/guides/spark-desktop/"
               },
               {
+                "label": "Windows",
+                "link": "/electrobun/guides/spark-windows/"
+              },
+              {
+                "label": "Browser views",
+                "link": "/electrobun/guides/spark-views/"
+              },
+              {
+                "label": "Webview sessions",
+                "link": "/electrobun/guides/spark-sessions/"
+              },
+              {
+                "label": "System integration",
+                "link": "/electrobun/guides/spark-system/"
+              },
+              {
+                "label": "WebSockets",
+                "link": "/electrobun/guides/spark-sockets/"
+              },
+              {
                 "label": "Files and storage",
                 "link": "/electrobun/guides/spark-storage/"
               },

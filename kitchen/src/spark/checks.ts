@@ -48,6 +48,9 @@ export function checkResponse(id: i32): void {
   require(app.value("draft") == "Crème brûlée")
   app.setValue("draft", "")
   require(app.value("draft") == "")
+}
+
+export function completeChecks(): void {
   request = app.httpRequest("GET", testURL + "/passed", "acknowledged")
   require(request > 0)
 }

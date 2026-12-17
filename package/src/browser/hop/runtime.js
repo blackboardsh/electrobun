@@ -70,10 +70,10 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   const desktop = runtime.desktop?.(files)
   const readsMetrics = desktop && WebAssembly.Module.imports(compiled).some(
-    i => i.module === 'hop' && ['displays', 'cursorPoint', 'windowFrame', 'windowState'].includes(i.name),
+    i => i.module === 'hop' && ['displays', 'cursorPoint', 'trayBounds', 'windowFrame', 'windowState', 'windowCommand', 'browserView'].includes(i.name),
   )
   const run = {
-    desktop,
+    desktop, webview: runtime.webview,
     invoke(handler, ...args) {
       if (!WebAssembly.Module.exports(compiled).some(e => e.kind === 'function' && e.name === handler))
         throw Error('Missing desktop handler: ' + handler)
@@ -179,8 +179,9 @@ export function prepare(runtime, compiled, files, onFault) {
       handlers.set(id, name)
     }
     update(commands)
-    run.trayOnly = !!run.tray && !commands.some(c => c.kind === 'window')
-    if (run.trayOnly) run.title = run.tray
+    const firstChild = commands.find(c => c.kind === 'windowCommand' && c.value.op === 0)
+    run.trayOnly = !!(run.tray || firstChild) && !commands.some(c => c.kind === 'window')
+    if (run.trayOnly) run.title = run.tray || firstChild.value.text
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')

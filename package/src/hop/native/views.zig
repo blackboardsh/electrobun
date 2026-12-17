@@ -1,0 +1,375 @@
+// Independently addressable system webviews. Native callbacks must never enter
+// the guest synchronously during another guest call or while a UI lock is held.
+const std = @import("std");
+const eb = @import("electrobun");
+const windows = @import("windows.zig");
+const loop = @import("loop.zig");
+const a = std.heap.c_allocator;
+const Callback = *const fn ([]const u8, i32) void;
+var core: *eb.Core = undefined;
+var callback: Callback = undefined;
+
+pub fn init(host: *eb.Core, notify: Callback) void {
+    core = host;
+    callback = notify;
+}
+
+const View = struct {
+    handle: i32 = 0,
+    owner: i32 = 0,
+    parent: u32 = 0,
+    native: u32 = 0,
+    handler: []const u8 = "",
+    token: [64]u8 = @splat(0),
+    local: bool = false,
+    partition: []const u8 = "",
+
+    fn release(self: *View) void {
+        a.free(self.handler);
+        a.free(self.partition);
+        self.* = .{};
+    }
+};
+var views: [32]View = @splat(.{});
+var serial: i32 = 0;
+
+fn lookup(id: i32) ?*View {
+    if (id > 0) for (&views) |*v| {
+        if (v.handle == id) return v;
+    };
+    return null;
+}
+
+pub fn removeForWindow(native_id: u32) void {
+    if (native_id == 0) return;
+    for (&views) |*v| if (v.parent == native_id) {
+        v.release();
+    };
+}
+
+fn validUrl(url: []const u8) bool {
+    if (std.mem.indexOfAny(u8, url, " \t\r\n\\") != null) return false;
+    const uri = std.Uri.parse(url) catch return false;
+    if (uri.host == null or uri.user != null or uri.password != null) return false;
+    if (std.mem.startsWith(u8, url, "https://")) return true;
+    if (!std.mem.startsWith(u8, url, "views://") or uri.port != null) return false;
+    // Bundle paths have no encoded separators, absolute path or parent components.
+    var parts = std.mem.splitScalar(u8, url[8..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or part[0] == '.' or std.mem.indexOfAny(u8, part, "%:") != null) return false;
+    }
+    return true;
+}
+fn localNavigation(_: u32, url: [*:0]const u8) callconv(.c) u32 {
+    return @intFromBool(std.mem.startsWith(u8, std.mem.span(url), "views://") and validUrl(std.mem.span(url)));
+}
+fn remoteNavigation(_: u32, url: [*:0]const u8) callconv(.c) u32 {
+    return @intFromBool(std.mem.startsWith(u8, std.mem.span(url), "https://"));
+}
+
+const guard = "if(window===window.top && window.location.protocol==='views:'){\n";
+fn bootstrap(token: []const u8) ![]u8 {
+    return std.mem.concat(a, u8, &.{
+        guard,
+        \\(() => {
+        \\ const bridge = window.__electrobunEventBridge;
+        \\ const post = (eventName, detail) => bridge.postMessage(JSON.stringify({
+        \\    id:"webviewEvent", type:"message", payload:{id:window.__electrobunWebviewId,
+        \\    eventName, detail, token:"
+        ,
+        token,
+        \\"}}));
+        \\ Object.defineProperty(window,"Spark",{value:Object.freeze({postMessage(text){post("message",String(text))}})});
+        \\ window.addEventListener("load",()=>post("dom-ready",location.href),{once:true});
+        \\})();
+        \\}
+    });
+}
+
+fn create(v: *View, url: []const u8, auto: bool) !void {
+    const parent = windows.resolve(v.owner) orelse return error.MissingParent;
+    v.parent = parent;
+    const rect = try core.getWindowFrame(parent);
+    try core.setWebviewHostTransportEnabled(false);
+    if (!core.symbols.configure_webview_runtime(0, "", "")) return error.NoWebRuntime;
+    var bytes: [32]u8 = undefined;
+    try eb.defaultIo().randomSecure(&bytes);
+    v.token = std.fmt.bytesToHex(bytes, .lower);
+    try eb.defaultIo().randomSecure(&bytes);
+    var key: [128]u8 = undefined;
+    var used: usize = 0;
+    for (bytes) |byte| used += (try std.fmt.bufPrint(key[used..], "{d},", .{byte})).len;
+    const preload = if (v.local) try bootstrap(&v.token) else "";
+    defer a.free(preload);
+    v.native = try core.createWebview(.{
+        .window_id = parent,
+        .url = url,
+        .frame = .{ .x = 0, .y = 0, .width = rect.width, .height = rect.height },
+        .auto_resize = auto,
+        .sandbox = true,
+        .partition = if (v.partition.len == 0) "persist:default" else v.partition,
+        .secret_key = key[0 .. used - 1],
+        .allowed_protocols = .{ .views = v.local },
+        .preload = preload,
+        .callbacks = .{
+            .decide_navigation = if (v.local) localNavigation else remoteNavigation,
+            .event = onEvent,
+            .event_bridge = if (v.local) onBridge else null,
+        },
+    });
+    if (v.native == 0) return error.NoWebview;
+}
+const Event = struct {
+    native: u32,
+    name: []u8,
+    data: []u8,
+
+    var in_flight = std.atomic.Value(u32).init(0);
+    fn post(native: u32, name: []const u8, data: []const u8) !void {
+        if (native == 0 or name.len > 128 or data.len > 65536) return;
+        // Bound callback storage, including when a web page floods navigation
+        // events while the application is busy in a long guest callback.
+        if (in_flight.fetchAdd(1, .monotonic) >= 12) {
+            _ = in_flight.fetchSub(1, .monotonic);
+            return;
+        }
+        errdefer _ = in_flight.fetchSub(1, .monotonic);
+        const ev = try a.create(Event);
+        errdefer a.destroy(ev);
+        ev.name = try a.dupe(u8, name);
+        errdefer a.free(ev.name);
+        ev.data = try a.dupe(u8, data);
+        ev.native = native;
+        loop.post(0, ev, dispatch);
+    }
+
+    fn dispatch(ptr: ?*anyopaque) callconv(.c) void {
+        const ev: *Event = @ptrCast(@alignCast(ptr.?));
+        defer _ = in_flight.fetchSub(1, .monotonic);
+        defer a.destroy(ev);
+        defer a.free(ev.name);
+        defer a.free(ev.data);
+        for (&views) |*v| {
+            if (v.native != ev.native) continue;
+            if (ev.name.len != 0) {
+                emit(v, ev.name, ev.data);
+                return;
+            }
+            if (!v.local) return;
+            const Envelope = struct { payload: struct { token: []const u8, eventName: []const u8, detail: []const u8 } };
+            const parsed = std.json.parseFromSlice(Envelope, a, ev.data, .{ .ignore_unknown_fields = true }) catch return;
+            defer parsed.deinit();
+            const payload = parsed.value.payload;
+            if (!std.mem.eql(u8, payload.token, &v.token)) return;
+            if (std.mem.eql(u8, payload.eventName, "message") or std.mem.eql(u8, payload.eventName, "dom-ready"))
+                emit(v, payload.eventName, payload.detail);
+            return;
+        }
+    }
+};
+fn onEvent(native: u32, name: [*:0]const u8, data: [*:0]const u8) callconv(.c) void {
+    const event_name = std.mem.span(name);
+    if (event_name.len == 0 or std.mem.eql(u8, event_name, "message") or std.mem.eql(u8, event_name, "dom-ready")) return;
+    Event.post(native, event_name, std.mem.span(data)) catch {};
+}
+fn onBridge(native: u32, data: [*:0]const u8) callconv(.c) void {
+    Event.post(native, "", std.mem.span(data)) catch {};
+}
+var current_id: i32 = 0;
+var current_name: []const u8 = "";
+var current_detail: []const u8 = "";
+fn emit(v: *View, name: []const u8, detail: []const u8) void {
+    if (v.handler.len == 0) return;
+    const handler = a.dupe(u8, v.handler) catch return;
+    defer a.free(handler);
+    current_name = name;
+    current_detail = detail;
+    current_id = v.handle;
+    defer current_id = 0;
+    callback(handler, v.handle);
+}
+pub fn event(id: i32, field: i32, out: []u8) i32 {
+    if (id <= 0 or current_id != id) return 0;
+    const text = if (field == 0) current_name else current_detail;
+    if (text.len > out.len) return 0;
+    @memcpy(out[0..text.len], text);
+    return @intCast(text.len);
+}
+
+fn frame(text: []const u8) !eb.Rect {
+    var parts = std.mem.splitScalar(u8, text, ',');
+    var values: [4]f64 = undefined;
+    for (&values) |*value| value.* = @floatFromInt(try std.fmt.parseInt(i32, parts.next() orelse return error.InvalidRect, 10));
+    if (parts.next() != null or values[2] <= 0 or values[3] <= 0 or values[2] > 16384 or values[3] > 16384) return error.InvalidRect;
+    return .{ .x = values[0], .y = values[1], .width = values[2], .height = values[3] };
+}
+const Action = struct {
+    op: i32,
+    handle: i32,
+    arg: []u8,
+    param: i32,
+
+    fn apply(self: Action, v: *View) !void {
+        if (self.op == 0) return create(v, self.arg, self.param == 0);
+        const id = v.native;
+        if (id == 0) return error.MissingWebview;
+        const flag = self.param != 0;
+        switch (self.op) {
+            1 => try core.resizeWebview(id, try frame(self.arg), "[]"),
+            2 => try core.loadURLInWebview(id, self.arg),
+            3 => try core.webviewGoBack(id),
+            4 => try core.webviewGoForward(id),
+            5 => try core.reloadWebview(id),
+            6 => {
+                try core.removeWebview(id);
+                v.release();
+            },
+            7 => try core.setWebviewHidden(id, flag),
+            8 => try core.setWebviewTransparent(id, flag),
+            9 => try core.setWebviewPassthrough(id, flag),
+            10 => try core.setWebviewPageZoom(id, @as(f64, @floatFromInt(self.param)) / 1000.0),
+            11 => try core.webviewFindInPage(id, self.arg, self.param & 1 != 0, self.param & 2 != 0),
+            12 => try core.webviewStopFind(id),
+            13 => switch (self.param) {
+                0 => try core.closeWebviewDevTools(id),
+                1 => try core.openWebviewDevTools(id),
+                else => try core.toggleWebviewDevTools(id),
+            },
+            14 => if (!try core.setWebviewSpellCheck(id, flag)) return error.UnsupportedSpellCheck,
+            19, 20, 22 => {
+                if (!v.local) return error.LocalOnly;
+                const js = if (self.op == 20) blk: {
+                    const message = try std.json.Stringify.valueAlloc(a, self.arg, .{});
+                    defer a.free(message);
+                    break :blk try std.mem.concat(a, u8, &.{ guard, "window.dispatchEvent(new MessageEvent('message',{data:", message, "}));}" });
+                } else try std.mem.concat(a, u8, &.{ guard, self.arg, "\n}" });
+                defer a.free(js);
+                if (self.op == 22) try core.updatePreloadScriptToWebview(id, "spark-user", js, false) else try core.evaluateJavaScriptWithNoCompletion(id, js);
+            },
+            24 => try core.setWebviewNavigationRules(id, self.arg),
+            else => return error.UnknownOperation,
+        }
+    }
+};
+var pending: std.ArrayList(Action) = .empty;
+fn drain(_: ?*anyopaque) callconv(.c) void {
+    // Defer work queued by callbacks until the next turn.
+    var batch = pending;
+    pending = .empty;
+    defer batch.deinit(a);
+    for (batch.items) |action| {
+        defer a.free(action.arg);
+        const v = lookup(action.handle) orelse continue;
+        action.apply(v) catch |err| {
+            emit(v, "error", @errorName(err));
+            if (action.op == 0) v.release();
+        };
+    }
+}
+var partition: []const u8 = "";
+pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
+    if (op == 23) {
+        a.free(partition);
+        partition = "";
+        if (arg.len == 0 or arg.len > 128) return 0;
+        for (arg) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-._:", c) == null) return 0;
+        partition = a.dupe(u8, arg) catch return 0;
+        return 1;
+    }
+    const v = if (op == 0) blk: {
+        const session = partition;
+        partition = "";
+        if (id >= 0 and validUrl(arg)) for (&views) |*slot| {
+            if (slot.handle != 0) continue;
+            serial = if (serial == std.math.maxInt(i32)) 1 else serial + 1;
+            slot.* = .{ .owner = id, .handle = serial, .local = std.mem.startsWith(u8, arg, "views://"), .partition = session };
+            break :blk slot;
+        };
+        a.free(session);
+        return 0;
+    } else lookup(id) orelse return 0;
+    switch (op) {
+        0, 3...9, 11...14 => {},
+        1 => {
+            _ = frame(arg) catch return 0;
+        },
+        2 => if (!validUrl(arg) or v.local != std.mem.startsWith(u8, arg, "views://")) return 0,
+        10 => if (param < 250 or param > 5000) return 0,
+        15 => return @intFromBool(v.native != 0 and core.canWebviewGoBack(v.native)),
+        16 => return @intFromBool(v.native != 0 and core.canWebviewGoForward(v.native)),
+        17 => return if (v.native == 0) 0 else @intFromFloat(core.getWebviewPageZoom(v.native) * 1000),
+        18 => return 1,
+        19, 20, 22 => if (!v.local) return 0,
+        24 => {
+            const parsed = std.json.parseFromSlice([]const []const u8, a, arg, .{}) catch return 0;
+            defer parsed.deinit();
+            if (parsed.value.len > 128) return 0;
+        },
+        21 => {
+            const copy = a.dupe(u8, arg) catch return 0;
+            a.free(v.handler);
+            v.handler = copy;
+            return 1;
+        },
+        else => return 0,
+    }
+    if (pending.items.len >= 128 or pending.items.len == pending.capacity and !reserve()) {
+        if (op == 0) v.release();
+        return 0;
+    }
+    const text = a.dupe(u8, arg) catch {
+        if (op == 0) v.release();
+        return 0;
+    };
+    pending.appendAssumeCapacity(.{ .op = op, .handle = v.handle, .arg = text, .param = param });
+    if (pending.items.len == 1) loop.post(0, null, drain);
+    return if (op == 0) v.handle else 1;
+}
+fn reserve() bool {
+    pending.ensureUnusedCapacity(a, 1) catch return false;
+    return true;
+}
+test "local views stay under bundled names" {
+    try std.testing.expect(validUrl("views://mainview/index.html"));
+    try std.testing.expect(validUrl("https://example.org/test"));
+    for ([_][]const u8{ "views://../foo", "views://main/../../a", "views://main/%2e%2e/test", "views://main/a\\b", "file:///a", "javascript:alert(1)", "https://user@example.org" }) |url| try std.testing.expect(!validUrl(url));
+}
+
+test "BrowserView validates frame command fields" {
+    const box = try frame("-7,12,640,480");
+    try std.testing.expectEqual(@as(f64, -7), box.x);
+    try std.testing.expectEqual(@as(f64, 480), box.height);
+    for ([_][]const u8{ "1,2,3", "1,2,3,4,5", "1,2,0,32", "1,2,1,16385" }) |bad|
+        try std.testing.expectError(error.InvalidRect, frame(bad));
+}
+
+test "view bridge rejects other pages, stale handles, unrecognized event names and mismatched credentials" {
+    const Probe = struct {
+        var hits: usize = 0;
+        fn receive(handler: []const u8, id: i32) void {
+            var buf: [64]u8 = undefined;
+            if (id == 1 and std.mem.eql(u8, handler, "callback") and event(1, 0, &buf) == 7 and std.mem.eql(u8, buf[0..7], "message") and event(1, 1, &buf) == 5 and std.mem.eql(u8, buf[0..5], "hello")) hits += 1;
+        }
+        fn send(native: u32, msg: []const u8) !void {
+            const ev = try a.create(Event);
+            ev.* = .{ .native = native, .data = try a.dupe(u8, msg), .name = try a.dupe(u8, "") };
+            _ = Event.in_flight.fetchAdd(1, .monotonic);
+            Event.dispatch(ev);
+        }
+    };
+    callback = Probe.receive;
+    const token: [64]u8 = @splat(48);
+    const message = "{\"payload\":{\"token\":\"" ++ token ++ "\",\"eventName\":\"message\",\"detail\":\"hello\"}}";
+    views[0] = .{ .native = 42, .parent = 12, .handle = 1, .local = false, .handler = try a.dupe(u8, "callback"), .token = token };
+    try Probe.send(42, message);
+    views[0].local = true;
+    try Probe.send(43, message);
+    try Probe.send(42, "{\"payload\":{\"token\":\"unknown\",\"eventName\":\"message\",\"detail\":\"hello\"}}");
+    try Probe.send(42, "{\"payload\":{\"token\":\"" ++ token ++ "\",\"eventName\":\"quit\",\"detail\":\"hello\"}}");
+    try std.testing.expectEqual(@as(usize, 0), Probe.hits);
+    try Probe.send(42, message);
+    removeForWindow(12);
+    try Probe.send(42, message);
+    try std.testing.expectEqual(@as(usize, 1), Probe.hits);
+    try std.testing.expectEqual(@as(u32, 0), Event.in_flight.load(.monotonic));
+}

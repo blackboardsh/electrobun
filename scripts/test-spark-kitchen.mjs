@@ -1,7 +1,7 @@
 // Smoke-test the compiler, Wasm runner, native wrapper and core about to ship.
 // Run in a graphical desktop (Linux CI supplies Xvfb).
 import { execFile, execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { copyFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
@@ -35,6 +35,7 @@ try {
   await once(server, 'listening')
   const url = 'http://127.0.0.1:' + server.address().port + '/ping'
   execFileSync(process.execPath, [compile, resources, '--test', '--url', url,
+    ...(process.argv.includes('--test-views') ? ['--test-views'] : []),
     '--compiler', join(kit, 'hop-compiler.mjs')], { stdio: 'inherit', timeout: 120000 })
   for (const cpu of [false, true]) {
     const env = { ...process.env }
@@ -47,12 +48,27 @@ try {
     hits = 0
     console.log('Spark Kitchen rendering mode:', cpu ? 'forced CPU' : 'automatic')
     const { stdout, stderr } = await promisify(execFile)(runner, ['--kitchen-test'], {
-      cwd: bin, env, timeout: 60000, killSignal: 'SIGKILL',
+      cwd: bin, env, timeout: 90000, killSignal: 'SIGKILL',
     })
     console.log(stdout, stderr)
     assert.match(stderr, /^Spark guest quit requested\r?$/m)
     assert.equal(hits, 2, 'Kitchen must exercise the HTTP client')
     if (cpu) assert.match(stderr + stdout, /Thunder CPU UI/)
+  }
+  for (const fixture of ['session-check', 'window-check']) {
+    if (!process.argv.includes('--' + fixture)) continue
+    const source = fileURLToPath(new URL('../kitchen/src/spark/' + fixture + '.ts', import.meta.url))
+    execFileSync(process.execPath, [join(kit, 'hop-compiler.mjs'), source,
+      join(resources, 'main.wasm')], { stdio: 'inherit', timeout: 120000 })
+    writeFileSync(join(resources, 'view.html'), '<main>Testing Spark</main>')
+    writeFileSync(join(resources, 'style.css'), '')
+    const { stderr } = await promisify(execFile)(runner, ['--kitchen-test'], {
+      cwd: bin, env: { ...process.env, GDK_BACKEND: 'x11', LD_LIBRARY_PATH:
+        [bin, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') },
+      timeout: 45000, killSignal: 'SIGKILL',
+    })
+    assert.match(stderr, /^Spark guest quit requested\r?$/m)
+    console.log(fixture, 'passed')
   }
   console.log('Spark Kitchen passed')
 } finally {

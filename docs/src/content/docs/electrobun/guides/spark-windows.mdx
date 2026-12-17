@@ -1,0 +1,84 @@
+---
+title: Spark windows
+description: Open independent windows, attach BrowserViews and handle window events.
+---
+
+Use `window("Editor")` to name the primary reactive GPU UI window.
+`BrowserWindow.primary()` gives you a handle to that window. Create additional
+windows with `new BrowserWindow(title, width, height, handler)`. Each has a
+stable numeric ID, so two windows can have the same title.
+
+For an app made entirely of independent browser windows, create them in
+`start()` and omit the call to `window()`. No primary GPU UI window will be
+created. A tray app stays alive when its last independent window closes.
+
+## Open a preview
+
+This example opens a second window from an exported button handler. Use
+`build.copy` to include `preview.html` at `views/mainview/preview.html`.
+
+```ts
+import { window, BrowserWindow, BrowserView, WindowEvent } from "electrobun"
+
+let preview: BrowserWindow | null = null
+
+export function start(): void {
+  window("Editor")
+}
+
+export function openPreview(): void {
+  const existing = preview
+  if (existing) {
+    existing.restore()
+    existing.focus()
+    return
+  }
+  const next = new BrowserWindow("Preview", 640, 480, "previewEvent")
+  if (next.id > 0) preview = next
+}
+
+export function previewEvent(id: i32, event: i32): void {
+  const current = preview
+  if (!current || current.id != id) return
+  if (event == WindowEvent.Ready) {
+    new BrowserView(id, "views://mainview/preview.html")
+  } else if (event == WindowEvent.Closed) {
+    preview = null
+  }
+}
+```
+
+Window changes run on the desktop event queue. Wait for `Ready` before
+inspecting the initial frame. An additional window starts empty. Closing it
+releases its attached views and leaves other windows intact.
+
+## Handle events and inspect state
+
+The optional handler names an exported function with two `i32` arguments.
+Call `onEvent("handler")` to change it or `onEvent("")` to unsubscribe. The
+primary handle has ID zero. Register its handler during `start()` to receive
+its initial `Ready` event.
+
+| WindowEvent | When it fires |
+| --- | --- |
+| Ready | The window exists and can receive views. |
+| Closed | The handle is no longer valid. |
+| Focus, Blur | The window gains or loses focus. |
+| Move, Resize | The window changes position or size. Read `getFrame()` for the latest outer bounds. |
+
+Use `getFrame()` to read a `Rect` or `null` if the window is unavailable.
+`exists()`, `isVisible()`, `isMinimized()`, `isMaximized()`, `isFullscreen()`
+and `isAlwaysOnTop()` report the latest state. Native window managers can
+complete transitions asynchronously.
+
+- Set the title with `setTitle(title)` and position with `move(x, y)` or `center()`.
+- Resize using `resize(width, height)`. Both dimensions must be between 64
+  and 8192 logical pixels. The default size is 640 by 480.
+- Manage presentation with `show()`, `hide()`, `focus()`, `minimize()`,
+  `maximize()`, `restore()`, `fullscreen(enabled)` and `alwaysOnTop(enabled)`.
+- Call `close()` when finished. A handle can no longer control a window after
+  it closes. Save any changes before closing the last window.
+
+A project can open up to 32 additional BrowserWindows at once. A negative
+ID indicates that the request was rejected. In Spark OS these windows
+stay inside the desktop tab. Remix OS only supports its single preview.

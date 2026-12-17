@@ -7,10 +7,11 @@ import { tmpdir } from 'node:os'
 
 const [dest, ...args] = process.argv.slice(2)
 const testing = args.includes('--test')
+const views = args.includes('--test-views')
 const index = args.indexOf('--url')
 const url = index >= 0 ? args[index + 1] : ''
-if (!dest || (testing && !/^http:\/\/127\.0\.0\.1:\d+\/ping$/.test(url)) || (!testing && url))
-  throw Error('Usage: node compile.mjs <Resources dir> [--test --url http://127.0.0.1:PORT/ping]')
+if (!dest || (views && !testing) || (testing && !/^http:\/\/127\.0\.0\.1:\d+\/ping$/.test(url)) || (!testing && url))
+  throw Error('Usage: node compile.mjs <Resources dir> [--test --url http://127.0.0.1:PORT/ping [--test-views]]')
 
 const file = path => new URL(path, import.meta.url)
 const sources = async (paths, prefix = '') => Object.fromEntries(
@@ -18,7 +19,7 @@ const sources = async (paths, prefix = '') => Object.fromEntries(
 )
 const compiler = args.indexOf('--compiler')
 const project = await sources(['main.ts', 'scene.ts', 'checks.ts', 'settings.ts'])
-if (testing) project['settings.ts'] = 'export const testURL = ' + JSON.stringify(url)
+if (testing) project['settings.ts'] = 'export const testURL = ' + JSON.stringify(url) + '\nexport const testViews = ' + views
 
 await mkdir(join(dest, 'app/assets'), { recursive: true })
 await mkdir(join(dest, 'app/views/mainview'), { recursive: true })

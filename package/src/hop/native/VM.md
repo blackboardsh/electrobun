@@ -155,3 +155,12 @@ For a matched Flocking comparison use the same optimized main.wasm,
 updates when the simulation cursor wraps. The on-screen redraw count
 can include partial neighbor scans. Test local development builds only.
 Hardened distribution signing and JIT entitlements have not been verified.
+
+## Application registry
+
+Run `sh test-applications.sh` on Linux. The fixture isolates XDG discovery,
+checks hidden entries and launches a marker program through GIO.
+
+On a Windows desktop, run `zig c++ -std=c++17 -nostdinc++ -nostdlib++ applications_test.cpp -lshell32 -lole32 -luuid -o applications_test.exe`
+and then `.\applications_test.exe`. This checks Shell enumeration and passes
+the resolved registered item to a test receiver instead of launching an app.

@@ -10963,6 +10963,14 @@ ELECTROBUN_EXPORT bool moveToTrash(char* pathString) {
     return result == TRUE;
 }
 
+// Pass the URI as one argument. A filename must never become shell syntax.
+static bool launchFileUri(gchar* uri) {
+    if (g_app_info_launch_default_for_uri(uri, nullptr, nullptr)) return true;
+    gchar opener[] = "xdg-open";
+    gchar* args[] = {opener, uri, nullptr};
+    return g_spawn_async(nullptr, args, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr);
+}
+
 void showItemInFolder(char* path) {
     if (!path) return;
     
@@ -10985,22 +10993,9 @@ void showItemInFolder(char* path) {
     // Most Linux desktop environments support xdg-open
     gchar* uri = g_filename_to_uri(parentDir, nullptr, nullptr);
     if (uri) {
-        // Use xdg-open which works across different desktop environments
-        gchar* command = g_strdup_printf("xdg-open \"%s\"", uri);
-        int result = system(command);
-        
-        if (result != 0) {
-            // Fallback: try gio open
-            g_free(command);
-            command = g_strdup_printf("gio open \"%s\"", uri);
-            result = system(command);
-            
-            if (result != 0) {
-                fprintf(stderr, "Failed to open file manager for: %s\n", path);
-            }
+        if (!launchFileUri(uri)) {
+            fprintf(stderr, "Failed to open file manager for: %s\n", path);
         }
-        
-        g_free(command);
         g_free(uri);
     }
     
@@ -11064,30 +11059,9 @@ ELECTROBUN_EXPORT bool openPath(const char* pathString) {
         return false;
     }
 
-    GError* error = nullptr;
-
-    // Use g_app_info_launch_default_for_uri to open with default app
-    gboolean result = g_app_info_launch_default_for_uri(uri, nullptr, &error);
-
-    if (error) {
-        fprintf(stderr, "GIO failed to open path: %s - trying xdg-open\n", error->message);
-        g_error_free(error);
-
-        // Fallback to xdg-open
-        gchar* command = g_strdup_printf("xdg-open \"%s\"", uri);
-        int sysResult = system(command);
-        g_free(command);
-        g_free(uri);
-
-        if (sysResult != 0) {
-            fprintf(stderr, "ERROR: Failed to open path: %s\n", pathString);
-            return false;
-        }
-        return true;
-    }
-
+    const bool result = launchFileUri(uri);
     g_free(uri);
-    return result == TRUE;
+    return result;
 }
 
 // Show a native desktop notification using notify-send
@@ -11110,42 +11084,17 @@ void showNotification(const char* title, const char* body, const char* subtitle,
         bodyStr = std::string(body);
     }
 
-    // Build the notify-send command
-    // Escape single quotes in strings for shell safety
-    auto escapeForShell = [](const std::string& str) -> std::string {
-        std::string result;
-        for (char c : str) {
-            if (c == '\'') {
-                result += "'\\''";
-            } else {
-                result += c;
-            }
-        }
-        return result;
-    };
-
-    std::string command = "notify-send";
-
-    // Add urgency hint (low for silent notifications)
-    if (silent) {
-        command += " --urgency=low";
+    gchar program[] = "notify-send", low[] = "--urgency=low", separator[] = "--";
+    gchar* args[6] = {};
+    size_t i = 0;
+    args[i++] = program;
+    if (silent) args[i++] = low;
+    args[i++] = separator;
+    args[i++] = titleStr.data();
+    if (!bodyStr.empty()) args[i++] = bodyStr.data();
+    if (!g_spawn_async(nullptr, args, nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr)) {
+        fprintf(stderr, "Warning: notify-send failed (is libnotify-bin installed?)\n");
     }
-
-    // Add title
-    command += " '" + escapeForShell(titleStr) + "'";
-
-    // Add body if present
-    if (!bodyStr.empty()) {
-        command += " '" + escapeForShell(bodyStr) + "'";
-    }
-
-    // Execute asynchronously to not block
-    std::thread([command]() {
-        int result = system(command.c_str());
-        if (result != 0) {
-            fprintf(stderr, "Warning: notify-send failed (is libnotify-bin installed?)\n");
-        }
-    }).detach();
 }
 
 ELECTROBUN_EXPORT const char* openFileDialog(const char* startingFolder, const char* allowedFileTypes, int canChooseFiles, int canChooseDirectories, int allowsMultipleSelection) {

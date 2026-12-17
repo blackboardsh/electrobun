@@ -146,3 +146,30 @@ Use `setTimeout("handler", delay)` for a single callback and
 of 10 ms. Scheduling returns zero for a negative delay, an empty handler
 or a full table of 64 timers. Timing is approximate. Background browser tabs
 can throttle callbacks. For animation, use the frame callback.
+
+## Discover and launch apps
+
+Use `applications()` to populate a picker, then pass the selected display
+name unchanged to `launchApplication(name)`. The host ignores unknown names.
+It resolves a registered app without interpreting the string as a command,
+path or URL. Names depend on the desktop and its language.
+
+```ts
+import { applications, launchApplication, value } from "electrobun"
+
+export function launchSelection(): void {
+  const name = value("selection")
+  if (applications().includes(name)) launchApplication(name)
+}
+```
+
+| Environment | Source of application names |
+| --- | --- |
+| macOS | App bundles in the system, shared and user Applications folders |
+| Windows | Shell Applications folder, including registered desktop and packaged apps |
+| Linux | Visible desktop entries reported by GIO |
+| Spark OS | Projects on the virtual desktop. Launching requests a project switch. |
+
+Two apps with identical display names share one entry. The host chooses the
+first match. The list uses a 64 KiB buffer. Windows and Linux stop at a whole
+name when the list exceeds this limit. Remix OS has no application registry.

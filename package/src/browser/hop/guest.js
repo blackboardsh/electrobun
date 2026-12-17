@@ -1,3 +1,4 @@
+import { socketImports } from './sockets.js'
 import { networkImports } from './network.js'
 import { desktopImports } from './desktop.js'
 import { encoder } from './passes.js'
@@ -32,6 +33,7 @@ export function launch(module, snapshot) {
   const desktop = snapshot && desktopImports(() => guest.memory.buffer, string, enqueue, snapshot)
   const hop = {
     ...desktop?.methods,
+    ...(desktop && socketImports),
     ...(desktop && networkImports(() => guest.memory.buffer, string,
       (handler, id) => self.postMessage({ httpComplete: { handler, id } }))),
     pass(...args) {

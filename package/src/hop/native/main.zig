@@ -1,4 +1,4 @@
-//! Single-window Hop prototype. The guest and reactive tree live for
+//! Spark desktop host. The guest and reactive tree live for
 //! the process lifetime. Input and Wasm dispatch run on the native event thread.
 const storage = @import("storage.zig");
 const surfaces = @import("surfaces.zig");
@@ -216,13 +216,11 @@ fn destination(c: *Caller, dest: i32, capacity: i32) ?[]u8 {
 }
 
 fn applications(c: *Caller, dest: i32, capacity: i32) i32 {
-    if (@import("builtin").os.tag != .macos) return 0;
     const out = destination(c, dest, capacity) orelse return 0;
     return hopApplicationNames(out.ptr, @intCast(out.len));
 }
 
 fn launchApplication(c: *Caller, p: i32) void {
-    if (@import("builtin").os.tag != .macos) return;
     const name = string(c, p) catch return fail();
     defer a.free(name);
     hopLaunchApplication(name.ptr, name.len);
@@ -256,6 +254,18 @@ fn insights(c: *Caller, op: i32, p: i32, v: i32, ptr: i32, capacity: i32) i32 {
     const out = destination(c, ptr, capacity) orelse return 0;
     return @import("insights.zig").handle(&core, op, name, value, out) catch 0;
 }
+
+const system_api = @import("system.zig").System(Caller, struct {
+    pub const backend = &core;
+    pub const tray = &tray_id;
+    pub const read = string;
+    pub const output = destination;
+    pub fn dispatch(name: []const u8) void {
+        ui.capi.lock();
+        defer ui.capi.unlock();
+        invoke(name) catch |err| std.log.err("Spark picker callback {s}: {s}", .{ name, @errorName(err) });
+    }
+});
 
 fn asset(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
     const name = string(c, p) catch return 0;
@@ -412,6 +422,50 @@ fn displays(c: *Caller, ptr: i32, capacity: i32, primary: i32) i32 {
     return @intCast(count);
 }
 
+const windows = @import("windows.zig");
+const views = @import("views.zig");
+
+fn browserView(c: *Caller, op: i32, id: i32, arg: i32, param: i32) i32 {
+    const payload = string(c, arg) catch return 0;
+    defer a.free(payload);
+    return views.command(op, id, payload, param);
+}
+fn browserViewEvent(c: *Caller, id: i32, field: i32, ptr: i32, cap: i32) i32 {
+    return views.event(id, field, destination(c, ptr, cap) orelse return 0);
+}
+fn viewDispatch(action: []const u8, handle: i32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32) void, action).call(.{handle}) catch |err| {
+        std.log.err("Spark webview callback {s}: {s}", .{ action, @errorName(err) });
+        return;
+    };
+    refresh() catch |err| fatal(err);
+}
+
+fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32) i32 {
+    const payload = string(c, text_ptr) catch return if (op == 0) -1 else 0;
+    defer a.free(payload);
+    return windows.command(op, handle, payload, x, y, if (op == 16) destination(c, x, 32) else null);
+}
+
+fn windowEvent(action: []const u8, handle: i32, event: i32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32) void, action).call(.{ handle, event }) catch |err| {
+        std.log.err("Spark window callback {s}: {s}", .{ action, @errorName(err) });
+        return;
+    };
+    refresh() catch |err| fatal(err);
+}
+
+fn windowCleanup(native: u32) void {
+    if (native == window_id) window_id = 0;
+    @import("views.zig").removeForWindow(native);
+}
+
 fn windowFrame(c: *Caller, ptr: i32) i32 {
     if (window_id == 0) return 0;
     const out = destination(c, ptr, 4 * @sizeOf(f64)) orelse return 0;
@@ -466,6 +520,57 @@ fn httpRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
     return @intCast(req.length);
 }
 
+const sockets = @import("sockets.zig");
+var polling_sockets = false;
+
+fn socketConnect(c: *Caller, p: i32, action: i32) i32 {
+    const url = string(c, p) catch return 0;
+    defer a.free(url);
+    const name = string(c, action) catch return 0;
+    defer a.free(name);
+    const id = sockets.connect(eb.defaultIo(), url, name);
+    if (id != 0 and !polling_sockets) {
+        polling_sockets = true;
+        loop.post(10, null, pollSockets);
+    }
+    return id;
+}
+
+fn socketClose(_: *Caller, id: i32) void {
+    sockets.close(id);
+}
+
+fn socketWrite(c: *Caller, id: i32, ptr: i32, len: i32, binary: i32) i32 {
+    const bytes = destination(c, ptr, len) orelse return 0;
+    return @intFromBool(sockets.write(id, bytes, binary != 0));
+}
+
+fn socketRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
+    const data = sockets.read(id);
+    if (capacity != 0) {
+        const dest = destination(c, ptr, capacity) orelse return 0;
+        if (dest.len != data.len) return 0;
+        @memcpy(dest, data);
+    }
+    return @intCast(data.len);
+}
+
+fn pollSockets(_: ?*anyopaque) callconv(.c) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    polling_sockets = sockets.pump(socketEvent);
+    if (polling_sockets) loop.post(10, null, pollSockets);
+}
+
+fn socketEvent(action: []const u8, id: i32, event: i32) void {
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32) void, action).call(.{ id, event }) catch |err| {
+        sockets.close(id);
+        std.log.err("Spark socket callback: {s}", .{@errorName(err)});
+    };
+    refresh() catch |err| fatal(err);
+}
+
 fn httpRelease(_: *Caller, id: i32) void {
     network.release(id);
 }
@@ -475,7 +580,7 @@ fn quit(_: *Caller) void {
 }
 fn quitApp(_: ?*anyopaque) callconv(.c) void {
     if (kitchen_test) {
-        if (failed or !mounted) fatal(error.IncompleteKitchenTest);
+        if (failed or (!mounted and !windows.hasOpenChildren())) fatal(error.IncompleteKitchenTest);
         std.debug.print("Spark guest quit requested\n", .{});
     }
     core.stopEventLoop() catch |e| fatal(e);
@@ -505,7 +610,7 @@ fn showApp(_: *Caller) void {
 fn hideApp(_: *Caller) void {
     loop.post(0, null, hideMain);
 }
-const desktop = @import("desktop.zig").Desktop(Caller, struct {
+const DesktopHost = struct {
     pub const backend = &core;
     pub const id = &window_id;
     pub const read = string;
@@ -518,13 +623,15 @@ const desktop = @import("desktop.zig").Desktop(Caller, struct {
         if (value) |v| {
             guest.setFuel(50000000);
             guest.typedFunc(fn (i32) void, name).call(.{v}) catch |err| {
-                std.log.err("Spark dialog callback {s}: {s}", .{ name, @errorName(err) });
+                std.log.err("Spark desktop callback {s}: {s}", .{ name, @errorName(err) });
                 return;
             };
             refresh() catch |err| fatal(err);
         } else invoke(name) catch |err| std.log.err("Spark desktop callback {s}: {s}", .{ name, @errorName(err) });
     }
-});
+};
+const desktop = @import("desktop.zig").Desktop(Caller, DesktopHost);
+const sessions = @import("sessions.zig").Sessions(Caller, DesktopHost);
 
 extern fn hopSampleColor(callback: *const fn (i32) callconv(.c) void) void;
 var sample_action: ?[]u8 = null;
@@ -696,17 +803,20 @@ fn installTray() !void {
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
     surfaces.init(&core);
+    windows.init(&core, windowEvent, windowCleanup);
+    views.init(&core, viewDispatch);
     try invoke("start");
-    if (title.len == 0 and show.len != 0) {
-        try core.setExitOnLastWindowClosed(false);
+    if (title.len == 0 and (show.len != 0 or windows.hasChildren())) {
+        if (show.len != 0) try core.setExitOnLastWindowClosed(false);
         try installTray();
         desktop.didMount();
-        std.debug.print("Hop tray ready\n", .{});
+        std.debug.print("Hop {s} ready\n", .{if (show.len != 0) "tray" else "windows"});
         if (smoke) onTray(0, "@quit");
         return;
     }
     const frame = window_frame;
-    window_id = try core.createWindow(.{ .title = title, .frame = frame, .centered = true, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
+    window_id = try core.createWindow(.{ .callbacks = windows.callbacks, .title = title, .frame = frame, .centered = true, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
+    windows.attachPrimary(window_id);
     if (topmost) try core.setWindowAlwaysOnTop(window_id, true);
     view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
@@ -857,11 +967,16 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "updater", updater },
         .{ "hop", "displays", displays },
         .{ "hop", "windowFrame", windowFrame },
+        .{ "hop", "windowCommand", windowCommand },
         .{ "hop", "cursorPoint", cursorPoint },
         .{ "hop", "httpRequest", httpRequest },
         .{ "hop", "httpStatus", httpStatus },
         .{ "hop", "httpRead", httpRead },
         .{ "hop", "httpRelease", httpRelease },
+        .{ "hop", "socketConnect", socketConnect },
+        .{ "hop", "socketRead", socketRead },
+        .{ "hop", "socketWrite", socketWrite },
+        .{ "hop", "socketClose", socketClose },
         .{ "hop", "quit", quit },
         .{ "hop", "minimize", minimize },
         .{ "hop", "maximize", maximize },
@@ -878,6 +993,8 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "showMessageBox", desktop.showMessageBox },
         .{ "hop", "openFileDialog", desktop.openFileDialog },
         .{ "hop", "dialogPath", desktop.dialogPath },
+        .{ "hop", "sessionRequest", sessions.request },
+        .{ "hop", "sessionResult", sessions.read },
         .{ "hop", "onReady", desktop.onReady },
         .{ "hop", "scheduleTimer", desktop.scheduleTimer },
         .{ "hop", "cancelTimer", desktop.cancelTimer },
@@ -904,11 +1021,21 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "clipboardWriteText", clipboardWriteText },
         .{ "hop", "file", storageAccess },
         .{ "hop", "asset", asset },
+        .{ "hop", "pickPaths", system_api.pickPaths },
+        .{ "hop", "pickedPath", system_api.pickedPath },
+        .{ "hop", "appDataPath", system_api.appDataPath },
+        .{ "hop", "systemPath", system_api.systemPath },
+        .{ "hop", "shellPath", system_api.shellPath },
+        .{ "hop", "trayCommand", system_api.trayCommand },
+        .{ "hop", "trayBounds", system_api.trayBounds },
+        .{ "hop", "showNotification", system_api.showNotification },
         .{ "hop", "insights", insights },
         .{ "hop", "openWindow", openWindow },
         .{ "hop", "closeWindow", closeWindow },
         .{ "hop", "readValue", readValue },
         .{ "hop", "setValue", setValue },
+        .{ "hop", "browserView", browserView },
+        .{ "hop", "browserViewEvent", browserViewEvent },
         .{ "hop", "navigate", navigate },
         .{ "hop", "back", back },
         .{ "hop", "forward", forward },

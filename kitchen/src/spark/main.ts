@@ -1,7 +1,7 @@
 import * as app from "electrobun"
 import { setup, draw } from "./scene"
-import { testURL } from "./settings"
-import { checkHost, checkResponse, acknowledge } from "./checks"
+import { testURL, testViews } from "./settings"
+import { checkHost, checkResponse, acknowledge, completeChecks } from "./checks"
 
 const note = "scratchpad.txt"
 const title = "Spark Kitchen"
@@ -58,7 +58,12 @@ export function tick(): void {
   if (!app.setTimeout("runChecks", 20)) unreachable()
 }
 export function runChecks(): void { checkHost() }
-export function checked(id: i32): void { checkResponse(id) }
+export function checked(id: i32): void {
+  checkResponse(id)
+  deadline = app.setTimeout("childDeadline", 30000)
+  if (!deadline) unreachable()
+  about()
+}
 export function acknowledged(id: i32): void { acknowledge(id) }
 
 function status(message: string): void { app.text("status", message.slice(0, 86)) }
@@ -149,8 +154,141 @@ export function rename(): void {
   const name = app.value("draft")
   app.setTitle(name.length ? name.slice(0, 50) : title)
 }
-export function about(): void { app.openWindow(child, "views://mainview/about.html") }
-export function dismiss(): void { app.closeWindow(child) }
+// The acceptance runner also requires both HTTP acknowledgements. Stop the
+// test before the process watchdog if window lifecycle events stop arriving.
+export function childDeadline(): void {
+  if (!testURL.length) return
+  deadline = 0
+  app.quit()
+}
+let deadline = 0
+let aboutWindow: app.BrowserWindow | null = null
+let aboutView: app.BrowserView | null = null
+let closing = false
+let enlarged = false
+let waitingForReply = false
+
+export function about(): void {
+  const current = aboutWindow
+  if (current) {
+    if (!closing) {
+      current.show()
+      current.focus()
+    }
+    return
+  }
+  const win = new app.BrowserWindow(child, 500, 390, "childEvent")
+  if (win.id <= 0) {
+    if (testURL.length) unreachable()
+    status("Could not create child window")
+    return
+  }
+  aboutWindow = win
+  status("Opening child window…")
+}
+
+export function childEvent(id: i32, event: i32): void {
+  const win = aboutWindow
+  if (!win || id != win.id) return
+  if (event == app.WindowEvent.Ready && !closing) {
+    const frame = win.getFrame()
+    if (testURL.length) {
+      if (!win.exists() || !frame || frame.width <= 0 || frame.height <= 0) unreachable()
+    }
+    const view = new app.BrowserView(id, "views://mainview/about.html", "pageEvent")
+    if (!view.id) {
+      if (testURL.length) unreachable()
+      status("Child page unavailable")
+      win.close()
+      return
+    }
+    aboutView = view
+  } else if (event == app.WindowEvent.Closed) {
+    if (testURL.length) {
+      if (!deadline || !closing || win.exists() || aboutView != null || !app.getWindowFrame()) unreachable()
+      app.clearTimeout(deadline)
+      deadline = 0
+      completeChecks()
+    }
+    aboutView = null
+    aboutWindow = null
+    enlarged = false
+    closing = false
+    waitingForReply = false
+    status("Child closed")
+  }
+}
+
+export function pageEvent(id: i32): void {
+  const view = aboutView
+  if (!view || id != view.id || closing) return
+  const event = app.BrowserView.eventName(id)
+  if (event == "error") {
+    if (testURL.length) unreachable()
+    status("Could not load the child page")
+    return
+  }
+  if (event == "dom-ready") {
+    status("Child page ready")
+    if (!testURL.length) return
+    if (!view.exists()) unreachable()
+    if (testViews) {
+      waitingForReply = true
+      if (!view.sendMessage("Kitchen · 東京")) unreachable()
+      return
+    }
+  } else if (event == "message") {
+    const data = app.BrowserView.eventDetail(id)
+    if (!testURL.length) {
+      status("Reply from child · " + data)
+      return
+    }
+    if (!waitingForReply || data != "Received Kitchen · 東京") unreachable()
+    waitingForReply = false
+  } else return
+
+  // The host queues native view removal. Wait for confirmation before
+  // closing its window so window teardown cannot mask a broken remove().
+  closing = true
+  if (!view.remove()) unreachable()
+  if (!app.setTimeout("awaitRemoval", 25)) unreachable()
+}
+
+export function awaitRemoval(): void {
+  const view = aboutView
+  const win = aboutWindow
+  if (!view || !win || !win.exists()) { unreachable(); return }
+  if (view.exists()) {
+    if (!app.setTimeout("awaitRemoval", 25)) unreachable()
+    return
+  }
+  aboutView = null
+  win.close()
+}
+
+export function dismiss(): void {
+  const win = aboutWindow
+  if (win && !closing) {
+    closing = true
+    win.close()
+  }
+}
+
+export function zoomChild(): void {
+  const view = aboutView
+  if (!view || closing) { status("Open the child window first"); return }
+  if (!view.setPageZoom(enlarged ? 1.0 : 1.25)) { status("Zoom unavailable"); return }
+  enlarged = !enlarged
+  status(enlarged ? "Child zoom 125%" : "Child zoom 100%")
+}
+
+export function sendNote(): void {
+  const view = aboutView
+  if (!view || closing) { status("Open the child window first"); return }
+  if (!isDefined(SPARK_NATIVE)) { status("Page messaging requires a native build"); return }
+  const note = app.value("draft")
+  if (!view.sendMessage(note.length ? note.slice(0, 100) : "Hello from Spark")) status("Messaging unavailable")
+}
 export function menu(): void {
   app.showContextMenu('[{"label":"Toggle playback","action":"toggle"},{"label":"Center window","action":"middle"},{"label":"About","action":"about"}]')
 }

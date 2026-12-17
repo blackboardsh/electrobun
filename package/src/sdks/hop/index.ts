@@ -472,3 +472,245 @@ export function setInterval(handler: string, delay: i32): i32 {
 }
 export function clearInterval(id: i32): void { cancelTimer(id) }
 export function clearTimeout(id: i32): void { cancelTimer(id) }
+
+
+// Each BrowserWindow owns an independent native desktop window. Host actions
+// are queued, so use Ready before inspecting the initial frame.
+@external("hop", "windowCommand")
+declare function windowCommand(op: i32, id: i32, text: string, a: i32, b: i32): i32
+
+export enum WindowEvent {
+  Ready = 1,
+  Closed,
+  Focus,
+  Blur,
+  Move,
+  Resize,
+}
+
+export class BrowserWindow {
+  readonly id: i32
+
+  constructor(title: string | null, width: i32 = 640, height: i32 = 480, handler: string = "") {
+    this.id = title === null ? 0 : windowCommand(0, 0, title, width, height)
+    if (handler.length && this.id >= 0) this.onEvent(handler)
+  }
+
+  static primary(): BrowserWindow { return new BrowserWindow(null) }
+  private send(op: i32, text: string = "", a: i32 = 0, b: i32 = 0): i32 {
+    return this.id >= 0 ? windowCommand(op, this.id, text, a, b) : 0
+  }
+  close(): void { this.send(1) }
+  show(): void { this.send(2) }
+  hide(): void { this.send(3) }
+  focus(): void { this.send(4) }
+  move(x: i32, y: i32): void { this.send(5, "", x, y) }
+  resize(width: i32, height: i32): void { this.send(6, "", width, height) }
+  maximize(): void { this.send(7) }
+  minimize(): void { this.send(8) }
+  restore(): void { this.send(9) }
+  fullscreen(enabled: bool): void { this.send(10, "", i32(enabled)) }
+  alwaysOnTop(enabled: bool): void { this.send(11, "", i32(enabled)) }
+  setTitle(title: string): void { this.send(12, title) }
+  center(): void { this.send(13) }
+  onEvent(handler: string): void { this.send(14, handler) }
+  exists(): bool { return (this.send(15) & 1) != 0 }
+  isVisible(): bool { return (this.send(15) & 2) != 0 }
+  isMinimized(): bool { return (this.send(15) & 4) != 0 }
+  isMaximized(): bool { return (this.send(15) & 8) != 0 }
+  isFullscreen(): bool { return (this.send(15) & 16) != 0 }
+  isAlwaysOnTop(): bool { return (this.send(15) & 32) != 0 }
+  getFrame(): Rect | null {
+    const data = new Float64Array(4)
+    if (!this.send(16, "", i32(data.dataStart))) return null
+    return new Rect(data[0], data[1], data[2], data[3])
+  }
+}
+
+
+// Window IDs and BrowserView IDs are separate. Operations keep their target
+// even when another view is focused or another window uses the same title.
+@external("hop", "browserView")
+declare function browserView(op: i32, id: i32, argument: string, param: i32): i32
+@external("hop", "browserViewEvent")
+declare function browserViewEvent(id: i32, field: i32, ptr: usize, cap: i32): i32
+
+export class BrowserView {
+  readonly id: i32
+  constructor(windowId: i32, url: string, handler: string = "", partition: string = "persist:default", autoResize: bool = true) {
+    const ok = partition == "persist:default" || browserView(23, windowId, partition, 0) > 0
+    this.id = ok ? browserView(0, windowId, url, autoResize ? 0 : 1) : 0
+    if (this.id && handler.length) this.onEvent(handler)
+  }
+  private call(op: i32, arg: string = "", param: i32 = 0): bool {
+    return browserView(op, this.id, arg, param) > 0
+  }
+  setFrame(x: i32, y: i32, width: i32, height: i32): bool {
+    return this.call(1, x.toString() + "," + y.toString() + "," + width.toString() + "," + height.toString())
+  }
+  loadURL(url: string): bool { return this.call(2, url) }
+  goBack(): bool { return this.call(3) }
+  goForward(): bool { return this.call(4) }
+  reload(): bool { return this.call(5) }
+  remove(): bool { return this.call(6) }
+  setHidden(hidden: bool): bool { return this.call(7, "", i32(hidden)) }
+  setTransparent(value: bool): bool { return this.call(8, "", i32(value)) }
+  setPassthrough(value: bool): bool { return this.call(9, "", i32(value)) }
+  setPageZoom(zoom: f64): bool { return zoom >= 0.25 && zoom <= 5 && this.call(10, "", i32(zoom * 1000)) }
+  findInPage(text: string, forward: bool = true, matchCase: bool = false): bool {
+    return this.call(11, text, i32(forward) + 2 * i32(matchCase))
+  }
+  stopFind(): bool { return this.call(12) }
+  openDevTools(): bool { return this.call(13, "", 1) }
+  closeDevTools(): bool { return this.call(13) }
+  toggleDevTools(): bool { return this.call(13, "", 2) }
+  setSpellCheck(enabled: bool): bool { return this.call(14, "", i32(enabled)) }
+  canGoBack(): bool { return this.call(15) }
+  canGoForward(): bool { return this.call(16) }
+  getPageZoom(): f64 { return f64(browserView(17, this.id, "", 0)) / 1000 }
+  exists(): bool { return this.call(18) }
+  executeJavascript(script: string): bool { return this.call(19, script) }
+  sendMessage(message: string): bool { return this.call(20, message) }
+  onEvent(handler: string): bool { return this.call(21, handler) }
+  setPreload(script: string): bool { return this.call(22, script) }
+  setNavigationRules(rulesJson: string): bool { return this.call(24, rulesJson) }
+  private static field(id: i32, field: i32): string {
+    const bytes = new Uint8Array(16384)
+    const n = browserViewEvent(id, field, bytes.dataStart, bytes.length)
+    return n > 0 ? String.UTF8.decodeUnsafe(bytes.dataStart, n) : ""
+  }
+  static eventName(id: i32): string { return BrowserView.field(id, 0) }
+  static eventDetail(id: i32): string { return BrowserView.field(id, 1) }
+}
+
+
+// Once the exported handler runs, dialogPaths() holds the latest selection.
+@external("hop", "pickPaths")
+declare function pickPaths(handler: string, types: string, start: string, flags: i32): void
+@external("hop", "pickedPath")
+declare function pickedPath(index: i32, ptr: usize, capacity: i32): i32
+export function selectFiles(handler: string, typesCSV: string = "*", multiple: bool = true, startFolder: string = "~/"): void {
+  pickPaths(handler, typesCSV, startFolder, multiple ? 5 : 1)
+}
+export function selectFolder(handler: string, multiple: bool = false, startFolder: string = "~/"): void {
+  pickPaths(handler, "*", startFolder, multiple ? 6 : 2)
+}
+export function dialogPaths(): string[] {
+  const result = new Array<string>()
+  for (let i = 0; i < 256; i++) {
+    const n = pickedPath(i, 0, 0)
+    if (n <= 0 || n > 65536) break
+    const bytes = new Uint8Array(n)
+    if (pickedPath(i, bytes.dataStart, n) != n) break
+    result.push(String.UTF8.decode(bytes.buffer))
+  }
+  return result
+}
+
+@external("hop", "appDataPath")
+declare function dataPath(ptr: usize, capacity: i32): i32
+export function appDataPath(): string {
+  const n = dataPath(0, 0)
+  if (n <= 0 || n > 65536) return ""
+  const bytes = new Uint8Array(n)
+  return dataPath(bytes.dataStart, n) == n ? String.UTF8.decode(bytes.buffer) : ""
+}
+
+@external("hop", "shellPath")
+declare function shellPath(op: i32, path: string): i32
+export function openPath(path: string): bool { return shellPath(1, path) != 0 }
+export function showItemInFolder(path: string): bool { return shellPath(2, path) != 0 }
+export function moveToTrash(path: string): bool { return shellPath(3, path) != 0 }
+
+@external("hop", "showNotification")
+declare function sendNotification(title: string, body: string, subtitle: string, silent: bool): void
+export function showNotification(title: string, body: string = "", subtitle: string = "", silent: bool = false): void {
+  sendNotification(title, body, subtitle, silent)
+}
+@external("hop", "trayCommand")
+declare function trayCommand(op: i32, title: string): void
+export function showTray(): void { trayCommand(1, "") }
+export function hideTray(): void { trayCommand(2, "") }
+export function setTrayTitle(title: string): void { trayCommand(3, title) }
+@external("hop", "trayBounds")
+declare function readTrayBounds(ptr: usize): i32
+export function getTrayBounds(): Rect | null {
+  const data = new Float64Array(4)
+  return readTrayBounds(data.dataStart) == 0 ? null : rectAt(data, 0)
+}
+
+
+// Socket payloads are available during the exported callback (id, event).
+export enum SocketEvent { Open = 1, Text, Binary, Close, Error }
+@external("hop", "socketConnect")
+export declare function socketConnect(url: string, handler: string): i32
+@external("hop", "socketWrite")
+declare function socketWrite(id: i32, ptr: usize, length: i32, binary: bool): bool
+@external("hop", "socketRead")
+declare function socketRead(id: i32, ptr: usize, capacity: i32): i32
+@external("hop", "socketClose")
+export declare function socketClose(id: i32): void
+
+export function socketSend(id: i32, text: string): bool {
+  const data = String.UTF8.encode(text)
+  return socketWrite(id, changetype<usize>(data), data.byteLength, false)
+}
+export function socketSendBytes(id: i32, data: Uint8Array): bool {
+  return socketWrite(id, data.dataStart, data.length, true)
+}
+export function socketBytes(id: i32): Uint8Array {
+  const n = socketRead(id, 0, 0)
+  if (n <= 0 || n > 1048576) return new Uint8Array(0)
+  const data = new Uint8Array(n)
+  return socketRead(id, data.dataStart, n) == n ? data : new Uint8Array(0)
+}
+export function socketText(id: i32): string {
+  return String.UTF8.decode(socketBytes(id).buffer)
+}
+
+// Session operations run after this guest call returns. The exported handler
+// receives a request ID; its result is valid for the duration of the callback.
+@external("hop", "sessionRequest")
+declare function sessionRequest(op: i32, partition: string, data: string, extra: string, handler: string): i32
+@external("hop", "sessionResult")
+declare function sessionResult(id: i32, ptr: usize, capacity: i32): i32
+
+export class Session {
+  constructor(public partition: string = "persist:default") {}
+  static fromPartition(name: string): Session { return new Session(name) }
+  static defaultSession(): Session { return new Session() }
+  static available(): bool { return sessionRequest(0, "", "", "", "") == 1 }
+  getCookies(filterJson: string, handler: string): i32 {
+    return sessionRequest(1, this.partition, filterJson, "", handler)
+  }
+  setCookie(cookieJson: string, handler: string): i32 {
+    return sessionRequest(2, this.partition, cookieJson, "", handler)
+  }
+  removeCookie(url: string, name: string, handler: string): i32 {
+    return sessionRequest(3, this.partition, url, name, handler)
+  }
+  clearCookies(handler: string): i32 {
+    return sessionRequest(4, this.partition, "", "", handler)
+  }
+  clearStorageData(typesJson: string, handler: string): i32 {
+    return sessionRequest(5, this.partition, typesJson, "", handler)
+  }
+  static succeeded(id: i32): bool { return sessionResult(id, 0, 0) >= 0 }
+  static cookiesJson(id: i32): string | null {
+    const n = sessionResult(id, 0, 0)
+    if (n <= 0 || n > 1048576) return null
+    const bytes = new Uint8Array(n)
+    if (sessionResult(id, bytes.dataStart, n) != n) return null
+    return String.UTF8.decodeUnsafe(bytes.dataStart, n)
+  }
+}
+
+
+@external("hop", "systemPath")
+declare function readSystemDir(name: string, ptr: usize, capacity: i32): i32
+export function systemPath(name: string): string {
+  const n = readSystemDir(name, 0, 0)
+  if (n <= 0 || n > 65536) return ""
+  const bytes = new Uint8Array(n)
+  return readSystemDir(name, bytes.dataStart, n) == n ? String.UTF8.decode(bytes.buffer) : ""
+}

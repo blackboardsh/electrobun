@@ -1,0 +1,71 @@
+---
+title: WebSockets in Spark
+description: Connect a packaged Spark app to a WebSocket service and process text or binary messages.
+---
+
+Use `socketConnect` in a native Spark app when the server needs to push
+updates while the window is open. For individual requests, see
+[HTTP in Spark](/electrobun/guides/spark-network/).
+
+## Connect to a local echo server
+
+This example expects a WebSocket server at `ws://127.0.0.1:8080/echo`.
+Add `<p>{status}</p>` to your view. The app sends a message after the
+handshake and displays the first reply.
+
+```ts
+import {
+  window, text, socketConnect, socketSend, socketClose, socketText, SocketEvent,
+} from "electrobun"
+
+export function start(): void {
+  window("Echo")
+  const id = socketConnect("ws://127.0.0.1:8080/echo", "onSocket")
+  text("status", id ? "Connecting" : "Socket unavailable")
+}
+
+export function onSocket(id: i32, event: i32): void {
+  if (event == SocketEvent.Open) {
+    if (!socketSend(id, "Hello")) {
+      text("status", "Could not send message")
+      socketClose(id)
+    }
+  } else if (event == SocketEvent.Text) {
+    text("status", socketText(id))
+    socketClose(id)
+  } else if (event == SocketEvent.Error) {
+    text("status", "Connection failed")
+  }
+}
+```
+
+## Connection lifecycle
+
+`socketConnect(url, handler)` returns a positive connection ID or zero if
+the host cannot queue a connection. Pass the name of an exported function
+that accepts two `i32` values.
+
+| Event | Action |
+| --- | --- |
+| `SocketEvent.Open` | Send text with `socketSend(id, text)` or binary data with `socketSendBytes(id, bytes)`. |
+| `SocketEvent.Text` | Copy the current message with `socketText(id)`. |
+| `SocketEvent.Binary` | Copy the current message with `socketBytes(id)`. |
+| `SocketEvent.Close` | The close handshake completed. Discard the ID. |
+| `SocketEvent.Error` | The connection failed. Discard the ID. |
+
+Read messages inside their callback. Sending returns `true` when the host
+queues the message. Handle `false` if the connection is closing, the queue is
+full, or the message is too large. Each app can hold four connections with
+four outgoing messages each. A message is limited to 1 MiB after reassembly.
+Call `socketClose(id)` when the connection is no longer needed.
+
+## Network policy
+
+Use `wss://` with a trusted server certificate for remote endpoints. Plain
+`ws://` is limited to the numeric loopback addresses `127.0.0.1` and
+`[::1]`. The native client rejects redirects, URL credentials and fragments.
+It does not share webview cookies or negotiate extensions or subprotocols.
+
+In Spark OS, `socketConnect` returns zero. Browser WebSockets cannot reliably
+exclude browser credentials. Test live connections in a native build.
+Remix OS rejects socket imports.

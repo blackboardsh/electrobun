@@ -60,7 +60,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addOptions("hop_options", options);
     exe.root_module.addObjectFile(b.path("thunder.o"));
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "user32", "gdi32" }) |lib|
+        for ([_][]const u8{ "user32", "gdi32", "shell32", "ole32", "uuid", "ws2_32" }) |lib|
             exe.root_module.linkSystemLibrary(lib, .{});
     }
     const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = if (jit) @as(enum { interp, both }, .both) else .interp });

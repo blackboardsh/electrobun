@@ -42,6 +42,10 @@
         <div class="row">
           <button onclick={about}>Open child</button>
           <button onclick={dismiss}>Close child</button>
+          <button onclick={zoomChild}>Zoom child</button>
+        </div>
+        <div class="row">
+          <button onclick={sendNote}>Send note to child</button>
           <button onclick={rename}>Use note as title</button>
         </div>
         <h3>System actions</h3>
@@ -55,7 +59,7 @@
           <div class="swatch" style:background-color={color}></div>
           <span>{color}</span>
         </div>
-        <p>Try the tray menu to pause the scene.</p>
+
       </div>
       <div class:hidden={hideInspector}>
         <h2>Host inspector</h2>

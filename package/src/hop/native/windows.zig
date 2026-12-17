@@ -1,0 +1,188 @@
+// Native window IDs never cross the guest boundary. Commands run on the
+// desktop queue to avoid reentering the guest while it holds the UI lock.
+const std = @import("std");
+const eb = @import("electrobun");
+const loop = @import("loop.zig");
+const a = std.heap.c_allocator;
+const Window = struct {
+    id: i32 = -1,
+    native: u32 = 0,
+    handler: []const u8 = "",
+};
+const Message = struct {
+    id: i32,
+    op: i32,
+    text: []const u8 = "",
+    x: i32 = 0,
+    y: i32 = 0,
+    event: i32 = 0,
+    cleanup: u32 = 0,
+};
+const Callback = *const fn ([]const u8, i32, i32) void;
+var core: *eb.Core = undefined;
+var callback: Callback = undefined;
+var detached: *const fn (u32) void = undefined;
+var primary = Window{ .id = 0 };
+var children: [32]Window = @splat(.{});
+var serial: i32 = 0;
+var queue: std.ArrayList(Message) = .empty;
+
+pub fn init(host: *eb.Core, notify: Callback, cleanup: *const fn (u32) void) void {
+    core = host;
+    callback = notify;
+    detached = cleanup;
+}
+pub fn attachPrimary(native: u32) void {
+    primary.native = native;
+    emit(&primary, 1);
+}
+pub fn hasOpenChildren() bool {
+    for (children) |w| if (w.native != 0) return true;
+    return false;
+}
+pub fn hasChildren() bool {
+    for (children) |w| if (w.id > 0) return true;
+    return false;
+}
+fn lookup(id: i32) ?*Window {
+    if (id == 0) return &primary;
+    if (id < 0) return null;
+    for (&children) |*w| if (w.id == id) return w;
+    return null;
+}
+pub fn resolve(id: i32) ?u32 {
+    const w = lookup(id) orelse return null;
+    return if (w.native == 0) null else w.native;
+}
+fn byNative(native: u32) ?*Window {
+    if (native == 0) return null;
+    if (primary.native == native) return &primary;
+    for (&children) |*w| if (w.native == native) return w;
+    return null;
+}
+fn post(m: Message) void {
+    queue.append(a, m) catch @panic("Unable to enqueue window event");
+    if (queue.items.len == 1) loop.post(0, null, dispatch);
+}
+fn dispatch(_: ?*anyopaque) callconv(.c) void {
+    var batch = queue;
+    queue = .empty;
+    defer batch.deinit(a);
+    for (batch.items) |m| {
+        defer if (m.text.len > 0) a.free(m.text);
+        if (m.cleanup != 0) detached(m.cleanup);
+        if (m.event != 0) {
+            if (m.text.len > 0 and (m.event == 2 or resolve(m.id) != null)) callback(m.text, m.id, m.event);
+            continue;
+        }
+        apply(m) catch |err| {
+            std.log.warn("Spark window {d} operation {d}: {s}", .{ m.id, m.op, @errorName(err) });
+            if (m.op == 0) if (lookup(m.id)) |w| release(w);
+        };
+    }
+}
+fn emit(w: *Window, event: i32) void {
+    if (w.handler.len == 0) return;
+    post(.{ .op = -1, .id = w.id, .event = event, .text = a.dupe(u8, w.handler) catch return });
+}
+fn release(w: *Window) void {
+    post(.{ .op = -1, .id = w.id, .event = 2, .text = w.handler, .cleanup = w.native });
+    w.* = .{};
+}
+fn closed(native: u32) callconv(.c) void {
+    if (byNative(native)) |w| release(w);
+}
+fn focus(native: u32) callconv(.c) void {
+    if (byNative(native)) |w| emit(w, 3);
+}
+fn blur(native: u32) callconv(.c) void {
+    if (byNative(native)) |w| emit(w, 4);
+}
+fn move(native: u32, _: f64, _: f64) callconv(.c) void {
+    if (byNative(native)) |w| emit(w, 5);
+}
+fn resize(native: u32, _: f64, _: f64, _: f64, _: f64) callconv(.c) void {
+    if (byNative(native)) |w| emit(w, 6);
+}
+pub const callbacks = eb.WindowCallbacks{ .close = closed, .focus = focus, .blur = blur, .move = move, .resize = resize };
+
+fn apply(m: Message) !void {
+    if (m.op == 0) {
+        const w = lookup(m.id) orelse return;
+        w.native = try core.createWindow(.{
+            .title = m.text,
+            .frame = .{ .width = @floatFromInt(m.x), .height = @floatFromInt(m.y) },
+            .centered = true,
+            .callbacks = callbacks,
+        });
+        if (w.native == 0) return error.NoWindow;
+        emit(w, 1);
+        return;
+    }
+    const id = resolve(m.id) orelse return;
+    switch (m.op) {
+        1 => try core.closeWindow(id),
+        2 => try core.showWindow(id, true),
+        3 => try core.hideWindow(id),
+        4 => try core.activateWindow(id),
+        5 => try core.setWindowPosition(id, @floatFromInt(m.x), @floatFromInt(m.y)),
+        6 => try core.setWindowSize(id, @floatFromInt(m.x), @floatFromInt(m.y)),
+        7 => try core.maximizeWindow(id),
+        8 => try core.minimizeWindow(id),
+        9 => {
+            if (core.isWindowFullScreen(id)) try core.setWindowFullScreen(id, false);
+            if (core.isWindowMaximized(id)) try core.unmaximizeWindow(id);
+            try core.restoreWindow(id);
+            try core.showWindow(id, true);
+        },
+        10 => try core.setWindowFullScreen(id, m.x != 0),
+        11 => try core.setWindowAlwaysOnTop(id, m.x != 0),
+        12 => try core.setWindowTitle(id, m.text),
+        13 => try core.centerWindow(id),
+        else => unreachable,
+    }
+}
+fn state(id: u32) i32 {
+    var mask: i32 = 1;
+    if (core.isWindowVisible(id)) mask |= 2;
+    if (core.isWindowMinimized(id)) mask |= 4;
+    if (core.isWindowMaximized(id)) mask |= 8;
+    if (core.isWindowFullScreen(id)) mask |= 16;
+    if (core.isWindowAlwaysOnTop(id)) mask |= 32;
+    return mask;
+}
+pub fn command(op: i32, handle: i32, text: []const u8, x: i32, y: i32, out: ?[]u8) i32 {
+    if ((op == 0 or op == 6) and (x < 64 or y < 64 or x > 8192 or y > 8192)) return if (op == 0) -1 else 0;
+    if (op == 15) return state(resolve(handle) orelse return 0);
+    if (op == 16) {
+        const dest = out orelse return 0;
+        const rect = core.getWindowFrame(resolve(handle) orelse return 0) catch return 0;
+        const values = [4]f64{ rect.x, rect.y, rect.width, rect.height };
+        @memcpy(dest, std.mem.asBytes(&values));
+        return 1;
+    }
+    if (op < 0 or op > 14 or queue.items.len >= 1024) return if (op == 0) -1 else 0;
+    if (op == 0) {
+        for (&children) |*w| {
+            if (w.id != -1) continue;
+            if (serial == std.math.maxInt(i32)) return -1;
+            serial += 1;
+            w.id = serial;
+            post(.{ .id = serial, .op = op, .text = a.dupe(u8, text) catch {
+                w.* = .{};
+                return -1;
+            }, .x = x, .y = y });
+            return serial;
+        }
+        return -1;
+    }
+    const w = lookup(handle) orelse return 0;
+    if (op == 14) {
+        const handler = a.dupe(u8, text) catch return 0;
+        a.free(w.handler);
+        w.handler = handler;
+        return 1;
+    }
+    post(.{ .id = handle, .op = op, .text = if (op == 12) a.dupe(u8, text) catch return 0 else "", .x = x, .y = y });
+    return 1;
+}

@@ -1,3 +1,4 @@
+import { socketImports } from './sockets.js'
 // Exercise the actual import gate without executing guest actions.
 import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
@@ -58,7 +59,7 @@ const desktop = desktopImports(
   { assets: new Map(), files: new Map() },
 )
 const network = networkImports(null, () => {}, () => {})
-for (const name of Object.keys({ ...desktop.methods, ...network })) {
+for (const name of Object.keys({ ...desktop.methods, ...socketImports, ...network })) {
   assert.ok(names.has(name), 'Missing SDK declaration for ' + name)
   const module = await probe([name])
   assert.throws(() => launch(module), /Unsupported import/)
@@ -107,3 +108,18 @@ assert.equal(timers('@timer', [2])[0].name, 'tick')
 await new Promise(resolve => setTimeout(resolve, 40))
 assert.deepEqual(fired, [1, 2])
 delete globalThis.self
+
+// Socket declarations remain linkable in Spark OS, with an explicit
+// unsupported return code. A Remix cannot import them at all.
+const socketGuest = await compile(`
+import {socketConnect, socketSend, socketSendBytes, socketClose, socketBytes, socketText, signal} from 'electrobun'
+export function start():void {
+  const id=socketConnect('wss://example.test/', 'onSocket')
+  if(id || socketSend(id, 'hello') || socketSendBytes(id, new Uint8Array(2)) ||
+     socketText(id).length || socketBytes(id).length) unreachable()
+  socketClose(id)
+  signal('unsupported', 1)
+}`, { 'index.ts': read('../../sdks/hop/index.ts') })
+const socketModule = await WebAssembly.compile(socketGuest)
+assert.equal(launch(socketModule, { assets: new Map() })('start')[0].name, 'unsupported')
+assert.throws(() => launch(socketModule), /Unsupported import/)

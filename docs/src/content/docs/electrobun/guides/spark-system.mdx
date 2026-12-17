@@ -1,0 +1,98 @@
+---
+title: Spark desktop services
+description: Select documents and folders, open files in other applications, and control your app’s tray item and notifications.
+---
+
+## Select documents
+
+Call `selectFiles` in response to a user action. The first argument names
+an exported callback. Read `dialogPaths()` inside it. Cancelling the dialog
+returns an empty list.
+
+```ts
+import {
+  selectFiles, dialogPaths, systemPath, readTextFile, text
+} from "electrobun"
+
+export function browse(): void {
+  selectFiles("selected", "txt,md", true, systemPath("documents"))
+}
+
+export function selected(): void {
+  const paths = dialogPaths()
+  if (!paths.length) return
+  const contents = readTextFile(paths[0])
+  if (contents != null) text("preview", contents)
+}
+```
+
+The second argument filters file extensions and defaults to `"*"`. Set
+the third argument to `false` for a single document. The native picker
+accepts up to 256 results per dialog. Wait for the callback before opening
+another dialog. The existing `openFileDialog` and `dialogPath` functions
+remain available for single-file workflows.
+
+## Work in a selected folder
+
+Use `selectFolder("folderSelected")` to request one folder. Pass `true`
+as the second argument to allow several. The optional third argument sets
+the starting location.
+
+```ts
+import { dialogPaths, listFiles, readTextFile } from "electrobun"
+
+export function folderSelected(): void {
+  const folders = dialogPaths()
+  if (!folders.length) return
+  const folder = folders[0]
+  const names = listFiles(folder)
+  if (names.includes("notes.txt")) {
+    const note = readTextFile(folder + "/notes.txt")
+    // Use the contents when note is non-null.
+  }
+}
+```
+
+Keep the selected path intact. Append a forward slash and a relative
+filename on all platforms. A native selection grants access for this process
+only. Selecting a file grants read and write access to that file. Selecting
+a folder allows reading, listing files and writing beneath it. Descendant
+paths reject traversal and symbolic links. Deletion and trash operations
+are restricted to [private app data](/electrobun/guides/spark-storage/).
+
+## Look up system paths
+
+`appDataPath()` returns the path to the native app’s private storage.
+Pass relative paths to the file APIs to use it.
+
+Use `systemPath(name)` to choose a starting folder for a native dialog.
+Supported names include `home`, `desktop`, `documents`, `downloads`,
+`pictures`, `music`, `videos`, `temp`, `appData`, `config`, `cache`, `logs`,
+`userData`, `userCache` and `userLogs`. Looking up a path grants no file access.
+An unavailable location returns an empty string.
+
+## Open, reveal or trash a file
+
+- `openPath(path)` asks for confirmation before opening a file with the default application.
+- `showItemInFolder(path)` asks the system file manager to reveal the file.
+- `moveToTrash(path)` asks the system to trash a private file.
+
+Each function returns whether the host queued the request. The system
+may decline it later. All three require an existing regular file.
+
+## Tray and notifications
+
+Create a tray item with `tray("Show")` in `start()`. Use `setTrayTitle("Ready")`,
+`hideTray()` and `showTray()` to change it. Read `getTrayBounds()` after
+startup. It returns `null` when the platform cannot report a position.
+
+`showNotification("Import finished", "12 documents", "Library", true)`
+sets a title, body, subtitle and silent preference. Only the title is
+required. Delivery and presentation depend on system settings.
+
+## Spark OS
+
+The virtual picker uses files and folders in the preview’s own app data.
+Path lookups return an empty string. Opening or revealing a file stays in the
+preview. The preview declines trash requests and shows notifications silently.
+Test native file associations, permissions and tray placement on each target.
