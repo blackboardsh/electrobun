@@ -226,7 +226,7 @@ export async function smokeRelease(options) {
         assert.ok(index >= 0, `Published template missing: ${scenario.id}`);
         const projectName = `smoke-${scenario.id}`;
         project = join(scratch, projectName);
-        const picker = { hutch, channel, cwd: scratch, index, id: scenario.id, label: catalog.templates[index].name,
+        const picker = { hutch, channel, cwd: scratch, index, processes: catalog.templates.map(t => t.mainProcess), id: scenario.id, label: catalog.templates[index].name,
           projectName, version: options.version, log: join(output, 'picker.log') };
         const pickerPath = join(output, 'picker-plan.json');
         writeFileSync(pickerPath, JSON.stringify(picker));

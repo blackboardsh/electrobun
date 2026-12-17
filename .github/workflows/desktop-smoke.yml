@@ -29,6 +29,10 @@ on:
         description: Diagnose only the native Windows x64 runner
         type: boolean
         default: false
+      linux_x64_only:
+        description: Validate only the native Linux x64 runner
+        type: boolean
+        default: false
       linux_arm_only:
         description: Validate only the native Linux ARM runner
         type: boolean
@@ -73,7 +77,7 @@ jobs:
         # Related runner graphics issue:
         # https://github.com/actions/runner-images/issues/14751
         # ARM desktop validation uses the Namespace macOS 26 image.
-        include: ${{ fromJSON(inputs.macos_intel_only && '[{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","platform":"macos-arm64","python":"arm64"}]' || inputs.windows_x64_only && '[{"runner":"windows-2022","platform":"windows-x64","python":"x64"}]' || inputs.windows_only && '[{"runner":"windows-2022","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]' || inputs.linux_arm_only && '[{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"}]' || '[{"runner":"macos-26","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"},{"runner":"windows-2022","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]') }}
+        include: ${{ fromJSON(inputs.macos_intel_only && '[{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"}]' || inputs.macos_arm_only && '[{"runner":"macos-26","platform":"macos-arm64","python":"arm64"}]' || inputs.windows_x64_only && '[{"runner":"windows-2022","platform":"windows-x64","python":"x64"}]' || inputs.windows_only && '[{"runner":"windows-2022","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]' || inputs.linux_x64_only && '[{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"}]' || inputs.linux_arm_only && '[{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"}]' || '[{"runner":"macos-26","platform":"macos-arm64","python":"arm64"},{"runner":"macos-15-intel","platform":"macos-x64","python":"x64"},{"runner":"ubuntu-24.04","platform":"linux-x64","python":"x64"},{"runner":"ubuntu-24.04-arm","platform":"linux-arm64","python":"arm64"},{"runner":"windows-2022","platform":"windows-x64","python":"x64"},{"runner":"windows-11-arm","platform":"windows-arm64","python":"x64"}]') }}
     # Keep logical matrix targets stable for test selection and artifact names.
     # Linux, ARM macOS, and x64 Windows use Namespace; Intel macOS and ARM Windows use GitHub.
     # Keep focused diagnostics from updating the full-suite cache.
@@ -106,13 +110,14 @@ jobs:
           MACOS_ARM_ONLY: ${{ inputs.macos_arm_only }}
           WINDOWS_X64_ONLY: ${{ inputs.windows_x64_only }}
           WINDOWS_ONLY: ${{ inputs.windows_only }}
+          LINUX_X64_ONLY: ${{ inputs.linux_x64_only }}
           LINUX_ARM_ONLY: ${{ inputs.linux_arm_only }}
           SCENARIOS: ${{ inputs.scenarios }}
           DIAGNOSTICS: ${{ inputs.bunny_diagnostics }}
           NATIVE_ONLY: ${{ inputs.bunny_native_only }}
           SOURCE_OVERLAY: ${{ inputs.bunny_source_overlay }}
         run: |
-          node -e 'const e = process.env; const intel = e.INTEL_ONLY === "true"; const windows = e.WINDOWS_X64_ONLY === "true"; const native = e.NATIVE_ONLY === "true"; if (intel === windows || e.MACOS_ARM_ONLY === "true" || e.WINDOWS_ONLY === "true" || e.LINUX_ARM_ONLY === "true" || e.SCENARIOS !== "bunny" || (native ? !windows || e.DIAGNOSTICS === "true" || e.SOURCE_OVERLAY === "true" : e.DIAGNOSTICS !== "true" || (e.SOURCE_OVERLAY === "true" && !intel))) throw new Error("Bunny diagnostics require one focused runner; native-only requires Windows x64 without renderer probes or source overlay")'
+          node -e 'const e = process.env; const intel = e.INTEL_ONLY === "true"; const windows = e.WINDOWS_X64_ONLY === "true"; const native = e.NATIVE_ONLY === "true"; if (intel === windows || e.MACOS_ARM_ONLY === "true" || e.WINDOWS_ONLY === "true" || e.LINUX_X64_ONLY === "true" || e.LINUX_ARM_ONLY === "true" || e.SCENARIOS !== "bunny" || (native ? !windows || e.DIAGNOSTICS === "true" || e.SOURCE_OVERLAY === "true" : e.DIAGNOSTICS !== "true" || (e.SOURCE_OVERLAY === "true" && !intel))) throw new Error("Bunny diagnostics require one focused runner; native-only requires Windows x64 without renderer probes or source overlay")'
       - name: Verify native macOS runner architecture
         if: runner.os == 'macOS'
         shell: bash

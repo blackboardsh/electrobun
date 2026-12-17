@@ -41,6 +41,13 @@ def initialize(plan):
     threading.Thread(target=read, daemon=True).start()
     write = child.write if sys.platform == 'win32' else child.send
     transcript = ''
+    def choose(index):
+        for _ in range(index):
+            write('\x1b[B')
+            time.sleep(0.05)
+        write('\r')
+
+    process = None
     selected = False
     named = False
     deadline = time.monotonic() + 900
@@ -59,15 +66,26 @@ def initialize(plan):
                 log.flush()
                 transcript += chunk
                 visible = ANSI.sub('', transcript)
-                if not selected and f'Choose an Electrobun {plan["channel"]} template' in visible:
-                    # Catalog order is the picker's order; each arrow is a real key.
-                    for _ in range(plan['index']):
-                        write('\x1b[B')
-                        time.sleep(0.05)
-                    write('\r')
-                    selected = True
+                if not process and f'Choose a main process ({plan["channel"]})' in visible:
+                    processes = plan['processes']
+                    process = processes[plan['index']]
+                    # Hutch groups by first occurrence, swapping Spark into slot zero.
+                    groups = list(dict.fromkeys(processes))
+                    if 'spark' in groups:
+                        pos = groups.index('spark')
+                        groups[0], groups[pos] = groups[pos], groups[0]
+                    choose(groups.index(process))
+                if not selected:
+                    if process and f'Choose a {process.capitalize()} template' in visible:
+                        choose(processes[:plan['index']].count(process))
+                        selected = True
+                    elif f'Choose an Electrobun {plan["channel"]} template' in visible:
+                        # Older published releases have a single flat menu.
+                        choose(plan['index'])
+                        selected = True
                 if selected and not named and 'Project name [' in visible:
-                    if f'Selected {plan["label"]}' not in visible:
+                    label = plan["label"].removesuffix(" · Spark") if process else plan["label"]
+                    if f'Selected {label}' not in visible:
                         raise AssertionError('Picker selected an unexpected template')
                     write(plan['projectName'] + '\r\n')
                     named = True
