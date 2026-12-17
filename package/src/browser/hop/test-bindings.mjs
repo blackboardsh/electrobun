@@ -123,3 +123,50 @@ export function start():void {
 const socketModule = await WebAssembly.compile(socketGuest)
 assert.equal(launch(socketModule, { assets: new Map() })('start')[0].name, 'unsupported')
 assert.throws(() => launch(socketModule), /Unsupported import/)
+
+// Exercise a real guest against the preview and a simulated native event.
+// Neither test touches the OS notification center.
+const notificationModule = await WebAssembly.compile(await compile(`
+import { notificationCapabilities, onNotificationClick, showNotificationWithOptions,
+  getNotificationClick } from 'electrobun'
+export function start(): void {
+  if (getNotificationClick() != null) unreachable()
+  if (notificationCapabilities.clickEvents != onNotificationClick("clicked")) unreachable()
+  if (notificationCapabilities.foregroundPresentation != notificationCapabilities.clickEvents) unreachable()
+  if (!showNotificationWithOptions('{"title":"Ready","body":"Done","subtitle":"Jobs","id":"import"}')) unreachable()
+}
+export function clicked(): void {
+  const event = getNotificationClick()
+  if (!event || event.id != "import" || event.actionIdentifier != "default" ||
+      event.dataJson != '{"file":"東京"}') unreachable()
+}
+export function invalid(): void {
+  if (showNotificationWithOptions('{"title":"Ready","id":""}') ||
+      showNotificationWithOptions('{"id":"missing-title"}') ||
+      showNotificationWithOptions('not-json')) unreachable()
+}
+`, { 'index.ts': read('../../sdks/hop/index.ts') }))
+const previewNotifications = launch(notificationModule, { assets: new Map() })
+assert.deepEqual(previewNotifications('start'), [{ kind: 'notify', name: 'Ready', value: 'Jobs\nDone' }])
+assert.deepEqual(previewNotifications('invalid'), [])
+let click
+const simulated = await WebAssembly.instantiate(notificationModule, {
+  env: { abort: () => assert.fail('unexpected guest abort') },
+  hop: {
+    notificationCapabilities: () => 3,
+    onNotificationClick: () => 1,
+    showNotificationWithOptions: () => 1,
+    notificationClick(field, ptr, capacity) {
+      if (!click) return 0
+      const bytes = new TextEncoder().encode(click[field])
+      if (capacity) {
+        assert.equal(bytes.length, capacity)
+        new Uint8Array(simulated.exports.memory.buffer, ptr, capacity).set(bytes)
+      }
+      return bytes.length
+    },
+  },
+})
+simulated.exports.start()
+click = ['import', 'default', '{"file":"東京"}']
+simulated.exports.clicked()

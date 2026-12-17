@@ -74,6 +74,9 @@ export function prepare(runtime, compiled, files, onFault) {
   )
   const run = {
     desktop, webview: runtime.webview,
+    childUI: desktop && ((id, host, html, css) =>
+      childSurface(runtime, compiled, host, html, css,
+        name => send(name, undefined, undefined, false, id), fail)),
     invoke(handler, ...args) {
       if (!WebAssembly.Module.exports(compiled).some(e => e.kind === 'function' && e.name === handler))
         throw Error('Missing desktop handler: ' + handler)
@@ -148,36 +151,25 @@ export function prepare(runtime, compiled, files, onFault) {
     }
     return fields
   }
-  function send(event, module, args, completion = false) {
+  function send(event, module, args, completion = false, child = 0) {
     if (dead || (!completion && pending >= 16)) return
     if (!pending++)
       timer = setTimeout(
         () => fail(Error('App stopped after 2 seconds without a response')),
         2000,
       )
+    const state = event === 'frame' && !readsMetrics ? undefined : desktop?.state(readsMetrics, event === 'frame')
+    if (child && state?.handles) state.handles.currentUI = child
     worker.postMessage({ event, module, args,
       snapshot: module ? desktop?.snapshot : undefined,
-      state: event === 'frame' && !readsMetrics ? undefined : desktop?.state(readsMetrics, event === 'frame'),
+      state,
       fields: event === 'frame' ? undefined : snapshot() })
   }
   function bind(commands) {
     view = createSurface(runtime, root, (id) => send(handlers.get(id)))
     ui = view.ui
     copy = view.copy
-    for (const match of files['view.html'].matchAll(
-      /\bon(?:click|input|change|dblclick)\s*=\s*\{\s*(\w+)\s*\}/g,
-    )) {
-      const name = match[1],
-        id = handlers.size + 1
-      if (
-        !WebAssembly.Module.exports(compiled).some(
-          (e) => e.kind === 'function' && e.name === name,
-        )
-      )
-        throw Error('view.html references missing handler ' + name)
-      if (!ui.handler(...copy(name), id)) throw Error('Unable to bind ' + name)
-      handlers.set(id, name)
-    }
+    bindHandlers(compiled, files['view.html'], ui, copy, handlers)
     update(commands)
     const firstChild = commands.find(c => c.kind === 'windowCommand' && c.value.op === 0)
     run.trayOnly = !!(run.tray || firstChild) && !commands.some(c => c.kind === 'window')
@@ -221,19 +213,7 @@ export function prepare(runtime, compiled, files, onFault) {
         if (kind !== 'frame') desktop?.dispatch({ kind, name, value })
         continue
       }
-      if (!signals.has(name) && signals.size >= 128) throw Error('Too many signals')
-      if (typeof value === 'string') {
-        const id = ui.textValue(...copy(name), ...copy(value))
-        if (!id) throw Error('Failed to update text')
-        signals.set(name, id)
-        continue
-      }
-      if (!Number.isFinite(value)) throw Error('Non-finite signal value')
-      if (!signals.has(name)) {
-        const id = ui.number(...copy(name), value)
-        if (!id) throw Error('Failed to create signal')
-        signals.set(name, id)
-      } else ui.set(signals.get(name), value)
+      applySignal(ui, copy, signals, name, value)
     }
   }
   function paint(w, h, scale) {
@@ -258,58 +238,7 @@ export function prepare(runtime, compiled, files, onFault) {
     layers.attach()
     observer = new ResizeObserver(repaint)
     observer.observe(root)
-    const input = (kind, x = 0, y = 0) => {
-      try {
-        ui.input(kind, x, y)
-        repaint()
-      } catch (e) {
-        fail(e)
-      }
-    }
-    for (const [i, type] of [
-      'pointermove',
-      'pointerdown',
-      'pointerup',
-      'pointerleave',
-    ].entries()) {
-      root.addEventListener(type, (e) => {
-        if (e.target.closest(passes ? '.webview' : '.webview,.gpuview')) return
-        if (i === 1 && !passes) {
-          root.focus()
-          root.setPointerCapture(e.pointerId)
-        }
-        const r = root.getBoundingClientRect()
-        input(i, e.clientX - r.left, e.clientY - r.top)
-      })
-    }
-    root.onblur = () => input(7)
-    root.onkeydown = (e) => {
-      const overlay = passes && e.target.closest('.gpuview')
-      if (e.target !== root && !overlay) return
-      if (e.key !== 'Tab' && !e.isComposing && !e.altKey) {
-        const primary = e.metaKey || e.ctrlKey
-        const printable = !primary && [...e.key].length === 1
-        if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','Enter'].includes(e.key) || (primary && e.key === 'a')) &&
-            ui.editKey(...copy(e.key), e.shiftKey, primary, printable)) {
-          e.preventDefault()
-          repaint()
-          return
-        }
-      }
-      if (overlay) return
-      if (e.key === 'Tab') {
-        e.preventDefault()
-        input(4, +e.shiftKey)
-      }
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault()
-        input(5)
-      }
-    }
-    root.onkeyup = (e) => {
-      if (e.target !== root) return
-      if (e.key === 'Enter' || e.key === ' ') input(6)
-    }
+    attachInput(root, ui, copy, passes, repaint, fail)
     repaint()
   }
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
@@ -351,6 +280,7 @@ export function prepare(runtime, compiled, files, onFault) {
 export function createSurface(runtime, root, dispatch = () => {}) {
   const hardware = document.createElement('canvas')
   const software = document.createElement('canvas')
+  hardware.hidden = software.hidden = true
   root.append(hardware, software)
 
   let gpu
@@ -396,6 +326,162 @@ export function createSurface(runtime, root, dispatch = () => {}) {
       gpu?.dispose()
       hardware.remove()
       software.remove()
+    },
+  }
+}
+
+function bindHandlers(compiled, html, ui, copy, handlers) {
+  for (const match of html.matchAll(
+    /\bon(?:click|input|change|dblclick)\s*=\s*\{\s*(\w+)\s*\}/g,
+  )) {
+    const name = match[1],
+      id = handlers.size + 1
+    if (
+      !WebAssembly.Module.exports(compiled).some(
+        (e) => e.kind === 'function' && e.name === name,
+      )
+    )
+      throw Error('view.html references missing handler ' + name)
+    if (!ui.handler(...copy(name), id)) throw Error('Unable to bind ' + name)
+    handlers.set(id, name)
+  }
+}
+
+function applySignal(ui, copy, signals, name, value) {
+  if (!signals.has(name) && signals.size >= 128) throw Error('Too many signals')
+  if (typeof value === 'string') {
+    const id = ui.textValue(...copy(name), ...copy(value))
+    if (!id) throw Error('Failed to update text')
+    signals.set(name, id)
+    return
+  }
+  if (!Number.isFinite(value)) throw Error('Non-finite signal value')
+  if (!signals.has(name)) {
+    const id = ui.number(...copy(name), value)
+    if (!id) throw Error('Failed to create signal')
+    signals.set(name, id)
+  } else ui.set(signals.get(name), value)
+}
+
+function attachInput(root, ui, copy, passes, repaint, fail) {
+  const input = (kind, x = 0, y = 0) => {
+    try {
+      ui.input(kind, x, y)
+      repaint()
+    } catch (e) {
+      fail(e)
+    }
+  }
+  for (const [i, type] of [
+    'pointermove',
+    'pointerdown',
+    'pointerup',
+    'pointerleave',
+  ].entries()) {
+    root.addEventListener(type, (e) => {
+      if (e.target.closest(passes ? '.webview' : '.webview,.gpuview')) return
+      if (i === 1 && !passes) {
+        root.focus()
+        root.setPointerCapture(e.pointerId)
+      }
+      const r = root.getBoundingClientRect()
+      input(i, e.clientX - r.left, e.clientY - r.top)
+    })
+  }
+  root.onblur = () => input(7)
+  root.onkeydown = (e) => {
+    const overlay = passes && e.target.closest('.gpuview')
+    if (e.target !== root && !overlay) return
+    if (e.key !== 'Tab' && !e.isComposing && !e.altKey) {
+      const primary = e.metaKey || e.ctrlKey
+      const printable = !primary && [...e.key].length === 1
+      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','Enter'].includes(e.key) || (primary && e.key === 'a')) &&
+          ui.editKey(...copy(e.key), e.shiftKey, primary, printable)) {
+        e.preventDefault()
+        repaint()
+        return
+      }
+    }
+    if (overlay) return
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      input(4, +e.shiftKey)
+    }
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      input(5)
+    }
+  }
+  root.onkeyup = (e) => {
+    if (e.target !== root) return
+    if (e.key === 'Enter' || e.key === ' ') input(6)
+  }
+}
+
+// One GPU UI instance per child. Child documents share the app's worker
+// and graphics device, never the main document's UI memory or handler table.
+function childSurface(runtime, compiled, host, html, css, invoke, fail) {
+  const root = document.createElement('div')
+  root.tabIndex = 0
+  root.className = 'surface'
+  root.style.cssText = 'position:absolute;inset:0;overflow:hidden'
+  const handlers = new Map()
+  const signals = new Map()
+  const view = createSurface(runtime, root, id => invoke(handlers.get(id)))
+  const { ui, copy } = view
+  const fields = Array.from(html.matchAll(/<(?:input|textarea|select)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
+  const decoder = new TextDecoder()
+  let mounted = false, dead = false, raf = 0, buffer
+  const observer = new ResizeObserver(repaint)
+  function repaint() {
+    if (raf || dead || !mounted) return
+    raf = requestAnimationFrame(() => {
+      raf = 0
+      const { clientWidth: w, clientHeight: h } = root
+      if (!w || !h) return
+      const scale = Math.min(devicePixelRatio, 2, 2048 / Math.max(w, h))
+      try {
+        view.paint(Math.round(w * scale), Math.round(h * scale), scale)
+      } catch (error) { fail(error) }
+    })
+  }
+  // Let the rest of the command batch seed template signals before mounting.
+  queueMicrotask(() => {
+    if (dead) return
+    try {
+      bindHandlers(compiled, html, ui, copy, handlers)
+      if (!ui.mount(...copy(html), ...copy(css))) throw Error('Check child window UI markup and styles')
+      mounted = true
+      host.prepend(root)
+      attachInput(root, ui, copy, false, repaint, fail)
+      observer.observe(root)
+      repaint()
+    } catch (error) { fail(error) }
+  })
+  return {
+    get mounted() { return mounted },
+    update(op, name, value) {
+      if (op === 5) ui.setField(...copy(name), ...copy(value))
+      else applySignal(ui, copy, signals, name, value)
+      repaint()
+    },
+    fields() {
+      if (!mounted || !fields.length) return
+      buffer ??= ui.alloc(8192)
+      if (!buffer) throw Error('Unable to read child window fields')
+      const result = new Map()
+      for (const name of fields) {
+        const n = ui.fieldValue(...copy(name), buffer, 8192)
+        result.set(name, decoder.decode(new Uint8Array(ui.memory.buffer, buffer, n)))
+      }
+      return result
+    },
+    dispose() {
+      dead = true
+      cancelAnimationFrame(raf)
+      observer.disconnect()
+      view.dispose()
+      root.remove()
     },
   }
 }

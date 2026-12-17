@@ -164,7 +164,8 @@ struct Presenter {
         *this = {};
     }
 };
-static Presenter root, scene;
+static Presenter uiSurfaces[33], scene;
+static Presenter &root = uiSurfaces[0];
 static void freeGPUResource(unsigned slot) {
     if (!scene.software) scene.gpu.releaseResource(slot);
 }
@@ -182,24 +183,24 @@ static bool init(Presenter &surface, void *view, bool geometry) {
         return false;
     return surface.init(handle(view), display ? display(view) : nullptr, geometry);
 }
-extern "C" bool thunderUIInit(void *view) {
-    if (!init(root, view, false))
+extern "C" bool thunderUIInit(unsigned slot, void *view) {
+    if (!init(uiSurfaces[slot], view, false))
         return false;
     // A missing programmable backend must not prevent the UI from launching.
-    overlayActive = thunderOverlayEnabled() && overlayInit();
+    if (slot == 0) overlayActive = thunderOverlayEnabled() && overlayInit();
     return true;
 }
-extern "C" bool thunderUIRender(unsigned w, unsigned h, float, const void *pixels, size_t len,
+extern "C" bool thunderUIRender(unsigned slot, unsigned w, unsigned h, float, const void *pixels, size_t len,
                                 bool raster) {
     if (!raster || !w || !h || len != size_t(w) * h * 4 ||
-        !(overlayActive ? overlayUpdate(w, h, pixels) : root.draw(w, h, pixels, 0)))
+        !(slot == 0 && overlayActive ? overlayUpdate(w, h, pixels) : uiSurfaces[slot].draw(w, h, pixels, 0)))
         return false;
-    uiFrames++;
+    if (slot == 0) uiFrames++;
     return true;
 }
-extern "C" void thunderUIRelease() {
-    if (overlayActive) overlayClose();
-    root.close();
+extern "C" void thunderUIRelease(unsigned slot) {
+    if (slot == 0 && overlayActive) overlayClose();
+    uiSurfaces[slot].close();
 }
 extern "C" bool thunderUpload(const void *data, uint32_t n) {
     if (n > 49152 || n % 3)

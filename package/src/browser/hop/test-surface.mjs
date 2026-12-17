@@ -53,7 +53,8 @@ review('Bun named runtime exports', [
 ], {
   counterparts: 'BrowserWindow BrowserView Tray Updater Insights ApplicationMenu ContextMenu GlobalShortcut Screen Session',
   partial: 'GpuWindow Utils Dock PATHS BuildConfig app',
-  bunTransport: 'Socket createRPC defineElectrobunRPC',
+  bundledPageRPC: 'createRPC defineElectrobunRPC',
+  bunTransport: 'Socket',
   dawnOnly: 'WGPUView WGPU webgpu WGPUBridge',
   bunnyEars: 'Carrots',
 })
@@ -62,6 +63,6 @@ review('Bun Utils', names(read('main/core/Utils.ts'), /^export (?:const|function
     showNotification quit openFileDialog showMessageBox clipboardReadText clipboardWriteText clipboardClear
     clipboardAvailableFormats clipboardReadImage clipboardWriteImage paths screenCapture`,
   lifecycleDifferences: 'requestQuitApproval cancelQuitApproval quitAfterApproval',
-  missing: 'onNotificationClick notificationCapabilities',
+  macOSNotifications: 'onNotificationClick notificationCapabilities',
   hostOwned: 'resolveInstalledRootNameForPaths',
 })

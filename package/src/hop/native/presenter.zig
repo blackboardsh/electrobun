@@ -1,13 +1,37 @@
-// The Hop host has one root UI and an independent app GPU surface.
+// Each attached UI document has an independent Thunder presenter.
 const std = @import("std");
 const ui = @import("electrobun_ui");
 const alloc = std.heap.c_allocator;
-extern fn thunderUISoftware() bool;
-extern fn thunderUIInit(*anyopaque) bool;
-extern fn thunderAtlas(u32, u32, u32, u32, u32, [*]const u8) void;
-extern fn thunderUIRender(u32, u32, f32, [*]const u8, usize, bool) bool;
-extern fn thunderUIRelease() void;
-var renderer: ?ui.gpu.Renderer = null;
+extern fn thunderUISoftware(u32) bool;
+extern fn thunderUIInit(u32, *anyopaque) bool;
+extern fn thunderAtlas(u32, u32, u32, u32, u32, u32, [*]const u8) void;
+extern fn thunderUIRender(u32, u32, u32, f32, [*]const u8, usize, bool) bool;
+extern fn thunderUIRelease(u32) void;
+const Slot = struct {
+    live: bool = false,
+    renderer: ?ui.gpu.Renderer = null,
+};
+var slots: [33]Slot = @splat(.{});
+
+// Bind a fixed slot to each callback without global "current view" state.
+fn Callbacks(comptime slot: u32) type {
+    return struct {
+        fn upload(kind: u32, x: u32, y: u32, w: u32, h: u32, bytes: [*]const u8) callconv(.c) void {
+            thunderAtlas(slot, kind, x, y, w, h, bytes);
+        }
+        fn paint(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
+            return draw(slot, engine, w, h, scale);
+        }
+        fn dispose() void {
+            release(slot);
+        }
+    };
+}
+const callbacks = blk: {
+    var list: [slots.len]ui.host_electrobun.Presenter = undefined;
+    for (0..slots.len) |i| list[i] = .{ .draw = Callbacks(i).paint, .release = Callbacks(i).dispose };
+    break :blk list;
+};
 
 pub var overlay = false;
 extern fn thunderOverlayPointer(u32, f64, f64, f64, f64) void;
@@ -30,39 +54,57 @@ fn sceneFrame(time: f64, w: f64, h: f64, scale: f64) bool {
 }
 
 pub fn attach(id: u32, view: *anyopaque) bool {
-    if (!thunderUIInit(view)) return false;
-    if (ui.host_electrobun.attachPresenter(id, view, .{ .draw = draw, .release = release, .scene_pointer = if (overlay) scenePointer else null, .scene_key = if (overlay) sceneKey else null, .scene_frame = if (@import("builtin").os.tag != .macos and overlay) sceneFrame else null })) return true;
-    release();
+    return attachSlot(0, id, view);
+}
+pub fn attachChild(id: u32, view: *anyopaque) bool {
+    for (1..slots.len) |i| if (!slots[i].live) return attachSlot(@intCast(i), id, view);
     return false;
 }
-
-fn release() void {
-    if (renderer) |*r| r.deinitSinglePass();
-    renderer = null;
-    thunderUIRelease();
-}
-
-fn draw(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
-    if (@import("builtin").os.tag != .macos or thunderUISoftware()) return drawRaster(engine, w, h, scale);
-    if (renderer == null) {
-        renderer = ui.gpu.Renderer.initBrowser(alloc, engine.fonts);
-        renderer.?.atlas_upload = thunderAtlas;
+fn attachSlot(slot: u32, id: u32, view: *anyopaque) bool {
+    if (slots[slot].live or !thunderUIInit(slot, view)) return false;
+    slots[slot].live = true;
+    var api = callbacks[slot];
+    if (slot == 0 and overlay) {
+        api.scene_pointer = scenePointer;
+        api.scene_key = sceneKey;
+        if (@import("builtin").os.tag != .macos) api.scene_frame = sceneFrame;
     }
-    const bytes = renderer.?.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
+    if (ui.host_electrobun.attachPresenter(id, view, api)) return true;
+    release(slot);
+    return false;
+}
+fn release(slot: u32) void {
+    if (slots[slot].renderer) |*r| r.deinitSinglePass();
+    slots[slot] = .{};
+    thunderUIRelease(slot);
+}
+fn draw(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
+    if (@import("builtin").os.tag != .macos or thunderUISoftware(slot)) return drawRaster(slot, engine, w, h, scale);
+    const renderer = &slots[slot].renderer;
+    if (renderer.* == null) {
+        renderer.* = ui.gpu.Renderer.initBrowser(alloc, engine.fonts);
+        const uploads = comptime blk: {
+            var list: [slots.len]@FieldType(ui.gpu.Renderer, "atlas_upload") = undefined;
+            for (0..slots.len) |i| list[i] = Callbacks(i).upload;
+            break :blk list;
+        };
+        renderer.*.?.atlas_upload = uploads[slot];
+    }
+    const bytes = renderer.*.?.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
         error.RequiresCPU => {
-            return drawRaster(engine, w, h, scale);
+            return drawRaster(slot, engine, w, h, scale);
         },
         else => return err,
     };
-    if (!thunderUIRender(w, h, scale, bytes.ptr, bytes.len, false)) return drawRaster(engine, w, h, scale);
+    if (!thunderUIRender(slot, w, h, scale, bytes.ptr, bytes.len, false)) return drawRaster(slot, engine, w, h, scale);
 }
 
-fn drawRaster(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
+fn drawRaster(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
     var raster = ui.cpu.Renderer.init(alloc, engine.fonts);
     defer raster.deinit();
     raster.store = &engine.images;
     var image = try ui.cpu.Image.init(alloc, w, h);
     defer image.deinit(alloc);
     try raster.render(&engine.dl, &image, scale);
-    if (!thunderUIRender(w, h, scale, image.px.ptr, image.px.len, true)) return error.RasterPresent;
+    if (!thunderUIRender(slot, w, h, scale, image.px.ptr, image.px.len, true)) return error.RasterPresent;
 }

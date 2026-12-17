@@ -44,9 +44,24 @@ To exercise native messaging, profile isolation and windows without a primary
 GPU UI window in the same run, use the extended checks.
 
 ```sh
-node scripts/test-spark-kitchen.mjs package/dist --test-views --session-check --window-check
+node scripts/test-spark-kitchen.mjs package/dist --test-views --session-check --window-check --multi-ui-check
 ```
 
 The session fixture uses dedicated Kitchen profiles and a reserved example
 domain. It verifies cookie creation, per-profile isolation, removal and
 rejection of invalid operations without contacting a website.
+
+## Check typed RPC
+
+Run `node scripts/test-spark-kitchen.mjs package/dist --rpc-check` from
+the repository root. A separate guest opens a bundled page in the native
+system webview. Both sides send concurrent requests. The guest quits after
+the page confirms its checks and the guest verifies Unicode and boolean
+round trips, an unknown method, an invalid reply type and a timeout.
+
+## Check independent GPU UI windows
+
+The multi-UI fixture opens two independent GPU UI windows with identical
+templates. It checks separate reactive range values, Unicode edits, close
+notifications and stale handles. A replacement window must start with fresh
+state while the surviving window keeps its edits.

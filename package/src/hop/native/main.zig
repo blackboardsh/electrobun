@@ -255,7 +255,7 @@ fn insights(c: *Caller, op: i32, p: i32, v: i32, ptr: i32, capacity: i32) i32 {
     return @import("insights.zig").handle(&core, op, name, value, out) catch 0;
 }
 
-const system_api = @import("system.zig").System(Caller, struct {
+const SystemHost = struct {
     pub const backend = &core;
     pub const tray = &tray_id;
     pub const read = string;
@@ -263,9 +263,11 @@ const system_api = @import("system.zig").System(Caller, struct {
     pub fn dispatch(name: []const u8) void {
         ui.capi.lock();
         defer ui.capi.unlock();
-        invoke(name) catch |err| std.log.err("Spark picker callback {s}: {s}", .{ name, @errorName(err) });
+        invoke(name) catch |err| std.log.err("Spark system callback {s}: {s}", .{ name, @errorName(err) });
     }
-});
+};
+const system_api = @import("system.zig").System(Caller, SystemHost);
+const notifications = @import("notifications.zig").Notifications(Caller, SystemHost);
 
 fn asset(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
     const name = string(c, p) catch return 0;
@@ -424,6 +426,8 @@ fn displays(c: *Caller, ptr: i32, capacity: i32, primary: i32) i32 {
 
 const windows = @import("windows.zig");
 const views = @import("views.zig");
+const children_ui = @import("child_ui.zig");
+var handler_names: std.ArrayList(*const []const u8) = .empty;
 
 fn browserView(c: *Caller, op: i32, id: i32, arg: i32, param: i32) i32 {
     const payload = string(c, arg) catch return 0;
@@ -463,6 +467,7 @@ fn windowEvent(action: []const u8, handle: i32, event: i32) void {
 
 fn windowCleanup(native: u32) void {
     if (native == window_id) window_id = 0;
+    children_ui.removeForWindow(native);
     @import("views.zig").removeForWindow(native);
 }
 
@@ -699,6 +704,7 @@ fn hideApp(_: *Caller) void {
 }
 const DesktopHost = struct {
     pub const backend = &core;
+    pub const handlers = &handler_names;
     pub const id = &window_id;
     pub const read = string;
     pub const output = destination;
@@ -1056,6 +1062,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "displays", displays },
         .{ "hop", "windowFrame", windowFrame },
         .{ "hop", "windowCommand", windowCommand },
+        .{ "hop", "uiWindow", children_ui.ChildUI(Caller, DesktopHost).command },
         .{ "hop", "cursorPoint", cursorPoint },
         .{ "hop", "httpRequest", httpRequest },
         .{ "hop", "httpStatus", httpStatus },
@@ -1125,6 +1132,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "trayCommand", system_api.trayCommand },
         .{ "hop", "trayBounds", system_api.trayBounds },
         .{ "hop", "showNotification", system_api.showNotification },
+        .{ "hop", "notificationCapabilities", notifications.capabilities },
+        .{ "hop", "showNotificationWithOptions", notifications.show },
+        .{ "hop", "onNotificationClick", notifications.listen },
+        .{ "hop", "notificationClick", notifications.read },
         .{ "hop", "insights", insights },
         .{ "hop", "openWindow", openWindow },
         .{ "hop", "closeWindow", closeWindow },
@@ -1152,6 +1163,7 @@ pub fn main(init: std.process.Init) !void {
     const exports = try mod.exports(a);
     for (exports.items) |*item| {
         if (eq(item.name, "frame") or eq(item.name, "start") or guest.exportFuncSig(item.name) == null) continue;
+        try handler_names.append(a, &item.name);
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
     loop.post(0, null, begin);

@@ -497,16 +497,68 @@ export enum WindowEvent {
   Blur,
   Move,
   Resize,
+  CloseRequested,
 }
+
+export class WindowOptions {
+  deferClose: bool = false
+  hidden: bool = false
+  activate: bool = true
+  transparent: bool = false
+  resizable: bool = true
+  closable: bool = true
+  minimizable: bool = true
+  titleBarStyle: string = "default"
+
+  // Command zero has no existing window ID, so that argument carries creation flags.
+  flags(): i32 {
+    let style: i32 = 0
+    if (this.titleBarStyle == "hidden") style = 64
+    else if (this.titleBarStyle == "hiddenInset") style = 128
+    else if (this.titleBarStyle != "default") return -1
+    return style | (i32(this.deferClose) << 8) | i32(this.hidden) | (i32(!this.activate) << 1) |
+      (i32(this.transparent) << 2) | (i32(!this.resizable) << 3) |
+      (i32(!this.closable) << 4) | (i32(!this.minimizable) << 5)
+  }
+}
+
+// Child GPU UI. Handlers use the same zero-argument exports as the main view.
+@external("hop", "uiWindow")
+declare function uiWindow(op: i32, handle: i32, name: string, aux: usize, capacity: i32): i32
+
+export function currentUIWindowId(): i32 { return uiWindow(6, 0, "", 0, 0) }
 
 export class BrowserWindow {
   readonly id: i32
 
-  constructor(title: string | null, width: i32 = 640, height: i32 = 480, handler: string = "") {
-    this.id = title === null ? 0 : windowCommand(0, 0, title, width, height)
+  constructor(title: string | null, width: i32 = 640, height: i32 = 480, handler: string = "", options: WindowOptions | null = null) {
+    const flags = options ? options.flags() : 0
+    this.id = title === null ? 0 : flags < 0 ? -1 : windowCommand(0, flags, title, width, height)
     if (handler.length && this.id >= 0) this.onEvent(handler)
   }
 
+  // Call once after WindowEvent.Ready. Define initial values before the
+  // first mount turn. Each window has its own template, fields and signals.
+  mountUI(html: string, css: string = ""): bool {
+    return uiWindow(0, this.id, html, changetype<usize>(css), 0) != 0
+  }
+  uiMounted(): bool { return uiWindow(1, this.id, "", 0, 0) != 0 }
+  uiSignal(name: string, value: f64): bool {
+    const data = new Float64Array(1)
+    data[0] = value
+    return uiWindow(2, this.id, name, data.dataStart, 0) != 0
+  }
+  uiText(name: string, value: string): bool {
+    return uiWindow(3, this.id, name, changetype<usize>(value), 0) != 0
+  }
+  uiValue(id: string): string {
+    const out = new Uint8Array(8192)
+    const n = uiWindow(4, this.id, id, out.dataStart, out.length)
+    return n > 0 ? String.UTF8.decodeUnsafe(out.dataStart, n) : ""
+  }
+  setUIValue(id: string, value: string): bool {
+    return uiWindow(5, this.id, id, changetype<usize>(value), 0) != 0
+  }
   static primary(): BrowserWindow { return new BrowserWindow(null) }
   private send(op: i32, text: string = "", a: i32 = 0, b: i32 = 0): i32 {
     return this.id >= 0 ? windowCommand(op, this.id, text, a, b) : 0
@@ -653,6 +705,39 @@ declare function sendNotification(title: string, body: string, subtitle: string,
 export function showNotification(title: string, body: string = "", subtitle: string = "", silent: bool = false): void {
   sendNotification(title, body, subtitle, silent)
 }
+
+// Pass an explicit id for click routing. The desktop reports support,
+// independently of notification permission or the user's Focus settings.
+@external("hop", "showNotificationWithOptions")
+export declare function showNotificationWithOptions(optionsJson: string): bool
+@external("hop", "notificationCapabilities")
+declare function notificationFlags(): i32
+export class NotificationCapabilities {
+  get clickEvents(): bool { return (notificationFlags() & 1) != 0 }
+  get foregroundPresentation(): bool { return (notificationFlags() & 2) != 0 }
+}
+export const notificationCapabilities = new NotificationCapabilities()
+
+@external("hop", "onNotificationClick")
+export declare function onNotificationClick(handler: string): bool
+@external("hop", "notificationClick")
+declare function readNotificationField(field: i32, dest: usize, cap: i32): i32
+function notificationField(field: i32): string {
+  const length = readNotificationField(field, 0, 0)
+  if (length <= 0) return ""
+  const bytes = new Uint8Array(length)
+  if (readNotificationField(field, bytes.dataStart, length) != length) return ""
+  return String.UTF8.decodeUnsafe(bytes.dataStart, length)
+}
+export class NotificationClick {
+  constructor(public id: string, public actionIdentifier: string, public dataJson: string) {}
+}
+export function getNotificationClick(): NotificationClick | null {
+  const id = notificationField(0)
+  if (!id.length) return null
+  return new NotificationClick(id, notificationField(1), notificationField(2))
+}
+
 @external("hop", "trayCommand")
 declare function trayCommand(op: i32, title: string): void
 export function showTray(): void { trayCommand(1, "") }
@@ -794,3 +879,147 @@ export function captureScreenRegion(x: i32, y: i32, width: i32, height: i32): Ui
 declare function dockIcon(command: i32): i32
 export function setDockIconVisible(visible: bool): bool { return dockIcon(visible ? 1 : 0) == 1 }
 export function isDockIconVisible(): bool { return dockIcon(2) == 1 }
+
+// The page bridge has a small, explicit wire vocabulary. Validate the type on
+// both legs before exposing a value to a typed AssemblyScript callback.
+export class RpcMethod<P, R> {
+  constructor(public name: string) {}
+}
+export class RpcResult<T> {
+  constructor(public value: T, public error: string = "") {}
+  get ok(): bool { return this.error.length == 0 }
+}
+function rpcDefault<T>(): T {
+  if (isString<T>()) return changetype<T>("")
+  return <T>0
+}
+function rpcEncode<T>(value: T): string {
+  if (isString<T>()) return "s" + changetype<string>(value)
+  if (isBoolean<T>()) return value ? "b1" : "b0"
+  if (isInteger<T>() && isSigned<T>() && sizeof<T>() == 4) return "i" + value.toString()
+  ERROR("Spark RPC supports string, bool or i32")
+}
+function rpcDecode<T>(wire: string): RpcResult<T> {
+  const data = wire.slice(1)
+  if (isString<T>()) {
+    if (wire.startsWith("s")) return new RpcResult<T>(changetype<T>(data))
+  } else if (isBoolean<T>()) {
+    if (wire == "b0" || wire == "b1") return new RpcResult<T>(<T>(wire == "b1"))
+  } else if (isInteger<T>() && isSigned<T>() && sizeof<T>() == 4) {
+    const n = I32.parseInt(data)
+    if (wire.startsWith("i") && n.toString() == data) return new RpcResult<T>(<T>n)
+  } else ERROR("Spark RPC supports string, bool or i32")
+  return new RpcResult<T>(rpcDefault<T>(), "invalid-value")
+}
+function rpcName(name: string): bool {
+  if (name.length == 0 || name.length > 63) return false
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i)
+    if (c >= 65 && c <= 90 || c >= 97 && c <= 122) continue
+    if (!i || !(c >= 48 && c <= 57 || c == 95 || c == 46 || c == 45)) return false
+  }
+  return true
+}
+
+abstract class RpcEndpoint {
+  abstract call(wire: string): string
+}
+class RpcHandler<P,R> extends RpcEndpoint {
+  constructor(private fn: (input: P) => RpcResult<R>) { super() }
+  call(wire: string): string {
+    const input = rpcDecode<P>(wire)
+    if (!input.ok) return "einvalid-value"
+    const output = this.fn(input.value)
+    return output.ok ? "r" + rpcEncode<R>(output.value) : "e" + output.error
+  }
+}
+abstract class RpcPending {
+  abstract finish(wire: string, error: string): void
+}
+class RpcCallback<R> extends RpcPending {
+  constructor(private fn: (reply: RpcResult<R>) => void) { super() }
+  finish(wire: string, error: string): void {
+    this.fn(error.length ? new RpcResult<R>(rpcDefault<R>(), error) : rpcDecode<R>(wire))
+  }
+}
+
+export class SparkRPC {
+  private handlers: Map<string, RpcEndpoint> = new Map<string, RpcEndpoint>()
+  private pending: Map<string, RpcPending> = new Map<string, RpcPending>()
+  private serial: i32 = 0
+  private closed: bool = false
+
+  constructor(private view: BrowserView) {}
+
+  handle<P,R>(method: RpcMethod<P,R>, fn: (input: P) => RpcResult<R>): bool {
+    if (this.closed || !rpcName(method.name)) return false
+    this.handlers.set(method.name, new RpcHandler<P,R>(fn))
+    return true
+  }
+
+  request<P,R>(method: RpcMethod<P,R>, input: P, fn: (reply: RpcResult<R>) => void, timeout: i32 = 5000): void {
+    const cb = new RpcCallback<R>(fn)
+    if (this.closed) return cb.finish("", "closed")
+    if (!rpcName(method.name)) return cb.finish("", "invalid-method")
+    if (timeout < 1 || timeout > 60000) return cb.finish("", "invalid-timeout")
+    if (this.pending.size >= 32) return cb.finish("", "busy")
+    this.serial = this.serial == i32.MAX_VALUE ? 1 : this.serial + 1
+    const key = this.serial.toString()
+    const packet = "q" + key + ":" + method.name + ":" + rpcEncode<P>(input)
+    if (packet.length > 4000) return cb.finish("", "too-large")
+    if (packet.includes("\0")) return cb.finish("", "invalid-value")
+    if (!browserView(27, this.view.id, key, timeout)) return cb.finish("", "unavailable")
+    if (!browserView(26, this.view.id, packet, 0)) {
+      browserView(27, this.view.id, key, 0)
+      return cb.finish("", "unavailable")
+    }
+    this.pending.set(key, cb)
+  }
+
+  // Call from the owning view's exported event handler.
+  dispatch(id: i32): bool {
+    if (this.closed || id != this.view.id) return false
+    const event = BrowserView.eventName(id)
+    if (event != "rpc" && event != "rpc-timeout") return false
+    const packet = BrowserView.eventDetail(id)
+    if (event == "rpc-timeout") {
+      this.finish(packet, "", "timeout")
+      return true
+    }
+    const end = packet.indexOf(":")
+    if (end < 2 || end > 11 || packet.length > 4000 || packet.includes("\0")) return true
+    const key = packet.slice(1, end)
+    const n = I32.parseInt(key)
+    if (n <= 0 || n.toString() != key) return true
+    const body = packet.slice(end + 1)
+    const kind = packet.charAt(0)
+    if (kind == "q") {
+      const sep = body.indexOf(":")
+      const name = body.slice(0, sep)
+      const data = sep > 0 && this.handlers.has(name)
+        ? this.handlers.get(name).call(body.slice(sep + 1)) : "eunknown-method"
+      let reply = data.charAt(0) + key + ":" + data.slice(1)
+      if (reply.length > 4000 || reply.includes("\0")) reply = "e" + key + ":invalid-value"
+      browserView(26, id, reply, 0)
+    } else if (kind == "r" || kind == "e") {
+      this.finish(key, body, kind == "e" ? (body.length ? body : "handler-error") : "")
+    }
+    return true
+  }
+
+  private finish(key: string, value: string, error: string): void {
+    if (!this.pending.has(key)) return
+    const cb = this.pending.get(key)
+    this.pending.delete(key)
+    browserView(27, this.view.id, key, 0)
+    cb.finish(value, error)
+  }
+
+  dispose(): void {
+    if (this.closed) return
+    this.closed = true
+    this.handlers.clear()
+    const keys = this.pending.keys()
+    for (let i = 0; i < keys.length; i++) this.finish(keys[i], "", "closed")
+  }
+}

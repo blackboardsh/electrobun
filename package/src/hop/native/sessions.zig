@@ -63,8 +63,15 @@ pub fn Sessions(comptime Caller: type, comptime Host: type) type {
             queue[size] = .{ .id = serial, .op = op, .partition = partition, .data = data, .extra = extra, .handler = handler };
             owned = false;
             size += 1;
-            if (size == 1) loop.post(0, null, process);
+            if (size == 1) schedule();
             return serial;
+        }
+
+        extern fn sparkScheduleSession(callback: *const fn (?*anyopaque) callconv(.c) void) void;
+        fn schedule() void {
+            if (@import("builtin").os.tag == .macos) {
+                sparkScheduleSession(process);
+            } else loop.post(0, null, process);
         }
 
         fn process(_: ?*anyopaque) callconv(.c) void {
@@ -74,7 +81,7 @@ pub fn Sessions(comptime Caller: type, comptime Host: type) type {
                 size -= 1;
                 if (size != 0) {
                     std.mem.copyForwards(Request, queue[0..size], queue[1..][0..size]);
-                    loop.post(0, null, process);
+                    schedule();
                 }
             }
             const result = job.perform() catch {

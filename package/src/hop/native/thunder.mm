@@ -6,6 +6,16 @@
 #include "scene_input.h"
 #include "applications.mm"
 
+// Cookie and website-data APIs pump the main run loop while awaiting
+// WebKit. A dispatch_main callback would prevent that nested run loop
+// from servicing WebKit's own main-queue completions.
+extern "C" void sparkScheduleSession(void (*callback)(void *)) {
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0 repeats:NO block:^(NSTimer *) {
+        callback(nullptr);
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSDefaultRunLoopMode];
+}
+
 static CALayer *bitmapLayer(CAMetalLayer *parent) {
     CALayer *bitmap = [CALayer layer];
     bitmap.frame = parent.bounds;
@@ -360,6 +370,7 @@ static void stackOverlay(void *view) {
     NSView *root = rootUI;
     if (!root.superview || root.superview != sceneView.superview) return;
     [root.superview addSubview:root positioned:NSWindowAbove relativeTo:sceneView];
+    auto uiLayer = uiSurfaces[0].uiLayer;
     uiLayer.zPosition=1;
     uiLayer.opaque=NO;
     [root.window makeFirstResponder:root];
