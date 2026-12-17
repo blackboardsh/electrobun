@@ -69,6 +69,7 @@ export function windowImports(string, enqueue, record, readText, snapshot, memor
           windows.set(id, { flags: options & 1 ? 1 : 3, frame: [0, 0, a, b] })
         }
         const win = windows.get(id)
+        if (op === 23 && win?.frame) return record(a, [0, 0, win.frame[2], win.frame[3]])
         if (!win || op < 0 || op > 18) return 0
         if (op === 18) {
           const [width, height] = string(p).split(',').map(Number)

@@ -173,9 +173,21 @@ for (const slug of [...legacy, "clouds"]) {
       console.log(dir, binary.length, 'bytes (native imports)')
       continue
     }
-    const invoke = launch(module)
+    const browser = slug === 'multitab-browser'
+    if (browser) assert.throws(() => launch(module), /Unsupported import/)
+    const invoke = launch(module, browser ? {reader:true} : undefined)
     const startup = invoke('start')
     assert.deepEqual(startup.find(c => c.kind === 'size')?.value, referenceSizes[slug])
+    if (browser) {
+      const handles = {latest:0, windows:new Map([[0, {flags:3, frame:[30,20,1400,900]}]])}
+      const views = name => invoke(name, [], new Map(), {handles}).filter(c => c.kind === 'browserView').map(c => c.value)
+      const ready = views('mounted')
+      assert.equal(ready.find(c => c.op === 1)?.text, '0,100,1400,800')
+      assert.deepEqual(views('toggleMenu').find(c => c.op === 28)?.mask, [[0,0,228,208]])
+      assert.deepEqual(views('toggleMenu').find(c => c.op === 28)?.mask, [])
+      assert.equal(views('second').find(c => c.op === 0)?.id, 2)
+      assert.ok(!views('first').some(c => c.op === 0), 'return to the same live tab')
+    }
     if (slug === 'tray-app') {
       assert.ok(!startup.some(c => c.kind === 'window'))
       assert.deepEqual(startup.filter(c => c.kind === 'menu').map(c => c.name), ['Electrobun Docs','Colab','Electrobun Github'])
