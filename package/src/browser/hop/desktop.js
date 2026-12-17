@@ -1,3 +1,4 @@
+import { trayImports } from './trays.js'
 import { windowImports } from './windows.js'
 import { systemImports } from './system.js'
 import { storageImports } from './storage.js'
@@ -28,6 +29,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     values.forEach((v, i) => out.setFloat64(i * 8, v, true))
     return 1
   }
+  const trays = trayImports(string, send, snapshot, readText, record, () => metrics)
   const system = systemImports(string, send, snapshot, readText, record, () => metrics)
   const timers = new Map()
   let nextId = 0
@@ -51,6 +53,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
       if (timer) clearTimeout(timer.timeout)
       timers.delete(id)
     },
+    ...trays.methods,
     ...system.methods,
     ...storageImports(memory, string, enqueue, snapshot),
     setApplicationMenu: (p) => send('setApplicationMenu', string(p)),
@@ -164,6 +167,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     methods[action] = () => send(action)
   return {
     methods,
+    hasTray: trays.has,
     takeTimer(id) {
       const timer = timers.get(id)
       if (!timer) return
@@ -172,6 +176,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
       return timer.handler
     },
     sync(state) {
+      trays.sync(state)
       if (!state) return
       system.sync(state)
       metrics = state.metrics

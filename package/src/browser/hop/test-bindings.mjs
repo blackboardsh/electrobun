@@ -64,6 +64,27 @@ for (const name of Object.keys({ ...desktop.methods, ...socketImports, ...networ
   const module = await probe([name])
   assert.throws(() => launch(module), /Unsupported import/)
 }
+const trayGuest = await compile(
+  `import { Tray } from "electrobun"
+   let icon!: Tray
+   export function start(): void {
+     icon = new Tray("Sample", "click")
+     if (!icon.exists() || icon.setMenu('[{"action":42}]')) unreachable()
+   }
+   export function click(id: i32): void {
+     if (Tray.action(id) != "menu-event" || !icon.remove()) unreachable()
+   }`,
+  { 'index.ts': read('../../sdks/hop/index.ts') },
+)
+const trayModule = await WebAssembly.compile(trayGuest)
+assert.throws(() => launch(trayModule), /Unsupported import: hop\./)
+const trayRun = launch(trayModule, { assets: new Map() })
+const trayId = trayRun('start')[0].name
+const trayClick = () => trayRun('click', [trayId], undefined, {
+  trayEvent: { id: trayId, action: 'menu-event' },
+})
+assert.equal(trayClick()[0].value.op, 4)
+assert.deepEqual(trayClick(), [], 'Removed tray must ignore stale clicks')
 for (const native of [false, true]) {
   const wasm = await compile(
     'export function platform(): bool { return isDefined(SPARK_NATIVE) }',

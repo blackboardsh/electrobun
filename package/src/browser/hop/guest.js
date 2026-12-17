@@ -108,6 +108,8 @@ export function launch(module, snapshot) {
       if (!name) return []
       args = undefined
     }
+    // A queued click may outlive the tray that produced it.
+    if (state?.trayEvent && !desktop?.hasTray(state.trayEvent.id)) return []
     desktop?.sync(state)
     fields = inputs
     commands = []

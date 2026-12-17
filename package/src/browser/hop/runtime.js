@@ -70,7 +70,7 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   const desktop = runtime.desktop?.(files)
   const readsMetrics = desktop && WebAssembly.Module.imports(compiled).some(
-    i => i.module === 'hop' && ['displays', 'cursorPoint', 'trayBounds', 'windowFrame', 'windowState', 'windowCommand', 'browserView'].includes(i.name),
+    i => i.module === 'hop' && ['displays', 'cursorPoint', 'trayBounds', 'trayFrame', 'windowFrame', 'windowState', 'windowCommand', 'browserView'].includes(i.name),
   )
   const run = {
     desktop, webview: runtime.webview,
@@ -172,8 +172,9 @@ export function prepare(runtime, compiled, files, onFault) {
     bindHandlers(compiled, files['view.html'], ui, copy, handlers)
     update(commands)
     const firstChild = commands.find(c => c.kind === 'windowCommand' && c.value.op === 0)
-    run.trayOnly = !!(run.tray || firstChild) && !commands.some(c => c.kind === 'window')
-    if (run.trayOnly) run.title = run.tray || firstChild.value.text
+    const firstTray = commands.find(c => c.kind === 'sparkTray' && c.value.op === 0)
+    run.trayOnly = !!(run.tray || firstTray || firstChild) && !commands.some(c => c.kind === 'window')
+    if (run.trayOnly) run.title = run.tray || firstTray?.value.title || firstChild?.value.text || 'Spark'
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
