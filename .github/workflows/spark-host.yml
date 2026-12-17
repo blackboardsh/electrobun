@@ -26,6 +26,24 @@ jobs:
       - name: Check Spark host without a desktop
         run: sh package/src/hop/native/test-linux.sh
 
+  webkitgtk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check WebKit cutouts, partitions and notification actions
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth dbus
+          dbus-run-session -- xvfb-run -a node package/scripts/test-linux-webkit-partitions.mjs
+
   webview2:
     strategy:
       fail-fast: false
