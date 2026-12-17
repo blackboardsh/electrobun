@@ -8,10 +8,10 @@ describe("webview tag playground capabilities", () => {
     ).toEqual({ renderer: "cef", masks: true, passthrough: true });
   });
 
-  test("disables masks and passthrough for Windows WebView2", () => {
+  test("enables masks and leaves full passthrough disabled for WebView2", () => {
     expect(resolveWebviewTagPlaygroundCapabilities("win32", ["native"])).toEqual({
       renderer: "native",
-      masks: false,
+      masks: true,
       passthrough: false,
     });
   });
@@ -24,10 +24,10 @@ describe("webview tag playground capabilities", () => {
     });
   });
 
-  test("keeps native Linux passthrough enabled but disables masks", () => {
+  test("supports native Linux masks and passthrough", () => {
     expect(resolveWebviewTagPlaygroundCapabilities("linux", ["native"])).toEqual({
       renderer: "native",
-      masks: false,
+      masks: true,
       passthrough: true,
     });
   });

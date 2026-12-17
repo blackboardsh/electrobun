@@ -49,7 +49,8 @@ describe("Windows WebView2 asynchronous initialization source contracts", () => 
 		precedes(resize, "if (removed) return;", "visualBounds = frame;");
 		precedes(resize, "visualBounds = frame;", "if (!controller) return;");
 		precedes(resize, "if (masksJson)", 'maskJSON = next == "[]" ? "" : next;');
-		precedes(resize, 'maskJSON = next == "[]" ? "" : next;', "if (!controller) return;");
+		precedes(resize, 'maskJSON = next == "[]" ? "" : next;', "if (!maskJSON.empty()) clipRequested.store(true);");
+		precedes(resize, "clipRequested.store(true);", "if (!controller) return;");
 		precedes(resize, "controller->put_Bounds(frame)", "if (clipRequested.load()) applyVisualMask();");
 		precedes(resize, "if (!controller) return;", "controller->put_Bounds(frame)");
 		expect(resize).not.toContain("MainThreadDispatcher::dispatch_async");

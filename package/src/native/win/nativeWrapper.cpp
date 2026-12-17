@@ -3632,7 +3632,7 @@ public:
     virtual void closeDevTools() = 0;
     virtual void toggleDevTools() = 0;
 
-    // A mask-only request opts this WebView2 into native clipping. Existing
+    // A mask or a combined layout opts this WebView2 into clipping. Existing
     // controllers that never request it retain their shared parent HWND.
     std::atomic<bool> clipRequested{false};
     bool pendingMaskOnly = false;
@@ -4210,6 +4210,7 @@ public:
         if (masksJson) {
             const std::string next = masksJson;
             maskJSON = next == "[]" ? "" : next;
+            if (!maskJSON.empty()) clipRequested.store(true);
         }
         if (!controller) return;
 

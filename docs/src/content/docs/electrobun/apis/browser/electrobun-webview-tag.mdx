@@ -182,9 +182,8 @@ not alter the rectangular cutout.
 
 On Linux, passthrough and mask punch-through are unavailable for embedded
 views inside transparent `BrowserWindow`s. Use a non-transparent parent for
-those overlays. On Windows, WebView2 does not honor these overlay operations;
-set `bundleCEF: true` and use the CEF renderer when masks or passthrough are
-required.
+those overlays. WebView2 on Windows supports rectangular cutouts. To pass
+input through the entire webview on Windows, set `bundleCEF: true` and use CEF.
 
 ## Spell Check
 

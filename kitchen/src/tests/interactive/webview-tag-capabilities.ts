@@ -16,7 +16,7 @@ export function resolveWebviewTagPlaygroundCapabilities(
 
   return {
     renderer,
-    masks: platform === "darwin",
+    masks: ["darwin", "win32", "linux"].includes(platform),
     passthrough: platform !== "win32",
   };
 }

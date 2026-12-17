@@ -125,7 +125,8 @@ features. Both renderers can coexist in one process.
 The native renderer is WebView2, which is Chromium-based and updated by the
 system. CEF is useful when the application must pin its browser version or use
 Electrobun overlay behavior that WebView2 cannot provide. In particular,
-`<electrobun-webview>` masks and input passthrough require CEF on Windows.
+use CEF for full input passthrough on Windows. WebView2 supports rectangular
+mask cutouts for menus and other overlays.
 
 ### Linux
 
