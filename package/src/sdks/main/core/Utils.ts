@@ -117,8 +117,10 @@ export const onNotificationClick = (
 
 /** Implementation support; this does not indicate notification permission. */
 export const notificationCapabilities = Object.freeze({
-	clickEvents: hasNotificationCallbacks,
-	foregroundPresentation: hasNotificationCallbacks,
+	// The native module imports Utils during bootstrap. Read its negotiated
+	// capabilities only after the entry point has finished loading.
+	get clickEvents() { return hasNotificationCallbacks; },
+	get foregroundPresentation() { return hasNotificationCallbacks; },
 });
 
 let isQuitting = false;
