@@ -66,14 +66,13 @@ templates. It checks separate reactive range values, Unicode edits, close
 notifications and stale handles. A replacement window must start with fresh
 state while the surviving window keeps its edits.
 
-<<<<<<< HEAD
 ## Check independent trays
 
 Run `node scripts/test-spark-kitchen.mjs package/dist --tray-check` on a
 desktop with tray support. The fixture starts a tray-only app, sets menus
 on two independent trays alongside the original tray, changes a bundled
 image, hides and restores a tray, and checks stale handles after removal.
-=======
+
 ## Tab Browser
 
 Run `node scripts/test-spark-kitchen.mjs package/dist --tabs-check` from
@@ -87,4 +86,11 @@ Follow a link, switch tabs and go back. Only the active tab should navigate.
 Open **Menu** and resize the window. The page should meet the bottom of the
 toolbar, and the menu should still accept clicks. Choose **Pin this page**,
 select another tab, then choose **Open** followed by the pinned host name.
->>>>>>> d6ab2dd4 (Give Spark Tab Browser independent live pages, a masked page menu and an offline acceptance test)
+
+## Web-only chrome
+
+Run `node scripts/test-spark-kitchen.mjs package/dist --web-chrome-check`.
+This uses the smaller runner without a primary GPU UI window or GPU UI
+assets. A bundled HTML menu opens and closes over each of two live pages.
+On macOS a test-only AppKit observer verifies that points inside and outside
+the cutout reach the expected WKWebView in all four states.
