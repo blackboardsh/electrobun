@@ -1,10 +1,12 @@
 // Only installed for a Spark desktop. Handles are local to the current guest.
 // Cache same-turn changes, and reconcile with user-driven events on dispatch.
-export function windowImports(string, enqueue, record, readText, snapshot) {
+export function windowImports(string, enqueue, record, readText, snapshot, memory) {
   let nextWindow = 0,
     nextView = 0
   const windows = new Map([[0, { flags: 1 }]])
   const views = new Map()
+  const surfaces = new Set()
+  let currentUI = 0
   const supported = (url) => {
     if (/^views:\/\/mainview\/[\w.-]+\.html$/.test(url)) return true
     try {
@@ -17,10 +19,12 @@ export function windowImports(string, enqueue, record, readText, snapshot) {
   }
   return {
     sync(state) {
+      currentUI = state?.currentUI ?? 0
       if (!state) return
       for (const id of windows.keys()) {
         if (id <= state.latest && !state.windows.has(id)) windows.delete(id)
       }
+      for (const id of surfaces) if (!windows.has(id)) surfaces.delete(id)
       for (const [id, win] of state.windows)
         if (windows.has(id)) windows.set(id, win)
       for (const [id, view] of views)
@@ -32,6 +36,27 @@ export function windowImports(string, enqueue, record, readText, snapshot) {
       }
     },
     methods: {
+      uiWindow(op, id, p, aux, cap) {
+        if (op === 6) return currentUI
+        const win = windows.get(id)
+        if (!id || !win?.ready || op < 0 || op > 5) return 0
+        if (op === 1) return Number(!!win.mounted)
+        if (op === 0 ? surfaces.has(id) : !surfaces.has(id)) return 0
+        const key = string(p)
+        if (!key) return 0
+        if (op === 4) return readText(win.fields?.get(key) ?? '', aux, cap)
+        if (op === 5 && !win.fields?.has(key)) return 0
+        let data
+        if (op === 2) {
+          if (aux < 0 || aux > memory().byteLength - 8) return 0
+          data = new DataView(memory()).getFloat64(aux, true)
+          if (!Number.isFinite(data)) return 0
+        } else data = string(aux)
+        if (op === 0) surfaces.add(id)
+        if (op === 5) win.fields.set(key, data)
+        enqueue({ kind: 'uiWindow', value: { op, id, key, data } })
+        return 1
+      },
       windowCommand(op, id, p, a, b) {
         const options = op === 0 ? id : 0
         if (options < 0 || options > 511 || (options & 192) === 192) return -1
@@ -57,6 +82,7 @@ export function windowImports(string, enqueue, record, readText, snapshot) {
         if (op === 16) return record(a, win.frame)
         if (op === 1 && id) {
           windows.delete(id)
+          surfaces.delete(id)
           for (const [key, view] of views)
             if (view.owner === id) views.delete(key)
         }

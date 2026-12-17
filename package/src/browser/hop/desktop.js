@@ -34,7 +34,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
   function arm(id, delay) {
     return setTimeout(() => self.postMessage({ timerComplete: id }), delay)
   }
-  const handles = windowImports(string, enqueue, record, readText, snapshot)
+  const handles = windowImports(string, enqueue, record, readText, snapshot, memory)
   const methods = {
     ...handles.methods,
     scheduleTimer(p, delay, repeat) {
