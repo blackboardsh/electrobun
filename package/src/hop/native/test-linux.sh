@@ -1,0 +1,12 @@
+#!/bin/sh
+# Standalone Spark host tests shared by the release and quick Linux checks.
+set -eu
+cd "$(dirname "$0")"
+: "${ZIG:=zig}"
+export ZIG
+node test-rpc.mjs
+node test-sockets.mjs
+sh test-applications.sh
+for module in sessions storage updates insights views notifications; do
+  "$ZIG" test --dep electrobun -Mroot="$module.zig" -Melectrobun=../../sdks/zig/electrobun.zig -lc
+done

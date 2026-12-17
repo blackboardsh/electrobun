@@ -435,15 +435,7 @@ jobs:
           node package/src/browser/hop/test-compiler.mjs
           node package/src/browser/hop/test-bindings.mjs
           node package/src/browser/hop/test-surface.mjs
-          node package/src/hop/native/test-rpc.mjs
-          ZIG="$PWD/package/vendors/zig/zig" node package/src/hop/native/test-sockets.mjs
-          (
-            cd package/src/hop/native
-            sh test-applications.sh
-            for module in sessions storage updates insights views notifications; do
-              ../../../vendors/zig/zig test --dep electrobun -Mroot="$module.zig" -Melectrobun=../../sdks/zig/electrobun.zig -lc
-            done
-          )
+          ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-linux.sh
           node package/src/browser/hop/test-network.mjs
           node package/src/browser/hop/test-insights.mjs
           node package/src/browser/hop/test-updates.mjs

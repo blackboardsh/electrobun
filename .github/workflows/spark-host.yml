@@ -1,0 +1,27 @@
+name: Spark host checks
+on:
+  workflow_dispatch:
+
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Check Spark host without a desktop
+        run: sh package/src/hop/native/test-linux.sh

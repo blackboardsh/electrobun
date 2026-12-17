@@ -8,6 +8,9 @@ extern fn dispatch_after_f(u64, *anyopaque, ?*anyopaque, Work) void;
 extern fn hopSchedule(u32, ?*anyopaque, Work) bool;
 
 pub fn post(ms: u32, ctx: ?*anyopaque, work: Work) void {
+    // Standalone Zig tests run without the desktop host. Rejected operations
+    // must never queue work. Kitchen exercises real dispatch on each OS.
+    if (builtin.is_test) @panic("Unexpected desktop dispatch in a standalone Spark test");
     if (builtin.os.tag == .macos) {
         if (ms == 0) return dispatch_async_f(&_dispatch_main_q, ctx, work);
         dispatch_after_f(dispatch_time(0, @as(i64, ms) * 1000000), &_dispatch_main_q, ctx, work);
