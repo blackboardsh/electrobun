@@ -14,6 +14,7 @@
 #include "windows_dpi.h"
 #include "windows_resource_paths.h"
 #include "windows_utf.h"
+#include "windows_notifications.h"
 #include "retained_view_callback.h"
 #include <commctrl.h>
 
@@ -126,7 +127,26 @@ static void testQueuedViewLifetime() {
     std::puts("PASS: queued view ownership, removal, replacement and query fallback");
 }
 
+static void testNotificationOwnership() {
+    electrobun::BalloonRegistry pending;
+    std::string data;
+    const unsigned basic = pending.add({});
+    const unsigned a = pending.add("a"), b = pending.add("b");
+    assert(a && b && a != b && a != basic);
+    assert(pending.finish(b, data) && data == "b");
+    assert(!pending.finish(b, data));
+    assert(pending.finish(basic, data) && data.empty());
+    // A delayed click must not be routed to a different notification.
+    for (unsigned i = 0; i < 65536; ++i) {
+        const unsigned id = pending.add("other");
+        assert(id && id != a && pending.finish(id, data));
+    }
+    assert(pending.finish(a, data) && data == "a");
+    assert(!pending.finish(0, data));
+}
+
 int main(int argc, char** argv) {
+    testNotificationOwnership();
     const char* nativeWrapperPath = nullptr;
     bool frameSchedulingDesktop = false;
     for (int index = 1; index < argc; ++index) {

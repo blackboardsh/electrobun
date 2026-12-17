@@ -93,7 +93,7 @@ required. Delivery and presentation depend on system settings.
 
 ## Handle notification clicks
 
-On macOS, register a named export to respond to clicks while your app is
+On macOS, Windows and Linux, register a named export to respond to clicks while your app is
 running. Pass a stable ID to match each notification to the relevant screen.
 
 ```ts
@@ -131,9 +131,15 @@ export function openLibrary(): void {
   `click.dataJson` contains the JSON value of `data`, or an empty string
   when omitted. Avoid including secrets in notifications.
 - `notificationCapabilities.foregroundPresentation` indicates whether
-  `showWhenFocused` is supported. The default is `true` on macOS.
-  Both capability flags are false on Windows, Linux and Spark OS, where
-  the same request still shows a basic notification.
+  `showWhenFocused` is supported. The default is `true`. Set it to `false` to skip
+  presentation when the app has focus. Spark OS supports basic notifications
+  and reports both capability flags as false.
+
+Windows routes balloon clicks while the transient icon is active, for up to
+30 seconds. Linux needs a notification service that supports actions. On
+all three desktops, capabilities describe host support. OS policy and user
+settings still control delivery. Dismissing a notification won't call the
+handler.
 
 ## Spark OS
 

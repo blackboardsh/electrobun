@@ -2396,14 +2396,13 @@ const _ffiImpl = {
 			return core_.symbols.openPath(toCString(path));
 		},
 		showNotification: (params: NormalizedNotificationOptions): void => {
-			if (process.platform === "darwin") {
+			if (hasNotificationCallbacks) {
 				if (!core_.symbols.showNotificationWithOptions(toCString(JSON.stringify(params)))) {
 					throw new Error("Native notification request was not accepted");
 				}
 				return;
 			}
-			// Existing platform implementations retain their basic delivery behavior;
-			// metadata callbacks and foreground policy are currently macOS-only.
+			// Older native wrappers only support basic delivery.
 			core_.symbols.showNotification(
 				toCString(params.title), toCString(params.body),
 				toCString(params.subtitle), params.silent,
@@ -3126,9 +3125,9 @@ const notificationCallback = new JSCallback(
 	},
 	{ args: [FFIType.u32, FFIType.ptr], returns: "void", threadsafe: true },
 );
-if (native && process.platform === "darwin") {
-	core_.symbols.setNotificationHandler(notificationCallback);
-}
+export const hasNotificationCallbacks = Boolean(
+	native && core_.symbols.setNotificationHandler(notificationCallback),
+);
 
 // GlobalShortcut module for external use
 export const GlobalShortcut = {

@@ -20,9 +20,9 @@ export type NotificationOptions = {
 	silent?: boolean;
 	/** Stable identifier for matching click events. Defaults to a UUID. */
 	id?: string;
-	/** JSON data returned with a macOS notification click. */
+	/** JSON data returned with a notification click. */
 	data?: NotificationData;
-	/** Present while this app is active on macOS. Defaults to true. */
+	/** Present while this app is active. Defaults to true. */
 	showWhenFocused?: boolean;
 };
 

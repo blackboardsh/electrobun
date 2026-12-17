@@ -1,4 +1,4 @@
-import { ffi, native } from "../proc/native";
+import { ffi, native, hasNotificationCallbacks } from "../proc/native";
 import { electrobunEventEmitter } from "../events/eventEmitter";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, posix, resolve, win32 } from "node:path";
@@ -110,15 +110,15 @@ export const showNotification = (options: NotificationOptions): string => {
 	return normalized.id;
 };
 
-/** Listen for macOS notification clicks while this process is running. */
+/** Listen for notification clicks while this process is running. */
 export const onNotificationClick = (
 	callback: (notification: NotificationClick) => void,
 ): (() => void) => subscribeNotificationClicks(electrobunEventEmitter, callback);
 
 /** Implementation support; this does not indicate notification permission. */
 export const notificationCapabilities = Object.freeze({
-	clickEvents: process.platform === "darwin",
-	foregroundPresentation: process.platform === "darwin",
+	clickEvents: hasNotificationCallbacks,
+	foregroundPresentation: hasNotificationCallbacks,
 });
 
 let isQuitting = false;

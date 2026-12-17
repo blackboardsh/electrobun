@@ -1,4 +1,4 @@
-// Core delivers borrowed UTF-8 on macOS. Hold an owned copy until the event
+// Core delivers borrowed UTF-8. Hold an owned copy until the event
 // loop can invoke the guest and expose metadata only during that callback.
 const std = @import("std");
 const eb = @import("electrobun");
@@ -52,12 +52,15 @@ pub fn Notifications(comptime Caller: type, comptime Host: type) type {
         var current: ?Click = null;
 
         pub fn capabilities(_: *Caller) i32 {
-            if (!mac) return 0;
-            return if (Host.backend.lib.lookup(Register, "setNotificationHandler") != null and
-                Host.backend.lib.lookup(Submit, "showNotificationWithOptions") != null) 3 else 0;
+            if (Host.backend.lib.lookup(Register, "setNotificationHandler") == null or
+                Host.backend.lib.lookup(Submit, "showNotificationWithOptions") == null) return 0;
+            const Probe = *const fn () callconv(.c) i32;
+            if (Host.backend.lib.lookup(Probe, "notificationCapabilities")) |probe| return probe();
+            // Older cores supported the full contract only on macOS.
+            return if (mac) 3 else 0;
         }
         pub fn listen(c: *Caller, ptr: i32) i32 {
-            if (!mac) return 0;
+            if (capabilities(c) & 1 == 0) return 0;
             const register = Host.backend.lib.lookup(Register, "setNotificationHandler") orelse return 0;
             const name = Host.read(c, ptr) catch return 0;
             if (!register(if (name.len == 0) null else receive)) {
@@ -107,7 +110,7 @@ pub fn Notifications(comptime Caller: type, comptime Host: type) type {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const opts = Options.parse(arena.allocator(), bytes) catch return 0;
-            if (mac) {
+            if (capabilities(c) != 0) {
                 const submit = Host.backend.lib.lookup(Submit, "showNotificationWithOptions") orelse return 0;
                 const json = arena.allocator().dupeSentinel(u8, bytes, 0) catch return 0;
                 return @intFromBool(submit(json.ptr));
@@ -181,8 +184,19 @@ test "click dispatch scopes data and permits unsubscribe during a callback" {
 }
 
 test "platforms without click support still submit basic notifications" {
-    if (mac) return error.SkipZigTest;
     const Probe = struct {
+        const EmptyLibrary = struct {
+            fn lookup(_: @This(), comptime T: type, _: [:0]const u8) ?T {
+                return null;
+            }
+        };
+        fn output(_: *void, _: i32, _: i32) ?[]u8 {
+            unreachable;
+        }
+        fn dispatch(_: []const u8) void {
+            unreachable;
+        }
+        lib: EmptyLibrary = .{},
         const backend = @This(){};
         var hits: usize = 0;
         fn read(_: *void, _: i32) ![]u8 {

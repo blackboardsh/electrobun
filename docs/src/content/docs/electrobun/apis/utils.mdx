@@ -433,7 +433,7 @@ a notification with an application record, or omit it for a generated UUID.
 Returning an identifier means the request was submitted; delivery still depends
 on notification permission and the operating system's notification settings.
 
-On macOS, subscribe to clicks before showing the notification:
+Subscribe to clicks before showing the notification:
 
 ```ts
 import { Utils } from "electrobun/main";
@@ -456,7 +456,7 @@ const id = Utils.showNotification({
 ```
 
 `showWhenFocused` defaults to `true`. Set it to `false` to suppress presentation
-while the app is active on macOS. `silent` controls sound independently. The
+while the app is active. `silent` controls sound independently. The
 normal notification click has `actionIdentifier: "default"`; dismissing a
 notification does not emit a click. The same payload is available from
 `Electrobun.events.on("notification-clicked", event => event.data)`.
@@ -472,14 +472,14 @@ after the app has quit are not guaranteed to relaunch it or replay events into a
 new process. Use a packaged app with notification permission to verify delivery
 and interaction; development bundles may use the legacy macOS notification API.
 
-Windows and Linux retain their existing best-effort notification delivery.
-They do not currently emit click events or apply `showWhenFocused`.
+Windows routes balloon clicks while the transient icon is active, for up
+to 30 seconds. Linux needs a notification service with action support.
 `Utils.notificationCapabilities.clickEvents` and
 `Utils.notificationCapabilities.foregroundPresentation` report whether these
 features are implemented on the current platform, rather than whether the user
 has granted permission. The additional options and callback helpers above are
-currently available in the TypeScript SDK; other SDKs retain the basic
-title/body/subtitle/silent API.
+available in TypeScript. For Spark, see
+[Handle notification clicks](/electrobun/guides/spark-system/#handle-notification-clicks).
 
 ## Clipboard
 

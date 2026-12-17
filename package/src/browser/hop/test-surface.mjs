@@ -63,6 +63,6 @@ review('Bun Utils', names(read('main/core/Utils.ts'), /^export (?:const|function
     showNotification quit openFileDialog showMessageBox clipboardReadText clipboardWriteText clipboardClear
     clipboardAvailableFormats clipboardReadImage clipboardWriteImage paths screenCapture`,
   lifecycleDifferences: 'requestQuitApproval cancelQuitApproval quitAfterApproval',
-  macOSNotifications: 'onNotificationClick notificationCapabilities',
+  desktopNotifications: 'onNotificationClick notificationCapabilities',
   hostOwned: 'resolveInstalledRootNameForPaths',
 })

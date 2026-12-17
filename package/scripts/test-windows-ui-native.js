@@ -95,6 +95,7 @@ function resolveNativeWrapper() {
 		...[
 			"retained_view_callback.h",
 			"windows_dialog_options.h",
+			"windows_notifications.h",
 			"windows_dpi.h",
 			"windows_resource_paths.h",
 			"windows_ui_frame_schedule.h",

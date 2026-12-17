@@ -4594,6 +4594,17 @@ fn nativeNotificationTrampoline(json: [*:0]const u8) callconv(.c) void {
     if (handler) |callback| dispatchRuntimePostMessage(callback, 0, std.mem.span(json));
 }
 
+// Probe the actual wrapper without registering a handler or prompting the user.
+// Core forwards these optional symbols even when a legacy wrapper lacks them.
+export fn notificationCapabilities() i32 {
+    const NativeHandler = *const fn ([*:0]const u8) callconv(.c) void;
+    const SetHandlerFn = *const fn (?NativeHandler) callconv(.c) void;
+    const ShowFn = *const fn ([*:0]const u8) callconv(.c) bool;
+    if (lookupOptionalNativeSymbol(SetHandlerFn, "setNotificationHandler") == null or
+        lookupOptionalNativeSymbol(ShowFn, "showNotificationWithOptions") == null) return 0;
+    return 3;
+}
+
 export fn setNotificationHandler(handler: ?WebviewPostMessageHandler) bool {
     const NativeHandler = *const fn ([*:0]const u8) callconv(.c) void;
     const SetHandlerFn = *const fn (?NativeHandler) callconv(.c) void;

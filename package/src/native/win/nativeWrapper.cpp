@@ -36,6 +36,7 @@
 #include <mutex>
 #include <atomic>
 #include <cstdarg>
+#include <roapi.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/base.h>
 #include <shobjidl.h>  // For IFileOpenDialog
@@ -74,6 +75,7 @@
 #include "../shared/download_event.h"
 #include "../shared/app_paths.h"
 #include "../shared/windows_utf.h"
+#include "../shared/windows_notifications.h"
 #include "../shared/windows_dialog_options.h"
 #include "../shared/windows_profile_paths.h"
 #include "../shared/windows_resource_paths.h"
@@ -584,7 +586,9 @@ static HACCEL g_hAccelTable = NULL;
 
 // Transient notification icons share the dispatcher window, so each active
 // balloon needs its own ID until the shell reports that it is done.
-static std::atomic<UINT> g_nextNotificationId{1};
+static electrobun::BalloonRegistry g_notifications;
+using NotificationHandler = void (*)(const char*);
+static std::atomic<NotificationHandler> g_notificationHandler{nullptr};
 
 // Global state for custom window dragging
 static BOOL g_isMovingWindow = FALSE;
@@ -6324,13 +6328,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-static void removeTransientNotificationIcon(HWND hwnd, UINT notificationId) {
+static void removeTransientNotificationIcon(HWND hwnd, UINT notificationId, bool clicked = false) {
+    std::string payload;
+    if (!g_notifications.finish(notificationId, payload)) return;
     KillTimer(hwnd, notificationId);
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
     nid.uID = notificationId;
     Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (clicked && !payload.empty()) {
+        if (auto handler = g_notificationHandler.load()) handler(payload.c_str());
+    }
 }
 
 static VOID CALLBACK transientNotificationTimerProc(
@@ -6364,7 +6373,7 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (eventCode == NIN_BALLOONHIDE ||
                 eventCode == NIN_BALLOONTIMEOUT ||
                 eventCode == NIN_BALLOONUSERCLICK) {
-                removeTransientNotificationIcon(hwnd, notificationId);
+                removeTransientNotificationIcon(hwnd, notificationId, eventCode == NIN_BALLOONUSERCLICK);
             }
             return 0;
         }
@@ -14206,20 +14215,56 @@ ELECTROBUN_EXPORT BOOL openPath(const char *pathString) {
     return TRUE;
 }
 
-// Show a native desktop notification using Shell_NotifyIcon balloon
+static void enqueueNotification(std::string titleCopy, std::string bodyCopy, std::string subtitleCopy,
+    bool isSilent, bool showWhenFocused, std::string payload);
+
 ELECTROBUN_EXPORT void showNotification(const char *title, const char *body, const char *subtitle, BOOL silent) {
-    if (!title) {
-        ::log("ERROR: NULL title passed to showNotification");
-        return;
+    if (title) enqueueNotification(title, body ? body : "", subtitle ? subtitle : "", silent != FALSE, true, {});
+}
+
+ELECTROBUN_EXPORT void setNotificationHandler(NotificationHandler handler) {
+    g_notificationHandler.store(handler);
+}
+
+ELECTROBUN_EXPORT bool showNotificationWithOptions(const char* json) {
+    if (!json) return false;
+    // Bun can call from a worker without a WinRT apartment. Leave an
+    // existing STA intact and balance each successful initialization.
+    struct Apartment {
+        HRESULT result = RoInitialize(RO_INIT_MULTITHREADED);
+        ~Apartment() { if (SUCCEEDED(result)) RoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.result) && apartment.result != RPC_E_CHANGED_MODE) return false;
+    try {
+        using winrt::Windows::Data::Json::JsonObject;
+        using winrt::Windows::Data::Json::JsonValue;
+        const auto options = JsonObject::Parse(winrt::to_hstring(json));
+        const auto id = options.GetNamedString(L"id");
+        if (id.empty()) return false;
+        JsonObject event;
+        event.SetNamedValue(L"id", JsonValue::CreateStringValue(id));
+        event.SetNamedValue(L"actionIdentifier", JsonValue::CreateStringValue(L"default"));
+        if (options.HasKey(L"data")) event.SetNamedValue(L"data", options.GetNamedValue(L"data"));
+        enqueueNotification(winrt::to_string(options.GetNamedString(L"title")),
+            winrt::to_string(options.GetNamedString(L"body", L"")),
+            winrt::to_string(options.GetNamedString(L"subtitle", L"")),
+            options.GetNamedBoolean(L"silent", false), options.GetNamedBoolean(L"showWhenFocused", true),
+            winrt::to_string(event.Stringify()));
+        return true;
+    } catch (...) {
+        return false;
     }
+}
 
-    const std::string titleCopy(title);
-    const std::string bodyCopy(body ? body : "");
-    const std::string subtitleCopy(subtitle ? subtitle : "");
-    const bool isSilent = silent != FALSE;
-
+static void enqueueNotification(std::string titleCopy, std::string bodyCopy, std::string subtitleCopy,
+    bool isSilent, bool showWhenFocused, std::string payload) {
     MainThreadDispatcher::dispatch_async(
-        [titleCopy, bodyCopy, subtitleCopy, isSilent]() {
+        [titleCopy, bodyCopy, subtitleCopy, isSilent, showWhenFocused, payload]() {
+            if (!showWhenFocused) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+                if (pid == GetCurrentProcessId()) return;
+            }
             HWND owner = MainThreadDispatcher::message_window();
             if (!owner) {
                 ::log("ERROR: Cannot show notification before the Windows event loop starts");
@@ -14249,7 +14294,8 @@ ELECTROBUN_EXPORT void showNotification(const char *title, const char *body, con
             NOTIFYICONDATAW nid = {};
             nid.cbSize = sizeof(nid);
             nid.hWnd = owner;
-            nid.uID = (g_nextNotificationId.fetch_add(1) % 0xfffeu) + 1u;
+            nid.uID = g_notifications.add(payload);
+            if (!nid.uID) return;
             nid.uCallbackMessage = WM_ELECTROBUN_NOTIFICATION;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
@@ -14260,6 +14306,8 @@ ELECTROBUN_EXPORT void showNotification(const char *title, const char *body, con
             electrobun::copyWideToBuffer(wideBody, nid.szInfo);
 
             if (!Shell_NotifyIconW(NIM_ADD, &nid)) {
+                std::string unused;
+                g_notifications.finish(nid.uID, unused);
                 ::log("ERROR: Shell_NotifyIconW(NIM_ADD) failed");
                 return;
             }
@@ -14276,11 +14324,9 @@ ELECTROBUN_EXPORT void showNotification(const char *title, const char *body, con
             // The shell normally reports balloon completion through the
             // callback above. This timer prevents a stale tray icon if it does
             // not (for example while Explorer is restarting).
-            SetTimer(
-                owner,
-                nid.uID,
-                30000,
-                transientNotificationTimerProc);
+            if (!SetTimer(owner, nid.uID, 30000, transientNotificationTimerProc)) {
+                removeTransientNotificationIcon(owner, nid.uID);
+            }
             ::log("Notification shown: " + titleCopy);
         });
 }
