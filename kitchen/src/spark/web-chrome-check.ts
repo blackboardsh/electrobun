@@ -1,5 +1,5 @@
 // Three system webviews and no GPU UI. Drive the same DOM handlers as a user.
-import { BrowserWindow, BrowserView, WindowEvent, Rect, setTimeout, quit } from "electrobun"
+import { BrowserWindow, BrowserView, WindowEvent, setTimeout, quit } from "electrobun"
 
 let shell!: BrowserWindow
 let chrome!: BrowserView
@@ -46,11 +46,8 @@ export function page(id: i32): void {
     return
   }
   const open = phase == 0 || phase == 3
-  if (open) {
-    if (data != "mask,24,0,180,112") unreachable()
-    const p = data.split(",")
-    if (!active.setMask([new Rect(parseInt(p[1]), parseInt(p[2]), parseInt(p[3]), parseInt(p[4]))])) unreachable()
-  } else if (data != "close" || !active.clearMask()) unreachable()
+  const expected = open ? '[{"x":24,"y":0,"width":180,"height":112}]' : "[]"
+  if (data != "0,48,480,250;" + expected || !active.applyLayout(data)) unreachable()
   shell.setTitle("Web chrome: " + (open ? "open " : "closed ") + (active.id == a.id ? "A" : "B"))
   phase++
   if (!setTimeout("advance", 900)) unreachable()
