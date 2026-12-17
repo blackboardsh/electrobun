@@ -1,6 +1,6 @@
 // Standalone windows intentionally share a title and have no primary GPU UI.
 // Completion requires real window callbacks, never a timer-only success path.
-import { BrowserWindow, WindowEvent, setTimeout, quit, requestQuit, onQuitRequested, setExitOnLastWindowClosed, captureScreenRegion } from "electrobun"
+import { BrowserWindow, WindowOptions, WindowEvent, setTimeout, quit, requestQuit, onQuitRequested, setExitOnLastWindowClosed, captureScreenRegion } from "electrobun"
 
 let first!: BrowserWindow
 let second!: BrowserWindow
@@ -13,8 +13,16 @@ export function start(): void {
   if (captureScreenRegion(0, 0, 0, 1) != null) unreachable()
   setExitOnLastWindowClosed(true)
   onQuitRequested("beforeExit")
-  first = new BrowserWindow("Inspector", 300, 240, "changed")
-  second = new BrowserWindow("Inspector", 310, 250, "changed")
+  const guard = new WindowOptions()
+  guard.deferClose = true
+  first = new BrowserWindow("Inspector", 300, 240, "changed", guard)
+  const options = new WindowOptions()
+  options.hidden = true
+  options.activate = false
+  options.resizable = false
+  second = new BrowserWindow("Inspector", 310, 250, "changed", options)
+  options.titleBarStyle = "invalid"
+  if (new BrowserWindow("Invalid", 300, 240, "", options).id >= 0) unreachable()
   if (first.id <= 0 || second.id <= 0 || first.id == second.id) unreachable()
   if (new BrowserWindow("Invalid", 0, 0).id >= 0) unreachable()
 }
@@ -29,9 +37,13 @@ export function changed(id: i32, event: i32): void {
       first.resize(480, 300)
       first.move(80, 80)
       second.center()
-      second.hide()
+      if (second.isVisible()) unreachable()
       if (!setTimeout("checkLayout", 40)) unreachable()
     }
+  } else if (event == WindowEvent.CloseRequested) {
+    if (closing || id != first.id || !first.exists()) unreachable()
+    closing = true
+    first.close()
   } else if (event == WindowEvent.Closed) {
     if (!closing || id != first.id || first.exists() || first.getFrame() || !second.exists()) unreachable()
     requestQuit()
@@ -46,7 +58,6 @@ export function checkLayout(): void {
     return
   }
   second.show()
-  closing = true
   first.requestClose()
 }
 

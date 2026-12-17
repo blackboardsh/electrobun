@@ -497,13 +497,37 @@ export enum WindowEvent {
   Blur,
   Move,
   Resize,
+  CloseRequested,
+}
+
+export class WindowOptions {
+  deferClose: bool = false
+  hidden: bool = false
+  activate: bool = true
+  transparent: bool = false
+  resizable: bool = true
+  closable: bool = true
+  minimizable: bool = true
+  titleBarStyle: string = "default"
+
+  // Command zero has no existing window ID, so that argument carries creation flags.
+  flags(): i32 {
+    let style: i32 = 0
+    if (this.titleBarStyle == "hidden") style = 64
+    else if (this.titleBarStyle == "hiddenInset") style = 128
+    else if (this.titleBarStyle != "default") return -1
+    return style | (i32(this.deferClose) << 8) | i32(this.hidden) | (i32(!this.activate) << 1) |
+      (i32(this.transparent) << 2) | (i32(!this.resizable) << 3) |
+      (i32(!this.closable) << 4) | (i32(!this.minimizable) << 5)
+  }
 }
 
 export class BrowserWindow {
   readonly id: i32
 
-  constructor(title: string | null, width: i32 = 640, height: i32 = 480, handler: string = "") {
-    this.id = title === null ? 0 : windowCommand(0, 0, title, width, height)
+  constructor(title: string | null, width: i32 = 640, height: i32 = 480, handler: string = "", options: WindowOptions | null = null) {
+    const flags = options ? options.flags() : 0
+    this.id = title === null ? 0 : flags < 0 ? -1 : windowCommand(0, flags, title, width, height)
     if (handler.length && this.id >= 0) this.onEvent(handler)
   }
 

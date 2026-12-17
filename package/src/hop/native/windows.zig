@@ -12,6 +12,7 @@ const Window = struct {
 const Message = struct {
     id: i32,
     op: i32,
+    flags: i32 = 0,
     width: i32 = 0,
     height: i32 = 0,
     text: []const u8 = "",
@@ -91,6 +92,14 @@ fn release(w: *Window) void {
     post(.{ .op = -1, .id = w.id, .event = 2, .text = w.handler, .cleanup = w.native });
     w.* = .{};
 }
+fn closeRequested(native: u32) callconv(.c) void {
+    const w = byNative(native) orelse return;
+    if (w.handler.len == 0) {
+        post(.{ .id = w.id, .op = 1 });
+        return;
+    }
+    emit(w, 7);
+}
 fn closed(native: u32) callconv(.c) void {
     if (byNative(native)) |w| release(w);
 }
@@ -111,11 +120,24 @@ pub const callbacks = eb.WindowCallbacks{ .close = closed, .focus = focus, .blur
 fn apply(m: Message) !void {
     if (m.op == 0) {
         const w = lookup(m.id) orelse return;
+        var handlers = callbacks;
+        if (m.flags & 256 != 0) handlers.should_close = closeRequested;
         w.native = try core.createWindow(.{
             .title = m.text,
             .frame = .{ .width = @floatFromInt(m.x), .height = @floatFromInt(m.y) },
             .centered = true,
-            .callbacks = callbacks,
+            .hidden = m.flags & 1 != 0,
+            .activate = m.flags & 3 == 0,
+            .transparent = m.flags & 4 != 0,
+            .style = .{
+                .resizable = m.flags & 8 == 0,
+                .closable = m.flags & 16 == 0,
+                .miniaturizable = m.flags & 32 == 0,
+                .titled = m.flags & 64 == 0,
+                .full_size_content_view = m.flags & 192 != 0,
+            },
+            .title_bar_style = if (m.flags & 64 != 0) "hidden" else if (m.flags & 128 != 0) "hiddenInset" else "default",
+            .callbacks = handlers,
         });
         if (w.native == 0) return error.NoWindow;
         emit(w, 1);
@@ -178,12 +200,13 @@ pub fn command(op: i32, handle: i32, text: []const u8, x: i32, y: i32, out: ?[]u
     }
     if (op < 0 or op > 21 or queue.items.len >= 1024) return if (op == 0) -1 else 0;
     if (op == 0) {
+        if (handle < 0 or handle > 511 or handle & 192 == 192) return -1;
         for (&children) |*w| {
             if (w.id != -1) continue;
             if (serial == std.math.maxInt(i32)) return -1;
             serial += 1;
             w.id = serial;
-            post(.{ .id = serial, .op = op, .text = a.dupe(u8, text) catch {
+            post(.{ .id = serial, .op = op, .flags = handle, .text = a.dupe(u8, text) catch {
                 w.* = .{};
                 return -1;
             }, .x = x, .y = y });

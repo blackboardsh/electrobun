@@ -86,3 +86,51 @@ complete transitions asynchronously.
 A project can open up to 32 additional BrowserWindows at once. A negative
 ID indicates that the request was rejected. In Spark OS these windows
 stay inside the desktop tab. Remix OS only supports its single preview.
+
+## Open a utility window and confirm before closing
+
+Pass a `WindowOptions` instance as the fifth argument. A hidden window lets
+you prepare the content before the first frame appears. The host copies
+the options during construction. You can reuse the object for other windows.
+
+```ts
+import { BrowserWindow, WindowEvent, WindowOptions, showMessageBox } from "electrobun"
+
+let tool: BrowserWindow | null = null
+let confirming = false
+
+export function start(): void {
+  const options = new WindowOptions()
+  options.hidden = true
+  options.resizable = false
+  options.deferClose = true
+  tool = new BrowserWindow("Palette", 320, 240, "changed", options)
+}
+
+export function changed(id: i32, event: i32): void {
+  const win = tool
+  if (!win || win.id != id) return
+  if (event == WindowEvent.Ready) win.show()
+  if (event == WindowEvent.CloseRequested && !confirming) {
+    confirming = true
+    showMessageBox("Close palette?", "Discard unsaved changes?", "Keep editing,Discard", "confirm")
+  }
+  if (event == WindowEvent.Closed) tool = null
+}
+
+export function confirm(index: i32): void {
+  confirming = false
+  const win = tool
+  if (win && index == 1) win.close()
+}
+```
+
+With `deferClose` enabled, clicking the close button or calling `requestClose()`
+delivers `CloseRequested` to the registered handler. Leave the window open
+to cancel, or call `close()` to finish. Removing the handler restores immediate
+closing. Use `onQuitRequested` separately for app-wide exit requests.
+
+The other options are `activate`, `transparent`, `closable`, `minimizable` and
+`titleBarStyle`. Choose `"default"`, `"hidden"` or `"hiddenInset"` for the title
+bar. An unknown style returns a negative window ID. Control placement and
+decoration depend on the target window manager.
