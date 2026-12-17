@@ -85,6 +85,7 @@
 #include "../shared/chromium_flags.h"
 #include "../shared/webview2_permissions.h"
 #include "../shared/webview2_window.h"
+#include "../shared/webview2_clip.h"
 #include "../shared/webview2_session.h"
 #include "../shared/cache_migration.h"
 #include "../shared/views_url.h"
@@ -3631,8 +3632,23 @@ public:
     virtual void closeDevTools() = 0;
     virtual void toggleDevTools() = 0;
 
+    // A mask-only request opts this WebView2 into native clipping. Existing
+    // controllers that never request it retain their shared parent HWND.
+    std::atomic<bool> clipRequested{false};
+    bool pendingMaskOnly = false;
+
+    void storePendingMask(const char* masksJson) {
+        std::lock_guard<std::mutex> lock(pendingResizeMutex);
+        clipRequested.store(true);
+        if (!hasPendingResize) pendingMaskOnly = true;
+        pendingResizeMasks = masksJson;
+        hasPendingResize = true;
+        pendingResizeGeneration++;
+    }
+
     void storePendingResize(const RECT& frame, const char* masksJson) {
         std::lock_guard<std::mutex> lock(pendingResizeMutex);
+        pendingMaskOnly = false;
         pendingResizeFrame = frame;
         pendingResizeMasks = masksJson ? masksJson : "";
         hasPendingResize = true;
@@ -3644,7 +3660,8 @@ public:
         if (!hasPendingResize) return false;
         uint64_t gen = pendingResizeGeneration.load();
         if (gen == appliedResizeGeneration) return false;
-        outFrame = pendingResizeFrame;
+        outFrame = pendingMaskOnly ? visualBounds : pendingResizeFrame;
+        pendingMaskOnly = false;
         outMasks = pendingResizeMasks;
         appliedResizeGeneration = gen;
         hasPendingResize = false;
@@ -3809,6 +3826,7 @@ private:
     bool isSandboxed;
     HWND containerHwnd = nullptr;  // Container window for masking
     electrobun::WebView2Window nativeWindow;
+    electrobun::WebView2Clip clip;
     double pageZoomFactor = 1.0;
     bool removed = false;
 
@@ -3848,11 +3866,15 @@ public:
     }
 
     HWND getNativeChildWindow() const {
-        return nativeWindow.get(containerHwnd);
+        return nativeWindow.get(clip.host() ? clip.host() : containerHwnd);
     }
 
     void bringNativeChildWindowToFront() {
-        nativeWindow.bringToFront(containerHwnd);
+        if (HWND host = clip.host()) {
+            SetWindowPos(host, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            nativeWindow.bringToFront(containerHwnd);
+        }
     }
 
     ComPtr<ICoreWebView2> getWebView() const {
@@ -4051,6 +4073,7 @@ public:
             controller->Close();
             controller = nullptr;
         }
+        clip.reset();
         compositionController = nullptr;
         webview = nullptr;
     }
@@ -4071,6 +4094,7 @@ public:
         if (!transparent) bringNativeChildWindowToFront();
         // Use WebView2's built-in visibility control
         controller->put_IsVisible(transparent ? FALSE : TRUE);
+        if (HWND host = clip.host()) ShowWindow(host, transparent ? SW_HIDE : SW_SHOWNA);
     }
 
     // Override passthrough implementation for WebView2
@@ -4083,7 +4107,8 @@ public:
             return;
         }
 
-        nativeWindow.setPassthrough(containerHwnd, enable);
+        clip.passthrough(enable);
+        nativeWindow.setPassthrough(clip.host() ? clip.host() : containerHwnd, enable);
     }
 
     bool canGoBack() override {
@@ -4181,16 +4206,10 @@ public:
         // creation, and apply COM bounds here, not in a second queued task
         // that could restore stale geometry or outlive removal.
         visualBounds = frame;
-        bool maskChanged = false;
-        if (masksJson && strlen(masksJson) > 0 && strcmp(masksJson, "[]") != 0) {
-            std::string newMaskJSON = masksJson;
-            if (newMaskJSON != maskJSON) {
-                maskJSON = newMaskJSON;
-                maskChanged = true;
-            }
-        } else if (!maskJSON.empty()) {
-            maskJSON.clear();
-            maskChanged = true;
+        // Null is a native WM_SIZE refit, [] explicitly clears cutouts.
+        if (masksJson) {
+            const std::string next = masksJson;
+            maskJSON = next == "[]" ? "" : next;
         }
         if (!controller) return;
 
@@ -4200,7 +4219,7 @@ public:
             sprintf_s(errorLog, "[WebView2] put_Bounds failed for webview %u, HRESULT: 0x%08X", webviewId, result);
             ::log(errorLog);
         }
-        if (maskChanged) applyVisualMask();
+        if (clipRequested.load()) applyVisualMask();
     }
 
     ComPtr<ICoreWebView2Controller> getController() {
@@ -4211,34 +4230,42 @@ public:
         return webview;
     }
     
-    // WebView2-specific implementation of mask functionality
     void applyVisualMask() override {
-        // NOTE: WebView2 visual masking is not supported.
-        //
-        // WebView2 uses GPU-accelerated Direct3D rendering through an "Intermediate D3D Window"
-        // which does not respect traditional GDI window regions (SetWindowRgn). The rendering
-        // pipeline bypasses the Windows compositor in a way that makes hole-cutting impossible
-        // with standard Win32 APIs.
-        //
-        // Approaches that were investigated and failed:
-        // 1. SetWindowRgn on Chrome_WidgetWin_0 - Ignored by GPU rendering
-        // 2. SetWindowRgn on Intermediate D3D Window - Ignored by D3D surface
-        // 3. SetWindowRgn on shared container - Affects all webviews, not just the target
-        //
-        // CEF (Chromium bundling) works because it provides direct access to the browser
-        // window handle via browser->GetHost()->GetWindowHandle(), which respects SetWindowRgn.
-        //
-        // Recommendation: Use CEF (bundleChromium: true) for webviews that require maskJSON
-        // functionality on Windows.
-        //
-        // The maskJSON value is still stored (in AbstractView::maskJSON) for potential future
-        // use if WebView2 adds an API for visual clipping.
+        if (!controller || !containerHwnd || !clipRequested.load()) return;
+        if (!clip.host() && maskJSON.empty()) return;
+        std::vector<RECT> holes;
+        if (!maskJSON.empty()) {
+            try {
+                const auto array = winrt::Windows::Data::Json::JsonArray::Parse(winrt::to_hstring(maskJSON));
+                const UINT dpi = parentDpi();
+                for (uint32_t i = 0; i < array.Size(); ++i) {
+                    const auto item = array.GetObjectAt(i);
+                    RECT hole = electrobun::logicalToPhysicalRect(
+                        item.GetNamedNumber(L"x"), item.GetNamedNumber(L"y"),
+                        item.GetNamedNumber(L"width"), item.GetNamedNumber(L"height"), dpi);
+                    OffsetRect(&hole, visualBounds.left, visualBounds.top);
+                    holes.push_back(hole);
+                }
+            } catch (...) {
+                ::log("[WebView2] Invalid clipping rectangles");
+                return;
+            }
+        }
+        if (!clip.attach(controller.Get(), containerHwnd, nativeWindow) ||
+            !clip.update(visualBounds, holes)) {
+            ::log("[WebView2] Could not clip controller");
+            return;
+        }
+        clip.passthrough(isMousePassthroughEnabled);
+        ShowWindow(clip.host(), pendingStartTransparent ? SW_HIDE : SW_SHOWNA);
+        controller->NotifyParentWindowPositionChanged();
     }
 
     void removeMasks() override {
-        // No-op for WebView2 - see applyVisualMask() for explanation
+        maskJSON.clear();
+        if (clip.host()) applyVisualMask();
     }
-    
+
     void toggleMirrorMode(bool enable) override {
         if (!controller) return;
 
@@ -13999,6 +14026,12 @@ ELECTROBUN_EXPORT void getWindowContentSize(NSWindow *window, double *outWidth, 
 ELECTROBUN_EXPORT void resizeWebview(AbstractView *abstractView, double x, double y, double width, double height, const char *masksJson) {
     if (!abstractView) {
         ::log("ERROR: Invalid AbstractView in resizeWebview");
+        return;
+    }
+    if (width == -1 && height == -1 && masksJson && *masksJson) {
+        abstractView->storePendingMask(masksJson);
+        g_pendingResizeQueue.enqueue(abstractView);
+        schedulePendingResizeDrain();
         return;
     }
     abstractView->setLogicalFrame(x, y, width, height);

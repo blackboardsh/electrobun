@@ -1,4 +1,5 @@
 #include "webview2_window.h"
+#include "webview2_clip.h"
 #include <WebView2.h>
 #include <Windows.h>
 #include <cstdio>
@@ -111,6 +112,26 @@ static void verify() {
     hr(left.controller->get_ParentWindow(&parent), "read parent");
     check(visible && EqualRect(&actual, &overlap) && parent == host,
           "reparent preserves controller operations and shared parent");
+    // A controller with a menu cutout gets its own clipping parent. Query
+    // the actual Win32 region and verify the sibling never changes parents.
+    electrobun::WebView2Clip clip;
+    check(clip.attach(left.controller.Get(), host, left.window), "attach clip parent");
+    check(left.window.get(clip.host()) == leftWindow && right.window.get(host) == rightWindow,
+          "clip only the requested controller");
+    check(clip.update(overlap, {{-20, 30, 100, 110}, {75, 65, 120, 130}}),
+          "apply overlapping menu holes");
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    check(region && GetWindowRgn(clip.host(), region) != 0, "read clipping parent region");
+    check(!PtInRegion(region, 10, 120) && !PtInRegion(region, 90, 75) &&
+          !PtInRegion(region, 115, 125) && PtInRegion(region, 200, 100),
+          "clip to bounds and subtract union");
+    check(clip.update({30, 40, 260, 200}, {}) && GetWindowRgn(clip.host(), region) != 0 &&
+          PtInRegion(region, 90, 75) && PtInRegion(region, 240, 150),
+          "resize and clear region");
+    DeleteObject(region);
+    hr(left.controller->get_ParentWindow(&parent), "read clipping parent");
+    check(parent == clip.host(), "controller renders inside the clipping HWND");
+    std::puts("PASS: isolated WebView2 native clipping parent, overlap, resize and clear");
     // Retain the stale owner across actual controller destruction and replacement
     // creation. Even if Windows recycles its numeric HWND, ownership must differ.
     left.controller->Close();

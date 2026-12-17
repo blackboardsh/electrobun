@@ -36,7 +36,7 @@ if (process.platform !== "win32") {
       join(packageRoot, "src/native/shared/webview2_window_test.cpp"),
       `/Fo${join(directory, "webview2-window.obj")}`, `/Fe${executable}`,
       "/link", join(sdk, process.arch, "WebView2LoaderStatic.lib"),
-      "user32.lib", "ole32.lib", "version.lib", "shlwapi.lib", "advapi32.lib",
+      "user32.lib", "gdi32.lib", "ole32.lib", "version.lib", "shlwapi.lib", "advapi32.lib",
     ], 180_000);
     assert.equal(compile.status, 0, `WebView2 controller test compilation failed:\n${compile.output}`);
     assertWindowsBinaryArchitecture(executable, process.arch);
@@ -65,6 +65,7 @@ if (process.platform !== "win32") {
       `Negative control must reach the ownership regression. A working installed WebView2 runtime is required; setup failures cannot skip this gate:\n${negative.output}`);
     const fixed = run(executable, [join(directory, "fixed-profile")]);
     assert.equal(fixed.status, 0, `Real WebView2 controller ownership test failed:\n${fixed.output}`);
+    assert.match(fixed.output, /PASS: isolated WebView2 native clipping parent/);
     assert.match(fixed.output, /PASS: real WebView2 hidden zero-size and overlapping controller ownership/);
     assert.match(fixed.output, /PASS: destroy and recreate owner lifetime/);
     console.log(`Windows ${process.arch}: real WebView2 controller ownership, z-order, passthrough and destruction/recreation passed; old coordinate lookup failed as expected.`);
