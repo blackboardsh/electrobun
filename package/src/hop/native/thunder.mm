@@ -360,6 +360,7 @@ static void stackOverlay(void *view) {
     NSView *root = rootUI;
     if (!root.superview || root.superview != sceneView.superview) return;
     [root.superview addSubview:root positioned:NSWindowAbove relativeTo:sceneView];
+    auto uiLayer = uiSurfaces[0].uiLayer;
     uiLayer.zPosition=1;
     uiLayer.opaque=NO;
     [root.window makeFirstResponder:root];

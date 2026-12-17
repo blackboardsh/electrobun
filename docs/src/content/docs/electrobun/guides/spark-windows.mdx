@@ -12,6 +12,62 @@ For an app made entirely of independent browser windows, create them in
 `start()` and omit the call to `window()`. No primary GPU UI window will be
 created. A tray app stays alive when its last independent window closes.
 
+## Give each window its own GPU UI
+
+The two counters below use the same template, signal names and exported
+button handler. Each window gets its own GPU UI document and Thunder
+presenter. Both share the app's WebAssembly module, so keep any additional
+application state keyed by window ID.
+
+```ts
+import { BrowserWindow, WindowEvent, currentUIWindowId } from "electrobun"
+
+const page = '<main><button onclick={increment}>Increment</button><h1>{label} · {count}</h1></main>'
+const css = 'body { padding: 16px; background: #172738; color: white; } button { padding: 12px; background: #85fcdb; color: #172738; }'
+
+let left!: BrowserWindow
+let right!: BrowserWindow
+let a = 1
+let b = 10
+
+export function start(): void {
+  left = new BrowserWindow("Left", 300, 170, "opened")
+  right = new BrowserWindow("Right", 300, 170, "opened")
+}
+
+export function opened(id: i32, event: i32): void {
+  if (event != WindowEvent.Ready) return
+  const win = id == left.id ? left : right
+  win.move(id == left.id ? 55 : 390, 120)
+  if (!win.mountUI(page, css)) return
+  win.uiText("label", id == left.id ? "Left" : "Right")
+  win.uiSignal("count", id == left.id ? a : b)
+}
+
+export function increment(): void {
+  const id = currentUIWindowId()
+  if (id == left.id) left.uiSignal("count", ++a)
+  if (id == right.id) right.uiSignal("count", ++b)
+}
+```
+
+Call `mountUI(html, css)` once after the additional window reports
+`Ready`. A true result means the host accepted the request. Set initial
+bindings immediately in that callback so they exist when the template
+mounts. Keep each template and stylesheet within 4,096 UTF-16 code units.
+
+- `uiText(name, text)` and `uiSignal(name, number)` update that window only.
+- Once `uiMounted()` returns true, use `uiValue(id)` and
+  `setUIValue(id, text)` for its form controls.
+- `currentUIWindowId()` returns the additional window's ID during its UI
+  handler and zero elsewhere. Save the ID before scheduling asynchronous work.
+- Closing a window releases its document and graphics resources. Reopening
+  creates a fresh window with a new ID.
+
+The primary window continues to use the project's `view.html`, `style.css`
+and top-level bindings. Keep app-rendered `gpuview` scenes on that window.
+For a system webview in a separate window, use `BrowserView`.
+
 ## Open a preview
 
 This example opens a second window from an exported button handler. Use
