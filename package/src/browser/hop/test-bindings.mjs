@@ -170,3 +170,30 @@ const simulated = await WebAssembly.instantiate(notificationModule, {
 simulated.exports.start()
 click = ['import', 'default', '{"file":"東京"}']
 simulated.exports.clicked()
+
+// Call the raw host import as a guest could, bypassing AssemblyScript checks.
+{
+  const commands = []
+  const { browserView } = desktopImports(
+    () => {},
+    value => value,
+    command => commands.push(command),
+    {},
+  ).methods
+  const id = browserView(0, 0, 'views://mainview/page.html', 0)
+  assert.ok(id > 0)
+  const rect = { x: -40, y: 4, width: 100, height: 52 }
+  for (const input of [
+    '{', '{}', '[null]', JSON.stringify(Array(33).fill(rect)),
+    ...[{ x: -32769 }, { y: 0.5 }, { width: 0 }, { height: '1' }].map(
+      values => JSON.stringify([{ ...rect, ...values }]),
+    ),
+  ]) assert.equal(browserView(28, id, input, 0), 0)
+  assert.equal(commands.length, 1)
+  assert.equal(browserView(28, id, JSON.stringify([rect]), 0), 1)
+  assert.deepEqual(commands.at(-1).value.mask, [[-40, 4, 60, 56]])
+  assert.equal(browserView(28, id, '[]', 0), 1)
+  assert.deepEqual(commands.at(-1).value.mask, [])
+  assert.equal(browserView(6, id, '', 0), 1)
+  assert.equal(browserView(28, id, '[]', 0), 0)
+}

@@ -100,8 +100,8 @@ export function windowImports(string, enqueue, record, readText, snapshot, memor
         return op === 0 ? id : 1
       },
       browserView(op, id, p, param) {
-        if (op < 0 || (op > 22 && op !== 25) || [13, 14, 19, 20, 22].includes(op)) return 0
-        const text = [0, 1, 2, 11, 21, 25].includes(op) ? string(p) : ''
+        if (op < 0 || (op > 22 && op !== 25 && op !== 28) || [13, 14, 19, 20, 22].includes(op)) return 0
+        const text = [0, 1, 2, 11, 21, 25, 28].includes(op) ? string(p) : ''
         if ((op === 0 || op === 2) && !supported(text)) return 0
         if (op === 0) {
           if (!windows.has(id) || views.size >= 32) return 0
@@ -117,6 +117,27 @@ export function windowImports(string, enqueue, record, readText, snapshot, memor
         }
         const view = views.get(id)
         if (!view || (op === 25 && !view.local)) return 0
+        if (op === 28) {
+          // A guest can call the raw import directly. Forward only bounded
+          // numeric rectangles, never a guest-provided CSS string.
+          let rects
+          try {
+            rects = JSON.parse(text)
+          } catch {
+            return 0
+          }
+          if (!Array.isArray(rects) || rects.length > 32) return 0
+          const mask = []
+          for (const rect of rects) {
+            if (!rect || typeof rect !== 'object') return 0
+            const { x, y, width, height } = rect
+            if (![x, y, width, height].every(n => Number.isInteger(n) && Math.abs(n) <= 32768)
+              || width <= 0 || height <= 0) return 0
+            mask.push([x, y, x + width, y + height])
+          }
+          enqueue({ kind: 'browserView', value: { op, id, owner: view.owner, mask } })
+          return 1
+        }
         if (op === 1 && !/^-?\d+,-?\d+,\d+,\d+$/.test(text)) return 0
         if (op === 1) {
           const [x, y, w, h] = text.split(',').map(Number)
