@@ -1555,3 +1555,17 @@ test("Intel image changes invalidate only its compiled CEF and process helper ca
 	assert.doesNotMatch(namedStep(build, "Cache core build dependencies"), /matrix\.os/,
 		"pinned downloaded dependencies do not need image invalidation");
 });
+
+test("Spark launch runners check out the Windows archive action and its tooling", () => {
+	const spark = readFileSync(new URL("../../.github/workflows/spark-cross-bundle.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+	const launch = job(spark, "launch");
+	const setup = namedStep(launch, "Set up native Windows archive tooling");
+	assert.match(setup, /uses: \.\/\.github\/actions\/setup-windows-tar/);
+	const checkout = launch.slice(0, launch.indexOf("      - name: Set up native Windows archive tooling"));
+	assert.match(checkout, /uses: actions\/checkout@/);
+	if (checkout.includes("sparse-checkout:")) {
+		for (const path of [".github/actions", "scripts", "package/scripts"]) {
+			assert.ok(checkout.split("\n").some(line => line.trim() === path), "Missing " + path);
+		}
+	}
+});

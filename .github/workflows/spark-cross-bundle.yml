@@ -65,9 +65,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag }}
-          sparse-checkout: |
-            .github/actions
-            scripts
+          # The self-hosted Windows archive checks also import package/scripts.
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
