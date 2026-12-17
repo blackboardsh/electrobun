@@ -3909,7 +3909,13 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
     self.uiDisplayLink = link;
   }
   if (self.uiDisplayLink) {
-    ((CADisplayLink *)self.uiDisplayLink).paused = NO;
+    // If drawing takes longer than a refresh interval, immediately rearming
+    // from the display callback can starve the main queue indefinitely.
+    // Give pending window commands, timers and webview events a turn.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self.uiFrameRequested && self.uiFrame)
+        ((CADisplayLink *)self.uiDisplayLink).paused = NO;
+    });
   } else {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{
@@ -8662,6 +8668,7 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     if (!frame && view.uiDisplayLink) {
       [(CADisplayLink *)view.uiDisplayLink invalidate];
       view.uiDisplayLink = nil;
+      view.uiFrameRequested = NO;
     }
   });
 }
