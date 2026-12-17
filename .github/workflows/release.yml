@@ -416,7 +416,7 @@ jobs:
         if: runner.os != 'Linux'
         shell: node scripts/ci-desktop-shell.mjs {0} 360
         timeout-minutes: 7
-        run: node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check --rpc-check
+        run: node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check --rpc-check --multi-ui-check
 
       - name: Test Spark Kitchen with the Linux release devkit
         if: runner.os == 'Linux'
@@ -425,7 +425,7 @@ jobs:
           dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
             openbox > "$RUNNER_TEMP/spark-openbox.log" 2>&1 &
             trap "kill $! 2>/dev/null || true" EXIT
-            node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check --rpc-check
+            node scripts/test-spark-kitchen.mjs package/dist --test-views --window-check --session-check --rpc-check --multi-ui-check
           '
 
       - name: Build portable Spark browser kit
@@ -440,7 +440,7 @@ jobs:
           (
             cd package/src/hop/native
             sh test-applications.sh
-            for module in sessions storage updates insights views; do
+            for module in sessions storage updates insights views notifications; do
               ../../../vendors/zig/zig test --dep electrobun -Mroot="$module.zig" -Melectrobun=../../sdks/zig/electrobun.zig -lc
             done
           )

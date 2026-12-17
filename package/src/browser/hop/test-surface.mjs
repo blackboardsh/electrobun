@@ -53,7 +53,8 @@ review('Bun named runtime exports', [
 ], {
   counterparts: 'BrowserWindow BrowserView Tray Updater Insights ApplicationMenu ContextMenu GlobalShortcut Screen Session',
   partial: 'GpuWindow Utils Dock PATHS BuildConfig app',
-  bunTransport: 'Socket createRPC defineElectrobunRPC',
+  bundledPageRPC: 'createRPC defineElectrobunRPC',
+  bunTransport: 'Socket',
   dawnOnly: 'WGPUView WGPU webgpu WGPUBridge',
   bunnyEars: 'Carrots',
 })
