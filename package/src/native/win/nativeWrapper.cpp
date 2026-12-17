@@ -9141,6 +9141,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
 
 
 static void closeWebView2ViewsOnMainThread() {
+    electrobun::OfflineWebView2Sessions::current().shutdown();
     // The native owner and event handlers retain controllers until process
     // exit. WebView2 documents explicit Close to release resources and break
     // controller/event-handler reference cycles before the message loop ends.
@@ -16315,6 +16316,18 @@ static void startWebView2SessionOperation(const std::string& partition,
     }
     const auto folder = electrobun::buildWebView2UserDataPath(localAppData, identifier, channel, widePartition, 0);
     if (!electrobun::canPersistWebView2UserDataPath(folder)) { completion->finish(E_INVALIDARG); return; }
+    completion->offlineDirectory = folder;
+    auto cached = electrobun::OfflineWebView2Sessions::current().take(folder);
+    if (cached) {
+        ComPtr<ICoreWebView2> view;
+        if (SUCCEEDED(cached->get_CoreWebView2(&view)) && view) {
+            electrobun::traceWebView2Session("reusing offline controller");
+            completion->temporaryController = std::move(cached);
+            invokeWebView2SessionOperation(view.Get(), completion, operation);
+            return;
+        }
+        cached->Close();
+    }
     const int directoryResult = SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
     if (directoryResult != ERROR_SUCCESS && directoryResult != ERROR_ALREADY_EXISTS && directoryResult != ERROR_FILE_EXISTS) {
         completion->finish(HRESULT_FROM_WIN32(directoryResult));

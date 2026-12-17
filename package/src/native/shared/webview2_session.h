@@ -26,6 +26,89 @@ struct WebView2SessionApartment {
     ~WebView2SessionApartment() { if (SUCCEEDED(result)) RoUninitialize(); }
 };
 
+// Only idle, invisible controllers live here. Closing the last controller
+// between adjacent cookie operations races WebView2 profile shutdown. Reuse
+// it briefly, keyed by the full app/channel/partition directory. All access,
+// including expiry and shutdown, runs on the owning UI thread.
+class OfflineWebView2Sessions {
+    using Controller = Microsoft::WRL::ComPtr<ICoreWebView2Controller>;
+    struct Slot {
+        std::wstring directory;
+        Controller controller;
+        ULONGLONG expires = 0;
+    };
+    Slot slots[4];
+    UINT_PTR timer = 0;
+    bool stopping = false;
+
+    static void close(Slot& slot) {
+        Controller controller = std::move(slot.controller);
+        slot.directory.clear();
+        if (controller) controller->Close();
+    }
+
+    static void CALLBACK expire(HWND, UINT, UINT_PTR id, DWORD) {
+        auto& pool = current();
+        if (pool.timer != id) return;
+        const auto now = GetTickCount64();
+        bool keep = false;
+        for (auto& slot : pool.slots) {
+            if (slot.controller && slot.expires <= now) close(slot);
+            if (slot.controller) keep = true;
+        }
+        if (!keep) {
+            KillTimer(nullptr, id);
+            pool.timer = 0;
+        }
+    }
+
+public:
+    static OfflineWebView2Sessions& current() {
+        static thread_local OfflineWebView2Sessions pool;
+        return pool;
+    }
+
+    Controller take(const std::wstring& directory) {
+        for (auto& slot : slots) {
+            if (slot.controller && slot.directory == directory) {
+                slot.directory.clear();
+                return std::move(slot.controller);
+            }
+        }
+        return {};
+    }
+
+    void put(std::wstring directory, Controller controller) {
+        if (!timer && !stopping) timer = SetTimer(nullptr, 0, 1000, expire);
+        if (!timer || stopping || directory.empty()) {
+            controller->Close();
+            return;
+        }
+        Slot* available = nullptr;
+        for (auto& slot : slots) {
+            if (slot.controller && slot.directory == directory) {
+                controller->Close();
+                return;
+            }
+            if (!slot.controller) available = &slot;
+        }
+        if (!available) {
+            controller->Close();
+            return;
+        }
+        available->directory = std::move(directory);
+        available->controller = std::move(controller);
+        available->expires = GetTickCount64() + 5000;
+    }
+
+    void shutdown() {
+        stopping = true;
+        if (timer) KillTimer(nullptr, timer);
+        timer = 0;
+        for (auto& slot : slots) close(slot);
+    }
+};
+
 // Completion state outlives a timed-out FFI call. COM objects are assigned and
 // released only on the UI thread; the worker reads the result after the event.
 struct WebView2SessionCompletion : std::enable_shared_from_this<WebView2SessionCompletion> {
@@ -34,6 +117,7 @@ struct WebView2SessionCompletion : std::enable_shared_from_this<WebView2SessionC
     HRESULT result = E_FAIL;
     std::string json = "[]";
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> temporaryController;
+    std::wstring offlineDirectory;
     std::function<void(std::function<void()>)> deferCompletion;
     bool finishing = false;
 
@@ -47,8 +131,12 @@ struct WebView2SessionCompletion : std::enable_shared_from_this<WebView2SessionC
         json = std::move(value);
         auto closeAndSignal = [self = shared_from_this()] {
             if (self->temporaryController) {
-                self->temporaryController->Close();
-                self->temporaryController.Reset();
+                auto controller = std::move(self->temporaryController);
+                if (SUCCEEDED(self->result) && !self->cancelled) {
+                    OfflineWebView2Sessions::current().put(std::move(self->offlineDirectory), std::move(controller));
+                } else {
+                    controller->Close();
+                }
             }
             SetEvent(self->event);
         };
