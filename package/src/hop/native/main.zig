@@ -255,7 +255,7 @@ fn insights(c: *Caller, op: i32, p: i32, v: i32, ptr: i32, capacity: i32) i32 {
     return @import("insights.zig").handle(&core, op, name, value, out) catch 0;
 }
 
-const system_api = @import("system.zig").System(Caller, struct {
+const SystemHost = struct {
     pub const backend = &core;
     pub const tray = &tray_id;
     pub const read = string;
@@ -263,9 +263,11 @@ const system_api = @import("system.zig").System(Caller, struct {
     pub fn dispatch(name: []const u8) void {
         ui.capi.lock();
         defer ui.capi.unlock();
-        invoke(name) catch |err| std.log.err("Spark picker callback {s}: {s}", .{ name, @errorName(err) });
+        invoke(name) catch |err| std.log.err("Spark system callback {s}: {s}", .{ name, @errorName(err) });
     }
-});
+};
+const system_api = @import("system.zig").System(Caller, SystemHost);
+const notifications = @import("notifications.zig").Notifications(Caller, SystemHost);
 
 fn asset(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
     const name = string(c, p) catch return 0;
@@ -1125,6 +1127,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "trayCommand", system_api.trayCommand },
         .{ "hop", "trayBounds", system_api.trayBounds },
         .{ "hop", "showNotification", system_api.showNotification },
+        .{ "hop", "notificationCapabilities", notifications.capabilities },
+        .{ "hop", "showNotificationWithOptions", notifications.show },
+        .{ "hop", "onNotificationClick", notifications.listen },
+        .{ "hop", "notificationClick", notifications.read },
         .{ "hop", "insights", insights },
         .{ "hop", "openWindow", openWindow },
         .{ "hop", "closeWindow", closeWindow },

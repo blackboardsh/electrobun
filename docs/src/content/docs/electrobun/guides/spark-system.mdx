@@ -91,6 +91,50 @@ Use `removeTray()` to discard the tray for the rest of the run. Keep another way
 sets a title, body, subtitle and silent preference. Only the title is
 required. Delivery and presentation depend on system settings.
 
+## Handle notification clicks
+
+On macOS, register a named export to respond to clicks while your app is
+running. Pass a stable ID to match each notification to the relevant screen.
+
+```ts
+import {
+  window, focus, notificationCapabilities, onNotificationClick,
+  showNotificationWithOptions, getNotificationClick
+} from "electrobun"
+
+export function start(): void {
+  window("Library")
+  if (notificationCapabilities.clickEvents) onNotificationClick("openLibrary")
+}
+
+export function finished(): void {
+  showNotificationWithOptions(
+    '{"title":"Import finished","id":"library","body":"12 documents","data":{"batch":42}}'
+  )
+}
+
+export function openLibrary(): void {
+  const click = getNotificationClick()
+  if (click && click.id == "library" && click.actionIdentifier == "default") focus()
+}
+```
+
+- `showNotificationWithOptions(json)` accepts a title, an ID of 1–256 UTF-8
+  bytes, and optional `body`, `subtitle`, `silent`, `showWhenFocused` and
+  `data`. The options string can contain up to 4,096 UTF-16 code units.
+  A return value of `true` means the host accepted the request. The OS can
+  still suppress delivery.
+- `onNotificationClick(name)` returns whether registration succeeded.
+  Registering again replaces the handler. Use `onNotificationClick("")`
+  to unsubscribe.
+- `getNotificationClick()` returns `null` outside the handler. Inside,
+  `click.dataJson` contains the JSON value of `data`, or an empty string
+  when omitted. Avoid including secrets in notifications.
+- `notificationCapabilities.foregroundPresentation` indicates whether
+  `showWhenFocused` is supported. The default is `true` on macOS.
+  Both capability flags are false on Windows, Linux and Spark OS, where
+  the same request still shows a basic notification.
+
 ## Spark OS
 
 The virtual picker uses files and folders in the preview’s own app data.

@@ -50,6 +50,23 @@ export function systemImports(
           send('trayCommand', op === 3 ? string(p) : '', op)
       },
       trayBounds: (ptr) => record(ptr, metrics()?.tray),
+      notificationCapabilities: () => 0,
+      onNotificationClick: () => 0,
+      notificationClick: () => 0,
+      showNotificationWithOptions(ptr) {
+        let options
+        try {
+          options = JSON.parse(string(ptr))
+        } catch {
+          return 0
+        }
+        const { title, id, body = '', subtitle = '', silent = false, showWhenFocused = true } = options ?? {}
+        if (typeof id !== 'string' || !id || new TextEncoder().encode(id).length > 256 ||
+            typeof silent !== 'boolean' || typeof showWhenFocused !== 'boolean' ||
+            [title, body, subtitle].some(v => typeof v !== 'string' || v.includes('\0'))) return 0
+        send('notify', title, (subtitle ? subtitle + '\n' : '') + body)
+        return 1
+      },
       showNotification(title, body, subtitle) {
         const sub = string(subtitle)
         send('notify', string(title), (sub ? sub + '\n' : '') + string(body))

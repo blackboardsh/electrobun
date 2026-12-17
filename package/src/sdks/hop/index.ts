@@ -677,6 +677,39 @@ declare function sendNotification(title: string, body: string, subtitle: string,
 export function showNotification(title: string, body: string = "", subtitle: string = "", silent: bool = false): void {
   sendNotification(title, body, subtitle, silent)
 }
+
+// Pass an explicit id for click routing. The desktop reports support,
+// independently of notification permission or the user's Focus settings.
+@external("hop", "showNotificationWithOptions")
+export declare function showNotificationWithOptions(optionsJson: string): bool
+@external("hop", "notificationCapabilities")
+declare function notificationFlags(): i32
+export class NotificationCapabilities {
+  get clickEvents(): bool { return (notificationFlags() & 1) != 0 }
+  get foregroundPresentation(): bool { return (notificationFlags() & 2) != 0 }
+}
+export const notificationCapabilities = new NotificationCapabilities()
+
+@external("hop", "onNotificationClick")
+export declare function onNotificationClick(handler: string): bool
+@external("hop", "notificationClick")
+declare function readNotificationField(field: i32, dest: usize, cap: i32): i32
+function notificationField(field: i32): string {
+  const length = readNotificationField(field, 0, 0)
+  if (length <= 0) return ""
+  const bytes = new Uint8Array(length)
+  if (readNotificationField(field, bytes.dataStart, length) != length) return ""
+  return String.UTF8.decodeUnsafe(bytes.dataStart, length)
+}
+export class NotificationClick {
+  constructor(public id: string, public actionIdentifier: string, public dataJson: string) {}
+}
+export function getNotificationClick(): NotificationClick | null {
+  const id = notificationField(0)
+  if (!id.length) return null
+  return new NotificationClick(id, notificationField(1), notificationField(2))
+}
+
 @external("hop", "trayCommand")
 declare function trayCommand(op: i32, title: string): void
 export function showTray(): void { trayCommand(1, "") }
