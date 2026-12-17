@@ -32,3 +32,23 @@ stop()
 await receive('q23:sum:i21')
 assert.equal(packets.pop(), 'e23:unknown-method')
 console.log('Spark RPC page checks passed')
+
+const measure = vm.runInNewContext(source + '\nmeasureWebview', {
+  window: {},
+  getComputedStyle: el => el,
+  document: { querySelectorAll(selector) {
+    assert.equal(selector, '.overlay')
+    return [
+      {visibility:'hidden', getClientRects() { throw Error('hidden element') }},
+      {visibility:'visible', getClientRects: () => [
+        {left:9.5, top:9, right:41.3, bottom:60.3},
+        {left:200, top:60, right:300, bottom:100},
+        {left:105, top:80, right:111, bottom:120},
+      ]},
+    ]
+  }},
+})
+const slot = {getBoundingClientRect: () => ({left:10, top:48, right:110, bottom:100})}
+assert.equal(measure(slot), '10,48,100,52;[]')
+assert.equal(measure(slot, '.overlay'), '10,48,100,52;[{"x":0,"y":0,"width":32,"height":13},{"x":95,"y":32,"width":5,"height":20}]')
+console.log('Spark DOM layout checks passed')

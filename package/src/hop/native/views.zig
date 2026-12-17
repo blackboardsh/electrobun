@@ -86,7 +86,7 @@ fn bootstrap(token: []const u8) ![]u8 {
         \\"}}));
         ,
         @embedFile("rpc.js"),
-        \\ Object.defineProperty(window,"Spark",{value:Object.freeze({rpc,postMessage(text){post("message",String(text))}})});
+        \\ Object.defineProperty(window,"Spark",{value:Object.freeze({rpc,measureWebview,postMessage(text){post("message",String(text))}})});
         \\ window.addEventListener("load",()=>post("dom-ready",location.href),{once:true});
         \\})();
         \\}
@@ -223,6 +223,15 @@ fn validMask(json: []const u8) bool {
     return true;
 }
 
+const Layout = struct { rect: eb.Rect, masks: []const u8 };
+fn layout(text: []const u8) !Layout {
+    const split = std.mem.indexOfScalar(u8, text, ';') orelse return error.InvalidLayout;
+    const rect = try frame(text[0..split]);
+    const masks = text[split + 1 ..];
+    if (@abs(rect.x) > 32768 or @abs(rect.y) > 32768 or !validMask(masks)) return error.InvalidLayout;
+    return .{ .rect = rect, .masks = masks };
+}
+
 const Action = struct {
     op: i32,
     handle: i32,
@@ -236,12 +245,16 @@ const Action = struct {
         const flag = self.param != 0;
         switch (self.op) {
             1 => try core.resizeWebview(id, try frame(self.arg), v.masks),
-            28 => {
+            28, 29 => {
                 // Preserve the current native frame, including any pending
                 // setFrame or auto-resize. A frame query can race both.
-                const masks = if (self.arg.len > 2) try a.dupe(u8, self.arg) else "[]";
+                const change: Layout = if (self.op == 29) try layout(self.arg) else .{
+                    .rect = .{ .x = 0, .y = 0, .width = -1, .height = -1 },
+                    .masks = self.arg,
+                };
+                const masks = if (change.masks.len > 2) try a.dupe(u8, change.masks) else "[]";
                 errdefer if (masks.len > 2) a.free(masks);
-                try core.resizeWebview(id, .{ .x = 0, .y = 0, .width = -1, .height = -1 }, masks);
+                try core.resizeWebview(id, change.rect, masks);
                 if (v.masks.len > 2) a.free(v.masks);
                 v.masks = masks;
             },
@@ -337,6 +350,9 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         27 => return @intFromBool(v.local and rpcDeadline(id, arg, param)),
 
         28 => if (!validMask(arg)) return 0,
+        29 => {
+            _ = layout(arg) catch return 0;
+        },
         24 => {
             const parsed = std.json.parseFromSlice([]const []const u8, a, arg, .{}) catch return 0;
             defer parsed.deinit();
@@ -480,4 +496,12 @@ test "BrowserView masks accept bounded negative offsets and reject malformed siz
         \\[{"x":0,"y":0,"width":1.25,"height":8}]
         ,
     }) |bad| try std.testing.expect(!validMask(bad));
+}
+
+test "bundled chrome must specify a valid slot and cutouts together" {
+    const change = try layout("0,48,480,250;[]");
+    try std.testing.expectEqual(48, change.rect.y);
+    try std.testing.expectEqualStrings("[]", change.masks);
+    for ([_][]const u8{ "1,2,3,4", "32769,0,1,1;[]", "1,2,3,4;[{}]", "1,2,3,4;[];[]" }) |bad|
+        try std.testing.expectError(error.InvalidLayout, layout(bad));
 }

@@ -72,3 +72,25 @@ const rpc = (() => {
   Object.defineProperty(window, '__sparkDeliverRpc', {value: deliver})
   return Object.freeze({handle, request})
 })()
+
+// Measure a slot and its overlays in the same layout pass. The page never
+// chooses native handles. The main process applies the result to its own view.
+function measureWebview(slot, overlays = '') {
+  const bounds = slot.getBoundingClientRect()
+  const x = Math.round(bounds.left), y = Math.round(bounds.top)
+  const right = Math.round(bounds.right), bottom = Math.round(bounds.bottom)
+  if (right <= x || bottom <= y) throw new RangeError('Empty webview slot')
+  const masks = []
+  if (overlays) for (const node of document.querySelectorAll(overlays)) {
+    if (getComputedStyle(node).visibility !== 'visible') continue
+    for (const r of node.getClientRects()) {
+      const l = Math.max(x, Math.floor(r.left)), t = Math.max(y, Math.floor(r.top))
+      const w = Math.min(right, Math.ceil(r.right)) - l
+      const h = Math.min(bottom, Math.ceil(r.bottom)) - t
+      if (w <= 0 || h <= 0) continue
+      if (masks.length >= 32) throw new RangeError('Too many webview cutouts')
+      masks.push({x:l-x, y:t-y, width:w, height:h})
+    }
+  }
+  return [x, y, right-x, bottom-y].join(',') + ';' + JSON.stringify(masks)
+}

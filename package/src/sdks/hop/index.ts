@@ -624,6 +624,8 @@ export class BrowserView {
   setFrame(x: i32, y: i32, width: i32, height: i32): bool {
     return this.call(1, x.toString() + "," + y.toString() + "," + width.toString() + "," + height.toString())
   }
+  // A bundled page's Spark.measureWebview result, applied in one native resize.
+  applyLayout(layout: string): bool { return this.call(29, layout) }
   // Cutouts in view-local logical pixels. The UI below receives input there.
   setMask(rects: Rect[]): bool {
     if (rects.length > 32) return false
