@@ -522,6 +522,12 @@ export class WindowOptions {
   }
 }
 
+// Child GPU UI. Handlers use the same zero-argument exports as the main view.
+@external("hop", "uiWindow")
+declare function uiWindow(op: i32, handle: i32, name: string, aux: usize, capacity: i32): i32
+
+export function currentUIWindowId(): i32 { return uiWindow(6, 0, "", 0, 0) }
+
 export class BrowserWindow {
   readonly id: i32
 
@@ -531,6 +537,28 @@ export class BrowserWindow {
     if (handler.length && this.id >= 0) this.onEvent(handler)
   }
 
+  // Call once after WindowEvent.Ready. Define initial values before the
+  // first mount turn. Each window has its own template, fields and signals.
+  mountUI(html: string, css: string = ""): bool {
+    return uiWindow(0, this.id, html, changetype<usize>(css), 0) != 0
+  }
+  uiMounted(): bool { return uiWindow(1, this.id, "", 0, 0) != 0 }
+  uiSignal(name: string, value: f64): bool {
+    const data = new Float64Array(1)
+    data[0] = value
+    return uiWindow(2, this.id, name, data.dataStart, 0) != 0
+  }
+  uiText(name: string, value: string): bool {
+    return uiWindow(3, this.id, name, changetype<usize>(value), 0) != 0
+  }
+  uiValue(id: string): string {
+    const out = new Uint8Array(8192)
+    const n = uiWindow(4, this.id, id, out.dataStart, out.length)
+    return n > 0 ? String.UTF8.decodeUnsafe(out.dataStart, n) : ""
+  }
+  setUIValue(id: string, value: string): bool {
+    return uiWindow(5, this.id, id, changetype<usize>(value), 0) != 0
+  }
   static primary(): BrowserWindow { return new BrowserWindow(null) }
   private send(op: i32, text: string = "", a: i32 = 0, b: i32 = 0): i32 {
     return this.id >= 0 ? windowCommand(op, this.id, text, a, b) : 0
