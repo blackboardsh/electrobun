@@ -74,6 +74,8 @@ static void exercise(bool positioned) {
     check(popup, layer, hole, 20, false, false);
     check(popup, layer, positioned ? 195 : 270, 20, true, true);
     WebKitMask::update(webview, {}, false);
+    // GTK commits the new native bounding shape with the next frame.
+    settle();
     check(popup, layer, hole, 20, true, true);
     gtk_widget_destroy(popup);
 }
