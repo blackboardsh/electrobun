@@ -624,6 +624,22 @@ export class BrowserView {
   setFrame(x: i32, y: i32, width: i32, height: i32): bool {
     return this.call(1, x.toString() + "," + y.toString() + "," + width.toString() + "," + height.toString())
   }
+  // Cutouts in view-local logical pixels. The UI below receives input there.
+  setMask(rects: Rect[]): bool {
+    if (rects.length > 32) return false
+    let json = "["
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i]
+      if (r.x != i32(r.x) || r.y != i32(r.y) || r.width != i32(r.width) || r.height != i32(r.height) ||
+          Math.abs(r.x) > 32768 || Math.abs(r.y) > 32768 ||
+          r.width <= 0 || r.height <= 0 || r.width > 32768 || r.height > 32768) return false
+      if (i) json += ","
+      json += '{"x":' + i32(r.x).toString() + ',"y":' + i32(r.y).toString()
+        + ',"width":' + i32(r.width).toString() + ',"height":' + i32(r.height).toString() + '}'
+    }
+    return this.call(28, json + "]")
+  }
+  clearMask(): bool { return this.call(28, "[]") }
   // Replace trusted markup in a ready bundled page without changing its URL.
   setHTML(html: string): bool { return this.call(25, html) }
   loadURL(url: string): bool { return this.call(2, url) }
