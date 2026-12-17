@@ -1,7 +1,7 @@
 // @hutch cli=0.32.0-canary.3 cottontail=0.7.3
 export default {
 	electrobun: {
-		version: "2.0.9-beta.25",
+		version: "2.0.9-beta.26",
 	},
 	packageManager: "npm",
 	scripts: {
