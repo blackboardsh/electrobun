@@ -161,6 +161,9 @@ function productDescriptors(index, version, releaseUrl) {
 		`${ELECTROBUN_INDEX} platforms`,
 	);
 	const descriptors = [];
+	if (index.sparkBrowser !== undefined) {
+		descriptors.push(descriptor(index.sparkBrowser, "Spark browser kit", "electrobun-spark-browser.tar.gz", releaseUrl));
+	}
 	for (const key of platformKeys) {
 		const expected = productPlatforms[key];
 		const entry = object(platforms[key], `${ELECTROBUN_INDEX} ${key}`);

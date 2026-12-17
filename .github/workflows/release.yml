@@ -151,7 +151,7 @@ jobs:
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
-      EXPECTED_HUTCH_VERSION: '0.31.0'
+      EXPECTED_HUTCH_VERSION: '0.32.0-canary.3'
       # Track the compiled pair explicitly; the published template catalog must match it.
       EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
       EXPECTED_COTTONTAIL_VERSION: '0.7.3'
@@ -401,7 +401,7 @@ jobs:
             package/src/native/build/process_helper.exe
           key: process-helper-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}-${{ hashFiles('package/src/native/**/cef_process_helper_*', 'package/scripts/macos-release.js') }}${{ matrix.platform == 'darwin' && matrix.arch == 'x64' && format('-{0}', matrix.os) || '' }}
 
-      - name: Install the Hop compiler dependencies
+      - name: Install the Spark compiler dependencies
         run: npm ci --prefix package/src/browser/hop
 
       - name: Install the Thunder shader translator
@@ -411,6 +411,22 @@ jobs:
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         run: node scripts/package-release.js
         working-directory: package
+
+      - name: Build portable Spark browser kit
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: |
+          package/src/ui-core/build-browser.sh
+          node package/src/browser/hop/test-compiler.mjs
+          SPARK_BROWSER_OUT="$RUNNER_TEMP/spark-browser/api/hop" node package/src/browser/hop/build.mjs
+          tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 -czf electrobun-spark-browser.tar.gz -C "$RUNNER_TEMP/spark-browser" api
+
+      - name: Upload Spark browser kit
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        uses: actions/upload-artifact@v6
+        with:
+          name: electrobun-spark-browser
+          path: electrobun-spark-browser.tar.gz
+          if-no-files-found: error
 
       - name: Test normal installer lifecycle on Linux
         if: matrix.platform == 'linux'

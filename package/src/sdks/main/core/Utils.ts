@@ -333,7 +333,7 @@ const coreGraphics = (() => {
 	if (OS !== "macos") return null;
 	try {
 		// eslint-disable-next-line @typescript-eslint/no-require-imports
-		const { dlopen, FFIType } = require("bun:ffi");
+		const { dlopen, FFIType } = require("bun:ffi") as typeof import("bun:ffi");
 		return dlopen(
 			"/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
 			{

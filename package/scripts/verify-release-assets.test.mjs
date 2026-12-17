@@ -91,6 +91,7 @@ function fixture() {
 				core: { name: "electrobun-core", version: 1 },
 				sdk: { name: "electrobun-sdk", version: 1 },
 			},
+			sparkBrowser: descriptor("electrobun-spark-browser.tar.gz", "browser"),
 			platforms: productEntries,
 		}),
 	);
@@ -124,7 +125,8 @@ test("accepts a complete release that is self-consistent with both indexes", asy
 	const value = fixture();
 	try {
 		const names = await verifyReleaseAssets(value);
-		assert.equal(names.length, 16);
+		assert.equal(names.length, 17);
+		assert.ok(names.includes("electrobun-spark-browser.tar.gz"));
 		assert.ok(names.includes("electrobun-artifacts.json"));
 		assert.ok(names.includes("hutch-artifacts.json"));
 	} finally {

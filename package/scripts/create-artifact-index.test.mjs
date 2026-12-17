@@ -74,7 +74,14 @@ function createWithVersion(root, candidate) {
 test("indexes exact-version core and optional CEF assets by devkit target", () => {
 	const root = fixture();
 	try {
+		const name = "electrobun-spark-browser.tar.gz";
+		writeFileSync(join(root, name), "portable");
 		const index = create(root);
+		assert.deepEqual(index.sparkBrowser, {
+			url: `https://github.com/blackboardsh/electrobun/releases/download/v${version}/${name}`,
+			size: 8,
+			sha256: createHash("sha256").update("portable").digest("hex"),
+		});
 		assert.equal(index.schemaVersion, 1);
 		assert.deepEqual(index.product, { name: "electrobun", version });
 		assert.deepEqual(index.devkit, {

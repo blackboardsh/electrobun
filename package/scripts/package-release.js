@@ -74,6 +74,17 @@ if (!fs.existsSync(distPath)) {
 	process.exit(1);
 }
 
+// Fail fast on stale SDK metadata before building the Spark runners.
+validateNativeDevkitManifest({
+	coreRoot: distPath,
+	expectedVersion: packageMetadata.version,
+	expectedTarget: devkitTarget,
+	expectedAppCottontailVersion: parseAppCottontailVersion(
+		fs.readFileSync(path.join(__dirname, "..", "src", "shared", "cottontail-version.ts"), "utf8"),
+	),
+});
+console.log("Validation passed: native devkit manifest matches release contents");
+
 // Keep the host-side AssemblyScript compiler in the devkit. Hutch selects
 // one runner at package time and leaves the compiler out of applications.
 const packageRoot = path.join(__dirname, "..");
@@ -158,15 +169,6 @@ async function createTarballs() {
 	}
 
 	console.log("Validation passed: Found expected platform binaries in dist/");
-	validateNativeDevkitManifest({
-		coreRoot: distPath,
-		expectedVersion: packageMetadata.version,
-		expectedTarget: devkitTarget,
-		expectedAppCottontailVersion: parseAppCottontailVersion(
-			fs.readFileSync(path.join(__dirname, "..", "src", "shared", "cottontail-version.ts"), "utf8"),
-		),
-	});
-	console.log("Validation passed: native devkit manifest matches release contents");
 
 	// 1. Create the Electrobun platform runtime tarball. Hutch and Cottontail
 	// are versioned and distributed independently.

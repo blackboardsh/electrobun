@@ -28,5 +28,5 @@
       "noUncheckedIndexedAccess": true
     },
     "include": ["src/**/*"],
-    "exclude": ["node_modules", "dist", "vendors", "build", "src/tests"]
+    "exclude": ["node_modules", "dist", "vendors", "build", "src/tests", "src/hop/native/build", "src/hop/native/fixture", "src/sdks/hop"]
   }

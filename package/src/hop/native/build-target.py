@@ -83,7 +83,9 @@ def main():
         run(ZIG, "c++", "-target", target, "-std=c++17", "-Os", "-fno-exceptions",
             "-fno-rtti", "-fno-threadsafe-statics", "-nostdinc++", *includes, "-I", dest,
             "-c", "platform.cpp", "-o", dest / "thunder.o")
-    flags = ["-Dtarget=" + target, "-Doptimize=ReleaseSmall"]
+    # Match the Electrobun launcher and native core deployment floor.
+    zig_target = target + ".14.0" if args.os == "macos" else target
+    flags = ["-Dtarget=" + zig_target, "-Doptimize=ReleaseSmall"]
     # On Metal, optimizing the interpreter for speed keeps both 3D starters
     # near 60 fps. Keep the smaller build for UI-only apps.
     scene_flags = [flags[0], "-Doptimize=ReleaseFast"] if args.os == "macos" else flags

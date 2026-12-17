@@ -2696,13 +2696,13 @@ process.on("unhandledRejection", (reason, _promise) => {
 
 process.on("SIGINT", () => {
 	console.log("[electrobun] Received SIGINT, running quit sequence...");
-	const { quit } = require("../core/Utils");
+	const { quit } = require("../core/Utils") as typeof import("../core/Utils");
 	quit();
 });
 
 process.on("SIGTERM", () => {
 	console.log("[electrobun] Received SIGTERM, running quit sequence...");
-	const { quit } = require("../core/Utils");
+	const { quit } = require("../core/Utils") as typeof import("../core/Utils");
 	quit();
 });
 
@@ -3097,7 +3097,7 @@ if (native) {
 
 	const quitRequestedCallback = new JSCallback(
 		() => {
-			const { quit } = require("../core/Utils");
+			const { quit } = require("../core/Utils") as typeof import("../core/Utils");
 			quit();
 		},
 		{ args: [], returns: "void", threadsafe: true },

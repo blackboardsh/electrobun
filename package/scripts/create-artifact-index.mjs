@@ -198,7 +198,13 @@ export function createArtifactIndex(options) {
 	const releaseUrl = `https://github.com/${repository}/releases/download/${tag}`;
 
 	const archives = new Map();
+	let sparkBrowser;
 	for (const path of walkFiles(artifactRoot)) {
+		if (basename(path) === "electrobun-spark-browser.tar.gz") {
+			if (sparkBrowser) fail("duplicate Spark browser kit");
+			sparkBrowser = descriptor(path, releaseUrl);
+			continue;
+		}
 		const match = archivePattern.exec(basename(path));
 		if (!match) continue;
 		const [, kind, platform, arch] = match;
@@ -243,6 +249,7 @@ export function createArtifactIndex(options) {
 		product: { name: "electrobun", version },
 		devkit: { manifest: "native-devkit.json", schemaVersion: 1 },
 		abi: releaseIdentity.abi,
+		...(sparkBrowser ? { sparkBrowser } : {}),
 		platforms,
 	};
 }

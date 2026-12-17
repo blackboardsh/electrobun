@@ -1,4 +1,4 @@
-// @hutch cli=0.31.0 cottontail=0.7.3
+// @hutch cli=0.32.0-canary.3 cottontail=0.7.3
 export default {
 	electrobun: {
 		version: "2.0.9-beta.24",
