@@ -9,8 +9,7 @@ Spark apps use AssemblyScript for application logic. Hutch compiles that code to
 
 In [Dash Web](https://dash.electrobun.dev), open **Cloud → Projects → New Spark App**
 and choose Hello Spark. Open **Spark OS** and run the app. Edit a project file
-and save to rebuild the preview. The preview uses a simplified browser for
-embedded pages. Check the system webview on each desktop platform you ship.
+and save to rebuild the preview.
 
 See [Spark apps and Remixes](https://docs.electrobun.dev/dash/spark-apps-and-remixes/)
 for drafts, sharing and release controls.
@@ -26,6 +25,39 @@ hutch run dev
 ```
 
 Click the counter, drag the cube, then toggle Dark Mode from the tray menu. Change the heading in `view.html` and save to rebuild.
+
+## Spark OS and native desktop builds
+
+You use the same Spark SDK in both environments. Keep your imports from
+`electrobun`, `electrobun/thumper` and `electrobun/thunder` when you move
+from Dash to a local build. What changes is the **host** that runs your
+WebAssembly module and connects it to the screen, input and operating system.
+
+| | Spark OS in Dash | Native desktop build |
+| --- | --- | --- |
+| App code | The browser runs WebAssembly in a worker | Electrobun’s Zig runner executes WebAssembly with zwasm |
+| GPU UI | The Zig UI engine compiles to WebAssembly | The same engine compiles to native code |
+| Thunder | Browser graphics APIs, including WebGPU and WebGL 2 | Metal on macOS, Direct3D 12 on Windows and Vulkan on Linux |
+| Windows and tray | Dash simulates the desktop inside the preview | The host operating system manages windows and tray menus |
+| Embedded pages | A lightweight viewer supports a subset of web features | The platform’s system webview loads the page |
+
+### What to check before shipping
+
+- **Input and windows.** Try dragging the cube beyond the window edge.
+  Spark OS can only deliver pointer events the browser receives. Test focus,
+  resizing, display scaling and tray actions on each target desktop.
+- **Embedded pages.** A blank page in the preview can mean the viewer lacks
+  a web API or cannot fetch a resource. Test navigation, sign-in and cookies
+  in each target’s system webview.
+- **Performance.** The WebAssembly engines, graphics drivers and frame
+  scheduling differ. Either build can be faster. Compare the same scene
+  at the same pixel dimensions with the preview in the foreground. Measure
+  launch time and frame times in a packaged release build on target hardware.
+  Time spent compiling after a save is separate from app startup.
+
+Spark OS stops an app if its worker goes two seconds without responding.
+If a large calculation triggers that message, split the work across frames.
+Native builds have their own execution limits.
 
 ## Connect the view to the main process
 
