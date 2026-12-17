@@ -9,13 +9,25 @@ struct SceneInput {
     bool moved;
     double x, y, width, height;
     uint32_t keys;
+    float pixelWidth, pixelHeight, wheel;
+    bool secondary, reducedMotion;
 };
 static SceneInput sceneInput;
 
 extern "C" float thunderInput(int32_t channel) {
+#ifdef _WIN32
+    if (channel == 10) return 2; // Packaged HLSL
+#elif !defined(__APPLE__)
+    if (channel == 10) return 1; // Packaged SPIR-V
+#endif
     if (channel == 2) return float(sceneInput.keys);
     if (channel == 3) return float(sceneInput.width);
     if (channel == 4) return float(sceneInput.height);
+    if (channel == 5) return sceneInput.reducedMotion;
+    if (channel == 6) return sceneInput.pixelWidth;
+    if (channel == 7) return sceneInput.pixelHeight;
+    if (channel == 8) return sceneInput.wheel;
+    if (channel == 9) return sceneInput.secondary;
     if (!sceneInput.moved || sceneInput.width <= 0 || sceneInput.height <= 0) return 0;
     if (channel == 0) return float(2 * sceneInput.x / sceneInput.width - 1);
     if (channel == 1) return float(1 - 2 * sceneInput.y / sceneInput.height);
@@ -24,13 +36,30 @@ extern "C" float thunderInput(int32_t channel) {
 
 static uint32_t sceneKey(void *, uint32_t code, uint32_t, uint32_t down, uint32_t,
                          const char *, const char *key) {
+    if (!key) key = "";
     uint32_t bit;
     if (code == 123 || !strcmp(key, "ArrowLeft")) bit = 1;
     else if (code == 124 || !strcmp(key, "ArrowRight")) bit = 2;
     else if (code == 126 || !strcmp(key, "ArrowUp")) bit = 4;
     else if (code == 125 || !strcmp(key, "ArrowDown")) bit = 8;
     else if (code == 49 || !strcmp(key, " ")) bit = 16;
-    else return 0;
+    else {
+        static const char letters[] = "wasdqe olgrn";
+        static const uint32_t macCodes[] = {13,0,1,2,12,14,56,31,37,5,15,45};
+        if (key && !strcmp(key,"Shift")) bit=2048;
+        else {
+            unsigned i=0;
+            for (;i<12;i++) {
+#ifdef __APPLE__
+                if (macCodes[i]==code || (i==6 && code==60)) break;
+#else
+                if (key && key[0] && !key[1] && (key[0]|32)==letters[i]) break;
+#endif
+            }
+            if (i==12) return 0;
+            bit=32U<<i;
+        }
+    }
     if (down) sceneInput.keys |= bit;
     else sceneInput.keys &= ~bit;
     return 1;

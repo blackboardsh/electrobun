@@ -132,3 +132,17 @@ Installing the npm beta still does not implicitly select beta templates:
 npx electrobun init          # stable templates
 npx electrobun init --beta   # beta templates
 ```
+
+## Spark Kitchen and cross-bundle acceptance
+
+Each native release build runs `node scripts/test-spark-kitchen.mjs package/dist`
+from the repository root in a desktop session. This compiles Spark Kitchen
+using that target's compiler, then exercises automatic and forced CPU rendering.
+See [Spark Kitchen](kitchen/src/spark/README.md) for the interactive checks.
+
+After publication the Spark cross-bundle workflow downloads and verifies all
+six published cores. Linux x64 compiles Kitchen once. Each matching desktop
+runner receives a tar archive and verifies its digest and the Wasm digest
+before launching the app. The app must complete its checks and acknowledge
+the loopback server on port 47931. To rerun this acceptance test independently,
+dispatch `spark-cross-bundle.yml` with the exact published tag.

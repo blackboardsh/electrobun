@@ -68,7 +68,17 @@ export function prepare(runtime, compiled, files, onFault) {
       request.reject(error)
     }
   }
+  const desktop = runtime.desktop?.(files)
+  const readsMetrics = desktop && WebAssembly.Module.imports(compiled).some(
+    i => i.module === 'hop' && ['displays', 'cursorPoint', 'windowFrame', 'windowState'].includes(i.name),
+  )
   const run = {
+    desktop,
+    invoke(handler, ...args) {
+      if (!WebAssembly.Module.exports(compiled).some(e => e.kind === 'function' && e.name === handler))
+        throw Error('Missing desktop handler: ' + handler)
+      send(handler, undefined, args)
+    },
     captureFrame(read) {
       return new Promise((resolve, reject) => {
         if (dead || capture || !root.isConnected) return reject(Error("Preview not ready"))
@@ -101,6 +111,7 @@ export function prepare(runtime, compiled, files, onFault) {
   })
   function dispose() {
     dead = true
+    desktop?.dispose()
     capture?.reject(Error("Preview closed"))
     capture = null
     worker.terminate()
@@ -137,14 +148,17 @@ export function prepare(runtime, compiled, files, onFault) {
     }
     return fields
   }
-  function send(event, module, args) {
-    if (dead || pending >= 16) return
+  function send(event, module, args, completion = false) {
+    if (dead || (!completion && pending >= 16)) return
     if (!pending++)
       timer = setTimeout(
         () => fail(Error('App stopped after 2 seconds without a response')),
         2000,
       )
-    worker.postMessage({ event, module, args, fields: event === 'frame' ? undefined : snapshot() })
+    worker.postMessage({ event, module, args,
+      snapshot: module ? desktop?.snapshot : undefined,
+      state: event === 'frame' && !readsMetrics ? undefined : desktop?.state(readsMetrics, event === 'frame'),
+      fields: event === 'frame' ? undefined : snapshot() })
   }
   function bind(commands) {
     view = createSurface(runtime, root, (id) => send(handlers.get(id)))
@@ -202,7 +216,10 @@ export function prepare(runtime, compiled, files, onFault) {
         run.menu.set(handler, { label: name, checked })
         run.onMenuChange?.()
       }
-      if (kind !== 'signal') continue
+      if (kind !== 'signal') {
+        if (kind !== 'frame') desktop?.dispatch({ kind, name, value })
+        continue
+      }
       if (!signals.has(name) && signals.size >= 128) throw Error('Too many signals')
       if (typeof value === 'string') {
         const id = ui.textValue(...copy(name), ...copy(value))
@@ -297,6 +314,13 @@ export function prepare(runtime, compiled, files, onFault) {
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
   worker.onmessage = ({ data }) => {
     if (dead) return
+    if (data.httpComplete && desktop) {
+      const { handler, id } = data.httpComplete
+      // Keep the normal guest watchdog and field snapshot behavior. Allow
+      // completions to arrive even when the input queue is saturated.
+      send(handler, undefined, [id], true)
+      return
+    }
     if (!--pending) clearTimeout(timer)
     try {
       if (data.error) throw Error(data.error)

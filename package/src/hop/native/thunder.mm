@@ -80,6 +80,9 @@ fragment float4 meshPixel(Lit v [[stage_in]], device const uchar4 *pixels [[buff
     float alpha = v.alpha < 0 ? 1 : tex.w * v.alpha;
     return float4(v.rgb * tex.xyz * alpha, alpha);
 }
+vertex float4 fullscreenVertex(uint i [[vertex_id]]) {
+    return float4(i==1 ? 3.0 : -1.0, i==2 ? 3.0 : -1.0,0,1);
+}
 )metal";
 
 using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);
@@ -91,6 +94,7 @@ static void (*requestFrame)(void *);
 static CAMetalLayer *layer;
 
 static id<MTLCommandQueue> queue;
+#include "fullscreen.mm"
 static id<MTLRenderPipelineState> pipeline, indexedPipeline, transparentPipeline;
 static id<MTLDepthStencilState> depthState, transparentDepth;
 static id<MTLBuffer> resources[maxResources + 1];
@@ -151,7 +155,9 @@ extern "C" bool thunderUpload(const void *data, uint32_t n) {
     return !n || vertices;
 }
 
-static void pointer(void *, uint32_t kind, double x, double y, double button, double, uint32_t) {
+static void pointer(void *, uint32_t kind, double x, double y, double button, double scroll, uint32_t) {
+    if (kind == 3) sceneInput.wheel -= scroll;
+    if ((kind == 1 || kind == 2) && button == 1) sceneInput.secondary = kind == 1;
     if (kind == 1 && button == 0) dragging = true;
     else if (kind == 0 && dragging) { dx += x-x0; dy += y-lastY; }
     else if (kind == 2) dragging = false;
@@ -162,7 +168,26 @@ static void pointer(void *, uint32_t kind, double x, double y, double button, do
     sceneInput.moved = true;
 }
 
+extern "C" bool thunderOverlayEnabled();
+extern "C" void thunderOverlayPointer(uint32_t kind,double x,double y,double button,double scroll) {
+    pointer(nullptr,kind,x,y,button,scroll,0);
+}
+extern "C" bool thunderOverlayKey(uint32_t code,uint32_t mods,uint32_t down,const char *key) {
+    return sceneKey(nullptr,code,mods,down,0,"",key);
+}
+@protocol SparkHostView
+@property (readonly) NSView *nsView;
+@end
+static __weak NSView *rootUI;
+static void stackOverlay(void *);
+
 static void draw(void *view, double time) {
+    // Keep the independent UI responsive when the scene needs a shader
+    // backend. Sending unsupported passes would mark the whole guest failed.
+    if (sceneBitmap && thunderOverlayEnabled()) {
+        fprintf(stderr, "Thunder programmable passes require Metal. GPU UI remains available.\n");
+        return;
+    }
     double w,h,scale;
     metrics(view,&w,&h,&scale);
     if (w < 1 || h < 1) return;
@@ -179,11 +204,23 @@ static void draw(void *view, double time) {
     }
     sceneInput.width = w;
     sceneInput.height = h;
+    sceneInput.reducedMotion = thunderOverlayEnabled() && NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    const double ratio = fmin(scale,fmin(2.,2048./fmax(w,h)));
+    sceneInput.pixelWidth = round(w*ratio);
+    sceneInput.pixelHeight = round(h*ratio);
+    full::ctx.begin(sceneInput.pixelWidth,sceneInput.pixelHeight);
     FrameScope frameScope;
-    if (!thunderFrame(fmin(.05,fmax(0.,time-lastTick)),w/h,dx,dy,dragging)) return;
+    bool ok = thunderFrame(fmin(.05,fmax(0.,time-lastTick)),w/h,dx,dy,dragging);
+    sceneInput.wheel=0;
+    if (!ok) { fprintf(stderr,"Thunder frame failed\n");return; }
     dx = dy = 0;
     lastTick = time;
     CGSize pixels = CGSizeMake(round(w*scale),round(h*scale));
+    if (thunderOverlayEnabled()) {
+        if (full::ctx.presented && !frames++) fprintf(stderr,"Thunder Metal fullscreen %dx%d\n",full::ctx.width,full::ctx.height);
+        requestFrame(view);
+        return;
+    }
     if (sceneBitmap) {
         bool drawn = retained.active ? retained.render(scene, pixels.width, pixels.height) :
             scene.render(pixels.width, pixels.height, (const float *)cpuVertices.bytes, count);
@@ -243,6 +280,7 @@ static bool initMetalScene() {
     id<MTLLibrary> lib = [device newLibraryWithSource:shader options:nil error:&error];
     if (!lib) { NSLog(@"Thunder shader: %@",error); return false; }
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    full::ctx.triangle=[lib newFunctionWithName:@"fullscreenVertex"];
     desc.vertexFunction = [lib newFunctionWithName:@"projectVertex"];
     desc.fragmentFunction = [lib newFunctionWithName:@"shade"];
     desc.colorAttachments[0].pixelFormat = layer.pixelFormat;
@@ -266,6 +304,7 @@ static bool initMetalScene() {
 }
 
 static void releaseScene(void *) {
+    full::ctx.close();
     [sceneBitmap removeFromSuperlayer];
     sceneBitmap = nil;
     cpuVertices = nil;
@@ -294,6 +333,8 @@ extern "C" bool hopThunder(void *view, void *handle) {
     auto destroy = (void (*)(void *, void *, void (*)(void *)))dlsym(RTLD_DEFAULT, "wgpuViewSetUIDestroyHandler");
     if (!layer || !destroy) return false;
     layer.opaque = NO;
+    if (thunderOverlayEnabled()) stackOverlay(view);
+    full::ctx.profile = getenv("SPARK_PROFILE_PASSES") != nullptr;
     if (forceSoftware() || !layer.device || !initMetalScene())
         sceneBitmap = bitmapLayer(layer);
     destroy(view,view,releaseScene);
@@ -313,3 +354,13 @@ extern "C" bool hopThunderTest() {
 }
 
 #include "presenter.mm"
+
+static void stackOverlay(void *view) {
+    NSView *sceneView = [(__bridge id<SparkHostView>)view nsView];
+    NSView *root = rootUI;
+    if (!root.superview || root.superview != sceneView.superview) return;
+    [root.superview addSubview:root positioned:NSWindowAbove relativeTo:sceneView];
+    uiLayer.zPosition=1;
+    uiLayer.opaque=NO;
+    [root.window makeFirstResponder:root];
+}

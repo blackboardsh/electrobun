@@ -10,6 +10,7 @@ export const portableTemplates = [
   ['zig-ui', 'Todos'],
   ['multitab-browser', 'Tab Browser'],
   ['tray-app', 'Tray App'],
+  ['ui-launcher', 'Quick Launch'],
   ['remote-web-app', 'Hosted web app'],
   ['ui-wgpu', 'GPU UI and webview'],
   ['wgpu', 'Triangle'],
@@ -35,7 +36,7 @@ export function stageHopCatalog(out) {
     // Hello Spark is already available under starter/ in every browser devkit.
     if (id === 'spark-hello-world') continue
     const files = Object.fromEntries(['main.ts','view.html','style.css'].map(name => [name, read(name)]))
-    if (existsSync(join(import.meta.dirname, id, 'artwork.ts'))) files['artwork.ts'] = read('artwork.ts')
+    for (const name of ['artwork.ts','shaders.ts']) if (existsSync(join(import.meta.dirname, id, name))) files[name] = read(name)
     writeFileSync(join(target, id + '.json'), JSON.stringify(files))
   }
   writeFileSync(join(target, 'index.json'), JSON.stringify(portableTemplates))

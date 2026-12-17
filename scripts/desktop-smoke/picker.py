@@ -51,9 +51,16 @@ def initialize(plan):
     selected = False
     named = False
     deadline = time.monotonic() + 900
+    # Toolchain downloads can be slow. Once the menu is on screen only
+    # local keystrokes remain until the name prompt. Catch prompt changes
+    # before they consume 15 minutes for every template on every runner.
+    menu_deadline = None
     try:
         with open(plan['log'], 'w', encoding='utf-8') as log:
             while time.monotonic() < deadline:
+                if menu_deadline and not named and time.monotonic() >= menu_deadline:
+                    stage = 'project name' if selected else 'template' if process else 'main process'
+                    raise TimeoutError(f'Hutch picker stalled at {stage} for {plan["id"]}, see picker.log')
                 try:
                     chunk = messages.get(timeout=1)
                 except queue.Empty:
@@ -66,6 +73,8 @@ def initialize(plan):
                 log.flush()
                 transcript += chunk
                 visible = ANSI.sub('', transcript)
+                if menu_deadline is None and 'Choose ' in visible:
+                    menu_deadline = time.monotonic() + 45
                 if not process and f'Choose a main process ({plan["channel"]})' in visible:
                     processes = plan['processes']
                     process = processes[plan['index']]

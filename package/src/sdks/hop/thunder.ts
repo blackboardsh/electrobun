@@ -173,6 +173,9 @@ export function pixelHeight(): f32 {
   return reinterpret<f32>(sample(7))
 }
 export namespace Pass {
+  // The same native Wasm can carry Metal, SPIR-V and HLSL.
+  export function usesHlsl(): bool { return reinterpret<f32>(sample(10)) == 2 }
+  export function usesSpirv(): bool { return reinterpret<f32>(sample(10)) == 1 }
   export function program(slot: i32, fragment: string): void {
     encode(0, slot, changetype<usize>(fragment), fragment.length, 0, 0, 0, 0)
   }

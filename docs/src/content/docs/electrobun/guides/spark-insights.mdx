@@ -1,0 +1,63 @@
+---
+title: Spark Insights
+description: Configure native app analytics and let people opt in or out from Spark.
+---
+
+A packaged Spark app can use Electrobun Insights on macOS, Windows, and
+Linux. The native core manages installation identity, saved consent, session
+duration, and retries. Spark OS sends no Insights data and returns `false`
+from `Insights.available()`. Remix OS rejects the Insights import.
+
+## Offer an opt-in
+
+Enable Insights for your app in Electrobun Cloud. In
+`electrobun.config.ts`, add this block alongside `app` and `build`.
+
+```ts
+insights: {
+  appId: "YOUR_APP_ID",
+  enabled: false,
+},
+```
+
+This leaves collection off on a fresh installation. The core remembers
+the user's decision across updates. Call the following handlers from your
+settings controls when someone chooses to change their preference.
+
+```ts
+import { Insights } from "electrobun"
+
+export function optIn(): void {
+  Insights.setEnabled(true)
+}
+
+export function optOut(): void {
+  Insights.setEnabled(false)
+}
+
+export function exportedDocument(): void {
+  Insights.track("document.exported", '{"format":"pdf"}')
+}
+```
+
+`Insights.available()` tells you whether a reporter is configured. It
+doesn't reveal the user's consent choice. Keep your settings UI in sync
+with the decision you pass to `setEnabled`. Opting out also discards
+pending telemetry.
+
+## Track events
+
+`Insights.track(name, propertiesJson)` takes an optional JSON string with
+flat scalar properties. A return value of `true` means the native queue
+accepted the event. Delivery happens in the background.
+`Insights.flush()` requests a retry.
+
+Use `Insights.identify("opaque-account-id")` to associate future custom
+events with an account and `Insights.reset()` to clear that association on
+sign-out. Neither changes the installation ID returned by
+`Insights.getInstallationId()`, which is `null` without a reporter.
+
+Verify with a packaged canary build. For local testing, see the
+[Insights guide](/electrobun/guides/insights/) for the dev channel's
+loopback requirements and the
+[event limits](/electrobun/apis/insights/#event-limits) for accepted payloads.

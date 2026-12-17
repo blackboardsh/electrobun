@@ -1,0 +1,73 @@
+---
+title: HTTP requests in Spark
+description: Send requests from your Spark main process, handle responses, and test browser previews.
+---
+
+Use `httpRequest` to start a request and return control to the app immediately.
+Pass the name of an exported function. Spark calls it on the app thread with
+the request ID when the response is ready or the request fails.
+
+## Display a response
+
+Add `<button onclick={load}>Load</button><p>{message}</p>` to your view.
+Replace the example URL with a text endpoint you control.
+
+```ts
+import { httpRequest, httpStatus, httpText, httpRelease, text } from "electrobun"
+
+export function load(): void {
+  const id = httpRequest("GET", "https://example.org/status.txt", "received")
+  text("message", id == 0 ? "Could not start request" : "Loading…")
+}
+
+export function received(id: i32): void {
+  const status = httpStatus(id)
+  if (status == 0) {
+    text("message", "Request failed")
+  } else if (status >= 200 && status < 300) {
+    text("message", httpText(id))
+  } else {
+    text("message", "HTTP " + status.toString())
+  }
+  httpRelease(id)
+}
+```
+
+An ID of zero means Spark rejected the request before scheduling it.
+No callback follows. A **status** of zero in the callback means no usable
+response arrived. Check the endpoint, certificate, response size and browser
+policy. An HTTP error such as 404 still has a status and can have a body.
+
+Read UTF-8 text with `httpText(id)` or get a copy as a `Uint8Array` with
+`httpBytes(id)`. Call `httpRelease(id)` after reading the response, including
+on failure. This frees the host buffer. Your copied data remains available.
+
+## Send a body and headers
+
+```ts
+const id = httpRequest(
+  "POST", "https://example.org/notes", "received",
+  '{"title":"New note"}',
+  "Content-Type: application/json\nAccept: application/json",
+)
+```
+
+Use uppercase methods. POST, PUT and PATCH accept a UTF-8 text body. GET,
+HEAD and DELETE take no body. Supply up to 32 ASCII headers separated by
+newlines. Leave transport headers, cookies, origin and referrer to the host.
+Use the final URL directly. Spark disables redirects.
+
+## Preview and native builds
+
+- **Spark OS** uses browser fetch for HTTPS endpoints with DNS names. It
+  excludes IP literals and common local names, omits browser credentials
+  and referrer, and respects browser CORS and network policies. A server
+  that accepts requests from desktop builds may require CORS configuration
+  for preview. Avoid embedding credentials in app source.
+- **Native builds** use the Spark runner's HTTP client and support HTTP
+  and HTTPS, including local development servers. Use HTTPS for sensitive data.
+- **Remix OS** does not expose these imports.
+
+Each app can hold eight requests including completed responses awaiting
+release. The timeout is 30 seconds and the response limit is 1 MiB after
+decompression. Each string argument is limited to 4,096 UTF-16 code units.

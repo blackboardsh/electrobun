@@ -1,0 +1,97 @@
+---
+title: Updating a Spark app
+description: Check for updates, track progress and approve a restart in a packaged Spark desktop app.
+---
+
+Spark uses the [native updater](/electrobun/apis/updater-native/) on macOS, Windows
+and Linux. Set `release.baseUrl` for static hosting or `release.managed.appId`
+for [managed hosting](/electrobun/guides/managed-deploys/) in the build configuration.
+The core reads the installed bundle's metadata and reconciles earlier attempts at
+startup. Your app chooses when to check the network.
+
+## Check for updates
+
+`updaterAvailable()` reports whether the native runner has a configured updater.
+Direct updates also require an installed build outside the `dev` channel with
+direct update authority. In Spark OS, `updaterAvailable()` returns false,
+requests return `UpdaterUnavailable`, and snapshot functions return `null`.
+Remixes cannot import these APIs.
+
+Bind the following exported handlers to buttons in your GPU UI. You can also
+call `refreshCheck` periodically while a check is pending.
+
+```ts
+import { text, updaterAvailable, updaterCheck, updaterOperation } from "electrobun"
+
+let checkId = ""
+
+export function check(): void {
+  if (checkId.length > 0) return
+  if (!updaterAvailable()) {
+    text("status", "Updates unavailable")
+    return
+  }
+  const request = updaterCheck()
+  if (!request.accepted) {
+    text("status", request.error)
+    return
+  }
+  checkId = request.operationId
+  text("status", "Checking for updates…")
+}
+
+export function refreshCheck(): void {
+  if (!checkId.length) return
+  const op = updaterOperation(checkId)
+  if (!op) {
+    text("status", "Check result unavailable")
+    checkId = ""
+    return
+  }
+  if (op.state == "completed") {
+    text("status", op.updateAvailable ? "Available " + op.updateVersion : "Up to date")
+    checkId = ""
+  } else if (op.state == "failed" || op.state == "cancelled") {
+    text("status", op.error.length ? op.error : op.state)
+    checkId = ""
+  }
+}
+```
+
+Each command returns an `UpdateRequest` containing `accepted`, `operationId`
+and `error`. Acceptance means the core received the request. Check the
+matching operation for its outcome, since other work can start between polls.
+`updaterOperation(id)` returns `null` when the operation is unavailable or
+has aged out of the core's bounded history.
+
+## Download and restart
+
+1. Call `updaterDownload()`. Wait for that operation to complete and check
+   `updateReady` before offering to restart.
+2. Call `updaterRequestApply()` and keep its operation ID. Poll
+   `updaterState()` until the ID matches and `operationState` is
+   `awaitingApproval`. The snapshot includes the pending `approvalId` and
+   `preparedHash`.
+3. Ask the user to restart and save their work. Pass the matching IDs to
+   `updaterApproveApply(operationId, approvalId, approved)`. Set `approved`
+   to false to veto the restart. Check the returned request for errors.
+4. After approval, wait for a snapshot with the same operation ID and
+   `quitReady` set to true before calling `quit()`. This confirms that the
+   update helper has taken over. If the operation fails, leave the app open
+   and display the error.
+
+`updaterCancel(operationId)` requests cancellation of an eligible operation.
+`updaterReconcile()` asks the core to read earlier helper results again.
+
+## Show progress
+
+Call `updaterNextEvent(cursor)` with a `u64` cursor starting at zero. Each
+event carries `operationId`, `status`, `message`, `progress` (−1 when omitted),
+and `error`. Save `nextSequence` as your next cursor. A null result means
+there is no event available. If `overflow` is true, older events expired.
+Refresh the operation and state snapshots before updating the UI.
+
+Poll at a modest interval while an operation is active. Keep the event loop
+free to process input. The Spark bridge limits each response to 16 KiB.
+If a request returns `UpdaterResponseUnavailable`, check the current state
+before retrying, since the core may already have queued the work.

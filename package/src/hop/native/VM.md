@@ -15,7 +15,12 @@ perspective-correct colors. This path skips triangles crossing the eye
 plane and limits scene buffers to 32 megapixels. System webviews retain
 their own renderer. A working desktop session is still required.
 
-To test this path, set `HOP_FORCE_CPU=1` in the environment before starting
+Use the triangle fixture to check the built-in CPU renderer. For Clouds,
+expect the controls to remain usable with the shader scene absent in forced
+CPU mode. To exercise programmable passes on a software graphics driver
+such as WARP or Lavapipe, leave the override unset.
+
+To test the built-in renderer, set `HOP_FORCE_CPU=1` in the environment before starting
 the fixture or the smoke command (`$env:HOP_FORCE_CPU='1'` in PowerShell).
 Look for both `Thunder CPU UI` and `Thunder CPU scene` followed by
 `Hop smoke passed`. Unset the variable for normal selection. On Linux

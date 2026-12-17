@@ -1,6 +1,7 @@
 // A Spark / Thunder port of Lovis Odin's Cloud Lab.
 // https://github.com/lovisdotio/cloud-lab/blob/ca81df11147cdfc32b9a65cac83fc8c7dc6e5ba3/examples/index.html
 // See artwork.ts for the original GLSL, formation recipes and MIT license.
+import * as shaders from "./shaders"
 import { window, size, text, signal, value, setValue } from "electrobun"
 import {
   Pass,
@@ -124,8 +125,9 @@ function noise(first: i32, end: i32): void {
 }
 
 // Scaffold the same signed distance field as engine/forms.mjs.
-function scaffold(): Uint8Array {
-  const data = new Uint8Array(112 * 80 * 112)
+const form = new Uint8Array(112 * 80 * 112)
+let sliceStart = 0, formKind = -1, formSeed: u32 = 0
+function scaffold(data: Uint8Array, first: i32, end: i32): void {
   const sx = 112 / family[0],
     sy = 80 / family[1],
     sz = 112 / family[2],
@@ -149,7 +151,7 @@ function scaffold(): Uint8Array {
       y1 = min(80, i32(Math.ceil(cy + ay * rel)) + 1)
     const z0 = max(0, i32(Math.floor(cz - az * rel))),
       z1 = min(112, i32(Math.ceil(cz + az * rel)) + 1)
-    for (let z = z0; z < z1; z++)
+    for (let z = max(first,z0); z < min(end,z1); z++)
       for (let y = y0; y < y1; y++) {
         const dy = (y - cy) / ay,
           dz = (z - cz) / az,
@@ -167,7 +169,6 @@ function scaffold(): Uint8Array {
         }
       }
   }
-  return data
 }
 
 // Camera.flight from examples/camera.mjs. Reframe the home knot on resize.
@@ -192,13 +193,40 @@ const rad = Math.PI / 180
 function uniform(name: string, x: f64, y: f64 = 0, z: f64 = 0): void {
   Pass.uniform(name, f32(x), f32(y), f32(z))
 }
+
+// Expand the same seven deterministic f32 lattices on the GPU when running
+// under the desktop interpreter. Each RGBA8 texel stores one little-endian f32.
+function bakeCells(): void {
+  const packed = new Float32Array(64 * 64 * 20)
+  packed.set(f4,0)
+  packed.set(f8,64)
+  packed.set(f16,576)
+  packed.set(f32s,4672)
+  packed.set(w5,37440)
+  packed.set(w11,37815)
+  packed.set(w23,41808)
+  Pass.volume(6,64,64,20,4,0,Uint8Array.wrap(packed.buffer))
+  Pass.volume(0,96,96,96,4,1)
+  Pass.program(5,shaders.noise())
+  Pass.uniform("randoms",6)
+  Pass.draw(5,0)
+}
+
 function prepare(): void {
   const header = "#version 300 es\n"
-  Pass.program(0, header + "#define BUILD_FIELD\n" + volume + bake)
-  Pass.program(1, header + volume + bake)
-  Pass.program(2, header + volume + trace)
-  Pass.program(3, header + finish)
-  Pass.volume(0, 96, 96, 96, 4, 1, Uint8Array.wrap(cells.buffer))
+  if (isDefined(SPARK_NATIVE)) {
+    Pass.program(0, shaders.fieldBake())
+    Pass.program(1, shaders.lightBake())
+    Pass.program(2, shaders.trace())
+    Pass.program(3, shaders.finish())
+    bakeCells()
+  } else {
+    Pass.program(0, header + "#define BUILD_FIELD\n" + volume + bake)
+    Pass.program(1, header + volume + bake)
+    Pass.program(2, header + volume + trace)
+    Pass.program(3, header + finish)
+    Pass.volume(0, 96, 96, 96, 4, 1, Uint8Array.wrap(cells.buffer))
+  }
   Pass.target(4)
   Pass.target(5)
 }
@@ -705,7 +733,7 @@ export function lamp6(): void {
 }
 
 export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
-  if (row < 96) {
+  if (!isDefined(SPARK_NATIVE) && row < 96) {
     noise(row, row + 12)
     row += 12
     if (row < 96) return
@@ -738,8 +766,22 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
     sy = Math.sin(elevation * rad),
     sz = Math.cos(bearing * rad) * Math.cos(elevation * rad)
   if (rebuild) {
-    generate(kind, cloudSeed)
-    uploadPoints = true
+    if (formKind != kind || formSeed != cloudSeed) {
+      sliceStart = 0
+      formKind = kind
+      formSeed = cloudSeed
+    }
+    if (sliceStart == 0) {
+      generate(kind, cloudSeed)
+      form.fill(0)
+      uploadPoints = true
+    }
+    // Keep each batch within the native interpreter's per-frame budget.
+    const end = isDefined(SPARK_NATIVE) ? min(112,sliceStart+4) : 112
+    scaffold(form,sliceStart,end)
+    sliceStart = end
+    if (end < 112) return
+    sliceStart = 0
   }
   uniform("span", family[0], family[1], family[2])
   uniform("kind", kind)
@@ -759,7 +801,7 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   }
   if (rebuild) {
     const wrap = kind == 5 || kind == 7 ? 2 : 0
-    Pass.volume(1, 112, 80, 112, 1, 0, scaffold())
+    Pass.volume(1, 112, 80, 112, 1, 0, form)
     Pass.volume(2, 160, 112, 160, 2, wrap)
     Pass.volume(3, 96, 72, 96, 4, wrap)
     Pass.draw(0, 2)
@@ -805,7 +847,8 @@ export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): voi
   if (diagnostic >= 5) {
     if (!pointReady) {
       const header = "#version 300 es\n"
-      Pass.pointProgram(4, header + volume + pointVertex, header + pointFragment)
+      if (isDefined(SPARK_NATIVE)) Pass.pointProgram(4, shaders.pointVertex(), shaders.pointFragment())
+      else Pass.pointProgram(4, header + volume + pointVertex, header + pointFragment)
       pointReady = true
     }
     if (uploadPoints) {

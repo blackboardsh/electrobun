@@ -10,6 +10,21 @@ An interactive port of [Lovis Odin’s Cloud Lab](https://github.com/lovisdotio/
 
 The AssemblyScript in `main.ts` reproduces the noise volume, voxelizes the ellipsoids and controls the camera and render passes. `artwork.ts` contains Cloud Lab’s GLSL, formation recipes, lighting, flight keys and MIT license. No network requests are needed for the scene.
 
-The template requires Thunder’s WebGL 2 pass backend in the browser. Native Spark runners do not yet implement `spark.pass`.
+## Native shaders
+
+Spark OS uses the GLSL ES in `artwork.ts`. Native builds define `SPARK_NATIVE`.
+The same native Wasm module selects a shader at runtime from `shaders.ts`.
+
+| Platform | Shader | Backend |
+| --- | --- | --- |
+| macOS | Metal shading language | Metal |
+| Windows | HLSL | D3D11On12 on the D3D12 queue |
+| Linux | SPIR-V | Vulkan 1.1 |
+
+After changing GLSL, run `node generate-shaders.mjs` in this directory. Install
+glslang, SPIRV-Tools and SPIRV-Cross for regeneration. Commit the generated
+`shaders.ts` so app builds need none of those tools. From the Electrobun root,
+run `node templates/test-hop.mjs clouds` to check the shader packages and
+the generated cloud formation. Test rendering on the target devices too.
 
 To run the pixel comparisons, set `CLOUD_LAB` to the reference checkout and run `node templates/test-cloud-lab.mjs` from the Electrobun repository with Playwright available.

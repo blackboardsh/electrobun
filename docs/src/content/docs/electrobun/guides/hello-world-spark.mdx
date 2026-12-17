@@ -41,6 +41,60 @@ WebAssembly module and connects it to the screen, input and operating system.
 | Windows and tray | Dash simulates the desktop inside the preview | The host operating system manages windows and tray menus |
 | Embedded pages | A lightweight viewer supports a subset of web features | The platform’s system webview loads the page |
 
+### What stays inside Spark OS
+
+The clipboard belongs to the Spark OS tab. Copying text in your app won't
+replace your computer's clipboard. Shortcuts work while the desktop has focus.
+Notifications appear inside the preview. The color picker samples canvases
+and solid backgrounds within the desktop.
+
+`applications()` lists projects on that desktop. Launching another project
+asks you to confirm the switch. A native build uses the platform integrations
+available on its target. Test those separately, particularly global shortcuts
+and application discovery.
+
+To preview bundled files, use literal paths in `build.copy`. For example,
+`copy: { "media": "assets", "help.html": "views/mainview/help.html" }` makes
+`asset("logo.png")` read `media/logo.png` and lets
+`openWindow("Help", "views://mainview/help.html")` show a static preview.
+Child windows display basic text and structure. Scripts and styles are omitted.
+The preview allows up to 8 MiB per asset and 16 MiB total.
+
+### Which screen does my app see?
+
+In Spark OS, `getAllDisplays()` reports one virtual display at scale 1.
+Its bounds cover the desktop inside the tab. Its work area excludes the
+taskbar. `maximize()` uses that work area. `fullscreen(true)` fills the
+virtual display until you press Escape or call `fullscreen(false)`.
+Calling `quit()` closes your app and leaves the desktop running.
+
+Native builds report up to 32 system displays. Use `getPrimaryDisplay()`
+for the primary screen and `getWindowFrame()` for the outer window bounds.
+Check for `null` when no display or window is available, including before
+the window opens. In Spark OS, `getCursorScreenPoint()` returns coordinates
+relative to the virtual desktop and returns `null` outside it. A native
+app can follow the cursor beyond its own window.
+
+### What works without a GPU?
+
+A native Spark app can keep its GPU UI controls and basic Thunder triangles
+on screen using the built-in CPU renderer. It selects a fallback for each
+surface when graphics initialization fails. If your app depends on a
+programmable shader, keep essential controls in GPU UI so people can still
+use them when the scene is unavailable.
+
+**Clouds** needs a graphics backend that can execute programmable passes.
+It uses WebGL 2 in Spark OS, Metal on macOS, Vulkan 1.1 on Linux and
+D3D11On12 on Windows. The template includes the generated native shaders.
+Building it doesn't require a shader compiler on your machine.
+
+A VM can still render Clouds through a software graphics driver such as
+Mesa Lavapipe or Windows WARP. These drivers implement the graphics API
+on the CPU. Spark's built-in CPU renderer cannot execute those shaders.
+
+On Windows and Linux the runner copies the scene back to the CPU to blend
+the GPU UI controls over it. This costs more at higher resolutions.
+
 ### What to check before shipping
 
 - **Input and windows.** Try dragging the cube beyond the window edge.
@@ -103,3 +157,15 @@ even when the WebAssembly module is identical. Build and test each target
 with the matching devkit. For macOS signing and notarization or experimental
 Windows signing, configure your own [signing credentials](/electrobun/guides/code-signing/)
 for canary or stable builds.
+
+## Build a larger app
+
+[Kitchen Sink for Spark](https://github.com/blackboardsh/electrobun/tree/main/kitchen/src/spark)
+combines a scratchpad, a child window, reactive controls and a Thumper scene.
+Run `hutch run dev` from `kitchen/src/spark` with a matching Electrobun devkit.
+
+- [Desktop APIs](/electrobun/guides/spark-desktop/) cover lifecycle events, menus, dialogs and shortcuts.
+- [Storage](/electrobun/guides/spark-storage/) covers private files and user-selected documents.
+- [HTTP](/electrobun/guides/spark-network/) explains asynchronous requests and browser restrictions.
+- [Updates](/electrobun/guides/spark-updates/) and [Insights](/electrobun/guides/spark-insights/) use the packaged app's configuration.
+- [Cross-bundling](/electrobun/guides/spark-bundling/) shows how to package one compiled app for multiple desktop targets.

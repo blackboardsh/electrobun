@@ -18,7 +18,7 @@ function localSource(name) {
   }
 }
 try {
-  const wasm = await compile(readFileSync(entry, 'utf8'), HOP_SDK, localSource, { optimize: true })
+  const wasm = await compile(readFileSync(entry, 'utf8'), HOP_SDK, localSource, { native: true, optimize: true })
   const module = await WebAssembly.compile(wasm)
   if (!WebAssembly.Module.exports(module).some(x => x.kind === 'function' && x.name === 'start'))
     throw Error('A Hop desktop app must export function start(): void')

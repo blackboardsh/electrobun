@@ -186,6 +186,8 @@ pub fn watch(host: *eb.Core, window_id: u32, view_id: u32, id: u32, smoke: bool)
         const tag = doc.tagName(node);
         const src = doc.getAttribute(node, "src") orelse "";
         if (std.mem.eql(u8, tag, "gpuview") and gpu.node == 0) {
+            // On Linux and Windows programmable scenes share the UI swapchain.
+            if (@import("builtin").os.tag != .macos and @import("presenter.zig").overlay) continue;
             gpu.node = node;
         } else if (std.mem.eql(u8, tag, "webview") and supportedView(src) and web.node == 0) {
             web.node = node;

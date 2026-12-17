@@ -1,0 +1,88 @@
+name: Spark cross-bundle acceptance
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Electrobun tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Compile once and bundle from published devkits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: node scripts/accept-spark-bundles.mjs build "$RELEASE_TAG" bundles
+      - uses: actions/upload-artifact@v6
+        with:
+          name: spark-linux-produced
+          path: bundles/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  launch:
+    needs: bundle
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x64, arch: x64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64, arch: arm64 }
+          - { runner: macos-26, target: macos-arm64, arch: arm64 }
+          - { runner: macos-15-intel, target: macos-x64, arch: x64 }
+          - { runner: windows-2022, target: windows-x64, arch: x64 }
+          - { runner: windows-11-arm, target: windows-arm64, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+      SPARK_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+          sparse-checkout: scripts/accept-spark-bundles.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          architecture: ${{ matrix.arch }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: spark-linux-produced
+          path: bundles
+      - name: Run downloaded Linux bundle on X11
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 xvfb xauth dbus-x11 openbox mesa-vulkan-drivers
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
+            openbox > "$RUNNER_TEMP/spark-openbox.log" 2>&1 &
+            trap "kill $! 2>/dev/null || true" EXIT
+            node scripts/accept-spark-bundles.mjs run "$RELEASE_TAG" bundles "$SPARK_TARGET"
+          '
+      - name: Run downloaded desktop bundle
+        if: runner.os != 'Linux'
+        shell: bash
+        run: node scripts/accept-spark-bundles.mjs run "$RELEASE_TAG" bundles "$SPARK_TARGET"

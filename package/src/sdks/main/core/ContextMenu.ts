@@ -1,7 +1,7 @@
 // Context menus intentionally share ApplicationMenuItemConfig for now:
 // - macOS supports role-based context menu items.
 // - Windows has partial role behavior.
-// - Linux showContextMenu is currently unsupported.
+// - Linux GTK dispatches action names for menu items.
 // Keep role typed here to avoid removing working macOS capability.
 import { ffi, type ApplicationMenuItemConfig } from "../proc/native";
 import electrobunEventEmitter from "../events/eventEmitter";

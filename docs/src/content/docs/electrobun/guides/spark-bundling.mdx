@@ -1,0 +1,58 @@
+---
+title: Cross-bundling Spark apps
+description: Build a Spark module once and assemble unpacked desktop apps for six targets.
+---
+
+The Spark compiler produces a WebAssembly module. Each desktop target supplies
+its own native launcher, runner, core and wrapper. A Linux build machine can
+assemble all six bundles without executing another platform's binaries.
+
+For ordinary local development, use [Hutch](/electrobun/guides/hello-world-spark/).
+The following lower-level tools are for CI systems preparing development builds.
+
+## Prepare a build
+
+Download the exact release's core archives for your host and each target.
+Verify each archive against the size and SHA-256 in that release's
+`electrobun-artifacts.json` before extracting it into a separate directory.
+Use one release version throughout. The example assumes the Linux x64 and
+macOS arm64 archives are extracted under `kits`.
+
+Create a fresh `Resources` directory. Put your Spark view, stylesheet,
+`icon.png` and Windows `icon.ico` there. Place bundled assets under
+`Resources/app/assets` and child pages under `Resources/app/views`.
+Include only files intended for distribution. The tool copies the entire tree.
+
+Create `app.json` with your app metadata.
+
+```json
+{
+  "name": "Hello Spark",
+  "identifier": "dev.example.hello",
+  "version": "1.0.0"
+}
+```
+
+Compile the main process once and supply each target's devkit to the bundler.
+
+```sh
+node kits/linux-x64/hop-compiler.mjs main.ts Resources/main.wasm
+node kits/linux-x64/spark-bundle.mjs kits/macos-arm64 Resources out/macos-arm64 app.json
+node kits/linux-x64/spark-bundle.mjs kits/linux-x64 Resources out/linux-x64 app.json
+```
+
+Each output must be new. Set `"thunder": false` in the metadata only for
+apps without Thunder scenes. Use an archive format that preserves executable
+permissions when transferring the result.
+
+## Test the bundle
+
+Launch `Contents/MacOS/launcher` inside the Mac app, `bin/launcher.exe` on
+Windows or `bin/launcher` on Linux. Test on the matching OS and architecture.
+These bundles use the dev channel. Distribution signing, notarization,
+installers and update feeds require separate release steps.
+
+[Release acceptance](https://github.com/blackboardsh/electrobun/blob/main/.github/workflows/spark-cross-bundle.yml)
+uses the published Linux compiler and bundler to prepare Spark Kitchen for
+macOS, Windows and Linux on x64 and arm64. Each runner verifies the archive
+and module digests and launches the downloaded app without recompiling it.

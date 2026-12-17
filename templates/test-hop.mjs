@@ -23,7 +23,56 @@ const referenceSizes = {
 for (const name of ['angular','react-tailwind-vite','solid','svelte','tailwind-vanilla','vanilla-vite','vue'])
   referenceSizes[name] = [900,700]
 
-// Exercise the native-only bindings in a harness. The browser sandbox must
+// Run the exact same native module against each platform selector. Inspect
+// the bytes that reach the native ABI before handing them to a graphics driver.
+function checkNativeClouds(module, backend, expectedForm) {
+  let guest, frames = 0, form
+  const programs = new Set()
+  const bits = n => new Int32Array(new Float32Array([n]).buffer)[0]
+  const hop = {
+    window() {}, size() {}, signal() {}, text() {}, setValue() {}, readValue() { return 0 },
+    input(channel) {
+      const values = {3: 980, 4: 600, 6: 980, 7: 600, 10: backend}
+      return bits(values[channel] ?? 0)
+    },
+    pass(op, slot, ptr, len) {
+      const memory = guest.memory.buffer
+      if (op === 5) frames++
+      if (op === 1 && slot === 1)
+        form = createHash('sha256').update(new Uint8Array(memory, ptr, len)).digest('hex')
+      if (op !== 0 && op !== 6) return
+      programs.add(op + '/' + slot)
+      const text = new TextDecoder('utf-16le').decode(new Uint8Array(memory, ptr, len * 2))
+      if (backend === 0) return assert.match(text, /metal_stdlib/)
+      assert.ok(len <= 262144)
+      const packet = Buffer.from(text, 'base64')
+      assert.equal(packet.toString('ascii', 0, 4), backend === 1 ? 'TVK1' : 'TDX1')
+      assert.equal(packet[4], op === 6 ? 0 : [0, 1, 5].includes(slot) ? 4 : 1)
+      assert.ok(packet[5] <= 64 && packet[6] <= 8)
+      const header = 8 + 40 * (packet[5] + packet[6])
+      const bindings = new Set()
+      for (let i = 8 + 40 * packet[5]; i < header; i += 40) {
+        const binding = packet.readUInt32LE(i + 36)
+        assert.ok(binding > 0 && binding <= 8 && !bindings.has(binding))
+        bindings.add(binding)
+      }
+      if (backend === 1) assert.equal(packet.readUInt32LE(header), 0x07230203)
+      else assert.match(packet.toString('utf8', header), /SPIRV_Cross_Output main\(/)
+    },
+  }
+  guest = new WebAssembly.Instance(module, { hop, env: { abort() { assert.fail('Clouds aborted') } } }).exports
+  guest.start()
+  const tick = () => guest.frame(.04, 980 / 600, 0, 0, 0)
+  for (let i = 0; i < 32 && !frames; i++) tick()
+  assert.equal(frames, 1)
+  assert.equal(form, expectedForm)
+  guest.ellipsoids()
+  tick()
+  assert.equal(frames, 2)
+  assert.deepEqual(programs, new Set(['0/0', '0/1', '0/2', '0/3', '0/4', '0/5', '6/4']))
+}
+
+// Exercise the desktop bindings in a harness. The browser sandbox must
 // reject these imports even when the guest never invokes them.
 function desktopTest(id, module) {
   assert.throws(() => launch(module), /Unsupported import/)
@@ -109,13 +158,17 @@ for (const slug of [...legacy, "clouds"]) {
     const sources = { 'main.ts': read(dir, 'main.ts') }
     if (existsSync(join(root,dir,'cube.ts'))) sources['cube.ts'] = read(dir,'cube.ts')
     if (existsSync(join(root,dir,'artwork.ts'))) sources['artwork.ts'] = read(dir,'artwork.ts')
+    if (existsSync(join(root,dir,'shaders.ts'))) sources['shaders.ts'] = read(dir,'shaders.ts')
     const binary = await compile(sources, sdk)
     const module = new WebAssembly.Module(binary)
     const exports = WebAssembly.Module.exports(module).map(e => e.name)
     assert.ok(exports.includes('start'))
     for (const [, handler] of html.matchAll(/on(?:click|input)=\{(\w+)\}/g)) assert.ok(exports.includes(handler), handler)
     if (['multi-window', 'ui-launcher', 'ui-color-picker'].includes(slug)) {
-      // Native-only imports. Never give browser guests ambient system access.
+      // Require a virtual desktop and keep a plain worker free of OS imports.
+      const virtual = launch(module, {assets:new Map()})
+      const startup = virtual('start', [], new Map(), {names:['Calculator']})
+      assert.deepEqual(startup.find(c=>c.kind==='size')?.value,referenceSizes[slug])
       desktopTest(slug, module)
       console.log(dir, binary.length, 'bytes (native imports)')
       continue
@@ -150,6 +203,11 @@ for (const slug of [...legacy, "clouds"]) {
       assert.equal(digest(0),'1f62e8a3113dd96e9e565e914339633fea536b6f9561971172fab699b1928daf')
       assert.equal(digest(1),'fcca218d91ffe13df0048a9dbff10edd98c67c6c859945461f86d3b73a5c59ca')
       assert.deepEqual(ops.filter(o=>o.op===4).map(o=>o.slot),[0,1,2,3])
+      // Verify each native shader set and check that the incremental voxelizer
+      // finishes with the same formation as the single browser build.
+      const nativeBytes = await compile(sources, sdk, undefined, {native:true, optimize:true})
+      const native = new WebAssembly.Module(nativeBytes)
+      for (const backend of [0, 1, 2]) checkNativeClouds(native, backend, digest(1))
       const steady=tick(0,0).find(c=>c.kind==='frame').value.passes
       assert.ok(steady.every(o=>o.op===3 || o.op===4))
       assert.deepEqual(steady.filter(o=>o.op===4).map(o=>o.slot),[2,3])

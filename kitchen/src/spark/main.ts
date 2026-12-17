@@ -1,0 +1,152 @@
+import * as app from "electrobun"
+import { setup, draw } from "./scene"
+import { testURL } from "./settings"
+import { checkHost, checkResponse, acknowledge } from "./checks"
+
+const note = "scratchpad.txt"
+const title = "Spark Kitchen"
+const child = "About Spark Kitchen"
+let paused = false
+let ready = false
+let testing = false
+
+export function start(): void {
+  app.window(title)
+  app.size(886, 604)
+  app.onReady("mounted")
+  app.onReopen("reopen")
+  app.onOpenURL("receivedURL")
+  app.tray("Show Spark Kitchen")
+  app.trayItem("Inspect desktop", "inspect")
+  app.setApplicationMenu('[{"label":"Kitchen","submenu":[{"label":"Workspace","action":"notes"},{"label":"Desktop","action":"controls"},{"label":"Inspector","action":"inspect"},{"label":"Quit","action":"exitApp"}]}]')
+  setup()
+  renderPlayback()
+  app.text("color", "#75efd0")
+  app.text("response", "")
+  const fields = ["screens", "bounds", "cursor", "files", "formats", "release"]
+  for (let i = 0; i < fields.length; i++) app.text(fields[i], "—")
+  notes()
+  status("Ready")
+}
+
+export function mounted(): void {
+  ready = true
+  if (testURL.length == 0) load()
+}
+export function reopen(): void { app.show(); app.focus() }
+export function receivedURL(): void { status(app.openedURL()) }
+export function exitApp(): void { app.quit() }
+
+export function frame(dt: f32, aspect: f32, dx: f32, dy: f32, pressed: i32): void {
+  draw(dt, aspect, dx, dy, paused || pressed != 0)
+  if (testURL.length && ready && !testing) {
+    testing = true
+    checkHost()
+  }
+}
+export function checked(id: i32): void { checkResponse(id) }
+export function acknowledged(id: i32): void { acknowledge(id) }
+
+function status(message: string): void { app.text("status", message.slice(0, 86)) }
+function renderPlayback(): void {
+  app.trayCheckbox("Pause scene", "toggle", paused)
+  app.text("playback", paused ? "Resume" : "Pause")
+}
+export function toggle(): void { paused = !paused; renderPlayback() }
+function tab(index: i32): void {
+  app.signal("workspace", index == 0 ? 1 : 0)
+  app.signal("desktop", index == 1 ? 1 : 0)
+  app.signal("diagnostics", index == 2 ? 1 : 0)
+  app.signal("hideNotes", index != 0 ? 1 : 0)
+  app.signal("hideDesktop", index != 1 ? 1 : 0)
+  app.signal("hideInspector", index != 2 ? 1 : 0)
+}
+export function notes(): void { tab(0) }
+export function controls(): void { tab(1) }
+export function inspect(): void {
+  const display = app.getPrimaryDisplay()
+  const bounds = app.getWindowFrame()
+  const pointer = app.getCursorScreenPoint()
+  app.text("screens", app.getAllDisplays().length.toString() + (display ? "   ·   " + dimensions(display.bounds) + " primary" : ""))
+  app.text("bounds", bounds ? dimensions(bounds) : "Unavailable")
+  app.text("cursor", pointer ? i32(pointer.x).toString() + ", " + i32(pointer.y).toString() : "Outside desktop")
+  app.text("files", app.listFiles().length.toString())
+  app.text("formats", app.clipboardFormats().length.toString())
+  const update = app.updaterState()
+  app.text("release", update ? update.channel + " " + update.version : "Unavailable")
+  tab(2)
+  status(app.isVisible() ? "Window visible" : "Window hidden")
+}
+function dimensions(r: app.Rect): string {
+  return i32(r.width).toString() + " × " + i32(r.height).toString()
+}
+
+export function save(): void {
+  status(app.writeTextFile(note, app.value("draft")) ? "Note saved" : "Could not save note")
+}
+function populate(path: string): void {
+  const body = app.readTextFile(path)
+  if (body == null) return status("Could not read the file")
+  if (String.UTF8.byteLength(body) > 8192) return status("Choose a note up to 8 KiB")
+  app.setValue("draft", body)
+  status("Note loaded")
+}
+export function load(): void {
+  if (app.fileExists(note)) populate(note)
+  else status("No saved note")
+}
+export function discard(): void {
+  app.showMessageBox("Delete saved note?", "This removes the saved copy. Your draft stays open.", "Delete,Cancel", "confirm")
+}
+export function confirm(index: i32): void {
+  if (index == 0) status(app.removeFile(note) ? "Saved note deleted" : "Could not delete saved note")
+}
+export function choose(): void { app.openFileDialog("chosen", "txt,md") }
+export function chosen(): void {
+  const path = app.dialogPath()
+  if (path.length) populate(path)
+}
+export function copy(): void {
+  app.clipboardWriteText(app.value("draft"))
+  status("Copied")
+}
+export function paste(): void { app.setValue("draft", app.clipboardReadText()) }
+export function sample(): void { app.setValue("draft", String.UTF8.decode(app.asset("sentinel.txt").buffer)) }
+
+let pending = 0
+export function request(): void {
+  if (pending != 0) return
+  pending = app.httpRequest("GET", app.value("url"), "received")
+  app.text("response", pending ? "Requesting…" : "Enter a valid HTTPS URL")
+}
+export function received(id: i32): void {
+  const code = app.httpStatus(id)
+  const size = app.httpBytes(id).length
+  app.httpRelease(id)
+  pending = 0
+  app.text("response", code ? "HTTP " + code.toString() + "   ·   " + size.toString() + " bytes" : "Request failed")
+}
+
+export function middle(): void { app.center() }
+export function expand(): void { app.maximize() }
+export function reset(): void { app.restore() }
+export function full(): void { app.fullscreen(!app.isFullscreen()) }
+export function rename(): void {
+  const name = app.value("draft")
+  app.setTitle(name.length ? name.slice(0, 50) : title)
+}
+export function about(): void { app.openWindow(child, "views://mainview/about.html") }
+export function dismiss(): void { app.closeWindow(child) }
+export function menu(): void {
+  app.showContextMenu('[{"label":"Toggle playback","action":"toggle"},{"label":"Center window","action":"middle"},{"label":"About","action":"about"}]')
+}
+export function message(): void { app.showMessageBox(title, "Pause the scene?", "Pause,Cancel", "answered") }
+export function answered(index: i32): void {
+  if (index == 0 && !paused) toggle()
+  status(index == 0 ? "Paused" : "Cancelled")
+}
+export function notice(): void { app.notify(title, "Your scene is " + (paused ? "paused." : "running.")) }
+export function pick(): void { app.sampleColor("picked") }
+export function picked(rgb: i32): void {
+  if (rgb >= 0) app.text("color", "#" + ("000000" + rgb.toString(16)).slice(-6))
+}

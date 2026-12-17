@@ -95,6 +95,11 @@ static void (*requestFrame)(void *);
 static void (*metrics)(void *, double *, double *, double *);
 #include "software.h"
 #include "bitmap.h"
+#ifdef _WIN32
+#include "pass_d3d12.h"
+#else
+#include "pass_vulkan.h"
+#endif
 
 struct Presenter {
     Surface gpu;
@@ -169,6 +174,7 @@ static double lastX, lastY, dx, dy, lastTime;
 static bool pressed;
 extern "C" bool thunderFrame(float, float, float, float, int32_t);
 
+#include "pass_presenter.h"
 static bool init(Presenter &surface, void *view, bool geometry) {
     auto handle = (Handle)symbol("wgpuViewGetNativeHandle");
     auto display = (Handle)symbol("wgpuViewGetNativeDisplay");
@@ -176,15 +182,25 @@ static bool init(Presenter &surface, void *view, bool geometry) {
         return false;
     return surface.init(handle(view), display ? display(view) : nullptr, geometry);
 }
-extern "C" bool thunderUIInit(void *view) { return init(root, view, false); }
+extern "C" bool thunderUIInit(void *view) {
+    if (!init(root, view, false))
+        return false;
+    // A missing programmable backend must not prevent the UI from launching.
+    overlayActive = thunderOverlayEnabled() && overlayInit();
+    return true;
+}
 extern "C" bool thunderUIRender(unsigned w, unsigned h, float, const void *pixels, size_t len,
                                 bool raster) {
-    if (!raster || !w || !h || len != size_t(w) * h * 4 || !root.draw(w, h, pixels, 0))
+    if (!raster || !w || !h || len != size_t(w) * h * 4 ||
+        !(overlayActive ? overlayUpdate(w, h, pixels) : root.draw(w, h, pixels, 0)))
         return false;
     uiFrames++;
     return true;
 }
-extern "C" void thunderUIRelease() { root.close(); }
+extern "C" void thunderUIRelease() {
+    if (overlayActive) overlayClose();
+    root.close();
+}
 extern "C" bool thunderUpload(const void *data, uint32_t n) {
     if (n > 49152 || n % 3)
         return false;
@@ -199,7 +215,9 @@ extern "C" bool thunderUpload(const void *data, uint32_t n) {
     count = n;
     return true;
 }
-static void pointer(void *, uint32_t kind, double x, double y, double button, double, uint32_t) {
+static void pointer(void *, uint32_t kind, double x, double y, double button, double scroll, uint32_t) {
+    if (kind == 3) sceneInput.wheel -= scroll;
+    if ((kind == 1 || kind == 2) && button == 1) sceneInput.secondary = kind == 1;
     if (kind == 1 && button == 0)
         pressed = true;
     if (kind == 0 && pressed) {
@@ -213,6 +231,12 @@ static void pointer(void *, uint32_t kind, double x, double y, double button, do
     sceneInput.x = x;
     sceneInput.y = y;
     sceneInput.moved = true;
+}
+extern "C" void thunderOverlayPointer(uint32_t kind,double x,double y,double button,double scroll) {
+    pointer(nullptr, kind,x,y,button,scroll,0);
+}
+extern "C" bool thunderOverlayKey(uint32_t code,uint32_t mods,uint32_t down,const char *key) {
+    return sceneKey(nullptr,code,mods,down,0,"",key);
 }
 // Sample against the child surface even when the cursor is over another
 // window. Keep drag deltas and button state scoped to actual view events.
@@ -244,9 +268,12 @@ static void draw(void *view, double now) {
         sampleCursor(scale);
         sceneInput.width = w;
         sceneInput.height = h;
+        sceneInput.pixelWidth = round(w * scale);
+        sceneInput.pixelHeight = round(h * scale);
         FrameScope frameScope;
         if (!thunderFrame(fmin(.05, fmax(0., now - lastTime)), w / h, dx, dy, pressed))
             return;
+        sceneInput.wheel = 0;
         lastTime = now;
         dx = dy = 0;
         if (scene.draw(lround(w * scale), lround(h * scale), vertices, count) && (retained.active || count))

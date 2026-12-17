@@ -1,0 +1,105 @@
+// Post-publication acceptance. Only the Linux producer gets a compiler.
+import { strict as assert } from 'node:assert'
+import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join, resolve, basename } from 'node:path'
+import { promisify } from 'node:util'
+
+const [mode, tag, directory, target] = process.argv.slice(2)
+assert.match(tag, /^v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/)
+const version = tag.slice(1)
+const targets = ['linux-x64', 'linux-arm64', 'macos-arm64', 'macos-x64', 'windows-x64', 'windows-arm64']
+const work = mkdtempSync(join(tmpdir(), 'spark-cross-'))
+const dir = resolve(directory)
+const app = { name: 'Spark Kitchen', version: '0.0.1', identifier: 'dev.electrobun.kitchen.spark' }
+const port = 47931
+const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex')
+function node(...args) { execFileSync(process.execPath, args, { stdio: 'inherit', timeout: 120000 }) }
+function download(name) {
+  const file = join(work, name)
+  execFileSync('gh', ['release', 'download', tag, '--repo', 'blackboardsh/electrobun',
+    '--pattern', name, '--output', file], { stdio: 'inherit', timeout: 120000 })
+  return file
+}
+function kitTarget(kit) {
+  const { product, target } = JSON.parse(readFileSync(join(kit, 'native-devkit.json')))
+  assert.equal(product.version, version)
+  return (target.os === 'win' ? 'windows' : target.os) + '-' + target.arch
+}
+function build() {
+  const { product, platforms } = JSON.parse(readFileSync(download('electrobun-artifacts.json')))
+  assert.equal(product.version, version)
+  const resources = join(work, 'Resources')
+  const host = join(work, 'linux-x64')
+  const config = join(work, 'app.json')
+  writeFileSync(config, JSON.stringify(app))
+  mkdirSync(dir, { recursive: true })
+  for (const key of targets) {
+    const kit = join(work, key)
+    const { url, sha256, size } = platforms[key].core
+    const file = basename(new URL(url).pathname)
+    assert.match(file, /^electrobun-core-[a-z0-9-]+\.tar\.gz$/)
+    const archive = download(file)
+    assert.equal(statSync(archive).size, size)
+    assert.equal(sha(archive), sha256)
+    mkdirSync(kit)
+    execFileSync('tar', ['-xzf', archive, '-C', kit])
+    assert.equal(kitTarget(kit), key)
+    if (key === 'linux-x64') {
+      node('kitchen/src/spark/compile.mjs', resources, '--test', '--url',
+        'http://127.0.0.1:' + port + '/ping', '--compiler', join(host, 'hop-compiler.mjs'))
+    }
+    const out = join(work, 'app-' + key)
+    node(join(host, 'spark-bundle.mjs'), kit, resources, out, config)
+    const wasm = sha(join(resources, 'main.wasm'))
+    const tar = join(dir, key + '.tar.gz')
+    execFileSync('tar', ['-czf', tar, '-C', out, '.'])
+    const receipt = { key, tag, wasm, archive: sha(tar), core: sha256 }
+    console.log(receipt)
+    writeFileSync(join(dir, key + '.json'), JSON.stringify(receipt))
+  }
+}
+async function run() {
+  const os = { win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform]
+  assert.equal(target, os + '-' + process.arch, 'Run with a native Node installation')
+  const receipt = JSON.parse(readFileSync(join(dir, target + '.json')))
+  assert.equal(receipt.tag, tag)
+  assert.equal(receipt.key, target)
+  const tar = join(dir, target + '.tar.gz')
+  assert.equal(sha(tar), receipt.archive)
+  execFileSync('tar', ['-xzf', tar, '-C', work])
+  const root = join(work, app.name + (os === 'macos' ? '.app/Contents' : ''))
+  const bin = join(root, os === 'macos' ? 'MacOS' : 'bin')
+  assert.equal(sha(join(root, 'Resources/main.wasm')), receipt.wasm)
+  const hits = []
+  const server = createServer((req, res) => {
+    hits.push([req.method, req.url])
+    res.writeHead(200, { 'Content-Type': 'text/plain', Connection: 'close' })
+    res.end('spark-ok')
+  })
+  try {
+    server.listen(port, '127.0.0.1')
+    await once(server, 'listening')
+    const launcher = join(bin, os === 'windows' ? 'launcher.exe' : 'launcher')
+    const { stdout, stderr } = await promisify(execFile)(launcher, [], {
+      cwd: bin, timeout: 90000, killSignal: 'SIGKILL',
+    })
+    console.log(stdout, stderr)
+    assert.deepEqual(hits, [['GET', '/ping'], ['GET', '/ping/passed']])
+    console.log('Cross-bundled Spark Kitchen passed', receipt)
+  } finally {
+    server.close()
+    server.closeAllConnections()
+  }
+}
+try {
+  if (mode === 'build') build()
+  else if (mode === 'run') await run()
+  else throw Error('Expected build or run')
+} finally {
+  rmSync(work, { recursive: true, force: true, maxRetries: 5 })
+}

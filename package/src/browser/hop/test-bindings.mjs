@@ -1,0 +1,80 @@
+// Exercise the actual import gate without executing guest actions.
+import { strict as assert } from 'node:assert'
+import { readFileSync } from 'node:fs'
+import { compile } from './compiler.js'
+import { launch } from './guest.js'
+import { desktopImports } from './desktop.js'
+import { networkImports } from './network.js'
+
+const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
+const sdk = ['index.ts', 'thunder.ts', 'thumper.ts']
+  .map((file) => read('../../sdks/hop/' + file))
+  .join('\n')
+const names = new Set(
+  Array.from(sdk.matchAll(/@external\(\s*"hop",\s*"(\w+)"\)/g), (m) => m[1]),
+)
+const native = read('../../hop/native/main.zig')
+const bindings = new Set(
+  Array.from(native.matchAll(/"hop",\s*"(\w+)"/g), (m) => m[1]),
+)
+assert.ok(names.has('pass') && names.has('openWindow'))
+assert.deepEqual(
+  bindings,
+  names,
+  'Check native binding registrations and platform guards',
+)
+
+async function probe(imports) {
+  const declarations = imports.map(
+    (name, i) =>
+      `@external("hop", "${name}") declare function call${i}(): void`,
+  )
+  const calls = imports.map((_, i) => `call${i}()`)
+  const bytes = await compile(
+    declarations.join('\n') +
+      '\nexport function probe(): void { ' +
+      calls.join(';') +
+      ' }',
+    {},
+  )
+  const module = await WebAssembly.compile(bytes)
+  assert.deepEqual(
+    new Set(
+      WebAssembly.Module.imports(module)
+        .filter((i) => i.module === 'hop')
+        .map((i) => i.name),
+    ),
+    new Set(imports),
+  )
+  return module
+}
+launch(await probe([...names]), { assets: new Map() })
+// Every capability supplied by the desktop adapter must fail to link
+// without a desktop snapshot, even when the SDK grows new host functions.
+const desktop = desktopImports(
+  () => {},
+  () => {},
+  () => {},
+  { assets: new Map(), files: new Map() },
+)
+const network = networkImports(null, () => {}, () => {})
+for (const name of Object.keys({ ...desktop.methods, ...network })) {
+  assert.ok(names.has(name), 'Missing SDK declaration for ' + name)
+  const module = await probe([name])
+  assert.throws(() => launch(module), /Unsupported import/)
+}
+for (const native of [false, true]) {
+  const wasm = await compile(
+    'export function platform(): bool { return isDefined(SPARK_NATIVE) }',
+    {},
+    undefined,
+    { native },
+  )
+  const { instance } = await WebAssembly.instantiate(wasm)
+  assert.equal(instance.exports.platform(), Number(native))
+}
+console.log(
+  names.size,
+  'Spark SDK import names checked against native registrations and browser linker',
+)
+await import('./test-storage.mjs')

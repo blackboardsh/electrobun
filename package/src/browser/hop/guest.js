@@ -1,8 +1,10 @@
+import { networkImports } from './network.js'
+import { desktopImports } from './desktop.js'
 import { encoder } from './passes.js'
 import { retained } from './indexed.js'
 
 // This adapter runs in the guest Worker, never on the UI thread.
-export function launch(module) {
+export function launch(module, snapshot) {
   let guest, commands, fields
   function string(ptr) {
     const buffer = guest.memory.buffer
@@ -27,7 +29,11 @@ export function launch(module) {
     rendering = false
     enqueue({ kind: 'frame', value })
   })
+  const desktop = snapshot && desktopImports(() => guest.memory.buffer, string, enqueue, snapshot)
   const hop = {
+    ...desktop?.methods,
+    ...(desktop && networkImports(() => guest.memory.buffer, string,
+      (handler, id) => self.postMessage({ httpComplete: { handler, id } }))),
     pass(...args) {
       if (!rendering) throw Error('Thunder passes require a frame')
       encode(...args)
@@ -94,7 +100,8 @@ export function launch(module) {
       },
     },
   }).exports
-  return (name, args, inputs) => {
+  return (name, args, inputs, state) => {
+    desktop?.sync(state)
     fields = inputs
     commands = []
     if (typeof guest[name] !== 'function')

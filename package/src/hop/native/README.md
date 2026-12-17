@@ -76,3 +76,24 @@ volume for the clone operations. No release credentials are needed.
 Hutch copies the compiled entrypoint and its three sibling resources into
 Resources. The launcher selects hop from build.json, passes main.wasm and
 forwards application arguments. The devkit provides the target executable.
+
+## Programmable passes
+
+Build with Thunder enabled. Clouds uses the same native Wasm for each
+platform. The shader generator in the template emits Metal source for macOS,
+packaged SPIR-V for Linux and packaged HLSL for Windows. Native input channel
+10 exposes the selection to the SDK. The Vulkan and Direct3D packages carry
+uniform offsets and texture bindings alongside the shader. Their loaders
+are exclusive to native apps.
+
+On macOS a transparent GPU UI layer sits above Metal. On Linux and Windows
+the presenter composites the rasterized UI over a readback of the most recent
+scene. Linux uses an offscreen Vulkan 1.1 device. Windows uses the system
+D3D11On12 layer on the D3D12 queue, including WARP when available. The software renderer supports GPU UI and basic geometry
+but cannot execute these programs.
+
+On macOS set `SPARK_PROFILE_PASSES=1` when launching the native executable to log
+`Thunder submission` timestamps in seconds. Compare consecutive
+timestamps at a fixed drawable size. Keep the app visible and motion
+enabled. Submission intervals measure pacing on the CPU. They do not measure
+GPU execution time or guarantee display timing.

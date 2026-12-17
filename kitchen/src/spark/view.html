@@ -1,0 +1,81 @@
+<main>
+  <header>
+    <h1>Spark Kitchen</h1>
+    <div class="space"></div>
+    <button class:active={workspace} onclick={notes}>Workspace</button>
+    <button class:active={desktop} onclick={controls}>Desktop</button>
+    <button class:active={diagnostics} onclick={inspect}>Inspector</button>
+  </header>
+  <div class="columns">
+    <div class="panel">
+      <div class:hidden={hideNotes}>
+        <h2>Scratchpad</h2>
+        <p>Try a note in the app’s private storage.</p>
+        <input id="draft" placeholder="Write something…" />
+        <div class="row">
+          <button class="primary" onclick={save}>Save</button>
+          <button onclick={load}>Load</button>
+          <button onclick={discard}>Delete</button>
+          <button onclick={choose}>Import text</button>
+        </div>
+        <div class="row">
+          <button onclick={copy}>Copy</button>
+          <button onclick={paste}>Paste</button>
+          <button onclick={sample}>Read asset</button>
+        </div>
+        <h3>HTTP request</h3>
+        <input id="url" placeholder="https://…" />
+        <div class="row">
+          <button class="primary" onclick={request}>Send GET</button>
+          <span>{response}</span>
+        </div>
+      </div>
+      <div class:hidden={hideDesktop}>
+        <h2>Windows</h2>
+        <p>Change this window or open a bundled page.</p>
+        <div class="row">
+          <button onclick={middle}>Center</button>
+          <button onclick={expand}>Maximize</button>
+          <button onclick={reset}>Restore</button>
+          <button onclick={full}>Full screen</button>
+        </div>
+        <div class="row">
+          <button onclick={about}>Open child</button>
+          <button onclick={dismiss}>Close child</button>
+          <button onclick={rename}>Use note as title</button>
+        </div>
+        <h3>System actions</h3>
+        <div class="row">
+          <button onclick={menu}>Context menu</button>
+          <button onclick={message}>Dialog</button>
+          <button onclick={notice}>Notify</button>
+        </div>
+        <div class="row">
+          <button onclick={pick}>Pick color</button>
+          <div class="swatch" style:background-color={color}></div>
+          <span>{color}</span>
+        </div>
+        <p>Try the tray menu to pause the scene.</p>
+      </div>
+      <div class:hidden={hideInspector}>
+        <h2>Host inspector</h2>
+        <p>Read live data from the current desktop.</p>
+        <div class="metric"><b>Displays</b><span>{screens}</span></div>
+        <div class="metric"><b>Window</b><span>{bounds}</span></div>
+        <div class="metric"><b>Pointer</b><span>{cursor}</span></div>
+        <div class="metric"><b>App files</b><span>{files}</span></div>
+        <div class="metric"><b>Clipboard formats</b><span>{formats}</span></div>
+        <div class="metric"><b>Update channel</b><span>{release}</span></div>
+        <div class="row"><button class="primary" onclick={inspect}>Refresh</button></div>
+      </div>
+    </div>
+    <div class="stage">
+      <gpuview id="scene"></gpuview>
+      <div class="footer">
+        <span>Drag to rotate</span>
+        <button onclick={toggle}>{playback}</button>
+      </div>
+    </div>
+  </div>
+  <div class="status">{status}</div>
+</main>

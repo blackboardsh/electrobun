@@ -64,7 +64,7 @@ def main():
         if subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=dest / "zwasm", stderr=subprocess.DEVNULL).returncode:
             run("git", "apply", patch, cwd=dest / "zwasm")
-    for name in ["build.zig", "build.zig.zon", "loop.zig", "main.zig", "presenter.zig", "surfaces.zig"]:
+    for name in ["build.zig", "build.zig.zon", "loop.zig", "main.zig", "storage.zig", "network.zig", "desktop.zig", "updates.zig", "insights.zig", "presenter.zig", "surfaces.zig"]:
         shutil.copyfile(HERE / name, dest / name)
     shutil.copyfile(SRC / "sdks/zig/thunder.zig", dest / "thunder.zig")
 
@@ -103,6 +103,7 @@ def main():
             exe = name + (".exe" if win else "")
             shutil.copy2(dest / "zig-out/bin" / exe, stage / exe)
         run("node", SRC / "browser/hop/build-compiler.mjs", stage / "hop-compiler.mjs")
+        shutil.copyfile(HERE / "spark-bundle.mjs", stage / "spark-bundle.mjs")
         return
     run(ZIG, "build", *flags, "-p", dest / "core", cwd=SRC / "core")
     folder = dest / "fixture"

@@ -26,6 +26,35 @@
             "link": "/electrobun/guides/what-is-electrobun/"
           },
           {
+            "label": "Spark SDK",
+            "items": [
+              {
+                "label": "Desktop APIs",
+                "link": "/electrobun/guides/spark-desktop/"
+              },
+              {
+                "label": "Files and storage",
+                "link": "/electrobun/guides/spark-storage/"
+              },
+              {
+                "label": "HTTP requests",
+                "link": "/electrobun/guides/spark-network/"
+              },
+              {
+                "label": "Updates",
+                "link": "/electrobun/guides/spark-updates/"
+              },
+              {
+                "label": "Insights",
+                "link": "/electrobun/guides/spark-insights/"
+              },
+              {
+                "label": "Cross-bundling",
+                "link": "/electrobun/guides/spark-bundling/"
+              }
+            ]
+          },
+          {
             "label": "Hello World",
             "items": [
               {

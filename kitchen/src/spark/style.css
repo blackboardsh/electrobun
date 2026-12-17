@@ -1,0 +1,28 @@
+* { box-sizing: border-box; }
+body { margin: 0; background: #f1f4f8; font-family: Roboto, sans-serif; font-size: 15px; color: #172738; }
+main { padding: 20px; }
+header, .columns, .row, .metric, .footer { display: flex; align-items: center; gap: 8px; }
+header { margin-bottom: 18px; height: 38px; }
+h1, h2 { font-size: 24px; margin: 0; }
+h3 { margin: 23px 0 10px; font-size: 17px; }
+p { margin: 7px 0 18px; color: #52667b; font-size: 14px; }
+.space { flex: 1; }
+.columns { gap: 16px; }
+.panel, .stage { height: calc(100vh - 142px); border-radius: 16px; }
+.panel { background: white; padding: 22px; flex: 1; min-width: 422px; }
+.stage { background: #172738; color: #cae1eb; width: 38%; }
+.hidden { display: none; }
+gpuview { display: block; width: 100%; height: calc(100vh - 216px); margin-top: 14px; }
+.footer { padding: 10px 18px; justify-content: space-between; font-size: 14px; }
+button { background: #e9eff6; color: #233950; padding: 9px 12px; font-size: 14px; font-weight: 600; border: 0; border-radius: 9px; }
+button:hover { background: #d7e3f0; }
+button:active, button.active { background: #172738; color: white; }
+button.primary { background: #086b5c; color: white; }
+button.primary:hover { background: #085344; }
+.footer button { background: #75efd0; }
+.footer button:hover { background: #a4f9df; }
+input { display: block; width: 100%; padding: 10px; font-size: 15px; border: 1px solid #cad6e0; border-radius: 8px; }
+.row { margin: 12px 0; }
+.swatch { width: 30px; height: 30px; border-radius: 8px; }
+.metric { border-bottom: 1px solid #e9eff6; justify-content: space-between; height: 40px; }
+.status { color: #435f73; margin: 14px 4px 0; font-size: 14px; }

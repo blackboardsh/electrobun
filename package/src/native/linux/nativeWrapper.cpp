@@ -6248,19 +6248,15 @@ GtkWidget* createMenuFromParsedItems(const std::vector<MenuJsonValue>& items, Zi
             gtk_widget_set_sensitive(menuItem, item.enabled);
             
             // Create menu item data for callback
-            auto itemData = std::make_shared<MenuItemData>();
-            itemData->menuId = trayId;
-            itemData->action = !item.action.empty() ? item.action : 
-                              (!item.role.empty() ? item.role : "");
-            itemData->type = item.type;
-            itemData->clickHandler = clickHandler;
-            
-            uint32_t currentMenuId = g_nextMenuId++;
-            g_menuItems[currentMenuId] = itemData;
-            
-            // Connect click handler
-            g_signal_connect(menuItem, "activate", G_CALLBACK(onMenuItemActivate), itemData.get());
-            
+            // Popup menus are transient. Scope callback data to each signal
+            // connection so dismissing a popup also releases all of its actions.
+            auto* itemData = new MenuItemData{
+                trayId, item.action.empty() ? item.role : item.action, item.type, clickHandler
+            };
+            g_signal_connect_data(menuItem, "activate", G_CALLBACK(onMenuItemActivate), itemData,
+                [](gpointer data, GClosure*) { delete static_cast<MenuItemData*>(data); },
+                GConnectFlags(0));
+
             // Handle submenu
             if (!item.submenu.empty()) {
                 GtkWidget* submenu = createMenuFromParsedItems(item.submenu, clickHandler, trayId);
@@ -11614,13 +11610,37 @@ ELECTROBUN_EXPORT void setApplicationMenu(const char* jsonString, void* applicat
     });
 }
 
-// NOTE: Context menu behavior on Linux is limited compared to macOS.
-// On macOS, you can programmatically show a custom menu at the current mouse position.
-// On Linux/GTK, context menus are typically triggered by right-click events rather than
-// programmatic calls. This function is not supported on Linux.
+// Spark and other SDKs post requests after leaving the input callback.
+// There may be no current GdkEvent to anchor gtk_menu_popup_at_pointer.
+static void popupContextMenu(const char* jsonString, ZigStatusItemHandler handler) {
+    const auto items = parseMenuJson(jsonString);
+    if (items.empty()) return;
+    GtkWidget* menu = createMenuFromParsedItems(items, handler, 0);
+    g_object_ref_sink(menu);
+    g_signal_connect(menu, "selection-done", G_CALLBACK(+[](GtkWidget* popup, gpointer) {
+        // The activation signal may still be on the stack.
+        g_idle_add([](gpointer data) -> gboolean {
+            gtk_widget_destroy(GTK_WIDGET(data));
+            g_object_unref(data);
+            return G_SOURCE_REMOVE;
+        }, popup);
+    }), nullptr);
+    gtk_widget_show_all(menu);
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gtk_menu_popup(GTK_MENU(menu), nullptr, nullptr, nullptr, nullptr, 0, GDK_CURRENT_TIME);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
 ELECTROBUN_EXPORT void showContextMenu(const char* jsonString, void* contextMenuHandler) {
-    printf("showContextMenu is not supported on Linux. Use application menus or system tray menus instead.\n");
-    fflush(stdout);
+    if (!jsonString || !*jsonString) return;
+    waitForGTKInit();
+    dispatch_sync_main_void([&]() {
+        try {
+            popupContextMenu(jsonString, reinterpret_cast<ZigStatusItemHandler>(contextMenuHandler));
+        } catch (const std::exception& e) {
+            g_warning("Failed to show context menu: %s", e.what());
+        }
+    });
 }
 
 ELECTROBUN_EXPORT void getWebviewSnapshot(uint32_t hostId, uint32_t webviewId, double x, double y, double width, double height, void* completionHandler) {

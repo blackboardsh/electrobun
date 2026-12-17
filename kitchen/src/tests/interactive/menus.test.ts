@@ -95,28 +95,15 @@ export const menuTests = [
     name: "Context menu playground",
     category: "Menus (Interactive)",
     description: "Interactive playground for context menus",
-    instructions:
-      process.platform === "linux"
-        ? [
-            "Context menus are not supported on Linux",
-            "This feature is available on macOS only",
-            "On Linux, use application menus or system tray menus instead",
-          ]
-        : [
-            "A context menu playground will open",
-            "Click buttons to show different context menus",
-            "Right-click in the test area to show current menu",
-            "Close the window when done to pass the test",
-          ],
+    instructions: [
+      "A context menu playground will open",
+      "Click buttons to show different context menus",
+      "Right-click in the test area to show current menu",
+      "Close the window when done to pass the test",
+    ],
     interactive: true,
     timeout: 600000,
     async run({ log }) {
-      // Check if we're on Linux - context menus are not supported
-      if (process.platform === "linux") {
-        log("Context menu feature not supported on Linux - skipping test");
-        return;
-      }
-
       log("Opening context menu playground window");
 
       await new Promise<void>((resolve) => {

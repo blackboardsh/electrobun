@@ -4,10 +4,28 @@ description: "Show a native context menu and handle its actions."
 ---
 import { Aside, Tabs, TabItem } from "@astrojs/starlight/components";
 
-Call `ContextMenu.showContextMenu()` from the main process. The menu opens at
-the current global pointer position.
+Open a native menu at the current pointer position from your main process.
+In Spark OS, the menu stays inside the virtual desktop.
 
 <Tabs syncKey="runtime">
+<TabItem label="Spark">
+
+```ts
+import { showContextMenu, notify } from "electrobun"
+
+export function showActions(): void {
+  showContextMenu('[{"label":"Check status","action":"showStatus"}]')
+}
+
+export function showStatus(): void {
+  notify("Status", "Ready")
+}
+```
+
+Use the name of a zero-argument export for each action. See
+[Spark desktop integration](/electrobun/guides/spark-desktop/).
+
+</TabItem>
 <TabItem label="Cottontail">
 
 ```ts
@@ -151,7 +169,7 @@ The native SDKs have no typed menu builder: `showContextMenuJson` (Rust
 `show_context_menu_json`, Go `ShowContextMenuJSON`) takes a raw JSON string
 using the same menu schema the TypeScript SDK serializes, so the item fields
 below apply unchanged. Item `action` values arrive in the
-`StatusItemHandler` callback instead of an event emitter.
+`StatusItemHandler` callback for these SDKs. Spark dispatches the named export.
 </Aside>
 
 Normal items support `label`, `action` or `role`, `data`, `submenu`, `enabled`,
@@ -164,5 +182,5 @@ including a cancelled menu, until the next `showContextMenu()` call replaces it.
 In a webview, prevent the browser's default `contextmenu` event and make an RPC
 request to the main process, which owns the native menu API.
 
-Context menus are currently implemented on macOS and Windows. Linux support is
-not yet available.
+Linux uses a GTK popup. Use explicit actions for portable menus. Built-in
+roles such as copy and paste vary by platform.

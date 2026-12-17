@@ -1,0 +1,95 @@
+---
+title: Spark files and app data
+description: Save private app data, read a user-selected file and test persistence in Spark OS.
+---
+
+Use relative paths for settings, drafts and other files your app owns. Use
+`openFileDialog()` when you need a file the user chooses. For bundled
+read-only resources, use [asset()](/electrobun/guides/hello-world-spark/#what-stays-inside-spark-os).
+
+## Save a draft
+
+```ts
+import { readTextFile, writeTextFile, text, value } from "electrobun"
+
+export function save(): void {
+  const saved = writeTextFile("drafts/first.txt", value("editor"))
+  text("status", saved ? "Saved" : "Could not save")
+}
+
+export function lastDraft(): string {
+  const draft = readTextFile("drafts/first.txt")
+  return draft == null ? "" : draft
+}
+```
+
+A write creates any missing folders. Use forward slashes between components.
+Avoid reserved filenames, trailing dots or spaces, absolute paths and
+`..` segments. Each component can use up to 255 UTF-8 bytes. The underlying
+filesystem may enforce stricter limits.
+
+| SDK call | Result |
+| --- | --- |
+| `readFile(path)` | A `Uint8Array`, or `null` on failure |
+| `readTextFile(path)` | A UTF-8 string, or `null` on failure |
+| `writeFile(path, bytes)` | `true` if the app accepted the bytes |
+| `writeTextFile(path, text)` | `true` if the app accepted the UTF-8 text |
+| `fileExists(path)` | Whether a readable file is within the size limit |
+| `listFiles(folder)` | Sorted direct filenames, or an empty array on failure. Omit the argument for the root. |
+| `removeFile(path)` | Whether a private file was deleted |
+
+These synchronous calls handle files up to 8 MiB. Keep file operations out
+of animation loops. Large files also need room for the bytes and any decoded
+strings in your app's WebAssembly memory.
+
+## Read a selected document
+
+```ts
+import { dialogPath, openFileDialog, readTextFile, setValue, text } from "electrobun"
+
+export function choose(): void {
+  openFileDialog("selected", "txt,md")
+}
+
+export function selected(): void {
+  const path = dialogPath()
+  if (path.length == 0) return
+  const content = readTextFile(path)
+  if (content == null) {
+    text("status", "Could not open file")
+    return
+  }
+  setValue("editor", content)
+}
+```
+
+On desktop, selecting a file grants access to that exact path for this
+process. Use the returned path unchanged. Confirm before overwriting a
+document. A selection grants no access to neighboring files or permission
+to delete the selected document. After relaunch, ask the user to select it
+again.
+
+## Where files live
+
+A packaged app stores private files under `Electrobun/Spark` in the current
+user's application data directory. The final folder name is a hash of the app
+identifier and release channel. Upgrading within a channel keeps the data.
+Changing the identifier or switching channels selects a different folder.
+
+| System | Base directory |
+| --- | --- |
+| macOS | `~/Library/Application Support` |
+| Windows | `%LOCALAPPDATA%` |
+| Linux | `$XDG_DATA_HOME` or `~/.local/share` |
+
+In **Spark OS**, the picker shows files from the project's virtual storage.
+The browser keeps a local IndexedDB copy keyed by the project path, including
+the account for signed-in projects. Writes update the running app immediately
+and persist asynchronously. A storage warning means your changes may be
+temporary. The preview supports up to 2,048 files totaling 16 MiB. A template
+preview without a project path lasts only for that session.
+
+App data stays separate from source files, Git commits and downloaded builds.
+Clearing site data removes browser copies. Renaming a project changes its
+storage key. Avoid concurrent edits from multiple tabs. Use a dedicated
+secret store for credentials. **Remix OS** exposes none of these file calls.

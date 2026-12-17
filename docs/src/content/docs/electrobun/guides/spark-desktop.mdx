@@ -1,0 +1,119 @@
+---
+title: Spark desktop integration
+description: Handle window state, native menus, file selection, keyboard shortcuts and application events in AssemblyScript.
+---
+
+## Opening a document
+
+Set up the window and register named handlers in `start()`. The host calls
+the export passed to `onReady()` once the UI is mounted, or once the tray
+is installed for a tray-only app. A handler name refers to an exported
+function in the main module.
+
+```ts
+import {
+  window, onReady, setApplicationMenu, openFileDialog,
+  dialogPath, readTextFile, setValue, showMessageBox, quit
+} from "electrobun"
+
+export function start(): void {
+  window("Reader")
+  onReady("installMenu")
+}
+
+export function installMenu(): void {
+  setApplicationMenu('[{"label":"File","submenu":[{"label":"Open…","action":"choose"},{"label":"Quit","action":"exitApp"}]}]')
+}
+
+export function choose(): void {
+  openFileDialog("selected", "txt,md")
+}
+
+export function selected(): void {
+  const path = dialogPath()
+  if (path.length == 0) return
+  const text = readTextFile(path)
+  if (text == null) {
+    showMessageBox("Reader", "Could not read the file.", "Retry,Cancel", "retry")
+    return
+  }
+  if (text.length > 4096 || text.includes("\u0000")) {
+    showMessageBox("Reader", "Select a shorter text file.", "OK", "dismiss")
+    return
+  }
+  setValue("document", text)
+}
+
+export function dismiss(index: i32): void {}
+
+export function retry(index: i32): void {
+  if (index == 0) choose()
+}
+
+export function exitApp(): void { quit() }
+```
+
+This example uses the 4,096 UTF-16 code unit limit for a single `setValue` call.
+Give the window its own Open button so the same action is available on
+systems without an application menu.
+
+```html
+<button onclick={choose}>Open…</button>
+<textarea id="document"></textarea>
+```
+
+The file picker accepts one existing file. Omit the filter to show all
+files. Read `dialogPath()` in the callback. Cancellation returns an empty
+string. A selected file becomes accessible to the app through the
+[Spark storage API](/electrobun/guides/spark-storage/).
+
+Message boxes return a zero-based button index to the handler. Supply
+up to eight comma-separated labels. Handle a negative index as cancellation
+or failure. The host queues dialogs until the calling function returns.
+
+## Menus and shortcuts
+
+`setApplicationMenu(json)` replaces the application menu. The Linux
+wrapper currently omits the menu bar. Use `showContextMenu(json)` for a
+popup at the pointer. Both accept a JSON array of items. An item can
+contain a `label`, an `action` naming a zero-argument export, a `submenu`
+array, and boolean `enabled` and `checked` flags. Use
+`{"type":"separator"}` for a divider.
+
+```ts
+import { showContextMenu, shortcut, unregisterShortcut } from "electrobun"
+
+export function showActions(): void {
+  showContextMenu('[{"label":"Open…","action":"choose"}]')
+}
+
+export function enableShortcut(): void {
+  shortcut("CommandOrControl+Shift+O", "choose")
+}
+
+export function disableShortcut(): void {
+  unregisterShortcut("CommandOrControl+Shift+O")
+}
+```
+
+The native host accepts up to 32 shortcuts. Other applications or the
+operating system may already own an accelerator. Check
+`isShortcutRegistered(keys)` and use `unregisterAllShortcuts()` to
+release the app's registrations. In Spark OS the desktop must have focus.
+
+## Window and application events
+
+Read `isVisible()`, `isMinimized()`, `isMaximized()`, `isFullscreen()`
+and `isAlwaysOnTop()` after the window opens. These report a snapshot.
+Window commands run on the event loop, so a query immediately after
+`maximize()` can still report the previous state.
+
+On macOS, `onReopen("reopen")` receives application reopen requests and
+`onOpenURL("receive")` handles URLs delivered to the app. Read
+`openedURL()` in that handler. Register the URL scheme in the app bundle
+and validate incoming URLs before using them. Windows and Linux do not
+currently deliver these events through the native wrapper.
+
+`clipboardFormats()` returns an array of available formats. Check for
+`"text"` before calling `clipboardReadText()`. Spark OS has a separate,
+text-only clipboard scoped to the desktop tab.

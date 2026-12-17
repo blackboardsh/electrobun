@@ -8,6 +8,7 @@ cd package/src/browser/hop
 npm ci
 node test.mjs
 node test-compiler.mjs
+node test-bindings.mjs
 node build.mjs
 ```
 
@@ -17,7 +18,7 @@ The build stages a browser-only kit at package/dist/api/hop. Point the local Das
 
 ## Current boundary
 
-The compiler Worker uses the stock AssemblyScript frontend with a virtual resolver for project .ts files and the Spark SDK. The guest Worker receives a compiled module. The host supplies window and tray actions, reactive text and numbers, field values, browser navigation, input and Thunder rendering. Desktop-only APIs require a native host. The guest has a 16 MiB memory maximum and a two-second response deadline. Each launch owns a disposable guest and a separate UI engine instance. This is for trusted local edits. The shell still processes templates and CSS on its own thread.
+The compiler Worker uses the stock AssemblyScript frontend with a virtual resolver for project .ts files and the Spark SDK. The guest Worker receives a compiled module. The host supplies window and tray actions, reactive text and numbers, field values, browser navigation, input and Thunder rendering. The optional `runtime.desktop(files)` adapter supplies virtual desktop services. Its snapshot carries bundled assets, and its event state contains text clipboard contents and application names. The worker sends commands back to the shell. Without this adapter, desktop imports such as `openWindow` are rejected. The guest has a 16 MiB memory maximum and a two-second response deadline. Each launch owns a disposable guest and a separate UI engine instance. This is for trusted local edits. The shell still processes templates and CSS on its own thread.
 
 The host mounts view.html and style.css. Use onclick={bump} with a named zero-argument export. The SDK uses AssemblyScript's UTF-16 strings. The guest writes numeric state through signal(name, value). A headless module can omit the Spark SDK entirely. There is no npm resolution, general-purpose filesystem or async task scheduler.
 

@@ -115,6 +115,11 @@ var dawn_ctx: ?wgpu.Context = null;
 /// A native presenter owns its device and consumes the same UI display list.
 /// Input, animation, accessibility and view lifetime stay with this host.
 pub const Presenter = struct {
+    // Optional input for a scene underneath transparent UI. Called under
+    // the UI lock, before the normal document event dispatch.
+    scene_frame: ?*const fn (f64, f64, f64, f64) bool = null,
+    scene_pointer: ?*const fn (*ui_mod.Ui, u32, f32, f32, f64, f64) void = null,
+    scene_key: ?*const fn (*ui_mod.Ui, u32, u32, u32, [*:0]const u8) bool = null,
     draw: *const fn (*ui_mod.Ui, u32, u32, f32) anyerror!void,
     release: *const fn () void,
 };
@@ -478,6 +483,7 @@ fn onPointer(ctx: ?*anyopaque, kind: u32, x: f64, y: f64, a: f64, b: f64, mods_r
     const m = mods(mods_raw);
     const fx: f32 = @floatCast(x);
     const fy: f32 = @floatCast(y);
+    if (hv.presenter) |p| if (p.scene_pointer) |send| send(ui, kind, fx, fy, a, b);
     switch (kind) {
         0 => ui.ix.pointerMove(fx, fy, m),
         1 => ui.ix.pointerDown(fx, fy, @intFromFloat(a), m),
@@ -541,6 +547,9 @@ fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, cha
     const ui = uiOf(hv) orelse return 0;
     const m = mods(mods_raw);
     defer if (native) |n| n.requestFrame(hv.view);
+    if (hv.presenter) |p| if (p.scene_key) |send| {
+        if (send(ui, code, mods_raw, down, raw)) return 1;
+    };
     if (namedKey(code, std.mem.span(raw))) |k| {
         if (down != 0) ui.ix.keyDown(k, m) else ui.ix.keyUp(k, m);
         return 1;
@@ -622,7 +631,11 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
         }
     }
     if (hv.a11y_active and ui.doc.version != hv.a11y_version and now() - hv.a11y_time > 0.1) pushA11y(hv, ui);
-    if (ui.wantsFrames()) n.requestFrame(hv.view);
+    var animate = false;
+    if (hv.presenter) |p| if (p.scene_frame) |frame| {
+        animate = frame(now(), w, h, scale);
+    };
+    if (animate or ui.wantsFrames()) n.requestFrame(hv.view);
 }
 
 fn pushA11y(hv: *View, ui: *ui_mod.Ui) void {

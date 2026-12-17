@@ -40,4 +40,4 @@ When distributing Electrobun applications that use system tray:
 The standard file, edit, etc. menus are super jank and would complicated the complex OOPIF compositing we do on gtk windows and x11 so on linux they're not wired up. You can get the same functionality by just using html in your webview to make a menu like interface and rpc to bun.
 
 ### Context menus
-Likewise the showContextMenu functionality that works on mac to show an arbitrary context menu wherever the mouse is (regardless of what it's over or what app is focused) is just not a ux linux supports well so that's also a noop on linux
+GTK displays context menus at the pointer. Use explicit action handlers for menu items.

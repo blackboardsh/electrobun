@@ -8,6 +8,37 @@ import tempfile
 import unittest
 
 
+class WindowsPickerTests(unittest.TestCase):
+    def test_grouped_spark_conpty(self):
+        # Reproduce the split ConPTY prompt from Windows beta.26. The
+        # Spark group comes first even if its first catalog entry doesn't.
+        from unittest.mock import Mock, patch
+        import picker
+
+        terminal = Mock(exitstatus=0)
+        terminal.isalive.return_value = False
+        terminal.read.side_effect = [
+            '\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[HChoose a main pro',
+            'cess (beta)\x1b[7m\x1b[4;1H> Spark  AssemblyScript\x1b[27m\r\r\n',
+            'Selected Spark\r\nChoose a Spark template (Esc to go back)',
+            'Selected Clouds\r\nProject name [spark-clouds]: ',
+            'Downloading spark-clouds from Electrobun 2.0.9-beta.26 (beta)...\r\n',
+            'Created Electrobun project at C:\\smoke-clouds\r\n',
+            '',
+        ]
+        winpty = Mock()
+        winpty.PtyProcess.spawn.return_value = terminal
+        with tempfile.TemporaryDirectory() as work:
+            plan = dict(hutch='hutch.exe', channel='beta', cwd=work, index=3,
+                        processes=['bun', 'spark', 'zig', 'spark'], id='spark-clouds',
+                        label='Clouds · Spark', projectName='smoke-clouds',
+                        version='2.0.9-beta.26', log=str(Path(work) / 'picker.log'))
+            with patch.dict(sys.modules, winpty=winpty), patch.object(sys, 'platform', 'win32'):
+                picker.initialize(plan)
+        self.assertEqual([args[0] for args, _ in terminal.write.call_args_list],
+                         ['\r', '\x1b[B', '\r', 'smoke-clouds\r\n'])
+
+
 @unittest.skipIf(sys.platform == 'win32', 'POSIX fake executable; real ConPTY is exercised in CI')
 class PickerTests(unittest.TestCase):
     def run_picker(self, fail=False, channel="beta", grouped=False):

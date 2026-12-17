@@ -412,11 +412,35 @@ jobs:
         run: node scripts/package-release.js
         working-directory: package
 
+      - name: Test Spark Kitchen with the release devkit
+        if: runner.os != 'Linux'
+        shell: node scripts/ci-desktop-shell.mjs {0} 360
+        timeout-minutes: 7
+        run: node scripts/test-spark-kitchen.mjs
+
+      - name: Test Spark Kitchen with the Linux release devkit
+        if: runner.os == 'Linux'
+        timeout-minutes: 7
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
+            openbox > "$RUNNER_TEMP/spark-openbox.log" 2>&1 &
+            trap "kill $! 2>/dev/null || true" EXIT
+            node scripts/test-spark-kitchen.mjs
+          '
+
       - name: Build portable Spark browser kit
         if: matrix.platform == 'linux' && matrix.arch == 'x64'
         run: |
           package/src/ui-core/build-browser.sh
           node package/src/browser/hop/test-compiler.mjs
+          node package/src/browser/hop/test-bindings.mjs
+          node package/src/browser/hop/test-network.mjs
+          node package/src/browser/hop/test-insights.mjs
+          node package/src/browser/hop/test-updates.mjs
+          node package/src/browser/hop/test-indexed.mjs
+          node package/src/browser/hop/test-thumper.mjs
+          node package/src/browser/hop/test.mjs
+          node templates/test-hop.mjs
           SPARK_BROWSER_OUT="$RUNNER_TEMP/spark-browser/api/hop" node package/src/browser/hop/build.mjs
           tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 -czf electrobun-spark-browser.tar.gz -C "$RUNNER_TEMP/spark-browser" api
 
@@ -1346,6 +1370,12 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: node scripts/publish-templates.mjs
+
+  spark-cross-bundle:
+    needs: [release]
+    uses: ./.github/workflows/spark-cross-bundle.yml
+    with:
+      tag: ${{ github.event.inputs.tag || github.ref_name }}
 
   desktop-smoke:
     # Use the public install path only after both npm and the template catalog

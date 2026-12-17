@@ -14,7 +14,7 @@ const files = (prefix, names) =>
     names.map((n) => [n, readFileSync(resolve(import.meta.dirname, prefix, n), 'utf8')]),
   )
 const sdk = files('../package/src/sdks/hop', ['index.ts', 'thunder.ts'])
-const code = files('spark-clouds', ['main.ts', 'artwork.ts'])
+const code = files('spark-clouds', ['main.ts', 'artwork.ts', 'shaders.ts'])
 const invoke = launch(new WebAssembly.Module(await compile(code, sdk)))
 invoke('start')
 const browser = await chromium.launch({ headless: !process.env.HEADED })

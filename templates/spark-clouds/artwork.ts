@@ -1031,3 +1031,53 @@ export const pointFragment = `
     vec2 d=gl_PointCoord-.5;
     color=vec4(ink.rgb,ink.a*exp(-16.*dot(d,d)));
   }`
+
+// GPU equivalent of the scalar noise functions in main.ts.
+export const noiseShader = `
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+uniform sampler3D randoms;
+uniform vec3 texel;
+uniform float slice;
+layout(location=0) out vec4 a;
+layout(location=1) out vec4 b;
+layout(location=2) out vec4 c;
+layout(location=3) out vec4 d;
+float readFloat(int i) {
+  uvec4 v=uvec4(round(texelFetch(randoms,ivec3(i%64,(i/64)%64,i/4096),0)*255.));
+  return uintBitsToFloat(v.x|(v.y<<8)|(v.z<<16)|(v.w<<24));
+}
+int indexOf(ivec3 p,int n) {
+  p=(p+ivec3(n))%n;
+  return (p.z*n+p.y)*n+p.x;
+}
+float fieldAt(vec3 pos,int n,int base) {
+  vec3 p=pos*float(n), t=smoothstep(vec3(0),vec3(1),fract(p));
+  ivec3 origin=ivec3(p);
+  float v=0.;
+  for(int k=0;k<8;k++) {
+    ivec3 off=ivec3(k&1,(k>>1)&1,k>>2);
+    vec3 f=mix(1.-t,t,vec3(off));
+    v+=f.x*f.y*f.z*readFloat(base+indexOf(origin+off,n));
+  }
+  return v;
+}
+float cellAt(vec3 pos,int n,int base) {
+  vec3 p=pos*float(n);
+  float r=1.;
+  for(int z=-1;z<=1;z++) for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+    ivec3 q=ivec3(p)+ivec3(x,y,z);
+    int i=base+3*indexOf(q,n);
+    vec3 delta=vec3(q)-p+vec3(readFloat(i),readFloat(i+1),readFloat(i+2));
+    r=min(r,dot(delta,delta));
+  }
+  return 1.-sqrt(r);
+}
+vec4 noiseAt(float z) {
+  vec3 pos=vec3(gl_FragCoord.xy,slice+z)*texel;
+  return vec4(.58*fieldAt(pos,4,0)+.25*fieldAt(pos,8,64)+.12*fieldAt(pos,16,576)+.05*fieldAt(pos,32,4672),
+              cellAt(pos,5,37440),cellAt(pos,11,37815),cellAt(pos,23,41808));
+}
+void main() {a=noiseAt(.5);b=noiseAt(1.5);c=noiseAt(2.5);d=noiseAt(3.5);}
+`

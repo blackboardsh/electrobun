@@ -1,5 +1,10 @@
 # Kitchen Matrix
 
+[**Spark Kitchen**](src/spark/) uses its own GPU UI and Thunder fixture.
+Run `node scripts/test-spark-kitchen.mjs package/dist` from the repository
+root with a freshly staged native devkit. The webview matrix below covers
+the other main processes.
+
 From `package/`, prepare the local JSC -> Cottontail -> Hutch -> Electrobun
 stack, build the reduced interactive matrix in parallel, and launch every app:
 

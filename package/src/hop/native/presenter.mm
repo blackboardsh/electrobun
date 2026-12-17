@@ -67,6 +67,7 @@ extern "C" bool thunderUIInit(void *view) {
     auto handle = (void *(*)(void *))dlsym(RTLD_DEFAULT, "wgpuViewGetNativeHandle");
     if (!handle) return false;
     uiLayer = (__bridge CAMetalLayer *)handle(view);
+    rootUI = [(__bridge id<SparkHostView>)view nsView];
     if (!uiLayer) return false;
     if (forceSoftware() || !uiLayer.device || !initMetalUI())
         uiBitmap = bitmapLayer(uiLayer);
