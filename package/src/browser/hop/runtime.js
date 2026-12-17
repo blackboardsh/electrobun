@@ -280,6 +280,7 @@ export function prepare(runtime, compiled, files, onFault) {
 export function createSurface(runtime, root, dispatch = () => {}) {
   const hardware = document.createElement('canvas')
   const software = document.createElement('canvas')
+  hardware.hidden = software.hidden = true
   root.append(hardware, software)
 
   let gpu
