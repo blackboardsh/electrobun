@@ -928,6 +928,7 @@ void releaseObjCObject(id objcObject) {
 @property(nonatomic, assign)
     BOOL isSandboxed; // When true, only eventBridge is active (no RPC)
 @property(nonatomic, assign) BOOL pendingStartTransparent;
+@property(nonatomic, assign) BOOL pendingHidden;
 @property(nonatomic, assign) BOOL pendingStartPassthrough;
 @property(nonatomic, assign) BOOL pendingSpellCheckConfigured;
 @property(nonatomic, assign) BOOL pendingSpellCheckEnabled;
@@ -1258,6 +1259,7 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
 // then create isInteractive that returns !isOffscreen && isPassthrough
 
 - (void)setHidden:(BOOL)hidden {
+  self.pendingHidden = hidden;
   [self.nsView setHidden:hidden];
 }
 
@@ -1504,7 +1506,7 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
 - (void)applyPendingResizeIfNeeded {
   // Removal and draining both run on the main thread. Retaining the queue's
   // batch keeps the wrapper alive, but must not resize its retired resources.
-  if (self.isRemoved) return;
+  if (self.isRemoved || !self.nsView) return;
   NSRect frame = NSZeroRect;
   NSArray *masks = nil;
   uint64_t gen = 0;
@@ -2988,7 +2990,7 @@ static void schedulePendingResizeDrain() {
 
       // Ensure the webview is properly layer-backed and visible
       self.webView.wantsLayer = YES;
-      self.webView.hidden = NO;
+      self.webView.hidden = self.pendingHidden;
 
       // For child webviews (non-autoResize), ensure they appear on top
       if (!autoResize) {
@@ -3006,6 +3008,8 @@ static void schedulePendingResizeDrain() {
 
       // Note: in WkWebkit the webview is an NSView
       self.nsView = self.webView;
+      // The resize drain can run before asynchronous WebKit creation.
+      [self applyPendingResizeIfNeeded];
 
       // Apply deferred initial transparent/passthrough state now that nsView is
       // set
