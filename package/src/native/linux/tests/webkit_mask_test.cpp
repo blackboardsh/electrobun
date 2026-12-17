@@ -21,11 +21,9 @@ static void check(GtkWidget* popup, GtkWidget* layer, int x, int y, bool visible
     assert(bool(cairo_region_contains_point(region, x, y)) == visible);
     cairo_region_destroy(region);
 
-    // Query the X server directly. On X11 GTK's device-position API can
-    // return null over a native child. Both potential targets here are
-    // native siblings so we can identify exactly which received the hit.
-    auto* overlay = gtk_widget_get_parent(layer);
-    auto* base = gtk_widget_get_window(gtk_bin_get_child(GTK_BIN(overlay)));
+    // Query the server directly. An X11 child of None means the pointer
+    // reaches the popup itself (the host), including through a visible but
+    // passthrough layer. GTK's child lookup can return null in either case.
     auto* display = gdk_window_get_display(top);
     auto* xdisplay = GDK_DISPLAY_XDISPLAY(display);
     const int scale = gdk_window_get_scale_factor(top);
@@ -37,10 +35,10 @@ static void check(GtkWidget* popup, GtkWidget* layer, int x, int y, bool visible
     assert(XQueryPointer(xdisplay, GDK_WINDOW_XID(top), &root, &child,
                          &rx, &ry, &wx, &wy, &modifiers));
     assert(wx == x * scale && wy == y * scale);
-    const Window expected = GDK_WINDOW_XID(input ? window : base);
+    const Window expected = input ? GDK_WINDOW_XID(window) : None;
     if (child != expected)
-        std::fprintf(stderr, "Pointer (%d,%d) hit %lu, expected %lu (base %lu, overlay %lu)\n",
-                     wx, wy, child, expected, GDK_WINDOW_XID(base), GDK_WINDOW_XID(window));
+        std::fprintf(stderr, "Pointer (%d,%d) hit %lu, expected %lu (overlay %lu)\n",
+                     wx, wy, child, expected, GDK_WINDOW_XID(window));
     assert(child == expected);
 }
 
@@ -49,10 +47,7 @@ static void exercise(bool positioned) {
     gtk_window_set_default_size(GTK_WINDOW(popup), 220, 140);
     auto* overlay = gtk_overlay_new();
     gtk_container_add(GTK_CONTAINER(popup), overlay);
-    gtk_container_add(GTK_CONTAINER(overlay), gtk_event_box_new());
-    auto* base = gtk_bin_get_child(GTK_BIN(overlay));
-    gtk_widget_realize(base);
-    assert(gdk_window_ensure_native(gtk_widget_get_window(base)));
+    gtk_container_add(GTK_CONTAINER(overlay), gtk_label_new("Host"));
     auto* webview = webkit_web_view_new();
     auto* layer = webview;
     if (positioned) {
