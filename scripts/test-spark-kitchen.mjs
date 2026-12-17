@@ -1,7 +1,7 @@
 // Smoke-test the compiler, Wasm runner, native wrapper and core about to ship.
 // Run in a graphical desktop (Linux CI supplies Xvfb).
 import { execFile, execFileSync } from 'node:child_process'
-import { copyFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { copyFileSync, writeFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { tmpdir } from 'node:os'
@@ -55,7 +55,7 @@ try {
     assert.equal(hits, 2, 'Kitchen must exercise the HTTP client')
     if (cpu) assert.match(stderr + stdout, /Thunder CPU UI/)
   }
-  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'rpc-check', 'tray-check', 'web-chrome-check']) {
+  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'rpc-check', 'tray-check', 'tabs-check', 'web-chrome-check']) {
     if (!process.argv.includes('--' + fixture)) continue
     if (fixture === 'tray-check') {
       const ext = process.platform === 'win32' ? 'ico' : 'png'
@@ -73,15 +73,26 @@ try {
       for (const tab of ['a', 'b']) writeFileSync(join(resources, 'app/views/mainview/tab-' + tab + '.html'),
         '<!doctype html><body style="background:' + (tab === 'a' ? 'orange' : 'cyan') + '">Tab ' + tab)
     }
-    const source = fileURLToPath(new URL('../kitchen/src/spark/' + fixture + '.ts', import.meta.url))
-    execFileSync(process.execPath, [join(kit, 'hop-compiler.mjs'), source,
-      join(resources, 'main.wasm')], { stdio: 'inherit', timeout: 120000 })
-    if (webOnly) {
+    let source = fileURLToPath(new URL('../kitchen/src/spark/' + fixture + '.ts', import.meta.url))
+    if (fixture === 'tabs-check') {
+      const template = new URL('../templates/spark-multitab-browser/', import.meta.url)
+      const app = readFileSync(new URL('main.ts', template), 'utf8')
+      const checks = readFileSync(source, 'utf8')
+      source = join(temp, 'tabs.ts')
+      writeFileSync(source, app.replace('export function start()', 'function interactiveStart()') + '\n' + checks)
+      for (const file of ['view.html', 'style.css']) copyFileSync(new URL(file, template), join(resources, file))
+      for (const page of ['left', 'right', 'detail']) writeFileSync(
+        join(resources, 'app/views/mainview', page + '.html'),
+        '<!doctype html><title>' + page + '</title><h1>' + page + '</h1><input>',
+      )
+    } else if (webOnly) {
       for (const file of ['view.html', 'style.css']) rmSync(join(resources, file), { force: true })
     } else {
       writeFileSync(join(resources, 'view.html'), '<main>Testing Spark</main>')
       writeFileSync(join(resources, 'style.css'), '')
     }
+    execFileSync(process.execPath, [join(kit, 'hop-compiler.mjs'), source,
+      join(resources, 'main.wasm')], { stdio: 'inherit', timeout: 120000 })
     const env = { ...process.env, GDK_BACKEND: 'x11', LD_LIBRARY_PATH:
       [bin, process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') }
     const testHit = webOnly && process.platform === 'darwin'

@@ -66,9 +66,25 @@ templates. It checks separate reactive range values, Unicode edits, close
 notifications and stale handles. A replacement window must start with fresh
 state while the surviving window keeps its edits.
 
+<<<<<<< HEAD
 ## Check independent trays
 
 Run `node scripts/test-spark-kitchen.mjs package/dist --tray-check` on a
 desktop with tray support. The fixture starts a tray-only app, sets menus
 on two independent trays alongside the original tray, changes a bundled
 image, hides and restores a tray, and checks stale handles after removal.
+=======
+## Tab Browser
+
+Run `node scripts/test-spark-kitchen.mjs package/dist --tabs-check` from
+the repository root. Kitchen compiles the Spark Tab Browser template with
+three local pages and a test entry point. It checks independent navigation
+histories and addresses, pinning a page, keeping a draft across a tab
+switch, and releasing a closed view. It needs no external site.
+
+For a manual check, run `hutch run dev` in `templates/spark-multitab-browser`.
+Follow a link, switch tabs and go back. Only the active tab should navigate.
+Open **Menu** and resize the window. The page should meet the bottom of the
+toolbar, and the menu should still accept clicks. Choose **Pin this page**,
+select another tab, then choose **Open** followed by the pinned host name.
+>>>>>>> d6ab2dd4 (Give Spark Tab Browser independent live pages, a masked page menu and an offline acceptance test)

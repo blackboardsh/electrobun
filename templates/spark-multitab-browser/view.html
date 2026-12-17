@@ -1,21 +1,29 @@
 <main>
-  <div class="bar">
-    <button class:active={active0} class:hidden={hidden0} onclick={first}>{tab0}</button>
-    <button class:active={active1} class:hidden={hidden1} onclick={second}>{tab1}</button>
-    <button class:active={active2} class:hidden={hidden2} onclick={third}>{tab2}</button>
-    <button onclick={add}>+</button>
-    <button onclick={closeTab}>Close</button>
-    <div class="label">{counter}</div>
-    <button onclick={bookmark}>Pin</button>
-    <button onclick={restore}>Open pin</button>
+  <div class="strip">
+    <button class="tab" class:active={active0} class:hidden={hidden0} onclick={first}>{tab0}</button>
+    <button class="tab" class:active={active1} class:hidden={hidden1} onclick={second}>{tab1}</button>
+    <button class="tab" class:active={active2} class:hidden={hidden2} onclick={third}>{tab2}</button>
+    <button class="add" onclick={add}>+ New tab</button>
+    <div class="spacer"></div>
+    <div class="count">{counter}</div>
+    <button onclick={closeTab}>Close tab</button>
   </div>
-  <div class="bar">
-    <button onclick={home}>Home</button>
-    <button onclick={prev}>Back</button>
-    <button onclick={next}>Forward</button>
+  <div class="toolbar">
+    <button class="menu-toggle" onclick={toggleMenu}>{menuLabel}</button>
+    <button class:muted={noBack} onclick={prev}>Back</button>
+    <button class:muted={noForward} onclick={next}>Forward</button>
     <button onclick={refresh}>Reload</button>
-    <input id="address" value="https://example.com/" placeholder="HTTPS address">
-    <button class="primary" onclick={go}>Go</button>
+    <form onsubmit={go}>
+      <input id="address" class:invalid={invalid} placeholder="Enter an HTTPS address">
+      <span class="notice">{notice}</span>
+      <button type="submit" class="go">{goLabel}</button>
+    </form>
   </div>
-  <webview src="https://example.com/"></webview>
+  <div class="menu" class:hidden={menuClosed}>
+    <button onclick={home}>Home</button>
+    <button onclick={bookmark}>Pin this page</button>
+    <button onclick={restore}>{pinLabel}</button>
+    <button onclick={copyLink}>Copy link</button>
+    <button onclick={add}>New tab</button>
+  </div>
 </main>
