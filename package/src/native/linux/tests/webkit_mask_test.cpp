@@ -1,6 +1,7 @@
 #include <webkit2/webkit2.h>
 #include "../webkit_mask.h"
 #include <cassert>
+#include <cstdio>
 
 using electrobun::WebKitMask;
 
@@ -20,17 +21,25 @@ static void check(GtkWidget* popup, GtkWidget* layer, int x, int y, bool visible
     assert(bool(cairo_region_contains_point(region, x, y)) == visible);
     cairo_region_destroy(region);
 
-    // Query GTK's real hit test on this Xvfb display, including the private
-    // window GtkOverlay creates between WebKit and its parent's content.
+    // Query the server directly. An X11 child of None means the pointer
+    // reaches the popup itself (the host), including through a visible but
+    // passthrough layer. GTK's child lookup can return null in either case.
     auto* display = gdk_window_get_display(top);
-    auto* pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(display));
+    auto* xdisplay = GDK_DISPLAY_XDISPLAY(display);
     const int scale = gdk_window_get_scale_factor(top);
-    XWarpPointer(GDK_DISPLAY_XDISPLAY(display), None, GDK_WINDOW_XID(top), 0, 0, 0, 0,
+    XWarpPointer(xdisplay, None, GDK_WINDOW_XID(top), 0, 0, 0, 0,
                  x * scale, y * scale);
-    gdk_display_sync(display);
-    auto* child = gdk_window_get_device_position(top, pointer, nullptr, nullptr, nullptr);
-    assert(child != nullptr);
-    assert((child == window) == input);
+    Window root, child;
+    int rx, ry, wx, wy;
+    unsigned int modifiers;
+    assert(XQueryPointer(xdisplay, GDK_WINDOW_XID(top), &root, &child,
+                         &rx, &ry, &wx, &wy, &modifiers));
+    assert(wx == x * scale && wy == y * scale);
+    const Window expected = input ? GDK_WINDOW_XID(window) : None;
+    if (child != expected)
+        std::fprintf(stderr, "Pointer (%d,%d) hit %lu, expected %lu (overlay %lu)\n",
+                     wx, wy, child, expected, GDK_WINDOW_XID(window));
+    assert(child == expected);
 }
 
 static void exercise(bool positioned) {
@@ -38,7 +47,7 @@ static void exercise(bool positioned) {
     gtk_window_set_default_size(GTK_WINDOW(popup), 220, 140);
     auto* overlay = gtk_overlay_new();
     gtk_container_add(GTK_CONTAINER(popup), overlay);
-    gtk_container_add(GTK_CONTAINER(overlay), gtk_event_box_new());
+    gtk_container_add(GTK_CONTAINER(overlay), gtk_label_new("Host"));
     auto* webview = webkit_web_view_new();
     auto* layer = webview;
     if (positioned) {
@@ -65,6 +74,8 @@ static void exercise(bool positioned) {
     check(popup, layer, hole, 20, false, false);
     check(popup, layer, positioned ? 195 : 270, 20, true, true);
     WebKitMask::update(webview, {}, false);
+    // GTK commits the new native bounding shape with the next frame.
+    settle();
     check(popup, layer, hole, 20, true, true);
     gtk_widget_destroy(popup);
 }
