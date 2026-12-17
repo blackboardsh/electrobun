@@ -25,8 +25,10 @@ Hutch is the only build orchestrator. When you run a build, it:
    generated project `.hutch/devkit` SDK projection.
 4. Bundles TypeScript views using dependencies already installed by Hutch's
    built-in resolver or the project's explicitly selected external manager.
-5. Bundles a Cottontail or Bun main process, or compiles a Zig, Rust, Go, or
-   Odin main process.
+5. For [Spark](/electrobun/guides/hello-world-spark/), compiles AssemblyScript
+   to WebAssembly or reads a precompiled module, then pairs the module with a
+   native runner for the target. Other choices bundle Cottontail or Bun code
+   or compile a Zig, Rust, Go, or Odin executable.
 6. Assembles the platform application bundle. For Cottontail, scans the bundled
    main process, merges explicit capability includes, and packages the core
    runtime plus selected standard-library modules and their dependencies.
@@ -84,6 +86,7 @@ The exact platform layout differs, but the resource model is consistent:
 
 ```text
 Resources/
+|-- main.wasm            # Compiled Spark main process, when selected
 |-- app/
 |   |-- bun/             # Bundled JavaScript main process, when selected
 |   `-- views/           # Bundled and copied webview assets

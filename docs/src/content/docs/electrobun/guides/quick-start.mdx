@@ -3,9 +3,8 @@ title: "Quick Start"
 description: "Create and run an Electrobun 2.x app with Hutch."
 ---
 
-This page takes you from nothing to a running desktop app. You'll install
-Hutch — Electrobun's build and workspace CLI — scaffold a project from a
-template, and run it. A couple of minutes, start to finish.
+To build online, [try Hello Spark in Dash Web](/electrobun/guides/hello-world-spark/#build-online).
+To build locally, use Hutch to create a project and run it on your desktop.
 
 ## Install Hutch
 
@@ -40,14 +39,13 @@ fetches its exact configured version.
 hutch electrobun init
 ```
 
-This opens an interactive picker: arrow keys to browse templates, Enter to
-choose. Hutch downloads the current stable template catalog and creates
-the project. Templates range from a minimal hello-world to full app skeletons
-with React, Solid, Vue, Svelte, or GPU-rendered UI — the picker is a nice way
-to browse what exists.
+Choose a **main process** first. The next screen shows just the templates
+for that process. Use the arrow keys and Enter to select, Esc to go back,
+or Ctrl+C to cancel. Accept the suggested project name or enter your own.
 
-In the Spark preview catalog, the first option is [Hello Spark](/electrobun/guides/hello-world-spark/).
-To select it directly, use `hutch electrobun init my-app --template=spark-hello-world`.
+For [Hello Spark](/electrobun/guides/hello-world-spark/), choose **Spark**
+and then **Hello Spark** in a Spark-enabled catalog. To skip both menus,
+run `hutch electrobun init my-app --template=spark-hello-world`.
 
 For the original Hello World template, run
 

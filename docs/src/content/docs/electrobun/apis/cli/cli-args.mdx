@@ -37,8 +37,13 @@ hutch electrobun init [project-name] [--template=name]
   [--channel=stable|beta] [--beta] [--skip-install]
 ```
 
-Without `--template`, Hutch displays an interactive arrow-key selector. The
-stable and beta catalogs are published independently. Direct Hutch invocation
+In a terminal, choose a main process, then a template. Press Esc on the
+template screen to change the main process. For scripts, pass a project
+name and the exact template ID. For example, `spark-hello-world` and
+`hello-world` select different starters. With no selection and no interactive
+terminal, Hutch prints the catalog IDs and usage.
+
+The stable and beta catalogs are published independently. Direct Hutch invocation
 chooses the catalog associated with the invoking launcher unless `--channel` or
 the `--beta` shorthand selects one explicitly. The thin npm bootstrap adds
 `--channel=stable` when no template channel was requested. `production` and
