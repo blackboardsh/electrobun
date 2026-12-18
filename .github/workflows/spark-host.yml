@@ -28,5 +28,4 @@ jobs:
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth dbus weston xwayland xcompmgr libxtst-dev
           dbus-run-session -- xvfb-run -a node package/scripts/test-linux-webkit-partitions.mjs
           cd package/src/native/linux
-          c++ -std=c++17 -Wall -Werror -Wextra tests/webkit_overlay_test.cpp -o /tmp/overlay $(pkg-config --cflags --libs webkit2gtk-4.1 xtst x11)
           dbus-run-session -- xvfb-run -a -s '-screen 0 800x600x24' bash tests/run_webkit_overlay.sh
