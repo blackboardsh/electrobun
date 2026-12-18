@@ -345,7 +345,7 @@ jobs:
             build-essential \
             cmake \
             pkg-config \
-            xvfb xauth dbus-x11 openbox zenity x11-utils desktop-file-utils \
+            xvfb xauth libxtst6 dbus-x11 openbox zenity x11-utils desktop-file-utils \
             mesa-utils mesa-vulkan-drivers vulkan-tools
 
       - name: Configure Namespace compiler and dependency cache

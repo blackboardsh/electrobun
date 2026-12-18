@@ -259,7 +259,7 @@ jobs:
             build-essential \
             cmake \
             pkg-config \
-            xvfb xauth openbox dbus-x11 mesa-utils mesa-vulkan-drivers vulkan-tools
+            xvfb xauth libxtst6 openbox dbus-x11 mesa-utils mesa-vulkan-drivers vulkan-tools
 
       - name: Configure Namespace compiler and dependency cache
         if: runner.os == 'Linux' || (runner.environment == 'self-hosted' && (matrix.runner == 'macos-26' || matrix.runner == 'windows-2022'))
