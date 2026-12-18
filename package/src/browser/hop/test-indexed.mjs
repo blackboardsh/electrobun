@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { launch } from './guest.js'
 import { compile } from './compiler.js'
-import { retained, transfers } from './indexed.js'
+import { retained, transfers, sceneResources } from './indexed.js'
 import { indexedCPU } from './indexed-renderer.js'
 
 const read = path => readFileSync(new URL('../../sdks/hop/' + path, import.meta.url), 'utf8')
@@ -122,23 +122,28 @@ assert.throws(() => host.indexed(0, 1, 0))
 assert.throws(() => host.indexed(0, 1025, 0))
 console.log('Thunder indexed uploads, transforms, texture sampling, lighting, disposal and validation passed')
 
-// Each scene starts with an independent handle table, even in one Wasm guest.
-const multi = launch(await WebAssembly.compile(await compile({
-  'one.ts': demo, 'two.ts': demo,
-  'main.ts': `
-    import * as a from './one'
-    import * as b from './two'
-    import { currentUIWindowId } from 'electrobun'
-    export function start(): void { a.setup(); b.setup() }
-    export function frame(dt:f32, aspect:f32, dx:f32, dy:f32, pressed:i32):void {
-      if (currentUIWindowId() == 1) a.frame(dt,aspect,dx,dy,pressed)
-      else b.frame(dt,aspect,dx,dy,pressed)
-    }`,
-}, sdk)), {})
+// The same app geometry can appear in multiple windows with distinct caches.
+const multi = launch(await WebAssembly.compile(wasm))
 multi('start')
-const sceneFrame = (id, pressed = 0) => multi('frame', [.016,1,0,0,pressed], undefined,
-  {handles:{windows:new Map(), currentUI:id, latest:0}}, id)
-for (const id of [1,2]) assert.deepEqual(sceneFrame(id)[0].value.updates.map(u => u.id), [1,2])
-assert.deepEqual(sceneFrame(1,1)[1].value.releases, [2,1])
+const assets = sceneResources()
+const a = [], b = []
+const left = {draw: frame => a.push(frame)}
+const right = {draw: frame => b.push(frame)}
+function paint(target, id, pressed = 0) {
+  const commands = multi('frame', [.016,1,0,0,pressed], undefined, undefined, id)
+  for (const c of structuredClone(commands,{transfer:transfers(commands)}))
+    assets.draw(target,c.value)
+}
+paint(left,1)
+paint(right,2)
+paint(right,2)
+assert.equal(a[0].updates.length, 2)
+assert.equal(b[0].updates[0], a[0].updates[0])
+assert.equal(b[1].updates.length, 0)
+paint(left,1,1)
+assert.deepEqual(a.at(-1).releases, [2,1])
+assert.deepEqual(b.at(-1).releases, [2,1])
+assets.forget(left)
 multi.releaseScene(1)
-assert.equal(sceneFrame(2)[0].value.updates.length, 0)
+paint(right,2)
+assert.equal(b.at(-1).updates.length, 2)

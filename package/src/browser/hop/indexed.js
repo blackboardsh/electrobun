@@ -95,3 +95,44 @@ export function transfers(commands) {
   }
   return list
 }
+
+// The worker transfers each immutable upload once. Keep one app copy here
+// and populate a window's GPU cache only when its draw references that ID.
+export function sceneResources() {
+  const assets = new Map()
+  const caches = new Map()
+  function release(ids) {
+    for (const id of ids) assets.delete(id)
+    for (const [target, cached] of caches) {
+      const releases = ids.filter(id => cached.delete(id))
+      if (releases.length) target.draw({ releases })
+    }
+  }
+  return {
+    forget(target) { caches.delete(target) },
+    draw(target, frame) {
+      if (frame.releases) return release(frame.releases)
+      if (!frame.draws) return target?.draw(frame)
+      for (const update of frame.updates) {
+        // A handle can be released and immediately reused in one guest turn.
+        if (assets.has(update.id)) release([update.id])
+        if (update.vertices || update.pixels) assets.set(update.id, update)
+      }
+      if (!target) return
+      const cache = caches.get(target) ?? new Set()
+      caches.set(target, cache)
+      const updates = []
+      for (let p = 0; p < frame.draws.length; p += 48) {
+        for (let i = p + 44; i <= p + 45; i++) {
+          const id = frame.draws[i]
+          if (!id || cache.has(id)) continue
+          const asset = assets.get(id)
+          if (!asset) throw Error('Missing Thunder upload')
+          cache.add(id)
+          updates.push(asset)
+        }
+      }
+      target.draw({ ...frame, updates })
+    },
+  }
+}

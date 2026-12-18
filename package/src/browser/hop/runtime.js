@@ -1,3 +1,4 @@
+import { sceneResources } from './indexed.js'
 import { mountViews } from './views.js'
 import { surface } from '../gpu-ui/surface.js'
 import { gpuCanvas, pipeline } from '../gpu-ui/webgpu.js'
@@ -72,6 +73,7 @@ export function prepare(runtime, compiled, files, onFault) {
   const readsMetrics = desktop && WebAssembly.Module.imports(compiled).some(
     i => i.module === 'hop' && ['displays', 'cursorPoint', 'trayBounds', 'trayFrame', 'windowFrame', 'windowState', 'windowCommand', 'browserView'].includes(i.name),
   )
+  const resources = sceneResources()
   const children = new Map()
   const frames = new Set()
   const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
@@ -89,6 +91,7 @@ export function prepare(runtime, compiled, files, onFault) {
     childUI: desktop && ((id, host, html, css) => {
       const child = childSurface(runtime, compiled, host, html, css,
         name => send(name, undefined, undefined, false, id), fail, ticker(id), passes, () => {
+          resources.forget(child)
           children.delete(id)
           if (!dead) worker.postMessage({ releaseScene: id })
         })
@@ -202,7 +205,7 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   function update(commands, child = 0) {
     for (const { kind, name, value } of commands) {
-      if (kind === 'frame') (child ? children.get(child) : layers)?.draw(value)
+      if (kind === 'frame') resources.draw(child ? children.get(child) : layers, value)
       if (kind === 'setValue') ui.setField(...copy(name), ...copy(value))
       if (['navigate', 'back', 'forward', 'reload'].includes(kind)) layers?.navigate(kind, name)
       if (kind === 'openExternal' && name.startsWith('https://')) runtime.openExternal?.(name)

@@ -26,13 +26,13 @@ export function launch(module, snapshot) {
   const pointer = new Float32Array(10)
   const pointerBits = new Int32Array(pointer.buffer)
   const scenes = new Map()
+  const gpu = retained(() => guest.memory.buffer, () => rendering)
   function createScene() {
-    const gpu = retained(() => guest.memory.buffer, () => rendering)
     const encode = encoder(() => guest.memory.buffer, value => {
       rendering = false
       enqueue({ kind: 'frame', value })
     })
-    return { gpu, encode }
+    return { encode }
   }
   const primary = createScene()
   let scene = primary
@@ -47,9 +47,9 @@ export function launch(module, snapshot) {
       scene.encode(...args)
     },
     input: channel => channel === 2 ? keys : pointerBits[channel] ?? 0,
-    resource: (...args) => scene.gpu.resource(...args),
+    resource: gpu.resource,
     indexed(...args) {
-      const value = scene.gpu.indexed(...args)
+      const value = gpu.indexed(...args)
       rendering = false
       enqueue({ kind: 'frame', value })
     },
@@ -138,7 +138,7 @@ export function launch(module, snapshot) {
     }
     guest[name](...(args || []))
     rendering = false
-    scene.gpu.flushReleases(commands)
+    gpu.flushReleases(commands)
     return commands
   }
   invoke.releaseScene = id => scenes.delete(id)
