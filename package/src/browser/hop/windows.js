@@ -101,7 +101,7 @@ export function windowImports(string, enqueue, record, readText, snapshot, memor
         return op === 0 ? id : 1
       },
       browserView(op, id, p, param) {
-        if (op < 0 || (op > 22 && op !== 25 && op !== 28) || [13, 14, 19, 20, 22].includes(op)) return 0
+        if (op < 0 || (op > 22 && op !== 25 && op !== 28 && op !== 30) || [13, 14, 19, 20, 22].includes(op)) return 0
         const text = [0, 1, 2, 11, 21, 25, 28].includes(op) ? string(p) : ''
         if ((op === 0 || op === 2) && !supported(text)) return 0
         if (op === 0) {

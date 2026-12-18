@@ -121,3 +121,24 @@ floats[0] = NaN
 assert.throws(() => host.indexed(0, 1, 0))
 assert.throws(() => host.indexed(0, 1025, 0))
 console.log('Thunder indexed uploads, transforms, texture sampling, lighting, disposal and validation passed')
+
+// Each scene starts with an independent handle table, even in one Wasm guest.
+const multi = launch(await WebAssembly.compile(await compile({
+  'one.ts': demo, 'two.ts': demo,
+  'main.ts': `
+    import * as a from './one'
+    import * as b from './two'
+    import { currentUIWindowId } from 'electrobun'
+    export function start(): void { a.setup(); b.setup() }
+    export function frame(dt:f32, aspect:f32, dx:f32, dy:f32, pressed:i32):void {
+      if (currentUIWindowId() == 1) a.frame(dt,aspect,dx,dy,pressed)
+      else b.frame(dt,aspect,dx,dy,pressed)
+    }`,
+}, sdk)), {})
+multi('start')
+const sceneFrame = (id, pressed = 0) => multi('frame', [.016,1,0,0,pressed], undefined,
+  {handles:{windows:new Map(), currentUI:id, latest:0}}, id)
+for (const id of [1,2]) assert.deepEqual(sceneFrame(id)[0].value.updates.map(u => u.id), [1,2])
+assert.deepEqual(sceneFrame(1,1)[1].value.releases, [2,1])
+multi.releaseScene(1)
+assert.equal(sceneFrame(2)[0].value.updates.length, 0)

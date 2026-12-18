@@ -72,11 +72,29 @@ export function prepare(runtime, compiled, files, onFault) {
   const readsMetrics = desktop && WebAssembly.Module.imports(compiled).some(
     i => i.module === 'hop' && ['displays', 'cursorPoint', 'trayBounds', 'trayFrame', 'windowFrame', 'windowState', 'windowCommand', 'browserView'].includes(i.name),
   )
+  const children = new Map()
+  const frames = new Set()
+  const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
+  function ticker(id) {
+    if (!animate) return null
+    return (...args) => {
+      if (dead || frames.has(id)) return false
+      frames.add(id)
+      send('frame', undefined, args, false, id)
+      return true
+    }
+  }
   const run = {
     desktop, webview: runtime.webview,
-    childUI: desktop && ((id, host, html, css) =>
-      childSurface(runtime, compiled, host, html, css,
-        name => send(name, undefined, undefined, false, id), fail)),
+    childUI: desktop && ((id, host, html, css) => {
+      const child = childSurface(runtime, compiled, host, html, css,
+        name => send(name, undefined, undefined, false, id), fail, ticker(id), passes, () => {
+          children.delete(id)
+          if (!dead) worker.postMessage({ releaseScene: id })
+        })
+      children.set(id, child)
+      return child
+    }),
     invoke(handler, ...args) {
       if (!WebAssembly.Module.exports(compiled).some(e => e.kind === 'function' && e.name === handler))
         throw Error('Missing desktop handler: ' + handler)
@@ -151,16 +169,17 @@ export function prepare(runtime, compiled, files, onFault) {
     }
     return fields
   }
+  function armWatchdog() {
+    timer = setTimeout(() => fail(Error('App stopped after 2 seconds without a response')), 2000)
+  }
   function send(event, module, args, completion = false, child = 0) {
-    if (dead || (!completion && pending >= 16)) return
-    if (!pending++)
-      timer = setTimeout(
-        () => fail(Error('App stopped after 2 seconds without a response')),
-        2000,
-      )
+    // Each mounted scene already has one outstanding frame at most. Keep
+    // the input budget independent so busy scenes cannot starve other windows.
+    if (dead || (!completion && event !== 'frame' && pending - frames.size >= 16)) return
+    if (!pending++) armWatchdog()
     const state = event === 'frame' && !readsMetrics ? undefined : desktop?.state(readsMetrics, event === 'frame')
     if (child && state?.handles) state.handles.currentUI = child
-    worker.postMessage({ event, module, args,
+    worker.postMessage({ event, module, args, child,
       snapshot: module ? desktop?.snapshot : undefined,
       state,
       fields: event === 'frame' ? undefined : snapshot() })
@@ -178,17 +197,12 @@ export function prepare(runtime, compiled, files, onFault) {
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
-    const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
-    layers = mountViews(root, view, runtime, animate && ((...args) => {
-      if (dead || pending) return false
-      send('frame', undefined, args)
-      return true
-    }), passes)
+    layers = mountViews(root, view, runtime, ticker(0), passes)
     paint(400, 270, 1)
   }
-  function update(commands) {
+  function update(commands, child = 0) {
     for (const { kind, name, value } of commands) {
-      if (kind === 'frame') layers.draw(value)
+      if (kind === 'frame') (child ? children.get(child) : layers)?.draw(value)
       if (kind === 'setValue') ui.setField(...copy(name), ...copy(value))
       if (['navigate', 'back', 'forward', 'reload'].includes(kind)) layers?.navigate(kind, name)
       if (kind === 'openExternal' && name.startsWith('https://')) runtime.openExternal?.(name)
@@ -256,7 +270,9 @@ export function prepare(runtime, compiled, files, onFault) {
       send(handler, undefined, [id], true)
       return
     }
-    if (!--pending) clearTimeout(timer)
+    if (data.frame) frames.delete(data.child)
+    clearTimeout(timer)
+    if (--pending) armWatchdog()
     try {
       if (data.error) throw Error(data.error)
       if (resolve) {
@@ -264,8 +280,8 @@ export function prepare(runtime, compiled, files, onFault) {
         resolve(run)
         resolve = null
       } else {
-        update(data.commands)
-        if (capture && data.commands.some(c => c.kind === 'frame')) flushCapture()
+        update(data.commands, data.child)
+        if (capture && !data.child && data.commands.some(c => c.kind === 'frame')) flushCapture()
         if (data.commands.some(c => c.kind !== 'frame')) repaint()
       }
     } catch (e) {
@@ -421,7 +437,7 @@ function attachInput(root, ui, copy, passes, repaint, fail) {
 
 // One GPU UI instance per child. Child documents share the app's worker
 // and graphics device, never the main document's UI memory or handler table.
-function childSurface(runtime, compiled, host, html, css, invoke, fail) {
+function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, passes, release) {
   const root = document.createElement('div')
   root.tabIndex = 0
   root.className = 'surface'
@@ -432,6 +448,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail) {
   const { ui, copy } = view
   const fields = Array.from(html.matchAll(/<(?:input|textarea|select)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   const decoder = new TextDecoder()
+  let layers
   let mounted = false, dead = false, raf = 0, buffer
   const observer = new ResizeObserver(repaint)
   function repaint() {
@@ -443,6 +460,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail) {
       const scale = Math.min(devicePixelRatio, 2, 2048 / Math.max(w, h))
       try {
         view.paint(Math.round(w * scale), Math.round(h * scale), scale)
+        layers.layout()
       } catch (error) { fail(error) }
     })
   }
@@ -451,15 +469,19 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail) {
     if (dead) return
     try {
       bindHandlers(compiled, html, ui, copy, handlers)
+      if (passes) ui.setTransparent(true)
       if (!ui.mount(...copy(html), ...copy(css))) throw Error('Check child window UI markup and styles')
       mounted = true
       host.prepend(root)
-      attachInput(root, ui, copy, false, repaint, fail)
+      layers = mountViews(root, view, runtime, tick, passes)
+      layers.attach()
+      attachInput(root, ui, copy, passes, repaint, fail)
       observer.observe(root)
       repaint()
     } catch (error) { fail(error) }
   })
   return {
+    draw(value) { layers?.draw(value) },
     get mounted() { return mounted },
     update(op, name, value) {
       if (op === 5) ui.setField(...copy(name), ...copy(value))
@@ -481,6 +503,8 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail) {
       dead = true
       cancelAnimationFrame(raf)
       observer.disconnect()
+      layers?.dispose()
+      release()
       view.dispose()
       root.remove()
     },

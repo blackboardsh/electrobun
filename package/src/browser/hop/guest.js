@@ -25,11 +25,17 @@ export function launch(module, snapshot) {
   let rendering = false, keys = 0
   const pointer = new Float32Array(10)
   const pointerBits = new Int32Array(pointer.buffer)
-  const gpu = retained(() => guest.memory.buffer, () => rendering)
-  const encode = encoder(() => guest.memory.buffer, value => {
-    rendering = false
-    enqueue({ kind: 'frame', value })
-  })
+  const scenes = new Map()
+  function createScene() {
+    const gpu = retained(() => guest.memory.buffer, () => rendering)
+    const encode = encoder(() => guest.memory.buffer, value => {
+      rendering = false
+      enqueue({ kind: 'frame', value })
+    })
+    return { gpu, encode }
+  }
+  const primary = createScene()
+  let scene = primary
   const desktop = snapshot && desktopImports(() => guest.memory.buffer, string, enqueue, snapshot)
   const hop = {
     ...desktop?.methods,
@@ -38,12 +44,12 @@ export function launch(module, snapshot) {
       (handler, id) => self.postMessage({ httpComplete: { handler, id } }))),
     pass(...args) {
       if (!rendering) throw Error('Thunder passes require a frame')
-      encode(...args)
+      scene.encode(...args)
     },
     input: channel => channel === 2 ? keys : pointerBits[channel] ?? 0,
-    resource: gpu.resource,
+    resource: (...args) => scene.gpu.resource(...args),
     indexed(...args) {
-      const value = gpu.indexed(...args)
+      const value = scene.gpu.indexed(...args)
       rendering = false
       enqueue({ kind: 'frame', value })
     },
@@ -102,7 +108,9 @@ export function launch(module, snapshot) {
       },
     },
   }).exports
-  return (name, args, inputs, state) => {
+  function invoke(name, args, inputs, state, child = 0) {
+    if (child && name === 'frame' && !scenes.has(child)) scenes.set(child, createScene())
+    scene = scenes.get(child) ?? primary
     if (desktop && name === '@timer') {
       name = desktop.takeTimer(args[0])
       if (!name) return []
@@ -130,7 +138,9 @@ export function launch(module, snapshot) {
     }
     guest[name](...(args || []))
     rendering = false
-    gpu.flushReleases(commands)
+    scene.gpu.flushReleases(commands)
     return commands
   }
+  invoke.releaseScene = id => scenes.delete(id)
+  return invoke
 }
