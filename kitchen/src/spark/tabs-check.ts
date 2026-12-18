@@ -8,16 +8,27 @@ let polls = 0
 let firstView!: app.BrowserView
 let secondView!: app.BrowserView
 
+let leftReady = false
+let rightReady = false
 let retained = false
 let typed = false
 export function tabProbe(id: i32): void {
   if (app.BrowserView.eventName(id) == "message") {
-    if (id != firstView.id) unreachable()
     const msg = app.BrowserView.eventDetail(id)
+    if (msg == "left" && id == firstView.id) { leftReady = true; return }
+    if (msg == "right" && id == secondView.id) { rightReady = true; return }
+    if (id != firstView.id) unreachable()
     if (msg == "typed") { typed = true; return }
     if (!typed || msg != "first tab") unreachable()
     retained = true
   } else pageEvent(id)
+}
+
+// A committed URL alone does not prove a usable document. Probe the actual
+// input and bridge, independently of WebView2's NavigationCompleted timing.
+function probePage(view: app.BrowserView, title: string): void {
+  if (!view.onEvent("tabProbe") ||
+      !view.executeJavascript("if(document.title==='" + title + "' && document.querySelector('input') && window.Spark) window.Spark.postMessage(document.title)")) unreachable()
 }
 
 export function start(): void {
@@ -29,21 +40,19 @@ export function verifyTabs(): void {
   if (++polls > 500) unreachable()
   const tab = tabs[selected]
   const view = tab.view
-  // WebView2 can commit history before NavigationCompleted. Wait for each
-  // initial page, then verify history and the document itself independently.
-  if (!view || !view.exists() || ((step == 0 || step == 2) && tab.loading)) return
+  if (!view || !view.exists()) return
   if (step == 0) {
     const bounds = primary.getContentBounds()
     if (!bounds || bounds.width <= 0 || bounds.height <= chromeHeight) unreachable()
     firstView = view
+    if (!leftReady) { probePage(view, "left"); return }
     if (tab.url != left || view.canGoBack()) unreachable()
     navigate(detail)
   } else if (step == 1) {
     if (!view.canGoBack()) return
     if (tab.url != detail || app.value("address") != detail) unreachable()
     if (!typed) {
-      if (!view.onEvent("tabProbe") ||
-          !view.executeJavascript("if(document.title==='detail'){document.querySelector('input').value='first tab';window.Spark.postMessage('typed')}")) unreachable()
+      if (!view.executeJavascript("if(document.title==='detail'){document.querySelector('input').value='first tab';window.Spark.postMessage('typed')}")) unreachable()
       return
     }
     toggleMenu()
@@ -54,6 +63,7 @@ export function verifyTabs(): void {
     second()
   } else if (step == 2) {
     secondView = view
+    if (!rightReady) { probePage(view, "right"); return }
     if (selected != 1 || view.id == firstView.id || tab.url != right || !firstView.exists() ||
         view.canGoBack() || app.value("address") != right) unreachable()
     restore()
