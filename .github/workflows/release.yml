@@ -345,7 +345,7 @@ jobs:
             build-essential \
             cmake \
             pkg-config \
-            xvfb xauth libxtst6 dbus-x11 openbox zenity x11-utils desktop-file-utils \
+            xvfb xauth libxtst6 dbus-x11 dunst libglib2.0-bin openbox zenity x11-utils desktop-file-utils \
             mesa-utils mesa-vulkan-drivers vulkan-tools
 
       - name: Configure Namespace compiler and dependency cache
@@ -693,6 +693,9 @@ jobs:
         run: |
           dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
             openbox > "$RUNNER_TEMP/architecture-openbox.log" 2>&1 &
+            # Kitchen submits real notifications via the session bus.
+            dunst > "$RUNNER_TEMP/dunst.log" 2>&1 &
+            gdbus wait --session --timeout 10 org.freedesktop.Notifications
             openbox_pid=$!
             trap "kill $openbox_pid 2>/dev/null || true" EXIT
             vulkaninfo --summary
