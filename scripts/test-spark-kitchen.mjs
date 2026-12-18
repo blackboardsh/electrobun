@@ -55,7 +55,7 @@ try {
     assert.equal(hits, 2, 'Kitchen must exercise the HTTP client')
     if (cpu) assert.match(stderr + stdout, /Thunder CPU UI/)
   }
-  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'rpc-check', 'tray-check', 'tabs-check', 'web-chrome-check']) {
+  for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'scenes-check', 'rpc-check', 'tray-check', 'tabs-check', 'web-chrome-check']) {
     if (!process.argv.includes('--' + fixture)) continue
     if (fixture === 'tray-check') {
       const ext = process.platform === 'win32' ? 'ico' : 'png'
@@ -109,6 +109,12 @@ try {
       timeout: 45000, killSignal: 'SIGKILL',
     })
     assert.match(stderr, /^Spark guest quit requested\r?$/m)
+    if (fixture === 'scenes-check') {
+      const cpu = await promisify(execFile)(executable, ['--kitchen-test'], {
+        cwd: bin, env: { ...env, HOP_FORCE_CPU: '1' }, timeout: 45000, killSignal: 'SIGKILL',
+      })
+      assert.match(cpu.stderr, /^Spark guest quit requested\r?$/m)
+    }
     if (webOnly) assert.doesNotMatch(stderr, /Thunder CPU UI|Hop ready/)
     if (testHit) for (const state of ['open A', 'closed A', 'open B', 'closed B']) {
       assert.ok(stderr.includes('Spark hit test passed: Web chrome: ' + state + '\n'), stderr)
