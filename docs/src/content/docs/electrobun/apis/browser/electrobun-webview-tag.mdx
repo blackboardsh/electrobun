@@ -180,9 +180,9 @@ Each selector can match any number of elements. Invalid selectors are
 ignored. Masks use bounding rectangles; rounded corners and partial alpha do
 not alter the rectangular cutout.
 
-On Linux, passthrough and mask punch-through are unavailable for embedded
-views inside transparent `BrowserWindow`s. Use a non-transparent parent for
-those overlays. WebView2 on Windows supports rectangular cutouts. To pass
+On Linux, WebKitGTK supports rectangular cutouts in transparent windows
+on composited desktops. With CEF, use an opaque parent for passthrough
+and mask punch-through. WebView2 on Windows supports rectangular cutouts. To pass
 input through the entire webview on Windows, set `bundleCEF: true` and use CEF.
 
 ## Spell Check

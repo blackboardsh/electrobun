@@ -1,6 +1,8 @@
 #include <webkit2/webkit2.h>
 #include "../webkit_mask.h"
+#include <gdk/gdkx.h>
 #include <cassert>
+#include <dlfcn.h>
 #include <cstdio>
 
 using electrobun::WebKitMask;
@@ -13,33 +15,40 @@ static void settle() {
     }
 }
 
+static int target;
+static gboolean pressed(GtkWidget*, GdkEventButton*, gpointer data) {
+    target = GPOINTER_TO_INT(data);
+    return TRUE;
+}
+
 static void check(GtkWidget* popup, GtkWidget* layer, int x, int y, bool visible, bool input) {
     auto* top = gtk_widget_get_window(popup);
     auto* window = gtk_widget_get_parent_window(layer);
-    assert(window != top && gdk_window_has_native(window));
-    auto* region = gdk_window_get_visible_region(window);
-    assert(bool(cairo_region_contains_point(region, x, y)) == visible);
-    cairo_region_destroy(region);
-
-    // Query the server directly. An X11 child of None means the pointer
-    // reaches the popup itself (the host), including through a visible but
-    // passthrough layer. GTK's child lookup can return null in either case.
+    assert(window != top);
     auto* display = gdk_window_get_display(top);
     auto* xdisplay = GDK_DISPLAY_XDISPLAY(display);
     const int scale = gdk_window_get_scale_factor(top);
+    target = 0;
     XWarpPointer(xdisplay, None, GDK_WINDOW_XID(top), 0, 0, 0, 0,
                  x * scale, y * scale);
-    Window root, child;
-    int rx, ry, wx, wy;
-    unsigned int modifiers;
-    assert(XQueryPointer(xdisplay, GDK_WINDOW_XID(top), &root, &child,
-                         &rx, &ry, &wx, &wy, &modifiers));
-    assert(wx == x * scale && wy == y * scale);
-    const Window expected = input ? GDK_WINDOW_XID(window) : None;
-    if (child != expected)
-        std::fprintf(stderr, "Pointer (%d,%d) hit %lu, expected %lu (overlay %lu)\n",
-                     wx, wy, child, expected, GDK_WINDOW_XID(window));
-    assert(child == expected);
+    static auto* xtst = dlopen("libXtst.so.6", RTLD_NOW);
+    assert(xtst);
+    static auto click = reinterpret_cast<int (*)(Display*, unsigned int, int, unsigned long)>(
+        dlsym(xtst, "XTestFakeButtonEvent"));
+    assert(click);
+    click(xdisplay, 1, True, 0);
+    click(xdisplay, 1, False, 0);
+    XSync(xdisplay, False);
+    settle();
+    if (target != (input ? 2 : 1))
+        std::fprintf(stderr, "Unexpected GTK input at %d,%d (expected page=%d) target=%d\n", x, y, input, target);
+    assert(target == (input ? 2 : 1));
+    auto* image = XGetImage(xdisplay, GDK_WINDOW_XID(top), x * scale, y * scale, 1, 1, AllPlanes, ZPixmap);
+    const auto color = XGetPixel(image, 0, 0) & 0xffffff;
+    XDestroyImage(image);
+    if (color != (visible ? 0xff0000u : 0x00ff00u))
+        std::fprintf(stderr, "Unexpected color at %d,%d (expected page=%d) %06lx\n", x, y, visible, color);
+    assert(color == (visible ? 0xff0000u : 0x00ff00u));
 }
 
 static void exercise(bool positioned) {
@@ -47,8 +56,20 @@ static void exercise(bool positioned) {
     gtk_window_set_default_size(GTK_WINDOW(popup), 220, 140);
     auto* overlay = gtk_overlay_new();
     gtk_container_add(GTK_CONTAINER(popup), overlay);
-    gtk_container_add(GTK_CONTAINER(overlay), gtk_label_new("Host"));
+    auto* host = gtk_drawing_area_new();
+    g_signal_connect(host, "draw", G_CALLBACK(+[](GtkWidget*, cairo_t* cr, gpointer) -> gboolean {
+        cairo_set_source_rgb(cr, 0, 1, 0);
+        cairo_paint(cr);
+        return TRUE;
+    }), nullptr);
+    gtk_container_add(GTK_CONTAINER(overlay), host);
     auto* webview = webkit_web_view_new();
+    gtk_widget_add_events(host, GDK_BUTTON_PRESS_MASK);
+    gtk_widget_add_events(webview, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(host, "button-press-event", G_CALLBACK(pressed), GINT_TO_POINTER(1));
+    g_signal_connect(webview, "button-press-event", G_CALLBACK(pressed), GINT_TO_POINTER(2));
+    GdkRGBA red{1,0,0,1};
+    webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(webview), &red);
     auto* layer = webview;
     if (positioned) {
         layer = gtk_fixed_new();
@@ -62,6 +83,13 @@ static void exercise(bool positioned) {
     const int hole = positioned ? 30 : 50;
     WebKitMask::update(webview, masks, false);
     gtk_widget_show_all(popup);
+    bool loaded = false;
+    g_signal_connect(webview, "load-changed", G_CALLBACK(+[](WebKitWebView*, WebKitLoadEvent event, gpointer data) {
+        if (event == WEBKIT_LOAD_FINISHED) *static_cast<bool*>(data) = true;
+    }), &loaded);
+    webkit_web_view_load_html(WEBKIT_WEB_VIEW(webview), "<body style='background:red'>", nullptr);
+    for (int i = 0; i < 50 && !loaded; ++i) settle();
+    assert(loaded);
     settle();
     check(popup, layer, hole, 20, false, false);
     check(popup, layer, 70, 20, true, true);
@@ -74,7 +102,7 @@ static void exercise(bool positioned) {
     check(popup, layer, hole, 20, false, false);
     check(popup, layer, positioned ? 195 : 270, 20, true, true);
     WebKitMask::update(webview, {}, false);
-    // GTK commits the new native bounding shape with the next frame.
+    // GTK paints the restored area on the next frame.
     settle();
     check(popup, layer, hole, 20, true, true);
     gtk_widget_destroy(popup);

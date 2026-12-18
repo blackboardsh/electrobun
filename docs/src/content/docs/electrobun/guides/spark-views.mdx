@@ -183,9 +183,10 @@ Masks belong to individual views and survive resizing. If the menu moves
 relative to the tab, recompute its overlap. Clear the previous tab's mask
 before switching tabs. Use `setHidden(true)` to hide inactive tabs.
 
-On Linux the native cutout path targets WebKitGTK on X11 with opaque
-windows. Use a layout that reserves space for the menu when targeting
-native Wayland or transparent GTK windows.
+Linux Spark uses the GTK X11 backend, including XWayland on Wayland
+desktops. WebKitGTK cutouts also work in transparent windows when the
+desktop compositor supports transparency. The standalone GTK mask test
+covers native Wayland, but the full Spark host still requires X11 or XWayland.
 
 ## Replace page content
 

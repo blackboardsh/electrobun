@@ -1,7 +1,6 @@
 #pragma once
 
 #include <gtk/gtk.h>
-#include <gdk/gdkx.h>
 #include <utility>
 #include "webkit_mask_region.h"
 
@@ -9,8 +8,9 @@ namespace electrobun {
 
 // GtkOverlay creates a separate GdkWindow for each overlay child, even a
 // windowless GtkFixed. Shaping WebKit alone leaves the overlay intercepting
-// clicks in its holes. Shape the encompassing layer instead, so WebKit's
-// own event and compositing windows are clipped together.
+// clicks in its holes. Shape the encompassing input layer and clip GTK
+// paint separately. Promoting this layer to an X11 window after WebKit
+// starts painting leaves stale pixels when a menu closes.
 struct WebKitMask {
     std::vector<MaskRect> holes;
     bool passthrough = false;
@@ -31,21 +31,35 @@ struct WebKitMask {
         }
         if (!window || window == shared || gdk_window_get_window_type(window) != GDK_WINDOW_CHILD) return;
 
-        // GTK3 only intersects visual shapes with a native window's clip.
-        // Promote the overlay on X11, leaving WebKit's own windows alone.
-        if (GDK_IS_X11_DISPLAY(gdk_window_get_display(window)) && !gdk_window_ensure_native(window)) return;
-
         int x = 0, y = 0;
         if (layer != view && window != gtk_widget_get_window(view))
             gtk_widget_translate_coordinates(view, layer, 0, 0, &x, &y);
         auto* visible = holes.empty() ? nullptr : webKitVisibleRegion(
             gdk_window_get_width(window), gdk_window_get_height(window), x, y, holes);
         auto* empty = passthrough ? cairo_region_create() : nullptr;
-        gdk_window_shape_combine_region(window, visible, 0, 0);
         gdk_window_input_shape_combine_region(window, passthrough ? empty : visible, 0, 0);
         if (empty) cairo_region_destroy(empty);
         if (visible) cairo_region_destroy(visible);
         gtk_widget_queue_draw(overlay);
+    }
+
+    static gboolean clipDraw(GtkWidget* view, cairo_t* cr, gpointer data) {
+        auto* state = static_cast<WebKitMask*>(data);
+        if (!state->holes.empty()) {
+            auto* visible = webKitVisibleRegion(gtk_widget_get_allocated_width(view),
+                                               gtk_widget_get_allocated_height(view), 0, 0, state->holes);
+            cairo_save(cr);
+            gdk_cairo_region(cr, visible);
+            cairo_clip(cr);
+            cairo_region_destroy(visible);
+            // GTK saves/restores Cairo state around each draw handler.
+            // Run WebKit's normal draw under this clip, then stop signal
+            // propagation so GTK does not paint it again without the clip.
+            GTK_WIDGET_GET_CLASS(view)->draw(view, cr);
+            cairo_restore(cr);
+            return TRUE;
+        }
+        return FALSE;
     }
 
     static void refresh(GtkWidget* view, gpointer data) {
@@ -65,6 +79,7 @@ struct WebKitMask {
             state = new WebKitMask();
             g_object_set_data_full(G_OBJECT(view), "electrobun-mask", state,
                 [](gpointer ptr) { delete static_cast<WebKitMask*>(ptr); });
+            g_signal_connect(view, "draw", G_CALLBACK(clipDraw), state);
             g_signal_connect_after(view, "realize", G_CALLBACK(refresh), state);
             g_signal_connect_after(view, "size-allocate", G_CALLBACK(allocated), state);
         }
