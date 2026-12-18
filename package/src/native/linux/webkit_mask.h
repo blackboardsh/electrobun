@@ -46,6 +46,20 @@ struct WebKitMask {
         if (empty) cairo_region_destroy(empty);
         if (visible) cairo_region_destroy(visible);
         gtk_widget_queue_draw(overlay);
+        gdk_window_invalidate_rect(window, nullptr, TRUE);
+        gtk_widget_queue_draw(view);
+    }
+
+    static gboolean clipDraw(GtkWidget* view, cairo_t* cr, gpointer data) {
+        auto* state = static_cast<WebKitMask*>(data);
+        if (!state->holes.empty() && !GDK_IS_X11_DISPLAY(gtk_widget_get_display(view))) {
+            auto* visible = webKitVisibleRegion(gtk_widget_get_allocated_width(view),
+                                               gtk_widget_get_allocated_height(view), 0, 0, state->holes);
+            gdk_cairo_region(cr, visible);
+            cairo_clip(cr);
+            cairo_region_destroy(visible);
+        }
+        return FALSE;
     }
 
     static void refresh(GtkWidget* view, gpointer data) {
@@ -65,6 +79,7 @@ struct WebKitMask {
             state = new WebKitMask();
             g_object_set_data_full(G_OBJECT(view), "electrobun-mask", state,
                 [](gpointer ptr) { delete static_cast<WebKitMask*>(ptr); });
+            g_signal_connect(view, "draw", G_CALLBACK(clipDraw), state);
             g_signal_connect_after(view, "realize", G_CALLBACK(refresh), state);
             g_signal_connect_after(view, "size-allocate", G_CALLBACK(allocated), state);
         }
