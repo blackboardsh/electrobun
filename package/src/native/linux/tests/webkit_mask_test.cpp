@@ -83,6 +83,13 @@ static void exercise(bool positioned) {
     const int hole = positioned ? 30 : 50;
     WebKitMask::update(webview, masks, false);
     gtk_widget_show_all(popup);
+    bool loaded = false;
+    g_signal_connect(webview, "load-changed", G_CALLBACK(+[](WebKitWebView*, WebKitLoadEvent event, gpointer data) {
+        if (event == WEBKIT_LOAD_FINISHED) *static_cast<bool*>(data) = true;
+    }), &loaded);
+    webkit_web_view_load_html(WEBKIT_WEB_VIEW(webview), "<body style='background:red'>", nullptr);
+    for (int i = 0; i < 50 && !loaded; ++i) settle();
+    assert(loaded);
     settle();
     check(popup, layer, hole, 20, false, false);
     check(popup, layer, 70, 20, true, true);
