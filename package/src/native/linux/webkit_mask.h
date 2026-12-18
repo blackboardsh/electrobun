@@ -48,6 +48,11 @@ struct WebKitMask {
         gtk_widget_queue_draw(overlay);
         gdk_window_invalidate_rect(window, nullptr, TRUE);
         gtk_widget_queue_draw(view);
+        gdk_frame_clock_request_phase(gtk_widget_get_frame_clock(overlay), GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
+        gtk_widget_add_tick_callback(view, +[](GtkWidget* widget, GdkFrameClock*, gpointer) -> gboolean {
+            gtk_widget_queue_draw(widget);
+            return G_SOURCE_REMOVE;
+        }, nullptr, nullptr);
     }
 
     static gboolean clipDraw(GtkWidget* view, cairo_t* cr, gpointer data) {
@@ -55,9 +60,13 @@ struct WebKitMask {
         if (!state->holes.empty() && !GDK_IS_X11_DISPLAY(gtk_widget_get_display(view))) {
             auto* visible = webKitVisibleRegion(gtk_widget_get_allocated_width(view),
                                                gtk_widget_get_allocated_height(view), 0, 0, state->holes);
+            cairo_save(cr);
             gdk_cairo_region(cr, visible);
             cairo_clip(cr);
             cairo_region_destroy(visible);
+            GTK_WIDGET_GET_CLASS(view)->draw(view, cr);
+            cairo_restore(cr);
+            return TRUE;
         }
         return FALSE;
     }
