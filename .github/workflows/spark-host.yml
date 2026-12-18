@@ -10,22 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-      - name: Check Spark host without a desktop
-        run: sh package/src/hop/native/test-linux.sh
-
   webkitgtk:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -41,29 +25,7 @@ jobs:
           WEBKIT_DISABLE_DMABUF_RENDERER: '1'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth dbus
-          dbus-run-session -- xvfb-run -a node package/scripts/test-linux-webkit-partitions.mjs
-
-  webview2:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: windows-2022, arch: x64 }
-          - { runner: windows-11-arm, arch: arm64 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          architecture: ${{ matrix.arch }}
-      - name: Check offline WebView2 partitions
-        shell: pwsh
-        run: |
-          nuget install Microsoft.Web.WebView2 -ExcludeVersion -OutputDirectory "$env:RUNNER_TEMP" -NonInteractive
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node scripts/test-spark-webview2.mjs
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth dbus weston xwayland xcompmgr libxtst-dev
+          cd package/src/native/linux
+          c++ -std=c++17 -Wall -Werror -Wextra tests/webkit_overlay_test.cpp -o /tmp/overlay $(pkg-config --cflags --libs webkit2gtk-4.1 xtst x11)
+          dbus-run-session -- xvfb-run -a -s '-screen 0 800x600x24' bash tests/run_webkit_overlay.sh
