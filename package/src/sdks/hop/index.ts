@@ -655,6 +655,8 @@ export class BrowserView {
   goForward(): bool { return this.call(4) }
   reload(): bool { return this.call(5) }
   remove(): bool { return this.call(6) }
+  // Request keyboard focus for a visible page without activating its window.
+  focus(): bool { return this.call(30) }
   setHidden(hidden: bool): bool { return this.call(7, "", i32(hidden)) }
   setTransparent(value: bool): bool { return this.call(8, "", i32(value)) }
   setPassthrough(value: bool): bool { return this.call(9, "", i32(value)) }

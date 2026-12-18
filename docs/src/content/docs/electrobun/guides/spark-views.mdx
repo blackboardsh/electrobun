@@ -132,12 +132,30 @@ The constructor takes a window ID, URL, optional event handler, partition name a
 | Task | Methods |
 | --- | --- |
 | Navigate | `loadURL`, `canGoBack`, `goBack`, `canGoForward`, `goForward`, `reload` |
-| Layout | `setFrame`, `setMask`, `clearMask`, `setHidden`, `setTransparent`, `setPassthrough` |
+| Layout | `setFrame`, `setMask`, `clearMask`, `focus`, `setHidden`, `setTransparent`, `setPassthrough` |
 | Reading | `setPageZoom`, `getPageZoom`, `findInPage`, `stopFind`, `setSpellCheck` |
 | Inspect | `openDevTools`, `toggleDevTools`, `closeDevTools` |
 | Lifetime | `onEvent`, `exists`, `remove` |
 
 Changes are queued on the desktop event loop. A successful command means it was accepted. A query made immediately afterward can still see the earlier state. A creation failure returns a zero handle or delivers an `error` event. Removing a view leaves its parent open. Closing a window releases its views. The native host supports up to 32 explicit views per process.
+
+## Route keyboard input to a tab
+
+Call `focus()` after revealing the page. If the browser chrome is also a
+webview, focus the chrome when opening its menu and return focus to the
+selected page when closing it.
+
+```ts
+function switchTabs(previous: BrowserView, next: BrowserView): void {
+  previous.setHidden(true)
+  next.setHidden(false)
+  next.focus()
+}
+```
+
+A true result means the host queued the request. Hidden pages ignore focus
+requests, and the OS still controls which application is active.
+The page controls which HTML element receives text input.
 
 ## Show a menu above a webview
 

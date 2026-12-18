@@ -19,7 +19,7 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
     activateWindow hideWindow isWindowVisible setWindowButtonPosition getWindowButtonPosition centerWindow
     setWindowPosition setWindowSize setWindowFrame getWindowFrame closeWindow requestWindowClose`,
   views: `createWebview resizeWebview loadURLInWebview updatePreloadScriptToWebview canWebviewGoBack
-    canWebviewGoForward webviewGoBack webviewGoForward reloadWebview removeWebview setWebviewTransparent
+    canWebviewGoForward webviewFocus webviewGoBack webviewGoForward reloadWebview removeWebview setWebviewTransparent
     setWebviewPassthrough setWebviewHidden setWebviewSpellCheck setWebviewNavigationRules webviewFindInPage
     webviewStopFind openWebviewDevTools closeWebviewDevTools toggleWebviewDevTools setWebviewPageZoom
     getWebviewPageZoom evaluateJavaScriptWithNoCompletion sendMessageToWebview`,

@@ -285,6 +285,7 @@ const Action = struct {
                 v.masks = masks;
             },
             2 => try core.loadURLInWebview(id, self.arg),
+            30 => try core.webviewFocus(id),
             3 => try core.webviewGoBack(id),
             4 => try core.webviewGoForward(id),
             5 => try core.reloadWebview(id),
@@ -362,7 +363,7 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         return 0;
     } else lookup(id) orelse return 0;
     switch (op) {
-        0, 3...9, 11...14 => {},
+        0, 3...9, 11...14, 30 => {},
         1 => {
             _ = frame(arg) catch return 0;
         },

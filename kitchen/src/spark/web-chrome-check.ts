@@ -48,6 +48,9 @@ export function page(id: i32): void {
   const open = phase == 0 || phase == 3
   const expected = open ? '[{"x":24,"y":0,"width":180,"height":112}]' : "[]"
   if (data != "0,48,480,250;" + expected || !active.applyLayout(data)) unreachable()
+  if (!(open ? chrome : active).focus()) unreachable()
+  // A request on the hidden sibling must leave keyboard focus where it is.
+  if (!(active.id == a.id ? b : a).focus()) unreachable()
   shell.setTitle("Web chrome: " + (open ? "open " : "closed ") + (active.id == a.id ? "A" : "B"))
   phase++
   if (!setTimeout("advance", 900)) unreachable()

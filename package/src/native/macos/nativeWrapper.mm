@@ -929,6 +929,7 @@ void releaseObjCObject(id objcObject) {
     BOOL isSandboxed; // When true, only eventBridge is active (no RPC)
 @property(nonatomic, assign) BOOL pendingStartTransparent;
 @property(nonatomic, assign) BOOL pendingHidden;
+@property(nonatomic, assign) BOOL pendingKeyboardFocus;
 @property(nonatomic, assign) BOOL pendingStartPassthrough;
 @property(nonatomic, assign) BOOL pendingSpellCheckConfigured;
 @property(nonatomic, assign) BOOL pendingSpellCheckEnabled;
@@ -1260,6 +1261,7 @@ static NSMenu *createMenuFromConfig(NSArray *menuConfig, StatusItemTarget *targe
 
 - (void)setHidden:(BOOL)hidden {
   self.pendingHidden = hidden;
+  if (hidden) self.pendingKeyboardFocus = NO;
   [self.nsView setHidden:hidden];
 }
 
@@ -3008,6 +3010,10 @@ static void schedulePendingResizeDrain() {
 
       // Note: in WkWebkit the webview is an NSView
       self.nsView = self.webView;
+      if (self.pendingKeyboardFocus && !self.webView.hidden) {
+        [self.webView.window makeFirstResponder:self.webView];
+      }
+      self.pendingKeyboardFocus = NO;
       // The resize drain can run before asynchronous WebKit creation.
       [self applyPendingResizeIfNeeded];
 
@@ -8559,6 +8565,20 @@ extern "C" void loadHTMLInWebView(AbstractView *abstractView,
   NSLog(@"DEBUG loadHTMLInWebView: webview %u loading HTML content",
         abstractView.webviewId);
   [abstractView loadHTML:htmlString];
+}
+
+extern "C" void webviewFocus(AbstractView *abstractView) {
+  if (!abstractView) return;
+  runOnMainThreadAsyncVoid(^{
+    if (globalAbstractViews[@(abstractView.webviewId)] != abstractView ||
+        abstractView.pendingHidden) return;
+    NSView *page = abstractView.nsView;
+    if (!page) {
+      abstractView.pendingKeyboardFocus = YES;
+    } else if (!page.isHiddenOrHasHiddenAncestor) {
+      [page.window makeFirstResponder:page];
+    }
+  });
 }
 
 extern "C" void webviewGoBack(AbstractView *abstractView) {

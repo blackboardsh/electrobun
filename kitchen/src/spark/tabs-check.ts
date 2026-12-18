@@ -82,6 +82,7 @@ export function verifyTabs(): void {
     closeTab()
   } else {
     if (secondView.exists()) return
+    if (secondView.focus()) unreachable()
     if (selected || tabs.length != 1 || menuOpen || view.id != firstView.id ||
         app.value("address") != detail || !view.canGoBack()) unreachable()
     app.quit()

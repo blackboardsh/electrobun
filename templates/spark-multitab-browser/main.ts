@@ -111,7 +111,10 @@ function activate(index: i32): void {
     } else error("Page unavailable")
   }
   layout()
-  if (tab.view) tab.view!.setHidden(false)
+  if (tab.view) {
+    tab.view!.setHidden(false)
+    tab.view!.focus()
+  }
   updateChrome()
 }
 
@@ -168,6 +171,7 @@ export function toggleMenu(): void {
   app.signal("menuClosed", menuOpen ? 0 : 1)
   app.text("menuLabel", menuOpen ? "Done" : "Menu")
   layout()
+  if (!menuOpen && tabs[selected].view) tabs[selected].view!.focus()
 }
 function hideMenu(): void { if (menuOpen) toggleMenu() }
 

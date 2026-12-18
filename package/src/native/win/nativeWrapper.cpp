@@ -3887,12 +3887,15 @@ public:
         if (controller) controller->NotifyParentWindowPositionChanged();
     }
 
+    bool pendingKeyboardFocus = false;
+
     void focus() override {
-        if (controller) {
-            controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-        } else {
-            AbstractView::focus();
+        if (removed || isHidden()) return;
+        if (!controller || !isCreationComplete) {
+            pendingKeyboardFocus = true;
+            return;
         }
+        controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     }
 
     void setPageZoom(double zoomFactor) {
@@ -4085,6 +4088,7 @@ public:
         // In particular, a reveal before the asynchronous controller exists
         // must replace startTransparent=true rather than being discarded.
         pendingStartTransparent = transparent;
+        if (transparent) pendingKeyboardFocus = false;
         if (!controller || !isCreationComplete) {
             return;
         }
@@ -8436,6 +8440,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     }
                                     return S_OK;
                                 }).Get(), &focusToken);
+                            if (view->pendingKeyboardFocus) {
+                                view->pendingKeyboardFocus = false;
+                                view->focus();
+                            }
 
                             // Register in global AbstractView map for navigation rules
                             trackAbstractView(view.get());
@@ -13030,6 +13038,12 @@ ELECTROBUN_EXPORT void loadHTMLInWebView(AbstractView *abstractView, const char 
     const std::string html(htmlString);
     dispatchWebviewOperation(abstractView, [html](AbstractView* abstractView) {
         abstractView->loadHTML(html.c_str());
+    });
+}
+
+ELECTROBUN_EXPORT void webviewFocus(AbstractView* abstractView) {
+    if (abstractView) dispatchWebviewOperation(abstractView, [](AbstractView* view) {
+        if (!view->isHidden()) view->focus();
     });
 }
 

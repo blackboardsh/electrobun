@@ -3925,6 +3925,14 @@ export fn webviewCanGoForward(webview_id: u32) bool {
     return webview_can_go_forward(webview);
 }
 
+export fn webviewFocus(webview_id: u32) void {
+    clearLastError();
+    const FocusFn = *const fn (WebviewPtr) callconv(.c) void;
+    const webview = requireWebviewPtr(webview_id) orelse return;
+    const focus = lookupNativeSymbol(FocusFn, "webviewFocus") orelse return;
+    focus(webview);
+}
+
 export fn webviewGoBack(webview_id: u32) void {
     clearLastError();
     const WebviewGoBackFn = *const fn (WebviewPtr) callconv(.c) void;

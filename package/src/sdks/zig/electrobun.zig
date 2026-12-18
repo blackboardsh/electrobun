@@ -1895,6 +1895,12 @@ pub const Core = struct {
         return self.symbols.webview_can_go_forward(webview_id);
     }
 
+    pub fn webviewFocus(self: *Core, webview_id: u32) !void {
+        const focus = self.lib.lookup(WebviewGoBackFn, "webviewFocus") orelse return error.MissingCoreSymbol;
+        focus(webview_id);
+        try self.ensureLastCallSucceeded();
+    }
+
     pub fn webviewGoBack(self: *Core, webview_id: u32) !void {
         self.symbols.webview_go_back(webview_id);
         try self.ensureLastCallSucceeded();

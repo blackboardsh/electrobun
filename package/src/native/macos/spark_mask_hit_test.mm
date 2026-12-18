@@ -28,6 +28,14 @@ static void inspect(NSWindow *window, NSString *title, unsigned phase) {
   WKWebView *chrome = [views[2] valueForKey:@"nsView"];
   WKWebView *tab = [views[phase < 2 ? 1 : 0] valueForKey:@"nsView"];
   if (!chrome || !tab || chrome == tab || chrome.hidden || tab.hidden) return;
+  NSResponder *responder = window.firstResponder;
+  NSView *expected = phase % 2 == 0 ? chrome : tab;
+  if (![responder isKindOfClass:NSView.class] ||
+      ![(NSView *)responder isDescendantOf:expected]) {
+    fprintf(stderr, "Spark keyboard focus mismatch: %s (%s)\n", title.UTF8String,
+            NSStringFromClass(responder.class).UTF8String);
+    return;
+  }
   if (targetAt(container, 60, 100) != (phase % 2 == 0 ? chrome : tab) ||
       targetAt(container, 280, 100) != tab) {
     fprintf(stderr, "Spark hit test failed: %s\n", title.UTF8String);

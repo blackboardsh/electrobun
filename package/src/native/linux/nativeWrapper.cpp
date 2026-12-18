@@ -2839,6 +2839,7 @@ public:
     // Pure virtual methods that must be implemented by derived classes
     virtual void loadURL(const char* urlString) = 0;
     virtual void loadHTML(const char* htmlString) = 0;
+    virtual void focusPage() {}
     virtual void goBack() = 0;
     virtual void goForward() = 0;
     virtual void reload() = 0;
@@ -3360,6 +3361,10 @@ public:
         }
     }
     
+    void focusPage() override {
+        if (webview && gtk_widget_is_visible(webview)) gtk_widget_grab_focus(webview);
+    }
+
     void goBack() override {
         if (webview) {
             webkit_web_view_go_back(WEBKIT_WEB_VIEW(webview));
@@ -10434,6 +10439,10 @@ ELECTROBUN_EXPORT void loadHTMLInWebView(AbstractView* abstractView, const char*
             abstractView->loadHTML(htmlStr.c_str());
         });
     }
+}
+
+ELECTROBUN_EXPORT void webviewFocus(AbstractView* abstractView) {
+    if (abstractView) dispatch_sync_main_void([&]() { abstractView->focusPage(); });
 }
 
 ELECTROBUN_EXPORT void webviewGoBack(AbstractView* abstractView) {
