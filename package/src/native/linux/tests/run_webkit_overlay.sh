@@ -8,6 +8,7 @@ comp=$!
 sleep .4
 result=0
 GDK_BACKEND=x11 /tmp/overlay || result=1
+NATIVE_HOST=1 GDK_BACKEND=x11 /tmp/overlay || result=1
 kill "$comp"
 wait "$comp" || true
 weston --no-config --socket=wayland-test --shell=kiosk-shell.so --backend=x11-backend.so --width=800 --height=600 --xwayland --renderer=pixman --idle-time=0 >/tmp/weston.log 2>&1 &

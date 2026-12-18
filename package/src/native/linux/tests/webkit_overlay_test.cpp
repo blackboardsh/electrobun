@@ -73,6 +73,9 @@ int main(int argc, char** argv) {
     gtk_fixed_put(GTK_FIXED(layer), webview, 0, 0);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), layer);
     gtk_widget_show_all(top);
+    if (GDK_IS_X11_DISPLAY(gtk_widget_get_display(host)) && std::getenv("NATIVE_HOST")) {
+        std::fprintf(stderr, "Native host %lu\n", GDK_WINDOW_XID(gtk_widget_get_window(host)));
+    }
     webkit_web_view_load_html(WEBKIT_WEB_VIEW(webview), "<body style='background:red'>", nullptr);
     for (int i = 0; i < 100 && !loaded; ++i) settle(50);
     settle(300);
