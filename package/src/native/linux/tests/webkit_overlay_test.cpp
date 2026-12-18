@@ -1,3 +1,4 @@
+#include <gdk/gdkx.h>
 #include <webkit2/webkit2.h>
 #include "../webkit_mask.h"
 #include <X11/extensions/XTest.h>

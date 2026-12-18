@@ -1,7 +1,6 @@
 #pragma once
 
 #include <gtk/gtk.h>
-#include <gdk/gdkx.h>
 #include <utility>
 #include "webkit_mask_region.h"
 
@@ -9,8 +8,9 @@ namespace electrobun {
 
 // GtkOverlay creates a separate GdkWindow for each overlay child, even a
 // windowless GtkFixed. Shaping WebKit alone leaves the overlay intercepting
-// clicks in its holes. Shape the encompassing layer instead, so WebKit's
-// own event and compositing windows are clipped together.
+// clicks in its holes. Shape the encompassing input layer and clip GTK
+// paint separately. Promoting this layer to an X11 window after WebKit
+// starts painting leaves stale pixels when a menu closes.
 struct WebKitMask {
     std::vector<MaskRect> holes;
     bool passthrough = false;
@@ -52,6 +52,9 @@ struct WebKitMask {
             gdk_cairo_region(cr, visible);
             cairo_clip(cr);
             cairo_region_destroy(visible);
+            // GTK saves/restores Cairo state around each draw handler.
+            // Run WebKit's normal draw under this clip, then stop signal
+            // propagation so GTK does not paint it again without the clip.
             GTK_WIDGET_GET_CLASS(view)->draw(view, cr);
             cairo_restore(cr);
             return TRUE;

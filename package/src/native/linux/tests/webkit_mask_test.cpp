@@ -2,6 +2,7 @@
 #include "../webkit_mask.h"
 #include <gdk/gdkx.h>
 #include <cassert>
+#include <dlfcn.h>
 #include <cstdio>
 
 using electrobun::WebKitMask;
@@ -15,7 +16,7 @@ static void settle() {
 }
 
 static int target;
-static gboolean moved(GtkWidget*, GdkEventMotion*, gpointer data) {
+static gboolean pressed(GtkWidget*, GdkEventButton*, gpointer data) {
     target = GPOINTER_TO_INT(data);
     return TRUE;
 }
@@ -27,11 +28,16 @@ static void check(GtkWidget* popup, GtkWidget* layer, int x, int y, bool visible
     auto* display = gdk_window_get_display(top);
     auto* xdisplay = GDK_DISPLAY_XDISPLAY(display);
     const int scale = gdk_window_get_scale_factor(top);
-    XWarpPointer(xdisplay, None, GDK_WINDOW_XID(top), 0, 0, 0, 0, 5, 5);
-    settle();
     target = 0;
     XWarpPointer(xdisplay, None, GDK_WINDOW_XID(top), 0, 0, 0, 0,
                  x * scale, y * scale);
+    static auto* xtst = dlopen("libXtst.so.6", RTLD_NOW);
+    assert(xtst);
+    static auto click = reinterpret_cast<int (*)(Display*, unsigned int, int, unsigned long)>(
+        dlsym(xtst, "XTestFakeButtonEvent"));
+    assert(click);
+    click(xdisplay, 1, True, 0);
+    click(xdisplay, 1, False, 0);
     XSync(xdisplay, False);
     settle();
     if (target != (input ? 2 : 1))
@@ -58,10 +64,10 @@ static void exercise(bool positioned) {
     }), nullptr);
     gtk_container_add(GTK_CONTAINER(overlay), host);
     auto* webview = webkit_web_view_new();
-    gtk_widget_add_events(host, GDK_POINTER_MOTION_MASK);
-    gtk_widget_add_events(webview, GDK_POINTER_MOTION_MASK);
-    g_signal_connect(host, "motion-notify-event", G_CALLBACK(moved), GINT_TO_POINTER(1));
-    g_signal_connect(webview, "motion-notify-event", G_CALLBACK(moved), GINT_TO_POINTER(2));
+    gtk_widget_add_events(host, GDK_BUTTON_PRESS_MASK);
+    gtk_widget_add_events(webview, GDK_BUTTON_PRESS_MASK);
+    g_signal_connect(host, "button-press-event", G_CALLBACK(pressed), GINT_TO_POINTER(1));
+    g_signal_connect(webview, "button-press-event", G_CALLBACK(pressed), GINT_TO_POINTER(2));
     GdkRGBA red{1,0,0,1};
     webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(webview), &red);
     auto* layer = webview;
