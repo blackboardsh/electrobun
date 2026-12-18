@@ -31,33 +31,21 @@ struct WebKitMask {
         }
         if (!window || window == shared || gdk_window_get_window_type(window) != GDK_WINDOW_CHILD) return;
 
-        // GTK3 only intersects visual shapes with a native window's clip.
-        // Promote the overlay on X11, leaving WebKit's own windows alone.
-        if (GDK_IS_X11_DISPLAY(gdk_window_get_display(window)) && !gdk_window_ensure_native(window)) return;
-
         int x = 0, y = 0;
         if (layer != view && window != gtk_widget_get_window(view))
             gtk_widget_translate_coordinates(view, layer, 0, 0, &x, &y);
         auto* visible = holes.empty() ? nullptr : webKitVisibleRegion(
             gdk_window_get_width(window), gdk_window_get_height(window), x, y, holes);
         auto* empty = passthrough ? cairo_region_create() : nullptr;
-        gdk_window_shape_combine_region(window, visible, 0, 0);
         gdk_window_input_shape_combine_region(window, passthrough ? empty : visible, 0, 0);
         if (empty) cairo_region_destroy(empty);
         if (visible) cairo_region_destroy(visible);
         gtk_widget_queue_draw(overlay);
-        gdk_window_invalidate_rect(window, nullptr, TRUE);
-        gtk_widget_queue_draw(view);
-        gdk_frame_clock_request_phase(gtk_widget_get_frame_clock(overlay), GDK_FRAME_CLOCK_PHASE_AFTER_PAINT);
-        gtk_widget_add_tick_callback(view, +[](GtkWidget* widget, GdkFrameClock*, gpointer) -> gboolean {
-            gtk_widget_queue_draw(widget);
-            return G_SOURCE_REMOVE;
-        }, nullptr, nullptr);
     }
 
     static gboolean clipDraw(GtkWidget* view, cairo_t* cr, gpointer data) {
         auto* state = static_cast<WebKitMask*>(data);
-        if (!state->holes.empty() && !GDK_IS_X11_DISPLAY(gtk_widget_get_display(view))) {
+        if (!state->holes.empty()) {
             auto* visible = webKitVisibleRegion(gtk_widget_get_allocated_width(view),
                                                gtk_widget_get_allocated_height(view), 0, 0, state->holes);
             cairo_save(cr);
