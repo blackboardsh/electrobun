@@ -14,6 +14,12 @@ static void settle() {
     }
 }
 
+static int target;
+static gboolean moved(GtkWidget*, GdkEventMotion*, gpointer data) {
+    target = GPOINTER_TO_INT(data);
+    return TRUE;
+}
+
 static void check(GtkWidget* popup, GtkWidget* layer, int x, int y, bool visible, bool input) {
     auto* top = gtk_widget_get_window(popup);
     auto* window = gtk_widget_get_parent_window(layer);
@@ -21,17 +27,16 @@ static void check(GtkWidget* popup, GtkWidget* layer, int x, int y, bool visible
     auto* display = gdk_window_get_display(top);
     auto* xdisplay = GDK_DISPLAY_XDISPLAY(display);
     const int scale = gdk_window_get_scale_factor(top);
+    XWarpPointer(xdisplay, None, GDK_WINDOW_XID(top), 0, 0, 0, 0, 5, 5);
+    settle();
+    target = 0;
     XWarpPointer(xdisplay, None, GDK_WINDOW_XID(top), 0, 0, 0, 0,
                  x * scale, y * scale);
     XSync(xdisplay, False);
     settle();
-    // GTK dispatch targets are client-side child windows on both backends.
-    auto* pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(display));
-    auto* hit = gdk_window_get_device_position(top, pointer, nullptr, nullptr, nullptr);
-    while (hit && hit != top && hit != window) hit = gdk_window_get_parent(hit);
-    if (input != (hit == window))
-        std::fprintf(stderr, "Unexpected GTK input at %d,%d (expected page=%d)\n", x, y, input);
-    assert(input == (hit == window));
+    if (target != (input ? 2 : 1))
+        std::fprintf(stderr, "Unexpected GTK input at %d,%d (expected page=%d) target=%d\n", x, y, input, target);
+    assert(target == (input ? 2 : 1));
     auto* image = XGetImage(xdisplay, GDK_WINDOW_XID(top), x * scale, y * scale, 1, 1, AllPlanes, ZPixmap);
     const auto color = XGetPixel(image, 0, 0) & 0xffffff;
     XDestroyImage(image);
@@ -53,6 +58,10 @@ static void exercise(bool positioned) {
     }), nullptr);
     gtk_container_add(GTK_CONTAINER(overlay), host);
     auto* webview = webkit_web_view_new();
+    gtk_widget_add_events(host, GDK_POINTER_MOTION_MASK);
+    gtk_widget_add_events(webview, GDK_POINTER_MOTION_MASK);
+    g_signal_connect(host, "motion-notify-event", G_CALLBACK(moved), GINT_TO_POINTER(1));
+    g_signal_connect(webview, "motion-notify-event", G_CALLBACK(moved), GINT_TO_POINTER(2));
     GdkRGBA red{1,0,0,1};
     webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(webview), &red);
     auto* layer = webview;
