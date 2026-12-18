@@ -94,3 +94,11 @@ This uses the smaller runner without a primary GPU UI window or GPU UI
 assets. A bundled HTML menu opens and closes over each of two live pages.
 On macOS a test-only AppKit observer verifies that points inside and outside
 the cutout reach the expected WKWebView in all four states.
+
+## Two Thunder windows
+
+Run `node scripts/test-spark-kitchen.mjs package/dist --scenes-check`.
+Each window draws its own triangle using the shared frame callback.
+After both scenes render at least three frames, the test closes the first
+window and waits for three more frames from the second. It repeats with
+CPU rendering forced. The Spark OS test also samples the two canvas colors.
