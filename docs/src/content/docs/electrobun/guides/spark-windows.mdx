@@ -60,13 +60,38 @@ mounts. Keep each template and stylesheet within 4,096 UTF-16 code units.
 - Once `uiMounted()` returns true, use `uiValue(id)` and
   `setUIValue(id, text)` for its form controls.
 - `currentUIWindowId()` returns the additional window's ID during its UI
-  handler and zero elsewhere. Save the ID before scheduling asynchronous work.
+  handler or Thunder frame, and zero elsewhere. Save the ID before scheduling asynchronous work.
 - Closing a window releases its document and graphics resources. Reopening
   creates a fresh window with a new ID.
 
 The primary window continues to use the project's `view.html`, `style.css`
-and top-level bindings. Keep app-rendered `gpuview` scenes on that window.
+and top-level bindings.
 For a system webview in a separate window, use `BrowserView`.
+
+## Render a scene in each window
+
+Enable `bundleThunder` and give each GPU UI document up to one `gpuview`.
+The primary window can remain UI-only while additional windows render
+independently. For example, use this template in the `Ready` handler above.
+
+```ts
+win.mountUI(
+  '<main><gpuview id="scene"></gpuview></main>',
+  'body {margin:0} gpuview {display:block;width:200px;height:160px}'
+)
+```
+
+All windows invoke the same exported `frame` function. Use
+`currentUIWindowId()` inside it to choose the camera, animation state and
+drawing commands for that window. The primary scene uses ID zero. Each
+scene receives its own frame timing and input. The guest shares globals,
+so keep mutable scene data and initialization flags keyed by window ID.
+
+You can reuse immutable indexed geometry and textures across scenes.
+Each scene releases its GPU copies on close. Dispose of the shared handles
+only when all scenes have finished using them. For CPU fallback, use
+triangles or indexed drawing. Programmable passes require a GPU. Use a
+full-window view for passes and stick to one rendering mode across windows.
 
 ## Open a preview
 

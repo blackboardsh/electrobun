@@ -5,6 +5,7 @@ const std = @import("std");
 const ui = @import("electrobun_ui");
 const windows = @import("windows.zig");
 const presenter = @import("presenter.zig");
+const surfaces = @import("surfaces.zig");
 const loop = @import("loop.zig");
 const a = std.heap.c_allocator;
 
@@ -17,6 +18,9 @@ const Document = struct {
     tpl: ?*ui.template.Template = null,
     instance: ?*ui.template.Instance = null,
     attached: bool = false,
+    gpu: surfaces.Pane = .{},
+    pending: bool = false,
+    slot: u32 = 0,
 
     fn dispose(self: *Document) void {
         if (self.attached) ui.host_electrobun.ebui_detach_view(self.id);
@@ -29,7 +33,7 @@ const Document = struct {
     }
 };
 var documents: [32]Document = @splat(.{});
-var current: i32 = 0;
+pub var current: i32 = 0;
 
 fn lookup(handle: i32) ?*Document {
     if (handle <= 0) return null;
@@ -94,8 +98,61 @@ pub fn ChildUI(comptime Caller: type, comptime Host: type) type {
             defer ui.capi.unlock();
             const inst = ui.capi.instance(doc.id) orelse return error.NoUI;
             doc.instance = try inst.mounter.mount(doc.tpl.?, doc.scope, try ui.html.ensureBody(inst.ui.doc), ui.dom.null_id);
-            if (!presenter.attachChild(doc.id, ptr)) return error.NoPresenter;
+            const tree = inst.ui.doc;
+            var node = tree.root;
+            while (node != ui.dom.null_id) : (node = tree.nextInTree(node, tree.root)) {
+                if (!std.mem.eql(u8, tree.tagName(node), "gpuview")) continue;
+                if (!@import("hop_options").thunder) return error.ThunderDisabled;
+                if (doc.gpu.node != 0) return error.DuplicateScene;
+                doc.gpu.node = node;
+                if (presenter.overlay) ui.capi.ebui_set_transparent(doc.id, true);
+                if (presenter.overlay and @import("builtin").os.tag != .macos) continue;
+                try inst.watches.put(tree.gpa, node, .{ .client = node });
+                inst.wakeup = wake;
+                inst.wakeup_ctx = ctx;
+            }
+            doc.slot = presenter.attachChild(doc.id, ptr, doc.handle, doc.gpu.node != 0) orelse return error.NoPresenter;
             doc.attached = true;
+        }
+
+        fn fromContext(ctx: ?*anyopaque) ?*Document {
+            const handle: i32 = @intCast(@intFromPtr(ctx));
+            if (windows.resolve(handle) == null) return null;
+            return lookup(handle);
+        }
+        fn wake(ctx: ?*anyopaque) callconv(.c) void {
+            const doc = fromContext(ctx) orelse return;
+            if (doc.pending) return;
+            doc.pending = true;
+            loop.post(0, ctx, syncScene);
+        }
+        fn attachScene(ctx: ?*anyopaque) callconv(.c) void {
+            const doc = fromContext(ctx) orelse return;
+            surfaces.bindScene(doc.gpu.id, doc.slot);
+        }
+        fn syncScene(ctx: ?*anyopaque) callconv(.c) void {
+            const doc = fromContext(ctx) orelse return;
+            doc.pending = false;
+            ui.capi.lock();
+            const inst = ui.capi.instance(doc.id) orelse {
+                ui.capi.unlock();
+                return;
+            };
+            const pane = doc.gpu.measure(inst);
+            const bounds = @import("electrobun").Rect{ .x = 0, .y = 0, .width = inst.ui.width, .height = inst.ui.height };
+            inst.queue.clearRetainingCapacity();
+            ui.capi.unlock();
+            place(doc, ctx, pane, bounds) catch |err| std.log.warn("Spark scene: {s}", .{@errorName(err)});
+        }
+        fn place(doc: *Document, ctx: ?*anyopaque, pane: ?@import("electrobun").Rect, bounds: @import("electrobun").Rect) !void {
+            if (std.meta.eql(doc.gpu.frame, pane)) return;
+            try doc.gpu.place(pane, true, doc.native, ctx, attachScene);
+            if (@import("builtin").os.tag == .linux) {
+                const masks = if (pane) |rect| try std.json.Stringify.valueAlloc(a, .{rect}, .{}) else "[]";
+                defer if (masks.len > 2) a.free(masks);
+                try Host.backend.resizeWGPUView(doc.view, bounds, masks);
+                if (!surfaces.hopRepaintAfterResize(doc.id)) return error.RepaintUnavailable;
+            }
         }
 
         pub fn command(c: *Caller, op: i32, handle: i32, p: i32, aux: i32, capacity: i32) i32 {

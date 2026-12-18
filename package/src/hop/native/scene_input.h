@@ -12,7 +12,9 @@ struct SceneInput {
     float pixelWidth, pixelHeight, wheel;
     bool secondary, reducedMotion;
 };
-static SceneInput sceneInput;
+#include "scene_slot.h"
+static SceneInput inputs[sceneSlots];
+static SceneInput &sceneInput() { return inputs[currentSlot]; }
 
 extern "C" float thunderInput(int32_t channel) {
 #ifdef _WIN32
@@ -20,22 +22,24 @@ extern "C" float thunderInput(int32_t channel) {
 #elif !defined(__APPLE__)
     if (channel == 10) return 1; // Packaged SPIR-V
 #endif
-    if (channel == 2) return float(sceneInput.keys);
-    if (channel == 3) return float(sceneInput.width);
-    if (channel == 4) return float(sceneInput.height);
-    if (channel == 5) return sceneInput.reducedMotion;
-    if (channel == 6) return sceneInput.pixelWidth;
-    if (channel == 7) return sceneInput.pixelHeight;
-    if (channel == 8) return sceneInput.wheel;
-    if (channel == 9) return sceneInput.secondary;
-    if (!sceneInput.moved || sceneInput.width <= 0 || sceneInput.height <= 0) return 0;
-    if (channel == 0) return float(2 * sceneInput.x / sceneInput.width - 1);
-    if (channel == 1) return float(1 - 2 * sceneInput.y / sceneInput.height);
+    if (channel == 2) return float(sceneInput().keys);
+    if (channel == 3) return float(sceneInput().width);
+    if (channel == 4) return float(sceneInput().height);
+    if (channel == 5) return sceneInput().reducedMotion;
+    if (channel == 6) return sceneInput().pixelWidth;
+    if (channel == 7) return sceneInput().pixelHeight;
+    if (channel == 8) return sceneInput().wheel;
+    if (channel == 9) return sceneInput().secondary;
+    if (!sceneInput().moved || sceneInput().width <= 0 || sceneInput().height <= 0) return 0;
+    if (channel == 0) return float(2 * sceneInput().x / sceneInput().width - 1);
+    if (channel == 1) return float(1 - 2 * sceneInput().y / sceneInput().height);
     return 0;
 }
 
-static uint32_t sceneKey(void *, uint32_t code, uint32_t, uint32_t down, uint32_t,
+static uint32_t sceneKey(void *view, uint32_t code, uint32_t, uint32_t down, uint32_t,
                          const char *, const char *key) {
+    SceneScope scope(view ? slotForView(view) : currentSlot);
+    if (currentSlot >= sceneSlots) return 0;
     if (!key) key = "";
     uint32_t bit;
     if (code == 123 || !strcmp(key, "ArrowLeft")) bit = 1;
@@ -44,8 +48,8 @@ static uint32_t sceneKey(void *, uint32_t code, uint32_t, uint32_t down, uint32_
     else if (code == 125 || !strcmp(key, "ArrowDown")) bit = 8;
     else if (code == 49 || !strcmp(key, " ")) bit = 16;
     else {
-        static const char letters[] = "wasdqe olgrn";
-        static const uint32_t macCodes[] = {13,0,1,2,12,14,56,31,37,5,15,45};
+        [[maybe_unused]] static const char letters[] = "wasdqe olgrn";
+        [[maybe_unused]] static const uint32_t macCodes[] = {13,0,1,2,12,14,56,31,37,5,15,45};
         if (key && !strcmp(key,"Shift")) bit=2048;
         else {
             unsigned i=0;
@@ -60,7 +64,7 @@ static uint32_t sceneKey(void *, uint32_t code, uint32_t, uint32_t down, uint32_
             bit=32U<<i;
         }
     }
-    if (down) sceneInput.keys |= bit;
-    else sceneInput.keys &= ~bit;
+    if (down) sceneInput().keys |= bit;
+    else sceneInput().keys &= ~bit;
     return 1;
 }

@@ -24,9 +24,13 @@ static constexpr unsigned maxDraws = 1024;
 static void freeGPUResource(unsigned slot);
 
 struct RetainedScene {
-    Resource slots[maxResources + 1];
+    // One guest caches one handle for each immutable geometry/texture.
+    // CPU data and its quota belong to the app. GPU copies and draw lists
+    // belong to each target, and can disappear when a window closes.
+    inline static Resource slots[maxResources + 1];
+    inline static unsigned bytes;
     DrawRecord *draws;
-    unsigned count, capacity, bytes;
+    unsigned count, capacity;
     bool active, releasing;
     float clear[4];
 
@@ -52,9 +56,6 @@ struct RetainedScene {
     }
 
     void close() {
-        for (unsigned i = 1; i <= maxResources; ++i)
-            if (slots[i].data)
-                release(i);
         free(draws);
         *this = {};
     }
@@ -96,15 +97,17 @@ struct RetainedScene {
         return true;
     }
 };
-static RetainedScene retained;
+#include "scene_slot.h"
+static RetainedScene meshes[sceneSlots];
+static RetainedScene &retainedScene() { return meshes[currentSlot]; }
 
 extern "C" int thunderCreate(const void *data, unsigned bytes, const uint32_t *indices, unsigned n,
                              unsigned width, unsigned height) {
     // Zig checks every guest memory range, float and index before this call.
-    if (bytes + n * 4 > 32 * 1024 * 1024 - retained.bytes)
+    if (bytes + n * 4 > 32 * 1024 * 1024 - RetainedScene::bytes)
         return 0;
     for (unsigned i = 1; i <= maxResources; ++i) {
-        Resource &r = retained.slots[i];
+        Resource &r = RetainedScene::slots[i];
         if (r.data)
             continue;
         void *block = malloc(bytes + n * 4);
@@ -114,7 +117,7 @@ extern "C" int thunderCreate(const void *data, unsigned bytes, const uint32_t *i
         if (n)
             memcpy((char *)block + bytes, indices, n * 4);
         r = {block, bytes, n, width, height, false};
-        retained.bytes += r.size();
+        RetainedScene::bytes += r.size();
         return (int)i;
     }
     return 0;
@@ -123,25 +126,25 @@ extern "C" int thunderCreate(const void *data, unsigned bytes, const uint32_t *i
 extern "C" bool thunderRelease(int handle) {
     if (handle < 1 || handle > (int)maxResources)
         return false;
-    Resource &r = retained.slots[handle];
+    Resource &r = RetainedScene::slots[handle];
     if (!r.data || r.pending)
         return false;
     // A guest may dispose immediately after present. Wait for the frame
     // callback to return and the presenter to finish recording its draw.
-    if (retained.active)
-        r.pending = retained.releasing = true;
+    if (retainedScene().active)
+        r.pending = retainedScene().releasing = true;
     else
-        retained.release(handle);
+        retainedScene().release(handle);
     return true;
 }
 
 extern "C" void thunderBegin() {
-    retained.active = false;
-    if (retained.releasing) {
+    retainedScene().active = false;
+    if (retainedScene().releasing) {
         for (unsigned i = 1; i <= maxResources; ++i)
-            if (retained.slots[i].pending)
-                retained.release(i);
-        retained.releasing = false;
+            if (RetainedScene::slots[i].pending)
+                retainedScene().release(i);
+        retainedScene().releasing = false;
     }
 }
 
@@ -154,23 +157,23 @@ struct FrameScope {
 extern "C" bool thunderIndexed(const float *data, unsigned count, int32_t bg) {
     if (count > maxDraws)
         return false;
-    if (count > retained.capacity) {
-        void *p = realloc(retained.draws, count * sizeof(DrawRecord));
+    if (count > retainedScene().capacity) {
+        void *p = realloc(retainedScene().draws, count * sizeof(DrawRecord));
         if (!p)
             return false;
-        retained.draws = (DrawRecord *)p;
-        retained.capacity = count;
+        retainedScene().draws = (DrawRecord *)p;
+        retainedScene().capacity = count;
     }
     unsigned indices = 0;
     for (unsigned i = 0; i < count; ++i) {
-        DrawRecord &record = retained.draws[i];
+        DrawRecord &record = retainedScene().draws[i];
         float *d = record.value;
         memcpy(d, data + 48 * i, 192);
         if (!(d[44] >= 1 && d[44] <= maxResources && d[45] >= 0 && d[45] <= maxResources) ||
             d[44] != (float)record.geometry() || d[45] != (float)record.texture())
             return false;
-        const Resource &geo = retained.slots[record.geometry()];
-        const Resource &tex = retained.slots[record.texture()];
+        const Resource &geo = RetainedScene::slots[record.geometry()];
+        const Resource &tex = RetainedScene::slots[record.texture()];
         if (!geo.indexCount || (record.texture() && !tex.width))
             return false;
         indices += geo.indexCount;
@@ -184,9 +187,9 @@ extern "C" bool thunderIndexed(const float *data, unsigned count, int32_t bg) {
         d[47] = d[46] ? 1 : 0;
     }
     for (int i = 0; i < 3; ++i)
-        retained.clear[i] = bg < 0 ? 0 : float((bg >> (16 - 8 * i)) & 255) / 255;
-    retained.clear[3] = bg < 0 ? 0 : 1;
-    retained.active = true;
-    retained.count = count;
+        retainedScene().clear[i] = bg < 0 ? 0 : float((bg >> (16 - 8 * i)) & 255) / 255;
+    retainedScene().clear[3] = bg < 0 ? 0 : 1;
+    retainedScene().active = true;
+    retainedScene().count = count;
     return true;
 }

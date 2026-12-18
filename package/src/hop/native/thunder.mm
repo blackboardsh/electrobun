@@ -46,9 +46,6 @@ static bool presentBitmap(CALayer *bitmap, unsigned w, unsigned h, const void *r
     return true;
 }
 
-static CALayer *sceneBitmap;
-static SoftwareScene scene;
-static NSData *cpuVertices;
 static unsigned uiFrames;
 
 static NSString *const shader = @R"metal(
@@ -101,43 +98,59 @@ using SetHandlers = void (*)(void *, void *, Pointer, SceneKey, void *, Frame);
 using Metrics = void (*)(void *, double *, double *, double *);
 static Metrics metrics;
 static void (*requestFrame)(void *);
-static CAMetalLayer *layer;
-
-static id<MTLCommandQueue> queue;
+struct MetalScene {
+    CALayer *sceneBitmap;
+    SoftwareScene scene;
+    NSData *cpuVertices;
+    CAMetalLayer *layer;
+    id<MTLCommandQueue> queue;
+    id<MTLRenderPipelineState> pipeline, indexedPipeline, transparentPipeline;
+    id<MTLDepthStencilState> depthState, transparentDepth;
+    id<MTLBuffer> resources[maxResources + 1];
+    id<MTLTexture> depth;
+    id<MTLBuffer> vertices;
+    uint32_t count;
+    double x0, lastY, dx, dy, lastTick;
+    bool dragging;
+    unsigned frames;
+    __weak NSView *rootUI;
+};
+static MetalScene scenes[sceneSlots];
+static MetalScene &metalScene() { return scenes[currentSlot]; }
 #include "fullscreen.mm"
-static id<MTLRenderPipelineState> pipeline, indexedPipeline, transparentPipeline;
-static id<MTLDepthStencilState> depthState, transparentDepth;
-static id<MTLBuffer> resources[maxResources + 1];
-
-static void freeGPUResource(unsigned slot) { resources[slot] = nil; }
+static void freeGPUResource(unsigned slot) {
+    for (auto &window : scenes) window.resources[slot] = nil;
+}
 
 static id<MTLBuffer> bufferFor(unsigned slot) {
-    if (!resources[slot]) {
-        const Resource &r = retained.slots[slot];
+    auto &state = metalScene();
+    if (!state.resources[slot]) {
+        const Resource &r = RetainedScene::slots[slot];
         const uint32_t white = 0xffffffff;
-        resources[slot] = [layer.device newBufferWithBytes:slot ? r.data : &white
+        state.resources[slot] = [state.layer.device newBufferWithBytes:slot ? r.data : &white
             length:slot ? r.size() : 4 options:MTLResourceStorageModeShared];
     }
-    return resources[slot];
+    return state.resources[slot];
 }
 
 static bool drawIndexed(id<MTLRenderCommandEncoder> enc) {
-    if (!retained.count) return true;
-    auto draws = [layer.device newBufferWithBytes:retained.draws length:retained.count*sizeof(DrawRecord)
+    if (!retainedScene().count) return true;
+    auto &state = metalScene();
+    auto draws = [state.layer.device newBufferWithBytes:retainedScene().draws length:retainedScene().count*sizeof(DrawRecord)
         options:MTLResourceStorageModeShared];
     if (!draws) return false;
     [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-    for (unsigned i = 0; i < retained.count;) {
-        const DrawRecord &d = retained.draws[i];
-        const Resource &geometry = retained.slots[d.geometry()];
+    for (unsigned i = 0; i < retainedScene().count;) {
+        const DrawRecord &d = retainedScene().draws[i];
+        const Resource &geometry = RetainedScene::slots[d.geometry()];
         id<MTLBuffer> mesh = bufferFor(d.geometry()), pixels = bufferFor(d.texture());
         if (!mesh || !pixels) return false;
-        [enc setRenderPipelineState:d.transparent() ? transparentPipeline : indexedPipeline];
-        [enc setDepthStencilState:d.transparent() ? transparentDepth : depthState];
+        [enc setRenderPipelineState:d.transparent() ? state.transparentPipeline : state.indexedPipeline];
+        [enc setDepthStencilState:d.transparent() ? state.transparentDepth : state.depthState];
         [enc setCullMode:d.value[46] ? MTLCullModeNone : MTLCullModeBack];
         [enc setVertexBuffer:mesh offset:0 atIndex:0];
         [enc setVertexBuffer:draws offset:i*sizeof(d) atIndex:1];
-        unsigned instances = retained.instances(i);
+        unsigned instances = retainedScene().instances(i);
         [enc setFragmentBuffer:pixels offset:0 atIndex:0];
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:geometry.indexCount
             indexType:MTLIndexTypeUInt32 indexBuffer:mesh indexBufferOffset:geometry.bytes instanceCount:instances];
@@ -146,55 +159,58 @@ static bool drawIndexed(id<MTLRenderCommandEncoder> enc) {
     return true;
 }
 
-static id<MTLTexture> depth;
-static id<MTLBuffer> vertices;
-static uint32_t count;
-static double x0, lastY, dx, dy, lastTick;
-static bool dragging;
-static unsigned frames;
-extern "C" bool thunderFrame(float,float,float,float,int32_t);
+extern "C" bool thunderFrame(unsigned,float,float,float,float,int32_t);
 
 extern "C" bool thunderUpload(const void *data, uint32_t n) {
-    if (sceneBitmap) {
-        cpuVertices = [NSData dataWithBytes:data length:n*28];
-        count = n;
-        return cpuVertices != nil;
+    auto &state = metalScene();
+    if (state.sceneBitmap) {
+        state.cpuVertices = [NSData dataWithBytes:data length:n*28];
+        state.count = n;
+        return state.cpuVertices != nil;
     }
-    count = n;
-    vertices = n ? [layer.device newBufferWithBytes:data length:n*28 options:MTLResourceStorageModeShared] : nil;
-    return !n || vertices;
+    state.count = n;
+    state.vertices = n ? [state.layer.device newBufferWithBytes:data length:n*28 options:MTLResourceStorageModeShared] : nil;
+    return !n || state.vertices;
 }
 
-static void pointer(void *, uint32_t kind, double x, double y, double button, double scroll, uint32_t) {
-    if (kind == 3) sceneInput.wheel -= scroll;
-    if ((kind == 1 || kind == 2) && button == 1) sceneInput.secondary = kind == 1;
-    if (kind == 1 && button == 0) dragging = true;
-    else if (kind == 0 && dragging) { dx += x-x0; dy += y-lastY; }
-    else if (kind == 2) dragging = false;
-    x0 = x;
-    lastY = y;
-    sceneInput.x = x;
-    sceneInput.y = y;
-    sceneInput.moved = true;
+static void pointer(void *view, uint32_t kind, double x, double y, double button, double scroll, uint32_t) {
+    SceneScope scope(view ? slotForView(view) : currentSlot);
+    if (currentSlot >= sceneSlots) return;
+    if (kind == 3) sceneInput().wheel -= scroll;
+    if ((kind == 1 || kind == 2) && button == 1) sceneInput().secondary = kind == 1;
+    auto &state = metalScene();
+    if (kind == 1 && button == 0) state.dragging = true;
+    else if (kind == 0 && state.dragging) { state.dx += x-state.x0; state.dy += y-state.lastY; }
+    else if (kind == 2) state.dragging = false;
+    state.x0 = x;
+    state.lastY = y;
+    sceneInput().x = x;
+    sceneInput().y = y;
+    sceneInput().moved = true;
 }
 
 extern "C" bool thunderOverlayEnabled();
-extern "C" void thunderOverlayPointer(uint32_t kind,double x,double y,double button,double scroll) {
+extern "C" void thunderOverlayPointer(unsigned slot,uint32_t kind,double x,double y,double button,double scroll) {
+    SceneScope scope(slot);
     pointer(nullptr,kind,x,y,button,scroll,0);
 }
-extern "C" bool thunderOverlayKey(uint32_t code,uint32_t mods,uint32_t down,const char *key) {
+extern "C" bool thunderOverlayKey(unsigned slot,uint32_t code,uint32_t mods,uint32_t down,const char *key) {
+    SceneScope scope(slot);
     return sceneKey(nullptr,code,mods,down,0,"",key);
 }
 @protocol SparkHostView
 @property (readonly) NSView *nsView;
 @end
-static __weak NSView *rootUI;
+
 static void stackOverlay(void *);
 
 static void draw(void *view, double time) {
+    SceneScope scope(slotForView(view));
+    if (currentSlot >= sceneSlots) return;
     // Keep the independent UI responsive when the scene needs a shader
     // backend. Sending unsupported passes would mark the whole guest failed.
-    if (sceneBitmap && thunderOverlayEnabled()) {
+    auto &state = metalScene();
+    if (state.sceneBitmap && thunderOverlayEnabled()) {
         fprintf(stderr, "Thunder programmable passes require Metal. GPU UI remains available.\n");
         return;
     }
@@ -202,77 +218,77 @@ static void draw(void *view, double time) {
     metrics(view,&w,&h,&scale);
     if (w < 1 || h < 1) return;
     // GPU surfaces follow the cursor even beyond the view bounds.
-    if ([layer.delegate isKindOfClass:NSView.class]) {
-        NSView *surface = (NSView *)layer.delegate;
+    if ([state.layer.delegate isKindOfClass:NSView.class]) {
+        NSView *surface = (NSView *)state.layer.delegate;
         NSWindow *window = surface.window;
         if (window) {
             NSPoint p = [surface convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
-            sceneInput.x = p.x;
-            sceneInput.y = surface.isFlipped ? p.y : h - p.y;
-            sceneInput.moved = true;
+            sceneInput().x = p.x;
+            sceneInput().y = surface.isFlipped ? p.y : h - p.y;
+            sceneInput().moved = true;
         }
     }
-    sceneInput.width = w;
-    sceneInput.height = h;
-    sceneInput.reducedMotion = thunderOverlayEnabled() && NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    sceneInput().width = w;
+    sceneInput().height = h;
+    sceneInput().reducedMotion = thunderOverlayEnabled() && NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     const double ratio = fmin(scale,fmin(2.,2048./fmax(w,h)));
-    sceneInput.pixelWidth = round(w*ratio);
-    sceneInput.pixelHeight = round(h*ratio);
-    full::ctx.begin(sceneInput.pixelWidth,sceneInput.pixelHeight);
+    sceneInput().pixelWidth = round(w*ratio);
+    sceneInput().pixelHeight = round(h*ratio);
+    full::contexts[currentSlot].begin(sceneInput().pixelWidth,sceneInput().pixelHeight);
     FrameScope frameScope;
-    bool ok = thunderFrame(fmin(.05,fmax(0.,time-lastTick)),w/h,dx,dy,dragging);
-    sceneInput.wheel=0;
+    bool ok = thunderFrame(currentSlot,fmin(.05,fmax(0.,time-state.lastTick)),w/h,state.dx,state.dy,state.dragging);
+    sceneInput().wheel=0;
     if (!ok) { fprintf(stderr,"Thunder frame failed\n");return; }
-    dx = dy = 0;
-    lastTick = time;
+    state.dx = state.dy = 0;
+    state.lastTick = time;
     CGSize pixels = CGSizeMake(round(w*scale),round(h*scale));
     if (thunderOverlayEnabled()) {
-        if (full::ctx.presented && !frames++) fprintf(stderr,"Thunder Metal fullscreen %dx%d\n",full::ctx.width,full::ctx.height);
+        if (full::contexts[currentSlot].presented && !state.frames++) fprintf(stderr,"Thunder Metal fullscreen %dx%d\n",full::contexts[currentSlot].width,full::contexts[currentSlot].height);
         requestFrame(view);
         return;
     }
-    if (sceneBitmap) {
-        bool drawn = retained.active ? retained.render(scene, pixels.width, pixels.height) :
-            scene.render(pixels.width, pixels.height, (const float *)cpuVertices.bytes, count);
-        if (drawn && presentBitmap(sceneBitmap, pixels.width, pixels.height, scene.rgba) &&
-            (retained.active || count)) {
-            if (!frames) fprintf(stderr, "Thunder CPU scene\n");
-            frames++;
+    if (state.sceneBitmap) {
+        bool drawn = retainedScene().active ? retainedScene().render(state.scene, pixels.width, pixels.height) :
+            state.scene.render(pixels.width, pixels.height, (const float *)state.cpuVertices.bytes, state.count);
+        if (drawn && presentBitmap(state.sceneBitmap, pixels.width, pixels.height, state.scene.rgba) &&
+            (retainedScene().active || state.count)) {
+            if (!state.frames) fprintf(stderr, "Thunder CPU scene\n");
+            state.frames++;
         }
         requestFrame(view);
         return;
     }
-    if (!depth || !CGSizeEqualToSize(pixels,layer.drawableSize) ||
-        depth.width != pixels.width || depth.height != pixels.height) {
-        layer.drawableSize = pixels;
+    if (!state.depth || !CGSizeEqualToSize(pixels,state.layer.drawableSize) ||
+        state.depth.width != pixels.width || state.depth.height != pixels.height) {
+        state.layer.drawableSize = pixels;
         auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
             width:pixels.width height:pixels.height mipmapped:NO];
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageRenderTarget;
-        depth = [layer.device newTextureWithDescriptor:desc];
+        state.depth = [state.layer.device newTextureWithDescriptor:desc];
     }
-    id<CAMetalDrawable> drawable = [layer nextDrawable];
-    if (drawable && depth) {
+    id<CAMetalDrawable> drawable = [state.layer nextDrawable];
+    if (drawable && state.depth) {
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-        const float *bg = retained.clear;
-        pass.colorAttachments[0].clearColor = retained.active ?
+        const float *bg = retainedScene().clear;
+        pass.colorAttachments[0].clearColor = retainedScene().active ?
             MTLClearColorMake(bg[0], bg[1], bg[2], bg[3]) : MTLClearColorMake(0,0,0,0);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.depthAttachment.texture = depth;
+        pass.depthAttachment.texture = state.depth;
         pass.depthAttachment.loadAction = MTLLoadActionClear;
         pass.depthAttachment.clearDepth = 1;
-        auto cmd = [queue commandBuffer];
+        auto cmd = [state.queue commandBuffer];
         auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
-        [enc setRenderPipelineState:pipeline];
-        [enc setDepthStencilState:depthState];
-        if (retained.active) {
-            if (drawIndexed(enc)) frames++;
-        } else if (vertices && count) {
-            [enc setVertexBuffer:vertices offset:0 atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:count];
-            frames++;
+        [enc setRenderPipelineState:state.pipeline];
+        [enc setDepthStencilState:state.depthState];
+        if (retainedScene().active) {
+            if (drawIndexed(enc)) state.frames++;
+        } else if (state.vertices && state.count) {
+            [enc setVertexBuffer:state.vertices offset:0 atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:state.count];
+            state.frames++;
         }
         [enc endEncoding];
         [cmd presentDrawable:drawable];
@@ -282,95 +298,93 @@ static void draw(void *view, double time) {
 }
 
 static bool initMetalScene() {
-    layer.presentsWithTransaction = NO;
-    layer.allowsNextDrawableTimeout = YES;
-    id<MTLDevice> device = layer.device;
-    queue = [device newCommandQueue];
+    auto &state = metalScene();
+    state.layer.presentsWithTransaction = NO;
+    state.layer.allowsNextDrawableTimeout = YES;
+    id<MTLDevice> device = state.layer.device;
+    state.queue = [device newCommandQueue];
     NSError *error = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:shader options:nil error:&error];
     if (!lib) { NSLog(@"Thunder shader: %@",error); return false; }
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
-    full::ctx.triangle=[lib newFunctionWithName:@"fullscreenVertex"];
+    full::contexts[currentSlot].triangle=[lib newFunctionWithName:@"fullscreenVertex"];
     desc.vertexFunction = [lib newFunctionWithName:@"projectVertex"];
     desc.fragmentFunction = [lib newFunctionWithName:@"shade"];
-    desc.colorAttachments[0].pixelFormat = layer.pixelFormat;
+    desc.colorAttachments[0].pixelFormat = state.layer.pixelFormat;
     desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-    pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    state.pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
     desc.vertexFunction = [lib newFunctionWithName:@"meshVertex"];
     desc.fragmentFunction = [lib newFunctionWithName:@"meshPixel"];
-    indexedPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    state.indexedPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
     auto color = desc.colorAttachments[0];
     color.blendingEnabled = YES;
     color.destinationRGBBlendFactor = color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    transparentPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-    if (!transparentPipeline || !indexedPipeline || !pipeline || !queue) { NSLog(@"Thunder pipeline: %@",error); return false; }
-    auto state = [MTLDepthStencilDescriptor new];
-    state.depthWriteEnabled = YES;
-    state.depthCompareFunction = MTLCompareFunctionLess;
-    depthState = [device newDepthStencilStateWithDescriptor:state];
-    state.depthWriteEnabled = NO;
-    transparentDepth = [device newDepthStencilStateWithDescriptor:state];
-    return depthState && transparentDepth;
+    state.transparentPipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!state.transparentPipeline || !state.indexedPipeline || !state.pipeline || !state.queue) { NSLog(@"Thunder pipeline: %@",error); return false; }
+    auto depthDesc = [MTLDepthStencilDescriptor new];
+    depthDesc.depthWriteEnabled = YES;
+    depthDesc.depthCompareFunction = MTLCompareFunctionLess;
+    state.depthState = [device newDepthStencilStateWithDescriptor:depthDesc];
+    depthDesc.depthWriteEnabled = NO;
+    state.transparentDepth = [device newDepthStencilStateWithDescriptor:depthDesc];
+    return state.depthState && state.transparentDepth;
 }
 
-static void releaseScene(void *) {
-    full::ctx.close();
-    [sceneBitmap removeFromSuperlayer];
-    sceneBitmap = nil;
-    cpuVertices = nil;
-    scene.close();
-    sceneInput = {};
-    retained.close();
-    resources[0] = nil;
-    indexedPipeline = nil;
-    transparentPipeline = nil;
-    transparentDepth = nil;
-    layer = nil;
-    vertices = nil;
-    depth = nil;
-    depthState = nil;
-    pipeline = nil;
-    queue = nil;
-    count = frames = 0;
+static void releaseScene(void *view) {
+    SceneScope scope(slotForView(view));
+    if (currentSlot >= sceneSlots) return;
+    sceneViews[currentSlot] = nullptr;
+    full::contexts[currentSlot].close();
+    auto &state = metalScene();
+    [state.sceneBitmap removeFromSuperlayer];
+    state.scene.close();
+    sceneInput() = {};
+    retainedScene().close();
+    metalScene() = {};
 }
 
-extern "C" bool hopThunder(void *view, void *handle) {
+extern "C" bool hopThunder(void *view, void *handle, unsigned slot) {
+    SceneScope scope(slot);
+    if (sceneViews[slot]) releaseScene(sceneViews[slot]);
     auto handlers = (SetHandlers)dlsym(RTLD_DEFAULT,"wgpuViewSetUIHandlers");
     metrics = (Metrics)dlsym(RTLD_DEFAULT,"wgpuViewGetMetrics");
     requestFrame = (void (*)(void *))dlsym(RTLD_DEFAULT,"wgpuViewRequestFrame");
     if (!handlers || !metrics || !requestFrame) return false;
-    layer = (__bridge CAMetalLayer *)handle;
+    auto &state = metalScene();
+    state.layer = (__bridge CAMetalLayer *)handle;
     auto destroy = (void (*)(void *, void *, void (*)(void *)))dlsym(RTLD_DEFAULT, "wgpuViewSetUIDestroyHandler");
-    if (!layer || !destroy) return false;
-    layer.opaque = NO;
+    if (!state.layer || !destroy) return false;
+    state.layer.opaque = NO;
     if (thunderOverlayEnabled()) stackOverlay(view);
-    full::ctx.profile = getenv("SPARK_PROFILE_PASSES") != nullptr;
-    if (forceSoftware() || !layer.device || !initMetalScene())
-        sceneBitmap = bitmapLayer(layer);
+    full::contexts[currentSlot].profile = getenv("SPARK_PROFILE_PASSES") != nullptr;
+    if (forceSoftware() || !state.layer.device || !initMetalScene())
+        state.sceneBitmap = bitmapLayer(state.layer);
+    sceneViews[slot] = view;
     destroy(view,view,releaseScene);
     handlers(view,view,pointer,sceneKey,nullptr,draw);
     requestFrame(view);
     return true;
 }
 
-extern "C" bool hopThunderReady() { return uiFrames && frames > 1; }
+extern "C" bool hopThunderReady() { return uiFrames && metalScene().frames > 1; }
 
 extern "C" bool hopThunderTest() {
     pointer(nullptr,1,40,40,0,0,0);
     pointer(nullptr,0,75,60,0,0,0);
     pointer(nullptr,2,75,60,0,0,0);
-    fprintf(stderr, "Thunder presented %u UI frames, %u scene frames\n", uiFrames, frames);
-    return hopThunderReady() && dx > 0 && !dragging;
+    auto &state = metalScene();
+    fprintf(stderr, "Thunder presented %u UI frames, %u scene frames\n", uiFrames, state.frames);
+    return hopThunderReady() && state.dx > 0 && !state.dragging;
 }
 
 #include "presenter.mm"
 
 static void stackOverlay(void *view) {
     NSView *sceneView = [(__bridge id<SparkHostView>)view nsView];
-    NSView *root = rootUI;
+    NSView *root = metalScene().rootUI;
     if (!root.superview || root.superview != sceneView.superview) return;
     [root.superview addSubview:root positioned:NSWindowAbove relativeTo:sceneView];
-    auto uiLayer = uiSurfaces[0].uiLayer;
+    auto uiLayer = uiSurfaces[currentSlot].uiLayer;
     uiLayer.zPosition=1;
     uiLayer.opaque=NO;
     [root.window makeFirstResponder:root];

@@ -131,11 +131,12 @@ struct MetalUI {
 static MetalUI uiSurfaces[33];
 extern "C" bool thunderUISoftware(unsigned slot) { return uiSurfaces[slot].uiBitmap != nil; }
 extern "C" void thunderUIRelease(unsigned slot) {
+    if (sceneViews[slot]) releaseScene(sceneViews[slot]);
     uiSurfaces[slot].thunderUIRelease();
     if (!slot) uiFrames = 0;
 }
-extern "C" bool thunderUIInit(unsigned slot, void *view) {
-    if (!slot) rootUI = [(__bridge id<SparkHostView>)view nsView];
+extern "C" bool thunderUIInit(unsigned slot, void *view, bool) {
+    scenes[slot].rootUI = [(__bridge id<SparkHostView>)view nsView];
     return uiSurfaces[slot].thunderUIInit(view);
 }
 extern "C" void thunderAtlas(unsigned slot, unsigned i,unsigned x,unsigned y,unsigned w,unsigned h,const void *bytes) {

@@ -12,7 +12,7 @@ static void freeGPUResource(unsigned slot) {
 int main() {
     (void)forceSoftware();
     assert(thunderInput(0) == 0 && thunderInput(1) == 0);
-    sceneInput = {true, 75, 25, 100, 100, 0};
+    sceneInput() = {true, 75, 25, 100, 100, 0, 0, 0, 0, false, false};
     assert(thunderInput(0) == .5f && thunderInput(1) == .5f);
     assert(sceneKey(nullptr, 123, 0, 1, 0, "", ""));
     assert(sceneKey(nullptr, 0, 0, 1, 0, " ", " "));
@@ -46,16 +46,32 @@ int main() {
         d[45] = i == 2 ? 0 : float(tex);
         d[14] = i == 2 ? -.1f : 0;
     }
+    // Reuse an app-owned mesh across windows, then release just one target.
+    int native;
+    sceneViews[2] = &native;
+    assert(sceneKey(&native, 123, 0, 1, 0, "", "ArrowLeft"));
+    assert(thunderInput(2) == 0);
+    {
+        SceneScope scope(2);
+        assert(thunderInput(2) == 1 && thunderInput(0) == 0);
+        assert(thunderIndexed(draws, 3, 0xFFFFFF));
+        assert(retainedScene().clear[0] == 1);
+        retainedScene().close();
+    }
+    sceneViews[2] = nullptr;
+    assert(!sceneKey(&native, 123, 0, 1, 0, "", "ArrowLeft"));
+    assert(currentSlot == 0 && thunderInput(2) == 0 && thunderInput(0) == .5f);
+    assert(!retainedScene().draws && !retainedScene().clear[0] && !freed);
     thunderBegin();
     {
         FrameScope frame;
         assert(thunderIndexed(draws, 3, 0));
-        assert(retained.instances(0) == 2 && retained.instances(2) == 1);
+        assert(retainedScene().instances(0) == 2 && retainedScene().instances(2) == 1);
         assert(thunderRelease(tex));
         assert(!thunderRelease(tex));
         assert(thunderRelease(mesh));
         assert(!freed);
-        assert(retained.render(cpu, 16, 8));
+        assert(retainedScene().render(cpu, 16, 8));
         // Each half is its own instance. The white overlay must cover
         // every sample on the shared diagonal exactly once.
         for (unsigned y = 0; y < 8; ++y) {
@@ -69,12 +85,12 @@ int main() {
             }
         }
     }
-    assert(freed == 2 && !retained.bytes);
+    assert(freed == 2 && !RetainedScene::bytes);
     assert(!thunderIndexed(draws, 3, 0));
     draws[44] = .5f;
     assert(!thunderIndexed(draws, 3, 0));
     assert(!thunderIndexed(draws, maxDraws + 1, 0));
     assert(!thunderRelease(-1) && !thunderRelease(0));
     cpu.close();
-    retained.close();
+    retainedScene().close();
 }

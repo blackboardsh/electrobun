@@ -211,7 +211,7 @@ struct Surface {
     bool prepare(unsigned slot) {
         if (resources[slot])
             return true;
-        const Resource &r = retained.slots[slot];
+        const Resource &r = RetainedScene::slots[slot];
         D3D12_HEAP_PROPERTIES heap = {};
         heap.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC d = {};
@@ -235,9 +235,9 @@ struct Surface {
 
     void drawIndexed() {
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        for (unsigned i = 0; i < retained.count;) {
-            const DrawRecord &record = retained.draws[i];
-            const Resource &geo = retained.slots[record.geometry()];
+        for (unsigned i = 0; i < retainedScene().count;) {
+            const DrawRecord &record = retainedScene().draws[i];
+            const Resource &geo = RetainedScene::slots[record.geometry()];
             auto base = resources[record.geometry()]->GetGPUVirtualAddress();
             D3D12_VERTEX_BUFFER_VIEW verts = {base, geo.bytes, 44};
             D3D12_INDEX_BUFFER_VIEW indices = {base + geo.bytes, geo.indexCount * 4,
@@ -249,7 +249,7 @@ struct Surface {
                                                    resources[record.texture()]->GetGPUVirtualAddress());
             cmd->IASetVertexBuffers(0, 1, &verts);
             cmd->IASetIndexBuffer(&indices);
-            unsigned instances = retained.instances(i);
+            unsigned instances = retainedScene().instances(i);
             cmd->DrawIndexedInstanced(geo.indexCount, instances, 0, 0, 0);
             i += instances;
         }
@@ -290,17 +290,17 @@ struct Surface {
             return false;
         if ((width != w || height != h) && !resize(w, h))
             return false;
-        const bool indexed = geometry && retained.active;
+        const bool indexed = geometry && retainedScene().active;
         if (indexed) {
-            for (unsigned i = 0; i < retained.count; ++i) {
-                const DrawRecord &d = retained.draws[i];
+            for (unsigned i = 0; i < retainedScene().count; ++i) {
+                const DrawRecord &d = retainedScene().draws[i];
                 if (!prepare(d.geometry()) || !prepare(d.texture()))
                     return false;
             }
-            data = retained.draws;
+            data = retainedScene().draws;
         }
         UINT pitch = (w * 4 + 255) & ~255u;
-        size_t size = indexed    ? retained.count * sizeof(DrawRecord)
+        size_t size = indexed    ? retainedScene().count * sizeof(DrawRecord)
                       : geometry ? n * 28
                                  : size_t(h) * pitch;
         if (size > capacity) {
@@ -344,7 +344,7 @@ struct Surface {
             dev->CreateRenderTargetView(back, nullptr, color);
             cmd->OMSetRenderTargets(1, &color, FALSE, &z);
             const float clear[] = {0, 0, 0, 1};
-            cmd->ClearRenderTargetView(color, indexed ? retained.clear : clear, 0, nullptr);
+            cmd->ClearRenderTargetView(color, indexed ? retainedScene().clear : clear, 0, nullptr);
             cmd->ClearDepthStencilView(z, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
             D3D12_VIEWPORT viewport = {0, 0, float(w), float(h), 0, 1};
             D3D12_RECT scissor = {0, 0, LONG(w), LONG(h)};

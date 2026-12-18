@@ -4,9 +4,9 @@ const loop = @import("loop.zig");
 const std = @import("std");
 const ui = @import("electrobun_ui");
 const eb = @import("electrobun");
-extern fn hopThunder(view: *anyopaque, metal: *anyopaque) bool;
+extern fn hopThunder(view: *anyopaque, metal: *anyopaque, slot: u32) bool;
 extern fn hopThunderTest() bool;
-extern fn hopRepaintAfterResize(id: u32) bool;
+pub extern fn hopRepaintAfterResize(id: u32) bool;
 var core: *eb.Core = undefined;
 var window: u32 = 0;
 var root: u32 = 0;
@@ -17,25 +17,25 @@ var committed = false;
 var gpu = Pane{};
 var web = Pane{};
 var source: []const u8 = "";
-const Pane = struct {
+pub const Pane = struct {
     node: u32 = 0,
     id: u32 = 0,
     frame: ?eb.Rect = null,
-    fn measure(self: Pane, inst: *ui.capi.Instance) ?eb.Rect {
+    pub fn measure(self: Pane, inst: *ui.capi.Instance) ?eb.Rect {
         const state = inst.watches.get(self.node) orelse return null;
         if (!state.visible) return null;
         const rect = state.rect orelse return null;
         return .{ .x = rect[0], .y = rect[1], .width = rect[2], .height = rect[3] };
     }
-    fn place(self: *Pane, rect: ?eb.Rect, is_gpu: bool) !void {
+    pub fn place(self: *Pane, rect: ?eb.Rect, is_gpu: bool, owner: u32, ctx: ?*anyopaque, attach: *const fn (?*anyopaque) callconv(.c) void) !void {
         if (std.meta.eql(self.frame, rect)) return;
         if (rect) |frame| {
             if (testing) std.debug.print("surface {s} {d}x{d} at {d},{d}\n", .{ if (is_gpu) "gpu" else "web", frame.width, frame.height, frame.x, frame.y });
             if (self.id == 0) {
                 if (is_gpu) {
                     if (!@import("hop_options").thunder) return error.ThunderDisabled;
-                    self.id = try core.createWGPUView(.{ .window_id = window, .frame = frame, .auto_resize = false });
-                    loop.post(0, null, attachThunder);
+                    self.id = try core.createWGPUView(.{ .window_id = owner, .frame = frame, .auto_resize = false });
+                    loop.post(0, ctx, attach);
                 } else {
                     self.id = try makeWebview(window, frame, source, false);
                     loop.post(12000, null, offline);
@@ -222,8 +222,8 @@ fn syncViews(_: ?*anyopaque) callconv(.c) void {
 
 fn tryPlace(bounds: eb.Rect, left: ?eb.Rect, right: ?eb.Rect) !void {
     const changed = !std.meta.eql(left, gpu.frame) or !std.meta.eql(right, web.frame);
-    try gpu.place(left, true);
-    try web.place(right, false);
+    try gpu.place(left, true, window, null, attachThunder);
+    try web.place(right, false, window, null, attachThunder);
     // The root X11 drawing and input windows sit above GTK's WebKit widget.
     // Exclude both panes so raising the root on resize cannot swallow drags.
     if (@import("builtin").os.tag == .linux and changed) {
@@ -245,9 +245,12 @@ fn tryPlace(bounds: eb.Rect, left: ?eb.Rect, right: ?eb.Rect) !void {
 }
 
 fn attachThunder(_: ?*anyopaque) callconv(.c) void {
-    const view = (core.getWGPUViewPointer(gpu.id) catch null) orelse return;
-    const layer = (core.getWGPUViewNativeHandle(gpu.id) catch null) orelse return;
-    if (!hopThunder(view, layer)) std.log.err("Hop gpu unavailable", .{});
+    bindScene(gpu.id, 0);
+}
+pub fn bindScene(id: u32, slot: u32) void {
+    const view = (core.getWGPUViewPointer(id) catch null) orelse return;
+    const layer = (core.getWGPUViewNativeHandle(id) catch null) orelse return;
+    if (!hopThunder(view, layer, slot)) std.log.err("Hop gpu unavailable", .{});
 }
 
 fn webEvent(_: u32, event: [*:0]const u8, url: [*:0]const u8) callconv(.c) void {

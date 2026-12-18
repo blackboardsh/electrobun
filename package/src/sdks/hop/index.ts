@@ -526,6 +526,7 @@ export class WindowOptions {
 @external("hop", "uiWindow")
 declare function uiWindow(op: i32, handle: i32, name: string, aux: usize, capacity: i32): i32
 
+// Additional window ID during its UI handler or Thunder frame, zero otherwise.
 export function currentUIWindowId(): i32 { return uiWindow(6, 0, "", 0, 0) }
 
 export class BrowserWindow {
@@ -538,7 +539,8 @@ export class BrowserWindow {
   }
 
   // Call once after WindowEvent.Ready. Define initial values before the
-  // first mount turn. Each window has its own template, fields and signals.
+  // first mount turn. Each window has its own template, fields, signals
+  // and optional Thunder scene (one gpuview per document).
   mountUI(html: string, css: string = ""): bool {
     return uiWindow(0, this.id, html, changetype<usize>(css), 0) != 0
   }

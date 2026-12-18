@@ -3,12 +3,13 @@ const std = @import("std");
 const ui = @import("electrobun_ui");
 const alloc = std.heap.c_allocator;
 extern fn thunderUISoftware(u32) bool;
-extern fn thunderUIInit(u32, *anyopaque) bool;
+extern fn thunderUIInit(u32, *anyopaque, bool) bool;
 extern fn thunderAtlas(u32, u32, u32, u32, u32, u32, [*]const u8) void;
 extern fn thunderUIRender(u32, u32, u32, f32, [*]const u8, usize, bool) bool;
 extern fn thunderUIRelease(u32) void;
 const Slot = struct {
     live: bool = false,
+    owner: i32 = 0,
     renderer: ?ui.gpu.Renderer = null,
 };
 var slots: [33]Slot = @splat(.{});
@@ -22,6 +23,15 @@ fn Callbacks(comptime slot: u32) type {
         fn paint(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
             return draw(slot, engine, w, h, scale);
         }
+        fn pointer(engine: *ui.Ui, kind: u32, x: f32, y: f32, a: f64, b: f64) void {
+            scenePointer(slot, engine, kind, x, y, a, b);
+        }
+        fn key(engine: *ui.Ui, code: u32, mods: u32, down: u32, raw: [*:0]const u8) bool {
+            return sceneKey(slot, engine, code, mods, down, raw);
+        }
+        fn frame(time: f64, w: f64, h: f64, scale: f64) bool {
+            return thunderOverlayFrame(slot, time, w, h, scale);
+        }
         fn dispose() void {
             release(slot);
         }
@@ -29,45 +39,47 @@ fn Callbacks(comptime slot: u32) type {
 }
 const callbacks = blk: {
     var list: [slots.len]ui.host_electrobun.Presenter = undefined;
-    for (0..slots.len) |i| list[i] = .{ .draw = Callbacks(i).paint, .release = Callbacks(i).dispose };
+    for (0..slots.len) |i| list[i] = .{ .draw = Callbacks(i).paint, .release = Callbacks(i).dispose, .scene_pointer = Callbacks(i).pointer, .scene_key = Callbacks(i).key, .scene_frame = if (@import("builtin").os.tag == .macos) null else Callbacks(i).frame };
     break :blk list;
 };
 
 pub var overlay = false;
-extern fn thunderOverlayPointer(u32, f64, f64, f64, f64) void;
-extern fn thunderOverlayKey(u32, u32, u32, [*:0]const u8) bool;
+extern fn thunderOverlayPointer(u32, u32, f64, f64, f64, f64) void;
+extern fn thunderOverlayKey(u32, u32, u32, u32, [*:0]const u8) bool;
 
-fn scenePointer(engine: *ui.Ui, kind: u32, x: f32, y: f32, a: f64, b: f64) void {
+fn scenePointer(slot: u32, engine: *ui.Ui, kind: u32, x: f32, y: f32, a: f64, b: f64) void {
     const hit = engine.ix.hitTest(x, y);
     if (kind != 0 and kind != 2 and (hit == ui.dom.null_id or !std.mem.eql(u8, engine.doc.tagName(hit), "gpuview"))) return;
-    thunderOverlayPointer(kind, x, y, a, b);
+    thunderOverlayPointer(slot, kind, x, y, a, b);
 }
-fn sceneKey(engine: *ui.Ui, code: u32, mods: u32, down: u32, raw: [*:0]const u8) bool {
+fn sceneKey(slot: u32, engine: *ui.Ui, code: u32, mods: u32, down: u32, raw: [*:0]const u8) bool {
     if (down != 0 and (mods & 14 != 0 or engine.ix.edits.contains(engine.doc.focused))) return false;
-    return thunderOverlayKey(code, mods, down, raw);
+    return thunderOverlayKey(slot, code, mods, down, raw);
 }
 
-extern fn thunderOverlayFrame(f64, f64, f64, f64) bool;
-
-fn sceneFrame(time: f64, w: f64, h: f64, scale: f64) bool {
-    return thunderOverlayFrame(time, w, h, scale);
+extern fn thunderOverlayFrame(u32, f64, f64, f64, f64) bool;
+pub fn owner(slot: u32) ?i32 {
+    if (slot >= slots.len or !slots[slot].live) return null;
+    return slots[slot].owner;
 }
-
 pub fn attach(id: u32, view: *anyopaque) bool {
-    return attachSlot(0, id, view);
+    return attachSlot(0, id, view, 0, overlay);
 }
-pub fn attachChild(id: u32, view: *anyopaque) bool {
-    for (1..slots.len) |i| if (!slots[i].live) return attachSlot(@intCast(i), id, view);
-    return false;
+pub fn attachChild(id: u32, view: *anyopaque, handle: i32, has_gpu: bool) ?u32 {
+    for (1..slots.len) |i| if (!slots[i].live) {
+        const slot: u32 = @intCast(i);
+        return if (attachSlot(slot, id, view, handle, overlay and has_gpu)) slot else null;
+    };
+    return null;
 }
-fn attachSlot(slot: u32, id: u32, view: *anyopaque) bool {
-    if (slots[slot].live or !thunderUIInit(slot, view)) return false;
-    slots[slot].live = true;
+fn attachSlot(slot: u32, id: u32, view: *anyopaque, handle: i32, passes: bool) bool {
+    if (slots[slot].live or !thunderUIInit(slot, view, passes)) return false;
+    slots[slot] = .{ .live = true, .owner = handle };
     var api = callbacks[slot];
-    if (slot == 0 and overlay) {
-        api.scene_pointer = scenePointer;
-        api.scene_key = sceneKey;
-        if (@import("builtin").os.tag != .macos) api.scene_frame = sceneFrame;
+    if (!passes) {
+        api.scene_pointer = null;
+        api.scene_key = null;
+        api.scene_frame = null;
     }
     if (ui.host_electrobun.attachPresenter(id, view, api)) return true;
     release(slot);

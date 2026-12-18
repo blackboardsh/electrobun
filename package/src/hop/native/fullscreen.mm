@@ -46,9 +46,9 @@ struct Context {
         uniforms = ops = draws = uploads = 0;
     }
     bool start() {
-        if (!queue || !triangle || width < 1 || height < 1 || width > 2048 || height > 2048)
+        if (!metalScene().queue || !triangle || width < 1 || height < 1 || width > 2048 || height > 2048)
             return false;
-        cmd = [queue commandBuffer];
+        cmd = [metalScene().queue commandBuffer];
         for (int i = 0; i < 8; i++) {
             auto image = textures[i].image;
             if (image && image.textureType == MTLTextureType2D &&
@@ -81,7 +81,7 @@ struct Context {
         desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         if (!len)
             desc.storageMode = MTLStorageModePrivate;
-        auto image = [layer.device newTextureWithDescriptor:desc];
+        auto image = [metalScene().layer.device newTextureWithDescriptor:desc];
         if (!image)
             return false;
         if (len)
@@ -99,12 +99,12 @@ struct Context {
                                                   : wrap == 2 ? MTLSamplerAddressModeMirrorRepeat
                                                               : MTLSamplerAddressModeClampToEdge;
         state.tAddressMode = wrap == 1 ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
-        textures[slot] = {image, [layer.device newSamplerStateWithDescriptor:state], bytes};
+        textures[slot] = {image, [metalScene().layer.device newSamplerStateWithDescriptor:state], bytes};
         return textures[slot].sampler != nil;
     }
     bool shader(int op, int slot, NSString *text) {
         NSError *error = nil;
-        id<MTLLibrary> lib = [layer.device newLibraryWithSource:text options:nil error:&error];
+        id<MTLLibrary> lib = [metalScene().layer.device newLibraryWithSource:text options:nil error:&error];
         if (!lib) {
             NSLog(@"Thunder shader %d: %@", slot, error);
             return false;
@@ -154,7 +154,7 @@ struct Context {
         }
         NSError *error = nil;
         MTLRenderPipelineReflection *reflection = nil;
-        p.pipeline = [layer.device newRenderPipelineStateWithDescriptor:desc
+        p.pipeline = [metalScene().layer.device newRenderPipelineStateWithDescriptor:desc
                                                                 options:MTLPipelineOptionBindingInfo |
                                                                         MTLPipelineOptionBufferTypeInfo
                                                              reflection:&reflection
@@ -266,8 +266,8 @@ struct Context {
         if (++draws > 12 || out < -1 || out > 7 || source < 0 || source > 7)
             return false;
         if (out < 0 && !drawable) {
-            layer.drawableSize = CGSizeMake(width, height);
-            drawable = [layer nextDrawable];
+            metalScene().layer.drawableSize = CGSizeMake(width, height);
+            drawable = [metalScene().layer nextDrawable];
         }
         id<MTLTexture> target = out < 0 ? drawable.texture : textures[out].image;
         if (!target)
@@ -363,7 +363,7 @@ struct Context {
             if (a < 1 || a > 4 || b < 0 || b > 4 || stride < a + b || stride > 63 || !len ||
                 len % (4 * stride))
                 return false;
-            auto buffer = [layer.device newBufferWithBytes:data
+            auto buffer = [metalScene().layer.device newBufferWithBytes:data
                                                     length:len
                                                    options:MTLResourceStorageModeShared];
             if (!buffer)
@@ -374,11 +374,11 @@ struct Context {
         return false;
     }
 };
-static Context ctx;
+static Context contexts[sceneSlots];
 } // namespace full
 extern "C" bool thunderPass(int op, int slot, const void *data, int len, float x, float y, float z,
                             float w) {
-    auto &ctx = full::ctx;
+    auto &ctx = full::contexts[currentSlot];
     if ((!ctx.ops && !ctx.start()) || !ctx.encode(op, slot, data, len, x, y, z, w)) {
         fprintf(stderr, "Thunder pass rejected op=%d slot=%d\n", op, slot);
         return false;

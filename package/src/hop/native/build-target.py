@@ -71,7 +71,7 @@ def main():
     if args.os == "macos":
         run(sys.executable, "shader.py", dest)
         run("xcrun", "clang++", "-arch", "arm64" if args.arch == "aarch64" else "x86_64",
-            "-mmacosx-version-min=14", "-std=c++20", "-fobjc-arc", "-O2", "-I", dest,
+            "-mmacosx-version-min=14", "-std=c++20", "-fobjc-arc", "-fno-cxx-exceptions", "-O2", "-I", dest,
             "-c", "thunder.mm", "-o", dest / "thunder.o")
     else:
         includes = []

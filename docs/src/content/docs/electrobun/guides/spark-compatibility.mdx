@@ -12,7 +12,7 @@ If you're moving an existing app, check how it handles windows, web content and 
 | Feature | Spark desktop | What changes |
 | --- | --- | --- |
 | [Windows](/electrobun/guides/spark-windows/) | A primary reactive GPU UI and independent browser windows, or a tray with no initial window | Each additional window can mount its own reactive document. Use the window handle to address its fields and signals. |
-| GPU rendering | Thunder and Thumper, with CPU rendering for supported UI and scene operations | The host owns the device. Raw Dawn handles, arbitrary WebGPU surfaces and multiple independent scene targets aren't exposed. |
+| GPU rendering | Thunder and Thumper, with CPU rendering for supported UI and scene operations | Each GPU UI window supports one independent Thunder scene. The host owns the device. Raw Dawn handles and arbitrary WebGPU surfaces aren't exposed. |
 | [Webviews](/electrobun/guides/spark-views/) | Native system webviews with navigation, layout, zoom, find, inspection and a bridge for bundled pages | Use string messages or typed SparkRPC methods on bundled pages. HTTPS views have no privileged script bridge. |
 | [Sessions](/electrobun/guides/spark-sessions/) | Partitioned cookies and storage controls | Cookie persistence and supported storage types depend on the webview backend. |
 | [System services](/electrobun/guides/spark-system/) | File and folder pickers, dialogs, shell actions, notifications | Notification click callbacks and foreground presentation controls are available on macOS, Windows and Linux. Use a quit handler to finish saving. |

@@ -254,7 +254,7 @@ struct Surface {
         Buffer &b = resources[slot];
         if (b.handle)
             return true;
-        const Resource &r = retained.slots[slot];
+        const Resource &r = RetainedScene::slots[slot];
         VkBufferCreateInfo bc = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bc.size = slot ? r.size() : 4;
         bc.usage = r.indexCount ? VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
@@ -291,18 +291,18 @@ struct Surface {
     }
 
     void drawIndexed() {
-        for (unsigned i = 0; i < retained.count;) {
-            const DrawRecord &draw = retained.draws[i];
+        for (unsigned i = 0; i < retainedScene().count;) {
+            const DrawRecord &draw = retainedScene().draws[i];
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               draw.transparent() ? transparentPipeline : indexedPipeline);
-            const Resource &geo = retained.slots[draw.geometry()];
+            const Resource &geo = RetainedScene::slots[draw.geometry()];
             VkBuffer buffers[] = {resources[draw.geometry()].handle, upload};
             VkDeviceSize offsets[] = {0, VkDeviceSize(i) * sizeof(draw)};
             vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
             vkCmdBindIndexBuffer(cmd, buffers[0], geo.bytes, VK_INDEX_TYPE_UINT32);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                                     &resources[draw.texture()].descriptor, 0, nullptr);
-            unsigned instances = retained.instances(i);
+            unsigned instances = retainedScene().instances(i);
             vkCmdDrawIndexed(cmd, geo.indexCount, instances, 0, 0, 0);
             i += instances;
         }
@@ -525,14 +525,14 @@ struct Surface {
         if (extent.width != size.width || extent.height != size.height)
             if (!resize(extent, caps))
                 return false;
-        const bool indexed = geometry && retained.active;
+        const bool indexed = geometry && retainedScene().active;
         if (indexed) {
-            for (unsigned i = 0; i < retained.count; ++i) {
-                const DrawRecord &draw = retained.draws[i];
+            for (unsigned i = 0; i < retainedScene().count; ++i) {
+                const DrawRecord &draw = retainedScene().draws[i];
                 if (!prepare(draw.geometry()) || !prepare(draw.texture()))
                     return false;
             }
-            if (!stage(retained.draws, retained.count * sizeof(DrawRecord)))
+            if (!stage(retainedScene().draws, retainedScene().count * sizeof(DrawRecord)))
                 return false;
         } else if (!stage(data, geometry ? n * 28 : size_t(w) * h * 4))
             return false;
@@ -566,7 +566,7 @@ struct Surface {
             VK(vkCreateFramebuffer(dev, &fc, nullptr, &fb));
             VkClearValue clear[2] = {};
             if (indexed)
-                memcpy(clear[0].color.float32, retained.clear, sizeof(retained.clear));
+                memcpy(clear[0].color.float32, retainedScene().clear, sizeof(retainedScene().clear));
             else
                 clear[0].color.float32[3] = 1;
             clear[1].depthStencil.depth = 1;

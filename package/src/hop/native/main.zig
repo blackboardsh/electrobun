@@ -164,9 +164,13 @@ fn submit(c: *Caller, ptr: i32, count: i32) void {
     frame.submit(thunderUpload) catch fail();
 }
 
-export fn thunderFrame(dt: f32, aspect: f32, dx: f32, dy: f32, down: i32) bool {
+export fn thunderFrame(slot: u32, dt: f32, aspect: f32, dx: f32, dy: f32, down: i32) bool {
     if (!@import("hop_options").thunder or !animated or failed) return false;
     guest.setFuel(50000000);
+    const owner = presenter.owner(slot) orelse return false;
+    const previous = children_ui.current;
+    children_ui.current = owner;
+    defer children_ui.current = previous;
     thunderBegin();
     accepting_frame = true;
     defer accepting_frame = false;
