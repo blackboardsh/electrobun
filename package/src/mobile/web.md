@@ -43,3 +43,30 @@ renderer for a GPU view or exact GPU UI layout. This is an experimental
 subset of the template language. It does not compile arbitrary Warren JSX,
 run a native webview, or emulate desktop services. Both exports use trusted
 template source and keep the app's executable logic in a WASM worker.
+
+## Zig web application logic
+
+Use Zig 0.17 from PATH or set ZIG to its executable. With the browser kit
+built as above, run these commands from the repository root.
+
+```sh
+node package/src/mobile/build.mjs web package/src/mobile/examples/zig-web/main.zig \
+  templates/spark-mobile/view.html ./out/zig Zig dev.example.zig 1.0.0 \
+  '{"language":"zig","renderer":"dom"}'
+python3 -m http.server --directory ./out/zig 8080 --bind 127.0.0.1
+```
+
+The example deliberately reuses the Spark counter's view.html and its sibling
+style.css. Set renderer to `"gpu"` for the same Zig app on GPU UI. The build
+compiles a freestanding wasm32 module with a small web-only `electrobun`
+import. The existing guest worker invokes `export fn start() void` once and
+calls exported event handlers by name. It needs no AssemblyScript runtime.
+
+Use `ui.signal("count", number)` to change a numeric binding and
+`try ui.text("message", utf8)` to update text. Read fields into caller storage
+with `ui.value("name", &buffer)` and write them with
+`try ui.setValue("name", utf8)`. Signal names and field IDs are compile-time
+strings. Text writes are limited to 4096 UTF-16 units. Empty, absent or
+oversize field reads return an empty slice. This experimental web binding
+currently covers a window title, numeric and text signals, fields and exported
+actions. Native OS APIs, PTYs and desktop windows need separate host adapters.

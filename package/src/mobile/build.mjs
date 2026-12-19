@@ -28,23 +28,41 @@ function source(file) {
 const { renderer = 'gpu', language = 'spark', mobile = {}, device = false, release = false, upload = false, launch = false } = JSON.parse(process.argv[9] || '{}')
 const dom = web && renderer === 'dom'
 if (web && !['dom','gpu'].includes(renderer)) throw Error('Expected dom or gpu renderer')
-const native = language === 'spark' ? undefined : { language, entry }
-if (web && (native || mobile.webview || launch || device || upload || release)) throw Error('Web export requires a single Spark GPU UI surface and no native build options')
+const zigWeb = web && language === 'zig'
+const native = language === 'spark' || zigWeb ? undefined : { language, entry }
+if (web && (native || mobile.webview || launch || device || upload || release)) throw Error('Web export requires a single Spark or Zig UI surface and no native build options')
 if (native && !mobile.webview) throw Error('Zig and Rust require build.mobile.webview')
 if (upload && (!release || target !== 'ios')) throw Error('TestFlight requires an iOS archive')
 const number = process.env.BUILD_NUMBER ?? mobile.buildNumber ?? (release ? undefined : 1)
 if (!/^[1-9][0-9]{0,9}$/.test(String(number)) || Number(number)>2100000000) throw Error('Set BUILD_NUMBER or build.mobile.buildNumber to a positive integer')
-async function document() {
-  if (native) return webviewDocument(resolve(mobile.webview), null)
+function compileZigWeb() {
+  const scratch = mkdtempSync(join(tmpdir(), 'electrobun-zig-web-'))
+  try {
+    const out = join(scratch,'app.wasm')
+    execFileSync(process.env.ZIG || 'zig', [
+      'build-exe','-target','wasm32-freestanding','-O','ReleaseSmall','-fno-entry','-rdynamic',
+      '--dep','electrobun','-Mroot='+resolve(entry),'-Melectrobun='+join(import.meta.dirname,'web.zig'),
+      '-femit-bin='+out,
+    ], {stdio:'inherit'})
+    return readFileSync(out)
+  } finally {
+    rmSync(scratch, {recursive:true,force:true})
+  }
+}
+function compileSpark() {
   const sdk = Object.fromEntries(['index.ts','thumper.ts','thunder.ts'].map(key => [key, readFileSync(join(kit, key), 'utf8')]))
   sdk['index.ts'] += '\nexport function shareText(text:string):void { openExternal("spark-share:" + text) }\n'
-  const wasm = await compile(readFileSync(entry, 'utf8'), sdk, source, { optimize: true })
+  return compile(readFileSync(entry, 'utf8'), sdk, source, { optimize: true })
+}
+async function document() {
+  if (native) return webviewDocument(resolve(mobile.webview), null)
+  const wasm = zigWeb ? compileZigWeb() : await compileSpark()
   const module = await WebAssembly.compile(wasm)
   if (!WebAssembly.Module.exports(module).some(x => x.kind === 'function' && x.name === 'start'))
-    throw Error('Export function start(): void from the Spark entrypoint')
+    throw Error(zigWeb ? 'Export fn start() void from the Zig entrypoint' : 'Export function start(): void from the Spark entrypoint')
   const payload = {
     wasm: Buffer.from(wasm).toString('base64'),
-    files: mobile.webview ? {} : { 'view.html': readFileSync(view, 'utf8'), 'style.css': readFileSync(join(root, 'style.css'), 'utf8') },
+    files: mobile.webview ? {} : { 'view.html': readFileSync(view, 'utf8'), 'style.css': readFileSync(join(zigWeb ? dirname(view) : root, 'style.css'), 'utf8') },
     assets: Object.fromEntries((mobile.webview || dom ? ['guest.js'] : ['guest.js', 'ui.wasm', 'ui.wgsl', 'Roboto-Subset.ttf']).map(key => [key, readFileSync(join(kit, key), 'base64')])),
   }
   if (dom) {
