@@ -1,6 +1,6 @@
 // Development mobile targets share the browser Spark ABI. Compile only project
 // sources and copy the resulting Wasm and the runtime, never the compiler.
-import { readFileSync, realpathSync, writeFileSync, mkdtempSync, rmSync, mkdirSync } from 'node:fs'
+import { copyFileSync, readFileSync, realpathSync, writeFileSync, mkdtempSync, rmSync, mkdirSync } from 'node:fs'
 import { join, resolve, dirname, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { compile } from '../browser/hop/compiler.js'
@@ -8,7 +8,8 @@ import { compile } from '../browser/hop/compiler.js'
 const [, , target, entry, view, out, name, identifier, version] = process.argv
 if (target !== 'android' && target !== 'ios') throw Error('Expected android or ios')
 if (!/^[a-zA-Z][\w-]*(?:\.[a-zA-Z][\w-]*)+$/.test(identifier)) throw Error('Invalid application identifier')
-const kit = process.env.SPARK_BROWSER_OUT || resolve(import.meta.dirname, '../../dist/api/hop')
+const kit = typeof SPARK_MOBILE_STAGED !== 'undefined' ? join(import.meta.dirname, 'kit') :
+  process.env.SPARK_BROWSER_OUT || resolve(import.meta.dirname, '../../dist/api/hop')
 const root = realpathSync(dirname(entry))
 function source(file) {
   if (!/^(?:[\w-]+\/)*[\w.-]+\.ts$/.test(file) || file.split('/').includes('node_modules')) return null
@@ -45,6 +46,7 @@ const { build } = await import('./' + target + '.mjs')
 const assets = mkdtempSync(join(tmpdir(), 'spark-mobile-'))
 try {
   writeFileSync(join(assets, 'index.html'), html)
+  copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(assets, 'LICENSE-Roboto.txt'))
   mkdirSync(out, { recursive: true })
   await build({ name, identifier, version, assets, out })
 } finally {
