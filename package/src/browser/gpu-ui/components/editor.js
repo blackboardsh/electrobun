@@ -13,8 +13,9 @@ export function codeEditor(id = 'editor', onInput = () => {}) {
     load(text,language='') { host.load(selector,text,language) },
     value() { return host.field(selector) },
     get searchable() { return typeof host?.ui.editorCommand === 'function' },
+    hasConflict() { return !!host?.ui.editorHasConflict?.(host.node(selector)) },
     command(action, query, replacement='', exact=false, limit=8*1024*1024) {
-      const op=['next','previous','replace','all','go'].indexOf(action)
+      const op=['next','previous','replace','all','go','conflict','current','incoming','both'].indexOf(action)
       if(op<0)throw Error('Unknown editor command')
       return host.editorCommand(selector,op,query,replacement,exact,limit)
     },

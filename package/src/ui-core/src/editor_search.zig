@@ -1,7 +1,7 @@
 //! Shared literal search for native and browser code editors. Offsets in the
 //! editing engine are UTF-8 byte offsets. Line and column numbers start at 1.
 const std = @import("std");
-pub const Command = enum(u8) { next, previous, replace, all, go };
+pub const Command = enum(u8) { next, previous, replace, all, go, conflict, current, incoming, both };
 pub const Result = struct {
     anchor: usize,
     caret: usize,
@@ -31,6 +31,7 @@ fn go(text: []const u8, query: []const u8) !Result {
 }
 
 pub fn run(a: std.mem.Allocator, text: []const u8, lo: usize, hi: usize, cmd: Command, query: []const u8, replacement: []const u8, exact: bool, limit: usize) !Result {
+    if (cmd == .conflict or cmd == .current or cmd == .incoming or cmd == .both) return @import("editor_merge.zig").run(a, text, lo, hi, cmd, limit);
     if (query.len == 0) return error.EmptyQuery;
     if (cmd == .go) return go(text, query);
     if (!std.unicode.utf8ValidateSlice(query) or !std.unicode.utf8ValidateSlice(replacement)) return error.InvalidUtf8;

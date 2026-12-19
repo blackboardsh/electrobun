@@ -92,3 +92,17 @@ Validate native host changes on macOS, Windows, and Linux with the
 for focused visible interactions while developing. The
 [publication acceptance tests](../../../BETA_RELEASE.md) still run after
 publication and verify the artifacts users actually download.
+
+### Merge controls for code editors
+
+Use the shared editor command `conflict` to select the next complete Git
+conflict. Selection wraps at the end of the buffer. With the caret or
+selection inside a conflict, `current`, `incoming` and `both` keep the
+upper side, lower side or both in order. Each edit takes one undo step.
+Outside a conflict these commands first select a region. Diff3 base lines
+are excluded. Incomplete or nested markers require manual editing.
+
+Native controls use `Interaction.editorCommand`. The browser component
+exposes `editor.hasConflict()` and `editor.command('conflict', '')`.
+These actions only change the editor buffer. Saving and staging belong to
+the application.

@@ -267,9 +267,15 @@ export fn editorCommand(id: u32, op: u32, p: [*]u8, n: usize, r: [*]u8, m: usize
         2 => .replace,
         3 => .all,
         4 => .go,
+        5 => .conflict,
+        6 => .current,
+        7 => .incoming,
+        8 => .both,
         else => .next,
     };
     const message = ui.ix.editorCommand(id, command, p[0..n], r[0..m], exact, limit, &editor_message) catch |err| switch (err) {
+        error.MalformedConflict => "Check conflict markers",
+        error.NoConflict => "No conflicts",
         error.InvalidLocation => "Invalid line",
         error.EmptyQuery => "Enter text",
         error.EditTooLarge => "Edit too large",
@@ -282,6 +288,12 @@ export fn editorCommand(id: u32, op: u32, p: [*]u8, n: usize, r: [*]u8, m: usize
 }
 
 var editor_position: [5]u32 = undefined;
+export fn editorHasConflict(id: u32) bool {
+    if (ui.doc.get(id) == null or !@import("layout.zig").isTextInput(ui.doc, id)) return false;
+    const e = ui.ix.editState(id) catch return false;
+    return @import("editor_merge.zig").hasMarkers(e.text.items);
+}
+
 export fn editorPosition(id: u32) ?*[5]u32 {
     const node = ui.doc.get(id) orelse return null;
     if (!@import("layout.zig").isTextInput(ui.doc, id)) return null;
