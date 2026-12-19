@@ -51,10 +51,12 @@ public final class MainActivity extends Activity {
         }
         @JavascriptInterface public void share(String text) {
             if (text == null || text.length() > 65536) return;
-            runOnUiThread(() -> {
-                if (!isFinishing() && !isDestroyed()) {
-                    Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
-                    startActivity(Intent.createChooser(share, null));
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
+                        startActivity(Intent.createChooser(share, null));
+                    }
                 }
             });
         }
@@ -68,11 +70,13 @@ public final class MainActivity extends Activity {
         setContentView(frame);
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
-            frame.setOnApplyWindowInsetsListener((view, insets) -> {
-                android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars() |
-                    WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
-                view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
-                return WindowInsets.CONSUMED;
+            frame.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override public WindowInsets onApplyWindowInsets(View view, WindowInsets insets) {
+                    android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars() |
+                        WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                    view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
+                    return WindowInsets.CONSUMED;
+                }
             });
         }
         WebSettings settings = surface.getSettings();

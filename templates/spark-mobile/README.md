@@ -13,7 +13,7 @@ or an AssemblyScript compiler.
 
 Use the experimental Hutch engine with the mobile target selector. From a checkout
 of [Hutch](https://github.com/blackboardsh/hutch/tree/prototype/mobile-combined) at
-`c1fffdff65c7d5a65c68260ace62fcf10b6d58b0`, run
+`20750d92db35a2c90e4a265098813d6e38a66d75`, run
 
 ```sh
 bash scripts/setup.sh
@@ -78,5 +78,9 @@ See the [Android smoke test](../../package/src/mobile/android/README.md) for the
 
 This development prototype expects a single responsive surface, local TypeScript
 modules, view.html and style.css. Counter state lasts for the lifetime of the surface.
-Desktop tray APIs, multiple windows, device integrations, store packaging and iOS
-device provisioning are outside this prototype. No network access is required by the demo.
+Desktop tray APIs and multiple windows are unavailable. No network access is required by the demo.
+
+Use [Pocket Notes](../spark-mobile-notes) to try persistent storage and sharing.
+For device builds and store packaging see the [iOS](../../package/src/mobile/ios/README.md)
+and [Android](../../package/src/mobile/android/README.md) guides. The counter
+requires an app icon and a unique application identifier before distribution.

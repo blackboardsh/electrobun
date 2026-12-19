@@ -1,0 +1,44 @@
+---
+title: "Mobile (experimental)"
+description: "Build a single-window iPhone or Android app with Spark, Zig or Rust."
+---
+
+Mobile development currently requires the experimental `prototype/mobile-combined` branches of Electrobun and Hutch. Follow the [toolchain setup](https://github.com/blackboardsh/electrobun/blob/prototype/mobile-combined/templates/spark-mobile/README.md) to build Hutch and stage a local SDK. Keep the exported environment variables in your shell.
+
+## Choose a starting point
+
+| Template | Main process | What to try |
+| --- | --- | --- |
+| `spark-mobile` | Spark | A touch counter with GPU UI |
+| `spark-mobile-notes` | Spark | Write, save and share a note |
+| `spark-mobile-kitchen-sink` | Spark | Storage, networking, lifecycle and sharing |
+| `spark-mobile-webview` | Spark | A tea timer using HTML and CSS |
+| `mobile-zig`, `mobile-rust` | Zig or Rust | A local web interface calling compiled native code |
+
+Each app presents one responsive surface. A UIKit scene on iOS and an Activity on Android host the system WebView. Spark runs bundled WebAssembly and can use the portable GPU UI renderer or a local HTML page. The Zig and Rust examples link a native library and exchange UTF-8 messages through a [small C interface](https://github.com/blackboardsh/electrobun/tree/prototype/mobile-combined/package/src/mobile/native). They compile one source root directly. Cargo and Zig package build scripts are currently unsupported.
+
+In Dash's mobile preview build, open a Spark GPU UI project in Spark OS to try phone or tablet dimensions, rotation and touch layouts. The keyboard, sharing and safe areas are simulated. Export the source in project settings to test native behavior. Desktop APIs such as trays and multiple windows are unavailable.
+
+## Run Pocket Notes
+
+From the Electrobun checkout, enter `templates/spark-mobile-notes`. On macOS with full Xcode and an installed iPhone simulator runtime, run
+
+```sh
+"$HUTCH_ENGINE" electrobun build --target=ios --run
+```
+
+For an iPhone build use `--device` in place of `--run`. Without `APPLE_TEAM_ID` this checks compilation only. For installation, choose a unique bundle ID, configure development signing in Xcode and pair the phone. See [iOS device setup and TestFlight](https://github.com/blackboardsh/electrobun/blob/prototype/mobile-combined/package/src/mobile/ios/README.md).
+
+On Linux or macOS with the Android SDK and an emulator running, use
+
+```sh
+"$HUTCH_ENGINE" electrobun build --target=android
+adb -e install -r build/dev-android/*.apk
+adb -e shell am start -W -n dev.electrobun.spark.notes/dev.electrobun.mobile.MainActivity
+```
+
+## Distribution
+
+Mobile builds omit the Electrobun desktop updater. Use the store's release tools for subsequent versions. Configure your app identifier, build number, icon, signing and privacy disclosures before distribution.
+
+With signing configured, `--env=stable` prepares an Xcode archive and IPA on iOS or a signed [Android App Bundle](https://github.com/blackboardsh/electrobun/blob/prototype/mobile-combined/package/src/mobile/android/README.md). Upload to App Store Connect requires the additional `--upload-testflight` flag. Upload the Android bundle in Play Console. Store review and rollout remain separate steps.
