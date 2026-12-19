@@ -1172,3 +1172,33 @@ test "viewport paints selection-safe RGB runs on unfocused text and invalidates 
     try ui.ix.setValue(id, "plain");
     try std.testing.expect(!(try ui.ix.editState(id)).styled);
 }
+
+test "streaming viewport follows the end, respects scrollback and preserves a selection" {
+    const ui = try testUi("<textarea id='chat' readonly data-follow-tail style='white-space:pre-wrap;width:180px;height:60px;overflow:auto'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("chat");
+    const node = ui.doc.node(id);
+    const text = "αbc\n" ++ "abc\nabc\nabc\nabc\nabc\nabc\nabc\nabc\n";
+    try ui.ix.setViewport(id, text, &.{});
+    _ = try ui.update();
+    const first = node.scroll_y;
+    try std.testing.expect(first > 50);
+    try ui.ix.setViewport(id, text ++ "last\n", &.{});
+    _ = try ui.update();
+    try std.testing.expect(node.scroll_y > first);
+    try std.testing.expect(ui.ix.scrollBy(id, 0, -40));
+    const before = node.scroll_y;
+    const edit = try ui.ix.editState(id);
+    edit.anchor = 0;
+    edit.caret = 2;
+    try ui.ix.setViewport(id, text ++ "last\nmore\n", &.{});
+    _ = try ui.update();
+    try std.testing.expectEqual(before, node.scroll_y);
+    try std.testing.expectEqual(2, edit.caret);
+    try std.testing.expectEqual(0, edit.anchor);
+    edit.anchor = edit.caret;
+    try std.testing.expect(ui.ix.scrollBy(id, 0, 1e5));
+    try ui.ix.setViewport(id, text ++ text, &.{});
+    _ = try ui.update();
+    try std.testing.expect(node.scroll_y > first * 1.5);
+}

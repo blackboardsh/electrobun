@@ -127,6 +127,7 @@ pub const Listener = struct {
 /// Text editing state of one text control.
 pub const EditState = struct {
     styled: bool = false,
+    tail_limit: ?f32 = null,
     runs: std.ArrayList(paint.TextRun) = .empty,
     text: std.ArrayList(u8) = .empty,
     caret: u32 = 0,
@@ -1467,13 +1468,26 @@ pub const Interaction = struct {
         }
         const e = try ix.editState(id);
         try e.runs.ensureTotalCapacity(ix.gpa, runs.len);
+        const follow = ix.doc.getAttribute(id, "data-follow-tail") != null;
+        const old_y = ix.doc.node(id).scroll_y;
+        const old_anchor = e.anchor;
+        const old_caret = e.caret;
+        const end = @max(old_anchor, old_caret);
+        const keep_selection = follow and old_anchor != old_caret and end <= text.len and
+            std.mem.eql(u8, e.text.items[0..end], text[0..end]);
+        const limit = e.tail_limit;
         try ix.setValue(id, text);
+        if (keep_selection) {
+            e.anchor = old_anchor;
+            e.caret = old_caret;
+        }
+        if (follow) e.tail_limit = limit orelse 0;
         e.styled = true;
         e.runs.clearRetainingCapacity();
         e.runs.appendSliceAssumeCapacity(runs);
         e.reveal_after_layout = false;
         ix.doc.node(id).scroll_x = 0;
-        ix.doc.node(id).scroll_y = 0;
+        ix.doc.node(id).scroll_y = if (follow) old_y else 0;
         ix.doc.needs_paint = true;
         ix.requestFrame();
     }
@@ -1482,6 +1496,7 @@ pub const Interaction = struct {
         if (ix.edits.get(id)) |e| {
             e.reveal_after_layout = ix.doc.focused == id;
             e.styled = false;
+            e.tail_limit = null;
             e.runs.clearRetainingCapacity();
             e.line_starts.clearRetainingCapacity();
             e.position = null;
@@ -1883,6 +1898,19 @@ pub const Interaction = struct {
     // Text changes invalidate the glyph runs. Reveal the caret once the new
     // line boxes exist, without snapping back on subsequent wheel events.
     pub fn afterLayout(ix: *Interaction) void {
+        // Streaming logs follow new lines and wrapped text on resize, until
+        // the reader scrolls back or selects a passage to copy.
+        var entries = ix.edits.iterator();
+        while (entries.next()) |entry| {
+            const edit = entry.value_ptr.*;
+            const previous = edit.tail_limit orelse continue;
+            const node = ix.doc.get(entry.key_ptr.*) orelse continue;
+            const box = layout.boxOfNode(node) orelse continue;
+            const limit = @max(0, box.scroll_h - (box.h - box.border.vertical()));
+            const pinned = node.scroll_y >= previous - 1 and edit.anchor == edit.caret;
+            edit.tail_limit = limit;
+            ix.doc.node(entry.key_ptr.*).scroll_y = if (pinned) limit else @min(node.scroll_y, limit);
+        }
         const id = ix.doc.focused;
         const e = ix.edits.get(id) orelse return;
         if (!e.reveal_after_layout) return;
