@@ -1,13 +1,14 @@
 name: Spark iOS simulator probe
 on:
   push:
-    branches: [feature/mobile-ios]
+    branches: [prototype/mobile-combined]
+    paths: ['package/src/mobile/ios/**', 'package/src/mobile/ios.mjs', 'package/src/mobile/*.js', 'package/src/mobile/build.mjs', 'package/src/mobile/stage*.mjs', 'templates/spark-mobile/**', '.github/workflows/mobile-ios-probe.yml']
 permissions:
   contents: read
 jobs:
   simulator:
     runs-on: macos-26
-    timeout-minutes: 14
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -33,14 +34,21 @@ jobs:
       - name: Build native iOS simulator app through Hutch
         run: |
           xcodebuild -version
-          export ELECTROBUN_MOBILE_SDK="$PWD/package/src/mobile"
+          node --test package/src/mobile/stage.test.mjs
+          node package/src/mobile/stage.mjs
+          export ELECTROBUN_MOBILE_SDK="$PWD/package/dist/mobile"
           export SPARK_BROWSER_OUT="$PWD/package/dist/api/hop"
           cd templates/spark-mobile
           ../../mobile-hutch/zig-out/bin/hutch-engine electrobun build --target=ios
+      - name: Archive simulator build
+        run: ditto -c -k --keepParent templates/spark-mobile/build/dev-ios/dev.electrobun.spark.mobile.app Spark-Mobile-Simulator.zip
       - name: Launch and check Spark readiness
         run: node package/src/mobile/ios/smoke.mjs templates/spark-mobile/build/dev-ios/dev.electrobun.spark.mobile.app
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ios-simulator
-          path: spark-ios.png
+          retention-days: 5
+          path: |
+            spark-ios.png
+            Spark-Mobile-Simulator.zip

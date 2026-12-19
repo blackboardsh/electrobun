@@ -12,7 +12,7 @@ or an AssemblyScript compiler.
 ## Build tools
 
 Use the experimental Hutch engine with the mobile target selector. From a checkout
-of [Hutch](https://github.com/blackboardsh/hutch/tree/prototype/mobile-android) at
+of [Hutch](https://github.com/blackboardsh/hutch/tree/prototype/mobile-combined) at
 `c1fffdff65c7d5a65c68260ace62fcf10b6d58b0`, run
 
 ```sh
