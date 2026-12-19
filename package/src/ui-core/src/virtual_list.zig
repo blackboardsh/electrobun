@@ -19,11 +19,13 @@ const Row = struct {
     label: []const u8,
     depth: usize,
     closed: bool = false,
+    branch: bool = false,
 };
 const List = struct {
     ui: *Ui,
     id: Id,
     tree: bool,
+    lazy: bool = false,
     data: []const u8 = "",
     rows: std.ArrayList(Row) = .empty,
     visible: std.ArrayList(usize) = .empty,
@@ -49,7 +51,7 @@ const List = struct {
         a.destroy(l);
     }
 
-    fn load(l: *List, source: []const u8) !void {
+    fn load(l: *List, source: []const u8, lazy: bool) !void {
         const a = l.ui.gpa;
         const data = try a.dupe(u8, source);
         errdefer a.free(data);
@@ -69,13 +71,16 @@ const List = struct {
             if (split == 0) continue;
             const key = item[0..split];
             const depth = @min(64, limit, line.len - item.len);
-            try rows.append(a, .{ .key = key, .label = if (split == item.len) key else item[split + 1 ..], .depth = depth, .closed = closed.contains(key) });
+            const label = if (split == item.len) key else item[split + 1 ..];
+            const branch = lazy and label.len >= 2 and label[1] == '\t' and (label[0] == '+' or label[0] == '-');
+            try rows.append(a, .{ .key = key, .label = if (branch) label[2..] else label, .depth = depth, .closed = if (lazy) branch and label[0] == '+' else closed.contains(key), .branch = branch });
             limit = depth + 1;
         }
         try l.visible.ensureTotalCapacity(a, rows.items.len);
         l.rows.deinit(a);
         a.free(l.data);
         l.rows = rows;
+        l.lazy = lazy;
         l.data = data;
         l.flatten();
     }
@@ -90,7 +95,7 @@ const List = struct {
         l.dirty = true;
     }
     fn parent(l: *List, i: usize) bool {
-        return i + 1 < l.rows.items.len and l.rows.items[i + 1].depth > l.rows.items[i].depth;
+        return l.rows.items[i].branch or (i + 1 < l.rows.items.len and l.rows.items[i + 1].depth > l.rows.items[i].depth);
     }
     fn owns(l: *List, id: Id) bool {
         const node = l.ui.doc.get(id) orelse return false;
@@ -113,7 +118,8 @@ const List = struct {
         if (h <= 0) return false;
         if (l.changed) {
             const data = d.getAttribute(l.id, "rows") orelse "";
-            if (!eq(data, l.data)) try l.load(data);
+            const lazy = l.tree and d.getAttribute(l.id, "lazy") != null;
+            if (!eq(data, l.data) or lazy != l.lazy) try l.load(data, lazy);
             const size = std.fmt.parseInt(usize, d.getAttribute(l.id, "row-height") orelse "24", 10) catch 24;
             l.height = std.math.clamp(size, 12, 512);
             const key = d.getAttribute(l.id, "value") orelse "";
@@ -183,7 +189,7 @@ const List = struct {
             try d.setAttribute(id, "aria-label", row.label);
             if (branch) try d.setAttribute(id, "aria-expanded", if (row.closed) "false" else "true") else try d.removeAttribute(id, "aria-expanded");
             try d.setAttribute(id, "style", try std.fmt.bufPrint(&buf, "height:{d}px;line-height:{d}px;padding-left:{d}px", .{ l.height, l.height, 8 + row.depth * 16 }));
-            const label = if (branch) try std.mem.concat(l.ui.gpa, u8, &.{ if (row.closed) "+  " else "−  ", row.label }) else row.label;
+            const label = if (branch) try std.mem.concat(l.ui.gpa, u8, &.{ if (row.closed) "▸  " else "▾  ", row.label }) else row.label;
             defer if (branch) l.ui.gpa.free(label);
             try d.setText(d.node(id).first_child, label);
         }
@@ -226,7 +232,9 @@ const List = struct {
                 toggle = true;
             } else if (eq(key, "ArrowRight") and l.tree) {
                 if (l.parent(i)) {
-                    if (l.rows.items[i].closed) toggle = true else pos += 1;
+                    if (l.rows.items[i].closed) toggle = true else if (pos + 1 < n and l.rows.items[l.visible.items[pos + 1]].depth > l.rows.items[i].depth) {
+                        pos += 1;
+                    }
                 }
             } else if (eq(key, "ArrowLeft") and l.tree) {
                 if (l.parent(i) and !l.rows.items[i].closed) toggle = true else if (l.rows.items[i].depth != 0) {
@@ -237,7 +245,7 @@ const List = struct {
         ev.preventDefault();
         const idx = l.visible.items[pos];
         const row = &l.rows.items[idx];
-        if (toggle and l.parent(idx)) {
+        if (toggle and !l.lazy and l.parent(idx)) {
             row.closed = !row.closed;
             l.flatten();
         }
@@ -251,8 +259,15 @@ const List = struct {
         d.needs_paint = true;
         const id = l.id;
         const ix = &l.ui.ix;
+        // A focus or change handler can synchronously replace all rows.
+        const a = l.ui.gpa;
+        const selected_key = a.dupe(u8, row.key) catch return;
+        defer a.free(selected_key);
         ix.focus(id, ev.type == .keydown);
-        var change = events.Event{ .type = .change, .target = id };
+        if (d.get(id) == null) return;
+        // Navigation changes the selection. Only activation asks the host to
+        // open a document or load/collapse the selected directory.
+        var change = events.Event{ .type = .change, .target = id, .detail = @intFromBool(toggle), .data = selected_key };
         _ = ix.dispatch(&change);
     }
 };

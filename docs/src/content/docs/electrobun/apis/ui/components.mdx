@@ -363,3 +363,28 @@ using tab and newline escapes. Each line contains a stable key, a tab and a
 plain text label. Leading tabs give the depth in the tree. Selecting
 `main.ts` sets `picked` to `main`. Use `virtual-list` for flat rows.
 The app supplies the data and handles file operations.
+
+### Loading folders on demand
+
+Use `lazy` when opening a folder requires a filesystem or network request.
+
+```html
+<file-tree lazy id="projects" rows={items} bind:value={selected}
+  tabindex="0" onchange={choose}></file-tree>
+```
+
+In this mode the app controls expansion. Add a field between the key and the
+label for directories. Use `+` for a collapsed directory and `-` for an
+expanded one. Files still use two fields.
+
+```zig
+const collapsed = "src\t+\tSource\nreadme\tREADME.md";
+const expanded = "src\t-\tSource\n\tsrc/main\tmain.ts\nreadme\tREADME.md";
+```
+
+In a Zig handler, `e.data` contains the selected key for the duration of
+the callback. When `e.detail == 0`, update selection only. When
+`e.detail == 1`, open the file or toggle the folder. Copy the key before
+starting asynchronous work. Once the children arrive, update the rows
+signal with their indented entries and the parent's new state. An expanded
+directory with zero children stays visibly expanded.

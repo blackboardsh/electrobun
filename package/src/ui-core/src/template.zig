@@ -1374,3 +1374,42 @@ test "virtual rows - scroll and keyboard over a hundred thousand entries" {
     _ = try ui.update();
     try std.testing.expectEqualStrings("one", ui.doc.node(ui.doc.node(list.slots.items[0]).first_child).text.items);
 }
+
+test "lazy tree requests expansion and handles an empty open folder" {
+    const s = try testSetup();
+    const ui = s.ui;
+    defer {
+        s.rt.deinit();
+        std.testing.allocator.destroy(s.rt);
+        ui.destroy();
+    }
+    try ui.setHtml("<file-tree id='tree' lazy></file-tree>");
+    const id = ui.doc.elementById("tree");
+    try ui.doc.setAttribute(id, "rows", "a\t+\tFolder\nb\tFile");
+    _ = try ui.update();
+    const Handler = struct {
+        var activations: usize = 0;
+        fn onChange(_: ?*anyopaque, e: *events.Event) void {
+            if (e.detail == 1 and std.mem.eql(u8, e.data, "a")) activations += 1;
+        }
+    };
+    const listener = try ui.ix.addListener(id, .change, Handler.onChange, null);
+    defer ui.ix.removeListener(listener);
+    ui.ix.focus(id, true);
+    ui.ix.keyDown("Home", .{});
+    try std.testing.expectEqual(0, Handler.activations);
+    ui.ix.keyDown("ArrowRight", .{});
+    try std.testing.expectEqual(1, Handler.activations);
+    try ui.doc.setAttribute(id, "rows", "a\t-\tFolder\nb\tFile");
+    _ = try ui.update();
+    ui.ix.keyDown("ArrowRight", .{});
+    try std.testing.expectEqualStrings("a", ui.ix.value(id));
+    ui.ix.keyDown("ArrowLeft", .{});
+    try std.testing.expectEqual(2, Handler.activations);
+    try ui.doc.setAttribute(id, "rows", "a\t-\tFolder\n\tc\tchild\nb\tFile");
+    _ = try ui.update();
+    ui.ix.keyDown("ArrowRight", .{});
+    try std.testing.expectEqualStrings("c", ui.ix.value(id));
+    ui.ix.keyDown("ArrowLeft", .{});
+    try std.testing.expectEqualStrings("a", ui.ix.value(id));
+}
