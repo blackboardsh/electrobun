@@ -234,6 +234,12 @@ export fn styleProperty(id: u32, p: [*]u8, len: usize, v: [*]u8, n: usize) void 
 var field_info: [5]u32 = undefined;
 export fn fieldInfo(id: u32) ?*[5]u32 {
     const node = ui.doc.get(id) orelse return null;
+    const tag = ui.doc.tagName(id);
+    if (std.mem.eql(u8, tag, "file-tree") or std.mem.eql(u8, tag, "virtual-list")) {
+        const key = node.getAttr(ui.doc.atoms.value) orelse "";
+        field_info = .{ @intFromPtr(key.ptr), @intCast(key.len), 0, 0, 0 };
+        return &field_info;
+    }
     if (!@import("layout.zig").isTextInput(ui.doc, id)) return null;
     const edit = ui.ix.editState(id) catch return null;
     field_info = .{ @intFromPtr(edit.text.items.ptr), @intCast(edit.text.items.len), edit.anchor, edit.caret, @intFromFloat(@max(0, node.scroll_y)) };
