@@ -47,14 +47,10 @@ jobs:
           curl --fail --location --retry 3 https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$RUNNER_TEMP/bundletool.jar"
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c -
       - name: Prepare Spark
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           npm ci --prefix package/src/browser/hop
-          gh release download v2.0.9-beta.36 -p electrobun-spark-browser.tar.gz
-          echo 'fc0f0c4882a40cfbb1d3a7291ef19c8081f86781175805c8b878c27dffffec54  electrobun-spark-browser.tar.gz' | sha256sum -c -
-          mkdir -p package/dist
-          tar xzf electrobun-spark-browser.tar.gz -C package/dist
+          package/src/ui-core/build-browser.sh
+          node package/src/browser/hop/build.mjs
           node --test package/src/mobile/stage.test.mjs
           node package/src/mobile/stage.mjs
           echo "ELECTROBUN_MOBILE_SDK=$PWD/package/dist/mobile" >> "$GITHUB_ENV"

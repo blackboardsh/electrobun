@@ -17,10 +17,6 @@ jobs:
       - name: Install Spark compiler
         run: |
           npm ci --prefix package/src/browser/hop --no-fund --no-audit
-          curl -fLsS https://github.com/blackboardsh/electrobun/releases/download/v2.0.9-beta.36/electrobun-spark-browser.tar.gz -o kit.tgz
-          echo "fc0f0c4882a40cfbb1d3a7291ef19c8081f86781175805c8b878c27dffffec54  kit.tgz" | shasum -a 256 -c -
-          mkdir -p package/dist
-          tar -xzf kit.tgz -C package/dist
       - uses: actions/checkout@v4
         with:
           repository: blackboardsh/hutch
@@ -37,6 +33,8 @@ jobs:
           rustup target add aarch64-apple-ios-sim aarch64-apple-ios
           export ZIG="$PWD/mobile-hutch/vendors/zig/zig"
           export HUTCH="$PWD/mobile-hutch/zig-out/bin/hutch-engine"
+          package/src/ui-core/build-browser.sh
+          node package/src/browser/hop/build.mjs
           node --test package/src/mobile/{run-ios,distribution,stage}.test.mjs
           node package/src/mobile/stage.mjs
           export ELECTROBUN_MOBILE_SDK="$PWD/package/dist/mobile"

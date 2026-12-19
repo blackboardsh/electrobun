@@ -434,6 +434,10 @@ pub fn perform(ui: *ui_mod.Ui, id: NodeId, action: Action, value: []const u8) vo
         },
         .focus => ui.ix.focus(id, true),
         .increment, .decrement => {
+            if (range_mod.isRange(ui.doc, id)) {
+                _ = ui.ix.rangeKey(id, if (action == .increment) "ArrowRight" else "ArrowLeft");
+                return;
+            }
             const n = ui.doc.node(id);
             const w = &ui.doc.atoms;
             const cur = parseF(n.getAttr(w.value)) orelse 50;
@@ -564,7 +568,11 @@ test "accessibility announces levels, submit captions and bounded ranges" {
         switch (node.role) {
             .heading => try std.testing.expectEqual(@as(u8, 3), node.level),
             .button => try std.testing.expectEqualStrings("Send", node.name),
-            .slider => try std.testing.expectEqual(@as(f32, 8), node.now),
+            .slider => {
+                try std.testing.expectEqual(@as(f32, 8), node.now);
+                perform(ui, node.id, .increment, "");
+                try std.testing.expectEqual(@as(f64, 11), range_mod.Range.fromNode(ui.doc, node.id).value);
+            },
             .progress => {
                 try std.testing.expectEqualStrings("3 of 10", node.value);
                 try std.testing.expectEqual(@as(f32, 30), node.now);

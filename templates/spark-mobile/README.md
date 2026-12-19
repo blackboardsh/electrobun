@@ -23,14 +23,14 @@ export HUTCH_ENGINE="$PWD/zig-out/bin/hutch-engine"
 
 From the Electrobun repository root, use Node 24 and the
 [local Spark browser kit](../../package/src/browser/hop/README.md).
-Alternatively, prepare the tested browser runtime from a published beta on macOS or Linux.
+Use the matching UI core for assistive controls. With ZIG set to the absolute path
+of Hutch's vendors/zig/zig executable, build the current browser kit.
 
 ```sh
 npm ci --prefix package/src/browser/hop
-kit=$(mktemp -d)
-curl -fsSL https://github.com/blackboardsh/electrobun/releases/download/v2.0.9-beta.36/electrobun-spark-browser.tar.gz -o "$kit/browser.tar.gz"
-echo "fc0f0c4882a40cfbb1d3a7291ef19c8081f86781175805c8b878c27dffffec54  $kit/browser.tar.gz" | shasum -a 256 -c - && tar -xzf "$kit/browser.tar.gz" -C "$kit"
-export SPARK_BROWSER_OUT="$kit/api/hop"
+package/src/ui-core/build-browser.sh
+node package/src/browser/hop/build.mjs
+export SPARK_BROWSER_OUT="$PWD/package/dist/api/hop"
 ```
 
 Stage the SDK once. You can move the resulting directory anywhere and point

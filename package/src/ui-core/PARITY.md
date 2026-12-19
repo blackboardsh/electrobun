@@ -25,3 +25,18 @@ Run `zig build test -Dtest-filter=layout.test` in this directory. For a new case
 2. **Large lists.** [GPUI uniform_list](https://docs.rs/gpui/latest/gpui/fn.uniform_list.html) lazily renders equal-height items. [egui ScrollArea](https://docs.rs/egui/latest/egui/containers/scroll_area/struct.ScrollArea.html#method.show_rows) provides a row-range API. Add a visible-range primitive alongside keyed template iteration. In a 100,000-row example, verify bounded live node counts, keyboard jumps to the ends, correct row indexes for assistive technology, and preserved selection after insertion above the viewport.
 3. **Scrolling and overlays.** Exercise sticky headers, transformed ancestors, clipping, wheel propagation and hit testing in a nested list. Compare painted bounds, pointer targets and reported accessible bounds at two display scales. Verify overlay dismissal with Escape and touch outside the overlay.
 4. **Text editing.** Exercise composition, selection, emoji, bidirectional navigation, clipboard and undo in each host. Include software keyboard resizing on a phone. Start with editable text inside a scrolling panel to catch clipped caret and focus regressions.
+
+## Host checks
+
+The browser and packaged mobile renderer expose the shared semantics tree alongside GPU surfaces. The browser uses standard roles and ARIA states. Controls can forward assistive actions to the engine. The matching WASM renderer is required. Rebuild the browser kit after changing UI core. Staging a mobile SDK with an older prebuilt kit can leave the canvas without accessible controls.
+
+From the Electrobun checkout with Zig on PATH, the browser dependencies installed and Playwright configured with Chromium and WebKit, run
+
+```sh
+export ZIG="$(command -v zig)"
+package/src/ui-core/build-browser.sh
+node package/src/browser/hop/build.mjs
+(cd package/src/browser/hop && node test-accessibility.mjs)
+```
+
+If Playwright lives outside the browser package, set `MOBILE_PLAYWRIGHT` to its absolute package directory. These tests inspect Chromium's accessibility tree and interact with rendered controls in both engines. Actual VoiceOver, TalkBack, NVDA and Orca sessions are still needed.
