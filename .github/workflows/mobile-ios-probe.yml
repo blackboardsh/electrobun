@@ -20,12 +20,25 @@ jobs:
           echo "fc0f0c4882a40cfbb1d3a7291ef19c8081f86781175805c8b878c27dffffec54  kit.tgz" | shasum -a 256 -c -
           mkdir -p package/dist
           tar -xzf kit.tgz -C package/dist
-      - name: Build native iOS simulator app
+      - uses: actions/checkout@v4
+        with:
+          repository: blackboardsh/hutch
+          ref: c1fffdff65c7d5a65c68260ace62fcf10b6d58b0
+          path: mobile-hutch
+      - name: Build Hutch
+        working-directory: mobile-hutch
+        run: |
+          bash scripts/setup.sh
+          ./vendors/zig/zig build
+      - name: Build native iOS simulator app through Hutch
         run: |
           xcodebuild -version
-          node package/src/mobile/build.mjs ios templates/spark-mobile/main.ts templates/spark-mobile/view.html out "Spark Mobile" dev.electrobun.spark.mobile 0.0.1
+          export ELECTROBUN_MOBILE_SDK="$PWD/package/src/mobile"
+          export SPARK_BROWSER_OUT="$PWD/package/dist/api/hop"
+          cd templates/spark-mobile
+          ../../mobile-hutch/zig-out/bin/hutch-engine electrobun build --target=ios
       - name: Launch and check Spark readiness
-        run: node package/src/mobile/ios/smoke.mjs out/dev.electrobun.spark.mobile.app
+        run: node package/src/mobile/ios/smoke.mjs templates/spark-mobile/build/dev-ios/dev.electrobun.spark.mobile.app
       - uses: actions/upload-artifact@v4
         if: always()
         with:
