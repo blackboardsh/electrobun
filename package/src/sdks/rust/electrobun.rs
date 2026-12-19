@@ -5084,3 +5084,265 @@ mod rpc_transport_tests {
         }
     }
 }
+
+struct UiSymbols {
+    create: unsafe extern "C" fn() -> u32,
+    create_headless: unsafe extern "C" fn() -> u32,
+    destroy: unsafe extern "C" fn(u32),
+    scope_create: unsafe extern "C" fn(u32, u32) -> u32,
+    scope_set_number: unsafe extern "C" fn(u32, u32, *const u8, usize, f64) -> u32,
+    scope_set_bool: unsafe extern "C" fn(u32, u32, *const u8, usize, bool) -> u32,
+    scope_set_string: unsafe extern "C" fn(u32, u32, *const u8, usize, *const u8, usize) -> u32,
+    scope_set_action: unsafe extern "C" fn(u32, u32, *const u8, usize, u32) -> bool,
+    poll_action: unsafe extern "C" fn(u32) -> u32,
+    template_compile: unsafe extern "C" fn(u32, *const u8, usize) -> u32,
+    template_mount: unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u32,
+    add_stylesheet: unsafe extern "C" fn(u32, *const u8, usize) -> usize,
+    query_selector: unsafe extern "C" fn(u32, u32, *const u8, usize) -> u32,
+    get_value: unsafe extern "C" fn(u32, u32, *mut usize) -> *const u8,
+    set_value: unsafe extern "C" fn(u32, u32, *const u8, usize),
+    get_rect: unsafe extern "C" fn(u32, u32, *mut f32) -> bool,
+    attach_wgpu_view: unsafe extern "C" fn(u32, *mut c_void, *const std::os::raw::c_char) -> bool,
+    detach_view: unsafe extern "C" fn(u32),
+    update: unsafe extern "C" fn(u32, f64) -> bool,
+    pointer: unsafe extern "C" fn(u32, u8, f32, f32, u8, u8),
+    resize: unsafe extern "C" fn(u32, f32, f32, f32),
+    request_frame: unsafe extern "C" fn(u32),
+    host_frames: unsafe extern "C" fn(u32) -> u64,
+}
+impl UiSymbols {
+    fn load(lib: &dynlib::DynamicLibrary) -> Result<Self, String> {
+        Ok(Self {
+            create: lib.symbol("ebui_create")?,
+            create_headless: lib.symbol("ebui_create_headless")?,
+            destroy: lib.symbol("ebui_destroy")?,
+            scope_create: lib.symbol("ebui_scope_create")?,
+            scope_set_number: lib.symbol("ebui_scope_set_number")?,
+            scope_set_bool: lib.symbol("ebui_scope_set_bool")?,
+            scope_set_string: lib.symbol("ebui_scope_set_string")?,
+            scope_set_action: lib.symbol("ebui_scope_set_action")?,
+            poll_action: lib.symbol("ebui_poll_action")?,
+            template_compile: lib.symbol("ebui_template_compile")?,
+            template_mount: lib.symbol("ebui_template_mount")?,
+            add_stylesheet: lib.symbol("ebui_add_stylesheet")?,
+            query_selector: lib.symbol("ebui_query_selector")?,
+            get_value: lib.symbol("ebui_get_value")?,
+            set_value: lib.symbol("ebui_set_value")?,
+            get_rect: lib.symbol("ebui_get_rect")?,
+            attach_wgpu_view: lib.symbol("ebui_attach_wgpu_view")?,
+            detach_view: lib.symbol("ebui_detach_view")?,
+            update: lib.symbol("ebui_update")?,
+            pointer: lib.symbol("ebui_pointer")?,
+            resize: lib.symbol("ebui_resize")?,
+            request_frame: lib.symbol("ebui_request_frame")?,
+            host_frames: lib.symbol("ebui_host_frames")?,
+        })
+    }
+}
+
+/// A GPU UI document. Bind names before mounting a template. Actions return
+/// nonzero, application-defined tokens on your event loop. Drop the document
+/// before removing the attached view.
+pub struct GpuUi {
+    _library: std::mem::ManuallyDrop<dynlib::DynamicLibrary>,
+    api: UiSymbols,
+    id: u32,
+    scope: u32,
+    attached: bool,
+    _owner: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl Drop for GpuUi {
+    fn drop(&mut self) {
+        unsafe {
+            if self.attached {
+                (self.api.detach_view)(self.id);
+            }
+            (self.api.destroy)(self.id);
+            // The host may have pending events on the native loop.
+            if !self.attached {
+                std::mem::ManuallyDrop::drop(&mut self._library);
+            }
+        }
+    }
+}
+impl GpuUi {
+    pub fn new() -> Result<Self, String> {
+        let path = resolve_bundle_paths()?
+            .exe_dir
+            .join(core_library_name().replace("ElectrobunCore", "ElectrobunUI"));
+        Self::open(&path, false)
+    }
+    fn open(path: &std::path::Path, headless: bool) -> Result<Self, String> {
+        let lib = dynlib::DynamicLibrary::open(&path.to_path_buf())?;
+        let api = UiSymbols::load(&lib)?;
+        unsafe {
+            let id = if headless {
+                (api.create_headless)()
+            } else {
+                (api.create)()
+            };
+            if id == 0 {
+                return Err("Could not create GPU UI".into());
+            }
+            let scope = (api.scope_create)(id, 0);
+            if scope == 0 {
+                (api.destroy)(id);
+                return Err("Could not create UI scope".into());
+            }
+            Ok(Self {
+                _library: std::mem::ManuallyDrop::new(lib),
+                api,
+                id,
+                scope,
+                attached: false,
+                _owner: std::marker::PhantomData,
+            })
+        }
+    }
+    pub fn attach(&mut self, core: &Core, view: u32) -> Result<(), String> {
+        if self.attached {
+            return Err("UI already attached".into());
+        }
+        let view = core.get_wgpu_view_pointer(view)?;
+        let path = resolve_bundle_paths()?.exe_dir.join(wgpu_library_name());
+        let dawn = to_c_string(&path.to_string_lossy(), "Dawn library")?;
+        if !unsafe { (self.api.attach_wgpu_view)(self.id, view, dawn.as_ptr()) } {
+            return Err("GPU UI attachment failed".into());
+        }
+        self.attached = true;
+        Ok(())
+    }
+    pub fn set_number(&self, name: &str, x: f64) -> bool {
+        unsafe {
+            (self.api.scope_set_number)(self.id, self.scope, name.as_ptr(), name.len(), x) != 0
+        }
+    }
+    pub fn set_bool(&self, name: &str, x: bool) -> bool {
+        unsafe { (self.api.scope_set_bool)(self.id, self.scope, name.as_ptr(), name.len(), x) != 0 }
+    }
+    pub fn set_text(&self, name: &str, x: &str) -> bool {
+        unsafe {
+            (self.api.scope_set_string)(
+                self.id,
+                self.scope,
+                name.as_ptr(),
+                name.len(),
+                x.as_ptr(),
+                x.len(),
+            ) != 0
+        }
+    }
+    pub fn on(&self, name: &str, token: u32) -> bool {
+        unsafe {
+            (self.api.scope_set_action)(self.id, self.scope, name.as_ptr(), name.len(), token)
+        }
+    }
+    pub fn poll_action(&self) -> Option<u32> {
+        let v = unsafe { (self.api.poll_action)(self.id) };
+        (v != 0).then_some(v)
+    }
+    pub fn mount(&self, html: &str, css: &str) -> Result<(), String> {
+        unsafe {
+            if !css.is_empty() && (self.api.add_stylesheet)(self.id, css.as_ptr(), css.len()) == 0 {
+                return Err("Stylesheet failed".into());
+            }
+            let tpl = (self.api.template_compile)(self.id, html.as_ptr(), html.len());
+            if tpl == 0 || (self.api.template_mount)(self.id, tpl, self.scope, 0, 0) == 0 {
+                return Err("Template failed".into());
+            }
+        }
+        Ok(())
+    }
+    fn node(&self, selector: &str) -> Option<u32> {
+        let id =
+            unsafe { (self.api.query_selector)(self.id, 0, selector.as_ptr(), selector.len()) };
+        (id != 0).then_some(id)
+    }
+    pub fn value(&self, selector: &str) -> Option<String> {
+        let node = self.node(selector)?;
+        let mut len = 0;
+        unsafe {
+            let p = (self.api.get_value)(self.id, node, &mut len);
+            if p.is_null() {
+                return None;
+            }
+            Some(String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).into_owned())
+        }
+    }
+    pub fn set_value(&self, selector: &str, x: &str) -> bool {
+        let Some(node) = self.node(selector) else {
+            return false;
+        };
+        unsafe { (self.api.set_value)(self.id, node, x.as_ptr(), x.len()) }
+        true
+    }
+    pub fn bounds(&self, selector: &str) -> Option<Rect> {
+        let mut r = [0f32; 4];
+        let node = self.node(selector)?;
+        if !unsafe { (self.api.get_rect)(self.id, node, r.as_mut_ptr()) } {
+            return None;
+        }
+        Some(Rect::new(
+            r[0] as f64,
+            r[1] as f64,
+            r[2] as f64,
+            r[3] as f64,
+        ))
+    }
+    pub fn position_webview(
+        &self,
+        core: &Core,
+        id: u32,
+        selector: &str,
+        masks_json: &str,
+    ) -> Result<(), String> {
+        core.resize_webview(
+            id,
+            self.bounds(selector).ok_or("Missing webview slot")?,
+            masks_json,
+        )
+    }
+    pub fn resize(&self, w: f32, h: f32, scale: f32) {
+        unsafe { (self.api.resize)(self.id, w, h, scale) }
+    }
+    pub fn update(&self, seconds: f64) -> bool {
+        unsafe { (self.api.update)(self.id, seconds) }
+    }
+    pub fn pointer(&self, kind: u8, x: f32, y: f32) {
+        unsafe { (self.api.pointer)(self.id, kind, x, y, 0, 0) }
+    }
+    pub fn request_frame(&self) {
+        unsafe { (self.api.request_frame)(self.id) }
+    }
+    pub fn frames(&self) -> u64 {
+        unsafe { (self.api.host_frames)(self.id) }
+    }
+}
+
+#[test]
+fn native_gpu_ui() {
+    let Ok(path) = std::env::var("ELECTROBUN_UI_TEST_LIB") else {
+        return;
+    };
+    let u = GpuUi::open(std::path::Path::new(&path), true).unwrap();
+    assert!(
+        u.on("bump", 17)
+            && u.set_number("count", 0.)
+            && u.set_text("label", "Test")
+            && u.set_bool("hidden", true)
+    );
+    u.mount(r#"<button id="btn" onclick={bump}>{label} {count}</button><input id="field"><div id="slot" class:hide={hidden}></div>"#,"button{display:block;width:90px;height:45px}#slot{width:60px;height:40px}.hide{display:none}").unwrap();
+    u.resize(320., 240., 1.);
+    u.update(0.);
+    assert!(u.set_value("#field", "café"));
+    assert_eq!(u.value("#field").as_deref(), Some("café"));
+    let r = u.bounds("#btn").unwrap();
+    for i in [1, 2] {
+        u.pointer(i, r.x as f32 + 10., r.y as f32 + 10.)
+    }
+    assert_eq!(u.poll_action(), Some(17));
+    assert_eq!(u.poll_action(), None);
+    u.set_bool("hidden", false);
+    u.update(0.1);
+    assert_eq!(u.bounds("#slot").unwrap().width, 60.);
+}
