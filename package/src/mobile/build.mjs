@@ -3,6 +3,9 @@
 import { copyFileSync, readFileSync, realpathSync, writeFileSync, mkdtempSync, rmSync, mkdirSync } from 'node:fs'
 import { join, resolve, dirname, sep } from 'node:path'
 import { tmpdir } from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { mobileRuntime } from './runtime.mjs'
+import { webviewDocument } from './webview.mjs'
 import { compile } from '../browser/hop/compiler.js'
 
 const [, , target, entry, view, out, name, identifier, version] = process.argv
@@ -21,34 +24,48 @@ function source(file) {
     return null
   }
 }
-const sdk = Object.fromEntries(['index.ts','thumper.ts','thunder.ts'].map(key => [key, readFileSync(join(kit, key), 'utf8')]))
-const wasm = await compile(readFileSync(entry, 'utf8'), sdk, source, { optimize: true })
-const module = await WebAssembly.compile(wasm)
-if (!WebAssembly.Module.exports(module).some(x => x.kind === 'function' && x.name === 'start'))
-  throw Error('Export function start(): void from the Spark entrypoint')
-const payload = {
-  wasm: Buffer.from(wasm).toString('base64'),
-  files: { 'view.html': readFileSync(view, 'utf8'), 'style.css': readFileSync(join(root, 'style.css'), 'utf8') },
-  assets: Object.fromEntries(['guest.js', 'ui.wasm', 'ui.wgsl', 'Roboto-Subset.ttf'].map(key => [key, readFileSync(join(kit, key), 'base64')])),
-}
-const js = readFileSync(join(kit, 'runtime.js'), 'utf8')
-const boot = readFileSync(new URL('bootstrap.js', import.meta.url), 'utf8')
-const html = `<!doctype html><meta charset=utf-8>
+const { language = 'spark', mobile = {}, device = false, release = false, upload = false, launch = false } = JSON.parse(process.argv[9] || '{}')
+const native = language === 'spark' ? undefined : { language, entry }
+if (native && !mobile.webview) throw Error('Zig and Rust require build.mobile.webview')
+if (upload && (!release || target !== 'ios')) throw Error('TestFlight requires an iOS archive')
+const number = process.env.BUILD_NUMBER ?? mobile.buildNumber ?? (release ? undefined : 1)
+if (!/^[1-9][0-9]{0,9}$/.test(String(number)) || Number(number)>2100000000) throw Error('Set BUILD_NUMBER or build.mobile.buildNumber to a positive integer')
+async function document() {
+  if (native) return webviewDocument(resolve(mobile.webview), null)
+  const sdk = Object.fromEntries(['index.ts','thumper.ts','thunder.ts'].map(key => [key, readFileSync(join(kit, key), 'utf8')]))
+  sdk['index.ts'] += '\nexport function shareText(text:string):void { openExternal("spark-share:" + text) }\n'
+  const wasm = await compile(readFileSync(entry, 'utf8'), sdk, source, { optimize: true })
+  const module = await WebAssembly.compile(wasm)
+  if (!WebAssembly.Module.exports(module).some(x => x.kind === 'function' && x.name === 'start'))
+    throw Error('Export function start(): void from the Spark entrypoint')
+  const payload = {
+    wasm: Buffer.from(wasm).toString('base64'),
+    files: mobile.webview ? {} : { 'view.html': readFileSync(view, 'utf8'), 'style.css': readFileSync(join(root, 'style.css'), 'utf8') },
+    assets: Object.fromEntries((mobile.webview ? ['guest.js'] : ['guest.js', 'ui.wasm', 'ui.wgsl', 'Roboto-Subset.ttf']).map(key => [key, readFileSync(join(kit, key), 'base64')])),
+  }
+  if (mobile.webview) return webviewDocument(resolve(mobile.webview), payload)
+  const js = typeof SPARK_MOBILE_STAGED !== 'undefined' ? readFileSync(join(kit, 'runtime.js'), 'utf8') : await mobileRuntime()
+  const bridge = readFileSync(new URL('bridge.js', import.meta.url), 'utf8')
+  const boot = readFileSync(new URL('bootstrap.js', import.meta.url), 'utf8')
+  return `<!doctype html><meta charset=utf-8>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; worker-src blob:; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; worker-src blob:; connect-src https:; base-uri 'none'">
 <style>html,body,.surface{width:100%;height:100%;overflow:hidden;margin:0}.surface{position:relative;touch-action:none;user-select:none}.surface>canvas{position:absolute;inset:0;width:100%;height:100%}</style>
-<body><script type="module">
+<body><script>${bridge}</script><script type="module">
 ${js.replace(/<\/script/gi, '<\\/script')}
 ${boot}
 bootMobile(${JSON.stringify(payload).replaceAll('<', '\\u003c')})
 </script></body>`
+}
+const html = await document()
 const { build } = await import('./' + target + '.mjs')
 const assets = mkdtempSync(join(tmpdir(), 'spark-mobile-'))
 try {
   writeFileSync(join(assets, 'index.html'), html)
-  copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(assets, 'LICENSE-Roboto.txt'))
+  if (!mobile.webview) copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(assets, 'LICENSE-Roboto.txt'))
   mkdirSync(out, { recursive: true })
-  await build({ name, identifier, version, assets, out })
+  await build({ name, identifier, version, assets, out, native, mobile, device, release, upload, number: Number(number) })
+  if (launch) execFileSync(process.execPath, [join(import.meta.dirname,'run-ios.mjs'),join(out,identifier+'.app')], {stdio:'inherit'})
 } finally {
   rmSync(assets, { recursive: true, force: true })
 }

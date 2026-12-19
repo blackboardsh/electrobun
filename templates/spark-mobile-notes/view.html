@@ -1,0 +1,30 @@
+<main class:night={night}>
+  <header>
+    <div class="brand">POCKET NOTES</div>
+    <button class="mode" onclick={theme}>{mode}</button>
+  </header>
+  <h1>Quick thoughts</h1>
+  <div class="compose">
+    <input id="draft" placeholder="Jot something down">
+    <button class="add" onclick={save}>{action}</button>
+  </div>
+  <div class="tools" class:active={editing}>
+    <button onclick={share}>Share</button>
+    <button class="danger" onclick={remove}>Delete</button>
+    <button onclick={cancel}>Cancel</button>
+  </div>
+  <div class="meta">
+    <span>{total}</span><span>{status}</span>
+  </div>
+  <div class="empty" class:active={empty}>
+    <h2>Keep it close.</h2>
+    <p>Add a thought above. Tap any note to edit or share it.</p>
+  </div>
+  <button class="card" class:hidden={hide0} onclick={edit0}>{note0}</button>
+  <button class="card" class:hidden={hide1} onclick={edit1}>{note1}</button>
+  <button class="card" class:hidden={hide2} onclick={edit2}>{note2}</button>
+  <div class="pages" class:hidden={single}>
+    <button onclick={prev}>Back</button><span>{position}</span><button onclick={nextPage}>Next</button>
+  </div>
+  <button class="undo" class:active={canUndo} onclick={restore}>Undo delete</button>
+</main>

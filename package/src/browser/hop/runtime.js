@@ -256,7 +256,7 @@ export function prepare(runtime, compiled, files, onFault) {
     layers.attach()
     observer = new ResizeObserver(repaint)
     observer.observe(root)
-    attachInput(root, ui, copy, passes, repaint, fail)
+    attachInput(root, ui, copy, passes, repaint, fail, runtime.mobileInput)
     repaint()
   }
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
@@ -383,7 +383,8 @@ function applySignal(ui, copy, signals, name, value) {
   } else ui.set(signals.get(name), value)
 }
 
-function attachInput(root, ui, copy, passes, repaint, fail) {
+function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
+  const keyboard = mobileInput?.(root, ui, copy, repaint, fail)
   const input = (kind, x = 0, y = 0) => {
     try {
       ui.input(kind, x, y)
@@ -400,15 +401,17 @@ function attachInput(root, ui, copy, passes, repaint, fail) {
   ].entries()) {
     root.addEventListener(type, (e) => {
       if (e.target.closest(passes ? '.webview' : '.webview,.gpuview')) return
+      if (keyboard && !e.isPrimary) return
       if (i === 1 && !passes) {
-        root.focus()
+        if (!keyboard?.active()) root.focus()
         root.setPointerCapture(e.pointerId)
       }
       const r = root.getBoundingClientRect()
       input(i, e.clientX - r.left, e.clientY - r.top)
+      if (keyboard && i === 2) keyboard.sync()
     })
   }
-  root.onblur = () => input(7)
+  root.onblur = () => { if (!keyboard) input(7) }
   root.onkeydown = (e) => {
     const overlay = passes && e.target.closest('.gpuview')
     if (e.target !== root && !overlay) return

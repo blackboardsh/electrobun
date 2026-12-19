@@ -1,5 +1,6 @@
 // Spark simulator apps contain a native UIKit host and the same local page as Android.
-// Deliberately no device provisioning, developer credentials or network toolchain installs.
+import { buildDevice } from './ios-project.mjs';
+import { buildIOS } from './native/build.mjs';
 import { spawnSync } from 'node:child_process';
 import { access, cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { arch, platform } from 'node:process';
@@ -14,7 +15,7 @@ function xcrun(...args) {
   return result.stdout.trim();
 }
 
-export function infoPlist({ name, version, identifier }) {
+export function infoPlist({ name, version, identifier, device, release: distribution, number = 1 }) {
   if (typeof identifier !== 'string' || !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(identifier))
     throw new Error('Use a reverse-DNS app.identifier with alphanumeric characters and hyphens for iOS');
   if (typeof name !== 'string' || !name.trim() || /[\0-\x1f]/.test(name))
@@ -32,11 +33,11 @@ export function infoPlist({ name, version, identifier }) {
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleShortVersionString</key><string>${release[1]}</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>${number}</string>
   <key>LSRequiresIPhoneOS</key><true/>
-  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+  ${device || distribution ? '' : `<key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
   <key>MinimumOSVersion</key><string>15.0</string>
-  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>`}
   <key>UILaunchScreen</key><dict/>
   <key>UIApplicationSceneManifest</key><dict>
     <key>UIApplicationSupportsMultipleScenes</key><false/>
@@ -55,6 +56,15 @@ export async function build(options) {
   const { identifier, assets, out } = options;
   const plist = infoPlist(options);
   if (platform !== 'darwin') throw new Error('Spark iOS simulator builds require macOS and Xcode');
+  if (options.device || options.release) {
+    const dir = await mkdtemp(join(out, '.iphone-'));
+    try {
+      const lib = options.native && buildIOS(options.native, dir, {cpu:'arm64', simulator:false});
+      return buildDevice(dir, options, plist, lib);
+    } finally {
+      await rm(dir, {recursive:true, force:true});
+    }
+  }
   const sdk = xcrun('--show-sdk-path');
   const cpu = arch === 'x64' ? 'x86_64' : 'arm64';
   const source = fileURLToPath(new URL('ios/AppDelegate.m', import.meta.url));
@@ -65,9 +75,11 @@ export async function build(options) {
   try {
     await cp(assets, join(staging, 'www'), { recursive: true });
     await writeFile(join(staging, 'Info.plist'), plist);
+    const library = options.native && buildIOS(options.native, staging, {cpu, simulator:true});
     xcrun('clang', '-isysroot', sdk, '-target', cpu + '-apple-ios15.0-simulator',
       '-fobjc-arc', '-Os', '-framework', 'Foundation', '-framework', 'UIKit',
-      '-framework', 'CoreGraphics', '-framework', 'WebKit', source, '-o', join(staging, 'Spark'));
+      '-framework', 'CoreGraphics', '-framework', 'WebKit', source, ...(library ? ['-DELECTROBUN_NATIVE=1',library] : []), '-o', join(staging, 'Spark'));
+    if (library) await rm(library);
     await rm(bundle, { recursive: true, force: true });
     await rename(staging, bundle);
     return bundle;
