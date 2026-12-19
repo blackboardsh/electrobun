@@ -25,7 +25,9 @@ function source(file) {
     return null
   }
 }
-const { language = 'spark', mobile = {}, device = false, release = false, upload = false, launch = false } = JSON.parse(process.argv[9] || '{}')
+const { renderer = 'gpu', language = 'spark', mobile = {}, device = false, release = false, upload = false, launch = false } = JSON.parse(process.argv[9] || '{}')
+const dom = web && renderer === 'dom'
+if (web && !['dom','gpu'].includes(renderer)) throw Error('Expected dom or gpu renderer')
 const native = language === 'spark' ? undefined : { language, entry }
 if (web && (native || mobile.webview || launch || device || upload || release)) throw Error('Web export requires a single Spark GPU UI surface and no native build options')
 if (native && !mobile.webview) throw Error('Zig and Rust require build.mobile.webview')
@@ -43,7 +45,17 @@ async function document() {
   const payload = {
     wasm: Buffer.from(wasm).toString('base64'),
     files: mobile.webview ? {} : { 'view.html': readFileSync(view, 'utf8'), 'style.css': readFileSync(join(root, 'style.css'), 'utf8') },
-    assets: Object.fromEntries((mobile.webview ? ['guest.js'] : ['guest.js', 'ui.wasm', 'ui.wgsl', 'Roboto-Subset.ttf']).map(key => [key, readFileSync(join(kit, key), 'base64')])),
+    assets: Object.fromEntries((mobile.webview || dom ? ['guest.js'] : ['guest.js', 'ui.wasm', 'ui.wgsl', 'Roboto-Subset.ttf']).map(key => [key, readFileSync(join(kit, key), 'base64')])),
+  }
+  if (dom) {
+    const boot = readFileSync(new URL('web-dom.js', import.meta.url),'utf8')
+    return `<!doctype html><meta charset=utf-8>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; script-src-attr 'none'; style-src 'unsafe-inline'; worker-src blob:; connect-src https:; base-uri 'none'; form-action 'none'">
+<body><script type="module">
+${boot}
+bootDOM(${JSON.stringify(payload).replaceAll('<','\\u003c')}).catch(e=>{document.body.textContent=e.message})
+</script></body>`
   }
   if (mobile.webview) return webviewDocument(resolve(mobile.webview), payload)
   const js = typeof SPARK_MOBILE_STAGED !== 'undefined' ? readFileSync(join(kit, 'runtime.js'), 'utf8') : await mobileRuntime()
@@ -62,7 +74,7 @@ bootMobile(${JSON.stringify(payload).replaceAll('<', '\\u003c')})
 const html = await document()
 if (web) {
   mkdirSync(out, { recursive: true })
-  copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(out, 'LICENSE-Roboto.txt'))
+  if (!dom) copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(out, 'LICENSE-Roboto.txt'))
   writeFileSync(join(out, 'index.html'), html)
 } else {
   await packageNative()

@@ -130,3 +130,34 @@ test('web export runs the precompiled guest without a native host', async t => {
     assert.deepEqual(requests,['https://example.invalid/'])
   })
 })
+
+test('DOM web export binds native fields, text and classes to the Spark worker',async t=>{
+  const dir=temporary(t)
+  const kit=join(dir,'sdk')
+  execFileSync(process.execPath,[join(import.meta.dirname,'stage.mjs'),kit])
+  const app=resolve(import.meta.dirname,'../../../templates/spark-mobile-notes')
+  const out=join(dir,'site')
+  execFileSync(process.execPath,[join(kit,'build.mjs'),'web',join(app,'main.ts'),join(app,'view.html'),
+    out,'Notes','dev.test.notes','1.0.0','{"renderer":"dom"}'])
+  const html=readFileSync(join(out,'index.html'),'utf8')
+  assert.doesNotMatch(html,/ui\.wasm|ui\.wgsl|Roboto-Subset|SparkHost/)
+  if(!process.env.MOBILE_PLAYWRIGHT) return
+  const playwright=createRequire(import.meta.url)(process.env.MOBILE_PLAYWRIGHT)
+  for(const engine of ['chromium','webkit']) await t.test(engine,async t=>{
+    const browser=await playwright[engine].launch()
+    t.after(()=>browser.close())
+    const page=await browser.newPage()
+    page.setDefaultTimeout(5000)
+    await page.route('https://example.invalid/',r=>r.fulfill({contentType:'text/html',body:html}))
+    await page.goto('https://example.invalid/')
+    const value='<img src=x> café 🐇'
+    await page.locator('#draft').fill(value)
+    await page.locator('.add').click()
+    await page.getByText(value,{exact:true}).click()
+    await page.waitForFunction(text=>document.querySelector("#draft").value===text,value)
+    assert.equal(await page.locator('#draft').inputValue(),value)
+    assert.equal(await page.locator('canvas,img').count(),0)
+    await page.locator('.mode').click()
+    await page.locator('main.night').waitFor()
+  })
+})
