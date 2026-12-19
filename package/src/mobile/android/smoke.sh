@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 adb install -r "$1"
-adb logcat -c
+adb shell am force-stop dev.electrobun.spark.mobile
 adb shell am start -W -n dev.electrobun.spark.mobile/dev.electrobun.mobile.MainActivity
+pid=$(adb shell pidof dev.electrobun.spark.mobile | tr -d "\r")
 for i in {1..45}; do
-  if adb logcat -d -s ElectrobunSpark | grep -q 'Spark ready'; then break; fi
+  if adb logcat --pid="$pid" -d -s ElectrobunSpark | grep -q 'Spark ready'; then break; fi
   sleep 1
 done
-adb logcat -d -s ElectrobunSpark | grep 'Spark ready'
+adb logcat --pid="$pid" -d -s ElectrobunSpark | grep 'Spark ready'
 sleep 2
 adb exec-out screencap -p > spark-initial.png
 width=$(adb shell wm size | tail -1 | awk '{print $NF}' | cut -dx -f1)
