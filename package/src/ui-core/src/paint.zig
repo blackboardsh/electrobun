@@ -139,7 +139,26 @@ pub const Hooks = struct {
 
 pub const ImageRef = struct { id: u32, w: f32, h: f32 };
 
+pub const TextRun = struct {
+    start: u32,
+    end: u32,
+    foreground: ?Color = null,
+    background: ?Color = null,
+
+    fn at(runs: []const TextRun, src: u32) ?*const TextRun {
+        var lo: usize = 0;
+        var hi = runs.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (runs[mid].end <= src) lo = mid + 1 else hi = mid;
+        }
+        return if (lo < runs.len and runs[lo].start <= src) &runs[lo] else null;
+    }
+};
+
 pub const TextState = struct {
+    styled: bool = false,
+    runs: []const TextRun = &.{},
     caret: inline_mod.TextOffset,
     anchor: inline_mod.TextOffset,
     scroll_x: f32 = 0,
@@ -417,8 +436,8 @@ pub const Painter = struct {
         // inline content
         if (visible or true) {
             const pb = box.padding.add(box.border);
-            if (box.inline_layout) |il| try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy);
-            for (box.anon.items) |an| try p.paintInline(an.il, cx + pb.left, cy + an.y, deferred, cx, cy);
+            if (box.inline_layout) |il| try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy, &.{});
+            for (box.anon.items) |an| try p.paintInline(an.il, cx + pb.left, cy + an.y, deferred, cx, cy, &.{});
         }
 
         // block-level children (tree order); positioned ones are deferred
@@ -429,7 +448,7 @@ pub const Painter = struct {
                 // anonymous text blocks in flex/grid containers
                 const kb = p.L.getBox(k) orelse continue;
                 if (!kb.placed) continue;
-                if (kb.inline_layout) |il| try p.paintInline(il, cx + kb.x, cy + kb.y, deferred, cx, cy);
+                if (kb.inline_layout) |il| try p.paintInline(il, cx + kb.x, cy + kb.y, deferred, cx, cy, &.{});
                 continue;
             }
             const kst = p.L.styleOf(k);
@@ -615,8 +634,9 @@ pub const Painter = struct {
             try p.dl.push(.{ .push_clip = .{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) } });
             const ox = content.x - scroll_x;
             const oy = content.y - scroll_y;
+            const runs: []const TextRun = if (ts) |state| state.runs else &.{};
             // selection highlight
-            if (ts) |s| if (s.caret != s.anchor) {
+            if (ts) |s| if (s.caret != s.anchor and runs.len == 0) {
                 const lo = @min(s.caret.int(), s.anchor.int());
                 const hi = @max(s.caret.int(), s.anchor.int());
                 try p.paintSelection(il, it.node, lo, hi, ox, oy, Color.rgba(0, 117, 255, 70));
@@ -625,7 +645,7 @@ pub const Painter = struct {
             // Keep source layout and selection intact, but only batch colors
             // for visible lines. One font size of overscan covers ink overhang.
             var visible = il.*;
-            if (il.syntax.len != 0 and st.text_shadow.len == 0) {
+            if ((runs.len != 0 or il.syntax.len != 0) and st.text_shadow.len == 0) {
                 var lines = il.lines;
                 while (lines.len > 0 and oy + lines[0].y + lines[0].h < bb.y - st.font_size)
                     lines = lines[1..];
@@ -633,8 +653,11 @@ pub const Painter = struct {
                     lines = lines[0 .. lines.len - 1];
                 visible.frags = if (lines.len == 0) &.{} else il.frags[lines[0].frag_start..lines[lines.len - 1].frag_end];
             }
-            try p.paintInline(&visible, ox, oy, &dummy, ox, oy);
-            if (ts) |s| if (s.caret == s.anchor and p.hooks.caret_visible) {
+            try p.paintInline(&visible, ox, oy, &dummy, ox, oy, runs);
+            if (ts) |s| if (runs.len != 0 and s.caret != s.anchor) {
+                try p.paintSelection(il, it.node, @min(s.caret.int(), s.anchor.int()), @max(s.caret.int(), s.anchor.int()), ox, oy, Color.rgba(0, 117, 255, 90));
+            };
+            if (ts) |s| if (!s.styled and s.caret == s.anchor and p.hooks.caret_visible) {
                 if (il.caretAt(it.node, s.caret)) |c| {
                     const caret_color = st.caret_color orelse st.color;
                     try p.dl.push(.{ .rect = .{ .rect = .{ .x = @round((ox + c.x) * p.scale) / p.scale, .y = oy + c.y, .w = 1.5, .h = c.h }, .radii = .{}, .color = caret_color } });
@@ -713,7 +736,7 @@ pub const Painter = struct {
 
     /// Inline content: inline-box decorations, text runs, decorations; atomic
     /// inlines are painted as their own (non-stacking) boxes.
-    fn paintInline(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, deferred: *std.ArrayList(Deferred), parent_x: f32, parent_y: f32) Allocator.Error!void {
+    fn paintInline(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, deferred: *std.ArrayList(Deferred), parent_x: f32, parent_y: f32, runs: []const TextRun) Allocator.Error!void {
         const doc = p.doc;
         // inline box backgrounds and borders
         for (il.frags) |f| {
@@ -776,7 +799,26 @@ pub const Painter = struct {
                         if (sh.color.a == 0) continue;
                         try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = sh.color, .size = st.font_size, .shadow = sh } });
                     }
-                    if (il.syntax.len == 0) {
+                    if (runs.len != 0) {
+                        const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+                        var start: usize = 0;
+                        while (start < glyphs.len) {
+                            const run = TextRun.at(runs, glyphs[start].src);
+                            var end = start + 1;
+                            while (end < glyphs.len and TextRun.at(runs, glyphs[end].src) == run) end += 1;
+                            var color = st.color;
+                            if (run) |r| {
+                                color = r.foreground orelse color;
+                                if (r.background) |bg| {
+                                    const x = out[start].x;
+                                    const right = out[end - 1].x + glyphs[end - 1].advance;
+                                    try p.dl.push(.{ .rect = .{ .rect = .{ .x = x, .y = oy + p.lineTop(il, f), .w = @max(0, right - x), .h = il.lines[f.line].h }, .radii = .{}, .color = bg } });
+                                }
+                            }
+                            try p.dl.push(.{ .glyphs = .{ .glyphs = out[start..end], .color = color, .size = st.font_size } });
+                            start = end;
+                        }
+                    } else if (il.syntax.len == 0) {
                         try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = st.color, .size = st.font_size } });
                     } else {
                         // Partition the shaped glyphs in place. Token boundaries

@@ -284,3 +284,25 @@ export fn editorPosition(id: u32) ?*[5]u32 {
     editor_position = .{ pos.line, pos.column, pos.lines, pos.caret, @intFromFloat(@max(0, node.scroll_y)) };
     return &editor_position;
 }
+
+/// Sparse [start,end,foreground,background] tuples supplied by the web host.
+export fn setTextViewport(id: u32, p: [*]u8, n: usize, raw: [*]u8, len: usize) bool {
+    defer a.free(p[0..@max(1, n)]);
+    defer a.free(raw[0..@max(1, len)]);
+    if (len % 16 != 0 or len / 16 > n or !@import("layout.zig").isTextInput(ui.doc, id)) return false;
+    const runs = a.alloc(@import("paint.zig").TextRun, len / 16) catch return false;
+    defer a.free(runs);
+    for (runs, 0..) |*run, i| {
+        const tuple = raw[i * 16 ..][0..16];
+        const fg = std.mem.readInt(u32, tuple[8..12], .little);
+        const bg = std.mem.readInt(u32, tuple[12..16], .little);
+        run.* = .{
+            .start = std.mem.readInt(u32, tuple[0..4], .little),
+            .end = std.mem.readInt(u32, tuple[4..8], .little),
+            .foreground = if (fg > 0xffffff) null else @import("geom.zig").Color.hex(fg),
+            .background = if (bg > 0xffffff) null else @import("geom.zig").Color.hex(bg),
+        };
+    }
+    ui.ix.setViewport(id, p[0..n], runs) catch return false;
+    return true;
+}

@@ -1,4 +1,4 @@
-// Text-only VT screen. No host permissions or renderer dependencies. Output is
+// VT screen. No host permissions or renderer dependencies. Output is
 // untrusted text; even OSC/DCS payloads are discarded without accumulating them.
 const ESC = '\x1b', CSI = ESC + '['
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n))
@@ -31,6 +31,52 @@ function splitWide(line, x) {
   if (x > 0 && line[x] === '') line[x-1] = line[x] = ' '
 }
 
+const palette=[0x25252d,0xe06c75,0x98c379,0xe5c07b,0x61afef,0xc678dd,0x56b6c2,0xabb2bf,
+  0x707784,0xff858d,0xb5e890,0xffd98c,0x85caff,0xe294fb,0x78d5de,0xffffff]
+function indexed(n) {
+  if(n<16)return palette[n]
+  if(n>=232)return (8+10*(n-232))*0x010101
+  const v=[0,95,135,175,215,255]
+  n-=16
+  return v[Math.floor(n/36)]<<16|v[Math.floor(n/6)%6]<<8|v[n%6]
+}
+const defaults={fg:-1,bg:-1,bold:false,inverse:false,hidden:false}
+function penAfter(old,args){
+  const p={...old}
+  for(let i=0;i<args.length;i++){
+    const n=args[i]
+    if(n===0)Object.assign(p,defaults)
+    else if(n===1||n===22)p.bold=n===1
+    else if(n===7||n===27)p.inverse=n===7
+    else if(n===8||n===28)p.hidden=n===8
+    else if(n===39)p.fg=-1
+    else if(n===49)p.bg=-1
+    else if(n>=30&&n<=37)p.fg=n-30
+    else if(n>=90&&n<=97)p.fg=n-82
+    else if(n>=40&&n<=47)p.bg=n-40
+    else if(n>=100&&n<=107)p.bg=n-92
+    else if(n===38||n===48){
+      const target=n===38?'fg':'bg',kind=args[++i]
+      if(kind===5&&args[i+1]<=255)p[target]=args[++i]
+      else if(kind===2&&args[i+1]<=255&&args[i+2]<=255&&args[i+3]<=255)
+        p[target]=0x1000000|(args[++i]<<16)|(args[++i]<<8)|args[++i]
+      else break
+    }
+  }
+  return p
+}
+function color(n,bold){
+  return n<0?-1:n>=0x1000000?n&0xffffff:indexed(bold&&n<8?n+8:n)
+}
+function utf8Length(s){
+  let n=0
+  for(const c of s){
+    const cp=c.codePointAt(0)
+    n+=cp<128?1:cp<2048?2:cp<65536?3:4
+  }
+  return n
+}
+
 export class Terminal {
   constructor({cols = 80, rows = 24, onData = () => {}, onChange = () => {},
     lineHeight = 18, scrollback = 2000} = {}) {
@@ -39,9 +85,15 @@ export class Terminal {
     this.lineHeight = dimension(lineHeight, 512)
     this.scrollback = clamp(Math.floor(scrollback) || 0, 0, 10000)
     this.onData = onData
+    this.revision = 0
     this.onChange = onChange
     this.decoder = new TextDecoder()
     this.reset()
+  }
+
+  changed() {
+    this.revision++
+    this.onChange(this)
   }
 
   screen() {
@@ -50,6 +102,8 @@ export class Terminal {
   }
 
   reset() {
+    this.revision++
+    this.pen=defaults
     this.page = this.screen()
     this.normal = null
     this.history = []
@@ -64,11 +118,42 @@ export class Terminal {
     return {x, y:y+this.offset, visible:this.visible && y+this.offset < this.rows}
   }
 
-  lines() {
+  visibleRows() {
     const first = this.history.length - this.offset
     const visible = this.normal ? this.page.lines :
       this.history.slice(first, first + this.rows).concat(this.page.lines.slice(0, Math.max(0,this.rows-this.offset)))
-    return visible.map(line => Array.from(line, c => c ?? ' ').join('').replace(/ +$/, ''))
+    return visible
+  }
+
+  viewport(focused) {
+    const rows=this.visibleRows(),cursor=this.cursor
+    let text='',bytes=0
+    const runs=[]
+    for(let y=0;y<rows.length;y++){
+      if(y){text+='\n';bytes++}
+      const row=rows[y]
+      const caret=focused&&cursor.visible&&cursor.y===y?cursor.x:-1
+      for(let x=0;x<Math.max(row.length,caret+1);x++){
+        if(row[x]==='')continue
+        const pen=row.pens?.[x]||defaults
+        let fg=color(pen.fg,pen.bold),bg=color(pen.bg,false)
+        if(pen.inverse)[fg,bg]=[bg<0?0x101015:bg,fg<0?0xdbdbdf:fg]
+        if(x===caret){fg=0x101015;bg=0xf0f0f4}
+        const c=pen.hidden?' ':row[x]??' '
+        const start=bytes
+        text+=c
+        bytes+=c.length===1&&c.charCodeAt(0)<128?1:utf8Length(c)
+        if(fg<0&&bg<0)continue
+        const last=runs.length
+        if(last&&runs[last-3]===start&&runs[last-2]===fg&&runs[last-1]===bg)runs[last-3]=bytes
+        else runs.push(start,bytes,fg,bg)
+      }
+    }
+    return {text,runs}
+  }
+
+  lines() {
+    return this.visibleRows().map(line => Array.from(line, c => c ?? ' ').join('').replace(/ +$/, ''))
   }
 
   scroll(deltaPixels) {
@@ -79,7 +164,7 @@ export class Terminal {
     const next = clamp(this.offset - delta, 0, this.history.length)
     if (next !== this.offset) {
       this.offset = next
-      this.onChange(this)
+      this.changed()
     }
   }
 
@@ -105,6 +190,7 @@ export class Terminal {
       if (line.length > cols) {
         splitWide(line,cols)
         line.length = cols
+        if(line.pens)line.pens.length=cols
       }
     }
     this.cols = cols
@@ -133,7 +219,7 @@ export class Terminal {
       p.pending = false
     }
     this.offset = 0
-    this.onChange(this)
+    this.changed()
   }
 
   move(x, y) {
@@ -179,6 +265,11 @@ export class Terminal {
     splitWide(line,p.x)
     if (this.insert) this.edit('@',width)
     splitWide(line,p.x+width)
+    if(this.pen!==defaults||line.pens){
+      line.pens??=[]
+      line.pens[p.x]=this.pen
+      if(width===2)line.pens[p.x+1]=this.pen
+    }
     line[p.x] = c
     if (width === 2) line[p.x+1] = ''
     p.pending = p.x+width === this.cols
@@ -193,10 +284,19 @@ export class Terminal {
     if (op === '@') {
       if (x >= row.length) return
       row.splice(x,0,...Array(count).fill(' '))
+      if(row.pens){
+        row.pens.length=row.length-count
+        row.pens.splice(x,0,...Array(count).fill(defaults))
+        row.pens.length=Math.min(row.pens.length,this.cols)
+      }
       splitWide(row,this.cols)
       row.length = Math.min(row.length,this.cols)
     } else {
       splitWide(row,x+count)
+      if(row.pens){
+        if(op==='P')row.pens.splice(x,count)
+        else row.pens.fill(defaults,x,x+count)
+      }
       if (op === 'P') row.splice(x,count)
       else row.fill(' ',x,x+count)
     }
@@ -214,9 +314,11 @@ export class Terminal {
     else if (id === 2004) this.bracketed = enabled
     else if ([47,1047,1049].includes(id)) {
       if (enabled && !this.normal) {
+        this.savedPen=this.pen
         this.normal = this.page
         this.page = this.screen()
       } else if (!enabled && this.normal) {
+        this.pen=this.savedPen
         this.page = this.normal
         this.normal = null
       }
@@ -235,7 +337,8 @@ export class Terminal {
       for (const id of args) this.mode(priv,id,op === 'h')
       return
     }
-    if (priv || op === 'm') return
+    if (priv) return
+    if(op==='m'){this.pen=penAfter(this.pen,args);return}
     const origin = this.origin ? p.top : 0
     switch (op) {
       case 'H': case 'f': this.move((b || 1)-1,origin+n-1); break
@@ -256,7 +359,7 @@ export class Terminal {
         // fall through to erase the partial cursor line
       case 'K':
         if (a === 0) this.edit('X',this.cols)
-        if (a === 1) { splitWide(lines[y],x+1); lines[y].fill(' ',0,x+1) }
+        if (a === 1) { splitWide(lines[y],x+1); lines[y].fill(' ',0,x+1); lines[y].pens?.fill(defaults,0,x+1) }
         if (a === 2) lines[y] = blank()
         p.pending = false
         break
@@ -322,13 +425,13 @@ export class Terminal {
   write(data) {
     const chunk = typeof data === 'string' ? this.decoder.decode() + data : this.decoder.decode(data,{stream:true})
     for (const c of chunk) this.consume(c)
-    if (chunk) this.onChange(this)
+    if (chunk) this.changed()
   }
 
   send(data) {
     if (this.offset) {
       this.offset = this.pixels = 0
-      this.onChange(this)
+      this.changed()
     }
     this.onData(data)
     return true
@@ -368,19 +471,19 @@ export class Terminal {
 export function terminalView(id, options = {}) {
   if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(id)) throw Error('Invalid terminal ID')
   const terminal = new Terminal(options)
+  let lastHost, lastRevision, lastFocus
   return {
     terminal,
-    html:'<div tabindex="0" role="group" aria-label="Terminal" class="terminal-screen" id="'+id+'">{'+id+'Lines}</div>',
-    css:'.terminal-screen{white-space:pre;overflow:hidden;font-family:Code,monospace;font-size:13px;line-height:18px;}',
-    values:{[id+'Lines']:''},
+    html:'<textarea readonly wrap="off" aria-label="Terminal" class="terminal-screen" id="'+id+'"></textarea>',
+    css:'.terminal-screen{padding:0;margin:0;width:100%;border:0;background:transparent;white-space:pre;overflow:hidden;font-family:Code,monospace;font-size:13px;line-height:18px;}',
+    values:{},
     render(host,focused) {
-      const lines = terminal.lines()
-      const {x,y,visible} = terminal.cursor
-      if (visible && focused && y<lines.length && y>=0) {
-        const line = lines[y].padEnd(x+1)
-        lines[y] = line.slice(0,x)+'█'+line.slice(x+1)
-      }
-      host.set(id+'Lines',lines.join('\n'))
+      if(lastHost===host && lastRevision===terminal.revision && lastFocus===focused)return
+      const {text,runs}=terminal.viewport(focused)
+      host.viewport('#'+id,text,runs)
+      lastHost=host
+      lastRevision=terminal.revision
+      lastFocus=focused
     }
   }
 }

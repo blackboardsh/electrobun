@@ -99,6 +99,7 @@ pub const Event = struct {
     delta_y: f32 = 0,
     /// W3C `key` value ("a", "Enter", "ArrowLeft", ...)
     key: []const u8 = "",
+    from_clipboard: bool = false,
     /// input text (input/beforeinput/composition)
     data: []const u8 = "",
     related: NodeId = null_id,
@@ -125,6 +126,8 @@ pub const Listener = struct {
 
 /// Text editing state of one text control.
 pub const EditState = struct {
+    styled: bool = false,
+    runs: std.ArrayList(paint.TextRun) = .empty,
     text: std.ArrayList(u8) = .empty,
     caret: u32 = 0,
     anchor: u32 = 0,
@@ -167,6 +170,7 @@ pub const EditState = struct {
     const Snapshot = struct { text: []u8, caret: u32, anchor: u32 };
 
     fn deinit(e: *EditState, gpa: Allocator) void {
+        e.runs.deinit(gpa);
         e.line_starts.deinit(gpa);
         e.text.deinit(gpa);
         for (e.undo.items) |s| gpa.free(s.text);
@@ -1216,6 +1220,14 @@ pub const Interaction = struct {
 
     /// Committed text input (after IME composition or plain typing).
     pub fn textInput(ix: *Interaction, text: []const u8) void {
+        ix.commitText(text, false);
+    }
+
+    pub fn pasteText(ix: *Interaction, text: []const u8) void {
+        ix.commitText(text, true);
+    }
+
+    fn commitText(ix: *Interaction, text: []const u8, from_clipboard: bool) void {
         const doc = ix.doc;
         const id = doc.focused;
         if (id == null_id or !layout.isTextInput(doc, id)) return;
@@ -1231,7 +1243,7 @@ pub const Interaction = struct {
             filtered.append(ix.gpa, c) catch return;
         }
         if (filtered.items.len == 0 and e.composing == null) return;
-        var bi = Event{ .type = .beforeinput, .target = id, .data = filtered.items };
+        var bi = Event{ .type = .beforeinput, .target = id, .data = filtered.items, .from_clipboard = from_clipboard };
         if (!ix.dispatch(&bi)) return;
         if (e.composing) |cr| {
             e.caret = cr[1];
@@ -1443,9 +1455,34 @@ pub const Interaction = struct {
         ix.textChanged(id);
     }
 
+    /// Update a selectable text viewport whose cursor is drawn by the host.
+    /// Runs use ordered, non-overlapping UTF-8 byte ranges.
+    pub fn setViewport(ix: *Interaction, id: NodeId, text: []const u8, runs: []const paint.TextRun) !void {
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+        var prev: u32 = 0;
+        for (runs) |r| {
+            if (r.start < prev or r.start >= r.end or r.end > text.len or
+                text[r.start] & 0xc0 == 0x80 or (r.end < text.len and text[r.end] & 0xc0 == 0x80)) return error.InvalidRange;
+            prev = r.end;
+        }
+        const e = try ix.editState(id);
+        try e.runs.ensureTotalCapacity(ix.gpa, runs.len);
+        try ix.setValue(id, text);
+        e.styled = true;
+        e.runs.clearRetainingCapacity();
+        e.runs.appendSliceAssumeCapacity(runs);
+        e.reveal_after_layout = false;
+        ix.doc.node(id).scroll_x = 0;
+        ix.doc.node(id).scroll_y = 0;
+        ix.doc.needs_paint = true;
+        ix.requestFrame();
+    }
+
     fn textChanged(ix: *Interaction, id: NodeId) void {
         if (ix.edits.get(id)) |e| {
             e.reveal_after_layout = ix.doc.focused == id;
+            e.styled = false;
+            e.runs.clearRetainingCapacity();
             e.line_starts.clearRetainingCapacity();
             e.position = null;
         }
@@ -1683,7 +1720,7 @@ pub const Interaction = struct {
                 if (readonly) return;
                 if (ix.host.clipboard_read) |f| if (f(ix.host.ctx, ix.gpa)) |clip| {
                     defer ix.gpa.free(clip);
-                    ix.textInput(clip);
+                    ix.pasteText(clip);
                 };
                 return;
             }

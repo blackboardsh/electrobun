@@ -144,6 +144,10 @@ export function mountUI(host, runtime, options) {
     get renderer() { return renderer },
     get bytes() { return ui.memory.buffer.byteLength },
     field: selector=>field(node(selector)),
+    viewport(selector,text,runs){
+      const packed=new Uint8Array(Int32Array.from(runs).buffer)
+      if(!ui.setTextViewport(node(selector),...copy(text),...copy(packed)))throw Error('Invalid viewport')
+    },
     editorCommand(selector, op, query, replacement, exact, limit) {
       const ptr = ui.editorCommand(node(selector),op,...copy(query),...copy(replacement),+exact,limit)
       const [start,length] = new Uint32Array(ui.memory.buffer,ptr,2)

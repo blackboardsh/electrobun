@@ -20,6 +20,10 @@ pty.onData(chunk => terminal.write(chunk))
 - Call `resize(cols, rows)` and send the resulting `terminal.cols` and `terminal.rows` to the remote PTY. The controller clips long lines on shrink. It limits the display to 512 columns and 256 rows. Scrollback defaults to 2,000 rows, capped at 10,000 rows and 524,288 cells.
 - `onData` receives strings including keyboard escapes and terminal status replies. Encode to UTF-8 if the transport requires bytes. Keep PTY writes asynchronous. `onChange` fires once per decoded chunk or viewport change. A renderer can coalesce redraws on the next frame.
 
-This is a text-only VT subset for interactive shells. It supports cursor motion, delayed wrapping, editing, margins, alternate screen, application cursor keys and bracketed paste. It discards color and style, OSC metadata, clipboard escapes and graphics. Unicode character widths are approximate. Full-screen programs relying on mouse reporting, custom tab stops, exact emoji cluster widths or complete xterm behavior may display incorrectly.
+Use `terminalView('screen', options)` with a GPU UI surface to paint a selectable terminal. Include the supplied HTML and CSS, then call `view.render(surface, focused)` before painting. The controller uploads changed rows as one text viewport with sparse color ranges. Selection and pointer movement can reuse the last upload.
+
+`terminal.viewport(focused)` returns text and a flat array of four integers per run. Each run holds the starting UTF-8 byte, exclusive end byte, foreground RGB and background RGB. A color of -1 inherits the default. The block cursor inverts the cell through styling so copying it preserves the underlying character.
+
+This is a VT subset for interactive shells. It supports cursor motion, delayed wrapping, editing, margins, alternate screen, application cursor keys and bracketed paste. It supports ANSI, indexed and truecolor foregrounds and backgrounds, inverse video and concealment. It ignores OSC metadata, clipboard escapes, graphics and most typographic effects. Unicode character widths are approximate. Full-screen programs relying on mouse reporting, custom tab stops, exact emoji cluster widths or complete xterm behavior may display incorrectly.
 
 Run `node --test terminal.test.mjs` in this directory.

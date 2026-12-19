@@ -127,9 +127,9 @@ pub const Ui = struct {
 
     fn textState(ctx: ?*anyopaque, node: dom.NodeId) ?paint.TextState {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
-        if (ui.doc.focused != node) return null;
         const e = ui.ix.edits.get(node) orelse return null;
-        return .{ .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = ui.doc.node(node).scroll_x, .scroll_y = ui.doc.node(node).scroll_y };
+        if (ui.doc.focused != node and !e.styled) return null;
+        return .{ .styled = e.styled, .runs = e.runs.items, .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = ui.doc.node(node).scroll_x, .scroll_y = ui.doc.node(node).scroll_y };
     }
 
     fn observe(doc: *dom.Document, kind: dom.MutationKind, node: dom.NodeId, ctx: ?*anyopaque) void {
@@ -1150,4 +1150,25 @@ test "editor position invalidates on same-length edits and counts Unicode" {
     try std.testing.expect(updated.line == 1 and updated.column == 4 and updated.lines == 1);
     ui.ix.resetEditor(id);
     try std.testing.expectEqual(1, (try e.editorPosition(ui.ix.gpa)).column);
+}
+
+test "viewport paints selection-safe RGB runs on unfocused text and invalidates on edits" {
+    const ui = try testUi("<textarea id='term' wrap='off' style='white-space:pre'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("term");
+    const fg = geom.Color.hex(0x123456);
+    const bg = geom.Color.hex(0x875412);
+    try ui.ix.setViewport(id, "αb\n ", &.{ .{ .start = 0, .end = 2, .foreground = fg }, .{ .start = 4, .end = 5, .background = bg } });
+    _ = try ui.update();
+    var ink = false;
+    var block = false;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd == .glyphs and cmd.glyphs.color.eql(fg)) ink = true;
+        if (cmd == .rect and cmd.rect.color.eql(bg) and cmd.rect.rect.w > 0) block = true;
+    }
+    try std.testing.expect(ink);
+    try std.testing.expect(block);
+    try std.testing.expectError(error.InvalidRange, ui.ix.setViewport(id, "α", &.{.{ .start = 1, .end = 2 }}));
+    try ui.ix.setValue(id, "plain");
+    try std.testing.expect(!(try ui.ix.editState(id)).styled);
 }

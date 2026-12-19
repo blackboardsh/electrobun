@@ -204,8 +204,18 @@ The returned slice can point into `scratch`. Send input from a worker to
 avoid blocking the renderer. For printable characters, read `e.data` in
 `onbeforeinput` and call `e.preventDefault()` so that only the PTY updates
 the screen. Decide how to handle multiline paste before forwarding it to
-a shell. The helper covers normal cursor mode. Applications that enable
-other terminal modes need corresponding input handling.
+a shell. Use `ui.terminal_input.modeKey(e, &scratch, true)` when the shell
+requests application cursor keys. Check `e.from_clipboard` in the
+beforeinput handler to distinguish paste from ordinary typing.
+
+For a terminal backed by a screen model, call
+`ix.setViewport(id, text, runs)` on a textarea with wrapping disabled.
+The control copies both inputs. Pass ordered, non-overlapping
+`ui.paint.TextRun` entries using UTF-8 byte offsets and an exclusive end.
+Each run accepts optional foreground and background colors. Paint the
+terminal cursor as a color run over the existing character or a trailing
+space. The control suppresses its own blinking caret while displaying the
+viewport. The application controls scrolling by supplying the visible rows.
 
 ### Search a code editor
 

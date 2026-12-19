@@ -1,4 +1,4 @@
-import { Terminal } from './terminal.js'
+import { Terminal, terminalView } from './terminal.js'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -80,4 +80,38 @@ test('untrusted escape payloads never reach host or screen', () => {
   t.resize(1e9,1e9)
   assert.equal(t.lines().length,256)
   assert.equal(t.cols,512)
+})
+
+test('viewport uses UTF-8 ranges for color and draws the cursor without replacing a glyph',()=>{
+  const t=new Terminal({cols:16,rows:2})
+  t.write('\x1b[38;2;10;20;30mα🐇\x1b[0mX\x1b[D')
+  assert.deepEqual(t.viewport(true),{text:'α🐇X\n',runs:[0,6,0x0a141e,-1,6,7,0x101015,0xf0f0f4]})
+  assert.deepEqual(t.viewport(false).runs,[0,6,0x0a141e,-1])
+  t.write('\r\x1b[2P\x1b[2K\x1b[48;5;196;7mhi')
+  assert.deepEqual(t.viewport(false).runs,[0,2,0xff0000,0xdbdbdf])
+})
+
+test('scrolled rows and alternate pages preserve independent styles',()=>{
+  const t=new Terminal({cols:12,rows:2})
+  t.write('\x1b[31mred\x1b[m\r\nb\r\nc')
+  t.scroll(-18)
+  assert.deepEqual(t.viewport(false).runs,[0,3,0xe06c75,-1])
+  t.write('\x1b[?1049h\x1b[32mok\x1b[?1049l')
+  t.write('d')
+  assert.deepEqual(t.viewport(false).runs,[])
+})
+
+test('hover and selection frames do not re-upload a stationary viewport',()=>{
+  const view=terminalView('screen')
+  let uploads=0
+  const host={viewport(){uploads++}}
+  view.render(host,true)
+  view.render(host,true)
+  assert.equal(uploads,1)
+  view.terminal.write('abc')
+  view.render(host,true)
+  view.render(host,false)
+  view.terminal.reset()
+  view.render(host,false)
+  assert.equal(uploads,4)
 })

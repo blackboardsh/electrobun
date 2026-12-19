@@ -5,6 +5,10 @@ const Event = @import("events.zig").Event;
 const eq = std.mem.eql;
 
 pub fn key(e: *const Event, scratch: *[16]u8) ?[]const u8 {
+    return modeKey(e, scratch, false);
+}
+
+pub fn modeKey(e: *const Event, scratch: *[16]u8, application_cursor: bool) ?[]const u8 {
     if (e.mods.meta) return null;
     const k = e.key;
     if (e.mods.ctrl and k.len == 1) {
@@ -23,7 +27,7 @@ pub fn key(e: *const Event, scratch: *[16]u8) ?[]const u8 {
     const modifier: u8 = 1 + @as(u8, @intFromBool(e.mods.shift)) + 2 * @as(u8, @intFromBool(e.mods.alt)) + 4 * @as(u8, @intFromBool(e.mods.ctrl));
     const names = [_][]const u8{ "ArrowUp", "ArrowDown", "ArrowRight", "ArrowLeft", "Home", "End", "F1", "F2", "F3", "F4" };
     for (names, "ABCDHFPQRS", 0..) |name, code, i| if (eq(u8, k, name)) {
-        if (modifier == 1) return std.fmt.bufPrint(scratch, "\x1b{c}{c}", .{ @as(u8, if (i >= 6) 'O' else '['), code }) catch unreachable;
+        if (modifier == 1) return std.fmt.bufPrint(scratch, "\x1b{c}{c}", .{ @as(u8, if (i >= 6 or application_cursor) 'O' else '['), code }) catch unreachable;
         return std.fmt.bufPrint(scratch, "\x1b[1;{d}{c}", .{ modifier, code }) catch unreachable;
     };
     const numbered = [_][]const u8{ "Insert", "Delete", "PageUp", "PageDown", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12" };
@@ -45,6 +49,7 @@ test "PTY keys preserve text input and platform shortcuts" {
     e.key = "ArrowRight";
     try std.testing.expectEqualStrings("\x1b[1;5C", key(&e, &buf).?);
     e.mods = .{};
+    try std.testing.expectEqualStrings("\x1bOC", modeKey(&e, &buf, true).?);
     e.key = "Delete";
     try std.testing.expectEqualStrings("\x1b[3~", key(&e, &buf).?);
     e.key = "F1";
