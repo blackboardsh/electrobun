@@ -93,3 +93,7 @@ ebui-option[aria-disabled] { color: #a0a0a0; }
   ebui-listbox { background-color: #2a2b30; color: #ececf0; border-color: rgba(255,255,255,.12); }
 }
 textarea[wrap="off"], textarea[data-code-editor] { white-space: pre; }
+virtual-list, file-tree { display:block; height:240px; overflow:auto; }
+virtual-list > .eb-row, file-tree > .eb-row { white-space:pre; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
+virtual-list > .eb-row:hover, file-tree > .eb-row:hover { background:#88888825; }
+virtual-list > .eb-row.selected, file-tree > .eb-row.selected { background:#497be645; }

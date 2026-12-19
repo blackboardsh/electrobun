@@ -849,7 +849,7 @@ pub const Mounter = struct {
                             try inst.effects.append(m.gpa, try m.rt.effect(bindValueEffect, b));
                             const lid = try m.ui.ix.addListener(el, .input, bindValueInput, b);
                             try inst.listeners.append(m.gpa, lid);
-                            if (doc.node(el).tag == doc.atoms.select) {
+                            if (doc.node(el).tag == doc.atoms.select or std.mem.eql(u8, tn.tag, "file-tree") or std.mem.eql(u8, tn.tag, "virtual-list")) {
                                 const lid2 = try m.ui.ix.addListener(el, .change, bindValueInput, b);
                                 try inst.listeners.append(m.gpa, lid2);
                             }
@@ -1287,4 +1287,90 @@ test "bind:value and components" {
     // setting the signal updates the input
     try rt.set(name, .{ .string = "q" });
     try std.testing.expectEqualStrings("q", ui.ix.value(input));
+}
+
+test "virtual rows - bound tree, selection, refresh and cleanup" {
+    const s = try testSetup();
+    const ui = s.ui;
+    const rt = s.rt;
+    defer {
+        rt.deinit();
+        std.testing.allocator.destroy(rt);
+        ui.destroy();
+    }
+    const tpl = try compile(std.testing.allocator,
+        \\<file-tree id="files" rows={items} bind:value={picked} row-height="24" onchange={count++}></file-tree>
+    , null);
+    defer tpl.destroy();
+    const root = try rt.scope(0);
+    const items = try rt.defineValue(root, "items", .{ .string = "a\tparent\n\tb\t<x>\nc\tend" });
+    const count = try rt.defineValue(root, "count", .{ .number = 0 });
+    const picked = try rt.defineValue(root, "picked", .{ .string = "" });
+    var m = Mounter{ .gpa = std.testing.allocator, .ui = ui, .rt = rt };
+    const inst = try m.mount(tpl, root, try html.ensureBody(ui.doc), dom.null_id);
+    var alive = true;
+    defer if (alive) inst.destroy();
+    rt.flush();
+    _ = try ui.update();
+    const id = ui.doc.elementById("files");
+    const list = ui.virtual_lists.entries.get(id).?;
+    try std.testing.expectEqual(3, list.count);
+    try std.testing.expectEqualStrings("<x>", ui.doc.node(ui.doc.node(list.slots.items[1]).first_child).text.items);
+    ui.ix.pointerDown(45, 18, 0, .{});
+    ui.ix.pointerUp(45, 18, 0, .{});
+    _ = try ui.update();
+    try std.testing.expectEqual(2, list.count);
+    try std.testing.expectEqualStrings("a", ui.ix.value(id));
+    try std.testing.expectEqual(1, rt.peek(count).number);
+    try rt.set(items, .{ .string = "a\tupdated\n\tb\tchild\nc\tend" });
+    rt.flush();
+    _ = try ui.update();
+    try std.testing.expectEqual(2, list.count);
+    ui.ix.keyDown("ArrowRight", .{});
+    _ = try ui.update();
+    try std.testing.expectEqual(3, list.count);
+    ui.ix.keyDown("ArrowDown", .{});
+    try std.testing.expectEqualStrings("b", ui.ix.value(id));
+    try std.testing.expectEqualStrings("b", rt.peek(picked).string);
+    inst.destroy();
+    alive = false;
+    _ = try ui.update();
+    try std.testing.expectEqual(0, ui.virtual_lists.entries.count());
+}
+
+test "virtual rows - scroll and keyboard over a hundred thousand entries" {
+    const s = try testSetup();
+    const ui = s.ui;
+    defer {
+        s.rt.deinit();
+        std.testing.allocator.destroy(s.rt);
+        ui.destroy();
+    }
+    try ui.setHtml("<virtual-list id='files' style='height:96px'></virtual-list>");
+    const id = ui.doc.elementById("files");
+    const a = std.testing.allocator;
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(a);
+    for (0..100001) |i| try data.print(a, "{d}\n", .{i});
+    try ui.doc.setAttribute(id, "rows", data.items);
+    _ = try ui.update();
+    const list = ui.virtual_lists.entries.get(id).?;
+    try std.testing.expectEqual(5, list.count);
+    try std.testing.expect(ui.ix.scrollBy(id, 0, 1e8));
+    _ = try ui.update();
+    try std.testing.expectEqual(99997, list.first);
+    try std.testing.expect(list.slots.items.len <= 5);
+    ui.ix.click(list.slots.items[3], 0, 0, .{}, 1);
+    try std.testing.expectEqualStrings("100000", ui.ix.value(id));
+    ui.ix.keyDown("Home", .{});
+    _ = try ui.update();
+    try std.testing.expectEqualStrings("0", ui.ix.value(id));
+    try std.testing.expectEqual(0, list.first);
+    try ui.doc.setAttribute(id, "rows", "one");
+    _ = try ui.update();
+    try std.testing.expectEqual(1, list.count);
+    try std.testing.expectEqualStrings("", ui.ix.value(id));
+    ui.destroyNode(list.slots.items[0]);
+    _ = try ui.update();
+    try std.testing.expectEqualStrings("one", ui.doc.node(ui.doc.node(list.slots.items[0]).first_child).text.items);
 }

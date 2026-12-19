@@ -258,6 +258,49 @@ Set a monospace font and use `white-space: pre`. The lightweight scanner colors
 TypeScript, AssemblyScript, JavaScript, Zig and Rust. It provides no type checking
 or completion. Loading a new document with the browser adapter clears undo history.
 
+## Virtual lists and file trees
+
+Use these tags with the Zig GPU UI engine, including its WASM build. A host
+can set the `rows` attribute directly or publish a string signal named
+`files` in a template.
+
+```html
+<file-tree id="project" rows={files} row-height="26"
+  aria-label="Project files" onchange={choose}></file-tree>
+<virtual-list id="matches" rows={results}
+  bind:value={selectedId} aria-label="Search results"></virtual-list>
+```
+
+Each line contains a stable ID, a tab and a plain text label. With no tab
+the ID doubles as the label. In a tree, put children immediately after their
+parent and use one leading tab per level. For example, this string describes
+a folder with two files, followed by a top-level file.
+
+```js
+"dir1\tsrc\n\tfile1\tmain.zig\n\tfile2\tapp.css\nfile3\tREADME.md"
+```
+
+The app owns the files. Use unique IDs without tabs or line breaks. Escape
+tabs and line breaks in display names before building rows. When a user
+clicks a row or moves the selection with the keyboard, read the selected ID
+from the control's value in `choose`, or bind a string with `bind:value`.
+Folders start expanded and keep their collapse state by ID across updates.
+Left and Right navigate branches. Home, End, Page Up, Page Down and the
+vertical arrows work in both controls.
+
+```css
+file-tree { height: 320px; }
+file-tree > .eb-row:hover { background: #ebeaff; }
+file-tree > .eb-row.selected { background: #d1cffa; }
+```
+
+The engine reuses a bounded set of fixed-height rows as you scroll. It holds
+the complete input and row index in memory. For infinite feeds the application
+must load and supply further rows. Leave the tags empty so the engine can
+manage their children. The default row height is 24 CSS pixels and the
+supported range is 12–512. The experimental native HTML web export currently
+requires a separate browser component for these tags.
+
 ## Browser components
 
 The experimental Spark browser kit includes separate ES modules in
@@ -300,5 +343,6 @@ editor.focus()
   renderer supports cursor motion and scrollback with a single foreground color.
 
 The JavaScript adapters run in the host. Spark AssemblyScript code can use the
-markup editor directly. The list and terminal adapters currently require host code.
+markup editor, file tree and virtual list directly with GPU UI. The JavaScript
+terminal adapter requires host code.
 Ship the font license alongside the font if you redistribute it.

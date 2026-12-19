@@ -1,0 +1,297 @@
+//! Retained fixed-height virtual rows shared by template and direct DOM hosts.
+//! Row labels only ever become text nodes. Never parse row data as markup.
+const std = @import("std");
+const dom = @import("dom.zig");
+const events = @import("events.zig");
+const layout = @import("layout.zig");
+const Ui = @import("ui.zig").Ui;
+const Id = dom.NodeId;
+const Allocator = std.mem.Allocator;
+
+fn eq(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+fn px(n: usize) f32 {
+    return @floatFromInt(n);
+}
+const Row = struct {
+    key: []const u8,
+    label: []const u8,
+    depth: usize,
+    closed: bool = false,
+};
+const List = struct {
+    ui: *Ui,
+    id: Id,
+    tree: bool,
+    data: []const u8 = "",
+    rows: std.ArrayList(Row) = .empty,
+    visible: std.ArrayList(usize) = .empty,
+    slots: std.ArrayList(Id) = .empty,
+    top: Id = 0,
+    bottom: Id = 0,
+    first: usize = 0,
+    count: usize = 0,
+    height: usize = 24,
+    page: f32 = 0,
+    dirty: bool = true,
+    changed: bool = true,
+    selected: ?usize = null,
+    listeners: [2]u32 = .{ 0, 0 },
+
+    fn destroy(l: *List) void {
+        const a = l.ui.gpa;
+        for (l.listeners) |lid| l.ui.ix.removeListener(lid);
+        a.free(l.data);
+        l.rows.deinit(a);
+        l.slots.deinit(a);
+        l.visible.deinit(a);
+        a.destroy(l);
+    }
+
+    fn load(l: *List, source: []const u8) !void {
+        const a = l.ui.gpa;
+        const data = try a.dupe(u8, source);
+        errdefer a.free(data);
+        var closed: std.StringHashMapUnmanaged(void) = .empty;
+        defer closed.deinit(a);
+        for (l.rows.items) |r| if (r.closed) {
+            try closed.put(a, r.key, {});
+        };
+        var rows: std.ArrayList(Row) = .empty;
+        errdefer rows.deinit(a);
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        var limit: usize = 0;
+        while (lines.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            const item = if (l.tree) std.mem.trimStart(u8, line, "\t") else line;
+            const split = std.mem.indexOfScalar(u8, item, '\t') orelse item.len;
+            if (split == 0) continue;
+            const key = item[0..split];
+            const depth = @min(64, limit, line.len - item.len);
+            try rows.append(a, .{ .key = key, .label = if (split == item.len) key else item[split + 1 ..], .depth = depth, .closed = closed.contains(key) });
+            limit = depth + 1;
+        }
+        try l.visible.ensureTotalCapacity(a, rows.items.len);
+        l.rows.deinit(a);
+        a.free(l.data);
+        l.rows = rows;
+        l.data = data;
+        l.flatten();
+    }
+    fn flatten(l: *List) void {
+        l.visible.clearRetainingCapacity();
+        var hidden_depth: usize = 999;
+        for (l.rows.items, 0..) |r, i| {
+            if (r.depth > hidden_depth) continue;
+            hidden_depth = if (r.closed) r.depth else 999;
+            l.visible.appendAssumeCapacity(i);
+        }
+        l.dirty = true;
+    }
+    fn parent(l: *List, i: usize) bool {
+        return i + 1 < l.rows.items.len and l.rows.items[i + 1].depth > l.rows.items[i].depth;
+    }
+    fn owns(l: *List, id: Id) bool {
+        const node = l.ui.doc.get(id) orelse return false;
+        return node.parent == l.id;
+    }
+    fn intact(l: *List) bool {
+        if (!l.owns(l.top) or !l.owns(l.bottom)) return false;
+        for (l.slots.items) |id| {
+            if (!l.owns(id)) return false;
+            const text = l.ui.doc.get(l.ui.doc.node(id).first_child) orelse return false;
+            if (text.kind != .text) return false;
+        }
+        return true;
+    }
+    fn refresh(l: *List) !bool {
+        const d = l.ui.doc;
+        const node = d.node(l.id);
+        const box = layout.boxOfNode(node) orelse return false;
+        const h = box.h - box.border.vertical();
+        if (h <= 0) return false;
+        if (l.changed) {
+            const data = d.getAttribute(l.id, "rows") orelse "";
+            if (!eq(data, l.data)) try l.load(data);
+            const size = std.fmt.parseInt(usize, d.getAttribute(l.id, "row-height") orelse "24", 10) catch 24;
+            l.height = std.math.clamp(size, 12, 512);
+            const key = d.getAttribute(l.id, "value") orelse "";
+            l.selected = null;
+            if (key.len > 0) for (l.visible.items, 0..) |i, v| {
+                if (eq(l.rows.items[i].key, key)) {
+                    l.selected = v;
+                    break;
+                }
+            };
+            if (key.len > 0 and l.selected == null) try d.removeAttribute(l.id, "value");
+            l.changed = false;
+            l.dirty = true;
+        }
+        // A direct DOM host can replace the contents while retaining the list node.
+        if (l.top != 0 and !l.intact()) {
+            if (l.owns(l.top)) l.ui.destroyNode(l.top);
+            if (l.owns(l.bottom)) l.ui.destroyNode(l.bottom);
+            for (l.slots.items) |id| if (l.owns(id)) {
+                l.ui.destroyNode(id);
+            };
+            l.top = 0;
+            l.count = 0;
+            l.slots.clearRetainingCapacity();
+            l.dirty = true;
+        }
+        if (l.top == 0) {
+            l.top = try d.createElement("div");
+            d.appendChild(l.id, l.top);
+            l.bottom = try d.createElement("div");
+            d.appendChild(l.id, l.bottom);
+        }
+        l.page = h;
+        const n = l.visible.items.len;
+        const rh = px(l.height);
+        node.scroll_y = std.math.clamp(node.scroll_y, 0, @max(0, px(n) * rh - h));
+        const first = @min(n, @as(usize, @intFromFloat(node.scroll_y / rh)));
+        const count = @min(n - first, @as(usize, @intFromFloat(@min(4096, @ceil(h / rh) + 1))));
+        if (!l.dirty and first == l.first and count == l.count) return false;
+        var buf: [192]u8 = undefined;
+        try d.setAttribute(l.top, "style", try std.fmt.bufPrint(&buf, "height:{d}px", .{first * l.height}));
+        try d.setAttribute(l.bottom, "style", try std.fmt.bufPrint(&buf, "height:{d}px", .{(n - first - count) * l.height}));
+        while (l.slots.items.len < count) {
+            try l.slots.ensureUnusedCapacity(l.ui.gpa, 1);
+            const id = try d.createElement("div");
+            errdefer l.ui.destroyNode(id);
+            d.insertBefore(l.id, id, l.bottom);
+            d.appendChild(id, try d.createText(""));
+            try d.setAttribute(id, "role", "button");
+            l.slots.appendAssumeCapacity(id);
+        }
+        for (l.slots.items, 0..) |id, s| {
+            if (s >= count) {
+                try d.removeAttribute(id, "aria-label");
+                try d.setAttribute(id, "hidden", "");
+                try d.setText(d.node(id).first_child, "");
+                continue;
+            }
+            try d.removeAttribute(id, "hidden");
+            const v = s + first;
+            const i = l.visible.items[v];
+            const row = l.rows.items[i];
+            const branch = l.parent(i);
+            const active = l.selected == v;
+            try d.setAttribute(id, "class", if (active) "eb-row selected" else "eb-row");
+            try d.setAttribute(id, "aria-selected", if (active) "true" else "false");
+            try d.setAttribute(id, "aria-label", row.label);
+            if (branch) try d.setAttribute(id, "aria-expanded", if (row.closed) "false" else "true") else try d.removeAttribute(id, "aria-expanded");
+            try d.setAttribute(id, "style", try std.fmt.bufPrint(&buf, "height:{d}px;line-height:{d}px;padding-left:{d}px", .{ l.height, l.height, 8 + row.depth * 16 }));
+            const label = if (branch) try std.mem.concat(l.ui.gpa, u8, &.{ if (row.closed) "+  " else "−  ", row.label }) else row.label;
+            defer if (branch) l.ui.gpa.free(label);
+            try d.setText(d.node(id).first_child, label);
+        }
+        l.first = first;
+        l.count = count;
+        l.dirty = false;
+        return true;
+    }
+    fn handle(ctx: ?*anyopaque, ev: *events.Event) void {
+        const l: *List = @ptrCast(@alignCast(ctx.?));
+        const n = l.visible.items.len;
+        if (n == 0 or l.changed or ev.default_prevented or l.ui.doc.getAttribute(l.id, "disabled") != null) return;
+        const d = l.ui.doc;
+        const key = ev.key;
+        var pos = l.selected orelse 0;
+        var toggle = false;
+        if (ev.type == .click) {
+            if (l.dirty) return;
+            const s = std.mem.indexOfScalar(Id, l.slots.items[0..l.count], ev.target) orelse return;
+            pos = l.first + s;
+            // An earlier event can collapse a branch before the next frame.
+            if (pos >= n) return;
+            toggle = true;
+        } else {
+            const page = @max(1, @as(usize, @intFromFloat(l.page / px(l.height))));
+            const i = l.visible.items[pos];
+            if (eq(key, "Home")) {
+                pos = 0;
+            } else if (eq(key, "End")) {
+                pos = n - 1;
+            } else if (eq(key, "ArrowDown")) {
+                pos = if (l.selected == null) 0 else @min(pos + 1, n - 1);
+            } else if (eq(key, "ArrowUp")) {
+                pos -|= 1;
+            } else if (eq(key, "PageDown")) {
+                pos = @min(n - 1, pos + page);
+            } else if (eq(key, "PageUp")) {
+                pos -|= page;
+            } else if (eq(key, "Enter") or eq(key, " ")) {
+                toggle = true;
+            } else if (eq(key, "ArrowRight") and l.tree) {
+                if (l.parent(i)) {
+                    if (l.rows.items[i].closed) toggle = true else pos += 1;
+                }
+            } else if (eq(key, "ArrowLeft") and l.tree) {
+                if (l.parent(i) and !l.rows.items[i].closed) toggle = true else if (l.rows.items[i].depth != 0) {
+                    while (pos > 0 and l.rows.items[l.visible.items[pos]].depth >= l.rows.items[i].depth) pos -= 1;
+                }
+            } else return;
+        }
+        ev.preventDefault();
+        const idx = l.visible.items[pos];
+        const row = &l.rows.items[idx];
+        if (toggle and l.parent(idx)) {
+            row.closed = !row.closed;
+            l.flatten();
+        }
+        l.selected = pos;
+        l.dirty = true;
+        const node = d.node(l.id);
+        const y = px(pos) * px(l.height);
+        node.scroll_y = @max(0, @min(y, @max(node.scroll_y, y + px(l.height) - l.page)));
+        d.setAttribute(l.id, "value", row.key) catch return;
+        l.changed = false;
+        d.needs_paint = true;
+        const id = l.id;
+        const ix = &l.ui.ix;
+        ix.focus(id, ev.type == .keydown);
+        var change = events.Event{ .type = .change, .target = id };
+        _ = ix.dispatch(&change);
+    }
+};
+
+pub const Registry = struct {
+    entries: std.AutoHashMapUnmanaged(Id, *List) = .empty,
+    pub fn observe(reg: *Registry, ui: *Ui, kind: dom.MutationKind, id: Id) !void {
+        if (kind == .attribute) {
+            if (reg.entries.get(id)) |l| l.changed = true;
+            return;
+        }
+        if (kind != .inserted or !ui.doc.node(id).isElement()) return;
+        const tag = ui.doc.tagName(id);
+        const tree = eq(tag, "file-tree");
+        if (!tree and !eq(tag, "virtual-list")) return;
+        if (reg.entries.contains(id)) return;
+        const l = try ui.gpa.create(List);
+        l.* = .{ .ui = ui, .id = id, .tree = tree };
+        errdefer l.destroy();
+        l.listeners[0] = try ui.ix.addListener(id, .click, List.handle, l);
+        l.listeners[1] = try ui.ix.addListener(id, .keydown, List.handle, l);
+        if (ui.doc.getAttribute(id, "tabindex") == null) try ui.doc.setAttribute(id, "tabindex", "0");
+        try reg.entries.put(ui.gpa, id, l);
+    }
+    pub fn refresh(reg: *Registry, ui: *Ui) !bool {
+        var changed = false;
+        var it = reg.entries.iterator();
+        while (it.next()) |entry| {
+            const l = entry.value_ptr.*;
+            if (ui.doc.get(l.id) == null) {
+                _ = reg.entries.remove(l.id);
+                l.destroy();
+            } else if (try l.refresh()) changed = true;
+        }
+        return changed;
+    }
+    pub fn deinit(reg: *Registry, a: Allocator) void {
+        var it = reg.entries.valueIterator();
+        while (it.next()) |l| l.*.destroy();
+        reg.entries.deinit(a);
+    }
+};

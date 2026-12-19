@@ -41,6 +41,7 @@ pub const Ui = struct {
     owns_fonts: bool,
     layout: layout.Layout,
     dl: paint.DisplayList,
+    virtual_lists: @import("virtual_list.zig").Registry = .{},
     /// autofocus element inserted since the last update
     pending_autofocus: dom.NodeId = dom.null_id,
     ix: events.Interaction,
@@ -131,6 +132,7 @@ pub const Ui = struct {
 
     fn observe(doc: *dom.Document, kind: dom.MutationKind, node: dom.NodeId, ctx: ?*anyopaque) void {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
+        ui.virtual_lists.observe(ui, kind, node) catch {};
         if (kind != .inserted or ui.pending_autofocus != dom.null_id) return;
         // HTML autofocus: the first autofocus element in an inserted subtree
         // takes focus once (applied at the next update, if still connected)
@@ -166,6 +168,7 @@ pub const Ui = struct {
 
     pub fn destroy(ui: *Ui) void {
         const gpa = ui.gpa;
+        ui.virtual_lists.deinit(gpa);
         ui.doc.deinit();
         ui.styles.deinit();
         ui.layout.deinit();
@@ -249,6 +252,10 @@ pub const Ui = struct {
         _ = try ui.styles.update(ui.doc);
         ui.animator.apply(ui.now);
         _ = try ui.layout.run(ui.width, ui.height);
+        if (try ui.virtual_lists.refresh(ui)) {
+            _ = try ui.styles.update(ui.doc);
+            _ = try ui.layout.run(ui.width, ui.height);
+        }
         ui.ix.afterLayout();
         // styles and layout now reference only live style data
         ui.doc.releaseRetired();
