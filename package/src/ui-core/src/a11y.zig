@@ -145,6 +145,10 @@ fn roleOf(doc: *const dom.Document, id: NodeId) ?struct { role: Role, level: u8 
 }
 
 fn collectText(doc: *const dom.Document, id: NodeId, out: *std.ArrayList(u8), a: Allocator) !void {
+    try collect(doc, id, out, a, false);
+}
+
+fn collect(doc: *const dom.Document, id: NodeId, out: *std.ArrayList(u8), a: Allocator, include_hidden: bool) !void {
     const n = doc.node(id);
     if (n.kind == .text) {
         // collapse whitespace
@@ -161,9 +165,11 @@ fn collectText(doc: *const dom.Document, id: NodeId, out: *std.ArrayList(u8), a:
         return;
     }
     if (n.kind != .element) return;
-    const st = style_mod.of(doc, id);
-    if (st.display == .none or st.visibility != .visible) return;
-    if (attr(doc, n, "aria-hidden")) |h| if (std.mem.eql(u8, h, "true")) return;
+    if (!include_hidden) {
+        const st = style_mod.of(doc, id);
+        if (st.display == .none or st.visibility != .visible) return;
+        if (attr(doc, n, "aria-hidden")) |h| if (std.mem.eql(u8, h, "true")) return;
+    }
     if (attr(doc, n, "aria-label")) |l| {
         try out.appendSlice(a, l);
         try out.append(a, ' ');
@@ -174,7 +180,29 @@ fn collectText(doc: *const dom.Document, id: NodeId, out: *std.ArrayList(u8), a:
         return;
     };
     var c = n.first_child;
-    while (c != null_id) : (c = doc.node(c).next) try collectText(doc, c, out, a);
+    while (c != null_id) : (c = doc.node(c).next) try collect(doc, c, out, a, include_hidden);
+}
+
+fn ariaTrue(doc: *const dom.Document, n: *const dom.Node, name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(attr(doc, n, name) orelse "", "true");
+}
+
+// Use document ID references in author order. Read the referenced subtree
+// directly so self references and cycles cannot recurse through IDREFs.
+fn referencedText(doc: *const dom.Document, n: *const dom.Node, key: []const u8, fallback: []const u8, a: Allocator) ![]const u8 {
+    const refs = attr(doc, n, key) orelse return fallback;
+    var ids = std.mem.tokenizeAny(u8, refs, " \r\n\t\x0c");
+    var buf: std.ArrayList(u8) = .empty;
+    var seen: std.AutoHashMapUnmanaged(NodeId, void) = .empty;
+    while (ids.next()) |ref| {
+        const target = doc.elementById(ref);
+        if (target == null_id or (try seen.getOrPut(a, target)).found_existing) continue;
+        if (buf.items.len > 0 and buf.items[buf.items.len - 1] != ' ') try buf.append(a, ' ');
+        const st = style_mod.of(doc, target);
+        try collect(doc, target, &buf, a, st.display == .none or st.visibility != .visible or ariaTrue(doc, doc.node(target), "aria-hidden"));
+    }
+    const text = std.mem.trim(u8, buf.items, " ");
+    return if (text.len == 0) fallback else text;
 }
 
 fn labelFor(doc: *const dom.Document, id: NodeId, a: Allocator) ![]const u8 {
@@ -244,20 +272,21 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
     const role = roleOf(doc, id);
     var my_index = parent_index;
     if (role) |r| {
-        var name: []const u8 = attr(doc, n, "aria-label") orelse "";
+        var name = try referencedText(doc, n, "aria-labelledby", attr(doc, n, "aria-label") orelse "", a);
         var value: []const u8 = "";
         var state = State{};
         state.focused = doc.focused == id;
-        state.disabled = n.hasAttr(doc.atoms.disabled);
+        state.disabled = n.hasAttr(doc.atoms.disabled) or ariaTrue(doc, n, "aria-disabled");
         state.focusable = ui.ix.isFocusable(id);
         state.checked = n.state.checked or (if (attr(doc, n, "aria-checked")) |c| std.mem.eql(u8, c, "true") else false);
+        state.mixed = std.ascii.eqlIgnoreCase(attr(doc, n, "aria-checked") orelse "", "mixed");
         state.selected = if (attr(doc, n, "aria-selected")) |c| std.mem.eql(u8, c, "true") else false;
         if (attr(doc, n, "aria-expanded")) |e| {
             state.expanded = std.mem.eql(u8, e, "true");
             state.collapsed = !state.expanded;
         }
-        state.required = n.hasAttr(doc.atoms.required);
-        state.readonly = n.hasAttr(doc.atoms.readonly);
+        state.required = n.hasAttr(doc.atoms.required) or ariaTrue(doc, n, "aria-required");
+        state.readonly = n.hasAttr(doc.atoms.readonly) or ariaTrue(doc, n, "aria-readonly");
         var min: f32 = 0;
         var max: f32 = 0;
         var now: f32 = 0;
@@ -265,7 +294,7 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
             .text_field, .text_area, .combo_box => {
                 if (name.len == 0) name = try labelFor(doc, id, a);
                 if (name.len == 0) name = n.getAttr(doc.atoms.placeholder) orelse "";
-                value = try a.dupe(u8, ui.ix.value(id));
+                if (!std.ascii.eqlIgnoreCase(attr(doc, n, "type") orelse "", "password")) value = try a.dupe(u8, ui.ix.value(id));
             },
             .checkbox, .radio, .slider, .switch_ => {
                 if (name.len == 0) name = try labelFor(doc, id, a);
@@ -313,7 +342,7 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
             .h = h,
             .name = name,
             .value = value,
-            .description = attr(doc, n, "title") orelse "",
+            .description = try referencedText(doc, n, "aria-describedby", attr(doc, n, "aria-description") orelse attr(doc, n, "title") orelse "", a),
             .min = min,
             .max = max,
             .now = now,
@@ -356,7 +385,7 @@ pub fn serialize(t: *const Tree, gpa: Allocator, out: *std.ArrayList(u8)) !void 
     for (t.nodes.items) |n| {
         try W.u32_(out, gpa, n.id);
         try W.u32_(out, gpa, n.parent);
-        try out.append(gpa, @intFromEnum(n.role));
+        try out.append(gpa, @backingInt(n.role));
         try out.append(gpa, n.level);
         var sb: [2]u8 = undefined;
         std.mem.writeInt(u16, &sb, @bitCast(n.state), .little);
@@ -378,7 +407,11 @@ pub const Action = enum(u8) { press = 0, focus = 1, increment = 2, decrement = 3
 
 /// Perform an assistive-technology action on a node.
 pub fn perform(ui: *ui_mod.Ui, id: NodeId, action: Action, value: []const u8) void {
-    if (ui.doc.get(id) == null) return;
+    const node = ui.doc.get(id) orelse return;
+    if (node.kind != .element or node.hasAttr(ui.doc.atoms.disabled)) return;
+    if (action != .focus and ariaTrue(ui.doc, node, "aria-disabled")) return;
+    if ((action == .set_value or action == .increment or action == .decrement) and
+        (node.hasAttr(ui.doc.atoms.readonly) or ariaTrue(ui.doc, node, "aria-readonly"))) return;
     switch (action) {
         .press => {
             if (ui.ix.isFocusable(id)) ui.ix.focus(id, true);
@@ -449,4 +482,47 @@ test "accessibility tree" {
         saw_plain = true;
     };
     try std.testing.expect(saw_plain);
+}
+
+test "accessibility references, mixed states and protected input" {
+    const ui = try ui_mod.Ui.create(std.testing.allocator, .{ .fonts = try font.MockBackend.create(std.testing.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<span id="item">report</span><span id="verb">Save</span>
+        \\<span id="hint" style="display:none">Local copy</span>
+        \\<button aria-labelledby="verb item item missing" aria-label="Unused" aria-describedby="hint">Test</button>
+        \\<input type="password" id="secret" value="sensitive" aria-readonly="true" aria-required="true">
+        \\<input type="checkbox" aria-checked="mixed" aria-disabled="true">
+    );
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const t = try build(std.testing.allocator, ui);
+    defer {
+        t.deinit();
+        std.testing.allocator.destroy(t);
+    }
+    var count: usize = 0;
+    for (t.nodes.items) |node| {
+        switch (node.role) {
+            .button => {
+                try std.testing.expectEqualStrings("Save report", node.name);
+                try std.testing.expectEqualStrings("Local copy", node.description);
+            },
+            .text_field => {
+                try std.testing.expectEqualStrings("", node.value);
+                try std.testing.expect(node.state.readonly and node.state.required);
+                perform(ui, node.id, .set_value, "changed");
+                try std.testing.expectEqualStrings("•••••••••", ui.ix.value(node.id));
+            },
+            .checkbox => {
+                try std.testing.expect(node.state.disabled and node.state.mixed);
+                perform(ui, node.id, .press, "");
+                try std.testing.expect(!ui.doc.node(node.id).state.checked);
+            },
+            else => continue,
+        }
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), count);
 }
