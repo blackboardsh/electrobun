@@ -169,3 +169,30 @@ mounted.lock();
 defer mounted.unlock(); // schedules a frame
 state.status.set("done");
 ```
+
+## Terminal input
+
+For a terminal backed by a pseudoterminal (PTY), use a focused textarea
+with `onkeydown` and `onbeforeinput`. The keyboard handler translates special
+keys such as arrows, Enter and Ctrl+C into terminal byte sequences.
+
+```zig
+pub fn terminalKey(self: *App, e: *ui.Event) void {
+    // Keep a way to leave the terminal with the keyboard.
+    if (e.mods.shift and std.mem.eql(u8, e.key, "Tab")) return;
+    var scratch: [16]u8 = undefined;
+    if (ui.terminal_input.key(e, &scratch)) |bytes| {
+        e.preventDefault();
+        e.stopPropagation();
+        self.queueInput(bytes);
+    }
+}
+```
+
+Implement `queueInput` to copy the bytes into your own bounded queue.
+The returned slice can point into `scratch`. Send input from a worker to
+avoid blocking the renderer. For printable characters, read `e.data` in
+`onbeforeinput` and call `e.preventDefault()` so that only the PTY updates
+the screen. Decide how to handle multiline paste before forwarding it to
+a shell. The helper covers normal cursor mode. Applications that enable
+other terminal modes need corresponding input handling.
