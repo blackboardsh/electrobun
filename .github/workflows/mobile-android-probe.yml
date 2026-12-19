@@ -66,6 +66,7 @@ jobs:
           timeout 120 adb wait-for-device
           until [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]]; do sleep 2; done
           adb shell input keyevent 82
+          adb shell settings put system screen_off_timeout 600000
           bash package/src/mobile/android/smoke.sh templates/spark-mobile/build/dev-android/*.apk
       - uses: actions/upload-artifact@v4
         if: always()

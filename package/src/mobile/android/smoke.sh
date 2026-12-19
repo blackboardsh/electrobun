@@ -10,11 +10,23 @@ for i in {1..45}; do
 done
 adb logcat --pid="$pid" -d -s ElectrobunSpark | grep 'Spark ready'
 sleep 2
+# Cold boot on a busy hosted VM can leave Android's launcher ANR above
+# the foreground activity. Dismiss only a launcher dialog, never app ANRs.
+for i in {1..6}; do
+  focused=$(adb shell dumpsys window | grep mCurrentFocus || true)
+  echo "$focused"
+  if [[ "$focused" == *"Not Responding"* && "$focused" == *launcher* ]]; then
+    adb shell input keyevent BACK
+  elif [[ "$focused" == *dev.electrobun.spark.mobile* ]]; then
+    break
+  fi
+  sleep 2
+done
 adb exec-out screencap -p > spark-initial.png
 width=$(adb shell wm size | tail -1 | awk '{print $NF}' | cut -dx -f1)
 density=$(adb shell wm density | tail -1 | awk '{print $NF}' | tr -d '\r')
 adb shell input tap "$((width/2))" "$((density*182/160))"
-sleep 1
+sleep 3
 adb exec-out screencap -p > spark-tapped.png
 # Ignore the system status bar and the lower half of the phone.
 python3 - <<'PY'
