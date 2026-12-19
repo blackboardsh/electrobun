@@ -1,10 +1,14 @@
 # Electrobun UI core
 
-A GPU-direct UI engine for Electrobun apps, written in Zig. HTML + CSS (a stable,
-practical subset) + fine-grained reactivity, rendered with WebGPU (Dawn) — no
-webview, no browser engine. TypeScript uses the C ABI through FFI; Zig can
-compile the engine directly into the app. The C ABI is also available to
-other languages.
+Electrobun's Zig UI engine lays out a subset of HTML and CSS with fine-grained
+reactivity. Desktop apps can render directly to GPU surfaces. TypeScript uses
+the C ABI through FFI. Zig can compile the engine directly into the app.
+
+Spark OS and the experimental mobile hosts run the engine as WebAssembly.
+Mobile apps use a system webview to host this renderer or to display a local
+HTML interface. GPU UI surfaces expose a semantic tree for assistive controls.
+See [layout comparisons and accessibility checks](PARITY.md) for coverage and
+remaining work.
 
 The engine is experimental on macOS, Windows, and Linux (X11), on x64 and
 ARM64. macOS uses system text/image services; Windows and Linux use portable
