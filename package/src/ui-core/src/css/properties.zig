@@ -592,12 +592,14 @@ const Parser = struct {
             .aspect_ratio => {
                 if (s.eatIdent("auto")) return p.emit(prop, .{ .keyword = .auto });
                 const a = values.parseNumber(s) orelse return error.Invalid;
+                if (a < 0) return error.Invalid;
                 var r = a;
                 if (s.eatDelim('/')) {
                     const b = values.parseNumber(s) orelse return error.Invalid;
-                    if (b == 0) return error.Invalid;
-                    r = a / b;
+                    if (b < 0) return error.Invalid;
+                    r = if (b == 0) 0 else a / b;
                 }
+                if (r == 0 or !std.math.isFinite(r)) return p.emit(prop, .{ .keyword = .auto });
                 try p.emit(prop, .{ .number = r });
             },
             .color, .background_color, .border_top_color, .border_right_color, .border_bottom_color, .border_left_color, .outline_color, .text_decoration_color, .caret_color, .accent_color => {

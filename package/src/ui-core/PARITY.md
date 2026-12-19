@@ -1,0 +1,27 @@
+# GPU UI comparisons and acceptance tests
+
+Electrobun's shared Zig engine already handles flex growth and shrinkage, wrapping, gaps, baseline alignment, CSS grid, reactive templates, text shaping and a semantic tree. Compare user-visible behavior across desktop, Spark OS and mobile. Sharing the layout code alone cannot establish that every host forwards the same input and accessibility information.
+
+## Responsive layout
+
+[Zed GPUI's style API](https://docs.rs/gpui/latest/gpui/struct.Style.html) includes aspect ratio, padding, gaps and size constraints. [Yoga's sizing rules](https://www.yogalayout.dev/docs/styling/aspect-ratio) allow a ratio to override a cross dimension. Electrobun authors write CSS, so the expected behavior here follows [CSS aspect-ratio](https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/aspect-ratio). Two definite axes take priority. The selected box model determines whether padding and borders count toward the ratio.
+
+For example, this keeps a responsive preview next to the square action area even as its parent changes width.
+
+```html
+<section style="display:flex;align-items:start;gap:12px">
+  <div style="flex:1;aspect-ratio:16/9"></div>
+  <button style="height:44px;aspect-ratio:1" aria-label="Add">+</button>
+</section>
+```
+
+The regression fixture in [layout.zig](src/layout.zig) uses the same geometry measured in Chromium and WebKit at 400 × 500 CSS pixels. It covers ratio transfer from height, flex allocation, stretch, content-box padding, grid, positioned boxes and automatic block width. The initial containing block stays viewport-sized when the document is taller. A transformed ancestor also supplies the containing block for absolute descendants.
+
+Run `zig build test -Dtest-filter=layout.test` in this directory. For a new case, compare border rectangles using `getBoundingClientRect()` on the same markup at the same viewport. Where the engines disagree, record the chosen behavior in the fixture. Remaining cases include intrinsic minimum sizes for overflowing text, replaced content, nested percentage grids and fixed descendants of transformed containers.
+
+## Next priorities
+
+1. **Keyboard and assistive technology.** Use the [WAI keyboard patterns](https://www.w3.org/WAI/ARIA/apg/practices/keyboard-interface/) to test a dialog containing a tab set and a list. Verify logical Tab order, visible focus, arrow navigation within groups, restoration after dismissal and scrolling to focus. Inspect [the semantic tree](src/a11y.zig) after every change. Then test the same app with VoiceOver and Narrator. For Linux, evaluate the existing tree against AT-SPI or [AccessKit](https://accesskit.dev/). For the canvas hosts, verify that screen readers can perceive and activate each control, including after rotation. Keep host checks separate from unit tests.
+2. **Large lists.** [GPUI uniform_list](https://docs.rs/gpui/latest/gpui/fn.uniform_list.html) lazily renders equal-height items. [egui ScrollArea](https://docs.rs/egui/latest/egui/containers/scroll_area/struct.ScrollArea.html#method.show_rows) provides a row-range API. Add a visible-range primitive alongside keyed template iteration. In a 100,000-row example, verify bounded live node counts, keyboard jumps to the ends, correct row indexes for assistive technology, and preserved selection after insertion above the viewport.
+3. **Scrolling and overlays.** Exercise sticky headers, transformed ancestors, clipping, wheel propagation and hit testing in a nested list. Compare painted bounds, pointer targets and reported accessible bounds at two display scales. Verify overlay dismissal with Escape and touch outside the overlay.
+4. **Text editing.** Exercise composition, selection, emoji, bidirectional navigation, clipboard and undo in each host. Include software keyboard resizing on a phone. Start with editable text inside a scrolling panel to catch clipped caret and focus regressions.

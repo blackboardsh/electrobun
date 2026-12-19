@@ -410,12 +410,14 @@ pub const Layout = struct {
             out = try L.layoutAnonText(it, st, box, in);
         } else if (it.pseudo == .none and isReplaced(L.doc, it.node)) {
             out = try L.layoutReplaced(it, st, box, in);
-        } else if (st.isFlexContainer()) {
-            out = try L.layoutFlex(it, st, box, in);
-        } else if (st.isGridContainer()) {
-            out = try grid.layoutGrid(L, it, st, box, in);
         } else {
-            out = try L.layoutBlock(it, st, box, in);
+            const sized = ratioInputs(st, box, in);
+            out = if (st.isFlexContainer())
+                try L.layoutFlex(it, st, box, sized)
+            else if (st.isGridContainer())
+                try grid.layoutGrid(L, it, st, box, sized)
+            else
+                try L.layoutBlock(it, st, box, sized);
         }
         if (in.perform) {
             box.w = out.w;
@@ -431,7 +433,7 @@ pub const Layout = struct {
                 box.rel_x = 0;
                 box.rel_y = 0;
             }
-            if (st.position != .static and it.pseudo == .none) try L.layoutAbsolute(it, false);
+            if ((st.position != .static or st.hasTransform()) and it.pseudo == .none and it.node != L.doc.documentElement()) try L.layoutAbsolute(it, false);
         } else {
             const slot = box.cache_next;
             box.cache[slot] = .{ .in = in, .out = out };
@@ -482,6 +484,31 @@ pub const Layout = struct {
         r.min_w = @max(r.min_w, pbw);
         r.min_h = @max(r.min_h, pbh);
         return r;
+    }
+
+    /// Transfer a definite dimension to the auto axis before laying out
+    /// descendants. Known sizes are border boxes, but CSS ratios refer to
+    /// the box selected by box-sizing. A flex/grid allocation wins over CSS.
+    fn ratioInputs(st: *const Style, box: *const Box, in: Inputs) Inputs {
+        const ratio = st.aspect_ratio orelse return in;
+        if (in.content_only or (in.known_w != null and in.known_h != null)) return in;
+        const r = resolveSizes(st, box, in.cb_w, in.cb_h);
+        const pb = box.padding.add(box.border);
+        const dx = if (st.box_sizing == .content_box) pb.horizontal() else 0;
+        const dy = if (st.box_sizing == .content_box) pb.vertical() else 0;
+        var sized = in;
+        var w = in.known_w orelse r.w;
+        const h = in.known_h orelse r.h;
+        if (w == null and h == null and in.sizing == .fill and in.avail_w == .definite) {
+            const m = resolveMargins(st, in.cb_w orelse 0);
+            w = in.avail_w.definite - m.left - m.right;
+        }
+        if (w != null and h == null) {
+            sized.known_h = clampH(r, (clampW(r, w.?) - dx) / ratio + dy);
+        } else if (w == null and h != null) {
+            sized.known_w = clampW(r, (clampH(r, h.?) - dy) * ratio + dx);
+        }
+        return sized;
     }
 
     fn clampW(r: Resolved, w: f32) f32 {
@@ -562,8 +589,7 @@ pub const Layout = struct {
         const content_w = @max(0, bw - pb.horizontal());
 
         // definite height for percentage resolution of children
-        var def_h: ?f32 = in.known_h orelse r.h;
-        if (def_h == null and st.aspect_ratio != null and in.known_w == null and r.w != null) def_h = bw / st.aspect_ratio.?;
+        const def_h: ?f32 = in.known_h orelse r.h;
         const content_h_def: ?f32 = if (def_h) |h| @max(0, clampH(r, h) - pb.vertical()) else null;
 
         // When only measuring width, skip the children's vertical layout.
@@ -1107,7 +1133,6 @@ pub const Layout = struct {
         var bw: ?f32 = in.known_w orelse (if (r.w) |w| clampW(r, w) else null);
         if (bw == null and in.sizing == .fill and in.avail_w == .definite) bw = clampW(r, in.avail_w.definite - margins.left - margins.right);
         var bh: ?f32 = in.known_h orelse (if (r.h) |h| clampH(r, h) else null);
-        if (bh == null and st.aspect_ratio != null and bw != null) bh = bw.? / st.aspect_ratio.?;
 
         // collect items
         var kids: std.ArrayList(Item) = .empty;
@@ -1212,7 +1237,9 @@ pub const Layout = struct {
             if (base == null) {
                 // content size
                 if (row) {
-                    const known_h: ?f32 = f.definite_cross;
+                    var known_h: ?f32 = f.definite_cross;
+                    if (known_h == null and f.st.aspect_ratio != null and !wrap and inner_cross != null and itemAlign(st, f.st) == .stretch and !f.auto_cs and !f.auto_ce)
+                        known_h = clampCross(f, inner_cross.? - f.outerCross(row));
                     const o = try L.compute(f.item, .{ .known_h = known_h, .avail_w = .max_content, .avail_h = if (inner_cross) |c| .{ .definite = c } else .max_content, .cb_w = cb_w, .cb_h = cb_h, .sizing = .fit, .perform = false });
                     base = o.w;
                 } else {
@@ -1512,7 +1539,12 @@ pub const Layout = struct {
                 continue;
             }
             _ = L.pending_abs.swapRemove(i);
-            try L.placeAbsolute(pa, cb, kst, is_root and kst.position == .fixed);
+            // The initial containing block is the viewport, even when the
+            // document itself grows taller. Positioned and transformed roots
+            // can still contain absolutely positioned descendants.
+            const parent = L.styleOf(cb);
+            const viewport = is_root and (kst.position == .fixed or (!parent.hasTransform() and parent.position == .static));
+            try L.placeAbsolute(pa, cb, kst, viewport);
         }
     }
 
@@ -1566,7 +1598,6 @@ pub const Layout = struct {
         if (known_w == null and left != null and right != null) known_w = clampW(r, cb_w - left.? - right.? - m.left - m.right);
         var known_h: ?f32 = r.h;
         if (known_h == null and top != null and bottom != null) known_h = clampH(r, cb_h - top.? - bottom.? - m.top - m.bottom);
-        if (known_w != null and known_h == null and kst.aspect_ratio != null) known_h = known_w.? / kst.aspect_ratio.?;
         const avail_w = if (left != null or right != null) cb_w - (left orelse 0) - (right orelse 0) - m.left - m.right else cb_w - m.left - m.right;
         const o = try L.compute(pa.item, .{ .known_w = known_w, .known_h = known_h, .avail_w = .{ .definite = @max(0, avail_w) }, .avail_h = .{ .definite = cb_h }, .cb_w = cb_w, .cb_h = cb_h, .sizing = .fit, .perform = true });
         var x: f32 = undefined;
@@ -2025,3 +2056,55 @@ test "abs flex container centers text; code is monospace" {
     try std.testing.expectEqualStrings("monospace", cs.font_family[0]);
 }
 
+test "aspect ratio transfers definite dimensions across block, flex, grid and absolute layout" {
+    // Same border-box coordinates in Chromium and WebKit.
+    const t = try TestDoc.init(
+        \\<style>body {margin:0} .ratio {aspect-ratio:2} .pad {padding:10px;box-sizing:content-box}</style>
+        \\<div id="a" class="ratio" style="height:40px"></div>
+        \\<div id="b" class="ratio pad" style="width:140px"></div>
+        \\<main style="display:flex;align-items:start;width:300px"><div id="c" class="ratio" style="flex:1"></div><div id="d" class="ratio" style="height:30px"></div></main>
+        \\<div id="e" class="ratio" style="display:grid;width:140px"></div>
+        \\<div id="f" class="ratio" style="position:absolute;height:25px;bottom:0;left:0"></div>
+        \\<div id="g" class="ratio"></div>
+        \\<main style="display:flex;width:300px;height:40px"><div id="h" class="ratio"></div></main>
+    , 400, 500);
+    defer t.deinit();
+    try expectRect(t.rect("#a"), 0, 0, 80, 40);
+    try expectRect(t.rect("#b"), 0, 40, 160, 90);
+    try expectRect(t.rect("#c"), 0, 130, 240, 120);
+    try expectRect(t.rect("#d"), 240, 130, 60, 30);
+    try expectRect(t.rect("#e"), 0, 250, 140, 70);
+    try expectRect(t.rect("#f"), 0, 475, 50, 25);
+    try expectRect(t.rect("#g"), 0, 320, 400, 200);
+    try expectRect(t.rect("#h"), 0, 520, 80, 40);
+}
+
+test "ratio respects constrained dimensions, box sizing and degenerate values" {
+    const t = try TestDoc.init(
+        \\<style>body {margin:0} div {width:160px;aspect-ratio: 2/1}</style>
+        \\<div id="a" style="padding:10px;box-sizing:border-box;max-width:120px"></div>
+        \\<div id="b" style="min-height:100px"></div>
+        \\<div id="c" style="height:25px"></div>
+        \\<div id="d" style="aspect-ratio:0"></div>
+        \\<div id="e" style="aspect-ratio:1/0"></div>
+        \\<div id="f" style="aspect-ratio:-1"></div>
+        \\<div id="g" style="display:flex;height:40px;width:auto"></div>
+    , 400, 500);
+    defer t.deinit();
+    try expectRect(t.rect("#a"), 0, 0, 120, 60);
+    try expectRect(t.rect("#b"), 0, 60, 160, 100);
+    try expectRect(t.rect("#c"), 0, 160, 160, 25);
+    try expectRect(t.rect("#d"), 0, 185, 160, 0);
+    try expectRect(t.rect("#e"), 0, 185, 160, 0);
+    try expectRect(t.rect("#f"), 0, 185, 160, 80);
+    try expectRect(t.rect("#g"), 0, 265, 80, 40);
+}
+
+test "absolute percentage inset uses transformed ancestor padding box" {
+    const t = try TestDoc.init(
+        \\<style>body {margin:0} main {transform:translateX(0px);width:200px;height:120px}</style>
+        \\<main><div id="a" style="position:absolute;right:10%;bottom:25%;width:50px;aspect-ratio:2"></div></main>
+    , 400, 500);
+    defer t.deinit();
+    try expectRect(t.rect("#a"), 130, 65, 50, 25);
+}

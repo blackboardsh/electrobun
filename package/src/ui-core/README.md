@@ -14,6 +14,8 @@ portable text backend does not yet implement bidirectional reordering,
 complex Arabic/Indic shaping, or variable-font instances. See the
 [platform support and limitations](https://docs.electrobun.dev/electrobun/apis/ui/overview/#platform-support).
 
+See [GPU UI comparisons and acceptance tests](PARITY.md) for responsive layout checks and cross-host priorities.
+
 ## What's in here
 
 | Area | Module | Notes |
