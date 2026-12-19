@@ -70,16 +70,18 @@ export fn input(kind: u32, x: f32, y: f32) void {
         1 => ui.ix.pointerDown(x, y, 0, .{}),
         2 => ui.ix.pointerUp(x, y, 0, .{}),
         3 => ui.ix.pointerLeaveWindow(),
-        4 => ui.ix.focusNext(x != 0),
+        4 => ui.ix.keyDown("Tab", .{ .shift = x != 0 }),
         5 => ui.ix.keyDown("Enter", .{}),
         6 => ui.ix.keyUp("Enter", .{}),
+        8 => ui.ix.keyDown(" ", .{}),
+        9 => ui.ix.keyUp(" ", .{}),
         else => ui.ix.blur(),
     }
     rt.flush();
 }
 export fn frame(w: u32, h: u32, scale: f32) ?[*]u8 {
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
-    _ = ui.update() catch return null;
+    if (ui.update() catch return null) semantic_dirty = true;
     if (image) |*old| if (old.w != w or old.h != h) {
         old.deinit(a);
         image = null;
@@ -92,7 +94,7 @@ export fn frame(w: u32, h: u32, scale: f32) ?[*]u8 {
 var primitives: []const u8 = &.{};
 export fn draw(w: u32, h: u32, scale: f32) usize {
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
-    _ = ui.update() catch return 0;
+    if (ui.update() catch return 0) semantic_dirty = true;
     primitives = gpu.browserFrame(&ui.dl, w, h, scale) catch return 0;
     return primitives.len;
 }
@@ -159,13 +161,48 @@ export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: b
     defer a.free(p[0..@max(1, len)]);
     const id = ui.doc.focused;
     if (id == 0) return false;
-    const tag = ui.doc.tagName(id);
-    if (!std.mem.eql(u8, tag, "input") and !std.mem.eql(u8, tag, "textarea")) return false;
+    if (!@import("layout.zig").isTextInput(ui.doc, id)) {
+        if (printable or primary) return false;
+        const key = p[0..len];
+        if (!std.mem.startsWith(u8, key, "Arrow") and !std.mem.startsWith(u8, key, "Page") and
+            !std.mem.eql(u8, key, "Home") and !std.mem.eql(u8, key, "End")) return false;
+    }
     if (printable) {
         ui.ix.textInput(p[0..len]);
     } else {
         ui.ix.keyDown(p[0..len], .{ .shift = shift, .ctrl = primary });
         ui.ix.keyUp(p[0..len], .{ .shift = shift, .ctrl = primary });
     }
+    rt.flush();
     return true;
+}
+
+// Browser surfaces use the same semantic nodes and geometry as native hosts.
+// Build on demand after layout. The host consumes bytes before sending input.
+const ax = @import("a11y.zig");
+var semantic_bytes: std.ArrayList(u8) = .empty;
+var semantic_dirty = true;
+export fn semantics() ?[*]const u8 {
+    if (!semantic_dirty) return null;
+    const tree = ax.build(a, ui) catch return null;
+    defer {
+        tree.deinit();
+        a.destroy(tree);
+    }
+    semantic_bytes.clearRetainingCapacity();
+    ax.serialize(tree, a, &semantic_bytes) catch return null;
+    semantic_dirty = false;
+    return semantic_bytes.items.ptr;
+}
+export fn isPassword(id: u32) bool {
+    return std.ascii.eqlIgnoreCase(ui.doc.getAttribute(id, "type") orelse "", "password");
+}
+export fn semanticAction(id: u32, action: u32, p: [*]u8, len: usize) void {
+    defer if (len != 0) a.free(p[0..len]);
+    const n = ui.doc.get(id) orelse return;
+    if (n.kind != .element or n.hasAttr(ui.doc.atoms.disabled)) return;
+    if (action > 4) return;
+    ax.perform(ui, id, @enumFromInt(action), p[0..len]);
+    rt.flush();
+    semantic_dirty = true;
 }

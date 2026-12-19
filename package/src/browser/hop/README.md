@@ -31,3 +31,9 @@ The starter declares one `<gpuview id="scene"></gpuview>` and one `<webview src=
 ## Tray actions
 
 Call tray("Show Hello Spark") to register a restore command. Add trayItem("Reset Counter", "reset") or trayCheckbox("Dark Mode", "toggleDark", dark) using the name of a zero-argument export. Call trayCheckbox again with the same handler to reflect changed state. The starter also publishes a numeric dark signal which changes the template class without reloading the app.
+
+## Accessibility
+
+Spark GPU UI uses the engine's computed accessibility tree for both top-level and child windows. The browser keeps a transparent semantic layer over the canvas. Labels, control states, editable values and reading order come from the same tree as the native adapter. Assistive actions use the UI engine's existing callbacks. Pointer input still targets the visible canvas. Rebuild both ui.wasm and runtime.js to enable this layer.
+
+After building the browser kit, set `MOBILE_PLAYWRIGHT` to the installed Playwright package directory and run `node test-accessibility.mjs`. It checks Chromium's accessibility tree and exercises the controls in Chromium and WebKit. This test doesn't verify a particular screen reader or mobile accessibility service.

@@ -1,3 +1,4 @@
+import { accessibility } from './accessibility.js'
 import { sceneResources } from './indexed.js'
 import { mountViews } from './views.js'
 import { surface } from '../gpu-ui/surface.js'
@@ -39,7 +40,7 @@ export function prepare(runtime, compiled, files, onFault) {
   root.tabIndex = 0
   root.setAttribute(
     'aria-label',
-    'Hop app. Tab to focus the button, Enter to activate, Escape to return to code.',
+    'Spark app',
   )
   root.className = 'surface'
   const signals = new Map(),
@@ -203,6 +204,7 @@ export function prepare(runtime, compiled, files, onFault) {
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
     update(commands.filter(command => command.kind === 'setValue'))
+    view.enableAccessibility(repaint, fail)
     layers = mountViews(root, view, runtime, ticker(0), passes)
     paint(400, 270, 1)
   }
@@ -323,6 +325,7 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     gpu?.dispose()
     throw e
   }
+  let semantics
   const { ui } = view
   function paint(w, h, scale) {
     const n = gpu && ui.draw(w, h, scale)
@@ -339,13 +342,16 @@ export function createSurface(runtime, root, dispatch = () => {}) {
       const pixels = new Uint8ClampedArray(ui.memory.buffer, p, w * h * 4)
       software.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0)
     }
+    semantics?.update()
     return n ? 'WebGPU' : 'CPU'
   }
 
   return {
     ...view,
     paint,
+    enableAccessibility(repaint, fail) { semantics = accessibility(root, ui, view.copy, repaint, fail) },
     dispose() {
+      semantics?.dispose()
       gpu?.dispose()
       hardware.remove()
       software.remove()
@@ -426,7 +432,7 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
     if (e.key !== 'Tab' && !e.isComposing && !e.altKey) {
       const primary = e.metaKey || e.ctrlKey
       const printable = !primary && [...e.key].length === 1
-      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','Enter'].includes(e.key) || (primary && e.key === 'a')) &&
+      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','PageDown','PageUp','Enter'].includes(e.key) || (primary && e.key === 'a')) &&
           ui.editKey(...copy(e.key), e.shiftKey, primary, printable)) {
         e.preventDefault()
         repaint()
@@ -440,12 +446,12 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
     }
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
-      input(5)
+      input(ui.semantics && e.key === ' ' ? 8 : 5)
     }
   }
   root.onkeyup = (e) => {
     if (e.target !== root) return
-    if (e.key === 'Enter' || e.key === ' ') input(6)
+    if (e.key === 'Enter' || e.key === ' ') input(ui.semantics && e.key === ' ' ? 9 : 6)
   }
 }
 
@@ -487,6 +493,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, pa
       if (!ui.mount(...copy(html), ...copy(css))) throw Error('Check child window UI markup and styles')
       mounted = true
       host.prepend(root)
+      view.enableAccessibility(repaint, fail)
       layers = mountViews(root, view, runtime, tick, passes)
       layers.attach()
       attachInput(root, ui, copy, passes, repaint, fail)
