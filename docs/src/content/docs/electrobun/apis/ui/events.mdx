@@ -54,10 +54,24 @@ inputs explicit instead: write the value back from your state.
 - **Tab** / **Shift+Tab** move focus through focusable elements in document
   order, honoring `tabindex`. Buttons, inputs, selects, textareas, summaries,
   and elements with `tabindex` are focusable.
-- **Enter** / **Space** activate the focused button, summary, checkbox, or
-  radio.
-- `:focus-visible` matches keyboard focus; pointer clicks focus without the
-  ring.
+- **Enter** and **Space** activate buttons and summaries. **Enter** follows
+  links. Give custom `role="button"` or `role="link"` elements a
+  `tabindex="0"` to opt into Tab navigation.
+- **Space** toggles checkboxes and selects radio buttons. A named radio
+  group has one Tab stop per form. With no selection, the first eligible
+  radio receives focus. **Right** and **Down** select the next available
+  radio. **Left** and **Up** select the previous one. Both directions wrap.
+- On a range input, **Right** and **Up** increase the value by one step.
+  **Left** and **Down** decrease it. For `step="any"`, one keyboard step
+  is 1% of the span. **Page Up** and **Page Down** move by approximately
+  10% of the span, at least one step. **Home** and **End** move to the
+  allowed endpoints. Each change emits `input` followed by `change`.
+- In an open select menu, **Up**, **Down**, **Home**, and **End** move
+  the highlight past disabled options. **Enter** or **Space** commits,
+  **Escape** cancels, and **Tab** closes the menu and moves focus.
+- `:focus-visible` shows the keyboard focus ring. Pointer clicks show the
+  ring on text inputs. Using navigation or activation keys brings it back
+  on other controls.
 - `el.focus()`, `el.blur()`, and `el.scrollIntoView()` work from JavaScript.
 
 Window-level shortcuts: listen for `keydown` on a top-level element (events

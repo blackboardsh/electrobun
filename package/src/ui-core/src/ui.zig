@@ -795,3 +795,111 @@ test "nowrap shrink-to-fit boxes fit their text" {
     const wl = layout.boxOfNode(ui.doc.node(w)).?.inline_layout.?;
     try std.testing.expect(wl.lines.len > 1);
 }
+
+test "keyboard slider steps, paging, endpoints, disabled and canceled keydown" {
+    const ui = try testUi(
+        \\<input type="range" min="-5" max="15" step="0.5" value="1" id="r">
+        \\<input type="range" min="0" max="100" step="any" id="any">
+    );
+    defer ui.destroy();
+    const r = ui.doc.elementById("r");
+    var inputs = Counter{};
+    var changes = Counter{};
+    _ = try ui.ix.addListener(r, .input, Counter.cb, &inputs);
+    _ = try ui.ix.addListener(r, .change, Counter.cb, &changes);
+    ui.ix.keyDown("Tab", .{});
+    for ([_][]const u8{ "ArrowUp", "ArrowRight", "ArrowLeft", "ArrowDown", "PageUp", "PageDown", "Home", "End", "End", "ArrowUp" }, [_][]const u8{ "1.5", "2", "1.5", "1", "3", "1", "-5", "15", "15", "15" }) |k, expected| {
+        ui.ix.keyDown(k, .{});
+        try std.testing.expectEqualStrings(expected, ui.ix.value(r));
+    }
+    try ui.doc.setAttribute(r, "disabled", "");
+    ui.ix.keyDown("Home", .{});
+    try ui.doc.removeAttribute(r, "disabled");
+    _ = try ui.ix.addListener(r, .keydown, struct {
+        fn cb(_: ?*anyopaque, ev: *events.Event) void {
+            ev.preventDefault();
+        }
+    }.cb, null);
+    ui.ix.keyDown("Home", .{});
+    try std.testing.expectEqualStrings("15", ui.ix.value(r));
+    try std.testing.expectEqual(@as(u32, 8), inputs.n);
+    try std.testing.expectEqual(inputs.n, changes.n);
+    const any = ui.doc.elementById("any");
+    ui.ix.focus(any, true);
+    ui.ix.keyDown("ArrowLeft", .{});
+    try std.testing.expectEqualStrings("49", ui.ix.value(any));
+}
+
+test "keyboard radio groups use one tab stop, wrap and respect forms" {
+    const ui = try testUi(
+        \\<form id="f"><input type="radio" name="x" id="a"><input type="radio" name="x" disabled>
+        \\<input type="radio" name="x" style="display:none"><input type="radio" name="x" id="b" checked></form>
+        \\<form><input type="radio" name="x" id="other" checked></form>
+        \\<input type="radio" form="f" id="c" name="x">
+        \\<input type="submit" id="submit">
+    );
+    defer ui.destroy();
+    const a = ui.doc.elementById("a");
+    const b = ui.doc.elementById("b");
+    const c = ui.doc.elementById("c");
+    const other = ui.doc.elementById("other");
+    var changes = Counter{};
+    _ = try ui.ix.addListener(a, .change, Counter.cb, &changes);
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(b, ui.doc.focused);
+    ui.ix.keyDown("ArrowLeft", .{});
+    try std.testing.expectEqual(a, ui.doc.focused);
+    try std.testing.expect(ui.doc.node(a).state.focus_visible);
+    try std.testing.expect(ui.doc.node(a).state.checked);
+    try std.testing.expect(!ui.doc.node(b).state.checked);
+    try std.testing.expect(ui.doc.node(other).state.checked);
+    ui.ix.keyDown("ArrowUp", .{});
+    try std.testing.expectEqual(c, ui.doc.focused);
+    ui.ix.keyDown("ArrowRight", .{});
+    try std.testing.expectEqual(a, ui.doc.focused);
+    try std.testing.expectEqual(@as(u32, 2), changes.n);
+    ui.ix.keyDown("ArrowDown", .{});
+    try std.testing.expectEqual(b, ui.doc.focused);
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(other, ui.doc.focused);
+    ui.ix.keyDown("Tab", .{ .shift = true });
+    try std.testing.expectEqual(b, ui.doc.focused);
+    ui.ix.keyDown("Tab", .{ .shift = true });
+    const submit = ui.doc.elementById("submit");
+    try std.testing.expectEqual(submit, ui.doc.focused);
+    var clicks = Counter{};
+    _ = try ui.ix.addListener(submit, .click, Counter.cb, &clicks);
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expectEqual(@as(u32, 1), clicks.n);
+}
+
+test "keyboard select skips disabled options, exits on Tab and activates custom buttons" {
+    const ui = try testUi(
+        \\<select id="s"><option disabled>X</option><option selected>A</option><option disabled>X</option><option>B</option><option disabled>X</option></select>
+        \\<div role="button" tabindex="0" id="btn">Do it</div>
+    );
+    defer ui.destroy();
+    const s = ui.doc.elementById("s");
+    const btn = ui.doc.elementById("btn");
+    ui.ix.focus(s, false);
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expect(ui.doc.node(s).state.focus_visible);
+    ui.ix.keyDown("ArrowDown", .{});
+    try std.testing.expectEqual(@as(usize, 3), ui.ix.popup_index);
+    ui.ix.keyDown("ArrowUp", .{});
+    try std.testing.expectEqual(@as(usize, 1), ui.ix.popup_index);
+    ui.ix.keyDown("End", .{});
+    try std.testing.expectEqual(@as(usize, 3), ui.ix.popup_index);
+    ui.ix.keyDown("Home", .{});
+    try std.testing.expectEqual(@as(usize, 1), ui.ix.popup_index);
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(dom.null_id, ui.ix.popup);
+    try std.testing.expectEqual(btn, ui.doc.focused);
+    var clicks = Counter{};
+    _ = try ui.ix.addListener(btn, .click, Counter.cb, &clicks);
+    ui.ix.keyDown(" ", .{});
+    ui.ix.keyDown("Enter", .{});
+    try ui.doc.setAttribute(btn, "aria-disabled", "true");
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expectEqual(@as(u32, 2), clicks.n);
+}

@@ -53,7 +53,7 @@ pub const EventType = enum(u6) {
         };
     }
     pub fn mask(t: EventType) u64 {
-        return @as(u64, 1) << @intFromEnum(t);
+        return @as(u64, 1) << @backingInt(t);
     }
     pub fn fromName(name: []const u8) ?EventType {
         const n = if (std.mem.startsWith(u8, name, "on")) name[2..] else name;
@@ -684,21 +684,97 @@ pub const Interaction = struct {
         return null_id;
     }
 
+    const RadioGroup = struct { form: NodeId, name: dom.Atom };
+
+    fn radioGroup(ix: *Interaction, id: NodeId) ?RadioGroup {
+        const doc = ix.doc;
+        const n = doc.node(id);
+        if (n.kind != .element or n.tag != doc.atoms.input or
+            !std.ascii.eqlIgnoreCase(n.getAttr(doc.atoms.type) orelse "", "radio")) return null;
+        const name = n.getAttr(doc.atoms.name) orelse return null;
+        if (name.len == 0) return null;
+        const atom = doc.interner.intern(name) catch return null;
+        const form = doc.interner.lookup("form");
+        if (doc.getAttribute(id, "form")) |owner| {
+            const target = doc.elementById(owner);
+            return .{ .form = if (target != null_id and doc.node(target).tag == form) target else null_id, .name = atom };
+        }
+        var p = n.parent;
+        while (p != null_id) : (p = doc.node(p).parent) {
+            if (doc.node(p).tag == form) return .{ .form = p, .name = atom };
+        }
+        return .{ .form = null_id, .name = atom };
+    }
+
     fn uncheckRadioGroup(ix: *Interaction, radio: NodeId) void {
         const doc = ix.doc;
-        const name = doc.node(radio).getAttr(doc.atoms.name) orelse return;
+        const group = ix.radioGroup(radio) orelse return;
         var cur = doc.root;
         while (cur != null_id) : (cur = doc.nextInTree(cur, doc.root)) {
             const n = doc.node(cur);
-            if (cur == radio or n.kind != .element or n.tag != doc.atoms.input or !n.state.checked) continue;
-            const t = n.getAttr(doc.atoms.type) orelse continue;
-            if (!std.ascii.eqlIgnoreCase(t, "radio")) continue;
-            const nn = n.getAttr(doc.atoms.name) orelse continue;
-            if (!std.mem.eql(u8, nn, name)) continue;
+            if (cur == radio or !n.state.checked) continue;
+            if (!std.meta.eql(ix.radioGroup(cur) orelse continue, group)) continue;
             var s = n.state;
             s.checked = false;
             doc.setState(cur, s);
         }
+    }
+
+    fn moveRadio(ix: *Interaction, id: NodeId, group: RadioGroup, backwards: bool, mods: Modifiers) void {
+        const doc = ix.doc;
+        var before: NodeId = null_id;
+        var after: NodeId = null_id;
+        var passed = false;
+        var cur = doc.root;
+        while (cur != null_id) : (cur = doc.nextInTree(cur, doc.root)) {
+            if (cur == id) {
+                passed = true;
+                continue;
+            }
+            if (!std.meta.eql(ix.radioGroup(cur) orelse continue, group)) continue;
+            if (!ix.isFocusable(cur) or !ix.isRendered(cur) or ix.tabIndex(cur) < 0) continue;
+            const candidate = if (passed) &after else &before;
+            if (backwards or candidate.* == null_id) candidate.* = cur;
+        }
+        const next = if (after == null_id or (backwards and before != null_id)) before else after;
+        if (next == null_id) return;
+        ix.keyboard_focus = true;
+        ix.focus(next, true);
+        if (doc.focused != next or doc.get(next) == null) return;
+        ix.scrollIntoView(next);
+        ix.click(next, 0, 0, mods, 1);
+    }
+
+    /// Shared by keyboard and assistive technology. Returns whether the key
+    /// was handled, including a step against an endpoint with no value change.
+    pub fn rangeKey(ix: *Interaction, id: NodeId, key: []const u8) bool {
+        if (!ix.isRange(id) or ix.doc.node(id).hasAttr(ix.doc.atoms.disabled) or
+            std.ascii.eqlIgnoreCase(ix.doc.getAttribute(id, "aria-disabled") orelse "", "true")) return false;
+        const r = ix.rangeOf(id);
+        const span = r.max / 2 - r.min / 2;
+        const step = r.step orelse span / 50;
+        const page = @max(step, span / 5);
+        const eq = std.mem.eql;
+        const value_in = if (eq(u8, key, "ArrowUp") or eq(u8, key, "ArrowRight"))
+            r.value + step
+        else if (eq(u8, key, "ArrowDown") or eq(u8, key, "ArrowLeft"))
+            r.value - step
+        else if (eq(u8, key, "PageUp"))
+            r.value + page
+        else if (eq(u8, key, "PageDown"))
+            r.value - page
+        else if (eq(u8, key, "Home"))
+            r.min
+        else if (eq(u8, key, "End"))
+            r.max
+        else
+            return false;
+        const next = r.sanitize(value_in);
+        if (next != r.value and (ix.writeRangeValue(id, next) catch false)) {
+            _ = ix.fire(.input, id);
+            _ = ix.fire(.change, id);
+        }
+        return true;
     }
 
     fn submitForm(ix: *Interaction, from: NodeId) void {
@@ -831,8 +907,17 @@ pub const Interaction = struct {
 
     pub fn focus(ix: *Interaction, id: NodeId, keyboard: bool) void {
         const doc = ix.doc;
-        if (doc.focused == id) return;
+        if (doc.focused == id) {
+            if (keyboard and id != null_id and !doc.node(id).state.focus_visible) {
+                var state = doc.node(id).state;
+                state.focus_visible = true;
+                doc.setState(id, state);
+            }
+            return;
+        }
         ix.blur();
+        // A blur listener may redirect focus or remove the destination.
+        if (doc.focused != null_id or doc.get(id) == null) return;
         doc.focused = id;
         var s = doc.node(id).state;
         s.focus = true;
@@ -893,6 +978,8 @@ pub const Interaction = struct {
         const doc = ix.doc;
         var list: std.ArrayList(struct { id: NodeId, ti: i32, order: usize }) = .empty;
         defer list.deinit(ix.gpa);
+        var groups: std.AutoHashMapUnmanaged(RadioGroup, usize) = .empty;
+        defer groups.deinit(ix.gpa);
         var cur = doc.root;
         var order: usize = 0;
         while (cur != null_id) : (cur = doc.nextInTree(cur, doc.root)) {
@@ -903,6 +990,18 @@ pub const Interaction = struct {
             if (!ix.isRendered(cur)) continue;
             const ti = ix.tabIndex(cur);
             if (ti < 0) continue;
+            // One Tab stop per group. Prefer the focused radio, then checked,
+            // otherwise the first eligible member in document order.
+            if (ix.radioGroup(cur)) |group| {
+                const entry = groups.getOrPut(ix.gpa, group) catch return;
+                if (entry.found_existing) {
+                    const prior = &list.items[entry.value_ptr.*];
+                    if (cur == doc.focused or (prior.id != doc.focused and doc.node(cur).state.checked))
+                        prior.* = .{ .id = cur, .ti = ti, .order = order };
+                    continue;
+                }
+                entry.value_ptr.* = list.items.len;
+            }
             list.append(ix.gpa, .{ .id = cur, .ti = ti, .order = order }) catch return;
         }
         if (list.items.len == 0) return;
@@ -924,7 +1023,7 @@ pub const Interaction = struct {
         const next = if (!found) (if (backwards) n - 1 else 0) else if (backwards) (idx + n - 1) % n else (idx + 1) % n;
         ix.keyboard_focus = true;
         ix.focus(list.items[next].id, true);
-        ix.scrollIntoView(list.items[next].id);
+        if (doc.focused == list.items[next].id) ix.scrollIntoView(doc.focused);
     }
 
     fn isRendered(ix: *Interaction, id: NodeId) bool {
@@ -977,29 +1076,63 @@ pub const Interaction = struct {
         const doc = ix.doc;
         const target = if (doc.focused != null_id and doc.get(doc.focused) != null) doc.focused else ix.bodyOrRoot();
         if (ix.popup != null_id) {
-            const n_opts = ix.doc.node(ix.popup).child_count;
-            if (std.mem.eql(u8, key, "ArrowDown")) {
-                ix.highlightPopup(@min(ix.popup_index + 1, n_opts -| 1));
-            } else if (std.mem.eql(u8, key, "ArrowUp")) {
-                ix.highlightPopup(ix.popup_index -| 1);
+            const down = std.mem.eql(u8, key, "ArrowDown");
+            const up = std.mem.eql(u8, key, "ArrowUp");
+            const home = std.mem.eql(u8, key, "Home");
+            const end = std.mem.eql(u8, key, "End");
+            if (down or up or home or end) {
+                var index: usize = 0;
+                var next: ?usize = null;
+                var item = doc.node(ix.popup).first_child;
+                while (item != null_id) : (item = doc.node(item).next) {
+                    if (doc.getAttribute(item, "aria-disabled") == null and
+                        (home or end or (down and index > ix.popup_index) or (up and index < ix.popup_index)))
+                    {
+                        next = index;
+                        if (home or down) break;
+                    }
+                    index += 1;
+                }
+                if (next) |idx| ix.highlightPopup(idx);
             } else if (std.mem.eql(u8, key, "Enter") or std.mem.eql(u8, key, " ")) {
                 ix.choosePopup(ix.popup_index);
-            } else if (std.mem.eql(u8, key, "Escape") or std.mem.eql(u8, key, "Tab")) {
+            } else if (std.mem.eql(u8, key, "Escape")) {
                 ix.closePopup();
+            } else if (std.mem.eql(u8, key, "Tab")) {
+                ix.closePopup();
+                if (!mods.primary()) ix.focusNext(mods.shift);
             }
             return;
         }
         var ev = Event{ .type = .keydown, .target = target, .key = key, .mods = mods };
         if (!ix.dispatch(&ev)) return;
-        if (doc.focused != null_id and doc.node(doc.focused).tag == doc.atoms.select) {
-            if (std.mem.eql(u8, key, " ") or std.mem.eql(u8, key, "Enter") or std.mem.eql(u8, key, "ArrowDown") or std.mem.eql(u8, key, "ArrowUp")) {
-                ix.openPopup(doc.focused);
-                return;
-            }
-        }
         if (std.mem.eql(u8, key, "Tab") and !mods.primary()) {
-            if (!(doc.focused != null_id and doc.node(doc.focused).tag == doc.atoms.textarea and false)) {
-                ix.focusNext(mods.shift);
+            ix.focusNext(mods.shift);
+            return;
+        }
+        if (doc.focused != null_id and (doc.node(doc.focused).hasAttr(doc.atoms.disabled) or
+            std.ascii.eqlIgnoreCase(doc.getAttribute(doc.focused, "aria-disabled") orelse "", "true"))) return;
+        if (doc.focused != null_id and !mods.meta and !mods.ctrl and !mods.alt) {
+            const id = doc.focused;
+            if (!doc.node(id).state.focus_visible and (std.mem.startsWith(u8, key, "Arrow") or
+                std.mem.eql(u8, key, " ") or std.mem.eql(u8, key, "Enter") or std.mem.eql(u8, key, "Home") or
+                std.mem.eql(u8, key, "End") or std.mem.eql(u8, key, "PageDown") or std.mem.eql(u8, key, "PageUp")))
+            {
+                ix.keyboard_focus = true;
+                ix.focus(id, true);
+            }
+            if (ix.rangeKey(id, key)) return;
+            const up = std.mem.eql(u8, key, "ArrowUp");
+            const down = std.mem.eql(u8, key, "ArrowDown");
+            const left = std.mem.eql(u8, key, "ArrowLeft");
+            if (up or down or left or std.mem.eql(u8, key, "ArrowRight")) {
+                if (ix.radioGroup(id)) |group| {
+                    ix.moveRadio(id, group, up or left, mods);
+                    return;
+                }
+            }
+            if (doc.node(id).tag == doc.atoms.select and (up or down or std.mem.eql(u8, key, " ") or std.mem.eql(u8, key, "Enter"))) {
+                ix.openPopup(id);
                 return;
             }
         }
@@ -1011,12 +1144,16 @@ pub const Interaction = struct {
             const n = doc.node(doc.focused);
             const is_space = std.mem.eql(u8, key, " ");
             const is_enter = std.mem.eql(u8, key, "Enter");
-            if ((is_space or is_enter) and (n.tag == doc.atoms.button or n.tag == doc.atoms.summary or (n.tag == doc.atoms.input and !layout.isTextInput(doc, doc.focused)))) {
-                if (is_enter and n.tag == doc.atoms.input) return;
+            const role = doc.getAttribute(doc.focused, "role") orelse "";
+            if ((is_space or is_enter) and (std.ascii.eqlIgnoreCase(role, "button") or n.tag == doc.atoms.button or n.tag == doc.atoms.summary or (n.tag == doc.atoms.input and !layout.isTextInput(doc, doc.focused)))) {
+                if (n.tag == doc.atoms.input) {
+                    const t = n.getAttr(doc.atoms.type) orelse "";
+                    if (ix.isRange(doc.focused) or (is_enter and (std.ascii.eqlIgnoreCase(t, "checkbox") or std.ascii.eqlIgnoreCase(t, "radio")))) return;
+                }
                 ix.click(doc.focused, 0, 0, mods, 1);
                 return;
             }
-            if (is_enter and n.tag == doc.atoms.a) {
+            if (is_enter and (n.tag == doc.atoms.a or std.ascii.eqlIgnoreCase(role, "link"))) {
                 ix.click(doc.focused, 0, 0, mods, 1);
                 return;
             }
