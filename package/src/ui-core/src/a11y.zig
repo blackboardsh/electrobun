@@ -4,6 +4,7 @@
 const std = @import("std");
 const dom = @import("dom.zig");
 const style_mod = @import("style.zig");
+const range_mod = @import("range.zig");
 const layout = @import("layout.zig");
 const events = @import("events.zig");
 const ui_mod = @import("ui.zig");
@@ -118,7 +119,10 @@ fn roleOf(doc: *const dom.Document, id: NodeId) ?struct { role: Role, level: u8 
     const n = doc.node(id);
     if (attr(doc, n, "role")) |r| {
         if (std.mem.eql(u8, r, "presentation") or std.mem.eql(u8, r, "none")) return null;
-        if (roleFromAttr(r)) |role| return .{ .role = role, .level = 0 };
+        if (roleFromAttr(r)) |role| {
+            const level = if (role == .heading) std.fmt.parseInt(u8, attr(doc, n, "aria-level") orelse "2", 10) catch 2 else 0;
+            return .{ .role = role, .level = if (role == .heading and level == 0) 2 else level };
+        }
     }
     const tag = doc.interner.str(n.tag);
     const t = std.StaticStringMap(Role).initComptime(.{
@@ -290,6 +294,8 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
         var min: f32 = 0;
         var max: f32 = 0;
         var now: f32 = 0;
+        if (name.len == 0 and r.role == .button and n.tag == doc.atoms.input)
+            name = n.getAttr(doc.atoms.value) orelse "";
         switch (r.role) {
             .text_field, .text_area, .combo_box => {
                 if (name.len == 0) name = try labelFor(doc, id, a);
@@ -299,9 +305,10 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
             .checkbox, .radio, .slider, .switch_ => {
                 if (name.len == 0) name = try labelFor(doc, id, a);
                 if (r.role == .slider) {
-                    min = parseF(n.getAttr(doc.atoms.min)) orelse 0;
-                    max = parseF(n.getAttr(doc.atoms.max)) orelse 100;
-                    now = parseF(n.getAttr(doc.atoms.value)) orelse (min + max) / 2;
+                    const range = range_mod.Range.fromNode(doc, id);
+                    min = @floatCast(range.min);
+                    max = @floatCast(range.max);
+                    now = @floatCast(range.value);
                 }
             },
             .progress => {
@@ -318,6 +325,13 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
                     name = std.mem.trim(u8, buf.items, " ");
                 }
             },
+        }
+        if (r.role == .slider or r.role == .progress) {
+            min = parseF(attr(doc, n, "aria-valuemin")) orelse min;
+            max = @max(min, parseF(attr(doc, n, "aria-valuemax")) orelse
+                if (r.role == .progress and !tagIs(doc, n, "progress")) @as(f32, 100) else max);
+            now = std.math.clamp(parseF(attr(doc, n, "aria-valuenow")) orelse now, min, max);
+            value = attr(doc, n, "aria-valuetext") orelse "";
         }
         const b = layout.boxOfNode(n);
         var x: f32 = 0;
@@ -358,9 +372,10 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
     while (c != null_id) : (c = doc.node(c).next) try visit(t, ui, c, my_index);
 }
 
-fn parseF(v: ?[]const u8) ?f32 {
-    const s = v orelse return null;
-    return std.fmt.parseFloat(f32, std.mem.trim(u8, s, " ")) catch null;
+fn parseF(number: ?[]const u8) ?f32 {
+    const s = number orelse return null;
+    const v = std.fmt.parseFloat(f32, std.mem.trim(u8, s, " ")) catch return null;
+    return if (std.math.isFinite(v)) v else null;
 }
 
 /// Serialize for the native host. Per node: id u32, parent u32, role u8,
@@ -525,4 +540,38 @@ test "accessibility references, mixed states and protected input" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 3), count);
+}
+
+test "accessibility announces levels, submit captions and bounded ranges" {
+    const ui = try ui_mod.Ui.create(std.testing.allocator, .{ .fonts = try font.MockBackend.create(std.testing.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<div role="heading" aria-level="3">Summary</div>
+        \\<input type="submit" value="Send">
+        \\<input type="range" min="2" max="20" step="3" value="7">
+        \\<div role="progressbar" aria-valuenow="30" aria-valuetext="3 of 10"></div>
+    );
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const t = try build(std.testing.allocator, ui);
+    defer {
+        t.deinit();
+        std.testing.allocator.destroy(t);
+    }
+    var count: usize = 0;
+    for (t.nodes.items) |node| {
+        switch (node.role) {
+            .heading => try std.testing.expectEqual(@as(u8, 3), node.level),
+            .button => try std.testing.expectEqualStrings("Send", node.name),
+            .slider => try std.testing.expectEqual(@as(f32, 8), node.now),
+            .progress => {
+                try std.testing.expectEqualStrings("3 of 10", node.value);
+                try std.testing.expectEqual(@as(f32, 30), node.now);
+            },
+            else => continue,
+        }
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), count);
 }
