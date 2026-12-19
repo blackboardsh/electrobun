@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 function xcrun(...args) {
   const result = spawnSync('xcrun', ['--sdk', 'iphonesimulator', ...args], { encoding: 'utf8' });
   if (result.error || result.status !== 0) throw new Error(
-    'Spark iOS simulator builds require full Xcode. Set DEVELOPER_DIR to its Contents/Developer directory.\n'
+    (args[0] === 'clang' ? 'Compiling iOS simulator host failed.\n' : 'Spark iOS simulator builds require full Xcode. Set DEVELOPER_DIR to its Contents/Developer directory.\n')
       + (result.error?.message || result.stderr || 'xcrun failed'));
   return result.stdout.trim();
 }
@@ -67,7 +67,7 @@ export async function build(options) {
     await writeFile(join(staging, 'Info.plist'), plist);
     xcrun('clang', '-isysroot', sdk, '-target', cpu + '-apple-ios15.0-simulator',
       '-fobjc-arc', '-Os', '-framework', 'Foundation', '-framework', 'UIKit',
-      '-framework', 'WebKit', source, '-o', join(staging, 'Spark'));
+      '-framework', 'CoreGraphics', '-framework', 'WebKit', source, '-o', join(staging, 'Spark'));
     await rm(bundle, { recursive: true, force: true });
     await rename(staging, bundle);
     return bundle;
