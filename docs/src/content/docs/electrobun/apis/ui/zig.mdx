@@ -206,3 +206,32 @@ avoid blocking the renderer. For printable characters, read `e.data` in
 the screen. Decide how to handle multiline paste before forwarding it to
 a shell. The helper covers normal cursor mode. Applications that enable
 other terminal modes need corresponding input handling.
+
+### Search a code editor
+
+Use a textarea with `data-code-editor` and pass its node ID to the mounted
+UI's interaction handler. Call this while you hold the mounted UI lock.
+
+```zig
+var status: [128]u8 = undefined;
+const ix = &mounted.ui().ix;
+const message = try ix.editorCommand(editor_id, .next, "TODO", "", true, 256 * 1024, &status);
+```
+
+Copy the status message before reusing the buffer. Use `.next` and
+`.previous` to wrap through literal matches. Set the fifth argument to
+`false` to ignore ASCII case. Use `.replace` to replace a selected match
+or select the next one. Use `.all` for a single undoable edit. The fourth
+argument supplies the replacement and the sixth caps the result in bytes.
+The field's own length limit still applies. For `.go`, pass a one-based
+line or a line and column such as `"24:8"`. Columns count Unicode code
+points. The browser code editor exposes the same operations through
+`editor.command('go', '24:8')` and `editor.position()`.
+
+When reusing a field for several documents, swap its edit state into an
+empty `ui.events.Interaction.EditorHistory` with `history.swap(edit)` before
+loading the next document. This moves only the undo and redo stacks.
+Call `ix.resetEditor(editor_id)` after loading text and restore history
+only for the same document with matching contents. Use `history.bytes()`
+to budget retained snapshot text. Call `history.deinit(ix)` before
+destroying the owning UI.

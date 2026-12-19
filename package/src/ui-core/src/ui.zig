@@ -1099,3 +1099,55 @@ test "host-ticked caret repaints only on blink transitions" {
     ui.tick(1.1);
     try std.testing.expect(ui.doc.needs_paint and ui.paint_hooks.caret_visible);
 }
+
+test "editor search selection, replace all, undo and redo" {
+    const ui = try testUi("<textarea id='code' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("code");
+    try ui.ix.setValue(id, "a🐇 a🐇");
+    ui.ix.resetEditor(id);
+    var status: [80]u8 = undefined;
+    try std.testing.expectEqualStrings("1 of 2", try ui.ix.editorCommand(id, .next, "🐇", "", false, 100, &status));
+    const e = try ui.ix.editState(id);
+    try std.testing.expectEqual([2]u32{ 1, 5 }, e.selection());
+    try std.testing.expectEqualStrings("Replaced 2", try ui.ix.editorCommand(id, .all, "🐇", "b", false, 100, &status));
+    try std.testing.expectEqualStrings("ab ab", ui.ix.value(id));
+    const primary: events.Modifiers = if (@import("builtin").os.tag == .macos) .{ .meta = true } else .{ .ctrl = true };
+    ui.ix.keyDown("z", primary);
+    try std.testing.expectEqualStrings("a🐇 a🐇", ui.ix.value(id));
+    try std.testing.expectEqual([2]u32{ 1, 5 }, e.selection());
+    var redo = primary;
+    redo.shift = true;
+    var parked: events.Interaction.EditorHistory = .{};
+    defer parked.deinit(&ui.ix);
+    parked.swap(e);
+    try std.testing.expectEqual(@as(usize, 5), parked.bytes());
+    try ui.ix.setValue(id, "another file");
+    ui.ix.resetEditor(id);
+    ui.ix.keyDown("z", redo);
+    try std.testing.expectEqualStrings("another file", ui.ix.value(id));
+    try ui.ix.setValue(id, "a🐇 a🐇");
+    ui.ix.resetEditor(id);
+    parked.swap(try ui.ix.editState(id));
+    try std.testing.expectEqual(@as(usize, 0), parked.bytes());
+    ui.ix.keyDown("z", redo);
+    try std.testing.expectEqualStrings("ab ab", ui.ix.value(id));
+    try ui.doc.setAttribute(id, "readonly", "");
+    try std.testing.expectError(error.ReadOnly, ui.ix.editorCommand(id, .all, "b", "z", true, 100, &status));
+    try std.testing.expectEqualStrings("ab ab", ui.ix.value(id));
+}
+
+test "editor position invalidates on same-length edits and counts Unicode" {
+    const ui = try testUi("<textarea id='code' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("code");
+    try ui.ix.setValue(id, "a\n🐇");
+    const e = try ui.ix.editState(id);
+    const pos = try e.editorPosition(ui.ix.gpa);
+    try std.testing.expect(pos.line == 2 and pos.column == 2 and pos.lines == 2);
+    try ui.ix.setValue(id, "ab🐇");
+    const updated = try e.editorPosition(ui.ix.gpa);
+    try std.testing.expect(updated.line == 1 and updated.column == 4 and updated.lines == 1);
+    ui.ix.resetEditor(id);
+    try std.testing.expectEqual(1, (try e.editorPosition(ui.ix.gpa)).column);
+}

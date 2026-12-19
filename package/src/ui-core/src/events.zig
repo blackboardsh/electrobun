@@ -129,6 +129,8 @@ pub const EditState = struct {
     caret: u32 = 0,
     anchor: u32 = 0,
     release_tab: bool = false,
+    line_starts: std.ArrayList(u32) = .empty,
+    position: ?Position = null,
     reveal_after_layout: bool = false,
     /// IME composition range (marked text), if composing
     composing: ?[2]u32 = null,
@@ -139,9 +141,33 @@ pub const EditState = struct {
     /// value captured on focus (for `change`)
     focus_value: []u8 = &.{},
 
+    pub const Position = struct { line: u32, column: u32, lines: u32, caret: u32 };
+
+    /// Allocate line offsets only when an editor asks for a gutter or position.
+    pub fn editorPosition(e: *EditState, a: Allocator) !Position {
+        if (e.position) |p| if (p.caret == e.caret) return p;
+        if (e.line_starts.items.len == 0) {
+            errdefer e.line_starts.clearRetainingCapacity();
+            try e.line_starts.append(a, 0);
+            for (e.text.items, 0..) |c, i| if (c == '\n') {
+                try e.line_starts.append(a, @intCast(i + 1));
+            };
+        }
+        const starts = e.line_starts.items;
+        var lo: usize = 0;
+        var hi = starts.len;
+        while (lo + 1 < hi) {
+            const mid = (lo + hi) / 2;
+            if (starts[mid] <= e.caret) lo = mid else hi = mid;
+        }
+        const column = try std.unicode.utf8CountCodepoints(e.text.items[starts[lo]..e.caret]);
+        e.position = .{ .line = @intCast(lo + 1), .column = @intCast(column + 1), .lines = @intCast(starts.len), .caret = e.caret };
+        return e.position.?;
+    }
     const Snapshot = struct { text: []u8, caret: u32, anchor: u32 };
 
     fn deinit(e: *EditState, gpa: Allocator) void {
+        e.line_starts.deinit(gpa);
         e.text.deinit(gpa);
         for (e.undo.items) |s| gpa.free(s.text);
         for (e.redo.items) |s| gpa.free(s.text);
@@ -1418,7 +1444,11 @@ pub const Interaction = struct {
     }
 
     fn textChanged(ix: *Interaction, id: NodeId) void {
-        if (ix.edits.get(id)) |e| e.reveal_after_layout = ix.doc.focused == id;
+        if (ix.edits.get(id)) |e| {
+            e.reveal_after_layout = ix.doc.focused == id;
+            e.line_starts.clearRetainingCapacity();
+            e.position = null;
+        }
         ix.doc.markLayoutDirty(id);
         ix.doc.node(id).flags.text_dirty = true;
         // :placeholder-shown depends on emptiness
@@ -1468,6 +1498,33 @@ pub const Interaction = struct {
     }
 
     const History = std.ArrayList(EditState.Snapshot);
+    /// Move undo/redo stacks between a shared field and its document.
+    /// Swap only with the same document contents and Interaction allocator.
+    pub const EditorHistory = struct {
+        undo: History = .empty,
+        redo: History = .empty,
+
+        pub fn swap(self: *EditorHistory, e: *EditState) void {
+            std.mem.swap(History, &self.undo, &e.undo);
+            std.mem.swap(History, &self.redo, &e.redo);
+        }
+
+        pub fn bytes(self: *const EditorHistory) usize {
+            var size: usize = 0;
+            for (self.undo.items) |item| size += item.text.len;
+            for (self.redo.items) |item| size += item.text.len;
+            return size;
+        }
+
+        pub fn deinit(self: *EditorHistory, ix: *Interaction) void {
+            ix.clearHistory(&self.undo);
+            ix.clearHistory(&self.redo);
+            self.undo.deinit(ix.gpa);
+            self.redo.deinit(ix.gpa);
+            self.* = .{};
+        }
+    };
+
     pub const history_limit = 8 * 1024 * 1024;
 
     fn clearHistory(ix: *Interaction, history: *History) void {
@@ -1534,6 +1591,47 @@ pub const Interaction = struct {
         ix.textChanged(id);
         var ev = Event{ .type = .input, .target = id, .data = insert };
         _ = ix.dispatch(&ev);
+    }
+
+    pub const SearchCommand = @import("editor_search.zig").Command;
+    /// Find, select, or replace text in a code editor. The host supplies the
+    /// document limit and owns the status buffer. Replace All is a single edit.
+    pub fn editorCommand(ix: *Interaction, id: NodeId, cmd: SearchCommand, query: []const u8, replacement: []const u8, exact: bool, limit: usize, buf: []u8) ![]const u8 {
+        const n = ix.doc.get(id) orelse return error.NoEditor;
+        if (!ix.codeEditor(id) or n.hasAttr(ix.doc.atoms.disabled)) return error.NoEditor;
+        const e = try ix.editState(id);
+        if (e.composing != null) return error.Composing;
+        const sel = e.selection();
+        const max = if (n.getAttr(ix.doc.atoms.maxlength)) |v| @min(limit, std.fmt.parseInt(usize, v, 10) catch limit) else limit;
+        const result = try @import("editor_search.zig").run(ix.gpa, e.text.items, sel[0], sel[1], cmd, query, replacement, exact, @min(max, history_limit));
+        if (result.output) |out| {
+            defer ix.gpa.free(out);
+            if (n.hasAttr(ix.doc.atoms.readonly)) return error.ReadOnly;
+            if (e.text.items.len > history_limit) return error.EditTooLarge;
+            if (!std.mem.eql(u8, e.text.items, out)) {
+                try e.text.ensureTotalCapacity(ix.gpa, out.len);
+                ix.pushUndo(e);
+                e.text.clearRetainingCapacity();
+                e.text.appendSliceAssumeCapacity(out);
+                e.anchor = @intCast(result.anchor);
+                e.caret = @intCast(result.caret);
+                e.goal_x = null;
+                ix.textChanged(id);
+                _ = ix.fire(.input, id);
+            }
+        }
+        if (result.count == 0 and cmd != .go) return "No matches";
+        if (ix.doc.get(id) == null) return error.NoEditor;
+        const active = try ix.editState(id);
+        if (result.caret <= active.text.items.len and result.anchor <= active.text.items.len) {
+            active.anchor = @intCast(result.anchor);
+            active.caret = @intCast(result.caret);
+            active.goal_x = null;
+            active.reveal_after_layout = true;
+            ix.focus(id, true);
+            if (ix.doc.focused == id) ix.touchCaret(id);
+        }
+        return if (cmd == .go) "" else result.label(buf);
     }
 
     fn codeEditor(ix: *Interaction, id: NodeId) bool {

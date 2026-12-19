@@ -144,6 +144,12 @@ export function mountUI(host, runtime, options) {
     get renderer() { return renderer },
     get bytes() { return ui.memory.buffer.byteLength },
     field: selector=>field(node(selector)),
+    editorCommand(selector, op, query, replacement, exact, limit) {
+      const ptr = ui.editorCommand(node(selector),op,...copy(query),...copy(replacement),+exact,limit)
+      const [start,length] = new Uint32Array(ui.memory.buffer,ptr,2)
+      invalidate()
+      return decoder.decode(new Uint8Array(ui.memory.buffer,start,length))
+    },
     load(selector,value,language) {
       if (language !== undefined) ui.codeLanguage(node(selector),...copy(language))
       if (!ui.loadField(node(selector),...copy(value))) throw Error('Cannot set '+selector)

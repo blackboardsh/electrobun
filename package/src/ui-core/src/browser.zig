@@ -202,7 +202,7 @@ export fn semanticAction(id: u32, action: u32, p: [*]u8, len: usize) void {
     const n = ui.doc.get(id) orelse return;
     if (n.kind != .element or n.hasAttr(ui.doc.atoms.disabled)) return;
     if (action > 4) return;
-    ax.perform(ui, id, @enumFromInt(action), p[0..len]);
+    ax.perform(ui, id, @fromBackingInt(@intCast(action)), p[0..len]);
     rt.flush();
     semantic_dirty = true;
 }
@@ -249,4 +249,38 @@ export fn loadField(id: u32, p: [*]u8, n: usize) bool {
     ui.ix.setValue(id, p[0..n]) catch return false;
     ui.ix.resetEditor(id);
     return true;
+}
+
+var editor_message: [80]u8 = undefined;
+var editor_status: [2]u32 = undefined;
+export fn editorCommand(id: u32, op: u32, p: [*]u8, n: usize, r: [*]u8, m: usize, exact: bool, limit: u32) *[2]u32 {
+    defer a.free(p[0..@max(n, 1)]);
+    defer a.free(r[0..@max(m, 1)]);
+    const command: @import("editor_search.zig").Command = switch (op) {
+        1 => .previous,
+        2 => .replace,
+        3 => .all,
+        4 => .go,
+        else => .next,
+    };
+    const message = ui.ix.editorCommand(id, command, p[0..n], r[0..m], exact, limit, &editor_message) catch |err| switch (err) {
+        error.InvalidLocation => "Invalid line",
+        error.EmptyQuery => "Enter text",
+        error.EditTooLarge => "Edit too large",
+        error.ReadOnly => "Read only",
+        else => "Cannot edit",
+    };
+    rt.flush();
+    editor_status = .{ @intFromPtr(message.ptr), @intCast(message.len) };
+    return &editor_status;
+}
+
+var editor_position: [5]u32 = undefined;
+export fn editorPosition(id: u32) ?*[5]u32 {
+    const node = ui.doc.get(id) orelse return null;
+    if (!@import("layout.zig").isTextInput(ui.doc, id)) return null;
+    const edit = ui.ix.editState(id) catch return null;
+    const pos = edit.editorPosition(ui.ix.gpa) catch return null;
+    editor_position = .{ pos.line, pos.column, pos.lines, pos.caret, @intFromFloat(@max(0, node.scroll_y)) };
+    return &editor_position;
 }
