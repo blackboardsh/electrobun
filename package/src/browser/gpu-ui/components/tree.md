@@ -50,3 +50,10 @@ Updating a snapshot indexes IDs and parents in linear time. Keyboard navigation,
 `new VirtualList({ rowHeight, onChange })` accepts arbitrary arrays via `setRows`. Its `render(count)` returns the visible slice. Use `reveal(index)` with an absolute row index and `scroll(deltaPixels)` with a wheel or touch delta. `offset` and `maxOffset` are measured in rows. This controller assumes a fixed row height and whole-row movement.
 
 Run `node --test tree.test.mjs` from this directory.
+
+## Secondary actions
+
+Pass `onAction(row)` to `fileTreeView` to enable an additional button for
+rows with an `actionLabel`. Clicking this button leaves selection and
+expansion unchanged. Other rows use the full width. The label is bound as
+text. Pending clicks on recycled slots are ignored.

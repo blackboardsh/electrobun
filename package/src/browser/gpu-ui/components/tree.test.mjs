@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {FileTree, VirtualList} from './tree.js'
+import {FileTree, VirtualList, fileTreeView} from './tree.js'
 
 function row(id, depth = 0, directory = false, expanded = false) {
   return {id, label: id, depth, directory, expanded}
@@ -100,4 +100,26 @@ test('selection and scroll anchor survive insertion, resize and removal', () => 
   assert.equal(tree.select('c'),false)
   assert.equal(tree.key('End'),false)
   assert.deepEqual(tree.render(0),[])
+})
+
+test('optional row actions follow the painted item across recycling',()=>{
+  const actions=[],values={}
+  const view=fileTreeView('test',{slots:1,rowHeight:24,onAction:item=>actions.push(item.id)})
+  const render=()=>view.render({set:(k,v)=>{values[k]=v}},24)
+  view.tree.setRows([{...row('a'),actionLabel:'Start'},row('b'),{...row('c'),actionLabel:'<Edit>'}])
+  render()
+  view.actions.test0Action()
+  view.tree.scroll(24)
+  render()
+  assert.equal(values.test0NoAction,1)
+  view.actions.test0Action()
+  view.tree.scroll(24)
+  view.actions.test0Action()
+  render()
+  assert.equal(values.test0Text,'<Edit>')
+  assert.ok(!view.html.includes('<Edit>'))
+  view.actions.test0Action()
+  view.tree.setRows([{...row('d'),actionLabel:'Start'}])
+  view.actions.test0Action()
+  assert.deepEqual(actions,['a','c'])
 })

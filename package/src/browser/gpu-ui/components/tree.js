@@ -154,9 +154,22 @@ export function fileTreeView(id, options = {}) {
   let html = '<div id="'+id+'" class="file-tree" aria-label="Files">'
   const slots = options.slots ?? 64
   const tree = new FileTree(options)
+  const auxiliary = typeof options.onAction === 'function'
+  const visible = []
   for (let i=0; i<slots; i++) {
     const k = id+i
+    if (auxiliary) html += '<div class="file-line" class:unused={'+k+'Hide}>'
     html += '<button class="file-row" class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>{'+k+'}</button>'
+    if (auxiliary) {
+      html += '<button class="file-action" class:unused={'+k+'NoAction} onclick={'+k+'Action}>{'+k+'Text}</button></div>'
+      values[k+'NoAction'] = 1
+      values[k+'Text'] = ''
+      actions[k+'Action'] = () => {
+        // A refresh between paint and pointer-up must never run a different row's action.
+        const current = tree.rows[tree.offset+i]
+        if (current?.actionLabel && current === visible[i]) options.onAction(current)
+      }
+    }
     actions[k+'Open'] = () => tree.activate(i)
     values[k] = ''
     values[k+'Hide'] = 1
@@ -164,17 +177,24 @@ export function fileTreeView(id, options = {}) {
   }
   return {
     tree, actions, values, html:html+'</div>',
-    css:'.file-tree{overflow:hidden}.file-row{display:block;width:100%;height:'+tree.rowHeight+'px;text-align:left;overflow:hidden;white-space:pre;text-overflow:ellipsis}.file-row.unused{display:none}',
+    css:'.file-tree{overflow:hidden}.file-row{display:block;width:100%;height:'+tree.rowHeight+'px;text-align:left;overflow:hidden;white-space:pre;text-overflow:ellipsis}.file-row.unused{display:none}'+
+      (auxiliary?'.file-line{display:flex;align-items:center}.file-line .file-row{flex:1;min-width:0;width:auto}.file-action{flex:none;height:'+tree.rowHeight+'px}.file-line.unused,.file-action.unused{display:none}':''),
+
     render(host,height) {
       const count = Math.min(slots,Math.max(1,Math.floor(height/tree.rowHeight)))
       const rows = tree.render(count)
       for (let i=0; i<slots; i++) {
         const row = rows[i], k = id+i
+        if (auxiliary) {
+          visible[i] = row ? tree.rows[tree.offset+i] : undefined
+          host.set(k+'NoAction', +!row?.actionLabel)
+          host.set(k+'Text', row?.actionLabel || '')
+        }
         host.set(k+'Hide', +!row)
         if (!row) continue
         host.set(k+'On', +row.selected)
         host.set(k+'Folder', +row.directory)
-        host.set(k,'    '.repeat(Math.min(40,row.depth))+(row.directory ? row.expanded?'−  ':'+  ':'    ')+row.label)
+        host.set(k,'    '.repeat(Math.min(40,row.depth))+(row.directory ? row.expanded?'-  ':'+  ':'    ')+row.label)
       }
     }
   }
