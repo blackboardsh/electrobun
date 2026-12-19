@@ -308,26 +308,26 @@ export function createSurface(runtime, root, dispatch = () => {}) {
   hardware.hidden = software.hidden = true
   root.append(hardware, software)
 
-  let gpu
-  if (runtime.graphics) {
-    try {
-      gpu = gpuCanvas(hardware, runtime.graphics)
-    } catch (e) {
-      console.warn(e)
-    }
-  }
-  let view
-  try {
-    view = surface(runtime.module, runtime.font, dispatch, (...args) =>
-      gpu.upload(...args),
-    )
-  } catch (e) {
-    gpu?.dispose()
-    throw e
-  }
-  let semantics
+  let gpu, semantics, graphics = runtime.graphics
+  const view = surface(runtime.module, runtime.font, dispatch, (...args) => gpu.upload(...args))
   const { ui } = view
+  function suspend() {
+    // Older engines cannot invalidate glyph coordinates after texture loss.
+    if (gpu && !ui.suspendRenderer) return
+    gpu?.dispose()
+    gpu = undefined
+    ui.suspendRenderer?.()
+    hardware.width = hardware.height = software.width = software.height = 0
+  }
   function paint(w, h, scale) {
+    if (graphics && !gpu) {
+      try {
+        gpu = gpuCanvas(hardware, graphics)
+      } catch (e) {
+        graphics = null
+        console.warn(e)
+      }
+    }
     const n = gpu && ui.draw(w, h, scale)
     const canvas = n ? hardware : software
     hardware.hidden = !n
@@ -349,6 +349,7 @@ export function createSurface(runtime, root, dispatch = () => {}) {
   return {
     ...view,
     paint,
+    suspend,
     enableAccessibility(repaint, fail) { semantics = accessibility(root, ui, view.copy, repaint, fail) },
     dispose() {
       semantics?.dispose()

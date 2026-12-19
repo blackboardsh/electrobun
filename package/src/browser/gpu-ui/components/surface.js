@@ -33,7 +33,8 @@ export function mountUI(host, runtime, options) {
   const nodes = new Map(), numbers = new Map(), values = new Map()
   const events = new AbortController()
   let dead = false, raf = 0, renderer
-  const invalidate = () => { if (!dead && !raf) raf = requestAnimationFrame(draw) }
+  let hidden = false, timer
+  const invalidate = () => { if (!dead && !hidden && !raf) raf = requestAnimationFrame(draw) }
   function node(selector) {
     if (!nodes.has(selector)) {
       const id = ui.findView(...copy(selector))
@@ -118,9 +119,23 @@ export function mountUI(host, runtime, options) {
     e.preventDefault()
     if (type==='cut') key('Backspace')
   })
-  const observer = new ResizeObserver(invalidate)
+  // Ignore transient reparenting and fast tab switches. Keep the document
+  // live so edits and service updates can still arrive in the background.
+  const observer = new ResizeObserver(() => {
+    if (dead) return
+    hidden = !root.clientWidth || !root.clientHeight
+    clearTimeout(timer)
+    if (hidden) {
+      cancelAnimationFrame(raf)
+      raf = 0
+      timer = setTimeout(() => {
+        if (!dead && hidden && (!root.clientWidth || !root.clientHeight)) view.suspend()
+      }, 750)
+    } else invalidate()
+  })
   function dispose() {
     dead = true
+    clearTimeout(timer)
     events.abort()
     observer.disconnect()
     cancelAnimationFrame(raf)

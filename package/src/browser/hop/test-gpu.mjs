@@ -25,7 +25,7 @@ const tex = device.createTexture({
   format,
   usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
 })
-const c = gpuCanvas(
+const createCanvas = () => gpuCanvas(
   {
     width: 400,
     height: 300,
@@ -39,12 +39,13 @@ const c = gpuCanvas(
   },
   gpu,
 )
+let c = createCanvas()
 const { surface } = await import('../gpu-ui/surface.js')
 const { ui, copy } = surface(
   await WebAssembly.compile(await read('ui-core/zig-out/browser/ui.wasm')),
   await read('ui-core/testdata/fonts/Roboto-Subset.ttf'),
   () => {},
-  c.upload,
+  (...args) => c.upload(...args),
 )
 ui.number(...copy('count'), 42)
 const theme = ui.number(...copy('dark'), 0)
@@ -98,6 +99,11 @@ assert.ok(
   night.some((value, i) => i % 4 === 0 && value > 230),
   'Expected light text',
 )
+c.dispose()
+ui.suspendRenderer()
+c = createCanvas()
+const resumed = await render()
+assert.ok(resumed.every((pixel, i) => pixel === night[i]), 'Restored glyphs and theme should match every pixel')
 tex.destroy()
 assert.equal(await device.popErrorScope(), null)
 c.dispose()

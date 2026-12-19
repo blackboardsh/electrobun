@@ -92,6 +92,18 @@ export fn frame(w: u32, h: u32, scale: f32) ?[*]u8 {
 }
 
 var primitives: []const u8 = &.{};
+// The host dropped its textures. Forget their glyph coordinates too, so
+// the next frame uploads every referenced glyph into the new atlases.
+// Keep layout, focus, field contents, undo and scroll in the same instance.
+export fn suspendRenderer() void {
+    if (image) |*old| old.deinit(a);
+    image = null;
+    primitives = &.{};
+    const fonts = gpu.fonts;
+    gpu.deinitSinglePass();
+    gpu = .initBrowser(a, fonts);
+}
+
 export fn draw(w: u32, h: u32, scale: f32) usize {
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
     if (ui.update() catch return 0) semantic_dirty = true;
