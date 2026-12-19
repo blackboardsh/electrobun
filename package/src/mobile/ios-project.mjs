@@ -13,6 +13,7 @@ function project({ identifier, icon, native, privacy, entitlements }) {
   ]
   if (icon) refs.push(['Assets.xcassets','folder.assetcatalog','resource'])
   if (privacy) refs.push(['PrivacyInfo.xcprivacy','text.xml','resource'])
+  // Xcode links libApp.a as -lApp. Keep PROJECT_DIR on its search path.
   if (native) refs.push(['libApp.a','archive.ar','link'])
   const names = new Map()
   const id = key => {
@@ -44,7 +45,7 @@ function project({ identifier, icon, native, privacy, entitlements }) {
       TARGETED_DEVICE_FAMILY = 1; CODE_SIGN_STYLE = Automatic; SKIP_INSTALL = NO;
       OTHER_LDFLAGS = ("-framework", UIKit, "-framework", WebKit, "-framework", Foundation, "-framework", CoreGraphics,);
       ${icon ? 'ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;' : ''}
-      ${native ? 'GCC_PREPROCESSOR_DEFINITIONS = ("ELECTROBUN_NATIVE=1",);' : ''}
+      ${native ? 'GCC_PREPROCESSOR_DEFINITIONS = ("ELECTROBUN_NATIVE=1",); LIBRARY_SEARCH_PATHS = ("$(inherited)", "$(PROJECT_DIR)",);' : ''}
       ${entitlements ? 'CODE_SIGN_ENTITLEMENTS = App.entitlements;' : ''}
     };};
   }; rootObject = ${id('project')}; }
