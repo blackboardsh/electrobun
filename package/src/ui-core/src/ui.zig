@@ -1015,3 +1015,56 @@ test "code editor first click after unfocused wheel uses scrolled coordinates" {
     try std.testing.expectEqual(id, ui.doc.focused);
     try std.testing.expectEqual(@as(u32, 8), (try ui.ix.editState(id)).caret);
 }
+
+test "code editor colors code without moving glyphs or changing the caret" {
+    const syntax = @import("code_syntax.zig");
+    const ui = try testUi(
+        \\<textarea data-code-editor id="src" style="color:white;background:#111">const α = 42; // note
+        \\"Hello"</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    const before = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const before_caret = before.caretAt(id, .of(11)).?;
+    const glyphs = try std.testing.allocator.dupe(@TypeOf(before.glyphs[0]), before.glyphs);
+    defer std.testing.allocator.free(glyphs);
+    try std.testing.expectEqual(0, before.syntax.len);
+    try ui.doc.setAttribute(id, "data-language", "TS");
+    _ = try ui.update();
+    const after = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try std.testing.expectEqualDeep(glyphs, after.glyphs);
+    try std.testing.expectEqual(before_caret, after.caretAt(id, .of(11)).?);
+    var seen = [_]bool{ false, false, false, false, false };
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .glyphs) continue;
+        for ([_]syntax.Kind{ .plain, .keyword, .string, .number, .comment }, 0..) |kind, i| {
+            if (cmd.glyphs.color.eql(kind.color(geom.Color.white))) seen[i] = true;
+        }
+    }
+    for (seen) |found| try std.testing.expect(found);
+    try ui.ix.setValue(id, "/* open\nconst x = 9;");
+    _ = try ui.update();
+    for (layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.syntax) |kind| try std.testing.expectEqual(syntax.Kind.comment, kind);
+    try ui.doc.setAttribute(id, "data-language", "unknown");
+    _ = try ui.update();
+    try std.testing.expectEqual(0, layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.syntax.len);
+}
+
+test "code editor tokenizer handles escaped strings, Rust lifetimes and nested comments, Zig builtins" {
+    const syntax = @import("code_syntax.zig");
+    const Case = struct { lang: syntax.Language, text: []const u8, key: []const u8, kind: syntax.Kind };
+    for ([_]Case{
+        .{ .lang = .rust, .text = "fn main<'a>() { /* outer /* nested */ fn */ }", .key = "nested", .kind = .comment },
+        .{ .lang = .rust, .text = "&'a str; let mut x = 1", .key = "let", .kind = .keyword },
+        .{ .lang = .zig, .text = "const x = @import(\"x\");", .key = "@import", .kind = .keyword },
+        .{ .lang = .zig, .text = "const x = 0x2a;", .key = "0x2a", .kind = .number },
+        .{ .lang = .javascript, .text = "const x = \"\\\"//abc\";", .key = "//", .kind = .string },
+        .{ .lang = .typescript, .text = "export interface X {}", .key = "interface", .kind = .keyword },
+    }) |c| {
+        const kinds = try syntax.tokenize(std.testing.allocator, c.text, c.lang);
+        defer std.testing.allocator.free(kinds);
+        const at = std.mem.indexOf(u8, c.text, c.key).?;
+        for (kinds[at..][0..c.key.len]) |k| try std.testing.expectEqual(c.kind, k);
+    }
+}

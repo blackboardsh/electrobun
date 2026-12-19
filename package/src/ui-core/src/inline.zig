@@ -87,6 +87,7 @@ pub const InlineLayout = struct {
     lines: []Line = &.{},
     frags: []Frag = &.{},
     glyphs: []PGlyph = &.{},
+    syntax: []const @import("code_syntax.zig").Kind = &.{},
     width: f32 = 0,
     height: f32 = 0,
     first_baseline: f32 = 0,

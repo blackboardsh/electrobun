@@ -100,7 +100,7 @@ editing surface. The shared GPU UI engine handles keyboard editing and
 scrolls the caret into view. Keep a visible hint for keyboard users.
 
 ```html
-<textarea data-code-editor data-indent-size="2" aria-label="Source code"
+<textarea data-code-editor data-language="typescript" data-indent-size="2" aria-label="Source code"
           style="width: 100%; height: 320px"></textarea>
 <p>Press Escape, then Tab to leave the editor.</p>
 ```
@@ -111,6 +111,13 @@ leading whitespace. The default indent is two spaces and the supported
 range is one to eight. Use **Escape**, then **Tab** or **Shift+Tab** to
 move focus out of the editor. Use `wrap="off"` alone to turn off wrapping
 while keeping normal textarea keyboard navigation.
+
+Optional `data-language` adds color to keywords, numbers, comments and
+strings. Choose `typescript` (`ts`, `assemblyscript`), `javascript` (`js`),
+`zig` or `rust` (`rs`). Omit it for plain text. The palette follows the
+textarea's foreground color. Highlighting uses a lightweight scanner, so
+template interpolation, regular expressions and raw strings can have
+approximate colors. Editing and caret positions use the original text.
 
 The engine stores full undo snapshots with a combined undo and redo budget
 of 8 MiB or 200 entries per control, whichever comes first. Edits to a

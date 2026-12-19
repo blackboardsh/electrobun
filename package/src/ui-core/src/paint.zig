@@ -622,7 +622,18 @@ pub const Painter = struct {
                 try p.paintSelection(il, it.node, lo, hi, ox, oy, Color.rgba(0, 117, 255, 70));
             };
             var dummy: std.ArrayList(Deferred) = .empty;
-            try p.paintInline(il, ox, oy, &dummy, ox, oy);
+            // Keep source layout and selection intact, but only batch colors
+            // for visible lines. One font size of overscan covers ink overhang.
+            var visible = il.*;
+            if (il.syntax.len != 0 and st.text_shadow.len == 0) {
+                var lines = il.lines;
+                while (lines.len > 0 and oy + lines[0].y + lines[0].h < bb.y - st.font_size)
+                    lines = lines[1..];
+                while (lines.len > 0 and oy + lines[lines.len - 1].y > bb.y + bb.h + st.font_size)
+                    lines = lines[0 .. lines.len - 1];
+                visible.frags = if (lines.len == 0) &.{} else il.frags[lines[0].frag_start..lines[lines.len - 1].frag_end];
+            }
+            try p.paintInline(&visible, ox, oy, &dummy, ox, oy);
             if (ts) |s| if (s.caret == s.anchor and p.hooks.caret_visible) {
                 if (il.caretAt(it.node, s.caret)) |c| {
                     const caret_color = st.caret_color orelse st.color;
@@ -765,7 +776,21 @@ pub const Painter = struct {
                         if (sh.color.a == 0) continue;
                         try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = sh.color, .size = st.font_size, .shadow = sh } });
                     }
-                    try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = st.color, .size = st.font_size } });
+                    if (il.syntax.len == 0) {
+                        try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = st.color, .size = st.font_size } });
+                    } else {
+                        // Partition the shaped glyphs in place. Token boundaries
+                        // never participate in wrapping, metrics or caret layout.
+                        const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+                        var start: usize = 0;
+                        while (start < glyphs.len) {
+                            const kind = il.syntax[@min(glyphs[start].src, il.syntax.len - 1)];
+                            var end = start + 1;
+                            while (end < glyphs.len and il.syntax[@min(glyphs[end].src, il.syntax.len - 1)] == kind) end += 1;
+                            try p.dl.push(.{ .glyphs = .{ .glyphs = out[start..end], .color = kind.color(st.color), .size = st.font_size } });
+                            start = end;
+                        }
+                    }
                     try p.paintDecorations(f, st, ox, oy);
                 },
                 .atomic => {
