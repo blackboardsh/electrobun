@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<title>Tea Timer</title>
+<style>
+:root{color-scheme:light dark;--paper:#fffbf1;--ink:#163c31;--muted:#e7edda;--accent:#a54822}
+@media(prefers-color-scheme:dark){:root{--paper:#122b25;--ink:#f7f5de;--muted:#29463f;--accent:#ffac72}}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px system-ui}
+main{padding:28px 20px;margin:auto;text-align:center;max-width:440px}
+p{text-transform:uppercase;font-weight:700;letter-spacing:.2em;font-size:12px;color:var(--accent)}
+h1{font:42px Georgia,serif;margin:12px 0 24px}nav{display:flex;gap:6px}
+button{border:none;border-radius:40px;font:600 16px system-ui;height:52px;width:100%;background:var(--muted);color:var(--ink)}
+[aria-pressed=true],#toggle{background:var(--ink);color:var(--paper)}
+#dial{width:min(71vw,35vh,300px);aspect-ratio:1;background:conic-gradient(var(--accent) var(--fill,100%),var(--muted) 0);margin:30px auto;border-radius:50%;padding:7px}
+#time{display:grid;place-content:center;border-radius:50%;height:100%;background:var(--paper);font:500 clamp(32px,9vh,68px) Georgia,serif;font-variant-numeric:tabular-nums}
+#reset{background:none;margin-top:6px}button:active{opacity:.8}
+</style>
+</head>
+<body>
+<main>
+<p>Steep · Tea Timer</p>
+<h1 id="heading">Take a moment</h1>
+<nav aria-label="Tea"><button data-seconds="120">Green</button><button data-seconds="180">Black</button><button data-seconds="300">Herbal</button></nav>
+<div id="dial"><output id="time" role="timer">3:00</output></div>
+<button id="toggle" disabled>Start brewing</button>
+<button id="reset" disabled>Reset</button>
+</main>
+<script>
+const $ = id => document.getElementById(id)
+const tea = document.querySelectorAll('[data-seconds]')
+let last, running = false, duration = 180, left = 180
+window.addEventListener('spark:signal', ({detail:{name,value}}) => {
+  if (name === 'duration') {
+    duration = value
+    for (const b of tea) b.setAttribute('aria-pressed', String(+b.dataset.seconds === value))
+  }
+  if (name === 'toggle') $('toggle').textContent = value
+  if (name === 'left') left = value
+  if (name === 'running') {
+    if (value && !running) last = Date.now()
+    running = !!value
+    $('heading').textContent = !left ? 'Tea is ready' : running ? 'Steeping…' : 'Take a moment'
+    $('time').textContent = Math.floor(left/60) + ':' + String(left%60).padStart(2,'0')
+    $('dial').style.setProperty('--fill', left/duration*100+'%')
+  }
+})
+window.addEventListener('spark:ready', () => {
+  for(const id of ['toggle','reset']) {
+    $(id).disabled = false
+    $(id).onclick = () => spark.invoke(id)
+  }
+  for(const b of tea) b.onclick = () => spark.invoke('selectTea', +b.dataset.seconds)
+  setInterval(() => {
+    if (!running) return
+    const seconds = Math.floor((Date.now()-last)/1000)
+    if (seconds > 0) { last += seconds*1000; spark.invoke('elapsed',seconds) }
+  },200)
+})
+</script>
+</body>
+</html>
