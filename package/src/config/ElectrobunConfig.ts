@@ -199,6 +199,19 @@ export interface ElectrobunConfig {
 	 * Build configuration options
 	 */
 	build?: {
+		/** Experimental mobile targets. File paths are relative to the project. */
+		mobile?: {
+			/** Zig or Rust mobile source, compiled into a native library. */
+			entrypoint?: string;
+			/** Self-contained page for system WebView UI. Spark defaults to GPU UI. */
+			webview?: string;
+			/** Opaque 1024 × 1024 PNG for distribution. */
+			icon?: string;
+			buildNumber?: number;
+			/** iOS entitlements plist and PrivacyInfo.xcprivacy. */
+			entitlements?: string;
+			privacyManifest?: string;
+		};
 		/**
 		 * Main process implementation to build and package.
 		 * - "bun": bundle and run the Bun main process entrypoint
