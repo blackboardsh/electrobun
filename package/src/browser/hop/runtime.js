@@ -410,7 +410,12 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
         root.setPointerCapture(e.pointerId)
       }
       const r = root.getBoundingClientRect()
-      input(i, e.clientX - r.left, e.clientY - r.top)
+      // Mobile previews can scale the whole logical display to fit a pane.
+      // Keep the original pointer event intact for nested GPU surfaces.
+      const x = e.clientX - r.left, y = e.clientY - r.top
+      if (keyboard && r.width && r.height)
+        input(i, x * root.clientWidth / r.width, y * root.clientHeight / r.height)
+      else input(i, x, y)
       if (keyboard && i === 2) keyboard.sync()
     })
   }
