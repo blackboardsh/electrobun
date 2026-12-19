@@ -170,6 +170,16 @@ defer mounted.unlock(); // schedules a frame
 state.status.set("done");
 ```
 
+### Caret blinking in a host event loop
+
+By default, a focused input keeps requesting frames so the caret can
+blink. If your main process already runs a regular event loop, you can
+call `mounted.pollCaret()` on each tick while holding the UI lock. This
+opts the view into host-driven caret updates. Make the call even when
+there is no input. The engine requests a repaint when the caret changes
+visibility. Animations still schedule their own frames. Leave the default
+in place if your loop sleeps until the next user action.
+
 ## Terminal input
 
 For a terminal backed by a pseudoterminal (PTY), use a focused textarea

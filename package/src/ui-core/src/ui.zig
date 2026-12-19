@@ -44,6 +44,8 @@ pub const Ui = struct {
     virtual_lists: @import("virtual_list.zig").Registry = .{},
     /// autofocus element inserted since the last update
     pending_autofocus: dom.NodeId = dom.null_id,
+    /// Hosts with a regular event pump can tick the blink clock themselves.
+    host_ticks_caret: bool = false,
     ix: events.Interaction,
     animator: anim.Animator,
     images: images.Store,
@@ -240,7 +242,7 @@ pub const Ui = struct {
     /// Whether the host should keep producing frames (caret blink, animations).
     pub fn wantsFrames(ui: *const Ui) bool {
         if (ui.animator.active()) return true;
-        return ui.doc.focused != dom.null_id and ui.ix.edits.contains(ui.doc.focused);
+        return !ui.host_ticks_caret and ui.doc.focused != dom.null_id and ui.ix.edits.contains(ui.doc.focused);
     }
 
     /// Run style, layout and paint as needed. Returns true if a new frame is ready.
@@ -1074,4 +1076,26 @@ test "code editor tokenizer handles escaped strings, Rust lifetimes and nested c
         const at = std.mem.indexOf(u8, c.text, c.key).?;
         for (kinds[at..][0..c.key.len]) |k| try std.testing.expectEqual(c.kind, k);
     }
+}
+
+test "host-ticked caret repaints only on blink transitions" {
+    const ui = try testUi("<input id='field'>");
+    defer ui.destroy();
+    ui.tick(0);
+    ui.ix.focus(ui.doc.elementById("field"), true);
+    ui.ix.textInput("a");
+    _ = try ui.update();
+    try std.testing.expect(ui.wantsFrames());
+    ui.host_ticks_caret = true;
+    try std.testing.expect(!ui.wantsFrames());
+    ui.tick(0.4);
+    try std.testing.expect(!ui.doc.needs_paint);
+    ui.tick(0.6);
+    try std.testing.expect(ui.doc.needs_paint);
+    try std.testing.expect(!ui.paint_hooks.caret_visible);
+    _ = try ui.update();
+    ui.tick(0.9);
+    try std.testing.expect(!ui.doc.needs_paint);
+    ui.tick(1.1);
+    try std.testing.expect(ui.doc.needs_paint and ui.paint_hooks.caret_visible);
 }

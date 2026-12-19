@@ -160,6 +160,15 @@ const View = struct {
 var views: std.ArrayList(*View) = .empty;
 var next_callback_id: usize = 1;
 
+/// Called with the UI lock held. Use the same time origin as onFrame so a
+/// long idle period cannot make a newly typed character blink immediately.
+pub fn pollCaret(ui_id: u32) void {
+    const hv = viewFor(ui_id) orelse return;
+    const ui = uiOf(hv) orelse return;
+    ui.host_ticks_caret = true;
+    ui.tick(now() - hv.start);
+}
+
 fn viewFor(ui_id: u32) ?*View {
     for (views.items) |v| if (v.ui_id == ui_id) return v;
     return null;
