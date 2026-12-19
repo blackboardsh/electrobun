@@ -19,7 +19,7 @@ try {
     external: ['./android.mjs', './ios.mjs', './webview.mjs'],
     define: { SPARK_MOBILE_STAGED: 'true' },
   })
-  for (const file of ['native/build.mjs','native/mobile.h','native/jni.c','bridge.js','webview.mjs','run-ios.mjs','ios-project.mjs','bootstrap.js','android.mjs','ios.mjs','android/MainActivity.java','ios/AppDelegate.m'])
+  for (const file of ['native/build.mjs','native/mobile.h','native/jni.c','bridge.js','web-bridge.js','webview.mjs','run-ios.mjs','ios-project.mjs','bootstrap.js','android.mjs','ios.mjs','android/MainActivity.java','ios/AppDelegate.m'])
     cpSync(join(root, file), join(dir, file))
   for (const file of ['guest.js','ui.wasm','ui.wgsl','Roboto-Subset.ttf','LICENSE-Roboto.txt','index.ts','thumper.ts','thunder.ts'])
     cpSync(join(kit, file), join(dir, 'kit', file))

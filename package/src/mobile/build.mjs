@@ -9,7 +9,8 @@ import { webviewDocument } from './webview.mjs'
 import { compile } from '../browser/hop/compiler.js'
 
 const [, , target, entry, view, out, name, identifier, version] = process.argv
-if (target !== 'android' && target !== 'ios') throw Error('Expected android or ios')
+const web = target === 'web'
+if (!web && target !== 'android' && target !== 'ios') throw Error('Expected android, ios or web')
 if (!/^[a-zA-Z][\w-]*(?:\.[a-zA-Z][\w-]*)+$/.test(identifier)) throw Error('Invalid application identifier')
 const kit = typeof SPARK_MOBILE_STAGED !== 'undefined' ? join(import.meta.dirname, 'kit') :
   process.env.SPARK_BROWSER_OUT || resolve(import.meta.dirname, '../../dist/api/hop')
@@ -26,6 +27,7 @@ function source(file) {
 }
 const { language = 'spark', mobile = {}, device = false, release = false, upload = false, launch = false } = JSON.parse(process.argv[9] || '{}')
 const native = language === 'spark' ? undefined : { language, entry }
+if (web && (native || mobile.webview || launch || device || upload || release)) throw Error('Web export requires a single Spark GPU UI surface and no native build options')
 if (native && !mobile.webview) throw Error('Zig and Rust require build.mobile.webview')
 if (upload && (!release || target !== 'ios')) throw Error('TestFlight requires an iOS archive')
 const number = process.env.BUILD_NUMBER ?? mobile.buildNumber ?? (release ? undefined : 1)
@@ -45,7 +47,7 @@ async function document() {
   }
   if (mobile.webview) return webviewDocument(resolve(mobile.webview), payload)
   const js = typeof SPARK_MOBILE_STAGED !== 'undefined' ? readFileSync(join(kit, 'runtime.js'), 'utf8') : await mobileRuntime()
-  const bridge = readFileSync(new URL('bridge.js', import.meta.url), 'utf8')
+  const bridge = readFileSync(new URL(web ? 'web-bridge.js' : 'bridge.js', import.meta.url), 'utf8')
   const boot = readFileSync(new URL('bootstrap.js', import.meta.url), 'utf8')
   return `<!doctype html><meta charset=utf-8>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -58,14 +60,23 @@ bootMobile(${JSON.stringify(payload).replaceAll('<', '\\u003c')})
 </script></body>`
 }
 const html = await document()
-const { build } = target === 'ios' ? await import('./ios.mjs') : await import('./android.mjs')
-const assets = mkdtempSync(join(tmpdir(), 'spark-mobile-'))
-try {
-  writeFileSync(join(assets, 'index.html'), html)
-  if (!mobile.webview) copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(assets, 'LICENSE-Roboto.txt'))
+if (web) {
   mkdirSync(out, { recursive: true })
-  await build({ name, identifier, version, assets, out, native, mobile, device, release, upload, number: Number(number) })
-  if (launch) execFileSync(process.execPath, [join(import.meta.dirname,'run-ios.mjs'),join(out,identifier+'.app')], {stdio:'inherit'})
-} finally {
-  rmSync(assets, { recursive: true, force: true })
+  copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(out, 'LICENSE-Roboto.txt'))
+  writeFileSync(join(out, 'index.html'), html)
+} else {
+  await packageNative()
+}
+async function packageNative() {
+  const { build } = target === 'ios' ? await import('./ios.mjs') : await import('./android.mjs')
+  const assets = mkdtempSync(join(tmpdir(), 'spark-mobile-'))
+  try {
+    writeFileSync(join(assets, 'index.html'), html)
+    if (!mobile.webview) copyFileSync(join(kit, 'LICENSE-Roboto.txt'), join(assets, 'LICENSE-Roboto.txt'))
+    mkdirSync(out, { recursive: true })
+    await build({ name, identifier, version, assets, out, native, mobile, device, release, upload, number: Number(number) })
+    if (launch) execFileSync(process.execPath, [join(import.meta.dirname,'run-ios.mjs'),join(out,identifier+'.app')], {stdio:'inherit'})
+  } finally {
+    rmSync(assets, { recursive: true, force: true })
+  }
 }

@@ -98,3 +98,35 @@ test('the staged mobile SDK builds GPU UI and webview-first templates', async t 
     assert.deepEqual(errors, [])
   })
 })
+
+test('web export runs the precompiled guest without a native host', async t => {
+  const dir = temporary(t)
+  const kit = join(dir,'sdk')
+  execFileSync(process.execPath, [join(import.meta.dirname,'stage.mjs'),kit])
+  const app = resolve(import.meta.dirname,'../../../templates/spark-mobile')
+  const out = join(dir,'site')
+  execFileSync(process.execPath,[join(kit,'build.mjs'),'web',join(app,'main.ts'),
+    join(app,'view.html'),out,'Spark','dev.test.spark','1.0.0'])
+  const html = readFileSync(join(out,'index.html'),'utf8')
+  assert.doesNotMatch(html,/window\.SparkHost|webkit\?\.messageHandlers|assemblyscript\/asc/)
+  if (!process.env.MOBILE_PLAYWRIGHT) return
+  const playwright = createRequire(import.meta.url)(process.env.MOBILE_PLAYWRIGHT)
+  for (const engine of ['webkit','chromium']) await t.test(engine, async t => {
+    const browser = await playwright[engine].launch()
+    t.after(()=>browser.close())
+    const page = await browser.newPage({viewport:{width:390,height:844}})
+    const requests = []
+    await page.route(/^https?:/,route=>{
+      requests.push(route.request().url())
+      return route.fulfill({contentType:'text/html',body:html})
+    })
+    page.setDefaultTimeout(6000)
+    await page.goto('https://example.invalid/')
+    const counter = page.getByRole('button',{name:'Sparks: 0'})
+    await counter.waitFor()
+    const box = await counter.boundingBox()
+    await page.mouse.click(box.x+box.width/2,box.y+box.height/2)
+    await page.getByRole('button',{name:'Sparks: 1'}).waitFor()
+    assert.deepEqual(requests,['https://example.invalid/'])
+  })
+})
