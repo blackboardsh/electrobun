@@ -34,7 +34,12 @@ a = Image.open('spark-initial.png').convert('RGB')
 def center(rgb):
     rows = [y for y in range(a.height//2) if max(abs(u-v) for u,v in zip(a.getpixel((a.width//4,y)),rgb)) < 12]
     assert rows, 'Missing Spark button or a dialog is covering the app'
-    return (rows[0]+rows[-1])//2
+    # The badge text shares the button color. Select the tallest solid band.
+    from itertools import groupby
+    bands = [[row for _,row in group] for _,group in groupby(enumerate(rows), lambda pair: pair[1]-pair[0])]
+    band = max(bands, key=len)
+    assert len(band) > a.width//12, 'Incomplete button'
+    return (band[0]+band[-1])//2
 print(a.width//2, center((102,58,207)), center((232,225,255)))
 PY
 )
