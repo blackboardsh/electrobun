@@ -145,3 +145,37 @@ export class FileTree extends VirtualList {
     }
   }
 }
+
+// One fixed set of reactive slots per viewport. Pass row labels as values,
+// never as template source. The host owns node loading and file permissions.
+export function fileTreeView(id, options = {}) {
+  if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(id)) throw Error('Invalid tree ID')
+  const actions = {}, values = {}
+  let html = '<div id="'+id+'" class="file-tree" aria-label="Files">'
+  const slots = options.slots ?? 64
+  const tree = new FileTree(options)
+  for (let i=0; i<slots; i++) {
+    const k = id+i
+    html += '<button class="file-row" class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>{'+k+'}</button>'
+    actions[k+'Open'] = () => tree.activate(i)
+    values[k] = ''
+    values[k+'Hide'] = 1
+    values[k+'On'] = values[k+'Folder'] = 0
+  }
+  return {
+    tree, actions, values, html:html+'</div>',
+    css:'.file-tree{overflow:hidden}.file-row{display:block;width:100%;height:'+tree.rowHeight+'px;text-align:left;overflow:hidden;white-space:pre;text-overflow:ellipsis}.file-row.unused{display:none}',
+    render(host,height) {
+      const count = Math.min(slots,Math.max(1,Math.floor(height/tree.rowHeight)))
+      const rows = tree.render(count)
+      for (let i=0; i<slots; i++) {
+        const row = rows[i], k = id+i
+        host.set(k+'Hide', +!row)
+        if (!row) continue
+        host.set(k+'On', +row.selected)
+        host.set(k+'Folder', +row.directory)
+        host.set(k,'    '.repeat(Math.min(40,row.depth))+(row.directory ? row.expanded?'−  ':'+  ':'    ')+row.label)
+      }
+    }
+  }
+}

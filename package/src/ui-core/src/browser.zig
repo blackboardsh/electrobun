@@ -206,3 +206,47 @@ export fn semanticAction(id: u32, action: u32, p: [*]u8, len: usize) void {
     rt.flush();
     semantic_dirty = true;
 }
+
+// Trusted GPU UI hosts. These handles belong to this UI instance, never to
+// guest WASM. Borrowed field data is valid until the next call into the UI.
+export fn addFont(p: [*]u8, len: usize, data_: [*]u8, n: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    defer a.free(data_[0..@max(1, n)]);
+    return ui.fonts.registerFont(p[0..len], data_[0..n], 400, false);
+}
+export fn wheelAt(x: f32, y: f32, dx: f32, dy: f32, shift: bool) void {
+    ui.ix.wheel(x, y, dx, dy, .{ .shift = shift });
+    rt.flush();
+}
+export fn focusedNode() u32 {
+    return ui.doc.focused;
+}
+export fn focusNode(id: u32) void {
+    if (id == 0) ui.ix.blur() else if (ui.doc.get(id) != null) ui.ix.focus(id, true);
+    rt.flush();
+}
+export fn styleProperty(id: u32, p: [*]u8, len: usize, v: [*]u8, n: usize) void {
+    defer a.free(p[0..@max(1, len)]);
+    defer a.free(v[0..@max(1, n)]);
+    if (ui.doc.get(id) != null) ui.doc.setStyleProperty(id, p[0..len], v[0..n]) catch return;
+}
+
+var field_info: [5]u32 = undefined;
+export fn fieldInfo(id: u32) ?*[5]u32 {
+    const node = ui.doc.get(id) orelse return null;
+    if (!@import("layout.zig").isTextInput(ui.doc, id)) return null;
+    const edit = ui.ix.editState(id) catch return null;
+    field_info = .{ @intFromPtr(edit.text.items.ptr), @intCast(edit.text.items.len), edit.anchor, edit.caret, @intFromFloat(@max(0, node.scroll_y)) };
+    return &field_info;
+}
+export fn codeLanguage(id: u32, p: [*]u8, n: usize) void {
+    defer a.free(p[0..@max(1, n)]);
+    if (ui.doc.get(id) != null) ui.doc.setAttribute(id, "data-language", p[0..n]) catch return;
+}
+export fn loadField(id: u32, p: [*]u8, n: usize) bool {
+    defer a.free(p[0..@max(1, n)]);
+    if (ui.doc.get(id) == null or !@import("layout.zig").isTextInput(ui.doc, id)) return false;
+    ui.ix.setValue(id, p[0..n]) catch return false;
+    ui.ix.resetEditor(id);
+    return true;
+}

@@ -242,3 +242,63 @@ GPU-rendered interface.*
 | `eb-scroll` | `overflow: auto` |
 | `eb-muted` | Muted text color |
 | `eb-title` | Large page title |
+
+## Code editor
+
+Use the GPU UI text field directly from a markup template. The Zig engine owns
+selection, indentation, scrolling, highlighting and undo. The editor shares the
+text input event and value APIs with other textareas.
+
+```html
+<textarea id="source" data-code-editor data-language="typescript"
+  data-indent-size="2" wrap="off" aria-label="Source code"></textarea>
+```
+
+Set a monospace font and use `white-space: pre`. The lightweight scanner colors
+TypeScript, AssemblyScript, JavaScript, Zig and Rust. It provides no type checking
+or completion. Loading a new document with the browser adapter clears undo history.
+
+## Browser components
+
+The experimental Spark browser kit includes separate ES modules in
+`api/hop/components`. Serve the kit at a URL such as `/kit/`. A browser or
+webview host can use these controls without running a Spark guest. The host
+supplies the file API and terminal transport. Keep the template trusted and
+pass file names and terminal output through value bindings.
+
+```js
+import { loadUI, mountUI } from '/kit/components/surface.js'
+import { codeEditor } from '/kit/components/editor.js'
+
+const base = new URL('/kit/', location.href)
+const ui = await loadUI(base)
+const font = await fetch(new URL('components/JetBrainsMono-Regular.ttf', base))
+const editor = codeEditor('source', () => console.log(editor.position().line))
+// Give the container a definite height in the host page.
+const surface = mountUI(document.querySelector('#workbench'), ui, {
+  fonts: { Code: new Uint8Array(await font.arrayBuffer()) },
+  html: editor.html,
+  css: editor.css + '#source { width:100%; height:100vh; }',
+  actions: editor.actions,
+})
+editor.attach(surface)
+editor.load('const count = 1', 'typescript')
+editor.focus()
+// Read editor.value() to save. Call surface.dispose() on unmount.
+```
+
+- Import `VirtualList` or `fileTreeView` from `components/tree.js` for fixed-height
+  scrolling. Supply expanded rows in display order with stable IDs and depths.
+  Merge the view's HTML, CSS, actions and values into the surface. In
+  `beforePaint`, call `view.render(surface, height)`. Route wheel and key events to
+  `view.tree.scroll(delta)` and `view.tree.key(key)`. The host can load more
+  rows on demand. Only the slots are virtualized, so the supplied rows still use memory.
+- Load `const { terminalView } = await import('/kit/components/terminal.js')`
+  when a terminal opens. Create a view with `terminalView('screen', { onData })`.
+  Send input from `onData` to a PTY, feed its output to `view.terminal.write(data)`
+  and call `view.render(surface, focused)` before painting. The initial text
+  renderer supports cursor motion and scrollback with a single foreground color.
+
+The JavaScript adapters run in the host. Spark AssemblyScript code can use the
+markup editor directly. The list and terminal adapters currently require host code.
+Ship the font license alongside the font if you redistribute it.

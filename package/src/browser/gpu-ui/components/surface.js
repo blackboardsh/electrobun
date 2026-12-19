@@ -1,0 +1,159 @@
+// The web host consumes the same compiled engine as Spark OS. No guest,
+// compiler, browser chrome, application shell or PTY is started by this module.
+import { createSurface } from '../../hop/runtime.js'
+import { pipeline } from '../webgpu.js'
+
+export async function loadUI(base, {cpu = false} = {}) {
+  async function asset(path) {
+    const response = await fetch(new URL(path,base))
+    if (!response.ok) throw Error('Cannot load ' + path)
+    return response
+  }
+  const [module, font, graphics] = await Promise.all([
+    asset('ui.wasm').then(r=>r.arrayBuffer()).then(b=>WebAssembly.compile(b)),
+    asset('Roboto-Subset.ttf').then(r=>r.arrayBuffer()).then(b=>new Uint8Array(b)),
+    cpu || !navigator.gpu ? null : asset('ui.wgsl').then(r=>r.text()).then(pipeline).catch(()=>null),
+  ])
+  return {module,font,graphics}
+}
+
+export function mountUI(host, runtime, options) {
+  const root = document.createElement('div')
+  root.tabIndex = 0
+  root.style.cssText = 'position:relative;width:100%;height:100%;outline:0;overflow:hidden;touch-action:none'
+  root.setAttribute('aria-label',options.label || 'GPU UI')
+  host.append(root)
+  const actions = [null]
+  const view = createSurface(runtime,root,id => {
+    // A handler may open another document. Let the originating Zig event unwind.
+    queueMicrotask(() => { if (!dead) actions[id]?.() })
+  })
+  for (const canvas of root.querySelectorAll('canvas')) canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%'
+  const {ui,copy} = view
+  const nodes = new Map(), numbers = new Map(), values = new Map()
+  const events = new AbortController()
+  let dead = false, raf = 0, renderer
+  const invalidate = () => { if (!dead && !raf) raf = requestAnimationFrame(draw) }
+  function node(selector) {
+    if (!nodes.has(selector)) {
+      const id = ui.findView(...copy(selector))
+      if (!id) throw Error('Missing GPU UI node '+selector)
+      nodes.set(selector,id)
+    }
+    return nodes.get(selector)
+  }
+  function set(name,value) {
+    if (values.get(name) === value) return
+    if (typeof value === 'string') {
+      if (!ui.textValue(...copy(name),...copy(value))) throw Error('Failed text binding '+name)
+    } else if (numbers.has(name)) ui.set(numbers.get(name),Number(value))
+    else numbers.set(name,ui.number(...copy(name),Number(value)))
+    values.set(name,value)
+    invalidate()
+  }
+  function draw() {
+    raf = 0
+    const w = root.clientWidth, h = root.clientHeight
+    if (dead || !w || !h) return
+    const scale = Math.min(devicePixelRatio || 1,options.maxScale || 2)
+    options.beforePaint?.(w,h)
+    renderer = view.paint(Math.round(w*scale),Math.round(h*scale),scale)
+    options.afterPaint?.(renderer)
+  }
+  function listen(type, callback) { root.addEventListener(type,callback,{signal:events.signal}) }
+  function key(key,shift=false,primary=false,printable=false) {
+    const handled = ui.editKey(...copy(key),shift,primary,printable)
+    invalidate()
+    return handled
+  }
+  for (const [i,type] of ['pointermove','pointerdown','pointerup','pointerleave','pointercancel'].entries()) {
+    listen(type,e => {
+      if (!e.isPrimary || e.button>0) return
+      const r = root.getBoundingClientRect(), x = e.clientX-r.left, y = e.clientY-r.top
+      if (i === 1) { root.focus({preventScroll:true}); root.setPointerCapture(e.pointerId) }
+      if (!options.pointer?.(type,x,y,e)) ui.input(i===4?3:i,x,y)
+      invalidate()
+    })
+  }
+  listen('wheel',e=>{
+    e.preventDefault()
+    const r = root.getBoundingClientRect(), x = e.clientX-r.left, y = e.clientY-r.top
+    const unit = e.deltaMode===1 ? 20 : e.deltaMode===2 ? root.clientHeight : 1
+    if (!options.wheel?.(x,y,e.deltaY*unit)) ui.wheelAt(x,y,e.deltaX*unit,e.deltaY*unit,e.shiftKey)
+    invalidate()
+  })
+  listen('keydown',e=>{
+    if (e.target!==root || e.isComposing) return
+    const primary = e.metaKey || e.ctrlKey
+    if (options.key?.(e)) { e.preventDefault(); return }
+    if (['c','x','v'].includes(e.key.toLowerCase()) && primary) return
+    if (['Meta','Control','Alt','Shift','Dead'].includes(e.key)) return
+    if (key(e.key,e.shiftKey,primary,!primary && !e.altKey && [...e.key].length===1)) e.preventDefault()
+    else if (e.key==='Tab') { ui.input(4,+e.shiftKey,0); e.preventDefault() }
+    else if (e.key==='Enter' || e.key===' ') {
+      const n = e.key==='Enter'?5:8
+      ui.input(n,0,0); ui.input(n+1,0,0); e.preventDefault()
+    }
+  })
+  listen('blur',()=>{ ui.input(7,0,0); invalidate() })
+  listen('paste',e=>{
+    if (e.target!==root) return
+    const text = e.clipboardData.getData('text/plain')
+    if (options.paste?.(text) || key(text,false,false,true)) e.preventDefault()
+  })
+  const decoder = new TextDecoder()
+  function field(id,selection=false) {
+    const p = ui.fieldInfo(id)
+    if (!p) return ''
+    const [start,length,a,b] = new Uint32Array(ui.memory.buffer,p,5)
+    return decoder.decode(new Uint8Array(ui.memory.buffer,start+(selection?Math.min(a,b):0),selection?Math.abs(a-b):length))
+  }
+  for (const type of ['copy','cut']) listen(type,e=>{
+    if (e.target!==root) return
+    const id = ui.focusedNode()
+    if (!id || ui.isPassword(id)) return
+    const text = field(id,true)
+    if (!text) return
+    e.clipboardData.setData('text/plain',text)
+    e.preventDefault()
+    if (type==='cut') key('Backspace')
+  })
+  const observer = new ResizeObserver(invalidate)
+  function dispose() {
+    dead = true
+    events.abort()
+    observer.disconnect()
+    cancelAnimationFrame(raf)
+    view.dispose()
+    root.remove()
+  }
+  try {
+    for (const [name,handler] of Object.entries(options.actions || {})) {
+      if (!ui.handler(...copy(name),actions.push(handler)-1)) throw Error('Failed action '+name)
+    }
+    for (const [name,value] of Object.entries(options.values || {})) set(name,value)
+    for (const [name,data] of Object.entries(options.fonts || {}))
+      if (!ui.addFont(...copy(name),...copy(data))) throw Error('Failed font '+name)
+    if (!ui.mount(...copy(options.html),...copy(options.css))) throw Error('Cannot mount GPU UI')
+    view.enableAccessibility(invalidate,options.error || console.error)
+    observer.observe(root)
+    invalidate()
+  } catch (error) { dispose(); throw error }
+  return {
+    root, ui, set, node, invalidate, dispose,
+    get renderer() { return renderer },
+    get bytes() { return ui.memory.buffer.byteLength },
+    field: selector=>field(node(selector)),
+    load(selector,value,language) {
+      if (language !== undefined) ui.codeLanguage(node(selector),...copy(language))
+      if (!ui.loadField(node(selector),...copy(value))) throw Error('Cannot set '+selector)
+      invalidate()
+    },
+    focus(selector) { root.focus({preventScroll:true}); ui.focusNode(selector?node(selector):0); invalidate() },
+    style(selector,prop,value) { ui.styleProperty(node(selector),...copy(prop),...copy(value)); invalidate() },
+    bounds(selector) {
+      const p = ui.viewBounds(node(selector))
+      return p ? Array.from(new Float32Array(ui.memory.buffer,p,4)) : [0,0,0,0]
+    },
+  }
+}

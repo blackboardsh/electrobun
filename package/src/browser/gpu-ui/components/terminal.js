@@ -363,3 +363,24 @@ export class Terminal {
     return this.send(this.bracketed ? CSI+'200~'+data+CSI+'201~' : data.replace(/\n/g,'\r'))
   }
 }
+
+// Render terminal output as data, even if it contains template delimiters.
+export function terminalView(id, options = {}) {
+  if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(id)) throw Error('Invalid terminal ID')
+  const terminal = new Terminal(options)
+  return {
+    terminal,
+    html:'<div tabindex="0" role="group" aria-label="Terminal" class="terminal-screen" id="'+id+'">{'+id+'Lines}</div>',
+    css:'.terminal-screen{white-space:pre;overflow:hidden;font-family:Code,monospace;font-size:13px;line-height:18px;}',
+    values:{[id+'Lines']:''},
+    render(host,focused) {
+      const lines = terminal.lines()
+      const {x,y,visible} = terminal.cursor
+      if (visible && focused && y<lines.length && y>=0) {
+        const line = lines[y].padEnd(x+1)
+        lines[y] = line.slice(0,x)+'█'+line.slice(x+1)
+      }
+      host.set(id+'Lines',lines.join('\n'))
+    }
+  }
+}

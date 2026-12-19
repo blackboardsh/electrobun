@@ -481,6 +481,7 @@ jobs:
           node package/src/browser/hop/test-compiler.mjs
           node package/src/browser/hop/test-bindings.mjs
           node package/src/browser/hop/test-surface.mjs
+          node --test package/src/browser/gpu-ui/components/*.test.mjs
           ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-linux.sh
           node package/src/browser/hop/test-network.mjs
           node package/src/browser/hop/test-insights.mjs

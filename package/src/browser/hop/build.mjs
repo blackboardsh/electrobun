@@ -27,3 +27,13 @@ await build({
   outdir: out,
   external: [...builtinModules, 'node:*'],
 })
+
+// Standalone, opt-in GPU UI libraries. Do not import them from the Spark guest
+// or include them in the mobile/app payload by default.
+const components = resolve(import.meta.dirname, '../gpu-ui/components')
+await build({
+  entryPoints: ['surface','editor','tree','terminal'].map(name => components+'/'+name+'.js'),
+  outdir: out+'/components', format:'esm', bundle:true, minify:true, platform:'browser',
+})
+for (const file of ['JetBrainsMono-Regular.ttf','LICENSE-JetBrainsMono.txt'])
+  cpSync(components+'/'+file, out+'/components/'+file)
