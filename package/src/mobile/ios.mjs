@@ -20,6 +20,8 @@ export function infoPlist({ name, version, identifier, device, release: distribu
     throw new Error('Use a reverse-DNS app.identifier with alphanumeric characters and hyphens for iOS');
   if (typeof name !== 'string' || !name.trim() || /[\0-\x1f]/.test(name))
     throw new Error('Expected a nonempty app.name for iOS');
+  if ((device || distribution) && /\$[({]/.test(name))
+    throw new Error('iOS display names cannot contain Xcode build setting references');
   const display = name.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const release = /^(\d+(?:\.\d+){0,2})(?:[-+][\w.+-]+)?$/.exec(version);
   if (!release) throw new Error('Use a numeric app.version such as 1.2.3 for iOS');

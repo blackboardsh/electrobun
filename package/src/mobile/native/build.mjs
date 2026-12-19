@@ -67,7 +67,7 @@ export function buildAndroid(native, outDir) {
       run(join(tools, arch + '-linux-android26-clang'), [
         '-shared', '-fPIC', '-Os', '-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,max-page-size=16384',
         '-Wl,-soname,libelectrobun_mobile.so', '-s', join(import.meta.dirname, 'jni.c'), archive,
-        '-ldl', '-llog', '-lm', '-o', resolve(outDir, so),
+        '-ldl', '-llog', '-lunwind', '-lm', '-o', resolve(outDir, so),
       ])
       return so
     })

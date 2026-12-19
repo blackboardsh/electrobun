@@ -34,7 +34,7 @@ export function clearFile(): void {
 export function share(): void { shareText(value("message")) }
 export function request(): void {
   if (pending) return
-  pending = httpRequest("GET", "https://electrobun.dev/", "result")
+  pending = httpRequest("GET", "https://registry.npmjs.org/electrobun/latest", "result")
   text("network", pending ? "Loading..." : "Unavailable")
 }
 export function result(id: i32): void {

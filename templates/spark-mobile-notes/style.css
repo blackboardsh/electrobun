@@ -1,3 +1,4 @@
+* { box-sizing:border-box; }
 body { margin:0; background:#f3f0e9; font:16px Roboto,sans-serif; }
 main { padding:16px 20px; min-height:100vh; background:#f3f0e9; color:#113e35; }
 header,.compose,.meta,.tools,.pages { display:flex; align-items:center; justify-content:space-between; gap:8px; }

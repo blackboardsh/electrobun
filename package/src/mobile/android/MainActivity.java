@@ -63,10 +63,12 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         surface = new WebView(this);
-        setContentView(surface);
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.addView(surface);
+        setContentView(frame);
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
-            surface.setOnApplyWindowInsetsListener((view, insets) -> {
+            frame.setOnApplyWindowInsetsListener((view, insets) -> {
                 android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemBars() |
                     WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 view.setPadding(edges.left, edges.top, edges.right, edges.bottom);

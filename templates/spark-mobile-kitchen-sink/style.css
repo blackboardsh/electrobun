@@ -1,3 +1,4 @@
+* { box-sizing:border-box; }
 body { margin:0; background:#10182b; color:#f3f5ff; font:16px Roboto,sans-serif; }
 main { padding:24px 16px; }
 .brand { font-size:12px; font-weight:bold; color:#80baff; }

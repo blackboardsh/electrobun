@@ -69,7 +69,7 @@ export async function webviewDocument(file, payload) {
   // Run after application scripts have registered signal listeners. The
   // native bridge is available immediately, including inside the head.
   const header = `<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:; connect-src https:; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src 'none'; object-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; worker-src blob:; connect-src https:; form-action 'none'; base-uri 'none'">
 ${/<meta\s+name=['"]viewport['"]/i.test(source) ? '' : '<meta name="viewport" content="width=device-width,initial-scale=1">'}
 <script>${bridge.replace(/<\/script/gi, '<\\/script')}</script>
 <script type="module">${script.replace(/<\/script/gi, '<\\/script')}</script>`

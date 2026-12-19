@@ -192,7 +192,9 @@ export function prepare(runtime, compiled, files, onFault) {
     ui = view.ui
     copy = view.copy
     bindHandlers(compiled, files['view.html'], ui, copy, handlers)
-    update(commands)
+    // Signal bindings must exist before mount, but editable fields don't
+    // exist until the document is mounted. Apply initial values afterwards.
+    update(commands.filter(command => command.kind !== 'setValue'))
     const firstChild = commands.find(c => c.kind === 'windowCommand' && c.value.op === 0)
     const firstTray = commands.find(c => c.kind === 'sparkTray' && c.value.op === 0)
     run.trayOnly = !!(run.tray || firstTray || firstChild) && !commands.some(c => c.kind === 'window')
@@ -200,6 +202,7 @@ export function prepare(runtime, compiled, files, onFault) {
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
+    update(commands.filter(command => command.kind === 'setValue'))
     layers = mountViews(root, view, runtime, ticker(0), passes)
     paint(400, 270, 1)
   }

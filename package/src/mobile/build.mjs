@@ -58,7 +58,7 @@ bootMobile(${JSON.stringify(payload).replaceAll('<', '\\u003c')})
 </script></body>`
 }
 const html = await document()
-const { build } = await import('./' + target + '.mjs')
+const { build } = target === 'ios' ? await import('./ios.mjs') : await import('./android.mjs')
 const assets = mkdtempSync(join(tmpdir(), 'spark-mobile-'))
 try {
   writeFileSync(join(assets, 'index.html'), html)

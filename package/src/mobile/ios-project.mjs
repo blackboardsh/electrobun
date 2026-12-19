@@ -1,5 +1,5 @@
 // Generate a relocatable Xcode project with no third-party dependencies or shell phases.
-import { cpSync, mkdirSync, writeFileSync, existsSync, copyFileSync } from 'node:fs'
+import { cpSync, mkdirSync, writeFileSync, existsSync, copyFileSync, rmSync, renameSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -40,7 +40,7 @@ function project({ identifier, icon, native, privacy, entitlements }) {
       SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 15.0; CLANG_ENABLE_OBJC_ARC = YES; CLANG_ENABLE_MODULES = YES; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
     };};
     ${id('acRelease')} = {isa = XCBuildConfiguration; name = Release; buildSettings = {
-      PRODUCT_NAME = Spark; PRODUCT_BUNDLE_IDENTIFIER = "${identifier}"; INFOPLIST_FILE = Info.plist; INFOPLIST_EXPAND_BUILD_SETTINGS = NO;
+      PRODUCT_NAME = Spark; PRODUCT_BUNDLE_IDENTIFIER = "${identifier}"; INFOPLIST_FILE = Info.plist; INFOPLIST_EXPAND_BUILD_SETTINGS = YES;
       TARGETED_DEVICE_FAMILY = 1; CODE_SIGN_STYLE = Automatic; SKIP_INSTALL = NO;
       OTHER_LDFLAGS = ("-framework", UIKit, "-framework", WebKit, "-framework", Foundation, "-framework", CoreGraphics,);
       ${icon ? 'ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;' : ''}
@@ -105,8 +105,10 @@ export function buildDevice(dir, options, plist, lib) {
   run(commands.compile)
   if (!options.release) {
     const result = join(options.out,options.identifier+'.app')
-    if (existsSync(result)) throw Error('Device output already exists')
-    cpSync(join(dir,'DerivedData/Build/Products/Release-iphoneos/Spark.app'),result,{recursive:true})
+    const built = join(dir,'DerivedData/Build/Products/Release-iphoneos/Spark.app')
+    if (!existsSync(join(built,'Spark'))) throw Error('Xcode did not produce the application executable')
+    rmSync(result,{force:true,recursive:true})
+    renameSync(built,result)
     console.log('Built', result, process.env.APPLE_TEAM_ID ? '(development signed)' : '(unsigned, compile check only)')
   }
   for (const {plist:settings,args} of commands.exports) {
