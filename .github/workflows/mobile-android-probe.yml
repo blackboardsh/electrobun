@@ -21,6 +21,7 @@ jobs:
       - name: Install emulator image with existing runner licenses
         run: |
           mkdir -p "$HOME/.android"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           sdkmanager "platforms;android-35" "build-tools;35.0.0" "emulator" "system-images;android-35;google_apis;x86_64" </dev/null
           echo no | avdmanager create avd -n spark -k "system-images;android-35;google_apis;x86_64" -d pixel_6
           sudo chmod a+rw /dev/kvm
@@ -44,6 +45,7 @@ jobs:
           export ELECTROBUN_MOBILE_SDK="$GITHUB_WORKSPACE/package/src/mobile"
           "$GITHUB_WORKSPACE/hutch/zig-out/bin/hutch-engine" electrobun build --target=android
           ls -lh build/dev-android/*.apk
+      - run: python3 -m pip install --user --break-system-packages pillow
       - name: Launch and interact on Android
         timeout-minutes: 8
         run: |
