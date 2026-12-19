@@ -10,6 +10,7 @@ const rows = 3
 
 export function start(): void {
   window("Pocket Notes")
+  text("status", "On this device")
   const saved = readTextFile("notes.txt")
   if (saved !== null && saved.length) notes = saved.split("\n")
   dark = readTextFile("appearance.txt") == "night"

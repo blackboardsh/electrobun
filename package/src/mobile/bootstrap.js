@@ -51,6 +51,11 @@ function mobileInput(root, ui, copy, repaint, fail) {
   field.tabIndex = -1
   field.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px'
   root.append(field)
+  // A touch can synthesize mousedown *after* pointerup. Its default action
+  // would move focus back to the canvas and immediately dismiss the IME.
+  root.addEventListener('mousedown', event => {
+    if (active()) event.preventDefault()
+  })
   function reset() {
     field.value = '\u200b'
     field.setSelectionRange(1, 1)
