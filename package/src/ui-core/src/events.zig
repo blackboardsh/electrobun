@@ -128,8 +128,8 @@ pub const EditState = struct {
     text: std.ArrayList(u8) = .empty,
     caret: u32 = 0,
     anchor: u32 = 0,
-    scroll_x: f32 = 0,
-    scroll_y: f32 = 0,
+    release_tab: bool = false,
+    reveal_after_layout: bool = false,
     /// IME composition range (marked text), if composing
     composing: ?[2]u32 = null,
     undo: std.ArrayList(Snapshot) = .empty,
@@ -935,7 +935,8 @@ pub const Interaction = struct {
             if (ix.editState(id)) |e| {
                 ix.gpa.free(e.focus_value);
                 e.focus_value = ix.gpa.dupe(u8, e.text.items) catch &.{};
-                if (keyboard) {
+                e.release_tab = false;
+                if (keyboard and !ix.codeEditor(id)) {
                     e.anchor = 0;
                     e.caret = @intCast(e.text.items.len);
                 }
@@ -1106,6 +1107,19 @@ pub const Interaction = struct {
         }
         var ev = Event{ .type = .keydown, .target = target, .key = key, .mods = mods };
         if (!ix.dispatch(&ev)) return;
+        if (doc.focused != null_id and ix.codeEditor(doc.focused)) {
+            const id = doc.focused;
+            const e = ix.editState(id) catch return;
+            const release = e.release_tab;
+            e.release_tab = std.mem.eql(u8, key, "Escape");
+            if (!release and !mods.ctrl and !mods.meta and !mods.alt and std.mem.eql(u8, key, "Tab") and
+                !doc.node(id).hasAttr(doc.atoms.readonly) and !doc.node(id).hasAttr(doc.atoms.disabled) and
+                !std.ascii.eqlIgnoreCase(doc.getAttribute(id, "aria-disabled") orelse "", "true"))
+            {
+                if (e.composing == null) ix.indentCode(id, e, mods.shift);
+                return;
+            }
+        }
         if (std.mem.eql(u8, key, "Tab") and !mods.primary()) {
             ix.focusNext(mods.shift);
             return;
@@ -1401,11 +1415,18 @@ pub const Interaction = struct {
     }
 
     fn textChanged(ix: *Interaction, id: NodeId) void {
+        if (ix.edits.get(id)) |e| e.reveal_after_layout = ix.doc.focused == id;
         ix.doc.markLayoutDirty(id);
         ix.doc.node(id).flags.text_dirty = true;
         // :placeholder-shown depends on emptiness
         ix.doc.markStyleDirty(id);
-        ix.touchCaret(id);
+        if (ix.doc.focused == id) {
+            ix.touchCaret(id);
+        } else {
+            ix.doc.node(id).scroll_x = 0;
+            ix.doc.node(id).scroll_y = 0;
+            ix.requestFrame();
+        }
     }
 
     fn touchCaret(ix: *Interaction, id: NodeId) void {
@@ -1420,26 +1441,69 @@ pub const Interaction = struct {
         if (ix.host.request_frame) |f| f(ix.host.ctx);
     }
 
-    fn pushUndo(ix: *Interaction, e: *EditState) void {
-        const snap = EditState.Snapshot{ .text = ix.gpa.dupe(u8, e.text.items) catch return, .caret = e.caret, .anchor = e.anchor };
-        e.undo.append(ix.gpa, snap) catch {
-            ix.gpa.free(snap.text);
-            return;
-        };
-        if (e.undo.items.len > 200) {
-            ix.gpa.free(e.undo.items[0].text);
-            _ = e.undo.orderedRemove(0);
-        }
-        for (e.redo.items) |s| ix.gpa.free(s.text);
-        e.redo.clearRetainingCapacity();
+    /// Begin a new document after setValue, even when the bytes are identical.
+    /// Reusing a control must never make the previous file reachable via undo.
+    pub fn resetEditor(ix: *Interaction, id: NodeId) void {
+        const n = ix.doc.get(id) orelse return;
+        if (!layout.isTextInput(ix.doc, id)) return;
+        const e = ix.editState(id) catch return;
+        ix.clearHistory(&e.undo);
+        ix.clearHistory(&e.redo);
+        e.composing = null;
+        e.goal_x = null;
+        e.caret = 0;
+        e.anchor = 0;
+        e.release_tab = false;
+        e.reveal_after_layout = ix.doc.focused == id;
+        ix.gpa.free(e.focus_value);
+        e.focus_value = if (ix.doc.focused == id) ix.gpa.dupe(u8, e.text.items) catch &.{} else &.{};
+        n.scroll_x = 0;
+        n.scroll_y = 0;
+        if (ix.drag_select == id) ix.drag_select = null_id;
+        ix.doc.needs_paint = true;
+        ix.requestFrame();
     }
 
-    fn restore(ix: *Interaction, id: NodeId, e: *EditState, from: *std.ArrayList(EditState.Snapshot), to: *std.ArrayList(EditState.Snapshot)) void {
-        const snap = from.pop() orelse return;
-        const cur = EditState.Snapshot{ .text = ix.gpa.dupe(u8, e.text.items) catch return, .caret = e.caret, .anchor = e.anchor };
-        to.append(ix.gpa, cur) catch ix.gpa.free(cur.text);
+    const History = std.ArrayList(EditState.Snapshot);
+    pub const history_limit = 8 * 1024 * 1024;
+
+    fn clearHistory(ix: *Interaction, history: *History) void {
+        for (history.items) |s| ix.gpa.free(s.text);
+        history.clearRetainingCapacity();
+    }
+
+    // The two stacks share a byte budget. Drop distant history before
+    // copying, preserving the closest redo/undo operations where possible.
+    fn snapshot(ix: *Interaction, e: *EditState, dest: *History, other: *History) void {
+        var bytes = e.text.items.len;
+        if (bytes > history_limit) {
+            ix.clearHistory(dest);
+            return;
+        }
+        for (dest.items) |s| bytes += s.text.len;
+        for (other.items) |s| bytes += s.text.len;
+        while (bytes > history_limit or dest.items.len + other.items.len >= 200) {
+            const stack = if (other.items.len > dest.items.len) other else dest;
+            const removed = stack.orderedRemove(0);
+            bytes -= removed.text.len;
+            ix.gpa.free(removed.text);
+        }
+        const copy = ix.gpa.dupe(u8, e.text.items) catch return;
+        dest.append(ix.gpa, .{ .text = copy, .caret = e.caret, .anchor = e.anchor }) catch ix.gpa.free(copy);
+    }
+
+    fn pushUndo(ix: *Interaction, e: *EditState) void {
+        ix.clearHistory(&e.redo);
+        ix.snapshot(e, &e.undo, &e.redo);
+    }
+
+    fn restore(ix: *Interaction, id: NodeId, e: *EditState, from: *History, to: *History) void {
+        if (from.items.len == 0) return;
+        e.text.ensureTotalCapacity(ix.gpa, from.items[from.items.len - 1].text.len) catch return;
+        const snap = from.pop().?;
+        ix.snapshot(e, to, from);
         e.text.clearRetainingCapacity();
-        e.text.appendSlice(ix.gpa, snap.text) catch {};
+        e.text.appendSliceAssumeCapacity(snap.text);
         e.caret = snap.caret;
         e.anchor = snap.anchor;
         ix.gpa.free(snap.text);
@@ -1467,6 +1531,28 @@ pub const Interaction = struct {
         ix.textChanged(id);
         var ev = Event{ .type = .input, .target = id, .data = insert };
         _ = ix.dispatch(&ev);
+    }
+
+    fn codeEditor(ix: *Interaction, id: NodeId) bool {
+        return ix.doc.node(id).tag == ix.doc.atoms.textarea and ix.doc.getAttribute(id, "data-code-editor") != null;
+    }
+
+    fn indentCode(ix: *Interaction, id: NodeId, e: *EditState, dedent: bool) void {
+        const raw = ix.doc.getAttribute(id, "data-indent-size") orelse "2";
+        const size = std.math.clamp(std.fmt.parseInt(u32, raw, 10) catch 2, 1, 8);
+        const edit = (@import("code_edit.zig").indent(ix.gpa, e.text.items, e.anchor, e.caret, size, dedent) catch return) orelse return;
+        defer ix.gpa.free(edit.replacement);
+        if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
+            const max = std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch std.math.maxInt(usize);
+            if (!dedent and e.text.items.len - (edit.end - edit.start) + edit.replacement.len > max) return;
+        }
+        ix.pushUndo(e);
+        e.text.replaceRange(ix.gpa, edit.start, edit.end - edit.start, edit.replacement) catch return;
+        e.anchor = edit.anchor;
+        e.caret = edit.caret;
+        e.goal_x = null;
+        ix.textChanged(id);
+        _ = ix.fire(.input, id);
     }
 
     fn editKey(ix: *Interaction, id: NodeId, key: []const u8, mods: Modifiers) void {
@@ -1543,7 +1629,16 @@ pub const Interaction = struct {
             return;
         } else if (std.mem.eql(u8, key, "Enter")) {
             if (multiline) {
-                if (!readonly) ix.replaceSelection(id, e, "\n", true);
+                if (readonly) return;
+                if (ix.codeEditor(id)) {
+                    const pos = e.selection()[0];
+                    const start = lineStart(text, pos);
+                    var end = start;
+                    while (end < pos and (text[end] == ' ' or text[end] == '\t')) end += 1;
+                    const insert = std.mem.concat(ix.gpa, u8, &.{ "\n", text[start..end] }) catch return;
+                    defer ix.gpa.free(insert);
+                    ix.replaceSelection(id, e, insert, true);
+                } else ix.replaceSelection(id, e, "\n", true);
             } else {
                 if (!std.mem.eql(u8, e.focus_value, e.text.items)) {
                     _ = ix.fire(.change, id);
@@ -1620,7 +1715,7 @@ pub const Interaction = struct {
         const b = layout.boxOfNode(ix.doc.node(id)) orelse return null;
         const il = b.inline_layout orelse return 0;
         const e = ix.editState(id) catch return null;
-        const at = il.offsetAt(id, x - origin[0] + e.scroll_x, y - origin[1] + e.scroll_y) orelse return 0;
+        const at = il.offsetAt(id, x - origin[0] + ix.doc.node(id).scroll_x, y - origin[1] + ix.doc.node(id).scroll_y) orelse return 0;
         return ix.valueOffset(id, e, at);
     }
 
@@ -1647,17 +1742,31 @@ pub const Interaction = struct {
         return .{ x, y };
     }
 
+    // Text changes invalidate the glyph runs. Reveal the caret once the new
+    // line boxes exist, without snapping back on subsequent wheel events.
+    pub fn afterLayout(ix: *Interaction) void {
+        const id = ix.doc.focused;
+        const e = ix.edits.get(id) orelse return;
+        if (!e.reveal_after_layout) return;
+        e.reveal_after_layout = false;
+        ix.ensureCaretVisible(id);
+        ix.reportImeRect(id);
+    }
+
     fn ensureCaretVisible(ix: *Interaction, id: NodeId) void {
         const e = ix.edits.get(id) orelse return;
-        const b = layout.boxOfNode(ix.doc.node(id)) orelse return;
+        const node = ix.doc.node(id);
+        const b = layout.boxOfNode(node) orelse return;
         const il = b.inline_layout orelse return;
         const c = ix.caretRect(id, il, e) orelse return;
         const cw = b.w - b.border.horizontal() - b.padding.horizontal();
         const ch = b.h - b.border.vertical() - b.padding.vertical();
-        if (c.x - e.scroll_x > cw - 2) e.scroll_x = c.x - cw + 2;
-        if (c.x - e.scroll_x < 0) e.scroll_x = @max(0, c.x);
-        if (c.y + c.h - e.scroll_y > ch) e.scroll_y = c.y + c.h - ch;
-        if (c.y - e.scroll_y < 0) e.scroll_y = @max(0, c.y);
+        node.scroll_x = @min(node.scroll_x, @max(0, il.width - cw + 2));
+        node.scroll_y = @min(node.scroll_y, @max(0, il.height - ch));
+        if (c.x - node.scroll_x > cw - 2) node.scroll_x = c.x - cw + 2;
+        if (c.x - node.scroll_x < 0) node.scroll_x = @max(0, c.x);
+        if (c.y + c.h - node.scroll_y > ch) node.scroll_y = c.y + c.h - ch;
+        if (c.y - node.scroll_y < 0) node.scroll_y = @max(0, c.y);
     }
 
     fn reportImeRect(ix: *Interaction, id: NodeId) void {
@@ -1667,7 +1776,7 @@ pub const Interaction = struct {
         const il = b.inline_layout orelse return;
         const c = ix.caretRect(id, il, e) orelse return;
         const o = ix.contentOrigin(id) orelse return;
-        f(ix.host.ctx, .{ .x = o[0] + c.x - e.scroll_x, .y = o[1] + c.y - e.scroll_y, .w = 1, .h = c.h });
+        f(ix.host.ctx, .{ .x = o[0] + c.x - ix.doc.node(id).scroll_x, .y = o[1] + c.y - ix.doc.node(id).scroll_y, .w = 1, .h = c.h });
     }
 
     /// Whether the caret should be drawn now (blinks at ~1Hz, solid right after edits).

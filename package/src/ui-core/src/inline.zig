@@ -62,6 +62,7 @@ pub const Line = struct {
     w: f32,
     frag_start: u32,
     frag_end: u32,
+    empty_offset: ?u32 = null,
 };
 
 /// Byte offset into the text as laid out. For form controls this is not the
@@ -74,10 +75,10 @@ pub const password_bullet = "\u{2022}";
 pub const TextOffset = enum(u32) {
     _,
     pub fn of(v: u32) TextOffset {
-        return @enumFromInt(v);
+        return @fromBackingInt(@intCast(v));
     }
     pub fn int(t: TextOffset) u32 {
-        return @intFromEnum(t);
+        return @backingInt(t);
     }
 };
 
@@ -118,6 +119,9 @@ pub const InlineLayout = struct {
             best = r;
         }
         if (best == null and il.lines.len > 0) {
+            for (il.lines) |line| {
+                if (line.empty_offset == offset) return .{ .x = line.x, .y = line.y, .h = line.h };
+            }
             const l = il.lines[0];
             return Caret{ .x = l.x, .y = l.y, .h = l.h };
         }
@@ -136,6 +140,7 @@ pub const InlineLayout = struct {
             if (py >= l.y) li = i;
         }
         const line = il.lines[li];
+        if (line.empty_offset) |offset| return offset;
         var best: ?u32 = null;
         var best_d: f32 = std.math.inf(f32);
         for (il.frags[line.frag_start..line.frag_end]) |f| {
@@ -197,6 +202,7 @@ const ItemKind = enum(u8) { text, atomic, open, close, br };
 
 const ItemData = struct {
     kind: ItemKind,
+    newline_offset: u32 = 0,
     item: Item,
     style: *const Style,
     /// processed text (text items)
@@ -278,7 +284,7 @@ pub const Builder = struct {
                 }
                 out = .empty;
                 map = .empty;
-                try b.items.append(b.arena, .{ .kind = .br, .item = item, .style = st });
+                try b.items.append(b.arena, .{ .kind = .br, .item = item, .style = st, .newline_offset = @intCast(i) });
                 b.collapse_space = true;
                 i += 1;
                 // pre-line: whitespace after a newline collapses
@@ -492,6 +498,7 @@ pub const Builder = struct {
         b.owner_wraps = in.owner_style.white_space != .nowrap and in.owner_style.white_space != .pre;
         try b.buildUnits();
         const units = b.units.items;
+        const textarea = if (b.L.doc.get(in.owner.node)) |n| n.tag == b.L.doc.atoms.textarea else false;
 
         // intrinsic widths
         {
@@ -577,7 +584,7 @@ pub const Builder = struct {
                 if (u.emergency_after) last_emergency = i;
                 i += 1;
             }
-            if (line_start < units.len or ranges.items.len == 0) {
+            if (line_start < units.len or ranges.items.len == 0 or (textarea and units.len > 0 and units[units.len - 1].kind == .forced_break)) {
                 try ranges.append(b.arena, .{ .start = line_start, .end = units.len });
             }
         }
@@ -749,7 +756,6 @@ pub const Builder = struct {
                             const tstart = it.src_map[@min(cmin, it.src_map.len - 1)];
                             const tend = it.src_map[@min(cmax, it.src_map.len - 1)];
 
-
                             try frags.append(out_a, .{
                                 .kind = .text,
                                 .item = it.item,
@@ -826,6 +832,12 @@ pub const Builder = struct {
                 }
             }
             try lines.append(out_a, .{ .y = y, .h = line_h, .baseline = baseline, .x = x0, .w = line_w, .frag_start = frag_start, .frag_end = @intCast(frags.items.len) });
+            // A blank textarea line has no glyphs but still needs a caret
+            // position and a hit target, including after a final newline.
+            if (textarea and frag_start == frags.items.len) {
+                const offset = if (r.start > 0) b.items.items[units[r.start - 1].item].newline_offset + 1 else 0;
+                lines.items[lines.items.len - 1].empty_offset = offset;
+            }
             max_w = @max(max_w, line_w);
             y += line_h;
         }

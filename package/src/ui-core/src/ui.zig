@@ -126,7 +126,7 @@ pub const Ui = struct {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
         if (ui.doc.focused != node) return null;
         const e = ui.ix.edits.get(node) orelse return null;
-        return .{ .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = e.scroll_x, .scroll_y = e.scroll_y };
+        return .{ .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = ui.doc.node(node).scroll_x, .scroll_y = ui.doc.node(node).scroll_y };
     }
 
     fn observe(doc: *dom.Document, kind: dom.MutationKind, node: dom.NodeId, ctx: ?*anyopaque) void {
@@ -249,6 +249,7 @@ pub const Ui = struct {
         _ = try ui.styles.update(ui.doc);
         ui.animator.apply(ui.now);
         _ = try ui.layout.run(ui.width, ui.height);
+        ui.ix.afterLayout();
         // styles and layout now reference only live style data
         ui.doc.releaseRetired();
         if (!ui.doc.needs_paint) return false;
@@ -902,4 +903,95 @@ test "keyboard select skips disabled options, exits on Tab and activates custom 
     try ui.doc.setAttribute(btn, "aria-disabled", "true");
     ui.ix.keyDown("Enter", .{});
     try std.testing.expectEqual(@as(u32, 2), clicks.n);
+}
+
+test "code editor block indentation keeps reversed UTF-8 selection, undo, escape and Tab" {
+    const ui = try testUi(
+        \\<textarea data-code-editor id="src">α
+        \\two
+        \\end</textarea><button id="next">Run</button>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    const e = try ui.ix.editState(id);
+    var inputs = Counter{};
+    _ = try ui.ix.addListener(id, .input, Counter.cb, &inputs);
+    e.anchor = 7;
+    e.caret = 0;
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqualStrings("  α\n  two\nend", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 11), e.anchor);
+    try std.testing.expectEqual(@as(u32, 2), e.caret);
+    ui.ix.keyDown("Tab", .{ .shift = true });
+    try std.testing.expectEqualStrings("α\ntwo\nend", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 2), inputs.n);
+    ui.ix.keyDown("z", .{ .ctrl = true, .meta = true });
+    try std.testing.expectEqualStrings("  α\n  two\nend", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 11), e.anchor);
+    ui.ix.keyDown("Escape", .{});
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(ui.doc.elementById("next"), ui.doc.focused);
+}
+
+test "code editor no wrap, caret reveal, wheel, blank lines and Tab stops" {
+    const ui = try testUi(
+        \\<textarea id="src" data-code-editor data-indent-size="4" style="width:80px;height:50px;display:block;font-size:12px;line-height:16px;padding:0;border:0"></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    ui.ix.textInput("a");
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqualStrings("a   ", ui.ix.value(id));
+    ui.ix.textInput("this is a very long line which would wrap in an ordinary textarea");
+    _ = try ui.update();
+    const n = ui.doc.node(id);
+    const box = layout.boxOfNode(n).?;
+    try std.testing.expectEqual(@as(usize, 1), box.inline_layout.?.lines.len);
+    try std.testing.expect(n.scroll_x > 0);
+    try std.testing.expect(ui.ix.scrollBy(id, -10000, 0));
+    _ = try ui.update();
+    try std.testing.expectEqual(@as(f32, 0), n.scroll_x);
+    ui.ix.textInput("\n\n\n\n");
+    _ = try ui.update();
+    const il = box.inline_layout.?;
+    try std.testing.expectEqual(@as(usize, 5), il.lines.len);
+    try std.testing.expect(n.scroll_y > 0);
+    const end = ui.ix.value(id).len;
+    try std.testing.expectEqual(end, il.offsetAt(id, 0, il.lines[4].y + 2).?.int());
+    ui.ix.keyDown("ArrowUp", .{});
+    try std.testing.expectEqual(end - 1, (try ui.ix.editState(id)).caret);
+    ui.ix.textInput("  hello");
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expect(std.mem.endsWith(u8, ui.ix.value(id), "  hello\n  \n"));
+}
+
+test "code editor bounds snapshot bytes and resets existing history on document switch" {
+    const ui = try testUi(
+        \\<textarea id="src" data-code-editor></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    const text = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'x');
+    try ui.ix.setValue(id, text);
+    ui.ix.focus(id, true);
+    const e = try ui.ix.editState(id);
+    for (0..12) |_| ui.ix.textInput("a");
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    var bytes: usize = 0;
+    for (e.undo.items) |s| bytes += s.text.len;
+    for (e.redo.items) |s| bytes += s.text.len;
+    try std.testing.expect(e.undo.items.len > 0 and e.redo.items.len > 0);
+    try std.testing.expect(bytes <= events.Interaction.history_limit);
+    try ui.ix.setValue(id, "new file");
+    ui.ix.resetEditor(id);
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    ui.ix.keyDown("y", .{ .meta = true, .ctrl = true });
+    try std.testing.expectEqualStrings("new file", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 0), e.caret);
+    try std.testing.expectEqual(@as(u32, 0), e.anchor);
+    try std.testing.expectEqualStrings("new file", e.focus_value);
 }

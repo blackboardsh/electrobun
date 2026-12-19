@@ -394,6 +394,7 @@ pub const Painter = struct {
         // replaced content
         if (it.pseudo == .none and layout.isReplaced(doc, it.node)) {
             if (visible) try p.paintReplaced(it, st, box, bb);
+            if (visible and doc.node(it.node).tag == doc.atoms.textarea) try p.paintScrollbars(it, st, box, bb);
             try p.paintOutline(st, bb, radii);
             return;
         }
@@ -609,8 +610,8 @@ pub const Painter = struct {
         // text controls (input, textarea, select)
         if (box.inline_layout) |il| {
             const ts: ?TextState = if (p.hooks.text_state) |f| f(p.hooks.ctx, it.node) else null;
-            const scroll_x: f32 = if (ts) |s| s.scroll_x else 0;
-            const scroll_y: f32 = if (ts) |s| s.scroll_y else 0;
+            const scroll_x: f32 = if (ts) |s| s.scroll_x else if (n.tag == w.textarea) n.scroll_x else 0;
+            const scroll_y: f32 = if (ts) |s| s.scroll_y else if (n.tag == w.textarea) n.scroll_y else 0;
             try p.dl.push(.{ .push_clip = .{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) } });
             const ox = content.x - scroll_x;
             const oy = content.y - scroll_y;

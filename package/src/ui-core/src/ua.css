@@ -92,3 +92,4 @@ ebui-option[aria-disabled] { color: #a0a0a0; }
 @media (prefers-color-scheme: dark) {
   ebui-listbox { background-color: #2a2b30; color: #ececf0; border-color: rgba(255,255,255,.12); }
 }
+textarea[wrap="off"], textarea[data-code-editor] { white-space: pre; }
