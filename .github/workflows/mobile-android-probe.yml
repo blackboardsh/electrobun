@@ -1,0 +1,61 @@
+name: Android Spark probe
+on:
+  push:
+    branches: [prototype/mobile-android]
+permissions:
+  contents: read
+concurrency:
+  group: mobile-android-probe
+  cancel-in-progress: true
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackboardsh/hutch
+          ref: prototype/mobile-android
+          path: hutch
+      - name: Install emulator image with existing runner licenses
+        run: |
+          mkdir -p "$HOME/.android"
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "emulator" "system-images;android-35;google_apis;x86_64" </dev/null
+          echo no | avdmanager create avd -n spark -k "system-images;android-35;google_apis;x86_64" -d pixel_6
+          sudo chmod a+rw /dev/kvm
+      - name: Build Hutch
+        working-directory: hutch
+        run: |
+          bash scripts/setup.sh
+          vendors/zig/zig build -Doptimize=ReleaseSmall
+      - name: Prepare Spark
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npm ci --prefix package/src/browser/hop
+          gh release download v2.0.9-beta.36 -p electrobun-spark-browser.tar.gz
+          echo 'fc0f0c4882a40cfbb1d3a7291ef19c8081f86781175805c8b878c27dffffec54  electrobun-spark-browser.tar.gz' | sha256sum -c -
+          mkdir -p package/dist
+          tar xzf electrobun-spark-browser.tar.gz -C package/dist
+      - name: Build and verify APK
+        working-directory: templates/spark-mobile
+        run: |
+          export ELECTROBUN_MOBILE_SDK="$GITHUB_WORKSPACE/package/src/mobile"
+          "$GITHUB_WORKSPACE/hutch/zig-out/bin/hutch-engine" electrobun build --target=android
+          ls -lh build/dev-android/*.apk
+      - name: Launch and interact on Android
+        timeout-minutes: 8
+        run: |
+          "$ANDROID_HOME/emulator/emulator" -avd spark -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+          trap 'tail -40 emulator.log; adb logcat -d -s AndroidRuntime ElectrobunSpark chromium | tail -40; adb emu kill || true' EXIT
+          timeout 180 adb wait-for-device
+          until [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]]; do sleep 2; done
+          adb shell input keyevent 82
+          bash package/src/mobile/android/smoke.sh templates/spark-mobile/build/dev-android/*.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-probe
+          path: spark*.png
+          retention-days: 3
