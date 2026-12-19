@@ -940,7 +940,10 @@ pub const Interaction = struct {
                     e.anchor = 0;
                     e.caret = @intCast(e.text.items.len);
                 }
-                ix.touchCaret(id);
+                // A pointer press places the caret immediately after focus.
+                // Keep its hit-test coordinates in the scrolled viewport.
+                if (keyboard or doc.active != id or doc.node(id).tag != doc.atoms.textarea)
+                    ix.touchCaret(id);
             } else |_| {}
         }
         _ = ix.fire(.focus, id);

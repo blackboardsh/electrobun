@@ -995,3 +995,23 @@ test "code editor bounds snapshot bytes and resets existing history on document 
     try std.testing.expectEqual(@as(u32, 0), e.anchor);
     try std.testing.expectEqualStrings("new file", e.focus_value);
 }
+
+test "code editor first click after unfocused wheel uses scrolled coordinates" {
+    const ui = try testUi(
+        \\<style>body { margin: 0 }</style>
+        \\<textarea id="src" data-code-editor style="width:80px;height:45px;display:block;font-size:12px;line-height:16px;padding:0;border:0">one
+        \\two
+        \\three
+        \\four
+        \\five
+        \\six</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.resetEditor(id);
+    try std.testing.expect(ui.ix.scrollBy(id, 0, 32));
+    _ = try ui.update();
+    ui.ix.pointerDown(1, 4, 0, .{});
+    try std.testing.expectEqual(id, ui.doc.focused);
+    try std.testing.expectEqual(@as(u32, 8), (try ui.ix.editState(id)).caret);
+}
