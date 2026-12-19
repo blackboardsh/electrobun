@@ -40,7 +40,7 @@ Desktop platforms are `macos`, `windows` and `linux`. Architectures are `arm64` 
 
 Spark OS reports `browser`, `wasm32` and `dev`. Its bundle identity fields are empty. It runs the app inside a virtual desktop in Dash. Window movement, tray menus and shortcuts stay in that desktop. The clipboard and app storage are virtual. HTTPS requests follow browser network policies.
 
-Use a native build to check page JavaScript, webview profiles, WebSockets, notification delivery, global shortcuts, screen capture, file associations and OS permissions. Spark OS doesn't send Insights or install updates. Remix OS has a narrower, single-window API and rejects desktop-only imports.
+Bundled webviews in Spark OS run local HTML, CSS and JavaScript in an isolated browser frame. They cannot use network requests, cookies or persistent browser storage. External sites use a limited reader. Use a native build to check external page scripts, webview profiles, WebSockets, notification delivery, global shortcuts, screen capture, file associations and OS permissions. Spark OS doesn't send Insights or install updates. Spark Playground has a narrower, single-window API and rejects desktop-only imports.
 
 Browser rendering and native rendering can use different GPU backends or CPU fallback. A working preview establishes app behavior in that environment. Check performance on the hardware you plan to support.
 
