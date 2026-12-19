@@ -192,7 +192,9 @@ export function prepare(runtime, compiled, files, onFault) {
     ui = view.ui
     copy = view.copy
     bindHandlers(compiled, files['view.html'], ui, copy, handlers)
-    update(commands)
+    // Signal bindings must exist before mount, but editable fields don't
+    // exist until the document is mounted. Apply initial values afterwards.
+    update(commands.filter(command => command.kind !== 'setValue'))
     const firstChild = commands.find(c => c.kind === 'windowCommand' && c.value.op === 0)
     const firstTray = commands.find(c => c.kind === 'sparkTray' && c.value.op === 0)
     run.trayOnly = !!(run.tray || firstTray || firstChild) && !commands.some(c => c.kind === 'window')
@@ -200,6 +202,7 @@ export function prepare(runtime, compiled, files, onFault) {
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
+    update(commands.filter(command => command.kind === 'setValue'))
     layers = mountViews(root, view, runtime, ticker(0), passes)
     paint(400, 270, 1)
   }
@@ -256,7 +259,7 @@ export function prepare(runtime, compiled, files, onFault) {
     layers.attach()
     observer = new ResizeObserver(repaint)
     observer.observe(root)
-    attachInput(root, ui, copy, passes, repaint, fail)
+    attachInput(root, ui, copy, passes, repaint, fail, runtime.mobileInput)
     repaint()
   }
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
@@ -383,7 +386,8 @@ function applySignal(ui, copy, signals, name, value) {
   } else ui.set(signals.get(name), value)
 }
 
-function attachInput(root, ui, copy, passes, repaint, fail) {
+function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
+  const keyboard = mobileInput?.(root, ui, copy, repaint, fail)
   const input = (kind, x = 0, y = 0) => {
     try {
       ui.input(kind, x, y)
@@ -400,15 +404,17 @@ function attachInput(root, ui, copy, passes, repaint, fail) {
   ].entries()) {
     root.addEventListener(type, (e) => {
       if (e.target.closest(passes ? '.webview' : '.webview,.gpuview')) return
+      if (keyboard && !e.isPrimary) return
       if (i === 1 && !passes) {
-        root.focus()
+        if (!keyboard?.active()) root.focus()
         root.setPointerCapture(e.pointerId)
       }
       const r = root.getBoundingClientRect()
       input(i, e.clientX - r.left, e.clientY - r.top)
+      if (keyboard && i === 2) keyboard.sync()
     })
   }
-  root.onblur = () => input(7)
+  root.onblur = () => { if (!keyboard) input(7) }
   root.onkeydown = (e) => {
     const overlay = passes && e.target.closest('.gpuview')
     if (e.target !== root && !overlay) return
