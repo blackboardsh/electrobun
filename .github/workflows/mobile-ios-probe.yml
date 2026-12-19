@@ -23,25 +23,7 @@ jobs:
       - name: Build native iOS simulator app
         run: |
           xcodebuild -version
-          node --input-type=module <<'JS'
-          import { compile } from './package/src/browser/hop/compiler.js'
-          import { build as bundle } from './package/src/browser/hop/node_modules/esbuild/lib/main.js'
-          import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
-          import { build } from './package/src/mobile/ios.mjs'
-          const wasm = await compile(readFileSync('templates/spark-vanilla-vite/main.ts','utf8'),readFileSync('package/dist/api/hop/index.ts','utf8'))
-          const script = await bundle({stdin:{resolveDir:process.cwd(), contents:`
-            import { launch } from './package/src/browser/hop/guest.js'
-            const bytes = Uint8Array.from(atob('${Buffer.from(wasm).toString('base64')}'), c=>c.charCodeAt(0))
-            WebAssembly.compile(bytes).then(module=>{
-              const commands = launch(module)('start')
-              const title = commands.find(c=>c.kind==='window').name
-              document.body.textContent = title
-              window.__electrobunMobileReady = title === 'Vanilla Vite'
-            })`},bundle:true,write:false})
-          mkdirSync('assets')
-          writeFileSync('assets/index.html','<!doctype html><body><script>'+script.outputFiles[0].text+'</script>')
-          await build({name:'Spark Mobile',identifier:'dev.electrobun.spark.mobile',version:'0.0.1',out:'out',assets:'assets'})
-          JS
+          node package/src/mobile/build.mjs ios templates/spark-mobile/main.ts templates/spark-mobile/view.html out "Spark Mobile" dev.electrobun.spark.mobile 0.0.1
       - name: Launch and check Spark readiness
         run: node package/src/mobile/ios/smoke.mjs out/dev.electrobun.spark.mobile.app
       - uses: actions/upload-artifact@v4
