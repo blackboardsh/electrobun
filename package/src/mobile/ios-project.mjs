@@ -40,7 +40,7 @@ function project({ identifier, icon, native, privacy, entitlements }) {
       SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 15.0; CLANG_ENABLE_OBJC_ARC = YES; CLANG_ENABLE_MODULES = YES; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
     };};
     ${id('acRelease')} = {isa = XCBuildConfiguration; name = Release; buildSettings = {
-      PRODUCT_NAME = Spark; PRODUCT_BUNDLE_IDENTIFIER = "${identifier}"; INFOPLIST_FILE = Info.plist; INFOPLIST_EXPAND_BUILD_SETTINGS = NO;
+      PRODUCT_NAME = Spark; PRODUCT_BUNDLE_IDENTIFIER = "${identifier}"; INFOPLIST_FILE = Info.plist; INFOPLIST_EXPAND_BUILD_SETTINGS = YES;
       TARGETED_DEVICE_FAMILY = 1; CODE_SIGN_STYLE = Automatic; SKIP_INSTALL = NO;
       OTHER_LDFLAGS = ("-framework", UIKit, "-framework", WebKit, "-framework", Foundation, "-framework", CoreGraphics,);
       ${icon ? 'ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;' : ''}
