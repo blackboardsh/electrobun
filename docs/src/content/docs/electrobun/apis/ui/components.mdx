@@ -346,3 +346,20 @@ The JavaScript adapters run in the host. Spark AssemblyScript code can use the
 markup editor, file tree and virtual list directly with GPU UI. The JavaScript
 terminal adapter requires host code.
 Ship the font license alongside the font if you redistribute it.
+
+## Virtual lists and file trees
+
+The GPU UI template engine provides fixed-height lists for large collections.
+Give the element a bounded viewport. The engine reuses visible rows as the
+viewport scrolls. The backing data still occupies memory.
+
+```html
+<file-tree id="files" rows={items} bind:value={picked}
+  row-height="24" style="height:240px"></file-tree>
+```
+
+Set the text signal `items` to `"src\tsrc\n\tmain\tmain.ts\nreadme\tREADME.md"`
+using tab and newline escapes. Each line contains a stable key, a tab and a
+plain text label. Leading tabs give the depth in the tree. Selecting
+`main.ts` sets `picked` to `main`. Use `virtual-list` for flat rows.
+The app supplies the data and handles file operations.

@@ -160,7 +160,7 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   // Snapshot editable fields only on actions. The guest runs in a worker
   // and cannot synchronously query the UI document.
-  const fieldIds = Array.from(files['view.html'].matchAll(/<(?:input|textarea|select)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
+  const fieldIds = Array.from(files['view.html'].matchAll(/<(?:input|textarea|select|file-tree|virtual-list)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   let buffer
   function snapshot() {
     if (!ui || !fieldIds.length) return
@@ -466,7 +466,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, pa
   const signals = new Map()
   const view = createSurface(runtime, root, id => invoke(handlers.get(id)))
   const { ui, copy } = view
-  const fields = Array.from(html.matchAll(/<(?:input|textarea|select)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
+  const fields = Array.from(html.matchAll(/<(?:input|textarea|select|file-tree|virtual-list)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   const decoder = new TextDecoder()
   let layers
   let mounted = false, dead = false, raf = 0, buffer
