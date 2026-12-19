@@ -1,0 +1,6 @@
+body { background: #fffaf1; color: #251e45; margin: 0; font-family: Roboto, sans-serif; }
+main { min-height: 100vh; padding: 36px 24px; }
+.badge { color: #663acf; font-size: 13px; font-weight: bold; }
+h1 { font-size: 34px; margin: 14px 0 24px; }
+button { display: block; width: 100%; height: 64px; margin-bottom: 12px; background: #663acf; color: white; font-size: 22px; border-radius: 16px; border: 0; }
+.reset { background: #e8e1ff; color: #402378; }
