@@ -16,8 +16,12 @@ for i in {1..6}; do
   focused=$(adb shell dumpsys window | grep mCurrentFocus || true)
   echo "$focused"
   if [[ "$focused" == *"Not Responding"* && "$focused" == *launcher* ]]; then
-    adb shell input keyevent BACK
-  elif [[ "$focused" == *dev.electrobun.spark.mobile* ]]; then
+    # BACK does not dismiss this system dialog on API 35. Close the
+    # unresponsive Pixel Launcher only on the disposable CI emulator.
+    if [[ "${GITHUB_ACTIONS:-}" == true && "$focused" == *"Application Not Responding: com.google.android.apps.nexuslauncher}"* ]]; then
+      adb -e shell am force-stop com.google.android.apps.nexuslauncher
+    fi
+  elif [[ "$focused" == *dev.electrobun.spark.mobile/dev.electrobun.mobile.MainActivity* ]]; then
     break
   fi
   sleep 2
