@@ -20,10 +20,18 @@ jobs:
           path: hutch
       - name: Install emulator image with existing runner licenses
         run: |
-          mkdir -p "$HOME/.android"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
           sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "emulator" "system-images;android-35;google_apis;x86_64" </dev/null
-          echo no | avdmanager create avd -n spark -k "system-images;android-35;google_apis;x86_64" -d pixel_6
+          echo no | avdmanager create avd -n spark -p "$ANDROID_AVD_HOME/spark.avd" -k "system-images;android-35;google_apis;x86_64" -d pixel_6
+          find "$HOME" "$RUNNER_TEMP" -name spark.ini -print
+          if [[ ! -f "$ANDROID_AVD_HOME/spark.ini" ]]; then
+            test -f "$ANDROID_AVD_HOME/spark.avd/config.ini"
+            printf 'avd.ini.encoding=UTF-8\npath=%s/spark.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/spark.ini"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -x spark
           sudo chmod a+rw /dev/kvm
       - name: Build Hutch
         working-directory: hutch
@@ -51,8 +59,11 @@ jobs:
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           "$ANDROID_HOME/emulator/emulator" -avd spark -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
-          trap 'tail -40 emulator.log; adb logcat -d -s AndroidRuntime ElectrobunSpark chromium | tail -40; adb emu kill || true' EXIT
-          timeout 180 adb wait-for-device
+          trap 'tail -40 emulator.log; timeout 5 adb logcat -d -s AndroidRuntime ElectrobunSpark chromium | tail -40; timeout 5 adb emu kill || true' EXIT
+          pid=$!
+          sleep 6
+          kill -0 "$pid"
+          timeout 120 adb wait-for-device
           until [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]]; do sleep 2; done
           adb shell input keyevent 82
           bash package/src/mobile/android/smoke.sh templates/spark-mobile/build/dev-android/*.apk
