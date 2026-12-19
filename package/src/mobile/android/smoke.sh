@@ -23,15 +23,29 @@ for i in {1..6}; do
   sleep 2
 done
 adb exec-out screencap -p > spark-initial.png
-width=$(adb shell wm size | tail -1 | awk '{print $NF}' | cut -dx -f1)
-density=$(adb shell wm density | tail -1 | awk '{print $NF}' | tr -d '\r')
-adb shell input tap "$((width/2))" "$((density*182/160))"
+# Locate the actual button centers across densities and system inset sizes.
+read -r x y reset < <(python3 - <<'PY'
+from PIL import Image
+a = Image.open('spark-initial.png').convert('RGB')
+def center(rgb):
+    rows = [y for y in range(a.height//2) if max(abs(u-v) for u,v in zip(a.getpixel((a.width//4,y)),rgb)) < 12]
+    assert rows, 'Missing Spark button or a dialog is covering the app'
+    return (rows[0]+rows[-1])//2
+print(a.width//2, center((102,58,207)), center((232,225,255)))
+PY
+)
+adb shell input tap "$x" "$y"
 sleep 3
 adb exec-out screencap -p > spark-tapped.png
-# Ignore the system status bar and the lower half of the phone.
-python3 - <<'PY'
+adb shell input tap "$x" "$reset"
+sleep 3
+adb exec-out screencap -p > spark-reset.png
+python3 - "$y" <<'PY'
+import sys
 from PIL import Image, ImageChops
-a,b = [Image.open('spark-' + name + '.png').convert('RGB') for name in ('initial','tapped')]
-region = (0, a.height//9, a.width, a.height//2)
+y = int(sys.argv[1])
+a,b,c = [Image.open('spark-' + name + '.png').convert('RGB') for name in ('initial','tapped','reset')]
+region = (a.width//3, y-a.width//20, a.width*2//3, y+a.width//20)
 assert ImageChops.difference(a.crop(region), b.crop(region)).getbbox(), 'Tap did not change the counter'
+assert not ImageChops.difference(a.crop(region), c.crop(region)).getbbox(), 'Reset did not restore the counter'
 PY

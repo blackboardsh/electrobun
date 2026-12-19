@@ -1,11 +1,12 @@
 name: Android Spark probe
 on:
   push:
-    branches: [prototype/mobile-android]
+    branches: [prototype/mobile-combined]
+    paths: ['package/src/mobile/android/**', 'package/src/mobile/android.mjs', 'package/src/mobile/*.js', 'package/src/mobile/build.mjs', 'package/src/mobile/stage*.mjs', 'templates/spark-mobile/**', '.github/workflows/mobile-android-probe.yml']
 permissions:
   contents: read
 concurrency:
-  group: mobile-android-probe
+  group: mobile-combined-android
   cancel-in-progress: true
 jobs:
   android:
@@ -16,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: blackboardsh/hutch
-          ref: prototype/mobile-android
+          ref: c1fffdff65c7d5a65c68260ace62fcf10b6d58b0
           path: hutch
       - name: Install emulator image with existing runner licenses
         run: |
@@ -47,10 +48,12 @@ jobs:
           echo 'fc0f0c4882a40cfbb1d3a7291ef19c8081f86781175805c8b878c27dffffec54  electrobun-spark-browser.tar.gz' | sha256sum -c -
           mkdir -p package/dist
           tar xzf electrobun-spark-browser.tar.gz -C package/dist
+          node --test package/src/mobile/stage.test.mjs
+          node package/src/mobile/stage.mjs
       - name: Build and verify APK
         working-directory: templates/spark-mobile
         run: |
-          export ELECTROBUN_MOBILE_SDK="$GITHUB_WORKSPACE/package/src/mobile"
+          export ELECTROBUN_MOBILE_SDK="$GITHUB_WORKSPACE/package/dist/mobile"
           "$GITHUB_WORKSPACE/hutch/zig-out/bin/hutch-engine" electrobun build --target=android
           ls -lh build/dev-android/*.apk
       - run: python3 -m pip install --user --break-system-packages pillow
@@ -72,5 +75,7 @@ jobs:
         if: always()
         with:
           name: android-probe
-          path: spark*.png
-          retention-days: 3
+          path: |
+            spark*.png
+            templates/spark-mobile/build/dev-android/*.apk
+          retention-days: 5
