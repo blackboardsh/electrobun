@@ -22,7 +22,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.android"
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "emulator" "system-images;android-35;google_apis;x86_64" </dev/null
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "emulator" "system-images;android-35;google_apis;x86_64" </dev/null
           echo no | avdmanager create avd -n spark -k "system-images;android-35;google_apis;x86_64" -d pixel_6
           sudo chmod a+rw /dev/kvm
       - name: Build Hutch
@@ -49,6 +49,7 @@ jobs:
       - name: Launch and interact on Android
         timeout-minutes: 8
         run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           "$ANDROID_HOME/emulator/emulator" -avd spark -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
           trap 'tail -40 emulator.log; adb logcat -d -s AndroidRuntime ElectrobunSpark chromium | tail -40; adb emu kill || true' EXIT
           timeout 180 adb wait-for-device
