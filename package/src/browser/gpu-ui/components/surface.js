@@ -89,7 +89,7 @@ export function mountUI(host, runtime, options) {
     e.preventDefault()
     const r = root.getBoundingClientRect(), x = e.clientX-r.left, y = e.clientY-r.top
     const unit = e.deltaMode===1 ? 20 : e.deltaMode===2 ? root.clientHeight : 1
-    if (!options.wheel?.(x,y,e.deltaY*unit)) ui.wheelAt(x,y,e.deltaX*unit,e.deltaY*unit,e.shiftKey)
+    if (!options.wheel?.(x,y,e.deltaY*unit,e.deltaX*unit)) ui.wheelAt(x,y,e.deltaX*unit,e.deltaY*unit,e.shiftKey)
     invalidate()
   })
   listen('keydown',e=>{
