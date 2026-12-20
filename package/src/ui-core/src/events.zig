@@ -2074,6 +2074,39 @@ pub const Interaction = struct {
         return ix.valueOffset(id, e, at);
     }
 
+    /// Returns a URL borrowed until the next layout. Unlike offsetAtPoint,
+    /// this only accepts a glyph inside a visible link label.
+    pub fn markdownLinkAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?[]const u8 {
+        const n = ix.doc.get(id) orelse return null;
+        if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.disabled) or n.flags.layout_dirty or !@import("markdown.zig").enabled(ix.doc.getAttribute(id, "markdown"))) return null;
+        const b = layout.boxOfNode(n) orelse return null;
+        const il = b.inline_layout orelse return null;
+        if (il.markdown_links.len == 0 or ix.hitTest(x, y) != id) return null;
+        const origin = ix.contentOrigin(id) orelse return null;
+        const box = b.contentBox();
+        if (x < origin[0] or y < origin[1] or x >= origin[0] + box.w or y >= origin[1] + box.h) return null;
+        const px = x - origin[0] + n.scroll_x;
+        const py = y - origin[1] + n.scroll_y;
+        for (il.lines) |line| {
+            if (py < line.y) break;
+            if (py >= line.y + line.h) continue;
+            for (il.frags[line.frag_start..line.frag_end]) |f| {
+                if (f.kind != .text or f.item.node != id or f.ellipsis) continue;
+                for (il.glyphs[f.glyph_start..f.glyph_end]) |g| {
+                    const left = f.x + g.x;
+                    if (px < left or px >= left + g.advance) continue;
+                    for (il.markdown_links) |link| {
+                        if (g.src < link.start) break;
+                        if (g.src < link.end) return link.url;
+                    }
+                    return null;
+                }
+            }
+            break;
+        }
+        return null;
+    }
+
     /// Absolute content-box origin of a laid-out element (ignores transforms).
     pub fn contentOrigin(ix: *Interaction, id: NodeId) ?[2]f32 {
         const doc = ix.doc;
@@ -2267,4 +2300,33 @@ test "markdown commands preserve edit history, focus, selection and opt-in" {
     try t.expect(!ix.markdownCommand(id, "undo"));
     ix.keyDown("z", .{ .meta = true, .ctrl = true });
     try t.expectEqualStrings("*éclair*", e.text.items);
+}
+
+test "markdown link hit testing uses laid out glyphs and scroll position" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml(
+        \\<textarea style="width:98px;height:44px;white-space:pre-wrap;font-size:14px;line-height:18px" id="a" markdown>[hello long wrapped label](https://a.test/a_(b) "title")</textarea>
+    );
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("a");
+    const origin = ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const start = il.caretAt(id, TextOffset.of(1)).?;
+    const last = il.caretAt(id, TextOffset.of(23)).?;
+    try t.expect(last.y > start.y);
+    const x = origin[0] + start.x + 1;
+    const y = origin[1] + start.y + start.h / 2;
+    const url = "https://a.test/a_(b)";
+    try t.expectEqualStrings(url, ix.markdownLinkAt(id, x, y) orelse return error.MissingLabel);
+    try t.expect(ix.markdownLinkAt(id, origin[0] + 1, y) == null);
+    try t.expect(ix.markdownLinkAt(id, x, y + last.y + 100) == null);
+    try t.expect(ix.scrollTo(id, 0, last.y));
+    try t.expectEqualStrings(url, ix.markdownLinkAt(id, origin[0] + last.x + 1, y) orelse return error.MissingWrappedLabel);
+    try ui.doc.setAttribute(id, "markdown", "false");
+    try t.expect(ix.markdownLinkAt(id, origin[0] + last.x + 1, y) == null);
 }

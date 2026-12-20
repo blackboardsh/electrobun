@@ -48,7 +48,76 @@ fn repeat(line: S, ch: u8) usize {
     return line.len;
 }
 
-fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8) void {
+pub const Link = struct {
+    start: u32,
+    end: u32,
+    url: S,
+};
+
+const Target = struct {
+    close: usize,
+    url: S,
+    end: usize,
+};
+
+fn skipSpace(s: S, p: *usize) void {
+    while (p.* < s.len and std.ascii.isWhitespace(s[p.*])) p.* += 1;
+}
+
+// Parse one single-line inline link. Keep the URL in source form: host
+// adapters decide whether it is an allowed destination.
+fn target(s: S) ?Target {
+    var i: usize = 1;
+    while (i < s.len and s[i] != ']') : (i += 1) {
+        if (s[i] == '[') return null;
+        if (s[i] == '\\') i += 1;
+    }
+    const close = i;
+    if (i + 1 >= s.len or s[i + 1] != '(') return null;
+    i += 2;
+    skipSpace(s, &i);
+    const angle = i < s.len and s[i] == '<';
+    if (angle) i += 1;
+    const start = i;
+    var nesting: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (angle) {
+            if (c == '>') break;
+            if (c == '<') return null;
+        } else {
+            if (std.ascii.isWhitespace(c)) break;
+            if (c == '(') nesting += 1;
+            if (c == ')') {
+                if (nesting == 0) break;
+                nesting -= 1;
+            }
+        }
+    }
+    if (i >= s.len or nesting != 0 or i == start) return null;
+    const url = s[start..i];
+    if (angle) i += 1;
+    const title = i;
+    skipSpace(s, &i);
+    if (i > title and i < s.len and (s[i] == '"' or s[i] == '\'' or s[i] == '(')) {
+        const delimiter = if (s[i] == '(') @as(u8, ')') else s[i];
+        i += 1;
+        while (i < s.len and s[i] != delimiter) : (i += 1) {
+            if (s[i] == '\\') i += 1;
+        }
+        i += 1;
+        skipSpace(s, &i);
+    }
+    if (i >= s.len or s[i] != ')') return null;
+    return .{ .close = close, .url = url, .end = i };
+}
+
+const Links = struct {
+    a: std.mem.Allocator,
+    list: std.ArrayList(Link) = .empty,
+};
+
+fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, links: *Links, offset: usize) std.mem.Allocator.Error!void {
     @memset(kinds, base);
     if (depth >= 6) return;
     var i: usize = 0;
@@ -61,12 +130,16 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8) void {
         if (c == '[') {
             // Bounded lookahead keeps malformed input cheap on every edit.
             const window = line[i..@min(line.len, i + 1024)];
-            const mid = std.mem.find(u8, window, "](") orelse continue;
-            const end = std.mem.findScalarPos(u8, window, mid + 2, ')') orelse continue;
+            const t = target(window) orelse continue;
+            if (i > 0 and line[i - 1] == '!') {
+                i += t.end;
+                continue;
+            }
+            try links.list.append(links.a, .{ .start = @intCast(offset + i + 1), .end = @intCast(offset + i + t.close), .url = try links.a.dupe(u8, t.url) });
             kinds[i] = base | marker;
-            inlineStyles(window[1..mid], kinds[i + 1 .. i + mid], base | link, depth + 1);
-            @memset(kinds[i + mid .. i + end + 1], base | marker);
-            i += end;
+            try inlineStyles(window[1..t.close], kinds[i + 1 .. i + t.close], base | link, depth + 1, links, offset + i + 1);
+            @memset(kinds[i + t.close .. i + t.end + 1], base | marker);
+            i += t.end;
             continue;
         }
         if (c != '*' and c != '_' and c != '~' and c != '`') continue;
@@ -84,13 +157,14 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8) void {
             else => strong | italic,
         };
         @memset(kinds[start .. i + 1], base | marker);
-        if (c == '`') @memset(kinds[i + 1 .. end], base | code) else inlineStyles(line[i + 1 .. end], kinds[i + 1 .. end], base | flag, depth + 1);
+        if (c == '`') @memset(kinds[i + 1 .. end], base | code) else try inlineStyles(line[i + 1 .. end], kinds[i + 1 .. end], base | flag, depth + 1, links, offset + i + 1);
         @memset(kinds[end .. end + count], base | marker);
         i = end + count - 1;
     }
 }
 
-pub fn classify(src: S, kinds: []u16) void {
+pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Link {
+    var links = Links{ .a = a };
     @memset(kinds, 0);
     var lines = std.mem.splitScalar(u8, src, '\n');
     var fence: S = "";
@@ -138,6 +212,27 @@ pub fn classify(src: S, kinds: []u16) void {
                 @memset(out[0..skip], bullet);
             }
         }
-        inlineStyles(line[skip..], out[skip..], base, 0);
+        try inlineStyles(line[skip..], out[skip..], base, 0, &links, offset - 1 - line.len + skip);
     }
+    return links.list.items;
+}
+
+test "markdown labels skip code, image, escaped links and accept titles" {
+    const t = std.testing;
+    const src =
+        \\![image](img) [visible](https://a.test/(path) 'title') `[code](bad)` \[escaped](bad)
+        \\~~~
+        \\[fence](bad)
+        \\~~~
+        \\**[東京](<https://b.test> "hello")**
+    ;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var kinds: [src.len]u16 = undefined;
+    const links = try classify(src, &kinds, storage.allocator());
+    try t.expectEqual(2, links.len);
+    try t.expectEqualStrings("visible", src[links[0].start..links[0].end]);
+    try t.expectEqualStrings("https://a.test/(path)", links[0].url);
+    try t.expectEqualStrings("東京", src[links[1].start..links[1].end]);
+    try t.expectEqualStrings("https://b.test", links[1].url);
 }

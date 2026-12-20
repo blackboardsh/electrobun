@@ -88,6 +88,7 @@ pub const InlineLayout = struct {
     frags: []Frag = &.{},
     glyphs: []PGlyph = &.{},
     markdown: ?*const MarkdownStyles = null,
+    markdown_links: []const @import("markdown.zig").Link = &.{},
     syntax: []const @import("code_syntax.zig").Kind = &.{},
     width: f32 = 0,
     height: f32 = 0,
@@ -277,10 +278,10 @@ pub const Builder = struct {
 
     // The style cache belongs to this layout, so fragment styles stay
     // valid for paint after the builder's scratch arena is released.
-    fn addMarkdown(b: *Builder, in: Input, src: []const u8, output: Allocator) !*const InlineLayout.MarkdownStyles {
+    fn addMarkdown(b: *Builder, in: Input, src: []const u8, output: Allocator, il: *InlineLayout) !*const InlineLayout.MarkdownStyles {
         const md = @import("markdown.zig");
         const kinds = try b.arena.alloc(u16, src.len);
-        md.classify(src, kinds);
+        il.markdown_links = try md.classify(src, kinds, output);
         const styles = try output.create(InlineLayout.MarkdownStyles);
         styles.* = .empty;
         var start: usize = 0;
@@ -538,7 +539,7 @@ pub const Builder = struct {
         const out_a = il.arena.allocator();
         b.owner_wraps = in.owner_style.white_space != .nowrap and in.owner_style.white_space != .pre;
         if (b.markdown_source) |src| {
-            il.markdown = try b.addMarkdown(in, src, out_a);
+            il.markdown = try b.addMarkdown(in, src, out_a, il);
         }
         try b.buildUnits();
         const units = b.units.items;
