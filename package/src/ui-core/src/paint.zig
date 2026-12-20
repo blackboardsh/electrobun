@@ -266,7 +266,7 @@ pub const Painter = struct {
     }
 
     fn isDeferred(st: *const Style) bool {
-        return st.position != .static or st.z_index != null or st.opacity < 1 or st.hasTransform() or st.filter.len > 0;
+        return st.z_index != null or st.position != .static or createsStackingContext(st, false);
     }
 
     /// Paint an element that forms a stacking context (or positioned element)

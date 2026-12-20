@@ -225,7 +225,7 @@ ui.dropDocument(handle)
 for (const effect of ['filter','backdrop-filter']) {
   const doc = ui.newDocument()
   assert.ok(ui.mount(...copy('<div></div>'),
-    ...copy(`div{position:absolute;width:40px;height:40px;background:red;${effect}:blur(3px)}`)))
+    ...copy(`div{width:40px;height:40px;background:red;${effect}:blur(3px)}`)))
   assert.equal(c.paint(ui,100,100,1),false)
   ui.dropDocument(doc)
 }
