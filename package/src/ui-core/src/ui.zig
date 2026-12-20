@@ -642,6 +642,19 @@ test "range removal during input releases its captured drag" {
     try std.testing.expect(ui.doc.get(r) == null);
 }
 
+test "image invalidation follows reused DOM slots" {
+    const ui = try testUi("<div></div>");
+    defer ui.destroy();
+    const old = try ui.doc.createElement("div");
+    ui.doc.destroy(old);
+    const id = try ui.doc.createElement("img");
+    try std.testing.expect(id != old);
+    try ui.doc.setAttribute(id, "src", "slot:test");
+    ui.doc.appendChild(ui.doc.documentElement(), id);
+    try ui.images.setPixels("slot:test", 1, 1, &.{ 255, 255, 255, 255 });
+    ui.images.removePixels("slot:test");
+}
+
 test "wheel scrolls overflow containers" {
     const ui = try testUi(
         \\<style>body { margin: 0 } .s { height: 100px; overflow: auto } .c { height: 500px }</style>
@@ -653,6 +666,10 @@ test "wheel scrolls overflow containers" {
     try std.testing.expectEqual(@as(f32, 50), ui.doc.node(s).scroll_y);
     ui.ix.wheel(10, 10, 0, 1000, .{});
     try std.testing.expectEqual(@as(f32, 400), ui.doc.node(s).scroll_y);
+    try std.testing.expect(!ui.ix.scrollTo(s, 10, 999));
+    try std.testing.expect(ui.ix.scrollTo(s, 0, -1));
+    try std.testing.expectEqual(@as(f32, 0), ui.doc.node(s).scroll_y);
+    try std.testing.expect(!ui.ix.scrollTo(s, 0, std.math.nan(f32)));
 }
 
 test "css transitions and keyframes" {

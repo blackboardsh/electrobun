@@ -57,6 +57,17 @@ in the panel's `mountUI` options. Include outer clipping ancestors as needed.
 The renderer tracks scroll and resize events for those elements, preserving
 the panel's layout and limiting painting to their shared visible area.
 
+To display decoded pixels, use an element such as `<img src="slot:preview">`
+and call `panel.setImage("slot:preview", width, height, rgba)` with packed,
+straight-alpha RGBA8 bytes. The panel copies them. Reuse the same key to
+replace the image and call `panel.removeImage("slot:preview")` to release it.
+Keys are local to a document. Native Zig callers pass premultiplied RGBA8
+to `ui.images.setPixels` and release the binding with `ui.images.removePixels`.
+
+Call `panel.scrollTo("#viewport", 0, 0)` to reset a scrollable region after
+resizing its content. Coordinates are in logical pixels and clamp to the
+current layout. The method returns true when the scroll position changes.
+
 To switch palettes without remounting an editor, define CSS rules such as
 `body.light { --paper: #fff }` and use `var(--paper)` in descendant styles.
 Call `panel.bodyClass("light")` on the object returned by `mountUI`. This

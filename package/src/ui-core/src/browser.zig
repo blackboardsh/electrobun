@@ -319,6 +319,11 @@ export fn addFont(p: [*]u8, len: usize, data_: [*]u8, n: usize) bool {
     defer a.free(data_[0..@max(1, n)]);
     return ui.fonts.registerFont(p[0..len], data_[0..n], 400, false);
 }
+export fn scrollTo(id: u32, x: f32, y: f32) bool {
+    const changed = ui.ix.scrollTo(id, x, y);
+    if (changed) active.rt.flush();
+    return changed;
+}
 export fn wheelAt(x: f32, y: f32, dx: f32, dy: f32, shift: bool) void {
     ui.ix.wheel(x, y, dx, dy, .{ .shift = shift });
     active.rt.flush();

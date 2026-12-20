@@ -122,9 +122,10 @@ pub const Store = struct {
     fn changed(s: *Store, url: []const u8) void {
         const doc = s.owner orelse return;
         doc.needs_paint = true;
-        for (doc.nodes.items, 0..) |maybe, i| {
-            const id: dom.NodeId = @intCast(i);
-            if (maybe == null or !std.mem.eql(u8, doc.tagName(id), "img")) continue;
+        for (doc.nodes.items) |maybe| {
+            const node = maybe orelse continue;
+            const id = node.id;
+            if (node.kind != .element or !std.mem.eql(u8, doc.tagName(id), "img")) continue;
             const src = doc.getAttribute(id, "src") orelse continue;
             if (std.mem.eql(u8, src, url)) doc.markLayoutDirty(id);
         }

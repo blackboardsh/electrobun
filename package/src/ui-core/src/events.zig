@@ -851,6 +851,29 @@ pub const Interaction = struct {
         _ = ix.scrollBy(target, sx, sy);
     }
 
+    /// Scroll only this container. Also clears offsets left behind when
+    /// resized content no longer overflows the viewport.
+    pub fn scrollTo(ix: *Interaction, id: NodeId, x: f32, y: f32) bool {
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+        const n = ix.doc.get(id) orelse return false;
+        if (n.kind != .element) return false;
+        const box = layout.boxOfNode(n) orelse return false;
+        const root = id == ix.doc.documentElement();
+        const vw = if (root) ix.L.viewport_w else box.w - box.border.horizontal();
+        const vh = if (root) ix.L.viewport_h else box.h - box.border.vertical();
+        const cw = if (root) @max(box.w + box.margin.horizontal(), box.scroll_w) else box.scroll_w;
+        const ch = if (root) @max(box.h + box.margin.vertical(), box.scroll_h) else box.scroll_h;
+        const nx = std.math.clamp(x, 0, @max(0, cw - vw));
+        const ny = std.math.clamp(y, 0, @max(0, ch - vh));
+        if (nx == n.scroll_x and ny == n.scroll_y) return false;
+        n.scroll_x = nx;
+        n.scroll_y = ny;
+        ix.doc.needs_paint = true;
+        _ = ix.fire(.scroll, id);
+        ix.requestFrame();
+        return true;
+    }
+
     /// Scroll the nearest scrollable ancestor(s) of `from`. Returns true if anything moved.
     pub fn scrollBy(ix: *Interaction, from: NodeId, dx0: f32, dy0: f32) bool {
         var dx = dx0;

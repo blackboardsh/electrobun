@@ -238,6 +238,11 @@ export function mountUI(host, runtime, options) {
       ui.removeImage(...copy(url))
       invalidate()
     },
+    scrollTo(selector, x, y) {
+      const changed = !!ui.scrollTo(node(selector), x, y)
+      if (changed) invalidate()
+      return changed
+    },
     bodyClass(value) {
       if (dead || bodyClass === value) return
       ui.bodyClass(...copy(value))
