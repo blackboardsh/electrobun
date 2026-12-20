@@ -88,6 +88,7 @@ export class Terminal {
     this.revision = 0
     this.onChange = onChange
     this.decoder = new TextDecoder()
+    this.searchQuery = ''
     this.reset()
   }
 
@@ -103,6 +104,8 @@ export class Terminal {
 
   reset() {
     this.revision++
+    this.searchCount = this.searchIndex = 0
+    this.highlight = null
     this.pen=defaults
     this.page = this.screen()
     this.normal = null
@@ -125,6 +128,53 @@ export class Terminal {
     return visible
   }
 
+  // Index from the newest match. An explicit find recenters the viewport.
+  find(query, index = 0) {
+    this.searchQuery = query
+    this.searchIndex = Number.isFinite(index) ? Math.trunc(index) : 0
+    this.refreshSearch()
+    this.changed()
+    return this.searchCount
+  }
+
+  refreshSearch() {
+    const query = this.searchQuery
+    const index = this.searchIndex
+    this.highlight = null
+    this.searchCount = this.searchIndex = 0
+    if (!query || /[\0\r\n]/.test(query)) return
+
+    // Match UTF-16 offsets, retaining row boundaries so scrolling and UTF-8
+    // rendering need only inspect the selected range. NUL blocks concealed text.
+    const rows = this.normal ? this.page.lines : this.history.concat(this.page.lines)
+    const starts = []
+    let text = ''
+    for (let i=0; i<rows.length; i++) {
+      const row = rows[i]
+      if (i && (!row.wrapFrom || row.wrapFrom !== rows[i-1].wrapTo)) text += '\n'
+      starts.push(text.length)
+      for (let x=0; x<row.length; x++) {
+        if (row[x] === '') continue
+        text += row.pens?.[x]?.hidden ? '\0' : row[x] ?? ' '
+      }
+    }
+    const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'), 'giu')
+    const hits = []
+    let match
+    while ((match = pattern.exec(text))) hits.push(match.index)
+    const count = this.searchCount = hits.length
+    if (!count) return
+    this.searchIndex = ((index % count) + count) % count
+    const start = hits[count-1-this.searchIndex], end = start + query.length
+    let first = rows.length-1
+    while (starts[first] > start) first--
+    this.highlight = new Map()
+    for (let i=first; i<rows.length && starts[i]<end; i++)
+      this.highlight.set(rows[i], [start-starts[i], end-starts[i]])
+    this.offset = clamp(rows.length-this.rows-first+Math.floor(this.rows/2), 0, rows.length-this.rows)
+    this.pixels = 0
+  }
+
   viewport(focused) {
     const rows=this.visibleRows(),cursor=this.cursor
     let text='',bytes=0
@@ -132,6 +182,8 @@ export class Terminal {
     for(let y=0;y<rows.length;y++){
       if(y){text+='\n';bytes++}
       const row=rows[y]
+      const hit = this.highlight?.get(row)
+      let position = 0
       const caret=focused&&cursor.visible&&cursor.y===y?cursor.x:-1
       for(let x=0;x<Math.max(row.length,caret+1);x++){
         if(row[x]==='')continue
@@ -140,6 +192,11 @@ export class Terminal {
         if(pen.inverse)[fg,bg]=[bg<0?0x101015:bg,fg<0?0xdbdbdf:fg]
         if(x===caret){fg=0x101015;bg=0xf0f0f4}
         const c=pen.hidden?' ':row[x]??' '
+        if (hit && x < row.length && position < hit[1] && position+c.length > hit[0]) {
+          fg=0x101015
+          bg=0xffad58
+        }
+        position+=c.length
         const start=bytes
         text+=c
         bytes+=c.length===1&&c.charCodeAt(0)<128?1:utf8Length(c)
@@ -219,6 +276,7 @@ export class Terminal {
       p.pending = false
     }
     this.offset = 0
+    if (this.searchQuery) this.refreshSearch()
     this.changed()
   }
 
@@ -259,6 +317,9 @@ export class Terminal {
     if (this.wrap && (p.pending || p.x+width > this.cols)) {
       p.x = 0
       this.index()
+      // A shared marker avoids retaining evicted rows or joining unrelated
+      // lines after screen edits insert or remove a row.
+      if (p.lines[p.y] !== row) row.wrapTo = p.lines[p.y].wrapFrom = Symbol()
     }
     if (p.x + width > this.cols) width = 1
     const line = p.lines[p.y]
@@ -425,7 +486,10 @@ export class Terminal {
   write(data) {
     const chunk = typeof data === 'string' ? this.decoder.decode() + data : this.decoder.decode(data,{stream:true})
     for (const c of chunk) this.consume(c)
-    if (chunk) this.changed()
+    if (chunk) {
+      if (this.searchQuery) this.refreshSearch()
+      this.changed()
+    }
   }
 
   send(data) {
