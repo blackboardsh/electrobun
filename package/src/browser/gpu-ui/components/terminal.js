@@ -33,8 +33,8 @@ function splitWide(line, x) {
 
 const palette=[0x25252d,0xe06c75,0x98c379,0xe5c07b,0x61afef,0xc678dd,0x56b6c2,0xabb2bf,
   0x707784,0xff858d,0xb5e890,0xffd98c,0x85caff,0xe294fb,0x78d5de,0xffffff]
-function indexed(n) {
-  if(n<16)return palette[n]
+function indexed(n,colors) {
+  if(n<16)return colors[n]
   if(n>=232)return (8+10*(n-232))*0x010101
   const v=[0,95,135,175,215,255]
   n-=16
@@ -65,8 +65,8 @@ function penAfter(old,args){
   }
   return p
 }
-function color(n,bold){
-  return n<0?-1:n>=0x1000000?n&0xffffff:indexed(bold&&n<8?n+8:n)
+function color(n,bold,colors){
+  return n<0?-1:n>=0x1000000?n&0xffffff:indexed(bold&&n<8?n+8:n,colors)
 }
 function utf8Length(s){
   let n=0
@@ -84,12 +84,24 @@ export class Terminal {
     this.rows = dimension(rows, 256)
     this.lineHeight = dimension(lineHeight, 512)
     this.scrollback = clamp(Math.floor(scrollback) || 0, 0, 10000)
+    this.palette = palette
     this.onData = onData
     this.revision = 0
     this.onChange = onChange
     this.decoder = new TextDecoder()
     this.searchQuery = ''
     this.reset()
+  }
+
+  // Pens keep ANSI indices. Theme changes also recolor retained scrollback.
+  setPalette(colors) {
+    if (!colors || colors.length !== 16) throw new TypeError('Expected 16 ANSI colors')
+    const next = Array.from(colors)
+    if (next.length !== 16 || next.some(n => !Number.isInteger(n) || n < 0 || n > 0xffffff))
+      throw new TypeError('Expected 16 RGB integers')
+    if (next.every((n,i) => n === this.palette[i])) return
+    this.palette = next
+    this.changed()
   }
 
   changed() {
@@ -188,7 +200,7 @@ export class Terminal {
       for(let x=0;x<Math.max(row.length,caret+1);x++){
         if(row[x]==='')continue
         const pen=row.pens?.[x]||defaults
-        let fg=color(pen.fg,pen.bold),bg=color(pen.bg,false)
+        let fg=color(pen.fg,pen.bold,this.palette),bg=color(pen.bg,false,this.palette)
         if(pen.inverse)[fg,bg]=[bg<0?0x101015:bg,fg<0?0xdbdbdf:fg]
         if(x===caret){fg=0x101015;bg=0xf0f0f4}
         const c=pen.hidden?' ':row[x]??' '

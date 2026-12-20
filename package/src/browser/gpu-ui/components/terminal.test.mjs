@@ -199,3 +199,23 @@ test('concealed wide cells do not shift the next visible hit', () => {
   t.find('b')
   assert.deepEqual(t.viewport(false),{text:' abc',runs:[2,3,...highlight]})
 })
+
+test('palette changes restyle existing ANSI cells without altering explicit RGB or another terminal', () => {
+  const first = new Terminal({cols:8, rows:1})
+  const other = new Terminal({cols:8, rows:1})
+  const log = '\x1b[31;44mA\x1b[1mB\x1b[0;38;2;3;4;5mC'
+  first.write(log+'\r\nnext')
+  other.write(log)
+  const original = other.viewport(false)
+  const colors = Array.from({length:16}, (_,i) => 0x101010+i)
+  first.setPalette(colors)
+  colors[1] = 0
+  first.scroll(-18)
+  assert.deepEqual(first.viewport(false), {text:'ABC',runs:[0,1,0x101011,0x101014,1,2,0x101019,0x101014,2,3,0x030405,-1]})
+  assert.deepEqual(other.viewport(false),original)
+  assert.throws(()=>first.setPalette([0]),TypeError)
+  assert.throws(()=>first.setPalette(Array(16).fill(-1)),TypeError)
+  first.reset()
+  first.write(log)
+  assert.equal(first.viewport(false).runs[2],0x101011)
+})
