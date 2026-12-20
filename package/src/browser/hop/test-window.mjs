@@ -29,6 +29,43 @@ for (const engine of ['chromium','webkit']) {
       })
       let left = open(0)
       const right = open(1)
+      window.suggestionTest = async () => {
+        const panel = document.createElement('div')
+        panel.style.cssText='position:absolute;inset:0;width:280px;height:110px'
+        host.append(panel)
+        let inputs=0, paints=0
+        const editor=UI.mountUI(panel,kit,{windowRenderer,layer:1,
+          html:'<textarea id="code" data-code-editor oninput={changed}></textarea>',
+          css:'textarea{width:270px;height:100px;color:white;background:#111}',
+          actions:{changed:()=>inputs++},afterPaint:()=>paints++})
+        const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+        const id=editor.node('#code'),ui=editor.ui,source='🐇.ho'
+        const caret=new TextEncoder().encode(source).length
+        editor.load('#code',source)
+        editor.focus('#code')
+        if(!editor.applyEditorCompletion('#code',source,source,caret))throw Error('Missing editor caret')
+        await frame()
+        const start=paints
+        if(ui.setEditorSuggestion(id,source,source.length,'bad'))throw Error('Accepted a UTF-16 cursor')
+        if(!ui.setEditorSuggestion(id,source,caret,'p()'))throw Error('Missing suggestion')
+        if(ui.setEditorSuggestion(id,'outdated',caret,'bad'))throw Error('Accepted a stale document')
+        await frame()
+        if(paints===start||inputs||editor.field('#code')!==source)throw Error('Preview must paint without editing')
+        if(right.ui.hasEditorSuggestion(right.node('#field'))||!ui.hasEditorSuggestion(id))throw Error('Wrong document')
+        ui.clearEditorSuggestion(id)
+        if(ui.acceptEditorSuggestion(id))throw Error('Accepted a cleared suggestion')
+        if(!ui.setEditorSuggestion(id,source,caret,'p()')||!ui.acceptEditorSuggestion(id))throw Error('Failed to accept')
+        await frame()
+        if(inputs!==1||ui.hasEditorSuggestion(id)||ui.acceptEditorSuggestion(id))throw Error('Duplicate input')
+        const after=editor.field('#code')
+        editor.root.dispatchEvent(new KeyboardEvent('keydown',{key:'z',ctrlKey:true}))
+        await frame()
+        const undone=editor.field('#code')
+        editor.dispose()
+        panel.remove()
+        if(ui.setEditorSuggestion(id,source,caret,'late'))throw Error('Updated a disposed view')
+        return [after,undone,right.field('#field')]
+      }
       window.openStrip = () => {
         left.dispose()
         right.dispose()
@@ -160,6 +197,7 @@ for (const engine of ['chromium','webkit']) {
     assert.notDeepEqual(removed,after)
     assert.deepEqual(await page.evaluate(()=>window.imageTest()),[
       [0,0,0,255],[128,0,0,255],[0,255,0,255],[0,0,0,255]])
+    assert.deepEqual(await page.evaluate(()=>window.suggestionTest()),['🐇.hop()','🐇.ho','right hand draft'])
     await page.evaluate(()=>window.openStrip())
     const list = page.getByRole('tablist',{name:'Sections'})
     await list.waitFor()

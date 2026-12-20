@@ -4,6 +4,47 @@ import { createSurface } from '../../hop/runtime.js'
 export { createWindowRenderer } from '../window.js'
 import { pipeline } from '../webgpu.js'
 
+// The raw Wasm exports are immutable, and a shared window's functions also
+// select the active document. Keep both behind this per-surface adapter.
+function editorAPI(ui, invalidate, disposed) {
+  if (!ui.setEditorSuggestion) return ui
+  const limit = 8 * 1024 * 1024
+  const valid = id => !disposed() && Number.isInteger(id) && id > 0 && id <= 0xffffffff
+  return {
+    ...ui,
+    setEditorSuggestion(id, expected, caret, insert) {
+      if (!valid(id) || typeof expected !== 'string' || typeof insert !== 'string' ||
+          !Number.isInteger(caret) || caret < 0 || expected.length + insert.length > limit) return false
+      const encoder = new TextEncoder()
+      const source = encoder.encode(expected), suffix = encoder.encode(insert)
+      const size = source.length + suffix.length
+      if (size > limit || caret > source.length) return false
+      const ptr = ui.alloc(Math.max(1, size))
+      if (!ptr) return false
+      const bytes = new Uint8Array(ui.memory.buffer, ptr, size)
+      bytes.set(source)
+      bytes.set(suffix,source.length)
+      if (!ui.setEditorSuggestion(id,ptr,size,source.length,caret)) return false
+      invalidate()
+      return true
+    },
+    clearEditorSuggestion(id) {
+      if (!valid(id)) return
+      ui.clearEditorSuggestion(id)
+      invalidate()
+    },
+    hasEditorSuggestion(id) {
+      return valid(id) && !!ui.hasEditorSuggestion(id)
+    },
+    acceptEditorSuggestion(id) {
+      // The engine dispatches one normal input event and records one undo.
+      if (!valid(id) || !ui.acceptEditorSuggestion(id,limit)) return false
+      invalidate()
+      return true
+    },
+  }
+}
+
 export async function loadUI(base, {cpu = false} = {}) {
   async function asset(path) {
     const response = await fetch(new URL(path,base))
@@ -196,7 +237,7 @@ export function mountUI(host, runtime, options) {
     invalidate()
   } catch (error) { dispose(); throw error }
   return {
-    root, ui, set, node, invalidate, dispose,
+    root, ui:editorAPI(ui,invalidate,()=>dead), set, node, invalidate, dispose,
     get renderer() { return view.renderer ?? renderer },
     get bytes() { return ui.memory.buffer.byteLength },
     field: selector=>field(node(selector)),

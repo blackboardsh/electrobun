@@ -183,6 +183,7 @@ pub const Selection = struct {
     goal_x: ?f32 = null,
 };
 pub const TextState = struct {
+    suggestion: []const u8 = "",
     extra_selections: []const Selection = &.{},
     diagnostics: []const Diagnostic = &.{},
     styled: bool = false,
@@ -684,12 +685,17 @@ pub const Painter = struct {
                 const hi = @max(s.caret.int(), s.anchor.int());
                 try p.paintSelection(il, it.node, lo, hi, ox, oy, Color.rgba(0, 117, 255, 70));
             };
-            var dummy: std.ArrayList(Deferred) = .empty;
+            const suggestion = if (ts) |s| s.suggestion else "";
+            var caret: ?inline_mod.InlineLayout.Caret = null;
+            if (ts) |s| {
+                if (!s.styled and s.extra_selections.len == 0 and s.caret == s.anchor and (p.hooks.caret_visible or suggestion.len != 0))
+                    caret = il.caretAt(it.node, s.caret);
+            }
             // Keep source layout and selection intact, but only batch colors
             // for visible lines. One font size of overscan covers ink overhang.
             il.refreshMarkdown(st);
             var visible = il.*;
-            if ((map != null or runs.len != 0 or il.markdown != null or il.syntax.len != 0 or diagnostics.len != 0) and st.text_shadow.len == 0) {
+            if (suggestion.len != 0 or ((map != null or runs.len != 0 or il.markdown != null or il.syntax.len != 0 or diagnostics.len != 0) and st.text_shadow.len == 0)) {
                 var lines = il.lines;
                 while (lines.len > 0 and oy + lines[0].y + lines[0].h < bb.y - st.font_size)
                     lines = lines[1..];
@@ -697,17 +703,18 @@ pub const Painter = struct {
                     lines = lines[0 .. lines.len - 1];
                 visible.frags = if (lines.len == 0) &.{} else il.frags[lines[0].frag_start..lines[lines.len - 1].frag_end];
             }
-            try p.paintInline(&visible, ox, oy, &dummy, ox, oy, runs, palette);
-            if (diagnostics.len > 0) try p.paintDiagnostics(&visible, diagnostics, ox, oy);
+            if (suggestion.len != 0 and caret != null and oy + caret.?.y < clip.rect.bottom() and oy + caret.?.y + caret.?.h > clip.rect.y) {
+                try p.paintSuggested(it, st, &visible, ts.?, caret.?, ox, oy, clip.rect, palette);
+            } else try p.paintControlText(&visible, ox, oy, runs, diagnostics, palette);
             if (ts) |s| if (runs.len != 0 and s.caret != s.anchor) {
                 try p.paintSelection(il, it.node, @min(s.caret.int(), s.anchor.int()), @max(s.caret.int(), s.anchor.int()), ox, oy, Color.rgba(0, 117, 255, 90));
             };
             if (ts) |s| if (!s.styled and p.hooks.caret_visible) {
                 const caret_color = st.caret_color orelse st.color;
                 for (carets.items) |r| try p.dl.push(.{ .rect = .{ .rect = r, .radii = .{}, .color = caret_color } });
-                if (s.extra_selections.len == 0 and s.caret == s.anchor) if (il.caretAt(it.node, s.caret)) |c| {
+                if (caret) |c| {
                     try p.dl.push(.{ .rect = .{ .rect = .{ .x = @round((ox + c.x) * p.scale) / p.scale, .y = oy + c.y, .w = 1.5, .h = c.h }, .radii = .{}, .color = caret_color } });
-                };
+                }
             };
             try p.dl.push(.pop_clip);
             if (map) |g| try minimap.draw(p.dl, g, il, p.L.controlText(it.node), st.color, palette.?);
@@ -717,6 +724,69 @@ pub const Painter = struct {
                 const cy = bb.y + bb.h / 2;
                 try p.chevron(cx, cy, st.color);
             }
+        }
+    }
+
+    fn paintControlText(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, runs: []const TextRun, diagnostics: []const Diagnostic, palette: ?Palette) !void {
+        var dummy: std.ArrayList(Deferred) = .empty;
+        try p.paintInline(il, ox, oy, &dummy, ox, oy, runs, palette);
+        if (diagnostics.len > 0) try p.paintDiagnostics(il, diagnostics, ox, oy);
+    }
+
+    // Shape just the insertion using the editor's font, line metrics and tabs.
+    // Paint the existing visible fragments on either side at translated
+    // origins. Document layout, syntax offsets and scroll extent stay intact.
+    fn paintSuggested(p: *Painter, it: Item, st: *const Style, visible: *const inline_mod.InlineLayout, state: TextState, caret: inline_mod.InlineLayout.Caret, ox: f32, oy: f32, clip: Rect, palette: ?Palette) !void {
+        var ghost = st.*;
+        ghost.white_space = .pre;
+        ghost.color = st.color.withAlpha(0.48);
+        ghost.text_shadow = &.{};
+        ghost.pointer_events = .none;
+        var scratch = std.heap.ArenaAllocator.init(p.L.gpa);
+        defer scratch.deinit();
+        var builder = inline_mod.Builder{ .L = p.L, .gpa = p.L.gpa, .arena = scratch.allocator() };
+        const y = oy + caret.y;
+        var insert = state.suggestion;
+        var bottom = y;
+        for (insert, 0..) |ch, i| if (ch == '\n') {
+            bottom += caret.h;
+            if (bottom >= clip.bottom()) {
+                insert = insert[0 .. i + 1];
+                break;
+            }
+        };
+        try builder.addText(it, &ghost, insert);
+        const preview = try builder.finish(.{ .owner = it, .owner_style = &ghost, .avail = null, .perform = true, .indent = caret.x });
+        defer preview.destroy(p.L.gpa);
+        try p.paintControlText(preview, ox, y, &.{}, &.{}, null);
+        if (p.L.controlText(it.node).len == 0) return; // suppress placeholder
+
+        const last = preview.lines[preview.lines.len - 1];
+        const dx = last.w - caret.x;
+        const dy = last.y;
+        const at = state.caret.int();
+        var part = visible.*;
+        for (visible.frags, 0..) |frag, i| {
+            const row = visible.lines[frag.line];
+            if (row.y < caret.y or (row.y == caret.y and frag.text_end <= at)) {
+                part.frags = visible.frags[i..][0..1];
+                try p.paintControlText(&part, ox, oy, state.runs, state.diagnostics, palette);
+                continue;
+            }
+            var suffix = frag;
+            if (row.y == caret.y and frag.text_start < at) {
+                while (suffix.glyph_start < frag.glyph_end and visible.glyphs[suffix.glyph_start].src < at) suffix.glyph_start += 1;
+                var prefix = frag;
+                prefix.text_end = at;
+                prefix.glyph_end = suffix.glyph_start;
+                prefix.w = caret.x - frag.x;
+                part.frags = (&prefix)[0..1];
+                try p.paintControlText(&part, ox, oy, state.runs, state.diagnostics, palette);
+                suffix.text_start = at;
+            }
+            if (oy + row.y + dy >= clip.bottom()) break;
+            part.frags = (&suffix)[0..1];
+            try p.paintControlText(&part, ox + (if (row.y == caret.y) dx else 0), oy + dy, state.runs, state.diagnostics, palette);
         }
     }
 

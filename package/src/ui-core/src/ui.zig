@@ -140,6 +140,7 @@ pub const Ui = struct {
         return .{
             .styled = e.styled or blurred,
             .diagnostics = e.diagnostics.items,
+            .suggestion = if (e.suggestion.len > 0 and ui.ix.hasEditorSuggestion(node)) e.suggestion else "",
             .runs = e.runs.items,
             .extra_selections = if (blurred or e.styled) &.{} else e.secondary.items,
             .caret = ui.ix.layoutOffset(node, e, e.caret),
@@ -1530,4 +1531,127 @@ test "parking a document keeps extra selections and whole word matching private"
     parked.swap(e);
     try std.testing.expect(e.whole_word and e.secondary.items.len == 1);
     try std.testing.expect(e.secondary.items[0].anchor == 4 and e.secondary.items[0].caret == 7);
+}
+
+test "editor suggestion paints clipped multiline ghost without changing source geometry and commits one undo" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='c' data-code-editor wrap='off' style='width:140px;height:110px;font-size:14px;line-height:20px'>ab\nc</textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("c");
+    ix.focus(id, true);
+    const e = try ix.editState(id);
+    e.anchor = 1;
+    e.caret = 1;
+    _ = try ui.update();
+    var inputs = Counter{};
+    _ = try ix.addListener(id, .input, Counter.cb, &inputs);
+    const original = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const before = original.caretAt(id, .of(1)).?;
+    var suggestion = "x\nαy".*;
+    try ix.setEditorSuggestion(id, "ab\nc", 1, &suggestion);
+    @memset(&suggestion, '?');
+    try t.expect(ix.hasEditorSuggestion(id));
+    _ = try ui.update();
+    try t.expect(original == layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?);
+    try t.expectEqual(before, original.caretAt(id, .of(1)).?);
+    try t.expectEqualStrings("ab\nc", ix.value(id));
+    try t.expectEqual([2]u32{ 1, 1 }, e.selection());
+    try t.expectEqual(0, inputs.n);
+    try t.expectEqual(0, e.undo.items.len);
+    var found = @as([5]?paint.GlyphInstance, @splat(null));
+    var depth: usize = 0;
+    for (ui.dl.cmds.items) |cmd| switch (cmd) {
+        .push_clip => depth += 1,
+        .pop_clip => depth -= 1,
+        .glyphs => |batch| for (batch.glyphs) |glyph| {
+            const i = std.mem.indexOfScalar(u8, "abcyx", std.math.cast(u8, glyph.id) orelse continue) orelse continue;
+            try t.expect(depth > 0);
+            try t.expectEqual(i >= 3, batch.color.a < 255);
+            found[i] = glyph;
+        },
+        else => {},
+    };
+    for (found) |g| try t.expect(g != null);
+    try t.expectEqual(found[0].?.y, found[4].?.y);
+    try t.expect(found[0].?.x < found[4].?.x);
+    try t.expectEqual(found[1].?.y, found[3].?.y);
+    try t.expect(found[3].?.x < found[1].?.x);
+    try t.expect(found[1].?.y < found[2].?.y);
+    try t.expectError(error.EditTooLarge, ix.acceptEditorSuggestion(id, 5));
+    try t.expect(try ix.acceptEditorSuggestion(id, 100));
+    try t.expect(!try ix.acceptEditorSuggestion(id, 100));
+    try t.expectEqualStrings("ax\nαyb\nc", ix.value(id));
+    try t.expectEqual("ax\nαy".len, e.caret);
+    try t.expectEqual(1, inputs.n);
+    ix.keyDown("z", .{ .ctrl = true, .meta = true });
+    try t.expectEqualStrings("ab\nc", ix.value(id));
+    try t.expectEqual([2]u32{ 1, 1 }, e.selection());
+}
+
+test "editor suggestion rejects stale replies and expires on motion input blur and reset" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='c' data-code-editor placeholder='Placeholder'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("c");
+    const ix = &ui.ix;
+    ix.focus(id, true);
+    try ix.setEditorSuggestion(id, "", 0, "hint");
+    try t.expectError(error.StaleDocument, ix.setEditorSuggestion(id, "old", 0, "stale"));
+    try t.expectError(error.InvalidUtf8, ix.setEditorSuggestion(id, "", 0, "\xff"));
+    try t.expect(ix.hasEditorSuggestion(id));
+    _ = try ui.update();
+    for (ui.dl.cmds.items) |cmd| if (cmd == .glyphs) {
+        try t.expect(cmd.glyphs.color.a < 255);
+    };
+    ix.textInput("α");
+    try t.expectEqualStrings("α", ix.value(id));
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.keyDown("ArrowLeft", .{});
+    ix.keyDown("ArrowRight", .{});
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.blur();
+    ix.focus(id, true);
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.clearEditorSuggestion(id);
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.resetEditor(id);
+    try t.expect(!ix.hasEditorSuggestion(id));
+}
+
+test "editor suggestion retains visible prefix on clipping and refuses noncollapsed selections" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='c' data-code-editor wrap='off' style='width:140px;height:21px;font-size:14px;line-height:20px'>ab</textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("c");
+    ix.focus(id, true);
+    const e = try ix.editState(id);
+    e.anchor = 0;
+    e.caret = 1;
+    try t.expectError(error.StaleDocument, ix.setEditorSuggestion(id, "ab", 1, "x"));
+    try t.expectEqual([2]u32{ 0, 1 }, e.selection());
+    e.anchor = 1;
+    for ([_][]const u8{ "x", "x\ny\nz" }, 0..) |text, i| {
+        try ix.setEditorSuggestion(id, "ab", 1, text);
+        _ = try ui.update();
+        var prefix: ?f32 = null;
+        var suffix: ?f32 = null;
+        var ghost: ?f32 = null;
+        for (ui.dl.cmds.items) |cmd| if (cmd == .glyphs) {
+            for (cmd.glyphs.glyphs) |g| switch (g.id) {
+                'a' => prefix = g.x,
+                'b' => suffix = g.x,
+                'x' => ghost = g.x,
+                'z' => return error.OffscreenSuggestion,
+                else => {},
+            };
+        };
+        try t.expect(prefix.? < ghost.?);
+        if (i == 0) try t.expect(ghost.? < suffix.?) else try t.expectEqual(null, suffix);
+    }
 }

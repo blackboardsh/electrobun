@@ -490,6 +490,26 @@ export fn setEditorDiagnostics(id: u32, p: [*]u8, n: usize, raw: [*]u8, len: usi
     return true;
 }
 
+// One owned allocation holds the expected UTF-8 document and the proposed
+// insertion. The caret is an offset into the document portion, in bytes.
+export fn setEditorSuggestion(id: u32, p: [*]u8, len: usize, split: usize, caret: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    if (split > len or caret > split) return false;
+    ui.ix.setEditorSuggestion(id, p[0..split], caret, p[split..len]) catch return false;
+    return true;
+}
+export fn clearEditorSuggestion(id: u32) void {
+    ui.ix.clearEditorSuggestion(id);
+}
+export fn hasEditorSuggestion(id: u32) bool {
+    return ui.ix.hasEditorSuggestion(id);
+}
+export fn acceptEditorSuggestion(id: u32, limit: usize) bool {
+    const changed = ui.ix.acceptEditorSuggestion(id, limit) catch return false;
+    if (changed) active.rt.flush();
+    return changed;
+}
+
 export fn applyEditorCompletion(id: u32, p: [*]u8, n: usize, r: [*]u8, m: usize, caret: u32, limit: u32) bool {
     defer a.free(p[0..@max(n, 1)]);
     defer a.free(r[0..@max(m, 1)]);

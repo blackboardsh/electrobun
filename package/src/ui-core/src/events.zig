@@ -135,6 +135,8 @@ pub const Listener = struct {
 
 /// Text editing state of one text control.
 pub const EditState = struct {
+    suggestion: []const u8 = "",
+    suggestion_at: u32 = 0,
     styled: bool = false,
     tail_limit: ?f32 = null,
     diagnostics: std.ArrayList(paint.Diagnostic) = .empty,
@@ -243,7 +245,13 @@ pub const EditState = struct {
         return result.toOwnedSlice(a);
     }
 
+    fn dropSuggestion(e: *EditState, gpa: Allocator) void {
+        gpa.free(e.suggestion);
+        e.suggestion = "";
+    }
+
     fn deinit(e: *EditState, gpa: Allocator) void {
+        e.dropSuggestion(gpa);
         e.secondary.deinit(gpa);
         e.diagnostics.deinit(gpa);
         e.runs.deinit(gpa);
@@ -1275,6 +1283,7 @@ pub const Interaction = struct {
             doc.setState(p, ps);
         }
         if (ix.edits.get(old)) |e| {
+            e.dropSuggestion(ix.gpa);
             if (!std.mem.eql(u8, e.focus_value, e.text.items)) _ = ix.fire(.change, old);
             // Keep a visual editor's selection when a formatting toolbar
             // takes focus. A change listener may have removed the field.
@@ -1799,6 +1808,7 @@ pub const Interaction = struct {
 
     fn textChanged(ix: *Interaction, id: NodeId) void {
         if (ix.edits.get(id)) |e| {
+            e.dropSuggestion(ix.gpa);
             e.reveal_after_layout = ix.doc.focused == id;
             e.diagnostics.clearRetainingCapacity();
             e.styled = false;
@@ -1822,6 +1832,7 @@ pub const Interaction = struct {
     }
 
     fn touchCaret(ix: *Interaction, id: NodeId) void {
+        if (ix.edits.get(id)) |e| e.dropSuggestion(ix.gpa);
         ix.caret_time = ix.now;
         ix.doc.needs_paint = true;
         ix.ensureCaretVisible(id);
@@ -1839,6 +1850,7 @@ pub const Interaction = struct {
         const n = ix.doc.get(id) orelse return;
         if (!layout.isTextInput(ix.doc, id)) return;
         const e = ix.editState(id) catch return;
+        e.dropSuggestion(ix.gpa);
         e.clearSecondary();
         ix.clearHistory(&e.undo);
         ix.clearHistory(&e.redo);
@@ -2375,6 +2387,56 @@ pub const Interaction = struct {
     /// Apply one undoable formatter response without focusing a background tab.
     pub fn applyEditorFormat(ix: *Interaction, id: NodeId, expected: []const u8, formatted: []const u8, limit: usize) !void {
         try ix.applyEditorEdit(id, expected, formatted, null, limit);
+    }
+
+    /// Preview an insertion at a collapsed UTF-8 byte caret, without changing
+    /// document layout, input events, selection, or history. Stale responses
+    /// must not evict a newer preview. An empty insertion explicitly clears it.
+    pub fn setEditorSuggestion(ix: *Interaction, id: NodeId, expected: []const u8, caret: usize, insert: []const u8) !void {
+        if (insert.len == 0) return ix.clearEditorSuggestion(id);
+        if (ix.doc.get(id) == null) return error.NoEditor;
+        if (!ix.codeEditor(id) or ix.editBlocked(id)) return error.ReadOnly;
+        const e = try ix.editState(id);
+        if (e.composing != null) return error.Composing;
+        if (ix.doc.focused != id or e.styled or e.secondary.items.len != 0 or e.anchor != caret or e.caret != caret or
+            !std.mem.eql(u8, expected, e.text.items)) return error.StaleDocument;
+        if (caret > expected.len or (caret < expected.len and expected[caret] & 0xc0 == 0x80)) return error.InvalidCaret;
+        if (insert.len > history_limit -| expected.len) return error.EditTooLarge;
+        if (!std.unicode.utf8ValidateSlice(insert)) return error.InvalidUtf8;
+        if (e.suggestion_at == caret and std.mem.eql(u8, e.suggestion, insert)) return;
+        const owned = try ix.gpa.dupe(u8, insert);
+        e.dropSuggestion(ix.gpa);
+        e.suggestion = owned;
+        e.suggestion_at = e.caret;
+        ix.doc.needs_paint = true;
+        ix.requestFrame();
+    }
+
+    pub fn clearEditorSuggestion(ix: *Interaction, id: NodeId) void {
+        const e = ix.edits.get(id) orelse return;
+        if (e.suggestion.len == 0) return;
+        e.dropSuggestion(ix.gpa);
+        ix.doc.needs_paint = true;
+        ix.requestFrame();
+    }
+
+    pub fn hasEditorSuggestion(ix: *Interaction, id: NodeId) bool {
+        const e = ix.edits.get(id) orelse return false;
+        return e.suggestion.len > 0 and e.suggestion_at == e.caret and e.anchor == e.caret and e.secondary.items.len == 0 and
+            !e.styled and e.composing == null and ix.doc.focused == id and !ix.editBlocked(id) and ix.codeEditor(id);
+    }
+
+    /// Hosts choose the accept key. Commit through the editor's normal
+    /// completion path so the entire insertion is one undoable input.
+    pub fn acceptEditorSuggestion(ix: *Interaction, id: NodeId, limit: usize) !bool {
+        if (!ix.hasEditorSuggestion(id)) return false;
+        const e = ix.edits.get(id).?;
+        const src = e.text.items;
+        if (e.suggestion.len > limit -| src.len) return error.EditTooLarge;
+        const replacement = try std.mem.concat(ix.gpa, u8, &.{ src[0..e.caret], e.suggestion, src[e.caret..] });
+        defer ix.gpa.free(replacement);
+        try ix.applyEditorCompletion(id, src, replacement, e.caret + e.suggestion.len, limit);
+        return true;
     }
 
     /// Commit the completion and its additional edits as one undo step.
