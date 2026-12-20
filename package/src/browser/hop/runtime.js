@@ -349,7 +349,7 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     ...view,
     paint,
     suspend,
-    enableAccessibility(repaint, fail) { semantics = accessibility(root, ui, view.copy, repaint, fail) },
+    enableAccessibility(repaint, fail, tabPanels) { semantics = accessibility(root, ui, view.copy, repaint, fail, tabPanels) },
     dispose() {
       semantics?.dispose()
       gpu?.dispose()

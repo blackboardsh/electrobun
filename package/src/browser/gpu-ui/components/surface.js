@@ -103,7 +103,7 @@ export function mountUI(host, runtime, options) {
     invalidate()
   })
   listen('keydown',e=>{
-    if (e.target!==root || e.isComposing) return
+    if (e.target!==root || e.isComposing || (options.tabPanels && e.key==='Tab')) return
     const primary = e.metaKey || e.ctrlKey
     if (options.key?.(e)) { e.preventDefault(); return }
     if (['c','x','v'].includes(e.key.toLowerCase()) && primary) return
@@ -184,7 +184,14 @@ export function mountUI(host, runtime, options) {
       else if (!ui.addFont(...copy(name),...copy(data))) throw Error('Failed font '+name)
     }
     if (!ui.mount(...copy(options.html),...copy(options.css))) throw Error('Cannot mount GPU UI')
-    view.enableAccessibility(invalidate,options.error || console.error)
+    // Host-owned tab strips can link their accessible tabs to real DOM
+    // panels. Never project IDs or selectors from the GPU template itself.
+    let tabPanels
+    if (options.tabPanels) {
+      tabPanels = new Map(Object.entries(options.tabPanels).map(([selector,panel]) => [node(selector),panel]))
+      root.tabIndex = -1
+    }
+    view.enableAccessibility(invalidate,options.error || console.error,tabPanels)
     observer.observe(root)
     invalidate()
   } catch (error) { dispose(); throw error }

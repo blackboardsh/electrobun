@@ -163,7 +163,7 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
         if (!ui.addFont(...engine.copy(name),...engine.copy(data))) throw Error('Failed font '+name)
         fonts.set(name,data)
       },
-      enableAccessibility(repaint,fail) { r.semantics = accessibility(root,ui,engine.copy,repaint,fail) },
+      enableAccessibility(repaint,fail,tabPanels) { r.semantics = accessibility(root,ui,engine.copy,repaint,fail,tabPanels) },
       suspend() { if (r.rect) request() },
       dispose() {
         if (!r.handle) return

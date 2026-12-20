@@ -29,6 +29,33 @@ for (const engine of ['chromium','webkit']) {
       })
       let left = open(0)
       const right = open(1)
+      window.openStrip = () => {
+        left.dispose()
+        right.dispose()
+        const select = name => {
+          calls.push(name)
+          strip.set('later', +(name === 'Later'))
+        }
+        const strip = UI.mountUI(host.querySelector('div'),kit,{
+          windowRenderer, values:{later:0},
+          html:`<button onclick={add}>New script</button>
+            <div role="tablist" aria-label="Sections">
+              <button id="first" role="tab" aria-selected={!later} onclick={first}>First</button>
+              <button id="skip" role="tab" disabled>Skip</button>
+              <button id="later" role="tab" aria-selected={!!later} onclick={laterTab}>Later</button>
+            </div>`,
+          css:'button{width:80px;height:30px}div{display:flex}',
+          tabPanels:Object.fromEntries(['first','skip','later'].map(id=>['#'+id,{id:id+'-tab',controls:id+'-panel'}])),
+          actions:{add:()=>calls.push('add'),first:()=>select('First'),laterTab:()=>select('Later')},
+        })
+        const panel = document.createElement('div')
+        panel.id = 'first-panel'
+        panel.setAttribute('role','tabpanel')
+        panel.setAttribute('aria-labelledby','first-tab')
+        panel.tabIndex = 0
+        host.append(panel)
+        calls.length = 0
+      }
       window.changeTheme = async () => {
         const ctx = host.querySelector('canvas').getContext('2d')
         const pixel = x => Array.from(ctx.getImageData(x,60,1,1).data).slice(0,3)
@@ -133,6 +160,41 @@ for (const engine of ['chromium','webkit']) {
     assert.notDeepEqual(removed,after)
     assert.deepEqual(await page.evaluate(()=>window.imageTest()),[
       [0,0,0,255],[128,0,0,255],[0,255,0,255],[0,0,0,255]])
+    await page.evaluate(()=>window.openStrip())
+    const list = page.getByRole('tablist',{name:'Sections'})
+    await list.waitFor()
+    const first = list.getByRole('tab',{name:'First'})
+    const later = list.getByRole('tab',{name:'Later'})
+    assert.equal(await first.getAttribute('aria-controls'),'first-panel')
+    assert.equal(await page.getByRole('tabpanel',{name:'First'}).count(),1)
+    assert.equal(await first.getAttribute('tabindex'),'0')
+    assert.equal(await later.getAttribute('tabindex'),'-1')
+    const focused = () => page.evaluate(()=>document.activeElement.id)
+    await page.getByRole('button',{name:'New script'}).focus()
+    await page.keyboard.press('Space')
+    await page.keyboard.press('Tab')
+    assert.equal(await focused(),'first-tab')
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await focused(),'later-tab')
+    await list.getByRole('tab',{name:'Later',selected:true}).waitFor()
+    assert.equal(await later.getAttribute('tabindex'),'0')
+    assert.equal(await first.getAttribute('tabindex'),'-1')
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await focused(),'first-tab')
+    await page.keyboard.press('ArrowLeft')
+    await page.keyboard.press('Home')
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Tab')
+    assert.equal(await focused(),'first-panel')
+    await page.keyboard.press('Shift+Tab')
+    assert.equal(await focused(),'later-tab')
+    const box = await first.boundingBox()
+    assert.equal(await first.evaluate(el=>getComputedStyle(el).pointerEvents),'none')
+    await page.mouse.click(box.x+box.width/2,box.y+box.height/2)
+    await list.getByRole('tab',{name:'First',selected:true}).waitFor()
+    assert.equal(await focused(),'first-tab')
+    assert.deepEqual(await page.evaluate(()=>window.calls),['add','Later','First','Later','First','Later','Later','First'])
     console.log(engine,'shared UI heap, isolated fields, actions, disposal and independent region paints passed')
   } finally {await browser.close()}
 }
