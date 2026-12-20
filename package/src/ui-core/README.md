@@ -111,6 +111,27 @@ for focused visible interactions while developing. The
 [publication acceptance tests](../../../BETA_RELEASE.md) still run after
 publication and verify the artifacts users actually download.
 
+### Code editor minimap and syntax colors
+
+Add `minimap` to a code textarea to show an overview in the same GPU UI surface.
+Click the overview to scroll or drag the shaded viewport. These gestures keep
+the selection and horizontal scroll position intact. The strip uses up to
+120 logical pixels and disappears below 192 pixels of available editor width.
+Set `minimap="false"` or remove the attribute to reclaim that space.
+
+```html
+<textarea data-code-editor data-language="typescript" wrap="off" minimap
+  data-syntax-theme="FF9CC6 8FDC7A FFD46B 8CC3FF 77768A FFD700 DA70D6 179FFF C3C2CD"
+  aria-label="Source code"></textarea>
+```
+
+The optional theme accepts space-separated six-digit RGB values for keywords,
+strings, numbers, types, comments, three levels of bracket colors and an optional
+delimiter color. The text and minimap share these colors. An empty or invalid
+theme restores the default palette. Highlighting uses the built-in lexer for
+JavaScript, TypeScript, AssemblyScript, Zig and Rust. It does not require a
+language server.
+
 ### Merge controls for code editors
 
 Use the shared editor command `conflict` to select the next complete Git
