@@ -37,3 +37,27 @@ Call tray("Show Hello Spark") to register a restore command. Add trayItem("Reset
 Spark GPU UI uses the engine's computed accessibility tree for both top-level and child windows. The browser keeps a transparent semantic layer over the canvas. Labels, control states, editable values and reading order come from the same tree as the native adapter. Assistive actions use the UI engine's existing callbacks. Pointer input still targets the visible canvas. Rebuild both ui.wasm and runtime.js to enable this layer.
 
 After building the browser kit, set `MOBILE_PLAYWRIGHT` to the installed Playwright package directory and run `node test-accessibility.mjs`. It checks Chromium's accessibility tree and exercises the controls in Chromium and WebKit. This test doesn't verify a particular screen reader or mobile accessibility service.
+
+### Sharing a canvas between trusted GPU UI panels
+
+Use `createWindowRenderer(host, kit)` from `components/surface.js` for a
+window with several opaque panels. The host must be positioned and sized.
+Pass the returned object as `windowRenderer` in each panel's `mountUI`
+options. Give the full-window background layer 0 and child panels layer 1.
+Each panel needs a positioned element within the host for input and
+accessibility. Use the same font data object for a given family throughout
+the window.
+
+The panels share a WebAssembly heap, font cache and renderer. Each document
+has independent fields, handlers, CSS and accessibility state. Only use this
+for panels belonging to the same trusted application. Keep guests isolated.
+
+Invalidating a panel redraws its rectangle and any overlapping higher
+layers. Call a panel's `invalidate()` after moving it without resizing it.
+Layout changes redraw all panels. WebGPU retains pixels in a texture and
+copies it to the canvas for presentation. If a panel needs CPU compositing,
+the whole window switches to CPU for its remaining lifetime. Dispose each
+panel and then the window renderer when closing the window.
+
+Run `node test-window.mjs` with the same Playwright setup as the accessibility
+test to check shared memory, independent updates and document cleanup.

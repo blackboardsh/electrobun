@@ -1,0 +1,59 @@
+// Run after ui-core/build-browser.sh. Uses one real engine for both documents.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { build } from 'esbuild'
+const engines = createRequire(import.meta.url)(process.env.MOBILE_PLAYWRIGHT || 'playwright')
+const script = (await build({ entryPoints:[new URL('../gpu-ui/components/surface.js',import.meta.url).pathname],
+  bundle:true, format:'iife',globalName:'UI',write:false,define:{'import.meta.url':'self.location.href'} })).outputFiles[0].text
+const kit = name => readFileSync(new URL('../../ui-core/zig-out/browser/'+name,import.meta.url)).toString('base64')
+for (const engine of ['chromium','webkit']) {
+  const browser = await engines[engine].launch()
+  try {
+    const page = await browser.newPage()
+    page.setDefaultTimeout(4500)
+    await page.setContent('<main style="position:relative;display:flex;width:600px;height:200px"><div style="width:50%"></div><div style="width:50%"></div></main>')
+    await page.addScriptTag({content:script})
+    await page.evaluate(async ([binary,font])=>{
+      const bytes = b => Uint8Array.from(atob(b), c=>c.charCodeAt(0))
+      const kit = {module:await WebAssembly.compile(bytes(binary)),font:bytes(font)}
+      const host = document.querySelector('main')
+      const windowRenderer = UI.createWindowRenderer(host,kit)
+      const calls = window.calls = []
+      const paint = window.paint = [0,0]
+      const open = i => UI.mountUI(host.querySelectorAll(':scope>div')[i],kit,{
+        label:'region '+i,windowRenderer,values:{name:'Edit '+i},
+        html:'<button onclick={act}>{name}</button><textarea id="field" aria-label="Text"></textarea>',
+        css:'body{background:#111;color:white}textarea{width:200px;height:100px}',
+        actions:{act:()=>calls.push(i)},afterPaint:()=>paint[i]++,
+      })
+      const left = open(0), right = open(1)
+      if(left.ui.memory!==right.ui.memory)throw Error('Expected one UI heap')
+      right.load('#field','right hand draft')
+      window.edit = () => left.set('name','Updated')
+      window.recycle = () => {
+        left.dispose()
+        let size
+        for(let i=0;i<100;i++){
+          const view = open(0)
+          view.load('#field','ephemeral')
+          view.dispose()
+          if(i===10)size=right.bytes
+        }
+        if(right.bytes>size+65536)throw Error('Document churn grew the heap')
+        open(0)
+        return right.field('#field')
+      }
+    },[kit('ui.wasm'),kit('Roboto-Subset.ttf')])
+    await page.getByRole('button',{name:'Edit 1'}).waitFor()
+    assert.equal(await page.locator('canvas').count(),1)
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    const count = await page.evaluate(()=>{window.edit();return window.paint[1]})
+    await page.getByRole('button',{name:'Updated'}).waitFor()
+    assert.equal(await page.evaluate(()=>window.paint[1]),count)
+    assert.equal(await page.evaluate(()=>window.recycle()),'right hand draft')
+    for(const name of ['Edit 0','Edit 1'])await page.getByRole('button',{name}).dispatchEvent('click')
+    assert.deepEqual(await page.evaluate(()=>window.calls),[0,1])
+    console.log(engine,'shared UI heap, isolated fields, actions, disposal and independent region paints passed')
+  } finally {await browser.close()}
+}

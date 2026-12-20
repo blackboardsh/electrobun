@@ -1,6 +1,7 @@
 // The web host consumes the same compiled engine as Spark OS. No guest,
 // compiler, browser chrome, application shell or PTY is started by this module.
 import { createSurface } from '../../hop/runtime.js'
+export { createWindowRenderer } from '../window.js'
 import { pipeline } from '../webgpu.js'
 
 export async function loadUI(base, {cpu = false} = {}) {
@@ -24,17 +25,25 @@ export function mountUI(host, runtime, options) {
   root.setAttribute('aria-label',options.label || 'GPU UI')
   host.append(root)
   const actions = [null]
-  const view = createSurface(runtime,root,id => {
+  const dispatch = id => {
     // A handler may open another document. Let the originating Zig event unwind.
     queueMicrotask(() => { if (!dead) actions[id]?.() })
-  })
+  }
+  let view
+  try {
+    view = options.windowRenderer?.attach(root,dispatch,options) ?? createSurface(runtime,root,dispatch)
+  } catch (error) { root.remove(); throw error }
   for (const canvas of root.querySelectorAll('canvas')) canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%'
   const {ui,copy} = view
   const nodes = new Map(), numbers = new Map(), values = new Map()
   const events = new AbortController()
   let dead = false, raf = 0, renderer
   let hidden = false, timer
-  const invalidate = () => { if (!dead && !hidden && !raf) raf = requestAnimationFrame(draw) }
+  const invalidate = () => {
+    if (dead || hidden) return
+    if (view.invalidate) view.invalidate()
+    else if (!raf) raf = requestAnimationFrame(draw)
+  }
   function node(selector) {
     if (!nodes.has(selector)) {
       const id = ui.findView(...copy(selector))
@@ -125,6 +134,7 @@ export function mountUI(host, runtime, options) {
     if (dead) return
     hidden = !root.clientWidth || !root.clientHeight
     clearTimeout(timer)
+    if (hidden && view.invalidate) return view.suspend()
     if (hidden) {
       cancelAnimationFrame(raf)
       raf = 0
@@ -147,8 +157,10 @@ export function mountUI(host, runtime, options) {
       if (!ui.handler(...copy(name),actions.push(handler)-1)) throw Error('Failed action '+name)
     }
     for (const [name,value] of Object.entries(options.values || {})) set(name,value)
-    for (const [name,data] of Object.entries(options.fonts || {}))
-      if (!ui.addFont(...copy(name),...copy(data))) throw Error('Failed font '+name)
+    for (const [name,data] of Object.entries(options.fonts || {})) {
+      if (view.addFont) view.addFont(name,data)
+      else if (!ui.addFont(...copy(name),...copy(data))) throw Error('Failed font '+name)
+    }
     if (!ui.mount(...copy(options.html),...copy(options.css))) throw Error('Cannot mount GPU UI')
     view.enableAccessibility(invalidate,options.error || console.error)
     observer.observe(root)
@@ -156,7 +168,7 @@ export function mountUI(host, runtime, options) {
   } catch (error) { dispose(); throw error }
   return {
     root, ui, set, node, invalidate, dispose,
-    get renderer() { return renderer },
+    get renderer() { return view.renderer ?? renderer },
     get bytes() { return ui.memory.buffer.byteLength },
     field: selector=>field(node(selector)),
     viewport(selector,text,runs){
