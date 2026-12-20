@@ -1029,8 +1029,12 @@ pub const Interaction = struct {
         }
         if (ix.edits.get(old)) |e| {
             if (!std.mem.eql(u8, e.focus_value, e.text.items)) _ = ix.fire(.change, old);
-            e.anchor = e.caret;
-            e.composing = null;
+            // Keep a visual editor's selection when a formatting toolbar
+            // takes focus. A change listener may have removed the field.
+            if (ix.edits.get(old)) |live| {
+                if (!ix.markdownEnabled(old)) live.anchor = live.caret;
+                live.composing = null;
+            }
         }
         _ = ix.fire(.blur, old);
         _ = ix.fire(.focusout, old);
@@ -1851,6 +1855,49 @@ pub const Interaction = struct {
         _ = ix.fire(.input, id);
     }
 
+    fn markdownEnabled(ix: *Interaction, id: NodeId) bool {
+        const n = ix.doc.get(id) orelse return false;
+        if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.readonly) or n.hasAttr(ix.doc.atoms.disabled)) return false;
+        const attr = ix.doc.getAttribute(id, "markdown") orelse return false;
+        return !std.ascii.eqlIgnoreCase(attr, "false") and !std.mem.eql(u8, attr, "0");
+    }
+
+    /// Apply one undoable formatting operation to a Markdown field. A toolbar
+    /// can temporarily own focus. Restore the field without selecting all.
+    pub fn markdownCommand(ix: *Interaction, id: NodeId, name: []const u8) bool {
+        const md = @import("markdown_commands.zig");
+        const cmd = std.meta.stringToEnum(md.Command, name) orelse return false;
+        if (!ix.markdownEnabled(id)) return false;
+        if (ix.doc.focused != id) ix.focus(id, false);
+        if (ix.doc.focused != id or !ix.markdownEnabled(id)) return false;
+        const e = ix.editState(id) catch return false;
+        if (e.composing != null or e.text.items.len > history_limit) return false;
+        if (cmd == .undo or cmd == .redo) {
+            const from = if (cmd == .undo) &e.undo else &e.redo;
+            if (from.items.len == 0) return false;
+            ix.restore(id, e, from, if (cmd == .undo) &e.redo else &e.undo);
+            return true;
+        }
+        const edit = md.format(ix.gpa, e.text.items, e.anchor, e.caret, cmd) catch return false;
+        defer ix.gpa.free(edit.replacement);
+        const size = e.text.items.len - (edit.end - edit.start) + edit.replacement.len;
+        if (size > history_limit) return false;
+        if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
+            const max = std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch std.math.maxInt(usize);
+            if (size > max and size > e.text.items.len) return false;
+        }
+        e.text.ensureTotalCapacity(ix.gpa, size) catch return false;
+        ix.pushUndo(e);
+        e.text.replaceRangeAssumeCapacity(edit.start, edit.end - edit.start, edit.replacement);
+        e.anchor = edit.anchor;
+        e.caret = edit.caret;
+        e.goal_x = null;
+        e.reveal_after_layout = true;
+        ix.textChanged(id);
+        _ = ix.fire(.input, id);
+        return true;
+    }
+
     fn editKey(ix: *Interaction, id: NodeId, key: []const u8, mods: Modifiers) void {
         const e = ix.editState(id) catch return;
         const doc = ix.doc;
@@ -1860,6 +1907,10 @@ pub const Interaction = struct {
         const word = if (@import("builtin").os.tag == .macos) mods.alt else mods.ctrl;
         const line_mod = @import("builtin").os.tag == .macos and mods.meta;
         if (mods.primary() and !mods.alt) {
+            if (!mods.shift and (eqKey(key, "b") or eqKey(key, "i"))) {
+                _ = ix.markdownCommand(id, if (eqKey(key, "b")) "bold" else "italic");
+                return;
+            }
             if (eqKey(key, "a")) {
                 e.anchor = 0;
                 e.caret = @intCast(text.len);
@@ -1883,10 +1934,12 @@ pub const Interaction = struct {
                 return;
             }
             if (eqKey(key, "z")) {
+                if (readonly or doc.node(id).hasAttr(doc.atoms.disabled)) return;
                 if (mods.shift) ix.restore(id, e, &e.redo, &e.undo) else ix.restore(id, e, &e.undo, &e.redo);
                 return;
             }
             if (eqKey(key, "y")) {
+                if (readonly or doc.node(id).hasAttr(doc.atoms.disabled)) return;
                 ix.restore(id, e, &e.redo, &e.undo);
                 return;
             }
@@ -2160,4 +2213,46 @@ fn selectWord(e: *EditState) void {
     while (b < s.len and isWordChar(s[b])) b += 1;
     e.anchor = a;
     e.caret = b;
+}
+
+test "markdown commands preserve edit history, focus, selection and opt-in" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml(
+        \\<textarea id="a" data-code-editor markdown>éclair</textarea><button id="b"></button>
+        \\<textarea id="plain"></textarea><textarea id="raw" markdown="false"></textarea><textarea id="off" markdown="0"></textarea>
+        \\<textarea id="ro" markdown readonly></textarea><textarea id="disabled" markdown disabled></textarea>
+    );
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("a");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    e.anchor = 7;
+    e.caret = 0;
+    ix.focus(ui.doc.elementById("b"), false);
+    try t.expect(ix.markdownCommand(id, "bold"));
+    try t.expectEqual(id, ui.doc.focused);
+    try t.expectEqualStrings("**éclair**", e.text.items);
+    try t.expectEqual(@as(u32, 9), e.anchor);
+    try t.expectEqual(@as(u32, 2), e.caret);
+    try t.expect(ix.markdownCommand(id, "undo"));
+    try t.expectEqualStrings("éclair", e.text.items);
+    try t.expect(!ix.markdownCommand(id, "undo"));
+    try t.expect(ix.markdownCommand(id, "redo"));
+    ix.keyDown("b", .{ .meta = true, .ctrl = true });
+    try t.expectEqualStrings("éclair", e.text.items);
+    ix.keyDown("i", .{ .meta = true, .ctrl = true });
+    try t.expectEqualStrings("*éclair*", e.text.items);
+    try t.expect(!ix.markdownCommand(id, "bogus"));
+    for ([_][]const u8{ "plain", "raw", "off", "ro", "disabled" }) |key| try t.expect(!ix.markdownCommand(ui.doc.elementById(key), "code"));
+    try ui.doc.setAttribute(id, "maxlength", "8");
+    try t.expect(!ix.markdownCommand(id, "bold"));
+    try ui.doc.setAttribute(id, "readonly", "");
+    try t.expect(!ix.markdownCommand(id, "undo"));
+    ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    try t.expectEqualStrings("*éclair*", e.text.items);
 }
