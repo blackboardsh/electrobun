@@ -314,6 +314,13 @@ export fn focusNode(id: u32) void {
     if (id == 0) ui.ix.blur() else if (ui.doc.get(id) != null) ui.ix.focus(id, true);
     active.rt.flush();
 }
+// Changing a document palette must not recreate its input and undo state.
+export fn bodyClass(p: [*]u8, len: usize) void {
+    defer a.free(p[0..@max(1, len)]);
+    const body = @import("html.zig").ensureBody(ui.doc) catch return;
+    ui.doc.setAttribute(body, "class", p[0..len]) catch return;
+    active.semantic_dirty = true;
+}
 export fn styleProperty(id: u32, p: [*]u8, len: usize, v: [*]u8, n: usize) void {
     defer a.free(p[0..@max(1, len)]);
     defer a.free(v[0..@max(1, n)]);

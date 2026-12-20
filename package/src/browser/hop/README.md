@@ -57,7 +57,14 @@ in the panel's `mountUI` options. Include outer clipping ancestors as needed.
 The renderer tracks scroll and resize events for those elements, preserving
 the panel's layout and limiting painting to their shared visible area.
 
-Invalidating a panel redraws its rectangle and any overlapping higher
+To switch palettes without remounting an editor, define CSS rules such as
+`body.light { --paper: #fff }` and use `var(--paper)` in descendant styles.
+Call `panel.bodyClass("light")` on the object returned by `mountUI`. This
+replaces that document's body classes. Use a space-separated string for
+multiple classes and an empty string to clear them. The change preserves
+fields, selection and undo history. Other panels keep their own classes.
+
+Invalidating a panel redraws its visible rectangle and any overlapping higher
 layers. Call a panel's `invalidate()` after moving it without resizing it.
 Layout changes redraw all panels. WebGPU retains pixels in a texture and
 copies it to the canvas for presentation. If a panel needs CPU compositing,

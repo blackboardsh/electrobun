@@ -38,7 +38,7 @@ export function mountUI(host, runtime, options) {
   const nodes = new Map(), numbers = new Map(), values = new Map()
   const events = new AbortController()
   let dead = false, raf = 0, renderer
-  let hidden = false, timer
+  let hidden = false, timer, bodyClass = ""
   const invalidate = () => {
     if (dead || hidden) return
     if (view.invalidate) view.invalidate()
@@ -214,6 +214,12 @@ export function mountUI(host, runtime, options) {
       invalidate()
     },
     focus(selector) { root.focus({preventScroll:true}); ui.focusNode(selector?node(selector):0); invalidate() },
+    bodyClass(value) {
+      if (dead || bodyClass === value) return
+      ui.bodyClass(...copy(value))
+      bodyClass = value
+      invalidate()
+    },
     style(selector,prop,value) { ui.styleProperty(node(selector),...copy(prop),...copy(value)); invalidate() },
     bounds(selector) {
       const p = ui.viewBounds(node(selector))

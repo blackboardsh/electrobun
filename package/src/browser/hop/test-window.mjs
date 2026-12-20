@@ -24,11 +24,27 @@ for (const engine of ['chromium','webkit']) {
       const open = i => UI.mountUI(host.querySelectorAll(':scope>div')[i],kit,{
         label:'region '+i,windowRenderer,values:{name:'Edit '+i},
         html:'<button onclick={act}>{name}</button><textarea id="field" aria-label="Text"></textarea>',
-        css:'body{background:#111;color:white}textarea{width:200px;height:100px}',
+        css:'body{background:#111;color:white;--paper:#123}body.light{--paper:#fed}textarea{width:200px;height:100px;background:var(--paper)}',
         actions:{act:()=>calls.push(i)},afterPaint:()=>paint[i]++,
       })
       let left = open(0)
       const right = open(1)
+      window.changeTheme = async () => {
+        const ctx = host.querySelector('canvas').getContext('2d')
+        const pixel = x => Array.from(ctx.getImageData(x,60,1,1).data).slice(0,3)
+        const frame = () => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+        const leftCount = paint[0]
+        right.bodyClass('light')
+        await frame()
+        const colors = [pixel(100),pixel(400)]
+        const n = paint[1]
+        right.bodyClass('light')
+        await frame()
+        if (leftCount !== paint[0] || paint[1] !== n) throw Error('Redundant paint after a palette change')
+        right.bodyClass('')
+        await frame()
+        return [...colors,pixel(400),right.field('#field')]
+      }
       window.scrollTest = async () => {
         const scroll = document.createElement('div')
         scroll.style.cssText='position:absolute;top:20px;left:40px;width:100px;height:70px;overflow:auto'
@@ -81,6 +97,7 @@ for (const engine of ['chromium','webkit']) {
     await page.getByRole('button',{name:'Edit 1'}).waitFor()
     assert.equal(await page.locator('canvas').count(),1)
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    assert.deepEqual(await page.evaluate(()=>window.changeTheme()),[[17,34,51],[255,238,221],[17,34,51],'right hand draft'])
     const count = await page.evaluate(()=>{window.edit();return window.paint[1]})
     await page.getByRole('button',{name:'Updated'}).waitFor()
     assert.equal(await page.evaluate(()=>window.paint[1]),count)
