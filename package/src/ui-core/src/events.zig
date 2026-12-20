@@ -225,6 +225,8 @@ pub const Interaction = struct {
     pointer_y: f32 = -1,
     buttons: u8 = 0,
     down_target: NodeId = null_id,
+    task_press: ?TaskPress = null,
+
     last_click_time: f64 = 0,
     last_click_target: NodeId = null_id,
     click_count: u32 = 0,
@@ -424,7 +426,21 @@ pub const Interaction = struct {
         return null_id;
     }
 
+    const TaskPress = struct {
+        x: f32,
+        y: f32,
+        offset: u32,
+        state: u8,
+        fn valid(self: TaskPress, x: f32, y: f32, mods: Modifiers) bool {
+            const dx = x - self.x;
+            const dy = y - self.y;
+            return !mods.alt and !mods.shift and !mods.meta and !mods.ctrl and dx * dx + dy * dy <= 16;
+        }
+    };
     pub fn pointerMove(ix: *Interaction, x: f32, y: f32, mods: Modifiers) void {
+        if (ix.task_press) |press| {
+            if (!press.valid(x, y, mods)) ix.task_press = null;
+        }
         ix.pointer_x = x;
         ix.pointer_y = y;
         const target = ix.hitTest(x, y);
@@ -452,6 +468,7 @@ pub const Interaction = struct {
     }
 
     pub fn pointerLeaveWindow(ix: *Interaction) void {
+        ix.task_press = null;
         ix.updateHover(null_id);
         ix.pointer_x = -1;
         ix.pointer_y = -1;
@@ -533,6 +550,7 @@ pub const Interaction = struct {
         }
         ix.updateHover(target);
         ix.down_target = target;
+        ix.task_press = null;
         var ev = Event{ .type = .pointerdown, .target = target, .x = x, .y = y, .button = button, .buttons = ix.buttons, .mods = mods };
         const proceed = ix.dispatch(&ev);
         if (target == null_id) return;
@@ -571,6 +589,11 @@ pub const Interaction = struct {
                         ix.touchCaret(focus_target);
                     }
                     ix.drag_select = focus_target;
+                    if (!mods.ctrl and !mods.meta and !mods.shift and !mods.alt and ix.markdownEnabled(focus_target)) {
+                        if (ix.markdownSpanAt(focus_target, x, y)) |span| {
+                            if (span.action == .task) ix.task_press = .{ .x = x, .y = y, .offset = span.start + 1, .state = span.action.task };
+                        }
+                    }
                 } else |_| {}
             }
         }
@@ -582,7 +605,8 @@ pub const Interaction = struct {
 
     /// End a press without a release event or click (the gesture was taken
     /// over, e.g. by a window drag).
-    fn cancelPress(ix: *Interaction, button: u8) void {
+    pub fn cancelPress(ix: *Interaction, button: u8) void {
+        ix.task_press = null;
         ix.buttons &= ~(@as(u8, 1) << @intCast(@min(button, 7)));
         if (ix.doc.active != null_id and ix.doc.get(ix.doc.active) != null) ix.setChainState(ix.doc.active, "active", false, null_id);
         ix.doc.active = null_id;
@@ -609,12 +633,25 @@ pub const Interaction = struct {
         ix.doc.active = null_id;
         ix.drag_select = null_id;
         if (button != 0) return;
+        const press = ix.task_press;
+        ix.task_press = null;
         const down = ix.down_target;
         ix.down_target = null_id;
         if (down == null_id or ix.doc.get(down) == null) return;
         // click goes to the nearest common ancestor of down and up targets
         const click_target = if (down == target) target else ix.commonAncestor(down, target);
         if (click_target == null_id) return;
+        if (press) |p| {
+            if (target == down and p.valid(x, y, mods) and ix.markdownEnabled(target)) {
+                if (ix.markdownSpanAt(target, x, y)) |span| {
+                    if (span.action == .task and span.start + 1 == p.offset and span.action.task == p.state) {
+                        ix.last_click_target = null_id;
+                        ix.dispatchClick(target, x, y, mods, 1, p);
+                        return;
+                    }
+                }
+            }
+        }
         // multi-click detection
         if (click_target == ix.last_click_target and ix.now - ix.last_click_time < 0.5) {
             ix.click_count += 1;
@@ -635,6 +672,10 @@ pub const Interaction = struct {
 
     /// Synthesize a click (also used for keyboard activation).
     pub fn click(ix: *Interaction, target: NodeId, x: f32, y: f32, mods: Modifiers, count: u32) void {
+        ix.dispatchClick(target, x, y, mods, count, null);
+    }
+
+    fn dispatchClick(ix: *Interaction, target: NodeId, x: f32, y: f32, mods: Modifiers, count: u32, task: ?TaskPress) void {
         var ev = Event{ .type = .click, .target = target, .x = x, .y = y, .mods = mods, .detail = count };
         if (count == 2) {
             var dbl = Event{ .type = .dblclick, .target = target, .x = x, .y = y, .mods = mods, .detail = 2 };
@@ -643,6 +684,16 @@ pub const Interaction = struct {
         if (!ix.dispatch(&ev)) return;
         // the click handler may have removed the target
         if (ix.doc.get(target) == null) return;
+        if (task) |p| {
+            if (ix.doc.focused != target or !ix.markdownEnabled(target)) return;
+            const e = ix.edits.get(target) orelse return;
+            if (e.composing != null or e.text.items.len > history_limit or p.offset >= e.text.items.len or e.text.items[p.offset] != p.state) return;
+            ix.pushUndo(e);
+            e.text.items[p.offset] = if (p.state == ' ') 'x' else ' ';
+            ix.textChanged(target);
+            _ = ix.fire(.input, target);
+            return;
+        }
         ix.activationBehavior(target);
     }
 
@@ -2077,11 +2128,16 @@ pub const Interaction = struct {
     /// Returns a URL borrowed until the next layout. Unlike offsetAtPoint,
     /// this only accepts a glyph inside a visible link label.
     pub fn markdownLinkAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?[]const u8 {
+        const span = ix.markdownSpanAt(id, x, y) orelse return null;
+        return if (span.action == .url) span.action.url else null;
+    }
+
+    fn markdownSpanAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?@import("markdown.zig").Span {
         const n = ix.doc.get(id) orelse return null;
         if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.disabled) or n.flags.layout_dirty or !@import("markdown.zig").enabled(ix.doc.getAttribute(id, "markdown"))) return null;
         const b = layout.boxOfNode(n) orelse return null;
         const il = b.inline_layout orelse return null;
-        if (il.markdown_links.len == 0 or ix.hitTest(x, y) != id) return null;
+        if (il.markdown_spans.len == 0 or ix.hitTest(x, y) != id) return null;
         const origin = ix.contentOrigin(id) orelse return null;
         const box = b.contentBox();
         if (x < origin[0] or y < origin[1] or x >= origin[0] + box.w or y >= origin[1] + box.h) return null;
@@ -2095,9 +2151,9 @@ pub const Interaction = struct {
                 for (il.glyphs[f.glyph_start..f.glyph_end]) |g| {
                     const left = f.x + g.x;
                     if (px < left or px >= left + g.advance) continue;
-                    for (il.markdown_links) |link| {
-                        if (g.src < link.start) break;
-                        if (g.src < link.end) return link.url;
+                    for (il.markdown_spans) |span| {
+                        if (g.src < span.start) break;
+                        if (g.src < span.end) return span;
                     }
                     return null;
                 }
@@ -2329,4 +2385,65 @@ test "markdown link hit testing uses laid out glyphs and scroll position" {
     try t.expectEqualStrings(url, ix.markdownLinkAt(id, origin[0] + last.x + 1, y) orelse return error.MissingWrappedLabel);
     try ui.doc.setAttribute(id, "markdown", "false");
     try t.expect(ix.markdownLinkAt(id, origin[0] + last.x + 1, y) == null);
+}
+
+test "markdown task click toggles one marker and ignores modified, cancelled or dragged gestures" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    const text = "- [ ] abc\n~~~\n- [ ] xyz\n~~~";
+    try ui.setHtml("<textarea style=\"width:200px;height:180px;white-space:pre-wrap\" id=\"a\" markdown>" ++ text ++ "</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("a");
+    const origin = ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expectEqual(1, il.markdown_spans.len);
+    const center = il.caretAt(id, TextOffset.of(3)).?;
+    const x = origin[0] + center.x + 1;
+    const y = origin[1] + center.y + center.h / 2;
+    try t.expect(ix.markdownLinkAt(id, x, y) == null);
+    const e = try ix.editState(id);
+    ix.pointerDown(x, y, 0, .{ .meta = true });
+    ix.pointerUp(x, y, 0, .{});
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{ .shift = true });
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerMove(x + 32, y, .{});
+    ix.pointerMove(x, y, .{});
+    ix.pointerUp(x, y, 0, .{});
+    ix.pointerDown(x, y, 0, .{});
+    ix.cancelPress(0);
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqualStrings(text, e.text.items);
+    ix.pointerDown(x, y, 0, .{});
+    _ = try ui.update();
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqualStrings("- [x] abc\n~~~\n- [ ] xyz\n~~~", e.text.items);
+    _ = try ui.update();
+    const checked = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    var struck = false;
+    for (checked.frags) |f| {
+        if (f.text_start <= 6 and f.text_end > 6) struck = f.style.text_decoration.line_through;
+    }
+    try t.expect(struck);
+    try t.expect(ix.markdownCommand(id, "undo"));
+    try t.expectEqualStrings(text, e.text.items);
+    try t.expect(ix.markdownCommand(id, "redo"));
+    _ = try ui.update();
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqualStrings(text, e.text.items);
+    try ui.doc.setAttribute(id, "markdown", "false");
+    _ = try ui.update();
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try ui.doc.setAttribute(id, "markdown", "true");
+    try ui.doc.setAttribute(id, "readonly", "");
+    _ = try ui.update();
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqualStrings(text, e.text.items);
 }

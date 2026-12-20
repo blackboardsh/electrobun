@@ -48,10 +48,10 @@ fn repeat(line: S, ch: u8) usize {
     return line.len;
 }
 
-pub const Link = struct {
+pub const Span = struct {
     start: u32,
     end: u32,
-    url: S,
+    action: union(enum) { url: S, task: u8 },
 };
 
 const Target = struct {
@@ -112,12 +112,12 @@ fn target(s: S) ?Target {
     return .{ .close = close, .url = url, .end = i };
 }
 
-const Links = struct {
+const Spans = struct {
     a: std.mem.Allocator,
-    list: std.ArrayList(Link) = .empty,
+    list: std.ArrayList(Span) = .empty,
 };
 
-fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, links: *Links, offset: usize) std.mem.Allocator.Error!void {
+fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, spans: *Spans, offset: usize) std.mem.Allocator.Error!void {
     @memset(kinds, base);
     if (depth >= 6) return;
     var i: usize = 0;
@@ -135,9 +135,9 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, links: *Links, offs
                 i += t.end;
                 continue;
             }
-            try links.list.append(links.a, .{ .start = @intCast(offset + i + 1), .end = @intCast(offset + i + t.close), .url = try links.a.dupe(u8, t.url) });
+            try spans.list.append(spans.a, .{ .start = @intCast(offset + i + 1), .end = @intCast(offset + i + t.close), .action = .{ .url = try spans.a.dupe(u8, t.url) } });
             kinds[i] = base | marker;
-            try inlineStyles(window[1..t.close], kinds[i + 1 .. i + t.close], base | link, depth + 1, links, offset + i + 1);
+            try inlineStyles(window[1..t.close], kinds[i + 1 .. i + t.close], base | link, depth + 1, spans, offset + i + 1);
             @memset(kinds[i + t.close .. i + t.end + 1], base | marker);
             i += t.end;
             continue;
@@ -157,14 +157,14 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, links: *Links, offs
             else => strong | italic,
         };
         @memset(kinds[start .. i + 1], base | marker);
-        if (c == '`') @memset(kinds[i + 1 .. end], base | code) else try inlineStyles(line[i + 1 .. end], kinds[i + 1 .. end], base | flag, depth + 1, links, offset + i + 1);
+        if (c == '`') @memset(kinds[i + 1 .. end], base | code) else try inlineStyles(line[i + 1 .. end], kinds[i + 1 .. end], base | flag, depth + 1, spans, offset + i + 1);
         @memset(kinds[end .. end + count], base | marker);
         i = end + count - 1;
     }
 }
 
-pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Link {
-    var links = Links{ .a = a };
+pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
+    var spans = Spans{ .a = a };
     @memset(kinds, 0);
     var lines = std.mem.splitScalar(u8, src, '\n');
     var fence: S = "";
@@ -206,15 +206,20 @@ pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Link {
             if (n + 1 < line.len and line[n + 1] == ' ' and (if (n == 0) line[0] == '-' or line[0] == '*' or line[0] == '+' else line[n] == '.' or line[n] == ')')) {
                 skip = n + 1;
                 if (line.len >= skip + 4 and line[skip + 1] == '[' and line[skip + 3] == ']') {
-                    if (line[skip + 2] == 'x' or line[skip + 2] == 'X') base = strike;
-                    skip += 4;
+                    const state = line[skip + 2];
+                    if ((state == ' ' or state == 'x' or state == 'X') and (line.len == skip + 4 or std.ascii.isWhitespace(line[skip + 4]))) {
+                        const start: u32 = @intCast(offset - 1 - line.len + skip + 1);
+                        try spans.list.append(a, .{ .start = start, .end = start + 3, .action = .{ .task = state } });
+                        if (state != ' ') base = strike;
+                        skip += 4;
+                    }
                 }
                 @memset(out[0..skip], bullet);
             }
         }
-        try inlineStyles(line[skip..], out[skip..], base, 0, &links, offset - 1 - line.len + skip);
+        try inlineStyles(line[skip..], out[skip..], base, 0, &spans, offset - 1 - line.len + skip);
     }
-    return links.list.items;
+    return spans.list.items;
 }
 
 test "markdown labels skip code, image, escaped links and accept titles" {
@@ -229,10 +234,10 @@ test "markdown labels skip code, image, escaped links and accept titles" {
     var storage = std.heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     var kinds: [src.len]u16 = undefined;
-    const links = try classify(src, &kinds, storage.allocator());
-    try t.expectEqual(2, links.len);
-    try t.expectEqualStrings("visible", src[links[0].start..links[0].end]);
-    try t.expectEqualStrings("https://a.test/(path)", links[0].url);
-    try t.expectEqualStrings("東京", src[links[1].start..links[1].end]);
-    try t.expectEqualStrings("https://b.test", links[1].url);
+    const spans = try classify(src, &kinds, storage.allocator());
+    try t.expectEqual(2, spans.len);
+    try t.expectEqualStrings("visible", src[spans[0].start..spans[0].end]);
+    try t.expectEqualStrings("https://a.test/(path)", spans[0].action.url);
+    try t.expectEqualStrings("東京", src[spans[1].start..spans[1].end]);
+    try t.expectEqualStrings("https://b.test", spans[1].action.url);
 }

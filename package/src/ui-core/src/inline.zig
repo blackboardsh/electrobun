@@ -88,7 +88,7 @@ pub const InlineLayout = struct {
     frags: []Frag = &.{},
     glyphs: []PGlyph = &.{},
     markdown: ?*const MarkdownStyles = null,
-    markdown_links: []const @import("markdown.zig").Link = &.{},
+    markdown_spans: []const @import("markdown.zig").Span = &.{},
     syntax: []const @import("code_syntax.zig").Kind = &.{},
     width: f32 = 0,
     height: f32 = 0,
@@ -281,7 +281,7 @@ pub const Builder = struct {
     fn addMarkdown(b: *Builder, in: Input, src: []const u8, output: Allocator, il: *InlineLayout) !*const InlineLayout.MarkdownStyles {
         const md = @import("markdown.zig");
         const kinds = try b.arena.alloc(u16, src.len);
-        il.markdown_links = try md.classify(src, kinds, output);
+        il.markdown_spans = try md.classify(src, kinds, output);
         const styles = try output.create(InlineLayout.MarkdownStyles);
         styles.* = .empty;
         var start: usize = 0;
