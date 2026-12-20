@@ -131,6 +131,7 @@ pub const Box = struct {
     rel_y: f32 = 0,
     /// IFC when every child is inline-level
     inline_layout: ?*InlineLayout = null,
+    minimap_width: f32 = 0,
     /// anonymous block boxes for inline runs in mixed content
     anon: std.ArrayList(AnonBlock) = .empty,
     /// the parent that laid out this box this pass (display:none => false)
@@ -154,7 +155,7 @@ pub const Box = struct {
     }
     pub fn contentBox(b: *const Box) geom.Rect {
         const pb = b.border.add(b.padding);
-        return .{ .x = pb.left, .y = pb.top, .w = @max(0, b.w - pb.left - pb.right), .h = @max(0, b.h - pb.top - pb.bottom) };
+        return .{ .x = pb.left, .y = pb.top, .w = @max(0, b.w - pb.left - pb.right - b.minimap_width), .h = @max(0, b.h - pb.top - pb.bottom) };
     }
 
     fn clearLayoutData(b: *Box, gpa: Allocator) void {
@@ -977,12 +978,15 @@ pub const Layout = struct {
             const m = L.fonts.metrics(fid);
             nat_h = st.line_height.resolve(st.font_size, (m.ascent + m.descent + m.line_gap) / st.font_size);
             const multiline = n.tag == w.textarea;
-            const known_content_w: ?f32 = if (in.known_w) |kw| kw - pbw else if (r.w) |rw| rw - pbw else null;
-            const lay = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline) known_content_w else null, .perform = in.perform, .clip_x = false });
+            const width = in.known_w orelse r.w;
+            const known_content_w: ?f32 = if (width) |vw| vw - pbw else null;
+            const map_width = if (multiline) @import("minimap.zig").reserve(doc.getAttribute(it.node, "minimap"), known_content_w orelse 0) else 0;
+            if (in.perform) box.minimap_width = map_width;
+            const lay = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline and known_content_w != null) known_content_w.? - map_width else null, .perform = in.perform, .clip_x = false });
             if (in.perform and multiline and lay.markdown == null and text.len > 0 and doc.getAttribute(it.node, "data-code-editor") != null) {
                 const syntax = @import("code_syntax.zig");
                 if (syntax.Language.parse(doc.getAttribute(it.node, "data-language") orelse "")) |lang| {
-                    lay.syntax = syntax.tokenize(lay.arena.allocator(), text, lang) catch &.{};
+                    lay.syntax = syntax.tokenizeTheme(lay.arena.allocator(), text, lang, doc.getAttribute(it.node, "data-syntax-theme") orelse "") catch &.{};
                 }
             }
             il = lay;
@@ -1030,7 +1034,7 @@ pub const Layout = struct {
             if (il) |l| {
                 if (n.tag != w.textarea) shiftInline(l, centerOffset(fh - pbh, l, false));
                 box.inline_layout = l;
-                box.scroll_w = @max(fw - box.border.horizontal(), l.width + box.padding.horizontal());
+                box.scroll_w = @max(fw - box.border.horizontal(), l.width + box.padding.horizontal() + box.minimap_width);
                 box.scroll_h = @max(fh - box.border.vertical(), l.height + box.padding.vertical());
             } else {
                 box.scroll_w = fw - box.border.horizontal();

@@ -11,6 +11,8 @@ const inline_mod = @import("inline.zig");
 const font = @import("text/font.zig");
 const props = @import("css/properties.zig");
 const range_mod = @import("range.zig");
+const minimap = @import("minimap.zig");
+const Palette = @import("code_syntax.zig").Palette;
 
 const Allocator = std.mem.Allocator;
 const Document = dom.Document;
@@ -462,8 +464,8 @@ pub const Painter = struct {
         // inline content
         if (visible or true) {
             const pb = box.padding.add(box.border);
-            if (box.inline_layout) |il| try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy, &.{});
-            for (box.anon.items) |an| try p.paintInline(an.il, cx + pb.left, cy + an.y, deferred, cx, cy, &.{});
+            if (box.inline_layout) |il| try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy, &.{}, null);
+            for (box.anon.items) |an| try p.paintInline(an.il, cx + pb.left, cy + an.y, deferred, cx, cy, &.{}, null);
         }
 
         // block-level children (tree order); positioned ones are deferred
@@ -474,7 +476,7 @@ pub const Painter = struct {
                 // anonymous text blocks in flex/grid containers
                 const kb = p.L.getBox(k) orelse continue;
                 if (!kb.placed) continue;
-                if (kb.inline_layout) |il| try p.paintInline(il, cx + kb.x, cy + kb.y, deferred, cx, cy, &.{});
+                if (kb.inline_layout) |il| try p.paintInline(il, cx + kb.x, cy + kb.y, deferred, cx, cy, &.{}, null);
                 continue;
             }
             const kst = p.L.styleOf(k);
@@ -659,7 +661,10 @@ pub const Painter = struct {
             const scroll_y: f32 = if (ts) |s| s.scroll_y else if (n.tag == w.textarea) n.scroll_y else 0;
             // Partially visible lines extend beyond the control. Clip their
             // pointer targets to the same bounds as the displayed text.
-            const clip = ClipEntry{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) };
+            const map = if (box.minimap_width > 0) minimap.geometry(doc, it.node, .{ content.x, content.y }) else null;
+            const palette = if (map != null or il.syntax.len > 0) Palette.forTheme(st.color, st.background_color, doc.getAttribute(it.node, "data-syntax-theme") orelse "") else null;
+            var clip = ClipEntry{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) };
+            if (map) |g| clip.rect.w = @max(0, g.track.x - clip.rect.x);
             try p.clips.append(p.a(), clip);
             defer _ = p.clips.pop();
             try p.dl.push(.{ .push_clip = .{ .rect = clip.rect, .radii = clip.radii } });
@@ -684,7 +689,7 @@ pub const Painter = struct {
             // for visible lines. One font size of overscan covers ink overhang.
             il.refreshMarkdown(st);
             var visible = il.*;
-            if ((runs.len != 0 or il.markdown != null or il.syntax.len != 0 or diagnostics.len != 0) and st.text_shadow.len == 0) {
+            if ((map != null or runs.len != 0 or il.markdown != null or il.syntax.len != 0 or diagnostics.len != 0) and st.text_shadow.len == 0) {
                 var lines = il.lines;
                 while (lines.len > 0 and oy + lines[0].y + lines[0].h < bb.y - st.font_size)
                     lines = lines[1..];
@@ -692,7 +697,7 @@ pub const Painter = struct {
                     lines = lines[0 .. lines.len - 1];
                 visible.frags = if (lines.len == 0) &.{} else il.frags[lines[0].frag_start..lines[lines.len - 1].frag_end];
             }
-            try p.paintInline(&visible, ox, oy, &dummy, ox, oy, runs);
+            try p.paintInline(&visible, ox, oy, &dummy, ox, oy, runs, palette);
             if (diagnostics.len > 0) try p.paintDiagnostics(&visible, diagnostics, ox, oy);
             if (ts) |s| if (runs.len != 0 and s.caret != s.anchor) {
                 try p.paintSelection(il, it.node, @min(s.caret.int(), s.anchor.int()), @max(s.caret.int(), s.anchor.int()), ox, oy, Color.rgba(0, 117, 255, 90));
@@ -705,6 +710,7 @@ pub const Painter = struct {
                 };
             };
             try p.dl.push(.pop_clip);
+            if (map) |g| try minimap.draw(p.dl, g, il, p.L.controlText(it.node), st.color, palette.?);
             if (n.tag == w.select) {
                 // dropdown chevron
                 const cx = bb.x + bb.w - box.border.right - 12;
@@ -859,7 +865,7 @@ pub const Painter = struct {
 
     /// Inline content: inline-box decorations, text runs, decorations; atomic
     /// inlines are painted as their own (non-stacking) boxes.
-    fn paintInline(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, deferred: *std.ArrayList(Deferred), parent_x: f32, parent_y: f32, runs: []const TextRun) Allocator.Error!void {
+    fn paintInline(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, deferred: *std.ArrayList(Deferred), parent_x: f32, parent_y: f32, runs: []const TextRun, syntax_palette: ?Palette) Allocator.Error!void {
         const doc = p.doc;
         // inline box backgrounds and borders
         for (il.frags) |f| {
@@ -944,7 +950,7 @@ pub const Painter = struct {
                     } else if (il.syntax.len == 0) {
                         try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = st.color, .size = st.font_size } });
                     } else {
-                        const palette = @import("code_syntax.zig").Palette.forEditor(st.color, st.background_color);
+                        const palette = syntax_palette orelse Palette.forEditor(st.color, st.background_color);
                         // Partition the shaped glyphs in place. Token boundaries
                         // never participate in wrapping, metrics or caret layout.
                         const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
