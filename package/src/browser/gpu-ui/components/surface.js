@@ -119,7 +119,11 @@ export function mountUI(host, runtime, options) {
   listen('paste',e=>{
     if (e.target!==root) return
     const text = e.clipboardData.getData('text/plain')
-    if (options.paste?.(text) || key(text,false,false,true)) e.preventDefault()
+    if (options.paste?.(text)) { e.preventDefault(); return }
+    if (text && (ui.pasteText ? ui.pasteText(...copy(text)) : key(text,false,false,true))) {
+      e.preventDefault()
+      invalidate()
+    }
   })
   const decoder = new TextDecoder()
   function field(id,selection=false) {
@@ -132,7 +136,15 @@ export function mountUI(host, runtime, options) {
     if (e.target!==root) return
     const id = ui.focusedNode()
     if (!id || ui.isPassword(id)) return
-    const text = field(id,true)
+    let text
+    if (ui.selectionBytes) {
+      const p = ui.selectionBytes()
+      if (!p) return
+      try {
+        const [start,length] = new Uint32Array(ui.memory.buffer,p,2)
+        text = decoder.decode(new Uint8Array(ui.memory.buffer,start,length))
+      } finally { ui.clearSelectionBytes() }
+    } else text = field(id,true)
     if (!text) return
     e.clipboardData.setData('text/plain',text)
     e.preventDefault()

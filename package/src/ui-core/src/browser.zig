@@ -14,6 +14,7 @@ const Document = struct {
     mounts: std.ArrayList(struct { template: *tpl.Template, instance: *tpl.Instance }) = .empty,
     semantic_bytes: std.ArrayList(u8) = .empty,
     semantic_dirty: bool = true,
+    clipboard: []const u8 = "",
 
     fn create() !*Document {
         const doc = try a.create(Document);
@@ -33,6 +34,7 @@ const Document = struct {
         }
         doc.mounts.deinit(a);
         doc.semantic_bytes.deinit(a);
+        a.free(doc.clipboard);
         doc.rt.deinit();
         doc.ui.destroy();
         a.destroy(doc);
@@ -276,6 +278,38 @@ export fn setField(p: [*]u8, len: usize, v: [*]u8, n: usize) void {
     const id = ui.doc.elementById(p[0..len]);
     if (id != 0) ui.ix.setValue(id, v[0..n]) catch return;
 }
+// Only expose the focused document's selection. The JS adapter copies it
+// synchronously before returning to the event loop.
+var selection_info: [2]u32 = undefined;
+export fn clearSelectionBytes() void {
+    a.free(active.clipboard);
+    active.clipboard = "";
+}
+export fn selectionBytes() ?*[2]u32 {
+    clearSelectionBytes();
+    const id = ui.doc.focused;
+    const layout = @import("layout.zig");
+    if (ui.doc.get(id) == null or !layout.isTextInput(ui.doc, id) or layout.isPassword(ui.doc, id)) return null;
+    const edit = ui.ix.editState(id) catch return null;
+    active.clipboard = edit.copySelections(a) catch return null;
+    if (active.clipboard.len == 0) return null;
+    selection_info = .{ @intFromPtr(active.clipboard.ptr), @intCast(active.clipboard.len) };
+    return &selection_info;
+}
+export fn pasteText(p: [*]u8, len: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    const id = ui.doc.focused;
+    if (ui.doc.get(id) == null or !@import("layout.zig").isTextInput(ui.doc, id)) return false;
+    ui.ix.pasteText(p[0..len]);
+    active.rt.flush();
+    return true;
+}
+export fn editorSelectionCount(id: u32) u32 {
+    if (ui.doc.get(id) == null or !@import("layout.zig").isTextInput(ui.doc, id)) return 0;
+    const edit = ui.ix.editState(id) catch return 0;
+    return @intCast(edit.secondary.items.len + 1);
+}
+
 export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: bool) bool {
     defer a.free(p[0..@max(1, len)]);
     const id = ui.doc.focused;

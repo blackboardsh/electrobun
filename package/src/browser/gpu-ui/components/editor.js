@@ -30,10 +30,11 @@ export function codeEditor(id = 'editor', onInput = () => {}) {
     },
     position() {
       const ui = host.ui
-      const p = ui.editorPosition(host.node(selector))
+      const id = host.node(selector)
+      const p = ui.editorPosition(id)
       if (!p) throw Error('Editor position unavailable')
       const [line,column,lines,caret,top] = new Uint32Array(ui.memory.buffer,p,5)
-      return {line,column,lines,caret,top}
+      return {line,column,lines,caret,top,selections:ui.editorSelectionCount?.(id) ?? 1}
     }
   }
 }
