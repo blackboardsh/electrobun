@@ -1325,3 +1325,24 @@ test "Markdown field retains source offsets across styled runs and toggles" {
     try t.expect(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.markdown == null);
     try t.expectEqualStrings(source, ui.ix.value(id));
 }
+
+test "scrolling text hit regions cannot cover adjacent controls" {
+    const ui = try testUi(
+        \\<button id="copy" style="display:block;width:180px;height:36px">Copy</button>
+        \\<textarea readonly id="chat" data-follow-tail markdown="ranges" style="display:block;white-space:pre-wrap;width:180px;height:60px;overflow:auto"></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("chat");
+    const copy = ui.doc.elementById("copy");
+    const text = "abcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\n";
+    try ui.ix.setViewport(id, text, &.{.{ .start = 0, .end = text.len }});
+    _ = try ui.update();
+    try std.testing.expect(ui.doc.node(id).scroll_y > 50);
+    const origin = ui.ix.contentOrigin(id).?;
+    const above = ui.ix.contentOrigin(copy).?;
+    for (1..25) |dy| {
+        const y = above[1] + @as(f32, @floatFromInt(dy));
+        try std.testing.expectEqual(copy, ui.ix.hitTest(origin[0] + 12, y));
+    }
+    try std.testing.expectEqual(id, ui.ix.hitTest(origin[0] + 12, origin[1] + 10));
+}

@@ -646,7 +646,12 @@ pub const Painter = struct {
             const ts: ?TextState = if (p.hooks.text_state) |f| f(p.hooks.ctx, it.node) else null;
             const scroll_x: f32 = if (ts) |s| s.scroll_x else if (n.tag == w.textarea) n.scroll_x else 0;
             const scroll_y: f32 = if (ts) |s| s.scroll_y else if (n.tag == w.textarea) n.scroll_y else 0;
-            try p.dl.push(.{ .push_clip = .{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) } });
+            // Partially visible lines extend beyond the control. Clip their
+            // pointer targets to the same bounds as the displayed text.
+            const clip = ClipEntry{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) };
+            try p.clips.append(p.a(), clip);
+            defer _ = p.clips.pop();
+            try p.dl.push(.{ .push_clip = .{ .rect = clip.rect, .radii = clip.radii } });
             const ox = content.x - scroll_x;
             const oy = content.y - scroll_y;
             const runs: []const TextRun = if (ts) |state| state.runs else &.{};
