@@ -172,7 +172,14 @@ pub const Diagnostic = struct {
 };
 /// Sorted, disjoint secondary selections of a code editor. A collapsed
 /// range is a caret. UTF-8 offsets in textarea values equal layout offsets.
-pub const Selection = struct { anchor: u32, caret: u32 };
+pub const Selection = struct {
+    anchor: u32,
+    caret: u32,
+    // The painter consumes normalized bounds. The editor also tracks
+    // which end moves and a preferred column through shorter lines.
+    reversed: bool = false,
+    goal_x: ?f32 = null,
+};
 pub const TextState = struct {
     extra_selections: []const Selection = &.{},
     diagnostics: []const Diagnostic = &.{},

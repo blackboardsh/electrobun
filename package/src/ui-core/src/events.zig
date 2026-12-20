@@ -182,6 +182,7 @@ pub const EditState = struct {
         caret: u32,
         anchor: u32,
         secondary: []Selection,
+        goal_x: ?f32,
         whole_word: bool,
         fn bytes(self: Snapshot) usize {
             return self.text.len + self.secondary.len * @sizeOf(Selection);
@@ -199,7 +200,13 @@ pub const EditState = struct {
 
     fn primaryRange(e: *const EditState) Selection {
         const sel = e.selection();
-        return .{ .anchor = sel[0], .caret = sel[1] };
+        return .{ .anchor = sel[0], .caret = sel[1], .reversed = e.caret < e.anchor, .goal_x = e.goal_x };
+    }
+
+    fn setPrimary(e: *EditState, r: Selection) void {
+        e.anchor = if (r.reversed) r.caret else r.anchor;
+        e.caret = if (r.reversed) r.anchor else r.caret;
+        e.goal_x = r.goal_x;
     }
 
     fn orderedRanges(e: *const EditState, a: Allocator) ![]Selection {
@@ -1766,7 +1773,7 @@ pub const Interaction = struct {
             ix.gpa.free(copy);
             return;
         };
-        const snap = EditState.Snapshot{ .text = copy, .caret = e.caret, .anchor = e.anchor, .secondary = extras, .whole_word = e.whole_word };
+        const snap = EditState.Snapshot{ .text = copy, .caret = e.caret, .anchor = e.anchor, .secondary = extras, .goal_x = e.goal_x, .whole_word = e.whole_word };
         dest.append(ix.gpa, snap) catch snap.free(ix.gpa);
     }
 
@@ -1784,6 +1791,7 @@ pub const Interaction = struct {
         e.text.appendSliceAssumeCapacity(snap.text);
         e.caret = snap.caret;
         e.anchor = snap.anchor;
+        e.goal_x = snap.goal_x;
         e.secondary.deinit(ix.gpa);
         e.secondary = .fromOwnedSlice(snap.secondary);
         e.whole_word = snap.whole_word;
@@ -1844,30 +1852,70 @@ pub const Interaction = struct {
         ix.touchCaret(id);
     }
 
-    fn horizontalMove(text: []const u8, range: EditState.Selection, move: Horizontal, word: bool, line_mod: bool) u32 {
-        return switch (move) {
-            .left => if (range.anchor != range.caret) range.anchor else if (line_mod) lineStart(text, range.caret) else if (word) prevWord(text, range.caret) else prevChar(text, range.caret),
-            .right => if (range.anchor != range.caret) range.caret else if (line_mod) lineEnd(text, range.caret) else if (word) nextWord(text, range.caret) else nextChar(text, range.caret),
-            .home => lineStart(text, range.caret),
-            .end => lineEnd(text, range.caret),
-        };
-    }
-    const Horizontal = enum { left, right, home, end };
-
-    fn multiMove(ix: *Interaction, id: NodeId, e: *EditState, move: Horizontal, word: bool, line_mod: bool) void {
+    const Motion = enum { left, right, up, down, home, end };
+    fn movedRange(ix: *Interaction, id: NodeId, e: *EditState, range: EditState.Selection, move: Motion, mods: Modifiers) EditState.Selection {
         const text = e.text.items;
-        const main = horizontalMove(text, e.primaryRange(), move, word, line_mod);
-        var count: usize = 0;
-        for (e.secondary.items) |range| {
-            const off = horizontalMove(text, range, move, word, line_mod);
-            if (off == main or (count > 0 and e.secondary.items[count - 1].anchor == off)) continue;
-            e.secondary.items[count] = .{ .anchor = off, .caret = off };
-            count += 1;
+        const anchor = if (range.reversed) range.caret else range.anchor;
+        const caret = if (range.reversed) range.anchor else range.caret;
+        const collapse = !mods.shift and anchor != caret;
+        const line_mod = @import("builtin").os.tag == .macos and mods.meta;
+        const word = if (@import("builtin").os.tag == .macos) mods.alt else mods.ctrl;
+        const multiline = ix.doc.node(id).tag == ix.doc.atoms.textarea;
+        const vertical = (move == .up or move == .down) and multiline and !line_mod;
+        var gx = if (vertical) range.goal_x else null;
+        const next: u32 = switch (move) {
+            .left => if (collapse) range.anchor else if (line_mod) lineStart(text, caret) else if (word) prevWord(text, caret) else prevChar(text, caret),
+            .right => if (collapse) range.caret else if (line_mod) lineEnd(text, caret) else if (word) nextWord(text, caret) else nextChar(text, caret),
+            .up, .down => if (vertical) ix.verticalMove(id, e, caret, &gx, move == .down) else if (move == .down) @intCast(text.len) else 0,
+            .home => if (multiline and !mods.primary()) lineStart(text, caret) else 0,
+            .end => if (multiline and !mods.primary()) lineEnd(text, caret) else @intCast(text.len),
+        };
+        const fixed = if (mods.shift) anchor else next;
+        return .{ .anchor = @min(fixed, next), .caret = @max(fixed, next), .reversed = next < fixed, .goal_x = gx };
+    }
+
+    fn rangeBefore(_: void, l: EditState.Selection, r: EditState.Selection) bool {
+        return l.anchor < r.anchor or (l.anchor == r.anchor and l.caret < r.caret);
+    }
+
+    /// Motion can reorder selections or move several carets onto the same
+    /// byte. Keep the newest selection's direction when it joins a group.
+    /// Adjacent nonempty ranges remain independently editable.
+    fn moveSelections(ix: *Interaction, id: NodeId, e: *EditState, move: Motion, mods: Modifiers) void {
+        const primary = ix.movedRange(id, e, e.primaryRange(), move, mods);
+        if (e.secondary.items.len == 0) {
+            e.setPrimary(primary);
+        } else {
+            const ranges = ix.gpa.alloc(EditState.Selection, e.secondary.items.len + 1) catch return;
+            defer ix.gpa.free(ranges);
+            ranges[0] = primary;
+            for (e.secondary.items, ranges[1..]) |r, *dst| dst.* = ix.movedRange(id, e, r, move, mods);
+            std.mem.sort(EditState.Selection, ranges, {}, rangeBefore);
+            var count: usize = 0;
+            var main: usize = 0;
+            for (ranges) |r| {
+                const is_main = r.anchor == primary.anchor and r.caret == primary.caret;
+                if (count > 0) {
+                    const prev = &ranges[count - 1];
+                    if (r.anchor < prev.caret or (r.anchor == prev.caret and (r.caret == r.anchor or prev.anchor == prev.caret))) {
+                        prev.caret = @max(prev.caret, r.caret);
+                        if (is_main) {
+                            main = count - 1;
+                            prev.reversed = primary.reversed;
+                            prev.goal_x = primary.goal_x;
+                        }
+                        continue;
+                    }
+                }
+                if (is_main) main = count;
+                ranges[count] = r;
+                count += 1;
+            }
+            e.setPrimary(ranges[main]);
+            e.secondary.clearRetainingCapacity();
+            e.secondary.appendSliceAssumeCapacity(ranges[0..main]);
+            e.secondary.appendSliceAssumeCapacity(ranges[main + 1 .. count]);
         }
-        e.secondary.shrinkRetainingCapacity(count);
-        e.caret = main;
-        e.anchor = main;
-        e.goal_x = null;
         e.whole_word = false;
         ix.touchCaret(id);
     }
@@ -2183,14 +2231,15 @@ pub const Interaction = struct {
         e.clearSecondary();
         for (ranges, original) |r, prev| {
             if (prev.anchor == primary.anchor) {
-                e.anchor = r.anchor;
-                e.caret = r.caret;
+                e.setPrimary(r);
             }
         }
         for (ranges, original) |r, prev| {
-            if (prev.anchor == primary.anchor or (r.anchor == e.anchor and r.caret == e.caret)) continue;
+            if (prev.anchor == primary.anchor or (r.anchor == e.primaryRange().anchor and r.caret == e.primaryRange().caret)) continue;
             if (e.secondary.getLastOrNull()) |last| if (r.anchor == last.anchor and r.caret == last.caret) continue;
-            e.secondary.appendAssumeCapacity(r);
+            var reset = r;
+            reset.goal_x = null;
+            e.secondary.appendAssumeCapacity(reset);
         }
         e.goal_x = null;
         ix.textChanged(id);
@@ -2201,7 +2250,11 @@ pub const Interaction = struct {
         const raw = ix.doc.getAttribute(id, "data-indent-size") orelse "2";
         const size = std.math.clamp(std.fmt.parseInt(u32, raw, 10) catch 2, 1, 8);
         if (e.secondary.items.len > 0) {
-            if (!dedent and e.anchor == e.caret) return ix.multiEdit(id, e, .tab, "        "[0..size]);
+            if (!dedent and e.anchor == e.caret) {
+                for (e.secondary.items) |r| {
+                    if (r.anchor != r.caret) break;
+                } else return ix.multiEdit(id, e, .tab, "        "[0..size]);
+            }
             return ix.multiIndent(id, e, size, dedent);
         }
         const edit = (@import("code_edit.zig").indent(ix.gpa, e.text.items, e.anchor, e.caret, size, dedent) catch return) orelse return;
@@ -2330,31 +2383,10 @@ pub const Interaction = struct {
                 return;
             }
         }
-        if (e.secondary.items.len > 0 and !mods.shift) {
-            if (eqKey(key, "ArrowLeft")) return ix.multiMove(id, e, .left, word, line_mod);
-            if (eqKey(key, "ArrowRight")) return ix.multiMove(id, e, .right, word, line_mod);
-            if (!mods.primary() and eqKey(key, "Home")) return ix.multiMove(id, e, .home, word, line_mod);
-            if (!mods.primary() and eqKey(key, "End")) return ix.multiMove(id, e, .end, word, line_mod);
+        inline for (.{ "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End" }, [_]Motion{ .left, .right, .up, .down, .home, .end }) |name, move| {
+            if (std.mem.eql(u8, key, name)) return ix.moveSelections(id, e, move, mods);
         }
-        var new_caret: ?u32 = null;
-        if (std.mem.eql(u8, key, "ArrowLeft")) {
-            const sel = e.selection();
-            if (sel[0] != sel[1] and !mods.shift) new_caret = sel[0] else if (line_mod) new_caret = lineStart(text, e.caret) else if (word) new_caret = prevWord(text, e.caret) else new_caret = prevChar(text, e.caret);
-        } else if (std.mem.eql(u8, key, "ArrowRight")) {
-            const sel = e.selection();
-            if (sel[0] != sel[1] and !mods.shift) new_caret = sel[1] else if (line_mod) new_caret = lineEnd(text, e.caret) else if (word) new_caret = nextWord(text, e.caret) else new_caret = nextChar(text, e.caret);
-        } else if (std.mem.eql(u8, key, "Home")) {
-            new_caret = if (multiline and !mods.primary()) lineStart(text, e.caret) else 0;
-        } else if (std.mem.eql(u8, key, "End")) {
-            new_caret = if (multiline and !mods.primary()) lineEnd(text, e.caret) else @intCast(text.len);
-        } else if (std.mem.eql(u8, key, "ArrowUp") or std.mem.eql(u8, key, "ArrowDown")) {
-            const down = std.mem.eql(u8, key, "ArrowDown");
-            if (!multiline or line_mod) {
-                new_caret = if (down) @intCast(text.len) else 0;
-            } else {
-                new_caret = ix.verticalMove(id, e, down);
-            }
-        } else if (std.mem.eql(u8, key, "Backspace")) {
+        if (std.mem.eql(u8, key, "Backspace")) {
             if (readonly) return;
             if (e.secondary.items.len > 0) return ix.multiEdit(id, e, if (line_mod) .back_line else if (word) .back_word else .back, "");
             const sel = e.selection();
@@ -2398,13 +2430,6 @@ pub const Interaction = struct {
             ix.touchCaret(id);
             return;
         }
-        if (new_caret) |c| {
-            if (!std.mem.eql(u8, key, "ArrowUp") and !std.mem.eql(u8, key, "ArrowDown")) e.goal_x = null;
-            e.clearSecondary();
-            e.caret = c;
-            if (!mods.shift) e.anchor = c;
-            ix.touchCaret(id);
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -2442,16 +2467,16 @@ pub const Interaction = struct {
         return il.caretAt(id, ix.layoutOffset(id, e, e.caret));
     }
 
-    fn verticalMove(ix: *Interaction, id: NodeId, e: *EditState, down: bool) u32 {
-        const b = layout.boxOfNode(ix.doc.node(id)) orelse return e.caret;
-        const il = b.inline_layout orelse return e.caret;
-        const c = ix.caretRect(id, il, e) orelse return e.caret;
-        const gx = e.goal_x orelse c.x;
-        e.goal_x = gx;
+    fn verticalMove(ix: *Interaction, id: NodeId, e: *EditState, caret: u32, goal_x: *?f32, down: bool) u32 {
+        const b = layout.boxOfNode(ix.doc.node(id)) orelse return caret;
+        const il = b.inline_layout orelse return caret;
+        const c = il.caretAt(id, ix.layoutOffset(id, e, caret)) orelse return caret;
+        const gx = goal_x.* orelse c.x;
+        goal_x.* = gx;
         const ny = if (down) c.y + c.h * 1.5 else c.y - c.h * 0.5;
         if (ny < 0) return 0;
         if (ny > il.height) return @intCast(e.text.items.len);
-        const at = il.offsetAt(id, gx, ny) orelse return e.caret;
+        const at = il.offsetAt(id, gx, ny) orelse return caret;
         return ix.valueOffset(id, e, at);
     }
 
@@ -2968,4 +2993,83 @@ test "multi selection shared lines indent only once, movement and newline" {
     try t.expectEqualStrings(">x  x \n>  x ", e.text.items);
     try ix.setValue(id, "new");
     try t.expectEqual(0, e.secondary.items.len);
+}
+
+test "multi selection vertical motion preserves distinct columns through blank lines" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor>ab x\n\n123456\na x\n.\n123456</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    const primary = Modifiers{ .meta = true, .ctrl = true };
+    e.anchor = 3;
+    e.caret = 3;
+    ix.keyDown("d", primary);
+    ix.keyDown("d", primary);
+    ix.keyDown("ArrowDown", .{});
+    try t.expectEqual(5, e.secondary.items[0].caret);
+    try t.expectEqual(18, e.caret);
+    ix.textInput("x");
+    ix.keyDown("z", primary);
+    _ = try ui.update();
+    ix.keyDown("ArrowDown", .{});
+    try t.expectEqual(10, e.secondary.items[0].caret);
+    try t.expectEqual(22, e.caret);
+    ix.keyDown("ArrowUp", .{ .shift = true });
+    ix.keyDown("ArrowUp", .{ .shift = true });
+    const copy = try e.copySelections(t.allocator);
+    defer t.allocator.free(copy);
+    try t.expectEqualStrings("\n\n1234\n\n.\n123", copy);
+    try t.expect(e.secondary.items[0].reversed);
+    try t.expectEqual(16, e.caret);
+    try t.expectEqual(22, e.anchor);
+    ix.keyDown("ArrowDown", .{ .shift = true });
+    ix.keyDown("ArrowDown", .{ .shift = true });
+    try t.expectEqual(10, e.secondary.items[0].anchor);
+    try t.expectEqual(10, e.secondary.items[0].caret);
+    try t.expectEqual(22, e.caret);
+    ix.textInput("!");
+    try t.expectEqualStrings("ab x\n\n1234!56\na x\n.\n123!456", e.text.items);
+}
+
+test "multi selection reverse UTF-8 shift motion, undo and overlap" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor>éxéxé</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    e.anchor = 2;
+    e.caret = 3;
+    const primary = Modifiers{ .meta = true, .ctrl = true };
+    ix.keyDown("d", primary);
+    ix.keyDown("ArrowLeft", .{});
+    ix.keyDown("ArrowLeft", .{ .shift = true });
+    ix.textInput("a");
+    try t.expectEqualStrings("axaxé", e.text.items);
+    ix.keyDown("z", primary);
+    ix.keyDown("ArrowRight", .{ .shift = true });
+    try t.expectEqual(e.anchor, e.caret);
+    try t.expectEqual(2, e.secondary.items[0].anchor);
+    try t.expectEqual(2, e.secondary.items[0].caret);
+    ix.keyDown("ArrowRight", .{ .shift = true });
+    ix.keyDown("ArrowRight", .{ .shift = true });
+    try t.expectEqual(1, e.secondary.items.len);
+    ix.keyDown("ArrowRight", .{ .shift = true });
+    try t.expectEqual(0, e.secondary.items.len);
+    try t.expectEqual(2, e.anchor);
+    try t.expectEqual(8, e.caret);
+    ix.textInput("!");
+    try t.expectEqualStrings("é!", e.text.items);
 }
