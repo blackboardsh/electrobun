@@ -22,7 +22,7 @@ The compiler Worker uses the stock AssemblyScript frontend with a virtual resolv
 
 The host mounts view.html and style.css. Use onclick={bump} with a named zero-argument export. The SDK uses AssemblyScript's UTF-16 strings. The guest writes numeric state through signal(name, value). A headless module can omit the Spark SDK entirely. There is no npm resolution, general-purpose filesystem or async task scheduler.
 
-GPU UI uses the same Zig template engine, portable text backend, frame builder and WGSL as desktop. The browser adapter draws single-pass frames, falling back to the CPU renderer for layers and image commands or if WebGPU is unavailable. The starter includes a subset font. The icon belongs to the shell. Input includes pointer events, keyboard navigation and typed text.
+GPU UI uses the same Zig template engine, portable text backend, frame builder and WGSL as desktop. The browser adapter draws single-pass frames including image textures on WebGPU. Each document owns its image bindings, so updating one panel can reuse the other panels’ textures. Layers, oversized textures and embedded surfaces use CPU rendering. The CPU renderer also works without WebGPU. The starter includes a subset font. The icon belongs to the shell. Input includes pointer events, keyboard navigation and typed text.
 
 ## Embedded views
 

@@ -146,6 +146,50 @@ draw(left)
 c.present()
 const resized = await readback()
 assert.ok(resized[0] > 230 && resized.at(-4) > 230, 'Expected resized surface')
+// The same image id and version in two documents must refer to separate
+// textures. The canvas also contains an ordinary prim above each image.
+function setPixel(r,g,b,a=255) {
+  assert.ok(ui.setImage(...copy(new Uint8Array([120,r,g,b,a])),1,1,1))
+}
+function imagePanel(rect,r,g,b) {
+  const handle = ui.newDocument()
+  const panel = {}
+  for (const fn of ['drawImages','imageCount','imageDraws','data'])
+    panel[fn] = (...args)=>{ ui.useDocument(handle); return ui[fn](...args) }
+  panel.memory = ui.memory
+  setPixel(r,g,b)
+  assert.ok(ui.mount(...copy('<img src="x"><div></div>'),
+    ...copy('body{margin:0;background:#000}img{width:100px;height:100px}div{position:absolute;top:10px;left:10px;width:10px;height:10px;background:white}')))
+  assert.equal(ui.draw(100,100,1),0) // legacy hosts still choose CPU
+  return {
+    paint() { assert.ok(c.paint(panel,100,100,1,rect,{...rect,height:70})) },
+    dispose() { c.release(panel); ui.dropDocument(handle) },
+  }
+}
+c.clear()
+const red = imagePanel({x:0,y:0,width:100,height:100},255,0,0)
+const green = imagePanel({x:100,y:0,width:100,height:100},0,255,0)
+red.paint()
+green.paint()
+c.present()
+const pixel = (data,x,y) => data.slice((y*canvas.width+x)*4,(y*canvas.width+x+1)*4).join(',')
+const colors = await readback()
+assert.equal(pixel(colors,40,40),'255,0,0,255')
+assert.equal(pixel(colors,140,40),'0,255,0,255')
+assert.equal(pixel(colors,15,15),'255,255,255,255')
+assert.equal(pixel(colors,140,90),'0,0,0,0')
+setPixel(0,0,255,128)
+green.paint()
+c.present()
+const replaced = await readback()
+assert.equal(pixel(replaced,140,40),'0,0,128,255')
+assert.equal(pixel(replaced,40,40),'255,0,0,255')
+ui.removeImage(...copy('x'))
+green.paint()
+c.present()
+assert.equal(pixel(await readback(),140,40),'0,0,0,255')
+red.dispose()
+green.dispose()
 assert.equal(await device.popErrorScope(), null)
 c.dispose()
 device.destroy()

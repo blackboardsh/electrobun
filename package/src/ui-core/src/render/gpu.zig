@@ -140,6 +140,10 @@ pub const Renderer = struct {
     targets: std.ArrayList(Target) = .empty,
     free_layers: std.ArrayList(u32) = .empty,
 
+    // Browser ABI, one record per visible image primitive: first instance,
+    // document-local id, version, width, height, RGBA8 pointer.
+    image_draws: std.ArrayList([6]u32) = .empty,
+    image_limit: u32 = 0,
     prims: std.ArrayList(Prim) = .empty,
     ops: std.ArrayList(Op) = .empty,
     blur_params: std.ArrayList([4]f32) = .empty,
@@ -153,6 +157,7 @@ pub const Renderer = struct {
     }
 
     pub fn deinitSinglePass(r: *Renderer) void {
+        r.image_draws.deinit(r.gpa);
         r.glyphs.deinit(r.gpa);
         r.prims.deinit(r.gpa);
         r.ops.deinit(r.gpa);
@@ -168,9 +173,10 @@ pub const Renderer = struct {
     }
 
     pub fn browserFrame(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) ![]const u8 {
-        // Multi-pass compositing and image textures still use the CPU twin.
+        // Only hosts consuming the image draw records can sample images.
         for (dl.cmds.items) |cmd| switch (cmd) {
-            .push_layer, .image, .surface => return error.RequiresCPU,
+            .push_layer, .surface => return error.RequiresCPU,
+            .image => if (!web or r.image_limit == 0) return error.RequiresCPU,
             else => {},
         };
         r.width = w;
@@ -329,7 +335,9 @@ pub const Renderer = struct {
     fn createImageTex(r: *Renderer, w: u32, h: u32, rgba_premul: []const u8) !ImageTex {
         const api = r.api;
         const tex = api.deviceCreateTexture(r.ctx.device, &.{ .usage = wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_dst, .size = .{ .width = w, .height = h }, .format = wgpu.TextureFormat.rgba8_unorm }) orelse return error.Texture;
+        errdefer api.textureRelease(tex);
         const view = api.textureCreateView(tex, null) orelse return error.Texture;
+        errdefer api.textureViewRelease(view);
         api.queueWriteTexture(r.ctx.queue, &.{ .texture = tex }, rgba_premul.ptr, rgba_premul.len, &.{ .bytes_per_row = w * 4, .rows_per_image = h }, &.{ .width = w, .height = h });
         const entries = [_]wgpu.BindGroupEntry{.{ .binding = 0, .texture_view = view }};
         const bind = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl1, .entry_count = 1, .entries = &entries }) orelse return error.BindGroup;
@@ -340,12 +348,16 @@ pub const Renderer = struct {
     fn textureFor(r: *Renderer, id: u32) ?ImageTex {
         const store = r.store orelse return null;
         const img = store.get(id) orelse return null;
-        if (r.textures.get(id)) |t| {
+        if (r.textures.getPtr(id)) |t| {
             if (t.version == img.version) return t.tex;
+            const replacement = r.createImageTex(img.w, img.h, img.px) catch return null;
             releaseImage(r.api, t.tex);
+            t.* = .{ .tex = replacement, .version = img.version };
+            return replacement;
         }
+        r.textures.ensureUnusedCapacity(r.gpa, 1) catch return null;
         const tex = r.createImageTex(img.w, img.h, img.px) catch return null;
-        r.textures.put(r.gpa, id, .{ .tex = tex, .version = img.version }) catch return null;
+        r.textures.putAssumeCapacity(id, .{ .tex = tex, .version = img.version });
         return tex;
     }
 
@@ -527,6 +539,7 @@ pub const Renderer = struct {
     }
 
     fn buildFrame(r: *Renderer, dl: *const paint.DisplayList) !void {
+        r.image_draws.clearRetainingCapacity();
         r.prims.clearRetainingCapacity();
         r.ops.clearRetainingCapacity();
         r.blur_params.clearRetainingCapacity();
@@ -647,9 +660,11 @@ pub const Renderer = struct {
                 }
             },
             .image => |c| {
-                if (web) return error.RequiresCPU;
-                const img = r.textureFor(c.image) orelse continue;
-                try b.setBind(img.bind);
+                const img = if (web) (r.store orelse return error.RequiresCPU).get(c.image) orelse return error.RequiresCPU else r.textureFor(c.image) orelse continue;
+                if (web) {
+                    if (img.w > r.image_limit or img.h > r.image_limit) return error.RequiresCPU;
+                } else try b.setBind(img.bind);
+                const first = r.prims.items.len;
                 const iw: f32 = @floatFromInt(img.w);
                 const ih: f32 = @floatFromInt(img.h);
                 try b.emit(.{
@@ -660,6 +675,7 @@ pub const Renderer = struct {
                     .params = .{ c.opacity, 0, 0, 0 },
                     .xf1 = .{ 0, 0, kindBits(.image), 0 },
                 });
+                if (web and r.prims.items.len > first) try r.image_draws.append(r.gpa, .{ @intCast(first), c.image, img.version, img.w, img.h, @intFromPtr(img.px.ptr) });
             },
             .surface => {},
             .push_clip => |c| {
@@ -780,6 +796,14 @@ pub const Renderer = struct {
     pub fn render(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) !void {
         r.scale = scale;
         try r.ensureTargets(w, h);
+        if (r.store) |store| {
+            var it = r.textures.iterator();
+            while (it.next()) |entry| {
+                if (store.get(entry.key_ptr.*) != null) continue;
+                releaseImage(r.api, entry.value_ptr.tex);
+                r.textures.removeByPtr(entry.key_ptr);
+            }
+        }
         // layer textures freed last frame are reusable again
         r.free_layers.clearRetainingCapacity();
         var ti: u32 = 1;

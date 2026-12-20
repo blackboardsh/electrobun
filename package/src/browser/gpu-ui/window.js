@@ -107,16 +107,14 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
       r.dirty = false
       r.before?.(r.root.clientWidth,r.root.clientHeight)
       if (!regions.has(r)) continue
-      const n = gpu && r.ui.draw(width,height,scale)
-      if (gpu && !n) {
-        // The CPU path supports images and multipass layers too. A canvas
+      if (gpu && !gpu.paint(r.ui,width,height,scale,r.rect,r.clip)) {
+        // Multipass layers and oversized textures need the CPU path. A canvas
         // cannot change context type, so rebuild the whole window once.
         fallback()
         request()
         return
       }
-      if (gpu) gpu.draw(new Uint8Array(api.memory.buffer,api.data(),n),scale,r.rect,r.clip)
-      else {
+      if (!gpu) {
         const ptr = r.ui.frame(width,height,scale)
         if (!ptr) throw Error('GPU UI region render failed')
         cpu.putImageData(new ImageData(new Uint8ClampedArray(api.memory.buffer,ptr,width*height*4),width,height),x,y,r.clip.x-x,r.clip.y-y,r.clip.width,r.clip.height)
@@ -172,6 +170,7 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
         observer?.disconnect()
         for (const parent of r.clips) parent.removeEventListener('scroll',request)
         r.semantics?.dispose()
+        gpu?.release(r.ui)
         regions.delete(r)
         api.dropDocument(handle)
         active = null

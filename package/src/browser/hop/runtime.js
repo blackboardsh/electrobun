@@ -328,15 +328,14 @@ export function createSurface(runtime, root, dispatch = () => {}) {
         console.warn(e)
       }
     }
-    const n = gpu && ui.draw(w, h, scale)
-    const canvas = n ? hardware : software
+    if (gpu && hardware.width !== w) hardware.width = w
+    if (gpu && hardware.height !== h) hardware.height = h
+    const n = gpu && gpu.paint(ui,w,h,scale)
     hardware.hidden = !n
     software.hidden = !!n
-    if (canvas.width !== w) canvas.width = w
-    if (canvas.height !== h) canvas.height = h
-    if (n) {
-      gpu.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), scale)
-    } else {
+    if (!n) {
+      if (software.width !== w) software.width = w
+      if (software.height !== h) software.height = h
       const p = ui.frame(w, h, scale)
       if (!p) throw Error('GPU UI frame failed')
       const pixels = new Uint8ClampedArray(ui.memory.buffer, p, w * h * 4)

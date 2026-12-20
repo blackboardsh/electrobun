@@ -186,6 +186,22 @@ export fn draw(w: u32, h: u32, scale: f32) usize {
     primitives = gpu.browserFrame(&ui.dl, w, h, scale) catch return 0;
     return primitives.len;
 }
+// The image records and pixel addresses are valid until the next UI update.
+export fn drawImages(w: u32, h: u32, scale: f32, max_dimension: u32) usize {
+    gpu.store = &ui.images;
+    gpu.image_limit = max_dimension;
+    defer {
+        gpu.store = null;
+        gpu.image_limit = 0;
+    }
+    return draw(w, h, scale);
+}
+export fn imageDraws() [*]const [6]u32 {
+    return gpu.image_draws.items.ptr;
+}
+export fn imageCount() usize {
+    return gpu.image_draws.items.len;
+}
 export fn data() [*]const u8 {
     return primitives.ptr;
 }

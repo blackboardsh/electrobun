@@ -66,6 +66,42 @@ export function gpuCanvas(
       entries: resources.map((resource, binding) => ({ binding, resource })),
     })
   const images = group(1, [maps[3].createView()])
+  // Image slots belong to one document. All regions in a shared window
+  // use the same device and memory, but may have an image with id 1.
+  const documents = new Map()
+  function release(ui) {
+    const cache = documents.get(ui)
+    if (!cache) return
+    for (const item of cache.values()) item.texture.destroy()
+    documents.delete(ui)
+  }
+  let serial = 0
+  function prepare(ui, count) {
+    if (!count) { release(ui); return }
+    const records = new Uint32Array(ui.memory.buffer, ui.imageDraws(), count * 6)
+    const cache = documents.get(ui) ?? new Map()
+    documents.set(ui, cache)
+    const frame = ++serial
+    for (let i = 0; i < records.length; i += 6) {
+      const id = records[i+1], version = records[i+2]
+      let item = cache.get(id)
+      if (item?.version !== version) {
+        const w = records[i+3], h = records[i+4], ptr = records[i+5]
+        item?.texture.destroy()
+        const tex = texture(w,h)
+        item = { texture:tex, version, binding:group(1,[tex.createView()]) }
+        cache.set(id,item)
+        queue.writeTexture({texture:tex}, new Uint8Array(ui.memory.buffer,ptr,w*h*4),
+          {bytesPerRow:w*4}, [w,h])
+      }
+      item.frame = frame
+    }
+    for (const [id,item] of cache) if (item.frame !== frame) {
+      item.texture.destroy()
+      cache.delete(id)
+    }
+    return {records,cache}
+  }
   let storage, bindings, backing
   const matchesCanvas = () =>
     backing?.width === canvas.width && backing.height === canvas.height
@@ -86,7 +122,17 @@ export function gpuCanvas(
       }]}).end()
       queue.submit([encoder.finish()])
     },
-    draw(bytes, scale, rect, clip = rect) {
+    release,
+    paint(ui, width, height, scale, rect, clip) {
+      const n = ui.drawImages
+        ? ui.drawImages(width,height,scale,device.limits.maxTextureDimension2D)
+        : ui.draw(width,height,scale)
+      if (!n) { release(ui); return false }
+      const batch = prepare(ui, ui.imageCount?.() ?? 0)
+      this.draw(new Uint8Array(ui.memory.buffer,ui.data(),n),scale,rect,clip,batch)
+      return true
+    },
+    draw(bytes, scale, rect, clip = rect, batch) {
       // Regions cover their entire viewport opaquely. Resize invalidates them all.
       if (retained && !matchesCanvas()) {
         backing?.destroy()
@@ -130,8 +176,23 @@ export function gpuCanvas(
       if (clip) pass.setScissorRect(clip.x, clip.y, clip.width, clip.height)
       pass.setPipeline(pipeline)
       pass.setBindGroup(0, bindings)
-      pass.setBindGroup(1, images)
-      pass.draw(4, bytes.length / 224)
+      // Split only around image primitives. Keep original instance offsets
+      // so the same transform, clipping and blending code handles all draws.
+      let first = 0
+      function range(end, binding) {
+        if (end <= first) return
+        pass.setBindGroup(1,binding)
+        pass.draw(4,end-first,0,first)
+        first = end
+      }
+      if (batch) {
+        const {records,cache} = batch
+        for (let i = 0; i < records.length; i += 6) {
+          range(records[i],images)
+          range(records[i]+1,cache.get(records[i+1]).binding)
+        }
+      }
+      range(bytes.length / 224,images)
       pass.end()
       queue.submit([encoder.finish()])
     },
@@ -146,6 +207,7 @@ export function gpuCanvas(
       queue.submit([encoder.finish()])
     },
     dispose() {
+      for (const ui of documents.keys()) release(ui)
       backing?.destroy()
       context.unconfigure()
       uniform.destroy()
