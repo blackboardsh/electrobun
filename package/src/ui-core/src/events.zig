@@ -1686,6 +1686,47 @@ pub const Interaction = struct {
         return if (cmd == .go) "" else result.label(buf);
     }
 
+    // Keep the same position in the token stream through whitespace changes.
+    fn formattedPosition(before: []const u8, after: []const u8, pos: u32) u32 {
+        var cursor: usize = 0;
+        for (before[0..@min(pos, before.len)]) |byte| {
+            if (std.ascii.isWhitespace(byte)) continue;
+            while (cursor < after.len and std.ascii.isWhitespace(after[cursor])) cursor += 1;
+            if (cursor == after.len) break;
+            cursor += 1;
+        }
+        while (cursor < after.len and (after[cursor] & 0xc0) == 0x80) cursor += 1;
+        if (pos < before.len and !std.ascii.isWhitespace(before[pos])) {
+            while (cursor < after.len and std.ascii.isWhitespace(after[cursor])) cursor += 1;
+        }
+        return @intCast(cursor);
+    }
+
+    /// Apply one undoable formatter response without focusing a background tab.
+    pub fn applyEditorFormat(ix: *Interaction, id: NodeId, expected: []const u8, formatted: []const u8, limit: usize) !void {
+        const n = ix.doc.get(id) orelse return error.NoEditor;
+        if (!ix.codeEditor(id) or n.hasAttr(ix.doc.atoms.disabled) or n.hasAttr(ix.doc.atoms.readonly)) return error.ReadOnly;
+        const e = try ix.editState(id);
+        if (e.composing != null) return error.Composing;
+        if (!std.mem.eql(u8, e.text.items, expected)) return error.StaleDocument;
+        if (std.mem.eql(u8, expected, formatted)) return;
+        const max = if (n.getAttr(ix.doc.atoms.maxlength)) |v| @min(limit, std.fmt.parseInt(usize, v, 10) catch limit) else limit;
+        if (expected.len > history_limit or formatted.len > @min(max, history_limit)) return error.EditTooLarge;
+        if (!std.unicode.utf8ValidateSlice(formatted)) return error.InvalidUtf8;
+        const anchor = formattedPosition(expected, formatted, e.anchor);
+        const caret = formattedPosition(expected, formatted, e.caret);
+        try e.text.ensureTotalCapacity(ix.gpa, formatted.len);
+        ix.pushUndo(e);
+        e.text.clearRetainingCapacity();
+        e.text.appendSliceAssumeCapacity(formatted);
+        e.anchor = anchor;
+        e.caret = caret;
+        e.goal_x = null;
+        e.reveal_after_layout = true;
+        ix.textChanged(id);
+        _ = ix.fire(.input, id);
+    }
+
     fn codeEditor(ix: *Interaction, id: NodeId) bool {
         return ix.doc.node(id).tag == ix.doc.atoms.textarea and ix.doc.getAttribute(id, "data-code-editor") != null;
     }

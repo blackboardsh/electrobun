@@ -175,6 +175,11 @@ export function mountUI(host, runtime, options) {
       const packed=new Uint8Array(Int32Array.from(runs).buffer)
       if(!ui.setTextViewport(node(selector),...copy(text),...copy(packed)))throw Error('Invalid viewport')
     },
+    applyEditorFormat(selector, expected, formatted, limit) {
+      if (!ui.applyEditorFormat?.(node(selector),...copy(expected),...copy(formatted),limit)) return false
+      invalidate()
+      return true
+    },
     editorCommand(selector, op, query, replacement, exact, limit) {
       const ptr = ui.editorCommand(node(selector),op,...copy(query),...copy(replacement),+exact,limit)
       const [start,length] = new Uint32Array(ui.memory.buffer,ptr,2)

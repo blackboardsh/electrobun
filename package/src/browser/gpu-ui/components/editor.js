@@ -11,6 +11,9 @@ export function codeEditor(id = 'editor', onInput = () => {}) {
     attach(surface) { host = surface },
     focus() { host.focus(selector) },
     load(text,language='') { host.load(selector,text,language) },
+    applyFormat(expected, formatted, limit=8*1024*1024) {
+      return host.applyEditorFormat(selector, expected, formatted, limit)
+    },
     value() { return host.field(selector) },
     get searchable() { return typeof host?.ui.editorCommand === 'function' },
     hasConflict() { return !!host?.ui.editorHasConflict?.(host.node(selector)) },

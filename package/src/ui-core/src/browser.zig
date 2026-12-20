@@ -334,6 +334,14 @@ export fn loadField(id: u32, p: [*]u8, n: usize) bool {
     return true;
 }
 
+export fn applyEditorFormat(id: u32, p: [*]u8, n: usize, r: [*]u8, m: usize, limit: u32) bool {
+    defer a.free(p[0..@max(n, 1)]);
+    defer a.free(r[0..@max(m, 1)]);
+    ui.ix.applyEditorFormat(id, p[0..n], r[0..m], limit) catch return false;
+    active.rt.flush();
+    return true;
+}
+
 var editor_message: [80]u8 = undefined;
 var editor_status: [2]u32 = undefined;
 export fn editorCommand(id: u32, op: u32, p: [*]u8, n: usize, r: [*]u8, m: usize, exact: bool, limit: u32) *[2]u32 {
