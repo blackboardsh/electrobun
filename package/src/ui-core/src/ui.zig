@@ -1025,6 +1025,30 @@ test "code editor first click after unfocused wheel uses scrolled coordinates" {
     try std.testing.expectEqual(@as(u32, 8), (try ui.ix.editState(id)).caret);
 }
 
+test "code editor switches syntax palettes with computed colors" {
+    const ui = try testUi(
+        \\<textarea data-code-editor data-language="ts" id="src">const x = 42; // note
+        \\"Hello"</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    const Case = struct { style: []const u8, colors: [5]u32 };
+    for ([_]Case{
+        .{ .style = "background:#fff;color:#202020", .colors = .{ 0x202020, 0x7228ac, 0x096536, 0xa23a02, 0x556570 } },
+        .{ .style = "background:#fff;color:#000", .colors = .{ 0x000000, 0x520084, 0x004621, 0x7a2200, 0x344357 } },
+        .{ .style = "background:#000;color:#fff", .colors = .{ 0xffffff, 0xffc4ff, 0x93ffbe, 0xffdf82, 0xc1d7ee } },
+        .{ .style = "background:#1e1e1e;color:#d4d4d4", .colors = .{ 0xd4d4d4, 0xd8acff, 0x99e3b4, 0xffbc85, 0x99aaba } },
+    }) |case| {
+        try ui.doc.setAttribute(id, "style", case.style);
+        _ = try ui.update();
+        for (case.colors) |color| {
+            for (ui.dl.cmds.items) |cmd| {
+                if (cmd == .glyphs and cmd.glyphs.color.eql(geom.Color.hex(color))) break;
+            } else return error.MissingTokenColor;
+        }
+    }
+}
+
 test "code editor colors code without moving glyphs or changing the caret" {
     const syntax = @import("code_syntax.zig");
     const ui = try testUi(

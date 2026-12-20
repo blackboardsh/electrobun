@@ -27,14 +27,40 @@ pub const Kind = enum(u8) {
     comment,
 
     pub fn color(kind: Kind, base: Color) Color {
-        const light_text = base.g >= 128;
-        var result = switch (kind) {
+        return Palette.forEditor(base, .transparent).color(kind, base);
+    }
+};
+
+pub const Palette = struct {
+    keyword: u32,
+    string: u32,
+    number: u32,
+    comment: u32,
+
+    /// Pure black on white and white on black opt into high contrast.
+    /// On transparent editors the backing surface is unknown, so retain
+    /// the previous foreground-based choice.
+    pub fn forEditor(base: Color, background: Color) Palette {
+        if (background.eql(Color.black) and base.eql(Color.white))
+            return .{ .keyword = 0xffc4ff, .string = 0x93ffbe, .number = 0xffdf82, .comment = 0xc1d7ee };
+        if (background.eql(Color.white) and base.eql(Color.black))
+            return .{ .keyword = 0x520084, .string = 0x004621, .number = 0x7a2200, .comment = 0x344357 };
+        const light_text = if (background.a == 255)
+            @as(u32, background.r) * 299 + @as(u32, background.g) * 587 + @as(u32, background.b) * 114 < 128000
+        else
+            base.g >= 128;
+        if (light_text) return .{ .keyword = 0xd8acff, .string = 0x99e3b4, .number = 0xffbc85, .comment = 0x99aaba };
+        return .{ .keyword = 0x7228ac, .string = 0x096536, .number = 0xa23a02, .comment = 0x556570 };
+    }
+
+    pub fn color(self: Palette, kind: Kind, base: Color) Color {
+        var result = Color.hex(switch (kind) {
             .plain => return base,
-            .keyword => Color.hex(if (light_text) 0xd8acff else 0x7228ac),
-            .string => Color.hex(if (light_text) 0x99e3b4 else 0x096536),
-            .number => Color.hex(if (light_text) 0xffbc85 else 0xa23a02),
-            .comment => Color.hex(if (light_text) 0x99aaba else 0x556570),
-        };
+            .keyword => self.keyword,
+            .string => self.string,
+            .number => self.number,
+            .comment => self.comment,
+        });
         result.a = base.a;
         return result;
     }

@@ -821,6 +821,7 @@ pub const Painter = struct {
                     } else if (il.syntax.len == 0) {
                         try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = st.color, .size = st.font_size } });
                     } else {
+                        const palette = @import("code_syntax.zig").Palette.forEditor(st.color, st.background_color);
                         // Partition the shaped glyphs in place. Token boundaries
                         // never participate in wrapping, metrics or caret layout.
                         const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
@@ -829,7 +830,7 @@ pub const Painter = struct {
                             const kind = il.syntax[@min(glyphs[start].src, il.syntax.len - 1)];
                             var end = start + 1;
                             while (end < glyphs.len and il.syntax[@min(glyphs[end].src, il.syntax.len - 1)] == kind) end += 1;
-                            try p.dl.push(.{ .glyphs = .{ .glyphs = out[start..end], .color = kind.color(st.color), .size = st.font_size } });
+                            try p.dl.push(.{ .glyphs = .{ .glyphs = out[start..end], .color = palette.color(kind, st.color), .size = st.font_size } });
                             start = end;
                         }
                     }
