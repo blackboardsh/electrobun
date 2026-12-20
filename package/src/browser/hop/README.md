@@ -38,6 +38,27 @@ Spark GPU UI uses the engine's computed accessibility tree for both top-level an
 
 After building the browser kit, set `MOBILE_PLAYWRIGHT` to the installed Playwright package directory and run `node test-accessibility.mjs`. It checks Chromium's accessibility tree and exercises the controls in Chromium and WebKit. This test doesn't verify a particular screen reader or mobile accessibility service.
 
+### Editing Markdown
+
+Use `<textarea id="body" markdown></textarea>` for editable Markdown.
+GPU UI styles headings, lists, emphasis, strikethrough, quotes, code and links.
+The delimiters are dimmed and remain editable. The field stores the original
+Markdown. It does not interpret HTML or load link targets.
+
+```js
+panel.markdownCommand("#body", "bold")
+panel.markdownMode("#body", false) // raw source
+panel.markdownMode("#body", true)
+const markdown = panel.field("#body")
+```
+
+Formatting operates on the selection and creates one undo step. Available
+commands are `bold`, `italic`, `strike`, `code`, `link`, `heading`, `quote`,
+`bullet`, `ordered`, `task`, `undo` and `redo`. The primary modifier with B or I
+applies bold or italic. In Zig call `ui.ix.markdownCommand(id, "bold")`.
+Set the field's `markdown` attribute to `"false"` for source mode and
+`"true"` for visual mode. Use `white-space:pre-wrap` to wrap prose.
+
 ### Sharing a canvas between trusted GPU UI panels
 
 Use `createWindowRenderer(host, kit)` from `components/surface.js` for a

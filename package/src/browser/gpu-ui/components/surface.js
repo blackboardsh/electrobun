@@ -238,6 +238,15 @@ export function mountUI(host, runtime, options) {
       ui.removeImage(...copy(url))
       invalidate()
     },
+    markdownMode(selector, visual) {
+      if (!ui.markdownMode(node(selector), !!visual)) throw Error('Expected a Markdown textarea')
+      invalidate()
+    },
+    markdownCommand(selector, name) {
+      const changed = !!ui.markdownCommand(node(selector), ...copy(name))
+      invalidate()
+      return changed
+    },
     scrollTo(selector, x, y) {
       const changed = !!ui.scrollTo(node(selector), x, y)
       if (changed) invalidate()

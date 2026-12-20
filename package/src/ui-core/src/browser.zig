@@ -319,6 +319,20 @@ export fn addFont(p: [*]u8, len: usize, data_: [*]u8, n: usize) bool {
     defer a.free(data_[0..@max(1, n)]);
     return ui.fonts.registerFont(p[0..len], data_[0..n], 400, false);
 }
+export fn markdownMode(id: u32, visual: bool) bool {
+    const n = ui.doc.get(id) orelse return false;
+    if (n.tag != ui.doc.atoms.textarea) return false;
+    ui.doc.setAttribute(id, "markdown", if (visual) "true" else "false") catch return false;
+    ui.doc.markLayoutDirty(id);
+    active.rt.flush();
+    return true;
+}
+export fn markdownCommand(id: u32, p: [*]u8, len: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    const changed = ui.ix.markdownCommand(id, p[0..len]);
+    active.rt.flush();
+    return changed;
+}
 export fn scrollTo(id: u32, x: f32, y: f32) bool {
     const changed = ui.ix.scrollTo(id, x, y);
     if (changed) active.rt.flush();

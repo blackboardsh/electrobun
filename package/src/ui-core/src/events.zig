@@ -995,7 +995,7 @@ pub const Interaction = struct {
                 ix.gpa.free(e.focus_value);
                 e.focus_value = ix.gpa.dupe(u8, e.text.items) catch &.{};
                 e.release_tab = false;
-                if (keyboard and !ix.codeEditor(id)) {
+                if (keyboard and !ix.codeEditor(id) and !ix.markdownField(id)) {
                     e.anchor = 0;
                     e.caret = @intCast(e.text.items.len);
                 }
@@ -1032,7 +1032,7 @@ pub const Interaction = struct {
             // Keep a visual editor's selection when a formatting toolbar
             // takes focus. A change listener may have removed the field.
             if (ix.edits.get(old)) |live| {
-                if (!ix.markdownEnabled(old)) live.anchor = live.caret;
+                if (!ix.markdownField(old)) live.anchor = live.caret;
                 live.composing = null;
             }
         }
@@ -1855,6 +1855,12 @@ pub const Interaction = struct {
         _ = ix.fire(.input, id);
     }
 
+    // Toggling between raw and visual mode must retain the same selection.
+    fn markdownField(ix: *Interaction, id: NodeId) bool {
+        const n = ix.doc.get(id) orelse return false;
+        return n.tag == ix.doc.atoms.textarea and ix.doc.getAttribute(id, "markdown") != null;
+    }
+
     fn markdownEnabled(ix: *Interaction, id: NodeId) bool {
         const n = ix.doc.get(id) orelse return false;
         if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.readonly) or n.hasAttr(ix.doc.atoms.disabled)) return false;
@@ -2233,6 +2239,12 @@ test "markdown commands preserve edit history, focus, selection and opt-in" {
     const e = try ix.editState(id);
     e.anchor = 7;
     e.caret = 0;
+    try ui.doc.setAttribute(id, "markdown", "false");
+    ix.focus(ui.doc.elementById("b"), false);
+    try ui.doc.setAttribute(id, "markdown", "true");
+    ix.focus(id, true);
+    try t.expectEqual(@as(u32, 7), e.anchor);
+    try t.expectEqual(@as(u32, 0), e.caret);
     ix.focus(ui.doc.elementById("b"), false);
     try t.expect(ix.markdownCommand(id, "bold"));
     try t.expectEqual(id, ui.doc.focused);
