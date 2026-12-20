@@ -272,6 +272,8 @@ fn Computeds(comptime T: type, comptime name: []const u8) type {
 
 /// Find the item pointer of type P (= *Item) for a scope among self's List fields.
 fn itemFromScope(comptime T: type, comptime P: type, self: *T, sc: ScopeId) ?P {
+    // A row event can come from the final list in a large application model.
+    @setEvalBranchQuota(comptime @intCast(1000 + 8 * @typeInfo(T).@"struct".field_names.len));
     const Item = @typeInfo(P).pointer.child;
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |fname, F| {
@@ -447,4 +449,18 @@ test "zig app binding" {
     ui.ix.click(x, 0, 0, .{}, 1);
     try std.testing.expectEqual(@as(usize, 1), state.todos.len());
     try std.testing.expectEqualStrings("eggs", state.todos.at(0).title.peek());
+}
+
+test "row handler resolves a list at the end of a large model" {
+    const Types = @as([600]type, @splat(u8)) ++ [_]type{List(Todo)};
+    const Model = @Tuple(&Types);
+    var model: Model = undefined;
+    var todo = Todo{};
+    var entries = [_]*Todo{&todo};
+    var scopes = [_]ScopeId{37};
+    model[600] = .{};
+    model[600].items.items = &entries;
+    model[600].scopes.items = &scopes;
+    try std.testing.expect(itemFromScope(Model, *Todo, &model, 37) == &todo);
+    try std.testing.expect(itemFromScope(Model, *Todo, &model, 38) == null);
 }
