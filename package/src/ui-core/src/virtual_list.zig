@@ -45,6 +45,7 @@ const List = struct {
     press: ?struct { slot: Id, row: usize, x: f32, y: f32, drag: bool = false } = null,
 
     fn destroy(l: *List) void {
+        l.releaseObserver();
         const a = l.ui.gpa;
         for (l.listeners) |lid| if (lid != 0) l.ui.ix.removeListener(lid);
         a.free(l.data);
@@ -237,11 +238,42 @@ const List = struct {
         l.indicator = id;
         if (id != 0) d.setAttribute(id, "data-drop-target", "") catch {};
     }
+    fn releaseObserver(l: *List) void {
+        if (l.ui.ix.drag_observer) |observer| {
+            if (observer.source == l.id) l.ui.ix.drag_observer = null;
+        }
+    }
     fn cancelDrag(l: *List) void {
+        l.releaseObserver();
         l.indicate(0);
         const press = l.press orelse return;
         if (l.ui.ix.down_target == press.slot) l.ui.ix.down_target = dom.null_id;
         l.press = null;
+    }
+    fn externalEnabled(l: *List) bool {
+        const attr = l.ui.doc.getAttribute(l.id, "external-drop") orelse return false;
+        return !eq(attr, "0") and !std.ascii.eqlIgnoreCase(attr, "false");
+    }
+    fn observeDrag(ctx: *anyopaque, event: ?*const events.Event) void {
+        const l: *List = @ptrCast(@alignCast(ctx));
+        const ev = event orelse return l.cancelDrag();
+        const press = if (l.press) |*p| p else return;
+        const d = l.ui.doc;
+        if (l.ui.ix.down_target != press.slot or l.dirty or l.changed or !l.externalEnabled() or !l.owns(press.slot) or
+            l.rowAt(press.slot) != press.row or !d.isInclusiveAncestor(d.root, l.id) or d.getAttribute(l.id, "disabled") != null or
+            d.get(ev.target) == null or ev.default_prevented) return l.cancelDrag();
+        if (d.isInclusiveAncestor(l.id, ev.target)) {
+            if (ev.type == .pointerup) l.cancelDrag();
+            return;
+        }
+        l.indicate(0);
+        const dx = ev.x - press.x;
+        const dy = ev.y - press.y;
+        press.drag = press.drag or dx * dx + dy * dy >= 25;
+        if (ev.type != .pointerup) return;
+        const released = press.*;
+        l.cancelDrag();
+        if (released.drag) l.drop(released.row, null, true, ev);
     }
     fn pointer(ctx: ?*anyopaque, ev: *events.Event) void {
         const l: *List = @ptrCast(@alignCast(ctx.?));
@@ -253,10 +285,12 @@ const List = struct {
         if (ev.button != 0 or ev.default_prevented or l.changed or l.dirty or d.getAttribute(l.id, "disabled") != null or d.node(l.id).listeners & events.EventType.drop.mask() == 0) return;
         if (ev.type == .pointerdown) {
             l.press = .{ .slot = ev.target, .row = l.rowAt(ev.target) orelse return, .x = ev.x, .y = ev.y };
+            if (l.externalEnabled()) ix.drag_observer = .{ .source = l.id, .ctx = l, .notify = observeDrag };
             return;
         }
         var press = l.press orelse return;
         if (press.slot != ix.down_target) return;
+        if (l.externalEnabled() and (!l.owns(press.slot) or l.rowAt(press.slot) != press.row)) return l.cancelDrag();
         const dx = ev.x - press.x;
         const dy = ev.y - press.y;
         press.drag = press.drag or dx * dx + dy * dy >= 25;
@@ -268,20 +302,25 @@ const List = struct {
             l.press = press;
             return;
         }
+        l.releaseObserver();
         l.press = null;
         if (!press.drag) return;
         // Suppress the synthesized click, including a drag back to the source.
         ix.down_target = dom.null_id;
         const dest = l.rowAt(ev.target);
         if (dest == press.row or (dest == null and ev.target != l.id)) return;
+        l.drop(press.row, dest, false, ev);
+    }
+    fn drop(l: *List, source: usize, dest: ?usize, external: bool, ev: *const events.Event) void {
+        const ix = &l.ui.ix;
         // Callbacks can remove the tree or replace its rows during dispatch.
         const a = l.ui.gpa;
-        const from = a.dupe(u8, l.rows.items[press.row].key) catch return;
+        const from = a.dupe(u8, l.rows.items[source].key) catch return;
         defer a.free(from);
         const to = a.dupe(u8, if (dest) |i| l.rows.items[i].key else "") catch return;
         defer a.free(to);
-        var drop = events.Event{ .type = .drop, .target = l.id, .drag_key = from, .data = to, .mods = ev.mods, .x = ev.x, .y = ev.y };
-        _ = ix.dispatch(&drop);
+        var result = events.Event{ .type = .drop, .external_drop = external, .target = l.id, .drag_key = from, .data = to, .mods = ev.mods, .x = ev.x, .y = ev.y };
+        _ = ix.dispatch(&result);
     }
     fn handle(ctx: ?*anyopaque, ev: *events.Event) void {
         const l: *List = @ptrCast(@alignCast(ctx.?));
@@ -426,3 +465,116 @@ pub const Registry = struct {
         reg.entries.deinit(a);
     }
 };
+
+test "virtual rows - external drop is opt-in, originates at source and never clicks" {
+    const t = std.testing;
+    const ui = try Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml(
+        \\<style>body{margin:0}file-tree{display:block;height:100px;width:120px;overflow:auto}</style>
+        \\<file-tree id="one" external-drop></file-tree>
+        \\<file-tree id="two"></file-tree>
+    );
+    ui.resize(400, 300, 1);
+    const d = ui.doc;
+    const ix = &ui.ix;
+    const one = d.elementById("one");
+    const two = d.elementById("two");
+    try d.setAttribute(one, "rows", "a\tAlpha\nb\tBravo\nc\tCharlie\nd\tDelta\ne\tEcho\nf\tFoxtrot");
+    try d.setAttribute(two, "rows", "z\tZulu");
+    const Record = struct {
+        clicks: usize = 0,
+        drops: usize = 0,
+        external: bool = false,
+        target: Id = dom.null_id,
+        source_a: bool = false,
+        dest_b: bool = false,
+        x: f32 = 0,
+        y: f32 = 0,
+        fn record(ctx: ?*anyopaque, ev: *events.Event) void {
+            const rec: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (ev.type == .click) {
+                rec.clicks += 1;
+                return;
+            }
+            rec.drops += 1;
+            rec.external = ev.external_drop;
+            rec.target = ev.target;
+            rec.source_a = eq(ev.drag_key, "a");
+            rec.dest_b = eq(ev.data, "b");
+            rec.x = ev.x;
+            rec.y = ev.y;
+        }
+    };
+    var record = Record{};
+    _ = try ix.addListener(d.documentElement(), .click, Record.record, &record);
+    _ = try ix.addListener(one, .drop, Record.record, &record);
+    _ = try ix.addListener(two, .drop, Record.record, &record);
+    _ = try ui.update();
+    ix.pointerDown(20, 12, 0, .{});
+    ix.pointerMove(180, 200, .{});
+    _ = try ui.update();
+    ix.pointerUp(236, 210, 0, .{});
+    try t.expectEqual(1, record.drops);
+    try t.expect(record.source_a and record.external and !record.dest_b);
+    try t.expectEqual(one, record.target);
+    try t.expectEqual(236, record.x);
+    try t.expectEqual(210, record.y);
+    // Release over a sibling tree with no intermediate motion. The host
+    // alone determines whether the coordinates identify a valid pane.
+    ix.pointerDown(20, 12, 0, .{});
+    ix.pointerUp(20, 112, 0, .{});
+    try t.expectEqual(2, record.drops);
+    try t.expect(record.source_a and record.external);
+    try t.expectEqual(one, record.target);
+    ix.pointerDown(20, 12, 0, .{});
+    ix.pointerUp(20, 36, 0, .{});
+    try t.expectEqual(3, record.drops);
+    try t.expect(!record.external and record.source_a and record.dest_b);
+    // Escape, press cancellation and below-threshold releases are inert.
+    ix.pointerDown(20, 12, 0, .{});
+    ix.pointerMove(195, 12, .{});
+    ix.keyDown("Escape", .{});
+    ix.pointerUp(195, 12, 0, .{});
+    ix.pointerDown(20, 12, 0, .{});
+    ix.cancelPress(0);
+    ix.pointerUp(200, 12, 0, .{});
+    ix.pointerDown(119, 12, 0, .{});
+    try t.expect(ix.drag_observer != null);
+    ix.pointerUp(121, 12, 0, .{});
+    ix.pointerDown(20, 12, 0, .{});
+    ix.pointerMove(195, 12, .{});
+    ix.pointerUp(20, 12, 0, .{});
+    try t.expectEqual(3, record.drops);
+    try t.expectEqual(0, record.clicks);
+    // Ordinary clicks and non-opted-in trees retain their behavior.
+    ix.pointerDown(20, 12, 0, .{});
+    ix.pointerUp(20, 12, 0, .{});
+    try t.expectEqual(1, record.clicks);
+    _ = try ui.update();
+    ix.pointerDown(20, 112, 0, .{});
+    ix.pointerUp(210, 200, 0, .{});
+    try t.expectEqual(3, record.drops);
+    // Recycled slots, data reloads and destroyed nodes must never leak
+    // the original source identity into a subsequent release.
+    ix.pointerDown(20, 12, 0, .{});
+    try t.expect(ix.drag_observer != null);
+    ix.wheel(20, 12, 0, 40, .{});
+    _ = try ui.update();
+    ix.pointerUp(200, 12, 0, .{});
+    try t.expectEqual(3, record.drops);
+    ix.pointerDown(20, 12, 0, .{});
+    try t.expect(ix.drag_observer != null);
+    try d.setAttribute(one, "rows", "new\tReplacement");
+    _ = try ui.update();
+    ix.pointerUp(200, 12, 0, .{});
+    try t.expectEqual(3, record.drops);
+    ix.pointerDown(20, 12, 0, .{});
+    try t.expect(ix.drag_observer != null);
+    ui.destroyNode(one);
+    _ = try ui.update();
+    ix.pointerUp(200, 12, 0, .{});
+    try t.expectEqual(3, record.drops);
+    try t.expect(ix.drag_observer == null);
+}

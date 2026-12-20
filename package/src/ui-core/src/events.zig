@@ -106,6 +106,9 @@ pub const Event = struct {
     data: []const u8 = "",
     /// Source row key on a file-tree drop. data carries the target key.
     drag_key: []const u8 = "",
+    /// Released outside the source tree. The host chooses whether the
+    /// release coordinates identify an eligible pane.
+    external_drop: bool = false,
     related: NodeId = null_id,
     /// unique per dispatch (set by Interaction.dispatch)
     serial: u32 = 0,
@@ -289,6 +292,9 @@ pub const Interaction = struct {
     pointer_y: f32 = -1,
     buttons: u8 = 0,
     down_target: NodeId = null_id,
+    /// An opt-in drag source can observe the rest of its gesture after
+    /// pointer dispatch without stealing events from the actual target.
+    drag_observer: ?DragObserver = null,
     task_press: ?TaskPress = null,
 
     last_click_time: f64 = 0,
@@ -351,6 +357,9 @@ pub const Interaction = struct {
 
     /// Remove all listeners of a node (when it is destroyed).
     pub fn removeNodeListeners(ix: *Interaction, node: NodeId) void {
+        if (ix.drag_observer) |drag| {
+            if (drag.source == node or ix.down_target == node) ix.notifyDrag(null);
+        }
         if (ix.drag_range == node) ix.drag_range = null_id;
         if (ix.drag_minimap == node) ix.drag_minimap = null_id;
         var i: usize = 0;
@@ -409,6 +418,17 @@ pub const Interaction = struct {
     // -----------------------------------------------------------------------
     // Pointer
     // -----------------------------------------------------------------------
+
+    pub const DragObserver = struct {
+        source: NodeId,
+        ctx: *anyopaque,
+        notify: *const fn (*anyopaque, ?*const Event) void,
+    };
+    fn notifyDrag(ix: *Interaction, ev: ?*const Event) void {
+        const observer = ix.drag_observer orelse return;
+        if (ev == null or ev.?.type == .pointerup) ix.drag_observer = null;
+        if (ix.doc.get(observer.source) != null) observer.notify(observer.ctx, ev);
+    }
 
     pub fn hitTest(ix: *Interaction, x: f32, y: f32) NodeId {
         const hit = ix.dl.hitTestLive(x, y, ix.doc);
@@ -592,6 +612,7 @@ pub const Interaction = struct {
         }
         var ev = Event{ .type = .pointermove, .target = target, .x = x, .y = y, .buttons = ix.buttons, .mods = mods };
         const proceed = ix.dispatch(&ev);
+        if (ix.buttons & 1 != 0) ix.notifyDrag(&ev);
         if (proceed and ix.drag_range != null_id and ix.buttons & 1 != 0) {
             ix.moveRange(ix.drag_range, x, y);
         }
@@ -669,6 +690,7 @@ pub const Interaction = struct {
     pub fn pointerDown(ix: *Interaction, x: f32, y: f32, button: u8, mods: Modifiers) void {
         ix.pointer_x = x;
         ix.pointer_y = y;
+        ix.notifyDrag(null);
         ix.buttons |= @as(u8, 1) << @intCast(@min(button, 7));
         const target = ix.hitTest(x, y);
         if (ix.popup != null_id) {
@@ -690,6 +712,7 @@ pub const Interaction = struct {
         ix.task_press = null;
         var ev = Event{ .type = .pointerdown, .target = target, .x = x, .y = y, .button = button, .buttons = ix.buttons, .mods = mods };
         const proceed = ix.dispatch(&ev);
+        if (!proceed) ix.notifyDrag(null);
         if (target == null_id) return;
         ix.setChainState(target, "active", true, null_id);
         ix.doc.active = target;
@@ -748,6 +771,7 @@ pub const Interaction = struct {
     /// End a press without a release event or click (the gesture was taken
     /// over, e.g. by a window drag).
     pub fn cancelPress(ix: *Interaction, button: u8) void {
+        ix.notifyDrag(null);
         ix.task_press = null;
         ix.buttons &= ~(@as(u8, 1) << @intCast(@min(button, 7)));
         if (ix.doc.active != null_id and ix.doc.get(ix.doc.active) != null) ix.setChainState(ix.doc.active, "active", false, null_id);
@@ -781,6 +805,7 @@ pub const Interaction = struct {
         const target = ix.hitTest(x, y);
         var ev = Event{ .type = .pointerup, .target = target, .x = x, .y = y, .button = button, .buttons = ix.buttons, .mods = mods };
         _ = ix.dispatch(&ev);
+        if (button == 0) ix.notifyDrag(&ev);
         if (ix.doc.active != null_id and ix.doc.get(ix.doc.active) != null) ix.setChainState(ix.doc.active, "active", false, null_id);
         ix.doc.active = null_id;
         ix.drag_select = null_id;
@@ -1344,6 +1369,10 @@ pub const Interaction = struct {
     // -----------------------------------------------------------------------
 
     pub fn keyDown(ix: *Interaction, key: []const u8, mods: Modifiers) void {
+        if (ix.drag_observer != null and std.mem.eql(u8, key, "Escape")) {
+            ix.notifyDrag(null);
+            return;
+        }
         const doc = ix.doc;
         const target = if (doc.focused != null_id and doc.get(doc.focused) != null) doc.focused else ix.bodyOrRoot();
         if (ix.popup != null_id) {
