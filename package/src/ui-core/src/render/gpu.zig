@@ -144,6 +144,9 @@ pub const Renderer = struct {
     // document-local id, version, width, height, RGBA8 pointer.
     image_draws: std.ArrayList([6]u32) = .empty,
     image_limit: u32 = 0,
+    // [primitive offset, push=1/pop=0]. Pops point at a layer composite.
+    layer_commands: std.ArrayList([2]u32) = .empty,
+    layer_limit: u32 = 0,
     prims: std.ArrayList(Prim) = .empty,
     ops: std.ArrayList(Op) = .empty,
     blur_params: std.ArrayList([4]f32) = .empty,
@@ -158,6 +161,7 @@ pub const Renderer = struct {
 
     pub fn deinitSinglePass(r: *Renderer) void {
         r.image_draws.deinit(r.gpa);
+        r.layer_commands.deinit(r.gpa);
         r.glyphs.deinit(r.gpa);
         r.prims.deinit(r.gpa);
         r.ops.deinit(r.gpa);
@@ -173,9 +177,10 @@ pub const Renderer = struct {
     }
 
     pub fn browserFrame(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) ![]const u8 {
-        // Only hosts consuming the image draw records can sample images.
+        // Hosts must opt into image records and layer commands.
         for (dl.cmds.items) |cmd| switch (cmd) {
-            .push_layer, .surface => return error.RequiresCPU,
+            .surface => return error.RequiresCPU,
+            .push_layer => |l| if (!web or r.layer_limit == 0 or l.filters.len != 0 or l.backdrop.len != 0) return error.RequiresCPU,
             .image => if (!web or r.image_limit == 0) return error.RequiresCPU,
             else => {},
         };
@@ -540,6 +545,9 @@ pub const Renderer = struct {
 
     fn buildFrame(r: *Renderer, dl: *const paint.DisplayList) !void {
         r.image_draws.clearRetainingCapacity();
+        r.layer_commands.clearRetainingCapacity();
+        var opacity_stack: [8]f32 = undefined;
+        var depth: usize = 0;
         r.prims.clearRetainingCapacity();
         r.ops.clearRetainingCapacity();
         r.blur_params.clearRetainingCapacity();
@@ -689,7 +697,13 @@ pub const Renderer = struct {
             },
             .pop_transform => _ = b.transforms.pop(),
             .push_layer => |l| {
-                if (web) return error.RequiresCPU;
+                if (web) {
+                    if (depth >= @min(opacity_stack.len, r.layer_limit)) return error.RequiresCPU;
+                    opacity_stack[depth] = l.opacity;
+                    depth += 1;
+                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 1 });
+                    continue;
+                }
                 if (l.backdrop.len > 0) try r.backdrop(&b, l.bounds, l.radii, l.backdrop);
                 try b.flush();
                 const layer = try r.acquireLayer();
@@ -699,7 +713,21 @@ pub const Renderer = struct {
                 b.pending_bind = null;
             },
             .pop_layer => {
-                if (web) return error.RequiresCPU;
+                if (web) {
+                    if (depth == 0) return error.RequiresCPU;
+                    depth -= 1;
+                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
+                    // The children already carry the transform and rounded clips.
+                    // Composite in device space once, including overflowing children.
+                    const viewport = r.prims.items[0].bounds;
+                    try r.prims.append(r.gpa, .{
+                        .bounds = viewport,
+                        .rect = viewport,
+                        .params = .{ opacity_stack[depth], 0, 0, 0 },
+                        .xf1 = .{ 0, 0, kindBits(.layer), 0 },
+                    });
+                    continue;
+                }
                 try b.flush();
                 const top = b.layer_stack.pop() orelse continue;
                 const layer = b.target;
@@ -745,6 +773,7 @@ pub const Renderer = struct {
                 try r.free_layers.append(r.gpa, layer);
             },
         };
+        if (web and depth != 0) return error.RequiresCPU;
         try b.flush();
     }
 

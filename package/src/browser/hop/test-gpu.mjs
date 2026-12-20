@@ -190,6 +190,45 @@ c.present()
 assert.equal(pixel(await readback(),140,40),'0,0,0,255')
 red.dispose()
 green.dispose()
+// Overlap, nested and sibling opacity groups in a translated scrollport.
+// An opaque image in the group must completely cover the red behind it.
+const handle = ui.newDocument()
+setPixel(0,255,0)
+assert.ok(ui.mount(
+  ...copy('<div><img src="x"><span></span></div><section></section>'),
+  ...copy(`body{margin:0;background:#000}
+    div{opacity:0.5;background:red;width:70px;height:70px}
+    img,span,section{position:absolute;top:10px;width:20px;height:20px}
+    img{left:10px}
+    span{left:40px;opacity:0.5;background:blue}
+    section{left:75px;opacity:0.5;background:white}`)))
+assert.equal(ui.drawImages(100,100,1,1024),0)
+assert.equal(ui.drawLayers(100,100,1,1024,1),0)
+const box = {x:80,y:100,width:100,height:100}
+assert.ok(c.paint(ui,100,100,1,box,{...box,height:50}))
+c.present()
+const grouped = await readback()
+assert.equal(pixel(grouped,85,105),'128,0,0,255')
+assert.equal(pixel(grouped,95,115),'0,128,0,255')
+assert.equal(pixel(grouped,125,115),'64,0,64,255')
+assert.equal(pixel(grouped,160,115),'128,128,128,255')
+assert.equal(pixel(grouped,85,155),'0,0,0,0')
+assert.equal(pixel(grouped,40,40),'255,0,0,255')
+// Resize invalidates the backing and all scratch textures. Exercise a
+// non-unit scale and verify that unsupported effects still request CPU.
+canvas.width = 300
+assert.ok(c.paint(ui,200,200,2,{x:100,y:0,width:200,height:200}))
+c.present()
+assert.equal(pixel(await readback(),130,30),'0,128,0,255')
+c.release(ui)
+ui.dropDocument(handle)
+for (const effect of ['filter','backdrop-filter']) {
+  const doc = ui.newDocument()
+  assert.ok(ui.mount(...copy('<div></div>'),
+    ...copy(`div{position:absolute;width:40px;height:40px;background:red;${effect}:blur(3px)}`)))
+  assert.equal(c.paint(ui,100,100,1),false)
+  ui.dropDocument(doc)
+}
 assert.equal(await device.popErrorScope(), null)
 c.dispose()
 device.destroy()

@@ -1,4 +1,4 @@
-// Browser counterpart of render/gpu.zig's single-pass pipeline.
+// Browser counterpart of render/gpu.zig's primitive pipeline.
 export async function pipeline(code) {
   const adapter = await navigator.gpu?.requestAdapter()
   if (!adapter) return null
@@ -12,6 +12,8 @@ export async function pipeline(code) {
     .replace('dev.x / u.viewport.x', 'dev.x / u.targetSize.x')
     .replace('dev.y / u.viewport.y', 'dev.y / u.targetSize.y')
     .replace('let dp = in.pos.xy;', 'let dp = in.pos.xy - u.origin;')
+    // Opacity layers live in the same translated canvas space as the output.
+    .replace('let uv = dp / u.viewport.xy;', 'let uv = in.pos.xy / u.targetSize;')
   const module = device.createShaderModule({ code })
   const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
   const pipeline = await device.createRenderPipelineAsync({
@@ -102,6 +104,21 @@ export function gpuCanvas(
     }
     return {records,cache}
   }
+  // Reuse a texture across sibling opacity groups and across panels.
+  const scratch = []
+  function releaseLayers() {
+    for (const layer of scratch) layer.texture.destroy()
+    scratch.length = 0
+  }
+  function createLayer() {
+    const texture = device.createTexture({
+      size: [canvas.width, canvas.height],
+      format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+    const view = texture.createView()
+    return { texture, view, binding: group(1, [view]) }
+  }
   let storage, bindings, backing
   const matchesCanvas = () =>
     backing?.width === canvas.width && backing.height === canvas.height
@@ -124,15 +141,22 @@ export function gpuCanvas(
     },
     release,
     paint(ui, width, height, scale, rect, clip) {
-      const n = ui.drawImages
-        ? ui.drawImages(width,height,scale,device.limits.maxTextureDimension2D)
-        : ui.draw(width,height,scale)
+      const limit = device.limits.maxTextureDimension2D
+      // Cap simultaneous scratch allocations at 128 MiB.
+      const depth = Math.min(8, Math.floor(128 * 1024 * 1024 / (4 * canvas.width * canvas.height)))
+      const n = ui.drawLayers
+        ? ui.drawLayers(width,height,scale,limit,depth)
+        : (ui.drawImages ?? ui.draw)(width,height,scale,limit)
       if (!n) { release(ui); return false }
       const batch = prepare(ui, ui.imageCount?.() ?? 0)
-      this.draw(new Uint8Array(ui.memory.buffer,ui.data(),n),scale,rect,clip,batch)
+      const count = ui.layerCount?.() ?? 0
+      const layers = count && new Uint32Array(ui.memory.buffer,ui.layerCommands(),count*2)
+      this.draw(new Uint8Array(ui.memory.buffer,ui.data(),n),scale,rect,clip,batch,layers)
       return true
     },
-    draw(bytes, scale, rect, clip = rect, batch) {
+    draw(bytes, scale, rect, clip = rect, batch, layers) {
+      const tex = scratch[0]?.texture
+      if (tex && (tex.width !== canvas.width || tex.height !== canvas.height)) releaseLayers()
       // Regions cover their entire viewport opaquely. Resize invalidates them all.
       if (retained && !matchesCanvas()) {
         backing?.destroy()
@@ -163,21 +187,23 @@ export function gpuCanvas(
       )
       queue.writeBuffer(storage, 0, bytes)
       const encoder = device.createCommandEncoder()
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: (backing ?? context.getCurrentTexture()).createView(),
-            loadOp: backing && rect ? 'load' : 'clear',
+      const output = (backing ?? context.getCurrentTexture()).createView()
+      let depth = 0
+      function begin(clear) {
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: depth ? scratch[depth-1].view : output,
+            loadOp: clear ? 'clear' : 'load',
             clearValue: [0, 0, 0, 0],
             storeOp: 'store',
-          },
-        ],
-      })
-      if (clip) pass.setScissorRect(clip.x, clip.y, clip.width, clip.height)
-      pass.setPipeline(pipeline)
-      pass.setBindGroup(0, bindings)
-      // Split only around image primitives. Keep original instance offsets
-      // so the same transform, clipping and blending code handles all draws.
+          }],
+        })
+        if (clip) pass.setScissorRect(clip.x, clip.y, clip.width, clip.height)
+        pass.setPipeline(pipeline)
+        pass.setBindGroup(0, bindings)
+        return pass
+      }
+      let pass = begin(!(backing && rect))
       let first = 0
       function range(end, binding) {
         if (end <= first) return
@@ -185,14 +211,35 @@ export function gpuCanvas(
         pass.draw(4,end-first,0,first)
         first = end
       }
-      if (batch) {
-        const {records,cache} = batch
-        for (let i = 0; i < records.length; i += 6) {
-          range(records[i],images)
-          range(records[i]+1,cache.get(records[i+1]).binding)
+      let i = 0
+      function until(end) {
+        if (batch) {
+          const {records,cache} = batch
+          while (i < records.length && records[i] < end) {
+            range(records[i],images)
+            range(records[i]+1,cache.get(records[i+1]).binding)
+            i += 6
+          }
+        }
+        range(end,images)
+      }
+      // Finish each group before sampling it. Applying opacity per child
+      // instead would leak covered colors through overlapping primitives.
+      if (layers) for (let j = 0; j < layers.length; j += 2) {
+        const at = layers[j]
+        until(at)
+        pass.end()
+        if (layers[j+1]) {
+          scratch[depth] ??= createLayer()
+          depth++
+          pass = begin(true)
+        } else {
+          const layer = scratch[--depth]
+          pass = begin(false)
+          range(at+1,layer.binding)
         }
       }
-      range(bytes.length / 224,images)
+      until(bytes.length / 224)
       pass.end()
       queue.submit([encoder.finish()])
     },
@@ -209,6 +256,7 @@ export function gpuCanvas(
     dispose() {
       for (const ui of documents.keys()) release(ui)
       backing?.destroy()
+      releaseLayers()
       context.unconfigure()
       uniform.destroy()
       storage?.destroy()

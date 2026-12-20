@@ -210,6 +210,17 @@ export fn drawImages(w: u32, h: u32, scale: f32, max_dimension: u32) usize {
     }
     return draw(w, h, scale);
 }
+export fn drawLayers(w: u32, h: u32, scale: f32, max_dimension: u32, max_layers: u32) usize {
+    gpu.layer_limit = max_layers;
+    defer gpu.layer_limit = 0;
+    return drawImages(w, h, scale, max_dimension);
+}
+export fn layerCommands() [*]const [2]u32 {
+    return gpu.layer_commands.items.ptr;
+}
+export fn layerCount() usize {
+    return gpu.layer_commands.items.len;
+}
 export fn imageDraws() [*]const [6]u32 {
     return gpu.image_draws.items.ptr;
 }
