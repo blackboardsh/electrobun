@@ -21,12 +21,67 @@ const Row = struct {
     closed: bool = false,
     branch: bool = false,
 };
+/// "summary-rows" presents flat rows as key<TAB>title<TAB>preview<TAB>date<TAB>1|0.
+/// Only the visible slots get a subtree. Split metadata on demand to keep
+/// the row table as small as the plain list, even with many offscreen rows.
+const Summary = struct {
+    title: Id,
+    pin: Id,
+    preview: Id,
+    date: Id,
+
+    const clip = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none";
+    const pin_style = "width:15px;height:15px;flex-shrink:0;pointer-events:none";
+    const markup =
+        "<div class=\"eb-row-heading\" style=\"display:flex;align-items:center;min-width:0;pointer-events:none\">" ++
+        "<span class=\"eb-row-title\" style=\"flex:1;min-width:0;" ++ clip ++ "\">.</span>" ++
+        "<svg class=\"eb-row-pin\" aria-hidden=\"true\" viewBox=\"0 0 24 24\" width=\"15\" height=\"15\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
+        "<path d=\"m16 3 5 5-3 1-4 4v4l-3-3-6 6 6-6-3-3h4l4-4z\"/></svg></div>" ++
+        "<div class=\"eb-row-preview\" style=\"" ++ clip ++ "\">.</div>" ++
+        "<div class=\"eb-row-date\" style=\"" ++ clip ++ "\">.</div>";
+
+    fn textChild(d: *dom.Document, n: *dom.Node) ?Id {
+        const text = d.get(n.first_child) orelse return null;
+        return if (text.kind == .text) text.id else null;
+    }
+    fn nodes(d: *dom.Document, id: Id) ?Summary {
+        const heading = d.get(d.node(id).first_child) orelse return null;
+        const title = d.get(heading.first_child) orelse return null;
+        const pin = d.get(title.next) orelse return null;
+        const preview = d.get(heading.next) orelse return null;
+        const date = d.get(preview.next) orelse return null;
+        return .{
+            .title = textChild(d, title) orelse return null,
+            .pin = pin.id,
+            .preview = textChild(d, preview) orelse return null,
+            .date = textChild(d, date) orelse return null,
+        };
+    }
+    fn update(s: Summary, d: *dom.Document, id: Id, label: []const u8) !void {
+        var fields = std.mem.splitScalar(u8, label, '\t');
+        const title = fields.first();
+        const preview = fields.next() orelse "";
+        const date = fields.next() orelse "";
+        const pinned = eq(fields.next() orelse "", "1");
+        try d.setText(s.title, title);
+        try d.setText(s.preview, preview);
+        try d.setText(s.date, date);
+        try d.setAttribute(s.pin, "style", if (pinned) pin_style else pin_style ++ ";display:none");
+        if (pinned) {
+            const name = try std.mem.concat(d.gpa, u8, &.{ title, ", pinned" });
+            defer d.gpa.free(name);
+            try d.setAttribute(id, "aria-label", name);
+        } else try d.setAttribute(id, "aria-label", title);
+    }
+};
+
 const List = struct {
     ui: *Ui,
     id: Id,
     tree: bool,
     icons: ?IconResolver = null,
     lazy: bool = false,
+    summary: bool = false,
     data: []const u8 = "",
     rows: std.ArrayList(Row) = .empty,
     visible: std.ArrayList(usize) = .empty,
@@ -55,7 +110,7 @@ const List = struct {
         a.destroy(l);
     }
 
-    fn load(l: *List, source: []const u8, lazy: bool) !void {
+    fn load(l: *List, source: []const u8, lazy: bool, summary: bool) !void {
         const a = l.ui.gpa;
         l.cancelDrag();
         const data = try a.dupe(u8, source);
@@ -71,7 +126,7 @@ const List = struct {
         var limit: usize = 0;
         while (lines.next()) |raw| {
             const line = std.mem.trimEnd(u8, raw, "\r");
-            const item = if (l.tree) std.mem.trimStart(u8, line, "\t") else line;
+            const item = if (l.tree and !summary) std.mem.trimStart(u8, line, "\t") else line;
             const split = std.mem.indexOfScalar(u8, item, '\t') orelse item.len;
             if (split == 0) continue;
             const key = item[0..split];
@@ -86,6 +141,7 @@ const List = struct {
         a.free(l.data);
         l.rows = rows;
         l.lazy = lazy;
+        l.summary = summary;
         l.data = data;
         l.flatten();
     }
@@ -110,6 +166,10 @@ const List = struct {
         if (!l.owns(l.top) or !l.owns(l.bottom)) return false;
         for (l.slots.items) |id| {
             if (!l.owns(id)) return false;
+            if (l.summary) {
+                if (Summary.nodes(l.ui.doc, id) == null) return false;
+                continue;
+            }
             const text = l.ui.doc.get(l.ui.doc.node(id).first_child) orelse return false;
             if (text.kind != .text) return false;
         }
@@ -123,8 +183,9 @@ const List = struct {
         if (h <= 0) return false;
         if (l.changed) {
             const data = d.getAttribute(l.id, "rows") orelse "";
-            const lazy = l.tree and d.getAttribute(l.id, "lazy") != null;
-            if (!eq(data, l.data) or lazy != l.lazy) try l.load(data, lazy);
+            const summary = if (d.getAttribute(l.id, "summary-rows")) |value| !eq(value, "0") and !std.ascii.eqlIgnoreCase(value, "false") else false;
+            const lazy = l.tree and !summary and d.getAttribute(l.id, "lazy") != null;
+            if (!eq(data, l.data) or lazy != l.lazy or summary != l.summary) try l.load(data, lazy, summary);
             const size = std.fmt.parseInt(usize, d.getAttribute(l.id, "row-height") orelse "24", 10) catch 24;
             l.height = std.math.clamp(size, 12, 512);
             const key = d.getAttribute(l.id, "value") orelse "";
@@ -173,15 +234,22 @@ const List = struct {
             const id = try d.createElement("div");
             errdefer l.ui.destroyNode(id);
             d.insertBefore(l.id, id, l.bottom);
-            d.appendChild(id, try d.createText(""));
+            if (l.summary) {
+                try @import("html.zig").parseInto(d, id, Summary.markup, .{ .implicit_root = false, .collect_styles = false });
+            } else d.appendChild(id, try d.createText(""));
             try d.setAttribute(id, "role", "button");
             l.slots.appendAssumeCapacity(id);
         }
         for (l.slots.items, 0..) |id, s| {
             if (s >= count) {
-                try d.removeAttribute(id, "aria-label");
                 try d.setAttribute(id, "hidden", "");
-                try d.setText(d.node(id).first_child, "");
+                if (l.summary) {
+                    const summary = Summary.nodes(d, id) orelse return error.InvalidSummary;
+                    try summary.update(d, id, "");
+                    // Inline display:block for visible cards overrides the UA hidden rule.
+                    try d.setAttribute(id, "style", "display:none");
+                } else try d.setText(d.node(id).first_child, "");
+                try d.removeAttribute(id, "aria-label");
                 continue;
             }
             try d.removeAttribute(id, "hidden");
@@ -190,8 +258,15 @@ const List = struct {
             const row = l.rows.items[i];
             const branch = l.parent(i);
             const active = l.selected == v;
-            try d.setAttribute(id, "class", if (active) "eb-row selected" else "eb-row");
             try d.setAttribute(id, "aria-selected", if (active) "true" else "false");
+            if (l.summary) {
+                const summary = Summary.nodes(d, id) orelse return error.InvalidSummary;
+                try d.setAttribute(id, "class", if (active) "eb-row eb-summary-row selected" else "eb-row eb-summary-row");
+                try d.setAttribute(id, "style", try std.fmt.bufPrint(&buf, "display:block;box-sizing:border-box;height:{d}px", .{l.height}));
+                try summary.update(d, id, row.label);
+                continue;
+            }
+            try d.setAttribute(id, "class", if (active) "eb-row selected" else "eb-row");
             try d.setAttribute(id, "aria-label", row.label);
             if (branch) try d.setAttribute(id, "aria-expanded", if (row.closed) "false" else "true") else try d.removeAttribute(id, "aria-expanded");
             if (l.icons) |icons| {
@@ -596,4 +671,65 @@ test "virtual rows - external drop is opt-in, originates at source and never cli
     ix.pointerUp(200, 12, 0, .{});
     try t.expectEqual(3, record.drops);
     try t.expect(ix.drag_observer == null);
+}
+
+test "virtual rows - summary cards recycle title preview date and pin with a single row target" {
+    const t = std.testing;
+    const ui = try Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml(
+        \\<style>body{margin:0}file-tree{display:block;width:220px;height:156px;overflow:auto}.eb-summary-row{padding:8px}.eb-row-heading{gap:6px}.eb-row-title{font-weight:600}.eb-row-preview{font-size:11px}.eb-row-date{font-size:10px}</style>
+        \\<file-tree summary-rows id="notes" row-height="78"></file-tree>
+    );
+    ui.resize(400, 300, 1);
+    const d = ui.doc;
+    const id = d.elementById("notes");
+    try d.setAttribute(id, "rows", "1\tFirst\t<svg>literal\tMar 1\t1\n2\tSecond\tTwo\tMar 2\t0\n3\tThird\t\tMar 3\t0\n4\tFourth\tDetails\tMar 4\t1\n5\tFifth\tMore\tMar 5\t0");
+    _ = try ui.update();
+    const list = ui.virtual_lists.entries.get(id).?;
+    try t.expectEqual(3, list.slots.items.len);
+    const slot = list.slots.items[0];
+    const summary = Summary.nodes(d, slot).?;
+    try t.expectEqualStrings("First", d.node(summary.title).text.items);
+    try t.expectEqualStrings("<svg>literal", d.node(summary.preview).text.items);
+    try t.expectEqualStrings("Mar 1", d.node(summary.date).text.items);
+    try t.expectEqualStrings("First, pinned", d.getAttribute(slot, "aria-label").?);
+    try t.expectEqualStrings("svg", d.tagName(summary.pin));
+    try t.expectEqualStrings(Summary.pin_style, d.getAttribute(summary.pin, "style").?);
+    const pin = ui.ix.contentOrigin(summary.pin).?;
+    try t.expect(pin[0] > 150 and pin[0] < 220);
+    try t.expectEqual(slot, ui.ix.hitTest(pin[0] + 5, pin[1] + 5));
+    for ([_]f32{ 12, 32, 52 }) |y| try t.expectEqual(slot, ui.ix.hitTest(12, y));
+    ui.ix.pointerDown(22, 33, 0, .{});
+    ui.ix.pointerUp(22, 33, 0, .{});
+    _ = try ui.update();
+    try t.expectEqualStrings("1", ui.ix.value(id));
+    try t.expectEqualStrings("eb-row eb-summary-row selected", d.getAttribute(slot, "class").?);
+    ui.ix.keyDown("ArrowDown", .{});
+    _ = try ui.update();
+    try t.expectEqualStrings("2", ui.ix.value(id));
+    try t.expect(ui.ix.scrollTo(id, 0, 156));
+    _ = try ui.update();
+    try t.expectEqual(slot, list.slots.items[0]);
+    try t.expectEqualStrings("Third", d.node(summary.title).text.items);
+    try t.expectEqualStrings("", d.node(summary.preview).text.items);
+    try t.expectEqualStrings("Mar 3", d.node(summary.date).text.items);
+    try t.expectEqualStrings("Third", d.getAttribute(slot, "aria-label").?);
+    try t.expect(std.mem.endsWith(u8, d.getAttribute(summary.pin, "style").?, "display:none"));
+    try d.setAttribute(id, "rows", "3\tUpdated\tpreview\tDec 20\t1");
+    _ = try ui.update();
+    try t.expectEqualStrings("Updated", d.node(summary.title).text.items);
+    try t.expectEqualStrings("preview", d.node(summary.preview).text.items);
+    try t.expectEqualStrings(Summary.pin_style, d.getAttribute(summary.pin, "style").?);
+    try t.expect(d.getAttribute(list.slots.items[1], "hidden") != null);
+    try t.expectEqual(id, ui.ix.hitTest(20, 98));
+    try d.removeAttribute(id, "summary-rows");
+    try d.setAttribute(id, "rows", "a\tPlain text");
+    _ = try ui.update();
+    try t.expectEqualStrings("Plain text", d.node(d.node(list.slots.items[0]).first_child).text.items);
+    try t.expect(d.get(summary.title) == null);
+    try d.setAttribute(id, "summary-rows", "");
+    _ = try ui.update();
+    try t.expectEqualStrings("Plain text", d.node(Summary.nodes(d, list.slots.items[0]).?.title).text.items);
 }
