@@ -140,3 +140,20 @@ copy request. A drag leaves selection and expansion alone. Escape, replacing
 the rows, dropping on the source row or releasing outside the tree cancels
 the drop.
 Style `.eb-row[data-drop-target]` to highlight the current destination.
+
+### Markdown in read-only transcripts
+
+Use `<textarea readonly markdown="ranges" data-follow-tail>` to combine
+independent Markdown messages and literal text in one selectable viewport.
+Supply the original UTF-8 text to `Interaction.setViewport`. For each
+message, include a `TextRun` with byte offsets `start` (inclusive) and
+`end` (exclusive) and leave both colors null. The browser equivalent is
+`surface.viewport(selector, text, [start, end, -1, -1])`. For multiple
+runs, concatenate the four-number tuples in source order. Runs must be
+nonempty, nonoverlapping and aligned to UTF-8 boundaries.
+
+Each neutral run has its own Markdown context. Colored runs and gaps stay
+literal. This lets a log keep styling for errors and prevents an unfinished
+code block from affecting later messages. Markdown preserves source markers
+and selection offsets. Use `markdownLinkAt` for link hit testing and decide
+which URLs to open in the host. GPU UI does not fetch destinations.
