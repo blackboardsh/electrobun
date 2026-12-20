@@ -149,6 +149,10 @@ pub const EditState = struct {
     /// value captured on focus (for `change`)
     focus_value: []u8 = &.{},
 
+    // Sorted disjoint ranges, excluding the primary (the most recent match).
+    secondary: std.ArrayList(Selection) = .empty,
+    whole_word: bool = false,
+
     pub const Position = struct { line: u32, column: u32, lines: u32, caret: u32 };
 
     /// Allocate line offsets only when an editor asks for a gutter or position.
@@ -172,15 +176,67 @@ pub const EditState = struct {
         e.position = .{ .line = @intCast(lo + 1), .column = @intCast(column + 1), .lines = @intCast(starts.len), .caret = e.caret };
         return e.position.?;
     }
-    const Snapshot = struct { text: []u8, caret: u32, anchor: u32 };
+    pub const Selection = paint.Selection;
+    const Snapshot = struct {
+        text: []u8,
+        caret: u32,
+        anchor: u32,
+        secondary: []Selection,
+        whole_word: bool,
+        fn bytes(self: Snapshot) usize {
+            return self.text.len + self.secondary.len * @sizeOf(Selection);
+        }
+        fn free(self: Snapshot, a: Allocator) void {
+            a.free(self.text);
+            a.free(self.secondary);
+        }
+    };
+
+    pub fn clearSecondary(e: *EditState) void {
+        e.secondary.clearRetainingCapacity();
+        e.whole_word = false;
+    }
+
+    fn primaryRange(e: *const EditState) Selection {
+        const sel = e.selection();
+        return .{ .anchor = sel[0], .caret = sel[1] };
+    }
+
+    fn orderedRanges(e: *const EditState, a: Allocator) ![]Selection {
+        const result = try a.alloc(Selection, e.secondary.items.len + 1);
+        const main = e.primaryRange();
+        const ranges = e.secondary.items;
+        var at: usize = 0;
+        while (at < ranges.len and ranges[at].anchor < main.anchor) at += 1;
+        @memcpy(result[0..at], ranges[0..at]);
+        result[at] = main;
+        @memcpy(result[at + 1 ..], ranges[at..]);
+        return result;
+    }
+
+    /// Caller owns the selected text joined in document order. An empty
+    /// result means the clipboard should be left untouched.
+    pub fn copySelections(e: *const EditState, a: Allocator) ![]u8 {
+        const ranges = try e.orderedRanges(a);
+        defer a.free(ranges);
+        var result: std.ArrayList(u8) = .empty;
+        defer result.deinit(a);
+        for (ranges) |r| {
+            if (r.caret > e.text.items.len or r.anchor >= r.caret) continue;
+            if (result.items.len > 0) try result.append(a, '\n');
+            try result.appendSlice(a, e.text.items[r.anchor..r.caret]);
+        }
+        return result.toOwnedSlice(a);
+    }
 
     fn deinit(e: *EditState, gpa: Allocator) void {
+        e.secondary.deinit(gpa);
         e.diagnostics.deinit(gpa);
         e.runs.deinit(gpa);
         e.line_starts.deinit(gpa);
         e.text.deinit(gpa);
-        for (e.undo.items) |s| gpa.free(s.text);
-        for (e.redo.items) |s| gpa.free(s.text);
+        for (e.undo.items) |s| s.free(gpa);
+        for (e.redo.items) |s| s.free(gpa);
         e.undo.deinit(gpa);
         e.redo.deinit(gpa);
         gpa.free(e.focus_value);
@@ -584,6 +640,7 @@ pub const Interaction = struct {
                 if (ix.editState(focus_target)) |e| {
                     if (ix.offsetAtPoint(focus_target, x, y)) |off| {
                         e.caret = off;
+                        e.clearSecondary();
                         if (!mods.shift) e.anchor = off;
                         e.goal_x = null;
                         ix.touchCaret(focus_target);
@@ -1083,6 +1140,7 @@ pub const Interaction = struct {
             // Keep a visual editor's selection when a formatting toolbar
             // takes focus. A change listener may have removed the field.
             if (ix.edits.get(old)) |live| {
+                live.clearSecondary();
                 if (!ix.markdownField(old)) live.anchor = live.caret;
                 live.composing = null;
             }
@@ -1228,7 +1286,7 @@ pub const Interaction = struct {
             const id = doc.focused;
             const e = ix.editState(id) catch return;
             const release = e.release_tab;
-            e.release_tab = std.mem.eql(u8, key, "Escape");
+            e.release_tab = e.secondary.items.len == 0 and std.mem.eql(u8, key, "Escape");
             if (!release and !mods.ctrl and !mods.meta and !mods.alt and std.mem.eql(u8, key, "Tab") and
                 !doc.node(id).hasAttr(doc.atoms.readonly) and !doc.node(id).hasAttr(doc.atoms.disabled) and
                 !std.ascii.eqlIgnoreCase(doc.getAttribute(id, "aria-disabled") orelse "", "true"))
@@ -1316,7 +1374,7 @@ pub const Interaction = struct {
         const id = doc.focused;
         if (id == null_id or !layout.isTextInput(doc, id)) return;
         const e = ix.editState(id) catch return;
-        if (doc.node(id).hasAttr(doc.atoms.readonly)) return;
+        if (ix.editBlocked(id)) return;
         var filtered: std.ArrayList(u8) = .empty;
         defer filtered.deinit(ix.gpa);
         const multiline = doc.node(id).tag == doc.atoms.textarea;
@@ -1328,7 +1386,11 @@ pub const Interaction = struct {
         }
         if (filtered.items.len == 0 and e.composing == null) return;
         var bi = Event{ .type = .beforeinput, .target = id, .data = filtered.items, .from_clipboard = from_clipboard };
-        if (!ix.dispatch(&bi)) return;
+        if (!ix.dispatch(&bi) or doc.focused != id or ix.edits.get(id) != e or ix.editBlocked(id)) return;
+        if (e.secondary.items.len != 0) {
+            ix.multiEdit(id, e, if (from_clipboard) .paste else .insert, filtered.items);
+            return;
+        }
         if (e.composing) |cr| {
             e.caret = cr[1];
             e.anchor = cr[0];
@@ -1345,7 +1407,13 @@ pub const Interaction = struct {
         const id = doc.focused;
         if (id == null_id or !layout.isTextInput(doc, id)) return;
         const e = ix.editState(id) catch return;
+        if (ix.editBlocked(id)) return;
         const starting = e.composing == null;
+        if (starting and e.secondary.items.len > 0) {
+            // An IME owns a single marked range. Preserve the pre-composition selections for undo.
+            ix.pushUndo(e);
+            e.clearSecondary();
+        }
         if (e.composing) |cr| {
             e.anchor = cr[0];
             e.caret = cr[1];
@@ -1533,6 +1601,7 @@ pub const Interaction = struct {
         if (std.mem.eql(u8, e.text.items, v)) return;
         e.text.clearRetainingCapacity();
         try e.text.appendSlice(ix.gpa, v);
+        e.clearSecondary();
         e.caret = @intCast(e.text.items.len);
         e.anchor = e.caret;
         e.composing = null;
@@ -1622,6 +1691,7 @@ pub const Interaction = struct {
         const n = ix.doc.get(id) orelse return;
         if (!layout.isTextInput(ix.doc, id)) return;
         const e = ix.editState(id) catch return;
+        e.clearSecondary();
         ix.clearHistory(&e.undo);
         ix.clearHistory(&e.redo);
         e.composing = null;
@@ -1654,8 +1724,8 @@ pub const Interaction = struct {
 
         pub fn bytes(self: *const EditorHistory) usize {
             var size: usize = 0;
-            for (self.undo.items) |item| size += item.text.len;
-            for (self.redo.items) |item| size += item.text.len;
+            for (self.undo.items) |item| size += item.bytes();
+            for (self.redo.items) |item| size += item.bytes();
             return size;
         }
 
@@ -1671,28 +1741,33 @@ pub const Interaction = struct {
     pub const history_limit = 8 * 1024 * 1024;
 
     fn clearHistory(ix: *Interaction, history: *History) void {
-        for (history.items) |s| ix.gpa.free(s.text);
+        for (history.items) |s| s.free(ix.gpa);
         history.clearRetainingCapacity();
     }
 
     // The two stacks share a byte budget. Drop distant history before
     // copying, preserving the closest redo/undo operations where possible.
     fn snapshot(ix: *Interaction, e: *EditState, dest: *History, other: *History) void {
-        var bytes = e.text.items.len;
+        var bytes = e.text.items.len + e.secondary.items.len * @sizeOf(EditState.Selection);
         if (bytes > history_limit) {
             ix.clearHistory(dest);
             return;
         }
-        for (dest.items) |s| bytes += s.text.len;
-        for (other.items) |s| bytes += s.text.len;
+        for (dest.items) |s| bytes += s.bytes();
+        for (other.items) |s| bytes += s.bytes();
         while (bytes > history_limit or dest.items.len + other.items.len >= 200) {
             const stack = if (other.items.len > dest.items.len) other else dest;
             const removed = stack.orderedRemove(0);
-            bytes -= removed.text.len;
-            ix.gpa.free(removed.text);
+            bytes -= removed.bytes();
+            removed.free(ix.gpa);
         }
         const copy = ix.gpa.dupe(u8, e.text.items) catch return;
-        dest.append(ix.gpa, .{ .text = copy, .caret = e.caret, .anchor = e.anchor }) catch ix.gpa.free(copy);
+        const extras = ix.gpa.dupe(EditState.Selection, e.secondary.items) catch {
+            ix.gpa.free(copy);
+            return;
+        };
+        const snap = EditState.Snapshot{ .text = copy, .caret = e.caret, .anchor = e.anchor, .secondary = extras, .whole_word = e.whole_word };
+        dest.append(ix.gpa, snap) catch snap.free(ix.gpa);
     }
 
     fn pushUndo(ix: *Interaction, e: *EditState) void {
@@ -1709,9 +1784,171 @@ pub const Interaction = struct {
         e.text.appendSliceAssumeCapacity(snap.text);
         e.caret = snap.caret;
         e.anchor = snap.anchor;
+        e.secondary.deinit(ix.gpa);
+        e.secondary = .fromOwnedSlice(snap.secondary);
+        e.whole_word = snap.whole_word;
         ix.gpa.free(snap.text);
         ix.textChanged(id);
         _ = ix.fire(.input, id);
+    }
+
+    fn editBlocked(ix: *Interaction, id: NodeId) bool {
+        const n = ix.doc.get(id) orelse return true;
+        return n.hasAttr(ix.doc.atoms.disabled) or n.hasAttr(ix.doc.atoms.readonly) or std.ascii.eqlIgnoreCase(ix.doc.getAttribute(id, "aria-disabled") orelse "", "true");
+    }
+
+    fn selectNextOccurrence(ix: *Interaction, id: NodeId, e: *EditState) void {
+        if (e.composing != null or e.styled) return;
+        const primary = e.primaryRange();
+        const text = e.text.items;
+        if (primary.caret > text.len) return;
+        if (primary.anchor == primary.caret) {
+            selectWord(e);
+            if (e.anchor == e.caret) return;
+            e.clearSecondary();
+            e.whole_word = true;
+        } else {
+            // Auto-selected identifiers match complete words. An explicitly
+            // selected substring can also match inside a larger identifier.
+            const query = text[primary.anchor..primary.caret];
+            const ranges = e.secondary.items;
+            const at = for (ranges, 0..) |r, i| {
+                if (r.anchor > primary.anchor) break i;
+            } else ranges.len;
+            var found: ?u32 = null;
+            for ([2][2]usize{ .{ primary.caret, text.len }, .{ 0, primary.anchor } }) |span| {
+                var pos = span[0];
+                var i: usize = 0;
+                while (std.mem.indexOfPos(u8, text[0..span[1]], pos, query)) |start| {
+                    const end = start + query.len;
+                    while (i < ranges.len and ranges[i].caret <= start) i += 1;
+                    if (i < ranges.len and ranges[i].anchor < end) {
+                        pos = ranges[i].caret;
+                        continue;
+                    }
+                    if (e.whole_word and ((start > 0 and isWordChar(text[start - 1])) or (end < text.len and isWordChar(text[end])))) {
+                        pos = start + 1;
+                        continue;
+                    }
+                    found = @intCast(start);
+                    break;
+                }
+                if (found != null) break;
+            }
+            const next = found orelse return;
+            e.secondary.insert(ix.gpa, at, primary) catch return;
+            e.anchor = next;
+            e.caret = next + @as(u32, @intCast(query.len));
+        }
+        e.goal_x = null;
+        ix.touchCaret(id);
+    }
+
+    fn horizontalMove(text: []const u8, range: EditState.Selection, move: Horizontal, word: bool, line_mod: bool) u32 {
+        return switch (move) {
+            .left => if (range.anchor != range.caret) range.anchor else if (line_mod) lineStart(text, range.caret) else if (word) prevWord(text, range.caret) else prevChar(text, range.caret),
+            .right => if (range.anchor != range.caret) range.caret else if (line_mod) lineEnd(text, range.caret) else if (word) nextWord(text, range.caret) else nextChar(text, range.caret),
+            .home => lineStart(text, range.caret),
+            .end => lineEnd(text, range.caret),
+        };
+    }
+    const Horizontal = enum { left, right, home, end };
+
+    fn multiMove(ix: *Interaction, id: NodeId, e: *EditState, move: Horizontal, word: bool, line_mod: bool) void {
+        const text = e.text.items;
+        const main = horizontalMove(text, e.primaryRange(), move, word, line_mod);
+        var count: usize = 0;
+        for (e.secondary.items) |range| {
+            const off = horizontalMove(text, range, move, word, line_mod);
+            if (off == main or (count > 0 and e.secondary.items[count - 1].anchor == off)) continue;
+            e.secondary.items[count] = .{ .anchor = off, .caret = off };
+            count += 1;
+        }
+        e.secondary.shrinkRetainingCapacity(count);
+        e.caret = main;
+        e.anchor = main;
+        e.goal_x = null;
+        e.whole_word = false;
+        ix.touchCaret(id);
+    }
+
+    const MultiOp = enum { insert, paste, tab, back, back_word, back_line, delete, delete_word, newline };
+
+    // Construct the result in a single forward pass. Reject the entire
+    // operation on size/allocator failure. Overlapping deletions coalesce.
+    fn multiEdit(ix: *Interaction, id: NodeId, e: *EditState, op: MultiOp, insert: []const u8) void {
+        if (ix.editBlocked(id) or e.composing != null or !ix.codeEditor(id)) return;
+        const text = e.text.items;
+        if (text.len + e.secondary.items.len * @sizeOf(EditState.Selection) > history_limit or !std.unicode.utf8ValidateSlice(insert)) return;
+        const max = if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch history_limit else history_limit;
+        const limit = @min(history_limit, @max(max, text.len));
+        const ranges = e.orderedRanges(ix.gpa) catch return;
+        defer ix.gpa.free(ranges);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(ix.gpa);
+        var parts = std.mem.splitScalar(u8, insert, '\n');
+        const split = op == .paste and std.mem.countScalar(u8, insert, '\n') + 1 == ranges.len;
+        const primary = e.primaryRange();
+        var main: usize = 0;
+        var count: usize = 0;
+        var pos: u32 = 0;
+        for (ranges) |r| {
+            var start = r.anchor;
+            var end = r.caret;
+            if (end > text.len or start > end) return;
+            if (start == end) switch (op) {
+                .back => start = prevChar(text, start),
+                .back_word => start = prevWord(text, start),
+                .back_line => start = lineStart(text, start),
+                .delete => end = nextChar(text, end),
+                .delete_word => end = nextWord(text, end),
+                else => {},
+            };
+            if (start > pos) out.appendSlice(ix.gpa, text[pos..start]) catch return;
+            if (op == .tab) {
+                const line = lineStart(text, start);
+                const col = std.unicode.utf8CountCodepoints(text[line..start]) catch return;
+                const width = insert.len - col % insert.len;
+                out.appendSlice(ix.gpa, insert[0..width]) catch return;
+            } else if (op == .newline) {
+                const begin = lineStart(text, start);
+                var indent = begin;
+                while (indent < start and (text[indent] == ' ' or text[indent] == '\t')) indent += 1;
+                if (out.items.len + 1 + indent - begin > limit) return;
+                out.append(ix.gpa, '\n') catch return;
+                out.appendSlice(ix.gpa, text[begin..indent]) catch return;
+            } else {
+                const piece = if (split) parts.next().? else insert;
+                if (out.items.len + piece.len > limit) return;
+                out.appendSlice(ix.gpa, piece) catch return;
+            }
+            pos = @max(pos, end);
+            const off: u32 = @intCast(out.items.len);
+            if (count == 0 or ranges[count - 1].caret != off) {
+                ranges[count] = .{ .anchor = off, .caret = off };
+                count += 1;
+            }
+            if (r.anchor == primary.anchor) main = count - 1;
+        }
+        if (out.items.len + text.len - pos > limit) return;
+        out.appendSlice(ix.gpa, text[pos..]) catch return;
+        if (out.items.len + (count - 1) * @sizeOf(EditState.Selection) > history_limit) return;
+        const changed = !std.mem.eql(u8, text, out.items);
+        if (changed) {
+            ix.pushUndo(e);
+            std.mem.swap(std.ArrayList(u8), &e.text, &out);
+        }
+        e.caret = ranges[main].caret;
+        e.anchor = e.caret;
+        e.clearSecondary();
+        e.secondary.appendSliceAssumeCapacity(ranges[0..main]);
+        e.secondary.appendSliceAssumeCapacity(ranges[main + 1 .. count]);
+        e.goal_x = null;
+        if (changed) {
+            ix.textChanged(id);
+            var ev = Event{ .type = .input, .target = id, .data = insert };
+            _ = ix.dispatch(&ev);
+        } else ix.touchCaret(id);
     }
 
     fn replaceSelection(ix: *Interaction, id: NodeId, e: *EditState, text: []const u8, undoable: bool) void {
@@ -1727,6 +1964,7 @@ pub const Interaction = struct {
             if (insert.len > remaining) insert = insert[0..utf8Floor(insert, remaining)];
         }
         if (undoable and !layout.isPassword(ix.doc, id)) ix.pushUndo(e);
+        e.clearSecondary();
         e.text.replaceRange(ix.gpa, sel[0], sel[1] - sel[0], insert) catch return;
         e.caret = sel[0] + @as(u32, @intCast(insert.len));
         e.anchor = e.caret;
@@ -1756,6 +1994,7 @@ pub const Interaction = struct {
                 ix.pushUndo(e);
                 e.text.clearRetainingCapacity();
                 e.text.appendSliceAssumeCapacity(out);
+                e.clearSecondary();
                 e.anchor = @intCast(result.anchor);
                 e.caret = @intCast(result.caret);
                 e.goal_x = null;
@@ -1767,6 +2006,7 @@ pub const Interaction = struct {
         if (ix.doc.get(id) == null) return error.NoEditor;
         const active = try ix.editState(id);
         if (result.caret <= active.text.items.len and result.anchor <= active.text.items.len) {
+            active.clearSecondary();
             active.anchor = @intCast(result.anchor);
             active.caret = @intCast(result.caret);
             active.goal_x = null;
@@ -1869,6 +2109,7 @@ pub const Interaction = struct {
         if (cursor) |offset| {
             if (offset > replacement.len or (offset < replacement.len and replacement[offset] & 0xc0 == 0x80)) return error.InvalidCaret;
             if (!changed) {
+                e.clearSecondary();
                 e.anchor = @intCast(offset);
                 e.caret = @intCast(offset);
                 e.goal_x = null;
@@ -1882,6 +2123,7 @@ pub const Interaction = struct {
         ix.pushUndo(e);
         e.text.clearRetainingCapacity();
         e.text.appendSliceAssumeCapacity(replacement);
+        e.clearSecondary();
         e.anchor = anchor;
         e.caret = caret;
         e.goal_x = null;
@@ -1894,9 +2136,74 @@ pub const Interaction = struct {
         return ix.doc.node(id).tag == ix.doc.atoms.textarea and ix.doc.getAttribute(id, "data-code-editor") != null;
     }
 
+    /// Process selected lines once, including when several matches share a line.
+    fn multiIndent(ix: *Interaction, id: NodeId, e: *EditState, size: u32, dedent: bool) void {
+        const text = e.text.items;
+        if (text.len + e.secondary.items.len * @sizeOf(EditState.Selection) > history_limit) return;
+        const ranges = e.orderedRanges(ix.gpa) catch return;
+        defer ix.gpa.free(ranges);
+        const primary = e.primaryRange();
+        const original = ix.gpa.dupe(EditState.Selection, ranges) catch return;
+        defer ix.gpa.free(original);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(ix.gpa);
+        var start: usize = 0;
+        var active: usize = 0;
+        while (start <= text.len) {
+            const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+            while (active < original.len and original[active].caret < start) active += 1;
+            const first = active + @as(usize, @intFromBool(active < original.len and original[active].caret == start and original[active].anchor < start));
+            const line_begin = out.items.len;
+            var skip: usize = 0;
+            if (first < original.len and original[first].anchor <= end) {
+                if (dedent) {
+                    if (start < end and text[start] == '\t') skip = 1 else {
+                        while (skip < size and start + skip < end and text[start + skip] == ' ') skip += 1;
+                    }
+                } else out.appendSlice(ix.gpa, "        "[0..size]) catch return;
+            }
+            for (original[active..], ranges[active..]) |r, *new| {
+                if (r.anchor > end) break;
+                if (r.anchor >= start) new.anchor = @intCast(out.items.len + (r.anchor - start -| skip));
+                if (r.caret <= end) new.caret = if (r.caret == start and r.anchor < start) @intCast(line_begin) else @intCast(out.items.len + (r.caret - start -| skip));
+            }
+            const next = end + @as(usize, @intFromBool(end < text.len));
+            out.appendSlice(ix.gpa, text[start + skip .. next]) catch return;
+            if (out.items.len > history_limit) return;
+            if (end == text.len) break;
+            start = next;
+        }
+        if (std.mem.eql(u8, text, out.items) or out.items.len + e.secondary.items.len * @sizeOf(EditState.Selection) > history_limit) return;
+        if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
+            const max = std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch history_limit;
+            if (!dedent and out.items.len > max) return;
+        }
+        ix.pushUndo(e);
+        std.mem.swap(std.ArrayList(u8), &e.text, &out);
+        e.clearSecondary();
+        for (ranges, original) |r, prev| {
+            if (prev.anchor == primary.anchor) {
+                e.anchor = r.anchor;
+                e.caret = r.caret;
+            }
+        }
+        for (ranges, original) |r, prev| {
+            if (prev.anchor == primary.anchor or (r.anchor == e.anchor and r.caret == e.caret)) continue;
+            if (e.secondary.getLastOrNull()) |last| if (r.anchor == last.anchor and r.caret == last.caret) continue;
+            e.secondary.appendAssumeCapacity(r);
+        }
+        e.goal_x = null;
+        ix.textChanged(id);
+        _ = ix.fire(.input, id);
+    }
+
     fn indentCode(ix: *Interaction, id: NodeId, e: *EditState, dedent: bool) void {
         const raw = ix.doc.getAttribute(id, "data-indent-size") orelse "2";
         const size = std.math.clamp(std.fmt.parseInt(u32, raw, 10) catch 2, 1, 8);
+        if (e.secondary.items.len > 0) {
+            if (!dedent and e.anchor == e.caret) return ix.multiEdit(id, e, .tab, "        "[0..size]);
+            return ix.multiIndent(id, e, size, dedent);
+        }
         const edit = (@import("code_edit.zig").indent(ix.gpa, e.text.items, e.anchor, e.caret, size, dedent) catch return) orelse return;
         defer ix.gpa.free(edit.replacement);
         if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
@@ -1905,6 +2212,7 @@ pub const Interaction = struct {
         }
         ix.pushUndo(e);
         e.text.replaceRange(ix.gpa, edit.start, edit.end - edit.start, edit.replacement) catch return;
+        e.clearSecondary();
         e.anchor = edit.anchor;
         e.caret = edit.caret;
         e.goal_x = null;
@@ -1952,6 +2260,7 @@ pub const Interaction = struct {
         e.text.ensureTotalCapacity(ix.gpa, size) catch return false;
         ix.pushUndo(e);
         e.text.replaceRangeAssumeCapacity(edit.start, edit.end - edit.start, edit.replacement);
+        e.clearSecondary();
         e.anchor = edit.anchor;
         e.caret = edit.caret;
         e.goal_x = null;
@@ -1974,7 +2283,12 @@ pub const Interaction = struct {
                 _ = ix.markdownCommand(id, if (eqKey(key, "b")) "bold" else "italic");
                 return;
             }
+            if (!mods.shift and eqKey(key, "d") and ix.codeEditor(id)) {
+                ix.selectNextOccurrence(id, e);
+                return;
+            }
             if (eqKey(key, "a")) {
+                e.clearSecondary();
                 e.anchor = 0;
                 e.caret = @intCast(text.len);
                 ix.touchCaret(id);
@@ -1982,6 +2296,14 @@ pub const Interaction = struct {
             }
             if (eqKey(key, "c") or eqKey(key, "x")) {
                 if (layout.isPassword(doc, id)) return;
+                if (e.secondary.items.len != 0) {
+                    const clip = e.copySelections(ix.gpa) catch return;
+                    defer ix.gpa.free(clip);
+                    if (clip.len == 0) return;
+                    if (ix.host.clipboard_write) |f| f(ix.host.ctx, clip);
+                    if (eqKey(key, "x") and !readonly) ix.multiEdit(id, e, .insert, "");
+                    return;
+                }
                 const sel = e.selection();
                 if (sel[0] != sel[1]) {
                     if (ix.host.clipboard_write) |f| f(ix.host.ctx, text[sel[0]..sel[1]]);
@@ -2008,6 +2330,12 @@ pub const Interaction = struct {
                 return;
             }
         }
+        if (e.secondary.items.len > 0 and !mods.shift) {
+            if (eqKey(key, "ArrowLeft")) return ix.multiMove(id, e, .left, word, line_mod);
+            if (eqKey(key, "ArrowRight")) return ix.multiMove(id, e, .right, word, line_mod);
+            if (!mods.primary() and eqKey(key, "Home")) return ix.multiMove(id, e, .home, word, line_mod);
+            if (!mods.primary() and eqKey(key, "End")) return ix.multiMove(id, e, .end, word, line_mod);
+        }
         var new_caret: ?u32 = null;
         if (std.mem.eql(u8, key, "ArrowLeft")) {
             const sel = e.selection();
@@ -2028,6 +2356,7 @@ pub const Interaction = struct {
             }
         } else if (std.mem.eql(u8, key, "Backspace")) {
             if (readonly) return;
+            if (e.secondary.items.len > 0) return ix.multiEdit(id, e, if (line_mod) .back_line else if (word) .back_word else .back, "");
             const sel = e.selection();
             if (sel[0] == sel[1]) {
                 e.anchor = if (line_mod) lineStart(text, e.caret) else if (word) prevWord(text, e.caret) else prevChar(text, e.caret);
@@ -2037,6 +2366,7 @@ pub const Interaction = struct {
         } else if (std.mem.eql(u8, key, "Delete")) {
             if (readonly) return;
             const sel = e.selection();
+            if (e.secondary.items.len > 0) return ix.multiEdit(id, e, if (word) .delete_word else .delete, "");
             if (sel[0] == sel[1]) e.anchor = if (word) nextWord(text, e.caret) else nextChar(text, e.caret);
             ix.replaceSelection(id, e, "", true);
             return;
@@ -2044,6 +2374,7 @@ pub const Interaction = struct {
             if (multiline) {
                 if (readonly) return;
                 if (ix.codeEditor(id)) {
+                    if (e.secondary.items.len > 0) return ix.multiEdit(id, e, .newline, "");
                     const pos = e.selection()[0];
                     const start = lineStart(text, pos);
                     var end = start;
@@ -2062,12 +2393,14 @@ pub const Interaction = struct {
             }
             return;
         } else if (std.mem.eql(u8, key, "Escape")) {
+            e.clearSecondary();
             e.anchor = e.caret;
             ix.touchCaret(id);
             return;
         }
         if (new_caret) |c| {
             if (!std.mem.eql(u8, key, "ArrowUp") and !std.mem.eql(u8, key, "ArrowDown")) e.goal_x = null;
+            e.clearSecondary();
             e.caret = c;
             if (!mods.shift) e.anchor = c;
             ix.touchCaret(id);
@@ -2497,4 +2830,142 @@ test "readonly markdown ranges isolate fences, links and task markers from liter
     try t.expectEqual(0, layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.markdown_spans.len);
     try t.expect(ix.markdownLinkAt(id, x, y) == null);
     try t.expectEqualStrings(text, ix.value(id));
+}
+
+test "multi selection occurrence wrap, edits, undo, redo and escape" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor>café café2 café café</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    e.anchor = 15;
+    e.caret = 15;
+    const primary = Modifiers{ .meta = true, .ctrl = true };
+    ix.keyDown("d", primary);
+    try t.expectEqualStrings("café", e.text.items[e.anchor..e.caret]);
+    try t.expectEqual(13, e.anchor);
+    ix.keyDown("D", primary);
+    try t.expectEqual(19, e.anchor);
+    ix.keyDown("d", primary);
+    try t.expectEqual(0, e.anchor);
+    ix.keyDown("d", primary);
+    try t.expectEqual(2, e.secondary.items.len);
+    const copy = try e.copySelections(t.allocator);
+    defer t.allocator.free(copy);
+    try t.expectEqualStrings("café\ncafé\ncafé", copy);
+    const Counter = struct {
+        fn input(ctx: ?*anyopaque, _: *Event) void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            count.* += 1;
+        }
+    };
+    var inputs: usize = 0;
+    _ = try ix.addListener(id, .input, Counter.input, &inputs);
+    ix.textInput("名");
+    try t.expectEqual(1, inputs);
+    try t.expectEqualStrings("名 café2 名 名", e.text.items);
+    try t.expectEqual(3, e.caret);
+    ix.textInput("!");
+    try t.expectEqualStrings("名! café2 名! 名!", e.text.items);
+    ix.keyDown("Backspace", .{});
+    try t.expectEqualStrings("名 café2 名 名", e.text.items);
+    ix.keyDown("Backspace", .{});
+    try t.expectEqualStrings(" café2  ", e.text.items);
+    for (0..4) |_| ix.keyDown("z", primary);
+    try t.expectEqualStrings("café café2 café café", e.text.items);
+    try t.expectEqual(2, e.secondary.items.len);
+    ix.keyDown("y", primary);
+    try t.expectEqualStrings("名 café2 名 名", e.text.items);
+    ix.keyDown("z", primary);
+    ix.pasteText("one\r\ntwo\nthree");
+    try t.expectEqualStrings("one café2 two three", e.text.items);
+    try t.expectEqual(11, inputs);
+    ix.keyDown("Escape", .{});
+    try t.expectEqual(0, e.secondary.items.len);
+    ix.textInput("!");
+    try t.expectEqualStrings("one! café2 two three", e.text.items);
+}
+
+test "multi selection explicit substring, cut, maxlength, selection reset and readonly" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor maxlength='7'>abababa</textarea><textarea id='plain'>abab</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    const primary = Modifiers{ .meta = true, .ctrl = true };
+    e.anchor = 3;
+    e.caret = 0;
+    ix.keyDown("d", primary);
+    try t.expectEqual(4, e.anchor);
+    ix.keyDown("d", primary);
+    try t.expectEqual(1, e.secondary.items.len);
+    ix.textInput("1234");
+    try t.expectEqualStrings("abababa", e.text.items);
+    try t.expectEqual(0, e.undo.items.len);
+    ix.keyDown("x", primary);
+    try t.expectEqualStrings("b", e.text.items);
+    ix.keyDown("Delete", .{});
+    try t.expectEqualStrings("", e.text.items);
+    try t.expectEqual(0, e.secondary.items.len);
+    ix.keyDown("z", primary);
+    try t.expectEqual(1, e.secondary.items.len);
+    try ui.doc.setAttribute(id, "readonly", "");
+    ix.textInput("n");
+    ix.keyDown("Delete", .{});
+    ix.keyDown("x", primary);
+    try t.expectEqualStrings("b", e.text.items);
+    ix.resetEditor(id);
+    try t.expectEqual(0, e.secondary.items.len);
+    const plain = ui.doc.elementById("plain");
+    ix.focus(plain, false);
+    ix.keyDown("d", primary);
+    try t.expectEqual(0, (try ix.editState(plain)).secondary.items.len);
+}
+
+test "multi selection shared lines indent only once, movement and newline" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor>x x\n  x</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    const primary = Modifiers{ .meta = true, .ctrl = true };
+    e.anchor = 0;
+    e.caret = 0;
+    for (0..3) |_| ix.keyDown("d", primary);
+    ix.keyDown("Tab", .{});
+    try t.expectEqualStrings("  x x\n    x", e.text.items);
+    ix.keyDown("Tab", .{ .shift = true });
+    try t.expectEqualStrings("x x\n  x", e.text.items);
+    try t.expectEqual(6, e.anchor);
+    try t.expectEqual(2, e.secondary.items.len);
+    ix.keyDown("ArrowRight", .{});
+    ix.keyDown("Tab", .{});
+    try t.expectEqualStrings("x  x \n  x ", e.text.items);
+    ix.keyDown("Enter", .{});
+    try t.expectEqualStrings("x \n x \n\n  x \n  ", e.text.items);
+    ix.keyDown("z", primary);
+    ix.keyDown("Home", .{});
+    try t.expectEqual(1, e.secondary.items.len);
+    ix.textInput(">");
+    try t.expectEqualStrings(">x  x \n>  x ", e.text.items);
+    try ix.setValue(id, "new");
+    try t.expectEqual(0, e.secondary.items.len);
 }
