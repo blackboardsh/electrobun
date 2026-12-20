@@ -25,6 +25,11 @@ pub const Kind = enum(u8) {
     string,
     number,
     comment,
+    type_name,
+    delimiter,
+    bracket1,
+    bracket2,
+    bracket3,
 
     pub fn color(kind: Kind, base: Color) Color {
         return Palette.forEditor(base, .transparent).color(kind, base);
@@ -36,6 +41,42 @@ pub const Palette = struct {
     string: u32,
     number: u32,
     comment: u32,
+    type_name: ?u32 = null,
+    delimiter: ?u32 = null,
+    brackets: ?[3]u32 = null,
+
+    /// A theme is a whitespace-separated set of six-digit RGB colors
+    /// (optional #): keyword string number type comment bracket1 bracket2
+    /// bracket3 [delimiter]. A malformed theme falls back as a whole.
+    pub fn forTheme(base: Color, background: Color, overrides: []const u8) Palette {
+        return parseTheme(overrides) orelse forEditor(base, background);
+    }
+
+    fn parseTheme(overrides: []const u8) ?Palette {
+        if (overrides.len == 0 or overrides.len > 256) return null;
+        var colors: [9]u32 = undefined;
+        var count: usize = 0;
+        var it = std.mem.tokenizeAny(u8, overrides, " \t\r\n");
+        while (it.next()) |token| {
+            if (count == colors.len) return null;
+            const rgb = if (token[0] == '#') token[1..] else token;
+            if (rgb.len != 6) return null;
+            var color_value: u32 = 0;
+            for (rgb) |c| color_value = color_value * 16 + (std.fmt.charToDigit(c, 16) catch return null);
+            colors[count] = color_value;
+            count += 1;
+        }
+        if (count < 8) return null;
+        return .{
+            .keyword = colors[0],
+            .string = colors[1],
+            .number = colors[2],
+            .type_name = colors[3],
+            .comment = colors[4],
+            .brackets = colors[5..8].*,
+            .delimiter = if (count == 9) colors[8] else null,
+        };
+    }
 
     /// Pure black on white and white on black opt into high contrast.
     /// On transparent editors the backing surface is unknown, so retain
@@ -60,6 +101,9 @@ pub const Palette = struct {
             .string => self.string,
             .number => self.number,
             .comment => self.comment,
+            .type_name => self.type_name orelse return base,
+            .delimiter => self.delimiter orelse return base,
+            .bracket1, .bracket2, .bracket3 => (self.brackets orelse return base)[@backingInt(kind) - @backingInt(Kind.bracket1)],
         });
         result.a = base.a;
         return result;
@@ -90,7 +134,38 @@ fn identifier(c: u8) bool {
 }
 
 pub fn tokenize(gpa: std.mem.Allocator, text: []const u8, lang: Language) ![]Kind {
+    return tokenizeImpl(gpa, text, lang, false);
+}
+
+pub fn tokenizeTheme(gpa: std.mem.Allocator, text: []const u8, lang: Language, overrides: []const u8) ![]Kind {
+    return tokenizeImpl(gpa, text, lang, Palette.parseTheme(overrides) != null);
+}
+
+fn typeName(lang: Language, word: []const u8) bool {
+    if (std.ascii.isUpper(word[0])) return true;
+    if (word.len > 16) return false;
+    switch (lang) {
+        .zig => {
+            if (word[0] == '@') return true;
+            if ((word[0] == 'u' or word[0] == 'i') and word.len > 1 and std.mem.indexOfNone(u8, word[1..], "0123456789") == null) return true;
+            return contains("bool anyopaque anyerror comptime_int comptime_float isize usize f16 f32 f64 f80 f128 noreturn void type", word);
+        },
+        .rust => return contains("bool char str f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize", word),
+        .typescript => return contains("any bigint boolean never number object string symbol unknown void i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 bool", word),
+        .javascript => return false,
+    }
+}
+
+fn bracket(depth: usize) Kind {
+    return @fromBackingInt(@intCast(@backingInt(Kind.bracket1) + depth % 3));
+}
+
+fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed: bool) ![]Kind {
     const kinds = try gpa.alloc(Kind, text.len);
+    var nesting: usize = 0;
+    // Retain matching pairs while the user types an incomplete expression.
+    // For extreme nesting, keep cycling by depth without growing the stack.
+    var closing: [256]u8 = undefined;
     const js = lang == .javascript or lang == .typescript;
     var i: usize = 0;
     while (i < text.len) {
@@ -138,9 +213,83 @@ pub fn tokenize(gpa: std.mem.Allocator, text: []const u8, lang: Language) ![]Kin
             }
         } else if (identifier(c) or (lang == .zig and c == '@')) {
             while (i < text.len and identifier(text[i])) i += 1;
-            if (c == '@' or keyword(lang, text[start..i])) kind = .keyword;
-        }
+            if (themed and typeName(lang, text[start..i])) {
+                kind = .type_name;
+            } else if (c == '@' or keyword(lang, text[start..i])) kind = .keyword;
+        } else if (themed) switch (c) {
+            '(', '[', '{' => {
+                kind = bracket(nesting);
+                if (nesting < closing.len) closing[nesting] = if (c == '(') ')' else c + 2;
+                nesting += 1;
+            },
+            ')', ']', '}' => {
+                if (nesting > 0 and (nesting > closing.len or closing[nesting - 1] == c)) {
+                    nesting -= 1;
+                    kind = bracket(nesting);
+                } else kind = .delimiter;
+            },
+            ';', ',', '.', ':' => kind = .delimiter,
+            else => {},
+        };
         @memset(kinds[start..i], kind);
     }
     return kinds;
+}
+
+const sample = "#012345 aabbcc 123456 abcDEF #876543 FEDCBA 000000 456789";
+
+test "syntax theme accepts RGB palettes and rejects partial or malformed values" {
+    const t = std.testing;
+    const base = Color.rgba(55, 66, 77, 88);
+    const palette = Palette.forTheme(base, .black, sample);
+    try t.expectEqual(base, palette.color(.delimiter, base));
+    try t.expectEqual(Color.rgba(0xab, 0xcd, 0xef, 88), palette.color(.type_name, base));
+    try t.expectEqual(Color.rgba(0, 0, 0, 88), palette.color(.bracket2, base));
+    try t.expectEqual(Color.rgba(1, 2, 3, 88), Palette.forTheme(base, .white, sample ++ " 010203").color(.delimiter, base));
+    for ([_][]const u8{ "", "#ffffff", sample ++ " bad", sample ++ " 000000 000000", sample ++ " 12_ab3", sample ++ " ##12345" }) |bad| {
+        try t.expectEqual(Palette.forEditor(base, .white), Palette.forTheme(base, .white, bad));
+    }
+}
+
+test "themed syntax pairs nested brackets ignoring strings and comments" {
+    const t = std.testing;
+    const source = "const x: Thing = f({a: [0, g(\"}])\")] /* ( */});";
+    const kinds = try tokenizeTheme(t.allocator, source, .typescript, sample);
+    defer t.allocator.free(kinds);
+    const expected = [_]Kind{ .bracket1, .bracket2, .bracket3, .bracket1, .bracket1, .bracket3, .bracket2, .bracket1 };
+    var i: usize = 0;
+    for (kinds) |kind| switch (kind) {
+        .bracket1, .bracket2, .bracket3 => {
+            try t.expectEqual(expected[i], kind);
+            i += 1;
+        },
+        else => {},
+    };
+    try t.expectEqual(expected.len, i);
+    try t.expectEqual(Kind.delimiter, kinds[7]);
+    try t.expectEqual(Kind.type_name, kinds[9]);
+    const fallback = try tokenizeTheme(t.allocator, source, .typescript, "#222222");
+    defer t.allocator.free(fallback);
+    const normal = try tokenize(t.allocator, source, .typescript);
+    defer t.allocator.free(normal);
+    try t.expectEqualSlices(Kind, normal, fallback);
+    try t.expectEqual(Kind.plain, normal[9]);
+}
+
+test "themed syntax recognizes types and handles malformed and deeply nested input" {
+    const t = std.testing;
+    for ([_]Language{ .typescript, .javascript, .zig, .rust }, [_][]const u8{ "number", "Array", "u42", "usize" }) |lang, name| {
+        const tokens = try tokenizeTheme(t.allocator, name, lang, sample);
+        defer t.allocator.free(tokens);
+        for (tokens) |k| try t.expectEqual(Kind.type_name, k);
+    }
+    var deep: [1029]u8 = undefined;
+    @memcpy(deep[0..4], "([)]");
+    @memset(deep[4..516], '(');
+    @memset(deep[516..], ')');
+    const kinds = try tokenizeTheme(t.allocator, &deep, .rust, sample);
+    defer t.allocator.free(kinds);
+    try t.expectEqual(Kind.delimiter, kinds[2]);
+    try t.expectEqual(Kind.bracket2, kinds[3]);
+    try t.expectEqual(Kind.bracket1, kinds[deep.len - 1]);
 }
