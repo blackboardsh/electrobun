@@ -59,6 +59,14 @@ applies bold or italic. In Zig call `ui.ix.markdownCommand(id, "bold")`.
 Set the field's `markdown` attribute to `"false"` for source mode and
 `"true"` for visual mode. Use `white-space:pre-wrap` to wrap prose.
 
+Click the bracketed marker in a task such as `- [ ] Review` to toggle it in
+one undo step. In a pointer handler, call `panel.markdownLinkAt("#body", x, y)`
+with panel-local coordinates to get the URL under a visual link label.
+The result is a string or null. Native `ui.ix.markdownLinkAt(id, x, y)`
+returns a borrowed slice valid until the next layout. Copy it before
+queueing work. GPU UI never opens the destination itself. Validate URLs
+and require an explicit user gesture before opening links in the host.
+
 ### Sharing a canvas between trusted GPU UI panels
 
 Use `createWindowRenderer(host, kit)` from `components/surface.js` for a

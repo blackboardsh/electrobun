@@ -81,7 +81,10 @@ export function mountUI(host, runtime, options) {
       if (!e.isPrimary || e.button>0) return
       const r = root.getBoundingClientRect(), x = e.clientX-r.left, y = e.clientY-r.top
       if (i === 1) { root.focus({preventScroll:true}); root.setPointerCapture(e.pointerId) }
-      if (!options.pointer?.(type,x,y,e)) ui.input(i===4?3:i,x,y)
+      if (!options.pointer?.(type,x,y,e)) {
+        if (ui.pointerInput) ui.pointerInput(i,x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey)
+        else ui.input(i===4?3:i,x,y)
+      }
       invalidate()
     })
   }
@@ -237,6 +240,12 @@ export function mountUI(host, runtime, options) {
       if (typeof url !== 'string' || !url) throw new TypeError('Expected an image key')
       ui.removeImage(...copy(url))
       invalidate()
+    },
+    markdownLinkAt(selector, x, y) {
+      const p = ui.markdownLinkAt(node(selector), x, y)
+      if (!p) return null
+      const [start, length] = new Uint32Array(ui.memory.buffer, p, 2)
+      return decoder.decode(new Uint8Array(ui.memory.buffer, start, length))
     },
     markdownMode(selector, visual) {
       if (!ui.markdownMode(node(selector), !!visual)) throw Error('Expected a Markdown textarea')

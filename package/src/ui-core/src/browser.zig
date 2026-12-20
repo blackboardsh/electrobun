@@ -140,12 +140,24 @@ export fn contextMenuAt(x: f32, y: f32) bool {
     active.rt.flush();
     return handled;
 }
+export fn pointerInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: bool, meta: bool) void {
+    const mods: @import("events.zig").Modifiers = .{ .shift = shift, .ctrl = ctrl, .alt = alt, .meta = meta };
+    switch (kind) {
+        0 => ui.ix.pointerMove(x, y, mods),
+        1 => ui.ix.pointerDown(x, y, 0, mods),
+        2 => ui.ix.pointerUp(x, y, 0, mods),
+        3 => ui.ix.pointerLeaveWindow(),
+        4 => {
+            ui.ix.cancelPress(0);
+            ui.ix.pointerLeaveWindow();
+        },
+        else => return,
+    }
+    active.rt.flush();
+}
 export fn input(kind: u32, x: f32, y: f32) void {
     switch (kind) {
-        0 => ui.ix.pointerMove(x, y, .{}),
-        1 => ui.ix.pointerDown(x, y, 0, .{}),
-        2 => ui.ix.pointerUp(x, y, 0, .{}),
-        3 => ui.ix.pointerLeaveWindow(),
+        0...3 => return pointerInput(kind, x, y, false, false, false, false),
         4 => ui.ix.keyDown("Tab", .{ .shift = x != 0 }),
         5 => ui.ix.keyDown("Enter", .{}),
         6 => ui.ix.keyUp("Enter", .{}),
@@ -318,6 +330,13 @@ export fn addFont(p: [*]u8, len: usize, data_: [*]u8, n: usize) bool {
     defer a.free(p[0..@max(1, len)]);
     defer a.free(data_[0..@max(1, n)]);
     return ui.fonts.registerFont(p[0..len], data_[0..n], 400, false);
+}
+var markdown_target: [2]u32 = undefined;
+export fn markdownLinkAt(id: u32, x: f32, y: f32) ?*[2]u32 {
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+    const href = ui.ix.markdownLinkAt(id, x, y) orelse return null;
+    markdown_target = .{ @intFromPtr(href.ptr), @intCast(href.len) };
+    return &markdown_target;
 }
 export fn markdownMode(id: u32, visual: bool) bool {
     const n = ui.doc.get(id) orelse return false;
