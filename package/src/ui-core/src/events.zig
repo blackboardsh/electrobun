@@ -78,7 +78,9 @@ pub const Modifiers = packed struct(u8) {
     ctrl: bool = false,
     alt: bool = false,
     meta: bool = false,
-    _pad: u4 = 0,
+    // Browser hosts supply the platform layout for editor accelerators.
+    linux_shortcuts: bool = false,
+    _pad: u3 = 0,
 
     /// the platform's primary shortcut modifier (cmd on macOS, ctrl elsewhere)
     pub fn primary(m: Modifiers) bool {
@@ -2482,6 +2484,57 @@ pub const Interaction = struct {
         _ = ix.fire(.input, id);
     }
 
+    /// Line transforms work on sorted byte offsets. Keep the user's selection
+    /// direction and the identity of the primary cursor across the rewrite.
+    fn lineCommand(ix: *Interaction, id: NodeId, e: *EditState, comptime comment: bool, down: bool, duplicate: bool) void {
+        if (ix.editBlocked(id) or e.composing != null or e.styled or ix.markdownEnabled(id)) return;
+        const transform = if (comment) @import("code_comments.zig") else @import("code_lines.zig");
+        const cost = e.secondary.items.len * @sizeOf(EditState.Selection);
+        if (e.text.items.len + cost > history_limit) return;
+        const selections = e.orderedRanges(ix.gpa) catch return;
+        defer ix.gpa.free(selections);
+        const offsets = ix.gpa.alloc(transform.Range, selections.len) catch return;
+        defer ix.gpa.free(offsets);
+        var main: usize = 0;
+        const primary = e.primaryRange();
+        for (selections, offsets, 0..) |r, *dst, i| {
+            if (r.anchor == primary.anchor and r.caret == primary.caret) main = i;
+            dst.* = .{ .anchor = r.anchor, .caret = r.caret };
+        }
+        const text = e.text.items;
+        const result = (if (comment)
+            transform.transform(ix.gpa, text, offsets, ix.doc.getAttribute(id, "data-language") orelse "")
+        else
+            transform.transform(ix.gpa, text, offsets, down, duplicate)) catch return;
+        const next = result orelse return;
+        defer ix.gpa.free(next);
+        if (next.len + cost > history_limit) return;
+        if (next.len > text.len) {
+            if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
+                const max = std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch history_limit;
+                if (next.len > max) return;
+            }
+        }
+        for (selections, offsets) |*r, new| {
+            if (new.anchor > new.caret or new.caret > next.len) return;
+            r.anchor = new.anchor;
+            r.caret = new.caret;
+            r.goal_x = null;
+        }
+        const changed = !std.mem.eql(u8, text, next);
+        if (changed) {
+            e.text.ensureTotalCapacity(ix.gpa, next.len) catch return;
+            ix.pushUndo(e);
+            e.text.clearRetainingCapacity();
+            e.text.appendSliceAssumeCapacity(next);
+        }
+        ix.applyRanges(id, e, selections, selections[main]);
+        if (changed) {
+            ix.textChanged(id);
+            _ = ix.fire(.input, id);
+        }
+    }
+
     fn indentCode(ix: *Interaction, id: NodeId, e: *EditState, dedent: bool) void {
         const raw = ix.doc.getAttribute(id, "data-indent-size") orelse "2";
         const size = std.math.clamp(std.fmt.parseInt(u32, raw, 10) catch 2, 1, 8);
@@ -2567,7 +2620,16 @@ pub const Interaction = struct {
         const text = e.text.items;
         const word = if (@import("builtin").os.tag == .macos) mods.alt else mods.ctrl;
         const line_mod = @import("builtin").os.tag == .macos and mods.meta;
-        const add_cursor = (mods.primary() and mods.alt and !mods.shift) or (@import("builtin").os.tag == .linux and mods.shift and (mods.alt != mods.ctrl));
+        if (mods.primary() and !mods.alt and !mods.shift and eqKey(key, "/") and ix.codeEditor(id)) {
+            return ix.lineCommand(id, e, true, false, false);
+        }
+        const linux = @import("builtin").os.tag == .linux or mods.linux_shortcuts;
+        const move_line = mods.alt and !mods.shift and !mods.ctrl and !mods.meta;
+        const copy_line = mods.alt and mods.shift and !mods.meta and mods.ctrl == linux;
+        if ((move_line or copy_line) and (eqKey(key, "ArrowUp") or eqKey(key, "ArrowDown")) and ix.codeEditor(id)) {
+            return ix.lineCommand(id, e, false, eqKey(key, "ArrowDown"), copy_line);
+        }
+        const add_cursor = (mods.primary() and mods.alt and !mods.shift) or (linux and mods.shift and (mods.alt != mods.ctrl));
         if (add_cursor and ix.codeEditor(id) and (eqKey(key, "ArrowUp") or eqKey(key, "ArrowDown"))) {
             ix.addVerticalCaret(id, e, eqKey(key, "ArrowDown"));
             return;
@@ -3544,4 +3606,37 @@ test "editor rapid clicks distinguish word selection from independent and modifi
     ix.now += 1;
     click(ix, x, y, .{});
     try t.expectEqual(e.caret, e.anchor);
+}
+
+test "line commands keep reversed selections, support undo and respect editing guards" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor data-language='py'>one\ntwo</textarea>");
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    e.caret = 0;
+    e.anchor = 3;
+    const primary = Modifiers{ .ctrl = true, .meta = true };
+    ix.keyDown("/", primary);
+    try t.expectEqualStrings("# one\ntwo", e.text.items);
+    try t.expectEqual(2, e.caret);
+    try t.expectEqual(5, e.anchor);
+    ix.keyDown("z", primary);
+    ix.keyDown("ArrowDown", .{ .alt = true });
+    try t.expectEqualStrings("two\none", e.text.items);
+    try t.expectEqual(4, e.caret);
+    try t.expectEqual(7, e.anchor);
+    ix.keyDown("z", primary);
+    try ui.doc.setAttribute(id, "maxlength", "7");
+    ix.keyDown("/", primary);
+    ix.keyDown("ArrowDown", .{ .alt = true, .shift = true, .ctrl = @import("builtin").os.tag == .linux });
+    try ui.doc.setAttribute(id, "readonly", "");
+    ix.keyDown("ArrowDown", .{ .alt = true });
+    try t.expectEqualStrings("one\ntwo", e.text.items);
+    try t.expectEqual(0, e.undo.items.len);
+    try t.expectEqual(1, e.redo.items.len);
 }

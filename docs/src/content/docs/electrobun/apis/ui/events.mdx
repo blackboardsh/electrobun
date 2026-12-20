@@ -119,6 +119,32 @@ textarea's foreground color. Highlighting uses a lightweight scanner, so
 template interpolation, regular expressions and raw strings can have
 approximate colors. Editing and caret positions use the original text.
 
+#### Editing multiple lines
+
+These commands work in GPU UI code editors on desktop and in the browser.
+
+| Action | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| Select next match | Cmd+D | Ctrl+D | Ctrl+D |
+| Select all matches | Cmd+Shift+L | Ctrl+Shift+L | Ctrl+Shift+L |
+| Add or remove a cursor | Option+click | Alt+click | Alt+click |
+| Add a cursor above or below | Cmd+Option+↑/↓ | Ctrl+Alt+↑/↓ | Shift+Alt+↑/↓ |
+| Toggle line comments | Cmd+/ | Ctrl+/ | Ctrl+/ |
+| Move lines | Option+↑/↓ | Alt+↑/↓ | Alt+↑/↓ |
+| Duplicate lines | Shift+Option+↑/↓ | Shift+Alt+↑/↓ | Ctrl+Shift+Alt+↑/↓ |
+
+Place the caret inside an identifier to match whole words, or select a
+substring first to match it inside longer words. Typing replaces all
+selections in one undo step. Press **Escape** to return to one caret.
+
+Line commands act on the current line when there is no selection. A
+selection ending at the start of a line excludes that line. Multiple
+cursors on one line move or comment it once. The comment marker comes
+from `data-language`. Examples include `//` for TypeScript, `#` for Python
+and `--` for SQL. The command leaves unknown languages unchanged.
+
+#### Undo and document switching
+
 The engine stores full undo snapshots with a combined undo and redo budget
 of 8 MiB or 200 entries per control, whichever comes first. Edits to a
 document larger than the byte budget cannot preserve an undo snapshot.
@@ -126,6 +152,13 @@ Zig hosts reusing a control for another file should call
 `ui.ix.resetEditor(id)` immediately after `try ui.ix.setValue(id, bytes)`.
 This clears history and composition and resets selection and scrolling,
 including when both files have identical contents.
+
+To retain undo and additional cursors across tabs, keep an
+`Interaction.EditorHistory` per document. Call `history.swap(edit)` before
+reusing the field and again after restoring the same document bytes and
+resetting the field. Store and restore the primary caret, anchor and scroll
+position separately. Use the same interaction allocator and release parked
+histories with `history.deinit(&ui.ix)` before destroying the host.
 
 ## Scrolling and dragging
 

@@ -431,11 +431,11 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
     const overlay = passes && e.target.closest('.gpuview')
     if (e.target !== root && !overlay) return
     const primary = e.metaKey || e.ctrlKey
-    const addCursor = primary && e.altKey && /^Arrow(Up|Down)$/.test(e.key)
-    if (e.key !== 'Tab' && !e.isComposing && (!e.altKey || addCursor)) {
+    const lineShortcut = e.altKey && /^Arrow(Up|Down)$/.test(e.key)
+    if (e.key !== 'Tab' && !e.isComposing && (!e.altKey || lineShortcut)) {
       const printable = !primary && [...e.key].length === 1
-      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','PageDown','PageUp','Enter'].includes(e.key) || (primary && ['a','d','D','L'].includes(e.key))) &&
-          ui.editKey(...copy(e.key), e.shiftKey, primary, printable, e.altKey)) {
+      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','PageDown','PageUp','Enter'].includes(e.key) || (primary && (['a','d','/'].includes(e.key.toLowerCase()) || (e.shiftKey && e.key.toLowerCase() === 'l')))) &&
+          ui.editKey(...copy(e.key), e.shiftKey, primary, printable, e.altKey, /Linux/.test(navigator.platform))) {
         e.preventDefault()
         repaint()
         return

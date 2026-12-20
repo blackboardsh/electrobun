@@ -72,7 +72,7 @@ export function mountUI(host, runtime, options) {
   }
   function listen(type, callback) { root.addEventListener(type,callback,{signal:events.signal}) }
   function key(key,shift=false,primary=false,printable=false,alt=false) {
-    const handled = ui.editKey(...copy(key),shift,primary,printable,alt)
+    const handled = ui.editKey(...copy(key),shift,primary,printable,alt,/Linux/.test(navigator.platform))
     invalidate()
     return handled
   }
@@ -108,8 +108,7 @@ export function mountUI(host, runtime, options) {
     if (options.key?.(e)) { e.preventDefault(); return }
     if (['c','x','v'].includes(e.key.toLowerCase()) && primary) return
     if (['Meta','Control','Alt','Shift','Dead'].includes(e.key)) return
-    const linuxCursor = /Linux/.test(navigator.platform) && e.shiftKey && (e.altKey !== e.ctrlKey) && /^Arrow(Up|Down)$/.test(e.key)
-    if (linuxCursor ? key(e.key,false,true,false,true) : key(e.key,e.shiftKey,primary,!primary && !e.altKey && [...e.key].length===1,e.altKey)) e.preventDefault()
+    if (key(e.key,e.shiftKey,primary,!primary && !e.altKey && [...e.key].length===1,e.altKey)) e.preventDefault()
     else if (e.key==='Tab') { ui.input(4,+e.shiftKey,0); e.preventDefault() }
     else if (e.key==='Enter' || e.key===' ') {
       const n = e.key==='Enter'?5:8

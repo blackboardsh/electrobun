@@ -322,7 +322,7 @@ export fn editorSelectionCount(id: u32) u32 {
     return @intCast(edit.secondary.items.len + 1);
 }
 
-export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: bool, alt: bool) bool {
+export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: bool, alt: bool, linux_shortcuts: bool) bool {
     defer a.free(p[0..@max(1, len)]);
     const id = ui.doc.focused;
     if (id == 0) return false;
@@ -335,8 +335,9 @@ export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: b
     if (printable) {
         ui.ix.textInput(p[0..len]);
     } else {
-        ui.ix.keyDown(p[0..len], .{ .shift = shift, .ctrl = primary, .alt = alt });
-        ui.ix.keyUp(p[0..len], .{ .shift = shift, .ctrl = primary, .alt = alt });
+        const mods: @import("events.zig").Modifiers = .{ .shift = shift, .ctrl = primary, .alt = alt, .linux_shortcuts = linux_shortcuts };
+        ui.ix.keyDown(p[0..len], mods);
+        ui.ix.keyUp(p[0..len], mods);
     }
     active.rt.flush();
     return true;
