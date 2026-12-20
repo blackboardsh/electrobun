@@ -65,3 +65,36 @@ The surface suppresses the browser menu only where a handler runs.
 On a native `<file-tree>`, use `oncontextmenu={menu}`. The event's
 `data` contains the row key. Ignore empty data when the click hits
 the tree background.
+
+## Dragging between rows
+
+Pass `onDrop` to opt in, and connect the view's pointer handler to
+`mountUI`. Call `files.render(surface, height)` whenever the viewport
+or tree changes, including the `onChange` callback used for edge scrolling.
+
+```js
+const files = fileTreeView('files', {
+  onChange: requestTreeRender,
+  canDrag: row => !row.protected,
+  canDrop: (source, target) => target.directory,
+  onDrop: (source, target, { copy }) => transfer(source, target, copy),
+})
+// In the mountUI options
+// pointer: files.pointer
+// When removing the view
+// files.dispose()
+```
+
+Both predicates are optional and synchronous. The drop target is the
+actual row under the pointer. The host decides where to put a file
+dropped on another file. The host must check permissions, prevent
+recursive copies and handle failures. Ctrl or Alt requests a copy.
+On macOS use Option because Control-click can open the context menu.
+
+A drag starts after five logical pixels of movement. Holding near the
+viewport edges scrolls the tree. Dropping on the same row, an action
+button or empty space cancels the drag. A refresh that replaces the
+source row object also cancels the drop.
+
+For the native `<file-tree ondrop={handler}>` contract, see the
+[UI core guide](../../../ui-core/README.md).

@@ -163,3 +163,80 @@ test('surface consumes only handled menu requests and keeps primary clicks separ
   ui.input(2,32,16)
   assert.deepEqual(calls,[1,2])
 })
+
+function dragFixture(){
+  const values={}, drops=[], clicks=[]
+  const view=fileTreeView('files',{
+    slots:3,rowHeight:24,onAction:assert.fail,
+    onOpen:r=>clicks.push(r.id),onExpand:r=>clicks.push(r.id),
+    canDrag:r=>r.id!=='root',canDrop:(_,r)=>r.directory,
+    onDrop:(source,target,{copy})=>drops.push([source.id,target.id,copy]),
+  })
+  const host={
+    set:(key,value)=>values[key]=value,
+    bounds:selector=>selector==='#files' ? [10,30,160,72] : [10,30+24*Number(selector.slice(9)),125,24],
+  }
+  const render=()=>view.render(host,72)
+  view.tree.onChange=render
+  view.tree.setRows([row('a'),row('b'),row('root',0,true),row('next',0,true)])
+  return {view,values,drops,clicks,point:(event,y,x=50,mods={})=>
+    view.pointer('pointer'+event,x,y,{ctrlKey:false,altKey:false,...mods})}
+}
+
+test('drag tracks only the main button, highlights valid targets and suppresses activation',()=>{
+  const {view,values,drops,clicks,point}=dragFixture()
+  assert.equal(point('down',34,152),false)
+  assert.equal(point('down',84),false)
+  assert.equal(point('down',34),true)
+  point('up',35)
+  assert.deepEqual(clicks,['a'])
+  for (const mods of [{},{ctrlKey:true},{altKey:true}]) {
+    point('down',63)
+    point('move',43)
+    assert.ok(!values.files0Drop)
+    point('move',85)
+    assert.equal(values.files2Drop,1)
+    point('up',85,50,mods)
+    assert.equal(values.files2Drop,0)
+  }
+  assert.deepEqual(drops,[['b','root',false],['b','root',true],['b','root',true]])
+  assert.deepEqual(clicks,['a'])
+  assert.equal(view.tree.selectedId,'a')
+  view.dispose()
+})
+
+test('drag cancels on lost pointer or stale source and never clicks after returning',()=>{
+  const {point,view,drops,clicks}=dragFixture()
+  for (const reason of ['leave','cancel']) {
+    point('down',34)
+    point('move',85)
+    point(reason,85)
+    point('up',85)
+  }
+  point('down',34)
+  point('move',85)
+  point('up',34)
+  point('down',34)
+  point('move',85)
+  view.tree.setRows(view.tree.rows.map(r=>({...r})))
+  point('up',85)
+  assert.deepEqual(drops,[])
+  assert.deepEqual(clicks,[])
+  view.dispose()
+})
+
+test('edge scroll keeps source identity and disposal stops scrolling',t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const {point,view,drops}=dragFixture()
+  point('down',34)
+  point('move',99)
+  t.mock.timers.tick(100)
+  assert.equal(view.tree.offset,1)
+  point('up',99)
+  assert.deepEqual(drops,[['a','next',false]])
+  point('down',85)
+  point('move',34)
+  view.dispose()
+  t.mock.timers.tick(500)
+  assert.equal(view.tree.offset,1)
+})

@@ -146,6 +146,88 @@ export class FileTree extends VirtualList {
   }
 }
 
+// Keep a row identity across scroll and never dispatch a recycled slot's click.
+function dragRows(id, tree, visible, options) {
+  let host, press, highlight = -1, timer
+  const live = row => row && tree.rows[tree.indices.get(row.id)] === row
+  const inside = ([left,top,width,height],x,y) =>
+    x>=left && x<left+width && y>=top && y<top+height
+
+  function hit(x,y) {
+    if (!host || !inside(host.bounds('#'+id),x,y)) return
+    const top = host.bounds('#'+id+'Row0')[1]
+    const slot = Math.floor((y-top)/tree.rowHeight)
+    const row = visible[slot]
+    if (row && row===tree.rows[tree.offset+slot] && inside(host.bounds('#'+id+'Row'+slot),x,y))
+      return {slot,row}
+  }
+  function mark(slot=-1) {
+    if (slot===highlight) return
+    if (highlight>=0) host.set(id+highlight+'Drop',0)
+    if (slot>=0) host.set(id+slot+'Drop',1)
+    highlight = slot
+  }
+  function cancel() {
+    clearTimeout(timer)
+    press = undefined
+    mark()
+  }
+  function hover() {
+    clearTimeout(timer)
+    const {source,x,y} = press
+    const target = hit(x,y)
+    const valid = live(source) && target && source!==target.row &&
+      (!options.canDrop || options.canDrop(source,target.row))
+    mark(valid ? target.slot : -1)
+    const bounds = host.bounds('#'+id)
+    const top = host.bounds('#'+id+'Row0')[1]
+    const bottom = Math.min(bounds[1]+bounds[3],top+tree.count*tree.rowHeight)
+    const edge = Math.min(tree.rowHeight*.65,(bottom-top)/3)
+    const direction = y<top+edge ? -1 : y>=bottom-edge ? 1 : 0
+    if (direction && live(source) && inside(bounds,x,y)) {
+      timer = setTimeout(()=>{
+        if (tree.scroll(direction*tree.rowHeight)) {
+          mark()
+          // The host renders the newly visible slots via onChange.
+          if (press) timer = setTimeout(hover,55)
+        }
+      },85)
+    }
+    return valid ? target.row : undefined
+  }
+  function pointer(type,x,y,event) {
+    if (type==='pointerdown') {
+      cancel()
+      const source = hit(x,y)?.row
+      if (!source || (options.canDrag && !options.canDrag(source))) return false
+      press = {source,x,y,drag:false}
+      return true
+    }
+    if (!press) return false
+    if (type==='pointercancel' || type==='pointerleave') {
+      cancel()
+      return true
+    }
+    const {source} = press
+    if (!press.drag && Math.hypot(x-press.x,y-press.y)>5) press.drag=true
+    if (press.drag) {
+      press.x=x
+      press.y=y
+      const target = hover()
+      if (type==='pointerup') {
+        cancel()
+        if (target) options.onDrop(source,target,{copy:event.ctrlKey||event.altKey})
+      }
+    } else if (type==='pointerup') {
+      const target = hit(x,y)
+      cancel()
+      if (target?.row===source) tree.activate(target.slot)
+    }
+    return true
+  }
+  return {pointer, bind(surface) {host=surface}, dispose() {cancel();host=undefined}}
+}
+
 // One fixed set of reactive slots per viewport. Pass row labels as values,
 // never as template source. The host owns node loading and file permissions.
 export function fileTreeView(id, options = {}) {
@@ -156,15 +238,18 @@ export function fileTreeView(id, options = {}) {
   const tree = new FileTree(options)
   const auxiliary = typeof options.onAction === 'function'
   const visible = []
+  const drag = options.onDrop && dragRows(id,tree,visible,options)
   for (let i=0; i<slots; i++) {
     const k = id+i
+    const drop = drag ? ' id="'+id+'Row'+i+'" class:dropTarget={'+k+'Drop}' : ''
+    if (drag) values[k+'Drop']=0
     const context = typeof options.onContext === 'function' ? ' oncontextmenu={'+k+'Context}' : ''
     if (context) actions[k+'Context'] = () => {
       const current = tree.rows[tree.offset+i]
       if (current && current === visible[i]) options.onContext(current)
     }
     if (auxiliary) html += '<div class="file-line"'+context+' class:unused={'+k+'Hide}>'
-    html += '<button class="file-row"'+(auxiliary ? '' : context)+' class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>{'+k+'}</button>'
+    html += '<button class="file-row"'+drop+(auxiliary ? '' : context)+' class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>{'+k+'}</button>'
     if (auxiliary) {
       html += '<button class="file-action" class:unused={'+k+'NoAction} onclick={'+k+'Action}>{'+k+'Text}</button></div>'
       values[k+'NoAction'] = 1
@@ -181,11 +266,14 @@ export function fileTreeView(id, options = {}) {
     values[k+'On'] = values[k+'Folder'] = 0
   }
   return {
+    pointer:drag?.pointer, dispose(){drag?.dispose()},
     tree, actions, values, html:html+'</div>',
     css:'.file-tree{overflow:hidden}.file-row{display:block;width:100%;height:'+tree.rowHeight+'px;text-align:left;overflow:hidden;white-space:pre;text-overflow:ellipsis}.file-row.unused{display:none}'+
+      (drag?'#'+id+' .file-row.dropTarget{background:#67452e;color:#fff0df}':'')+
       (auxiliary?'.file-line{display:flex;align-items:center}.file-line .file-row{flex:1;min-width:0;width:auto}.file-action{flex:none;height:'+tree.rowHeight+'px}.file-line.unused,.file-action.unused{display:none}':''),
 
     render(host,height) {
+      drag?.bind(host)
       const count = Math.min(slots,Math.max(1,Math.floor(height/tree.rowHeight)))
       const rows = tree.render(count)
       for (let i=0; i<slots; i++) {
