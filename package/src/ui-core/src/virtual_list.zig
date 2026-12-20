@@ -39,7 +39,7 @@ const List = struct {
     dirty: bool = true,
     changed: bool = true,
     selected: ?usize = null,
-    listeners: [2]u32 = .{ 0, 0 },
+    listeners: [3]u32 = .{ 0, 0, 0 },
 
     fn destroy(l: *List) void {
         const a = l.ui.gpa;
@@ -206,12 +206,17 @@ const List = struct {
         const key = ev.key;
         var pos = l.selected orelse 0;
         var toggle = false;
-        if (ev.type == .click) {
+        if (ev.type == .click or ev.type == .contextmenu) {
             if (l.dirty) return;
             const s = std.mem.indexOfScalar(Id, l.slots.items[0..l.count], ev.target) orelse return;
             pos = l.first + s;
             // An earlier event can collapse a branch before the next frame.
             if (pos >= n) return;
+            if (ev.type == .contextmenu) {
+                // Enrich the original bubbling event without selecting or expanding.
+                ev.data = l.rows.items[l.visible.items[pos]].key;
+                return;
+            }
             toggle = true;
         } else {
             const page = @max(1, @as(usize, @intFromFloat(l.page / px(l.height))));
@@ -289,6 +294,7 @@ pub const Registry = struct {
         errdefer l.destroy();
         l.listeners[0] = try ui.ix.addListener(id, .click, List.handle, l);
         l.listeners[1] = try ui.ix.addListener(id, .keydown, List.handle, l);
+        l.listeners[2] = try ui.ix.addListener(id, .contextmenu, List.handle, l);
         if (ui.doc.getAttribute(id, "tabindex") == null) try ui.doc.setAttribute(id, "tabindex", "0");
         try reg.entries.put(ui.gpa, id, l);
     }

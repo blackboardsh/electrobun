@@ -1299,10 +1299,19 @@ test "virtual rows - bound tree, selection, refresh and cleanup" {
         ui.destroy();
     }
     const tpl = try compile(std.testing.allocator,
-        \\<file-tree id="files" rows={items} bind:value={picked} row-height="24" onchange={count++}></file-tree>
+        \\<file-tree id="files" rows={items} bind:value={picked} row-height="24" oncontextmenu={menu} onchange={count++}></file-tree>
     , null);
     defer tpl.destroy();
     const root = try rt.scope(0);
+    const Menu = struct {
+        var hits: usize = 0;
+        fn show(_: ?*anyopaque, _: *Runtime, _: ScopeId, raw: ?*anyopaque) void {
+            const args: *CallArgs = @ptrCast(@alignCast(raw.?));
+            const e = args.event.?;
+            if (e.button == 2 and std.mem.eql(u8, e.data, "a")) hits += 1;
+        }
+    };
+    try rt.defineHandler(root, "menu", .{ .ctx = null, .func = Menu.show });
     const items = try rt.defineValue(root, "items", .{ .string = "a\tparent\n\tb\t<x>\nc\tend" });
     const count = try rt.defineValue(root, "count", .{ .number = 0 });
     const picked = try rt.defineValue(root, "picked", .{ .string = "" });
@@ -1316,6 +1325,13 @@ test "virtual rows - bound tree, selection, refresh and cleanup" {
     const list = ui.virtual_lists.entries.get(id).?;
     try std.testing.expectEqual(3, list.count);
     try std.testing.expectEqualStrings("<x>", ui.doc.node(ui.doc.node(list.slots.items[1]).first_child).text.items);
+    ui.ix.pointerDown(45, 18, 2, .{});
+    ui.ix.pointerUp(45, 18, 2, .{});
+    _ = try ui.update();
+    try std.testing.expectEqual(1, Menu.hits);
+    try std.testing.expectEqual(3, list.count);
+    try std.testing.expectEqualStrings("", ui.ix.value(id));
+    try std.testing.expectEqual(0, rt.peek(count).number);
     ui.ix.pointerDown(45, 18, 0, .{});
     ui.ix.pointerUp(45, 18, 0, .{});
     _ = try ui.update();

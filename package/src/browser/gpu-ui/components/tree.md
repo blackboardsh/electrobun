@@ -57,3 +57,11 @@ Pass `onAction(row)` to `fileTreeView` to enable an additional button for
 rows with an `actionLabel`. Clicking this button leaves selection and
 expansion unchanged. Other rows use the full width. The label is bound as
 text. Pending clicks on recycled slots are ignored.
+
+Pass `onContext(row)` to `fileTreeView` to open a custom menu for the
+painted row. Right-clicking a row leaves selection and expansion unchanged.
+The surface suppresses the browser menu only where a handler runs.
+
+On a native `<file-tree>`, use `oncontextmenu={menu}`. The event's
+`data` contains the row key. Ignore empty data when the click hits
+the tree background.

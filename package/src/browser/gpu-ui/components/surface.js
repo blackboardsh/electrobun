@@ -85,6 +85,13 @@ export function mountUI(host, runtime, options) {
       invalidate()
     })
   }
+  listen('contextmenu',e=>{
+    const r = root.getBoundingClientRect()
+    if (ui.contextMenuAt(e.clientX-r.left,e.clientY-r.top)) {
+      e.preventDefault()
+      invalidate()
+    }
+  })
   listen('wheel',e=>{
     e.preventDefault()
     const r = root.getBoundingClientRect(), x = e.clientX-r.left, y = e.clientY-r.top

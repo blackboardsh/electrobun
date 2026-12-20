@@ -123,3 +123,43 @@ test('optional row actions follow the painted item across recycling',()=>{
   view.actions.test0Action()
   assert.deepEqual(actions,['a','c'])
 })
+
+test('context actions target the painted row without activating it',()=>{
+  assert.doesNotMatch(fileTreeView('plain').html,/oncontextmenu/)
+  for (const onAction of [undefined,assert.fail]) {
+    const menus=[]
+    const view=fileTreeView('files',{slots:1,rowHeight:24,onAction,
+      onOpen:assert.fail,onExpand:assert.fail,onContext:item=>menus.push(item.id)})
+    assert.equal(view.html.match(/oncontextmenu=\{files0Context\}/g)?.length,1)
+    const render=()=>view.render({set(){}},24)
+    view.tree.setRows([row('src',0,true),row('readme')])
+    render()
+    view.actions.files0Context()
+    view.tree.scroll(24)
+    view.actions.files0Context()
+    render()
+    view.actions.files0Context()
+    assert.deepEqual(menus,['src','readme'])
+    assert.equal(view.tree.selectedId,null)
+  }
+})
+
+const kit=process.env.SPARK_BROWSER_OUT
+test('surface consumes only handled menu requests and keeps primary clicks separate',{skip:!kit},async()=>{
+  const {readFile}=await import('node:fs/promises')
+  const {join}=await import('node:path')
+  const {surface}=await import('../surface.js')
+  const module=await WebAssembly.compile(await readFile(join(kit,'ui.wasm')))
+  const calls=[]
+  const {ui,copy}=surface(module,await readFile(join(kit,'Roboto-Subset.ttf')),id=>calls.push(id))
+  assert.ok(ui.handler(...copy('menu'),1))
+  assert.ok(ui.handler(...copy('open'),2))
+  assert.ok(ui.mount(...copy('<button oncontextmenu={menu} onclick={open}>File</button>'),...copy('button{width:90px;height:24px}')))
+  assert.ok(ui.frame(200,100,1))
+  assert.equal(ui.contextMenuAt(180,80),0)
+  assert.equal(ui.contextMenuAt(32,16),1)
+  assert.deepEqual(calls,[1])
+  ui.input(1,32,16)
+  ui.input(2,32,16)
+  assert.deepEqual(calls,[1,2])
+})

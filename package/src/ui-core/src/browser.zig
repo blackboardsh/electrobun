@@ -49,7 +49,13 @@ var renderer: cpu.Renderer = undefined;
 var image: ?cpu.Image = null;
 
 extern "surface" fn dispatch(id: u32) void;
-fn emit(ctx: ?*anyopaque, _: *rx.Runtime, _: rx.ScopeId, _: ?*anyopaque) void {
+fn emit(ctx: ?*anyopaque, _: *rx.Runtime, _: rx.ScopeId, raw: ?*anyopaque) void {
+    if (raw) |args| {
+        const call: *tpl.CallArgs = @ptrCast(@alignCast(args));
+        if (call.event) |event| {
+            if (event.type == .contextmenu) event.preventDefault();
+        }
+    }
     dispatch(@intFromPtr(ctx));
 }
 export fn alloc(len: usize) ?[*]u8 {
@@ -127,6 +133,12 @@ export fn mount(p: [*]const u8, len: usize, css: [*]const u8, n: usize) bool {
     active.mounts.appendAssumeCapacity(.{ .template = template, .instance = instance });
     active.rt.flush();
     return true;
+}
+export fn contextMenuAt(x: f32, y: f32) bool {
+    var event = @import("events.zig").Event{ .type = .contextmenu, .target = ui.ix.hitTest(x, y), .x = x, .y = y, .button = 2 };
+    const handled = !ui.ix.dispatch(&event);
+    active.rt.flush();
+    return handled;
 }
 export fn input(kind: u32, x: f32, y: f32) void {
     switch (kind) {

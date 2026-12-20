@@ -158,8 +158,13 @@ export function fileTreeView(id, options = {}) {
   const visible = []
   for (let i=0; i<slots; i++) {
     const k = id+i
-    if (auxiliary) html += '<div class="file-line" class:unused={'+k+'Hide}>'
-    html += '<button class="file-row" class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>{'+k+'}</button>'
+    const context = typeof options.onContext === 'function' ? ' oncontextmenu={'+k+'Context}' : ''
+    if (context) actions[k+'Context'] = () => {
+      const current = tree.rows[tree.offset+i]
+      if (current && current === visible[i]) options.onContext(current)
+    }
+    if (auxiliary) html += '<div class="file-line"'+context+' class:unused={'+k+'Hide}>'
+    html += '<button class="file-row"'+(auxiliary ? '' : context)+' class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>{'+k+'}</button>'
     if (auxiliary) {
       html += '<button class="file-action" class:unused={'+k+'NoAction} onclick={'+k+'Action}>{'+k+'Text}</button></div>'
       values[k+'NoAction'] = 1
@@ -185,8 +190,8 @@ export function fileTreeView(id, options = {}) {
       const rows = tree.render(count)
       for (let i=0; i<slots; i++) {
         const row = rows[i], k = id+i
+        visible[i] = row ? tree.rows[tree.offset+i] : undefined
         if (auxiliary) {
-          visible[i] = row ? tree.rows[tree.offset+i] : undefined
           host.set(k+'NoAction', +!row?.actionLabel)
           host.set(k+'Text', row?.actionLabel || '')
         }
