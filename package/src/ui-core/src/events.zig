@@ -45,6 +45,7 @@ pub const EventType = enum(u6) {
     compositionend,
     // synthetic, for bindings
     resize,
+    drop,
 
     pub fn bubbles(t: EventType) bool {
         return switch (t) {
@@ -102,6 +103,8 @@ pub const Event = struct {
     from_clipboard: bool = false,
     /// input text (input/beforeinput/composition)
     data: []const u8 = "",
+    /// Source row key on a file-tree drop. data carries the target key.
+    drag_key: []const u8 = "",
     related: NodeId = null_id,
     /// unique per dispatch (set by Interaction.dispatch)
     serial: u32 = 0,

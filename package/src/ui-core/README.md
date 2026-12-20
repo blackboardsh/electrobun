@@ -106,3 +106,19 @@ Native controls use `Interaction.editorCommand`. The browser component
 exposes `editor.hasConflict()` and `editor.command('conflict', '')`.
 These actions only change the editor buffer. Saving and staging belong to
 the application.
+
+### Native file tree drops
+
+Use `<file-tree rows={items} ondrop={moveItem}></file-tree>` to opt into
+dragging rows inside one tree. After five pixels of movement, releasing
+the primary button calls the handler with the source key in `event.drag_key`
+and the row under the pointer in `event.data`. Empty target data means the
+tree background. Reserve the empty key for the root. Both strings last
+through dispatch. Copy them before scheduling asynchronous work.
+
+Resolve the target folder in the application and check permissions before
+changing any files. Dash treats `event.mods.alt` or `event.mods.ctrl` as a
+copy request. A drag leaves selection and expansion alone. Escape, replacing
+the rows, dropping on the source row or releasing outside the tree cancels
+the drop.
+Style `.eb-row[data-drop-target]` to highlight the current destination.

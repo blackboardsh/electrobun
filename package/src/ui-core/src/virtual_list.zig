@@ -39,11 +39,13 @@ const List = struct {
     dirty: bool = true,
     changed: bool = true,
     selected: ?usize = null,
-    listeners: [3]u32 = .{ 0, 0, 0 },
+    indicator: Id = 0,
+    listeners: [7]u32 = @splat(0),
+    press: ?struct { slot: Id, row: usize, x: f32, y: f32, drag: bool = false } = null,
 
     fn destroy(l: *List) void {
         const a = l.ui.gpa;
-        for (l.listeners) |lid| l.ui.ix.removeListener(lid);
+        for (l.listeners) |lid| if (lid != 0) l.ui.ix.removeListener(lid);
         a.free(l.data);
         l.rows.deinit(a);
         l.slots.deinit(a);
@@ -53,6 +55,7 @@ const List = struct {
 
     fn load(l: *List, source: []const u8, lazy: bool) !void {
         const a = l.ui.gpa;
+        l.cancelDrag();
         const data = try a.dupe(u8, source);
         errdefer a.free(data);
         var closed: std.StringHashMapUnmanaged(void) = .empty;
@@ -159,6 +162,7 @@ const List = struct {
         const first = @min(n, @as(usize, @intFromFloat(node.scroll_y / rh)));
         const count = @min(n - first, @as(usize, @intFromFloat(@min(4096, @ceil(h / rh) + 1))));
         if (!l.dirty and first == l.first and count == l.count) return false;
+        l.indicate(0);
         var buf: [192]u8 = undefined;
         try d.setAttribute(l.top, "style", try std.fmt.bufPrint(&buf, "height:{d}px", .{first * l.height}));
         try d.setAttribute(l.bottom, "style", try std.fmt.bufPrint(&buf, "height:{d}px", .{(n - first - count) * l.height}));
@@ -198,8 +202,72 @@ const List = struct {
         l.dirty = false;
         return true;
     }
+    fn rowAt(l: *List, target: Id) ?usize {
+        const slot = std.mem.indexOfScalar(Id, l.slots.items[0..l.count], target) orelse return null;
+        if (l.first + slot >= l.visible.items.len) return null;
+        return l.visible.items[l.first + slot];
+    }
+
+    fn indicate(l: *List, id: Id) void {
+        if (l.indicator == id) return;
+        const d = l.ui.doc;
+        if (l.indicator != 0 and l.owns(l.indicator)) d.removeAttribute(l.indicator, "data-drop-target") catch {};
+        l.indicator = id;
+        if (id != 0) d.setAttribute(id, "data-drop-target", "") catch {};
+    }
+    fn cancelDrag(l: *List) void {
+        l.indicate(0);
+        const press = l.press orelse return;
+        if (l.ui.ix.down_target == press.slot) l.ui.ix.down_target = dom.null_id;
+        l.press = null;
+    }
+    fn pointer(ctx: ?*anyopaque, ev: *events.Event) void {
+        const l: *List = @ptrCast(@alignCast(ctx.?));
+        const d = l.ui.doc;
+        const ix = &l.ui.ix;
+        if (ev.type == .pointerleave) return l.indicate(0);
+        if (ev.type == .pointerdown or ev.type == .pointerup) l.indicate(0);
+        if (ev.type == .pointerdown) l.press = null;
+        if (ev.button != 0 or ev.default_prevented or l.changed or l.dirty or d.getAttribute(l.id, "disabled") != null or d.node(l.id).listeners & events.EventType.drop.mask() == 0) return;
+        if (ev.type == .pointerdown) {
+            l.press = .{ .slot = ev.target, .row = l.rowAt(ev.target) orelse return, .x = ev.x, .y = ev.y };
+            return;
+        }
+        var press = l.press orelse return;
+        if (press.slot != ix.down_target) return;
+        const dx = ev.x - press.x;
+        const dy = ev.y - press.y;
+        press.drag = press.drag or dx * dx + dy * dy >= 25;
+        if (ev.type == .pointermove) {
+            if (press.drag) {
+                const dest = l.rowAt(ev.target);
+                l.indicate(if (dest != null and dest != press.row) ev.target else 0);
+            }
+            l.press = press;
+            return;
+        }
+        l.press = null;
+        if (!press.drag) return;
+        // Suppress the synthesized click, including a drag back to the source.
+        ix.down_target = dom.null_id;
+        const dest = l.rowAt(ev.target);
+        if (dest == press.row or (dest == null and ev.target != l.id)) return;
+        // Callbacks can remove the tree or replace its rows during dispatch.
+        const a = l.ui.gpa;
+        const from = a.dupe(u8, l.rows.items[press.row].key) catch return;
+        defer a.free(from);
+        const to = a.dupe(u8, if (dest) |i| l.rows.items[i].key else "") catch return;
+        defer a.free(to);
+        var drop = events.Event{ .type = .drop, .target = l.id, .drag_key = from, .data = to, .mods = ev.mods, .x = ev.x, .y = ev.y };
+        _ = ix.dispatch(&drop);
+    }
     fn handle(ctx: ?*anyopaque, ev: *events.Event) void {
         const l: *List = @ptrCast(@alignCast(ctx.?));
+        if (ev.type == .keydown and eq(ev.key, "Escape") and l.press != null) {
+            if (l.ui.ix.down_target == l.press.?.slot) ev.preventDefault();
+            l.cancelDrag();
+            return;
+        }
         const n = l.visible.items.len;
         if (n == 0 or l.changed or ev.default_prevented or l.ui.doc.getAttribute(l.id, "disabled") != null) return;
         const d = l.ui.doc;
@@ -295,6 +363,12 @@ pub const Registry = struct {
         l.listeners[0] = try ui.ix.addListener(id, .click, List.handle, l);
         l.listeners[1] = try ui.ix.addListener(id, .keydown, List.handle, l);
         l.listeners[2] = try ui.ix.addListener(id, .contextmenu, List.handle, l);
+        if (tree) {
+            l.listeners[3] = try ui.ix.addListener(id, .pointerdown, List.pointer, l);
+            l.listeners[4] = try ui.ix.addListener(id, .pointermove, List.pointer, l);
+            l.listeners[5] = try ui.ix.addListener(id, .pointerup, List.pointer, l);
+            l.listeners[6] = try ui.ix.addListener(id, .pointerleave, List.pointer, l);
+        }
         if (ui.doc.getAttribute(id, "tabindex") == null) try ui.doc.setAttribute(id, "tabindex", "0");
         try reg.entries.put(ui.gpa, id, l);
     }
