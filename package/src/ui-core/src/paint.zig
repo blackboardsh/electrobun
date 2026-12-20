@@ -170,7 +170,11 @@ pub const Diagnostic = struct {
         return lo;
     }
 };
+/// Sorted, disjoint secondary selections of a code editor. A collapsed
+/// range is a caret. UTF-8 offsets in textarea values equal layout offsets.
+pub const Selection = struct { anchor: u32, caret: u32 };
 pub const TextState = struct {
+    extra_selections: []const Selection = &.{},
     diagnostics: []const Diagnostic = &.{},
     styled: bool = false,
     runs: []const TextRun = &.{},
@@ -656,8 +660,14 @@ pub const Painter = struct {
             const oy = content.y - scroll_y;
             const runs: []const TextRun = if (ts) |state| state.runs else &.{};
             const diagnostics: []const Diagnostic = if (ts) |state| state.diagnostics else &.{};
+            var carets: std.ArrayList(Rect) = .empty;
+            if (ts) |s| if (s.extra_selections.len != 0) {
+                const primary = Selection{ .anchor = @min(s.anchor.int(), s.caret.int()), .caret = @max(s.anchor.int(), s.caret.int()) };
+                try p.paintEditorSelections(il, it.node, &.{primary}, ox, oy, clip.rect, &carets);
+                try p.paintEditorSelections(il, it.node, s.extra_selections, ox, oy, clip.rect, &carets);
+            };
             // selection highlight
-            if (ts) |s| if (s.caret != s.anchor and runs.len == 0) {
+            if (ts) |s| if (s.extra_selections.len == 0 and s.caret != s.anchor and runs.len == 0) {
                 const lo = @min(s.caret.int(), s.anchor.int());
                 const hi = @max(s.caret.int(), s.anchor.int());
                 try p.paintSelection(il, it.node, lo, hi, ox, oy, Color.rgba(0, 117, 255, 70));
@@ -680,11 +690,12 @@ pub const Painter = struct {
             if (ts) |s| if (runs.len != 0 and s.caret != s.anchor) {
                 try p.paintSelection(il, it.node, @min(s.caret.int(), s.anchor.int()), @max(s.caret.int(), s.anchor.int()), ox, oy, Color.rgba(0, 117, 255, 90));
             };
-            if (ts) |s| if (!s.styled and s.caret == s.anchor and p.hooks.caret_visible) {
-                if (il.caretAt(it.node, s.caret)) |c| {
-                    const caret_color = st.caret_color orelse st.color;
+            if (ts) |s| if (!s.styled and p.hooks.caret_visible) {
+                const caret_color = st.caret_color orelse st.color;
+                for (carets.items) |r| try p.dl.push(.{ .rect = .{ .rect = r, .radii = .{}, .color = caret_color } });
+                if (s.extra_selections.len == 0 and s.caret == s.anchor) if (il.caretAt(it.node, s.caret)) |c| {
                     try p.dl.push(.{ .rect = .{ .rect = .{ .x = @round((ox + c.x) * p.scale) / p.scale, .y = oy + c.y, .w = 1.5, .h = c.h }, .radii = .{}, .color = caret_color } });
-                }
+                };
             };
             try p.dl.push(.pop_clip);
             if (n.tag == w.select) {
@@ -757,6 +768,67 @@ pub const Painter = struct {
                 try p.dl.push(.{ .rect = .{ .rect = .{ .x = ox + f.x + left, .y = oy + line.y + line.h - 2, .w = @max(width, 2), .h = 1.5 }, .radii = .{}, .color = Color.hex(palette[mark.kind]) } });
             }
         }
+    }
+
+    // Visit only lines inside the scrolled control and only ranges on
+    // those lines. Repeated caretAt calls would rescan the entire document
+    // once per cursor. Defer caret ink until glyphs have been painted.
+    fn paintEditorSelections(p: *Painter, il: *const inline_mod.InlineLayout, node: NodeId, ranges: []const Selection, ox: f32, oy: f32, clip: Rect, carets: *std.ArrayList(Rect)) !void {
+        var start: usize = 0;
+        var end = il.lines.len;
+        while (start < end) {
+            const mid = (start + end) / 2;
+            const line = il.lines[mid];
+            if (oy + line.y + line.h <= clip.y) start = mid + 1 else end = mid;
+        }
+        for (il.lines[start..]) |line| {
+            const y = oy + line.y;
+            if (y >= clip.bottom()) break;
+            if (line.empty_offset) |at| {
+                const idx = selectionAt(ranges, at);
+                if (idx < ranges.len and ranges[idx].anchor == at and ranges[idx].caret == at)
+                    try p.appendCaret(carets, clip, ox + line.x, y, line.h);
+                continue;
+            }
+            for (il.frags[line.frag_start..line.frag_end], line.frag_start..) |f, fi| {
+                if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
+                const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+                var gi: usize = 0;
+                var x = ox + f.x;
+                for (ranges[selectionAt(ranges, f.text_start)..]) |r| {
+                    if (r.anchor > f.text_end) break;
+                    while (gi < glyphs.len and glyphs[gi].src < r.anchor) : (gi += 1)
+                        x = ox + f.x + glyphs[gi].x + glyphs[gi].advance;
+                    if (r.caret == r.anchor) {
+                        // At soft wraps or rich run boundaries the cursor
+                        // belongs to the next fragment, as in caretAt.
+                        if (r.anchor == f.text_end and fi + 1 < il.frags.len and il.frags[fi + 1].text_start == r.anchor) continue;
+                        try p.appendCaret(carets, clip, x, y, line.h);
+                        continue;
+                    }
+                    if (gi >= glyphs.len or glyphs[gi].src >= r.caret) continue;
+                    const sx = ox + f.x + glyphs[gi].x;
+                    while (gi < glyphs.len and glyphs[gi].src < r.caret) : (gi += 1)
+                        x = ox + f.x + glyphs[gi].x + glyphs[gi].advance;
+                    const rect = clip.intersect(.{ .x = sx, .y = y, .w = x - sx, .h = line.h });
+                    if (!rect.isEmpty()) try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = Color.rgba(0, 117, 255, 70) } });
+                }
+            }
+        }
+    }
+    fn selectionAt(ranges: []const Selection, offset: u32) usize {
+        var lo: usize = 0;
+        var hi = ranges.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (ranges[mid].caret < offset) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+    fn appendCaret(p: *Painter, carets: *std.ArrayList(Rect), clip: Rect, x: f32, y: f32, h: f32) !void {
+        if (!p.hooks.caret_visible) return;
+        const rect = clip.intersect(.{ .x = @round(x * p.scale) / p.scale, .y = y, .w = 1.5, .h = h });
+        if (!rect.isEmpty()) try carets.append(p.a(), rect);
     }
 
     pub fn paintSelection(p: *Painter, il: *const inline_mod.InlineLayout, node: NodeId, lo: u32, hi: u32, ox: f32, oy: f32, color: Color) !void {

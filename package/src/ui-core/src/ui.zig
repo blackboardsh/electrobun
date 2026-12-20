@@ -137,7 +137,16 @@ pub const Ui = struct {
         const e = ui.ix.edits.get(node) orelse return null;
         const blurred = ui.doc.focused != node;
         if (blurred and !e.styled and e.diagnostics.items.len == 0) return null;
-        return .{ .styled = e.styled or blurred, .diagnostics = e.diagnostics.items, .runs = e.runs.items, .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = ui.doc.node(node).scroll_x, .scroll_y = ui.doc.node(node).scroll_y };
+        return .{
+            .styled = e.styled or blurred,
+            .diagnostics = e.diagnostics.items,
+            .runs = e.runs.items,
+            .extra_selections = if (blurred or e.styled) &.{} else e.secondary.items,
+            .caret = ui.ix.layoutOffset(node, e, e.caret),
+            .anchor = ui.ix.layoutOffset(node, e, e.anchor),
+            .scroll_x = ui.doc.node(node).scroll_x,
+            .scroll_y = ui.doc.node(node).scroll_y,
+        };
     }
 
     fn observe(doc: *dom.Document, kind: dom.MutationKind, node: dom.NodeId, ctx: ?*anyopaque) void {
@@ -1374,4 +1383,104 @@ test "scrolling text hit regions cannot cover adjacent controls" {
         try std.testing.expectEqual(copy, ui.ix.hitTest(origin[0] + 12, y));
     }
     try std.testing.expectEqual(id, ui.ix.hitTest(origin[0] + 12, origin[1] + 10));
+}
+
+test "extra selections clip to scrolled code, carets blink together and handle blank lines" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>body {margin:0} textarea{display:block;padding:0;border:0;white-space:pre;width:72px;height:54px;line-height:20px;font-size:10px;color:#123456}</style>
+        \\<textarea id="src" data-code-editor data-language="ts"></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.tick(0);
+    ui.ix.focus(id, true);
+    const text = "off\nαbcdefghijklmnopqrstuvwxyz\n\nabcde\nend\nut";
+    try ui.ix.setValue(id, text);
+    _ = try ui.update();
+    const edit = try ui.ix.editState(id);
+    const first = "off\n".len;
+    const blank = first + "αbcdefghijklmnopqrstuvwxyz\n".len;
+    edit.anchor = blank + 3;
+    edit.caret = edit.anchor;
+    try edit.secondary.appendSlice(ui.ix.gpa, &.{
+        .{ .anchor = 0, .caret = 0 },
+        .{ .anchor = first, .caret = first + 4 },
+        .{ .anchor = first + 5, .caret = first + 5 },
+        .{ .anchor = first + 7, .caret = first + 24 },
+        .{ .anchor = blank, .caret = blank },
+        .{ .anchor = text.len, .caret = text.len },
+    });
+    _ = ui.ix.scrollTo(id, 0, 24);
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    const color = geom.Color.hex(0x123456);
+    const highlight = geom.Color.rgba(0, 117, 255, 70);
+    var cursors: usize = 0;
+    var highlights: usize = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        const r = cmd.rect.rect;
+        if (cmd.rect.color.eql(color)) {
+            cursors += 1;
+            try t.expect(r.y >= 0 and r.y < 54);
+        } else if (cmd.rect.color.eql(highlight)) {
+            highlights += 1;
+            try t.expectEqual(@as(f32, 0), r.y);
+            try t.expectEqual(@as(f32, 16), r.h);
+            if (highlights == 2) try t.expectEqual(@as(f32, 72), r.right());
+        }
+    }
+    try t.expectEqual(3, cursors);
+    try t.expectEqual(2, highlights);
+    ui.tick(0.7);
+    _ = try ui.update();
+    highlights = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        try t.expect(!cmd.rect.color.eql(color));
+        if (cmd.rect.color.eql(highlight)) highlights += 1;
+    }
+    try t.expectEqual(2, highlights);
+    ui.tick(1.1);
+    try t.expect(ui.ix.scrollTo(id, 30, 24));
+    _ = try ui.update();
+    highlights = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect or !cmd.rect.color.eql(highlight)) continue;
+        highlights += 1;
+        try t.expect(cmd.rect.rect.x >= 0 and cmd.rect.rect.right() <= 72);
+    }
+    try t.expectEqual(1, highlights);
+}
+
+test "extra selections draw one caret at a soft wrap and span visible fragments" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='src' data-code-editor style='width:68px;height:210px;font-size:10px;line-height:16px;white-space:pre-wrap;color:#123456'>abc def ghi jkl mno pqr stu vwx yz</textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expect(il.lines.len >= 3);
+    const edit = try ui.ix.editState(id);
+    const wrap = il.frags[il.lines[1].frag_start].text_start;
+    edit.anchor = 0;
+    edit.caret = 0;
+    try edit.secondary.append(ui.ix.gpa, .{ .anchor = wrap, .caret = wrap });
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    var carets: usize = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd == .rect and cmd.rect.color.eql(geom.Color.hex(0x123456))) carets += 1;
+    }
+    try t.expectEqual(2, carets);
+    edit.secondary.items[0] = .{ .anchor = 1, .caret = @intCast(edit.text.items.len) };
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    var marks: usize = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd == .rect and cmd.rect.color.eql(geom.Color.rgba(0, 117, 255, 70))) marks += 1;
+    }
+    try t.expectEqual(il.lines.len, marks);
 }
