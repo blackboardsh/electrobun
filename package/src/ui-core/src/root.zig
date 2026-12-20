@@ -47,5 +47,6 @@ pub const css_stylesheet = @import("css/stylesheet.zig");
 test {
     @import("std").testing.refAllDecls(@This());
     _ = fuzz_test;
+    _ = @import("host/macos_keys.zig");
     _ = @import("lifetime_test.zig");
 }

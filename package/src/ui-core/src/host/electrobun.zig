@@ -529,24 +529,7 @@ fn isNamedKeyValue(key: []const u8) bool {
     return std.ascii.isUpper(key[0]);
 }
 
-fn macNamedKey(code: u32) ?[]const u8 {
-    return switch (code) {
-        36, 76 => "Enter",
-        48 => "Tab",
-        51 => "Backspace",
-        53 => "Escape",
-        117 => "Delete",
-        115 => "Home",
-        119 => "End",
-        116 => "PageUp",
-        121 => "PageDown",
-        123 => "ArrowLeft",
-        124 => "ArrowRight",
-        125 => "ArrowDown",
-        126 => "ArrowUp",
-        else => null,
-    };
-}
+const macNamedKey = @import("macos_keys.zig").namedKey;
 
 fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, chars: [*:0]const u8, raw: [*:0]const u8) callconv(.c) u32 {
     _ = repeat;

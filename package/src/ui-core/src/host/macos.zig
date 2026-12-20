@@ -397,28 +397,7 @@ fn scrollWheel(self: id, _: SEL, event: id) callconv(.c) void {
     w.frame();
 }
 
-fn namedKey(code: u16) ?[]const u8 {
-    return switch (code) {
-        36, 76 => "Enter",
-        48 => "Tab",
-        51 => "Backspace",
-        53 => "Escape",
-        117 => "Delete",
-        115 => "Home",
-        119 => "End",
-        116 => "PageUp",
-        121 => "PageDown",
-        123 => "ArrowLeft",
-        124 => "ArrowRight",
-        125 => "ArrowDown",
-        126 => "ArrowUp",
-        122 => "F1",
-        120 => "F2",
-        99 => "F3",
-        118 => "F4",
-        else => null,
-    };
-}
+const namedKey = @import("macos_keys.zig").namedKey;
 
 fn keyDown(self: id, _: SEL, event: id) callconv(.c) void {
     const w = win(self);
