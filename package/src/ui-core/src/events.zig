@@ -7,6 +7,7 @@ const geom = @import("geom.zig");
 const style_mod = @import("style.zig");
 const layout = @import("layout.zig");
 const paint = @import("paint.zig");
+const minimap = @import("minimap.zig");
 const inline_mod = @import("inline.zig");
 const range_mod = @import("range.zig");
 const TextOffset = inline_mod.TextOffset;
@@ -296,6 +297,8 @@ pub const Interaction = struct {
     cursor: Cursor = .default,
     /// selecting text with the mouse in a text control
     drag_select: NodeId = null_id,
+    drag_minimap: NodeId = null_id,
+    minimap_grab: f32 = 0,
     /// Range controls keep receiving a drag after the pointer leaves the track.
     drag_range: NodeId = null_id,
     range_start_value: f64 = 0,
@@ -349,6 +352,7 @@ pub const Interaction = struct {
     /// Remove all listeners of a node (when it is destroyed).
     pub fn removeNodeListeners(ix: *Interaction, node: NodeId) void {
         if (ix.drag_range == node) ix.drag_range = null_id;
+        if (ix.drag_minimap == node) ix.drag_minimap = null_id;
         var i: usize = 0;
         while (i < ix.listeners.items.len) {
             if (ix.listeners.items[i].node == node) _ = ix.listeners.swapRemove(i) else i += 1;
@@ -410,6 +414,70 @@ pub const Interaction = struct {
         const hit = ix.dl.hitTestLive(x, y, ix.doc);
         if (hit != null_id) return hit;
         return ix.bodyOrRoot();
+    }
+
+    const MinimapPoint = struct {
+        map: minimap.Geometry,
+        point: geom.Point,
+
+        fn inside(self: MinimapPoint) bool {
+            return self.map.track.contains(self.point);
+        }
+    };
+
+    /// Use the same untransformed content rectangle as paint. The inverse
+    /// transform also works during a captured drag outside the textarea.
+    fn minimapPoint(ix: *Interaction, id: NodeId, x: f32, y: f32) ?MinimapPoint {
+        const n = ix.doc.get(id) orelse return null;
+        if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.disabled) or ix.doc.getAttribute(id, "minimap") == null) return null;
+        const box = layout.boxOfNode(n) orelse return null;
+        // The textarea border box precedes same-node text fragments.
+        // The latter move with the content and cannot anchor the map.
+        for (ix.dl.hits.items) |hit| {
+            if (hit.node != id) continue;
+            const content = hit.rect.inset(box.border.add(box.padding));
+            return .{ .map = minimap.geometry(ix.doc, id, .{ content.x, content.y }) orelse return null, .point = hit.inv.apply(.{ .x = x, .y = y }) };
+        }
+        return null;
+    }
+
+    fn startMinimap(ix: *Interaction, id: NodeId, x: f32, y: f32) bool {
+        const hit = ix.minimapPoint(id, x, y) orelse return false;
+        if (!hit.inside()) return false;
+        // Minimap gestures must not count toward the editor's double/triple
+        // click, move the caret or start a text selection.
+        ix.down_target = null_id;
+        ix.last_click_target = null_id;
+        ix.drag_select = null_id;
+        if (ix.edits.get(id)) |e| e.reveal_after_layout = false;
+        const thumb = hit.map.thumb;
+        if (hit.map.max_scroll <= 0 or thumb.h <= 0) return true;
+        const grabbed = thumb.contains(hit.point);
+        ix.drag_minimap = id;
+        ix.minimap_grab = if (grabbed) (hit.point.y - thumb.y) / thumb.h else 0.5;
+        if (!grabbed) ix.scrollMinimap(id, hit);
+        return true;
+    }
+
+    fn scrollMinimap(ix: *Interaction, id: NodeId, hit: MinimapPoint) void {
+        const node = ix.doc.get(id) orelse return;
+        const target = hit.map.scrollForY(hit.point.y, ix.minimap_grab * hit.map.thumb.h);
+        // Keep horizontal caret reveal (which includes a small cursor gutter)
+        // untouched while moving only this viewport vertically.
+        if (!std.math.isFinite(target) or @abs(target - node.scroll_y) <= 0.001) return;
+        node.scroll_y = target;
+        ix.doc.needs_paint = true;
+        _ = ix.fire(.scroll, id);
+        ix.requestFrame();
+    }
+
+    fn dragMinimap(ix: *Interaction, x: f32, y: f32) void {
+        const id = ix.drag_minimap;
+        const hit = ix.minimapPoint(id, x, y) orelse {
+            ix.drag_minimap = null_id;
+            return;
+        };
+        ix.scrollMinimap(id, hit);
     }
 
     fn isRange(ix: *Interaction, id: NodeId) bool {
@@ -527,6 +595,7 @@ pub const Interaction = struct {
         if (proceed and ix.drag_range != null_id and ix.buttons & 1 != 0) {
             ix.moveRange(ix.drag_range, x, y);
         }
+        if (proceed and ix.drag_minimap != null_id and ix.buttons & 1 != 0) ix.dragMinimap(x, y);
         ix.updateCursor(target);
     }
 
@@ -578,13 +647,18 @@ pub const Interaction = struct {
 
     fn updateCursor(ix: *Interaction, target: NodeId) void {
         var c: Cursor = .default;
-        if (target != null_id) {
+        if (target != null_id and ix.doc.get(target) != null) {
             const st = style_mod.of(ix.doc, target);
             c = st.cursor;
             if (c == .auto) {
                 // auto: text cursor over selectable text controls, else default
                 c = if (ix.edits.contains(target) or layout.isTextInput(ix.doc, target)) .text else .default;
             }
+        }
+        if (ix.drag_minimap != null_id) {
+            c = .grabbing;
+        } else if (ix.minimapPoint(target, ix.pointer_x, ix.pointer_y)) |hit| {
+            if (hit.inside()) c = if (hit.map.max_scroll <= 0) .default else if (hit.map.thumb.contains(hit.point)) .grab else .pointer;
         }
         if (c != ix.cursor) {
             ix.cursor = c;
@@ -642,6 +716,10 @@ pub const Interaction = struct {
                     ix.moveRange(focus_target, x, y);
                 }
             }
+            if (ix.startMinimap(focus_target, x, y)) {
+                ix.updateCursor(target);
+                return;
+            }
             // caret placement / selection start in text controls
             if (focus_target != null_id and ix.doc.get(focus_target) != null and layout.isTextInput(ix.doc, focus_target)) {
                 if (ix.editState(focus_target)) |e| {
@@ -677,11 +755,21 @@ pub const Interaction = struct {
         ix.down_target = null_id;
         ix.drag_select = null_id;
         ix.drag_range = null_id;
+        if (ix.drag_minimap != null_id) {
+            ix.drag_minimap = null_id;
+            ix.updateCursor(ix.hitTest(ix.pointer_x, ix.pointer_y));
+        }
     }
 
     pub fn pointerUp(ix: *Interaction, x: f32, y: f32, button: u8, mods: Modifiers) void {
+        const moved = ix.pointer_x != x or ix.pointer_y != y;
         ix.pointer_x = x;
         ix.pointer_y = y;
+        if (button == 0 and ix.drag_minimap != null_id) {
+            if (moved) ix.dragMinimap(x, y);
+            ix.drag_minimap = null_id;
+            ix.updateCursor(ix.hitTest(x, y));
+        }
         if (button == 0 and ix.drag_range != null_id) {
             const range = ix.drag_range;
             ix.moveRange(range, x, y);
@@ -1713,6 +1801,7 @@ pub const Interaction = struct {
         n.scroll_x = 0;
         n.scroll_y = 0;
         if (ix.drag_select == id) ix.drag_select = null_id;
+        if (ix.drag_minimap == id) ix.drag_minimap = null_id;
         ix.doc.needs_paint = true;
         ix.requestFrame();
     }
@@ -2581,7 +2670,7 @@ pub const Interaction = struct {
         const b = layout.boxOfNode(node) orelse return;
         const il = b.inline_layout orelse return;
         const c = ix.caretRect(id, il, e) orelse return;
-        const cw = b.w - b.border.horizontal() - b.padding.horizontal();
+        const cw = b.contentBox().w;
         const ch = b.h - b.border.vertical() - b.padding.vertical();
         node.scroll_x = @min(node.scroll_x, @max(0, il.width - cw + 2));
         node.scroll_y = @min(node.scroll_y, @max(0, il.height - ch));
@@ -3072,4 +3161,129 @@ test "multi selection reverse UTF-8 shift motion, undo and overlap" {
     try t.expectEqual(8, e.caret);
     ix.textInput("!");
     try t.expectEqualStrings("é!", e.text.items);
+}
+
+test "editor minimap click and drag preserve selection, horizontal scroll and keyboard input" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml(
+        \\<style>body{margin:0}textarea{width:360px;height:120px;white-space:pre;overflow:auto;padding:5px;border:2px solid black;line-height:15px}</style>
+        \\<textarea data-code-editor minimap id="editor"></textarea>
+    );
+    ui.resize(400, 300, 1);
+    const id = ui.doc.elementById("editor");
+    const ix = &ui.ix;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(t.allocator);
+    for (0..40) |_| try bytes.appendSlice(t.allocator, "abcdef");
+    try bytes.append(t.allocator, '\n');
+    for (0..99) |_| try bytes.appendSlice(t.allocator, "abc def\n");
+    const source = bytes.items;
+    try ix.setValue(id, source);
+    ix.resetEditor(id);
+    ix.focus(id, false);
+    _ = try ui.update();
+    const e = try ix.editState(id);
+    e.anchor = 1;
+    e.caret = 3;
+    try e.secondary.append(ix.gpa, .{ .anchor = 7, .caret = 9 });
+    const g = minimap.geometry(ui.doc, id, ix.contentOrigin(id).?) orelse return error.ExpectedMap;
+    const x = g.track.x + g.track.w / 2;
+    const y = g.track.y + g.track.h * 0.75;
+    const n = ui.doc.node(id);
+    try t.expect(ix.scrollTo(id, 24, 0));
+    ix.pointerMove(x, y, .{});
+    try t.expectEqual(Cursor.pointer, ix.cursor);
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqual(@as(f32, 24), n.scroll_x);
+    try t.expectApproxEqAbs(g.scrollForY(y, g.thumb.h / 2), n.scroll_y, 0.01);
+    const clicked = n.scroll_y;
+    ix.wheel(x, y, 0, -20, .{});
+    try t.expectApproxEqAbs(clicked - 20, n.scroll_y, 0.01);
+    const moved = minimap.geometry(ui.doc, id, ix.contentOrigin(id).?).?;
+    const grab_y = moved.thumb.y + moved.thumb.h / 4;
+    ix.pointerMove(x, grab_y, .{});
+    try t.expectEqual(Cursor.grab, ix.cursor);
+    ix.pointerDown(x, grab_y, 0, .{});
+    try t.expectEqual(Cursor.grabbing, ix.cursor);
+    try t.expectApproxEqAbs(clicked - 20, n.scroll_y, 0.01);
+    ix.pointerMove(0, grab_y - 12, .{});
+    try t.expectApproxEqAbs(moved.scrollForY(grab_y - 12, moved.thumb.h / 4), n.scroll_y, 0.01);
+    ix.pointerMove(0, -20, .{});
+    try t.expectEqual(@as(f32, 0), n.scroll_y);
+    ix.pointerUp(0, 190, 0, .{});
+    try t.expectApproxEqAbs(g.max_scroll, n.scroll_y, 0.01);
+    try t.expectEqual(id, ui.doc.focused);
+    try t.expectEqual(0, e.undo.items.len);
+    try t.expectEqual(1, e.anchor);
+    try t.expectEqual(3, e.caret);
+    try t.expectEqual(1, e.secondary.items.len);
+    ix.textInput("!");
+    try t.expect(std.mem.startsWith(u8, e.text.items, "a!defa!def"));
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 0), n.scroll_y);
+    ix.pointerDown(x, y, 0, .{});
+    ix.cancelPress(0);
+    const at_cancel = n.scroll_y;
+    ix.pointerMove(0, 0, .{});
+    ix.pointerUp(0, 0, 0, .{});
+    try t.expectEqual(at_cancel, n.scroll_y);
+    try t.expectEqual(1, e.secondary.items.len);
+    ix.pointerDown(10, 10, 0, .{});
+    ix.pointerUp(10, 10, 0, .{});
+    try t.expectEqual(0, e.secondary.items.len);
+    try t.expect(e.caret > 10);
+}
+
+test "editor minimap readonly, transformed geometry, disabled map and document reuse" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml(
+        \\<style>body{margin:0}textarea{transform:translate(80px,20px);width:240px;height:80px;overflow:auto;line-height:15px}</style>
+        \\<textarea data-code-editor readonly minimap id="editor">a
+        \\b
+        \\c
+        \\d
+        \\e
+        \\f
+        \\g
+        \\h
+        \\i
+        \\j</textarea>
+    );
+    ui.resize(400, 300, 1);
+    const id = ui.doc.elementById("editor");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    _ = try ui.update();
+    const g = minimap.geometry(ui.doc, id, ix.contentOrigin(id).?) orelse return error.ExpectedMap;
+    const n = ui.doc.node(id);
+    const e = try ix.editState(id);
+    e.anchor = 0;
+    e.caret = 1;
+    const x = g.track.x + g.track.w / 2 + 80;
+    const y = g.track.bottom() - 4 + 20;
+    ix.pointerDown(x, y, 2, .{});
+    ix.pointerUp(x, y, 2, .{});
+    try t.expectEqual(@as(f32, 0), n.scroll_y);
+    ix.pointerDown(x, y, 0, .{});
+    try t.expectEqual(id, ix.drag_minimap);
+    try t.expectApproxEqAbs(g.max_scroll, n.scroll_y, 0.01);
+    try t.expectEqual(0, e.anchor);
+    try t.expectEqual(1, e.caret);
+    ix.resetEditor(id);
+    ix.pointerMove(x, y - 3, .{});
+    ix.pointerUp(x, y - 3, 0, .{});
+    try t.expectEqual(@as(f32, 0), n.scroll_y);
+    try ui.doc.setAttribute(id, "minimap", "false");
+    _ = try ui.update();
+    ix.pointerDown(x, y, 0, .{});
+    try t.expectEqual(null_id, ix.drag_minimap);
+    try t.expectEqual(id, ix.drag_select);
+    ix.pointerUp(x, y, 0, .{});
 }
