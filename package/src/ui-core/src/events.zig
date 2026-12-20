@@ -1260,8 +1260,11 @@ pub const Interaction = struct {
             // Keep a visual editor's selection when a formatting toolbar
             // takes focus. A change listener may have removed the field.
             if (ix.edits.get(old)) |live| {
-                live.clearSecondary();
-                if (!ix.markdownField(old)) live.anchor = live.caret;
+                // A tab click blurs the editor before the host parks its document.
+                if (!ix.codeEditor(old)) {
+                    live.clearSecondary();
+                    if (!ix.markdownField(old)) live.anchor = live.caret;
+                }
                 live.composing = null;
             }
         }
@@ -1836,19 +1839,25 @@ pub const Interaction = struct {
     }
 
     const History = std.ArrayList(EditState.Snapshot);
-    /// Move undo/redo stacks between a shared field and its document.
+    /// Move undo/redo stacks and extra selections with the document.
+    /// The host stores the primary caret and anchor alongside its scroll position.
     /// Swap only with the same document contents and Interaction allocator.
     pub const EditorHistory = struct {
         undo: History = .empty,
         redo: History = .empty,
 
+        secondary: std.ArrayList(EditState.Selection) = .empty,
+        whole_word: bool = false,
+
         pub fn swap(self: *EditorHistory, e: *EditState) void {
+            std.mem.swap(@TypeOf(e.secondary), &self.secondary, &e.secondary);
+            std.mem.swap(bool, &self.whole_word, &e.whole_word);
             std.mem.swap(History, &self.undo, &e.undo);
             std.mem.swap(History, &self.redo, &e.redo);
         }
 
         pub fn bytes(self: *const EditorHistory) usize {
-            var size: usize = 0;
+            var size: usize = self.secondary.capacity * @sizeOf(EditState.Selection);
             for (self.undo.items) |item| size += item.bytes();
             for (self.redo.items) |item| size += item.bytes();
             return size;
@@ -1857,6 +1866,7 @@ pub const Interaction = struct {
         pub fn deinit(self: *EditorHistory, ix: *Interaction) void {
             ix.clearHistory(&self.undo);
             ix.clearHistory(&self.redo);
+            self.secondary.deinit(ix.gpa);
             self.undo.deinit(ix.gpa);
             self.redo.deinit(ix.gpa);
             self.* = .{};

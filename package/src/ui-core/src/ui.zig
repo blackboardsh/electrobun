@@ -1506,3 +1506,28 @@ test "image-rendering pixelated keeps texels sharp and auto restores smooth inte
     try std.testing.expect(smooth[0] > 0 and smooth[2] > 0);
     try std.testing.expectEqual(smooth, target.get(3, 9));
 }
+
+test "parking a document keeps extra selections and whole word matching private" {
+    const ui = try testUi("<textarea id='code' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("code");
+    try ui.ix.setValue(id, "cat cat");
+    ui.ix.resetEditor(id);
+    const e = try ui.ix.editState(id);
+    try e.secondary.append(ui.ix.gpa, .{ .anchor = 4, .caret = 7 });
+    e.whole_word = true;
+    e.anchor = 0;
+    e.caret = 3;
+    ui.ix.focus(id, true);
+    ui.ix.blur();
+    try std.testing.expectEqual([2]u32{ 0, 3 }, e.selection());
+    var parked: events.Interaction.EditorHistory = .{};
+    defer parked.deinit(&ui.ix);
+    parked.swap(e);
+    try std.testing.expect(parked.bytes() >= @sizeOf(events.EditState.Selection));
+    try std.testing.expect(e.secondary.items.len == 0 and !e.whole_word);
+    ui.ix.resetEditor(id);
+    parked.swap(e);
+    try std.testing.expect(e.whole_word and e.secondary.items.len == 1);
+    try std.testing.expect(e.secondary.items[0].anchor == 4 and e.secondary.items[0].caret == 7);
+}
