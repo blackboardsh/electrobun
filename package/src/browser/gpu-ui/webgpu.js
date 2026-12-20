@@ -4,6 +4,11 @@ export async function pipeline(code) {
   if (!adapter) return null
   const device = await adapter.requestDevice()
   const format = navigator.gpu.getPreferredCanvasFormat()
+  // Fragment position includes the viewport origin. Extend only the browser
+  // uniform so clipping and layer sampling stay local to each surface.
+  code = code
+    .replace('viewport: vec4f,', 'viewport: vec4f, origin: vec2f,')
+    .replace('let dp = in.pos.xy;', 'let dp = in.pos.xy - u.origin;')
   const module = device.createShaderModule({ code })
   const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
   const pipeline = await device.createRenderPipelineAsync({
@@ -19,9 +24,18 @@ export async function pipeline(code) {
   return { device, format, pipeline }
 }
 
-export function gpuCanvas(canvas, { device, format, pipeline }) {
+export function gpuCanvas(
+  canvas,
+  { device, format, pipeline },
+  { retained = false } = {},
+) {
   const context = canvas.getContext('webgpu')
-  context.configure({ device, format, alphaMode: 'premultiplied' })
+  context.configure({
+    device,
+    format,
+    alphaMode: 'premultiplied',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | (retained ? GPUTextureUsage.COPY_DST : 0),
+  })
   const { queue } = device
   const texture = (width, height, format = 'rgba8unorm') =>
     device.createTexture({
@@ -40,7 +54,7 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
     magFilter: 'linear',
   })
   const uniform = device.createBuffer({
-    size: 16,
+    size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   })
   const group = (index, resources) =>
@@ -49,7 +63,9 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
       entries: resources.map((resource, binding) => ({ binding, resource })),
     })
   const images = group(1, [maps[3].createView()])
-  let storage, bindings
+  let storage, bindings, backing
+  const matchesCanvas = () =>
+    backing?.width === canvas.width && backing.height === canvas.height
   return {
     upload(kind, x, y, w, h, bytes) {
       queue.writeTexture(
@@ -59,7 +75,17 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
         [w, h],
       )
     },
-    draw(bytes, scale) {
+    draw(bytes, scale, rect) {
+      // Regions cover their entire viewport opaquely. Resize invalidates them all.
+      if (retained && !matchesCanvas()) {
+        backing?.destroy()
+        backing = device.createTexture({
+          size: [canvas.width, canvas.height],
+          format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+        })
+      }
+      const { width, height } = rect ?? canvas
       if (!storage || storage.size < bytes.length) {
         storage?.destroy()
         storage = device.createBuffer({
@@ -76,20 +102,24 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
       queue.writeBuffer(
         uniform,
         0,
-        new Float32Array([canvas.width, canvas.height, scale, 0]),
+        new Float32Array([width, height, scale, 0, rect?.x ?? 0, rect?.y ?? 0]),
       )
       queue.writeBuffer(storage, 0, bytes)
       const encoder = device.createCommandEncoder()
       const pass = encoder.beginRenderPass({
         colorAttachments: [
           {
-            view: context.getCurrentTexture().createView(),
-            loadOp: 'clear',
+            view: (backing ?? context.getCurrentTexture()).createView(),
+            loadOp: backing && rect ? 'load' : 'clear',
             clearValue: [0, 0, 0, 0],
             storeOp: 'store',
           },
         ],
       })
+      if (rect) {
+        pass.setViewport(rect.x, rect.y, width, height, 0, 1)
+        pass.setScissorRect(rect.x, rect.y, width, height)
+      }
       pass.setPipeline(pipeline)
       pass.setBindGroup(0, bindings)
       pass.setBindGroup(1, images)
@@ -97,7 +127,18 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
       pass.end()
       queue.submit([encoder.finish()])
     },
+    present() {
+      if (!matchesCanvas()) return
+      const encoder = device.createCommandEncoder()
+      encoder.copyTextureToTexture(
+        { texture: backing },
+        { texture: context.getCurrentTexture() },
+        [canvas.width, canvas.height],
+      )
+      queue.submit([encoder.finish()])
+    },
     dispose() {
+      backing?.destroy()
       context.unconfigure()
       uniform.destroy()
       storage?.destroy()

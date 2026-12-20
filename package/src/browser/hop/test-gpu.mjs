@@ -20,25 +20,17 @@ if (!gpu) throw Error('No WebGPU adapter')
 const { device, format } = gpu
 console.log(format, device.adapterInfo)
 device.pushErrorScope('validation')
-const tex = device.createTexture({
-  size: [400, 300],
-  format,
-  usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+const canvas = document.createElement('canvas')
+canvas.width = 400
+canvas.height = 300
+const context = canvas.getContext('webgpu')
+// Allow readback without changing production swapchain usage.
+const configure = context.configure.bind(context)
+context.configure = (options) => configure({
+  ...options,
+  usage: options.usage | GPUTextureUsage.COPY_SRC,
 })
-const createCanvas = () => gpuCanvas(
-  {
-    width: 400,
-    height: 300,
-    getContext: () => ({
-      configure() {},
-      unconfigure() {},
-      getCurrentTexture() {
-        return tex
-      },
-    }),
-  },
-  gpu,
-)
+const createCanvas = () => gpuCanvas(canvas, gpu)
 let c = createCanvas()
 const { surface } = await import('../gpu-ui/surface.js')
 const { ui, copy } = surface(
@@ -53,32 +45,41 @@ ui.mount(
   ...copy(await read('sdks/hop/starter/view.html')),
   ...copy(await read('sdks/hop/starter/style.css')),
 )
+function draw(rect) {
+  const n = ui.draw(rect?.width ?? 400, rect?.height ?? 300, 1)
+  assert.ok(n > 0)
+  c.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), 1, rect)
+}
 async function render() {
-  const n = ui.draw(400, 300, 1)
-  c.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), 1)
+  draw()
+  return readback()
+}
+async function readback() {
+  const { width, height } = canvas
+  const row = width * 4
+  const bytesPerRow = Math.ceil(row / 256) * 256
   const b = device.createBuffer({
-    size: 1792 * 300,
+    size: bytesPerRow * height,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   })
   const enc = device.createCommandEncoder()
   enc.copyTextureToBuffer(
-    { texture: tex },
-    { buffer: b, bytesPerRow: 1792 },
-    [400, 300],
+    { texture: context.getCurrentTexture() },
+    { buffer: b, bytesPerRow },
+    [width, height],
   )
   device.queue.submit([enc.finish()])
   await b.mapAsync(GPUMapMode.READ)
   const img = new Uint8Array(b.getMappedRange())
-  const raw = new Uint8Array(400 * 300 * 4)
-  for (let y = 0; y < 300; y++)
-    raw.set(img.subarray(y * 1792, y * 1792 + 1600), y * 1600)
+  const raw = new Uint8Array(row * height)
+  for (let y = 0; y < height; y++)
+    raw.set(img.subarray(y * bytesPerRow, y * bytesPerRow + row), y * row)
   if (format === 'bgra8unorm')
     for (let i = 0; i < raw.length; i += 4) {
       const r = raw[i]
       raw[i] = raw[i + 2]
       raw[i + 2] = r
     }
-  assert.ok(n > 0)
   b.unmap()
   b.destroy()
   return raw
@@ -104,7 +105,38 @@ ui.suspendRenderer()
 c = createCanvas()
 const resumed = await render()
 assert.ok(resumed.every((pixel, i) => pixel === night[i]), 'Restored glyphs and theme should match every pixel')
-tex.destroy()
+c.dispose()
+ui.suspendRenderer()
+c = gpuCanvas(canvas, gpu, { retained: true })
+const left = { x: 0, y: 0, width: 200, height: 300 }
+const right = { ...left, x: 200 }
+draw(left)
+draw(right)
+c.present()
+const pair = await readback()
+assert.ok(pair.every((v, i) => i % 1600 >= 800 || v === pair[i + 800]),
+  'Translated surfaces should be identical')
+assert.ok(pair[3] === 255 && pair[0] < 60 && pair.some((v, i) => i % 4 === 0 && v > 230),
+  'Expected opaque dark panels with light text')
+
+// A fresh swapchain texture must receive unchanged pixels too.
+canvas.width = 400
+ui.set(theme, 0)
+draw({ x: 200, y: 100, width: 200, height: 200 })
+c.present()
+const updated = await readback()
+const row = canvas.width * 4
+const start = 100 * row + 200 * 4
+assert.ok(updated.every((v, i) => (i >= start && i % row >= row / 2) || v === pair[i]),
+  'Dirty region must preserve all other pixels')
+assert.ok(updated[start] > 230 && updated.at(-4) > 230, 'Expected cream region')
+
+// Recreate a smaller backing and ensure a full redraw covers it.
+canvas.width = 200
+draw(left)
+c.present()
+const resized = await readback()
+assert.ok(resized[0] > 230 && resized.at(-4) > 230, 'Expected resized surface')
 assert.equal(await device.popErrorScope(), null)
 c.dispose()
 device.destroy()
