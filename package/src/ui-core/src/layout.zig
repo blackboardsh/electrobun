@@ -2205,3 +2205,99 @@ test "visual markdown soft wrap includes the next opening delimiter but no prece
     try std.testing.expectEqual(il.lines[1].y, il.caretAt(node, .of(11)).?.y);
     try std.testing.expectEqual(12, il.offsetAt(node, 0, il.lines[1].y + 1).?.int());
 }
+
+test "visual markdown grid aligns mixed styles and blank cells with source offsets and horizontal overflow" {
+    const t = std.testing;
+    const src = "Above\r\n| A | C | Total |\r\n| --- | :---: | ---: |\r\n| **long name with spaces** |  | 1 |\r\n| 東京 | [web](https://a.test) | 345 |\r\n|  |  |  |\r\nBelow";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='padding:0;border:0;width:135px;font-size:14px;line-height:20px;overflow-wrap:anywhere'>" ++ src ++ "</textarea>", 300, 400);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const b = boxOfNode(doc.doc.node(node)).?;
+    const il = b.inline_layout.?;
+    const boxes = il.markdown_boxes;
+    try t.expectEqual(12, boxes.len);
+    try t.expectEqual(6, il.lines.len);
+    try t.expect(b.scroll_w > b.w);
+    try t.expectEqual(il.width, b.scroll_w);
+    for (boxes, 0..) |box, i| {
+        try t.expect(if (i < 3) box.kind == .header else box.kind == .cell);
+        try t.expectEqual(boxes[i % 3].x, box.x);
+        try t.expectEqual(boxes[i % 3].w, box.w);
+        if (i % 3 != 0) try t.expectEqual(boxes[i - 1].x + boxes[i - 1].w, box.x);
+        if (i >= 3) try t.expectEqual(boxes[i - 3].y + boxes[i - 3].h, box.y);
+        try t.expect(box.text_x > box.x and box.text_x < box.x + box.w);
+        for (il.frags[box.frag_start..box.frag_end]) |f| {
+            try t.expect(f.text_start >= box.start and f.text_end <= box.end);
+            try t.expect(f.x > box.x and f.x + f.w < box.x + box.w);
+            try t.expect(f.y > box.y and f.y + f.h < box.y + box.h);
+        }
+        const caret = il.caretAt(node, .of(box.start)).?;
+        try t.expectEqual(box.text_x, caret.x);
+        try t.expect(caret.y > box.y and caret.y + caret.h < box.y + box.h);
+        if (box.start == box.end) {
+            try t.expectEqual(box.start, il.offsetAt(node, box.x + 1, box.y + 1).?.int());
+            try t.expectEqual(box.start, il.offsetAt(node, box.x + box.w - 1, box.y + box.h - 1).?.int());
+        }
+    }
+    try t.expectEqual(boxes[4].x + boxes[4].w / 2, boxes[4].text_x);
+    try t.expectEqual(il.caretAt(node, .of(boxes[5].end)).?.x, il.caretAt(node, .of(boxes[8].end)).?.x);
+    try t.expectEqualStrings("web", src[il.markdown_spans[0].start..il.markdown_spans[0].end]);
+    try t.expectEqual(il.markdown_spans[0].start, il.offsetAt(node, boxes[7].text_x + 1, boxes[7].y + 2).?.int());
+    try t.expect(il.lines[5].y >= boxes[11].y + boxes[11].h);
+}
+
+test "visual markdown code blocks pad blank lines, preserve indentation and keep neighboring rows outside" {
+    const t = std.testing;
+    const src = "before\n```zig\n  const x = 123456789;\n\nx\n```\n```\n```\nafter";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='width:86px;padding:0;border:0;font-size:14px;line-height:20px;overflow-wrap:anywhere'>" ++ src ++ "</textarea>", 300, 400);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try t.expectEqual(2, il.markdown_boxes.len);
+    try t.expectEqual(6, il.lines.len);
+    const code = il.markdown_boxes[0];
+    const blank = il.markdown_boxes[1];
+    try t.expect(code.kind == .code and blank.kind == .code);
+    try t.expect(code.w > 86 and code.h > 3 * 20);
+    try t.expectEqual(il.lines[0].h, code.y);
+    try t.expectEqual(code.y + code.h, blank.y);
+    try t.expectEqual(blank.y + blank.h, il.lines[5].y);
+    const top = il.lines[1];
+    try t.expect(top.y > code.y and top.x > code.x);
+    try t.expectEqual(top.x + 14, il.caretAt(node, .of(16)).?.x);
+    const pos = std.mem.lastIndexOf(u8, src, "```\nafter").?;
+    try t.expectEqual(pos, il.offsetAt(node, 1, il.lines[4].y + 1).?.int());
+    try t.expectEqual(pos, il.offsetAt(node, 1, blank.y + 1).?.int());
+}
+
+test "visual markdown large grid keeps final row and column reachable on both scroll axes" {
+    const t = std.testing;
+    const columns = 12;
+    const rows = 1024;
+    var html_src: std.ArrayList(u8) = .empty;
+    defer html_src.deinit(t.allocator);
+    try html_src.appendSlice(t.allocator, "<textarea id='big' markdown='visual' style='border:0;padding:0;width:320px;height:100px;font-size:14px;line-height:20px'>");
+    const start = html_src.items.len;
+    for (0..rows + 1) |r| {
+        if (r > 0) try html_src.append(t.allocator, '\n');
+        try html_src.append(t.allocator, '|');
+        for (0..columns) |c| try html_src.appendSlice(t.allocator, if (r == 1) " --- |" else if (c == columns - 1) "  |" else " row |");
+    }
+    const blank = html_src.items.len - start - 2;
+    try html_src.appendSlice(t.allocator, "</textarea>");
+    const doc = try TestDoc.init(html_src.items, 400, 300);
+    defer doc.deinit();
+    const node = doc.q("#big");
+    const b = boxOfNode(doc.doc.node(node)).?;
+    const il = b.inline_layout.?;
+    try t.expectEqual(columns * rows, il.markdown_boxes.len);
+    try t.expectEqual(rows, il.lines.len);
+    const last = il.markdown_boxes[il.markdown_boxes.len - 1];
+    try t.expectEqual(blank, last.start);
+    try t.expectEqual(last.x + last.w, b.scroll_w);
+    try t.expectEqual(last.y + last.h, b.scroll_h);
+    try t.expectEqual(blank, il.offsetAt(node, last.x + last.w - 2, last.y + last.h - 2).?.int());
+    const c = il.caretAt(node, .of(last.start)).?;
+    try t.expectEqual(last.text_x, c.x);
+    try t.expect(c.y > last.y and c.y + c.h < last.y + last.h);
+}

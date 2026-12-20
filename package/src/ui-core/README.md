@@ -188,7 +188,11 @@ hidden. Bullets, quotes and task markers render as glyphs. The document and
 caret offsets still refer to the original UTF-8 bytes. Clipboard text follows
 the visible selection. Editing and switching modes preserve undo history.
 Plain `markdown` keeps styled source markers visible. Set `markdown="false"`
-to edit unformatted source. Tables and fenced blocks keep their delimiters.
+to edit unformatted source. Visual mode hides table separators and matching
+code fences. Tables respect column alignment. Click an empty cell to edit it,
+or use Tab and Shift+Tab to move between cells. Copying across cells produces
+tab-separated text. Cells stay on one line. Wide tables and fenced code
+scroll horizontally. Switch to source mode to edit the delimiters directly.
 
 In the browser call `panel.markdownMode(selector, 'visual')` to enable this
 view. Read the current destination with `panel.markdownCurrentLink(selector)`

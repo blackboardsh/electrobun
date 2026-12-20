@@ -1439,6 +1439,20 @@ pub const Interaction = struct {
         }
         var ev = Event{ .type = .keydown, .target = target, .key = key, .mods = mods };
         if (!ix.dispatch(&ev)) return;
+        if (doc.focused != null_id and std.mem.eql(u8, key, "Tab") and !mods.ctrl and !mods.meta and !mods.alt and
+            ix.visualMarkdown(doc.focused) and !ix.editBlocked(doc.focused))
+        {
+            const id = doc.focused;
+            const e = ix.editState(id) catch return;
+            if (e.composing != null) return;
+            if (visual_md.tab(ix.gpa, e.text.items, e.caret, mods.shift) catch null) |target_cell| {
+                e.anchor = target_cell;
+                e.caret = target_cell;
+                e.goal_x = null;
+                ix.touchCaret(id);
+                return;
+            }
+        }
         if (doc.focused != null_id and ix.codeEditor(doc.focused)) {
             const id = doc.focused;
             const e = ix.editState(id) catch return;
@@ -2288,13 +2302,19 @@ pub const Interaction = struct {
 
     fn replaceSelection(ix: *Interaction, id: NodeId, e: *EditState, text: []const u8, undoable: bool) void {
         if (undoable and ix.visualMarkdown(id)) {
-            if (e.anchor != e.caret or (text.len > 0 and (std.ascii.isWhitespace(text[0]) or
-                std.ascii.isWhitespace(text[text.len - 1]) or std.mem.indexOfScalar(u8, text, '\n') != null)))
-            {
+            // Ordinary typing within a word cannot touch a fence or cell
+            // separator. Use the direct insertion path there. Resolve the
+            // remaining cases in source coordinates, including empty blocks.
+            const pos = e.caret;
+            const src = e.text.items;
+            const plain = e.anchor == pos and pos > 0 and pos < src.len and
+                std.ascii.isAlphanumeric(src[pos - 1]) and std.ascii.isAlphanumeric(src[pos]) and
+                text.len == 1 and std.ascii.isAlphanumeric(text[0]);
+            if (!plain) {
                 _ = ix.visualEdit(id, e, .insert, null, text);
                 return;
             }
-            e.caret = visual_md.snap(ix.gpa, e.text.items, e.caret) catch return;
+            e.caret = visual_md.snap(ix.gpa, src, pos) catch return;
             e.anchor = e.caret;
         }
         const len: u32 = @intCast(e.text.items.len);
@@ -2703,7 +2723,14 @@ pub const Interaction = struct {
         }
         const result = (visual_md.edit(ix.gpa, src, range, if (extend != null) .insert else action, insert) catch return false) orelse return false;
         defer ix.gpa.free(result.text);
-        if (result.caret < insert.len or result.caret > result.text.len) return false;
+        if (result.caret > result.text.len) return false;
+        if (std.mem.eql(u8, src, result.text)) {
+            e.anchor = result.caret;
+            e.caret = result.caret;
+            e.goal_x = null;
+            ix.touchCaret(id);
+            return true;
+        }
         if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
             const max = std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch std.math.maxInt(usize);
             if (result.text.len > max and result.text.len > src.len) return false;
@@ -2738,8 +2765,6 @@ pub const Interaction = struct {
         return active;
     }
 
-    /// Apply one undoable formatting operation to a Markdown field. A toolbar
-    /// can temporarily own focus. Restore the field without selecting all.
     /// Return the destination at the current selection. The caller owns
     /// the scratch arena, and chooses which (if any) URLs to navigate.
     pub fn markdownCurrentLink(ix: *Interaction, id: NodeId, a: std.mem.Allocator) ![]const u8 {
@@ -2776,6 +2801,8 @@ pub const Interaction = struct {
         return true;
     }
 
+    /// Apply one undoable formatting operation to a Markdown field. A toolbar
+    /// can temporarily own focus. Restore the field without selecting all.
     pub fn markdownCommand(ix: *Interaction, id: NodeId, name: []const u8) bool {
         const md = @import("markdown_commands.zig");
         const cmd = std.meta.stringToEnum(md.Command, name) orelse return false;
@@ -2993,6 +3020,21 @@ pub const Interaction = struct {
         const c = il.caretAt(id, ix.layoutOffset(id, e, caret)) orelse return caret;
         const gx = goal_x.* orelse c.x;
         goal_x.* = gx;
+        if (il.visual_starts.len > 0) {
+            // Padding and variable heading sizes make a line-height delta
+            // unreliable. Hit the center of the actual adjacent visual row.
+            var first: usize = 0;
+            var last = il.visual_starts.len;
+            while (first + 1 < last) {
+                const mid = first + (last - first) / 2;
+                if (il.visual_starts[mid] <= caret) first = mid else last = mid;
+            }
+            if (!down and first == 0) return 0;
+            if (down and first + 1 == il.lines.len) return @intCast(e.text.items.len);
+            const row = il.lines[if (down) first + 1 else first - 1];
+            const hit = il.offsetAt(id, gx, row.y + row.h / 2) orelse return caret;
+            return ix.valueOffset(id, e, hit);
+        }
         const ny = if (down) c.y + c.h * 1.5 else c.y - c.h * 0.5;
         if (ny < 0) return 0;
         if (ny > il.height) return @intCast(e.text.items.len);

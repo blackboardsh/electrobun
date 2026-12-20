@@ -1,6 +1,7 @@
 //! Markdown live editing styles. Never interpret HTML or fetch a link. Every
 //! run addresses the original source, including editable delimiter bytes.
 const std = @import("std");
+const blocks = @import("markdown_blocks.zig");
 const Style = @import("style.zig").Style;
 const Color = @import("geom.zig").Color;
 const S = []const u8;
@@ -207,26 +208,85 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, spans: *Spans, offs
 }
 
 pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
-    return parse(src, kinds, a, false, null);
+    return parse(src, kinds, a, false, null, &.{});
 }
 
 pub fn visual(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
-    return parse(src, kinds, a, true, null);
+    return visualBlocks(src, kinds, a, try blocks.blocks(a, src));
+}
+
+/// The caller can share one scan between shaping and block geometry.
+pub fn visualBlocks(src: S, kinds: []u16, a: std.mem.Allocator, items: []const blocks.Block) ![]const Span {
+    return parse(src, kinds, a, true, null, items);
 }
 
 /// Pairs appear inside out so an edit removing the last character in
 /// nested formatting can also remove any now-empty wrappers.
 pub fn visualWithPairs(src: S, kinds: []u16, a: std.mem.Allocator, pairs: *std.ArrayList(Pair)) ![]const Span {
-    return parse(src, kinds, a, true, pairs);
+    return visualWithPairsAndBlocks(src, kinds, a, pairs, try blocks.blocks(a, src));
 }
 
-fn parse(src: S, kinds: []u16, a: std.mem.Allocator, rich: bool, pairs: ?*std.ArrayList(Pair)) ![]const Span {
+pub fn visualWithPairsAndBlocks(src: S, kinds: []u16, a: std.mem.Allocator, pairs: *std.ArrayList(Pair), items: []const blocks.Block) ![]const Span {
+    return parse(src, kinds, a, true, pairs, items);
+}
+
+fn styleTable(src: S, kinds: []u16, grid: blocks.Grid, spans: *Spans) !void {
+    // Only cell contents and the breaks between visible rows participate
+    // in layout. Trimmed source ranges stay intact for editing and saving.
+    @memset(kinds[grid.start..grid.end], hide);
+    for (grid.cells, 0..) |cell, i| {
+        if (i != 0 and i % grid.columns == 0) {
+            const previous = grid.cells[i - 1].end;
+            if (std.mem.lastIndexOfScalar(u8, src[previous..cell.start], '\n')) |lf| kinds[previous + lf] = 0;
+        }
+        const body = src[cell.start..cell.end];
+        const styles = kinds[cell.start..cell.end];
+        try inlineStyles(body, styles, if (i < grid.columns) strong else 0, 0, spans, cell.start);
+        var j: usize = 0;
+        while (j + 1 < body.len) : (j += 1) {
+            if (body[j] != '\\') continue;
+            if (body[j + 1] == '|' and !hidden(styles[j])) styles[j] = hide;
+            j += 1;
+        }
+    }
+}
+
+fn parse(src: S, kinds: []u16, a: std.mem.Allocator, rich: bool, pairs: ?*std.ArrayList(Pair), items: []const blocks.Block) ![]const Span {
     var spans = Spans{ .a = a, .rich = rich, .pairs = pairs };
     @memset(kinds, 0);
     var lines = std.mem.splitScalar(u8, src, '\n');
     var fence: S = "";
     var offset: usize = 0;
+    var block_index: usize = 0;
+    var block_end: usize = 0;
     while (lines.next()) |raw| {
+        if (offset < block_end) {
+            offset += raw.len + 1;
+            continue;
+        }
+        if (block_index < items.len) {
+            const item = items[block_index];
+            const start = switch (item) {
+                inline else => |v| v.start,
+            };
+            if (offset == start) {
+                switch (item) {
+                    .code => |block| {
+                        @memset(kinds[block.start..block.body], hide | open);
+                        @memset(kinds[block.body..block.end_body], code);
+                        @memset(kinds[block.end_body..block.end], hide | close_marker);
+                        block_end = block.end;
+                    },
+                    .table => |grid| {
+                        try styleTable(src, kinds, grid, &spans);
+                        block_end = grid.end;
+                    },
+                }
+                offset += raw.len + 1;
+                block_index += 1;
+                continue;
+            }
+        }
         const line = std.mem.trimStart(u8, raw, " \t");
         var out = kinds[offset + raw.len - line.len .. offset + raw.len];
         offset += raw.len + 1;
@@ -307,4 +367,40 @@ test "markdown labels skip code, image, escaped links and accept titles" {
     try t.expectEqualStrings("https://a.test/(path)", spans[0].action.url);
     try t.expectEqualStrings("東京", src[spans[1].start..spans[1].end]);
     try t.expectEqualStrings("https://b.test", spans[1].action.url);
+}
+
+test "visual tables retain source spans and never style across cell boundaries" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = "Title\n| **Item** | Value |\n| :--- | ---: |\n| [a](https://example.org) | b\\|c |\n| **open | end** |\nTail";
+    var kinds: [src.len]u16 = undefined;
+    const spans = try visual(src, &kinds, arena.allocator());
+    var shown: std.ArrayList(u8) = .empty;
+    for (src, kinds) |byte, kind| if (!hidden(kind)) {
+        try shown.append(arena.allocator(), byte);
+    };
+    try t.expectEqualStrings("Title\nItemValue\nab|c\n**openend**\nTail", shown.items);
+    try t.expectEqual(1, spans.len);
+    try t.expectEqualStrings("a", src[spans[0].start..spans[0].end]);
+    try t.expectEqualStrings("https://example.org", spans[0].action.url);
+    try t.expect(kinds[std.mem.indexOf(u8, src, "Value").?] & strong != 0);
+    _ = try classify(src, &kinds, arena.allocator());
+    for (kinds) |kind| try t.expect(!hidden(kind));
+}
+
+test "only complete visual code fences conceal delimiters and contents stay literal" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = "A\n~~~ts\n| x | y |\n| --- | --- |\n[raw](url)\n~~~\nB\n~~~\n~~~\nC\n~~~js\nunfinished";
+    var kinds: [src.len]u16 = undefined;
+    const spans = try visual(src, &kinds, arena.allocator());
+    try t.expectEqual(0, spans.len);
+    var shown: std.ArrayList(u8) = .empty;
+    for (src, kinds) |byte, kind| if (!hidden(kind)) {
+        try shown.append(arena.allocator(), byte);
+    };
+    try t.expectEqualStrings("A\n| x | y |\n| --- | --- |\n[raw](url)\nB\n\nC\n~~~js\nunfinished", shown.items);
+    try t.expectEqual(code, kinds[std.mem.indexOf(u8, src, "raw").?]);
 }

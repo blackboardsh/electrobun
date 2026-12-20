@@ -83,6 +83,25 @@ pub const TextOffset = enum(u32) {
     }
 };
 
+const markdown_blocks = @import("markdown_blocks.zig");
+const markdown_layout = @import("markdown_layout.zig");
+
+/// Paint coordinates in the same content space as text fragments.
+/// Per-cell ranges keep pointer and caret mapping inside cell boundaries.
+pub const MarkdownBox = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    kind: enum { header, cell, code },
+    start: u32 = 0,
+    end: u32 = 0,
+    frag_start: u32 = 0,
+    frag_end: u32 = 0,
+    text_x: f32 = 0,
+    padding_y: f32 = 0,
+};
+
 pub const InlineLayout = struct {
     arena: std.heap.ArenaAllocator,
     lines: []Line = &.{},
@@ -92,6 +111,7 @@ pub const InlineLayout = struct {
     /// Source offset at the start of each visual Markdown row. A hard
     /// break includes any hidden prefix. Soft wraps include opening syntax.
     visual_starts: []const u32 = &.{},
+    markdown_boxes: []const MarkdownBox = &.{},
     markdown_spans: []const @import("markdown.zig").Span = &.{},
     syntax: []const @import("code_syntax.zig").Kind = &.{},
     width: f32 = 0,
@@ -121,6 +141,7 @@ pub const InlineLayout = struct {
     pub fn caretAt(il: *const InlineLayout, node: NodeId, at: TextOffset) ?Caret {
         const offset = at.int();
         var best: ?Caret = null;
+        var padding: f32 = 0;
         var fragments = il.frags;
         if (il.visual_starts.len != 0) {
             // Hidden syntax has no glyph. Keep its caret on the same row,
@@ -134,6 +155,11 @@ pub const InlineLayout = struct {
             const row = il.lines[lo];
             fragments = il.frags[row.frag_start..row.frag_end];
             best = .{ .x = row.x, .y = row.y, .h = row.h };
+            if (markdown_layout.cellAt(il.markdown_boxes, row.y, .{ .offset = offset })) |cell| {
+                fragments = il.frags[cell.frag_start..cell.frag_end];
+                padding = cell.padding_y;
+                best = .{ .x = cell.text_x, .y = row.y + padding, .h = row.h - 2 * padding };
+            }
         }
         for (fragments) |f| {
             if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
@@ -153,7 +179,7 @@ pub const InlineLayout = struct {
                 x = f.x + g.x + g.advance;
             }
             const line = il.lines[f.line];
-            const r = Caret{ .x = x, .y = line.y, .h = line.h };
+            const r = Caret{ .x = x, .y = line.y + padding, .h = line.h - 2 * padding };
             if (offset < f.text_end) return r;
             best = r;
         }
@@ -175,14 +201,19 @@ pub const InlineLayout = struct {
     fn offsetAtRaw(il: *const InlineLayout, node: NodeId, px: f32, py: f32) ?u32 {
         if (il.lines.len == 0) return null;
         var li: usize = 0;
+        const y = markdown_layout.hitY(il.markdown_boxes, py);
         for (il.lines, 0..) |l, i| {
-            if (py >= l.y) li = i;
+            if (y >= l.y) li = i;
         }
         const line = il.lines[li];
-        if (line.empty_offset) |offset| return offset;
+        var fragments = il.frags[line.frag_start..line.frag_end];
+        if (markdown_layout.cellAt(il.markdown_boxes, line.y, .{ .x = px })) |cell| {
+            if (cell.frag_start == cell.frag_end) return cell.start;
+            fragments = il.frags[cell.frag_start..cell.frag_end];
+        } else if (line.empty_offset) |offset| return offset;
         var best: ?u32 = null;
         var best_d: f32 = std.math.inf(f32);
-        for (il.frags[line.frag_start..line.frag_end]) |f| {
+        for (fragments) |f| {
             if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
             // candidate caret positions at each glyph boundary
             var x = f.x;
@@ -308,6 +339,7 @@ pub const Builder = struct {
     markdown_source: ?[]const u8 = null,
     markdown_visual: bool = false,
     visual_kinds: []const u16 = &.{},
+    blocks: []const markdown_blocks.Block = &.{},
     markdown_runs: ?[]const @import("paint.zig").TextRun = null,
 
     // The style cache belongs to this layout, so fragment styles stay
@@ -331,8 +363,19 @@ pub const Builder = struct {
             }
             il.markdown_spans = spans.items;
         } else if (b.markdown_visual) {
-            il.markdown_spans = try md.visual(src, kinds, output);
+            b.blocks = try markdown_blocks.blocks(b.arena, src);
+            il.markdown_spans = try md.visualBlocks(src, kinds, output, b.blocks);
             b.visual_kinds = kinds;
+            if (b.blocks.len != 0) {
+                // Many short cells can otherwise grow the scratch item array
+                // repeatedly. Count visible runs, not hidden or empty cells.
+                var runs: usize = 0;
+                for (kinds, 0..) |kind, i| {
+                    if (md.hidden(kind)) continue;
+                    if (i == 0 or kinds[i - 1] != kind or src[i] == '\n' or src[i - 1] == '\n' or md.replacement(kind) != null) runs += 1;
+                }
+                try b.items.ensureTotalCapacityPrecise(b.arena, runs);
+            }
         } else il.markdown_spans = try md.classify(src, kinds, output);
         const styles = try output.create(InlineLayout.MarkdownStyles);
         styles.* = .empty;
@@ -379,6 +422,14 @@ pub const Builder = struct {
 
     fn addTextAt(b: *Builder, item: Item, st: *const Style, src: []const u8, base: usize) !void {
         if (src.len == 0) return;
+        // Most visual table cells need no transformation. Avoid constructing
+        // two growable scratch buffers for every source run.
+        if (b.blocks.len != 0 and st.text_transform == .none and std.mem.indexOfAny(u8, src, "\n\r\t") == null) {
+            const map = try b.arena.alloc(u32, src.len + 1);
+            for (map, base..) |*offset, i| offset.* = @intCast(i);
+            b.collapse_space = false;
+            return b.pushTextItem(item, st, src, map);
+        }
         const ws = st.white_space;
         // Visual editing must preserve literal indentation and source
         // line breaks even if the enclosing theme overrides white-space.
@@ -534,15 +585,19 @@ pub const Builder = struct {
     // -------------------------------------------------------------------
 
     fn buildUnits(b: *Builder) !void {
+        var remaining = b.blocks;
         for (b.items.items, 0..) |*it, ii| {
             const idx: u32 = @intCast(ii);
             switch (it.kind) {
                 .text => {
                     const st = it.style;
-                    const wrap = st.white_space != .nowrap and st.white_space != .pre;
+                    // Blocks preserve source rows. Oversize tables and code
+                    // scroll horizontally inside the textarea.
+                    const block = remaining.len != 0 and markdown_layout.contains(&remaining, it.src_map[0]);
+                    const wrap = !block and st.white_space != .nowrap and st.white_space != .pre;
                     const break_all = st.word_break == .break_all;
                     const emergency = st.overflow_wrap != .normal or st.word_break == .break_word;
-                    const collapsible = st.white_space == .normal or st.white_space == .nowrap or st.white_space == .pre_line or st.white_space == .pre_wrap;
+                    const collapsible = !block and (st.white_space == .normal or st.white_space == .nowrap or st.white_space == .pre_line or st.white_space == .pre_wrap);
                     const gs = it.glyphs;
                     var gi: usize = 0;
                     while (gi < gs.len) {
@@ -614,6 +669,11 @@ pub const Builder = struct {
         b.owner_wraps = in.owner_style.white_space != .nowrap and in.owner_style.white_space != .pre;
         if (b.markdown_source) |src| {
             il.markdown = try b.addMarkdown(in, src, out_a, il);
+        }
+        if (b.blocks.len != 0) {
+            var count: usize = 0;
+            for (b.items.items) |it| count += if (it.kind == .text) it.glyphs.len else 1;
+            try b.units.ensureTotalCapacityPrecise(b.arena, count);
         }
         try b.buildUnits();
         const units = b.units.items;
@@ -721,6 +781,24 @@ pub const Builder = struct {
         var lines: std.ArrayList(Line) = .empty;
         var frags: std.ArrayList(Frag) = .empty;
         var glyphs: std.ArrayList(PGlyph) = .empty;
+        if (b.blocks.len != 0 and in.perform) {
+            // One text fragment per shaped run on each row. Reserve the
+            // final arrays once instead of growing copies in the layout arena.
+            var glyph_count: usize = 0;
+            var frag_count: usize = 0;
+            for (ranges.items) |r| {
+                var previous: ?u32 = null;
+                for (units[r.start..r.end]) |u| {
+                    if (u.kind != .glyph) continue;
+                    glyph_count += 1;
+                    if (previous != u.item) frag_count += 1;
+                    previous = u.item;
+                }
+            }
+            try lines.ensureTotalCapacityPrecise(out_a, ranges.items.len);
+            try frags.ensureTotalCapacityPrecise(out_a, frag_count);
+            try glyphs.ensureTotalCapacityPrecise(out_a, glyph_count);
+        }
         const owner_fid = b.L.fonts.resolve(layout.fontSpec(in.owner_style));
         const owner_m = b.L.fonts.metrics(owner_fid);
         var y: f32 = 0;
@@ -983,6 +1061,7 @@ pub const Builder = struct {
         il.glyphs = glyphs.items;
         il.width = max_w;
         il.height = y;
+        if (b.blocks.len != 0 and in.perform) try markdown_layout.position(il, b.blocks, b.arena, out_a, in);
         if (lines.items.len > 0) {
             il.first_baseline = lines.items[0].baseline;
             il.last_baseline = lines.items[lines.items.len - 1].baseline;

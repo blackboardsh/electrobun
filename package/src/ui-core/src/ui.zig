@@ -1793,3 +1793,223 @@ test "visual Markdown file accepts whole-source formatting without enabling code
     try t.expect(ui.ix.markdownCommand(id, "undo"));
     try t.expectEqualStrings("# Guide", ui.ix.value(id));
 }
+
+// All boxes in these fixtures intersect the viewport. Match their actual
+// display-list commands, including the horizontal scroll offset of code.
+fn expectMarkdownPaint(ui: *Ui) !void {
+    const t = std.testing;
+    const id = ui.doc.elementById("m");
+    const node = ui.doc.node(id);
+    const origin = ui.ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(node).?.inline_layout.?;
+    for (il.markdown_boxes) |box| {
+        const bounds = geom.Rect{
+            .x = origin[0] - node.scroll_x + box.x,
+            .y = origin[1] - node.scroll_y + box.y,
+            .w = box.w,
+            .h = box.h,
+        };
+        var borders: usize = 0;
+        var fills: usize = 0;
+        for (ui.dl.cmds.items) |cmd| switch (cmd) {
+            .border => |border| if (std.meta.eql(bounds, border.rect)) {
+                for (border.sides) |edge| try t.expect(edge.width > 0 and edge.color.a > 0 and edge.style == .solid);
+                borders += 1;
+            },
+            .rect => |fill| if (std.meta.eql(bounds, fill.rect)) {
+                try t.expect(fill.color.a > 0);
+                fills += 1;
+            },
+            else => {},
+        };
+        try t.expectEqual(1, borders);
+        try t.expectEqual(@as(usize, @intFromBool(box.kind != .cell)), fills);
+    }
+}
+
+test "visual Markdown table with only a header omits the divider and paints no body rows" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:360px;height:120px'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    try ui.ix.setValue(id, "| Name | Score |\n| --- | --- |");
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try expectMarkdownGlyphs(il, "NameScore");
+    try t.expectEqual(2, il.markdown_boxes.len);
+    for (il.markdown_boxes) |box| try t.expect(box.kind == .header);
+    try expectMarkdownPaint(ui);
+}
+
+test "visual Markdown table aligns header and cells, supports empty cell typing and Tab navigation" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:370px;height:200px;padding:0;border:0;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("m");
+    const header = "| Name | Score |\n| :--- | ---: |\n";
+    const source = header ++ "|  | 9 |\n| Longer | 123 |";
+    const blank = header.len + 2;
+    ix.focus(id, true);
+    try ix.setValue(id, source);
+    _ = try ui.update();
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try expectMarkdownGlyphs(il, "NameScore9Longer123");
+        try expectMarkdownPaint(ui);
+        const boxes = il.markdown_boxes;
+        try t.expectEqual(6, boxes.len);
+        for (boxes, 0..) |box, i| {
+            try t.expect(if (i < 2) box.kind == .header else box.kind == .cell);
+            try t.expect(box.w > 0 and box.h > 0);
+            const col = i % 2;
+            try t.expectEqual(boxes[col].x, box.x);
+            try t.expectEqual(boxes[col].w, box.w);
+            if (col == 1) {
+                try t.expect(box.x >= boxes[i - 1].x + boxes[i - 1].w);
+                try t.expectEqual(boxes[i - 1].y, box.y);
+                try t.expectEqual(boxes[i - 1].h, box.h);
+            }
+            if (i >= 2) try t.expect(box.y >= boxes[i - 2].y + boxes[i - 2].h);
+        }
+        // MockBackend advances digits by 8px. The right-aligned column has
+        // a common trailing edge even when adjacent cells have different widths.
+        const nine = il.caretAt(id, .of(header.len + "|  | ".len)).?;
+        const digits = il.caretAt(id, .of(source.len - "123 |".len)).?;
+        try t.expectApproxEqAbs(nine.x + 8, digits.x + 24, 0.01);
+        const origin = ix.contentOrigin(id).?;
+        const cell = boxes[2];
+        const x = origin[0] + cell.x + cell.w / 2;
+        const y = origin[1] + cell.y + cell.h / 2;
+        ix.pointerDown(x, y, 0, .{});
+        ix.pointerUp(x, y, 0, .{});
+    }
+    const edit = try ix.editState(id);
+    try t.expectEqual(blank, edit.caret);
+    try t.expectEqual(blank, edit.anchor);
+    ix.textInput("Zoë");
+    _ = try ui.update();
+    const edited = header ++ "| Zoë | 9 |\n| Longer | 123 |";
+    try t.expectEqualStrings(edited, ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "NameScoreZoë9Longer123");
+
+    ix.keyDown("Tab", .{});
+    ix.keyUp("Tab", .{});
+    try t.expectEqual(id, ui.doc.focused);
+    const score = header.len + "| Zoë | ".len;
+    try t.expect(edit.caret >= score and edit.caret <= score + 1);
+    ix.keyDown("Tab", .{ .shift = true });
+    ix.keyUp("Tab", .{});
+    try t.expectEqual(id, ui.doc.focused);
+    try t.expect(edit.caret >= blank and edit.caret <= blank + "Zoë".len);
+    try t.expectEqualStrings(edited, ix.value(id));
+    ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    ix.keyUp("z", .{});
+    _ = try ui.update();
+    try t.expectEqualStrings(source, ix.value(id));
+}
+
+test "visual Markdown fenced code keeps literal pipes, scrolls horizontally and admits pointer edits" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:120px;height:220px;padding:0;border:0;white-space:pre-wrap;overflow:auto;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("m");
+    const open = "```ts\n";
+    const first = "| a | b |";
+    const second = "| --- | --- |";
+    const third = "| **literal** | const value = héllo || fallback |";
+    const source = open ++ first ++ "\n" ++ second ++ "\n" ++ third ++ "\n```";
+    ix.focus(id, true);
+    try ix.setValue(id, source);
+    _ = try ui.update();
+    const target = source.len - "back |\n```".len;
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(1, il.markdown_boxes.len);
+        const box = il.markdown_boxes[0];
+        try t.expect(box.kind == .code and box.w > 120 and box.h > 0);
+        try expectMarkdownGlyphs(il, first ++ second ++ third);
+        for (il.frags) |f| {
+            if (f.kind != .text or f.glyph_end == f.glyph_start) continue;
+            try t.expectEqualStrings("monospace", f.style.font_family[0]);
+        }
+        const start = il.caretAt(id, .of(source.len - third.len - "\n```".len)).?;
+        const click = il.caretAt(id, .of(target)).?;
+        try t.expectEqual(start.y, click.y);
+        try t.expect(click.x > 120);
+        _ = ix.scrollTo(id, click.x - 60, 0);
+    }
+    _ = try ui.update();
+    const scroll = ui.doc.node(id).scroll_x;
+    try t.expect(scroll > 0);
+    const origin = ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try expectMarkdownPaint(ui);
+    const caret = il.caretAt(id, .of(target)).?;
+    const x = origin[0] + caret.x - scroll + 1;
+    const y = origin[1] + caret.y + caret.h / 2;
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqual(target, (try ix.editState(id)).caret);
+    ix.textInput("X");
+    _ = try ui.update();
+    try t.expectEqualStrings(source[0..target] ++ "X" ++ source[target..], ix.value(id));
+}
+
+test "visual Markdown wide table scrolls to a later column without wrapping its row" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:140px;height:170px;padding:0;border:0;overflow:auto;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("m");
+    const before = "| Name | City |\n| --- | --- |\n| This cell must stay on one line | ";
+    const source = before ++ "Montréal |";
+    ix.focus(id, true);
+    try ix.setValue(id, source);
+    _ = try ui.update();
+    const target = before.len + "Montré".len;
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(4, il.markdown_boxes.len);
+        const first = il.caretAt(id, .of(before.len - "This cell must stay on one line | ".len)).?;
+        const city = il.caretAt(id, .of(target)).?;
+        try t.expectEqual(first.y, city.y);
+        try t.expect(city.x > 140);
+        _ = ix.scrollTo(id, city.x - 70, 0);
+    }
+    _ = try ui.update();
+    const scroll = ui.doc.node(id).scroll_x;
+    try t.expect(scroll > 0);
+    const origin = ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const cell = il.caretAt(id, .of(target)).?;
+    const x = origin[0] + cell.x - scroll + 1;
+    const y = origin[1] + cell.y + cell.h / 2;
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqual(target, (try ix.editState(id)).caret);
+    try t.expectEqualStrings(source, ix.value(id));
+}
+
+test "visual Markdown arrows cross differently sized heading, code and grid rows exactly once" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='width:360px;height:340px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    ui.ix.focus(id, true);
+    const src = "# Title\n~~~txt\nsource\n~~~\n| Name | Value |\n| --- | --- |\n| Row | Example |\nEnd";
+    try ui.ix.setValue(id, src);
+    _ = try ui.update();
+    const edit = try ui.ix.editState(id);
+    edit.caret = 2;
+    edit.anchor = edit.caret;
+    for ([_][]const u8{ "source", "Name", "Row", "End", "Row", "Name", "source", "Title" }, 0..) |word, i| {
+        const key: []const u8 = if (i < 4) "ArrowDown" else "ArrowUp";
+        ui.ix.keyDown(key, .{});
+        ui.ix.keyUp(key, .{});
+        const start = std.mem.indexOf(u8, src, word).?;
+        try t.expect(edit.caret >= start and edit.caret <= start + word.len);
+        try t.expectEqual(edit.caret, edit.anchor);
+    }
+}

@@ -671,6 +671,30 @@ pub const Painter = struct {
             try p.dl.push(.{ .push_clip = .{ .rect = clip.rect, .radii = clip.radii } });
             const ox = content.x - scroll_x;
             const oy = content.y - scroll_y;
+            // Paint behind the selection and text using the same clipped,
+            // scrolled coordinates as caret and pointer hit testing.
+            // Rows have monotonically increasing bottoms. Jump over the
+            // scrolled prefix even when a document has thousands of cells.
+            var first_box: usize = 0;
+            var limit_box = il.markdown_boxes.len;
+            while (first_box < limit_box) {
+                const mid = first_box + (limit_box - first_box) / 2;
+                const md_cell = il.markdown_boxes[mid];
+                if (oy + md_cell.y + md_cell.h <= clip.rect.y) first_box = mid + 1 else limit_box = mid;
+            }
+            for (il.markdown_boxes[first_box..]) |box_md| {
+                const r = Rect{ .x = ox + box_md.x, .y = oy + box_md.y, .w = box_md.w, .h = box_md.h };
+                if (r.y >= clip.rect.bottom()) break;
+                if (r.bottom() <= clip.rect.y or r.right() <= clip.rect.x or r.x >= clip.rect.right()) continue;
+                const ink = st.color;
+                const corners = if (box_md.kind == .code) Corners.all(6) else Corners{};
+                if (box_md.kind != .cell) {
+                    const tone = Color.rgba(ink.r, ink.g, ink.b, if (box_md.kind == .header) 22 else 14);
+                    try p.dl.push(.{ .rect = .{ .rect = r, .radii = corners, .color = tone } });
+                }
+                const edge = BorderSide{ .width = 1, .color = Color.rgba(ink.r, ink.g, ink.b, 40), .style = .solid };
+                try p.dl.push(.{ .border = .{ .rect = r, .radii = corners, .sides = .{ edge, edge, edge, edge } } });
+            }
             const runs: []const TextRun = if (ts) |state| state.runs else &.{};
             const diagnostics: []const Diagnostic = if (ts) |state| state.diagnostics else &.{};
             var carets: std.ArrayList(Rect) = .empty;
