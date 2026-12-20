@@ -142,7 +142,8 @@ export fn contextMenuAt(x: f32, y: f32) bool {
     active.rt.flush();
     return handled;
 }
-export fn pointerInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: bool, meta: bool) void {
+export fn pointerInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: bool, meta: bool, seconds: f64) void {
+    if (std.math.isFinite(seconds)) ui.ix.now = seconds;
     const mods: @import("events.zig").Modifiers = .{ .shift = shift, .ctrl = ctrl, .alt = alt, .meta = meta };
     switch (kind) {
         0 => ui.ix.pointerMove(x, y, mods),
@@ -159,7 +160,7 @@ export fn pointerInput(kind: u32, x: f32, y: f32, shift: bool, ctrl: bool, alt: 
 }
 export fn input(kind: u32, x: f32, y: f32) void {
     switch (kind) {
-        0...3 => return pointerInput(kind, x, y, false, false, false, false),
+        0...3 => return pointerInput(kind, x, y, false, false, false, false, ui.ix.now),
         4 => ui.ix.keyDown("Tab", .{ .shift = x != 0 }),
         5 => ui.ix.keyDown("Enter", .{}),
         6 => ui.ix.keyUp("Enter", .{}),
@@ -321,7 +322,7 @@ export fn editorSelectionCount(id: u32) u32 {
     return @intCast(edit.secondary.items.len + 1);
 }
 
-export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: bool) bool {
+export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: bool, alt: bool) bool {
     defer a.free(p[0..@max(1, len)]);
     const id = ui.doc.focused;
     if (id == 0) return false;
@@ -334,8 +335,8 @@ export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: b
     if (printable) {
         ui.ix.textInput(p[0..len]);
     } else {
-        ui.ix.keyDown(p[0..len], .{ .shift = shift, .ctrl = primary });
-        ui.ix.keyUp(p[0..len], .{ .shift = shift, .ctrl = primary });
+        ui.ix.keyDown(p[0..len], .{ .shift = shift, .ctrl = primary, .alt = alt });
+        ui.ix.keyUp(p[0..len], .{ .shift = shift, .ctrl = primary, .alt = alt });
     }
     active.rt.flush();
     return true;

@@ -298,6 +298,8 @@ pub const Interaction = struct {
     task_press: ?TaskPress = null,
 
     last_click_time: f64 = 0,
+    last_click_x: f32 = 0,
+    last_click_y: f32 = 0,
     last_click_target: NodeId = null_id,
     click_count: u32 = 0,
     cursor: Cursor = .default,
@@ -747,6 +749,11 @@ pub const Interaction = struct {
             if (focus_target != null_id and ix.doc.get(focus_target) != null and layout.isTextInput(ix.doc, focus_target)) {
                 if (ix.editState(focus_target)) |e| {
                     if (ix.offsetAtPoint(focus_target, x, y)) |off| {
+                        if (mods.alt and !mods.ctrl and !mods.meta and !mods.shift and ix.codeEditor(focus_target)) {
+                            ix.toggleCaret(focus_target, e, off);
+                            ix.drag_select = null_id;
+                            return;
+                        }
                         e.caret = off;
                         e.clearSecondary();
                         if (!mods.shift) e.anchor = off;
@@ -830,10 +837,19 @@ pub const Interaction = struct {
             }
         }
         // multi-click detection
-        if (click_target == ix.last_click_target and ix.now - ix.last_click_time < 0.5) {
+        if (mods.alt and ix.doc.get(click_target) != null and ix.codeEditor(click_target)) {
+            ix.last_click_target = null_id;
+            ix.click(click_target, x, y, mods, 1);
+            return;
+        }
+        if (click_target == ix.last_click_target and ix.now - ix.last_click_time < 0.5 and
+            @abs(x - ix.last_click_x) <= 4 and @abs(y - ix.last_click_y) <= 4)
+        {
             ix.click_count += 1;
         } else ix.click_count = 1;
         ix.last_click_time = ix.now;
+        ix.last_click_x = x;
+        ix.last_click_y = y;
         ix.last_click_target = click_target;
         if (ix.click_count >= 2) {
             if (ix.edits.get(click_target)) |e| {
@@ -1372,6 +1388,7 @@ pub const Interaction = struct {
     // -----------------------------------------------------------------------
 
     pub fn keyDown(ix: *Interaction, key: []const u8, mods: Modifiers) void {
+        ix.last_click_target = null_id;
         if (ix.drag_observer != null and std.mem.eql(u8, key, "Escape")) {
             ix.notifyDrag(null);
             return;
@@ -1980,6 +1997,89 @@ pub const Interaction = struct {
         ix.touchCaret(id);
     }
 
+    /// Scan once, excluding overlaps with the active selection. A repeated
+    /// select-next loop would rescan every existing range for every match.
+    fn selectAllOccurrences(ix: *Interaction, id: NodeId, e: *EditState) void {
+        if (e.composing != null or e.styled) return;
+        if (e.anchor == e.caret) ix.selectNextOccurrence(id, e);
+        const r = e.primaryRange();
+        const text = e.text.items;
+        if (r.anchor == r.caret or r.caret > text.len) return;
+        const query = text[r.anchor..r.caret];
+        var matches: std.ArrayList(EditState.Selection) = .empty;
+        defer matches.deinit(ix.gpa);
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, text, pos, query)) |start| {
+            const end = start + query.len;
+            if (start < r.caret and end > r.anchor) {
+                pos = r.caret;
+                continue;
+            }
+            if (e.whole_word and ((start > 0 and isWordChar(text[start - 1])) or (end < text.len and isWordChar(text[end])))) {
+                pos = start + 1;
+                continue;
+            }
+            if (text.len + (matches.items.len + 1) * @sizeOf(EditState.Selection) > history_limit) return;
+            matches.append(ix.gpa, .{ .anchor = @intCast(start), .caret = @intCast(end), .reversed = r.reversed }) catch return;
+            pos = end;
+        }
+        std.mem.swap(@TypeOf(matches), &e.secondary, &matches);
+        ix.touchCaret(id);
+    }
+
+    fn toggleCaret(ix: *Interaction, id: NodeId, e: *EditState, offset: u32) void {
+        if (e.composing != null or e.styled) return;
+        const primary = e.primaryRange();
+        if (primary.anchor <= offset and offset <= primary.caret) {
+            if (e.secondary.items.len == 0) return;
+            e.setPrimary(e.secondary.pop().?);
+        } else {
+            var at: usize = 0;
+            for (e.secondary.items, 0..) |r, i| {
+                if (r.anchor <= offset and offset <= r.caret) {
+                    _ = e.secondary.orderedRemove(i);
+                    e.whole_word = false;
+                    ix.touchCaret(id);
+                    return;
+                }
+                if (r.anchor < primary.anchor) at += 1;
+            }
+            if (e.text.items.len + (e.secondary.items.len + 1) * @sizeOf(EditState.Selection) > history_limit) return;
+            e.secondary.insert(ix.gpa, at, primary) catch return;
+            e.setPrimary(.{ .anchor = offset, .caret = offset });
+        }
+        e.whole_word = false;
+        ix.touchCaret(id);
+    }
+
+    fn addVerticalCaret(ix: *Interaction, id: NodeId, e: *EditState, down: bool) void {
+        if (e.composing != null or e.styled) return;
+        const b = layout.boxOfNode(ix.doc.node(id)) orelse return;
+        const il = b.inline_layout orelse return;
+        const n = e.secondary.items.len + 1;
+        if (e.text.items.len + n * @sizeOf(EditState.Selection) > history_limit) return;
+        const ranges = ix.gpa.alloc(EditState.Selection, 2 * n) catch return;
+        defer ix.gpa.free(ranges);
+        @memcpy(ranges[0 .. n - 1], e.secondary.items);
+        ranges[n - 1] = e.primaryRange();
+        var count = n;
+        for (ranges[0..n]) |r| {
+            var left_goal: ?f32 = if (r.anchor == r.caret or r.reversed) r.goal_x else null;
+            var right_goal: ?f32 = if (r.reversed) null else r.goal_x;
+            const lo = ix.verticalMove(id, e, r.anchor, &left_goal, down);
+            const hi = if (r.anchor == r.caret) lo else ix.verticalMove(id, e, r.caret, &right_goal, down);
+            // Movement clamps to the buffer ends on the first/last row.
+            // Adding a cursor must not create another on that same row.
+            const before = il.caretAt(id, ix.layoutOffset(id, e, if (down) r.caret else r.anchor)) orelse continue;
+            const after = il.caretAt(id, ix.layoutOffset(id, e, if (down) hi else lo)) orelse continue;
+            if (before.y == after.y) continue;
+            ranges[count] = .{ .anchor = @min(lo, hi), .caret = @max(lo, hi), .reversed = r.reversed, .goal_x = if (r.anchor == r.caret) left_goal else null };
+            count += 1;
+        }
+        if (count == n) return;
+        ix.applyRanges(id, e, ranges[0..count], ranges[count - 1]);
+    }
+
     const Motion = enum { left, right, up, down, home, end };
     fn movedRange(ix: *Interaction, id: NodeId, e: *EditState, range: EditState.Selection, move: Motion, mods: Modifiers) EditState.Selection {
         const text = e.text.items;
@@ -2018,32 +2118,40 @@ pub const Interaction = struct {
             defer ix.gpa.free(ranges);
             ranges[0] = primary;
             for (e.secondary.items, ranges[1..]) |r, *dst| dst.* = ix.movedRange(id, e, r, move, mods);
-            std.mem.sort(EditState.Selection, ranges, {}, rangeBefore);
-            var count: usize = 0;
-            var main: usize = 0;
-            for (ranges) |r| {
-                const is_main = r.anchor == primary.anchor and r.caret == primary.caret;
-                if (count > 0) {
-                    const prev = &ranges[count - 1];
-                    if (r.anchor < prev.caret or (r.anchor == prev.caret and (r.caret == r.anchor or prev.anchor == prev.caret))) {
-                        prev.caret = @max(prev.caret, r.caret);
-                        if (is_main) {
-                            main = count - 1;
-                            prev.reversed = primary.reversed;
-                            prev.goal_x = primary.goal_x;
-                        }
-                        continue;
-                    }
-                }
-                if (is_main) main = count;
-                ranges[count] = r;
-                count += 1;
-            }
-            e.setPrimary(ranges[main]);
-            e.secondary.clearRetainingCapacity();
-            e.secondary.appendSliceAssumeCapacity(ranges[0..main]);
-            e.secondary.appendSliceAssumeCapacity(ranges[main + 1 .. count]);
+            return ix.applyRanges(id, e, ranges, primary);
         }
+        e.whole_word = false;
+        ix.touchCaret(id);
+    }
+
+    fn applyRanges(ix: *Interaction, id: NodeId, e: *EditState, ranges: []EditState.Selection, primary: EditState.Selection) void {
+        std.mem.sort(EditState.Selection, ranges, {}, rangeBefore);
+        var count: usize = 0;
+        var main: usize = 0;
+        for (ranges) |r| {
+            const is_main = r.anchor == primary.anchor and r.caret == primary.caret;
+            if (count > 0) {
+                const prev = &ranges[count - 1];
+                if (r.anchor < prev.caret or (r.anchor == prev.caret and (r.caret == r.anchor or prev.anchor == prev.caret))) {
+                    prev.caret = @max(prev.caret, r.caret);
+                    if (is_main) {
+                        main = count - 1;
+                        prev.reversed = primary.reversed;
+                        prev.goal_x = primary.goal_x;
+                    }
+                    continue;
+                }
+            }
+            if (is_main) main = count;
+            ranges[count] = r;
+            count += 1;
+        }
+        if (e.text.items.len + (count - 1) * @sizeOf(EditState.Selection) > history_limit) return;
+        e.secondary.ensureTotalCapacity(ix.gpa, count - 1) catch return;
+        e.setPrimary(ranges[main]);
+        e.secondary.clearRetainingCapacity();
+        e.secondary.appendSliceAssumeCapacity(ranges[0..main]);
+        e.secondary.appendSliceAssumeCapacity(ranges[main + 1 .. count]);
         e.whole_word = false;
         ix.touchCaret(id);
     }
@@ -2459,7 +2567,16 @@ pub const Interaction = struct {
         const text = e.text.items;
         const word = if (@import("builtin").os.tag == .macos) mods.alt else mods.ctrl;
         const line_mod = @import("builtin").os.tag == .macos and mods.meta;
+        const add_cursor = (mods.primary() and mods.alt and !mods.shift) or (@import("builtin").os.tag == .linux and mods.shift and (mods.alt != mods.ctrl));
+        if (add_cursor and ix.codeEditor(id) and (eqKey(key, "ArrowUp") or eqKey(key, "ArrowDown"))) {
+            ix.addVerticalCaret(id, e, eqKey(key, "ArrowDown"));
+            return;
+        }
         if (mods.primary() and !mods.alt) {
+            if (mods.shift and eqKey(key, "l") and ix.codeEditor(id)) {
+                ix.selectAllOccurrences(id, e);
+                return;
+            }
             if (!mods.shift and (eqKey(key, "b") or eqKey(key, "i"))) {
                 _ = ix.markdownCommand(id, if (eqKey(key, "b")) "bold" else "italic");
                 return;
@@ -3325,4 +3442,106 @@ test "editor minimap readonly, transformed geometry, disabled map and document r
     try t.expectEqual(null_id, ix.drag_minimap);
     try t.expectEqual(id, ix.drag_select);
     ix.pointerUp(x, y, 0, .{});
+}
+
+test "vertical cursors translate disjoint selections, merge duplicates, and respect first and last rows" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor>cat\ndog\nrat\nbat</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    const vertical = Modifiers{ .meta = true, .ctrl = true, .alt = true };
+    e.anchor = 3;
+    e.caret = 0;
+    ix.keyDown("ArrowUp", vertical);
+    try t.expectEqual(0, e.secondary.items.len);
+    try e.secondary.append(ix.gpa, .{ .anchor = 8, .caret = 11 });
+    ix.keyDown("ArrowDown", vertical);
+    try t.expectEqual(3, e.secondary.items.len);
+    try t.expect(e.caret == 4 and e.anchor == 7);
+    ix.keyDown("ArrowDown", vertical);
+    try t.expectEqual(3, e.secondary.items.len);
+    ix.textInput("X");
+    try t.expectEqualStrings("X\nX\nX\nX", e.text.items);
+    try ix.setValue(id, "12345\nx\n67890");
+    ix.resetEditor(id);
+    _ = try ui.update();
+    e.caret = 4;
+    e.anchor = 4;
+    ix.keyDown("ArrowDown", vertical);
+    ix.keyDown("ArrowDown", vertical);
+    ix.keyDown("ArrowDown", vertical);
+    try t.expectEqual(2, e.secondary.items.len);
+    ix.textInput("!");
+    try t.expectEqualStrings("1234!5\nx!\n6789!0", e.text.items);
+}
+
+test "select all occurrences respects identifier boundaries and an explicit substring" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor>café café2 café</textarea>");
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    const all = Modifiers{ .meta = true, .ctrl = true, .shift = true };
+    e.anchor = 14;
+    e.caret = 14;
+    ix.keyDown("L", all);
+    try t.expectEqual(1, e.secondary.items.len);
+    try t.expectEqual(0, e.secondary.items[0].anchor);
+    e.clearSecondary();
+    e.anchor = 0;
+    e.caret = 5;
+    ix.keyDown("l", all);
+    try t.expectEqual(2, e.secondary.items.len);
+    ix.textInput("x");
+    try t.expectEqualStrings("x x2 x", e.text.items);
+}
+
+test "editor rapid clicks distinguish word selection from independent and modified clicks" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='src' data-code-editor>one two three</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("src");
+    const ix = &ui.ix;
+    const origin = ix.contentOrigin(id).?;
+    const e = try ix.editState(id);
+    const click = struct {
+        fn at(input: *Interaction, x: f32, y: f32, mods: Modifiers) void {
+            input.pointerDown(x, y, 0, mods);
+            input.pointerUp(x, y, 0, mods);
+        }
+    }.at;
+    const x = origin[0] + 2;
+    const y = origin[1] + 6;
+    click(ix, x, y, .{});
+    click(ix, x, y, .{});
+    try t.expectEqualStrings("one", e.text.items[e.anchor..e.caret]);
+    click(ix, x + 36, y, .{});
+    try t.expectEqual(e.caret, e.anchor);
+    ix.keyDown("ArrowLeft", .{});
+    click(ix, x + 36, y, .{});
+    try t.expectEqual(e.caret, e.anchor);
+    click(ix, x, y, .{ .alt = true });
+    try t.expectEqual(1, e.secondary.items.len);
+    click(ix, x, y, .{ .alt = true });
+    try t.expectEqual(0, e.secondary.items.len);
+    ix.now += 1;
+    click(ix, x, y, .{});
+    ix.now += 1;
+    click(ix, x, y, .{});
+    try t.expectEqual(e.caret, e.anchor);
 }

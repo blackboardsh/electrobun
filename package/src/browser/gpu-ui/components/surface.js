@@ -71,8 +71,8 @@ export function mountUI(host, runtime, options) {
     options.afterPaint?.(renderer)
   }
   function listen(type, callback) { root.addEventListener(type,callback,{signal:events.signal}) }
-  function key(key,shift=false,primary=false,printable=false) {
-    const handled = ui.editKey(...copy(key),shift,primary,printable)
+  function key(key,shift=false,primary=false,printable=false,alt=false) {
+    const handled = ui.editKey(...copy(key),shift,primary,printable,alt)
     invalidate()
     return handled
   }
@@ -82,7 +82,7 @@ export function mountUI(host, runtime, options) {
       const r = root.getBoundingClientRect(), x = e.clientX-r.left, y = e.clientY-r.top
       if (i === 1) { root.focus({preventScroll:true}); root.setPointerCapture(e.pointerId) }
       if (!options.pointer?.(type,x,y,e)) {
-        if (ui.pointerInput) ui.pointerInput(i,x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey)
+        if (ui.pointerInput) ui.pointerInput(i,x,y,e.shiftKey,e.ctrlKey,e.altKey,e.metaKey,e.timeStamp/1000)
         else ui.input(i===4?3:i,x,y)
       }
       invalidate()
@@ -108,7 +108,8 @@ export function mountUI(host, runtime, options) {
     if (options.key?.(e)) { e.preventDefault(); return }
     if (['c','x','v'].includes(e.key.toLowerCase()) && primary) return
     if (['Meta','Control','Alt','Shift','Dead'].includes(e.key)) return
-    if (key(e.key,e.shiftKey,primary,!primary && !e.altKey && [...e.key].length===1)) e.preventDefault()
+    const linuxCursor = /Linux/.test(navigator.platform) && e.shiftKey && (e.altKey !== e.ctrlKey) && /^Arrow(Up|Down)$/.test(e.key)
+    if (linuxCursor ? key(e.key,false,true,false,true) : key(e.key,e.shiftKey,primary,!primary && !e.altKey && [...e.key].length===1,e.altKey)) e.preventDefault()
     else if (e.key==='Tab') { ui.input(4,+e.shiftKey,0); e.preventDefault() }
     else if (e.key==='Enter' || e.key===' ') {
       const n = e.key==='Enter'?5:8

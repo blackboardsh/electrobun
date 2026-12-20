@@ -394,9 +394,10 @@ function applySignal(ui, copy, signals, name, value) {
 
 function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
   const keyboard = mobileInput?.(root, ui, copy, repaint, fail)
-  const input = (kind, x = 0, y = 0) => {
+  const input = (kind, x = 0, y = 0, event) => {
     try {
-      ui.input(kind, x, y)
+      if (event && ui.pointerInput) ui.pointerInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, event.timeStamp / 1000)
+      else ui.input(kind, x, y)
       repaint()
     } catch (e) {
       fail(e)
@@ -420,8 +421,8 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
       // Keep the original pointer event intact for nested GPU surfaces.
       const x = e.clientX - r.left, y = e.clientY - r.top
       if (keyboard && r.width && r.height)
-        input(i, x * root.clientWidth / r.width, y * root.clientHeight / r.height)
-      else input(i, x, y)
+        input(i, x * root.clientWidth / r.width, y * root.clientHeight / r.height, e)
+      else input(i, x, y, e)
       if (keyboard && i === 2) keyboard.sync()
     })
   }
@@ -429,11 +430,12 @@ function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
   root.onkeydown = (e) => {
     const overlay = passes && e.target.closest('.gpuview')
     if (e.target !== root && !overlay) return
-    if (e.key !== 'Tab' && !e.isComposing && !e.altKey) {
-      const primary = e.metaKey || e.ctrlKey
+    const primary = e.metaKey || e.ctrlKey
+    const addCursor = primary && e.altKey && /^Arrow(Up|Down)$/.test(e.key)
+    if (e.key !== 'Tab' && !e.isComposing && (!e.altKey || addCursor)) {
       const printable = !primary && [...e.key].length === 1
-      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','PageDown','PageUp','Enter'].includes(e.key) || (primary && e.key === 'a')) &&
-          ui.editKey(...copy(e.key), e.shiftKey, primary, printable)) {
+      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','PageDown','PageUp','Enter'].includes(e.key) || (primary && ['a','d','D','L'].includes(e.key))) &&
+          ui.editKey(...copy(e.key), e.shiftKey, primary, printable, e.altKey)) {
         e.preventDefault()
         repaint()
         return
