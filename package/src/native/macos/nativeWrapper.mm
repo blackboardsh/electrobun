@@ -8863,6 +8863,9 @@ extern "C" void wgpuViewSetAccessibilityTree(AbstractView *abstractView, const u
     el.hostView = view;
     el.ctx = view.uiCtx;
     el.action = view.uiA11yAction;
+    // AppKit exposes a toggle button as a check box with a toggle subrole.
+    BOOL toggle = role == 1 && (state & (1 << 10));
+    if (!toggle && (el.stateBits & (1 << 10))) [el setAccessibilityValue:nil];
     el.roleCode = role;
     el.stateBits = state;
     el.localFrame = NSMakeRect(x, y, w, h);
@@ -8870,11 +8873,15 @@ extern "C" void wgpuViewSetAccessibilityTree(AbstractView *abstractView, const u
     el.fromTree = YES;
     NSAccessibilitySubrole sub = nil;
     [el setAccessibilityRole:ebaxRole(role, &sub)];
-    if (sub) [el setAccessibilitySubrole:sub];
+    if (toggle) {
+      [el setAccessibilityRole:NSAccessibilityCheckBoxRole];
+      sub = NSAccessibilityToggleSubrole;
+    }
+    [el setAccessibilitySubrole:sub];
     [el setAccessibilityLabel:name];
     if (role == 8) [el setAccessibilityValue:name];
-    if (role == 3 || role == 4 || role == 20) {
-      [el setAccessibilityValue:@((state & 4) ? 1 : 0)];
+    if (toggle || role == 3 || role == 4 || role == 20) {
+      [el setAccessibilityValue:@((state & 8) ? 2 : ((state & 4) ? 1 : 0))];
     } else if (role == 12 || role == 13) {
       [el setAccessibilityMinValue:@(mn)];
       [el setAccessibilityMaxValue:@(mx)];

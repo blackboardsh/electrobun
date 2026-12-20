@@ -115,6 +115,7 @@ export function accessibility(root, ui, copy, repaint, fail) {
       attr(el, 'tabindex', bits & 512 || role === 'textbox' ? -1 : null)
       if (['checkbox','radio','switch'].includes(role))
         attr(el, 'aria-checked', bits & 8 ? 'mixed' : !!(bits & 4))
+      if (role === 'button') attr(el, 'aria-pressed', bits & 1024 ? (bits & 8 ? 'mixed' : !!(bits & 4)) : null)
       if (role === 'tab') attr(el, 'aria-selected', !!(bits & 64))
       if (role === 'slider' || role === 'progressbar') {
         attr(el, 'aria-valuemin', min)

@@ -56,7 +56,8 @@ pub const State = packed struct(u16) {
     required: bool = false,
     readonly: bool = false,
     focusable: bool = false,
-    _pad: u6 = 0,
+    toggle: bool = false,
+    _pad: u5 = 0,
 };
 
 pub const Node = struct {
@@ -90,17 +91,17 @@ const no_parent: u32 = 0xffffffff;
 
 fn roleFromAttr(r: []const u8) ?Role {
     const map = std.StaticStringMap(Role).initComptime(.{
-        .{ "button", .button },       .{ "link", .link },           .{ "checkbox", .checkbox },
-        .{ "radio", .radio },         .{ "textbox", .text_field },  .{ "heading", .heading },
-        .{ "img", .image },           .{ "image", .image },         .{ "list", .list },
-        .{ "listitem", .list_item },  .{ "slider", .slider },       .{ "progressbar", .progress },
-        .{ "combobox", .combo_box },  .{ "tab", .tab },             .{ "tablist", .tab_list },
-        .{ "dialog", .dialog },       .{ "alertdialog", .dialog },  .{ "menu", .menu },
-        .{ "menubar", .menu },        .{ "menuitem", .menu_item },  .{ "switch", .switch_ },
-        .{ "table", .table },         .{ "grid", .table },          .{ "row", .row },
-        .{ "cell", .cell },           .{ "gridcell", .cell },       .{ "toolbar", .toolbar },
-        .{ "navigation", .navigation }, .{ "main", .main },         .{ "form", .form },
-        .{ "separator", .separator }, .{ "group", .group },         .{ "region", .group },
+        .{ "button", .button },         .{ "link", .link },          .{ "checkbox", .checkbox },
+        .{ "radio", .radio },           .{ "textbox", .text_field }, .{ "heading", .heading },
+        .{ "img", .image },             .{ "image", .image },        .{ "list", .list },
+        .{ "listitem", .list_item },    .{ "slider", .slider },      .{ "progressbar", .progress },
+        .{ "combobox", .combo_box },    .{ "tab", .tab },            .{ "tablist", .tab_list },
+        .{ "dialog", .dialog },         .{ "alertdialog", .dialog }, .{ "menu", .menu },
+        .{ "menubar", .menu },          .{ "menuitem", .menu_item }, .{ "switch", .switch_ },
+        .{ "table", .table },           .{ "grid", .table },         .{ "row", .row },
+        .{ "cell", .cell },             .{ "gridcell", .cell },      .{ "toolbar", .toolbar },
+        .{ "navigation", .navigation }, .{ "main", .main },          .{ "form", .form },
+        .{ "separator", .separator },   .{ "group", .group },        .{ "region", .group },
     });
     return map.get(r);
 }
@@ -126,11 +127,11 @@ fn roleOf(doc: *const dom.Document, id: NodeId) ?struct { role: Role, level: u8 
     }
     const tag = doc.interner.str(n.tag);
     const t = std.StaticStringMap(Role).initComptime(.{
-        .{ "button", .button },   .{ "a", .link },          .{ "textarea", .text_area }, .{ "select", .combo_box },
-        .{ "img", .image },       .{ "svg", .image },       .{ "ul", .list },            .{ "ol", .list },
-        .{ "li", .list_item },    .{ "progress", .progress }, .{ "dialog", .dialog },    .{ "table", .table },
-        .{ "tr", .row },          .{ "td", .cell },         .{ "th", .cell },            .{ "nav", .navigation },
-        .{ "main", .main },       .{ "form", .form },       .{ "hr", .separator },       .{ "summary", .button },
+        .{ "button", .button }, .{ "a", .link },            .{ "textarea", .text_area }, .{ "select", .combo_box },
+        .{ "img", .image },     .{ "svg", .image },         .{ "ul", .list },            .{ "ol", .list },
+        .{ "li", .list_item },  .{ "progress", .progress }, .{ "dialog", .dialog },      .{ "table", .table },
+        .{ "tr", .row },        .{ "td", .cell },           .{ "th", .cell },            .{ "nav", .navigation },
+        .{ "main", .main },     .{ "form", .form },         .{ "hr", .separator },       .{ "summary", .button },
         .{ "menu", .menu },
     });
     if (tag.len == 2 and tag[0] == 'h' and tag[1] >= '1' and tag[1] <= '6') return .{ .role = .heading, .level = tag[1] - '0' };
@@ -284,6 +285,16 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
         state.focusable = ui.ix.isFocusable(id);
         state.checked = n.state.checked or (if (attr(doc, n, "aria-checked")) |c| std.mem.eql(u8, c, "true") else false);
         state.mixed = std.ascii.eqlIgnoreCase(attr(doc, n, "aria-checked") orelse "", "mixed");
+        if (r.role == .button) {
+            const pressed = attr(doc, n, "aria-pressed") orelse "";
+            const mixed = std.ascii.eqlIgnoreCase(pressed, "mixed");
+            const on = std.ascii.eqlIgnoreCase(pressed, "true");
+            if (mixed or on or std.ascii.eqlIgnoreCase(pressed, "false")) {
+                state.toggle = true;
+                state.checked = on;
+                state.mixed = mixed;
+            }
+        }
         state.selected = if (attr(doc, n, "aria-selected")) |c| std.mem.eql(u8, c, "true") else false;
         if (attr(doc, n, "aria-expanded")) |e| {
             state.expanded = std.mem.eql(u8, e, "true");
@@ -472,6 +483,9 @@ test "accessibility tree" {
         \\<h2>Settings</h2>
         \\<label>Email <input id="e" value="a@b.c"></label>
         \\<button aria-label="Close"><svg></svg></button>
+        \\<button aria-pressed="true">On</button>
+        \\<button aria-pressed="false">Off</button>
+        \\<button aria-pressed="mixed">Mixed</button>
         \\<div><span>plain text</span></div>
         \\<input type="checkbox" id="c" checked><label for="c">Remember me</label>
     );
@@ -488,6 +502,14 @@ test "accessibility tree" {
             return null;
         }
     }.f;
+    var toggles: usize = 0;
+    for (t.nodes.items) |node| {
+        if (!node.state.toggle) continue;
+        toggles += 1;
+        try std.testing.expectEqual(std.mem.eql(u8, node.name, "On"), node.state.checked);
+        try std.testing.expectEqual(std.mem.eql(u8, node.name, "Mixed"), node.state.mixed);
+    }
+    try std.testing.expectEqual(@as(usize, 3), toggles);
     try std.testing.expectEqualStrings("Home", find(t, .link).?.name);
     try std.testing.expect(find(t, .navigation) != null);
     try std.testing.expectEqual(@as(u8, 2), find(t, .heading).?.level);

@@ -10037,6 +10037,7 @@ struct UIA11yNode {
 enum : uint16_t {
     kA11yFocused = 1 << 0,
     kA11yDisabled = 1 << 1,
+    kA11yToggleButton = 1 << 10,
     kA11yChecked = 1 << 2,
     kA11yMixed = 1 << 3,
     kA11yExpanded = 1 << 4,
@@ -10114,7 +10115,8 @@ static long uiA11yControlType(uint8_t role) {
     }
 }
 
-static bool uiA11ySupports(uint8_t role, PATTERNID pattern) {
+static bool uiA11ySupports(uint8_t role, PATTERNID pattern, uint16_t state) {
+    if (role == kRoleButton && (state & kA11yToggleButton)) return pattern == UIA_TogglePatternId;
     switch (pattern) {
     case UIA_InvokePatternId:
         return role == kRoleButton || role == kRoleLink || role == kRoleMenuItem;
@@ -10199,7 +10201,7 @@ public:
         *out = nullptr;
         const UIA11yNode* n = node();
         if (!n) return UIA_E_ELEMENTNOTAVAILABLE;
-        if (uiA11ySupports(n->role, pattern)) {
+        if (uiA11ySupports(n->role, pattern, n->state)) {
             *out = static_cast<IRawElementProviderSimple*>(this);
             AddRef();
         }
@@ -10713,7 +10715,7 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, 
         if (n.state & kA11yFocused) focused = n.id;
         auto it = before.find(n.id);
         if (it == before.end()) continue;
-        if (it->second.second != n.value && uiA11ySupports(n.role, UIA_ValuePatternId)) {
+        if (it->second.second != n.value && uiA11ySupports(n.role, UIA_ValuePatternId, n.state)) {
             UIANode* p = new UIANode(view->webviewId, n.id);
             VARIANT oldV, newV;
             VariantInit(&oldV);
@@ -10727,7 +10729,7 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, 
             p->Release();
         }
         const uint16_t toggleBits = kA11yChecked | kA11yMixed;
-        if ((it->second.first & toggleBits) != (n.state & toggleBits) && uiA11ySupports(n.role, UIA_TogglePatternId)) {
+        if ((it->second.first & toggleBits) != (n.state & toggleBits) && uiA11ySupports(n.role, UIA_TogglePatternId, n.state)) {
             UIANode* p = new UIANode(view->webviewId, n.id);
             auto toggle = [](uint16_t s) {
                 return (long)((s & kA11yMixed) ? ToggleState_Indeterminate
