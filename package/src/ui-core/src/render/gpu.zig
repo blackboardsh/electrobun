@@ -680,7 +680,7 @@ pub const Renderer = struct {
                     .rect = rectArr(c.rect),
                     .radii = radiiArr(c.radii),
                     .uv = .{ c.src.x / iw, c.src.y / ih, c.src.w / iw, c.src.h / ih },
-                    .params = .{ c.opacity, 0, 0, 0 },
+                    .params = .{ c.opacity, if (c.pixelated) 1 else 0, 0, 0 },
                     .xf1 = .{ 0, 0, kindBits(.image), 0 },
                 });
                 if (web and r.prims.items.len > first) try r.image_draws.append(r.gpa, .{ @intCast(first), c.image, img.version, img.w, img.h, @intFromPtr(img.px.ptr) });

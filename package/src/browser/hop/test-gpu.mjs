@@ -190,6 +190,27 @@ c.present()
 assert.equal(pixel(await readback(),140,40),'0,0,0,255')
 red.dispose()
 green.dispose()
+// The same texture can be smooth and nearest in one pass. Exercise both
+// the WebGPU renderer and the browser's WASM fallback.
+const sampling = ui.newDocument()
+assert.ok(ui.setImage(...copy(new Uint8Array([120,255,0,0,255,0,0,255,255])),1,2,1))
+assert.ok(ui.mount(...copy('<img src="x"><img class="sharp" src="x">'),
+  ...copy('body{margin:0}img{display:block;width:80px;height:20px}.sharp{image-rendering:pixelated}')))
+const frame = ui.frame(100,50,1)
+assert.ok(frame)
+const software = new Uint8Array(ui.memory.buffer,frame,100*50*4)
+assert.equal(software[(30*100+39)*4],255)
+assert.equal(software[(30*100+40)*4],0)
+assert.ok(software[(10*100+39)*4]>0 && software[(10*100+39)*4]<255)
+assert.ok(c.paint(ui,100,50,1,{x:75,y:160,width:100,height:50}))
+c.present()
+const samplingPixels = await readback()
+assert.equal(pixel(samplingPixels,114,190),'255,0,0,255')
+assert.equal(pixel(samplingPixels,115,190),'0,0,255,255')
+const smoothRed = samplingPixels[(170*canvas.width+114)*4]
+assert.ok(smoothRed>0 && smoothRed<255)
+c.release(ui)
+ui.dropDocument(sampling)
 // Overlap, nested and sibling opacity groups in a translated scrollport.
 // An opaque image in the group must completely cover the red behind it.
 const handle = ui.newDocument()

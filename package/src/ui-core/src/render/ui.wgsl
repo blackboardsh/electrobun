@@ -198,7 +198,13 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
       let d = sdRoundRect(lp, p.rect, p.radii) * s;
       let c = clamp(0.5 - d, 0.0, 1.0);
       let uv = p.uv.xy + (lp - p.rect.xy) / p.rect.zw * p.uv.zw;
-      color = textureSampleLevel(tex, samp, uv, 0.0) * p.params.x * c;
+      if (p.params.y > 0.5) {
+        let size = vec2i(textureDimensions(tex));
+        let xy = clamp(vec2i(uv * vec2f(size)), vec2i(0), size - vec2i(1));
+        color = textureLoad(tex, xy, 0) * p.params.x * c;
+      } else {
+        color = textureSampleLevel(tex, samp, uv, 0.0) * p.params.x * c;
+      }
     }
     default: { // layer composite (device-space sampling)
       let uv = dp / u.viewport.xy;

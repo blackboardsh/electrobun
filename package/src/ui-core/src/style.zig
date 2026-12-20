@@ -200,6 +200,7 @@ pub const Style = struct {
     pointer_events: props.PointerEvents = .auto,
     user_select: props.UserSelect = .auto,
     object_fit: props.ObjectFit = .fill,
+    image_rendering: props.ImageRendering = .auto,
     filter: []const Filter = &.{},
     backdrop_filter: []const Filter = &.{},
     // text
@@ -1378,6 +1379,7 @@ const Computer = struct {
             .pointer_events => s.pointer_events = @enumFromInt(v.enum_val),
             .user_select => s.user_select = @enumFromInt(v.enum_val),
             .object_fit => s.object_fit = @enumFromInt(v.enum_val),
+            .image_rendering => s.image_rendering = @enumFromInt(v.enum_val),
             .filter => s.filter = try c.filters(v.filters),
             .backdrop_filter => s.backdrop_filter = try c.filters(v.filters),
             .font_family => s.font_family = v.font_family,
@@ -1671,6 +1673,7 @@ fn inheritFrom(p: *const Style) Style {
     s.text_indent = p.text_indent;
     s.text_shadow = p.text_shadow;
     s.white_space = p.white_space;
+    s.image_rendering = p.image_rendering;
     s.word_break = p.word_break;
     s.overflow_wrap = p.overflow_wrap;
     s.tab_size = p.tab_size;
@@ -1775,6 +1778,7 @@ fn copyProp(dst: *Style, src: *const Style, p: PropId) void {
         .pointer_events => dst.pointer_events = src.pointer_events,
         .user_select => dst.user_select = src.user_select,
         .object_fit => dst.object_fit = src.object_fit,
+        .image_rendering => dst.image_rendering = src.image_rendering,
         .filter => dst.filter = src.filter,
         .backdrop_filter => dst.backdrop_filter = src.backdrop_filter,
         .font_family => dst.font_family = src.font_family,

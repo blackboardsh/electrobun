@@ -48,7 +48,7 @@ pub const Cmd = union(enum) {
     shadow: struct { box: Rect, radii: Corners, offset_x: f32, offset_y: f32, blur: f32, spread: f32, color: Color, inset: bool },
     gradient: struct { rect: Rect, radii: Corners, clip: Rect, gradient: style_mod.Gradient },
     glyphs: struct { glyphs: []const GlyphInstance, color: Color, size: f32, shadow: ?style_mod.Shadow = null },
-    image: struct { rect: Rect, radii: Corners, image: u32, src: Rect, opacity: f32 = 1 },
+    image: struct { rect: Rect, radii: Corners, image: u32, src: Rect, opacity: f32 = 1, pixelated: bool = false },
     /// a native surface (webview, wgpu view) occupies this rect
     surface: struct { rect: Rect, node: NodeId },
     push_clip: struct { rect: Rect, radii: Corners },
@@ -531,7 +531,7 @@ pub const Painter = struct {
                         const area = bgPositioningArea(st, bb, box);
                         const dst = bgImageRect(st, area, img.w, img.h);
                         try p.dl.push(.{ .push_clip = .{ .rect = clip_rect, .radii = clip_radii } });
-                        try p.dl.push(.{ .image = .{ .rect = dst, .radii = .{}, .image = img.id, .src = .{ .w = img.w, .h = img.h } } });
+                        try p.dl.push(.{ .image = .{ .rect = dst, .radii = .{}, .image = img.id, .src = .{ .w = img.w, .h = img.h }, .pixelated = st.image_rendering == .pixelated } });
                         try p.dl.push(.pop_clip);
                     },
                 }
@@ -602,7 +602,7 @@ pub const Painter = struct {
             const fit = objectFit(st.object_fit, content, img.w, img.h);
             const inner_radii = radii.shrink(@max(box.border.left + box.padding.left, box.border.top + box.padding.top));
             try p.dl.push(.{ .push_clip = .{ .rect = content, .radii = inner_radii } });
-            try p.dl.push(.{ .image = .{ .rect = fit.dst, .radii = .{}, .image = img.id, .src = fit.src } });
+            try p.dl.push(.{ .image = .{ .rect = fit.dst, .radii = .{}, .image = img.id, .src = fit.src, .pixelated = st.image_rendering == .pixelated } });
             try p.dl.push(.pop_clip);
             return;
         }

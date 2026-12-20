@@ -1484,3 +1484,25 @@ test "extra selections draw one caret at a soft wrap and span visible fragments"
     }
     try t.expectEqual(il.lines.len, marks);
 }
+
+test "image-rendering pixelated keeps texels sharp and auto restores smooth interpolation" {
+    const cpu = @import("render/cpu.zig");
+    const ui = try testUi(
+        \\<style>body{margin:0} img{display:block;width:8px;height:4px} div{image-rendering:pixelated}</style>
+        \\<img src="slot:x"><div><img src="slot:x"><img src="slot:x" style="image-rendering:auto"></div>
+    );
+    defer ui.destroy();
+    try ui.images.setPixels("slot:x", 2, 1, &.{ 255, 0, 0, 255, 0, 0, 255, 255 });
+    _ = try ui.update();
+    var renderer = cpu.Renderer.init(ui.gpa, ui.fonts);
+    defer renderer.deinit();
+    renderer.store = &ui.images;
+    var target = try cpu.Image.init(ui.gpa, 8, 12);
+    defer target.deinit(ui.gpa);
+    try renderer.render(&ui.dl, &target, 1);
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, target.get(3, 5));
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, target.get(4, 5));
+    const smooth = target.get(3, 1);
+    try std.testing.expect(smooth[0] > 0 and smooth[2] > 0);
+    try std.testing.expectEqual(smooth, target.get(3, 9));
+}

@@ -34,6 +34,7 @@ pub const Cursor = enum(u8) { auto, default, pointer, text, move, grab, grabbing
 pub const PointerEvents = enum(u8) { auto, none };
 pub const UserSelect = enum(u8) { auto, none, text, all, contain };
 pub const BorderStyle = enum(u8) { none, hidden, solid, dashed, dotted, double, groove, ridge, inset, outset };
+pub const ImageRendering = enum(u8) { auto, pixelated };
 pub const ObjectFit = enum(u8) { fill, contain, cover, none, scale_down };
 pub const WordBreak = enum(u8) { normal, break_all, keep_all, break_word };
 pub const OverflowWrap = enum(u8) { normal, break_word, anywhere };
@@ -243,6 +244,7 @@ pub const PropId = enum(u16) {
     pointer_events,
     user_select,
     object_fit,
+    image_rendering,
     filter,
     backdrop_filter,
     // text
@@ -320,7 +322,7 @@ pub const PropId = enum(u16) {
 
     pub fn isInherited(p: PropId) bool {
         return switch (p) {
-            .color, .font_family, .font_size, .font_weight, .font_style, .line_height, .letter_spacing, .word_spacing, .text_align, .text_transform, .text_indent, .text_shadow, .white_space, .word_break, .overflow_wrap, .tab_size, .caret_color, .accent_color, .list_style_type, .cursor, .visibility, .pointer_events, .custom => true,
+            .color, .font_family, .font_size, .font_weight, .font_style, .line_height, .letter_spacing, .word_spacing, .text_align, .text_transform, .text_indent, .text_shadow, .white_space, .word_break, .overflow_wrap, .tab_size, .caret_color, .accent_color, .list_style_type, .cursor, .visibility, .pointer_events, .image_rendering, .custom => true,
             else => false,
         };
     }
@@ -519,6 +521,7 @@ fn enumFor(p: PropId) ?type {
         .user_select => UserSelect,
         .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .outline_style => BorderStyle,
         .object_fit => ObjectFit,
+        .image_rendering => ImageRendering,
         .word_break => WordBreak,
         .overflow_wrap => OverflowWrap,
         .app_region => AppRegion,
@@ -546,7 +549,7 @@ const Parser = struct {
     fn parse(p: *Parser, prop: PropId) ParseError!void {
         const s = p.s;
         switch (prop) {
-            inline .display, .position, .box_sizing, .flex_direction, .flex_wrap, .justify_content, .justify_items, .justify_self, .align_items, .align_self, .align_content, .overflow_x, .overflow_y, .visibility, .font_style, .text_align, .white_space, .text_overflow, .text_transform, .cursor, .pointer_events, .user_select, .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .outline_style, .object_fit, .word_break, .overflow_wrap, .app_region, .vertical_align, .list_style_type, .resize, .background_repeat, .background_clip, .scroll_behavior => |pp| {
+            inline .display, .position, .box_sizing, .flex_direction, .flex_wrap, .justify_content, .justify_items, .justify_self, .align_items, .align_self, .align_content, .overflow_x, .overflow_y, .visibility, .font_style, .text_align, .white_space, .text_overflow, .text_transform, .cursor, .pointer_events, .user_select, .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .outline_style, .object_fit, .image_rendering, .word_break, .overflow_wrap, .app_region, .vertical_align, .list_style_type, .resize, .background_repeat, .background_clip, .scroll_behavior => |pp| {
                 const E = comptime enumFor(pp).?;
                 const v = try p.enumValue(E);
                 try p.emit(pp, .{ .enum_val = @intFromEnum(v) });

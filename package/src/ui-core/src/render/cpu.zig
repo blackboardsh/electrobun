@@ -141,7 +141,7 @@ const Ctx = struct {
             .shadow => |s| c.drawShadow(s),
             .gradient => |g| c.drawGradient(g.rect, g.radii, g.clip, g.gradient),
             .glyphs => |g| c.drawGlyphs(g.glyphs, g.color, g.shadow),
-            .image => |im| c.drawImage(im.rect, im.radii, im.image, im.src, im.opacity),
+            .image => |im| c.drawImage(im.rect, im.radii, im.image, im.src, im.opacity, im.pixelated),
             .surface => {},
             .push_clip => |pc| {
                 const t = c.xf();
@@ -380,7 +380,7 @@ const Ctx = struct {
         }
     }
 
-    fn drawImage(c: *Ctx, dst: Rect, radii: Corners, id: u32, src: Rect, opacity: f32) void {
+    fn drawImage(c: *Ctx, dst: Rect, radii: Corners, id: u32, src: Rect, opacity: f32, pixelated: bool) void {
         const store = c.r.store orelse return;
         const si = store.get(id) orelse return;
         const tex_v = Image{ .w = si.w, .h = si.h, .px = si.px };
@@ -402,7 +402,7 @@ const Ctx = struct {
                 if (c.clips.items.len > 0) cov *= c.clipCoverage(dx, dy);
                 const u = src.x + (lp.x - dst.x) / dst.w * src.w;
                 const v = src.y + (lp.y - dst.y) / dst.h * src.h;
-                const texel = sampleBilinear(tex, u, v);
+                const texel = if (pixelated) sampleNearest(tex, u, v) else sampleBilinear(tex, u, v);
                 blend(img, x, y, .{ texel[0] * opacity, texel[1] * opacity, texel[2] * opacity, texel[3] * opacity }, cov);
             }
         }
@@ -490,6 +490,15 @@ fn scaleOf(inv: Transform) f32 {
 fn premulF(c: Color) [4]f32 {
     const a = @as(f32, @floatFromInt(c.a)) / 255;
     return .{ @as(f32, @floatFromInt(c.r)) / 255 * a, @as(f32, @floatFromInt(c.g)) / 255 * a, @as(f32, @floatFromInt(c.b)) / 255 * a, a };
+}
+
+fn sampleNearest(img: *const Image, u: f32, v: f32) [4]f32 {
+    const x: u32 = @intFromFloat(std.math.clamp(u, 0, @as(f32, @floatFromInt(img.w - 1))));
+    const y: u32 = @intFromFloat(std.math.clamp(v, 0, @as(f32, @floatFromInt(img.h - 1))));
+    const pixel = img.get(x, y);
+    var out: [4]f32 = undefined;
+    inline for (0..4) |k| out[k] = @as(f32, @floatFromInt(pixel[k])) / 255;
+    return out;
 }
 
 fn sampleBilinear(img: *const Image, u: f32, v: f32) [4]f32 {
