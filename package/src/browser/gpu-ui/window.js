@@ -57,13 +57,29 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
       const x = Math.round((b.left-box.left)*scale), y = Math.round((b.top-box.top)*scale)
       const width = Math.round((b.right-box.left)*scale)-x
       const height = Math.round((b.bottom-box.top)*scale)-y
+      // Preserve the document's full layout even when only a slice is visible.
+      let left = Math.max(0,x), top = Math.max(0,y)
+      let right = Math.min(w,x+width), bottom = Math.min(h,y+height)
+      for (const parent of r.clips) {
+        if (!parent.getClientRects().length) continue // display:contents
+        const bounds = parent.getBoundingClientRect()
+        const px = bounds.left + parent.clientLeft - box.left
+        const py = bounds.top + parent.clientTop - box.top
+        left = Math.max(left,Math.round(px*scale))
+        top = Math.max(top,Math.round(py*scale))
+        right = Math.min(right,Math.round((px+parent.clientWidth)*scale))
+        bottom = Math.min(bottom,Math.round((py+parent.clientHeight)*scale))
+      }
       const old = r.rect
-      if (width<=0 || height<=0 || x<0 || y<0 || x+width>w || y+height>h) {
+      if (left>=right || top>=bottom || getComputedStyle(r.root).visibility!=='visible') {
         if (old) full = true
         r.rect = null
         continue
       }
       if (!old || old.x!==x || old.y!==y || old.width!==width || old.height!==height) full = true
+      const clip = {x:left,y:top,width:right-left,height:bottom-top}
+      if (!r.clip || r.clip.x!==left || r.clip.y!==top || r.clip.width!==clip.width || r.clip.height!==clip.height) full = true
+      r.clip = clip
       r.rect = {x,y,width,height}
       visible.push(r)
     }
@@ -71,6 +87,14 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
     let updated = false
     const all = full
     full = false
+    // Moving or hiding the last panel can uncover an area with no owner.
+    // A full opaque background panel already clears every pixel.
+    const base = visible[0]?.clip
+    if (all && (base?.width !== w || base?.height !== h)) {
+      if (gpu) gpu.clear()
+      else cpu.clearRect(0,0,w,h)
+      updated = true
+    }
     const painted = []
     for (const r of visible) {
       if (!regions.has(r)) continue
@@ -88,11 +112,11 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
         request()
         return
       }
-      if (gpu) gpu.draw(new Uint8Array(api.memory.buffer,api.data(),n),scale,r.rect)
+      if (gpu) gpu.draw(new Uint8Array(api.memory.buffer,api.data(),n),scale,r.rect,r.clip)
       else {
         const ptr = r.ui.frame(width,height,scale)
         if (!ptr) throw Error('GPU UI region render failed')
-        cpu.putImageData(new ImageData(new Uint8ClampedArray(api.memory.buffer,ptr,width*height*4),width,height),x,y)
+        cpu.putImageData(new ImageData(new Uint8ClampedArray(api.memory.buffer,ptr,width*height*4),width,height),x,y,r.clip.x-x,r.clip.y-y,r.clip.width,r.clip.height)
       }
       painted.push(r.rect)
       r.semantics?.update()
@@ -107,6 +131,12 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
     if (!handle) throw Error('Cannot create UI document')
     const r = {root,handle,dispatch,layer:options.layer || 0,dirty:true,
       before:options.beforePaint,after:options.afterPaint}
+    r.clips = (options.clipTo || []).filter(Boolean)
+    const observer = r.clips.length ? new ResizeObserver(request) : null
+    for (const parent of r.clips) {
+      parent.addEventListener('scroll',request,{passive:true})
+      observer.observe(parent)
+    }
     active = r
     regions.add(r)
     // Every exported operation is synchronous. Events are dispatched to
@@ -136,6 +166,8 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
       suspend() { if (r.rect) request() },
       dispose() {
         if (!r.handle) return
+        observer?.disconnect()
+        for (const parent of r.clips) parent.removeEventListener('scroll',request)
         r.semantics?.dispose()
         regions.delete(r)
         api.dropDocument(handle)

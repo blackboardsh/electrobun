@@ -28,6 +28,28 @@ for (const engine of ['chromium','webkit']) {
         actions:{act:()=>calls.push(i)},afterPaint:()=>paint[i]++,
       })
       const left = open(0), right = open(1)
+      window.scrollTest = async () => {
+        const scroll = document.createElement('div')
+        scroll.style.cssText='position:absolute;top:20px;left:40px;width:100px;height:70px;overflow:auto'
+        const panel = document.createElement('div')
+        panel.style.height='300px'
+        host.append(scroll)
+        scroll.append(panel)
+        const view = UI.mountUI(panel,kit,{windowRenderer,layer:1,clipTo:[scroll],
+          html:'<div></div>',css:'body{background:#f00}div{height:100px;background:#0f0}'})
+        const ctx = host.querySelector('canvas').getContext('2d')
+        const pixel = y => Array.from(ctx.getImageData(65,y,1,1).data).slice(0,3)
+        const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+        await frame()
+        const before=pixel(50)
+        scroll.scrollTop=120
+        await frame()
+        const colors=[before,pixel(50),pixel(95)]
+        view.dispose()
+        scroll.remove()
+        await frame()
+        return [...colors,pixel(50)]
+      }
       if(left.ui.memory!==right.ui.memory)throw Error('Expected one UI heap')
       right.load('#field','right hand draft')
       window.edit = () => left.set('name','Updated')
@@ -54,6 +76,11 @@ for (const engine of ['chromium','webkit']) {
     assert.equal(await page.evaluate(()=>window.recycle()),'right hand draft')
     for(const name of ['Edit 0','Edit 1'])await page.getByRole('button',{name}).dispatchEvent('click')
     assert.deepEqual(await page.evaluate(()=>window.calls),[0,1])
+    const [before,after,outside,removed]=await page.evaluate(()=>window.scrollTest())
+    assert.deepEqual(before,[0,255,0])
+    assert.deepEqual(after,[255,0,0])
+    assert.notDeepEqual(outside,after)
+    assert.notDeepEqual(removed,after)
     console.log(engine,'shared UI heap, isolated fields, actions, disposal and independent region paints passed')
   } finally {await browser.close()}
 }

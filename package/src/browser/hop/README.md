@@ -52,6 +52,11 @@ The panels share a WebAssembly heap, font cache and renderer. Each document
 has independent fields, handlers, CSS and accessibility state. Only use this
 for panels belonging to the same trusted application. Keep guests isolated.
 
+For panels inside scrolling containers, pass `clipTo: [scrollContainer]`
+in the panel's `mountUI` options. Include outer clipping ancestors as needed.
+The renderer tracks scroll and resize events for those elements, preserving
+the panel's layout and limiting painting to their shared visible area.
+
 Invalidating a panel redraws its rectangle and any overlapping higher
 layers. Call a panel's `invalidate()` after moving it without resizing it.
 Layout changes redraw all panels. WebGPU retains pixels in a texture and

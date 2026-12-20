@@ -45,10 +45,10 @@ ui.mount(
   ...copy(await read('sdks/hop/starter/view.html')),
   ...copy(await read('sdks/hop/starter/style.css')),
 )
-function draw(rect) {
+function draw(rect, clip) {
   const n = ui.draw(rect?.width ?? 400, rect?.height ?? 300, 1)
   assert.ok(n > 0)
-  c.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), 1, rect)
+  c.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), 1, rect, clip)
 }
 async function render() {
   draw()
@@ -130,6 +130,15 @@ const start = 100 * row + 200 * 4
 assert.ok(updated.every((v, i) => (i >= start && i % row >= row / 2) || v === pair[i]),
   'Dirty region must preserve all other pixels')
 assert.ok(updated[start] > 230 && updated.at(-4) > 230, 'Expected cream region')
+
+// Move a panel above the canvas and expose only a slice of its body.
+c.clear()
+draw({...left,y:-60},{x:0,y:10,width:200,height:100})
+c.present()
+const clipped = await readback()
+assert.ok(clipped[3] === 0 && clipped[row*10+3] === 255 && clipped[row*110+3] === 0,
+  'A partially visible panel must stay inside its scrollport')
+assert.ok(clipped.every((v,i)=>i%row<800 || v===0),'Old sibling pixels must be cleared')
 
 // Recreate a smaller backing and ensure a full redraw covers it.
 canvas.width = 200

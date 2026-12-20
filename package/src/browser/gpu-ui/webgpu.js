@@ -4,10 +4,13 @@ export async function pipeline(code) {
   if (!adapter) return null
   const device = await adapter.requestDevice()
   const format = navigator.gpu.getPreferredCanvasFormat()
-  // Fragment position includes the viewport origin. Extend only the browser
-  // uniform so clipping and layer sampling stay local to each surface.
+  // Translate vertices in the shader so a scrolled panel can start outside
+  // the canvas. Keep local coordinates for fragment clipping and sampling.
   code = code
-    .replace('viewport: vec4f,', 'viewport: vec4f, origin: vec2f,')
+    .replace('viewport: vec4f,', 'viewport: vec4f, origin: vec2f, targetSize: vec2f,')
+    .replace('let dev = css * u.viewport.z;', 'let dev = css * u.viewport.z + u.origin;')
+    .replace('dev.x / u.viewport.x', 'dev.x / u.targetSize.x')
+    .replace('dev.y / u.viewport.y', 'dev.y / u.targetSize.y')
     .replace('let dp = in.pos.xy;', 'let dp = in.pos.xy - u.origin;')
   const module = device.createShaderModule({ code })
   const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
@@ -75,7 +78,15 @@ export function gpuCanvas(
         [w, h],
       )
     },
-    draw(bytes, scale, rect) {
+    clear() {
+      if (!matchesCanvas()) return
+      const encoder = device.createCommandEncoder()
+      encoder.beginRenderPass({colorAttachments:[{
+        view:backing.createView(),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,0],
+      }]}).end()
+      queue.submit([encoder.finish()])
+    },
+    draw(bytes, scale, rect, clip = rect) {
       // Regions cover their entire viewport opaquely. Resize invalidates them all.
       if (retained && !matchesCanvas()) {
         backing?.destroy()
@@ -102,7 +113,7 @@ export function gpuCanvas(
       queue.writeBuffer(
         uniform,
         0,
-        new Float32Array([width, height, scale, 0, rect?.x ?? 0, rect?.y ?? 0]),
+        new Float32Array([width, height, scale, 0, rect?.x ?? 0, rect?.y ?? 0, canvas.width, canvas.height]),
       )
       queue.writeBuffer(storage, 0, bytes)
       const encoder = device.createCommandEncoder()
@@ -116,10 +127,7 @@ export function gpuCanvas(
           },
         ],
       })
-      if (rect) {
-        pass.setViewport(rect.x, rect.y, width, height, 0, 1)
-        pass.setScissorRect(rect.x, rect.y, width, height)
-      }
+      if (clip) pass.setScissorRect(clip.x, clip.y, clip.width, clip.height)
       pass.setPipeline(pipeline)
       pass.setBindGroup(0, bindings)
       pass.setBindGroup(1, images)
