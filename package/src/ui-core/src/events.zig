@@ -1704,21 +1704,42 @@ pub const Interaction = struct {
 
     /// Apply one undoable formatter response without focusing a background tab.
     pub fn applyEditorFormat(ix: *Interaction, id: NodeId, expected: []const u8, formatted: []const u8, limit: usize) !void {
+        try ix.applyEditorEdit(id, expected, formatted, null, limit);
+    }
+
+    /// Commit the completion and its additional edits as one undo step.
+    /// caret is a UTF-8 byte offset in the replacement document.
+    pub fn applyEditorCompletion(ix: *Interaction, id: NodeId, expected: []const u8, replacement: []const u8, caret: usize, limit: usize) !void {
+        try ix.applyEditorEdit(id, expected, replacement, caret, limit);
+    }
+
+    fn applyEditorEdit(ix: *Interaction, id: NodeId, expected: []const u8, replacement: []const u8, cursor: ?usize, limit: usize) !void {
         const n = ix.doc.get(id) orelse return error.NoEditor;
         if (!ix.codeEditor(id) or n.hasAttr(ix.doc.atoms.disabled) or n.hasAttr(ix.doc.atoms.readonly)) return error.ReadOnly;
         const e = try ix.editState(id);
         if (e.composing != null) return error.Composing;
         if (!std.mem.eql(u8, e.text.items, expected)) return error.StaleDocument;
-        if (std.mem.eql(u8, expected, formatted)) return;
+        const changed = !std.mem.eql(u8, expected, replacement);
+        if (!changed and cursor == null) return;
         const max = if (n.getAttr(ix.doc.atoms.maxlength)) |v| @min(limit, std.fmt.parseInt(usize, v, 10) catch limit) else limit;
-        if (expected.len > history_limit or formatted.len > @min(max, history_limit)) return error.EditTooLarge;
-        if (!std.unicode.utf8ValidateSlice(formatted)) return error.InvalidUtf8;
-        const anchor = formattedPosition(expected, formatted, e.anchor);
-        const caret = formattedPosition(expected, formatted, e.caret);
-        try e.text.ensureTotalCapacity(ix.gpa, formatted.len);
+        if (expected.len > history_limit or replacement.len > @min(max, history_limit)) return error.EditTooLarge;
+        if (!std.unicode.utf8ValidateSlice(replacement)) return error.InvalidUtf8;
+        if (cursor) |offset| {
+            if (offset > replacement.len or (offset < replacement.len and replacement[offset] & 0xc0 == 0x80)) return error.InvalidCaret;
+            if (!changed) {
+                e.anchor = @intCast(offset);
+                e.caret = @intCast(offset);
+                e.goal_x = null;
+                if (ix.doc.focused == id) ix.touchCaret(id);
+                return;
+            }
+        }
+        const anchor: u32 = if (cursor) |pos| @intCast(pos) else formattedPosition(expected, replacement, e.anchor);
+        const caret: u32 = if (cursor) |pos| @intCast(pos) else formattedPosition(expected, replacement, e.caret);
+        try e.text.ensureTotalCapacity(ix.gpa, replacement.len);
         ix.pushUndo(e);
         e.text.clearRetainingCapacity();
-        e.text.appendSliceAssumeCapacity(formatted);
+        e.text.appendSliceAssumeCapacity(replacement);
         e.anchor = anchor;
         e.caret = caret;
         e.goal_x = null;

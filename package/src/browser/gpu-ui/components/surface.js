@@ -175,6 +175,13 @@ export function mountUI(host, runtime, options) {
       const packed=new Uint8Array(Int32Array.from(runs).buffer)
       if(!ui.setTextViewport(node(selector),...copy(text),...copy(packed)))throw Error('Invalid viewport')
     },
+    applyEditorCompletion(selector, expected, replacement, caret, limit=8*1024*1024) {
+      if (!Number.isInteger(caret) || caret < 0 || caret > 0xffffffff ||
+          !Number.isInteger(limit) || limit < 0 || limit > 0xffffffff) return false
+      if (!ui.applyEditorCompletion?.(node(selector),...copy(expected),...copy(replacement),caret,limit)) return false
+      invalidate()
+      return true
+    },
     applyEditorFormat(selector, expected, formatted, limit) {
       if (!ui.applyEditorFormat?.(node(selector),...copy(expected),...copy(formatted),limit)) return false
       invalidate()

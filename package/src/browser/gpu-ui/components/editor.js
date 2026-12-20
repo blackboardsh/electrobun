@@ -11,6 +11,9 @@ export function codeEditor(id = 'editor', onInput = () => {}) {
     attach(surface) { host = surface },
     focus() { host.focus(selector) },
     load(text,language='') { host.load(selector,text,language) },
+    applyCompletion(expected, replacement, caret, limit=8*1024*1024) {
+      return host.applyEditorCompletion(selector, expected, replacement, caret, limit)
+    },
     applyFormat(expected, formatted, limit=8*1024*1024) {
       return host.applyEditorFormat(selector, expected, formatted, limit)
     },
