@@ -156,7 +156,22 @@ pub const TextRun = struct {
     }
 };
 
+pub const Diagnostic = struct {
+    start: u32,
+    end: u32,
+    kind: u2,
+    fn firstAfter(items: []const Diagnostic, offset: u32) usize {
+        var lo: usize = 0;
+        var hi = items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (items[mid].end <= offset) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+};
 pub const TextState = struct {
+    diagnostics: []const Diagnostic = &.{},
     styled: bool = false,
     runs: []const TextRun = &.{},
     caret: inline_mod.TextOffset,
@@ -635,6 +650,7 @@ pub const Painter = struct {
             const ox = content.x - scroll_x;
             const oy = content.y - scroll_y;
             const runs: []const TextRun = if (ts) |state| state.runs else &.{};
+            const diagnostics: []const Diagnostic = if (ts) |state| state.diagnostics else &.{};
             // selection highlight
             if (ts) |s| if (s.caret != s.anchor and runs.len == 0) {
                 const lo = @min(s.caret.int(), s.anchor.int());
@@ -645,7 +661,7 @@ pub const Painter = struct {
             // Keep source layout and selection intact, but only batch colors
             // for visible lines. One font size of overscan covers ink overhang.
             var visible = il.*;
-            if ((runs.len != 0 or il.syntax.len != 0) and st.text_shadow.len == 0) {
+            if ((runs.len != 0 or il.syntax.len != 0 or diagnostics.len != 0) and st.text_shadow.len == 0) {
                 var lines = il.lines;
                 while (lines.len > 0 and oy + lines[0].y + lines[0].h < bb.y - st.font_size)
                     lines = lines[1..];
@@ -654,6 +670,7 @@ pub const Painter = struct {
                 visible.frags = if (lines.len == 0) &.{} else il.frags[lines[0].frag_start..lines[lines.len - 1].frag_end];
             }
             try p.paintInline(&visible, ox, oy, &dummy, ox, oy, runs);
+            if (diagnostics.len > 0) try p.paintDiagnostics(&visible, diagnostics, ox, oy);
             if (ts) |s| if (runs.len != 0 and s.caret != s.anchor) {
                 try p.paintSelection(il, it.node, @min(s.caret.int(), s.anchor.int()), @max(s.caret.int(), s.anchor.int()), ox, oy, Color.rgba(0, 117, 255, 90));
             };
@@ -713,6 +730,27 @@ pub const Painter = struct {
             .{ .x = cx + 3.5, .y = cy - 1.75 },
         };
         try p.polyline(&pts, 1.5, color);
+    }
+
+    fn paintDiagnostics(p: *Painter, il: *const inline_mod.InlineLayout, items: []const Diagnostic, ox: f32, oy: f32) !void {
+        const palette = [_]u32{ 0xf14c4c, 0xe5ab20, 0x3794ff, 0x8996a7 };
+        for (il.frags) |f| {
+            if (f.kind != .text or f.ellipsis) continue;
+            const line = il.lines[f.line];
+            const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+            var g: usize = 0;
+            for (items[Diagnostic.firstAfter(items, f.text_start)..]) |mark| {
+                if (mark.start >= f.text_end) break;
+                while (g < glyphs.len and glyphs[g].src < mark.start) g += 1;
+                if (g >= glyphs.len) break;
+                const start = g;
+                while (g < glyphs.len and glyphs[g].src < mark.end) g += 1;
+                if (start == g) continue;
+                const left = glyphs[start].x;
+                const width = glyphs[g - 1].x + glyphs[g - 1].advance - left;
+                try p.dl.push(.{ .rect = .{ .rect = .{ .x = ox + f.x + left, .y = oy + line.y + line.h - 2, .w = @max(width, 2), .h = 1.5 }, .radii = .{}, .color = Color.hex(palette[mark.kind]) } });
+            }
+        }
     }
 
     pub fn paintSelection(p: *Painter, il: *const inline_mod.InlineLayout, node: NodeId, lo: u32, hi: u32, ox: f32, oy: f32, color: Color) !void {

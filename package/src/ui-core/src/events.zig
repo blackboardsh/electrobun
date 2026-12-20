@@ -128,6 +128,7 @@ pub const Listener = struct {
 pub const EditState = struct {
     styled: bool = false,
     tail_limit: ?f32 = null,
+    diagnostics: std.ArrayList(paint.Diagnostic) = .empty,
     runs: std.ArrayList(paint.TextRun) = .empty,
     text: std.ArrayList(u8) = .empty,
     caret: u32 = 0,
@@ -171,6 +172,7 @@ pub const EditState = struct {
     const Snapshot = struct { text: []u8, caret: u32, anchor: u32 };
 
     fn deinit(e: *EditState, gpa: Allocator) void {
+        e.diagnostics.deinit(gpa);
         e.runs.deinit(gpa);
         e.line_starts.deinit(gpa);
         e.text.deinit(gpa);
@@ -1495,6 +1497,7 @@ pub const Interaction = struct {
     fn textChanged(ix: *Interaction, id: NodeId) void {
         if (ix.edits.get(id)) |e| {
             e.reveal_after_layout = ix.doc.focused == id;
+            e.diagnostics.clearRetainingCapacity();
             e.styled = false;
             e.tail_limit = null;
             e.runs.clearRetainingCapacity();
@@ -1539,6 +1542,7 @@ pub const Interaction = struct {
         e.caret = 0;
         e.anchor = 0;
         e.release_tab = false;
+        e.diagnostics.clearRetainingCapacity();
         e.reveal_after_layout = ix.doc.focused == id;
         ix.gpa.free(e.focus_value);
         e.focus_value = if (ix.doc.focused == id) ix.gpa.dupe(u8, e.text.items) catch &.{} else &.{};
@@ -1700,6 +1704,57 @@ pub const Interaction = struct {
             while (cursor < after.len and std.ascii.isWhitespace(after[cursor])) cursor += 1;
         }
         return @intCast(cursor);
+    }
+
+    /// UTF-8 byte offsets with exclusive ends and LSP severities (1–4).
+    /// Resolve overlaps once per publication, leaving sorted paint spans.
+    pub fn setEditorDiagnostics(ix: *Interaction, id: NodeId, expected: []const u8, ranges: []const u32) !void {
+        if (ix.doc.get(id) == null or !ix.codeEditor(id)) return error.NoEditor;
+        const e = try ix.editState(id);
+        if (!std.mem.eql(u8, e.text.items, expected)) return error.StaleDocument;
+        if (ranges.len % 3 != 0 or ranges.len > 4096 * 3) return error.InvalidDiagnostic;
+        const Edge = struct {
+            offset: u32,
+            kind: u8,
+            delta: i16,
+            fn before(_: void, x: @This(), y: @This()) bool {
+                return x.offset < y.offset;
+            }
+        };
+        const edges = try ix.gpa.alloc(Edge, ranges.len / 3 * 2);
+        defer ix.gpa.free(edges);
+        var i: usize = 0;
+        while (i < ranges.len) : (i += 3) {
+            var start = ranges[i];
+            var end = ranges[i + 1];
+            const kind = ranges[i + 2];
+            if (start > end or end > expected.len or kind < 1 or kind > 4 or utf8Floor(expected, start) != start or utf8Floor(expected, end) != end) return error.InvalidDiagnostic;
+            // A missing token often has an empty range at the end of a line.
+            if (start == end) {
+                if (end < expected.len and expected[end] != '\n' and expected[end] != '\r') {
+                    end += 1;
+                    while (end < expected.len and (expected[end] & 0xc0) == 0x80) end += 1;
+                } else if (start > 0 and expected[start - 1] != '\n') start = @intCast(utf8Floor(expected, start - 1));
+            }
+            edges[i / 3 * 2] = .{ .offset = start, .kind = @intCast(kind - 1), .delta = 1 };
+            edges[i / 3 * 2 + 1] = .{ .offset = end, .kind = @intCast(kind - 1), .delta = -1 };
+        }
+        std.mem.sort(Edge, edges, {}, Edge.before);
+        try e.diagnostics.ensureTotalCapacity(ix.gpa, edges.len);
+        e.diagnostics.clearRetainingCapacity();
+        var active = [_]i16{ 0, 0, 0, 0 };
+        var prev: u32 = 0;
+        for (edges) |edge| {
+            if (prev < edge.offset) for (active, 0..) |count, k| {
+                if (count <= 0) continue;
+                e.diagnostics.appendAssumeCapacity(.{ .start = prev, .end = edge.offset, .kind = @intCast(k) });
+                break;
+            };
+            active[edge.kind] += edge.delta;
+            prev = edge.offset;
+        }
+        ix.doc.needs_paint = true;
+        ix.requestFrame();
     }
 
     /// Apply one undoable formatter response without focusing a background tab.

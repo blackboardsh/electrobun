@@ -65,3 +65,31 @@ test('completion with import and UTF-8 caret preserves the original selection ac
   ui.editKey(...copy('z'),false,true,false)
   assert.deepEqual(state(),selected)
 })
+
+test('WASM diagnostics paint underlines on unfocused code and clear on change', {skip:!kit}, async()=>{
+  const module=await WebAssembly.compile(await readFile(join(kit,'ui.wasm')))
+  const {ui,copy}=surface(module,await readFile(join(kit,'Roboto-Subset.ttf')),()=>{})
+  assert.ok(ui.mount(...copy('<textarea id="code" data-code-editor></textarea>'),...copy('#code{display:block;width:210px;height:60px;background:white;color:black}')))
+  const code=ui.findView(...copy('#code'))
+  const before='first token'
+  assert.ok(ui.loadField(code,...copy(before)))
+  const publish=(text,ranges)=>ui.setEditorDiagnostics(code,...copy(text),...copy(new Uint8Array(Uint32Array.from(ranges).buffer)))
+  const reds=()=>{
+    const ptr=ui.frame(240,80,1)
+    assert.ok(ptr)
+    const pixels=new Uint8Array(ui.memory.buffer,ptr,240*80*4)
+    let n=0
+    for(let i=0;i<pixels.length;i+=4)if(pixels[i]>pixels[i+1]+80)n++
+    return n
+  }
+  assert.equal(reds(),0)
+  assert.ok(publish(before,[0,5,1]))
+  assert.equal(publish('stale',[]),0)
+  assert.ok(reds()>4)
+  assert.ok(publish(before,[]))
+  assert.equal(reds(),0)
+  assert.ok(publish(before,[0,5,1]))
+  assert.ok(reds()>4)
+  assert.ok(ui.applyEditorCompletion(code,...copy(before),...copy('next token'),4,100))
+  assert.equal(reds(),0)
+})

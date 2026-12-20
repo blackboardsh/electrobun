@@ -334,6 +334,17 @@ export fn loadField(id: u32, p: [*]u8, n: usize) bool {
     return true;
 }
 
+export fn setEditorDiagnostics(id: u32, p: [*]u8, n: usize, raw: [*]u8, len: usize) bool {
+    defer a.free(p[0..@max(1, n)]);
+    defer a.free(raw[0..@max(1, len)]);
+    if (len % 12 != 0 or len > 4096 * 12) return false;
+    const ranges = a.alloc(u32, len / 4) catch return false;
+    defer a.free(ranges);
+    for (ranges, 0..) |*v, i| v.* = std.mem.readInt(u32, raw[i * 4 ..][0..4], .little);
+    ui.ix.setEditorDiagnostics(id, p[0..n], ranges) catch return false;
+    return true;
+}
+
 export fn applyEditorCompletion(id: u32, p: [*]u8, n: usize, r: [*]u8, m: usize, caret: u32, limit: u32) bool {
     defer a.free(p[0..@max(n, 1)]);
     defer a.free(r[0..@max(m, 1)]);

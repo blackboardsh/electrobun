@@ -128,8 +128,9 @@ pub const Ui = struct {
     fn textState(ctx: ?*anyopaque, node: dom.NodeId) ?paint.TextState {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
         const e = ui.ix.edits.get(node) orelse return null;
-        if (ui.doc.focused != node and !e.styled) return null;
-        return .{ .styled = e.styled, .runs = e.runs.items, .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = ui.doc.node(node).scroll_x, .scroll_y = ui.doc.node(node).scroll_y };
+        const blurred = ui.doc.focused != node;
+        if (blurred and !e.styled and e.diagnostics.items.len == 0) return null;
+        return .{ .styled = e.styled or blurred, .diagnostics = e.diagnostics.items, .runs = e.runs.items, .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = ui.doc.node(node).scroll_x, .scroll_y = ui.doc.node(node).scroll_y };
     }
 
     fn observe(doc: *dom.Document, kind: dom.MutationKind, node: dom.NodeId, ctx: ?*anyopaque) void {
@@ -1225,4 +1226,39 @@ test "streaming viewport follows the end, respects scrollback and preserves a se
     try ui.ix.setViewport(id, text ++ text, &.{});
     _ = try ui.update();
     try std.testing.expect(node.scroll_y > first * 1.5);
+}
+
+test "editor diagnostics respect UTF-8, overlapping severities, focus and stale revisions" {
+    const ui = try testUi(
+        \\<textarea id="src" data-code-editor style="display:block;width:220px;height:90px">abαd
+        \\efg</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    const text = "abαd\nefg";
+    const ix = &ui.ix;
+    try ix.setEditorDiagnostics(id, text, &.{ 0, 5, 2, 2, 4, 1, 6, 8, 3, 9, 9, 4 });
+    try std.testing.expectError(error.StaleDocument, ix.setEditorDiagnostics(id, "stale", &.{}));
+    try std.testing.expectError(error.InvalidDiagnostic, ix.setEditorDiagnostics(id, text, &.{ 3, 5, 1 }));
+    try std.testing.expectError(error.InvalidDiagnostic, ix.setEditorDiagnostics(id, text, &.{ 2, 5, 0 }));
+    try std.testing.expectError(error.InvalidDiagnostic, ix.setEditorDiagnostics(id, text, &.{ 2, 11, 1 }));
+    _ = try ui.update();
+    const palette = [_]u32{ 0xf14c4c, 0xe5ab20, 0x3794ff, 0x8996a7 };
+    var counts = [_]usize{ 0, 0, 0, 0 };
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        for (palette, 0..) |color, i| if (cmd.rect.color.eql(geom.Color.hex(color))) {
+            counts[i] += 1;
+            try std.testing.expect(cmd.rect.rect.w > 0 and cmd.rect.rect.h == 1.5);
+        };
+    }
+    try std.testing.expectEqual([_]usize{ 1, 2, 1, 1 }, counts);
+    ix.focus(id, true);
+    ix.textInput("x");
+    _ = try ui.update();
+    try std.testing.expectEqual(0, (try ix.editState(id)).diagnostics.items.len);
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        for (palette) |color| try std.testing.expect(!cmd.rect.color.eql(geom.Color.hex(color)));
+    }
 }
