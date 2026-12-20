@@ -99,8 +99,11 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
     for (const r of visible) {
       if (!regions.has(r)) continue
       const {x,y,width,height} = r.rect
+      // Only pixels inside the clip can affect a higher layer. A scrolled
+      // document may extend far beyond its visible pane in either direction.
+      const c = r.clip
       if (!all && !r.dirty && !painted.some(p =>
-        x < p.x+p.width && y < p.y+p.height && x+width > p.x && y+height > p.y)) continue
+        c.x < p.x+p.width && c.y < p.y+p.height && c.x+c.width > p.x && c.y+c.height > p.y)) continue
       r.dirty = false
       r.before?.(r.root.clientWidth,r.root.clientHeight)
       if (!regions.has(r)) continue
@@ -118,7 +121,7 @@ export function createWindowRenderer(host, runtime, maxScale = runtime.graphics 
         if (!ptr) throw Error('GPU UI region render failed')
         cpu.putImageData(new ImageData(new Uint8ClampedArray(api.memory.buffer,ptr,width*height*4),width,height),x,y,r.clip.x-x,r.clip.y-y,r.clip.width,r.clip.height)
       }
-      painted.push(r.rect)
+      painted.push(c)
       r.semantics?.update()
       r.after?.(gpu?'WebGPU':'CPU')
       updated = true

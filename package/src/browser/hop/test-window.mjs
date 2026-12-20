@@ -27,20 +27,31 @@ for (const engine of ['chromium','webkit']) {
         css:'body{background:#111;color:white}textarea{width:200px;height:100px}',
         actions:{act:()=>calls.push(i)},afterPaint:()=>paint[i]++,
       })
-      const left = open(0), right = open(1)
+      let left = open(0)
+      const right = open(1)
       window.scrollTest = async () => {
         const scroll = document.createElement('div')
         scroll.style.cssText='position:absolute;top:20px;left:40px;width:100px;height:70px;overflow:auto'
         const panel = document.createElement('div')
-        panel.style.height='300px'
+        // Layout extends over the right pane, but the scrollport does not.
+        panel.style.cssText='width:400px;height:300px'
+        let overlayPaints=0
         host.append(scroll)
         scroll.append(panel)
-        const view = UI.mountUI(panel,kit,{windowRenderer,layer:1,clipTo:[scroll],
+        const view = UI.mountUI(panel,kit,{windowRenderer,layer:1,clipTo:[scroll],afterPaint:()=>overlayPaints++,
           html:'<div></div>',css:'body{background:#f00}div{height:100px;background:#0f0}'})
         const ctx = host.querySelector('canvas').getContext('2d')
         const pixel = y => Array.from(ctx.getImageData(65,y,1,1).data).slice(0,3)
         const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
         await frame()
+        await frame() // Let the initial ResizeObserver callbacks settle.
+        const initial=overlayPaints
+        right.set('name','Right updated')
+        await frame()
+        if(overlayPaints!==initial)throw Error('Clipped overlay repainted for a disjoint change')
+        window.edit()
+        await frame()
+        if(overlayPaints<=initial)throw Error('Overlapping dirty panel must restore its overlay')
         const before=pixel(50)
         scroll.scrollTop=120
         await frame()
@@ -63,7 +74,7 @@ for (const engine of ['chromium','webkit']) {
           if(i===10)size=right.bytes
         }
         if(right.bytes>size+65536)throw Error('Document churn grew the heap')
-        open(0)
+        left = open(0)
         return right.field('#field')
       }
     },[kit('ui.wasm'),kit('Roboto-Subset.ttf')])
