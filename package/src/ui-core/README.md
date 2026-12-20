@@ -158,9 +158,16 @@ through dispatch. Copy them before scheduling asynchronous work.
 Resolve the target folder in the application and check permissions before
 changing any files. Dash treats `event.mods.alt` or `event.mods.ctrl` as a
 copy request. A drag leaves selection and expansion alone. Escape, replacing
-the rows, dropping on the source row or releasing outside the tree cancels
-the drop.
+the rows or dropping on the source row cancels the drop.
 Style `.eb-row[data-drop-target]` to highlight the current destination.
+
+Releasing outside the tree cancels by default. To open a dragged file in
+a pane, use `<file-tree external-drop rows={items} ondrop={handleDrop}></file-tree>`.
+Check `event.external_drop` first. For an outside release, only the source
+tree receives the drop. Use `event.x` and `event.y` in logical window
+coordinates to find a valid target. Ignore releases over unrelated controls.
+Outside releases also have empty `event.data`, so treating them as tree
+background drops can accidentally move files to the root.
 
 ### Markdown in read-only transcripts
 
