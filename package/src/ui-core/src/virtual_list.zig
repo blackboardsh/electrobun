@@ -412,6 +412,17 @@ pub const IconResolver = struct {
 };
 
 pub const Registry = struct {
+    /// Read a mounted row without changing the selection. Keys are borrowed
+    /// until the next refresh. Scrolling may rebind a slot to another key.
+    pub fn mountedRow(reg: *const Registry, id: Id, index: usize) ?struct { slot: Id, key: []const u8 } {
+        const list = reg.entries.get(id) orelse return null;
+        if (list.changed or list.dirty or index >= list.count or index >= list.slots.items.len) return null;
+        const slot = list.slots.items[index];
+        if (!list.owns(slot) or list.first + index >= list.visible.items.len) return null;
+        const row = list.visible.items[list.first + index];
+        return .{ .slot = slot, .key = list.rows.items[row].key };
+    }
+
     /// Register trusted image keys without interpreting row text as markup.
     /// The context must remain valid until the list is destroyed or rebound.
     pub fn setIcons(reg: *Registry, id: Id, resolver: IconResolver) !void {
@@ -512,6 +523,10 @@ test "virtual rows - external drop is opt-in, originates at source and never cli
     _ = try ix.addListener(one, .drop, Record.record, &record);
     _ = try ix.addListener(two, .drop, Record.record, &record);
     _ = try ui.update();
+    const mounted = ui.virtual_lists.mountedRow(one, 0).?;
+    try t.expectEqualStrings("a", mounted.key);
+    try t.expectEqual(one, d.node(mounted.slot).parent);
+    try t.expect(ui.virtual_lists.mountedRow(one, 6) == null);
     ix.pointerDown(20, 12, 0, .{});
     ix.pointerMove(180, 200, .{});
     _ = try ui.update();
@@ -567,13 +582,17 @@ test "virtual rows - external drop is opt-in, originates at source and never cli
     ix.pointerDown(20, 12, 0, .{});
     try t.expect(ix.drag_observer != null);
     try d.setAttribute(one, "rows", "new\tReplacement");
+    try t.expect(ui.virtual_lists.mountedRow(one, 0) == null);
     _ = try ui.update();
+    try t.expectEqualStrings("new", ui.virtual_lists.mountedRow(one, 0).?.key);
+    try t.expect(ui.virtual_lists.mountedRow(one, 1) == null);
     ix.pointerUp(200, 12, 0, .{});
     try t.expectEqual(3, record.drops);
     ix.pointerDown(20, 12, 0, .{});
     try t.expect(ix.drag_observer != null);
     ui.destroyNode(one);
     _ = try ui.update();
+    try t.expect(ui.virtual_lists.mountedRow(one, 0) == null);
     ix.pointerUp(200, 12, 0, .{});
     try t.expectEqual(3, record.drops);
     try t.expect(ix.drag_observer == null);
