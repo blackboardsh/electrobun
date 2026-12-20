@@ -1,7 +1,7 @@
 // Keep this order in sync with ui-core/src/a11y.zig. No app markup, IDs or
 // event handlers are inserted into the host document.
 const roles = ('group button link checkbox radio textbox textbox text heading img list listitem slider progressbar ' +
-  'combobox tab tablist dialog menu menuitem switch table row cell toolbar navigation main form separator').split(' ')
+  'combobox tab tablist dialog menu menuitem switch table row cell toolbar navigation main form separator status alert').split(' ')
 const decoder = new TextDecoder()
 let surfaceId = 0
 

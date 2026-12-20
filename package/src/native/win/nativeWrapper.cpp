@@ -10052,7 +10052,7 @@ enum UIA11yRole : uint8_t {
     kRoleStaticText, kRoleHeading, kRoleImage, kRoleList, kRoleListItem, kRoleSlider, kRoleProgress,
     kRoleComboBox, kRoleTab, kRoleTabList, kRoleDialog, kRoleMenu, kRoleMenuItem, kRoleSwitch,
     kRoleTable, kRoleRow, kRoleCell, kRoleToolbar, kRoleNavigation, kRoleMain, kRoleForm,
-    kRoleSeparator,
+    kRoleSeparator, kRoleStatus, kRoleAlert,
 };
 
 class UIARoot;
@@ -10111,6 +10111,8 @@ static long uiA11yControlType(uint8_t role) {
     case kRoleCell: return UIA_TextControlTypeId;
     case kRoleToolbar: return UIA_ToolBarControlTypeId;
     case kRoleSeparator: return UIA_SeparatorControlTypeId;
+    case kRoleStatus: return UIA_StatusBarControlTypeId;
+    case kRoleAlert: return UIA_GroupControlTypeId;
     default: return UIA_GroupControlTypeId;
     }
 }
@@ -10222,6 +10224,10 @@ public:
         };
         switch (property) {
         case UIA_ControlTypePropertyId: setI4(uiA11yControlType(n->role)); break;
+        case UIA_LiveSettingPropertyId:
+            if (n->role == kRoleStatus) setI4(LiveSetting::Polite);
+            if (n->role == kRoleAlert) setI4(LiveSetting::Assertive);
+            break;
         case UIA_NamePropertyId:
             if (!n->name.empty()) {
                 out->vt = VT_BSTR;

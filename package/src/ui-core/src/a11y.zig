@@ -43,6 +43,8 @@ pub const Role = enum(u8) {
     main,
     form,
     separator,
+    status,
+    alert,
 };
 
 pub const State = packed struct(u16) {
@@ -101,7 +103,8 @@ fn roleFromAttr(r: []const u8) ?Role {
         .{ "table", .table },           .{ "grid", .table },         .{ "row", .row },
         .{ "cell", .cell },             .{ "gridcell", .cell },      .{ "toolbar", .toolbar },
         .{ "navigation", .navigation }, .{ "main", .main },          .{ "form", .form },
-        .{ "separator", .separator },   .{ "group", .group },        .{ "region", .group },
+        .{ "status", .status },         .{ "alert", .alert },        .{ "separator", .separator },
+        .{ "group", .group },           .{ "region", .group },
     });
     return map.get(r);
 }
@@ -308,6 +311,9 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
         if (name.len == 0 and r.role == .button and n.tag == doc.atoms.input)
             name = n.getAttr(doc.atoms.value) orelse "";
         switch (r.role) {
+            // Live regions expose their content through their children. A
+            // second copy in the name would announce the message twice.
+            .status, .alert => {},
             .text_field, .text_area, .combo_box => {
                 if (name.len == 0) name = try labelFor(doc, id, a);
                 if (name.len == 0) name = n.getAttr(doc.atoms.placeholder) orelse "";
@@ -604,4 +610,31 @@ test "accessibility announces levels, submit captions and bounded ranges" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 4), count);
+}
+
+test "status and alert preserve message children and existing role indices" {
+    try std.testing.expectEqual(@as(u8, 28), @backingInt(Role.separator));
+    const ui = try ui_mod.Ui.create(std.testing.allocator, .{ .fonts = try font.MockBackend.create(std.testing.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml("<div role=\"status\">Saving</div><div role=\"alert\" aria-label=\"Sync error\">Offline</div>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const t = try build(std.testing.allocator, ui);
+    defer {
+        t.deinit();
+        std.testing.allocator.destroy(t);
+    }
+    var seen: usize = 0;
+    for (t.nodes.items) |node| {
+        if (node.role == .status) try std.testing.expectEqualStrings("", node.name);
+        if (node.role == .alert) try std.testing.expectEqualStrings("Sync error", node.name);
+        if (node.role != .static_text or node.parent == no_parent) continue;
+        const parent = t.nodes.items[node.parent].role;
+        if (parent == .status or parent == .alert) {
+            try std.testing.expectEqualStrings(if (parent == .status) "Saving" else "Offline", node.name);
+            seen |= if (parent == .status) @as(usize, 1) else 2;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), seen);
 }
