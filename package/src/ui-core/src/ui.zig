@@ -1280,3 +1280,42 @@ test "editor diagnostics respect UTF-8, overlapping severities, focus and stale 
         for (palette) |color| try std.testing.expect(!cmd.rect.color.eql(geom.Color.hex(color)));
     }
 }
+
+test "Markdown field retains source offsets across styled runs and toggles" {
+    const t = std.testing;
+    const ui = try testUi("<textarea markdown style='width:240px;height:300px' id='m'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    const source = "# Test\n\n**bold** _text_ ~~cut~~ [a](b)\n- [x] done\n`code` ā\n";
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, source);
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expect(il.markdown != null);
+    var seen: [6]bool = @splat(false);
+    for (il.frags) |f| {
+        const st = f.style;
+        if (f.text_start == 1 and st.font_size > 16) seen[0] = true;
+        if (f.text_start == 10 and st.font_weight >= 700) seen[1] = true;
+        if (st.font_style == .italic) seen[2] = true;
+        if (st.text_decoration.line_through) seen[3] = true;
+        if (st.text_decoration.underline) seen[4] = true;
+        if (std.mem.eql(u8, st.font_family[0], "monospace")) seen[5] = true;
+    }
+    for (seen) |s| try t.expect(s);
+    for (0..source.len + 1) |i| {
+        if (i < source.len and source[i] & 0xc0 == 0x80) continue;
+        const c = il.caretAt(id, .of(@intCast(i))).?;
+        try t.expectEqual(i, il.offsetAt(id, c.x, c.y + c.h / 2).?.int());
+    }
+    ui.ix.keyDown("a", .{ .meta = true, .ctrl = true });
+    ui.ix.textInput("**a long wrapped line of text with more words than fit in the textarea**");
+    _ = try ui.update();
+    try t.expect(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.lines.len > 1);
+    try ui.doc.setAttribute(id, "markdown", "false");
+    _ = try ui.update();
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    _ = try ui.update();
+    try t.expect(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.markdown == null);
+    try t.expectEqualStrings(source, ui.ix.value(id));
+}

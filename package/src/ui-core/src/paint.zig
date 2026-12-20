@@ -660,8 +660,9 @@ pub const Painter = struct {
             var dummy: std.ArrayList(Deferred) = .empty;
             // Keep source layout and selection intact, but only batch colors
             // for visible lines. One font size of overscan covers ink overhang.
+            il.refreshMarkdown(st);
             var visible = il.*;
-            if ((runs.len != 0 or il.syntax.len != 0 or diagnostics.len != 0) and st.text_shadow.len == 0) {
+            if ((runs.len != 0 or il.markdown != null or il.syntax.len != 0 or diagnostics.len != 0) and st.text_shadow.len == 0) {
                 var lines = il.lines;
                 while (lines.len > 0 and oy + lines[0].y + lines[0].h < bb.y - st.font_size)
                     lines = lines[1..];

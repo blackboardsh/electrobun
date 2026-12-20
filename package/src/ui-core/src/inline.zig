@@ -87,6 +87,7 @@ pub const InlineLayout = struct {
     lines: []Line = &.{},
     frags: []Frag = &.{},
     glyphs: []PGlyph = &.{},
+    markdown: ?*const MarkdownStyles = null,
     syntax: []const @import("code_syntax.zig").Kind = &.{},
     width: f32 = 0,
     height: f32 = 0,
@@ -95,6 +96,15 @@ pub const InlineLayout = struct {
     min_content: f32 = 0,
     max_content: f32 = 0,
 
+    const MarkdownStyles = std.AutoHashMapUnmanaged(u16, *Style);
+
+    // Paint-only changes replace the node style arena but reuse line
+    // geometry. Rebind borrowed slices (e.g. text shadows) and colors.
+    pub fn refreshMarkdown(il: *const InlineLayout, base: *const Style) void {
+        const styles = il.markdown orelse return;
+        var it = styles.iterator();
+        while (it.next()) |entry| entry.value_ptr.*.* = @import("markdown.zig").styled(base, entry.key_ptr.*);
+    }
     pub fn destroy(il: *InlineLayout, gpa: Allocator) void {
         il.arena.deinit();
         gpa.destroy(il);
@@ -263,8 +273,38 @@ pub const Builder = struct {
     units: std.ArrayList(Unit) = .empty,
     collapse_space: bool = true,
     owner_wraps: bool = true,
+    markdown_source: ?[]const u8 = null,
+
+    // The style cache belongs to this layout, so fragment styles stay
+    // valid for paint after the builder's scratch arena is released.
+    fn addMarkdown(b: *Builder, in: Input, src: []const u8, output: Allocator) !*const InlineLayout.MarkdownStyles {
+        const md = @import("markdown.zig");
+        const kinds = try b.arena.alloc(u16, src.len);
+        md.classify(src, kinds);
+        const styles = try output.create(InlineLayout.MarkdownStyles);
+        styles.* = .empty;
+        var start: usize = 0;
+        while (start < src.len) {
+            const kind = kinds[start];
+            var end = start + 1;
+            while (end < src.len and kinds[end] == kind) end += 1;
+            const st = if (kind == 0) in.owner_style else styles.get(kind) orelse blk: {
+                const s = try output.create(Style);
+                s.* = md.styled(in.owner_style, kind);
+                try styles.put(output, kind, s);
+                break :blk s;
+            };
+            try b.addTextAt(in.owner, st, src[start..end], start);
+            start = end;
+        }
+        return styles;
+    }
 
     pub fn addText(b: *Builder, item: Item, st: *const Style, src: []const u8) !void {
+        try b.addTextAt(item, st, src, 0);
+    }
+
+    fn addTextAt(b: *Builder, item: Item, st: *const Style, src: []const u8, base: usize) !void {
         if (src.len == 0) return;
         const ws = st.white_space;
         const collapse = ws == .normal or ws == .nowrap or ws == .pre_line;
@@ -280,12 +320,12 @@ pub const Builder = struct {
             if (c == '\n' and !(ws == .normal or ws == .nowrap)) {
                 // preserved newline: forced break item
                 if (out.items.len > 0) {
-                    try map.append(b.arena, @intCast(i)); // end sentinel: the newline
+                    try map.append(b.arena, @intCast(base + i)); // end sentinel: the newline
                     try b.pushTextItem(item, st, out.items, map.items);
                 }
                 out = .empty;
                 map = .empty;
-                try b.items.append(b.arena, .{ .kind = .br, .item = item, .style = st, .newline_offset = @intCast(i) });
+                try b.items.append(b.arena, .{ .kind = .br, .item = item, .style = st, .newline_offset = @intCast(base + i) });
                 b.collapse_space = true;
                 i += 1;
                 // pre-line: whitespace after a newline collapses
@@ -295,7 +335,7 @@ pub const Builder = struct {
             if (collapse and is_space) {
                 if (!b.collapse_space) {
                     try out.append(b.arena, ' ');
-                    try map.append(b.arena, @intCast(i));
+                    try map.append(b.arena, @intCast(base + i));
                     b.collapse_space = true;
                 }
                 i += 1;
@@ -305,7 +345,7 @@ pub const Builder = struct {
                 const n: usize = @intFromFloat(@max(1, st.tab_size));
                 for (0..n) |_| {
                     try out.append(b.arena, ' ');
-                    try map.append(b.arena, @intCast(i));
+                    try map.append(b.arena, @intCast(base + i));
                 }
                 i += 1;
                 continue;
@@ -323,7 +363,7 @@ pub const Builder = struct {
                         if (!prev_alpha) ch = std.ascii.toUpper(c);
                     }
                     try out.append(b.arena, ch);
-                    try map.append(b.arena, @intCast(i));
+                    try map.append(b.arena, @intCast(base + i));
                     i += 1;
                     b.collapse_space = false;
                     continue;
@@ -332,14 +372,14 @@ pub const Builder = struct {
             }
             for (src[i..end], i..) |byte, si| {
                 try out.append(b.arena, byte);
-                try map.append(b.arena, @intCast(si));
+                try map.append(b.arena, @intCast(base + si));
             }
             b.collapse_space = false;
             i = end;
         }
         if (!collapse) b.collapse_space = false;
         if (out.items.len > 0) {
-            try map.append(b.arena, @intCast(i)); // end sentinel
+            try map.append(b.arena, @intCast(base + i)); // end sentinel
             try b.pushTextItem(item, st, out.items, map.items);
         }
     }
@@ -497,6 +537,9 @@ pub const Builder = struct {
         errdefer il.destroy(b.gpa);
         const out_a = il.arena.allocator();
         b.owner_wraps = in.owner_style.white_space != .nowrap and in.owner_style.white_space != .pre;
+        if (b.markdown_source) |src| {
+            il.markdown = try b.addMarkdown(in, src, out_a);
+        }
         try b.buildUnits();
         const units = b.units.items;
         const textarea = if (b.L.doc.get(in.owner.node)) |n| n.tag == b.L.doc.atoms.textarea else false;

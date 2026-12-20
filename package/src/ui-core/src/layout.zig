@@ -964,6 +964,8 @@ pub const Layout = struct {
             if (placeholder) |ph| {
                 const ph_style: *const Style = if (ns) |s| (s.placeholder orelse st) else st;
                 try b.addText(.{ .node = it.node, .pseudo = .marker }, ph_style, ph);
+            } else if (n.tag == w.textarea and @import("markdown.zig").enabled(doc.getAttribute(it.node, "markdown"))) {
+                b.markdown_source = text;
             } else {
                 try b.addText(.{ .node = it.node }, st, text);
             }
@@ -973,7 +975,7 @@ pub const Layout = struct {
             const multiline = n.tag == w.textarea;
             const known_content_w: ?f32 = if (in.known_w) |kw| kw - pbw else if (r.w) |rw| rw - pbw else null;
             const lay = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline) known_content_w else null, .perform = in.perform, .clip_x = false });
-            if (in.perform and multiline and text.len > 0 and doc.getAttribute(it.node, "data-code-editor") != null) {
+            if (in.perform and multiline and lay.markdown == null and text.len > 0 and doc.getAttribute(it.node, "data-code-editor") != null) {
                 const syntax = @import("code_syntax.zig");
                 if (syntax.Language.parse(doc.getAttribute(it.node, "data-language") orelse "")) |lang| {
                     lay.syntax = syntax.tokenize(lay.arena.allocator(), text, lang) catch &.{};
