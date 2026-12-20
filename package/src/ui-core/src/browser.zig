@@ -1,4 +1,4 @@
-// One isolated instance per surface. Its memory is reclaimed on relaunch.
+// Trusted surfaces can share fonts and renderer caches while retaining independent documents.
 const std = @import("std");
 const Ui = @import("ui.zig").Ui;
 const Portable = @import("text/portable.zig").PortableBackend;
@@ -6,10 +6,44 @@ const tpl = @import("template.zig");
 const rx = @import("reactive.zig");
 const cpu = @import("render/cpu.zig");
 const a = std.heap.wasm_allocator;
+const Document = struct {
+    ui: *Ui,
+    rt: rx.Runtime,
+    scope: rx.ScopeId = undefined,
+    mounter: tpl.Mounter = undefined,
+    mounts: std.ArrayList(struct { template: *tpl.Template, instance: *tpl.Instance }) = .empty,
+    semantic_bytes: std.ArrayList(u8) = .empty,
+    semantic_dirty: bool = true,
+
+    fn create() !*Document {
+        const doc = try a.create(Document);
+        errdefer a.destroy(doc);
+        doc.* = .{ .ui = try Ui.create(a, .{ .fonts = gpu.fonts }), .rt = rx.Runtime.init(a) };
+        errdefer doc.ui.destroy();
+        errdefer doc.rt.deinit();
+        doc.scope = try doc.rt.scope(0);
+        doc.mounter = .{ .gpa = a, .ui = doc.ui, .rt = &doc.rt };
+        return doc;
+    }
+
+    fn destroy(doc: *Document) void {
+        for (doc.mounts.items) |entry| {
+            entry.instance.destroy();
+            entry.template.destroy();
+        }
+        doc.mounts.deinit(a);
+        doc.semantic_bytes.deinit(a);
+        doc.rt.deinit();
+        doc.ui.destroy();
+        a.destroy(doc);
+    }
+};
+
+var default_document: *Document = undefined;
+var active: *Document = undefined;
+var documents: std.AutoHashMapUnmanaged(usize, *Document) = .empty;
+var next_handle: usize = 1;
 var ui: *Ui = undefined;
-var rt: rx.Runtime = undefined;
-var scope: rx.ScopeId = undefined;
-var mounter: tpl.Mounter = undefined;
 var gpu: @import("render/gpu.zig").Renderer = undefined;
 var renderer: cpu.Renderer = undefined;
 var image: ?cpu.Image = null;
@@ -25,43 +59,73 @@ export fn init(font: [*]const u8, len: usize) bool {
     const fonts = Portable.create(a, .{ .system_fonts = false }) catch return false;
     const face: *Portable = @ptrCast(@alignCast(fonts.ptr));
     face.addBorrowed(font[0..len]) catch return false;
-    ui = Ui.create(a, .{ .fonts = fonts }) catch return false;
-    rt = rx.Runtime.init(a);
-    scope = rt.scope(0) catch return false;
-    mounter = .{ .gpa = a, .ui = ui, .rt = &rt };
     gpu = .initBrowser(a, fonts);
     renderer = cpu.Renderer.init(a, fonts);
-    renderer.store = &ui.images;
+    default_document = Document.create() catch return false;
+    useDocument(0);
     return true;
 }
+
+// Handle zero selects the original document created by init.
+export fn newDocument() usize {
+    if (next_handle == 0) return 0;
+    const doc = Document.create() catch return 0;
+    const handle = next_handle;
+    documents.put(a, handle, doc) catch {
+        doc.destroy();
+        return 0;
+    };
+    next_handle +%= 1;
+    useDocument(handle);
+    return handle;
+}
+export fn useDocument(handle: usize) void {
+    active = if (handle == 0) default_document else documents.get(handle) orelse return;
+    ui = active.ui;
+    renderer.store = &ui.images;
+}
+export fn dropDocument(handle: usize) void {
+    const entry = documents.fetchRemove(handle) orelse return;
+    if (active == entry.value) useDocument(0);
+    entry.value.destroy();
+}
 export fn handler(p: [*]const u8, len: usize, id: u32) bool {
-    rt.defineHandler(scope, p[0..len], .{ .func = emit, .ctx = @ptrFromInt(id) }) catch return false;
+    defer a.free(p[0..@max(1, len)]);
+    active.rt.defineHandler(active.scope, p[0..len], .{ .func = emit, .ctx = @ptrFromInt(id) }) catch return false;
     return true;
 }
 // Consume the temporary UTF-8 copy. Reactive values own their strings.
 export fn textValue(p: [*]u8, len: usize, v: [*]u8, n: usize) u32 {
     defer a.free(p[0..@max(1, len)]);
     defer a.free(v[0..@max(1, n)]);
-    const id = rt.defineValue(scope, p[0..len], .{ .string = v[0..n] }) catch return 0;
-    rt.flush();
+    const id = active.rt.defineValue(active.scope, p[0..len], .{ .string = v[0..n] }) catch return 0;
+    active.rt.flush();
     return id;
 }
 export fn number(p: [*]const u8, len: usize, v: f64) u32 {
-    return rt.defineValue(scope, p[0..len], .{ .number = v }) catch 0;
+    defer a.free(p[0..@max(1, len)]);
+    return active.rt.defineValue(active.scope, p[0..len], .{ .number = v }) catch 0;
 }
 export fn set(id: u32, v: f64) void {
-    rt.set(id, .{ .number = v }) catch return;
-    rt.flush();
+    active.rt.set(id, .{ .number = v }) catch return;
+    active.rt.flush();
 }
 export fn setTransparent(enabled: bool) void {
     ui.transparent = enabled;
 }
 export fn mount(p: [*]const u8, len: usize, css: [*]const u8, n: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    defer a.free(css[0..@max(1, n)]);
     const body = @import("html.zig").ensureBody(ui.doc) catch return false;
     ui.addCss(css[0..n]) catch return false;
+    active.mounts.ensureUnusedCapacity(a, 1) catch return false;
     const template = tpl.compile(a, p[0..len], null) catch return false;
-    _ = mounter.mount(template, scope, body, 0) catch return false;
-    rt.flush();
+    const instance = active.mounter.mount(template, active.scope, body, 0) catch {
+        template.destroy();
+        return false;
+    };
+    active.mounts.appendAssumeCapacity(.{ .template = template, .instance = instance });
+    active.rt.flush();
     return true;
 }
 export fn input(kind: u32, x: f32, y: f32) void {
@@ -77,11 +141,11 @@ export fn input(kind: u32, x: f32, y: f32) void {
         9 => ui.ix.keyUp(" ", .{}),
         else => ui.ix.blur(),
     }
-    rt.flush();
+    active.rt.flush();
 }
 export fn frame(w: u32, h: u32, scale: f32) ?[*]u8 {
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
-    if (ui.update() catch return null) semantic_dirty = true;
+    if (ui.update() catch return null) active.semantic_dirty = true;
     if (image) |*old| if (old.w != w or old.h != h) {
         old.deinit(a);
         image = null;
@@ -106,7 +170,7 @@ export fn suspendRenderer() void {
 
 export fn draw(w: u32, h: u32, scale: f32) usize {
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
-    if (ui.update() catch return 0) semantic_dirty = true;
+    if (ui.update() catch return 0) active.semantic_dirty = true;
     primitives = gpu.browserFrame(&ui.dl, w, h, scale) catch return 0;
     return primitives.len;
 }
@@ -117,6 +181,8 @@ export fn data() [*]const u8 {
 // Reader pages use inert HTML, never the reactive template compiler.
 // The host owns the URL table and supplies only numeric link handles.
 export fn document(p: [*]const u8, len: usize, css: [*]const u8, n: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    defer a.free(css[0..@max(1, n)]);
     ui.addCss(css[0..n]) catch return false;
     ui.setHtml(p[0..len]) catch return false;
     return true;
@@ -137,6 +203,7 @@ export fn scroll(dy: f32) void {
 // The host composites child surfaces using the same content origin as desktop.
 var bounds: [4]f32 = undefined;
 export fn findView(p: [*]const u8, len: usize) u32 {
+    defer a.free(p[0..@max(1, len)]);
     const id = @import("style.zig").querySelector(ui.doc, ui.doc.root, p[0..len]) catch return 0;
     return if (id == @import("dom.zig").null_id) 0 else id;
 }
@@ -185,26 +252,24 @@ export fn editKey(p: [*]u8, len: usize, shift: bool, primary: bool, printable: b
         ui.ix.keyDown(p[0..len], .{ .shift = shift, .ctrl = primary });
         ui.ix.keyUp(p[0..len], .{ .shift = shift, .ctrl = primary });
     }
-    rt.flush();
+    active.rt.flush();
     return true;
 }
 
 // Browser surfaces use the same semantic nodes and geometry as native hosts.
 // Build on demand after layout. The host consumes bytes before sending input.
 const ax = @import("a11y.zig");
-var semantic_bytes: std.ArrayList(u8) = .empty;
-var semantic_dirty = true;
 export fn semantics() ?[*]const u8 {
-    if (!semantic_dirty) return null;
+    if (!active.semantic_dirty) return null;
     const tree = ax.build(a, ui) catch return null;
     defer {
         tree.deinit();
         a.destroy(tree);
     }
-    semantic_bytes.clearRetainingCapacity();
-    ax.serialize(tree, a, &semantic_bytes) catch return null;
-    semantic_dirty = false;
-    return semantic_bytes.items.ptr;
+    active.semantic_bytes.clearRetainingCapacity();
+    ax.serialize(tree, a, &active.semantic_bytes) catch return null;
+    active.semantic_dirty = false;
+    return active.semantic_bytes.items.ptr;
 }
 export fn isPassword(id: u32) bool {
     return std.ascii.eqlIgnoreCase(ui.doc.getAttribute(id, "type") orelse "", "password");
@@ -215,8 +280,8 @@ export fn semanticAction(id: u32, action: u32, p: [*]u8, len: usize) void {
     if (n.kind != .element or n.hasAttr(ui.doc.atoms.disabled)) return;
     if (action > 4) return;
     ax.perform(ui, id, @fromBackingInt(@intCast(action)), p[0..len]);
-    rt.flush();
-    semantic_dirty = true;
+    active.rt.flush();
+    active.semantic_dirty = true;
 }
 
 // Trusted GPU UI hosts. These handles belong to this UI instance, never to
@@ -228,14 +293,14 @@ export fn addFont(p: [*]u8, len: usize, data_: [*]u8, n: usize) bool {
 }
 export fn wheelAt(x: f32, y: f32, dx: f32, dy: f32, shift: bool) void {
     ui.ix.wheel(x, y, dx, dy, .{ .shift = shift });
-    rt.flush();
+    active.rt.flush();
 }
 export fn focusedNode() u32 {
     return ui.doc.focused;
 }
 export fn focusNode(id: u32) void {
     if (id == 0) ui.ix.blur() else if (ui.doc.get(id) != null) ui.ix.focus(id, true);
-    rt.flush();
+    active.rt.flush();
 }
 export fn styleProperty(id: u32, p: [*]u8, len: usize, v: [*]u8, n: usize) void {
     defer a.free(p[0..@max(1, len)]);
@@ -294,7 +359,7 @@ export fn editorCommand(id: u32, op: u32, p: [*]u8, n: usize, r: [*]u8, m: usize
         error.ReadOnly => "Read only",
         else => "Cannot edit",
     };
-    rt.flush();
+    active.rt.flush();
     editor_status = .{ @intFromPtr(message.ptr), @intCast(message.len) };
     return &editor_status;
 }
