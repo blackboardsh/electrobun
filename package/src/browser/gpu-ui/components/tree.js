@@ -236,7 +236,9 @@ export function fileTreeView(id, options = {}) {
   let html = '<div id="'+id+'" class="file-tree" aria-label="Files">'
   const slots = options.slots ?? 64
   const tree = new FileTree(options)
+  const decorated = typeof options.icon === 'function'
   const auxiliary = typeof options.onAction === 'function'
+  const secondary = auxiliary && typeof options.onSecondary === "function"
   const visible = []
   const drag = options.onDrop && dragRows(id,tree,visible,options)
   for (let i=0; i<slots; i++) {
@@ -249,9 +251,30 @@ export function fileTreeView(id, options = {}) {
       if (current && current === visible[i]) options.onContext(current)
     }
     if (auxiliary) html += '<div class="file-line"'+context+' class:unused={'+k+'Hide}>'
-    html += '<button class="file-row"'+drop+(auxiliary ? '' : context)+' class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>{'+k+'}</button>'
+    let content = '{'+k+'}'
+    if (decorated) {
+      values[k+'Icon'] = values[k+'Indent'] = values[k+'Name'] = ''
+      values[k+'Expanded'] = 0
+      content = '<span class="file-indent" style={'+k+'Indent}></span>'+
+        '<span class="file-arrow"><span class:unused={!'+k+'Folder}>'+
+        '<span class:unused={'+k+'Expanded}><svg width="10" height="10" viewBox="0 0 10 10"><path fill="currentColor" d="M3 2l4 3-4 3Z"/></svg></span>'+
+        '<span class:unused={!'+k+'Expanded}><svg width="10" height="10" viewBox="0 0 10 10"><path fill="currentColor" d="M2 3l3 4 3-4Z"/></svg></span></span></span><img class="file-icon" width="16" height="16" src={'+k+'Icon}>'+
+        '<span class="file-caption">{'+k+'Name}</span>'
+    }
+    html += '<button class="file-row"'+(decorated?' aria-label={'+k+'}':'')+drop+(auxiliary ? '' : context)+' class:chosen={'+k+'On} class:folder={'+k+'Folder} class:unused={'+k+'Hide} onclick={'+k+'Open}>'+content+'</button>'
     if (auxiliary) {
-      html += '<button class="file-action" class:unused={'+k+'NoAction} onclick={'+k+'Action}>{'+k+'Text}</button></div>'
+      html += '<button class="file-action" class:unused={'+k+'NoAction} aria-label={'+k+'Text} onclick={'+k+'Action}>{'+k+'Glyph}</button>'
+      values[k+'Glyph'] = ''
+      if (secondary) {
+        html += '<button class="file-secondary" class:unused={'+k+'NoSecondary} aria-label={'+k+'SecondaryLabel} onclick={'+k+'Secondary}><img width="14" height="14" src={'+k+'SecondaryIcon}></button>'
+        values[k+'SecondaryLabel'] = values[k+'SecondaryIcon'] = ''
+        values[k+'NoSecondary'] = 1
+        actions[k+'Secondary'] = () => {
+          const current = tree.rows[tree.offset+i]
+          if (current?.secondaryLabel && current === visible[i]) options.onSecondary(current)
+        }
+      }
+      html += '</div>'
       values[k+'NoAction'] = 1
       values[k+'Text'] = ''
       actions[k+'Action'] = () => {
@@ -269,8 +292,10 @@ export function fileTreeView(id, options = {}) {
     pointer:drag?.pointer, dispose(){drag?.dispose()},
     tree, actions, values, html:html+'</div>',
     css:'.file-tree{overflow:hidden}.file-row{display:block;width:100%;height:'+tree.rowHeight+'px;text-align:left;overflow:hidden;white-space:pre;text-overflow:ellipsis}.file-row.unused{display:none}'+
+      (decorated?'#'+id+' .file-row{display:flex;align-items:center;justify-content:flex-start;padding:0 5px}#'+id+' .file-row.unused{display:none}'+
+        '.file-indent,.file-icon,.file-arrow{flex-shrink:0;pointer-events:none}.file-arrow{width:14px}.file-arrow .unused{display:none}.file-caption{margin-left:5px;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;pointer-events:none}':'')+
       (drag?'#'+id+' .file-row.dropTarget{background:#67452e;color:#fff0df}':'')+
-      (auxiliary?'.file-line{display:flex;align-items:center}.file-line .file-row{flex:1;min-width:0;width:auto}.file-action{flex:none;height:'+tree.rowHeight+'px}.file-line.unused,.file-action.unused{display:none}':''),
+      (auxiliary?'.file-line{display:flex;align-items:center}.file-line .file-row{flex:1;min-width:0;width:auto}.file-action{flex:none;height:'+tree.rowHeight+'px}.file-line.unused,.file-action.unused,.file-secondary.unused{display:none}':''),
 
     render(host,height) {
       drag?.bind(host)
@@ -282,9 +307,22 @@ export function fileTreeView(id, options = {}) {
         if (auxiliary) {
           host.set(k+'NoAction', +!row?.actionLabel)
           host.set(k+'Text', row?.actionLabel || '')
+          host.set(k+'Glyph', row?.actionGlyph || row?.actionLabel || '')
+          if (secondary) {
+            host.set(k+'NoSecondary', +!row?.secondaryLabel)
+            host.set(k+'SecondaryLabel', row?.secondaryLabel || '')
+            host.set(k+'SecondaryIcon', row?.secondaryIcon || '')
+          }
         }
         host.set(k+'Hide', +!row)
         if (!row) continue
+        if (decorated) {
+          const depth = Math.min(40,Math.max(0,options.indentDepth?.(row) ?? row.depth))
+          host.set(k+'Indent','width:'+depth*16+'px')
+          host.set(k+'Expanded',+!!row.expanded)
+          host.set(k+'Icon',options.icon(row) || '')
+          host.set(k+'Name',row.label)
+        }
         host.set(k+'On', +row.selected)
         host.set(k+'Folder', +row.directory)
         host.set(k,'    '.repeat(Math.min(40,row.depth))+(row.directory ? row.expanded?'-  ':'+  ':'    ')+row.label)

@@ -25,6 +25,7 @@ const List = struct {
     ui: *Ui,
     id: Id,
     tree: bool,
+    icons: ?IconResolver = null,
     lazy: bool = false,
     data: []const u8 = "",
     rows: std.ArrayList(Row) = .empty,
@@ -192,6 +193,27 @@ const List = struct {
             try d.setAttribute(id, "aria-selected", if (active) "true" else "false");
             try d.setAttribute(id, "aria-label", row.label);
             if (branch) try d.setAttribute(id, "aria-expanded", if (row.closed) "false" else "true") else try d.removeAttribute(id, "aria-expanded");
+            if (l.icons) |icons| {
+                // Keep the slot itself as the hit target for selection, menus and drops.
+                const mark = d.node(id).first_child;
+                if (mark == d.node(id).last_child) {
+                    const image = try d.createElement("img");
+                    const text = try d.createText("");
+                    const caption = try d.createElement("span");
+                    try d.setAttribute(image, "style", "width:16px;height:16px;margin-right:5px;flex-shrink:0;pointer-events:none");
+                    try d.setAttribute(caption, "style", "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;pointer-events:none");
+                    d.appendChild(caption, text);
+                    d.appendChild(id, image);
+                    d.appendChild(id, caption);
+                }
+                const img = d.node(mark).next;
+                const text = d.node(d.node(id).last_child).first_child;
+                try d.setAttribute(id, "style", try std.fmt.bufPrint(&buf, "display:flex;align-items:center;height:{d}px;padding-left:{d}px", .{ l.height, (if (branch) @as(usize, 5) else 19) + row.depth * 16 }));
+                try d.setText(mark, if (!branch) "" else if (row.closed) "▸  " else "▾  ");
+                try d.setAttribute(img, "src", icons.resolve(icons.context, row.label, branch, !row.closed));
+                try d.setText(text, row.label);
+                continue;
+            }
             try d.setAttribute(id, "style", try std.fmt.bufPrint(&buf, "height:{d}px;line-height:{d}px;padding-left:{d}px", .{ l.height, l.height, 8 + row.depth * 16 }));
             const label = if (branch) try std.mem.concat(l.ui.gpa, u8, &.{ if (row.closed) "▸  " else "▾  ", row.label }) else row.label;
             defer if (branch) l.ui.gpa.free(label);
@@ -345,7 +367,21 @@ const List = struct {
     }
 };
 
+pub const IconResolver = struct {
+    context: *anyopaque,
+    resolve: *const fn (*anyopaque, []const u8, bool, bool) []const u8,
+};
+
 pub const Registry = struct {
+    /// Register trusted image keys without interpreting row text as markup.
+    /// The context must remain valid until the list is destroyed or rebound.
+    pub fn setIcons(reg: *Registry, id: Id, resolver: IconResolver) !void {
+        const list = reg.entries.get(id) orelse return error.MissingList;
+        list.icons = resolver;
+        list.dirty = true;
+        list.ui.doc.needs_paint = true;
+    }
+
     entries: std.AutoHashMapUnmanaged(Id, *List) = .empty,
     pub fn observe(reg: *Registry, ui: *Ui, kind: dom.MutationKind, id: Id) !void {
         if (kind == .attribute) {

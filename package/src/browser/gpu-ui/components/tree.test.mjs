@@ -240,3 +240,36 @@ test('edge scroll keeps source identity and disposal stops scrolling',t=>{
   t.mock.timers.tick(500)
   assert.equal(view.tree.offset,1)
 })
+
+test('decorated slots retain labels, depth, icon and disclosure across recycling', () => {
+  const treeView=fileTreeView('nodes',{slots:1,rowHeight:25,icon:r=>'asset:'+r.label})
+  const output={}
+  const host={set:(k,v)=>{output[k]=v}}
+  treeView.tree.setRows([row('folder',0,true,true),row('leaf',1)])
+  treeView.render(host,25)
+  assert.equal(output.nodes0Expanded,1)
+  assert.equal(output.nodes0Name,'folder')
+  assert.equal(output.nodes0Icon,'asset:folder')
+  treeView.tree.scroll(25)
+  treeView.render(host,25)
+  assert.equal(output.nodes0Expanded,0)
+  assert.equal(output.nodes0Name,'leaf')
+  assert.equal(output.nodes0Icon,'asset:leaf')
+  assert.equal(output.nodes0Indent,'width:16px')
+  assert.equal(output.nodes0.trim(),'leaf')
+})
+
+test('secondary row controls cannot act on a replacement entry before repaint', () => {
+  const edits=[]
+  const view=fileTreeView('projects',{slots:1,rowHeight:23,onAction(){},onSecondary:r=>edits.push(r.id)})
+  const project=id=>({...row(id,0,true),actionLabel:'More',secondaryLabel:'Edit '+id,secondaryIcon:'edit'})
+  view.tree.setRows([project('a')])
+  view.render({set(){}},23)
+  view.actions.projects0Secondary()
+  view.tree.setRows([project('b')])
+  view.actions.projects0Secondary()
+  assert.deepEqual(edits,['a'])
+  view.render({set(){}},23)
+  view.actions.projects0Secondary()
+  assert.deepEqual(edits,['a','b'])
+})

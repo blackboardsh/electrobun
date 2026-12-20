@@ -53,6 +53,18 @@ Run `node --test tree.test.mjs` from this directory.
 
 ## Secondary actions
 
+Pass `icon(row)` to return an image key or PNG data URL. The row reserves a
+16 × 16 icon slot and separates the disclosure arrow, indentation, and text.
+The button retains the original accessible name and owns all pointer events.
+For filtered subtrees, `indentDepth(row)` can adjust visual indentation
+without changing parent relationships or keyboard navigation.
+
+In native Zig, call `ui.virtual_lists.setIcons(treeId, .{ .context = ctx,
+.resolve = resolveIcon })` on the mounted UI while holding the UI lock.
+The resolver receives the context, row label, folder flag and expanded flag.
+Return a trusted image key from the resolver. Keep the context alive for
+the duration of the binding.
+
 Pass `onAction(row)` to `fileTreeView` to enable an additional button for
 rows with an `actionLabel`. Clicking this button leaves selection and
 expansion unchanged. Other rows use the full width. The label is bound as
@@ -98,3 +110,10 @@ source row object also cancels the drop.
 
 For the native `<file-tree ondrop={handler}>` contract, see the
 [UI core guide](../../../ui-core/README.md).
+
+When using row actions, supply an optional `actionGlyph` to display a short
+symbol while retaining the full `actionLabel` for assistive technology.
+For a second action supply `onSecondary(row)` and set `secondaryLabel` and
+`secondaryIcon` on rows that provide this action. The host can style the
+button using `.file-secondary`. Both handlers ignore stale slots if the
+underlying entry changed between rendering and activation.
