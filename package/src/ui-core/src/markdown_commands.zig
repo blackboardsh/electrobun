@@ -5,7 +5,8 @@ const Edit = @import("code_edit.zig").Edit;
 const Allocator = std.mem.Allocator;
 const S = []const u8;
 
-pub const Command = enum { bold, italic, strike, code, link, heading, quote, bullet, ordered, task, undo, redo };
+const blocks = @import("markdown_blocks.zig");
+pub const Command = enum { heading2, codeblock, rule, table, addrow, addcolumn, deleterow, deletecolumn, deletetable, bold, italic, strike, code, link, heading, quote, bullet, ordered, task, undo, redo };
 
 fn inlineEdit(a: Allocator, text: S, anchor: u32, caret: u32, left: S, right: S, link: bool) !Edit {
     const lo = @min(anchor, caret);
@@ -34,6 +35,7 @@ fn inlineEdit(a: Allocator, text: S, anchor: u32, caret: u32, left: S, right: S,
 fn prefixLen(cmd: Command, s: S) usize {
     return switch (cmd) {
         .quote => if (std.mem.startsWith(u8, s, "> ")) 2 else 0,
+        .heading2 => if (std.mem.startsWith(u8, s, "## ")) 3 else 0,
         .heading => blk: {
             var i: usize = 0;
             while (i < s.len and s[i] == '#') i += 1;
@@ -78,6 +80,7 @@ fn blockEdit(a: Allocator, text: S, anchor: u32, caret: u32, cmd: Command) !Edit
         const indent = line.len - rest.len;
         const old = prefixLen(cmd, rest);
         var skip = old;
+        if (cmd == .heading2 and old == 0) skip = prefixLen(.heading, rest);
         if (!remove and old == 0 and (cmd == .ordered or cmd == .task or cmd == .bullet)) {
             skip = @max(prefixLen(.ordered, rest), prefixLen(.bullet, rest), prefixLen(.task, rest));
         }
@@ -90,6 +93,7 @@ fn blockEdit(a: Allocator, text: S, anchor: u32, caret: u32, cmd: Command) !Edit
                 .bullet => try out.appendSlice(a, "- "),
                 .quote => try out.appendSlice(a, "> "),
                 .heading => try out.appendSlice(a, "# "),
+                .heading2 => try out.appendSlice(a, "## "),
                 else => unreachable,
             }
         }
@@ -118,6 +122,9 @@ pub fn format(a: Allocator, text: S, anchor: u32, caret: u32, cmd: Command) !Edi
         .strike => inlineEdit(a, text, anchor, caret, "~~", "~~", false),
         .code => inlineEdit(a, text, anchor, caret, "`", "`", false),
         .link => inlineEdit(a, text, anchor, caret, "[", "](https://)", true),
+        .codeblock => blocks.codeBlock(a, text, anchor, caret),
+        .rule, .table => blocks.insert(a, text, anchor, caret, cmd == .table),
+        .addrow, .addcolumn, .deleterow, .deletecolumn, .deletetable => blocks.modify(a, text, caret, std.meta.stringToEnum(blocks.Action, @tagName(cmd)).?),
         .undo, .redo => unreachable,
         else => blockEdit(a, text, anchor, caret, cmd),
     };

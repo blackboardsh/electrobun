@@ -263,6 +263,9 @@ export function mountUI(host, runtime, options) {
       if (!ui.markdownMode(node(selector), !!visual)) throw Error('Expected a Markdown textarea')
       invalidate()
     },
+    markdownInTable(selector) {
+      return !!ui.markdownInTable(node(selector))
+    },
     markdownCommand(selector, name) {
       const changed = !!ui.markdownCommand(node(selector), ...copy(name))
       invalidate()

@@ -145,6 +145,7 @@ pub const EditState = struct {
     release_tab: bool = false,
     line_starts: std.ArrayList(u32) = .empty,
     position: ?Position = null,
+    table_context: ?struct { caret: u32, active: bool } = null,
     reveal_after_layout: bool = false,
     /// IME composition range (marked text), if composing
     composing: ?[2]u32 = null,
@@ -1805,6 +1806,7 @@ pub const Interaction = struct {
             e.runs.clearRetainingCapacity();
             e.line_starts.clearRetainingCapacity();
             e.position = null;
+            e.table_context = null;
         }
         ix.doc.markLayoutDirty(id);
         ix.doc.node(id).flags.text_dirty = true;
@@ -2573,6 +2575,15 @@ pub const Interaction = struct {
         if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.readonly) or n.hasAttr(ix.doc.atoms.disabled)) return false;
         const attr = ix.doc.getAttribute(id, "markdown") orelse return false;
         return !std.ascii.eqlIgnoreCase(attr, "false") and !std.mem.eql(u8, attr, "0");
+    }
+
+    pub fn markdownInTable(ix: *Interaction, id: NodeId) bool {
+        if (!ix.markdownEnabled(id)) return false;
+        const e = ix.edits.get(id) orelse return false;
+        if (e.table_context) |cached| if (cached.caret == e.caret) return cached.active;
+        const active = @import("markdown_blocks.zig").inTable(e.text.items, e.caret);
+        e.table_context = .{ .caret = e.caret, .active = active };
+        return active;
     }
 
     /// Apply one undoable formatting operation to a Markdown field. A toolbar
@@ -3639,4 +3650,49 @@ test "line commands keep reversed selections, support undo and respect editing g
     try t.expectEqualStrings("one\ntwo", e.text.items);
     try t.expectEqual(0, e.undo.items.len);
     try t.expectEqual(1, e.redo.items.len);
+}
+
+test "markdown commands table context, mutation and undo are shared by hosts" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='note' markdown>Hello</textarea>");
+    ui.resize(400, 300, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("note");
+    const ix = &ui.ix;
+    const e = try ix.editState(id);
+    try t.expect(ix.markdownCommand(id, "heading2"));
+    try t.expectEqualStrings("## Hello", e.text.items);
+    try t.expect(ix.markdownCommand(id, "codeblock"));
+    try t.expectEqualStrings("```\n## Hello\n```", e.text.items);
+    try t.expect(ix.markdownCommand(id, "codeblock"));
+    try t.expectEqualStrings("## Hello", e.text.items);
+    try t.expect(ix.markdownCommand(id, "heading2"));
+    try t.expect(ix.markdownCommand(id, "rule"));
+    try t.expectEqualStrings("Hello\n\n---\n\n", e.text.items);
+    try t.expect(ix.markdownCommand(id, "undo"));
+    try t.expect(!ix.markdownInTable(id));
+    try t.expect(!ix.markdownCommand(id, "addrow"));
+    try t.expect(ix.markdownCommand(id, "table"));
+    const initial = "Hello\n\n|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |";
+    try t.expectEqualStrings(initial, e.text.items);
+    try t.expect(ix.markdownInTable(id));
+    try t.expect(ix.markdownCommand(id, "addrow"));
+    try t.expectEqualStrings(initial ++ "\n|  |  |  |", e.text.items);
+    try t.expect(ix.markdownCommand(id, "addcolumn"));
+    ix.textInput("new");
+    try t.expect(std.mem.indexOf(u8, e.text.items, "|  | new |  |  |") != null);
+    try t.expect(ix.markdownCommand(id, "deletecolumn"));
+    try t.expect(ix.markdownCommand(id, "deleterow"));
+    try t.expectEqualStrings(initial, e.text.items);
+    try t.expect(ix.markdownCommand(id, "deletetable"));
+    try t.expectEqualStrings("Hello\n\n", e.text.items);
+    try t.expect(!ix.markdownInTable(id));
+    try t.expect(ix.markdownCommand(id, "undo"));
+    try t.expectEqualStrings(initial, e.text.items);
+    try t.expect(ix.markdownInTable(id));
+    try t.expect(ix.markdownCommand(id, "redo"));
+    try t.expect(!ix.markdownInTable(id));
 }

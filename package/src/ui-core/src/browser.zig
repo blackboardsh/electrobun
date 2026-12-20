@@ -393,6 +393,9 @@ export fn markdownMode(id: u32, visual: bool) bool {
     active.rt.flush();
     return true;
 }
+export fn markdownInTable(id: u32) bool {
+    return ui.ix.markdownInTable(id);
+}
 export fn markdownCommand(id: u32, p: [*]u8, len: usize) bool {
     defer a.free(p[0..@max(1, len)]);
     const changed = ui.ix.markdownCommand(id, p[0..len]);
