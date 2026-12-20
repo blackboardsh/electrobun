@@ -203,6 +203,8 @@ pub fn fromValue(comptime T: type, v: Value) T {
 
 /// Bind all reactive fields and methods of `self` into `scope`.
 pub fn bindStruct(comptime T: type, rt: *Runtime, gpa: Allocator, self: *T, scope: ScopeId) !void {
+    // Large workbenches bind hundreds of signals and handlers in one view.
+    @setEvalBranchQuota(comptime @intCast(1000 + 8 * (@typeInfo(T).@"struct".field_names.len + std.meta.declarations(T).len)));
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |fname, F| {
         if (comptime isSignal(F)) {
