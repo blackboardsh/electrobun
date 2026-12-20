@@ -82,6 +82,7 @@ pub const Ui = struct {
             .animator = undefined,
             .images = images.Store.init(gpa),
         };
+        ui.images.owner = doc;
         ui.ix = events.Interaction.init(gpa, doc, &ui.layout, &ui.dl);
         ui.animator = anim.Animator.init(gpa, doc, &ui.styles);
         ui.styles.on_style_change = anim.Animator.onStyleChange;

@@ -214,6 +214,30 @@ export function mountUI(host, runtime, options) {
       invalidate()
     },
     focus(selector) { root.focus({preventScroll:true}); ui.focusNode(selector?node(selector):0); invalidate() },
+    setImage(url,width,height,rgba) {
+      if (dead) return
+      if (typeof url !== 'string' || !url || !Number.isInteger(width) || !Number.isInteger(height) ||
+          width <= 0 || height <= 0 || !ArrayBuffer.isView(rgba) || rgba.BYTES_PER_ELEMENT !== 1 ||
+          width * height * 4 !== rgba.byteLength) throw new TypeError('Expected a key and packed RGBA8 pixels')
+      const key = new TextEncoder().encode(url)
+      const length = key.length + rgba.byteLength
+      if (length > 0xffffffff) throw new RangeError('Image too large')
+      // An allocation may grow WASM memory and detach the caller's view.
+      if (rgba.buffer === ui.memory.buffer) rgba = rgba.slice()
+      const ptr = ui.alloc(length)
+      if (!ptr) throw Error('GPU UI ran out of memory')
+      const bytes = new Uint8Array(ui.memory.buffer,ptr,length)
+      bytes.set(key)
+      bytes.set(rgba,key.length)
+      if (!ui.setImage(ptr,length,key.length,width,height)) throw Error('Could not set GPU UI image')
+      invalidate()
+    },
+    removeImage(url) {
+      if (dead) return
+      if (typeof url !== 'string' || !url) throw new TypeError('Expected an image key')
+      ui.removeImage(...copy(url))
+      invalidate()
+    },
     bodyClass(value) {
       if (dead || bodyClass === value) return
       ui.bodyClass(...copy(value))

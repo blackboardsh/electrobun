@@ -75,6 +75,8 @@ pub const Store = struct {
     base_dir: []const u8 = "",
     io: ?std.Io = null,
     frame: u64 = 0,
+    owner: ?*dom.Document = null,
+    generation: u32 = 1,
 
     pub fn init(gpa: Allocator) Store {
         var s = Store{ .gpa = gpa };
@@ -117,11 +119,64 @@ pub const Store = struct {
         return s.add(.{ .w = w, .h = h, .px = copy, .css_w = @floatFromInt(w), .css_h = @floatFromInt(h) });
     }
 
+    fn changed(s: *Store, url: []const u8) void {
+        const doc = s.owner orelse return;
+        doc.needs_paint = true;
+        for (doc.nodes.items, 0..) |maybe, i| {
+            const id: dom.NodeId = @intCast(i);
+            if (maybe == null or !std.mem.eql(u8, doc.tagName(id), "img")) continue;
+            const src = doc.getAttribute(id, "src") orelse continue;
+            if (std.mem.eql(u8, src, url)) doc.markLayoutDirty(id);
+        }
+    }
+
+    /// Bind a reusable <img src> key to a copy of premultiplied RGBA8 pixels.
+    /// Replacing pixels preserves the ID and invalidates cached textures.
+    pub fn setPixels(s: *Store, url: []const u8, w: u32, h: u32, px: []const u8) !void {
+        if (url.len == 0 or w == 0 or h == 0 or px.len % 4 != 0 or @as(u64, w) * h != px.len / 4) return error.InvalidImage;
+        const data = try s.gpa.dupe(u8, px);
+        errdefer s.gpa.free(data);
+        s.generation +%= 1;
+        const img = Image{ .w = w, .h = h, .px = data, .css_w = @floatFromInt(w), .css_h = @floatFromInt(h), .version = s.generation };
+        if (s.by_url.get(url)) |id| {
+            const old = s.images.items[id].?;
+            s.gpa.free(old.px);
+            s.images.items[id] = img;
+            if (old.w == w and old.h == h) {
+                if (s.owner) |doc| doc.needs_paint = true;
+                return;
+            }
+        } else {
+            const key = try s.gpa.dupe(u8, url);
+            errdefer s.gpa.free(key);
+            try s.by_url.ensureUnusedCapacity(s.gpa, 1);
+            if (s.images.items.len == 0) try s.images.append(s.gpa, null);
+            const id = for (s.images.items[1..], 1..) |entry, i| {
+                if (entry == null) {
+                    s.images.items[i] = img;
+                    break @as(u32, @intCast(i));
+                }
+            } else try s.add(img);
+            s.by_url.putAssumeCapacity(key, id);
+        }
+        if (s.failed.fetchRemove(url)) |entry| s.gpa.free(entry.key);
+        s.changed(url);
+    }
+
+    pub fn removePixels(s: *Store, url: []const u8) void {
+        const entry = s.by_url.fetchRemove(url) orelse return;
+        defer s.gpa.free(entry.key);
+        s.gpa.free(s.images.items[entry.value].?.px);
+        s.images.items[entry.value] = null;
+        s.changed(entry.key);
+    }
+
     /// Look up or load an image by URL (data:, file paths). Null if it
     /// cannot be loaded.
     pub fn load(s: *Store, url: []const u8) ?u32 {
         if (s.by_url.get(url)) |id| return id;
-        if (s.failed.contains(url)) return null;
+        // Missing dynamic slots never resolve against a native base directory.
+        if (std.mem.startsWith(u8, url, "slot:") or s.failed.contains(url)) return null;
         const decoded = s.loadUrl(url) orelse {
             const k = s.gpa.dupe(u8, url) catch return null;
             s.failed.put(s.gpa, k, {}) catch s.gpa.free(k);
@@ -197,4 +252,29 @@ fn hashSubtree(doc: *const dom.Document, id: dom.NodeId, h: *std.hash.Wyhash) vo
     }
     var c = n.first_child;
     while (c != dom.null_id) : (c = doc.node(c).next) hashSubtree(doc, c, h);
+}
+
+test "replace and evict pixel slots without leaking keys or reusing texture versions" {
+    const t = std.testing;
+    var store = Store.init(t.allocator);
+    defer store.deinit();
+    try t.expect(store.load("preview") == null);
+    try store.setPixels("preview", 1, 1, &.{ 255, 0, 0, 255 });
+    const id = store.load("preview").?;
+    const version = store.get(id).?.version;
+    try t.expectError(error.InvalidImage, store.setPixels("preview", 0, 1, &.{}));
+    try t.expectError(error.InvalidImage, store.setPixels("preview", 0xffffffff, 0xffffffff, &.{ 1, 2, 3, 4 }));
+    try t.expectEqual(version, store.get(id).?.version);
+    try store.setPixels("preview", 2, 1, &.{ 0, 0, 0, 255, 1, 2, 3, 4 });
+    try t.expectEqual(id, store.load("preview").?);
+    const second = store.get(id).?;
+    try t.expect(second.version != version and second.w == 2 and second.px[7] == 4);
+    const old = second.version;
+    store.removePixels("preview");
+    try t.expect(store.get(id) == null);
+    try store.setPixels("next", 1, 1, &.{ 0, 0, 0, 0 });
+    try t.expectEqual(id, store.load("next").?);
+    try t.expect(store.get(id).?.version != old);
+    store.removePixels("next");
+    store.removePixels("next");
 }

@@ -314,6 +314,28 @@ export fn focusNode(id: u32) void {
     if (id == 0) ui.ix.blur() else if (ui.doc.get(id) != null) ui.ix.focus(id, true);
     active.rt.flush();
 }
+// One allocation holds the UTF-8 key and straight RGBA8 payload.
+export fn setImage(p: [*]u8, len: usize, key_len: usize, w: u32, h: u32) bool {
+    defer a.free(p[0..@max(1, len)]);
+    if (key_len == 0 or key_len >= len) return false;
+    const pixels = p[key_len..len];
+    if (pixels.len % 4 != 0 or @as(u64, w) * h != pixels.len / 4) return false;
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        const alpha: u16 = pixels[i + 3];
+        if (alpha < 255) for (pixels[i..][0..3]) |*c| {
+            c.* = @intCast((@as(u16, c.*) * alpha + 127) / 255);
+        };
+    }
+    ui.images.setPixels(p[0..key_len], w, h, pixels) catch return false;
+    return true;
+}
+
+export fn removeImage(p: [*]u8, len: usize) void {
+    defer a.free(p[0..@max(1, len)]);
+    ui.images.removePixels(p[0..len]);
+}
+
 // Changing a document palette must not recreate its input and undo state.
 export fn bodyClass(p: [*]u8, len: usize) void {
     defer a.free(p[0..@max(1, len)]);

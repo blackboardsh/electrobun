@@ -45,6 +45,28 @@ for (const engine of ['chromium','webkit']) {
         await frame()
         return [...colors,pixel(400),right.field('#field')]
       }
+      window.imageTest = async () => {
+        const element = document.createElement('div')
+        element.style.cssText='position:absolute;top:0;left:0;width:80px;height:80px'
+        host.append(element)
+        const view=UI.mountUI(element,kit,{windowRenderer,layer:1,
+          html:'<img src="preview">',css:'body{margin:0;background:#000}img{display:block;width:80px;height:80px}'})
+        const ctx=host.querySelector('canvas').getContext('2d')
+        const pixel=async()=>{
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+          return Array.from(ctx.getImageData(30,30,1,1).data)
+        }
+        const colors=[await pixel()]
+        view.setImage('preview',1,1,new Uint8ClampedArray([255,0,0,128]))
+        colors.push(await pixel())
+        view.setImage('preview',1,1,new Uint8Array([0,255,0,255]))
+        colors.push(await pixel())
+        view.removeImage('preview')
+        colors.push(await pixel())
+        view.dispose()
+        element.remove()
+        return colors
+      }
       window.scrollTest = async () => {
         const scroll = document.createElement('div')
         scroll.style.cssText='position:absolute;top:20px;left:40px;width:100px;height:70px;overflow:auto'
@@ -109,6 +131,8 @@ for (const engine of ['chromium','webkit']) {
     assert.deepEqual(after,[255,0,0])
     assert.notDeepEqual(outside,after)
     assert.notDeepEqual(removed,after)
+    assert.deepEqual(await page.evaluate(()=>window.imageTest()),[
+      [0,0,0,255],[128,0,0,255],[0,255,0,255],[0,0,0,255]])
     console.log(engine,'shared UI heap, isolated fields, actions, disposal and independent region paints passed')
   } finally {await browser.close()}
 }

@@ -48,6 +48,24 @@ See [GPU UI comparisons and acceptance tests](PARITY.md) for responsive layout c
 * **Any language:** the C ABI in `src/capi.zig` (templates + named signals/handlers need no
   callbacks across the boundary).
 
+### Updating an image in place
+
+Use a stable source such as `<img src="slot:preview">` in a template. A
+missing `slot:` key stays empty and never triggers a file read. Update the
+slot under the same lock used to change other UI state.
+
+- Native Zig uses `try ui.images.setPixels("slot:preview", width, height, premultipliedRGBA)`.
+  Pass packed, premultiplied RGBA8 bytes. The store copies them, retains
+  the image ID across replacements and updates its texture version.
+  Call `ui.images.removePixels("slot:preview")` to release the pixels.
+- In the browser, call `surface.setImage("slot:preview", width, height, imageData.data)`
+  on the result of `mountUI`. Pass straight RGBA8 bytes from a Uint8Array
+  or Uint8ClampedArray. The engine premultiplies a copy. Call
+  `surface.removeImage("slot:preview")` to clear it.
+
+Each document has independent slots. A size change updates intrinsic image
+layout. Replacing pixels of the same size only requests paint.
+
 ## Developing
 
 ```
