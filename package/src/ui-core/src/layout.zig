@@ -186,6 +186,7 @@ pub const ReplacedHooks = struct {
     ctx: ?*anyopaque = null,
     /// natural size of an image-like element (img src loaded), if known
     natural_size: ?*const fn (ctx: ?*anyopaque, doc: *Document, node: NodeId) ?[2]f32 = null,
+    control_runs: ?*const fn (ctx: ?*anyopaque, node: NodeId) []const @import("paint.zig").TextRun = null,
     /// current text of a text control (input/textarea), if overridden
     control_text: ?*const fn (ctx: ?*anyopaque, doc: *Document, node: NodeId) ?[]const u8 = null,
 };
@@ -966,6 +967,9 @@ pub const Layout = struct {
                 try b.addText(.{ .node = it.node, .pseudo = .marker }, ph_style, ph);
             } else if (n.tag == w.textarea and @import("markdown.zig").enabled(doc.getAttribute(it.node, "markdown"))) {
                 b.markdown_source = text;
+                if (n.hasAttr(w.readonly) and std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown").?, "ranges")) {
+                    b.markdown_runs = if (L.hooks.control_runs) |runs| runs(L.hooks.ctx, it.node) else &.{};
+                }
             } else {
                 try b.addText(.{ .node = it.node }, st, text);
             }

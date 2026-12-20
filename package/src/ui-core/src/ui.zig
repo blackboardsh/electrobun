@@ -87,11 +87,17 @@ pub const Ui = struct {
         ui.animator = anim.Animator.init(gpa, doc, &ui.styles);
         ui.styles.on_style_change = anim.Animator.onStyleChange;
         ui.styles.on_style_change_ctx = &ui.animator;
-        ui.layout.hooks = .{ .ctx = ui, .control_text = controlText, .natural_size = naturalSize };
+        ui.layout.hooks = .{ .ctx = ui, .control_text = controlText, .control_runs = controlRuns, .natural_size = naturalSize };
         ui.paint_hooks = .{ .ctx = ui, .text_state = textState, .image_for = imageFor, .svg_image = svgImage };
         doc.observer = observe;
         doc.observer_ctx = ui;
         return ui;
+    }
+
+    fn controlRuns(ctx: ?*anyopaque, node: dom.NodeId) []const paint.TextRun {
+        const ui: *Ui = @ptrCast(@alignCast(ctx.?));
+        const e = ui.ix.edits.get(node) orelse return &.{};
+        return e.runs.items;
     }
 
     fn controlText(ctx: ?*anyopaque, doc: *dom.Document, node: dom.NodeId) ?[]const u8 {

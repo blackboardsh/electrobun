@@ -275,13 +275,29 @@ pub const Builder = struct {
     collapse_space: bool = true,
     owner_wraps: bool = true,
     markdown_source: ?[]const u8 = null,
+    markdown_runs: ?[]const @import("paint.zig").TextRun = null,
 
     // The style cache belongs to this layout, so fragment styles stay
     // valid for paint after the builder's scratch arena is released.
     fn addMarkdown(b: *Builder, in: Input, src: []const u8, output: Allocator, il: *InlineLayout) !*const InlineLayout.MarkdownStyles {
         const md = @import("markdown.zig");
         const kinds = try b.arena.alloc(u16, src.len);
-        il.markdown_spans = try md.classify(src, kinds, output);
+        if (b.markdown_runs) |runs| {
+            // Each range is a separate document. An unfinished fence in a
+            // streaming message must not affect later messages or plain text.
+            @memset(kinds, 0);
+            var spans: std.ArrayList(md.Span) = .empty;
+            for (runs) |run| {
+                if (run.foreground != null or run.background != null or run.end > src.len or run.start >= run.end) continue;
+                const local = try md.classify(src[run.start..run.end], kinds[run.start..run.end], output);
+                for (local) |span| try spans.append(output, .{
+                    .start = span.start + run.start,
+                    .end = span.end + run.start,
+                    .action = span.action,
+                });
+            }
+            il.markdown_spans = spans.items;
+        } else il.markdown_spans = try md.classify(src, kinds, output);
         const styles = try output.create(InlineLayout.MarkdownStyles);
         styles.* = .empty;
         var start: usize = 0;

@@ -1541,6 +1541,8 @@ pub const Interaction = struct {
 
     /// Update a selectable text viewport whose cursor is drawn by the host.
     /// Runs use ordered, non-overlapping UTF-8 byte ranges.
+    /// On a readonly textarea with markdown="ranges", a run with no
+    /// foreground or background opts into Markdown. All gaps stay literal.
     pub fn setViewport(ix: *Interaction, id: NodeId, text: []const u8, runs: []const paint.TextRun) !void {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
         var prev: u32 = 0;
@@ -1568,6 +1570,10 @@ pub const Interaction = struct {
         e.styled = true;
         e.runs.clearRetainingCapacity();
         e.runs.appendSliceAssumeCapacity(runs);
+        // The same bytes may now represent a different set of messages.
+        if (ix.doc.node(id).hasAttr(ix.doc.atoms.readonly) and std.ascii.eqlIgnoreCase(ix.doc.getAttribute(id, "markdown") orelse "", "ranges")) {
+            ix.doc.markLayoutDirty(id);
+        }
         e.reveal_after_layout = false;
         ix.doc.node(id).scroll_x = 0;
         ix.doc.node(id).scroll_y = if (follow) old_y else 0;
@@ -2446,4 +2452,48 @@ test "markdown task click toggles one marker and ignores modified, cancelled or 
     ix.pointerDown(x, y, 0, .{});
     ix.pointerUp(x, y, 0, .{});
     try t.expectEqualStrings(text, e.text.items);
+}
+
+test "readonly markdown ranges isolate fences, links and task markers from literal viewport text" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='log' readonly markdown='ranges' style='width:550px;height:250px;white-space:pre-wrap'></textarea>");
+    ui.resize(600, 300, 1);
+    _ = try ui.update();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("log");
+    const gap = "🌱 [gap](https://plain.test)\n";
+    const fg = gap ++ "[role](https://role.test)\n";
+    const bg = fg ++ "[error](https://error.test)\n";
+    const fence = bg ++ "~~~\n[unfinished](https://code.test)\n";
+    const text = fence ++ "[label](https://a.test)\n- [ ] check";
+    const runs = [_]paint.TextRun{
+        .{ .start = gap.len, .end = fg.len, .foreground = @import("geom.zig").Color.hex(0xaa7722) },
+        .{ .start = fg.len, .end = bg.len, .background = @import("geom.zig").Color.hex(0xbb2233) },
+        .{ .start = bg.len, .end = fence.len },
+        .{ .start = fence.len, .end = text.len },
+    };
+    try ix.setViewport(id, text, &runs);
+    _ = try ui.update();
+    const origin = ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expectEqual(2, il.markdown_spans.len);
+    try t.expectEqual(fence.len + 1, il.markdown_spans[0].start);
+    const label = il.caretAt(id, TextOffset.of(fence.len + 1)).?;
+    const x = origin[0] + label.x + 1;
+    const y = origin[1] + label.y + label.h / 2;
+    try t.expectEqualStrings("https://a.test", ix.markdownLinkAt(id, x, y) orelse return error.MissingLabel);
+    const task = il.caretAt(id, TextOffset.of(il.markdown_spans[1].start + 1)).?;
+    const tx = origin[0] + task.x + 1;
+    const ty = origin[1] + task.y + task.h / 2;
+    ix.pointerDown(tx, ty, 0, .{});
+    ix.pointerUp(tx, ty, 0, .{});
+    try t.expectEqualStrings(text, ix.value(id));
+    try ix.setViewport(id, text, runs[0..3]);
+    _ = try ui.update();
+    try t.expectEqual(0, layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.markdown_spans.len);
+    try t.expect(ix.markdownLinkAt(id, x, y) == null);
+    try t.expectEqualStrings(text, ix.value(id));
 }
