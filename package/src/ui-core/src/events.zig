@@ -1726,7 +1726,7 @@ pub const Interaction = struct {
             const remaining = max -| (e.text.items.len - (sel[1] - sel[0]));
             if (insert.len > remaining) insert = insert[0..utf8Floor(insert, remaining)];
         }
-        if (undoable) ix.pushUndo(e);
+        if (undoable and !layout.isPassword(ix.doc, id)) ix.pushUndo(e);
         e.text.replaceRange(ix.gpa, sel[0], sel[1] - sel[0], insert) catch return;
         e.caret = sel[0] + @as(u32, @intCast(insert.len));
         e.anchor = e.caret;
@@ -1981,6 +1981,7 @@ pub const Interaction = struct {
                 return;
             }
             if (eqKey(key, "c") or eqKey(key, "x")) {
+                if (layout.isPassword(doc, id)) return;
                 const sel = e.selection();
                 if (sel[0] != sel[1]) {
                     if (ix.host.clipboard_write) |f| f(ix.host.ctx, text[sel[0]..sel[1]]);

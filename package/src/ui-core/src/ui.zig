@@ -374,6 +374,35 @@ test "clicking into a placeholder puts the caret at the start of the value" {
     try std.testing.expectEqualStrings("ab", ui.ix.value(t));
 }
 
+test "password fields reject clipboard export and retain no typing history" {
+    const ui = try testUi("<input id='pw' type='password'><input id='plain'>");
+    defer ui.destroy();
+    const Spy = struct {
+        var copies: usize = 0;
+        fn copy(_: ?*anyopaque, _: []const u8) void {
+            copies += 1;
+        }
+    };
+    ui.ix.host.clipboard_write = Spy.copy;
+    const pw = ui.doc.elementById("pw");
+    const plain = ui.doc.elementById("plain");
+    for ([_]u32{ pw, plain }) |id| {
+        ui.ix.focus(id, true);
+        ui.ix.textInput("example");
+        ui.ix.textInput("!");
+        ui.ix.keyDown("a", .{ .meta = true, .ctrl = true });
+        ui.ix.keyDown("c", .{ .meta = true, .ctrl = true });
+        ui.ix.keyDown("x", .{ .meta = true, .ctrl = true });
+        if (id == pw) {
+            try std.testing.expectEqual(0, Spy.copies);
+            try std.testing.expectEqualStrings("example!", ui.ix.value(id));
+            try std.testing.expectEqual(0, (try ui.ix.editState(id)).undo.items.len);
+        }
+    }
+    try std.testing.expectEqual(2, Spy.copies);
+    try std.testing.expectEqualStrings("", ui.ix.value(plain));
+}
+
 test "password caret tracks the bullets, not the value bytes" {
     const ui = try testUi(
         \\<style>body { margin: 0; font-size: 10px } input { width: 300px }</style>
