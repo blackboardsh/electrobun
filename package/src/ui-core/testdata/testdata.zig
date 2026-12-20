@@ -13,7 +13,7 @@ pub fn log(comptime fmt: []const u8, args: anytype) void {
     std.debug.print(fmt, args);
 }
 pub const fonts = struct {
-    /// Roboto (Apache-2.0) subset: Latin-1, Greek, punctuation; glyf outlines, GPOS kern
+    /// Roboto (Apache-2.0) subset: Latin-1, Greek, punctuation, UI bullet and checkmark; glyf outlines, GPOS kern
     pub const roboto = @embedFile("fonts/Roboto-Subset.ttf");
     /// Source Sans 3 (OFL-1.1) subset: ASCII + é ü —; CFF outlines, GPOS kern, GSUB liga
     pub const source_sans = @embedFile("fonts/SourceSans3-Subset.otf");
