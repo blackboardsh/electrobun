@@ -40,6 +40,7 @@ pub const Frag = struct {
     last: bool = true,
     /// this text fragment is a generated ellipsis
     ellipsis: bool = false,
+    replacement: bool = false,
 };
 
 pub const PGlyph = struct {
@@ -88,6 +89,9 @@ pub const InlineLayout = struct {
     frags: []Frag = &.{},
     glyphs: []PGlyph = &.{},
     markdown: ?*const MarkdownStyles = null,
+    /// Source offset at the start of each visual Markdown row. A hard
+    /// break includes any hidden prefix. Soft wraps include opening syntax.
+    visual_starts: []const u32 = &.{},
     markdown_spans: []const @import("markdown.zig").Span = &.{},
     syntax: []const @import("code_syntax.zig").Kind = &.{},
     width: f32 = 0,
@@ -117,9 +121,32 @@ pub const InlineLayout = struct {
     pub fn caretAt(il: *const InlineLayout, node: NodeId, at: TextOffset) ?Caret {
         const offset = at.int();
         var best: ?Caret = null;
-        for (il.frags) |f| {
+        var fragments = il.frags;
+        if (il.visual_starts.len != 0) {
+            // Hidden syntax has no glyph. Keep its caret on the same row,
+            // including leading/trailing delimiters and entirely empty lines.
+            var lo: usize = 0;
+            var hi = il.visual_starts.len;
+            while (lo + 1 < hi) {
+                const mid = (lo + hi) / 2;
+                if (il.visual_starts[mid] <= offset) lo = mid else hi = mid;
+            }
+            const row = il.lines[lo];
+            fragments = il.frags[row.frag_start..row.frag_end];
+            best = .{ .x = row.x, .y = row.y, .h = row.h };
+        }
+        for (fragments) |f| {
             if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
-            if (offset < f.text_start or offset > f.text_end) continue;
+            if (offset < f.text_start) continue;
+            if (offset > f.text_end) {
+                if (il.visual_starts.len != 0) best.?.x = f.x + f.w;
+                continue;
+            }
+            if (f.replacement and offset < f.text_end) {
+                // The state byte inside [x] still addresses the checkbox.
+                const part = @as(f32, @floatFromInt(offset - f.text_start)) / @as(f32, @floatFromInt(f.text_end - f.text_start));
+                return .{ .x = f.x + f.w * part, .y = il.lines[f.line].y, .h = il.lines[f.line].h };
+            }
             var x = f.x;
             for (il.glyphs[f.glyph_start..f.glyph_end]) |g| {
                 if (g.src >= offset) break;
@@ -160,6 +187,9 @@ pub const InlineLayout = struct {
             // candidate caret positions at each glyph boundary
             var x = f.x;
             var off = f.text_start;
+            // At a gap between runs the same point can represent two source
+            // positions. Clicking into the right run should edit that run.
+            if (il.visual_starts.len != 0 and px >= x and px - x == best_d) best = off;
             consider(&best, &best_d, x, off, px);
             for (il.glyphs[f.glyph_start..f.glyph_end], 0..) |g, gi| {
                 x = f.x + g.x + g.advance;
@@ -214,6 +244,7 @@ const ItemKind = enum(u8) { text, atomic, open, close, br };
 
 const ItemData = struct {
     kind: ItemKind,
+    replacement: bool = false,
     newline_offset: u32 = 0,
     item: Item,
     style: *const Style,
@@ -275,6 +306,8 @@ pub const Builder = struct {
     collapse_space: bool = true,
     owner_wraps: bool = true,
     markdown_source: ?[]const u8 = null,
+    markdown_visual: bool = false,
+    visual_kinds: []const u16 = &.{},
     markdown_runs: ?[]const @import("paint.zig").TextRun = null,
 
     // The style cache belongs to this layout, so fragment styles stay
@@ -297,21 +330,44 @@ pub const Builder = struct {
                 });
             }
             il.markdown_spans = spans.items;
+        } else if (b.markdown_visual) {
+            il.markdown_spans = try md.visual(src, kinds, output);
+            b.visual_kinds = kinds;
         } else il.markdown_spans = try md.classify(src, kinds, output);
         const styles = try output.create(InlineLayout.MarkdownStyles);
         styles.* = .empty;
         var start: usize = 0;
         while (start < src.len) {
             const kind = kinds[start];
+            const glyph = if (b.markdown_visual) md.replacement(kind) else null;
             var end = start + 1;
-            while (end < src.len and kinds[end] == kind) end += 1;
+            if (glyph != null) {
+                // Adjacent quotes are separate glyphs even when their kinds
+                // match. Only a checkbox consumes a three-byte marker.
+                if (src[start] == '[') end = start + 3;
+            } else {
+                while (end < src.len and kinds[end] == kind) end += 1;
+                if (b.markdown_visual and md.hidden(kind)) {
+                    start = end;
+                    continue;
+                }
+            }
             const st = if (kind == 0) in.owner_style else styles.get(kind) orelse blk: {
                 const s = try output.create(Style);
                 s.* = md.styled(in.owner_style, kind);
                 try styles.put(output, kind, s);
                 break :blk s;
             };
-            try b.addTextAt(in.owner, st, src[start..end], start);
+            if (glyph) |text| {
+                // Map every byte of the replacement to the source marker.
+                // The sentinel addresses its end, independent of UTF-8 size.
+                const map = try b.arena.alloc(u32, text.len + 1);
+                @memset(map[0..text.len], @intCast(start));
+                map[text.len] = @intCast(end);
+                try b.pushTextItem(in.owner, st, text, map);
+                b.items.items[b.items.items.len - 1].replacement = true;
+                b.collapse_space = false;
+            } else try b.addTextAt(in.owner, st, src[start..end], start);
             start = end;
         }
         return styles;
@@ -324,7 +380,9 @@ pub const Builder = struct {
     fn addTextAt(b: *Builder, item: Item, st: *const Style, src: []const u8, base: usize) !void {
         if (src.len == 0) return;
         const ws = st.white_space;
-        const collapse = ws == .normal or ws == .nowrap or ws == .pre_line;
+        // Visual editing must preserve literal indentation and source
+        // line breaks even if the enclosing theme overrides white-space.
+        const collapse = !b.markdown_visual and (ws == .normal or ws == .nowrap or ws == .pre_line);
         var out: std.ArrayList(u8) = .empty;
         var map: std.ArrayList(u32) = .empty;
         var i: usize = 0;
@@ -334,7 +392,7 @@ pub const Builder = struct {
                 i += 1;
                 continue;
             }
-            if (c == '\n' and !(ws == .normal or ws == .nowrap)) {
+            if (c == '\n' and (b.markdown_visual or !(ws == .normal or ws == .nowrap))) {
                 // preserved newline: forced break item
                 if (out.items.len > 0) {
                     try map.append(b.arena, @intCast(base + i)); // end sentinel: the newline
@@ -602,7 +660,7 @@ pub const Builder = struct {
         {
             var line_start: usize = 0;
             // skip leading collapsible spaces
-            while (line_start < units.len and units[line_start].space) line_start += 1;
+            while (!b.markdown_visual and line_start < units.len and units[line_start].space) line_start += 1;
             var w: f32 = in.indent;
             var last_break: ?usize = null;
             var last_emergency: ?usize = null;
@@ -625,7 +683,7 @@ pub const Builder = struct {
                     if (brk) |bi| {
                         try ranges.append(b.arena, .{ .start = line_start, .end = bi + 1 });
                         line_start = bi + 1;
-                        while (line_start < units.len and units[line_start].space and units[line_start].kind != .forced_break) line_start += 1;
+                        while (!b.markdown_visual and line_start < units.len and units[line_start].space and units[line_start].kind != .forced_break) line_start += 1;
                         // re-measure from new line start to i
                         w = 0;
                         last_break = null;
@@ -670,6 +728,7 @@ pub const Builder = struct {
         // inline boxes open across lines
         var open_stack: std.ArrayList(u32) = .empty;
 
+        const visual_starts = if (b.markdown_visual and in.perform) try out_a.alloc(u32, ranges.items.len) else null;
         for (ranges.items, 0..) |r, li| {
             var end = r.end;
             const is_last_line = li == ranges.items.len - 1;
@@ -756,7 +815,7 @@ pub const Builder = struct {
                 if (it.style.vertical_align == .bottom) top = @min(top, bottom - oh);
             }
             var line_h = bottom - top;
-            if (empty_line and units.len > 0 and r.end > r.start and units[r.end - 1].kind != .forced_break) line_h = 0;
+            if (!b.markdown_visual and empty_line and units.len > 0 and r.end > r.start and units[r.end - 1].kind != .forced_break) line_h = 0;
             const baseline = y - top;
 
             // horizontal alignment
@@ -831,6 +890,7 @@ pub const Builder = struct {
                                 .glyph_end = @intCast(glyphs.items.len),
                                 .text_start = tstart,
                                 .text_end = @max(tstart, tend),
+                                .replacement = it.replacement,
                             });
                             x += pen;
                             k = kk;
@@ -893,6 +953,20 @@ pub const Builder = struct {
                 }
             }
             try lines.append(out_a, .{ .y = y, .h = line_h, .baseline = baseline, .x = x0, .w = line_w, .frag_start = frag_start, .frag_end = @intCast(frags.items.len) });
+            if (visual_starts) |starts| {
+                const prev_end = if (li == 0) 0 else ranges.items[li - 1].end;
+                if (prev_end == 0) {
+                    starts[li] = 0;
+                } else if (units[prev_end - 1].kind == .forced_break) {
+                    starts[li] = b.items.items[units[prev_end - 1].item].newline_offset + 1;
+                } else {
+                    // Opening delimiters belong to the wrapped run. Closing
+                    // delimiters on the previous line stay with its content.
+                    var off = if (frag_start < frags.items.len) frags.items[frag_start].text_start else starts[li - 1];
+                    while (off > starts[li - 1] and @import("markdown.zig").opening(b.visual_kinds[off - 1])) off -= 1;
+                    starts[li] = off;
+                }
+            }
             // A blank textarea line has no glyphs but still needs a caret
             // position and a hit target, including after a final newline.
             if (textarea and frag_start == frags.items.len) {
@@ -903,6 +977,7 @@ pub const Builder = struct {
             y += line_h;
         }
 
+        il.visual_starts = visual_starts orelse &.{};
         il.lines = lines.items;
         il.frags = frags.items;
         il.glyphs = glyphs.items;

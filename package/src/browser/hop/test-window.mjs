@@ -29,6 +29,45 @@ for (const engine of ['chromium','webkit']) {
       })
       let left = open(0)
       const right = open(1)
+      window.markdownTest = async source => {
+        const panel=document.createElement('div')
+        panel.style.cssText='position:absolute;inset:0;width:520px;height:120px'
+        host.append(panel)
+        let inputs=0
+        const view=UI.mountUI(panel,kit,{windowRenderer,layer:1,
+          html:'<textarea id="md" markdown="visual" oninput={changed}></textarea>',
+          css:'body{margin:0}textarea{display:block;margin:0;padding:0;border:0;border-radius:0;width:520px;height:120px;font-size:16px;line-height:24px;color:black;background:white;white-space:pre-wrap}',
+          actions:{changed:()=>inputs++}})
+        const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+        const ctx=host.querySelector('canvas').getContext('2d')
+        function inkEnd(top) {
+          const pixels=ctx.getImageData(0,top,500,24).data
+          let right=-1
+          for(let i=0;i<pixels.length;i+=4)if(pixels[i]<220)right=Math.max(right,i/4%500)
+          return right
+        }
+        async function measure(mode) {
+          if(mode!==undefined)view.markdownMode('#md',mode)
+          await frame()
+          if(view.field('#md')!==source||inputs)throw Error('Mode change edited the source')
+          return [inkEnd(0),inkEnd(48),view.markdownLinkAt('#md',12,12),view.markdownLinkAt('#md',90,12)]
+        }
+        view.load('#md',source)
+        const visual=await measure(),styled=await measure(true),raw=await measure(false)
+        const restored=await measure('visual')
+        const {x,y}=view.root.getBoundingClientRect()
+        window.taskResult=async()=>{
+          await frame()
+          const result=[view.field('#md'),inputs]
+          view.markdownMode('#md',false)
+          await frame()
+          result.push(view.field('#md'))
+          view.dispose()
+          panel.remove()
+          return result
+        }
+        return {visual,styled,raw,restored,x,y}
+      }
       window.suggestionTest = async () => {
         const panel = document.createElement('div')
         panel.style.cssText='position:absolute;inset:0;width:280px;height:110px'
@@ -198,6 +237,17 @@ for (const engine of ['chromium','webkit']) {
     assert.deepEqual(await page.evaluate(()=>window.imageTest()),[
       [0,0,0,255],[128,0,0,255],[0,255,0,255],[0,0,0,255]])
     assert.deepEqual(await page.evaluate(()=>window.suggestionTest()),['🐇.hop()','🐇.ho','right hand draft'])
+    const source='[Dash](https://dash.test/guide)\n- [ ] Check\n**Bold**'
+    const {visual,styled,raw,restored,x,y}=await page.evaluate(text=>window.markdownTest(text),source)
+    assert.deepEqual(restored,visual)
+    // Check actual painted line widths: no link target or bold delimiters.
+    assert.ok(visual[0]>20 && visual[0]<48 && styled[0]>150 && raw[0]>150)
+    assert.ok(visual[1]>20 && visual[1]+14<styled[1] && visual[1]+14<raw[1])
+    for(const line of [visual,styled])assert.deepEqual(line.slice(2),['https://dash.test/guide',null])
+    assert.deepEqual(raw.slice(2),[null,null])
+    await page.mouse.click(x+4,y+36)
+    const checked=source.replace('[ ]','[x]')
+    assert.deepEqual(await page.evaluate(()=>window.taskResult()),[checked,1,checked])
     await page.evaluate(()=>window.openStrip())
     const list = page.getByRole('tablist',{name:'Sections'})
     await list.waitFor()

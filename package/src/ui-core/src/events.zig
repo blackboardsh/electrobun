@@ -10,6 +10,7 @@ const paint = @import("paint.zig");
 const minimap = @import("minimap.zig");
 const inline_mod = @import("inline.zig");
 const range_mod = @import("range.zig");
+const visual_md = @import("markdown_edit.zig");
 const TextOffset = inline_mod.TextOffset;
 
 const Allocator = std.mem.Allocator;
@@ -1574,13 +1575,21 @@ pub const Interaction = struct {
             e.anchor = cr[0];
             e.caret = cr[1];
         }
-        const start = e.selection()[0];
-        ix.replaceSelection(id, e, text, false);
-        if (text.len == 0) {
+        // The first marked range may span several formatted runs. Subsequent
+        // IME updates own the inserted bytes and must replace them verbatim.
+        var start = e.selection()[0];
+        if (starting and ix.visualMarkdown(id)) {
+            if (!ix.visualEdit(id, e, .insert, null, text)) return;
+            if (ix.edits.get(id) != e or ix.doc.focused != id) return;
+            start = e.caret -| @as(u32, @intCast(text.len));
+        } else ix.replaceSelection(id, e, text, false);
+        if (ix.edits.get(id) != e or ix.doc.focused != id) return;
+        const marked = if (ix.visualMarkdown(id)) e.caret -| start else @as(u32, @intCast(text.len));
+        if (marked == 0) {
             e.composing = null;
         } else {
-            e.composing = .{ start, start + @as(u32, @intCast(text.len)) };
-            e.caret = start + @min(sel, @as(u32, @intCast(text.len)));
+            e.composing = .{ start, start + marked };
+            e.caret = start + @min(sel, marked);
             e.anchor = e.caret;
         }
         var ev = Event{ .type = if (starting) .compositionstart else .compositionupdate, .target = id, .data = text };
@@ -2126,6 +2135,32 @@ pub const Interaction = struct {
     /// byte. Keep the newest selection's direction when it joins a group.
     /// Adjacent nonempty ranges remain independently editable.
     fn moveSelections(ix: *Interaction, id: NodeId, e: *EditState, move: Motion, mods: Modifiers) void {
+        if (ix.visualMarkdown(id)) {
+            if (e.composing != null) return;
+            const line = @import("builtin").os.tag == .macos and mods.meta;
+            const word = if (@import("builtin").os.tag == .macos) mods.alt else mods.ctrl;
+            const direction: ?visual_md.Move = switch (move) {
+                .left => if (line) .home else if (word) .word_left else .left,
+                .right => if (line) .end else if (word) .word_right else .right,
+                .home => if (mods.primary()) .start else .home,
+                .end => if (mods.primary()) .finish else .end,
+                .up => if (line) .start else null,
+                .down => if (line) .finish else null,
+            };
+            const text = e.text.items;
+            if (direction) |dir| {
+                const next = visual_md.move(ix.gpa, text, .{ .anchor = e.anchor, .caret = e.caret }, dir, mods.shift) catch return;
+                e.anchor = next.anchor;
+                e.caret = next.caret;
+                e.goal_x = null;
+            } else {
+                const offset = ix.verticalMove(id, e, e.caret, &e.goal_x, move == .down);
+                e.caret = visual_md.snap(ix.gpa, text, offset) catch return;
+                if (!mods.shift) e.anchor = e.caret;
+            }
+            e.clearSecondary();
+            return ix.touchCaret(id);
+        }
         const primary = ix.movedRange(id, e, e.primaryRange(), move, mods);
         if (e.secondary.items.len == 0) {
             e.setPrimary(primary);
@@ -2252,6 +2287,16 @@ pub const Interaction = struct {
     }
 
     fn replaceSelection(ix: *Interaction, id: NodeId, e: *EditState, text: []const u8, undoable: bool) void {
+        if (undoable and ix.visualMarkdown(id)) {
+            if (e.anchor != e.caret or (text.len > 0 and (std.ascii.isWhitespace(text[0]) or
+                std.ascii.isWhitespace(text[text.len - 1]) or std.mem.indexOfScalar(u8, text, '\n') != null)))
+            {
+                _ = ix.visualEdit(id, e, .insert, null, text);
+                return;
+            }
+            e.caret = visual_md.snap(ix.gpa, e.text.items, e.caret) catch return;
+            e.anchor = e.caret;
+        }
         const len: u32 = @intCast(e.text.items.len);
         const raw = e.selection();
         const sel = [2]u32{ @min(raw[0], len), @min(raw[1], len) };
@@ -2447,7 +2492,9 @@ pub const Interaction = struct {
 
     fn applyEditorEdit(ix: *Interaction, id: NodeId, expected: []const u8, replacement: []const u8, cursor: ?usize, limit: usize) !void {
         const n = ix.doc.get(id) orelse return error.NoEditor;
-        if (!ix.codeEditor(id) or n.hasAttr(ix.doc.atoms.disabled) or n.hasAttr(ix.doc.atoms.readonly)) return error.ReadOnly;
+        // Format-on-save operates on the whole source buffer in either
+        // presentation. Only caret-based code operations require raw mode.
+        if (!ix.codeField(id) or (cursor != null and ix.visualMarkdown(id)) or ix.editBlocked(id)) return error.ReadOnly;
         const e = try ix.editState(id);
         if (e.composing != null) return error.Composing;
         if (!std.mem.eql(u8, e.text.items, expected)) return error.StaleDocument;
@@ -2483,6 +2530,12 @@ pub const Interaction = struct {
     }
 
     fn codeEditor(ix: *Interaction, id: NodeId) bool {
+        // Raw code-editor edits (multi-caret, line commands, auto-indent)
+        // cannot safely operate on hidden Markdown delimiter ranges.
+        return ix.codeField(id) and !ix.visualMarkdown(id);
+    }
+
+    fn codeField(ix: *Interaction, id: NodeId) bool {
         return ix.doc.node(id).tag == ix.doc.atoms.textarea and ix.doc.getAttribute(id, "data-code-editor") != null;
     }
 
@@ -2632,6 +2685,43 @@ pub const Interaction = struct {
         return n.tag == ix.doc.atoms.textarea and ix.doc.getAttribute(id, "markdown") != null;
     }
 
+    fn visualMarkdown(ix: *Interaction, id: NodeId) bool {
+        return ix.doc.node(id).tag == ix.doc.atoms.textarea and std.ascii.eqlIgnoreCase(ix.doc.getAttribute(id, "markdown") orelse "", "visual");
+    }
+
+    /// Map visible selections back to Markdown before mutating the document.
+    /// Capture the actual caret (not a synthesized deletion range) for undo.
+    fn visualEdit(ix: *Interaction, id: NodeId, e: *EditState, action: visual_md.Action, extend: ?visual_md.Move, insert: []const u8) bool {
+        if (ix.editBlocked(id) or e.composing != null) return false;
+        const src = e.text.items;
+        var range = visual_md.Range{ .anchor = e.anchor, .caret = e.caret };
+        if (extend) |direction| {
+            if (e.anchor == e.caret) {
+                range = visual_md.move(ix.gpa, src, range, direction, true) catch return false;
+                if (range.anchor == range.caret) return false;
+            }
+        }
+        const result = (visual_md.edit(ix.gpa, src, range, if (extend != null) .insert else action, insert) catch return false) orelse return false;
+        defer ix.gpa.free(result.text);
+        if (result.caret < insert.len or result.caret > result.text.len) return false;
+        if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
+            const max = std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch std.math.maxInt(usize);
+            if (result.text.len > max and result.text.len > src.len) return false;
+        }
+        e.text.ensureTotalCapacity(ix.gpa, result.text.len) catch return false;
+        ix.pushUndo(e);
+        e.clearSecondary();
+        e.text.clearRetainingCapacity();
+        e.text.appendSliceAssumeCapacity(result.text);
+        e.caret = result.caret;
+        e.anchor = result.caret;
+        e.goal_x = null;
+        ix.textChanged(id);
+        var ev = Event{ .type = .input, .target = id, .data = insert };
+        _ = ix.dispatch(&ev);
+        return true;
+    }
+
     fn markdownEnabled(ix: *Interaction, id: NodeId) bool {
         const n = ix.doc.get(id) orelse return false;
         if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.readonly) or n.hasAttr(ix.doc.atoms.disabled)) return false;
@@ -2650,6 +2740,42 @@ pub const Interaction = struct {
 
     /// Apply one undoable formatting operation to a Markdown field. A toolbar
     /// can temporarily own focus. Restore the field without selecting all.
+    /// Return the destination at the current selection. The caller owns
+    /// the scratch arena, and chooses which (if any) URLs to navigate.
+    pub fn markdownCurrentLink(ix: *Interaction, id: NodeId, a: std.mem.Allocator) ![]const u8 {
+        if (!ix.markdownEnabled(id)) return error.InvalidLinkSelection;
+        const e = try ix.editState(id);
+        if (e.composing != null or e.text.items.len > history_limit) return error.InvalidLinkSelection;
+        return @import("markdown_link.zig").current(a, e.text.items, e.anchor, e.caret);
+    }
+
+    pub fn markdownSetLink(ix: *Interaction, id: NodeId, href: []const u8) bool {
+        if (!ix.markdownEnabled(id) or ix.editBlocked(id) or href.len > 1024 or !std.unicode.utf8ValidateSlice(href)) return false;
+        const e = ix.editState(id) catch return false;
+        if (e.composing != null or e.text.items.len > history_limit) return false;
+        var scratch = std.heap.ArenaAllocator.init(ix.gpa);
+        defer scratch.deinit();
+        const edit = @import("markdown_link.zig").apply(scratch.allocator(), e.text.items, e.anchor, e.caret, href) catch return false;
+        if (edit.text.len > history_limit or edit.anchor > edit.text.len or edit.caret > edit.text.len) return false;
+        if (ix.doc.node(id).getAttr(ix.doc.atoms.maxlength)) |ml| {
+            const max = std.fmt.parseInt(usize, std.mem.trim(u8, ml, " "), 10) catch std.math.maxInt(usize);
+            if (edit.text.len > max and edit.text.len > e.text.items.len) return false;
+        }
+        if (std.mem.eql(u8, e.text.items, edit.text)) return true;
+        e.text.ensureTotalCapacity(ix.gpa, edit.text.len) catch return false;
+        ix.pushUndo(e);
+        e.clearSecondary();
+        e.text.clearRetainingCapacity();
+        e.text.appendSliceAssumeCapacity(edit.text);
+        e.anchor = edit.anchor;
+        e.caret = edit.caret;
+        e.goal_x = null;
+        e.reveal_after_layout = true;
+        ix.textChanged(id);
+        _ = ix.fire(.input, id);
+        return true;
+    }
+
     pub fn markdownCommand(ix: *Interaction, id: NodeId, name: []const u8) bool {
         const md = @import("markdown_commands.zig");
         const cmd = std.meta.stringToEnum(md.Command, name) orelse return false;
@@ -2739,7 +2865,13 @@ pub const Interaction = struct {
                 }
                 const sel = e.selection();
                 if (sel[0] != sel[1]) {
-                    if (ix.host.clipboard_write) |f| f(ix.host.ctx, text[sel[0]..sel[1]]);
+                    if (ix.host.clipboard_write) |f| {
+                        if (ix.visualMarkdown(id)) {
+                            const clip = visual_md.visible(ix.gpa, text, .{ .anchor = e.anchor, .caret = e.caret }) catch return;
+                            defer ix.gpa.free(clip);
+                            f(ix.host.ctx, clip);
+                        } else f(ix.host.ctx, text[sel[0]..sel[1]]);
+                    }
                     if (eqKey(key, "x") and !readonly) ix.replaceSelection(id, e, "", true);
                 }
                 return;
@@ -2768,6 +2900,10 @@ pub const Interaction = struct {
         }
         if (std.mem.eql(u8, key, "Backspace")) {
             if (readonly) return;
+            if (ix.visualMarkdown(id)) {
+                _ = ix.visualEdit(id, e, .backspace, if (line_mod) .home else if (word) .word_left else null, "");
+                return;
+            }
             if (e.secondary.items.len > 0) return ix.multiEdit(id, e, if (line_mod) .back_line else if (word) .back_word else .back, "");
             const sel = e.selection();
             if (sel[0] == sel[1]) {
@@ -2777,6 +2913,10 @@ pub const Interaction = struct {
             return;
         } else if (std.mem.eql(u8, key, "Delete")) {
             if (readonly) return;
+            if (ix.visualMarkdown(id)) {
+                _ = ix.visualEdit(id, e, .delete, if (word) .word_right else null, "");
+                return;
+            }
             const sel = e.selection();
             if (e.secondary.items.len > 0) return ix.multiEdit(id, e, if (word) .delete_word else .delete, "");
             if (sel[0] == sel[1]) e.anchor = if (word) nextWord(text, e.caret) else nextChar(text, e.caret);
@@ -3757,4 +3897,96 @@ test "markdown commands table context, mutation and undo are shared by hosts" {
     try t.expect(ix.markdownInTable(id));
     try t.expect(ix.markdownCommand(id, "redo"));
     try t.expect(!ix.markdownInTable(id));
+}
+
+test "visual markdown navigation, selection edits and clipboard preserve source links" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='note' markdown='visual'></textarea>");
+    ui.resize(500, 250, 1);
+    _ = try ui.update();
+    const id = ui.doc.elementById("note");
+    const ix = &ui.ix;
+    const src = "## [abc](https://a.test) z";
+    const primary = Modifiers{ .meta = true, .ctrl = true };
+    const Clipboard = struct {
+        bytes: [64]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, value: []const u8) void {
+            const clipboard: *@This() = @ptrCast(@alignCast(ctx.?));
+            clipboard.len = value.len;
+            @memcpy(clipboard.bytes[0..value.len], value);
+        }
+    };
+    var clipboard = Clipboard{};
+    ix.host = .{ .ctx = &clipboard, .clipboard_write = Clipboard.write };
+    try ix.setValue(id, src);
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    ix.keyDown("Home", .{});
+    try t.expectEqual(4, e.caret);
+    ix.keyDown("ArrowRight", .{});
+    ix.keyDown("ArrowRight", .{ .shift = true });
+    try t.expectEqualStrings("b", e.text.items[e.anchor..e.caret]);
+    ix.textInput("é");
+    try t.expectEqualStrings("## [aéc](https://a.test) z", ix.value(id));
+    ix.keyDown("z", primary);
+    try t.expectEqualStrings(src, ix.value(id));
+    try t.expectEqualStrings("b", e.text.items[e.anchor..e.caret]);
+    ix.keyDown("Home", .{});
+    for (0..3) |_| ix.keyDown("ArrowRight", .{ .shift = true });
+    ix.pasteText("label");
+    try t.expectEqualStrings("## [label](https://a.test) z", ix.value(id));
+    ix.keyDown("z", primary);
+    ix.keyDown("End", .{});
+    ix.keyDown("ArrowLeft", .{});
+    ix.keyDown("Backspace", .{});
+    try t.expectEqualStrings("## [abc](https://a.test)z", ix.value(id));
+    ix.keyDown("Backspace", .{});
+    try t.expectEqualStrings("## [ab](https://a.test)z", ix.value(id));
+    ix.keyDown("a", primary);
+    ix.keyDown("c", primary);
+    try t.expectEqualStrings("abz", clipboard.bytes[0..clipboard.len]);
+    ix.keyDown("x", primary);
+    try t.expectEqualStrings("", ix.value(id));
+    ix.keyDown("z", primary);
+    try t.expectEqualStrings("## [ab](https://a.test)z", ix.value(id));
+    try ui.doc.setAttribute(id, "markdown", "true");
+    ix.keyDown("Home", .{});
+    try t.expectEqual(0, e.caret);
+    ix.keyDown("a", primary);
+    ix.keyDown("c", primary);
+    try t.expectEqualStrings(ix.value(id), clipboard.bytes[0..clipboard.len]);
+}
+
+test "visual markdown delete and IME replacement each undo as one edit" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea id='note' markdown='visual'></textarea>");
+    ui.resize(500, 250, 1);
+    _ = try ui.update();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("note");
+    const primary = Modifiers{ .meta = true, .ctrl = true };
+    try ix.setValue(id, "**hi**!");
+    ix.focus(id, false);
+    const e = try ix.editState(id);
+    ix.keyDown("Home", .{});
+    ix.keyDown("Delete", .{});
+    try t.expectEqualStrings("**i**!", ix.value(id));
+    ix.keyDown("z", primary);
+    try t.expectEqualStrings("**hi**!", ix.value(id));
+    try t.expectEqual(2, e.caret);
+    try t.expectEqual(e.caret, e.anchor);
+    ix.keyDown("ArrowRight", .{ .shift = true });
+    ix.setComposition("n", 1);
+    ix.setComposition("ni", 2);
+    ix.textInput("你");
+    try t.expectEqualStrings("**你i**!", ix.value(id));
+    ix.keyDown("z", primary);
+    try t.expectEqualStrings("**hi**!", ix.value(id));
 }

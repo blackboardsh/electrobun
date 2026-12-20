@@ -12,6 +12,37 @@ const link = 64;
 const code = 128;
 const marker = 256;
 const bullet = 512;
+// Presentation bits live above the composable text styles. Layout and
+// editing use the same source coordinates, including hidden delimiters.
+const hide = 1024;
+const open = 2048;
+const close_marker = 4096;
+const glyph_mask = 7 << 13;
+const dot = 1 << 13;
+const quote = 2 << 13;
+const unchecked = 3 << 13;
+const checked = 4 << 13;
+
+pub fn hidden(kind: u16) bool {
+    return kind & hide != 0;
+}
+pub fn opening(kind: u16) bool {
+    return kind & open != 0;
+}
+pub fn closing(kind: u16) bool {
+    return kind & close_marker != 0;
+}
+pub fn replacement(kind: u16) ?S {
+    return switch (kind & glyph_mask) {
+        dot => "•",
+        quote => "▎",
+        unchecked => "☐",
+        checked => "☑",
+        else => null,
+    };
+}
+
+pub const Pair = struct { start: usize, body: usize, end_body: usize, end: usize };
 
 pub fn enabled(value: ?S) bool {
     const v = value orelse return false;
@@ -115,6 +146,20 @@ fn target(s: S) ?Target {
 const Spans = struct {
     a: std.mem.Allocator,
     list: std.ArrayList(Span) = .empty,
+    rich: bool,
+    pairs: ?*std.ArrayList(Pair),
+
+    fn delimiters(self: *Spans, kinds: []u16, base: u16, offset: usize, start: usize, body: usize, end_body: usize, end: usize) !void {
+        const conceal = self.rich and body < end_body;
+        @memset(kinds[start..body], if (conceal) hide | open else base | marker);
+        @memset(kinds[end_body..end], if (conceal) hide | close_marker else base | marker);
+        if (conceal) if (self.pairs) |pairs| try pairs.append(self.a, .{
+            .start = offset + start,
+            .body = offset + body,
+            .end_body = offset + end_body,
+            .end = offset + end,
+        });
+    }
 };
 
 fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, spans: *Spans, offset: usize) std.mem.Allocator.Error!void {
@@ -136,9 +181,8 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, spans: *Spans, offs
                 continue;
             }
             try spans.list.append(spans.a, .{ .start = @intCast(offset + i + 1), .end = @intCast(offset + i + t.close), .action = .{ .url = try spans.a.dupe(u8, t.url) } });
-            kinds[i] = base | marker;
             try inlineStyles(window[1..t.close], kinds[i + 1 .. i + t.close], base | link, depth + 1, spans, offset + i + 1);
-            @memset(kinds[i + t.close .. i + t.end + 1], base | marker);
+            try spans.delimiters(kinds, base, offset, i, i + 1, i + t.close, i + t.end + 1);
             i += t.end;
             continue;
         }
@@ -156,15 +200,28 @@ fn inlineStyles(line: S, kinds: []u16, base: u16, depth: u8, spans: *Spans, offs
             2 => strong,
             else => strong | italic,
         };
-        @memset(kinds[start .. i + 1], base | marker);
         if (c == '`') @memset(kinds[i + 1 .. end], base | code) else try inlineStyles(line[i + 1 .. end], kinds[i + 1 .. end], base | flag, depth + 1, spans, offset + i + 1);
-        @memset(kinds[end .. end + count], base | marker);
+        try spans.delimiters(kinds, base, offset, start, i + 1, end, end + count);
         i = end + count - 1;
     }
 }
 
 pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
-    var spans = Spans{ .a = a };
+    return parse(src, kinds, a, false, null);
+}
+
+pub fn visual(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
+    return parse(src, kinds, a, true, null);
+}
+
+/// Pairs appear inside out so an edit removing the last character in
+/// nested formatting can also remove any now-empty wrappers.
+pub fn visualWithPairs(src: S, kinds: []u16, a: std.mem.Allocator, pairs: *std.ArrayList(Pair)) ![]const Span {
+    return parse(src, kinds, a, true, pairs);
+}
+
+fn parse(src: S, kinds: []u16, a: std.mem.Allocator, rich: bool, pairs: ?*std.ArrayList(Pair)) ![]const Span {
+    var spans = Spans{ .a = a, .rich = rich, .pairs = pairs };
     @memset(kinds, 0);
     var lines = std.mem.splitScalar(u8, src, '\n');
     var fence: S = "";
@@ -195,11 +252,14 @@ pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
         if (hashes > 0 and hashes <= 6 and hashes < line.len and line[hashes] == ' ') {
             base = @intCast(hashes);
             skip = hashes;
-            @memset(out[0..skip], marker | base);
+            if (rich and line.len > hashes + 1) {
+                skip += 1;
+                @memset(out[0..skip], hide | open);
+            } else @memset(out[0..skip], marker | base);
         } else if (line[0] == '>') {
             base = italic;
             skip = repeat(line, '>');
-            @memset(out[0..skip], bullet);
+            @memset(out[0..skip], if (rich) quote | bullet else bullet);
         } else {
             var n: usize = 0;
             while (n < line.len and std.ascii.isDigit(line[n])) n += 1;
@@ -214,7 +274,14 @@ pub fn classify(src: S, kinds: []u16, a: std.mem.Allocator) ![]const Span {
                         skip += 4;
                     }
                 }
-                @memset(out[0..skip], bullet);
+                if (rich and n == 0) {
+                    if (skip == 1) {
+                        out[0] = dot | bullet;
+                    } else {
+                        @memset(out[0..2], hide);
+                        @memset(out[2..5], if (base == strike) checked | bullet else unchecked | bullet);
+                    }
+                } else @memset(out[0..skip], bullet);
             }
         }
         try inlineStyles(line[skip..], out[skip..], base, 0, &spans, offset - 1 - line.len + skip);

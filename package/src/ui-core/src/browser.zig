@@ -15,6 +15,7 @@ const Document = struct {
     semantic_bytes: std.ArrayList(u8) = .empty,
     semantic_dirty: bool = true,
     clipboard: []const u8 = "",
+    link_scratch: std.heap.ArenaAllocator = .init(a),
 
     fn create() !*Document {
         const doc = try a.create(Document);
@@ -35,6 +36,7 @@ const Document = struct {
         doc.mounts.deinit(a);
         doc.semantic_bytes.deinit(a);
         a.free(doc.clipboard);
+        doc.link_scratch.deinit();
         doc.rt.deinit();
         doc.ui.destroy();
         a.destroy(doc);
@@ -385,10 +387,34 @@ export fn markdownLinkAt(id: u32, x: f32, y: f32) ?*[2]u32 {
     markdown_target = .{ @intFromPtr(href.ptr), @intCast(href.len) };
     return &markdown_target;
 }
-export fn markdownMode(id: u32, visual: bool) bool {
+// A parsed link may be allocated even when there is no current layout.
+// Keep the bytes valid until the host has copied the result.
+export fn clearMarkdownCurrentLink() void {
+    _ = active.link_scratch.reset(.free_all);
+}
+export fn markdownCurrentLink(id: u32) ?*[2]u32 {
+    clearMarkdownCurrentLink();
+    const href = ui.ix.markdownCurrentLink(id, active.link_scratch.allocator()) catch return null;
+    if (href.len == 0) return null;
+    markdown_target = .{ @intFromPtr(href.ptr), @intCast(href.len) };
+    return &markdown_target;
+}
+export fn markdownSetLink(id: u32, p: [*]u8, len: usize) bool {
+    defer a.free(p[0..@max(1, len)]);
+    const changed = ui.ix.markdownSetLink(id, p[0..len]);
+    if (changed) active.rt.flush();
+    return changed;
+}
+export fn markdownMode(id: u32, mode: u32) bool {
     const n = ui.doc.get(id) orelse return false;
     if (n.tag != ui.doc.atoms.textarea) return false;
-    ui.doc.setAttribute(id, "markdown", if (visual) "true" else "false") catch return false;
+    const value: []const u8 = switch (mode) {
+        0 => "false",
+        1 => "true",
+        2 => "visual",
+        else => return false,
+    };
+    ui.doc.setAttribute(id, "markdown", value) catch return false;
     ui.doc.markLayoutDirty(id);
     active.rt.flush();
     return true;

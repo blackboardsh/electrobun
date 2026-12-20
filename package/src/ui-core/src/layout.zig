@@ -968,6 +968,7 @@ pub const Layout = struct {
                 try b.addText(.{ .node = it.node, .pseudo = .marker }, ph_style, ph);
             } else if (n.tag == w.textarea and @import("markdown.zig").enabled(doc.getAttribute(it.node, "markdown"))) {
                 b.markdown_source = text;
+                b.markdown_visual = std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown").?, "visual");
                 if (n.hasAttr(w.readonly) and std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown").?, "ranges")) {
                     b.markdown_runs = if (L.hooks.control_runs) |runs| runs(L.hooks.ctx, it.node) else &.{};
                 }
@@ -2123,4 +2124,84 @@ test "absolute percentage inset uses transformed ancestor padding box" {
     , 400, 500);
     defer t.deinit();
     try expectRect(t.rect("#a"), 130, 65, 50, 25);
+}
+
+test "visual markdown hides syntax while preserving source ranges, checkbox and adjacent quote hits" {
+    const t = std.testing;
+    const text = "# Head\n- [x] café\n- item\n>> quote\n[東京](https://test)\n";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='width:300px;font-size:16px;line-height:24px'>" ++ text ++ "</textarea>", 400, 300);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try t.expectEqual(6, il.lines.len);
+    try t.expectEqual(2, il.markdown_spans.len);
+    const task = il.markdown_spans[0];
+    try t.expectEqualStrings("[x]", text[task.start..task.end]);
+    const link = il.markdown_spans[1];
+    try t.expectEqualStrings("東京", text[link.start..link.end]);
+    var index: usize = 0;
+    for (il.frags) |f| {
+        if (!f.replacement) continue;
+        const g = il.glyphs[f.glyph_start];
+        try t.expectEqual(f.glyph_start + 1, f.glyph_end);
+        try t.expectEqual(f.text_start, g.src);
+        try t.expectEqual(([_]u32{ '☑', '•', '▎', '▎' })[index], g.id);
+        try t.expectEqualStrings(([_][]const u8{ "[x]", "-", ">", ">" })[index], text[f.text_start..f.text_end]);
+        const y = il.lines[f.line].y + 1;
+        try t.expectEqual(f.text_start, il.offsetAt(node, f.x + 1, y).?.int());
+        try t.expectEqual(f.text_end, il.offsetAt(node, f.x + f.w - 1, y).?.int());
+        index += 1;
+    }
+    try t.expectEqual(4, index);
+    try t.expectEqual(il.caretAt(node, .of(2)), il.caretAt(node, .of(0)));
+    const box = il.caretAt(node, .of(task.start + 1)).?;
+    try t.expect(box.x > 0 and box.x < il.caretAt(node, .of(task.end)).?.x);
+    try t.expectEqual(il.lines[1].y, il.caretAt(node, .of(task.start - 2)).?.y);
+    const end = il.caretAt(node, .of(text.len - 1)).?;
+    try t.expectEqual(il.lines[4].y, end.y);
+    try t.expectEqual(link.end, il.offsetAt(node, end.x, end.y + 1).?.int());
+    try t.expectEqual(il.lines[5].y, il.caretAt(node, .of(text.len)).?.y);
+}
+
+test "visual markdown preserves hard breaks, indentation and offsets across soft wraps" {
+    const t = std.testing;
+    const text = "**one two three four**\n\n  *indent*\n";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='padding:0;border:0;width:48px;white-space:pre-wrap;font-size:12px;line-height:20px'>" ++ text ++ "</textarea>", 200, 200);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try t.expect(il.lines.len > 4);
+    var y: f32 = 0;
+    for (0..text.len + 1) |off| {
+        const c = il.caretAt(node, .of(@intCast(off))).?;
+        try t.expect(c.y >= y);
+        if (off > 0 and text[off - 1] == '\n') try t.expect(c.y > y);
+        y = c.y;
+    }
+    const start = std.mem.indexOf(u8, text, "indent").?;
+    const pos = il.caretAt(node, .of(@intCast(start))).?;
+    try t.expectEqual(12, pos.x);
+    try t.expectEqual(start, il.offsetAt(node, pos.x + 1, pos.y + 1).?.int());
+}
+
+test "visual markdown keeps leading tabs and whitespace-only rows with a theme override" {
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='white-space:normal;font-size:16px;tab-size:2'>\t**a**\n  </textarea>", 200, 200);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try std.testing.expectEqual(2, il.lines.len);
+    try std.testing.expect(il.lines[1].h > 0);
+    try std.testing.expectEqual(16, il.caretAt(node, .of(3)).?.x);
+    try std.testing.expectEqual(16, il.caretAt(node, .of(9)).?.x);
+}
+
+test "visual markdown soft wrap includes the next opening delimiter but no preceding closing delimiter" {
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='padding:0;width:48px;white-space:pre-wrap;font-size:12px'>**first** **second**</textarea>", 200, 200);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try std.testing.expectEqual(2, il.lines.len);
+    try std.testing.expectEqual(il.lines[0].y, il.caretAt(node, .of(8)).?.y);
+    try std.testing.expectEqual(il.lines[1].y, il.caretAt(node, .of(11)).?.y);
+    try std.testing.expectEqual(12, il.offsetAt(node, 0, il.lines[1].y + 1).?.int());
 }

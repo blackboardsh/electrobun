@@ -307,8 +307,23 @@ export function mountUI(host, runtime, options) {
       const [start, length] = new Uint32Array(ui.memory.buffer, p, 2)
       return decoder.decode(new Uint8Array(ui.memory.buffer, start, length))
     },
-    markdownMode(selector, visual) {
-      if (!ui.markdownMode(node(selector), !!visual)) throw Error('Expected a Markdown textarea')
+    markdownCurrentLink(selector) {
+      if (dead) return ''
+      const p = ui.markdownCurrentLink(node(selector))
+      try {
+        if (!p) return ''
+        const [start, length] = new Uint32Array(ui.memory.buffer, p, 2)
+        return decoder.decode(new Uint8Array(ui.memory.buffer, start, length))
+      } finally { ui.clearMarkdownCurrentLink() }
+    },
+    markdownSetLink(selector, href) {
+      if (dead || typeof href !== 'string' || !ui.markdownSetLink(node(selector), ...copy(href))) return false
+      invalidate()
+      return true
+    },
+    markdownMode(selector, mode) {
+      // Existing boolean callers keep styled source with visible delimiters.
+      if (!ui.markdownMode(node(selector), mode === 'visual' ? 2 : +!!mode)) throw Error('Expected a Markdown textarea')
       invalidate()
     },
     markdownInTable(selector) {

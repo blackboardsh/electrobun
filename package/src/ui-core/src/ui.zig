@@ -1655,3 +1655,141 @@ test "editor suggestion retains visible prefix on clipping and refuses noncollap
         if (i == 0) try t.expect(ghost.? < suffix.?) else try t.expectEqual(null, suffix);
     }
 }
+
+// MockBackend uses the Unicode scalar as the glyph id. Inspect the glyphs
+// actually assigned to lines, since the editor intentionally retains source.
+fn expectMarkdownGlyphs(il: *const @import("inline.zig").InlineLayout, expected: []const u8) !void {
+    var chars = std.unicode.Utf8Iterator{ .bytes = expected, .i = 0 };
+    for (il.frags) |frag| {
+        if (frag.kind != .text) continue;
+        for (il.glyphs[frag.glyph_start..frag.glyph_end]) |glyph| {
+            try std.testing.expectEqual(chars.nextCodepoint() orelse return error.UnexpectedGlyph, glyph.id);
+        }
+    }
+    try std.testing.expect(chars.nextCodepoint() == null);
+}
+
+test "visual Markdown hides syntax without changing source or ordinary Markdown rendering" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='width:320px;height:220px;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    const source = "# Heading\n**bold**\n[label](url)\n- [ ] café\n- [x] done";
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, source);
+    _ = try ui.update();
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expect(il.markdown != null);
+        try t.expectEqual(5, il.lines.len);
+        try expectMarkdownGlyphs(il, "Headingboldlabel☐ café☑ done");
+        try t.expectEqualStrings(source, ui.ix.value(id));
+        const bold = il.frags[il.lines[1].frag_start];
+        try t.expect(bold.style.font_weight >= 700);
+        // Zero advance is important even if delimiter paint is suppressed.
+        try t.expectEqual(@as(f32, 7 * 14), il.lines[0].w);
+        try t.expectEqual(@as(f32, 4 * 8), il.lines[1].w);
+        try t.expectEqual(@as(f32, 5 * 8), il.lines[2].w);
+        try t.expectEqual(@as(f32, 6 * 8), il.lines[3].w);
+        try t.expectEqual(@as(f32, 6 * 8), il.lines[4].w);
+        const task = il.lines[3];
+        const origin = ui.ix.contentOrigin(id).?;
+        const x = origin[0] + task.x + 4;
+        const y = origin[1] + task.y + task.h / 2;
+        ui.ix.pointerDown(x, y, 0, .{});
+        ui.ix.pointerUp(x, y, 0, .{});
+    }
+    _ = try ui.update();
+    try t.expectEqualStrings("# Heading\n**bold**\n[label](url)\n- [x] café\n- [x] done", ui.ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "Headingboldlabel☑ café☑ done");
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    ui.ix.keyUp("z", .{});
+    for ([_][]const u8{ "true", "false" }, 0..) |mode, i| {
+        try ui.doc.setAttribute(id, "markdown", mode);
+        _ = try ui.update();
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(i == 0, il.markdown != null);
+        try expectMarkdownGlyphs(il, "# Heading**bold**[label](url)- [ ] café- [x] done");
+        try t.expectEqualStrings(source, ui.ix.value(id));
+    }
+}
+
+test "visual Markdown wrapped UTF-8 links map pointer positions to original bytes" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;padding:0;border:0;width:88px;height:220px;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    const label = "café and 東京 words";
+    const url = "https://example.test/a/very/long/hidden/path";
+    const source = "[" ++ label ++ "](" ++ url ++ ")";
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, source);
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expect(il.lines.len > 1);
+    try expectMarkdownGlyphs(il, label);
+    const origin = ui.ix.contentOrigin(id).?;
+    const index = "[café and 東京 wo".len;
+    const c = il.caretAt(id, .of(index)).?;
+    try t.expect(c.y > il.lines[0].y);
+    try t.expectEqual(index, il.offsetAt(id, c.x, c.y + c.h / 2).?.int());
+    const x = origin[0] + c.x + 1;
+    const y = origin[1] + c.y + c.h / 2;
+    try t.expectEqualStrings(url, ui.ix.markdownLinkAt(id, x, y) orelse return error.MissingVisualLink);
+    ui.ix.pointerDown(x, y, 0, .{});
+    ui.ix.pointerUp(x, y, 0, .{});
+    try t.expectEqual(index, (try ui.ix.editState(id)).caret);
+    ui.ix.textInput("X");
+    try t.expectEqualStrings(source[0..index] ++ "X" ++ source[index..], ui.ix.value(id));
+}
+
+test "visual Markdown arrows and delete operate on visible text at formatting boundaries" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='width:320px;height:140px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, "a **bé** c");
+    _ = try ui.update();
+    const edit = try ui.ix.editState(id);
+    edit.caret = 2;
+    edit.anchor = edit.caret;
+    ui.ix.keyDown("ArrowRight", .{});
+    ui.ix.keyUp("ArrowRight", .{});
+    try t.expectEqual("a **b".len, edit.caret);
+    for (0..2) |_| {
+        ui.ix.keyDown("ArrowRight", .{});
+        ui.ix.keyUp("ArrowRight", .{});
+    }
+    try t.expectEqual("a **bé** ".len, edit.caret);
+    try ui.ix.setValue(id, "a [éx](url) c");
+    _ = try ui.update();
+    edit.caret = 2;
+    edit.anchor = edit.caret;
+    ui.ix.keyDown("Delete", .{});
+    ui.ix.keyUp("Delete", .{});
+    _ = try ui.update();
+    try t.expectEqualStrings("a [x](url) c", ui.ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "a x c");
+    // Removing the last visible letter also removes its invisible destination.
+    ui.ix.keyDown("Delete", .{});
+    ui.ix.keyUp("Delete", .{});
+    _ = try ui.update();
+    try t.expectEqualStrings("a  c", ui.ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "a  c");
+}
+
+test "visual Markdown file accepts whole-source formatting without enabling code edits" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, "# Guide");
+    _ = try ui.update();
+    try ui.ix.applyEditorFormat(id, "# Guide", "# Guide\n", 1024);
+    try t.expectEqualStrings("# Guide\n", ui.ix.value(id));
+    try t.expectError(error.ReadOnly, ui.ix.applyEditorCompletion(id, "# Guide\n", "bad", 3, 1024));
+    try t.expect(ui.ix.markdownCommand(id, "undo"));
+    try t.expectEqualStrings("# Guide", ui.ix.value(id));
+}

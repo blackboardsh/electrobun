@@ -169,6 +169,35 @@ coordinates to find a valid target. Ignore releases over unrelated controls.
 Outside releases also have empty `event.data`, so treating them as tree
 background drops can accidentally move files to the root.
 
+### Inline code suggestions
+
+Use `ix.setEditorSuggestion(id, expected, caret, insert)` on a focused
+code editor with a single collapsed selection. Pass the document and UTF-8
+byte offset captured when the suggestion was requested. The preview only
+affects paint. Check `ix.hasEditorSuggestion(id)`, dismiss with
+`ix.clearEditorSuggestion(id)`, or call `try ix.acceptEditorSuggestion(id, limit)`
+to insert the text in one undo step. The browser surface exposes the same
+methods on `surface.ui` and supplies its document limit. The host controls
+keyboard shortcuts, request lifetime and authorization.
+
+### Editing Markdown
+
+Use `<textarea markdown="visual">` for a formatted view of a Markdown buffer.
+Recognized heading prefixes, inline delimiters and link destinations are
+hidden. Bullets, quotes and task markers render as glyphs. The document and
+caret offsets still refer to the original UTF-8 bytes. Clipboard text follows
+the visible selection. Editing and switching modes preserve undo history.
+Plain `markdown` keeps styled source markers visible. Set `markdown="false"`
+to edit unformatted source. Tables and fenced blocks keep their delimiters.
+
+In the browser call `panel.markdownMode(selector, 'visual')` to enable this
+view. Read the current destination with `panel.markdownCurrentLink(selector)`
+and apply an address with `panel.markdownSetLink(selector, href)`. An empty
+address unlinks the label. Native hosts use `ix.markdownCurrentLink(id, arena)`
+and `ix.markdownSetLink(id, href)`. Check that the document and selection are
+unchanged before applying an asynchronous edit. Opening a link is a separate
+host decision. The engine never fetches link targets.
+
 ### Markdown in read-only transcripts
 
 Use `<textarea readonly markdown="ranges" data-follow-tail>` to combine
