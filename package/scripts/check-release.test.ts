@@ -57,6 +57,7 @@ const expectedReleaseTasks = [
 	"test:core-host-transport",
 	"test:core-synchronization",
 	"test:windows-threaded-shutdown",
+	"test:webview2-lifecycle",
 	"test:native-symbol-contract",
 	"test:devkit-manifest",
 	"test:version-bump",

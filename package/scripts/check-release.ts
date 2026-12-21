@@ -15,6 +15,7 @@ export const releaseCheckTasks = [
 	["Core host transport tests", "test:core-host-transport"],
 	["Core synchronization stress", "test:core-synchronization"],
 	["Windows Threaded shutdown stress", "test:windows-threaded-shutdown"],
+	["WebView2 lifecycle source contracts", "test:webview2-lifecycle"],
 	["Native symbol contract tests", "test:native-symbol-contract"],
 	["Native devkit manifest tests", "test:devkit-manifest"],
 	["Version bump tests", "test:version-bump"],

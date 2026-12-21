@@ -72,7 +72,7 @@ describe("Windows WebView2 asynchronous initialization source contracts", () => 
 	});
 
 	test("checks parent identity before either asynchronous callback uses the captured container", () => {
-		const current = section("static bool isCurrentWebView2Container(", "// Private native regression seam");
+		const current = section("static bool isCurrentWebView2Container(", "void WebView2View::observeKeyboardFocus(");
 		expect(current).toContain("view->isRemoved() || view->creationFailed || g_eventLoopStopping.load()");
 		expect(current).toContain("!IsWindow(view->parentWindow)");
 		expect(current).toContain("g_containerViews.find(view->parentWindow)");
@@ -83,6 +83,17 @@ describe("Windows WebView2 asynchronous initialization source contracts", () => 
 		precedes(controllerCompletion, "if (!isCurrentWebView2Container(view.get(), container))", "container->GetHwnd()");
 		const staleController = section("if (!isCurrentWebView2Container(view.get(), container))", "if (FAILED(result))", controllerCompletion);
 		precedes(staleController, "if (controller) controller->Close();", "return S_OK;");
+	});
+
+	test("ignores delayed focus changes from a removed view, replaced controller or closed parent", () => {
+		const focus = section("void WebView2View::observeKeyboardFocus(", "// Private native regression seam");
+		const callback = section("const auto changed =", "observingGotFocus =", focus);
+		precedes(callback, "const auto view = owner.lock();", "if (!view || sender != view->controller.Get()");
+		precedes(callback, "!isCurrentWebView2Container(view.get(), container)", "!findRetainedAbstractView(view.get())) return;");
+		precedes(callback, "!findRetainedAbstractView(view.get())) return;", "container->");
+		precedes(callback, "if (focused) container->RememberFocusedView(view.get());", "view->webviewEventHandler(");
+		expect(focus).toContain("changed(sender, true);");
+		expect(focus).toContain("changed(sender, false);");
 	});
 
 	test("removal cancels queued and held initialization before closing controller references", () => {
