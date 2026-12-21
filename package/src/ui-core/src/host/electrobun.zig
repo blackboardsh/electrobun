@@ -943,8 +943,43 @@ fn render(hv: *View, ui: *ui_mod.Ui) !void {
     const view = api.textureCreateView(tex, null) orelse return;
     defer api.textureViewRelease(view);
     try hv.renderer.present(view);
+    // See waitForSubmittedWork: a Metal drawable must hold the frame before
+    // it is presented.
+    if (builtin.os.tag == .macos) waitForSubmittedWork(api);
     _ = api.surfacePresent(hv.surface);
     hv.frames += 1;
+}
+
+/// The newest onSubmittedWorkDone request that has completed.
+var work_done_seq: usize = 0;
+var work_request_seq: usize = 0;
+
+fn onSubmittedWorkDone(_: u32, _: wgpu.StringView, ud1: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    // The request number travels as the pointer value, so a callback that
+    // arrives after its wait timed out has nothing stale to write through.
+    const seq = @intFromPtr(ud1);
+    if (seq > work_done_seq) work_done_seq = seq;
+}
+
+/// Block (briefly) until the GPU has finished everything submitted so far.
+///
+/// Dawn's Metal backend presents with a bare `[drawable present]`, without
+/// waiting for the frame's command buffer. On a `presentsWithTransaction`
+/// layer the drawable then reaches the screen with the next Core Animation
+/// commit even if nothing has been rendered into it yet, and an unwritten
+/// Metal texture shows as solid magenta. That is visible whenever the GPU is
+/// slow to start on a frame: the first frames of a window, and the first
+/// frame after the window has been idle or hidden for a while. Waiting before
+/// every present makes sure the drawable holds the frame. A UI only renders
+/// when something changed, so the wait is short and infrequent.
+fn waitForSubmittedWork(api: *const wgpu.Api) void {
+    const ctx = dawn_ctx orelse return;
+    const instance = dawn_instance orelse return;
+    work_request_seq += 1;
+    const seq = work_request_seq;
+    _ = api.queueOnSubmittedWorkDone(ctx.queue, .{ .callback = onSubmittedWorkDone, .userdata1 = @ptrFromInt(seq) });
+    const deadline = now() + 0.25;
+    while (work_done_seq < seq and now() < deadline) api.instanceProcessEvents(instance);
 }
 
 fn renderComposited(hv: *View) !void {

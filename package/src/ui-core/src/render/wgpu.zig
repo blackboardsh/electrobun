@@ -513,6 +513,16 @@ pub const BufferMapCallbackInfo = extern struct {
     userdata2: ?*anyopaque = null,
 };
 
+pub const QueueWorkDoneCallback = *const fn (status: u32, message: StringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void;
+
+pub const QueueWorkDoneCallbackInfo = extern struct {
+    next: ?*const ChainedStruct = null,
+    mode: u32 = callback_mode_allow_process_events,
+    callback: ?QueueWorkDoneCallback = null,
+    userdata1: ?*anyopaque = null,
+    userdata2: ?*anyopaque = null,
+};
+
 /// Entry points resolved from the Dawn shared library.
 pub const Api = struct {
     lib: dynlib.DynLib,
@@ -551,6 +561,7 @@ pub const Api = struct {
     commandEncoderRelease: *const fn (CommandEncoder) callconv(.c) void,
     commandBufferRelease: *const fn (CommandBuffer) callconv(.c) void,
     queueSubmit: *const fn (Queue, usize, [*]const CommandBuffer) callconv(.c) void,
+    queueOnSubmittedWorkDone: *const fn (Queue, QueueWorkDoneCallbackInfo) callconv(.c) Future,
     queueWriteBuffer: *const fn (Queue, Buffer, u64, *const anyopaque, usize) callconv(.c) void,
     queueWriteTexture: *const fn (Queue, *const TexelCopyTextureInfo, *const anyopaque, usize, *const TexelCopyBufferLayout, *const Extent3D) callconv(.c) void,
     bufferMapAsync: *const fn (Buffer, Flags, usize, usize, BufferMapCallbackInfo) callconv(.c) Future,
@@ -613,6 +624,7 @@ pub const Api = struct {
             .{ "commandEncoderRelease", "wgpuCommandEncoderRelease" },
             .{ "commandBufferRelease", "wgpuCommandBufferRelease" },
             .{ "queueSubmit", "wgpuQueueSubmit" },
+            .{ "queueOnSubmittedWorkDone", "wgpuQueueOnSubmittedWorkDone" },
             .{ "queueWriteBuffer", "wgpuQueueWriteBuffer" },
             .{ "queueWriteTexture", "wgpuQueueWriteTexture" },
             .{ "bufferMapAsync", "wgpuBufferMapAsync" },
