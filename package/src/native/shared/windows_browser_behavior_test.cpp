@@ -8,6 +8,7 @@
 #include <thread>
 #include "callbacks.h"
 #pragma comment(lib, "windowsapp.lib")
+#pragma comment(lib, "gdi32.lib")
 
 using namespace electrobun;
 static void require(bool value, const char* message) {
@@ -148,6 +149,45 @@ int wmain(int argc, wchar_t** argv) {
             SendMessageW(window, WM_CLOSE, 0, 0);
             window = nullptr;
             std::puts("PASS: real hiddenInset maximization respects monitor work area");
+
+            window = create(43, 50, 50, 500, 300, 0, "overlay", false, 0, 0,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            require(window != nullptr, "Create overlay window");
+            auto show = symbol<void(*)(void*, bool)>(module, "showWindow");
+            show(window, false);
+            until([&] { return IsWindowVisible(window) != FALSE; }, "Overlay did not show");
+            view = init(43, window, "native", "about:blank", 0, 0, 500, 300, true,
+                "persist:browser-regression", nullptr, nullptr, nullptr, nullptr, nullptr,
+                "", "", "", false, true);
+            require(view != nullptr, "Create overlay webview");
+            HWND container = FindWindowExW(window, nullptr, L"ContainerViewClass", nullptr);
+            require(container != nullptr, "Missing overlay container");
+            auto checkCaption = [&] {
+                TITLEBARINFOEX info{sizeof(info)};
+                SendMessageW(window, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&info));
+                const RECT& button = info.rgrect[3];
+                require(!IsRectEmpty(&button), "Missing maximize button");
+                POINT pt{(button.left + button.right) / 2, (button.top + button.bottom) / 2};
+                require(SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y)) == HTMAXBUTTON,
+                    "Maximize button does not hit the native frame");
+                ScreenToClient(container, &pt);
+                HRGN region = CreateRectRgn(0, 0, 0, 0);
+                bool clipped = GetWindowRgn(container, region) != ERROR &&
+                    !PtInRegion(region, pt.x, pt.y) && PtInRegion(region, 10, pt.y);
+                DeleteObject(region);
+                require(clipped, "Container must expose only the native caption controls");
+            };
+            checkCaption();
+            SendMessageW(window, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+            require(IsZoomed(window), "Overlay did not maximize");
+            checkCaption();
+            SendMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
+            checkCaption();
+            remove(view);
+            view = nullptr;
+            SendMessageW(window, WM_CLOSE, 0, 0);
+            window = nullptr;
+            std::puts("PASS: native overlay caption remains accessible through the container");
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL: %s\n", error.what()); status = 1;
         } catch (...) { std::fprintf(stderr, "FAIL: unexpected native exception\n"); status = 1; }

@@ -147,7 +147,7 @@ with no argument uses the legacy starter window: title `"Electrobun"`, size
 | `allowedProtocols` | `{ views?: boolean; appData?: boolean }` | `{ views: true, appData: false }` | Grant the initial webview access to Electrobun's filesystem-backed URL schemes. |
 | `renderer` | `"native" \| "cef"` | Platform build default | Renderer for the initial webview. |
 | `rpc` | RPC instance | none | Main-process side of the webview RPC transport. |
-| `titleBarStyle` | `"default" \| "hidden" \| "hiddenInset"` | `"default"` | Native title-bar treatment; see platform behavior below. |
+| `titleBarStyle` | `"default" \| "hidden" \| "hiddenInset" \| "overlay"` | `"default"` | Native title-bar treatment; see platform behavior below. |
 | `styleMask` | object | platform defaults | Advanced native style-mask overrides. |
 | `transparent` | `boolean` | `false` | Make the native window background transparent. |
 | `passthrough` | `boolean` | `false` | Pass pointer input through transparent regions. |
@@ -171,6 +171,13 @@ Frameless Linux GTK windows support edge and corner resizing. `"hiddenInset"`
 keeps inset native controls on macOS; on Windows
 and the native Linux GTK backend it provides resize handles without a system
 titlebar. Add your own draggable regions when using custom window chrome.
+
+On opaque Windows WebView2 windows, `titleBarStyle: "overlay"` keeps the system
+minimize, maximize, and close buttons over your HTML title area. Hovering over
+maximize can show Snap Layouts on Windows 11. The native menu bar is hidden.
+Reserve space at the top right in your layout, including at the smallest page
+zoom you support. The buttons don't scale with page zoom. On other platforms,
+with CEF, or with `transparent: true`, this style falls back to `"default"`.
 
 On macOS, custom drag regions use native window dragging, including moving
 between Spaces. Double-clicking a drag region follows the **Desktop & Dock →
