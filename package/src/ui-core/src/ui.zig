@@ -41,8 +41,11 @@ pub const Ui = struct {
     owns_fonts: bool,
     layout: layout.Layout,
     dl: paint.DisplayList,
+    virtual_lists: @import("virtual_list.zig").Registry = .{},
     /// autofocus element inserted since the last update
     pending_autofocus: dom.NodeId = dom.null_id,
+    /// Hosts with a regular event pump can tick the blink clock themselves.
+    host_ticks_caret: bool = false,
     ix: events.Interaction,
     animator: anim.Animator,
     images: images.Store,
@@ -79,15 +82,78 @@ pub const Ui = struct {
             .animator = undefined,
             .images = images.Store.init(gpa),
         };
+        ui.images.owner = doc;
+        ui.images.slot_listener = .{ .ctx = ui, .change = imageSlotChanged };
         ui.ix = events.Interaction.init(gpa, doc, &ui.layout, &ui.dl);
+        ui.ix.prepare_editor_layout = prepareEditorLayout;
         ui.animator = anim.Animator.init(gpa, doc, &ui.styles);
         ui.styles.on_style_change = anim.Animator.onStyleChange;
         ui.styles.on_style_change_ctx = &ui.animator;
-        ui.layout.hooks = .{ .ctx = ui, .control_text = controlText, .natural_size = naturalSize };
-        ui.paint_hooks = .{ .ctx = ui, .text_state = textState, .image_for = imageFor, .svg_image = svgImage };
+        ui.layout.hooks = .{ .ctx = ui, .control_text = controlText, .control_runs = controlRuns, .control_images = controlImages, .natural_size = naturalSize, .registered_size = registeredSize };
+        ui.paint_hooks = .{ .ctx = ui, .text_state = textState, .image_for = imageFor, .half_image = halfImage, .svg_image = svgImage };
         doc.observer = observe;
         doc.observer_ctx = ui;
         return ui;
+    }
+
+    fn controlImages(ctx: ?*anyopaque, node: dom.NodeId, parsed: []const @import("markdown.zig").Image) []const @import("markdown_image.zig").Entry {
+        const ui: *Ui = @ptrCast(@alignCast(ctx.?));
+        return ui.ix.markdownImages(node, parsed);
+    }
+
+    fn imageSlotChanged(ctx: *anyopaque, slot: []const u8, removed: bool) void {
+        const ui: *Ui = @ptrCast(@alignCast(ctx));
+        var controls = ui.ix.edits.iterator();
+        while (controls.next()) |control| {
+            const images_state = control.value_ptr.*.images orelse continue;
+            for (images_state.entries) |*entry| {
+                if (!std.mem.eql(u8, slot, entry.slot)) continue;
+                // Removing a key revokes this binding, including if another
+                // document registers different pixels under the same key.
+                if (removed) {
+                    ui.gpa.free(entry.slot);
+                    entry.slot = "";
+                    entry.mode = .failed;
+                }
+                ui.doc.markLayoutDirty(control.key_ptr.*);
+            }
+        }
+    }
+
+    fn registeredSize(ctx: ?*anyopaque, slot: []const u8) ?[2]f32 {
+        const ui: *Ui = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.startsWith(u8, slot, "slot:") or slot.len <= 5) return null;
+        const id = ui.images.by_url.get(slot) orelse return null;
+        const img = ui.images.get(id) orelse return null;
+        return .{ img.css_w, img.css_h };
+    }
+
+    /// Only a trusted host can bind pixels. Never use a destination from
+    /// Markdown here, even if the author typed an existing slot name.
+    pub fn setMarkdownImage(ui: *Ui, node: dom.NodeId, index: usize, start: u32, end: u32, mode: @import("markdown_image.zig").Mode, slot: []const u8, occurrence: u32) bool {
+        const entries = ui.ix.markdownImages(node, null);
+        if (index >= entries.len or occurrence == 0) return false;
+        const e = ui.ix.edits.get(node) orelse return false;
+        const entry = &e.images.?.entries[index];
+        if (entry.id != occurrence or entry.source.start != start or entry.source.end != end) return false;
+        if (mode == .loaded) {
+            if (registeredSize(ui, slot) == null) return false;
+        } else if (slot.len != 0) return false;
+        if (mode == entry.mode and std.mem.eql(u8, slot, entry.slot)) return true;
+        const copy = ui.gpa.dupe(u8, slot) catch return false;
+        ui.gpa.free(entry.slot);
+        entry.slot = copy;
+        entry.mode = mode;
+        ui.doc.markLayoutDirty(node);
+        ui.doc.needs_paint = true;
+        if (ui.ix.host.request_frame) |request| request(ui.ix.host.ctx);
+        return true;
+    }
+
+    fn controlRuns(ctx: ?*anyopaque, node: dom.NodeId) []const paint.TextRun {
+        const ui: *Ui = @ptrCast(@alignCast(ctx.?));
+        const e = ui.ix.edits.get(node) orelse return &.{};
+        return e.runs.items;
     }
 
     fn controlText(ctx: ?*anyopaque, doc: *dom.Document, node: dom.NodeId) ?[]const u8 {
@@ -112,7 +178,12 @@ pub const Ui = struct {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
         const id = ui.images.load(url) orelse return null;
         const img = ui.images.get(id).?;
-        return .{ .id = id, .w = @floatFromInt(img.w), .h = @floatFromInt(img.h) };
+        return .{ .id = id, .w = @floatFromInt(img.w), .h = @floatFromInt(img.h), .version = img.version };
+    }
+
+    fn halfImage(ctx: ?*anyopaque, id: u32) ?u32 {
+        const ui: *Ui = @ptrCast(@alignCast(ctx.?));
+        return ui.images.halfImage(id);
     }
 
     fn svgImage(ctx: ?*anyopaque, node: dom.NodeId, w: f32, h: f32, color: geom.Color) ?paint.ImageRef {
@@ -124,13 +195,29 @@ pub const Ui = struct {
 
     fn textState(ctx: ?*anyopaque, node: dom.NodeId) ?paint.TextState {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
-        if (ui.doc.focused != node) return null;
         const e = ui.ix.edits.get(node) orelse return null;
-        return .{ .caret = ui.ix.layoutOffset(node, e, e.caret), .anchor = ui.ix.layoutOffset(node, e, e.anchor), .scroll_x = e.scroll_x, .scroll_y = e.scroll_y };
+        const blurred = ui.doc.focused != node;
+        if (blurred and !e.styled and !e.search_preview and e.search_hits.items.len == 0 and e.diagnostics.items.len == 0 and
+            ui.doc.getAttribute(node, "data-line-numbers") == null) return null;
+        return .{
+            .styled = e.styled or blurred,
+            .show_minimap_thumb = ui.ix.hover_minimap == node,
+            .diagnostics = e.diagnostics.items,
+            .suggestion = if (e.suggestion.len > 0 and ui.ix.hasEditorSuggestion(node)) e.suggestion else "",
+            .runs = e.runs.items,
+            .extra_selections = if (blurred or e.styled) &.{} else e.secondary.items,
+            .search_hits = e.search_hits.items,
+            .caret = ui.ix.layoutOffset(node, e, e.caret),
+            .anchor = ui.ix.layoutOffset(node, e, e.anchor),
+            .scroll_x = ui.doc.node(node).scroll_x,
+            .scroll_y = ui.doc.node(node).scroll_y,
+        };
     }
 
     fn observe(doc: *dom.Document, kind: dom.MutationKind, node: dom.NodeId, ctx: ?*anyopaque) void {
         const ui: *Ui = @ptrCast(@alignCast(ctx.?));
+        if (kind == .attribute and doc.node(node).tag == doc.atoms.textarea) ui.ix.imageAttributesChanged(node);
+        ui.virtual_lists.observe(ui, kind, node) catch {};
         if (kind != .inserted or ui.pending_autofocus != dom.null_id) return;
         // HTML autofocus: the first autofocus element in an inserted subtree
         // takes focus once (applied at the next update, if still connected)
@@ -166,6 +253,7 @@ pub const Ui = struct {
 
     pub fn destroy(ui: *Ui) void {
         const gpa = ui.gpa;
+        ui.virtual_lists.deinit(gpa);
         ui.doc.deinit();
         ui.styles.deinit();
         ui.layout.deinit();
@@ -205,6 +293,7 @@ pub const Ui = struct {
         ui.width = w;
         ui.height = h;
         ui.scale = scale;
+        ui.ix.pixel_scale = scale;
         ui.doc.needs_paint = true;
         const root = ui.doc.documentElement();
         if (root != dom.null_id) ui.doc.markLayoutDirty(root);
@@ -237,23 +326,53 @@ pub const Ui = struct {
     /// Whether the host should keep producing frames (caret blink, animations).
     pub fn wantsFrames(ui: *const Ui) bool {
         if (ui.animator.active()) return true;
-        return ui.doc.focused != dom.null_id and ui.ix.edits.contains(ui.doc.focused);
+        return !ui.host_ticks_caret and ui.doc.focused != dom.null_id and ui.ix.edits.contains(ui.doc.focused);
     }
 
-    /// Run style, layout and paint as needed. Returns true if a new frame is ready.
-    pub fn update(ui: *Ui) !bool {
-        ui.applyAutofocus();
+    fn layoutWithContainers(ui: *Ui) !void {
+        // Nested containers can resize when a parent query changes. Bound
+        // pathological feedback from intrinsically sized containers.
+        var pass: usize = 0;
+        while (try ui.layout.run(ui.width, ui.height)) : (pass += 1) {
+            if (pass == 8 or !ui.styles.refreshContainers(ui.doc)) break;
+            _ = try ui.styles.update(ui.doc);
+            ui.animator.apply(ui.now);
+        }
+    }
+
+    fn prepareEditorLayout(ix: *events.Interaction) bool {
+        const ui: *Ui = @fieldParentPtr("ix", ix);
+        ui.prepareLayout() catch return false;
+        return true;
+    }
+
+    fn prepareLayout(ui: *Ui) !void {
         ui.styles.setEnv(.{ .width = ui.width, .height = ui.height, .dark = ui.dark, .reduced_motion = ui.reduced_motion, .resolution = ui.scale });
         ui.animator.now = if (ui.animator.now == 0) ui.now else ui.animator.now;
         ui.animator.reduced_motion = ui.reduced_motion;
         _ = try ui.styles.update(ui.doc);
         ui.animator.apply(ui.now);
-        _ = try ui.layout.run(ui.width, ui.height);
+        try ui.layoutWithContainers();
+    }
+
+    /// Run style, layout and paint as needed. Returns true if a new frame is ready.
+    pub fn update(ui: *Ui) !bool {
+        ui.applyAutofocus();
+        try ui.prepareLayout();
+        if (try ui.virtual_lists.refresh(ui)) {
+            _ = try ui.styles.update(ui.doc);
+            try ui.layoutWithContainers();
+        }
+        ui.ix.afterLayout();
         // styles and layout now reference only live style data
         ui.doc.releaseRetired();
-        if (!ui.doc.needs_paint) return false;
+        if (!ui.doc.needs_paint) {
+            ui.ix.refreshCursor();
+            return false;
+        }
         var painter = paint.Painter{ .doc = ui.doc, .L = &ui.layout, .dl = &ui.dl, .hooks = ui.paint_hooks, .scale = ui.scale, .transparent_canvas = ui.transparent };
         try painter.paint();
+        ui.ix.refreshCursor();
         ui.doc.needs_paint = false;
         ui.frame_dirty = true;
         return true;
@@ -354,6 +473,35 @@ test "clicking into a placeholder puts the caret at the start of the value" {
     _ = try ui.update();
     ui.ix.textInput("b");
     try std.testing.expectEqualStrings("ab", ui.ix.value(t));
+}
+
+test "password fields reject clipboard export and retain no typing history" {
+    const ui = try testUi("<input id='pw' type='password'><input id='plain'>");
+    defer ui.destroy();
+    const Spy = struct {
+        var copies: usize = 0;
+        fn copy(_: ?*anyopaque, _: []const u8) void {
+            copies += 1;
+        }
+    };
+    ui.ix.host.clipboard_write = Spy.copy;
+    const pw = ui.doc.elementById("pw");
+    const plain = ui.doc.elementById("plain");
+    for ([_]u32{ pw, plain }) |id| {
+        ui.ix.focus(id, true);
+        ui.ix.textInput("example");
+        ui.ix.textInput("!");
+        ui.ix.keyDown("a", .{ .meta = true, .ctrl = true });
+        ui.ix.keyDown("c", .{ .meta = true, .ctrl = true });
+        ui.ix.keyDown("x", .{ .meta = true, .ctrl = true });
+        if (id == pw) {
+            try std.testing.expectEqual(0, Spy.copies);
+            try std.testing.expectEqualStrings("example!", ui.ix.value(id));
+            try std.testing.expectEqual(0, (try ui.ix.editState(id)).undo.items.len);
+        }
+    }
+    try std.testing.expectEqual(2, Spy.copies);
+    try std.testing.expectEqualStrings("", ui.ix.value(plain));
 }
 
 test "password caret tracks the bullets, not the value bytes" {
@@ -630,6 +778,19 @@ test "range removal during input releases its captured drag" {
     try std.testing.expect(ui.doc.get(r) == null);
 }
 
+test "image invalidation follows reused DOM slots" {
+    const ui = try testUi("<div></div>");
+    defer ui.destroy();
+    const old = try ui.doc.createElement("div");
+    ui.doc.destroy(old);
+    const id = try ui.doc.createElement("img");
+    try std.testing.expect(id != old);
+    try ui.doc.setAttribute(id, "src", "slot:test");
+    ui.doc.appendChild(ui.doc.documentElement(), id);
+    try ui.images.setPixels("slot:test", 1, 1, &.{ 255, 255, 255, 255 });
+    ui.images.removePixels("slot:test");
+}
+
 test "wheel scrolls overflow containers" {
     const ui = try testUi(
         \\<style>body { margin: 0 } .s { height: 100px; overflow: auto } .c { height: 500px }</style>
@@ -641,6 +802,10 @@ test "wheel scrolls overflow containers" {
     try std.testing.expectEqual(@as(f32, 50), ui.doc.node(s).scroll_y);
     ui.ix.wheel(10, 10, 0, 1000, .{});
     try std.testing.expectEqual(@as(f32, 400), ui.doc.node(s).scroll_y);
+    try std.testing.expect(!ui.ix.scrollTo(s, 10, 999));
+    try std.testing.expect(ui.ix.scrollTo(s, 0, -1));
+    try std.testing.expectEqual(@as(f32, 0), ui.doc.node(s).scroll_y);
+    try std.testing.expect(!ui.ix.scrollTo(s, 0, std.math.nan(f32)));
 }
 
 test "css transitions and keyframes" {
@@ -794,4 +959,1489 @@ test "nowrap shrink-to-fit boxes fit their text" {
     const w = try style_mod.querySelector(ui.doc, ui.doc.root, "#w");
     const wl = layout.boxOfNode(ui.doc.node(w)).?.inline_layout.?;
     try std.testing.expect(wl.lines.len > 1);
+}
+
+test "keyboard slider steps, paging, endpoints, disabled and canceled keydown" {
+    const ui = try testUi(
+        \\<input type="range" min="-5" max="15" step="0.5" value="1" id="r">
+        \\<input type="range" min="0" max="100" step="any" id="any">
+    );
+    defer ui.destroy();
+    const r = ui.doc.elementById("r");
+    var inputs = Counter{};
+    var changes = Counter{};
+    _ = try ui.ix.addListener(r, .input, Counter.cb, &inputs);
+    _ = try ui.ix.addListener(r, .change, Counter.cb, &changes);
+    ui.ix.keyDown("Tab", .{});
+    for ([_][]const u8{ "ArrowUp", "ArrowRight", "ArrowLeft", "ArrowDown", "PageUp", "PageDown", "Home", "End", "End", "ArrowUp" }, [_][]const u8{ "1.5", "2", "1.5", "1", "3", "1", "-5", "15", "15", "15" }) |k, expected| {
+        ui.ix.keyDown(k, .{});
+        try std.testing.expectEqualStrings(expected, ui.ix.value(r));
+    }
+    try ui.doc.setAttribute(r, "disabled", "");
+    ui.ix.keyDown("Home", .{});
+    try ui.doc.removeAttribute(r, "disabled");
+    _ = try ui.ix.addListener(r, .keydown, struct {
+        fn cb(_: ?*anyopaque, ev: *events.Event) void {
+            ev.preventDefault();
+        }
+    }.cb, null);
+    ui.ix.keyDown("Home", .{});
+    try std.testing.expectEqualStrings("15", ui.ix.value(r));
+    try std.testing.expectEqual(@as(u32, 8), inputs.n);
+    try std.testing.expectEqual(inputs.n, changes.n);
+    const any = ui.doc.elementById("any");
+    ui.ix.focus(any, true);
+    ui.ix.keyDown("ArrowLeft", .{});
+    try std.testing.expectEqualStrings("49", ui.ix.value(any));
+}
+
+test "keyboard radio groups use one tab stop, wrap and respect forms" {
+    const ui = try testUi(
+        \\<form id="f"><input type="radio" name="x" id="a"><input type="radio" name="x" disabled>
+        \\<input type="radio" name="x" style="display:none"><input type="radio" name="x" id="b" checked></form>
+        \\<form><input type="radio" name="x" id="other" checked></form>
+        \\<input type="radio" form="f" id="c" name="x">
+        \\<input type="submit" id="submit">
+    );
+    defer ui.destroy();
+    const a = ui.doc.elementById("a");
+    const b = ui.doc.elementById("b");
+    const c = ui.doc.elementById("c");
+    const other = ui.doc.elementById("other");
+    var changes = Counter{};
+    _ = try ui.ix.addListener(a, .change, Counter.cb, &changes);
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(b, ui.doc.focused);
+    ui.ix.keyDown("ArrowLeft", .{});
+    try std.testing.expectEqual(a, ui.doc.focused);
+    try std.testing.expect(ui.doc.node(a).state.focus_visible);
+    try std.testing.expect(ui.doc.node(a).state.checked);
+    try std.testing.expect(!ui.doc.node(b).state.checked);
+    try std.testing.expect(ui.doc.node(other).state.checked);
+    ui.ix.keyDown("ArrowUp", .{});
+    try std.testing.expectEqual(c, ui.doc.focused);
+    ui.ix.keyDown("ArrowRight", .{});
+    try std.testing.expectEqual(a, ui.doc.focused);
+    try std.testing.expectEqual(@as(u32, 2), changes.n);
+    ui.ix.keyDown("ArrowDown", .{});
+    try std.testing.expectEqual(b, ui.doc.focused);
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(other, ui.doc.focused);
+    ui.ix.keyDown("Tab", .{ .shift = true });
+    try std.testing.expectEqual(b, ui.doc.focused);
+    ui.ix.keyDown("Tab", .{ .shift = true });
+    const submit = ui.doc.elementById("submit");
+    try std.testing.expectEqual(submit, ui.doc.focused);
+    var clicks = Counter{};
+    _ = try ui.ix.addListener(submit, .click, Counter.cb, &clicks);
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expectEqual(@as(u32, 1), clicks.n);
+}
+
+test "keyboard select skips disabled options, exits on Tab and activates custom buttons" {
+    const ui = try testUi(
+        \\<select id="s"><option disabled>X</option><option selected>A</option><option disabled>X</option><option>B</option><option disabled>X</option></select>
+        \\<div role="button" tabindex="0" id="btn">Do it</div>
+    );
+    defer ui.destroy();
+    const s = ui.doc.elementById("s");
+    const btn = ui.doc.elementById("btn");
+    ui.ix.focus(s, false);
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expect(ui.doc.node(s).state.focus_visible);
+    ui.ix.keyDown("ArrowDown", .{});
+    try std.testing.expectEqual(@as(usize, 3), ui.ix.popup_index);
+    ui.ix.keyDown("ArrowUp", .{});
+    try std.testing.expectEqual(@as(usize, 1), ui.ix.popup_index);
+    ui.ix.keyDown("End", .{});
+    try std.testing.expectEqual(@as(usize, 3), ui.ix.popup_index);
+    ui.ix.keyDown("Home", .{});
+    try std.testing.expectEqual(@as(usize, 1), ui.ix.popup_index);
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(dom.null_id, ui.ix.popup);
+    try std.testing.expectEqual(btn, ui.doc.focused);
+    var clicks = Counter{};
+    _ = try ui.ix.addListener(btn, .click, Counter.cb, &clicks);
+    ui.ix.keyDown(" ", .{});
+    ui.ix.keyDown("Enter", .{});
+    try ui.doc.setAttribute(btn, "aria-disabled", "true");
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expectEqual(@as(u32, 2), clicks.n);
+}
+
+test "code editor block indentation keeps reversed UTF-8 selection, undo, escape and Tab" {
+    const ui = try testUi(
+        \\<textarea data-code-editor id="src">α
+        \\two
+        \\end</textarea><button id="next">Run</button>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    const e = try ui.ix.editState(id);
+    var inputs = Counter{};
+    _ = try ui.ix.addListener(id, .input, Counter.cb, &inputs);
+    e.anchor = 7;
+    e.caret = 0;
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqualStrings("  α\n  two\nend", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 11), e.anchor);
+    try std.testing.expectEqual(@as(u32, 2), e.caret);
+    ui.ix.keyDown("Tab", .{ .shift = true });
+    try std.testing.expectEqualStrings("α\ntwo\nend", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 2), inputs.n);
+    ui.ix.keyDown("z", .{ .ctrl = true, .meta = true });
+    try std.testing.expectEqualStrings("  α\n  two\nend", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 11), e.anchor);
+    ui.ix.keyDown("Escape", .{});
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqual(ui.doc.elementById("next"), ui.doc.focused);
+}
+
+test "code editor no wrap, caret reveal, wheel, blank lines and Tab stops" {
+    const ui = try testUi(
+        \\<textarea id="src" data-code-editor data-indent-size="4" style="width:80px;height:50px;display:block;font-size:12px;line-height:16px;padding:0;border:0"></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    ui.ix.textInput("a");
+    ui.ix.keyDown("Tab", .{});
+    try std.testing.expectEqualStrings("a   ", ui.ix.value(id));
+    ui.ix.textInput("this is a very long line which would wrap in an ordinary textarea");
+    _ = try ui.update();
+    const n = ui.doc.node(id);
+    const box = layout.boxOfNode(n).?;
+    try std.testing.expectEqual(@as(usize, 1), box.inline_layout.?.lines.len);
+    try std.testing.expect(n.scroll_x > 0);
+    try std.testing.expect(ui.ix.scrollBy(id, -10000, 0));
+    _ = try ui.update();
+    try std.testing.expectEqual(@as(f32, 0), n.scroll_x);
+    ui.ix.textInput("\n\n\n\n");
+    _ = try ui.update();
+    const il = box.inline_layout.?;
+    try std.testing.expectEqual(@as(usize, 5), il.lines.len);
+    try std.testing.expect(n.scroll_y > 0);
+    const end = ui.ix.value(id).len;
+    try std.testing.expectEqual(end, il.offsetAt(id, 0, il.lines[4].y + 2).?.int());
+    ui.ix.keyDown("ArrowUp", .{});
+    try std.testing.expectEqual(end - 1, (try ui.ix.editState(id)).caret);
+    ui.ix.textInput("  hello");
+    ui.ix.keyDown("Enter", .{});
+    try std.testing.expect(std.mem.endsWith(u8, ui.ix.value(id), "  hello\n  \n"));
+}
+
+test "code editor groups sustained typing even across a pause and splits on a new word" {
+    const ui = try testUi("<textarea id='src' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    const e = try ui.ix.editState(id);
+    const primary = events.Modifiers{ .meta = true, .ctrl = true };
+    const word = "autocomplete";
+    // Typing lasts longer than a second, but each key is only 125 ms apart.
+    for (0..word.len) |i| {
+        ui.tick(ui.now + 0.125);
+        ui.ix.textInput(word[i .. i + 1]);
+    }
+    try std.testing.expectEqual(1, e.undo.items.len);
+    ui.tick(ui.now + 3.2);
+    ui.ix.textInput("d");
+    try std.testing.expectEqual(1, e.undo.items.len);
+    ui.ix.textInput(" ");
+    ui.ix.textInput("x");
+    try std.testing.expectEqual(2, e.undo.items.len);
+    ui.ix.keyDown("z", primary);
+    try std.testing.expectEqualStrings(word ++ "d", ui.ix.value(id));
+    ui.ix.keyDown("z", primary);
+    try std.testing.expectEqualStrings("", ui.ix.value(id));
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true, .shift = true });
+    try std.testing.expectEqualStrings(word ++ "d", ui.ix.value(id));
+    ui.ix.textInput("s");
+    try std.testing.expectEqual(0, e.redo.items.len);
+    ui.ix.keyDown("z", primary);
+    try std.testing.expectEqualStrings(word ++ "d", ui.ix.value(id));
+}
+
+test "code editor bounds snapshot bytes and resets existing history on document switch" {
+    const ui = try testUi(
+        \\<textarea id="src" data-code-editor></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    const text = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'x');
+    try ui.ix.setValue(id, text);
+    ui.ix.focus(id, true);
+    const e = try ui.ix.editState(id);
+    // Each paste is a separate edit, forcing eviction at the byte budget.
+    for (0..12) |_| ui.ix.pasteText("a");
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    try std.testing.expectEqual(text.len + 11, ui.ix.value(id).len);
+    var bytes: usize = 0;
+    for (e.undo.items) |s| bytes += s.text.len;
+    for (e.redo.items) |s| bytes += s.text.len;
+    try std.testing.expect(e.undo.items.len > 0 and e.redo.items.len > 0);
+    try std.testing.expect(bytes <= events.Interaction.history_limit);
+    try ui.ix.setValue(id, "new file");
+    ui.ix.resetEditor(id);
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    ui.ix.keyDown("y", .{ .meta = true, .ctrl = true });
+    try std.testing.expectEqualStrings("new file", ui.ix.value(id));
+    try std.testing.expectEqual(@as(u32, 0), e.caret);
+    try std.testing.expectEqual(@as(u32, 0), e.anchor);
+    try std.testing.expectEqualStrings("new file", e.focus_value);
+}
+
+test "code editor first click after unfocused wheel uses scrolled coordinates" {
+    const ui = try testUi(
+        \\<style>body { margin: 0 }</style>
+        \\<textarea id="src" data-code-editor style="width:80px;height:45px;display:block;font-size:12px;line-height:16px;padding:0;border:0">one
+        \\two
+        \\three
+        \\four
+        \\five
+        \\six</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.resetEditor(id);
+    try std.testing.expect(ui.ix.scrollBy(id, 0, 32));
+    _ = try ui.update();
+    ui.ix.pointerDown(1, 4, 0, .{});
+    try std.testing.expectEqual(id, ui.doc.focused);
+    try std.testing.expectEqual(@as(u32, 8), (try ui.ix.editState(id)).caret);
+}
+
+test "code editor switches syntax palettes with computed colors" {
+    const ui = try testUi(
+        \\<textarea data-code-editor data-language="ts" id="src">const x = 42; // note
+        \\"Hello"</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    const Case = struct { style: []const u8, colors: [5]u32 };
+    for ([_]Case{
+        .{ .style = "background:#fff;color:#202020", .colors = .{ 0x202020, 0x7228ac, 0x096536, 0xa23a02, 0x556570 } },
+        .{ .style = "background:#fff;color:#000", .colors = .{ 0x000000, 0x520084, 0x004621, 0x7a2200, 0x344357 } },
+        .{ .style = "background:#000;color:#fff", .colors = .{ 0xffffff, 0xffc4ff, 0x93ffbe, 0xffdf82, 0xc1d7ee } },
+        .{ .style = "background:#1e1e1e;color:#d4d4d4", .colors = .{ 0xd4d4d4, 0xd8acff, 0x99e3b4, 0xffbc85, 0x99aaba } },
+    }) |case| {
+        try ui.doc.setAttribute(id, "style", case.style);
+        _ = try ui.update();
+        for (case.colors) |color| {
+            for (ui.dl.cmds.items) |cmd| {
+                if (cmd == .glyphs and cmd.glyphs.color.eql(geom.Color.hex(color))) break;
+            } else return error.MissingTokenColor;
+        }
+    }
+}
+
+test "code editor colors code without moving glyphs or changing the caret" {
+    const syntax = @import("code_syntax.zig");
+    const ui = try testUi(
+        \\<textarea data-code-editor id="src" style="color:white;background:#111">const α = 42; // note
+        \\"Hello"</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    const before = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const before_caret = before.caretAt(id, .of(11)).?;
+    const glyphs = try std.testing.allocator.dupe(@TypeOf(before.glyphs[0]), before.glyphs);
+    defer std.testing.allocator.free(glyphs);
+    try std.testing.expectEqual(0, before.syntax.len);
+    try ui.doc.setAttribute(id, "data-language", "TS");
+    _ = try ui.update();
+    const after = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try std.testing.expectEqualDeep(glyphs, after.glyphs);
+    try std.testing.expectEqual(before_caret, after.caretAt(id, .of(11)).?);
+    var seen = [_]bool{ false, false, false, false, false };
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .glyphs) continue;
+        for ([_]syntax.Kind{ .plain, .keyword, .string, .number, .comment }, 0..) |kind, i| {
+            if (cmd.glyphs.color.eql(kind.color(geom.Color.white))) seen[i] = true;
+        }
+    }
+    for (seen) |found| try std.testing.expect(found);
+    try ui.ix.setValue(id, "/* open\nconst x = 9;");
+    _ = try ui.update();
+    for (layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.syntax) |kind| try std.testing.expectEqual(syntax.Kind.comment, kind);
+    try ui.doc.setAttribute(id, "data-language", "unknown");
+    _ = try ui.update();
+    try std.testing.expectEqual(0, layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.syntax.len);
+}
+
+test "code editor tokenizer handles escaped strings, Rust lifetimes and nested comments, Zig builtins" {
+    const syntax = @import("code_syntax.zig");
+    const Case = struct { lang: syntax.Language, text: []const u8, key: []const u8, kind: syntax.Kind };
+    for ([_]Case{
+        .{ .lang = .rust, .text = "fn main<'a>() { /* outer /* nested */ fn */ }", .key = "nested", .kind = .comment },
+        .{ .lang = .rust, .text = "&'a str; let mut x = 1", .key = "let", .kind = .keyword },
+        .{ .lang = .zig, .text = "const x = @import(\"x\");", .key = "@import", .kind = .keyword },
+        .{ .lang = .zig, .text = "const x = 0x2a;", .key = "0x2a", .kind = .number },
+        .{ .lang = .javascript, .text = "const x = \"\\\"//abc\";", .key = "//", .kind = .string },
+        .{ .lang = .typescript, .text = "export interface X {}", .key = "interface", .kind = .keyword },
+    }) |c| {
+        const kinds = try syntax.tokenize(std.testing.allocator, c.text, c.lang);
+        defer std.testing.allocator.free(kinds);
+        const at = std.mem.indexOf(u8, c.text, c.key).?;
+        for (kinds[at..][0..c.key.len]) |k| try std.testing.expectEqual(c.kind, k);
+    }
+}
+
+test "host-ticked caret repaints only on blink transitions" {
+    const ui = try testUi("<input id='field'>");
+    defer ui.destroy();
+    ui.tick(0);
+    ui.ix.focus(ui.doc.elementById("field"), true);
+    ui.ix.textInput("a");
+    _ = try ui.update();
+    try std.testing.expect(ui.wantsFrames());
+    ui.host_ticks_caret = true;
+    try std.testing.expect(!ui.wantsFrames());
+    ui.tick(0.4);
+    try std.testing.expect(!ui.doc.needs_paint);
+    ui.tick(0.6);
+    try std.testing.expect(ui.doc.needs_paint);
+    try std.testing.expect(!ui.paint_hooks.caret_visible);
+    _ = try ui.update();
+    ui.tick(0.9);
+    try std.testing.expect(!ui.doc.needs_paint);
+    ui.tick(1.1);
+    try std.testing.expect(ui.doc.needs_paint and ui.paint_hooks.caret_visible);
+}
+
+test "editor search selection, replace all, undo and redo" {
+    const ui = try testUi("<textarea id='code' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("code");
+    try ui.ix.setValue(id, "a🐇 a🐇");
+    ui.ix.resetEditor(id);
+    var status: [80]u8 = undefined;
+    try std.testing.expectEqualStrings("1 of 2", try ui.ix.editorCommand(id, .next, "🐇", "", false, 100, &status));
+    const e = try ui.ix.editState(id);
+    try std.testing.expectEqual([2]u32{ 1, 5 }, e.selection());
+    try std.testing.expectEqualStrings("Replaced 2", try ui.ix.editorCommand(id, .all, "🐇", "b", false, 100, &status));
+    try std.testing.expectEqualStrings("ab ab", ui.ix.value(id));
+    const primary: events.Modifiers = if (@import("builtin").os.tag == .macos) .{ .meta = true } else .{ .ctrl = true };
+    ui.ix.keyDown("z", primary);
+    try std.testing.expectEqualStrings("a🐇 a🐇", ui.ix.value(id));
+    try std.testing.expectEqual([2]u32{ 1, 5 }, e.selection());
+    var redo = primary;
+    redo.shift = true;
+    var parked: events.Interaction.EditorHistory = .{};
+    defer parked.deinit(&ui.ix);
+    parked.swap(e);
+    try std.testing.expectEqual(@as(usize, 5), parked.bytes());
+    try ui.ix.setValue(id, "another file");
+    ui.ix.resetEditor(id);
+    ui.ix.keyDown("z", redo);
+    try std.testing.expectEqualStrings("another file", ui.ix.value(id));
+    try ui.ix.setValue(id, "a🐇 a🐇");
+    ui.ix.resetEditor(id);
+    parked.swap(try ui.ix.editState(id));
+    try std.testing.expectEqual(@as(usize, 0), parked.bytes());
+    ui.ix.keyDown("z", redo);
+    try std.testing.expectEqualStrings("ab ab", ui.ix.value(id));
+    try ui.doc.setAttribute(id, "readonly", "");
+    try std.testing.expectError(error.ReadOnly, ui.ix.editorCommand(id, .all, "b", "z", true, 100, &status));
+    try std.testing.expectEqualStrings("ab ab", ui.ix.value(id));
+}
+
+test "editor position invalidates on same-length edits and counts Unicode" {
+    const ui = try testUi("<textarea id='code' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("code");
+    try ui.ix.setValue(id, "a\n🐇");
+    const e = try ui.ix.editState(id);
+    const pos = try e.editorPosition(ui.ix.gpa);
+    try std.testing.expect(pos.line == 2 and pos.column == 2 and pos.lines == 2);
+    try ui.ix.setValue(id, "ab🐇");
+    const updated = try e.editorPosition(ui.ix.gpa);
+    try std.testing.expect(updated.line == 1 and updated.column == 4 and updated.lines == 1);
+    ui.ix.resetEditor(id);
+    try std.testing.expectEqual(1, (try e.editorPosition(ui.ix.gpa)).column);
+}
+
+test "viewport paints italic and decorated runs with stable glyph positions" {
+    const ui = try testUi("<textarea id='term' wrap='off' style='white-space:pre'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("term");
+    const fg = geom.Color.hex(0x123456);
+    try ui.ix.setViewport(id, "abcd", &.{.{ .start = 1, .end = 3, .foreground = fg, .italic = true, .underline = true, .strike = true }});
+    _ = try ui.update();
+    var lines: usize = 0;
+    var ink = false;
+    var plain = false;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd == .glyphs and cmd.glyphs.color.eql(fg) and cmd.glyphs.italic) ink = true;
+        if (cmd == .glyphs and !cmd.glyphs.italic) plain = true;
+        if (cmd == .rect and cmd.rect.color.eql(fg) and cmd.rect.rect.w > 0) lines += 1;
+    }
+    try std.testing.expect(ink and plain);
+    try std.testing.expectEqual(2, lines);
+}
+
+test "viewport paints synthetic italic within the glyph damage region and restores plain pixels" {
+    const cpu = @import("render/cpu.zig");
+    const ui = try testUi("<textarea id='term' wrap='off' style='white-space:pre'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("term");
+    const gpa = std.testing.allocator;
+    var renderer = cpu.Renderer.init(gpa, ui.fonts);
+    defer renderer.deinit();
+    var cache = @import("render/damage.zig").Cache{ .arena = .init(gpa) };
+    defer cache.deinit();
+    var frame = try cpu.Image.init(gpa, 400, 300);
+    defer frame.deinit(gpa);
+    var plain = try cpu.Image.init(gpa, 400, 300);
+    defer plain.deinit(gpa);
+    for ([_]bool{ false, true, false }, 0..) |italic, i| {
+        try ui.ix.setViewport(id, "abcd", &.{.{ .start = 1, .end = 3, .italic = italic }});
+        _ = try ui.update();
+        try renderer.render(&ui.dl, &frame, 1);
+        if (i == 0) {
+            @memcpy(plain.px, frame.px);
+            try cache.remember(&ui.dl, 1);
+        } else if (italic) {
+            const damage = cache.region(&ui.dl, 1, &renderer) orelse return error.FullRepaint;
+            try std.testing.expect(!std.mem.eql(u8, frame.px, plain.px));
+            for (0..300) |y| for (0..400) |x| {
+                const at = (y * 400 + x) * 4;
+                if (!std.mem.eql(u8, frame.px[at..][0..4], plain.px[at..][0..4]))
+                    try std.testing.expect(damage.contains(.{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 }));
+            };
+        } else try std.testing.expectEqualSlices(u8, plain.px, frame.px);
+    }
+}
+
+test "viewport paints selection-safe RGB runs on unfocused text and invalidates on edits" {
+    const ui = try testUi("<textarea id='term' wrap='off' style='white-space:pre'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("term");
+    const fg = geom.Color.hex(0x123456);
+    const bg = geom.Color.hex(0x875412);
+    try ui.ix.setViewport(id, "αb\n ", &.{ .{ .start = 0, .end = 2, .foreground = fg }, .{ .start = 4, .end = 5, .background = bg } });
+    _ = try ui.update();
+    var ink = false;
+    var block = false;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd == .glyphs and cmd.glyphs.color.eql(fg)) ink = true;
+        if (cmd == .rect and cmd.rect.color.eql(bg) and cmd.rect.rect.w > 0) block = true;
+    }
+    try std.testing.expect(ink);
+    try std.testing.expect(block);
+    try std.testing.expectError(error.InvalidRange, ui.ix.setViewport(id, "α", &.{.{ .start = 1, .end = 2 }}));
+    try ui.ix.setValue(id, "plain");
+    try std.testing.expect(!(try ui.ix.editState(id)).styled);
+}
+
+test "streaming viewport follows the end, respects scrollback and preserves a selection" {
+    const ui = try testUi("<textarea id='chat' readonly data-follow-tail style='white-space:pre-wrap;width:180px;height:60px;overflow:auto'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("chat");
+    const node = ui.doc.node(id);
+    const text = "αbc\n" ++ "abc\nabc\nabc\nabc\nabc\nabc\nabc\nabc\n";
+    try ui.ix.setViewport(id, text, &.{});
+    _ = try ui.update();
+    const first = node.scroll_y;
+    try std.testing.expect(first > 50);
+    try ui.ix.setViewport(id, text ++ "last\n", &.{});
+    _ = try ui.update();
+    try std.testing.expect(node.scroll_y > first);
+    try std.testing.expect(ui.ix.scrollBy(id, 0, -40));
+    const before = node.scroll_y;
+    const edit = try ui.ix.editState(id);
+    edit.anchor = 0;
+    edit.caret = 2;
+    try ui.ix.setViewport(id, text ++ "last\nmore\n", &.{});
+    _ = try ui.update();
+    try std.testing.expectEqual(before, node.scroll_y);
+    try std.testing.expectEqual(2, edit.caret);
+    try std.testing.expectEqual(0, edit.anchor);
+    edit.anchor = edit.caret;
+    try std.testing.expect(ui.ix.scrollBy(id, 0, 1e5));
+    try ui.ix.setViewport(id, text ++ text, &.{});
+    _ = try ui.update();
+    try std.testing.expect(node.scroll_y > first * 1.5);
+}
+
+test "editor diagnostics respect UTF-8, overlapping severities, focus and stale revisions" {
+    const ui = try testUi(
+        \\<textarea id="src" data-code-editor style="display:block;width:220px;height:90px">abαd
+        \\efg</textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    const text = "abαd\nefg";
+    const ix = &ui.ix;
+    try ix.setEditorDiagnostics(id, text, &.{ 0, 5, 2, 2, 4, 1, 6, 8, 3, 9, 9, 4 });
+    try std.testing.expectError(error.StaleDocument, ix.setEditorDiagnostics(id, "stale", &.{}));
+    try std.testing.expectError(error.InvalidDiagnostic, ix.setEditorDiagnostics(id, text, &.{ 3, 5, 1 }));
+    try std.testing.expectError(error.InvalidDiagnostic, ix.setEditorDiagnostics(id, text, &.{ 2, 5, 0 }));
+    try std.testing.expectError(error.InvalidDiagnostic, ix.setEditorDiagnostics(id, text, &.{ 2, 11, 1 }));
+    _ = try ui.update();
+    const palette = [_]u32{ 0xf14c4c, 0xe5ab20, 0x3794ff, 0x8996a7 };
+    var counts = [_]usize{ 0, 0, 0, 0 };
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        for (palette, 0..) |color, i| if (cmd.rect.color.eql(geom.Color.hex(color))) {
+            counts[i] += 1;
+            try std.testing.expect(cmd.rect.rect.w > 0 and cmd.rect.rect.h == 1.5);
+        };
+    }
+    try std.testing.expectEqual([_]usize{ 1, 2, 1, 1 }, counts);
+    ix.focus(id, true);
+    ix.textInput("x");
+    _ = try ui.update();
+    try std.testing.expectEqual(0, (try ix.editState(id)).diagnostics.items.len);
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        for (palette) |color| try std.testing.expect(!cmd.rect.color.eql(geom.Color.hex(color)));
+    }
+}
+
+test "Markdown field retains source offsets across styled runs and toggles" {
+    const t = std.testing;
+    const ui = try testUi("<textarea markdown style='width:240px;height:300px' id='m'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    const source = "# Test\n\n**bold** _text_ ~~cut~~ [a](b)\n- [x] done\n`code` ā\n";
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, source);
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expect(il.markdown != null);
+    var seen: [6]bool = @splat(false);
+    for (il.frags) |f| {
+        const st = f.style;
+        if (f.text_start == 1 and st.font_size > 16) seen[0] = true;
+        if (f.text_start == 10 and st.font_weight >= 700) seen[1] = true;
+        if (st.font_style == .italic) seen[2] = true;
+        if (st.text_decoration.line_through) seen[3] = true;
+        if (st.text_decoration.underline) seen[4] = true;
+        if (std.mem.eql(u8, st.font_family[0], "monospace")) seen[5] = true;
+    }
+    for (seen) |s| try t.expect(s);
+    for (0..source.len + 1) |i| {
+        if (i < source.len and source[i] & 0xc0 == 0x80) continue;
+        const c = il.caretAt(id, .of(@intCast(i))).?;
+        try t.expectEqual(i, il.offsetAt(id, c.x, c.y + c.h / 2).?.int());
+    }
+    ui.ix.keyDown("a", .{ .meta = true, .ctrl = true });
+    ui.ix.textInput("**a long wrapped line of text with more words than fit in the textarea**");
+    _ = try ui.update();
+    try t.expect(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.lines.len > 1);
+    try ui.doc.setAttribute(id, "markdown", "false");
+    _ = try ui.update();
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    _ = try ui.update();
+    try t.expect(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.markdown == null);
+    try t.expectEqualStrings(source, ui.ix.value(id));
+}
+
+test "scrolling text hit regions cannot cover adjacent controls" {
+    const ui = try testUi(
+        \\<button id="copy" style="display:block;width:180px;height:36px">Copy</button>
+        \\<textarea readonly id="chat" data-follow-tail markdown="ranges" style="display:block;white-space:pre-wrap;width:180px;height:60px;overflow:auto"></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("chat");
+    const copy = ui.doc.elementById("copy");
+    const text = "abcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\nabcdefghijk\n";
+    try ui.ix.setViewport(id, text, &.{.{ .start = 0, .end = text.len }});
+    _ = try ui.update();
+    try std.testing.expect(ui.doc.node(id).scroll_y > 50);
+    const origin = ui.ix.contentOrigin(id).?;
+    const above = ui.ix.contentOrigin(copy).?;
+    for (1..25) |dy| {
+        const y = above[1] + @as(f32, @floatFromInt(dy));
+        try std.testing.expectEqual(copy, ui.ix.hitTest(origin[0] + 12, y));
+    }
+    try std.testing.expectEqual(id, ui.ix.hitTest(origin[0] + 12, origin[1] + 10));
+}
+
+test "extra selections clip to scrolled code, carets blink together and handle blank lines" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>body {margin:0} textarea{display:block;padding:0;border:0;white-space:pre;width:72px;height:54px;line-height:20px;font-size:10px;color:#123456}</style>
+        \\<textarea id="src" data-code-editor data-language="ts"></textarea>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.tick(0);
+    ui.ix.focus(id, true);
+    const text = "off\nαbcdefghijklmnopqrstuvwxyz\n\nabcde\nend\nut";
+    try ui.ix.setValue(id, text);
+    _ = try ui.update();
+    const edit = try ui.ix.editState(id);
+    const first = "off\n".len;
+    const blank = first + "αbcdefghijklmnopqrstuvwxyz\n".len;
+    edit.anchor = blank + 3;
+    edit.caret = edit.anchor;
+    try edit.secondary.appendSlice(ui.ix.gpa, &.{
+        .{ .anchor = 0, .caret = 0 },
+        .{ .anchor = first, .caret = first + 4 },
+        .{ .anchor = first + 5, .caret = first + 5 },
+        .{ .anchor = first + 7, .caret = first + 24 },
+        .{ .anchor = blank, .caret = blank },
+        .{ .anchor = text.len, .caret = text.len },
+    });
+    _ = ui.ix.scrollTo(id, 0, 24);
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    const color = geom.Color.hex(0x123456);
+    const highlight = geom.Color.rgba(0, 117, 255, 70);
+    var cursors: usize = 0;
+    var highlights: usize = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        const r = cmd.rect.rect;
+        if (cmd.rect.color.eql(color)) {
+            cursors += 1;
+            try t.expect(r.y >= 0 and r.y < 54);
+        } else if (cmd.rect.color.eql(highlight)) {
+            highlights += 1;
+            try t.expectEqual(@as(f32, 0), r.y);
+            try t.expectEqual(@as(f32, 16), r.h);
+            if (highlights == 2) try t.expectEqual(@as(f32, 72), r.right());
+        }
+    }
+    try t.expectEqual(3, cursors);
+    try t.expectEqual(2, highlights);
+    ui.tick(0.7);
+    _ = try ui.update();
+    highlights = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect) continue;
+        try t.expect(!cmd.rect.color.eql(color));
+        if (cmd.rect.color.eql(highlight)) highlights += 1;
+    }
+    try t.expectEqual(2, highlights);
+    ui.tick(1.1);
+    try t.expect(ui.ix.scrollTo(id, 30, 24));
+    _ = try ui.update();
+    highlights = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd != .rect or !cmd.rect.color.eql(highlight)) continue;
+        highlights += 1;
+        try t.expect(cmd.rect.rect.x >= 0 and cmd.rect.rect.right() <= 72);
+    }
+    try t.expectEqual(1, highlights);
+}
+
+test "extra selections draw one caret at a soft wrap and span visible fragments" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='src' data-code-editor style='width:68px;height:210px;font-size:10px;line-height:16px;white-space:pre-wrap;color:#123456'>abc def ghi jkl mno pqr stu vwx yz</textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("src");
+    ui.ix.focus(id, true);
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expect(il.lines.len >= 3);
+    const edit = try ui.ix.editState(id);
+    const wrap = il.frags[il.lines[1].frag_start].text_start;
+    edit.anchor = 0;
+    edit.caret = 0;
+    try edit.secondary.append(ui.ix.gpa, .{ .anchor = wrap, .caret = wrap });
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    var carets: usize = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd == .rect and cmd.rect.color.eql(geom.Color.hex(0x123456))) carets += 1;
+    }
+    try t.expectEqual(2, carets);
+    edit.secondary.items[0] = .{ .anchor = 1, .caret = @intCast(edit.text.items.len) };
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    var marks: usize = 0;
+    for (ui.dl.cmds.items) |cmd| {
+        if (cmd == .rect and cmd.rect.color.eql(geom.Color.rgba(0, 117, 255, 70))) marks += 1;
+    }
+    try t.expectEqual(il.lines.len, marks);
+}
+
+test "image-rendering pixelated keeps texels sharp and auto restores smooth interpolation" {
+    const cpu = @import("render/cpu.zig");
+    const ui = try testUi(
+        \\<style>body{margin:0} img{display:block;width:8px;height:4px} div{image-rendering:pixelated}</style>
+        \\<img src="slot:x"><div><img src="slot:x"><img src="slot:x" style="image-rendering:auto"></div>
+    );
+    defer ui.destroy();
+    try ui.images.setPixels("slot:x", 2, 1, &.{ 255, 0, 0, 255, 0, 0, 255, 255 });
+    _ = try ui.update();
+    var renderer = cpu.Renderer.init(ui.gpa, ui.fonts);
+    defer renderer.deinit();
+    renderer.store = &ui.images;
+    var target = try cpu.Image.init(ui.gpa, 8, 12);
+    defer target.deinit(ui.gpa);
+    try renderer.render(&ui.dl, &target, 1);
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, target.get(3, 5));
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, target.get(4, 5));
+    const smooth = target.get(3, 1);
+    try std.testing.expect(smooth[0] > 0 and smooth[2] > 0);
+    try std.testing.expectEqual(smooth, target.get(3, 9));
+}
+
+test "parking a document keeps extra selections and whole word matching private" {
+    const ui = try testUi("<textarea id='code' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("code");
+    try ui.ix.setValue(id, "cat cat");
+    ui.ix.resetEditor(id);
+    const e = try ui.ix.editState(id);
+    try e.secondary.append(ui.ix.gpa, .{ .anchor = 4, .caret = 7 });
+    e.whole_word = true;
+    e.anchor = 0;
+    e.caret = 3;
+    ui.ix.focus(id, true);
+    ui.ix.blur();
+    try std.testing.expectEqual([2]u32{ 0, 3 }, e.selection());
+    var parked: events.Interaction.EditorHistory = .{};
+    defer parked.deinit(&ui.ix);
+    parked.swap(e);
+    try std.testing.expect(parked.bytes() >= @sizeOf(events.EditState.Selection));
+    try std.testing.expect(e.secondary.items.len == 0 and !e.whole_word);
+    ui.ix.resetEditor(id);
+    parked.swap(e);
+    try std.testing.expect(e.whole_word and e.secondary.items.len == 1);
+    try std.testing.expect(e.secondary.items[0].anchor == 4 and e.secondary.items[0].caret == 7);
+}
+
+test "editor suggestion paints clipped multiline ghost without changing source geometry and commits one undo" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='c' data-code-editor wrap='off' style='width:140px;height:110px;font-size:14px;line-height:20px'>ab\nc</textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("c");
+    ix.focus(id, true);
+    const e = try ix.editState(id);
+    e.anchor = 1;
+    e.caret = 1;
+    _ = try ui.update();
+    var inputs = Counter{};
+    _ = try ix.addListener(id, .input, Counter.cb, &inputs);
+    const original = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const before = original.caretAt(id, .of(1)).?;
+    var suggestion = "x\nαy".*;
+    try ix.setEditorSuggestion(id, "ab\nc", 1, &suggestion);
+    @memset(&suggestion, '?');
+    try t.expect(ix.hasEditorSuggestion(id));
+    _ = try ui.update();
+    try t.expect(original == layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?);
+    try t.expectEqual(before, original.caretAt(id, .of(1)).?);
+    try t.expectEqualStrings("ab\nc", ix.value(id));
+    try t.expectEqual([2]u32{ 1, 1 }, e.selection());
+    try t.expectEqual(0, inputs.n);
+    try t.expectEqual(0, e.undo.items.len);
+    var found = @as([5]?paint.GlyphInstance, @splat(null));
+    var depth: usize = 0;
+    for (ui.dl.cmds.items) |cmd| switch (cmd) {
+        .push_clip => depth += 1,
+        .pop_clip => depth -= 1,
+        .glyphs => |batch| for (batch.glyphs) |glyph| {
+            const i = std.mem.indexOfScalar(u8, "abcyx", std.math.cast(u8, glyph.id) orelse continue) orelse continue;
+            try t.expect(depth > 0);
+            try t.expectEqual(i >= 3, batch.color.a < 255);
+            found[i] = glyph;
+        },
+        else => {},
+    };
+    for (found) |g| try t.expect(g != null);
+    try t.expectEqual(found[0].?.y, found[4].?.y);
+    try t.expect(found[0].?.x < found[4].?.x);
+    try t.expectEqual(found[1].?.y, found[3].?.y);
+    try t.expect(found[3].?.x < found[1].?.x);
+    try t.expect(found[1].?.y < found[2].?.y);
+    try t.expectError(error.EditTooLarge, ix.acceptEditorSuggestion(id, 5));
+    try t.expect(try ix.acceptEditorSuggestion(id, 100));
+    try t.expect(!try ix.acceptEditorSuggestion(id, 100));
+    try t.expectEqualStrings("ax\nαyb\nc", ix.value(id));
+    try t.expectEqual("ax\nαy".len, e.caret);
+    try t.expectEqual(1, inputs.n);
+    ix.keyDown("z", .{ .ctrl = true, .meta = true });
+    try t.expectEqualStrings("ab\nc", ix.value(id));
+    try t.expectEqual([2]u32{ 1, 1 }, e.selection());
+}
+
+test "editor suggestion rejects stale replies and expires on motion input blur and reset" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='c' data-code-editor placeholder='Placeholder'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("c");
+    const ix = &ui.ix;
+    ix.focus(id, true);
+    try ix.setEditorSuggestion(id, "", 0, "hint");
+    try t.expectError(error.StaleDocument, ix.setEditorSuggestion(id, "old", 0, "stale"));
+    try t.expectError(error.InvalidUtf8, ix.setEditorSuggestion(id, "", 0, "\xff"));
+    try t.expect(ix.hasEditorSuggestion(id));
+    _ = try ui.update();
+    for (ui.dl.cmds.items) |cmd| if (cmd == .glyphs) {
+        try t.expect(cmd.glyphs.color.a < 255);
+    };
+    ix.textInput("α");
+    try t.expectEqualStrings("α", ix.value(id));
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.keyDown("ArrowLeft", .{});
+    ix.keyDown("ArrowRight", .{});
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.blur();
+    ix.focus(id, true);
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.clearEditorSuggestion(id);
+    try t.expect(!ix.hasEditorSuggestion(id));
+    try ix.setEditorSuggestion(id, "α", 2, "x");
+    ix.resetEditor(id);
+    try t.expect(!ix.hasEditorSuggestion(id));
+}
+
+test "editor suggestion retains visible prefix on clipping and refuses noncollapsed selections" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='c' data-code-editor wrap='off' style='width:140px;height:21px;font-size:14px;line-height:20px'>ab</textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("c");
+    ix.focus(id, true);
+    const e = try ix.editState(id);
+    e.anchor = 0;
+    e.caret = 1;
+    try t.expectError(error.StaleDocument, ix.setEditorSuggestion(id, "ab", 1, "x"));
+    try t.expectEqual([2]u32{ 0, 1 }, e.selection());
+    e.anchor = 1;
+    for ([_][]const u8{ "x", "x\ny\nz" }, 0..) |text, i| {
+        try ix.setEditorSuggestion(id, "ab", 1, text);
+        _ = try ui.update();
+        var prefix: ?f32 = null;
+        var suffix: ?f32 = null;
+        var ghost: ?f32 = null;
+        for (ui.dl.cmds.items) |cmd| if (cmd == .glyphs) {
+            for (cmd.glyphs.glyphs) |g| switch (g.id) {
+                'a' => prefix = g.x,
+                'b' => suffix = g.x,
+                'x' => ghost = g.x,
+                'z' => return error.OffscreenSuggestion,
+                else => {},
+            };
+        };
+        try t.expect(prefix.? < ghost.?);
+        if (i == 0) try t.expect(ghost.? < suffix.?) else try t.expectEqual(null, suffix);
+    }
+}
+
+// MockBackend uses the Unicode scalar as the glyph id. Inspect the glyphs
+// actually assigned to lines, since the editor intentionally retains source.
+fn expectMarkdownGlyphs(il: *const @import("inline.zig").InlineLayout, expected: []const u8) !void {
+    var chars = std.unicode.Utf8Iterator{ .bytes = expected, .i = 0 };
+    for (il.frags) |frag| {
+        if (frag.kind != .text) continue;
+        for (il.glyphs[frag.glyph_start..frag.glyph_end]) |glyph| {
+            try std.testing.expectEqual(chars.nextCodepoint() orelse return error.UnexpectedGlyph, glyph.id);
+        }
+    }
+    try std.testing.expect(chars.nextCodepoint() == null);
+}
+
+test "visual Markdown hides syntax without changing source or ordinary Markdown rendering" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='width:320px;height:220px;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    const source = "# Heading\n**bold**\n[label](url)\n- [ ] café\n- [x] done";
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, source);
+    _ = try ui.update();
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expect(il.markdown != null);
+        try t.expectEqual(5, il.lines.len);
+        try expectMarkdownGlyphs(il, "Headingboldlabel☐ café☑ done");
+        try t.expectEqualStrings(source, ui.ix.value(id));
+        const bold = il.frags[il.lines[1].frag_start];
+        try t.expect(bold.style.font_weight >= 700);
+        // Zero advance is important even if delimiter paint is suppressed.
+        try t.expectEqual(@as(f32, 7 * 14), il.lines[0].w);
+        try t.expectEqual(@as(f32, 4 * 8), il.lines[1].w);
+        try t.expectEqual(@as(f32, 5 * 8), il.lines[2].w);
+        try t.expectEqual(@as(f32, 6 * 8), il.lines[3].w);
+        try t.expectEqual(@as(f32, 6 * 8), il.lines[4].w);
+        const task = il.lines[3];
+        const origin = ui.ix.contentOrigin(id).?;
+        const x = origin[0] + task.x + 4;
+        const y = origin[1] + task.y + task.h / 2;
+        ui.ix.pointerDown(x, y, 0, .{});
+        ui.ix.pointerUp(x, y, 0, .{});
+    }
+    _ = try ui.update();
+    try t.expectEqualStrings("# Heading\n**bold**\n[label](url)\n- [x] café\n- [x] done", ui.ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "Headingboldlabel☑ café☑ done");
+    ui.ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    ui.ix.keyUp("z", .{});
+    for ([_][]const u8{ "true", "false" }, 0..) |mode, i| {
+        try ui.doc.setAttribute(id, "markdown", mode);
+        _ = try ui.update();
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(i == 0, il.markdown != null);
+        try expectMarkdownGlyphs(il, "# Heading**bold**[label](url)- [ ] café- [x] done");
+        try t.expectEqualStrings(source, ui.ix.value(id));
+    }
+}
+
+test "visual Markdown wrapped UTF-8 links map pointer positions to original bytes" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;padding:0;border:0;width:88px;height:220px;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    const label = "café and 東京 words";
+    const url = "https://example.test/a/very/long/hidden/path";
+    const source = "[" ++ label ++ "](" ++ url ++ ")";
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, source);
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try t.expect(il.lines.len > 1);
+    try expectMarkdownGlyphs(il, label);
+    const origin = ui.ix.contentOrigin(id).?;
+    const index = "[café and 東京 wo".len;
+    const c = il.caretAt(id, .of(index)).?;
+    try t.expect(c.y > il.lines[0].y);
+    try t.expectEqual(index, il.offsetAt(id, c.x, c.y + c.h / 2).?.int());
+    const x = origin[0] + c.x + 1;
+    const y = origin[1] + c.y + c.h / 2;
+    try t.expectEqualStrings(url, ui.ix.markdownLinkAt(id, x, y) orelse return error.MissingVisualLink);
+    ui.ix.pointerDown(x, y, 0, .{});
+    ui.ix.pointerUp(x, y, 0, .{});
+    try t.expectEqual(index, (try ui.ix.editState(id)).caret);
+    ui.ix.textInput("X");
+    try t.expectEqualStrings(source[0..index] ++ "X" ++ source[index..], ui.ix.value(id));
+}
+
+test "visual Markdown arrows and delete operate on visible text at formatting boundaries" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='width:320px;height:140px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, "a **bé** c");
+    _ = try ui.update();
+    const edit = try ui.ix.editState(id);
+    edit.caret = 2;
+    edit.anchor = edit.caret;
+    ui.ix.keyDown("ArrowRight", .{});
+    ui.ix.keyUp("ArrowRight", .{});
+    try t.expectEqual("a **b".len, edit.caret);
+    for (0..2) |_| {
+        ui.ix.keyDown("ArrowRight", .{});
+        ui.ix.keyUp("ArrowRight", .{});
+    }
+    try t.expectEqual("a **bé** ".len, edit.caret);
+    try ui.ix.setValue(id, "a [éx](url) c");
+    _ = try ui.update();
+    edit.caret = 2;
+    edit.anchor = edit.caret;
+    ui.ix.keyDown("Delete", .{});
+    ui.ix.keyUp("Delete", .{});
+    _ = try ui.update();
+    try t.expectEqualStrings("a [x](url) c", ui.ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "a x c");
+    // Removing the last visible letter also removes its invisible destination.
+    ui.ix.keyDown("Delete", .{});
+    ui.ix.keyUp("Delete", .{});
+    _ = try ui.update();
+    try t.expectEqualStrings("a  c", ui.ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "a  c");
+}
+
+test "visual Markdown file accepts whole-source formatting without enabling code edits" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' data-code-editor></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    ui.ix.focus(id, true);
+    try ui.ix.setValue(id, "# Guide");
+    _ = try ui.update();
+    try ui.ix.applyEditorFormat(id, "# Guide", "# Guide\n", 1024);
+    try t.expectEqualStrings("# Guide\n", ui.ix.value(id));
+    try t.expectError(error.ReadOnly, ui.ix.applyEditorCompletion(id, "# Guide\n", "bad", 3, 1024));
+    try t.expect(ui.ix.markdownCommand(id, "undo"));
+    try t.expectEqualStrings("# Guide", ui.ix.value(id));
+}
+
+// All boxes in these fixtures intersect the viewport. Match their actual
+// display-list commands, including the horizontal scroll offset of code.
+fn expectMarkdownPaint(ui: *Ui) !void {
+    const t = std.testing;
+    const id = ui.doc.elementById("m");
+    const node = ui.doc.node(id);
+    const origin = ui.ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(node).?.inline_layout.?;
+    for (il.markdown_boxes) |box| {
+        const bounds = geom.Rect{
+            .x = origin[0] - node.scroll_x + box.x,
+            .y = origin[1] - node.scroll_y + box.y,
+            .w = box.w,
+            .h = box.h,
+        };
+        var borders: usize = 0;
+        var fills: usize = 0;
+        for (ui.dl.cmds.items) |cmd| switch (cmd) {
+            .border => |border| if (std.meta.eql(bounds, border.rect)) {
+                for (border.sides) |edge| try t.expect(edge.width > 0 and edge.color.a > 0 and edge.style == .solid);
+                borders += 1;
+            },
+            .rect => |fill| if (std.meta.eql(bounds, fill.rect)) {
+                try t.expect(fill.color.a > 0);
+                fills += 1;
+            },
+            else => {},
+        };
+        try t.expectEqual(1, borders);
+        try t.expectEqual(@as(usize, @intFromBool(box.kind != .cell)), fills);
+    }
+}
+
+test "visual Markdown table with only a header omits the divider and paints no body rows" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:360px;height:120px'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    try ui.ix.setValue(id, "| Name | Score |\n| --- | --- |");
+    _ = try ui.update();
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try expectMarkdownGlyphs(il, "NameScore");
+    try t.expectEqual(2, il.markdown_boxes.len);
+    for (il.markdown_boxes) |box| try t.expect(box.kind == .header);
+    try expectMarkdownPaint(ui);
+}
+
+test "visual Markdown table aligns header and cells, supports empty cell typing and Tab navigation" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:370px;height:200px;padding:0;border:0;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("m");
+    const header = "| Name | Score |\n| :--- | ---: |\n";
+    const source = header ++ "|  | 9 |\n| Longer | 123 |";
+    const blank = header.len + 2;
+    ix.focus(id, true);
+    try ix.setValue(id, source);
+    _ = try ui.update();
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try expectMarkdownGlyphs(il, "NameScore9Longer123");
+        try expectMarkdownPaint(ui);
+        const boxes = il.markdown_boxes;
+        try t.expectEqual(6, boxes.len);
+        for (boxes, 0..) |box, i| {
+            try t.expect(if (i < 2) box.kind == .header else box.kind == .cell);
+            try t.expect(box.w > 0 and box.h > 0);
+            const col = i % 2;
+            try t.expectEqual(boxes[col].x, box.x);
+            try t.expectEqual(boxes[col].w, box.w);
+            if (col == 1) {
+                try t.expect(box.x >= boxes[i - 1].x + boxes[i - 1].w);
+                try t.expectEqual(boxes[i - 1].y, box.y);
+                try t.expectEqual(boxes[i - 1].h, box.h);
+            }
+            if (i >= 2) try t.expect(box.y >= boxes[i - 2].y + boxes[i - 2].h);
+        }
+        // MockBackend advances digits by 8px. The right-aligned column has
+        // a common trailing edge even when adjacent cells have different widths.
+        const nine = il.caretAt(id, .of(header.len + "|  | ".len)).?;
+        const digits = il.caretAt(id, .of(source.len - "123 |".len)).?;
+        try t.expectApproxEqAbs(nine.x + 8, digits.x + 24, 0.01);
+        const origin = ix.contentOrigin(id).?;
+        const cell = boxes[2];
+        const x = origin[0] + cell.x + cell.w / 2;
+        const y = origin[1] + cell.y + cell.h / 2;
+        ix.pointerDown(x, y, 0, .{});
+        ix.pointerUp(x, y, 0, .{});
+    }
+    const edit = try ix.editState(id);
+    try t.expectEqual(blank, edit.caret);
+    try t.expectEqual(blank, edit.anchor);
+    ix.textInput("Zoë");
+    _ = try ui.update();
+    const edited = header ++ "| Zoë | 9 |\n| Longer | 123 |";
+    try t.expectEqualStrings(edited, ix.value(id));
+    try expectMarkdownGlyphs(layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?, "NameScoreZoë9Longer123");
+
+    ix.keyDown("Tab", .{});
+    ix.keyUp("Tab", .{});
+    try t.expectEqual(id, ui.doc.focused);
+    const score = header.len + "| Zoë | ".len;
+    try t.expect(edit.caret >= score and edit.caret <= score + 1);
+    ix.keyDown("Tab", .{ .shift = true });
+    ix.keyUp("Tab", .{});
+    try t.expectEqual(id, ui.doc.focused);
+    try t.expect(edit.caret >= blank and edit.caret <= blank + "Zoë".len);
+    try t.expectEqualStrings(edited, ix.value(id));
+    ix.keyDown("z", .{ .meta = true, .ctrl = true });
+    ix.keyUp("z", .{});
+    _ = try ui.update();
+    try t.expectEqualStrings(source, ix.value(id));
+}
+
+test "visual Markdown fenced code keeps literal pipes, scrolls horizontally and admits pointer edits" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:120px;height:220px;padding:0;border:0;white-space:pre-wrap;overflow:auto;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("m");
+    const open = "```ts\n";
+    const first = "| a | b |";
+    const second = "| --- | --- |";
+    const third = "| **literal** | const value = héllo || fallback |";
+    const source = open ++ first ++ "\n" ++ second ++ "\n" ++ third ++ "\n```";
+    ix.focus(id, true);
+    try ix.setValue(id, source);
+    _ = try ui.update();
+    const target = source.len - "back |\n```".len;
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(1, il.markdown_boxes.len);
+        const box = il.markdown_boxes[0];
+        try t.expect(box.kind == .code and box.w > 120 and box.h > 0);
+        try expectMarkdownGlyphs(il, first ++ second ++ third);
+        for (il.frags) |f| {
+            if (f.kind != .text or f.glyph_end == f.glyph_start) continue;
+            try t.expectEqualStrings("monospace", f.style.font_family[0]);
+        }
+        const start = il.caretAt(id, .of(source.len - third.len - "\n```".len)).?;
+        const click = il.caretAt(id, .of(target)).?;
+        try t.expectEqual(start.y, click.y);
+        try t.expect(click.x > 120);
+        _ = ix.scrollTo(id, click.x - 60, 0);
+    }
+    _ = try ui.update();
+    const scroll = ui.doc.node(id).scroll_x;
+    try t.expect(scroll > 0);
+    const origin = ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    try expectMarkdownPaint(ui);
+    const caret = il.caretAt(id, .of(target)).?;
+    const x = origin[0] + caret.x - scroll + 1;
+    const y = origin[1] + caret.y + caret.h / 2;
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqual(target, (try ix.editState(id)).caret);
+    ix.textInput("X");
+    _ = try ui.update();
+    try t.expectEqualStrings(source[0..target] ++ "X" ++ source[target..], ix.value(id));
+}
+
+test "visual Markdown wide table scrolls to a later column without wrapping its row" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='display:block;width:140px;height:170px;padding:0;border:0;overflow:auto;white-space:pre-wrap;font-size:16px'></textarea>");
+    defer ui.destroy();
+    const ix = &ui.ix;
+    const id = ui.doc.elementById("m");
+    const before = "| Name | City |\n| --- | --- |\n| This cell must stay on one line | ";
+    const source = before ++ "Montréal |";
+    ix.focus(id, true);
+    try ix.setValue(id, source);
+    _ = try ui.update();
+    const target = before.len + "Montré".len;
+    {
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(4, il.markdown_boxes.len);
+        const first = il.caretAt(id, .of(before.len - "This cell must stay on one line | ".len)).?;
+        const city = il.caretAt(id, .of(target)).?;
+        try t.expectEqual(first.y, city.y);
+        try t.expect(city.x > 140);
+        _ = ix.scrollTo(id, city.x - 70, 0);
+    }
+    _ = try ui.update();
+    const scroll = ui.doc.node(id).scroll_x;
+    try t.expect(scroll > 0);
+    const origin = ix.contentOrigin(id).?;
+    const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+    const cell = il.caretAt(id, .of(target)).?;
+    const x = origin[0] + cell.x - scroll + 1;
+    const y = origin[1] + cell.y + cell.h / 2;
+    ix.pointerDown(x, y, 0, .{});
+    ix.pointerUp(x, y, 0, .{});
+    try t.expectEqual(target, (try ix.editState(id)).caret);
+    try t.expectEqualStrings(source, ix.value(id));
+}
+
+test "visual Markdown arrows cross differently sized heading, code and grid rows exactly once" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='m' markdown='visual' style='width:360px;height:340px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("m");
+    ui.ix.focus(id, true);
+    const src = "# Title\n~~~txt\nsource\n~~~\n| Name | Value |\n| --- | --- |\n| Row | Example |\nEnd";
+    try ui.ix.setValue(id, src);
+    _ = try ui.update();
+    const edit = try ui.ix.editState(id);
+    edit.caret = 2;
+    edit.anchor = edit.caret;
+    for ([_][]const u8{ "source", "Name", "Row", "End", "Row", "Name", "source", "Title" }, 0..) |word, i| {
+        const key: []const u8 = if (i < 4) "ArrowDown" else "ArrowUp";
+        ui.ix.keyDown(key, .{});
+        ui.ix.keyUp(key, .{});
+        const start = std.mem.indexOf(u8, src, word).?;
+        try t.expect(edit.caret >= start and edit.caret <= start + word.len);
+        try t.expectEqual(edit.caret, edit.anchor);
+    }
+}
+
+test "container queries use content box, reflow on pane resize, and ignore unrelated siblings" {
+    const ui = try testUi(
+        \\<style>
+        \\#pane { container-type: inline-size; box-sizing:border-box; width: 430px; padding: 14px; border:1px solid; }
+        \\@container(max-width:400px){ .hide { display:none } }
+        \\@container missing (max-width:500px) { #outside { display:none } }
+        \\</style>
+        \\<div id="pane"><div id="inside" class="hide"></div></div><div id="outside" class="hide"></div>
+    );
+    defer ui.destroy();
+    const pane = try style_mod.querySelector(ui.doc, ui.doc.root, "#pane");
+    const inside = try style_mod.querySelector(ui.doc, ui.doc.root, "#inside");
+    const outside = try style_mod.querySelector(ui.doc, ui.doc.root, "#outside");
+    try std.testing.expectEqual(.none, style_mod.of(ui.doc, inside).display);
+    try std.testing.expectEqual(.block, style_mod.of(ui.doc, outside).display);
+    try ui.doc.setStyleProperty(pane, "width", "431px");
+    _ = try ui.update();
+    try std.testing.expectEqual(.block, style_mod.of(ui.doc, inside).display);
+    try ui.doc.setStyleProperty(pane, "width", "330px");
+    _ = try ui.update();
+    try std.testing.expectEqual(.none, style_mod.of(ui.doc, inside).display);
+    try std.testing.expect(!try ui.update());
+}
+
+test "nested container queries choose nearest eligible axis and settle within one frame" {
+    const ui = try testUi(
+        \\<style>
+        \\#outer { container-type: size; width: 520px; height: 360px }
+        \\#inner { container-type: inline-size; width: 450px; height: 410px }
+        \\@media (min-width: 380px) { @container (max-height: 360px) {
+        \\  #inner { width: 210px }
+        \\  @container (max-width: 210px) { #probe { display:none } }
+        \\} }
+        \\</style>
+        \\<div id="outer"><div id="inner"><div id="probe"></div></div></div>
+    );
+    defer ui.destroy();
+    const outer = try style_mod.querySelector(ui.doc, ui.doc.root, "#outer");
+    const probe = try style_mod.querySelector(ui.doc, ui.doc.root, "#probe");
+    try std.testing.expectEqual(.none, style_mod.of(ui.doc, probe).display);
+    try ui.doc.setStyleProperty(outer, "height", "361px");
+    _ = try ui.update();
+    try std.testing.expectEqual(.block, style_mod.of(ui.doc, probe).display);
+    try ui.doc.setStyleProperty(outer, "height", "300px");
+    _ = try ui.update();
+    try std.testing.expectEqual(.none, style_mod.of(ui.doc, probe).display);
+    ui.resize(350, 310, 1);
+    _ = try ui.update();
+    try std.testing.expectEqual(.block, style_mod.of(ui.doc, probe).display);
+}
+
+test "container queries update cqw values independently of breakpoint changes" {
+    const ui = try testUi(
+        \\<style>
+        \\body { margin: 0 }
+        \\#pane { container-type:inline-size; width: 70% }
+        \\#popover { width:min(340px,var(--dash-images-model-menu-width,340px),calc(100cqw - 28px)); height:24px }
+        \\#other { container-type:inline-size; width: 100px }
+        \\#other div { width:50cqw; height: 12px }
+        \\</style>
+        \\<div id="pane"><div id="other"><div></div></div><div id="popover"></div></div>
+    );
+    defer ui.destroy();
+    const popover = try style_mod.querySelector(ui.doc, ui.doc.root, "#popover");
+    const nested = try style_mod.querySelector(ui.doc, ui.doc.root, "#other div");
+    try std.testing.expectApproxEqAbs(@as(f32, 252), layout.boxOfNode(ui.doc.node(popover)).?.w, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 50), layout.boxOfNode(ui.doc.node(nested)).?.w, 0.01);
+    ui.resize(500, 300, 1);
+    _ = try ui.update();
+    try std.testing.expectApproxEqAbs(@as(f32, 322), layout.boxOfNode(ui.doc.node(popover)).?.w, 0.01);
+    ui.resize(700, 300, 1);
+    _ = try ui.update();
+    try std.testing.expectApproxEqAbs(@as(f32, 340), layout.boxOfNode(ui.doc.node(popover)).?.w, 0.01);
+    try std.testing.expect(!try ui.update());
+}
+
+test "container queries follow a moved tab and release its previous pane and stylesheet" {
+    const ui = try testUi(
+        \\<style>.pane{container-type:inline-size} #small{width:150px} #large{width:720px}</style>
+        \\<div id="small" class="pane"><div id="tab"></div></div><div class="pane" id="large"></div>
+    );
+    defer ui.destroy();
+    const tab = ui.doc.elementById("tab");
+    const small = ui.doc.elementById("small");
+    const large = ui.doc.elementById("large");
+    const sheet = try ui.doc.addStylesheet("#tab { width:50cqw; @container (min-width: 500px) { height:42px } }");
+    _ = try ui.update();
+    const box = layout.boxOfNode(ui.doc.node(tab)).?;
+    try std.testing.expectEqual(@as(f32, 75), box.w);
+    try std.testing.expectEqual(@as(f32, 0), box.h);
+    ui.doc.appendChild(large, tab);
+    ui.doc.destroy(small);
+    _ = try ui.update();
+    try std.testing.expectEqual(@as(f32, 360), box.w);
+    try std.testing.expectEqual(@as(f32, 42), box.h);
+    ui.doc.removeStylesheet(sheet);
+    _ = try ui.update();
+    try std.testing.expectEqual(@as(f32, 720), box.w);
+    try std.testing.expectEqual(@as(f32, 0), box.h);
+}
+
+test "CPU damage stays local across transformed and clipped hover controls" {
+    const ui = try testUi(
+        \\<style>body { margin:0 }
+        \\.row { width:120px;height:24px; overflow:hidden }
+        \\.row:hover { background:#abc;color:#444 }
+        \\.row:hover span { transform: translateX(3px); opacity:.6 }
+        \\</style><div class="row"><span>one</span></div><div class="row"><span>two</span></div>
+        \\<div style="height:140px"></div><div>unchanged</div>
+    );
+    defer ui.destroy();
+    const gpa = std.testing.allocator;
+    const cpu = @import("render/cpu.zig");
+    var renderer = cpu.Renderer.init(gpa, ui.fonts);
+    defer renderer.deinit();
+    var cache = @import("render/damage.zig").Cache{ .arena = .init(gpa) };
+    defer cache.deinit();
+    try cache.remember(&ui.dl, 1);
+    try std.testing.expect(cache.region(&ui.dl, 1, &renderer).?.isEmpty());
+    var frame = try cpu.Image.init(gpa, 400, 300);
+    defer frame.deinit(gpa);
+    var full = try cpu.Image.init(gpa, 400, 300);
+    defer full.deinit(gpa);
+    try renderer.render(&ui.dl, &frame, 1);
+    for ([_]f32{ 10, 34, 10, 80 }) |y| {
+        ui.ix.pointerMove(20, y, .{});
+        _ = try ui.update();
+        const damage = cache.region(&ui.dl, 1, &renderer) orelse return error.FullRepaint;
+        try std.testing.expect(!damage.isEmpty() and damage.right() < 150 and damage.bottom() < 70);
+        try renderer.render(&ui.dl, &full, 1);
+        for (0..300) |py| for (0..400) |px| {
+            const at = (py * 400 + px) * 4;
+            if (!std.mem.eql(u8, frame.px[at..][0..4], full.px[at..][0..4]))
+                try std.testing.expect(damage.contains(.{ .x = @as(f32, @floatFromInt(px)) + 0.5, .y = @as(f32, @floatFromInt(py)) + 0.5 }));
+        };
+        @memcpy(frame.px, full.px);
+        try cache.remember(&ui.dl, 1);
+    }
+}
+
+test "pointer shapes follow text runs, links, disabled fields, hover rules and departure" {
+    const t = std.testing;
+    const ui = try Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>body{margin:0}div,a,input{display:block;box-sizing:border-box;height:30px;width:210px;line-height:30px}#edge:hover{cursor:col-resize}</style>
+        \\<div>Hello</div><a href="https://example.org"><span>Website</span></a>
+        \\<input readonly><input disabled><div id="edge"></div><div style="user-select:none">Label</div>
+    );
+    ui.resize(300, 230, 1);
+    _ = try ui.update();
+    const ix = &ui.ix;
+    ix.pointerMove(3, 12, .{});
+    try t.expectEqual(events.Cursor.text, ix.cursor);
+    ix.pointerMove(180, 12, .{});
+    try t.expectEqual(events.Cursor.default, ix.cursor);
+    ix.pointerMove(3, 42, .{});
+    try t.expectEqual(events.Cursor.pointer, ix.cursor);
+    ix.pointerMove(100, 72, .{});
+    try t.expectEqual(events.Cursor.text, ix.cursor);
+    ix.pointerMove(100, 102, .{});
+    try t.expectEqual(events.Cursor.default, ix.cursor);
+    ix.pointerMove(100, 132, .{});
+    _ = try ui.update();
+    try t.expectEqual(events.Cursor.col_resize, ix.cursor);
+    ix.pointerLeaveWindow();
+    try t.expectEqual(events.Cursor.default, ix.cursor);
+    ix.pointerMove(3, 162, .{});
+    try t.expectEqual(events.Cursor.default, ix.cursor);
+}
+
+test "minified image-rendering auto integrates thin strokes in CPU and GPU draws" {
+    const t = std.testing;
+    const cpu = @import("render/cpu.zig");
+    const gpu = @import("render/gpu.zig");
+    const ui = try testUi(
+        \\<style>body{margin:0} img{display:block;width:4px;height:4px}</style>
+        \\<img src="slot:grid"><img src="slot:grid" style="image-rendering:pixelated">
+        \\<img src="slot:grid" style="width:16px;height:16px">
+        \\<img src="slot:grid" style="transform:scale(4);transform-origin:top left">
+    );
+    defer ui.destroy();
+    var pixels: [16 * 16 * 4]u8 = undefined;
+    for (0..16 * 16) |i| {
+        const value: u8 = if (i % 4 == 0) 255 else 0;
+        pixels[i * 4 ..][0..4].* = .{ value, value, value, 255 };
+    }
+    try ui.images.setPixels("slot:grid", 16, 16, &pixels);
+    _ = try ui.update();
+    var renderer = cpu.Renderer.init(ui.gpa, ui.fonts);
+    defer renderer.deinit();
+    renderer.store = &ui.images;
+    var target = try cpu.Image.init(ui.gpa, 32, 48);
+    defer target.deinit(ui.gpa);
+    var cache = @import("render/damage.zig").Cache{ .arena = .init(ui.gpa) };
+    defer cache.deinit();
+    _ = try cache.render(&renderer, &ui.dl, &target, 1);
+    try t.expectEqual([4]u8{ 64, 64, 64, 255 }, target.get(1, 1));
+    try t.expectEqual([4]u8{ 0, 0, 0, 255 }, target.get(1, 5));
+    try t.expectEqual([4]u8{ 255, 255, 255, 255 }, target.get(4, 10));
+
+    var presenter = gpu.Renderer.initBrowser(ui.gpa, ui.fonts);
+    defer presenter.deinitSinglePass();
+    presenter.store = &ui.images;
+    presenter.image_limit = 1024;
+    _ = try presenter.browserFrame(&ui.dl, 32, 48, 1);
+    const draws = presenter.image_draws.items;
+    try t.expectEqual(4, draws.len);
+    try t.expectEqual(4, draws[0][3]);
+    const level = ui.images.get(@intCast(draws[0][1])).?;
+    try t.expectEqual(@intFromPtr(level.px.ptr), draws[0][5]);
+    try t.expectEqualSlices(u8, &.{ 64, 64, 64, 255 }, level.px[0..4]);
+    const original = ui.images.load("slot:grid").?;
+    for (draws[1..]) |draw| try t.expectEqual(original, draw[1]);
+
+    // A gallery slot can change without changing geometry or texture IDs.
+    const first = draws[0];
+    @memset(&pixels, 255);
+    try ui.images.setPixels("slot:grid", 16, 16, &pixels);
+    _ = try ui.update();
+    _ = try cache.render(&renderer, &ui.dl, &target, 1);
+    try t.expectEqual([4]u8{ 255, 255, 255, 255 }, target.get(1, 1));
+    _ = try presenter.browserFrame(&ui.dl, 32, 48, 1);
+    const next = presenter.image_draws.items[0];
+    try t.expectEqual(first[1], next[1]);
+    try t.expect(first[2] != next[2]);
+}
+
+test "minified cover keeps fractional cropping and selects by device pixels" {
+    const t = std.testing;
+    const ui = try testUi("<img src='slot:a' style='display:block;width:4px;height:4px;object-fit:cover'>");
+    defer ui.destroy();
+    const pixels: [17 * 11 * 4]u8 = @splat(255);
+    try ui.images.setPixels("slot:a", 17, 11, &pixels);
+    for ([_]f32{ 2.75, 1.25, 2.75 }) |scale| {
+        ui.resize(32, 32, scale);
+        _ = try ui.update();
+        const draw = for (ui.dl.cmds.items) |cmd| {
+            if (cmd == .image) break cmd.image;
+        } else return error.MissingImage;
+        const original = ui.images.load("slot:a").?;
+        if (scale == 1.25) {
+            try t.expect(draw.image != original);
+            try t.expectEqual(@as(f32, 1.5), draw.src.x);
+            try t.expectEqual(@as(f32, 5.5), draw.src.w);
+            try t.expectEqual(@as(f32, 5.5), draw.src.h);
+        } else {
+            try t.expectEqual(original, draw.image);
+            try t.expectEqual(@as(f32, 3), draw.src.x);
+            try t.expectEqual(@as(f32, 11), draw.src.w);
+        }
+    }
 }

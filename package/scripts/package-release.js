@@ -9,6 +9,8 @@ import { MACOS_DEPLOYMENT_TARGET } from "./macos-release.js";
 import { validateCoreEntries, validateNativeDevkitManifest } from "./validate-native-devkit.mjs";
 import { parseAppCottontailVersion } from "./verify-release-toolchain.mjs";
 import { validateWindowsReleaseArchitecture } from "./windows-binary-architecture.mjs";
+import { stageSparkShaders } from "./stage-spark-shaders.mjs";
+import { verifySparkArchive, verifySparkExports, verifySparkFiles } from "./verify-spark-devkit.mjs";
 import { selectHutchBinary } from "./hutch-launcher.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -75,7 +77,7 @@ if (!fs.existsSync(distPath)) {
 }
 
 // Fail fast on stale SDK metadata before building the Spark runners.
-validateNativeDevkitManifest({
+const manifest = validateNativeDevkitManifest({
 	coreRoot: distPath,
 	expectedVersion: packageMetadata.version,
 	expectedTarget: devkitTarget,
@@ -176,11 +178,17 @@ async function createTarballs() {
 		.readdirSync(distPath)
 		.filter((file) => file !== "cef");
 
+	const zig = manifest.layout.sdks.zig.root;
+	const shaders = stageSparkShaders(path.join(distPath, zig), process.env.ELECTROBUN_SPARK_SHADERS);
 	validateCoreEntries(distPath, coreFiles);
+	verifySparkExports(distPath, manifest);
+	const sparkFiles = verifySparkFiles(distPath, manifest);
+	for (const file of shaders) sparkFiles.add(zig + "/" + file);
 	if (coreFiles.length > 0) {
 		console.log(`Creating core binaries tarball: ${coreOutputFile}`);
 
 		createTarGz(coreOutputFile, distPath, coreFiles);
+		verifySparkArchive(coreOutputFile, sparkFiles);
 
 		const coreStats = fs.statSync(coreOutputFile);
 		const coreSizeMB = (coreStats.size / 1024 / 1024).toFixed(2);

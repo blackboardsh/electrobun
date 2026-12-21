@@ -1,0 +1,218 @@
+// Keep this order in sync with ui-core/src/a11y.zig. No app markup, IDs or
+// event handlers are inserted into the host document.
+const roles = ('group button link checkbox radio textbox textbox text heading img list listitem slider progressbar ' +
+  'combobox tab tablist dialog menu menuitem switch table row cell toolbar navigation main form separator status alert').split(' ')
+const decoder = new TextDecoder()
+let surfaceId = 0
+// Only retain flags on the mirror. In particular, never cache a second copy
+// of app text, source buffers or credentials.
+const previousBits = Symbol('semantic state')
+const protectedField = 1 << 11
+
+function attr(el, name, value) {
+  if (value == null || value === '') {
+    if (el.hasAttribute(name)) el.removeAttribute(name)
+  } else if (el.getAttribute(name) !== String(value)) el.setAttribute(name, value)
+}
+
+export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
+  if (!ui.semantics) return
+  const prefix = 'ebui-' + (++surfaceId) + '-'
+  const mirror = document.createElement('div')
+  mirror.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;opacity:0'
+  root.append(mirror)
+  root.setAttribute('role', 'group')
+  for (const canvas of root.querySelectorAll(':scope > canvas')) canvas.setAttribute('aria-hidden', 'true')
+  let elements = new Map()
+  // Horizontal, automatic activation. Scope navigation to the current
+  // list, excluding disabled tabs and any nested lists.
+  function navigate(el, key) {
+    const list = el.closest('[role=tablist]')
+    if (!list) return
+    const tabs = [...list.querySelectorAll('[role=tab][aria-controls][tabindex]')]
+      .filter(tab => tab.closest('[role=tablist]') === list)
+    const i = tabs.indexOf(el)
+    if (i < 0) return
+    const index = key === 'Home' ? 0 : key === 'End' ? tabs.length-1 :
+      (i + (key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+    if (tabs[index] !== el) {
+      // A following Tab or Shift+Tab can arrive before the next frame.
+      for (const tab of tabs) attr(tab, 'tabindex', tab === tabs[index] ? 0 : -1)
+      tabs[index].click()
+    }
+  }
+  function create(id, kind) {
+    const role = roles[kind]
+    const field = role === 'textbox'
+    const el = document.createElement(field ? kind === 6 ? 'textarea' : 'input' : 'div')
+    const panel = role === 'tab' && tabPanels?.get(id)
+    const hostControl = panel || (tabPanels && role === 'button')
+    el.id = panel ? panel.id : prefix + id
+    if (panel) attr(el, 'aria-controls', panel.controls)
+    if (field) {
+      el.tabIndex = -1
+      el.autocomplete = 'off'
+    } else if (role !== 'text') el.setAttribute('role', role)
+    function act(action, value = '') {
+      if (elements.get(id) !== el || el.getAttribute('aria-disabled') === 'true') return
+      try {
+        ui.semanticAction(id, action, ...(value ? copy(value) : [0, 0]))
+        repaint()
+      } catch (error) { fail(error) }
+    }
+    el.onfocus = () => {
+      if (!hostControl || ui.focusedNode() !== id) act(1)
+    }
+    if (hostControl) el.onblur = () => {
+      if (elements.get(id) === el && ui.focusedNode() === id) {
+        ui.focusNode(0)
+        repaint()
+      }
+    }
+    el.onclick = event => {
+      event.stopPropagation()
+      if (hostControl && !el.hasAttribute('aria-disabled')) el.focus({preventScroll:true})
+      if (!field && (el.hasAttribute('tabindex') || role === 'button')) act(0)
+      else if (field) el.focus({ preventScroll: true })
+    }
+    if (field) el.oninput = () => { if (!el.readOnly) act(4, el.value) }
+    el.onkeydown = event => {
+      if (tabPanels && event.target !== el) return
+      if (hostControl) {
+        // Let Tab / Shift+Tab leave the strip through the host's normal
+        // focus order. Pointer input still goes exclusively to the canvas.
+        if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
+        if (panel && ['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) {
+          event.preventDefault()
+          event.stopPropagation()
+          navigate(el, event.key)
+          return
+        }
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.stopPropagation()
+      }
+      if (field && event.key !== 'Tab') return
+      if (event.key === 'Tab') {
+        event.preventDefault()
+        root.focus({preventScroll:true})
+        ui.input(4, +event.shiftKey)
+        repaint()
+      } else if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault()
+        act(0)
+      } else if (event.key.startsWith('Arrow') || ['Home','End','PageUp','PageDown'].includes(event.key)) {
+        event.preventDefault()
+        ui.editKey(...copy(event.key), false, false, false)
+        repaint()
+      }
+    }
+    return el
+  }
+  function update() {
+    const ptr = ui.semantics()
+    if (!ptr) return
+    const data = new DataView(ui.memory.buffer)
+    let off = ptr
+    function uint() { off += 4; return data.getUint32(off - 4, true) }
+    function float() { off += 4; return data.getFloat32(off - 4, true) }
+    function string() {
+      const length = uint()
+      off += length
+      return decoder.decode(new Uint8Array(data.buffer, off - length, length))
+    }
+    const next = new Map(), parents = [], count = uint()
+    const top = { el: mirror, x: 0, y: 0 }
+    let active, focused
+    const lists = tabPanels && new Map()
+    for (let i = 0; i < count; i++) {
+      const id = uint(), parent = parents[uint()] ?? top
+      const kind = data.getUint8(off++), role = roles[kind], level = data.getUint8(off++)
+      const bits = data.getUint16(off, true)
+      off += 2
+      const x = float(), y = float(), w = float(), h = float()
+      const min = float(), max = float(), now = float()
+      const name = string(), value = string(), desc = string()
+      let el = elements.get(id)
+      if (el?.dataset.kind !== String(kind)) {
+        el?.remove()
+        el = create(id, kind)
+        el.dataset.kind = kind
+      }
+      next.set(id, el)
+      parents.push({ el, x, y })
+      // Match reading order when dynamic siblings appear before existing ones.
+      const before = parent.last ? parent.last.nextSibling : parent.el.firstChild
+      if (before !== el) parent.el.insertBefore(el, before)
+      parent.last = el
+      const style = 'position:absolute;pointer-events:none;box-sizing:border-box;padding:0;border:0;margin:0;left:' +
+        (x - parent.x) + 'px;top:' + (y - parent.y) + 'px;width:' + w + 'px;height:' + h + 'px'
+      attr(el, 'style', style)
+      if (role === 'text') {
+        if (el.textContent !== name) el.textContent = name
+        continue
+      }
+      if (bits & 1) active = el.id
+      attr(el, 'aria-label', name)
+      attr(el, 'aria-description', desc)
+      attr(el, 'aria-level', level || null)
+      const old = el[previousBits]
+      if (old !== bits) {
+        el[previousBits] = bits
+        attr(el, 'aria-disabled', bits & 2 ? true : null)
+        attr(el, 'aria-expanded', bits & 48 ? !!(bits & 16) : role === 'combobox' ? false : null)
+        attr(el, 'aria-required', bits & 128 ? true : null)
+        attr(el, 'aria-readonly', bits & 256 ? true : null)
+      }
+      if (tabPanels && (role === 'button' || (role === 'tab' && tabPanels.has(id)))) {
+        if (bits & 2 || !(bits & 512)) attr(el, 'tabindex', null)
+        else {
+          if (bits & 1) focused = el
+          if (role === 'button') attr(el, 'tabindex', 0)
+          else {
+            const list = el.closest('[role=tablist]')
+            // Select one tab stop per list, falling back to its first
+            // enabled tab if the selected one is hidden or disabled.
+            if (!lists.has(list)) lists.set(list, {tabs:[]})
+            const group = lists.get(list)
+            group.tabs.push(el)
+            if (bits & 64) group.selected = el
+          }
+        }
+      } else if (old !== bits) attr(el, 'tabindex', bits & 512 || role === 'textbox' ? -1 : null)
+      if (['checkbox','radio','switch'].includes(role))
+        attr(el, 'aria-checked', bits & 8 ? 'mixed' : !!(bits & 4))
+      if (role === 'button') attr(el, 'aria-pressed', bits & 1024 ? (bits & 8 ? 'mixed' : !!(bits & 4)) : null)
+      if (role === 'tab') attr(el, 'aria-selected', !!(bits & 64))
+      if (role === 'slider' || role === 'progressbar') {
+        attr(el, 'aria-valuemin', min)
+        attr(el, 'aria-valuemax', max)
+        attr(el, 'aria-valuenow', now)
+        attr(el, 'aria-valuetext', value)
+      }
+      if (role === 'textbox') {
+        const secure = !!(bits & protectedField) || (kind === 5 && ui.isPassword(id))
+        if (old !== bits) {
+          if (el.disabled !== !!(bits & 2)) el.disabled = !!(bits & 2)
+          if (el.readOnly !== !!(bits & 256)) el.readOnly = !!(bits & 256)
+        }
+        if (kind === 5) {
+          const type = secure ? 'password' : 'text'
+          if (el.type !== type) {
+            el.value = ''
+            el.type = type
+          }
+        }
+        if (secure && old !== undefined && !(old & protectedField) && (bits & protectedField)) el.value = ''
+        if (!secure && el.value !== value) el.value = value
+      }
+    }
+    for (const [id, el] of elements) if (!next.has(id)) el.remove()
+    elements = next
+    attr(root, 'aria-activedescendant', active)
+    if (lists) for (const {tabs, selected = tabs[0]} of lists.values()) {
+      for (const tab of tabs) attr(tab, 'tabindex', tab === selected ? 0 : -1)
+    }
+    if (focused && document.activeElement === root) focused.focus({preventScroll:true})
+  }
+  return { update, dispose: () => { elements.clear(); mirror.remove() } }
+}

@@ -44,6 +44,7 @@
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
 #include "webkit_mask.h"
+#include "webkit_focus.h"
 #include <gio/gio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -63,6 +64,7 @@
 #include "../shared/menu_callbacks.h"
 #include "../shared/permissions.h"
 #include "../shared/mime_types.h"
+#include "../shared/ui_ime.h"
 #include "../shared/asar.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
@@ -3063,6 +3065,8 @@ static void configureWebKitAutomation(
 }
 
 // WebKitGTK implementation
+static bool uiWebKitKeyboard(GtkWidget* page, bool request);
+
 class WebKitWebViewImpl : public AbstractView {
 public:
     GtkWidget* webview;
@@ -3078,6 +3082,7 @@ public:
     std::string customPreloadScript;
     std::string partition;
     bool partitionContextReleased = false;
+    std::atomic<bool> focusRetired{false};
     bool isTransparent = false;
     bool isHidden = false;
     
@@ -3250,6 +3255,9 @@ public:
         // Connect navigation decision handler for both navigation callbacks AND navigation rules
         g_signal_connect(webview, "decide-policy", G_CALLBACK(onDecidePolicy), this);
         
+        // Page focus is native GTK state, independent of the page's JS bridges.
+        electrobun::WebKitFocus::watch(webview, webviewId,
+            eventHandler ? onKeyboardFocus : nullptr, uiWebKitKeyboard);
         // Set up event handlers
         if (eventHandler) {
             g_signal_connect(webview, "load-changed", G_CALLBACK(onLoadChanged), this);
@@ -3362,7 +3370,7 @@ public:
     }
     
     void focusPage() override {
-        if (webview && gtk_widget_is_visible(webview)) gtk_widget_grab_focus(webview);
+        if (webview && !focusRetired.load()) electrobun::WebKitFocus::focusPage(webview);
     }
 
     void goBack() override {
@@ -3727,6 +3735,19 @@ public:
         return FALSE;
     }
     
+    static void onKeyboardFocus(uint32_t id, GtkWidget* page, const char* event) {
+        if (g_shuttingDown.load() || g_eventLoopStopping.load()) return;
+        std::shared_ptr<WebKitWebViewImpl> view;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it != g_webviewMap.end()) view = std::dynamic_pointer_cast<WebKitWebViewImpl>(it->second);
+        }
+        // IDs can be reused while a previous GTK widget awaits idle destruction.
+        if (!view || view->webview != page || view->focusRetired.load() || !view->eventHandler) return;
+        view->eventHandler(id, event, "");
+    }
+
     static void onLoadChanged(WebKitWebView* webview, WebKitLoadEvent event, gpointer user_data) {
         WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
         if (impl->eventHandler) {
@@ -4601,6 +4622,34 @@ public:
     bool canGoBack() override { return false; }
     bool canGoForward() override { return false; }
 };
+
+// WebKit gets focus explicitly through webviewFocus or a real GTK press.
+// Automatic focus during window creation must not displace a GPU input child.
+static bool uiWebKitKeyboard(GtkWidget* page, bool request) {
+    auto* top = gtk_widget_get_toplevel(page);
+    if (!GTK_IS_WINDOW(top)) return false;
+    auto* window = gtk_widget_get_window(top);
+    if (!window || !GDK_IS_X11_DISPLAY(gtk_widget_get_display(top))) return true;
+    auto* display = gdk_x11_display_get_xdisplay(gdk_window_get_display(window));
+    Window parent = GDK_WINDOW_XID(window);
+    std::vector<std::shared_ptr<WGPUViewImpl>> inputs;
+    {
+        std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+        for (const auto& [id, entry] : g_wgpuViewMap) {
+            auto view = std::dynamic_pointer_cast<WGPUViewImpl>(entry);
+            if (!view || !view->ui.installed || !view->ui.wantsFocus || view->isRemoved ||
+                view->xDisplay != display || view->parentXWindow != parent) continue;
+            if (!request) return false;
+            inputs.push_back(std::move(view));
+        }
+    }
+    // XGetInputFocus is a server round trip. Never hold the registry lock here.
+    for (const auto& view : inputs) {
+        const Window input = view->inputXWindow ? view->inputXWindow : view->xWindow;
+        electrobun::WebKitFocus::yieldInput(display, parent, input, view->ui.wantsFocus);
+    }
+    return true;
+}
 
 // Initialize static debounce timestamp for ctrl+click handling
 double WebKitWebViewImpl::lastCtrlClickTime = 0;
@@ -8710,6 +8759,19 @@ static void uiPreeditDone(XIC, XPointer clientData, XPointer) {
     uiSendPreedit(view, 0);
 }
 
+// Never carry an unfinished XIM session across an editor or view change.
+// Xutf8ResetIC can itself deliver a preedit-done callback.
+static void uiResetPreedit(WGPUViewImpl* view) {
+    if (view->ui.preedit.empty()) return;
+    if (view->ui.xic) {
+        if (char* pending = Xutf8ResetIC(view->ui.xic)) XFree(pending);
+    }
+    if (!view->ui.preedit.empty()) {
+        view->ui.preedit.clear();
+        uiSendPreedit(view, 0);
+    }
+}
+
 static void uiPreeditDraw(XIC, XPointer clientData, XPointer callData) {
     WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData);
     auto* draw = (XIMPreeditDrawCallbackStruct*)callData;
@@ -8824,7 +8886,7 @@ static bool uiIsPrintable(const std::string& text) {
     return !text.empty();
 }
 
-static void uiHandleKey(WGPUViewImpl* view, XKeyEvent* ev) {
+static void uiHandleKey(WGPUViewImpl* view, XKeyEvent* ev, bool marked) {
     UIViewHandlers h = uiHandlersOf(view);
     const bool down = ev->type == KeyPress;
     char buf[256];
@@ -8834,19 +8896,20 @@ static void uiHandleKey(WGPUViewImpl* view, XKeyEvent* ev) {
         Status status = 0;
         int n = Xutf8LookupString(view->ui.xic, ev, buf, sizeof(buf) - 1, &keysym, &status);
         if (status == XBufferOverflow) {
-            std::vector<char> big(n + 1);
+            if (n <= 0) return;
+            std::vector<char> big((size_t)n + 1);
             n = Xutf8LookupString(view->ui.xic, ev, big.data(), n, &keysym, &status);
-            text.assign(big.data(), std::max(0, n));
+            if (status == XLookupChars || status == XLookupBoth)
+                text.assign(big.data(), std::max(0, n));
         } else if (status == XLookupChars || status == XLookupBoth) {
             text.assign(buf, std::max(0, n));
         }
         if (status != XLookupKeySym && status != XLookupBoth) keysym = NoSymbol;
-        // committed input-method text (no key behind it)
-        if (keysym == NoSymbol) {
-            if (!text.empty() && h.text) {
-                view->ui.preedit.clear();
-                h.text(h.ctx, 0, text.c_str(), 0);
-            }
+        // A named key (often Return) can accompany the commit. Dispatch
+        // only the text, even if XIM ended preedit inside XFilterEvent.
+        if (electrobun::ime::lookupCommit(marked, keysym == NoSymbol, ev->keycode == 0, text)) {
+            view->ui.preedit.clear();
+            if (h.text) h.text(h.ctx, 0, text.c_str(), 1);
             return;
         }
     } else {
@@ -8999,8 +9062,10 @@ static bool uiHostHandleXEvent(XEvent* event) {
         // other = 2 through this contract; keep that.
         const double button = b.button == 1 ? 0 : b.button == 3 ? 1 : 2;
         if (event->type == ButtonPress) {
+            uiResetPreedit(view);
             uiReleaseFocusOnPressElsewhere(event->xany.window);
             view->ui.wantsFocus = true;
+            electrobun::WebKitFocus::focusGPU(view->xDisplay, view->parentXWindow);
             XSetInputFocus(view->xDisplay, event->xany.window, RevertToParent, b.time);
             view->ui.pressTime = b.time;
             view->ui.pressRootX = b.x_root;
@@ -9021,17 +9086,20 @@ static bool uiHostHandleXEvent(XEvent* event) {
             uiPointer(view, 5, event->xcrossing.x, event->xcrossing.y, 0, 0, event->xcrossing.state);
         return true;
     case KeyPress:
-    case KeyRelease:
+    case KeyRelease: {
+        const bool marked = !view->ui.preedit.empty();
         // Consumed by the input method, except Xlib's fabricated commit event
         // (keycode 0): Xlib recognizes it by a one-shot flag that an
         // intervening forwarded key event can clear, so never drop it.
         if (XFilterEvent(event, None) && event->xkey.keycode != 0) return true;
-        uiHandleKey(view, &event->xkey);
+        uiHandleKey(view, &event->xkey, marked);
         return true;
+    }
     case FocusIn:
         if (view->ui.xic) XSetICFocus(view->ui.xic);
         return true;
     case FocusOut:
+        if (event->xfocus.mode == NotifyNormal) uiResetPreedit(view);
         if (view->ui.xic) XUnsetICFocus(view->ui.xic);
         view->ui.keysDown.clear();
         if (event->xfocus.mode == NotifyNormal && view->ui.wantsFocus)
@@ -10494,8 +10562,10 @@ ELECTROBUN_EXPORT void webviewRemove(AbstractView* abstractView) {
             }
         }
 
+        // Retire focus delivery now, before the asynchronous GTK removal.
+        if (auto* page = dynamic_cast<WebKitWebViewImpl*>(viewPtr.get())) page->focusRetired.store(true);
         g_pendingResizeQueue.remove(viewPtr.get());
-        
+
         // Use g_idle_add to remove the webview asynchronously on the main thread
         // Pass the shared_ptr to keep the object alive
         struct RemoveData {
@@ -11818,6 +11888,7 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
         // Clean up all webviews in this container
         for (auto& webview : container->abstractViews) {
             if (webview) {
+                if (auto* page = dynamic_cast<WebKitWebViewImpl*>(webview.get())) page->focusRetired.store(true);
                 g_pendingResizeQueue.remove(webview.get());
             }
         }

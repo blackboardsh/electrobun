@@ -81,6 +81,21 @@ jobs:
       - name: Test managed SDKs, native Insights, and lifecycle adapter
         run: hutch run test:managed-services
 
+      # The three presenters embed portable MSL, GLSL and HLSL source. Build
+      # the whole set once and distribute it to all six native devkits.
+      - name: Generate GPU UI SDK shaders
+        if: matrix.platform == 'linux-x64'
+        run: |
+          cargo install naga-cli --version 30.0.2 --locked
+          node scripts/stage-spark-shaders.mjs "$RUNNER_TEMP/spark-sdk-shaders"
+      - uses: actions/upload-artifact@v6
+        if: matrix.platform == 'linux-x64'
+        with:
+          name: spark-sdk-shaders
+          path: ${{ runner.temp }}/spark-sdk-shaders
+          if-no-files-found: error
+          overwrite: true
+
   test-vm:
     needs: [managed-services]
     uses: ./.github/workflows/test-vm.yml
@@ -151,7 +166,7 @@ jobs:
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
-      EXPECTED_HUTCH_VERSION: '0.32.0-canary.3'
+      EXPECTED_HUTCH_VERSION: '0.32.0-canary.4'
       # Track the compiled pair explicitly; the published template catalog must match it.
       EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
       EXPECTED_COTTONTAIL_VERSION: '0.7.3'
@@ -408,7 +423,15 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo install naga-cli --version 30.0.2 --locked
 
+      - name: Fetch GPU UI SDK shaders
+        uses: actions/download-artifact@v7
+        with:
+          name: spark-sdk-shaders
+          path: ${{ runner.temp }}/spark-sdk-shaders
+
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
+        env:
+          ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
         run: node scripts/package-release.js
         working-directory: package
 
@@ -491,6 +514,20 @@ jobs:
           node templates/test-hop.mjs
           SPARK_BROWSER_OUT="$RUNNER_TEMP/spark-browser/api/hop" node package/src/browser/hop/build.mjs
           tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 -czf electrobun-spark-browser.tar.gz -C "$RUNNER_TEMP/spark-browser" api
+
+      - name: Verify portable Spark SDK and projected Zig host
+        if: matrix.platform == 'linux' && matrix.arch == 'x64'
+        run: |
+          # Consume the archive and the same pinned zwasm used by build-target.py.
+          sdk="$(mktemp -d)"
+          tar -xzf electrobun-spark-browser.tar.gz -C "$sdk"
+          export SPARK_BROWSER_OUT="$sdk/api/hop"
+          export ZIG="$PWD/package/vendors/zig/zig"
+          export ZWASM_SRC="$PWD/package/src/hop/native/build/targets/x86_64-linux-gnu/zwasm"
+          NAGA="$(command -v naga)"
+          export NAGA
+          node --test package/scripts/stage-spark-sdk.test.mjs package/scripts/stage-zig-sdk.test.mjs package/scripts/verify-spark-devkit.test.mjs
+          node --test package/src/browser/gpu-ui/components/*.test.mjs
 
       - name: Upload Spark browser kit
         if: matrix.platform == 'linux' && matrix.arch == 'x64'

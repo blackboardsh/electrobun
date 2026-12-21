@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const capi = @import("../capi.zig");
 const ui_mod = @import("../ui.zig");
 const events = @import("../events.zig");
+const ime = @import("ime.zig");
 const wgpu = @import("../render/wgpu.zig");
 const gpu = @import("../render/gpu.zig");
 const geom = @import("../geom.zig");
@@ -18,10 +19,20 @@ const gpa = std.heap.c_allocator;
 const PointerCb = *const fn (?*anyopaque, u32, f64, f64, f64, f64, u32) callconv(.c) void;
 const KeyCb = *const fn (?*anyopaque, u32, u32, u32, u32, [*:0]const u8, [*:0]const u8) callconv(.c) u32;
 const TextCb = *const fn (?*anyopaque, u32, [*:0]const u8, u32) callconv(.c) void;
+const ImeEditCb = *const fn (?*anyopaque, u32, [*:0]const u8, usize, usize, usize, usize) callconv(.c) void;
+const ImeRangesCb = *const fn (?*anyopaque, *[4]usize) callconv(.c) bool;
 const FrameCb = *const fn (?*anyopaque, f64) callconv(.c) void;
 const DestroyCb = *const fn (?*anyopaque) callconv(.c) void;
 const A11yRequestCb = *const fn (?*anyopaque) callconv(.c) void;
 const A11yActionCb = *const fn (?*anyopaque, u32, u32, [*:0]const u8) callconv(.c) void;
+
+// Optional system text drag. A null payload invalidates this session.
+// The wrapper calls back with 0 move, 1 local drop, 2 external end or
+// cancellation, 3 authorization check before supplying the pasteboard.
+const TextDragCb = *const fn (usize, u32, f64, f64, u32) callconv(.c) bool;
+const TextDragFn = *const fn (?*anyopaque, ?[*]const u8, usize, bool, usize, TextDragCb) callconv(.c) bool;
+const TextOffer = struct { bytes: []u8, move: bool };
+var next_text_drag: usize = 1;
 
 const Native = struct {
     /// Synthetic input can call native clipboard/window-drag APIs. Dispatch
@@ -30,6 +41,7 @@ const Native = struct {
     setUIDestroyHandler: *const fn (?*anyopaque, ?*anyopaque, ?DestroyCb) callconv(.c) void,
     setUIHandlers: *const fn (?*anyopaque, ?*anyopaque, ?PointerCb, ?KeyCb, ?TextCb, ?FrameCb) callconv(.c) void,
     requestFrame: *const fn (?*anyopaque) callconv(.c) void,
+    setImeHandlers: ?*const fn (?*anyopaque, ?*anyopaque, ImeEditCb, ImeRangesCb) callconv(.c) void = null,
     setImeRect: *const fn (?*anyopaque, f64, f64, f64, f64) callconv(.c) void,
     getMetrics: *const fn (?*anyopaque, *f64, *f64, *f64) callconv(.c) void,
     /// macOS: the CAMetalLayer; Windows: the HWND; Linux: the X11 window XID
@@ -38,6 +50,7 @@ const Native = struct {
     getNativeDisplay: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque,
     /// modal on macOS: returns after release, true if the window moved
     beginWindowDrag: *const fn (?*anyopaque) callconv(.c) bool,
+    textDrag: ?TextDragFn = null,
     setCursor: *const fn ([*:0]const u8) callconv(.c) void,
     setA11yHandlers: ?*const fn (?*anyopaque, ?*anyopaque, ?A11yRequestCb, ?A11yActionCb) callconv(.c) void,
     setA11yTree: ?*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
@@ -91,11 +104,13 @@ fn loadNative() ?Native {
         .setUIDestroyHandler = sym(@FieldType(Native, "setUIDestroyHandler"), "wgpuViewSetUIDestroyHandler") orelse return null,
         .setUIHandlers = sym(@FieldType(Native, "setUIHandlers"), "wgpuViewSetUIHandlers") orelse return null,
         .requestFrame = sym(@FieldType(Native, "requestFrame"), "wgpuViewRequestFrame") orelse return null,
+        .setImeHandlers = sym(*const fn (?*anyopaque, ?*anyopaque, ImeEditCb, ImeRangesCb) callconv(.c) void, "wgpuViewSetUIImeHandlers"),
         .setImeRect = sym(@FieldType(Native, "setImeRect"), "wgpuViewSetImeRect") orelse return null,
         .getMetrics = sym(@FieldType(Native, "getMetrics"), "wgpuViewGetMetrics") orelse return null,
         .getNativeHandle = sym(@FieldType(Native, "getNativeHandle"), "wgpuViewGetNativeHandle") orelse return null,
         .getNativeDisplay = sym(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "wgpuViewGetNativeDisplay"),
         .beginWindowDrag = sym(@FieldType(Native, "beginWindowDrag"), "wgpuViewBeginWindowDrag") orelse return null,
+        .textDrag = if (builtin.os.tag == .macos) sym(TextDragFn, "wgpuViewTextDrag") else null,
         .setCursor = sym(@FieldType(Native, "setCursor"), "uiSetCursor") orelse return null,
         .setA11yHandlers = sym(*const fn (?*anyopaque, ?*anyopaque, ?A11yRequestCb, ?A11yActionCb) callconv(.c) void, "wgpuViewSetAccessibilityHandlers"),
         .setA11yTree = sym(*const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void, "wgpuViewSetAccessibilityTree"),
@@ -112,9 +127,15 @@ var dawn_api: ?*wgpu.Api = null;
 var dawn_instance: ?wgpu.Instance = null;
 var dawn_ctx: ?wgpu.Context = null;
 
+pub const frame_profile = @import("frame_profile.zig");
+pub const profileNow = now;
+
 /// A native presenter owns its device and consumes the same UI display list.
 /// Input, animation, accessibility and view lifetime stay with this host.
 pub const Presenter = struct {
+    /// Optional component-owned state. Host operations use it only under
+    /// the UI lock, and never after release.
+    queue: ?*frame_profile.FrameQueue = null,
     // Optional input for a scene underneath transparent UI. Called under
     // the UI lock, before the normal document event dispatch.
     scene_frame: ?*const fn (f64, f64, f64, f64) bool = null,
@@ -125,6 +146,11 @@ pub const Presenter = struct {
 };
 
 const View = struct {
+    composition_input: ime.Session = .{},
+    drag_requested: bool = false,
+    text_offer: ?TextOffer = null,
+    text_session: usize = 0,
+    copy_requested: ?[]u8 = null,
     /// Never reused: a queued callback must not resolve to a new attachment
     /// merely because its predecessor's allocation address was recycled.
     callback_id: usize,
@@ -155,10 +181,32 @@ const View = struct {
     capture: ?[]u8 = null,
     capture_w: u32 = 0,
     capture_h: u32 = 0,
+
+    fn queue(self: *View) ?*frame_profile.FrameQueue {
+        return if (self.presenter) |*p| p.queue else null;
+    }
+    fn request(self: *View, n: Native) void {
+        if (self.queue()) |q| if (!q.request()) return;
+        n.requestFrame(self.view);
+    }
+    fn input(self: *View) void {
+        if (self.queue()) |q| if (q.counters) |p| {
+            p.inputs += 1;
+        };
+    }
 };
 
 var views: std.ArrayList(*View) = .empty;
 var next_callback_id: usize = 1;
+
+/// Called with the UI lock held. Use the same time origin as onFrame so a
+/// long idle period cannot make a newly typed character blink immediately.
+pub fn pollCaret(ui_id: u32) void {
+    const hv = viewFor(ui_id) orelse return;
+    const ui = uiOf(hv) orelse return;
+    ui.host_ticks_caret = true;
+    ui.tick(now() - hv.start);
+}
 
 fn viewFor(ui_id: u32) ?*View {
     for (views.items) |v| if (v.ui_id == ui_id) return v;
@@ -301,6 +349,7 @@ fn publish(n: Native, hv: ?*View) bool {
     // Publish only the fully initialized context. AppKit handler registration
     // waits for main, whose existing frame callbacks may need the UI lock.
     n.setUIHandlers(attached.view, callbackContext(attached), onPointer, onKey, onText, onFrame);
+    if (n.setImeHandlers) |install| install(attached.view, callbackContext(attached), onImeEdit, onImeRanges);
     if (n.setA11yHandlers) |f| f(attached.view, callbackContext(attached), onA11yRequest, onA11yAction);
     n.setUIDestroyHandler(attached.view, callbackContext(attached), onNativeViewDestroyed);
     n.requestFrame(attached.view);
@@ -350,6 +399,7 @@ fn register(hv: *View, ui: *ui_mod.Ui, n: Native) ?*View {
         .clipboard_write = clipboardWrite,
         .ime_rect = imeRect,
         .begin_window_drag = beginDrag,
+        .drag_text = if (n.textDrag != null) stageTextDrag else null,
         .request_frame = requestFrameCb,
     };
     if (capi.instance(ui_id)) |inst| {
@@ -423,11 +473,17 @@ fn detachOnMain(ui_id: u32, comptime release: fn (*View) void) void {
 /// native host. An in-progress callback holds this lock, so it finishes first.
 fn retireView(ui_id: u32) ?*View {
     const hv = viewFor(ui_id) orelse return null;
+    if (hv.text_session != 0 or hv.text_offer != null) {
+        if (uiOf(hv)) |ui| ui.ix.cancelPress(0);
+        clearTextDrag(hv);
+    }
     for (views.items, 0..) |x, i| if (x == hv) {
         _ = views.swapRemove(i);
         break;
     };
     if (capi.instance(ui_id)) |inst| {
+        hv.composition_input.reset(inst.ui.gpa);
+        inst.ui.ix.cancelComposition();
         inst.request_frame = null;
         inst.request_frame_ctx = null;
         inst.input_dispatch = null;
@@ -464,7 +520,7 @@ extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) c_in
 fn requestFrameFromCapi(ctx: ?*anyopaque) void {
     const hv = liveView(ctx) orelse return;
     if (hv.in_frame) return;
-    if (native) |n| n.requestFrame(hv.view);
+    if (native) |n| hv.request(n);
 }
 
 fn requestFrameCb(ctx: ?*anyopaque) void {
@@ -475,25 +531,156 @@ fn uiOf(hv: *View) ?*ui_mod.Ui {
     return capi.engine(hv.ui_id);
 }
 
+fn inputFor(hv: *View) ?capi.NativeInput {
+    return (capi.instance(hv.ui_id) orelse return null).native_input;
+}
+
+// A native move can enter an OS event loop. Request it while dispatching
+// the press, but begin the move only after the guest has unwound.
+fn requestWindowDrag(ctx: ?*anyopaque) bool {
+    const hv = liveView(ctx) orelse return false;
+    hv.drag_requested = true;
+    return true;
+}
+
+fn clearTextDrag(hv: *View) void {
+    if (hv.text_offer) |offer| gpa.free(offer.bytes);
+    hv.text_offer = null;
+    const token = hv.text_session;
+    hv.text_session = 0;
+    if (token != 0) {
+        if (native) |n| if (n.textDrag) |send| {
+            // Clearing never waits on the event thread while we own the UI lock.
+            _ = send(hv.view, null, 0, false, token, onTextDrag);
+        };
+    }
+}
+
+fn stageTextDrag(ctx: ?*anyopaque, text: []const u8, move: bool) void {
+    const hv = liveView(ctx) orelse return;
+    if (text.len == 0) return clearTextDrag(hv);
+    if (hv.text_session != 0 or hv.text_offer != null) return;
+    hv.text_offer = .{ .bytes = gpa.dupe(u8, text) catch return, .move = move };
+}
+
+fn onTextDrag(token: usize, kind: u32, x: f64, y: f64, flags: u32) callconv(.c) bool {
+    capi.lock();
+    defer capi.unlock();
+    if (token == 0) return false;
+    for (views.items) |hv| {
+        if (hv.text_session != token) continue;
+        const ui = uiOf(hv) orelse return false;
+        const current = ui.ix.dragging() and ui.ix.canDragText();
+        if (kind == 3) return current;
+        const fx: f32 = @floatCast(x);
+        const fy: f32 = @floatCast(y);
+        const m = mods(flags);
+        var accepted = false;
+        if (!current or kind == 2) {
+            hv.text_session = 0;
+            ui.ix.cancelPress(0);
+            ui.ix.pointerLeaveWindow();
+        } else if (kind <= 1) {
+            ui.ix.pointerMove(fx, fy, m);
+            accepted = ui.ix.internal_drag.accepted;
+            if (kind == 1) {
+                hv.text_session = 0;
+                ui.ix.pointerUp(fx, fy, 0, m);
+            }
+        }
+        hv.force = hv.force or ui.doc.needs_paint;
+        if (native) |n| hv.request(n);
+        return accepted;
+    }
+    return false;
+}
+
+// Keep the ordinary pointer path until a real drag leaves the view. The
+// wrapper verifies its current platform event before it accepts a handoff.
+fn exportTextDrag(hv: *View, ui: *ui_mod.Ui, send: TextDragFn, x: f32, y: f32) void {
+    const offer = hv.text_offer orelse return;
+    if (x >= 0 and y >= 0 and x < ui.ix.L.viewport_w and y < ui.ix.L.viewport_h) return;
+    hv.text_offer = null;
+    defer gpa.free(offer.bytes);
+    if (!ui.ix.dragging() or !ui.ix.canDragText() or next_text_drag == 0) return;
+    const view = hv.view;
+    const ctx = callbackContext(hv);
+    const token = next_text_drag;
+    next_text_drag +%= 1;
+    hv.text_session = token;
+    capi.unlock();
+    const started = send(view, offer.bytes.ptr, offer.bytes.len, offer.move, token, onTextDrag);
+    capi.lock();
+    // A synchronous callback can detach or replace the view.
+    if (!started) {
+        const attached = liveView(ctx) orelse return;
+        if (attached.text_session == token) attached.text_session = 0;
+    }
+}
+
+// All three native wrappers send 0 primary, 1 secondary, 2 middle.
+// The retained event dispatcher uses DOM numbering for contextmenu.
+fn domButton(button: f64) u8 {
+    return if (button == 1) 2 else if (button == 2) 1 else 0;
+}
+
+test "native secondary presses become DOM right clicks" {
+    try std.testing.expectEqual(@as(u8, 0), domButton(0));
+    try std.testing.expectEqual(@as(u8, 2), domButton(1));
+    try std.testing.expectEqual(@as(u8, 1), domButton(2));
+}
+
 fn onPointer(ctx: ?*anyopaque, kind: u32, x: f64, y: f64, a: f64, b: f64, mods_raw: u32) callconv(.c) void {
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return;
+    // Only system callbacks own a transferred gesture. A stray mouse-up
+    // from the original press must not turn into a second local drop.
+    if (hv.text_session != 0 and (kind == 0 or kind == 2 or kind == 5)) return;
+    hv.input();
     const ui = uiOf(hv) orelse return;
     const m = mods(mods_raw);
     const fx: f32 = @floatCast(x);
     const fy: f32 = @floatCast(y);
+    if (inputFor(hv)) |filter| {
+        if (kind == 3 and filter.send(filter.context, .{ .wheel = .{
+            .x = fx,
+            .y = fy,
+            .dx = @floatCast(-a),
+            .dy = @floatCast(-b),
+        } }) == .handled) {
+            if (native) |n| hv.request(n);
+            return;
+        }
+    }
     if (hv.presenter) |p| if (p.scene_pointer) |send| send(ui, kind, fx, fy, a, b);
     switch (kind) {
         0 => ui.ix.pointerMove(fx, fy, m),
-        1 => ui.ix.pointerDown(fx, fy, @intFromFloat(a), m),
-        2 => ui.ix.pointerUp(fx, fy, @intFromFloat(a), m),
+        1 => {
+            const saved = ui.ix.host.begin_window_drag;
+            if (inputFor(hv) != null and saved != null) ui.ix.host.begin_window_drag = requestWindowDrag;
+            defer ui.ix.host.begin_window_drag = saved;
+            ui.ix.pointerDown(fx, fy, domButton(a), m);
+        },
+        2 => ui.ix.pointerUp(fx, fy, domButton(a), m),
         3 => ui.ix.wheel(fx, fy, @floatCast(-a), @floatCast(-b), m),
-        5 => ui.ix.pointerLeaveWindow(),
+        5 => if (ui.ix.host.drag_text == null or !ui.ix.canDragText()) ui.ix.pointerLeaveWindow(),
         else => {},
     }
     hv.force = hv.force or ui.doc.needs_paint;
-    if (native) |n| n.requestFrame(hv.view);
+    const drag = hv.drag_requested;
+    hv.drag_requested = false;
+    if (native) |n| {
+        const view = hv.view;
+        hv.request(n);
+        if (drag) {
+            capi.unlock();
+            defer capi.lock();
+            _ = n.beginWindowDrag(view);
+        } else if (kind == 0 and hv.text_offer != null) {
+            if (n.textDrag) |send| exportTextDrag(hv, ui, send, fx, fy);
+        }
+    }
 }
 
 fn mods(raw: u32) events.Modifiers {
@@ -520,36 +707,66 @@ fn isNamedKeyValue(key: []const u8) bool {
     return std.ascii.isUpper(key[0]);
 }
 
-fn macNamedKey(code: u32) ?[]const u8 {
-    return switch (code) {
-        36, 76 => "Enter",
-        48 => "Tab",
-        51 => "Backspace",
-        53 => "Escape",
-        117 => "Delete",
-        115 => "Home",
-        119 => "End",
-        116 => "PageUp",
-        121 => "PageDown",
-        123 => "ArrowLeft",
-        124 => "ArrowRight",
-        125 => "ArrowDown",
-        126 => "ArrowUp",
-        else => null,
-    };
-}
+const macNamedKey = @import("macos_keys.zig").namedKey;
 
 fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, chars: [*:0]const u8, raw: [*:0]const u8) callconv(.c) u32 {
     _ = repeat;
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return 0;
+    hv.input();
     const ui = uiOf(hv) orelse return 0;
     const m = mods(mods_raw);
-    defer if (native) |n| n.requestFrame(hv.view);
+    defer if (liveView(ctx)) |view| {
+        if (native) |n| view.request(n);
+    };
+    // Input methods own navigation, confirmation and deletion while
+    // composing. In particular, Return must not also reach a terminal.
+    if (hv.composition_input.active(&ui.ix)) return 0;
+    if (down != 0 and hv.composition_input.owner != null) hv.composition_input.reset(ui.gpa);
     if (hv.presenter) |p| if (p.scene_key) |send| {
         if (send(ui, code, mods_raw, down, raw)) return 1;
     };
+    if (inputFor(hv)) |filter| {
+        const named = namedKey(code, std.mem.span(raw));
+        const key = named orelse if (m.ctrl or m.meta or down == 0) std.mem.span(raw) else std.mem.span(chars);
+        const saved = ui.ix.host.clipboard_write;
+        if (saved != null) ui.ix.host.clipboard_write = collectClipboardWrite;
+        const result = filter.send(filter.context, .{ .key = .{ .key = key, .mods = m, .down = down != 0, .named = named != null } });
+        ui.ix.host.clipboard_write = saved;
+        if (hv.copy_requested) |copy| {
+            hv.copy_requested = null;
+            capi.unlock();
+            defer capi.lock();
+            defer gpa.free(copy);
+            clipboardWrite(null, copy);
+            return 1;
+        }
+        switch (result) {
+            .handled => return 1,
+            .allow_text => return 0,
+            .pass => {},
+            .request_paste => {
+                // Platform clipboard access may pump the native event loop.
+                const focused = ui.doc.focused;
+                capi.unlock();
+                const clip = clipboardRead(null, gpa);
+                capi.lock();
+                if (clip) |bytes| {
+                    defer {
+                        @memset(@as([]volatile u8, bytes), 0);
+                        gpa.free(bytes);
+                    }
+                    const current = liveView(ctx) orelse return 1;
+                    const fresh = inputFor(current) orelse return 1;
+                    const engine = uiOf(current) orelse return 1;
+                    if (fresh.context == filter.context and focused == engine.doc.focused)
+                        _ = fresh.send(fresh.context, .{ .paste = bytes });
+                }
+                return 1;
+            },
+        }
+    }
     if (namedKey(code, std.mem.span(raw))) |k| {
         if (down != 0) ui.ix.keyDown(k, m) else ui.ix.keyUp(k, m);
         return 1;
@@ -566,26 +783,30 @@ fn onKey(ctx: ?*anyopaque, code: u32, mods_raw: u32, down: u32, repeat: u32, cha
 }
 
 fn onText(ctx: ?*anyopaque, kind: u32, text: [*:0]const u8, sel: u32) callconv(.c) void {
+    textEvent(ctx, kind, std.mem.span(text), .{ .bytes = sel }, .{});
+}
+
+fn onImeEdit(ctx: ?*anyopaque, kind: u32, text: [*:0]const u8, start: usize, len: usize, replace_start: usize, replace_len: usize) callconv(.c) void {
+    textEvent(ctx, kind, std.mem.span(text), .{ .utf16 = .{ .start = start, .len = len } }, .{ .start = replace_start, .len = replace_len });
+}
+
+fn onImeRanges(ctx: ?*anyopaque, result: *[4]usize) callconv(.c) bool {
+    capi.lock();
+    defer capi.unlock();
+    const hv = liveView(ctx) orelse return false;
+    const ui = uiOf(hv) orelse return false;
+    result.* = hv.composition_input.ranges(&ui.ix) orelse return false;
+    return true;
+}
+
+fn textEvent(ctx: ?*anyopaque, kind: u32, text: []const u8, selection: ime.Selection, replacement: ime.Range) void {
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return;
+    hv.input();
     const ui = uiOf(hv) orelse return;
-    const t = std.mem.span(text);
-    switch (kind) {
-        0 => ui.ix.textInput(t),
-        1 => ui.ix.setComposition(t, sel),
-        2 => {
-            // commit the current composition as-is
-            const doc = ui.doc;
-            if (doc.focused != 0) if (ui.ix.edits.get(doc.focused)) |e| if (e.composing) |cr| {
-                const committed = gpa.dupe(u8, e.text.items[cr[0]..cr[1]]) catch return;
-                defer gpa.free(committed);
-                ui.ix.textInput(committed);
-            };
-        },
-        else => {},
-    }
-    if (native) |n| n.requestFrame(hv.view);
+    hv.composition_input.deliver(&ui.ix, inputFor(hv), kind, text, selection, replacement);
+    if (liveView(ctx)) |view| if (native) |n| view.request(n);
 }
 
 fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
@@ -593,6 +814,9 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return;
+    const queue = hv.queue();
+    if (queue) |q| q.received();
+    const profile = if (queue) |q| q.counters else null;
     const ui = uiOf(hv) orelse return;
     const n = native orelse return;
     hv.in_frame = true;
@@ -616,8 +840,14 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
         if (hv.presenter == null) configurePresent(hv, ui, n);
         hv.configured = true;
     }
-    ui.tick(now() - hv.start);
+    const update_start = now();
+    ui.tick(update_start - hv.start);
     const changed = ui.update() catch false;
+    if (profile) |p| {
+        p.callbacks += 1;
+        p.changed += @intFromBool(changed);
+        p.update_ms += (now() - update_start) * 1000;
+    }
     if (capi.instance(hv.ui_id)) |inst| capi.reportWatchedRects(inst);
     if (changed or hv.force or hv.capture_requested) {
         hv.force = false;
@@ -635,7 +865,7 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     if (hv.presenter) |p| if (p.scene_frame) |frame| {
         animate = frame(now(), w, h, scale);
     };
-    if (animate or ui.wantsFrames()) n.requestFrame(hv.view);
+    if (animate or ui.wantsFrames()) hv.request(n);
 }
 
 fn pushA11y(hv: *View, ui: *ui_mod.Ui) void {
@@ -668,10 +898,11 @@ fn onA11yAction(ctx: ?*anyopaque, node: u32, action: u32, value: [*:0]const u8) 
     capi.lock();
     defer capi.unlock();
     const hv = liveView(ctx) orelse return;
+    hv.input();
     const ui = uiOf(hv) orelse return;
     const act = std.enums.fromInt(a11y.Action, action) orelse return;
     a11y.perform(ui, node, act, std.mem.span(value));
-    if (native) |n| n.requestFrame(hv.view);
+    if (native) |n| hv.request(n);
 }
 
 /// Size the surface (or composition bridge) to px_w x px_h. A transparent UI
@@ -755,7 +986,7 @@ export fn ebui_request_frame(ui_id: u32) void {
     defer capi.unlock();
     const hv = viewFor(ui_id) orelse return;
     hv.force = true;
-    if (native) |n| n.requestFrame(hv.view);
+    if (native) |n| hv.request(n);
 }
 
 /// Ask the next frame to read back its pixels (see ebui_capture_pixel).
@@ -766,7 +997,7 @@ export fn ebui_request_capture(ui_id: u32) void {
     if (hv.capture) |c| gpa.free(c);
     hv.capture = null;
     hv.capture_requested = true;
-    if (native) |n| n.requestFrame(hv.view);
+    if (native) |n| hv.request(n);
 }
 
 export fn ebui_capture_ready(ui_id: u32) bool {
@@ -815,6 +1046,13 @@ fn clipboardRead(ctx: ?*anyopaque, a: std.mem.Allocator) ?[]u8 {
     const p = f() orelse return null;
     defer if (n.clipboardFreeText) |free| free(p) else if (builtin.os.tag != .windows) std.c.free(@constCast(p));
     return a.dupe(u8, std.mem.span(p)) catch null;
+}
+
+fn collectClipboardWrite(ctx: ?*anyopaque, text: []const u8) void {
+    const hv = liveView(ctx) orelse return;
+    const copy = gpa.dupe(u8, text) catch return;
+    if (hv.copy_requested) |previous| gpa.free(previous);
+    hv.copy_requested = copy;
 }
 
 fn clipboardWrite(ctx: ?*anyopaque, text: []const u8) void {
@@ -1171,4 +1409,246 @@ test "native view destruction retires UI before free and makes later detach harm
     Harness.destroyNative(callbackContext(&hv));
     try std.testing.expectEqual(@as(usize, 2), h.releases);
     try std.testing.expect(viewFor(hv.ui_id) == null);
+}
+
+test "native text drag hands off once outside the view and invalidates canceled and retired sessions" {
+    const t = std.testing;
+    const Harness = struct {
+        started: usize = 0,
+        cleared: usize = 0,
+        dropped: usize = 0,
+        token: usize = 0,
+        fn request(_: ?*anyopaque) callconv(.c) void {}
+        fn transfer(v: ?*anyopaque, data: ?[*]const u8, len: usize, move: bool, token: usize, cb: TextDragCb) callconv(.c) bool {
+            const h: *@This() = @ptrCast(@alignCast(v.?));
+            if (data) |p| {
+                std.debug.assert(move and std.mem.eql(u8, p[0..len], "/example"));
+                std.debug.assert(cb(token, 3, 0, 0, 0));
+                h.started += 1;
+                h.token = token;
+            } else {
+                std.debug.assert(h.token == token);
+                h.cleared += 1;
+            }
+            return true;
+        }
+        fn listener(ctx: ?*anyopaque, event: *events.Event) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            event.preventDefault();
+            if (event.type == .drop) h.dropped += 1;
+        }
+    };
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml(
+        \\<body style='margin:0'><div draggable='true' data-drag-out='text/plain' style='width:80px;height:50px'></div>
+        \\<div id='zone' style='width:90px;height:50px'></div></body>
+    );
+    ui.resize(160, 100, 1);
+    _ = try ui.update();
+    var h: Harness = .{};
+    const zone = ui.doc.elementById("zone");
+    _ = try ui.ix.addListener(zone, .dragover, Harness.listener, &h);
+    _ = try ui.ix.addListener(zone, .drop, Harness.listener, &h);
+    const saved = native;
+    defer native = saved;
+    var fixture: Native = undefined;
+    fixture.requestFrame = Harness.request;
+    fixture.textDrag = Harness.transfer;
+    native = fixture;
+    var hv = View{ .callback_id = std.math.maxInt(usize) - 7, .ui_id = id, .view = &h, .renderer = undefined, .surface = undefined };
+    try views.append(gpa, &hv);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    ui.ix.host = .{ .ctx = ctx, .drag_text = stageTextDrag };
+    var previous: usize = 0;
+    for (0..4) |i| {
+        onPointer(ctx, 1, 5, 5, 0, 0, 0);
+        try t.expect(!ui.ix.offerDragText("/example", "copyMove"));
+        onPointer(ctx, 0, 10, 5, 0, 0, 0);
+        try t.expect(!ui.ix.offerDragText("", "copy"));
+        try t.expect(!ui.ix.offerDragText("/example", "move"));
+        try t.expect(!ui.ix.offerDragText("/example\x00secret", "copy"));
+        try t.expect(ui.ix.offerDragText("/example", "copyMove"));
+        onPointer(ctx, 0, 120, 10, 0, 0, 0);
+        try t.expectEqual(i, h.started);
+        onPointer(ctx, 5, 160, 10, 0, 0, 0);
+        onPointer(ctx, 0, 170, 10, 0, 0, 0);
+        onPointer(ctx, 0, 180, 10, 0, 0, 0);
+        try t.expectEqual(i + 1, h.started);
+        try t.expect(!onTextDrag(previous, 3, 0, 0, 0));
+        try t.expect(!onTextDrag(previous, 1, 20, 70, 0));
+        try t.expect(onTextDrag(h.token, 3, 0, 0, 0));
+        previous = h.token;
+        onPointer(ctx, 2, 20, 70, 0, 0, 0);
+        try t.expect(ui.ix.dragging());
+        switch (i) {
+            0 => _ = onTextDrag(h.token, 2, 0, 0, 0),
+            1 => ui.ix.keyDown("Escape", .{}),
+            2 => {
+                try t.expect(onTextDrag(h.token, 0, 20, 70, 0));
+                try t.expect(onTextDrag(h.token, 1, 20, 70, 0));
+            },
+            else => {
+                try t.expect(retireView(id) == &hv);
+                try views.append(gpa, &hv);
+            },
+        }
+        try t.expect(!ui.ix.dragging());
+        try t.expect(!onTextDrag(h.token, 3, 0, 0, 0));
+        try t.expect(!onTextDrag(h.token, 1, 20, 70, 0));
+    }
+    try t.expectEqual(1, h.dropped);
+    try t.expectEqual(2, h.cleared);
+}
+
+test "native IME callbacks track UTF16 selection, replacements and one commit per field or terminal" {
+    const t = std.testing;
+    const Harness = struct {
+        out: [96]u8 = undefined,
+        n: usize = 0,
+        keys: usize = 0,
+        commits: usize = 0,
+        terminal: bool = false,
+
+        fn send(ptr: *anyopaque, event: capi.NativeInput.Event) capi.NativeInput.Result {
+            const h: *@This() = @ptrCast(@alignCast(ptr));
+            switch (event) {
+                .text => |bytes| if (h.terminal) {
+                    @memcpy(h.out[h.n..][0..bytes.len], bytes);
+                    h.n += bytes.len;
+                    h.commits += 1;
+                    return .handled;
+                },
+                .key => h.keys += 1,
+                else => {},
+            }
+            return .pass;
+        }
+    };
+    const ui_id = capi.ebui_create();
+    try t.expect(ui_id != 0);
+    defer capi.ebui_destroy(ui_id);
+    const ui = capi.engine(ui_id).?;
+    try ui.setHtml(
+        \\<input id='plain' value='a🐇éZ'><input id='private' type='password' value='local'>
+        \\<textarea id='code' data-code-editor></textarea>
+        \\<textarea id='term' data-gpu-terminal='true' readonly></textarea>
+        \\<textarea id='readonly' readonly>fixed</textarea>
+    );
+    ui.resize(500, 400, 1);
+    _ = try ui.update();
+    var h: Harness = .{};
+    const instance = capi.instance(ui_id).?;
+    instance.native_input = .{ .context = &h, .send = Harness.send };
+    defer instance.native_input = null;
+    const saved = native;
+    defer native = saved;
+    native = null;
+    var hv = View{ .callback_id = std.math.maxInt(usize) - 8, .ui_id = ui_id, .view = &h, .renderer = undefined, .surface = undefined };
+    try views.append(gpa, &hv);
+    defer _ = retireView(ui_id);
+    const ctx = callbackContext(&hv);
+    const ix = &ui.ix;
+    const none = std.math.maxInt(isize);
+    const primary = events.Modifiers{ .ctrl = true, .meta = true };
+    const plain = ui.doc.elementById("plain");
+    ix.focus(plain, false);
+    var ranges: [4]usize = undefined;
+    try t.expect(ix.setSelectionRange(plain, 7, 1));
+    try t.expect(onImeRanges(ctx, &ranges));
+    try t.expectEqual([4]usize{ 1, 3, none, 0 }, ranges);
+    onImeEdit(ctx, 1, "日🐇月", 1, 2, none, 0);
+    try t.expectEqualStrings("a日🐇月Z", ix.value(plain));
+    try t.expect(onImeRanges(ctx, &ranges));
+    try t.expectEqual([4]usize{ 2, 2, 1, 4 }, ranges);
+    onImeEdit(ctx, 1, "🐇月", 1, 0, 1, 4); // split surrogate clamps before the pair
+    try t.expect(onImeRanges(ctx, &ranges));
+    try t.expectEqual([4]usize{ 1, 0, 1, 3 }, ranges);
+    onImeEdit(ctx, 1, "", 0, 0, none, 0);
+    try t.expectEqualStrings("a🐇éZ", ix.value(plain));
+    const e = try ix.editState(plain);
+    try t.expectEqual([2]u32{ 7, 1 }, [2]u32{ e.anchor, e.caret });
+    onImeEdit(ctx, 0, "!", 0, 0, 2, 1); // a non-boundary replacement is stale
+    try t.expectEqualStrings("a🐇éZ", ix.value(plain));
+    onImeEdit(ctx, 0, "漢", 0, 0, 3, 1);
+    try t.expectEqualStrings("a🐇漢Z", ix.value(plain));
+    ix.keyDown("z", primary);
+    try t.expectEqualStrings("a🐇éZ", ix.value(plain));
+    try t.expectEqual([2]u32{ 7, 1 }, [2]u32{ e.anchor, e.caret });
+
+    const code = ui.doc.elementById("code");
+    ix.focus(code, false);
+    onText(ctx, 0, "o", 0);
+    onText(ctx, 1, "か", 3);
+    _ = onKey(ctx, 36, 0, 1, 0, "", "Enter");
+    _ = onKey(ctx, 36, 0, 0, 0, "", "Enter");
+    try t.expectEqual(0, h.keys);
+    onText(ctx, 0, "蚊", 1);
+    onText(ctx, 2, "", 0);
+    onText(ctx, 1, "", 0);
+    try t.expectEqualStrings("o蚊", ix.value(code));
+    ix.keyDown("z", primary);
+    try t.expectEqualStrings("o", ix.value(code));
+    onText(ctx, 1, "日", 3);
+    onText(ctx, 2, "", 0);
+    onText(ctx, 2, "", 0);
+    try t.expectEqualStrings("o日", ix.value(code));
+
+    const password = ui.doc.elementById("private");
+    ix.focus(password, false);
+    try t.expect(onImeRanges(ctx, &ranges));
+    try t.expectEqual([4]usize{ 0, 0, none, 0 }, ranges);
+    onText(ctx, 1, "🐇", 4);
+    try t.expect(onImeRanges(ctx, &ranges));
+    try t.expectEqual([4]usize{ 2, 0, 0, 2 }, ranges);
+    ix.focus(code, false);
+    onText(ctx, 0, "late", 0);
+    try t.expectEqualStrings("local", ix.value(password));
+    try t.expectEqualStrings("o日", ix.value(code));
+
+    const term = ui.doc.elementById("term");
+    h.terminal = true;
+    ix.focus(term, false);
+    try ix.setViewport(term, "current output", &.{});
+    try t.expect(ix.setSelectionRange(term, 7, 0));
+    onText(ctx, 1, "ka", 2);
+    try ix.setViewportWithCursor(term, "current output", &.{}, 9);
+    onImeEdit(ctx, 1, "かな", 1, 1, none, 0);
+    try t.expect(onImeRanges(ctx, &ranges));
+    try t.expectEqual([4]usize{ 1, 1, 0, 2 }, ranges);
+    _ = onKey(ctx, 36, 0, 1, 0, "", "Enter");
+    try t.expectEqual(0, h.keys);
+    try t.expectEqual(0, h.n);
+    onText(ctx, 2, "", 0);
+    onText(ctx, 2, "", 0);
+    try t.expectEqualStrings("かな", h.out[0..h.n]);
+    try t.expectEqual(1, h.commits);
+    try t.expectEqualStrings("current output", ix.value(term));
+    try t.expectEqual([2]u32{ 0, 7 }, (try ix.editState(term)).selection());
+    onText(ctx, 1, "old", 0);
+    const oversized = try t.allocator.allocSentinel(u8, 65537, 0);
+    defer t.allocator.free(oversized);
+    @memset(oversized, 'a');
+    onText(ctx, 1, oversized, 0);
+    onText(ctx, 2, "", 0);
+    try t.expectEqual(1, h.commits);
+    onText(ctx, 1, "取消", 0);
+    onText(ctx, 1, "", 0);
+    onText(ctx, 2, "", 0);
+    try t.expectEqual(1, h.commits);
+    onText(ctx, 1, "x", 1);
+    onText(ctx, 0, "雪", 1);
+    onText(ctx, 2, "", 0);
+    try t.expectEqualStrings("かな雪", h.out[0..h.n]);
+    try t.expectEqual(2, h.commits);
+
+    h.terminal = false;
+    const readonly = ui.doc.elementById("readonly");
+    ix.focus(readonly, false);
+    onText(ctx, 1, "q", 1);
+    onText(ctx, 0, "q", 1);
+    try t.expectEqualStrings("fixed", ix.value(readonly));
 }

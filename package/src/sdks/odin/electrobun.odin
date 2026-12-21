@@ -3533,3 +3533,155 @@ effective_install_root_name :: proc(allocator: runtime.Allocator, fallback: stri
 	}
 	return clone_string(fallback, allocator)
 }
+
+@(private = "file")
+UISymbols :: struct {
+	__handle: dynlib.Library,
+	ebui_create: proc "c" () -> u32,
+	ebui_create_headless: proc "c" () -> u32,
+	ebui_destroy: proc "c" (a0: u32),
+	ebui_scope_create: proc "c" (a0: u32, a1: u32) -> u32,
+	ebui_scope_set_number: proc "c" (a0: u32, a1: u32, a2: [^]u8, a3: uint, a4: f64) -> u32,
+	ebui_scope_set_bool: proc "c" (a0: u32, a1: u32, a2: [^]u8, a3: uint, a4: bool) -> u32,
+	ebui_scope_set_string: proc "c" (a0: u32, a1: u32, a2: [^]u8, a3: uint, a4: [^]u8, a5: uint) -> u32,
+	ebui_scope_set_action: proc "c" (a0: u32, a1: u32, a2: [^]u8, a3: uint, a4: u32) -> bool,
+	ebui_poll_action: proc "c" (a0: u32) -> u32,
+	ebui_template_compile: proc "c" (a0: u32, a1: [^]u8, a2: uint) -> u32,
+	ebui_template_mount: proc "c" (a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32,
+	ebui_add_stylesheet: proc "c" (a0: u32, a1: [^]u8, a2: uint) -> uint,
+	ebui_query_selector: proc "c" (a0: u32, a1: u32, a2: [^]u8, a3: uint) -> u32,
+	ebui_get_value: proc "c" (a0: u32, a1: u32, a2: ^uint) -> [^]u8,
+	ebui_set_value: proc "c" (a0: u32, a1: u32, a2: [^]u8, a3: uint),
+	ebui_get_rect: proc "c" (a0: u32, a1: u32, a2: ^f32) -> bool,
+	ebui_attach_wgpu_view: proc "c" (a0: u32, a1: rawptr, a2: cstring) -> bool,
+	ebui_detach_view: proc "c" (a0: u32),
+	ebui_update: proc "c" (a0: u32, a1: f64) -> bool,
+	ebui_pointer: proc "c" (a0: u32, a1: u8, a2: f32, a3: f32, a4: u8, a5: u8),
+	ebui_resize: proc "c" (a0: u32, a1: f32, a2: f32, a3: f32),
+	ebui_request_frame: proc "c" (a0: u32),
+	ebui_host_frames: proc "c" (a0: u32) -> u64,
+}
+
+// GPU UI uses the bundled native library. Register nonzero action tokens
+// before mounting and poll them from the app loop. Close before removing view.
+GPUUI :: struct {
+	symbols: UISymbols,
+	id, scope: u32,
+	attached: bool,
+}
+
+gpuUILoad :: proc(allocator := context.allocator) -> (ui: GPUUI, err: Error) {
+	paths := resolveBundlePaths(allocator) or_return
+	defer bundlePathsDeinit(&paths, allocator)
+	when ODIN_OS == .Windows {
+		file :: "ElectrobunUI.dll"
+	} else when ODIN_OS == .Darwin {
+		file :: "libElectrobunUI.dylib"
+	} else {
+		file :: "libElectrobunUI.so"
+	}
+	path := join_path(allocator, {paths.exe_dir, file})
+	defer delete(path, allocator)
+	return gpuUIOpen(path, false)
+}
+
+@(private)
+gpuUIOpen :: proc(path: string, headless: bool) -> (ui: GPUUI, err: Error) {
+	count, _ := dynlib.initialize_symbols(&ui.symbols, path)
+	if count == -1 || ui.symbols.__handle == nil {return {}, .LibraryLoadFailed}
+	if _, missing := missing_symbol_name(&ui.symbols); missing {
+		dynlib.unload_library(ui.symbols.__handle)
+		return {}, .MissingCoreSymbol
+	}
+	ui.id = ui.symbols.ebui_create_headless() if headless else ui.symbols.ebui_create()
+	ui.scope = ui.symbols.ebui_scope_create(ui.id, 0)
+	if ui.scope == 0 {
+		gpuUIClose(&ui)
+		return {}, .ElectrobunCoreFailure
+	}
+	return ui, .None
+}
+
+gpuUIClose :: proc(ui: ^GPUUI) {
+	if ui.symbols.__handle == nil {return}
+	if ui.attached {ui.symbols.ebui_detach_view(ui.id)}
+	ui.symbols.ebui_destroy(ui.id)
+	// Keep callbacks queued on the native loop valid after detach.
+	if !ui.attached {dynlib.unload_library(ui.symbols.__handle)}
+	ui^ = {}
+}
+
+gpuUIAttach :: proc(ui: ^GPUUI, core: ^Core, view: u32, allocator := context.allocator) -> Error {
+	if ui.attached || ui.id == 0 {return .ElectrobunCoreFailure}
+	ptr := getWGPUViewPointer(core, view) or_return
+	paths := resolveBundlePaths(allocator) or_return
+	defer bundlePathsDeinit(&paths, allocator)
+	path := join_path(allocator, {paths.exe_dir, WGPU_LIB_NAME})
+	defer delete(path, allocator)
+	dawn, alloc_err := strings.clone_to_cstring(path, allocator)
+	if alloc_err != nil {return .AllocationFailed}
+	defer delete(dawn, allocator)
+	ui.attached = ui.symbols.ebui_attach_wgpu_view(ui.id, ptr, dawn)
+	return .None if ui.attached else .ElectrobunCoreFailure
+}
+
+gpuUISetNumber :: proc(ui: ^GPUUI, name: string, v: f64) -> bool {
+	return ui.symbols.ebui_scope_set_number(ui.id, ui.scope, raw_data(name), uint(len(name)), v) != 0
+}
+gpuUISetText :: proc(ui: ^GPUUI, name, v: string) -> bool {
+	return ui.symbols.ebui_scope_set_string(ui.id, ui.scope, raw_data(name), uint(len(name)), raw_data(v), uint(len(v))) != 0
+}
+gpuUISetBool :: proc(ui: ^GPUUI, name: string, v: bool) -> bool {
+	return ui.symbols.ebui_scope_set_bool(ui.id, ui.scope, raw_data(name), uint(len(name)), v) != 0
+}
+gpuUIOn :: proc(ui: ^GPUUI, name: string, token: u32) -> bool {
+	return ui.symbols.ebui_scope_set_action(ui.id, ui.scope, raw_data(name), uint(len(name)), token)
+}
+gpuUIPollAction :: proc(ui: ^GPUUI) -> u32 {
+	return ui.symbols.ebui_poll_action(ui.id)
+}
+gpuUIMount :: proc(ui: ^GPUUI, html, css: string) -> Error {
+	s := &ui.symbols
+	if css != "" && s.ebui_add_stylesheet(ui.id, raw_data(css), uint(len(css))) == 0 {return .ElectrobunCoreFailure}
+	t := s.ebui_template_compile(ui.id, raw_data(html), uint(len(html)))
+	if t == 0 || s.ebui_template_mount(ui.id, t, ui.scope, 0, 0) == 0 {return .ElectrobunCoreFailure}
+	return .None
+}
+
+@(private)
+gpuUINode :: proc(ui: ^GPUUI, selector: string) -> u32 {
+	return ui.symbols.ebui_query_selector(ui.id, 0, raw_data(selector), uint(len(selector)))
+}
+
+// The caller owns the returned string.
+gpuUIValue :: proc(ui: ^GPUUI, selector: string, allocator := context.allocator) -> (string, bool) {
+	node := gpuUINode(ui, selector)
+	if node == 0 {return "", false}
+	size: uint
+	ptr := ui.symbols.ebui_get_value(ui.id, node, &size)
+	if ptr == nil {return "", false}
+	result, err := strings.clone(string(ptr[:int(size)]), allocator)
+	return result, err == nil
+}
+gpuUISetValue :: proc(ui: ^GPUUI, selector, value: string) -> bool {
+	node := gpuUINode(ui, selector)
+	if node == 0 {return false}
+	ui.symbols.ebui_set_value(ui.id, node, raw_data(value), uint(len(value)))
+	return true
+}
+gpuUIBounds :: proc(ui: ^GPUUI, selector: string) -> (Rect, bool) {
+	node := gpuUINode(ui, selector)
+	r: [4]f32
+	if node == 0 || !ui.symbols.ebui_get_rect(ui.id, node, &r[0]) {return {}, false}
+	return Rect{f64(r[0]), f64(r[1]), f64(r[2]), f64(r[3])}, true
+}
+gpuUIPositionWebview :: proc(ui: ^GPUUI, core: ^Core, id: u32, selector: string, masks := "[]") -> Error {
+	frame, ok := gpuUIBounds(ui, selector)
+	if !ok {return .ElectrobunCoreFailure}
+	return resizeWebview(core, id, frame, masks)
+}
+gpuUIResize :: proc(ui: ^GPUUI, w, h, scale: f32) {ui.symbols.ebui_resize(ui.id, w, h, scale)}
+gpuUIUpdate :: proc(ui: ^GPUUI, seconds: f64) -> bool {return ui.symbols.ebui_update(ui.id, seconds)}
+gpuUIPointer :: proc(ui: ^GPUUI, kind: u8, x, y: f32) {ui.symbols.ebui_pointer(ui.id, kind, x, y, 0, 0)}
+gpuUIFrames :: proc(ui: ^GPUUI) -> u64 {return ui.symbols.ebui_host_frames(ui.id)}
+gpuUIRequestFrame :: proc(ui: ^GPUUI) {ui.symbols.ebui_request_frame(ui.id)}

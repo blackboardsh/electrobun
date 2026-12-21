@@ -77,6 +77,8 @@ fn decodeImpl(gpa: Allocator, data: []const u8) Error!Decoded {
     if (!isPng(data)) return error.Invalid;
     var c = Cursor{ .data = data, .pos = signature.len };
     var hdr: ?Header = null;
+    var orientation: u8 = 1;
+    var complete = false;
     var palette: [256][4]u8 = undefined;
     var palette_len: usize = 0;
     var trns_key: ?[3]u16 = null; // gray uses [0]
@@ -88,9 +90,17 @@ fn decodeImpl(gpa: Allocator, data: []const u8) Error!Decoded {
         const kind = try c.bytes(4);
         if (len > c.remaining()) return error.Truncated;
         const body = try c.bytes(len);
-        try c.skip(4); // CRC
+        const checksum = try c.u32be();
+        // Critical chunks control raster size, palette and pixel contents.
+        if (kind[0] & 0x20 == 0) {
+            var crc = std.hash.Crc32.init();
+            crc.update(kind);
+            crc.update(body);
+            if (checksum != crc.final()) return error.Invalid;
+        }
+        if (hdr == null and !std.mem.eql(u8, kind, "IHDR")) return error.Invalid;
         if (std.mem.eql(u8, kind, "IHDR")) {
-            if (body.len < 13) return error.Invalid;
+            if (hdr != null or body.len != 13 or body[10] != 0 or body[11] != 0 or body[12] > 1) return error.Invalid;
             var b = Cursor{ .data = body };
             const h = Header{
                 .w = try b.u32be(),
@@ -125,11 +135,15 @@ fn decodeImpl(gpa: Allocator, data: []const u8) Error!Decoded {
             }
         } else if (std.mem.eql(u8, kind, "IDAT")) {
             try idat.appendSlice(gpa, body);
+        } else if (std.mem.eql(u8, kind, "eXIf")) {
+            orientation = common.exifOrientation(body) orelse orientation;
         } else if (std.mem.eql(u8, kind, "IEND")) {
+            complete = body.len == 0;
             break;
-        }
+        } else if (kind[0] & 0x20 == 0) return error.Invalid;
     }
     const h = hdr orelse return error.Invalid;
+    if (!complete or idat.items.len == 0) return error.Invalid;
     if (h.color == 3 and palette_len == 0) return error.Invalid;
 
     // total size of the filtered, decompressed stream
@@ -172,7 +186,7 @@ fn decodeImpl(gpa: Allocator, data: []const u8) Error!Decoded {
         }
     }
     common.premultiply(out);
-    return .{ .w = h.w, .h = h.h, .px = out };
+    return common.orient(gpa, .{ .w = h.w, .h = h.h, .px = out }, orientation);
 }
 
 fn inflate(gpa: Allocator, compressed: []const u8, out: []u8) Error!void {
@@ -181,6 +195,7 @@ fn inflate(gpa: Allocator, compressed: []const u8, out: []u8) Error!void {
     var in: std.Io.Reader = .fixed(compressed);
     var d = std.compress.flate.Decompress.init(&in, .zlib, window);
     d.reader.readSliceAll(out) catch return error.Truncated;
+    if ((d.reader.discardShort(1) catch return error.Truncated) != 0) return error.Invalid;
 }
 
 fn unfilter(filter: u8, row: []u8, prev: []const u8, bpp: usize) Error!void {

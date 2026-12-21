@@ -15,6 +15,12 @@ template <class T> static void drop(T *&p) {
         p->Release();
     p = nullptr;
 }
+// Release local COM references on early device/driver failures as well.
+template<class T> struct LocalRelease {
+    T *&ptr;
+    ~LocalRelease() { drop(ptr); }
+};
+
 struct Surface {
     ID3D12Device *dev;
     ID3D12CommandQueue *queue;
@@ -26,7 +32,9 @@ struct Surface {
     UINT64 serial;
     ID3D12RootSignature *rootSignature;
     ID3D12PipelineState *pipeline, *indexedPipeline, *transparentPipeline;
+#ifndef HOP_COMPONENT_UI_ONLY
     ID3D12Resource *resources[maxResources + 1];
+#endif
     ID3D12DescriptorHeap *rtv, *dsv;
     ID3D12Resource *depth, *upload;
     size_t capacity;
@@ -53,9 +61,11 @@ struct Surface {
             return false;
         geometry = mesh;
         IDXGIFactory4 *factory = nullptr;
+        LocalRelease<IDXGIFactory4> release_factory{factory};
         HR(createFactory(IID_PPV_ARGS(&factory)));
         if (FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) {
             IDXGIAdapter *warp = nullptr;
+            LocalRelease<IDXGIAdapter> release_warp{warp};
             HR(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
             HR(createDevice(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
             drop(warp);
@@ -78,6 +88,7 @@ struct Surface {
         desc.BufferCount = 2;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         IDXGISwapChain1 *chain = nullptr;
+        LocalRelease<IDXGISwapChain1> release_chain{chain};
         HR(factory->CreateSwapChainForHwnd(queue, (HWND)window, &desc, nullptr, nullptr, &chain));
         factory->MakeWindowAssociation((HWND)window, DXGI_MWA_NO_ALT_ENTER);
         HR(chain->QueryInterface(IID_PPV_ARGS(&swap)));
@@ -85,6 +96,11 @@ struct Surface {
         drop(factory);
         if (!mesh)
             return true;
+#ifdef HOP_COMPONENT_UI_ONLY
+        // Component presenters only share the swapchain and RGBA upload
+        // path. The standalone Spark scene host is not linked into them.
+        return false;
+#else
         D3D12_DESCRIPTOR_HEAP_DESC heap = {};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         heap.NumDescriptors = 1;
@@ -204,8 +220,10 @@ struct Surface {
         drop(vs);
         drop(ps);
         return true;
+#endif
     }
 
+#ifndef HOP_COMPONENT_UI_ONLY
     void releaseResource(unsigned slot) { drop(resources[slot]); }
 
     bool prepare(unsigned slot) {
@@ -255,6 +273,7 @@ struct Surface {
         }
     }
 
+#endif
     bool sync() {
         HR(queue->Signal(fence, ++serial));
         HR(fence->SetEventOnCompletion(serial, event));
@@ -290,6 +309,12 @@ struct Surface {
             return false;
         if ((width != w || height != h) && !resize(w, h))
             return false;
+        UINT pitch = (w * 4 + 255) & ~255u;
+#ifdef HOP_COMPONENT_UI_ONLY
+        (void)n;
+        constexpr bool indexed = false;
+        size_t size = size_t(h) * pitch;
+#else
         const bool indexed = geometry && retainedScene().active;
         if (indexed) {
             for (unsigned i = 0; i < retainedScene().count; ++i) {
@@ -299,10 +324,10 @@ struct Surface {
             }
             data = retainedScene().draws;
         }
-        UINT pitch = (w * 4 + 255) & ~255u;
         size_t size = indexed    ? retainedScene().count * sizeof(DrawRecord)
                       : geometry ? n * 28
                                  : size_t(h) * pitch;
+#endif
         if (size > capacity) {
             drop(upload);
             D3D12_HEAP_PROPERTIES heap = {};
@@ -331,6 +356,7 @@ struct Surface {
         HR(allocator->Reset());
         HR(cmd->Reset(allocator, indexed ? indexedPipeline : pipeline));
         ID3D12Resource *back = nullptr;
+        LocalRelease<ID3D12Resource> release_back{back};
         HR(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)));
         D3D12_RESOURCE_BARRIER barrier = {};
         auto &t = barrier.Transition;
@@ -338,6 +364,7 @@ struct Surface {
         t.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
         t.StateAfter = geometry ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST;
         cmd->ResourceBarrier(1, &barrier);
+#ifndef HOP_COMPONENT_UI_ONLY
         if (geometry) {
             auto color = rtv->GetCPUDescriptorHandleForHeapStart();
             auto z = dsv->GetCPUDescriptorHandleForHeapStart();
@@ -359,7 +386,9 @@ struct Surface {
                 cmd->IASetVertexBuffers(0, 1, &v);
                 cmd->DrawInstanced(n, 1, 0, 0);
             }
-        } else {
+        } else
+#endif
+        {
             D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
             dst.pResource = back;
             src.pResource = upload;
@@ -387,8 +416,10 @@ struct Surface {
         drop(depth);
         drop(dsv);
         drop(rtv);
+#ifndef HOP_COMPONENT_UI_ONLY
         for (auto &resource : resources)
             drop(resource);
+#endif
         drop(transparentPipeline);
         drop(indexedPipeline);
         drop(pipeline);

@@ -9,7 +9,36 @@ Electrobun UI is experimental on macOS, Windows, and Linux (X11). APIs may
 change between releases.
 </Aside>
 
-Everything lives in the `electrobun/main/ui` entrypoint. It is import-gated:
+## Choosing a main process
+
+GPU UI can render the window chrome and controls while a system webview
+handles a site inside the window. The main process owns application state.
+A native app can use the template engine directly without starting a Spark
+runtime.
+
+| Main process | Entry point | Handling user actions |
+| --- | --- | --- |
+| Zig | [Native UI module](/electrobun/apis/ui/zig/) | Mount a typed model with signals and methods |
+| Spark | Spark SDK and the app's UI template | Use exported actions and signals |
+| Go | `NewGPUUI()` | Register with `On` and call `Dispatch()` from the event loop |
+| Rust | `GpuUi` | Register nonzero action tokens and drain `poll_action()` |
+| Odin | `gpuUILoad` | Register nonzero action tokens and drain `gpuUIPollAction` |
+| Bun | `electrobun/main/ui` | Use the JavaScript event API below |
+
+The experimental Go, Rust and Odin bindings need the matching Electrobun
+UI shared library. Attach the document to a WGPU view and release it before
+destroying the view. Action tokens identify activations. Read the current
+field value from the document when handling the action. Drain the queue
+regularly as it holds up to 4,096 activations per document.
+
+For embedded sites, create a sandboxed system webview and position it over
+a template element after layout. Update its frame when the pane moves or
+resizes, pass masks for overlapping controls, and hide it when switching
+tabs. The Go SDK includes a runnable example in `examples/gpu-ui`.
+
+## JavaScript API
+
+The `electrobun/main/ui` entrypoint is import-gated:
 apps that never import it pay nothing for it. It works in the Bun and
 Cottontail main processes and needs `bundleWGPU: true` for each target OS
 (which bundles Dawn and the platform UI engine library). Start with the

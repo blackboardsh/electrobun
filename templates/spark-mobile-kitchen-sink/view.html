@@ -1,0 +1,18 @@
+<main>
+  <span class="brand">ELECTROBUN</span>
+  <h1>Spark Lab</h1>
+  <section>
+    <div class="row"><strong>Local file</strong><span>{storage}</span></div>
+    <input id="message" placeholder="Type a message">
+    <div class="row"><button onclick={save}>Save</button><button onclick={load}>Load</button><button onclick={clearFile}>Delete</button></div>
+    <button class="share" onclick={share}>Share message</button>
+  </section>
+  <section>
+    <div class="row"><strong>Network</strong><span>{network}</span></div>
+    <button class="fetch" onclick={request}>Fetch Electrobun package</button>
+  </section>
+  <section>
+    <div class="row"><strong>Lifecycle</strong><span>{state}</span></div>
+    <p>Leave the app and return to see the resume count.</p>
+  </section>
+</main>

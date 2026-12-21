@@ -8,9 +8,15 @@ const geom = @import("geom.zig");
 const style_mod = @import("style.zig");
 const layout = @import("layout.zig");
 const inline_mod = @import("inline.zig");
+const markdown_style = @import("markdown_style.zig");
 const font = @import("text/font.zig");
 const props = @import("css/properties.zig");
 const range_mod = @import("range.zig");
+const minimap = @import("minimap.zig");
+const editor_gutter = @import("editor_gutter.zig");
+const scrollbar = @import("scrollbar.zig");
+const Palette = @import("code_syntax.zig").Palette;
+const diagnostic_colors = [_]u32{ 0xf14c4c, 0xe5ab20, 0x3794ff, 0x8996a7 };
 
 const Allocator = std.mem.Allocator;
 const Document = dom.Document;
@@ -45,8 +51,10 @@ pub const Cmd = union(enum) {
     /// box-shadow; outer shadows are clipped to outside `box`, inset inside it
     shadow: struct { box: Rect, radii: Corners, offset_x: f32, offset_y: f32, blur: f32, spread: f32, color: Color, inset: bool },
     gradient: struct { rect: Rect, radii: Corners, clip: Rect, gradient: style_mod.Gradient },
-    glyphs: struct { glyphs: []const GlyphInstance, color: Color, size: f32, shadow: ?style_mod.Shadow = null },
-    image: struct { rect: Rect, radii: Corners, image: u32, src: Rect, opacity: f32 = 1 },
+    glyphs: struct { glyphs: []const GlyphInstance, color: Color, size: f32, shadow: ?style_mod.Shadow = null, italic: bool = false },
+    // Keep source changes visible to retained CPU damage tracking even
+    // when a dynamic image reuses the same id and dimensions.
+    image: struct { rect: Rect, radii: Corners, image: u32, src: Rect, opacity: f32 = 1, pixelated: bool = false, version: u32 = 0 },
     /// a native surface (webview, wgpu view) occupies this rect
     surface: struct { rect: Rect, node: NodeId },
     push_clip: struct { rect: Rect, radii: Corners },
@@ -57,7 +65,13 @@ pub const Cmd = union(enum) {
     pop_transform,
 };
 
+pub const textarea_grip_size: f32 = 12;
+
 pub const HitRegion = struct {
+    bar: scrollbar.Axis = .none,
+    resize: bool = false,
+    // Keep text distinct from its parent's padding without a second glyph scan.
+    text: bool = false,
     node: NodeId,
     rect: Rect,
     radii: Corners,
@@ -110,6 +124,10 @@ pub const DisplayList = struct {
     /// Hit test, skipping regions whose node was destroyed since the last
     /// paint (e.g. a closed popup) when `doc` is given.
     pub fn hitTestLive(dl: *const DisplayList, x: f32, y: f32, doc: ?*const dom.Document) NodeId {
+        return if (dl.regionAt(x, y, doc)) |h| h.node else null_id;
+    }
+
+    pub fn regionAt(dl: *const DisplayList, x: f32, y: f32, doc: ?*const dom.Document) ?*const HitRegion {
         var i = dl.hits.items.len;
         while (i > 0) {
             i -= 1;
@@ -119,9 +137,9 @@ pub const DisplayList = struct {
             if (!h.clip.contains(p)) continue;
             if (!h.rect.contains(p)) continue;
             if (!h.radii.isZero() and @import("render/sdf.zig").roundedRect(p.x, p.y, h.rect, h.radii) > 0) continue;
-            return h.node;
+            return &dl.hits.items[i];
         }
-        return null_id;
+        return null;
     }
 };
 
@@ -129,6 +147,8 @@ pub const Hooks = struct {
     ctx: ?*anyopaque = null,
     /// image id for an <img> / url(), or null if not loaded
     image_for: ?*const fn (ctx: ?*anyopaque, url: []const u8) ?ImageRef = null,
+    /// Optional prefiltered half-resolution level for minified rasters.
+    half_image: ?*const fn (ctx: ?*anyopaque, id: u32) ?u32 = null,
     /// caret / selection for focused text controls
     text_state: ?*const fn (ctx: ?*anyopaque, node: NodeId) ?TextState = null,
     /// rasterize an inline <svg> at a size (CSS px) with currentColor
@@ -137,9 +157,60 @@ pub const Hooks = struct {
     caret_visible: bool = true,
 };
 
-pub const ImageRef = struct { id: u32, w: f32, h: f32 };
+pub const ImageRef = struct { id: u32, w: f32, h: f32, version: u32 = 0 };
 
+pub const TextRun = struct {
+    start: u32,
+    end: u32,
+    foreground: ?Color = null,
+    background: ?Color = null,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+
+    fn at(runs: []const TextRun, src: u32) ?*const TextRun {
+        var lo: usize = 0;
+        var hi = runs.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (runs[mid].end <= src) lo = mid + 1 else hi = mid;
+        }
+        return if (lo < runs.len and runs[lo].start <= src) &runs[lo] else null;
+    }
+};
+
+pub const Diagnostic = struct {
+    start: u32,
+    end: u32,
+    kind: u2,
+    fn firstAfter(items: []const Diagnostic, offset: u32) usize {
+        var lo: usize = 0;
+        var hi = items.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (items[mid].end <= offset) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+};
+/// Sorted, disjoint secondary selections of a code editor. A collapsed
+/// range is a caret. UTF-8 offsets in textarea values equal layout offsets.
+pub const Selection = struct {
+    anchor: u32,
+    caret: u32,
+    // The painter consumes normalized bounds. The editor also tracks
+    // which end moves and a preferred column through shorter lines.
+    reversed: bool = false,
+    goal_x: ?f32 = null,
+};
 pub const TextState = struct {
+    show_minimap_thumb: bool = false,
+    suggestion: []const u8 = "",
+    extra_selections: []const Selection = &.{},
+    search_hits: []const @import("editor_search.zig").Range = &.{},
+    diagnostics: []const Diagnostic = &.{},
+    styled: bool = false,
+    runs: []const TextRun = &.{},
     caret: inline_mod.TextOffset,
     anchor: inline_mod.TextOffset,
     scroll_x: f32 = 0,
@@ -147,6 +218,33 @@ pub const TextState = struct {
 };
 
 const ClipEntry = struct { rect: Rect, radii: Corners };
+
+/// A boundary between complete paint sequences. Keep hit testing and native
+/// surfaces in the same order as the commands that draw them.
+const PaintMark = struct {
+    cmds: usize,
+    hits: usize,
+    surfaces: usize,
+    drag_regions: usize,
+    no_drag_regions: usize,
+
+    fn capture(dl: *const DisplayList) PaintMark {
+        var mark: PaintMark = undefined;
+        inline for (comptime std.meta.fieldNames(PaintMark)) |name| {
+            @field(mark, name) = @field(dl, name).items.len;
+        }
+        return mark;
+    }
+
+    fn insertBefore(flow: PaintMark, dl: *DisplayList, negative: PaintMark) void {
+        inline for (comptime std.meta.fieldNames(PaintMark)) |name| {
+            const start = @field(flow, name);
+            const mid = @field(negative, name);
+            const items = @field(dl, name).items;
+            if (mid > start and mid < items.len) std.mem.rotate(@TypeOf(items[0]), items[start..], mid - start);
+        }
+    }
+};
 
 const Deferred = struct {
     it: Item,
@@ -193,10 +291,14 @@ pub const Painter = struct {
         return p.dl.arena.allocator();
     }
 
-    fn currentInverse(p: *Painter) geom.Transform {
+    fn currentTransform(p: *const Painter) geom.Transform {
         var t = geom.Transform.identity;
         for (p.transforms.items) |x| t = x.then(t);
-        return t.invert() orelse geom.Transform.identity;
+        return t;
+    }
+
+    fn currentInverse(p: *const Painter) geom.Transform {
+        return p.currentTransform().invert() orelse geom.Transform.identity;
     }
 
     fn currentClip(p: *Painter) Rect {
@@ -205,9 +307,9 @@ pub const Painter = struct {
         return r;
     }
 
-    fn addHit(p: *Painter, node: NodeId, st: *const Style, r: Rect, radii: Corners) !void {
+    fn addHit(p: *Painter, node: NodeId, st: *const Style, r: Rect, radii: Corners, text: bool) !void {
         if (st.pointer_events == .none or st.visibility != .visible) return;
-        try p.dl.hits.append(p.a(), .{ .node = node, .rect = r, .radii = radii, .clip = p.currentClip(), .inv = p.currentInverse() });
+        try p.dl.hits.append(p.a(), .{ .text = text, .node = node, .rect = r, .radii = radii, .clip = p.currentClip(), .inv = p.currentInverse() });
     }
 
     fn createsStackingContext(st: *const Style, is_root: bool) bool {
@@ -219,7 +321,7 @@ pub const Painter = struct {
     }
 
     fn isDeferred(st: *const Style) bool {
-        return st.position != .static or st.z_index != null or st.opacity < 1 or st.hasTransform() or st.filter.len > 0;
+        return st.z_index != null or st.position != .static or createsStackingContext(st, false);
     }
 
     /// Paint an element that forms a stacking context (or positioned element)
@@ -258,7 +360,8 @@ pub const Painter = struct {
         const layer_cmd = if (pushed_layer) p.dl.cmds.items.len - 1 else 0;
 
         var deferred: std.ArrayList(Deferred) = .empty;
-        try p.paintElement(it, st, box, x, y, &deferred, true);
+        var flow: PaintMark = undefined;
+        try p.paintElement(it, st, box, x, y, &deferred, &flow);
 
         // positioned descendants and child stacking contexts, by z-index
         std.mem.sort(Deferred, deferred.items, {}, struct {
@@ -267,9 +370,18 @@ pub const Painter = struct {
                 return l.order < r.order;
             }
         }.lt);
-        // negative z-index should paint below normal flow; approximate by
-        // painting them first among deferred (normal flow is already emitted)
-        for (deferred.items) |d| try p.paintDeferred(d);
+        // We discover positioned descendants while painting normal flow.
+        // Insert negative layers between the context background and flow.
+        // Each sequence has balanced clips, transforms and opacity layers.
+        var i: usize = 0;
+        if (deferred.items.len > 0 and deferred.items[0].z < 0) {
+            const negative = PaintMark.capture(p.dl);
+            while (i < deferred.items.len and deferred.items[i].z < 0) : (i += 1) {
+                try p.paintDeferred(deferred.items[i]);
+            }
+            flow.insertBefore(p.dl, negative);
+        }
+        for (deferred.items[i..]) |d| try p.paintDeferred(d);
 
         if (pushed_layer) {
             // the layer must cover everything painted into it: shadows and
@@ -373,8 +485,7 @@ pub const Painter = struct {
 
     /// Background, border, content and outline of one element. Positioned
     /// children are deferred to the enclosing stacking context.
-    fn paintElement(p: *Painter, it: Item, st: *const Style, box: *Box, x: f32, y: f32, deferred: *std.ArrayList(Deferred), is_sc_root: bool) Allocator.Error!void {
-        _ = is_sc_root;
+    fn paintElement(p: *Painter, it: Item, st: *const Style, box: *Box, x: f32, y: f32, deferred: *std.ArrayList(Deferred), flow: ?*PaintMark) Allocator.Error!void {
         const doc = p.doc;
         const bb = Rect{ .x = x, .y = y, .w = box.w, .h = box.h };
         const visible = st.visibility == .visible;
@@ -382,7 +493,7 @@ pub const Painter = struct {
         const is_root = it.pseudo == .none and it.node == doc.documentElement();
         const is_body = it.pseudo == .none and doc.node(it.node).tag == doc.atoms.body and doc.node(it.node).parent == doc.documentElement();
 
-        if (it.pseudo == .none) try p.addHit(it.node, st, bb, radii) else try p.addHit(it.node, st, bb, radii);
+        try p.addHit(it.node, st, bb, radii, false);
         if (visible) {
             // background propagated to the canvas is not painted again
             const skip_bg = is_root or (is_body and style_mod.of(doc, doc.documentElement()).background_color.a == 0);
@@ -390,10 +501,20 @@ pub const Painter = struct {
             if (st.app_region == .drag) try p.dl.drag_regions.append(p.a(), bb);
             if (st.app_region == .no_drag) try p.dl.no_drag_regions.append(p.a(), bb);
         }
+        if (flow) |mark| mark.* = PaintMark.capture(p.dl);
 
         // replaced content
         if (it.pseudo == .none and layout.isReplaced(doc, it.node)) {
             if (visible) try p.paintReplaced(it, st, box, bb);
+            if (visible and doc.node(it.node).tag == doc.atoms.textarea) {
+                const pad = bb.inset(box.border);
+                const grip = if (st.resize == .vertical and !doc.node(it.node).hasAttr(doc.atoms.disabled))
+                    @max(0, @min(textarea_grip_size, pad.w, pad.h))
+                else
+                    0;
+                try p.paintScrollbars(it, st, box, bb, grip);
+                if (grip > 0) try p.paintResizeGrip(it.node, st, pad, grip);
+            }
             try p.paintOutline(st, bb, radii);
             return;
         }
@@ -416,8 +537,8 @@ pub const Painter = struct {
         // inline content
         if (visible or true) {
             const pb = box.padding.add(box.border);
-            if (box.inline_layout) |il| try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy);
-            for (box.anon.items) |an| try p.paintInline(an.il, cx + pb.left, cy + an.y, deferred, cx, cy);
+            if (box.inline_layout) |il| try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy, &.{}, null);
+            for (box.anon.items) |an| try p.paintInline(an.il, cx + pb.left, cy + an.y, deferred, cx, cy, &.{}, null);
         }
 
         // block-level children (tree order); positioned ones are deferred
@@ -428,7 +549,7 @@ pub const Painter = struct {
                 // anonymous text blocks in flex/grid containers
                 const kb = p.L.getBox(k) orelse continue;
                 if (!kb.placed) continue;
-                if (kb.inline_layout) |il| try p.paintInline(il, cx + kb.x, cy + kb.y, deferred, cx, cy);
+                if (kb.inline_layout) |il| try p.paintInline(il, cx + kb.x, cy + kb.y, deferred, cx, cy, &.{}, null);
                 continue;
             }
             const kst = p.L.styleOf(k);
@@ -441,14 +562,14 @@ pub const Painter = struct {
             }
             const kx = cx + kb.x + kb.rel_x;
             const ky = cy + kb.y + kb.rel_y;
-            try p.paintElement(k, kst, kb, kx, ky, deferred, false);
+            try p.paintElement(k, kst, kb, kx, ky, deferred, null);
         }
 
         if (pushed_clip) {
             try p.dl.push(.pop_clip);
             _ = p.clips.pop();
             // scrollbars for scroll containers
-            if (visible) try p.paintScrollbars(it, st, box, bb);
+            if (visible) try p.paintScrollbars(it, st, box, bb, 0);
         }
         if (visible) try p.paintOutline(st, bb, radii);
     }
@@ -483,7 +604,7 @@ pub const Painter = struct {
                         const area = bgPositioningArea(st, bb, box);
                         const dst = bgImageRect(st, area, img.w, img.h);
                         try p.dl.push(.{ .push_clip = .{ .rect = clip_rect, .radii = clip_radii } });
-                        try p.dl.push(.{ .image = .{ .rect = dst, .radii = .{}, .image = img.id, .src = .{ .w = img.w, .h = img.h } } });
+                        try p.paintRaster(img, dst, .{}, .{ .w = img.w, .h = img.h }, st.image_rendering == .pixelated);
                         try p.dl.push(.pop_clip);
                     },
                 }
@@ -519,25 +640,122 @@ pub const Painter = struct {
         try p.dl.push(.{ .border = .{ .rect = r, .radii = rr, .sides = .{ side, side, side, side } } });
     }
 
-    fn paintScrollbars(p: *Painter, it: Item, st: *const Style, box: *Box, bb: Rect) !void {
+    fn paintResizeGrip(p: *Painter, id: NodeId, st: *const Style, pad: Rect, size: f32) !void {
+        const x = pad.x + pad.w;
+        const y = pad.y + pad.h;
+        const unit = size / textarea_grip_size;
+        const ink = st.color.withAlpha(0.55);
+        // Two diagonal strokes, inside a larger, stationary hit area.
+        for ([_]f32{ 7.5, 4 }) |length| {
+            try p.segment(.{ .x = x - length * unit, .y = y - 1.5 * unit }, .{ .x = x - 1.5 * unit, .y = y - length * unit }, unit, ink);
+        }
+        if (st.pointer_events != .none) {
+            const hit: Rect = .{ .x = x - size, .y = y - size, .w = size, .h = size };
+            try p.dl.hits.append(p.a(), .{ .node = id, .resize = true, .rect = hit, .radii = .{}, .clip = p.currentClip(), .inv = p.currentInverse() });
+        }
+    }
+
+    fn paintScrollbars(p: *Painter, it: Item, st: *const Style, box: *Box, bb: Rect, grip: f32) !void {
+        if (st.scrollbar_width == .none) return;
+        if (box.editor_overview and std.mem.eql(u8, p.doc.getAttribute(it.node, "scrollbar") orelse "", "hidden")) return;
+        const pad = bb.inset(box.border);
+        const vertical = (st.overflow_y == .scroll or st.overflow_y == .auto) and box.scroll_h > pad.h + 0.5;
+        const horizontal = (st.overflow_x == .scroll or st.overflow_x == .auto) and box.scroll_w > pad.w + 0.5;
+        if (!vertical and !horizontal) return;
         const n = p.doc.node(it.node);
-        const pad_w = box.w - box.border.horizontal();
-        const pad_h = box.h - box.border.vertical();
-        const thumb_color = Color.rgba(0, 0, 0, 90);
-        if ((st.overflow_y == .scroll or st.overflow_y == .auto) and box.scroll_h > pad_h + 0.5) {
-            const track_h = pad_h - 4;
-            const th = @max(20, track_h * pad_h / box.scroll_h);
-            const max_scroll = box.scroll_h - pad_h;
-            const ty = bb.y + box.border.top + 2 + (track_h - th) * (n.scroll_y / max_scroll);
-            try p.dl.push(.{ .rect = .{ .rect = .{ .x = bb.x + bb.w - box.border.right - 8, .y = ty, .w = 6, .h = th }, .radii = Corners.all(3), .color = thumb_color } });
+        var theme: scrollbar.Theme = .{};
+        if (style_mod.get(n)) |ns| if (ns.scrollbars) |custom| {
+            theme = custom.*;
+        };
+        if (st.scrollbar_width == .thin) {
+            theme.width = @min(6, theme.width);
+            theme.height = @min(6, theme.height);
         }
-        if ((st.overflow_x == .scroll or st.overflow_x == .auto) and box.scroll_w > pad_w + 0.5) {
-            const track_w = pad_w - 4;
-            const tw = @max(20, track_w * pad_w / box.scroll_w);
-            const max_scroll = box.scroll_w - pad_w;
-            const tx = bb.x + box.border.left + 2 + (track_w - tw) * (n.scroll_x / max_scroll);
-            try p.dl.push(.{ .rect = .{ .rect = .{ .x = tx, .y = bb.y + bb.h - box.border.bottom - 8, .w = tw, .h = 6 }, .radii = Corners.all(3), .color = thumb_color } });
+        if (box.editor_overview) {
+            const muted = editor_gutter.color(st, it.node, "--editor-scrollbar") orelse Color.hex(0x8f8e9b);
+            theme = .{ .width = 14, .height = 12, .thumb = muted.withAlpha(if (n.state.hover) 0.2 else 0.11), .radius = 0, .inset = .{} };
         }
+        const width = if (vertical) @min(pad.w, theme.width) else 0;
+        const height = if (horizontal) @min(pad.h, theme.height) else 0;
+        if (width > 0) {
+            const corner = @max(grip, if (box.editor_overview) 0 else height);
+            const track: Rect = .{ .x = pad.x + pad.w - width, .y = pad.y, .w = width, .h = pad.h - corner };
+            if (scrollbar.geometry(.vertical, track, pad.h, box.scroll_h, n.scroll_y)) |bar|
+                try p.paintBar(it.node, st, bar, &theme);
+        }
+        if (height > 0) {
+            const inset = if (box.editor_overview) box.padding.horizontal() + box.minimap_width else 0;
+            const corner = @max(grip, if (box.editor_overview) 0 else width);
+            const track: Rect = .{ .x = pad.x + (if (box.editor_overview) box.padding.left else 0), .y = pad.y + pad.h - height, .w = pad.w - inset - corner, .h = height };
+            if (scrollbar.geometry(.horizontal, track, pad.w - inset, box.scroll_w - inset, n.scroll_x)) |bar|
+                try p.paintBar(it.node, st, bar, &theme);
+        }
+    }
+
+    fn paintBar(p: *Painter, id: NodeId, st: *const Style, bar: scrollbar.Geometry, theme: *const scrollbar.Theme) !void {
+        if (theme.track.a != 0) try p.dl.push(.{ .rect = .{ .rect = bar.track, .radii = Corners.all(0), .color = theme.track } });
+        const thumb = bar.thumb.inset(theme.inset);
+        if (!thumb.isEmpty() and theme.thumb.a != 0) {
+            const radius = @min(theme.radius, @min(thumb.w, thumb.h) / 2);
+            try p.dl.push(.{ .rect = .{ .rect = thumb, .radii = Corners.all(radius), .color = theme.thumb } });
+        }
+        if (st.pointer_events != .none and st.visibility == .visible) {
+            // The exterior inset of a transparent overlay stays part of
+            // the row or adjacent resize edge. Keep the full track length.
+            var hit = bar.track;
+            if (theme.track.a == 0) {
+                if (bar.axis == .vertical) {
+                    hit.w -= @min(theme.inset.right, @max(0, hit.w - 6));
+                } else {
+                    hit.h -= @min(theme.inset.bottom, @max(0, hit.h - 6));
+                }
+            }
+            try p.dl.hits.append(p.a(), .{ .node = id, .bar = bar.axis, .rect = hit, .radii = Corners.all(0), .clip = p.currentClip(), .inv = p.currentInverse() });
+        }
+    }
+
+    fn paintRaster(p: *Painter, img: ImageRef, dst: Rect, radii: Corners, source: Rect, pixelated: bool) !void {
+        var image = img.id;
+        var src = source;
+        // Base-level bilinear sampling alone misses source pixels when a
+        // thumbnail shrinks by 2x or more. Stop before either transformed
+        // axis would be upscaled. Geometry and clips stay in CSS coordinates.
+        if (!pixelated and !dst.isEmpty()) if (p.hooks.half_image) |half| {
+            var width = dst.w * p.scale;
+            var height = dst.h * p.scale;
+            if (p.transforms.items.len != 0) {
+                const t = p.currentTransform();
+                width *= @sqrt(t.a * t.a + t.b * t.b);
+                height *= @sqrt(t.c * t.c + t.d * t.d);
+            }
+            while (width > 0 and height > 0 and src.w >= width * 2 and src.h >= height * 2) {
+                image = half(p.hooks.ctx, image) orelse break;
+                src = .{ .x = src.x / 2, .y = src.y / 2, .w = src.w / 2, .h = src.h / 2 };
+            }
+        };
+        try p.dl.push(.{ .image = .{ .rect = dst, .radii = radii, .image = image, .src = src, .pixelated = pixelated, .version = img.version } });
+    }
+
+    // Inline SVGs are already rasterized at device resolution. Align a
+    // one-to-one draw to the pixel grid so filtering doesn't soften the
+    // raster a second time. Snap the layout origin before scroll offsets
+    // so a fractional scroll still moves the image by that exact amount.
+    fn svgDestination(p: *const Painter, node: NodeId, content: Rect, img: ImageRef) Rect {
+        if (p.transforms.items.len != 0 or content.w * p.scale != img.w or content.h * p.scale != img.h) return content;
+        var scroll: geom.Point = .{};
+        var parent = p.doc.node(node).parent;
+        while (parent != null_id) {
+            const n = p.doc.node(parent);
+            if ((n.scroll_x != 0 or n.scroll_y != 0) and n.kind == .element and style_mod.of(p.doc, parent).clipsContent()) {
+                scroll.x += n.scroll_x;
+                scroll.y += n.scroll_y;
+            }
+            parent = n.parent;
+        }
+        var dst = content;
+        dst.x = snap(content.x + scroll.x, p.scale) - scroll.x;
+        dst.y = snap(content.y + scroll.y, p.scale) - scroll.y;
+        return dst;
     }
 
     fn paintReplaced(p: *Painter, it: Item, st: *const Style, box: *Box, bb: Rect) !void {
@@ -554,14 +772,15 @@ pub const Painter = struct {
             const fit = objectFit(st.object_fit, content, img.w, img.h);
             const inner_radii = radii.shrink(@max(box.border.left + box.padding.left, box.border.top + box.padding.top));
             try p.dl.push(.{ .push_clip = .{ .rect = content, .radii = inner_radii } });
-            try p.dl.push(.{ .image = .{ .rect = fit.dst, .radii = .{}, .image = img.id, .src = fit.src } });
+            try p.paintRaster(img, fit.dst, .{}, fit.src, st.image_rendering == .pixelated);
             try p.dl.push(.pop_clip);
             return;
         }
         if (n.tag == w.svg) {
             const f = p.hooks.svg_image orelse return;
             const img = f(p.hooks.ctx, it.node, content.w, content.h, st.color) orelse return;
-            try p.dl.push(.{ .image = .{ .rect = content, .radii = .{}, .image = img.id, .src = .{ .w = img.w, .h = img.h } } });
+            const dst = p.svgDestination(it.node, content, img);
+            try p.dl.push(.{ .image = .{ .rect = dst, .radii = .{}, .image = img.id, .src = .{ .w = img.w, .h = img.h } } });
             return;
         }
         if (n.tag == w.webview or n.tag == w.wgpu or (doc.interner.lookup("video") != null and n.tag == doc.interner.lookup("video").?)) {
@@ -609,32 +828,289 @@ pub const Painter = struct {
         // text controls (input, textarea, select)
         if (box.inline_layout) |il| {
             const ts: ?TextState = if (p.hooks.text_state) |f| f(p.hooks.ctx, it.node) else null;
-            const scroll_x: f32 = if (ts) |s| s.scroll_x else 0;
-            const scroll_y: f32 = if (ts) |s| s.scroll_y else 0;
-            try p.dl.push(.{ .push_clip = .{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) } });
+            const scroll_x: f32 = if (ts) |s| s.scroll_x else if (n.tag == w.textarea) n.scroll_x else 0;
+            const scroll_y: f32 = if (ts) |s| s.scroll_y else if (n.tag == w.textarea) n.scroll_y else 0;
+            // Partially visible lines extend beyond the control. Clip their
+            // pointer targets to the same bounds as the displayed text.
+            const map = if (box.minimap_width > 0) minimap.geometry(doc, it.node, .{ content.x, content.y }) else null;
+            const palette = if (map != null or il.syntax.len > 0) Palette.forTheme(st.color, st.background_color, doc.getAttribute(it.node, "data-syntax-theme") orelse "") else null;
+            var clip = ClipEntry{ .rect = bb.inset(box.border), .radii = radii.shrink(box.border.left) };
+            if (box.editor_overview) clip.rect.w = @max(0, clip.rect.w - box.padding.right);
+            if (map) |g| clip.rect.w = @max(0, g.track.x - clip.rect.x);
+            const numbered = content.x > clip.rect.x + 8 and editor_gutter.enabled(doc, it.node, st);
+            const editor_accent = if (numbered) st.accent_color else null;
+            const selected = if (editor_accent) |color| color.withAlpha(if (doc.focused == it.node) 0.25 else 0.14) else Color.rgba(0, 117, 255, 70);
+            const active = if (numbered and ts != null) editor_gutter.lineAtOffset(il, ts.?.caret.int()) else 0;
+            if (numbered) {
+                const gutter = Rect{ .x = clip.rect.x, .y = clip.rect.y, .w = @min(content.x - clip.rect.x, clip.rect.w), .h = clip.rect.h };
+                try p.paintLineNumbers(it, st, il, gutter, content.y - scroll_y, active);
+                clip.rect.x += gutter.w;
+                clip.rect.w -= gutter.w;
+            }
+            try p.clips.append(p.a(), clip);
+            defer _ = p.clips.pop();
+            try p.dl.push(.{ .push_clip = .{ .rect = clip.rect, .radii = clip.radii } });
             const ox = content.x - scroll_x;
             const oy = content.y - scroll_y;
+            if (numbered and active < il.lines.len and (ts == null or (ts.?.anchor == ts.?.caret and ts.?.extra_selections.len == 0))) {
+                if (editor_gutter.color(st, it.node, "--editor-line-highlight")) |highlight| {
+                    const line = il.lines[active];
+                    const row = Rect{ .x = clip.rect.x, .y = oy + line.y, .w = clip.rect.w, .h = line.h };
+                    if (!row.intersect(clip.rect).isEmpty()) try p.dl.push(.{ .rect = .{ .rect = row, .radii = .{}, .color = highlight } });
+                }
+            }
+            // Paint behind the selection and text using the same clipped,
+            // scrolled coordinates as caret and pointer hit testing.
+            // Rows have monotonically increasing bottoms. Jump over the
+            // scrolled prefix even when a document has thousands of cells.
+            var first_box: usize = 0;
+            var limit_box = il.markdown_boxes.len;
+            while (first_box < limit_box) {
+                const mid = first_box + (limit_box - first_box) / 2;
+                const md_cell = il.markdown_boxes[mid];
+                if (oy + md_cell.y + md_cell.h <= clip.rect.y) first_box = mid + 1 else limit_box = mid;
+            }
+            for (il.markdown_boxes[first_box..]) |box_md| {
+                const r = Rect{ .x = ox + box_md.x, .y = oy + box_md.y, .w = box_md.w, .h = box_md.h };
+                if (r.y >= clip.rect.bottom()) break;
+                if (r.bottom() <= clip.rect.y or r.right() <= clip.rect.x or r.x >= clip.rect.right()) continue;
+                const ink = st.color;
+                if (il.markdown_metrics != null and box_md.kind != .code) {
+                    // Collapse adjacent cell borders. Snap shared edges once
+                    // so fractional widths do not open gaps in the grid.
+                    const left = snap(r.x, p.scale);
+                    const top = @ceil(r.y * p.scale) / p.scale;
+                    const height = if (box_md.last_row) snap(r.h, p.scale) else @ceil(r.bottom() * p.scale) / p.scale - top;
+                    const rect = Rect{ .x = left, .y = top, .w = snap(r.right(), p.scale) - left, .h = height };
+                    if (box_md.kind == .header) {
+                        const fill = markdown_style.color(st, "--markdown-table-header-background", ink.withAlpha(0.09));
+                        try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = fill } });
+                    }
+                    const border = markdown_style.color(st, "--markdown-table-border-color", ink.withAlpha(0.16));
+                    const side = BorderSide{ .width = 1, .color = border, .style = .solid };
+                    const none = BorderSide{ .width = 0, .color = .{}, .style = .none };
+                    try p.dl.push(.{ .border = .{ .rect = rect, .radii = .{}, .sides = .{ side, if (box_md.last_col) side else none, if (box_md.last_row) side else none, side } } });
+                    continue;
+                }
+                const corners = if (box_md.kind == .code) Corners.all(6) else Corners{};
+                if (box_md.kind != .cell) {
+                    const tone = Color.rgba(ink.r, ink.g, ink.b, if (box_md.kind == .header) 22 else 14);
+                    try p.dl.push(.{ .rect = .{ .rect = r, .radii = corners, .color = tone } });
+                }
+                const edge = BorderSide{ .width = 1, .color = Color.rgba(ink.r, ink.g, ink.b, 40), .style = .solid };
+                try p.dl.push(.{ .border = .{ .rect = r, .radii = corners, .sides = .{ edge, edge, edge, edge } } });
+            }
+            const runs: []const TextRun = if (ts) |state| state.runs else &.{};
+            const diagnostics: []const Diagnostic = if (ts) |state| state.diagnostics else &.{};
+            // Cull before painting selections too. Keep the full line table
+            // since every visible fragment retains its original line index.
+            const suggestion = if (ts) |s| s.suggestion else "";
+            il.refreshMarkdown(st);
+            var visible = il.*;
+            if (suggestion.len != 0 or ((map != null or runs.len != 0 or il.markdown != null or il.syntax.len != 0 or diagnostics.len != 0 or doc.getAttribute(it.node, "data-code-editor") != null) and st.text_shadow.len == 0)) {
+                const first = firstVisibleLine(il, bb.y - st.font_size - oy);
+                var end = first;
+                while (end < il.lines.len and oy + il.lines[end].y <= bb.y + bb.h + st.font_size) end += 1;
+                visible.frags = if (first == end) &.{} else il.frags[il.lines[first].frag_start..il.lines[end - 1].frag_end];
+            }
+            // Paint atoms before the selection so a selected opaque image
+            // receives the same translucent highlight as the surrounding text.
+            if (il.markdown_quotes.len != 0) try p.paintMarkdownQuotes(il, ox, oy, clip.rect, st);
+            if (visible.markdown_images.len != 0 or visible.markdown_metrics != null) {
+                for (visible.frags) |f| {
+                    if (f.style.visibility != .visible or f.marker == .quote) continue;
+                    if (f.marker != .none) {
+                        const rect = il.markerScreenRect(f, ox, oy, p.scale);
+                        if (!rect.intersect(clip.rect).isEmpty()) try p.paintMarkdownMarker(f.marker, rect, st);
+                        continue;
+                    }
+                    if (!f.isImage()) continue;
+                    const area = Rect{ .x = ox + f.x, .y = oy + f.y, .w = f.w, .h = f.h };
+                    if (area.intersect(clip.rect).isEmpty()) continue;
+                    const i = il.imageIndexAt(f.text_start) orelse continue;
+                    try p.paintMarkdownImage(&il.markdown_images[i], area, st);
+                }
+            }
+            var carets: std.ArrayList(Rect) = .empty;
+            if (ts) |s| if (s.search_hits.len != 0) {
+                try p.paintEditorSelections(il, it.node, s.search_hits, ox, oy, clip.rect, null, if (editor_accent) |color| color.withAlpha(0.15) else search_color);
+            };
+            if (ts) |s| if (s.extra_selections.len != 0) {
+                const primary = Selection{ .anchor = @min(s.anchor.int(), s.caret.int()), .caret = @max(s.anchor.int(), s.caret.int()) };
+                try p.paintEditorSelections(il, it.node, @as([]const Selection, &.{primary}), ox, oy, clip.rect, &carets, selected);
+                try p.paintEditorSelections(il, it.node, s.extra_selections, ox, oy, clip.rect, &carets, selected);
+            };
             // selection highlight
-            if (ts) |s| if (s.caret != s.anchor) {
+            if (ts) |s| if (s.extra_selections.len == 0 and s.caret != s.anchor and runs.len == 0) {
                 const lo = @min(s.caret.int(), s.anchor.int());
                 const hi = @max(s.caret.int(), s.anchor.int());
-                try p.paintSelection(il, it.node, lo, hi, ox, oy, Color.rgba(0, 117, 255, 70));
+                try p.paintSelection(&visible, it.node, lo, hi, ox, oy, selected);
+                // A selected line break occupies a cell even on a blank row.
+                if (numbered) {
+                    const first = firstVisibleLine(il, clip.rect.y - oy);
+                    for (il.lines[first..], first..) |line, i| {
+                        if (oy + line.y >= clip.rect.bottom()) break;
+                        const next = editor_gutter.start(il, i + 1) orelse continue;
+                        if (!editor_gutter.startsLine(il, i + 1) or lo >= next or next > hi) continue;
+                        const cell = Rect{ .x = ox + line.x + line.w, .y = oy + line.y, .w = st.font_size * 0.6, .h = line.h };
+                        try p.dl.push(.{ .rect = .{ .rect = cell, .radii = .{}, .color = selected } });
+                    }
+                }
             };
-            var dummy: std.ArrayList(Deferred) = .empty;
-            try p.paintInline(il, ox, oy, &dummy, ox, oy);
-            if (ts) |s| if (s.caret == s.anchor and p.hooks.caret_visible) {
-                if (il.caretAt(it.node, s.caret)) |c| {
-                    const caret_color = st.caret_color orelse st.color;
+            var caret: ?inline_mod.InlineLayout.Caret = null;
+            if (ts) |s| {
+                if (!s.styled and s.extra_selections.len == 0 and s.caret == s.anchor and (p.hooks.caret_visible or suggestion.len != 0))
+                    caret = il.caretAt(it.node, s.caret);
+            }
+            if (suggestion.len != 0 and caret != null and oy + caret.?.y < clip.rect.bottom() and oy + caret.?.y + caret.?.h > clip.rect.y) {
+                try p.paintSuggested(it, st, &visible, ts.?, caret.?, ox, oy, clip.rect, palette);
+            } else try p.paintControlText(&visible, ox, oy, runs, diagnostics, palette);
+            if (ts) |s| if (runs.len != 0 and s.extra_selections.len == 0 and s.caret != s.anchor) {
+                try p.paintSelection(&visible, it.node, @min(s.caret.int(), s.anchor.int()), @max(s.caret.int(), s.anchor.int()), ox, oy, Color.rgba(0, 117, 255, 90));
+            };
+            if (ts) |s| if (!s.styled and p.hooks.caret_visible) {
+                const caret_color = st.caret_color orelse st.color;
+                for (carets.items) |r| try p.dl.push(.{ .rect = .{ .rect = r, .radii = .{}, .color = caret_color } });
+                if (caret) |c| {
                     try p.dl.push(.{ .rect = .{ .rect = .{ .x = @round((ox + c.x) * p.scale) / p.scale, .y = oy + c.y, .w = 1.5, .h = c.h }, .radii = .{}, .color = caret_color } });
                 }
             };
             try p.dl.push(.pop_clip);
+            if (map) |g| try minimap.draw(p.dl, g, il, p.L.controlText(it.node), st.color, palette.?, ts != null and ts.?.show_minimap_thumb);
+            if (box.editor_overview and il.lines.len > 0 and content.h >= 4) {
+                if (ts) |state| {
+                    const ruler = Rect{ .x = content.right(), .y = content.y, .w = box.padding.right, .h = content.h };
+                    try p.overviewMarks(il, ruler, box.scroll_h, map, state.search_hits);
+                    try p.overviewMarks(il, ruler, box.scroll_h, map, state.diagnostics);
+                    const active_line = il.lines[editor_gutter.lineAtOffset(il, state.caret.int())];
+                    const y = @min(ruler.bottom() - 2, ruler.y + @floor((active_line.y + active_line.h / 2) * ruler.h / box.scroll_h));
+                    try p.dl.push(.{ .rect = .{ .rect = .{ .x = ruler.x, .y = y, .w = ruler.w, .h = 2 }, .radii = .{}, .color = (st.accent_color orelse st.color).withAlpha(0.47) } });
+                }
+            }
             if (n.tag == w.select) {
                 // dropdown chevron
                 const cx = bb.x + bb.w - box.border.right - 12;
                 const cy = bb.y + bb.h / 2;
                 try p.chevron(cx, cy, st.color);
             }
+        }
+    }
+
+    fn firstVisibleLine(il: *const inline_mod.InlineLayout, top: f32) usize {
+        var first: usize = 0;
+        var limit = il.lines.len;
+        while (first < limit) {
+            const mid = first + (limit - first) / 2;
+            const line = il.lines[mid];
+            if (line.y + line.h < top) first = mid + 1 else limit = mid;
+        }
+        return first;
+    }
+
+    // The editor reserves the gutter in its left padding. Shape digits once
+    // per paint, then emit one glyph batch for just the visible source lines.
+    // Use the same baselines as the text so empty lines and scrolling align.
+    fn paintLineNumbers(p: *Painter, it: Item, st: *const Style, il: *const inline_mod.InlineLayout, gutter: Rect, oy: f32, active: usize) !void {
+        const first = firstVisibleLine(il, gutter.y - oy);
+        var style = st.*;
+        style.white_space = .pre;
+        const gap = editor_gutter.gap(p.doc, it.node);
+        const normal = editor_gutter.color(st, it.node, "--editor-line-number") orelse st.color.withAlpha(0.55);
+        const current = editor_gutter.color(st, it.node, "--editor-active-line-number") orelse st.color;
+        if (gap <= 8) style.font_size *= 0.88;
+        var scratch = std.heap.ArenaAllocator.init(p.L.gpa);
+        defer scratch.deinit();
+        var builder = inline_mod.Builder{ .L = p.L, .gpa = p.L.gpa, .arena = scratch.allocator() };
+        try builder.addText(it, &style, "0123456789");
+        const digits = try builder.finish(.{ .owner = it, .owner_style = &style, .avail = null, .perform = true, .indent = 0 });
+        defer digits.destroy(p.L.gpa);
+        if (digits.glyphs.len != 10) return;
+        var ordinary: std.ArrayList(GlyphInstance) = .empty;
+        var focused: std.ArrayList(GlyphInstance) = .empty;
+        const total = if (il.lines.len == 0) 0 else editor_gutter.sourceLine(il, il.lines.len - 1) + 1;
+        const active_line = editor_gutter.sourceLine(il, active);
+        const columns: f32 = @floatFromInt(std.fmt.count("{d}", .{total}));
+        const inset = @min(gap, @max(1, gutter.w - columns * digits.glyphs[0].advance));
+        for (il.lines[first..], first..) |line, idx| {
+            if (oy + line.y >= gutter.bottom()) break;
+            if (!editor_gutter.startsLine(il, idx)) continue;
+            const source_line = editor_gutter.sourceLine(il, idx);
+            const batch = if (source_line == active_line) &focused else &ordinary;
+            var x = gutter.right() - inset;
+            var value = source_line + 1;
+            while (value != 0) : (value /= 10) {
+                const digit = digits.glyphs[value % 10];
+                x -= digit.advance;
+                try batch.append(p.a(), .{ .id = digit.id, .font = digit.font, .x = x, .y = oy + line.baseline + digit.y });
+            }
+        }
+        if (ordinary.items.len == 0 and focused.items.len == 0) return;
+        try p.dl.push(.{ .push_clip = .{ .rect = gutter, .radii = .{} } });
+        if (ordinary.items.len != 0) try p.dl.push(.{ .glyphs = .{ .glyphs = ordinary.items, .color = normal, .size = style.font_size } });
+        if (focused.items.len != 0) try p.dl.push(.{ .glyphs = .{ .glyphs = focused.items, .color = current, .size = style.font_size } });
+        try p.dl.push(.pop_clip);
+    }
+
+    fn paintControlText(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, runs: []const TextRun, diagnostics: []const Diagnostic, palette: ?Palette) !void {
+        var dummy: std.ArrayList(Deferred) = .empty;
+        try p.paintInline(il, ox, oy, &dummy, ox, oy, runs, palette);
+        if (diagnostics.len > 0) try p.paintDiagnostics(il, diagnostics, ox, oy);
+    }
+
+    // Shape just the insertion using the editor's font, line metrics and tabs.
+    // Paint the existing visible fragments on either side at translated
+    // origins. Document layout, syntax offsets and scroll extent stay intact.
+    fn paintSuggested(p: *Painter, it: Item, st: *const Style, visible: *const inline_mod.InlineLayout, state: TextState, caret: inline_mod.InlineLayout.Caret, ox: f32, oy: f32, clip: Rect, palette: ?Palette) !void {
+        var ghost = st.*;
+        ghost.white_space = .pre;
+        ghost.color = st.color.withAlpha(0.48);
+        ghost.text_shadow = &.{};
+        ghost.pointer_events = .none;
+        var scratch = std.heap.ArenaAllocator.init(p.L.gpa);
+        defer scratch.deinit();
+        var builder = inline_mod.Builder{ .L = p.L, .gpa = p.L.gpa, .arena = scratch.allocator() };
+        const y = oy + caret.y;
+        var insert = state.suggestion;
+        var bottom = y;
+        for (insert, 0..) |ch, i| if (ch == '\n') {
+            bottom += caret.h;
+            if (bottom >= clip.bottom()) {
+                insert = insert[0 .. i + 1];
+                break;
+            }
+        };
+        try builder.addText(it, &ghost, insert);
+        const preview = try builder.finish(.{ .owner = it, .owner_style = &ghost, .avail = null, .perform = true, .indent = caret.x });
+        defer preview.destroy(p.L.gpa);
+        try p.paintControlText(preview, ox, y, &.{}, &.{}, null);
+        if (p.L.controlText(it.node).len == 0) return; // suppress placeholder
+
+        const last = preview.lines[preview.lines.len - 1];
+        const dx = last.w - caret.x;
+        const dy = last.y;
+        const at = state.caret.int();
+        var part = visible.*;
+        for (visible.frags, 0..) |frag, i| {
+            const row = visible.lines[frag.line];
+            if (row.y < caret.y or (row.y == caret.y and frag.text_end <= at)) {
+                part.frags = visible.frags[i..][0..1];
+                try p.paintControlText(&part, ox, oy, state.runs, state.diagnostics, palette);
+                continue;
+            }
+            var suffix = frag;
+            if (row.y == caret.y and frag.text_start < at) {
+                while (suffix.glyph_start < frag.glyph_end and visible.glyphs[suffix.glyph_start].src < at) suffix.glyph_start += 1;
+                var prefix = frag;
+                prefix.text_end = at;
+                prefix.glyph_end = suffix.glyph_start;
+                prefix.w = caret.x - frag.x;
+                part.frags = (&prefix)[0..1];
+                try p.paintControlText(&part, ox, oy, state.runs, state.diagnostics, palette);
+                suffix.text_start = at;
+            }
+            if (oy + row.y + dy >= clip.bottom()) break;
+            part.frags = (&suffix)[0..1];
+            try p.paintControlText(&part, ox + (if (row.y == caret.y) dx else 0), oy + dy, state.runs, state.diagnostics, palette);
         }
     }
 
@@ -655,6 +1131,57 @@ pub const Painter = struct {
 
     fn polyline(p: *Painter, pts: []const geom.Point, width: f32, color: Color) !void {
         for (pts[0 .. pts.len - 1], pts[1..]) |from, to| try p.segment(from, to, width, color);
+    }
+
+    // A quote's first character can scroll offscreen while its rule is
+    // still visible. Search by rule bottom independently of glyph culling.
+    fn paintMarkdownQuotes(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, clip: Rect, st: *const Style) !void {
+        var start: usize = 0;
+        var end = il.markdown_quotes.len;
+        while (start < end) {
+            const mid = start + (end - start) / 2;
+            const f = il.frags[il.markdown_quotes[mid]];
+            if (oy + il.markerRect(f).bottom() <= clip.y) start = mid + 1 else end = mid;
+        }
+        const color = markdown_style.color(st, "--markdown-quote-border-color", st.color.withAlpha(0.4));
+        for (il.markdown_quotes[start..]) |index| {
+            const f = il.frags[index];
+            const rect = il.markerScreenRect(f, ox, oy, p.scale);
+            if (rect.y >= clip.bottom()) break;
+            if (f.style.visibility != .visible or rect.intersect(clip).isEmpty()) continue;
+            try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = color } });
+        }
+    }
+
+    fn paintMarkdownMarker(p: *Painter, mark: markdown_style.Marker, rect: Rect, st: *const Style) !void {
+        const color = markdown_style.color;
+        const offset = markdown_style.length(st, "--markdown-task-shadow-offset", 0);
+        if (offset > 0) {
+            const shadow = color(st, "--markdown-task-shadow-color", st.color.withAlpha(0.3));
+            try p.dl.push(.{ .rect = .{ .rect = rect.translate(offset, offset), .radii = .{}, .color = shadow } });
+        }
+        const fill = if (mark == .checked) st.accent_color orelse st.color else color(st, "--markdown-task-background", .{});
+        const edge = BorderSide{ .width = 1, .style = .solid, .color = color(st, "--markdown-task-border-color", st.color) };
+        try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = fill } });
+        try p.dl.push(.{ .border = .{ .rect = rect, .radii = .{}, .sides = .{ edge, edge, edge, edge } } });
+        if (mark != .checked) return;
+        const ink = color(st, "--markdown-task-check-color", Color.white);
+        if (!markdown_style.steppedCheck(st)) return p.checkmark(rect, ink);
+        // A stepped glyph on an eight-unit grid. Snap shared edges as
+        // opposed to individual bar widths, including at fractional zoom.
+        const side = @min(rect.w, markdown_style.length(st, "--markdown-task-check-size", rect.w * 0.6));
+        const unit = side / 8;
+        const ox = rect.x + (rect.w - side) / 2;
+        const oy = rect.y + (rect.h - side) / 2;
+        for (0..7) |i| {
+            const column: f32 = @floatFromInt(i);
+            const row = 6 - @abs(column - 2);
+            const x = snap(ox + column * unit, p.scale);
+            const y = snap(oy + row * unit, p.scale);
+            const w = snap(ox + (column + 2) * unit, p.scale) - x;
+            const h = snap(oy + (row + 1) * unit, p.scale) - y;
+            if (w > 0 and h > 0) try p.dl.push(.{ .rect = .{ .rect = .{ .x = x, .y = y, .w = w, .h = h }, .radii = .{}, .color = ink } });
+        }
     }
 
     /// Checkmark inside a checkbox's border box.
@@ -680,10 +1207,176 @@ pub const Painter = struct {
         try p.polyline(&pts, 1.5, color);
     }
 
+    // Search and diagnostic ranges are source-ordered. Keep the overview
+    // ruler proportional to the complete scroll extent, and the minimap
+    // stripes aligned to its moving row window. Coalesce repeated marks.
+    fn overviewMarks(p: *Painter, il: *const inline_mod.InlineLayout, ruler: Rect, total: f32, map: ?minimap.Geometry, items: anytype) !void {
+        var previous_line: ?usize = null;
+        var previous_y: ?f32 = null;
+        for (items) |mark| {
+            const diagnostic = @TypeOf(mark) == Diagnostic;
+            const index = editor_gutter.lineAtOffset(il, if (diagnostic) mark.start else mark.anchor);
+            if (previous_line == index) continue;
+            previous_line = index;
+            const line = il.lines[index];
+            const color = if (diagnostic) Color.hex(diagnostic_colors[mark.kind]) else Color.hex(0xd18616);
+            const height = @min(ruler.h, @max(4, @ceil(line.h * ruler.h / total)));
+            const y = @min(ruler.bottom() - height, ruler.y + @floor(line.y * ruler.h / total));
+            if (previous_y != y) {
+                previous_y = y;
+                try p.dl.push(.{ .rect = .{ .rect = .{ .x = ruler.x + 1, .y = y, .w = @max(1, ruler.w / 2 - 1), .h = height }, .radii = .{}, .color = color.withAlpha(if (diagnostic) 0.85 else 0.5) } });
+            }
+            if (map) |g| {
+                if (index < g.first) continue;
+                const top = g.track.y + @as(f32, @floatFromInt(index - g.first)) * 2;
+                if (top + 2 > g.track.bottom()) continue;
+                try p.dl.push(.{ .rect = .{ .rect = .{ .x = g.track.x + 8, .y = top, .w = @max(1, g.track.w - 8), .h = 2 }, .radii = .{}, .color = color.withAlpha(0.35) } });
+            }
+        }
+    }
+
+    fn paintDiagnostics(p: *Painter, il: *const inline_mod.InlineLayout, items: []const Diagnostic, ox: f32, oy: f32) !void {
+        for (il.frags) |f| {
+            if (f.kind != .text or f.ellipsis) continue;
+            const line = il.lines[f.line];
+            const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+            var g: usize = 0;
+            for (items[Diagnostic.firstAfter(items, f.text_start)..]) |mark| {
+                if (mark.start >= f.text_end) break;
+                while (g < glyphs.len and glyphs[g].src < mark.start) g += 1;
+                if (g >= glyphs.len) break;
+                const start = g;
+                while (g < glyphs.len and glyphs[g].src < mark.end) g += 1;
+                if (start == g) continue;
+                const left = glyphs[start].x;
+                const width = glyphs[g - 1].x + glyphs[g - 1].advance - left;
+                try p.dl.push(.{ .rect = .{ .rect = .{ .x = ox + f.x + left, .y = oy + line.y + line.h - 2, .w = @max(width, 2), .h = 1.5 }, .radii = .{}, .color = Color.hex(diagnostic_colors[mark.kind]) } });
+            }
+        }
+    }
+
+    // Visit only lines inside the scrolled control and only ranges on
+    // those lines. Repeated caretAt calls would rescan the entire document
+    // once per cursor. Defer caret ink until glyphs have been painted.
+    // Search hits share the visible-range walk but never create edit
+    // carets. A zero-width match has its own persistent amber marker.
+    const search_color = Color.rgba(245, 168, 32, 90);
+    fn paintEditorSelections(p: *Painter, il: *const inline_mod.InlineLayout, node: NodeId, ranges: anytype, ox: f32, oy: f32, clip: Rect, carets: ?*std.ArrayList(Rect), color: Color) !void {
+        var start: usize = 0;
+        var end = il.lines.len;
+        while (start < end) {
+            const mid = (start + end) / 2;
+            const line = il.lines[mid];
+            if (oy + line.y + line.h <= clip.y) start = mid + 1 else end = mid;
+        }
+        for (il.lines[start..]) |line| {
+            const y = oy + line.y;
+            if (y >= clip.bottom()) break;
+            if (line.empty_offset) |at| {
+                const idx = selectionAt(ranges, at);
+                if (idx < ranges.len and ranges[idx].anchor == at and ranges[idx].caret == at)
+                    try p.appendCaret(carets, clip, ox + line.x, y, line.h);
+                continue;
+            }
+            for (il.frags[line.frag_start..line.frag_end], line.frag_start..) |f, fi| {
+                if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
+                const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+                var gi: usize = 0;
+                var x = ox + f.x;
+                for (ranges[selectionAt(ranges, f.text_start)..]) |r| {
+                    if (r.anchor > f.text_end) break;
+                    while (gi < glyphs.len and glyphs[gi].src < r.anchor) : (gi += 1)
+                        x = ox + f.x + glyphs[gi].x + glyphs[gi].advance;
+                    if (r.caret == r.anchor) {
+                        // At soft wraps or rich run boundaries the cursor
+                        // belongs to the next fragment, as in caretAt.
+                        if (r.anchor == f.text_end and fi + 1 < il.frags.len and il.frags[fi + 1].text_start == r.anchor) continue;
+                        try p.appendCaret(carets, clip, x, y, line.h);
+                        continue;
+                    }
+                    if (gi >= glyphs.len or glyphs[gi].src >= r.caret) continue;
+                    const sx = ox + f.x + glyphs[gi].x;
+                    while (gi < glyphs.len and glyphs[gi].src < r.caret) : (gi += 1)
+                        x = ox + f.x + glyphs[gi].x + glyphs[gi].advance;
+                    const rect = clip.intersect(.{ .x = sx, .y = y, .w = x - sx, .h = line.h });
+                    if (!rect.isEmpty()) try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = color } });
+                }
+            }
+        }
+    }
+    fn selectionAt(ranges: anytype, offset: u32) usize {
+        var lo: usize = 0;
+        var hi = ranges.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (ranges[mid].caret < offset) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+    fn appendCaret(p: *Painter, carets: ?*std.ArrayList(Rect), clip: Rect, x: f32, y: f32, h: f32) !void {
+        if (carets != null and !p.hooks.caret_visible) return;
+        const rect = clip.intersect(.{ .x = @round(x * p.scale) / p.scale, .y = y, .w = 1.5, .h = h });
+        if (rect.isEmpty()) return;
+        if (carets) |list| {
+            try list.append(p.a(), rect);
+        } else try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = search_color } });
+    }
+
+    const md_image = @import("markdown_image.zig");
+
+    fn paintImageLabel(p: *Painter, label: md_image.Label, area: Rect, baseline: f32, color: Color) !void {
+        if (label.glyphs.len == 0 or area.w <= 4) return;
+        const clip = Rect{ .x = area.x + 2, .y = area.y, .w = area.w - 4, .h = area.h };
+        const clipped = label.width > clip.w;
+        if (clipped) try p.dl.push(.{ .push_clip = .{ .rect = clip, .radii = .{} } });
+        const out = try p.a().alloc(GlyphInstance, label.glyphs.len);
+        var x = area.x + @max(2, (area.w - label.width) / 2);
+        var n: usize = 0;
+        for (label.glyphs) |g| {
+            if (x >= clip.right()) break;
+            out[n] = .{ .id = g.id, .font = g.font, .x = x + g.x_offset, .y = area.y + baseline + g.y_offset };
+            n += 1;
+            x += g.advance;
+        }
+        if (n > 0) try p.dl.push(.{ .glyphs = .{ .glyphs = out[0..n], .color = color, .size = md_image.label_size } });
+        if (clipped) try p.dl.push(.pop_clip);
+    }
+
+    fn paintMarkdownImage(p: *Painter, image: *const md_image.Box, area: Rect, st: *const Style) !void {
+        const radius = Corners.all(4);
+        if (image.slot.len != 0) {
+            // Only explicit host-registered slot keys reach this path.
+            const lookup = p.hooks.image_for orelse return;
+            const img = lookup(p.hooks.ctx, image.slot) orelse return;
+            try p.paintRaster(img, area, radius, .{ .w = img.w, .h = img.h }, st.image_rendering == .pixelated);
+            return;
+        }
+        const label = image.fallback.translate(area.x, area.y);
+        const edge = BorderSide{ .width = 1, .color = st.color.withAlpha(0.32), .style = .dashed };
+        try p.dl.push(.{ .border = .{ .rect = label, .radii = radius, .sides = .{ edge, edge, edge, edge } } });
+        try p.paintImageLabel(image.label, label, image.baseline, st.color.withAlpha(0.8));
+        if (image.button.isEmpty()) return;
+        const button = image.button.translate(area.x, area.y);
+        const accent = st.accent_color orelse st.color;
+        const outline = BorderSide{ .width = 1, .color = accent.withAlpha(0.25), .style = .solid };
+        try p.dl.push(.{ .rect = .{ .rect = button, .radii = radius, .color = accent.withAlpha(0.08) } });
+        try p.dl.push(.{ .border = .{ .rect = button, .radii = radius, .sides = .{ outline, outline, outline, outline } } });
+        try p.paintImageLabel(image.action, button, image.baseline, if (image.loading) st.color.withAlpha(0.55) else accent);
+    }
+
     pub fn paintSelection(p: *Painter, il: *const inline_mod.InlineLayout, node: NodeId, lo: u32, hi: u32, ox: f32, oy: f32, color: Color) !void {
         for (il.frags) |f| {
             if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
             if (hi <= f.text_start or lo >= f.text_end) continue;
+            if (f.marker != .none) {
+                const rect = il.markerScreenRect(f, ox, oy, p.scale);
+                try p.dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = color } });
+                continue;
+            }
+            if (f.isImage()) {
+                try p.dl.push(.{ .rect = .{ .rect = .{ .x = ox + f.x, .y = oy + f.y, .w = f.w, .h = f.h }, .radii = Corners.all(4), .color = color } });
+                continue;
+            }
             var x0: ?f32 = null;
             var x1: f32 = f.x;
             for (il.glyphs[f.glyph_start..f.glyph_end]) |g| {
@@ -693,15 +1386,15 @@ pub const Painter = struct {
                 }
             }
             if (x0) |sx| {
-                const line = il.lines[f.line];
-                try p.dl.push(.{ .rect = .{ .rect = .{ .x = ox + sx, .y = oy + line.y, .w = x1 - sx, .h = line.h }, .radii = .{}, .color = color } });
+                const band = il.textBand(f, 0);
+                try p.dl.push(.{ .rect = .{ .rect = .{ .x = ox + sx, .y = oy + band.y, .w = x1 - sx, .h = band.h }, .radii = .{}, .color = color } });
             }
         }
     }
 
     /// Inline content: inline-box decorations, text runs, decorations; atomic
     /// inlines are painted as their own (non-stacking) boxes.
-    fn paintInline(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, deferred: *std.ArrayList(Deferred), parent_x: f32, parent_y: f32) Allocator.Error!void {
+    fn paintInline(p: *Painter, il: *const inline_mod.InlineLayout, ox: f32, oy: f32, deferred: *std.ArrayList(Deferred), parent_x: f32, parent_y: f32, runs: []const TextRun, syntax_palette: ?Palette) Allocator.Error!void {
         const doc = p.doc;
         // inline box backgrounds and borders
         for (il.frags) |f| {
@@ -740,7 +1433,7 @@ pub const Painter = struct {
                 } } });
             }
             if (st.app_region == .drag) try p.dl.drag_regions.append(p.a(), r);
-            if (f.item.pseudo == .none) try p.addHit(f.item.node, st, r, radii);
+            if (f.item.pseudo == .none) try p.addHit(f.item.node, st, r, radii, false);
         }
         // atomic inlines and text, in order
         for (il.frags) |f| {
@@ -752,7 +1445,7 @@ pub const Painter = struct {
                         // text hits resolve to the element containing the text
                         var hn = f.item.node;
                         if (doc.node(hn).kind == .text) hn = doc.node(hn).parent;
-                        try p.addHit(hn, st, .{ .x = ox + f.x, .y = oy + p.lineTop(il, f), .w = f.w, .h = il.lines[f.line].h }, .{});
+                        try p.addHit(hn, st, .{ .x = ox + f.x, .y = oy + p.lineTop(il, f), .w = f.w, .h = il.lines[f.line].h }, .{}, true);
                     }
                     const n_glyphs = f.glyph_end - f.glyph_start;
                     if (n_glyphs == 0) continue;
@@ -764,7 +1457,55 @@ pub const Painter = struct {
                         if (sh.color.a == 0) continue;
                         try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = sh.color, .size = st.font_size, .shadow = sh } });
                     }
-                    try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = st.color, .size = st.font_size } });
+                    if (runs.len != 0) {
+                        const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+                        var start: usize = 0;
+                        while (start < glyphs.len) {
+                            const run = TextRun.at(runs, glyphs[start].src);
+                            var end = start + 1;
+                            while (end < glyphs.len and TextRun.at(runs, glyphs[end].src) == run) end += 1;
+                            var color = st.color;
+                            if (run) |r| {
+                                color = r.foreground orelse color;
+                                if (r.background) |bg| {
+                                    const x = out[start].x;
+                                    const right = out[end - 1].x + glyphs[end - 1].advance;
+                                    try p.dl.push(.{ .rect = .{ .rect = .{ .x = x, .y = oy + p.lineTop(il, f), .w = @max(0, right - x), .h = il.lines[f.line].h }, .radii = .{}, .color = bg } });
+                                }
+                            }
+                            // Keep slant in the glyph renderer. Positions, advances and hit
+                            // testing stay identical to plain monospace text.
+                            const italic = if (run) |r| r.italic else false;
+                            const base = oy + f.baseline;
+                            try p.dl.push(.{ .glyphs = .{ .glyphs = out[start..end], .color = color, .size = st.font_size, .italic = italic } });
+                            if (run) |r| {
+                                if (r.underline or r.strike) {
+                                    const m = p.L.fonts.metrics(p.L.fonts.resolve(layout.fontSpec(st)));
+                                    const th = @max(1, @round(m.underline_thickness * p.scale) / p.scale);
+                                    const x = out[start].x;
+                                    const w = @max(0, out[end - 1].x + glyphs[end - 1].advance - x);
+                                    if (r.underline) try p.dl.push(.{ .rect = .{ .rect = .{ .x = x, .y = snap(base + @max(m.underline_pos, 1), p.scale), .w = w, .h = th }, .radii = .{}, .color = color } });
+                                    if (r.strike) try p.dl.push(.{ .rect = .{ .rect = .{ .x = x, .y = snap(base - m.x_height / 2 - th / 2, p.scale), .w = w, .h = th }, .radii = .{}, .color = color } });
+                                }
+                            }
+                            start = end;
+                        }
+                    } else if (il.syntax.len == 0) {
+                        try p.dl.push(.{ .glyphs = .{ .glyphs = out, .color = st.color, .size = st.font_size } });
+                    } else {
+                        const palette = syntax_palette orelse Palette.forEditor(st.color, st.background_color);
+                        // Partition the shaped glyphs in place. Token boundaries
+                        // never participate in wrapping, metrics or caret layout.
+                        const glyphs = il.glyphs[f.glyph_start..f.glyph_end];
+                        var start: usize = 0;
+                        while (start < glyphs.len) {
+                            const kind = il.syntax[@min(glyphs[start].src, il.syntax.len - 1)];
+                            var end = start + 1;
+                            while (end < glyphs.len and il.syntax[@min(glyphs[end].src, il.syntax.len - 1)] == kind) end += 1;
+                            try p.dl.push(.{ .glyphs = .{ .glyphs = out[start..end], .color = palette.color(kind, st.color), .size = st.font_size, .italic = kind == .comment and palette.brackets != null } });
+                            start = end;
+                        }
+                    }
                     try p.paintDecorations(f, st, ox, oy);
                 },
                 .atomic => {
@@ -774,7 +1515,7 @@ pub const Painter = struct {
                         try p.defer_(deferred, f.item, kst, parent_x, parent_y);
                         continue;
                     }
-                    try p.paintElement(f.item, kst, kb, parent_x + kb.x + kb.rel_x, parent_y + kb.y + kb.rel_y, deferred, false);
+                    try p.paintElement(f.item, kst, kb, parent_x + kb.x + kb.rel_x, parent_y + kb.y + kb.rel_y, deferred, null);
                 },
                 .inline_box => {},
             }
@@ -896,8 +1637,8 @@ fn bgImageRect(st: *const Style, area: Rect, iw: f32, ih: f32) Rect {
             if (sz.h != null and sz.w == null) w = iw * (h / ih);
         },
     }
-    const px = area.x + st.background_position[0].px + st.background_position[0].pct * (area.w - w);
-    const py = area.y + st.background_position[1].px + st.background_position[1].pct * (area.h - h);
+    const px = area.x + st.background_position[0].resolve(area.w - w);
+    const py = area.y + st.background_position[1].resolve(area.h - h);
     return .{ .x = px, .y = py, .w = w, .h = h };
 }
 

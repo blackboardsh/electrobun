@@ -1,8 +1,8 @@
 //! JPEG decoder: baseline and extended sequential (SOF0/SOF1) and
-//! progressive (SOF2) Huffman-coded images with 1 (grayscale) or 3
-//! components, any sampling factors, restart intervals, and EXIF
-//! orientation. Arithmetic coding, lossless, hierarchical and 4-component
-//! (CMYK/YCCK) images are rejected (decode returns null).
+//! progressive (SOF2) Huffman-coded grayscale, RGB, YCbCr, CMYK and YCCK
+//! images with restart intervals and EXIF orientation. Arithmetic coding,
+//! lossless and hierarchical images are rejected. Four-channel previews
+//! use the device CMYK conversion and do not apply embedded ICC profiles.
 //!
 //! All coefficients are stored per block and transformed once the last
 //! scan is read, so baseline images go through the same path as
@@ -166,7 +166,7 @@ const Decoder = struct {
     qt: [4][64]u16 = @splat(@splat(1)),
     dc: [4]Huffman = @splat(.{}),
     ac: [4]Huffman = @splat(.{}),
-    comps: [3]Component = undefined,
+    comps: [4]Component = undefined,
     ncomp: usize = 0,
     w: u32 = 0,
     h: u32 = 0,
@@ -188,6 +188,7 @@ const Decoder = struct {
     fn run(d: *Decoder) Error!Decoded {
         if (!isJpeg(d.data)) return error.Invalid;
         var c = Cursor{ .data = d.data, .pos = 2 };
+        var scan_seen = false;
         while (true) {
             // find the next marker (tolerate fill bytes)
             var m = try c.u8_();
@@ -212,8 +213,9 @@ const Decoder = struct {
                 0xDA => {
                     if (!d.frame_seen) return error.Invalid;
                     try d.readScan(try segment(&c), &c);
+                    scan_seen = true;
                 },
-                0xE1 => d.readExif(try segment(&c)),
+                0xE1 => d.orientation = common.exifOrientation(try segment(&c)) orelse d.orientation,
                 0xEE => {
                     const s = try segment(&c);
                     if (s.len >= 12 and std.mem.eql(u8, s[0..5], "Adobe")) d.adobe_transform = s[11];
@@ -221,7 +223,7 @@ const Decoder = struct {
                 else => _ = try segment(&c), // APPn, COM, etc.
             }
         }
-        if (!d.frame_seen) return error.Invalid;
+        if (!scan_seen) return error.Invalid;
         return d.output();
     }
 
@@ -268,7 +270,7 @@ const Decoder = struct {
         d.h = try c.u16be();
         d.w = try c.u16be();
         const n = try c.u8_();
-        if (n != 1 and n != 3) return error.Unsupported; // CMYK/YCCK
+        if (n != 1 and n != 3 and n != 4) return error.Unsupported;
         if (!common.validDims(d.w, d.h)) return error.Invalid;
         d.ncomp = 0;
         for (0..n) |i| {
@@ -301,31 +303,11 @@ const Decoder = struct {
         d.frame_seen = true;
     }
 
-    fn readExif(d: *Decoder, s: []const u8) void {
-        if (s.len < 14 or !std.mem.eql(u8, s[0..6], "Exif\x00\x00")) return;
-        const t = s[6..];
-        const endian: std.builtin.Endian = if (std.mem.eql(u8, t[0..2], "II")) .little else if (std.mem.eql(u8, t[0..2], "MM")) .big else return;
-        const ifd = std.mem.readInt(u32, t[4..8], endian);
-        if (ifd > t.len or t.len - ifd < 2) return;
-        const n = std.mem.readInt(u16, t[ifd..][0..2], endian);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const off = ifd + 2 + i * 12;
-            if (off + 12 > t.len) return;
-            const tag = std.mem.readInt(u16, t[off..][0..2], endian);
-            if (tag == 0x0112) {
-                const v = std.mem.readInt(u16, t[off + 8 ..][0..2], endian);
-                if (v >= 1 and v <= 8) d.orientation = @intCast(v);
-                return;
-            }
-        }
-    }
-
     fn readScan(d: *Decoder, s: []const u8, c: *Cursor) Error!void {
         var h = Cursor{ .data = s };
         const n = try h.u8_();
         if (n < 1 or n > d.ncomp) return error.Invalid;
-        var scomps: [3]usize = undefined;
+        var scomps: [4]usize = undefined;
         for (0..n) |i| {
             const id = try h.u8_();
             const tables = try h.u8_();
@@ -492,31 +474,38 @@ const Decoder = struct {
     }
 
     fn output(d: *Decoder) Error!Decoded {
-        // dequantize + IDCT each component into a padded plane
-        var planes: [3][]u8 = .{ &.{}, &.{}, &.{} };
-        defer for (planes[0..d.ncomp]) |p| if (p.len > 0) d.gpa.free(p);
+        // Once all scans have been read, each 16-bit coefficient row can be
+        // reused for the 8-bit sample plane. Stage one block row so the
+        // scanline writes cannot clobber blocks still waiting for the IDCT.
+        var planes: [4][]u8 = undefined;
         for (d.comps[0..d.ncomp], 0..) |*cp, ci| {
             const pw = cp.bw * 8;
-            const plane = try d.gpa.alloc(u8, pw * cp.bh * 8);
+            const plane = std.mem.sliceAsBytes(cp.coeffs)[0 .. pw * cp.bh * 8];
             planes[ci] = plane;
+            const row = try d.gpa.alloc(u8, pw * 8);
+            defer d.gpa.free(row);
             const q = &d.qt[cp.tq];
             var tmp: [64]f32 = undefined;
-            for (0..cp.bh) |by| for (0..cp.bw) |bx| {
-                const coef = cp.coeffs[(by * cp.bw + bx) * 64 ..][0..64];
-                for (0..64) |i| tmp[i] = @as(f32, @floatFromInt(coef[i])) * @as(f32, @floatFromInt(q[i]));
-                idct8x8(&tmp);
-                for (0..8) |y| for (0..8) |x| {
-                    const v = @round(tmp[y * 8 + x] + 128);
-                    plane[(by * 8 + y) * pw + bx * 8 + x] = @intFromFloat(std.math.clamp(v, 0, 255));
-                };
-            };
+            for (0..cp.bh) |by| {
+                for (0..cp.bw) |bx| {
+                    const coef = cp.coeffs[(by * cp.bw + bx) * 64 ..][0..64];
+                    for (0..64) |i| tmp[i] = @as(f32, @floatFromInt(coef[i])) * @as(f32, @floatFromInt(q[i]));
+                    idct8x8(&tmp);
+                    for (0..8) |y| for (0..8) |x| {
+                        const v = @round(tmp[y * 8 + x] + 128);
+                        row[y * pw + bx * 8 + x] = @intFromFloat(std.math.clamp(v, 0, 255));
+                    };
+                }
+                @memcpy(plane[by * row.len ..][0..row.len], row);
+            }
         }
 
         const out = common.allocRgba(d.gpa, d.w, d.h) orelse return error.OutOfMemory;
-        errdefer d.gpa.free(out);
+        const cmyk = d.ncomp == 4 and d.adobe_transform != 2;
         const rgb_direct = d.ncomp == 3 and (d.adobe_transform == 0 or (d.adobe_transform == null and d.comps[0].id == 'R' and d.comps[1].id == 'G' and d.comps[2].id == 'B'));
         for (0..d.h) |y| for (0..d.w) |x| {
-            const px = out[(y * d.w + x) * 4 ..][0..4];
+            const dst = common.orientedIndex(d.w, d.h, x, y, d.orientation);
+            const px = out[dst * 4 ..][0..4];
             if (d.ncomp == 1) {
                 const v = d.sampleAt(0, planes[0], x, y);
                 px.* = .{ v, v, v, 255 };
@@ -525,15 +514,26 @@ const Decoder = struct {
             const c0: f32 = @floatFromInt(d.sampleAt(0, planes[0], x, y));
             const c1: f32 = @floatFromInt(d.sampleAt(1, planes[1], x, y));
             const c2: f32 = @floatFromInt(d.sampleAt(2, planes[2], x, y));
-            if (rgb_direct) {
+            if (rgb_direct or cmyk) {
                 px.* = .{ @intFromFloat(c0), @intFromFloat(c1), @intFromFloat(c2), 255 };
             } else {
                 const cb = c1 - 128;
                 const cr = c2 - 128;
                 px.* = .{ toByte(c0 + 1.402 * cr), toByte(c0 - 0.344136 * cb - 0.714136 * cr), toByte(c0 + 1.772 * cb), 255 };
             }
+            if (d.ncomp == 4) {
+                // Adobe CMYK is inverted. In YCCK the first three components
+                // after YCbCr conversion are the ink amounts, K is inverted.
+                const k = d.sampleAt(3, planes[3], x, y);
+                const light = if (d.adobe_transform != null) k else 255 - k;
+                for (px[0..3]) |*channel| {
+                    const intensity = if (d.adobe_transform == 0) channel.* else 255 - channel.*;
+                    channel.* = common.mulDiv255(intensity, light);
+                }
+            }
         };
-        return orient(d.gpa, .{ .w = d.w, .h = d.h, .px = out }, d.orientation);
+        const swap = d.orientation >= 5;
+        return .{ .w = if (swap) d.h else d.w, .h = if (swap) d.w else d.h, .px = out };
     }
 
     /// Component sample for output pixel (x, y): triangle-filtered when the
@@ -600,28 +600,4 @@ fn idct8x8(b: *[64]f32) void {
     };
 }
 
-/// Apply an EXIF orientation (1..8) by remapping pixels.
-pub fn orient(gpa: Allocator, img: Decoded, o: u8) Error!Decoded {
-    if (o <= 1 or o > 8) return img;
-    const swap = o >= 5;
-    const nw = if (swap) img.h else img.w;
-    const nh = if (swap) img.w else img.h;
-    const out = try gpa.alloc(u8, img.px.len);
-    for (0..img.h) |y| for (0..img.w) |x| {
-        const W: usize = img.w - 1;
-        const H: usize = img.h - 1;
-        const dst: [2]usize = switch (o) {
-            2 => .{ W - x, y },
-            3 => .{ W - x, H - y },
-            4 => .{ x, H - y },
-            5 => .{ y, x },
-            6 => .{ H - y, x },
-            7 => .{ H - y, W - x },
-            8 => .{ y, W - x },
-            else => .{ x, y },
-        };
-        @memcpy(out[(dst[1] * @as(usize, nw) + dst[0]) * 4 ..][0..4], img.px[(y * @as(usize, img.w) + x) * 4 ..][0..4]);
-    };
-    gpa.free(img.px);
-    return .{ .w = nw, .h = nh, .px = out };
-}
+pub const orient = common.orient;

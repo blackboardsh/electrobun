@@ -42,8 +42,6 @@ center { text-align: center; }
 fieldset { margin: 0 2px; padding: .35em .75em .625em; border: 2px groove #c0c0c0; }
 legend { padding: 0 2px; }
 summary { display: list-item; cursor: default; }
-details > :not(summary) { display: none; }
-details[open] > :not(summary) { display: block; }
 dialog[open] { position: fixed; left: 0; right: 0; margin: auto; padding: 1em; border: 1px solid #000; background-color: #fff; width: fit-content; }
 progress { display: inline-block; width: 10em; height: 1em; border-radius: 4px; background-color: #e5e5e5; overflow: hidden; }
 
@@ -92,3 +90,8 @@ ebui-option[aria-disabled] { color: #a0a0a0; }
 @media (prefers-color-scheme: dark) {
   ebui-listbox { background-color: #2a2b30; color: #ececf0; border-color: rgba(255,255,255,.12); }
 }
+textarea[wrap="off"], textarea[data-code-editor] { white-space: pre; }
+virtual-list, file-tree { display:block; height:240px; overflow:auto; }
+virtual-list > .eb-row, file-tree > .eb-row { white-space:pre; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
+virtual-list > .eb-row:hover, file-tree > .eb-row:hover { background:#88888825; }
+virtual-list > .eb-row.selected, file-tree > .eb-row.selected { background:#497be645; }

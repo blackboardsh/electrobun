@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { desktopTemplateIds } from "../../templates/desktop-catalog.mjs";
 import { assertStrictSemVer } from "../src/shared/strict-semver.js";
 import { validateNativeDevkitManifest } from "./validate-native-devkit.mjs";
 import {
@@ -82,26 +83,19 @@ export function parseTemplateName(args: string[]): string {
 }
 
 export function availableTemplateNames(templatesDir: string): string[] {
-	let entries;
+	let names;
 	try {
-		entries = readdirSync(templatesDir, { withFileTypes: true });
+		names = desktopTemplateIds(templatesDir);
 	} catch (cause) {
 		throw new Error(`Could not read templates directory at ${templatesDir}`, {
 			cause,
 		});
 	}
 
-	return entries
-		.filter((entry) => {
-			if (!entry.isDirectory()) return false;
-			const directory = join(templatesDir, entry.name);
-			return (
-				isFile(join(directory, "hutch.config.ts")) &&
-				isFile(join(directory, "electrobun.config.ts"))
-			);
-		})
-		.map((entry) => entry.name)
-		.sort();
+	return names.filter((name) =>
+		isFile(join(templatesDir, name, "hutch.config.ts")) &&
+		isFile(join(templatesDir, name, "electrobun.config.ts"))
+	);
 }
 
 export function resolveTemplateDirectory(

@@ -183,10 +183,16 @@ test("the packaging entrypoint rejects stale app metadata before creating archiv
 	const sharedRoot = join(packageRoot, "src", "shared");
 	mkdirSync(scriptsRoot, { recursive: true });
 	mkdirSync(sharedRoot, { recursive: true });
-	for (const name of ["package-release.js", "hutch-launcher.mjs", "validate-native-devkit.mjs", "verify-release-toolchain.mjs", "macos-release.js", "windows-binary-architecture.mjs"]) {
+	for (const name of [
+		"package-release.js", "hutch-launcher.mjs", "validate-native-devkit.mjs",
+		"verify-release-toolchain.mjs", "macos-release.js", "windows-binary-architecture.mjs",
+		"verify-spark-devkit.mjs", "stage-zig-sdk.mjs", "stage-spark-shaders.mjs", "windows-msvc-environment.mjs",
+	]) {
 		cpSync(new URL(`./${name}`, import.meta.url), join(scriptsRoot, name));
 	}
-	cpSync(new URL("../src/shared/strict-semver.js", import.meta.url), join(sharedRoot, "strict-semver.js"));
+	for (const name of ["strict-semver.js", "windows-build-target.ts"]) {
+		cpSync(new URL(`../src/shared/${name}`, import.meta.url), join(sharedRoot, name));
+	}
 	writeFileSync(join(sharedRoot, "cottontail-version.ts"), 'export const COTTONTAIL_VERSION = "0.7.0-canary.7";\n');
 	writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ type: "module", version: expected.expectedVersion }));
 	// This fixture exercises the real packaging entrypoint and metadata guard;

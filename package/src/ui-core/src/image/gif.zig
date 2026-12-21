@@ -48,6 +48,7 @@ fn decodeImpl(gpa: Allocator, data: []const u8) Error!Decoded {
                 const iy = try c.u16le();
                 const iw = try c.u16le();
                 const ih = try c.u16le();
+                if (iw == 0 or ih == 0 or @as(u32, ix) + iw > sw or @as(u32, iy) + ih > sh) return error.Invalid;
                 const iflags = try c.u8_();
                 var table = global;
                 if (iflags & 0x80 != 0) table = try c.bytes(3 * (@as(usize, 1) << @intCast((iflags & 7) + 1)));
@@ -65,20 +66,17 @@ fn decodeImpl(gpa: Allocator, data: []const u8) Error!Decoded {
                 const npix = std.math.mul(usize, iw, ih) catch return error.Invalid;
                 const indices = try gpa.alloc(u8, npix);
                 defer gpa.free(indices);
-                @memset(indices, transparent orelse 0);
-                decompress(lzw.items, min_code, indices);
+                try decompress(lzw.items, min_code, indices);
 
                 const out = common.allocRgba(gpa, sw, sh) orelse return error.OutOfMemory;
                 errdefer gpa.free(out);
                 for (0..ih) |row| {
                     const y = iy + interlacedRow(row, ih, interlaced);
-                    if (y >= sh) continue;
                     for (0..iw) |col| {
                         const x = ix + col;
-                        if (x >= sw) continue;
                         const idx = indices[row * iw + col];
                         if (transparent != null and idx == transparent.?) continue;
-                        if (@as(usize, idx) * 3 + 2 >= table.len) continue;
+                        if (@as(usize, idx) * 3 + 2 >= table.len) return error.Invalid;
                         const p = out[(y * sw + x) * 4 ..][0..4];
                         p.* = .{ table[@as(usize, idx) * 3], table[@as(usize, idx) * 3 + 1], table[@as(usize, idx) * 3 + 2], 255 };
                     }
@@ -112,8 +110,8 @@ fn interlacedRow(i: usize, h: usize, interlaced: bool) usize {
     return i;
 }
 
-/// LZW-decode into `out` (stops when `out` is full or the data ends).
-fn decompress(data: []const u8, min_code: u8, out: []u8) void {
+/// Require enough valid LZW codes for every pixel of the first frame.
+fn decompress(data: []const u8, min_code: u8, out: []u8) Error!void {
     const clear: u16 = @as(u16, 1) << @intCast(min_code);
     const eoi = clear + 1;
     var prefix: [4096]u16 = undefined;
@@ -134,7 +132,7 @@ fn decompress(data: []const u8, min_code: u8, out: []u8) void {
     var o: usize = 0;
     while (o < out.len) {
         while (nbits < size) {
-            if (pos >= data.len) return;
+            if (pos >= data.len) return error.Truncated;
             acc |= @as(u32, data[pos]) << nbits;
             pos += 1;
             nbits += 8;
@@ -148,9 +146,9 @@ fn decompress(data: []const u8, min_code: u8, out: []u8) void {
             prev = null;
             continue;
         }
-        if (code == eoi) return;
+        if (code == eoi) return error.Truncated;
         const p = prev orelse {
-            if (code >= clear) return; // must start with a literal
+            if (code >= clear) return error.Invalid; // must start with a literal
             out[o] = @intCast(code);
             o += 1;
             prev = code;
@@ -159,13 +157,13 @@ fn decompress(data: []const u8, min_code: u8, out: []u8) void {
         var cur = code;
         var sp: usize = 0;
         if (code >= next) {
-            if (code != next) return; // corrupt
+            if (code != next) return error.Invalid; // corrupt
             stack[sp] = first[p];
             sp += 1;
             cur = p;
         }
         while (cur >= clear) {
-            if (cur >= 4096 or sp >= stack.len - 1) return;
+            if (cur >= 4096 or sp >= stack.len - 1) return error.Invalid;
             stack[sp] = suffix[cur];
             sp += 1;
             cur = prefix[cur];

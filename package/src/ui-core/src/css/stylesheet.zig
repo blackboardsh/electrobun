@@ -1,5 +1,5 @@
 //! Stylesheet parsing: rules, nesting, @media, @supports, @layer, @keyframes,
-//! @font-face and @property. Everything is allocated from the sheet's arena.
+//! @font-face and @property. The sheet arena owns the parsed rules.
 const std = @import("std");
 const tok = @import("tokenizer.zig");
 const values = @import("values.zig");
@@ -27,6 +27,9 @@ pub const MediaFeature = struct {
 
 /// Disjunction of conjunctions.
 pub const MediaQuery = struct {
+    /// Anonymous size queries share media's length and range syntax. Height
+    /// queries skip inline-only ancestors when finding their query container.
+    target: enum { viewport, inline_size, size } = .viewport,
     alternatives: []const []const MediaFeature,
     negated: []const bool,
 
@@ -132,12 +135,40 @@ pub fn parse(gpa: Allocator, interner: *Interner, src: []const u8) Allocator.Err
         gpa.destroy(sheet);
     }
     const a = sheet.arena();
-    // keep a private copy of the source: raw (var()) values borrow from it
+    // Rules may borrow strings from this private copy of the source.
     const owned = try a.dupe(u8, src);
-    var toks = try tok.tokenizeAll(a, owned);
-    var p = SheetParser{ .sheet = sheet, .interner = interner, .src = owned, .toks = toks.items };
-    _ = &toks;
-    try p.parseRuleList(0, toks.items.len, .{});
+    // Reuse a temporary token buffer at top-level rule boundaries. Nested
+    // blocks still need random access to their complete token span.
+    var scan = tok.Tokenizer.init(owned);
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(gpa);
+    var p = SheetParser{ .sheet = sheet, .interner = interner, .src = owned, .toks = &.{} };
+    defer p.decls.deinit(gpa);
+    var depth: usize = 0;
+    while (true) {
+        const t = scan.next();
+        try tokens.append(gpa, t);
+        switch (t.tag) {
+            .lbrace => {
+                depth += 1;
+                continue;
+            },
+            .rbrace => {
+                if (depth == 0) continue;
+                depth -= 1;
+                if (depth != 0) continue;
+            },
+            .semicolon => if (depth != 0) continue,
+            .eof => {},
+            else => continue,
+        }
+        // srcOf needs the end offset even for an unterminated final block.
+        if (t.tag != .eof) try tokens.append(gpa, .{ .tag = .eof, .start = @intCast(scan.pos) });
+        p.toks = tokens.items;
+        try p.parseRuleList(0, tokens.items.len - 1, .{});
+        if (t.tag == .eof) break;
+        tokens.clearRetainingCapacity();
+    }
     return sheet;
 }
 
@@ -152,6 +183,9 @@ const SheetParser = struct {
     interner: *Interner,
     src: []const u8,
     toks: []const Token,
+    // Nested blocks append above their parent and restore its length when
+    // done. Only the exact final declaration slice lives in the sheet.
+    decls: std.ArrayList(Declaration) = .empty,
     order: u32 = 0,
 
     fn arena(p: *SheetParser) Allocator {
@@ -207,21 +241,28 @@ const SheetParser = struct {
         }
     }
 
+    fn nestedSelectors(p: *SheetParser, text: []const u8) selector.ParseError![]const selector.Selector {
+        const gpa = p.sheet.arena_state.child_allocator;
+        var tokens = try tok.tokenizeAll(gpa, text);
+        defer tokens.deinit(gpa);
+        return selector.parseList(p.arena(), p.interner, tokens.items[0 .. tokens.items.len - 1]);
+    }
+
     fn styleRule(p: *SheetParser, pre_start: usize, pre_end: usize, body_start: usize, body_end: usize, ctx: Context) Allocator.Error!void {
         const a = p.arena();
         var prelude_text = std.mem.trim(u8, p.srcOf(pre_start, pre_end), " \t\r\n");
-        if (ctx.parent_selector) |parent| {
+        const sels = (if (ctx.parent_selector) |parent| nested: {
             prelude_text = try resolveNesting(a, parent, prelude_text);
-        }
-        const sel_toks = try tok.tokenizeAll(a, prelude_text);
-        const sels = selector.parseList(a, p.interner, sel_toks.items[0 .. sel_toks.items.len - 1]) catch |e| switch (e) {
+            break :nested p.nestedSelectors(prelude_text);
+        } else selector.parseList(a, p.interner, p.toks[pre_start..pre_end])) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Invalid => {
                 p.sheet.errors += 1;
                 return;
             },
         };
-        var decls: std.ArrayList(Declaration) = .empty;
+        const base = p.decls.items.len;
+        defer p.decls.shrinkRetainingCapacity(base);
         // Body: declarations, plus nested rules and at-rules
         var i = body_start;
         const rule_index = p.sheet.rules.items.len;
@@ -266,11 +307,11 @@ const SheetParser = struct {
                     // custom property with a {} block value: skip it
                     j = p.matchBlock(j, body_end);
                 }
-                p.declaration(i, j, &decls);
+                try p.declaration(i, j);
                 i = j + 1;
             }
         }
-        p.sheet.rules.items[rule_index].decls = decls.items;
+        p.sheet.rules.items[rule_index].decls = try a.dupe(Declaration, p.decls.items[base..]);
     }
 
     fn looksLikeCustomPropBlock(p: *SheetParser, i: usize, j: usize) bool {
@@ -284,13 +325,14 @@ const SheetParser = struct {
         return p.order;
     }
 
-    fn declaration(p: *SheetParser, start: usize, end: usize, out: *std.ArrayList(Declaration)) void {
-        p.declarationInner(start, end, out) catch {
-            p.sheet.errors += 1;
+    fn declaration(p: *SheetParser, start: usize, end: usize) Allocator.Error!void {
+        p.declarationInner(start, end) catch |err| switch (err) {
+            error.Invalid => p.sheet.errors += 1,
+            error.OutOfMemory => return error.OutOfMemory,
         };
     }
 
-    fn declarationInner(p: *SheetParser, start: usize, end: usize, out: *std.ArrayList(Declaration)) !void {
+    fn declarationInner(p: *SheetParser, start: usize, end: usize) !void {
         var i = start;
         while (i < end and p.toks[i].tag == .whitespace) i += 1;
         if (i >= end or p.toks[i].tag != .ident) return error.Invalid;
@@ -314,7 +356,7 @@ const SheetParser = struct {
                 }
             }
         }
-        try props.parseDeclaration(p.arena(), name, p.toks[i..vend], p.srcOf(i, vend), important, out);
+        try props.parseDeclarationInto(p.arena(), p.sheet.arena_state.child_allocator, name, p.toks[i..vend], p.srcOf(i, vend), important, &p.decls);
     }
 
     fn parseAtRule(p: *SheetParser, at_i: usize, end: usize, ctx: Context) Allocator.Error!usize {
@@ -338,8 +380,23 @@ const SheetParser = struct {
             return j + 1;
         }
         const close = p.matchBlock(j, end);
-        if (eq(name, "media")) {
+        if (eq(name, "media") or eq(name, "container")) {
             const mq = try p.parseMedia(pre_start, pre_end);
+            if (eq(name, "container")) {
+                // A named container cannot silently select an unrelated ancestor.
+                var pre = values.Stream.init(p.toks[pre_start..pre_end]);
+                _ = pre.eatIdent("not");
+                if (pre.next().tag != .lparen or mq.alternatives.len == 0) return close + 1;
+                mq.target = .inline_size;
+                for (mq.alternatives) |features| {
+                    if (features.len == 0) return close + 1;
+                    for (features) |feature| switch (feature.kind) {
+                        .min_width, .max_width => {},
+                        .min_height, .max_height, .portrait, .landscape => mq.target = .size,
+                        else => return close + 1,
+                    };
+                }
+            }
             var list = try a.alloc(*const MediaQuery, ctx.media.len + 1);
             @memcpy(list[0..ctx.media.len], ctx.media);
             list[ctx.media.len] = mq;
@@ -378,12 +435,13 @@ const SheetParser = struct {
         if (ctx.parent_selector) |parent| {
             // nested @media { color: red; .x { } }: wrap as `& { ... }`
             const a = p.arena();
-            const sel_toks = try tok.tokenizeAll(a, parent);
-            const sels = selector.parseList(a, p.interner, sel_toks.items[0 .. sel_toks.items.len - 1]) catch {
+            const sels = p.nestedSelectors(parent) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 p.sheet.errors += 1;
                 return;
             };
-            var decls: std.ArrayList(Declaration) = .empty;
+            const base = p.decls.items.len;
+            defer p.decls.shrinkRetainingCapacity(base);
             const rule_index = p.sheet.rules.items.len;
             try p.sheet.rules.append(a, .{ .selectors = sels, .decls = &.{}, .media = ctx.media, .layer = ctx.layer, .order = p.nextOrder() });
             var i = start;
@@ -417,11 +475,11 @@ const SheetParser = struct {
                     try p.styleRule(i, j, j + 1, close, ctx);
                     i = close + 1;
                 } else {
-                    p.declaration(i, j, &decls);
+                    try p.declaration(i, j);
                     i = j + 1;
                 }
             }
-            p.sheet.rules.items[rule_index].decls = decls.items;
+            p.sheet.rules.items[rule_index].decls = try a.dupe(Declaration, p.decls.items[base..]);
             return;
         }
         try p.parseRuleList(start, end, ctx);
@@ -432,7 +490,7 @@ const SheetParser = struct {
         return std.fmt.allocPrint(p.arena(), "{s}.{s}", .{ p.sheet.layer_names.items[ctx.layer], name });
     }
 
-    fn parseMedia(p: *SheetParser, start: usize, end: usize) !*const MediaQuery {
+    fn parseMedia(p: *SheetParser, start: usize, end: usize) !*MediaQuery {
         const a = p.arena();
         var parts: [16][]const Token = undefined;
         const n = @min(values.Stream.splitCommas(p.toks[start..end], &parts), parts.len);
@@ -550,7 +608,8 @@ const SheetParser = struct {
             while (j < end and p.toks[j].tag != .lbrace) : (j += 1) {}
             if (j >= end) break;
             const close = p.matchBlock(j, end);
-            var decls: std.ArrayList(Declaration) = .empty;
+            const base = p.decls.items.len;
+            defer p.decls.shrinkRetainingCapacity(base);
             var timing: ?props.Timing = null;
             var k = j + 1;
             while (k < close) {
@@ -571,9 +630,10 @@ const SheetParser = struct {
                     _ = ns.next();
                     _ = ns.next(); // colon
                     timing = props.parseTiming(&ns);
-                } else p.declaration(k, e, &decls);
+                } else try p.declaration(k, e);
                 k = e + 1;
             }
+            const decls = try a.dupe(Declaration, p.decls.items[base..]);
             // selectors: from, to, percentages (comma list)
             var sel = values.Stream.init(p.toks[i..j]);
             while (!sel.atEnd()) {
@@ -583,7 +643,7 @@ const SheetParser = struct {
                     .ident => if (eq(t.text, "from")) 0 else if (eq(t.text, "to")) 1 else null,
                     else => null,
                 };
-                if (off) |o| try frames.append(a, .{ .offset = o, .decls = decls.items, .timing = timing });
+                if (off) |o| try frames.append(a, .{ .offset = o, .decls = decls, .timing = timing });
                 _ = sel.eatComma();
             }
             i = close + 1;
@@ -772,8 +832,14 @@ fn resolveNesting(a: Allocator, parent: []const u8, nested: []const u8) ![]const
 
 /// Parse an inline `style="..."` attribute.
 pub fn parseInline(arena: Allocator, src: []const u8, out: *std.ArrayList(Declaration)) Allocator.Error!void {
-    var toks = try tok.tokenizeAll(arena, src);
-    _ = &toks;
+    return parseInlineInto(arena, arena, src, out);
+}
+
+/// Parse directly into a node's reusable declaration list. Tokens are
+/// temporary, and only data owned by the parsed values needs the node arena.
+pub fn parseInlineInto(arena: Allocator, list_allocator: Allocator, src: []const u8, out: *std.ArrayList(Declaration)) Allocator.Error!void {
+    var toks = try tok.tokenizeAll(list_allocator, src);
+    defer toks.deinit(list_allocator);
     const t = toks.items;
     var i: usize = 0;
     while (i < t.len and t[i].tag != .eof) {
@@ -787,7 +853,7 @@ pub fn parseInline(arena: Allocator, src: []const u8, out: *std.ArrayList(Declar
                 else => {},
             }
         }
-        inlineDecl(arena, src, t, i, j, out) catch |e| switch (e) {
+        inlineDecl(arena, list_allocator, src, t, i, j, out) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         };
@@ -795,7 +861,7 @@ pub fn parseInline(arena: Allocator, src: []const u8, out: *std.ArrayList(Declar
     }
 }
 
-fn inlineDecl(arena: Allocator, src: []const u8, t: []const Token, start: usize, end: usize, out: *std.ArrayList(Declaration)) !void {
+fn inlineDecl(arena: Allocator, list_allocator: Allocator, src: []const u8, t: []const Token, start: usize, end: usize, out: *std.ArrayList(Declaration)) !void {
     var i = start;
     while (i < end and t[i].tag == .whitespace) i += 1;
     if (i >= end or t[i].tag != .ident) return error.Invalid;
@@ -814,7 +880,7 @@ fn inlineDecl(arena: Allocator, src: []const u8, t: []const Token, start: usize,
     }
     const vs = t[i].start;
     const ve = t[vend].start;
-    try props.parseDeclaration(arena, name, t[i..vend], src[vs..ve], important, out);
+    try props.parseDeclarationInto(arena, list_allocator, name, t[i..vend], src[vs..ve], important, out);
 }
 
 fn eq(a: []const u8, b: []const u8) bool {
@@ -872,4 +938,97 @@ test "stylesheet parse" {
     try std.testing.expectEqualStrings("0 0 #0000", sheet.properties.items[0].initial.?);
     try std.testing.expectEqual(@as(usize, 1), sheet.rules.items[9].decls.len);
     try std.testing.expect(sheet.errors >= 1);
+}
+
+test "mixed declaration dispatch keeps each property in stripped arm64 ReleaseSmall builds" {
+    var interner = Interner.init(std.testing.allocator);
+    defer interner.deinit();
+    const sheet = try parse(std.testing.allocator, &interner, ".toolbar { display:flex; height:44px; background-color:#111015; width:100%; gap:6px; align-items:center }");
+    defer {
+        sheet.deinit();
+        std.testing.allocator.destroy(sheet);
+    }
+    try std.testing.expectEqual(0, sheet.errors);
+    try std.testing.expectEqual(1, sheet.rules.items.len);
+    const expected = [_]props.PropId{ .display, .height, .background_color, .width, .row_gap, .column_gap, .align_items };
+    const decls = sheet.rules.items[0].decls;
+    try std.testing.expectEqual(expected.len, decls.len);
+    for (decls, expected) |decl, prop| try std.testing.expectEqual(prop, decl.prop);
+    try std.testing.expectEqual(@backingInt(props.Display.flex), decls[0].value.enum_val);
+}
+
+test "reused parse buffers isolate nested declarations and preserve borrowed text" {
+    const gpa = std.testing.allocator;
+    var interner = Interner.init(gpa);
+    defer interner.deinit();
+    const src =
+        \\@layer base, overrides;
+        \\/* } */ .card, .panel {
+        \\  --icon: url(data:image/svg+xml;charset=utf-8,{svg});
+        \\  &:hover { color: var(--theme, red); margin: 1px 2px }
+        \\  @media (min-width: 1px) { opacity: 0.25; }
+        \\  padding: 8px;
+        \\}
+        \\@keyframes pulse { from, 50% { margin: 0 } to { opacity: 1 } }
+        \\.other { --quoted: "};{"; }
+        \\.last { --unfinished: var(--brand)
+    ;
+    const sheet = try parse(gpa, &interner, src);
+    defer {
+        sheet.deinit();
+        gpa.destroy(sheet);
+    }
+    const rules = sheet.rules.items;
+    try std.testing.expectEqual(5, rules.len);
+    try std.testing.expectEqual(2, rules[0].selectors.len);
+    try std.testing.expectEqual(5, rules[0].decls.len);
+    try std.testing.expectEqualStrings("url(data:image/svg+xml;charset=utf-8,{svg})", rules[0].decls[0].value.raw);
+    try std.testing.expectEqual(5, rules[1].decls.len);
+    try std.testing.expectEqualStrings("var(--theme, red)", rules[1].decls[0].value.raw);
+    try std.testing.expectEqual(1, rules[2].decls.len);
+    try std.testing.expectEqual(.opacity, rules[2].decls[0].prop);
+    const frames = sheet.keyframes.items[0].frames;
+    try std.testing.expectEqual(3, frames.len);
+    try std.testing.expectEqual(4, frames[0].decls.len);
+    try std.testing.expectEqual(4, frames[1].decls.len);
+    try std.testing.expectEqual(.opacity, frames[2].decls[0].prop);
+    try std.testing.expectEqualStrings("\"};{\"", rules[3].decls[0].value.raw);
+    try std.testing.expectEqualStrings("var(--brand)", rules[4].decls[0].value.raw);
+}
+
+test "streaming ignored statements keeps scratch space independent of the token count" {
+    // Enough space for the source and current statement, far too little
+    // to retain the token stream of the entire stylesheet.
+    const statement = "@import url(font.css) screen;\n";
+    var src: [statement.len * 1024]u8 = undefined;
+    for (0..1024) |i| @memcpy(src[i * statement.len ..][0..statement.len], statement);
+    var storage: [96 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const gpa = fixed.allocator();
+    var interner = Interner.init(gpa);
+    defer interner.deinit();
+    const sheet = try parse(gpa, &interner, &src);
+    defer {
+        sheet.deinit();
+        gpa.destroy(sheet);
+    }
+    try std.testing.expectEqual(0, sheet.rules.items.len);
+    try std.testing.expectEqual(0, sheet.errors);
+}
+
+test "simple inline values live in the reusable declaration list alone" {
+    const gpa = std.testing.allocator;
+    var values_arena = std.heap.ArenaAllocator.init(gpa);
+    defer values_arena.deinit();
+    var list: std.ArrayList(Declaration) = .empty;
+    defer list.deinit(gpa);
+    try parseInlineInto(values_arena.allocator(), gpa, "padding: 2px 3px; color: #abc;", &list);
+    try std.testing.expectEqual(5, list.items.len);
+    const first = list.items.ptr;
+    list.clearRetainingCapacity();
+    try parseInlineInto(values_arena.allocator(), gpa, "margin: 2px; width: 15px", &list);
+    try std.testing.expectEqual(5, list.items.len);
+    try std.testing.expectEqual(first, list.items.ptr);
+    try std.testing.expectEqual(.width, list.items[4].prop);
+    try std.testing.expectEqual(0, values_arena.queryCapacity());
 }

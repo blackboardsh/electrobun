@@ -40,6 +40,14 @@ pub const Frag = struct {
     last: bool = true,
     /// this text fragment is a generated ellipsis
     ellipsis: bool = false,
+    replacement: bool = false,
+    marker: typography.Marker = .none,
+
+    /// An image is one editable text atom with no generated text glyphs.
+    /// Keep the ordinary fragment and per-glyph storage unchanged.
+    pub fn isImage(f: Frag) bool {
+        return f.replacement and f.marker == .none and f.glyph_start == f.glyph_end;
+    }
 };
 
 pub const PGlyph = struct {
@@ -62,6 +70,7 @@ pub const Line = struct {
     w: f32,
     frag_start: u32,
     frag_end: u32,
+    empty_offset: ?u32 = null,
 };
 
 /// Byte offset into the text as laid out. For form controls this is not the
@@ -74,10 +83,43 @@ pub const password_bullet = "\u{2022}";
 pub const TextOffset = enum(u32) {
     _,
     pub fn of(v: u32) TextOffset {
-        return @enumFromInt(v);
+        return @fromBackingInt(@intCast(v));
     }
     pub fn int(t: TextOffset) u32 {
-        return @intFromEnum(t);
+        return @backingInt(t);
+    }
+};
+
+const markdown_blocks = @import("markdown_blocks.zig");
+const markdown_image = @import("markdown_image.zig");
+const markdown_layout = @import("markdown_layout.zig");
+const typography = @import("markdown_style.zig");
+
+/// Paint coordinates in the same content space as text fragments.
+/// Per-cell ranges keep pointer and caret mapping inside cell boundaries.
+pub const MarkdownBox = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    kind: enum { header, cell, code },
+    last_col: bool = false,
+    last_row: bool = false,
+    start: u32 = 0,
+    end: u32 = 0,
+    frag_start: u32 = 0,
+    frag_end: u32 = 0,
+    text_x: f32 = 0,
+    padding_y: f32 = 0,
+    text_height: f32 = 0,
+    last_text_y: f32 = 0,
+
+    /// Snap vertical cell padding to the closest text band, including a
+    /// short cell next to a longer one whose text spans several lines.
+    pub fn bandY(cell: MarkdownBox, y: f32) f32 {
+        const top = cell.y + cell.padding_y;
+        if (cell.last_text_y <= top or cell.text_height <= 0) return top;
+        return top + std.math.clamp(@floor((y - top) / cell.text_height) * cell.text_height, 0, cell.last_text_y - top);
     }
 };
 
@@ -86,6 +128,20 @@ pub const InlineLayout = struct {
     lines: []Line = &.{},
     frags: []Frag = &.{},
     glyphs: []PGlyph = &.{},
+    markdown: ?*const MarkdownStyles = null,
+    markdown_metrics: ?*const typography.Metrics = null,
+    /// Source offset at the start of each visual Markdown row. A hard
+    /// break includes any hidden prefix. Soft wraps include opening syntax.
+    visual_starts: []const u32 = &.{},
+    /// Source line per visual row in a wrapped, numbered code field. Ordinary
+    /// fields use the row index directly and need no additional storage.
+    code_lines: []const u32 = &.{},
+    markdown_boxes: []const MarkdownBox = &.{},
+    /// Quotes can span soft lines above and below the visible window.
+    markdown_quotes: []const u32 = &.{},
+    markdown_images: []markdown_image.Box = &.{},
+    markdown_spans: []const @import("markdown.zig").Span = &.{},
+    syntax: []const @import("code_syntax.zig").Kind = &.{},
     width: f32 = 0,
     height: f32 = 0,
     first_baseline: f32 = 0,
@@ -93,9 +149,71 @@ pub const InlineLayout = struct {
     min_content: f32 = 0,
     max_content: f32 = 0,
 
+    const MarkdownStyles = std.AutoHashMapUnmanaged(u16, *Style);
+
+    // Paint-only changes replace the node style arena but reuse line
+    // geometry. Rebind borrowed slices (e.g. text shadows) and colors.
+    pub fn refreshMarkdown(il: *const InlineLayout, base: *const Style) void {
+        const styles = il.markdown orelse return;
+        var it = styles.iterator();
+        while (it.next()) |entry| entry.value_ptr.*.* = @import("markdown.zig").styledBlock(base, entry.key_ptr.*, il.markdown_metrics);
+    }
     pub fn destroy(il: *InlineLayout, gpa: Allocator) void {
         il.arena.deinit();
         gpa.destroy(il);
+    }
+
+    pub fn imageIndexAt(il: *const InlineLayout, start: u32) ?usize {
+        var lo: usize = 0;
+        var hi = il.markdown_images.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const offset = il.markdown_images[mid].start;
+            if (start == offset) return mid;
+            if (offset < start) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    /// Markers reserve a trailing gap, but that space is not clickable.
+    pub fn markerRect(il: *const InlineLayout, f: Frag) geom.Rect {
+        const line = il.lines[f.line];
+        if (f.marker == .quote) return .{ .x = f.x, .y = line.y, .w = il.markdown_metrics.?.quote_width, .h = f.h };
+        return .{ .x = f.x, .y = f.y, .w = f.h, .h = f.h };
+    }
+
+    /// Share pixel edges between painting, the selection and the pointer.
+    /// Keep the final device pixel of a rule inside the quoted line block.
+    pub fn markerScreenRect(il: *const InlineLayout, f: Frag, ox: f32, oy: f32, scale: f32) geom.Rect {
+        const rect = il.markerRect(f).translate(ox, oy);
+        const x = @round(rect.x * scale) / scale;
+        if (f.marker == .quote) {
+            const h = @max(1, @floor(rect.h * scale)) / scale;
+            return .{ .x = x, .y = @round(rect.bottom() * scale) / scale - h, .w = rect.w, .h = h };
+        }
+        const size = @max(1, @round(rect.w * scale)) / scale;
+        return .{ .x = x, .y = @round(rect.y * scale) / scale, .w = size, .h = size };
+    }
+
+    /// Tall images expand the line but the insertion point stays the
+    /// height of the surrounding text, centered on its actual baseline.
+    pub fn textBand(il: *const InlineLayout, f: Frag, inset: f32) geom.Rect {
+        const line = il.lines[f.line];
+        var padding = inset;
+        var h = line.h - 2 * padding;
+        if (il.markdown_metrics != null) {
+            if (markdown_layout.cellAt(il.markdown_boxes, line.y, .{ .offset = f.text_start })) |box| {
+                padding = box.padding_y + (f.baseline - line.baseline);
+                h = box.text_height;
+            }
+        }
+        if (il.markdown_images.len == 0 or h <= f.style.font_size * 2)
+            return .{ .y = line.y + padding, .h = h };
+        const height = @min(h, f.style.line_height.resolve(f.style.font_size, 1.3));
+        return .{
+            .y = std.math.clamp(f.baseline - f.style.font_size * 0.33 - height / 2, line.y + padding, line.y + padding + h - height),
+            .h = height,
+        };
     }
 
     /// Caret rectangle (IFC coordinates) for an offset in `node`'s laid-out text.
@@ -104,20 +222,68 @@ pub const InlineLayout = struct {
     pub fn caretAt(il: *const InlineLayout, node: NodeId, at: TextOffset) ?Caret {
         const offset = at.int();
         var best: ?Caret = null;
-        for (il.frags) |f| {
+        var padding: f32 = 0;
+        var fragments = il.frags;
+        if (il.visual_starts.len != 0) {
+            // Hidden syntax has no glyph. Keep its caret on the same row,
+            // including leading/trailing delimiters and entirely empty lines.
+            var lo: usize = 0;
+            var hi = il.visual_starts.len;
+            while (lo + 1 < hi) {
+                const mid = (lo + hi) / 2;
+                if (il.visual_starts[mid] <= offset) lo = mid else hi = mid;
+            }
+            const row = il.lines[lo];
+            fragments = il.frags[row.frag_start..row.frag_end];
+            best = .{ .x = row.x, .y = row.y, .h = row.h };
+            if (markdown_layout.cellAt(il.markdown_boxes, row.y, .{ .offset = offset })) |cell| {
+                fragments = il.frags[cell.frag_start..cell.frag_end];
+                padding = cell.padding_y;
+                best = .{ .x = cell.text_x, .y = row.y + padding, .h = cell.text_height };
+            }
+        }
+        for (fragments) |f| {
             if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
-            if (offset < f.text_start or offset > f.text_end) continue;
+            if (offset < f.text_start) continue;
+            if (offset > f.text_end) {
+                if (il.visual_starts.len != 0) {
+                    best.?.x = f.x + f.w;
+                    if (padding > 0 and il.markdown_metrics != null) best.?.y = il.textBand(f, padding).y;
+                }
+                continue;
+            }
+            if (f.isImage()) {
+                const band = il.textBand(f, padding);
+                const edge = Caret{ .x = if (offset < f.text_end) f.x else f.x + f.w, .y = band.y, .h = band.h };
+                if (offset < f.text_end) return edge;
+                best = edge;
+                continue;
+            }
+            if (f.marker != .none) {
+                const progress = @as(f32, @floatFromInt(offset - f.text_start)) / @as(f32, @floatFromInt(f.text_end - f.text_start));
+                if (offset < f.text_end) return .{ .x = f.x + il.markerRect(f).w * progress, .y = il.lines[f.line].y, .h = il.lines[f.line].h };
+                best.?.x = f.x + f.w;
+                continue;
+            }
+            if (f.replacement and offset < f.text_end) {
+                // The state byte inside [x] still addresses the checkbox.
+                const part = @as(f32, @floatFromInt(offset - f.text_start)) / @as(f32, @floatFromInt(f.text_end - f.text_start));
+                return .{ .x = f.x + f.w * part, .y = il.lines[f.line].y, .h = il.lines[f.line].h };
+            }
             var x = f.x;
             for (il.glyphs[f.glyph_start..f.glyph_end]) |g| {
                 if (g.src >= offset) break;
                 x = f.x + g.x + g.advance;
             }
-            const line = il.lines[f.line];
-            const r = Caret{ .x = x, .y = line.y, .h = line.h };
+            const band = il.textBand(f, padding);
+            const r = Caret{ .x = x, .y = band.y, .h = band.h };
             if (offset < f.text_end) return r;
             best = r;
         }
         if (best == null and il.lines.len > 0) {
+            for (il.lines) |line| {
+                if (line.empty_offset == offset) return .{ .x = line.x, .y = line.y, .h = line.h };
+            }
             const l = il.lines[0];
             return Caret{ .x = l.x, .y = l.y, .h = l.h };
         }
@@ -132,18 +298,31 @@ pub const InlineLayout = struct {
     fn offsetAtRaw(il: *const InlineLayout, node: NodeId, px: f32, py: f32) ?u32 {
         if (il.lines.len == 0) return null;
         var li: usize = 0;
+        const y = markdown_layout.hitY(il.markdown_boxes, py);
         for (il.lines, 0..) |l, i| {
-            if (py >= l.y) li = i;
+            if (y >= l.y) li = i;
         }
         const line = il.lines[li];
+        var fragments = il.frags[line.frag_start..line.frag_end];
+        var band: ?f32 = null;
+        if (markdown_layout.cellAt(il.markdown_boxes, line.y, .{ .x = px })) |cell| {
+            if (cell.frag_start == cell.frag_end) return cell.start;
+            if (cell.last_text_y > cell.y + cell.padding_y) band = cell.bandY(py) - cell.y - cell.padding_y;
+            fragments = il.frags[cell.frag_start..cell.frag_end];
+        } else if (line.empty_offset) |offset| return offset;
         var best: ?u32 = null;
         var best_d: f32 = std.math.inf(f32);
-        for (il.frags[line.frag_start..line.frag_end]) |f| {
+        for (fragments) |f| {
             if (f.kind != .text or f.item.node != node or f.ellipsis) continue;
+            if (band) |offset| if (@abs(f.baseline - line.baseline - offset) > 0.01) continue;
             // candidate caret positions at each glyph boundary
             var x = f.x;
             var off = f.text_start;
+            // At a gap between runs the same point can represent two source
+            // positions. Clicking into the right run should edit that run.
+            if (il.visual_starts.len != 0 and px >= x and px - x == best_d) best = off;
             consider(&best, &best_d, x, off, px);
+            if (f.isImage() or f.marker != .none) consider(&best, &best_d, x + f.w, f.text_end, px);
             for (il.glyphs[f.glyph_start..f.glyph_end], 0..) |g, gi| {
                 x = f.x + g.x + g.advance;
                 const next_src = if (f.glyph_start + gi + 1 < f.glyph_end) il.glyphs[f.glyph_start + gi + 1].src else f.text_end;
@@ -197,6 +376,10 @@ const ItemKind = enum(u8) { text, atomic, open, close, br };
 
 const ItemData = struct {
     kind: ItemKind,
+    replacement: bool = false,
+    marker: typography.Marker = .none,
+    cell_width: ?f32 = null,
+    newline_offset: u32 = 0,
     item: Item,
     style: *const Style,
     /// processed text (text items)
@@ -219,7 +402,7 @@ const ItemData = struct {
     edge: f32 = 0,
     /// vertical baseline shift for sub/super
     shift: f32 = 0,
-    depth: u16 = 0,
+    image_index: ?u32 = null,
 
     /// End (exclusive, in processed text) of the cluster starting at `start`:
     /// the next cluster in text order, whatever order the glyphs are in.
@@ -256,11 +439,147 @@ pub const Builder = struct {
     units: std.ArrayList(Unit) = .empty,
     collapse_space: bool = true,
     owner_wraps: bool = true,
+    markdown_source: ?[]const u8 = null,
+    markdown_visual: bool = false,
+    image_atoms: bool = false,
+    visual_kinds: []const u16 = &.{},
+    blocks: []const markdown_blocks.Block = &.{},
+    markdown_runs: ?[]const @import("paint.zig").TextRun = null,
+
+    // The style cache belongs to this layout, so fragment styles stay
+    // valid for paint after the builder's scratch arena is released.
+    fn addMarkdown(b: *Builder, in: Input, src: []const u8, output: Allocator, il: *InlineLayout) !*const InlineLayout.MarkdownStyles {
+        const md = @import("markdown.zig");
+        const kinds = try b.arena.alloc(u16, src.len);
+        if (b.markdown_runs) |runs| {
+            // Each range is a separate document. An unfinished fence in a
+            // streaming message must not affect later messages or plain text.
+            @memset(kinds, 0);
+            var spans: std.ArrayList(md.Span) = .empty;
+            for (runs) |run| {
+                if (run.foreground != null or run.background != null or run.end > src.len or run.start >= run.end) continue;
+                const local = try md.classify(src[run.start..run.end], kinds[run.start..run.end], output);
+                for (local) |span| try spans.append(output, .{
+                    .start = span.start + run.start,
+                    .end = span.end + run.start,
+                    .action = span.action,
+                });
+            }
+            il.markdown_spans = spans.items;
+        } else if (b.markdown_visual) {
+            b.blocks = try markdown_blocks.blocks(b.arena, src);
+            if (typography.metrics(in.owner_style)) |m| {
+                const metrics = try output.create(typography.Metrics);
+                metrics.* = m;
+                il.markdown_metrics = metrics;
+            }
+            var images: md.ImageList = .empty;
+            il.markdown_spans = try md.visualLayout(src, kinds, output, b.blocks, if (b.image_atoms) &images else null, il.markdown_metrics);
+            if (b.image_atoms) {
+                const bindings = if (b.L.hooks.control_images) |read| read(b.L.hooks.ctx, in.owner.node, images.items) else &.{};
+                il.markdown_images = try output.alloc(markdown_image.Box, images.items.len);
+                var blocks = b.blocks;
+                for (images.items, il.markdown_images, 0..) |source, *box, i| {
+                    const bound = if (i < bindings.len and bindings[i].source.start == source.start and bindings[i].source.end == source.end) bindings[i] else null;
+                    const width = if (markdown_layout.contains(&blocks, source.start)) markdown_layout.cellWidth(blocks[0], il.markdown_metrics, in.avail) orelse in.avail else in.avail;
+                    box.* = try markdown_image.Box.measure(b.L, output, in.owner_style, width, source, bound);
+                }
+            }
+            b.visual_kinds = kinds;
+            if (b.blocks.len != 0) {
+                // Many short cells can otherwise grow the scratch item array
+                // repeatedly. Count visible runs, not hidden or empty cells.
+                var runs: usize = 0;
+                for (kinds, 0..) |kind, i| {
+                    if (md.hidden(kind)) continue;
+                    if (i == 0 or kinds[i - 1] != kind or src[i] == '\n' or src[i - 1] == '\n' or md.replacement(kind) != null) runs += 1;
+                }
+                try b.items.ensureTotalCapacityPrecise(b.arena, runs);
+            }
+        } else il.markdown_spans = try md.classify(src, kinds, output);
+        const styles = try output.create(InlineLayout.MarkdownStyles);
+        styles.* = .empty;
+        var start: usize = 0;
+        var image_index: usize = 0;
+        while (start < src.len) {
+            const kind = kinds[start];
+            if (md.imageStart(kind)) {
+                const box = il.markdown_images[image_index];
+                const fid = b.L.fonts.resolve(layout.fontSpec(in.owner_style));
+                const metrics = b.L.fonts.metrics(fid);
+                const middle = (box.height + metrics.x_height) / 2;
+                try b.addAtomic(in.owner, in.owner_style, box.width, box.height, middle, .{});
+                b.items.items[b.items.items.len - 1].image_index = @intCast(image_index);
+                start = box.end;
+                image_index += 1;
+                continue;
+            }
+            const glyph = if (b.markdown_visual) md.replacement(kind) else null;
+            var end = start + 1;
+            if (glyph != null) {
+                // Adjacent quotes are separate glyphs even when their kinds
+                // match. Only a checkbox consumes a three-byte marker.
+                if (src[start] == '[') end = start + 3;
+            } else {
+                while (end < src.len and kinds[end] == kind) end += 1;
+                if (b.markdown_visual and md.hidden(kind)) {
+                    start = end;
+                    continue;
+                }
+            }
+            // A styled marker is an atomic object rather than a font glyph.
+            // Preserve its source range and reserve the real gap during wrap.
+            const mark = md.blockMarker(kind);
+            if (mark != .none and il.markdown_metrics != null) {
+                const m = il.markdown_metrics.?;
+                const size: f32 = if (mark == .quote) 0 else m.task_size;
+                const baseline = if (mark == .checked) (size + b.L.fonts.metrics(b.L.fonts.resolve(layout.fontSpec(in.owner_style))).x_height) / 2 else size;
+                try b.addAtomic(in.owner, in.owner_style, m.advance(mark), size, baseline, .{});
+                const item = &b.items.items[b.items.items.len - 1];
+                item.marker = mark;
+                item.src_map = try b.arena.dupe(u32, &.{ @intCast(start), @intCast(end) });
+                start = if (end < src.len and src[end] == ' ') end + 1 else end;
+                continue;
+            }
+            const st = if (kind == 0) in.owner_style else styles.get(kind) orelse blk: {
+                const s = try output.create(Style);
+                s.* = md.styledBlock(in.owner_style, kind, il.markdown_metrics);
+                try styles.put(output, kind, s);
+                break :blk s;
+            };
+            if (glyph) |text| {
+                // Map every byte of the replacement to the source marker.
+                // The sentinel addresses its end, independent of UTF-8 size.
+                const map = try b.arena.alloc(u32, text.len + 1);
+                @memset(map[0..text.len], @intCast(start));
+                map[text.len] = @intCast(end);
+                try b.pushTextItem(in.owner, st, text, map);
+                b.items.items[b.items.items.len - 1].replacement = true;
+                b.collapse_space = false;
+            } else try b.addTextAt(in.owner, st, src[start..end], start);
+            start = end;
+        }
+        return styles;
+    }
 
     pub fn addText(b: *Builder, item: Item, st: *const Style, src: []const u8) !void {
+        try b.addTextAt(item, st, src, 0);
+    }
+
+    fn addTextAt(b: *Builder, item: Item, st: *const Style, src: []const u8, base: usize) !void {
         if (src.len == 0) return;
+        // Most visual table cells need no transformation. Avoid constructing
+        // two growable scratch buffers for every source run.
+        if (b.blocks.len != 0 and st.text_transform == .none and std.mem.indexOfAny(u8, src, "\n\r\t") == null) {
+            const map = try b.arena.alloc(u32, src.len + 1);
+            for (map, base..) |*offset, i| offset.* = @intCast(i);
+            b.collapse_space = false;
+            return b.pushTextItem(item, st, src, map);
+        }
         const ws = st.white_space;
-        const collapse = ws == .normal or ws == .nowrap or ws == .pre_line;
+        // Visual editing must preserve literal indentation and source
+        // line breaks even if the enclosing theme overrides white-space.
+        const collapse = !b.markdown_visual and (ws == .normal or ws == .nowrap or ws == .pre_line);
         var out: std.ArrayList(u8) = .empty;
         var map: std.ArrayList(u32) = .empty;
         var i: usize = 0;
@@ -270,15 +589,15 @@ pub const Builder = struct {
                 i += 1;
                 continue;
             }
-            if (c == '\n' and !(ws == .normal or ws == .nowrap)) {
+            if (c == '\n' and (b.markdown_visual or !(ws == .normal or ws == .nowrap))) {
                 // preserved newline: forced break item
                 if (out.items.len > 0) {
-                    try map.append(b.arena, @intCast(i)); // end sentinel: the newline
+                    try map.append(b.arena, @intCast(base + i)); // end sentinel: the newline
                     try b.pushTextItem(item, st, out.items, map.items);
                 }
                 out = .empty;
                 map = .empty;
-                try b.items.append(b.arena, .{ .kind = .br, .item = item, .style = st });
+                try b.items.append(b.arena, .{ .kind = .br, .item = item, .style = st, .newline_offset = @intCast(base + i) });
                 b.collapse_space = true;
                 i += 1;
                 // pre-line: whitespace after a newline collapses
@@ -288,7 +607,7 @@ pub const Builder = struct {
             if (collapse and is_space) {
                 if (!b.collapse_space) {
                     try out.append(b.arena, ' ');
-                    try map.append(b.arena, @intCast(i));
+                    try map.append(b.arena, @intCast(base + i));
                     b.collapse_space = true;
                 }
                 i += 1;
@@ -298,7 +617,7 @@ pub const Builder = struct {
                 const n: usize = @intFromFloat(@max(1, st.tab_size));
                 for (0..n) |_| {
                     try out.append(b.arena, ' ');
-                    try map.append(b.arena, @intCast(i));
+                    try map.append(b.arena, @intCast(base + i));
                 }
                 i += 1;
                 continue;
@@ -316,7 +635,7 @@ pub const Builder = struct {
                         if (!prev_alpha) ch = std.ascii.toUpper(c);
                     }
                     try out.append(b.arena, ch);
-                    try map.append(b.arena, @intCast(i));
+                    try map.append(b.arena, @intCast(base + i));
                     i += 1;
                     b.collapse_space = false;
                     continue;
@@ -325,14 +644,14 @@ pub const Builder = struct {
             }
             for (src[i..end], i..) |byte, si| {
                 try out.append(b.arena, byte);
-                try map.append(b.arena, @intCast(si));
+                try map.append(b.arena, @intCast(base + si));
             }
             b.collapse_space = false;
             i = end;
         }
         if (!collapse) b.collapse_space = false;
         if (out.items.len > 0) {
-            try map.append(b.arena, @intCast(i)); // end sentinel
+            try map.append(b.arena, @intCast(base + i)); // end sentinel
             try b.pushTextItem(item, st, out.items, map.items);
         }
     }
@@ -411,16 +730,21 @@ pub const Builder = struct {
 
     // -------------------------------------------------------------------
 
-    fn buildUnits(b: *Builder) !void {
+    fn buildUnits(b: *Builder, il: *const InlineLayout, wrapped_code: bool, available: ?f32) !void {
+        var remaining = b.blocks;
         for (b.items.items, 0..) |*it, ii| {
             const idx: u32 = @intCast(ii);
             switch (it.kind) {
                 .text => {
                     const st = it.style;
-                    const wrap = st.white_space != .nowrap and st.white_space != .pre;
+                    // Blocks preserve source rows. Oversize tables and code
+                    // scroll horizontally inside the textarea.
+                    const block = remaining.len != 0 and markdown_layout.contains(&remaining, it.src_map[0]);
+                    if (block) it.cell_width = markdown_layout.cellWidth(remaining[0], il.markdown_metrics, available);
+                    const wrap = !block and st.white_space != .nowrap and st.white_space != .pre;
                     const break_all = st.word_break == .break_all;
                     const emergency = st.overflow_wrap != .normal or st.word_break == .break_word;
-                    const collapsible = st.white_space == .normal or st.white_space == .nowrap or st.white_space == .pre_line or st.white_space == .pre_wrap;
+                    const collapsible = !block and !wrapped_code and (st.white_space == .normal or st.white_space == .nowrap or st.white_space == .pre_line or st.white_space == .pre_wrap);
                     const gs = it.glyphs;
                     var gi: usize = 0;
                     while (gi < gs.len) {
@@ -467,7 +791,12 @@ pub const Builder = struct {
                     }
                 },
                 .atomic => {
-                    const wrap = b.ownerWraps();
+                    if (it.marker != .none) {
+                        try b.units.append(b.arena, .{ .kind = .atomic, .item = idx, .width = it.aw });
+                        continue;
+                    }
+                    const block = if (it.image_index) |index| markdown_layout.contains(&remaining, il.markdown_images[index].start) else false;
+                    const wrap = !block and b.ownerWraps();
                     // break opportunities around atomic inlines
                     if (b.units.items.len > 0 and wrap) b.units.items[b.units.items.len - 1].break_after = true;
                     try b.units.append(b.arena, .{ .kind = .atomic, .item = idx, .width = it.aw + it.amargin.left + it.amargin.right, .break_after = wrap });
@@ -490,7 +819,23 @@ pub const Builder = struct {
         errdefer il.destroy(b.gpa);
         const out_a = il.arena.allocator();
         b.owner_wraps = in.owner_style.white_space != .nowrap and in.owner_style.white_space != .pre;
-        try b.buildUnits();
+        if (b.markdown_source) |src| {
+            il.markdown = try b.addMarkdown(in, src, out_a, il);
+        }
+        const textarea = if (b.L.doc.get(in.owner.node)) |n| n.tag == b.L.doc.atoms.textarea else false;
+        // Avoid retaining successive copies of large unwrapped documents
+        // in the scratch and output arenas while these arrays grow.
+        const reserve = b.blocks.len != 0 or (textarea and !b.owner_wraps and b.markdown_source == null and in.owner_style.line_clamp == null);
+        if (reserve) {
+            var count: usize = 0;
+            for (b.items.items) |it| count += if (it.kind == .text) it.glyphs.len else 1;
+            try b.units.ensureTotalCapacityPrecise(b.arena, count);
+        }
+        // Soft wrapping in source fields must keep indentation and trailing
+        // spaces selectable, including a line consisting only of whitespace.
+        const wrapped_code = textarea and !b.markdown_visual and in.owner_style.white_space == .pre_wrap and
+            b.L.doc.getAttribute(in.owner.node, "data-code-editor") != null;
+        try b.buildUnits(il, wrapped_code, in.avail);
         const units = b.units.items;
 
         // intrinsic widths
@@ -528,21 +873,25 @@ pub const Builder = struct {
         }
 
         // ---- line breaking ----
-        const LineRange = struct { start: usize, end: usize };
+        const LineRange = struct { start: usize, end: usize, hanging: f32 = 0 };
         var ranges: std.ArrayList(LineRange) = .empty;
         const avail = in.avail orelse std.math.inf(f32);
         {
             var line_start: usize = 0;
             // skip leading collapsible spaces
-            while (line_start < units.len and units[line_start].space) line_start += 1;
+            while (!b.markdown_visual and line_start < units.len and units[line_start].space) line_start += 1;
             var w: f32 = in.indent;
+            var hanging: f32 = 0;
+            var marker_width: f32 = 0;
             var last_break: ?usize = null;
             var last_emergency: ?usize = null;
             var i: usize = line_start;
             while (i < units.len) {
                 const u = units[i];
                 if (u.kind == .forced_break) {
-                    try ranges.append(b.arena, .{ .start = line_start, .end = i + 1 });
+                    try ranges.append(b.arena, .{ .start = line_start, .end = i + 1, .hanging = hanging });
+                    hanging = 0;
+                    marker_width = 0;
                     line_start = i + 1;
                     w = 0;
                     last_break = null;
@@ -555,11 +904,12 @@ pub const Builder = struct {
                     var brk: ?usize = last_break;
                     if (brk == null) brk = last_emergency;
                     if (brk) |bi| {
-                        try ranges.append(b.arena, .{ .start = line_start, .end = bi + 1 });
+                        try ranges.append(b.arena, .{ .start = line_start, .end = bi + 1, .hanging = hanging });
+                        hanging = marker_width;
                         line_start = bi + 1;
-                        while (line_start < units.len and units[line_start].space and units[line_start].kind != .forced_break) line_start += 1;
+                        while (!b.markdown_visual and line_start < units.len and units[line_start].space and units[line_start].kind != .forced_break) line_start += 1;
                         // re-measure from new line start to i
-                        w = 0;
+                        w = hanging;
                         last_break = null;
                         last_emergency = null;
                         var k = line_start;
@@ -573,12 +923,13 @@ pub const Builder = struct {
                     }
                 }
                 w += u.width;
+                if (u.kind == .atomic and b.items.items[u.item].marker != .none) marker_width += u.width;
                 if (u.break_after) last_break = i;
                 if (u.emergency_after) last_emergency = i;
                 i += 1;
             }
-            if (line_start < units.len or ranges.items.len == 0) {
-                try ranges.append(b.arena, .{ .start = line_start, .end = units.len });
+            if (line_start < units.len or ranges.items.len == 0 or (textarea and units.len > 0 and units[units.len - 1].kind == .forced_break)) {
+                try ranges.append(b.arena, .{ .start = line_start, .end = units.len, .hanging = hanging });
             }
         }
 
@@ -595,6 +946,24 @@ pub const Builder = struct {
         var lines: std.ArrayList(Line) = .empty;
         var frags: std.ArrayList(Frag) = .empty;
         var glyphs: std.ArrayList(PGlyph) = .empty;
+        if (reserve and in.perform) {
+            // One text fragment per shaped run on each row. Reserve the
+            // final arrays once instead of growing copies in the layout arena.
+            var glyph_count: usize = 0;
+            var frag_count: usize = 0;
+            for (ranges.items) |r| {
+                var previous: ?u32 = null;
+                for (units[r.start..r.end]) |u| {
+                    if (u.kind != .glyph) continue;
+                    glyph_count += 1;
+                    if (previous != u.item) frag_count += 1;
+                    previous = u.item;
+                }
+            }
+            try lines.ensureTotalCapacityPrecise(out_a, ranges.items.len);
+            try frags.ensureTotalCapacityPrecise(out_a, frag_count);
+            try glyphs.ensureTotalCapacityPrecise(out_a, glyph_count);
+        }
         const owner_fid = b.L.fonts.resolve(layout.fontSpec(in.owner_style));
         const owner_m = b.L.fonts.metrics(owner_fid);
         var y: f32 = 0;
@@ -602,13 +971,23 @@ pub const Builder = struct {
         // inline boxes open across lines
         var open_stack: std.ArrayList(u32) = .empty;
 
+        const visual_starts = if (b.markdown_visual and in.perform) try out_a.alloc(u32, ranges.items.len) else null;
+        const code_lines = if (wrapped_code and in.perform and b.L.doc.getAttribute(in.owner.node, "data-line-numbers") != null)
+            try out_a.alloc(u32, ranges.items.len)
+        else
+            null;
+        var source_line: u32 = 0;
         for (ranges.items, 0..) |r, li| {
+            if (code_lines) |numbers| {
+                numbers[li] = source_line;
+                if (r.end > r.start and units[r.end - 1].kind == .forced_break) source_line += 1;
+            }
             var end = r.end;
             const is_last_line = li == ranges.items.len - 1;
             // trailing hanging spaces / forced break
             var content_end = end;
             while (content_end > r.start and (units[content_end - 1].space or units[content_end - 1].kind == .forced_break)) content_end -= 1;
-            var line_w: f32 = if (li == 0) in.indent else 0;
+            var line_w: f32 = if (li == 0) in.indent else r.hanging;
             for (units[r.start..content_end]) |u| line_w += u.width;
 
             // ellipsis
@@ -688,12 +1067,12 @@ pub const Builder = struct {
                 if (it.style.vertical_align == .bottom) top = @min(top, bottom - oh);
             }
             var line_h = bottom - top;
-            if (empty_line and units.len > 0 and r.end > r.start and units[r.end - 1].kind != .forced_break) line_h = 0;
+            if (!b.markdown_visual and empty_line and units.len > 0 and r.end > r.start and units[r.end - 1].kind != .forced_break) line_h = 0;
             const baseline = y - top;
 
             // horizontal alignment
             const align_w = if (in.avail) |a| a else line_w;
-            var x0: f32 = if (li == 0) in.indent else 0;
+            var x0: f32 = if (li == 0) in.indent else r.hanging;
             var justify_extra: f32 = 0;
             const ta = resolveAlign(in.owner_style.text_align);
             if (in.avail != null and line_w < align_w) {
@@ -738,6 +1117,12 @@ pub const Builder = struct {
                             while (kk < end and units[kk].kind == .glyph and units[kk].item == u.item) : (kk += 1) {
                                 const uu = units[kk];
                                 const g = it.glyphs[uu.glyph];
+                                // Keep shaped clusters intact. Fixed table cells wrap
+                                // independent word fragments within each source row.
+                                if (it.cell_width) |limit| if (kk > k and uu.width > 0) {
+                                    const prev = it.glyphs[units[kk - 1].glyph].cluster;
+                                    if (prev != g.cluster and (pen + uu.width > limit + 0.01 or (prev < it.text.len and it.text[prev] == ' '))) break;
+                                };
                                 const gc = @min(g.cluster, @as(u32, @intCast(it.text.len)));
                                 cmin = @min(cmin, gc);
                                 cmax = @max(cmax, it.clusterEnd(gc));
@@ -748,7 +1133,6 @@ pub const Builder = struct {
                             }
                             const tstart = it.src_map[@min(cmin, it.src_map.len - 1)];
                             const tend = it.src_map[@min(cmax, it.src_map.len - 1)];
-
 
                             try frags.append(out_a, .{
                                 .kind = .text,
@@ -764,6 +1148,7 @@ pub const Builder = struct {
                                 .glyph_end = @intCast(glyphs.items.len),
                                 .text_start = tstart,
                                 .text_end = @max(tstart, tend),
+                                .replacement = it.replacement,
                             });
                             x += pen;
                             k = kk;
@@ -774,7 +1159,40 @@ pub const Builder = struct {
                             var ty = baseline - asc + it.shift + it.amargin.top;
                             if (it.style.vertical_align == .top) ty = y + it.amargin.top;
                             if (it.style.vertical_align == .bottom) ty = y + line_h - it.ah - it.amargin.bottom;
-                            try frags.append(out_a, .{ .kind = .atomic, .item = it.item, .style = it.style, .line = @intCast(li), .x = x + it.amargin.left, .y = ty, .w = it.aw, .h = it.ah, .baseline = baseline });
+                            if (it.marker != .none) {
+                                try frags.append(out_a, .{
+                                    .kind = .text,
+                                    .item = it.item,
+                                    .style = it.style,
+                                    .line = @intCast(li),
+                                    .x = x,
+                                    .y = ty,
+                                    .w = it.aw,
+                                    .h = it.ah,
+                                    .baseline = baseline,
+                                    .text_start = it.src_map[0],
+                                    .text_end = it.src_map[1],
+                                    .replacement = true,
+                                    .marker = it.marker,
+                                });
+                            } else if (it.image_index) |index| {
+                                const image = &il.markdown_images[index];
+                                image.fragment = @intCast(frags.items.len);
+                                try frags.append(out_a, .{
+                                    .kind = .text,
+                                    .item = it.item,
+                                    .style = it.style,
+                                    .line = @intCast(li),
+                                    .x = x,
+                                    .y = ty,
+                                    .w = it.aw,
+                                    .h = it.ah,
+                                    .baseline = baseline,
+                                    .text_start = image.start,
+                                    .text_end = image.end,
+                                    .replacement = true,
+                                });
+                            } else try frags.append(out_a, .{ .kind = .atomic, .item = it.item, .style = it.style, .line = @intCast(li), .x = x + it.amargin.left, .y = ty, .w = it.aw, .h = it.ah, .baseline = baseline });
                             x += u.width;
                         },
                         .open => {
@@ -826,15 +1244,39 @@ pub const Builder = struct {
                 }
             }
             try lines.append(out_a, .{ .y = y, .h = line_h, .baseline = baseline, .x = x0, .w = line_w, .frag_start = frag_start, .frag_end = @intCast(frags.items.len) });
+            if (visual_starts) |starts| {
+                const prev_end = if (li == 0) 0 else ranges.items[li - 1].end;
+                if (prev_end == 0) {
+                    starts[li] = 0;
+                } else if (units[prev_end - 1].kind == .forced_break) {
+                    starts[li] = b.items.items[units[prev_end - 1].item].newline_offset + 1;
+                } else {
+                    // Opening delimiters belong to the wrapped run. Closing
+                    // delimiters on the previous line stay with its content.
+                    var off = if (frag_start < frags.items.len) frags.items[frag_start].text_start else starts[li - 1];
+                    while (off > starts[li - 1] and @import("markdown.zig").opening(b.visual_kinds[off - 1])) off -= 1;
+                    starts[li] = off;
+                }
+            }
+            // A blank textarea line has no glyphs but still needs a caret
+            // position and a hit target, including after a final newline.
+            if (textarea and frag_start == frags.items.len) {
+                const offset = if (r.start > 0) b.items.items[units[r.start - 1].item].newline_offset + 1 else 0;
+                lines.items[lines.items.len - 1].empty_offset = offset;
+            }
             max_w = @max(max_w, line_w);
             y += line_h;
         }
 
+        il.visual_starts = visual_starts orelse &.{};
+        il.code_lines = code_lines orelse &.{};
         il.lines = lines.items;
         il.frags = frags.items;
         il.glyphs = glyphs.items;
         il.width = max_w;
         il.height = y;
+        if (il.markdown_metrics != null and in.perform) try markdown_layout.spaceBlocks(il, b.markdown_source.?, b.visual_kinds, b.blocks, b.arena, out_a);
+        if (b.blocks.len != 0 and in.perform) try markdown_layout.position(il, b.blocks, b.arena, out_a, in);
         if (lines.items.len > 0) {
             il.first_baseline = lines.items[0].baseline;
             il.last_baseline = lines.items[lines.items.len - 1].baseline;

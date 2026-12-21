@@ -1,0 +1,213 @@
+// Native layout controls exercised through the compiled browser engine.
+// No app guest, browser DOM, platform fonts or network required.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { readFileSync } from 'node:fs'
+import { surface } from '../surface.js'
+
+const file = process.argv[2] ?? (process.env.SPARK_BROWSER_OUT
+  ? process.env.SPARK_BROWSER_OUT + '/ui.wasm'
+  : new URL('../../../ui-core/zig-out/browser/ui.wasm', import.meta.url))
+const wasm = new WebAssembly.Module(readFileSync(file))
+const font = readFileSync(new URL('./JetBrainsMono-Regular.ttf', import.meta.url))
+const components = readFileSync(new URL('../../../ui-core/src/components/electrobun.css', import.meta.url), 'utf8')
+
+function fixture(markup, css, dispatch = () => {}) {
+  const {ui, copy} = surface(wasm, font, dispatch, () => {})
+  assert.ok(ui.mount(...copy(markup), ...copy(components + '\nbody{margin:0}\n' + css)))
+  const id = name => {
+    const node = ui.findViewById(...copy(name))
+    assert.ok(node, 'missing #' + name)
+    return node
+  }
+  const content = name => {
+    const ptr = ui.viewBounds(id(name))
+    assert.ok(ptr, 'missing bounds for #' + name)
+    return [...new Float32Array(ui.memory.buffer, ptr, 4)]
+  }
+  const style = (name, key, value) => ui.styleProperty(id(name), ...copy(key), ...copy(value))
+  const frame = (width, height, scale = 1) => {
+    const ptr = ui.frame(width * scale, height * scale, scale)
+    assert.ok(ptr, 'frame failed')
+    return (x, y) => {
+      const i = ptr + 4 * (Math.floor(y * scale) * width * scale + Math.floor(x * scale))
+      return [...new Uint8Array(ui.memory.buffer, i, 4)]
+    }
+  }
+  return {ui, copy, id, content, style, frame}
+}
+
+// Retain the same elements while applying the width update that follows
+// a captured pointermove. Each field is a DSP1 uint32 or UTF-8 string.
+function patch({ui, copy}, records) {
+  const bytes = []
+  const word = n => bytes.push(n & 255, n >> 8 & 255, n >> 16 & 255, n >>> 24)
+  word(0x31505344)
+  word(0)
+  word(records.length)
+  for (const field of records.flat()) {
+    if (typeof field === 'number') word(field)
+    else {
+      const text = new TextEncoder().encode(field)
+      word(text.length)
+      bytes.push(...text)
+    }
+  }
+  const packet = new Uint8Array(bytes)
+  new DataView(packet.buffer).setUint32(4, packet.byteLength, true)
+  assert.ok(ui.applyPatch(...copy(packet)))
+}
+
+test('captured divider drag, keyboard resize, clipped pixels, hit tests and responsive cancellation', () => {
+  const events = []
+  const keys = []
+  const app = fixture('', [
+    '#window{height:136px;align-items:stretch;gap:0}',
+    '#nav{flex:none;width:144px;min-width:80px;max-width:260px;overflow:hidden}',
+    '#oversize{width:900px;height:120px;background:#cc0000}',
+    '#split{width:6px;flex:none;cursor:col-resize;background:#00aa44}',
+    '#split:hover{background:#00ff99}',
+    '#panel{container-type:inline-size;overflow:hidden}',
+    '#toolbar{height:30px;flex:none;background:#454545}',
+    '#action{width:36px;height:30px;background:#224499}',
+    '#rows{height:300px;background:#fefefe}',
+    '@container(max-width:220px){#action{display:none}}',
+    '@media(max-width:320px){#nav,#split{display:none}}',
+  ].join('\n'), binding => {
+    const e = new Int32Array(ui.memory.buffer, ui.patchEvent(), 12)
+    if (binding === keydown) {
+      keys.push(new TextDecoder().decode(new Uint8Array(ui.memory.buffer, e[2], e[3])))
+      return ui.patchResult(1)
+    }
+    events.push([binding, e[5], e[6], e[8]])
+    ui.patchResult(0)
+  })
+  const {ui, id, content, frame} = app
+  const nodes = [
+    ['window', 0, 'eb-app eb-row'], ['nav', 1], ['oversize', 2],
+    ['split', 1], ['panel', 1, 'eb-col eb-grow'], ['toolbar', 5],
+    ['action', 6], ['list', 5, 'eb-grow eb-scroll'], ['rows', 8],
+  ]
+  const ops = []
+  nodes.forEach(([name, parent, classes], i) => {
+    const h = i + 1
+    ops.push([1, h, 'div'], [3, h, parent, 0], [6, h, 'id', name])
+    if (classes) ops.push([6, h, 'class', classes])
+  })
+  ops.push([6, 4, 'data-pointer-capture', 'primary'])
+  const [down, move, up, cancel, keydown] = [1, 2, 3, 4, 5]
+  ops.push([6, 4, 'tabindex', '0'], [6, 4, 'role', 'separator'], [8, 4, 'keydown', keydown])
+  for (const [i, name] of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].entries()) {
+    ops.push([8, 4, name, i + 1])
+  }
+  patch(app, ops)
+  let time = 0
+  const pointer = (kind, x, y) => ui.pointerInput(kind, x, y, false, false, false, false, ++time)
+  const cursor = () => {
+    const raw = new Uint8Array(ui.memory.buffer, ui.cursorName(), 32)
+    return new TextDecoder().decode(raw.subarray(0, raw.indexOf(0)))
+  }
+  const first = frame(480, 136)
+  assert.deepEqual(content('panel'), [150, 0, 330, 136])
+  assert.deepEqual(content('list'), [150, 38, 330, 98])
+  // The red 900px child cannot paint over or steal input from the gutter.
+  const grip = id('split')
+  assert.deepEqual(first(143, 12), [204, 0, 0, 255])
+  assert.deepEqual(first(147, 12), [0, 170, 68, 255])
+  assert.deepEqual(first(154, 12), [34, 68, 153, 255])
+  assert.equal(ui.hitTest(147, 12), grip)
+  assert.equal(ui.hitTest(154, 12), id('action'))
+  pointer(0, 147, 12)
+  assert.equal(cursor(), 'col-resize')
+  assert.deepEqual(frame(480, 136)(147, 12), [0, 255, 153, 255])
+  pointer(1, 147, 12)
+  assert.deepEqual(events.at(-1), [down, 147, 12, grip])
+  pointer(0, 311, 12)
+  assert.deepEqual(events.at(-1), [move, 311, 12, grip])
+  assert.ok(ui.hasInternalDrag())
+  assert.equal(cursor(), 'col-resize')
+  patch(app, [[6, 2, 'style', 'width:' + (events.at(-1)[1] - 3) + 'px']])
+  const dragged = frame(480, 136)
+  assert.deepEqual(content('panel'), [266, 0, 214, 136])
+  assert.deepEqual(dragged(147, 12), [204, 0, 0, 255], 'previous divider pixels cleared')
+  assert.equal(ui.hitTest(263, 12), grip)
+  assert.equal(ui.hitTest(270, 12), id('toolbar'))
+  assert.deepEqual(dragged(270, 12), [69, 69, 69, 255])
+  pointer(2, 415, 12)
+  assert.deepEqual(events.at(-1), [up, 415, 12, grip])
+  assert.equal(ui.hasInternalDrag(), 0)
+
+  // Breakpoints and pointer coordinates are in CSS pixels at all scales.
+  const wide = frame(544, 136, 2)
+  assert.deepEqual(content('panel'), [266, 0, 278, 136])
+  assert.equal(ui.hitTest(270, 12), id('action'))
+  assert.deepEqual(wide(270, 12), [34, 68, 153, 255])
+  pointer(1, 263, 12)
+  assert.ok(ui.hasInternalDrag())
+  frame(280, 136, 2)
+  assert.deepEqual(content('panel'), [0, 0, 280, 136])
+  assert.equal(ui.hitTest(4, 12), id('action'))
+  assert.equal(events.at(-1)[0], cancel)
+  assert.equal(ui.hasInternalDrag(), 0)
+  pointer(2, 4, 12)
+  assert.equal(events.filter(([b]) => b === up).length, 1)
+  frame(480, 136)
+  assert.equal(ui.hitTest(263, 12), grip)
+
+  // The host owns the step, the control owns key delivery and focus.
+  ui.focusNode(grip)
+  assert.equal(ui.patchKey(...app.copy('ArrowLeft'), 0, 1), 1)
+  ui.patchKey(...app.copy('ArrowLeft'), 0, 0)
+  assert.deepEqual(keys, ['ArrowLeft'])
+  patch(app, [[6, 2, 'style', 'width:' + (content('nav')[2] - 12) + 'px']])
+  frame(480, 136)
+  assert.equal(ui.focusedNode(), grip)
+  assert.equal(ui.hitTest(251, 12), grip)
+  assert.equal(ui.hitTest(257, 12), id('action'))
+  pointer(1, 251, 12)
+  assert.ok(ui.hasInternalDrag())
+  ui.patchKey(...app.copy('Escape'), 0, 1)
+  assert.equal(ui.hasInternalDrag(), 0)
+  assert.equal(events.at(-1)[0], cancel)
+})
+
+test('asymmetric padding, scaled shrink, cross constraints and reverse auto margins', () => {
+  const {content, frame, style} = fixture(
+    '<main id="row" class="eb-app eb-row"><div id="a"></div><div id="b"></div></main>',
+    '#row{gap:6px;height:100px;align-items:start}#row>div{flex:0 1 200px;min-width:0}' +
+    '#a{padding:0 40px;height:120px;max-height:40px}#b{height:20px;min-height:60px}')
+  frame(336, 140)
+  assert.deepEqual(content('a'), [40, 0, 93.75, 40])
+  assert.deepEqual(content('b'), [179.75, 0, 156.25, 60])
+  style('row', 'flex-direction', 'row-reverse')
+  style('a', 'margin-left', 'auto')
+  frame(450, 140)
+  assert.deepEqual(content('a'), [290, 0, 120, 40])
+  assert.deepEqual(content('b'), [0, 0, 200, 60])
+})
+
+test('auto-height scrolling, filtered rows and the difference between 0% and 0px', () => {
+  const {ui, id, content, frame, style} = fixture(
+    '<main id="dialog" class="eb-app eb-col"><div id="title"></div>' +
+    '<div id="list" class="eb-grow eb-scroll"><div id="rows"></div></div></main>',
+    '#dialog{gap:10px;max-height:140px}#title{height:40px;flex:none}#rows{height:180px}')
+  frame(300, 220)
+  assert.deepEqual(content('list'), [0, 50, 300, 90])
+  assert.ok(ui.scrollTo(id('list'), 0, 200))
+  frame(300, 220)
+  assert.deepEqual(content('rows'), [0, -40, 300, 180])
+  assert.equal(ui.hitTest(16, 16), id('title'))
+  style('rows', 'height', '20px')
+  frame(300, 220)
+  assert.deepEqual(content('list'), [0, 50, 300, 20])
+  assert.deepEqual(content('rows'), [0, 50, 300, 20])
+  style('list', 'flex-basis', '0px')
+  frame(300, 220)
+  assert.equal(content('list')[3], 0)
+  style('list', 'flex-basis', '0%')
+  frame(300, 220)
+  assert.equal(content('list')[3], 20)
+  style('dialog', 'min-height', '120px')
+  frame(300, 220)
+  assert.equal(content('list')[3], 70)
+})

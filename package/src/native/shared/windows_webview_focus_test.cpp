@@ -59,6 +59,20 @@ static void activate(HWND window) {
     until([&] { return GetForegroundWindow() == window; },
         "Test requires an interactive desktop that allows test-window activation", 3000);
 }
+// Native callbacks are a separate channel from the document focus probe.
+static std::atomic<uint32_t> nativeFocused{0}, lastBlurred{0}, retiring{0};
+static std::atomic<bool> badFocusEvent{false};
+static void nativeEvent(uint32_t id, const char* name, const char* detail) {
+    const std::string event(name);
+    if (event != "webview-focus" && event != "webview-blur") return;
+    if (id == retiring || !detail || *detail) badFocusEvent = true;
+    if (event == "webview-focus") {
+        nativeFocused = id;
+    } else {
+        lastBlurred = id;
+        nativeFocused.compare_exchange_strong(id, 0);
+    }
+}
 static std::atomic<uint32_t> documentReplyId{0};
 static std::atomic<int> documentFocus{-1};
 static void message(uint32_t id, const char* value) {
@@ -70,7 +84,8 @@ static void message(uint32_t id, const char* value) {
 
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    require(argc == 2, "Pass the freshly built native wrapper DLL");
+    const bool localOnly = argc == 3 && std::wstring(argv[2]) == L"--local-siblings";
+    require(argc == 2 || localOnly, "Pass the freshly built native wrapper DLL [--local-siblings]");
     HMODULE module = LoadLibraryW(argv[1]);
     require(module != nullptr, "Load native wrapper");
     auto loop = symbol<void(*)(const char*, const char*, const char*)>(module, "startEventLoop");
@@ -81,6 +96,7 @@ int wmain(int argc, wchar_t** argv) {
     auto init = symbol<Init>(module, "initWebview");
     auto remove = symbol<void(*)(void*)>(module, "webviewRemove");
     auto evaluate = symbol<void(*)(void*, const char*)>(module, "evaluateJavaScriptWithNoCompletion");
+    auto focus = symbol<void(*)(void*)>(module, "webviewFocus");
     auto flags = symbol<void(*)(bool, bool)>(module, "setNextWebviewFlags");
     auto hold = symbol<bool(*)()>(module, "webview2TestHoldNextController");
     auto release = symbol<bool(*)(uint32_t)>(module, "webview2TestReleaseController");
@@ -100,7 +116,7 @@ int wmain(int argc, wchar_t** argv) {
     commandWindow = CreateWindowExW(0, controlClass.lpszClassName, L"Focus regression helper",
         WS_OVERLAPPEDWINDOW, 510, 60, 300, 200, nullptr, nullptr, controlClass.hInstance, nullptr);
     require(commandWindow != nullptr, "Create UI command window");
-    HWND originalForeground = GetForegroundWindow();
+    HWND originalForeground = localOnly ? nullptr : GetForegroundWindow();
     std::atomic<int> failures{0};
     std::thread worker([&] {
         try {
@@ -126,6 +142,7 @@ int wmain(int argc, wchar_t** argv) {
             };
             auto assertFocused = [&](void* view, uint32_t id, HWND child, HWND host, const char* error) {
                 until([&] { return ownsFocus(child, host); }, error, 2000);
+                until([&] { return nativeFocused == id; }, "Missing native webview-focus event", 2000);
                 // WebView2 propagates native focus to the renderer asynchronously.
                 // Wait for that real document state, with one probe in flight.
                 until([&] {
@@ -160,7 +177,7 @@ int wmain(int argc, wchar_t** argv) {
             };
             auto newView = [&](HWND host, std::vector<void*>& views, uint32_t id) {
                 void* view = init(id, host, "native", "about:blank", 0, 0, 360, 220, false,
-                    "persist:focus-regression", nullptr, nullptr, message, nullptr, nullptr,
+                    "persist:focus-regression", nullptr, nativeEvent, message, nullptr, nullptr,
                     "", "", "", false, true);
                 require(view != nullptr, "Create real WebView2 view");
                 views.push_back(view);
@@ -172,6 +189,44 @@ int wmain(int argc, wchar_t** argv) {
                 return ready(id);
             };
 
+            if (localOnly) {
+                // A PTY process can own thread-local keyboard focus without
+                // becoming the foreground application. Do not request desktop
+                // activation. These are real controller callbacks, independent
+                // of the separate interactive document/activation suite.
+                test("Local WebView2 sibling native focus, blur and retirement", [&](HWND host, auto& views) {
+                    onUI([&] {
+                        ShowWindow(host, SW_SHOWNOACTIVATE);
+                        SetFocus(host);
+                    });
+                    const auto firstId = nextId++, secondId = nextId++;
+                    void* first = newView(host, views, firstId);
+                    const HWND firstChild = ready(firstId);
+                    void* second = newView(host, views, secondId);
+                    const HWND secondChild = ready(secondId);
+                    require(firstChild != secondChild, "Controllers must have distinct children");
+                    auto enter = [&](void* view, uint32_t id, HWND child) {
+                        focus(view);
+                        until([&] { return ownsFocus(child, host); }, "Controller did not take local keyboard focus", 5000);
+                        until([&] { return nativeFocused == id; }, "No native focus for locally focused controller", 5000);
+                        std::printf("Local focus reached controller %u\n", id);
+                    };
+                    enter(first, firstId, firstChild);
+                    lastBlurred = 0;
+                    enter(second, secondId, secondChild);
+                    until([&] { return lastBlurred == firstId; }, "Switch did not blur first sibling", 5000);
+                    enter(first, firstId, firstChild);
+                    until([&] { return lastBlurred == secondId; }, "Return did not blur second sibling", 5000);
+                    retiring = firstId;
+                    remove(first);
+                    views.erase(views.begin());
+                    enter(second, secondId, secondChild);
+                    require(!badFocusEvent, "Unexpected native focus detail or callback from retired sibling");
+                });
+                stop();
+                return;
+            }
+
             test("Win32 reactivation restores real WebView2 keyboard and document focus", [&](HWND host, auto& views) {
                 const auto id = nextId++;
                 void* view = newView(host, views, id);
@@ -181,6 +236,7 @@ int wmain(int argc, wchar_t** argv) {
                 assertFocused(view, id, child, host, "Explicit activation must initially focus WebView2");
                 activate(commandWindow);
                 require(!ownsFocus(child, host), "Helper activation must remove WebView2 focus");
+                until([&] { return nativeFocused == 0 && lastBlurred == id; }, "Missing native webview-blur event", 2000);
                 activate(host); // The OS sends WM_ACTIVATE; no Electrobun activation API here.
                 assertFocused(view, id, child, host, "OS reactivation left keyboard focus on the top-level HWND");
                 // Exercise the click-activation message variant without moving
@@ -243,12 +299,16 @@ int wmain(int argc, wchar_t** argv) {
                 assertFocused(first, firstId, firstChild, host, "Focus first sibling");
                 require(hold(), "Arm sibling deferred controller");
                 const auto secondId = nextId++;
-                newView(host, views, secondId);
-                finishHeld(secondId);
+                void* second = newView(host, views, secondId);
+                const HWND secondChild = finishHeld(secondId);
                 assertFocused(first, firstId, firstChild, host, "New sibling stole an existing WebView2's focus");
                 activate(commandWindow);
                 activate(host);
                 assertFocused(first, firstId, firstChild, host, "Reactivation forgot the previously focused lower sibling");
+                lastBlurred = 0;
+                focus(second);
+                assertFocused(second, secondId, secondChild, host, "Focus second sibling");
+                until([&] { return lastBlurred == firstId; }, "Sibling switch must blur the first view", 2000);
             });
             test("Deferred controller preserves focused native child controls", [&](HWND host, auto& views) {
                 activate(host);
@@ -282,11 +342,13 @@ int wmain(int argc, wchar_t** argv) {
                 assertFocused(first, firstId, firstChild, host, "Reactivation failed to select the visible sibling");
                 // A remembered view must also be cleared when it is removed.
                 // Keep the hidden sibling alive so the container survives.
+                retiring = firstId;
                 remove(first);
                 views.erase(views.begin());
                 activate(commandWindow);
                 activate(host);
                 require(keyboardFocus(host) == host, "Removed or hidden sibling received keyboard focus");
+                require(!badFocusEvent, "Unexpected native focus detail or event from a retired view");
             });
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL: focus test setup: %s\n", error.what());

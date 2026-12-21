@@ -1,3 +1,4 @@
+import { createIntlImports } from "../gpu-ui/intl.js"
 import { socketImports } from './sockets.js'
 import { networkImports } from './network.js'
 import { desktopImports } from './desktop.js'
@@ -38,6 +39,7 @@ export function launch(module, snapshot) {
   let scene = primary
   const desktop = snapshot && desktopImports(() => guest.memory.buffer, string, enqueue, snapshot)
   const hop = {
+    ...createIntlImports(() => guest.memory.buffer),
     ...desktop?.methods,
     ...(desktop && socketImports),
     ...(desktop && networkImports(() => guest.memory.buffer, string,

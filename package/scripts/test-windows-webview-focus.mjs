@@ -7,6 +7,10 @@ import { basename, dirname, join, resolve } from "node:path";
 import { msvcEnvironment } from "./windows-msvc-environment.mjs";
 import { windowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 
+const localOnly = process.argv[2] === "--local-siblings";
+assert.ok(process.argv.length === 2 || (process.argv.length === 3 && localOnly),
+  "Usage: test-windows-webview-focus.mjs [--local-siblings]");
+
 if (process.platform !== "win32") {
   console.log("Windows WebView2 focus integration test skipped on this platform.");
 } else {
@@ -30,10 +34,15 @@ if (process.platform !== "win32") {
     run("cl.exe", ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/MT", "/DNOMINMAX", "/UNDEBUG",
       join(packageRoot, "src/native/shared/windows_webview_focus_test.cpp"),
       `/Fo${join(directory, "webview-focus-regression.obj")}`, `/Fe${executable}`, "user32.lib", "ole32.lib"], env, 180_000);
-    // Requires an interactive desktop. It activates only its own test windows,
-    // injects no mouse/keyboard input, and restores the previous foreground.
-    const output = run(executable, [wrapper], { ...env, LOCALAPPDATA: join(directory, "appdata") }, 180_000);
-    assert.equal((output.match(/^PASS: /gm) || []).length, 7, "All real WebView2 focus scenarios must run");
+    // The default suite requires an interactive desktop and restores the
+    // previous foreground. Never fall back silently to the PTY-only suite.
+    const args = localOnly ? [wrapper, "--local-siblings"] : [wrapper];
+    const output = run(executable, args, { ...env, LOCALAPPDATA: join(directory, "appdata") }, 180_000);
+    if (localOnly) {
+      assert.match(output, /^PASS: Local WebView2 sibling native focus, blur and retirement/m);
+    } else {
+      assert.equal((output.match(/^PASS: /gm) || []).length, 7, "All real WebView2 focus scenarios must run");
+    }
     console.log(output);
   } finally {
     const target = resolve(directory);

@@ -16,35 +16,7 @@ extern "C" void sparkScheduleSession(void (*callback)(void *)) {
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSDefaultRunLoopMode];
 }
 
-static CALayer *bitmapLayer(CAMetalLayer *parent) {
-    CALayer *bitmap = [CALayer layer];
-    bitmap.frame = parent.bounds;
-    bitmap.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-    [parent addSublayer:bitmap];
-    return bitmap;
-}
-
-static bool presentBitmap(CALayer *bitmap, unsigned w, unsigned h, const void *rgba) {
-    // Core Animation can retain the frame beyond the lifetime of the Zig image.
-    auto data = CFDataCreate(nullptr, (const UInt8 *)rgba, size_t(w)*h*4);
-    if (!data) return false;
-    auto provider = CGDataProviderCreateWithCFData(data);
-    CFRelease(data);
-    if (!provider) return false;
-    auto space = CGColorSpaceCreateDeviceRGB();
-    auto image = CGImageCreate(w, h, 8, 32, w*4, space,
-        kCGBitmapByteOrder32Big | (CGBitmapInfo)kCGImageAlphaPremultipliedLast,
-        provider, nullptr, false, kCGRenderingIntentDefault);
-    CGColorSpaceRelease(space);
-    CGDataProviderRelease(provider);
-    if (!image) return false;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    bitmap.contents = (__bridge id)image;
-    [CATransaction commit];
-    CGImageRelease(image);
-    return true;
-}
+#include "component_metal.h"
 
 static unsigned uiFrames;
 

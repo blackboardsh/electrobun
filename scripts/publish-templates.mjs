@@ -8,7 +8,6 @@ import {
 	existsSync,
 	mkdirSync,
 	readFileSync,
-	readdirSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -18,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import { parseStrictSemVer } from "../package/src/shared/strict-semver.js";
 import { systemTarBinary } from "../package/scripts/windows-tar.mjs";
+import { desktopTemplateIds } from "../templates/desktop-catalog.mjs";
 
 export const TEMPLATE_SCHEMA = 1;
 export const TEMPLATE_BUCKET = "electrobun-artifacts";
@@ -338,17 +338,6 @@ export function compareTemplates(a, b) {
 	return rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0);
 }
 
-function templateIds() {
-	return readdirSync(templatesRoot, { withFileTypes: true })
-		.filter(
-			(entry) =>
-				entry.isDirectory() &&
-				existsSync(join(templatesRoot, entry.name, "electrobun.config.ts")),
-		)
-		.map((entry) => entry.name)
-		.sort(compareTemplates);
-}
-
 function awsEncode(value) {
 	return encodeURIComponent(value).replace(/[!'()*]/g, (character) =>
 		`%${character.charCodeAt(0).toString(16).toUpperCase()}`,
@@ -447,7 +436,7 @@ export async function publishTemplates({ dryRun = false, channel: requestedChann
 	mkdirSync(stageRoot, { recursive: true });
 	mkdirSync(archiveRoot, { recursive: true });
 
-	const staged = templateIds().map((templateId) =>
+	const staged = desktopTemplateIds(templatesRoot).sort(compareTemplates).map((templateId) =>
 		stageTemplate({ templateId, version, stageRoot, archiveRoot }),
 	);
 	if (staged.length === 0) fail("no templates were found");

@@ -1,0 +1,103 @@
+name: Android mobile probe
+on:
+  push:
+    branches: [prototype/mobile-combined]
+    paths: ['package/src/mobile/android/**', 'package/src/mobile/native/**', 'package/src/mobile/webview.mjs', 'package/src/mobile/runtime.mjs', 'package/src/mobile/android.mjs', 'package/src/mobile/*.js', 'package/src/mobile/build.mjs', 'package/src/mobile/stage*.mjs', 'templates/spark-mobile*/**', 'templates/mobile-zig/**', 'templates/mobile-rust/**', '.github/workflows/mobile-android-probe.yml']
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+permissions:
+  contents: read
+concurrency:
+  group: mobile-combined-android
+  cancel-in-progress: true
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackboardsh/hutch
+          ref: 20750d92db35a2c90e4a265098813d6e38a66d75
+          path: hutch
+      - name: Install emulator image with existing runner licenses
+        run: |
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          sdkmanager "platform-tools" "platforms;android-35" "platforms;android-36" "build-tools;36.0.0" "build-tools;35.0.0" "emulator" "system-images;android-35;google_apis;x86_64" </dev/null
+          echo no | avdmanager create avd -n spark -p "$ANDROID_AVD_HOME/spark.avd" -k "system-images;android-35;google_apis;x86_64" -d pixel_6
+          find "$HOME" "$RUNNER_TEMP" -name spark.ini -print
+          if [[ ! -f "$ANDROID_AVD_HOME/spark.ini" ]]; then
+            test -f "$ANDROID_AVD_HOME/spark.avd/config.ini"
+            printf 'avd.ini.encoding=UTF-8\npath=%s/spark.avd\ntarget=android-35\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/spark.ini"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -x spark
+          sudo chmod a+rw /dev/kvm
+      - name: Build Hutch
+        working-directory: hutch
+        run: |
+          bash scripts/setup.sh
+          vendors/zig/zig build -Doptimize=ReleaseSmall
+          echo "ZIG=$PWD/vendors/zig/zig" >> "$GITHUB_ENV"
+      - name: Prepare native builds
+        run: |
+          rustup target add aarch64-linux-android x86_64-linux-android
+          test -d "$ANDROID_HOME/ndk"
+          curl --fail --location --retry 3 https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$RUNNER_TEMP/bundletool.jar"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c -
+      - name: Prepare Spark
+        run: |
+          npm ci --prefix package/src/browser/hop
+          package/src/ui-core/build-browser.sh
+          node package/src/browser/hop/build.mjs
+          node --test package/src/mobile/stage.test.mjs
+          node package/src/mobile/stage.mjs
+          echo "ELECTROBUN_MOBILE_SDK=$PWD/package/dist/mobile" >> "$GITHUB_ENV"
+          echo "HUTCH_ENGINE=$PWD/hutch/zig-out/bin/hutch-engine" >> "$GITHUB_ENV"
+      - name: Build and verify development APKs
+        run: |
+          node --test package/src/mobile/native/test.mjs
+          for app in spark-mobile spark-mobile-notes spark-mobile-kitchen-sink spark-mobile-webview mobile-zig mobile-rust; do
+            (cd "templates/$app" && "$HUTCH_ENGINE" electrobun build --target=android && ls -lh build/dev-android/*.apk)
+          done
+      - name: Validate Android distribution bundle with an ephemeral test key
+        working-directory: templates/spark-mobile-notes
+        run: |
+          export BUNDLETOOL_JAR="$RUNNER_TEMP/bundletool.jar"
+          export ANDROID_KEYSTORE="$RUNNER_TEMP/probe.p12" ANDROID_KEY_ALIAS=probe
+          export ANDROID_STORE_PASSWORD="$(openssl rand -hex 20)"
+          export ANDROID_KEY_PASSWORD="$ANDROID_STORE_PASSWORD"
+          trap 'rm -f "$ANDROID_KEYSTORE"' EXIT
+          keytool -genkeypair -alias probe -keyalg RSA -keysize 2048 -validity 30 -keystore "$ANDROID_KEYSTORE" -storepass:env ANDROID_STORE_PASSWORD -dname "CN=Local CI"
+          BUILD_NUMBER=1 "$HUTCH_ENGINE" electrobun build --target=android --env=stable
+          test -s build/stable-android/dev.electrobun.spark.notes.aab
+      - run: python3 -m pip install --user --break-system-packages pillow
+      - name: Launch and interact on Android
+        timeout-minutes: 8
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          "$ANDROID_HOME/emulator/emulator" -avd spark -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+          trap 'tail -40 emulator.log; timeout 5 adb logcat -d -s AndroidRuntime ElectrobunSpark chromium | tail -40; timeout 5 adb emu kill || true' EXIT
+          pid=$!
+          sleep 6
+          kill -0 "$pid"
+          timeout 120 adb wait-for-device
+          until [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]]; do sleep 2; done
+          adb shell input keyevent 82
+          adb shell settings put system screen_off_timeout 600000
+          bash package/src/mobile/android/smoke.sh templates/spark-mobile/build/dev-android/*.apk
+          bash package/src/mobile/native/android-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-probe
+          path: |
+            spark*.png
+            mobile-*.png
+            templates/spark-mobile*/build/dev-android/*.apk
+            templates/mobile-*/build/dev-android/*.apk
+          retention-days: 5

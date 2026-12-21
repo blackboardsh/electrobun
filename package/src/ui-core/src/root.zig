@@ -13,10 +13,14 @@ pub const raster = @import("raster/path.zig");
 pub const otf = @import("text/otf.zig");
 pub const portable_text = @import("text/portable.zig");
 pub const dynlib = @import("platform/dynlib.zig");
+pub const system_preferences = @import("system_preferences.zig");
 pub const cpu = @import("render/cpu.zig");
+pub const damage = @import("render/damage.zig");
 pub const wgpu = @import("render/wgpu.zig");
 pub const gpu = @import("render/gpu.zig");
+pub const patch = @import("patch.zig");
 pub const events = @import("events.zig");
+pub const terminal_input = @import("terminal_input.zig");
 pub const anim = @import("anim.zig");
 pub const reactive = @import("reactive.zig");
 pub const svg = @import("svg.zig");
@@ -46,5 +50,8 @@ pub const css_stylesheet = @import("css/stylesheet.zig");
 test {
     @import("std").testing.refAllDecls(@This());
     _ = fuzz_test;
+    _ = @import("host/macos_keys.zig");
     _ = @import("lifetime_test.zig");
+    _ = @import("css_render_test.zig");
+    _ = @import("component_parity_test.zig");
 }

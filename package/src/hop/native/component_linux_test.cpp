@@ -1,0 +1,244 @@
+// Headless presenter ABI test. Run with either output of component_linux_shader.py:
+// c++ -std=c++17 -I<shader-dir> component_linux_test.cpp -o <test> && <test>
+// No DISPLAY, GPU or running GLib loop is used by the fake dynamic loader.
+#include <assert.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <string.h>
+
+static void *load(const char *, int);
+static void *lookup(void *, const char *);
+static int unload(void *) { return 0; }
+#define dlopen load
+#define dlclose unload
+#define dlsym lookup
+#include "component_linux.cpp"
+#undef dlopen
+#undef dlclose
+#undef dlsym
+
+static int handles[16];
+static Display *host = (Display *)&handles[0], *connection = (Display *)&handles[1];
+static bool eglAvailable, failWait, failLink;
+static Window nextPixmap = 10, background;
+static unsigned pixmaps, presented, uploadedImages, uploadedRows, nextName, offset, drawn, restores, blits;
+static int liveConnections;
+static unsigned blurDraws, blurUploads;
+static bool clipped;
+static uint64_t delivered;
+static pthread_t eventThread;
+static int (*timer)(void *);
+static void *timerData;
+static void (*disposeTimer)(void *);
+
+static void *load(const char *name, int) {
+    if (!strcmp(name, "libNativeWrapper.so")) return nullptr; // exercise CEF lookup
+    if (!strcmp(name, "libEGL.so.1") && !eglAvailable) return nullptr;
+    return handles;
+}
+
+template<typename R, typename... Args> static auto noop(R (*)(Args...)) {
+    return +[](Args...) -> R { return R(); };
+}
+
+static void *lookup(void *library, const char *symbol) {
+    assert(library == handles);
+#define FAKE(name, ...) if (!strcmp(symbol, #name)) return (void *)(+__VA_ARGS__)
+#define API(name, ...) if (!strcmp(symbol, #name)) { decltype(LinuxGL::name) f = __VA_ARGS__; return (void *)f; }
+#define EMPTY(name) if (!strcmp(symbol, #name)) return (void *)noop((decltype(LinuxGL::name))nullptr)
+    FAKE(wgpuViewGetNativeHandle, [](void *) -> void * { return (void *)5; });
+    FAKE(wgpuViewGetNativeDisplay, [](void *) -> void * { return host; });
+    FAKE(g_timeout_add_full, [](int priority, unsigned ms, int (*fn)(void *), void *ctx, void (*freeJob)(void *)) {
+        assert(priority == 0 && ms == 17 && !timer);
+        timer = fn;
+        timerData = ctx;
+        disposeTimer = freeJob;
+        return 7u;
+    });
+
+    API(XDefaultScreen, [](Display *) { return 0; });
+    API(XDefaultVisual, [](Display *, int) -> void * { return &handles[2]; });
+    API(XDefaultDepth, [](Display *, int) { return 24; });
+    API(XVisualIDFromVisual, [](void *) { return 11ul; });
+    API(XCreatePixmap, [](Display *d, Window win, unsigned w, unsigned h, unsigned depth) {
+        assert(d == host && win == 5 && depth == 24 && w && h);
+        ++pixmaps;
+        return ++nextPixmap;
+    });
+    API(XFreePixmap, [](Display *d, Window) { assert(d == host && pixmaps); --pixmaps; return 1; });
+    API(XSetWindowBackgroundPixmap, [](Display *d, Window win, Window p) {
+        assert(d == host && win == 5 && p); background = p; return 1;
+    });
+    API(XClearWindow, [](Display *, Window) { assert(background); ++presented; return 1; });
+    EMPTY(XFlush); EMPTY(XSync); EMPTY(XDisplayString);
+    API(XOpenDisplay, [](const char *) { ++liveConnections; return connection; });
+    API(XCloseDisplay, [](Display *d) { assert(d == connection); --liveConnections; return 0; });
+    FAKE(XCreateImage, [](Display *, void *, unsigned, int, int, char *data, unsigned, unsigned, int, int) -> void * {
+        return data;
+    });
+    FAKE(XDestroyImage, [](void *p) { free(p); return 1; });
+    FAKE(XCreateGC, [](Display *, Window, unsigned long, void *) -> void * { return handles; });
+    FAKE(XFreeGC, [](Display *, void *) { return 1; });
+    FAKE(XPutImage, [](Display *, Window, void *, void *data, int, int, int, int, unsigned w, unsigned h) {
+        assert(w == 1 && h == 1 && *(uint32_t *)data == 0xf0042301);
+        return 1;
+    });
+
+    API(eglGetPlatformDisplay, [](unsigned platform, void *d, const intptr_t *) -> void * {
+        assert(platform == 0x31d5 && d == connection); return &handles[3];
+    });
+    API(eglInitialize, [](void *, int *, int *) { return 1u; });
+    API(eglChooseConfig, [](void *, const int *, void **configs, int, int *count) {
+        *configs = &handles[4]; *count = 1; return 1u;
+    });
+    API(eglGetConfigAttrib, [](void *, void *, int attr, int *value) {
+        *value = attr == 0x302e ? 11 : 0; return 1u;
+    });
+    API(eglCreatePixmapSurface, [](void *, void *, Window p, const int *) -> void * {
+        assert(p == nextPixmap); return &handles[5];
+    });
+    API(eglCreateContext, [](void *, void *, void *, const int *) -> void * { return &handles[6]; });
+    API(eglQueryAPI, [] { return 0x30a0u; });
+    API(eglBindAPI, [](unsigned) { return 1u; });
+    API(eglGetCurrentContext, []() -> void * { return &handles[7]; });
+    API(eglGetCurrentDisplay, []() -> void * { return &handles[8]; });
+    API(eglGetCurrentSurface, [](int type) -> void * { return &handles[type == 0x3059 ? 9 : 10]; });
+    API(eglMakeCurrent, [](void *d, void *draw, void *read, void *context) {
+        if (context == &handles[7]) {
+            assert(d == &handles[8] && draw == &handles[9] && read == &handles[10]);
+            ++restores;
+        }
+        return 1u;
+    });
+    API(eglGetProcAddress, [](const char *name) { return (LinuxGL::Proc)lookup(handles, name); });
+    API(eglWaitClient, [] { return failWait ? 0u : 1u; });
+    EMPTY(eglTerminate); EMPTY(eglDestroySurface); EMPTY(eglDestroyContext);
+
+    auto generate = [](int n, unsigned *id) { assert(n == 1); *id = ++nextName; };
+    API(glGenBuffers, generate); API(glGenVertexArrays, generate);
+    API(glGenTextures, generate); API(glGenFramebuffers, generate);
+    API(glCreateShader, [](unsigned) { return ++nextName; });
+    API(glCreateProgram, [] { return ++nextName; });
+    API(glGetShaderiv, [](unsigned, unsigned, int *ok) { *ok = 1; });
+    API(glGetProgramiv, [](unsigned, unsigned, int *ok) { *ok = !failLink; });
+    API(glCheckFramebufferStatus, [](unsigned) { return 0x8cd5u; });
+    API(glUniform1ui, [](int, unsigned first) { offset = first; });
+    API(glDrawArraysInstanced, [](unsigned type, int start, int vertices, int count) {
+        if (type == 4) {
+            assert(clipped && !start && vertices == 3 && count == 1 && drawn == 6);
+            ++blurDraws;
+            return;
+        }
+        assert(!clipped && type == 5 && !start && vertices == 4 && count > 0 && offset == drawn);
+        drawn += count;
+    });
+    API(glTexImage2D, [](unsigned, int, int, int w, int, int, unsigned, unsigned, const void *bytes) {
+        if (w == 2 && bytes) ++uploadedImages;
+    });
+    API(glTexSubImage2D, [](unsigned, int, int, int y, int w, int h, unsigned fmt, unsigned, const void *bytes) {
+        const auto *row = (const unsigned char *)bytes;
+        assert(y == 3 && w == 1024 && h == 1 && fmt == LinuxGL::red && row[1] == 41 && row[2] == 82);
+        ++uploadedRows;
+    });
+    API(glBlitFramebuffer, [](int, int, int w, int h, int, int y0, int w1, int y1, unsigned, unsigned) {
+        assert(y0 == h && w1 == w && y1 == 0); ++blits;
+    });
+    EMPTY(glShaderSource); EMPTY(glCompileShader); EMPTY(glAttachShader); EMPTY(glLinkProgram);
+    EMPTY(glUseProgram); EMPTY(glGetUniformLocation); EMPTY(glGetError); EMPTY(glBindBuffer);
+    API(glScissor, [](int x,int y,int w,int h) {
+        assert(clipped && x == 2 && y == 1 && w == 5 && h == 4);
+    });
+    API(glEnable, [](unsigned flag) { if (flag == 0x0c11) clipped = true; });
+    API(glDisable, [](unsigned flag) { assert(flag == 0x0c11 && clipped); clipped = false; });
+    API(glBufferData, [](unsigned kind, ptrdiff_t n, const void *data, unsigned) {
+        if (kind != LinuxGL::uniformBuffer || n == 16) return;
+        const float *u = (const float *)data;
+        assert(n == 224 && u[6] == 0.5f && u[7] == 1 && u[8] == 1 && u[9] == 0.25f);
+        assert((blurUploads % 2) ? (!u[4] && u[5] > 0) : (u[4] > 0 && !u[5]));
+        ++blurUploads;
+    });
+    EMPTY(glBindBufferBase); EMPTY(glBindVertexArray); EMPTY(glViewport);
+    EMPTY(glActiveTexture); EMPTY(glDeleteTextures); EMPTY(glBindTexture); EMPTY(glPixelStorei);
+    EMPTY(glTexParameteri); EMPTY(glBindFramebuffer); EMPTY(glFramebufferTexture2D);
+    EMPTY(glBlendFunc); EMPTY(glClear);
+    assert(false && "Unexpected dynamic symbol");
+    return nullptr;
+#undef FAKE
+#undef API
+#undef EMPTY
+}
+
+int main() {
+    constexpr uint64_t ticket = UINT64_C(0x0102030405060708);
+    eventThread = pthread_self();
+    pthread_t worker;
+    auto armTimer = [](void *) -> void * {
+        assert(!pthread_equal(eventThread, pthread_self()));
+        componentWakeAfter(17, ticket, [](uint64_t t) {
+            assert(pthread_equal(eventThread, pthread_self()));
+            delivered = t;
+        });
+        return nullptr;
+    };
+    assert(!pthread_create(&worker, nullptr, armTimer, nullptr));
+    assert(!pthread_join(worker, nullptr));
+    assert(!delivered && timer && timer(timerData) == 0 && delivered == ticket);
+    disposeTimer(timerData);
+
+    const uint32_t pixel = 0xf0012304;
+    auto cpu = [&](LinuxUI *ui) {
+        assert(!componentNativeRender(ui, 1, 1, 1, &pixel, 3, true, nullptr, 0, nullptr, 0));
+        assert(componentNativeRender(ui, 1, 1, 1, &pixel, 4, true, nullptr, 0, nullptr, 0));
+    };
+    assert(!componentNativeCreate(33, handles) && !componentNativeCreate(0, nullptr));
+    for (unsigned i = 0; i < 2; ++i) {
+        eglAvailable = i == 0;
+        setenv("HOP_FORCE_CPU", i == 0 ? "1" : "0", 1);
+        auto *ui = (LinuxUI *)componentNativeCreate(0, handles);
+        assert(ui && !componentNativeCreate(0, handles) && componentNativeSoftware(ui));
+        cpu(ui);
+        componentNativeDestroy(ui);
+        assert(!liveConnections && !pixmaps);
+    }
+    assert(presented == 2);
+    if (!vs_main_glsl) return 0;
+
+    eglAvailable = true;
+    auto *ui = (LinuxUI *)componentNativeCreate(32, handles);
+    assert(ui && !componentNativeSoftware(ui) && restores == 1);
+    unsigned char glyph[] = {41, 82};
+    componentNativeAtlas(ui, 0, 1, 3, 2, 1, glyph);
+    memset(glyph, 0, sizeof(glyph));
+    cpu(ui); // an unsupported frame before the pending atlas is flushed
+    assert(!componentNativeSoftware(ui) && !uploadedRows);
+    const uint32_t bitmap[2] = {};
+    uintptr_t images[][6] = {{1, 42, 1, 2, 1, (uintptr_t)bitmap}, {3, 42, 1, 2, 1, (uintptr_t)bitmap}};
+    const uint32_t layers[][2] = {{0, 1}, {2, 1}, {4, 0}, {5, 0},
+        {6,2},{2,1},{7,5},{0x3f000000,1},{0x3f800000,0x3e800000}};
+    const unsigned char primitives[7*224] = {};
+    auto draw = [&](unsigned width) {
+        drawn = 0;
+        return componentNativeRender(ui, width, 6, 1, primitives, sizeof(primitives), false,
+                                     images, 2, layers, 9);
+    };
+    assert(draw(8) && drawn == 7 && uploadedRows == 1 && uploadedImages == 1 && blits == 1);
+    assert(draw(8) && drawn == 7 && uploadedRows == 1 && uploadedImages == 1);
+    images[0][2] = images[1][2] = 2;
+    assert(draw(16) && drawn == 7 && uploadedImages == 2 && restores == 4 && presented == 6);
+    assert(blurUploads == 6 && blurDraws == 6 && !clipped);
+    unsigned program = ui->gpu.blurProgram;
+    ui->gpu.blurProgram = 0;
+    assert(!draw(16) && !componentNativeSoftware(ui));
+    ui->gpu.blurProgram = program;
+    failWait = true;
+    assert(!draw(16) && componentNativeSoftware(ui) && restores == 5 && presented == 6);
+    cpu(ui);
+    componentNativeDestroy(ui);
+    assert(!liveConnections && !pixmaps && presented == 7);
+
+    failLink = true;
+    ui = (LinuxUI *)componentNativeCreate(32, handles);
+    assert(ui && componentNativeSoftware(ui) && restores == 6);
+    assert(!liveConnections && !pixmaps);
+    componentNativeDestroy(ui);
+}

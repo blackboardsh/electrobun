@@ -99,7 +99,23 @@ pub const WatchedRect = struct {
     visible: bool = false,
 };
 
+/// Optional native accelerator layer, invoked synchronously on the host
+/// thread under the UI lock. No borrowed text may survive the callback.
+pub const NativeInput = struct {
+    pub const Event = union(enum) {
+        key: struct { key: []const u8, mods: events.Modifiers, down: bool, named: bool },
+        wheel: struct { x: f32, y: f32, dx: f32, dy: f32 },
+        text: []const u8,
+        paste: []const u8,
+    };
+    pub const Result = enum { pass, handled, allow_text, request_paste };
+
+    context: *anyopaque,
+    send: *const fn (*anyopaque, Event) Result,
+};
+
 pub const Instance = struct {
+    native_input: ?NativeInput = null,
     ui: *ui_mod.Ui,
     rt: reactive.Runtime,
     mounter: template.Mounter,
@@ -107,6 +123,8 @@ pub const Instance = struct {
     templates: std.ArrayList(?*template.Template) = .empty,
     instances: std.ArrayList(?*template.Instance) = .empty,
     queue: std.ArrayList(u8) = .empty,
+    actions: std.ArrayList(u32) = .empty,
+    action_start: usize = 0,
     /// listener ids registered through the ABI: (node, type) -> listener
     listeners: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     /// elements whose window rect is reported when it changes (native views
@@ -221,6 +239,7 @@ pub export fn ebui_destroy(id: u32) void {
     inst.rt.deinit();
     inst.ui.destroy();
     inst.queue.deinit(gpa);
+    inst.actions.deinit(gpa);
     inst.listeners.deinit(gpa);
     inst.watches.deinit(gpa);
     inst.scratch.deinit();
@@ -979,6 +998,44 @@ export fn ebui_list_len(id: u32, list: u32) u32 {
     return @intCast(inst.rt.listLen(list));
 }
 
+// Token handlers allow native SDKs to run callbacks on their own event loop.
+// No foreign callback (or GC-managed pointer) is held across threads.
+fn queueAction(ctx: ?*anyopaque, rt: *reactive.Runtime, _: reactive.ScopeId, _: ?*anyopaque) void {
+    const inst: *Instance = @fieldParentPtr("rt", rt);
+    if (inst.actions.items.len - inst.action_start >= 4096) return;
+    if (inst.action_start >= 4096) {
+        const remaining = inst.actions.items[inst.action_start..];
+        std.mem.copyForwards(u32, inst.actions.items[0..remaining.len], remaining);
+        inst.actions.shrinkRetainingCapacity(remaining.len);
+        inst.action_start = 0;
+    }
+    inst.actions.append(gpa, @intCast(@intFromPtr(ctx))) catch return;
+    if (inst.wakeup) |w| w(inst.wakeup_ctx);
+}
+
+export fn ebui_scope_set_action(id: u32, scope: u32, name: ?[*]const u8, len: usize, token: u32) bool {
+    lock();
+    defer unlock();
+    const inst = get(id) orelse return false;
+    if (token == 0 or name == null or len == 0 or scope == 0 or scope >= inst.rt.scopes.items.len) return false;
+    inst.rt.defineHandler(scope, span(name, len), .{ .func = queueAction, .ctx = @ptrFromInt(token) }) catch return false;
+    return true;
+}
+
+export fn ebui_poll_action(id: u32) u32 {
+    lock();
+    defer unlock();
+    const inst = get(id) orelse return 0;
+    if (inst.actions.items.len == inst.action_start) return 0;
+    const token = inst.actions.items[inst.action_start];
+    inst.action_start += 1;
+    if (inst.actions.items.len == inst.action_start) {
+        inst.actions.clearRetainingCapacity();
+        inst.action_start = 0;
+    }
+    return token;
+}
+
 const HandlerCtx = struct {
     inst: *Instance,
     name: []u8,
@@ -1552,4 +1609,28 @@ test "c abi: outer unlock retains ownership across frame callback reentry and UI
     try std.testing.expect(host.created.items.len > 0);
     try std.testing.expect(get(id) == null);
     try std.testing.expect(get(tail_id) == null);
+}
+
+test "template actions are FIFO, document-local and independent from the DOM event stream" {
+    const id = ebui_create_headless();
+    defer ebui_destroy(id);
+    const other = ebui_create_headless();
+    defer ebui_destroy(other);
+    const scope = ebui_scope_create(id, 0);
+    try std.testing.expect(!ebui_scope_set_action(id, scope, "tap", 3, 0));
+    try std.testing.expect(!ebui_scope_set_action(id, 0xffffffff, "tap", 3, 1));
+    try std.testing.expect(ebui_scope_set_action(id, scope, "tap", 3, 7));
+    const src = "<button onclick={tap}>Tap</button>";
+    const tpl = ebui_template_compile(id, src.ptr, src.len);
+    try std.testing.expect(ebui_template_mount(id, tpl, scope, 0, 0) > 0);
+    ebui_resize(id, 400, 300, 1);
+    _ = ebui_update(id, 0);
+    var rect: [4]f32 = undefined;
+    try std.testing.expect(ebui_get_rect(id, ebui_query_selector(id, 0, "button", 6), &rect));
+    ebui_pointer(id, 1, rect[0] + 8, rect[1] + 8, 0, 0);
+    ebui_pointer(id, 2, rect[0] + 8, rect[1] + 8, 0, 0);
+    try std.testing.expectEqual(0, ebui_poll_action(other));
+    try std.testing.expectEqual(0, ebui_pending_events(id));
+    try std.testing.expectEqual(7, ebui_poll_action(id));
+    try std.testing.expectEqual(0, ebui_poll_action(id));
 }

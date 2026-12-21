@@ -1,11 +1,44 @@
-// Browser counterpart of render/gpu.zig's single-pass pipeline.
+// Browser counterpart of render/gpu.zig's primitive pipeline.
+// Surface diagnostics must never reflect driver strings, device IDs or errors.
+const reasons = new Set(['forced','webgpu-unavailable','adapter-unavailable','init-failed','frame-unsupported'])
+export function reportRenderer(root,renderer,reason) {
+  const gpu = renderer === 'WebGPU'
+  const backend = gpu ? 'WebGPU' : 'CPU'
+  if (root.getAttribute('data-renderer') !== backend) root.setAttribute('data-renderer',backend)
+  const previous = root.getAttribute('data-renderer-fallback')
+  if (gpu) {
+    if (previous != null) root.removeAttribute('data-renderer-fallback')
+  } else {
+    const fallback = reasons.has(reason) ? reason : 'unknown'
+    if (previous !== fallback) root.setAttribute('data-renderer-fallback',fallback)
+  }
+}
+
 export async function pipeline(code) {
-  const adapter = await navigator.gpu?.requestAdapter()
+  let adapter
+  try { adapter = await navigator.gpu?.requestAdapter() }
+  catch { return null }
   if (!adapter) return null
   const device = await adapter.requestDevice()
   const format = navigator.gpu.getPreferredCanvasFormat()
+  // Translate vertices in the shader so a scrolled panel can start outside
+  // the canvas. Keep local coordinates for fragment clipping and sampling.
+  code = code
+    .replace('viewport: vec4f,', 'viewport: vec4f, origin: vec2f, targetSize: vec2f,')
+    .replace('let dev = css * u.viewport.z;', 'let dev = css * u.viewport.z + u.origin;')
+    .replace('dev.x / u.viewport.x', 'dev.x / u.targetSize.x')
+    .replace('dev.y / u.viewport.y', 'dev.y / u.targetSize.y')
+    .replace('let dp = in.pos.xy;', 'let dp = in.pos.xy - u.origin;')
+    // Opacity layers live in the same translated canvas space as the output.
+    .replace('let uv = dp / u.viewport.xy;', 'let uv = in.pos.xy / u.targetSize;')
   const module = device.createShaderModule({ code })
   const blend = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
+  const backdrop = code.includes('fn fs_backdrop(') && device.createRenderPipelineAsync({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'vs_fullscreen' },
+    fragment: { module, entryPoint: 'fs_backdrop', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  }).catch(() => null)
   const pipeline = await device.createRenderPipelineAsync({
     layout: 'auto',
     vertex: { module, entryPoint: 'vs_main' },
@@ -16,12 +49,22 @@ export async function pipeline(code) {
     },
     primitive: { topology: 'triangle-strip' },
   })
-  return { device, format, pipeline }
+  return { device, format, pipeline, backdrop: await backdrop }
 }
 
-export function gpuCanvas(canvas, { device, format, pipeline }) {
+export function gpuCanvas(
+  canvas,
+  { device, format, pipeline, backdrop },
+  { retained = false } = {},
+) {
+  const sampled = backdrop ? GPUTextureUsage.TEXTURE_BINDING : 0
   const context = canvas.getContext('webgpu')
-  context.configure({ device, format, alphaMode: 'premultiplied' })
+  context.configure({
+    device,
+    format,
+    alphaMode: 'premultiplied',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | (retained ? GPUTextureUsage.COPY_DST : sampled),
+  })
   const { queue } = device
   const texture = (width, height, format = 'rgba8unorm') =>
     device.createTexture({
@@ -40,7 +83,7 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
     magFilter: 'linear',
   })
   const uniform = device.createBuffer({
-    size: 16,
+    size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   })
   const group = (index, resources) =>
@@ -49,7 +92,103 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
       entries: resources.map((resource, binding) => ({ binding, resource })),
     })
   const images = group(1, [maps[3].createView()])
-  let storage, bindings
+  // Image slots belong to one document. All regions in a shared window
+  // use the same device and memory, but may have an image with id 1.
+  const documents = new Map()
+  function release(ui) {
+    const cache = documents.get(ui)
+    if (!cache) return
+    for (const item of cache.values()) item.texture.destroy()
+    documents.delete(ui)
+  }
+  let serial = 0
+  function prepare(ui, count) {
+    if (!count) { release(ui); return }
+    const records = new Uint32Array(ui.memory.buffer, ui.imageDraws(), count * 6)
+    const cache = documents.get(ui) ?? new Map()
+    documents.set(ui, cache)
+    const frame = ++serial
+    for (let i = 0; i < records.length; i += 6) {
+      const id = records[i+1], version = records[i+2]
+      let item = cache.get(id)
+      if (item?.version !== version) {
+        const w = records[i+3], h = records[i+4], ptr = records[i+5]
+        item?.texture.destroy()
+        const tex = texture(w,h)
+        item = { texture:tex, version, binding:group(1,[tex.createView()]) }
+        cache.set(id,item)
+        queue.writeTexture({texture:tex}, new Uint8Array(ui.memory.buffer,ptr,w*h*4),
+          {bytesPerRow:w*4}, [w,h])
+      }
+      item.frame = frame
+    }
+    for (const [id,item] of cache) if (item.frame !== frame) {
+      item.texture.destroy()
+      cache.delete(id)
+    }
+    return {records,cache}
+  }
+  // Reuse a texture across sibling opacity groups and across panels.
+  const scratch = []
+  let blurOnly = false
+  function releaseLayers() {
+    blurOnly = false
+    for (const layer of scratch) layer.texture.destroy()
+    scratch.length = 0
+  }
+  function createLayer() {
+    const texture = device.createTexture({
+      size: [canvas.width, canvas.height],
+      format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+    const view = texture.createView()
+    return { texture, view, binding: group(1, [view]) }
+  }
+  // A blur uses one shared scratch texture, two small uniform buffers and
+  // the normalized kernel recorded by the frame builder.
+  const blurUniforms = []
+  const params = new Float32Array(8 + 12 * 4)
+  function blur(encoder, output, kernel, pairs, x, y, right, bottom) {
+    if (x >= right || y >= bottom) return
+    const { width, height } = canvas
+    if (!scratch.length) blurOnly = true
+    const tmp = (scratch[0] ??= createLayer()).view
+    params.set([(x + .5) / width, (y + .5) / height, (right - .5) / width, (bottom - .5) / height])
+    params[6] = kernel[0]
+    params[7] = pairs
+    for (let i = 0; i < pairs; i++) {
+      params[8+i*4] = kernel[2+i*2]
+      params[9+i*4] = kernel[3+i*2]
+    }
+    for (let axis = 0; axis < 2; axis++) {
+      params[4] = axis ? 0 : 1 / width
+      params[5] = axis ? 1 / height : 0
+      const buffer = blurUniforms[axis] ??= device.createBuffer({
+        size: params.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      })
+      queue.writeBuffer(buffer, 0, params)
+      const pass = encoder.beginRenderPass({colorAttachments:[{
+        view: axis ? output : tmp, clearValue: [0,0,0,0],
+        loadOp: axis ? 'load' : 'clear', storeOp: 'store',
+      }]})
+      pass.setScissorRect(x, y, right - x, bottom - y)
+      pass.setPipeline(backdrop)
+      pass.setBindGroup(0, device.createBindGroup({
+        layout: backdrop.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer } },
+          { binding: 1, resource: axis ? tmp : output },
+          { binding: 2, resource: sampler },
+        ],
+      }))
+      pass.draw(3)
+      pass.end()
+    }
+  }
+  let storage, bindings, backing
+  const matchesCanvas = () =>
+    backing?.width === canvas.width && backing.height === canvas.height
   return {
     upload(kind, x, y, w, h, bytes) {
       queue.writeTexture(
@@ -59,7 +198,49 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
         [w, h],
       )
     },
-    draw(bytes, scale) {
+    clear() {
+      if (!matchesCanvas()) return
+      const encoder = device.createCommandEncoder()
+      encoder.beginRenderPass({colorAttachments:[{
+        view:backing.createView(),loadOp:'clear',storeOp:'store',clearValue:[0,0,0,0],
+      }]}).end()
+      queue.submit([encoder.finish()])
+    },
+    release,
+    paint(ui, width, height, scale, rect, clip) {
+      const limit = device.limits.maxTextureDimension2D
+      // Cap simultaneous scratch allocations at 128 MiB.
+      const depth = Math.min(8, Math.floor(128 * 1024 * 1024 / (4 * canvas.width * canvas.height)))
+      const draw = (backdrop && ui.drawEffects) || ui.drawLayers
+      const n = draw ? draw(width,height,scale,limit,depth)
+        : (ui.drawImages ?? ui.draw)(width,height,scale,limit)
+      if (!n) {
+        if (blurOnly) releaseLayers()
+        release(ui)
+        return false
+      }
+      const batch = prepare(ui, ui.imageCount?.() ?? 0)
+      const count = ui.layerCount?.() ?? 0
+      const layers = count && new Uint32Array(ui.memory.buffer,ui.layerCommands(),count*2)
+      this.draw(new Uint8Array(ui.memory.buffer,ui.data(),n),scale,rect,clip,batch,layers)
+      return true
+    },
+    draw(bytes, scale, rect, clip = rect, batch, layers) {
+      // Return a temporary full-canvas blur target on dismissal. Existing
+      // opacity targets remain shared among the panels that need them.
+      if (!layers && blurOnly) releaseLayers()
+      const tex = scratch[0]?.texture
+      if (tex && (tex.width !== canvas.width || tex.height !== canvas.height)) releaseLayers()
+      // Regions cover their entire viewport opaquely. Resize invalidates them all.
+      if (retained && !matchesCanvas()) {
+        backing?.destroy()
+        backing = device.createTexture({
+          size: [canvas.width, canvas.height],
+          format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | sampled,
+        })
+      }
+      const { width, height } = rect ?? canvas
       if (!storage || storage.size < bytes.length) {
         storage?.destroy()
         storage = device.createBuffer({
@@ -76,29 +257,93 @@ export function gpuCanvas(canvas, { device, format, pipeline }) {
       queue.writeBuffer(
         uniform,
         0,
-        new Float32Array([canvas.width, canvas.height, scale, 0]),
+        new Float32Array([width, height, scale, 0, rect?.x ?? 0, rect?.y ?? 0, canvas.width, canvas.height]),
       )
       queue.writeBuffer(storage, 0, bytes)
       const encoder = device.createCommandEncoder()
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: context.getCurrentTexture().createView(),
-            loadOp: 'clear',
+      const output = (backing ?? context.getCurrentTexture()).createView()
+      let depth = 0
+      function begin(clear) {
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{
+            view: depth ? scratch[depth-1].view : output,
+            loadOp: clear ? 'clear' : 'load',
             clearValue: [0, 0, 0, 0],
             storeOp: 'store',
-          },
-        ],
-      })
-      pass.setPipeline(pipeline)
-      pass.setBindGroup(0, bindings)
-      pass.setBindGroup(1, images)
-      pass.draw(4, bytes.length / 224)
+          }],
+        })
+        if (clip) pass.setScissorRect(clip.x, clip.y, clip.width, clip.height)
+        pass.setPipeline(pipeline)
+        pass.setBindGroup(0, bindings)
+        return pass
+      }
+      let pass = begin(!(backing && rect))
+      let first = 0
+      function range(end, binding) {
+        if (end <= first) return
+        pass.setBindGroup(1,binding)
+        pass.draw(4,end-first,0,first)
+        first = end
+      }
+      let i = 0
+      function until(end) {
+        if (batch) {
+          const {records,cache} = batch
+          while (i < records.length && records[i] < end) {
+            range(records[i],images)
+            range(records[i]+1,cache.get(records[i+1]).binding)
+            i += 6
+          }
+        }
+        range(end,images)
+      }
+      // Finish each group before sampling it. Applying opacity per child
+      // instead would leak covered colors through overlapping primitives.
+      if (layers) for (let j = 0; j < layers.length; j += 2) {
+        const at = layers[j]
+        until(at)
+        pass.end()
+        if (layers[j+1] === 2) {
+          const pairs = layers[j+7]
+          const kernel = new Float32Array(layers.buffer,layers.byteOffset+4*(j+6),2+pairs*2)
+          const x = rect?.x ?? 0, y = rect?.y ?? 0
+          const pane = clip ?? {x:0,y:0,width:canvas.width,height:canvas.height}
+          blur(encoder, output, kernel, pairs,
+            Math.max(pane.x, x + layers[j+2]), Math.max(pane.y, y + layers[j+3]),
+            Math.min(pane.x + pane.width, x + layers[j+4]), Math.min(pane.y + pane.height, y + layers[j+5]))
+          j += 6 + pairs * 2
+          pass = begin(false)
+        } else if (layers[j+1]) {
+          blurOnly = false
+          scratch[depth] ??= createLayer()
+          depth++
+          pass = begin(true)
+        } else {
+          const layer = scratch[--depth]
+          pass = begin(false)
+          range(at+1,layer.binding)
+        }
+      }
+      until(bytes.length / 224)
       pass.end()
       queue.submit([encoder.finish()])
     },
+    present() {
+      if (!matchesCanvas()) return
+      const encoder = device.createCommandEncoder()
+      encoder.copyTextureToTexture(
+        { texture: backing },
+        { texture: context.getCurrentTexture() },
+        [canvas.width, canvas.height],
+      )
+      queue.submit([encoder.finish()])
+    },
     dispose() {
+      for (const ui of documents.keys()) release(ui)
+      backing?.destroy()
+      releaseLayers()
       context.unconfigure()
+      for (const buffer of blurUniforms) buffer.destroy()
       uniform.destroy()
       storage?.destroy()
       maps.forEach((t) => t.destroy())

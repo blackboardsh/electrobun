@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,6 +18,8 @@ import {
 	templateMetadata,
 } from "./publish-templates.mjs";
 import { systemTarBinary } from "../package/scripts/windows-tar.mjs";
+import { desktopTemplateIds, mobileOnlyTemplateIds } from "../templates/desktop-catalog.mjs";
+import { stageHopCatalog } from "../templates/hop-catalog.mjs";
 
 const repositoryRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -188,6 +191,32 @@ test("template publication fails closed when checked-out HEAD cannot be resolved
 	}
 });
 
+test("desktop discovery excludes only designated mobile examples and still validates incomplete templates", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "template-discovery-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	for (const id of ["mobile-desktop", "new-desktop", "spark-mobile-desktop", ...mobileOnlyTemplateIds]) {
+		mkdirSync(join(root, id));
+		writeFileSync(join(root, id, "electrobun.config.ts"), "export default {};");
+	}
+	assert.deepEqual(desktopTemplateIds(root), ["mobile-desktop", "new-desktop", "spark-mobile-desktop"]);
+});
+
+test("the portable Spark kit retains all three GPU UI mobile previews", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "template-previews-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	stageHopCatalog(root);
+	const staged = join(root, "templates");
+	const catalog = JSON.parse(readFileSync(join(staged, "index.json"), "utf8"));
+	const mobile = catalog.filter(({ id }) => mobileOnlyTemplateIds.includes(id)).map(({ id }) => id);
+	assert.deepEqual(mobile.sort(), ["spark-mobile", "spark-mobile-kitchen-sink", "spark-mobile-notes"]);
+	for (const id of mobile) {
+		const files = JSON.parse(readFileSync(join(staged, id + ".json"), "utf8"));
+		for (const name of ["main.ts", "view.html", "style.css"]) {
+			assert.equal(files[name], readFileSync(join(repositoryRoot, "templates", id, name), "utf8"));
+		}
+	}
+});
+
 test("dry-run pins only staged Hutch configs and preserves repository inputs", async () => {
 	const packageVersion = JSON.parse(
 		readFileSync(join(repositoryRoot, "package", "package.json"), "utf8"),
@@ -238,6 +267,10 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 	assert.deepEqual(spark.filter(t => t.id !== "spark-clouds").map(t => t.id).sort(),
 		catalog.templates.filter(t => t.mainProcess !== "spark").map(t => "spark-" + t.id).sort());
 	assert.equal(catalog.templates.length, 69);
+	for (const id of mobileOnlyTemplateIds) {
+		assert.equal(catalog.templates.some((entry) => entry.id === id), false, id);
+		assert.equal(existsSync(join(repositoryRoot, ".template-release", "archives", id + ".tar.gz")), false, id);
+	}
 	const javascriptTemplates = catalog.templates.filter(
 		({ mainProcess }) => !["spark", "zig", "rust", "go", "odin"].includes(mainProcess),
 	);

@@ -51,6 +51,12 @@ pub fn Mounted(comptime T: type) type {
             capi.unlock();
         }
 
+        /// Opt in to host-driven caret blinking. Call under the lock on each
+        /// event loop tick, even while idle. Animations keep their frame clock.
+        pub fn pollCaret(self: Self) void {
+            host.pollCaret(self.id);
+        }
+
         pub fn ui(self: Self) *ui_mod.Ui {
             return self.inner.ui;
         }

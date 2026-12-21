@@ -1,16 +1,17 @@
 //! Portable text backend: pure-Zig OpenType parsing, shaping (GSUB
 //! ligatures, GPOS/kern kerning), font fallback and glyph rasterization.
-//! Platform APIs are only used to find font files: the backend scans the
+//! The backend can use a host callback for missing glyphs. It scans the
 //! system font directories lazily, reading just each file's name/OS/2
 //! tables, and memory-maps a font when it is first used.
 //!
 //! Not yet: bidi reordering and complex-script shaping (Arabic, Indic, ...),
-//! color glyphs, variable-font instances. The interface keeps room for a
+//! variable-font instances. The interface keeps room for a
 //! HarfBuzz shaper later.
 const std = @import("std");
 const builtin = @import("builtin");
 const font = @import("font.zig");
 const otf = @import("otf.zig");
+const platform_glyph = @import("platform_glyph.zig");
 const raster = @import("../raster/path.zig");
 const png = @import("../image/png.zig");
 
@@ -20,6 +21,8 @@ const FontId = font.FontId;
 pub const Options = struct {
     /// scan the platform's font directories (off for hermetic tests)
     system_fonts: bool = true,
+    /// Optional fallback when platform font files are inaccessible.
+    platform_glyphs: ?platform_glyph.Host = null,
     /// extra directories to scan
     extra_dirs: []const []const u8 = &.{},
 };
@@ -59,6 +62,10 @@ const Instance = struct {
     size: f32,
     synth_bold: bool = false,
     synth_italic: bool = false,
+
+    fn flags(inst: Instance) u32 {
+        return @as(u32, @intFromBool(inst.synth_bold)) | (@as(u32, @intFromBool(inst.synth_italic)) << 1);
+    }
 };
 
 pub const PortableBackend = struct {
@@ -72,6 +79,7 @@ pub const PortableBackend = struct {
     inst_map: std.AutoHashMapUnmanaged(u64, FontId) = .empty,
     /// (code point, emoji presentation) -> face that covers it (null: none)
     fallback: std.AutoHashMapUnmanaged(u32, ?u32) = .empty,
+    platform_cache: platform_glyph.Cache = .{},
     path: raster.Path = .{},
     bitmap: std.ArrayList(u8) = .empty,
 
@@ -79,6 +87,7 @@ pub const PortableBackend = struct {
         const self = try gpa.create(PortableBackend);
         self.* = .{ .gpa = gpa, .opts = opts };
         // FontId 0: "no font" sentinel until something resolves
+        errdefer gpa.destroy(self);
         try self.instances.append(gpa, .{ .face = null, .size = 16 });
         return .{ .ptr = self, .vtable = &vtable };
     }
@@ -114,6 +123,7 @@ pub const PortableBackend = struct {
         s.instances.deinit(s.gpa);
         s.inst_map.deinit(s.gpa);
         s.fallback.deinit(s.gpa);
+        s.platform_cache.deinit(s.gpa);
         s.path.deinit(s.gpa);
         s.bitmap.deinit(s.gpa);
         if (s.threaded) |*t| t.deinit();
@@ -409,6 +419,7 @@ pub const PortableBackend = struct {
         const key = @as(u32, cp) | (@as(u32, @intFromBool(emoji)) << 21);
         if (s.fallback.get(key)) |r| return r;
         const r = s.findFallback(cp, emoji) orelse if (primary) |p| (if (s.covers(p, cp)) p else null) else null;
+        if (s.fallback.count() >= 8192) s.fallback.clearRetainingCapacity();
         s.fallback.put(s.gpa, key, r) catch {};
         return r;
     }
@@ -474,46 +485,79 @@ pub const PortableBackend = struct {
 
     const Unit = struct { cp: u21, cluster: u32, face: ?u32 };
 
+    fn needsPlatform(s: *PortableBackend, face: ?u32, prefer_color: bool, suffix: []const u8) bool {
+        const fi = face orelse return true;
+        if (s.faces.items[fi].font.hasColor()) return false;
+        if (prefer_color) return true;
+        // clusterEnd has already verified the suffix's UTF-8. Keep ordinary
+        // accents in the selected font whenever it covers the entire group.
+        var it: std.unicode.Utf8Iterator = .{ .bytes = suffix, .i = 0 };
+        while (it.nextCodepoint()) |mark| {
+            if (mark == 0xfe0e) continue;
+            if (mark == 0x200d or !isMark(mark) or !s.covers(fi, mark)) return true;
+        }
+        return false;
+    }
+
     fn shape(p: *anyopaque, id: FontId, text: []const u8, out: *std.ArrayList(font.Glyph), gpa: Allocator) Allocator.Error!void {
         const s = me(p);
         if (text.len == 0) return;
         const inst = s.instances.items[@min(id, s.instances.items.len - 1)];
-        // decode and pick a face per character
+        // Preserve original byte offsets across OpenType runs and any
+        // clusters measured as one glyph by the host.
         var units: std.ArrayList(Unit) = .empty;
-        defer units.deinit(gpa);
+        defer units.deinit(s.gpa);
         var i: usize = 0;
         while (i < text.len) {
             const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
             const end = @min(text.len, i + len);
             const cp: u21 = std.unicode.utf8Decode(text[i..end]) catch 0xFFFD;
-            // emoji presentation: default-emoji code points, or text-default
-            // ones followed by VS16 (U+FE0F)
-            const vs16 = std.mem.startsWith(u8, text[end..], "\u{FE0F}");
-            const emoji = isEmojiPresentation(cp) or vs16;
-            var face = s.faceFor(inst.face, cp, emoji);
-            // combining marks stay with their base's font when it has them;
-            // default-ignorables (ZWJ, variation selectors) always do
-            if (units.items.len > 0) {
-                const prev = units.items[units.items.len - 1].face;
-                if (isDefaultIgnorable(cp)) {
-                    face = prev;
-                } else if (isMark(cp)) {
-                    if (prev) |pf| if (s.covers(pf, cp)) {
-                        face = pf;
-                    };
+            const rest = text[end..];
+            const explicit_emoji = std.mem.startsWith(u8, rest, "\u{fe0f}") or std.mem.startsWith(u8, rest, "\u{20e3}");
+            const emoji = explicit_emoji or (isEmojiPresentation(cp) and !std.mem.startsWith(u8, rest, "\u{fe0e}"));
+            // Browsers use a supplied text glyph if the CSS face has one,
+            // unless the author explicitly chose an emoji presentation.
+            const prefer_color = emoji and (explicit_emoji or s.opts.platform_glyphs == null or inst.face == null or !s.covers(inst.face.?, cp));
+            const prev = if (units.items.len > 0) units.items[0].face else null;
+            const face = if (isDefaultIgnorable(cp))
+                prev orelse inst.face
+            else if (prev != null and isMark(cp) and s.covers(prev.?, cp))
+                prev
+            else
+                s.faceFor(inst.face, cp, prefer_color);
+
+            if (s.opts.platform_glyphs) |host| {
+                const may_join = rest.len != 0 and rest[0] >= 0x80;
+                const next = if (may_join) i + platform_glyph.clusterEnd(text[i..], cp, end - i) else end;
+                const joined = next > end;
+                if ((face == null or joined or prefer_color) and !isDefaultIgnorable(cp) and s.needsPlatform(face, prefer_color, text[end..next])) {
+                    const flags = inst.flags() | @as(u32, if (emoji) 4 else 0);
+                    var measured = try s.platform_cache.measure(host, s.gpa, id, inst.size, flags, cp, text[i..next], joined);
+                    var consumed = next;
+                    if (measured == null and joined) {
+                        measured = try s.platform_cache.measure(host, s.gpa, id, inst.size, flags, cp, text[i..end], false);
+                        consumed = end;
+                    }
+                    if (measured) |g| {
+                        if (units.items.len != 0) try s.shapeRun(units.items, inst, out, gpa);
+                        units.clearRetainingCapacity();
+                        var glyph = g;
+                        glyph.cluster = @intCast(i);
+                        try out.append(gpa, glyph);
+                        i = consumed;
+                        continue;
+                    }
                 }
             }
-            try units.append(gpa, .{ .cp = cp, .cluster = @intCast(i), .face = face orelse inst.face });
+            const chosen = face orelse inst.face;
+            if (units.items.len != 0 and chosen != prev) {
+                try s.shapeRun(units.items, inst, out, gpa);
+                units.clearRetainingCapacity();
+            }
+            try units.append(s.gpa, .{ .cp = cp, .cluster = @intCast(i), .face = chosen });
             i = end;
         }
-        // shape each run of one face
-        var start: usize = 0;
-        while (start < units.items.len) {
-            var end = start + 1;
-            while (end < units.items.len and units.items[end].face == units.items[start].face) end += 1;
-            try s.shapeRun(units.items[start..end], inst, out, gpa);
-            start = end;
-        }
+        if (units.items.len != 0) try s.shapeRun(units.items, inst, out, gpa);
     }
 
     fn shapeRun(s: *PortableBackend, run: []const Unit, primary: Instance, out: *std.ArrayList(font.Glyph), gpa: Allocator) Allocator.Error!void {
@@ -529,14 +573,14 @@ pub const PortableBackend = struct {
         const k = primary.size / @as(f32, @floatFromInt(f.units_per_em));
 
         var buf: otf.GlyphBuf = .{};
-        defer buf.deinit(gpa);
+        defer buf.deinit(s.gpa);
         for (run) |u| {
-            try buf.gids.append(gpa, f.glyphIndex(u.cp));
-            try buf.clusters.append(gpa, u.cluster);
+            try buf.gids.append(s.gpa, f.glyphIndex(u.cp));
+            try buf.clusters.append(s.gpa, u.cluster);
         }
         // GSUB: composition (ccmp: emoji sequences, accents), required and
         // common ligatures, contextual alternates -- the browser defaults
-        try otf.applyGsub(gpa, f.tables.gsub, &otf.default_gsub_features, &buf);
+        try otf.applyGsub(s.gpa, f.tables.gsub, &otf.default_gsub_features, &buf);
         // default-ignorables the font didn't consume are invisible, not boxes
         {
             var w: usize = 0;
@@ -592,9 +636,14 @@ pub const PortableBackend = struct {
     fn rasterize(p: *anyopaque, id: FontId, glyph: u32, scale: f32, subpixel: f32) ?font.GlyphBitmap {
         const s = me(p);
         const inst = s.instances.items[@min(id, s.instances.items.len - 1)];
+        const px_size = inst.size * scale;
+        if (platform_glyph.isPlatform(glyph)) {
+            const host = s.opts.platform_glyphs orelse return null;
+            // Privacy settings may permit measurement but deny readback.
+            return s.platform_cache.rasterize(host, s.gpa, &s.bitmap, glyph, px_size, inst.flags(), subpixel) orelse rasterize(p, id, 0, scale, subpixel);
+        }
         const fi = inst.face orelse return null;
         const f = &s.faces.items[fi].font;
-        const px_size = inst.size * scale;
         if (f.tables.cbdt.len > 0 and f.tables.cblc.len > 0) {
             if (otf.cbdtGlyph(f.tables.cblc, f.tables.cbdt, glyph, px_size)) |bg| return s.rasterizeBitmap(bg, px_size);
         }
@@ -776,12 +825,27 @@ fn matchScore(have_w: u16, have_italic: bool, want_w: u16, want_italic: bool) i3
     return sc;
 }
 
-/// Code points that default to emoji presentation (the common blocks; text-
-/// default symbols become emoji when followed by VS16).
+/// Unicode 16.0 Emoji_Presentation. VS15 and VS16 override the default.
 fn isEmojiPresentation(cp: u21) bool {
-    return (cp >= 0x1F300 and cp <= 0x1F5FF) or (cp >= 0x1F600 and cp <= 0x1F64F) or (cp >= 0x1F680 and cp <= 0x1F6FF) or
-        (cp >= 0x1F900 and cp <= 0x1FAFF) or (cp >= 0x1F1E6 and cp <= 0x1F1FF) or cp == 0x1F004 or cp == 0x1F0CF or
-        cp == 0x2705 or cp == 0x274C or cp == 0x2728 or cp == 0x2B50 or cp == 0x23F0 or cp == 0x231A or cp == 0x231B;
+    return switch (cp) {
+        0x231a...0x231b, 0x23e9...0x23ec, 0x23f0, 0x23f3, 0x25fd...0x25fe => true,
+        0x2614...0x2615, 0x2648...0x2653, 0x267f, 0x2693, 0x26a1 => true,
+        0x26aa...0x26ab, 0x26bd...0x26be, 0x26c4...0x26c5, 0x26ce, 0x26d4 => true,
+        0x26ea, 0x26f2...0x26f3, 0x26f5, 0x26fa, 0x26fd => true,
+        0x2705, 0x270a...0x270b, 0x2728, 0x274c, 0x274e => true,
+        0x2753...0x2755, 0x2757, 0x2795...0x2797, 0x27b0, 0x27bf => true,
+        0x2b1b...0x2b1c, 0x2b50, 0x2b55, 0x1f004, 0x1f0cf => true,
+        0x1f18e, 0x1f191...0x1f19a, 0x1f1e6...0x1f1ff, 0x1f201, 0x1f21a => true,
+        0x1f22f, 0x1f232...0x1f236, 0x1f238...0x1f23a, 0x1f250...0x1f251, 0x1f300...0x1f320 => true,
+        0x1f32d...0x1f335, 0x1f337...0x1f37c, 0x1f37e...0x1f393, 0x1f3a0...0x1f3ca, 0x1f3cf...0x1f3d3 => true,
+        0x1f3e0...0x1f3f0, 0x1f3f4, 0x1f3f8...0x1f43e, 0x1f440, 0x1f442...0x1f4fc => true,
+        0x1f4ff...0x1f53d, 0x1f54b...0x1f54e, 0x1f550...0x1f567, 0x1f57a, 0x1f595...0x1f596 => true,
+        0x1f5a4, 0x1f5fb...0x1f64f, 0x1f680...0x1f6c5, 0x1f6cc, 0x1f6d0...0x1f6d2 => true,
+        0x1f6d5...0x1f6d7, 0x1f6dc...0x1f6df, 0x1f6eb...0x1f6ec, 0x1f6f4...0x1f6fc, 0x1f7e0...0x1f7eb => true,
+        0x1f7f0, 0x1f90c...0x1f93a, 0x1f93c...0x1f945, 0x1f947...0x1f9ff, 0x1fa70...0x1fa7c => true,
+        0x1fa80...0x1fa89, 0x1fa8f...0x1fac6, 0x1face...0x1fadc, 0x1fadf...0x1fae9, 0x1faf0...0x1faf8 => true,
+        else => false,
+    };
 }
 
 /// Default_Ignorable_Code_Point (the ranges that occur in practice).
@@ -793,7 +857,16 @@ fn isDefaultIgnorable(cp: u21) bool {
 }
 
 fn cpAt(run: []const PortableBackend.Unit, cluster: u32) u21 {
-    for (run) |u| if (u.cluster == cluster) return u.cp;
+    // Sorted source offsets survive GSUB. Long spans of unsupported or
+    // invisible characters must not scan the full run for every glyph.
+    var lo: usize = 0;
+    var hi = run.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const unit = run[mid];
+        if (unit.cluster == cluster) return unit.cp;
+        if (unit.cluster < cluster) lo = mid + 1 else hi = mid;
+    }
     return 0;
 }
 
@@ -1120,4 +1193,78 @@ test "missing fonts degrade to boxes without crashing" {
     try std.testing.expectApproxEqAbs(@as(f32, 5), out.items[0].advance, 0.01);
     try std.testing.expect(b.rasterize(id, 0, 1, 0) == null);
     _ = b.metrics(id);
+}
+
+test "platform fallback clusters keep UTF-8 positions across cache eviction" {
+    const gpa = std.testing.allocator;
+    const b = try testBackend();
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    s.opts.platform_glyphs = struct {
+        fn glyph(text: [*]const u8, n: usize, size: f32, _: u32, _: f32, box: ?*[4]i32, dest: ?[*]u8) callconv(.c) f32 {
+            if (box) |info| info.* = .{ 1, 1, 0, 1 };
+            if (dest) |pixels| {
+                pixels[0] = if (std.mem.eql(u8, text[0..n], "👩🏽‍💻")) 173 else 0;
+                return 1;
+            }
+            return size;
+        }
+    }.glyph;
+    const fid = b.resolve(.{ .families = &.{"Roboto"}, .size = 18 });
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(gpa);
+    try b.shape(fid, "a👩🏽‍💻🇨🇦🐇漢b", &out, gpa);
+    try std.testing.expectEqual(6, out.items.len);
+    for (out.items, [_]u32{ 0, 1, 16, 24, 28, 31 }, 0..) |glyph, off, index| {
+        try std.testing.expectEqual(off, glyph.cluster);
+        try std.testing.expectEqual(index > 0 and index < 5, platform_glyph.isPlatform(glyph.id));
+    }
+    const joined = out.items[1];
+    out.clearRetainingCapacity();
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    for (0..5000) |n| {
+        var bytes: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(@intCast(0x4e00 + n), &bytes);
+        try line.appendSlice(gpa, bytes[0..len]);
+    }
+    try b.shape(fid, line.items, &out, gpa);
+    try std.testing.expectEqual(5000, out.items.len);
+    try std.testing.expect(s.platform_cache.advances.count() < 4096);
+    try std.testing.expectEqual(2, s.platform_cache.sequences.count());
+
+    // More distinct joined values than the stable-id table can hold.
+    // Older layout snapshots must keep rendering the original glyph.
+    line.clearRetainingCapacity();
+    out.clearRetainingCapacity();
+    for (0..4200) |n| {
+        var bytes: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(@intCast(0x4e00 + n), &bytes);
+        try line.appendSlice(gpa, bytes[0..len]);
+        try line.appendSlice(gpa, "\u{fe0f}");
+    }
+    try b.shape(fid, line.items, &out, gpa);
+    try std.testing.expectEqual(4096, s.platform_cache.sequences.count());
+    try std.testing.expectEqual(4200, out.items.len);
+    try std.testing.expectEqual(line.items.len - 6, out.items[4199].cluster);
+    try std.testing.expect(platform_glyph.isPlatform(out.items[4199].id));
+    const bitmap = b.rasterize(fid, joined.id, 2, 0) orelse return error.MissingBitmap;
+    try std.testing.expectEqual(173, bitmap.pixels[0]);
+}
+
+test "long runs of unconsumed default ignorables retain surrounding text" {
+    const gpa = std.testing.allocator;
+    const b = try testBackend();
+    defer b.deinit();
+    const fid = b.resolve(.{ .families = &.{"Roboto"}, .size = 14 });
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    try line.append(gpa, 'a');
+    for (0..4096) |_| try line.appendSlice(gpa, "\u{e0100}");
+    try line.append(gpa, 'b');
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(gpa);
+    try b.shape(fid, line.items, &out, gpa);
+    try std.testing.expectEqual(2, out.items.len);
+    try std.testing.expectEqual(line.items.len - 1, out.items[1].cluster);
 }

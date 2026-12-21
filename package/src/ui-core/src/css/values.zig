@@ -5,30 +5,118 @@ const geom = @import("../geom.zig");
 const Color = geom.Color;
 const Token = tok.Token;
 
-/// Every CSS length is kept as a linear combination of units, which makes
-/// calc(100% - 2em + 4px) exact without an expression tree.
-pub const Length = struct {
+// Each branch is linear. Keep up to two ordered comparisons inline so
+// computed styles and animation endpoints never borrow parser storage.
+// clamp(lo, value, hi) is max(min(value, hi), lo), even when lo > hi.
+const Op = enum {
+    none,
+    min,
+    max,
+
+    fn apply(op: Op, x: f32, y: f32) f32 {
+        return switch (op) {
+            .none => x,
+            .min => @min(x, y),
+            .max => @max(x, y),
+        };
+    }
+    fn reverse(op: Op) Op {
+        return switch (op) {
+            .none => .none,
+            .min => .max,
+            .max => .min,
+        };
+    }
+};
+const Term = struct {
     px: f32 = 0,
-    pct: f32 = 0, // fraction (50% => 0.5)
+    pct: f32 = 0,
     em: f32 = 0,
     rem: f32 = 0,
-    vw: f32 = 0, // fraction of viewport width
+    vw: f32 = 0,
     vh: f32 = 0,
+    cqw: f32 = 0,
+
+    fn compute(l: Term, c: Ctx) Pair {
+        if (l.cqw != 0) {
+            if (c.cqw_used) |used| used.* = true;
+        }
+        return .{ .px = l.px + l.em * c.em + l.rem * c.rem + l.vw * c.vw + l.vh * c.vh + l.cqw * (c.cqw orelse c.vw), .pct = l.pct };
+    }
+};
+const Pair = struct { px: f32 = 0, pct: f32 = 0 };
+
+pub const Length = struct {
+    px: f32 = 0,
+    pct: f32 = 0,
+    em: f32 = 0,
+    rem: f32 = 0,
+    vw: f32 = 0,
+    vh: f32 = 0,
+    cqw: f32 = 0,
+    ops: [2]Op = .{ .none, .none },
+    rest: [2]Term = .{ .{}, .{} },
+    // Even 0% needs a definite basis. This flag fits in the alignment
+    // padding beside ops, without increasing the size of every length.
+    percentage: bool = false,
 
     pub fn fromPx(v: f32) Length {
         return .{ .px = v };
     }
     pub fn fromPct(v: f32) Length {
-        return .{ .pct = v };
+        return .{ .pct = v, .percentage = true };
     }
-    pub fn add(a: Length, b: Length) Length {
-        return .{ .px = a.px + b.px, .pct = a.pct + b.pct, .em = a.em + b.em, .rem = a.rem + b.rem, .vw = a.vw + b.vw, .vh = a.vh + b.vh };
+    fn first(l: Length) Term {
+        return .{ .px = l.px, .pct = l.pct, .em = l.em, .rem = l.rem, .vw = l.vw, .vh = l.vh, .cqw = l.cqw };
+    }
+    fn compare(a: Length, b: Length, op: Op) ?Length {
+        if (b.ops[0] != .none) return if (a.ops[0] == .none) b.compare(a, op) else null;
+        var result = a;
+        result.percentage = a.percentage or b.percentage;
+        // Equal slopes can be compared without a containing block.
+        const rhs = b.first();
+        if (a.ops[0] == .none) {
+            var lhs = a.first();
+            lhs.px = rhs.px;
+            if (std.meta.eql(lhs, rhs)) {
+                result.px = op.apply(a.px, b.px);
+                return result;
+            }
+        }
+        for (a.ops, 0..) |existing, i| {
+            if (existing == .none) {
+                result.ops[i] = op;
+                result.rest[i] = rhs;
+                return result;
+            }
+        }
+        return null;
+    }
+    pub fn add(a: Length, b: Length) ?Length {
+        if (b.ops[0] != .none) return if (a.ops[0] == .none) b.add(a) else null;
+        var result = a;
+        result.percentage = a.percentage or b.percentage;
+        inline for (@typeInfo(Term).@"struct".field_names) |f| {
+            @field(result, f) += @field(b, f);
+            for (a.ops, 0..) |op, i| {
+                if (op != .none) @field(result.rest[i], f) += @field(b, f);
+            }
+        }
+        return result;
     }
     pub fn scale(a: Length, s: f32) Length {
-        return .{ .px = a.px * s, .pct = a.pct * s, .em = a.em * s, .rem = a.rem * s, .vw = a.vw * s, .vh = a.vh * s };
+        var result = a;
+        inline for (@typeInfo(Term).@"struct".field_names) |f| {
+            @field(result, f) *= s;
+            for (&result.rest) |*term| @field(term, f) *= s;
+        }
+        if (s < 0) {
+            for (&result.ops) |*op| op.* = op.reverse();
+        }
+        return result;
     }
     pub fn isPureNumberLike(a: Length) bool {
-        return a.pct == 0 and a.em == 0 and a.rem == 0 and a.vw == 0 and a.vh == 0;
+        return a.ops[0] == .none and std.meta.eql(a.first(), Term{ .px = a.px });
     }
 };
 
@@ -37,29 +125,59 @@ pub const Ctx = struct {
     rem: f32 = 16,
     vw: f32 = 800,
     vh: f32 = 600,
+    cqw: ?f32 = null,
+    cqw_used: ?*bool = null,
 };
 
-/// A computed length: absolute pixels plus a percentage resolved at layout.
 pub const LengthPct = struct {
     px: f32 = 0,
     pct: f32 = 0,
+    ops: [2]Op = .{ .none, .none },
+    rest: [2]Pair = .{ .{}, .{} },
+    percentage: bool = false,
 
     pub fn resolve(l: LengthPct, basis: f32) f32 {
-        return l.px + l.pct * basis;
+        var value = l.px + l.pct * basis;
+        for (l.ops, l.rest) |op, term| {
+            if (op == .none) break;
+            value = op.apply(value, term.px + term.pct * basis);
+        }
+        return value;
     }
     pub fn isZero(l: LengthPct) bool {
-        return l.px == 0 and l.pct == 0;
+        return l.ops[0] == .none and l.px == 0 and l.pct == 0;
     }
     pub fn hasPct(l: LengthPct) bool {
-        return l.pct != 0;
+        return l.percentage or l.pct != 0 or l.rest[0].pct != 0 or l.rest[1].pct != 0;
     }
     pub fn lerp(a: LengthPct, b: LengthPct, t: f32) LengthPct {
-        return .{ .px = a.px + (b.px - a.px) * t, .pct = a.pct + (b.pct - a.pct) * t };
+        if (!std.meta.eql(a.ops, b.ops) and a.ops[0] != .none and b.ops[0] != .none) return if (t < 0.5) a else b;
+        var out = LengthPct{ .percentage = a.percentage or b.percentage, .px = a.px + (b.px - a.px) * t, .pct = a.pct + (b.pct - a.pct) * t, .ops = if (a.ops[0] != .none) a.ops else b.ops };
+        for (out.ops, 0..) |op, i| {
+            if (op == .none) break;
+            const x = if (a.ops[i] == .none) Pair{ .px = a.px, .pct = a.pct } else a.rest[i];
+            const y = if (b.ops[i] == .none) Pair{ .px = b.px, .pct = b.pct } else b.rest[i];
+            out.rest[i] = .{ .px = x.px + (y.px - x.px) * t, .pct = x.pct + (y.pct - x.pct) * t };
+        }
+        return out;
     }
 };
 
 pub fn computeLength(l: Length, c: Ctx) LengthPct {
-    return .{ .px = l.px + l.em * c.em + l.rem * c.rem + l.vw * c.vw + l.vh * c.vh, .pct = l.pct };
+    const first = l.first().compute(c);
+    var out = LengthPct{ .px = first.px, .pct = first.pct, .percentage = l.percentage };
+    for (l.ops, l.rest) |op, term| {
+        if (op == .none) break;
+        const next = term.compute(c);
+        if (out.ops[0] == .none and next.pct == out.pct) {
+            out.px = op.apply(out.px, next.px);
+        } else {
+            const i: usize = if (out.ops[0] == .none) 0 else 1;
+            out.ops[i] = op;
+            out.rest[i] = next;
+        }
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -167,6 +285,7 @@ pub fn unitLength(v: f32, unit: []const u8) ?Length {
     if (std.ascii.eqlIgnoreCase(u, "px")) return .{ .px = v };
     if (std.ascii.eqlIgnoreCase(u, "em")) return .{ .em = v };
     if (std.ascii.eqlIgnoreCase(u, "rem")) return .{ .rem = v };
+    if (std.ascii.eqlIgnoreCase(u, "cqw")) return .{ .cqw = v / 100 };
     if (std.ascii.eqlIgnoreCase(u, "vw")) return .{ .vw = v / 100 };
     if (std.ascii.eqlIgnoreCase(u, "vh")) return .{ .vh = v / 100 };
     if (std.ascii.eqlIgnoreCase(u, "dvh") or std.ascii.eqlIgnoreCase(u, "svh") or std.ascii.eqlIgnoreCase(u, "lvh")) return .{ .vh = v / 100 };
@@ -187,7 +306,7 @@ pub fn parseLength(s: *Stream, allow_unitless: bool) ?Length {
     const t = s.next();
     switch (t.tag) {
         .dimension => if (unitLength(t.num, t.text)) |l| return l,
-        .percentage => return .{ .pct = t.num / 100 },
+        .percentage => return Length.fromPct(t.num / 100),
         .number => if (t.num == 0 or allow_unitless) return .{ .px = t.num },
         .function => {
             if (isMathFn(t.text)) {
@@ -219,8 +338,6 @@ fn evalMath(name: []const u8, body: []const Token) ?Length {
         if (!cs.atEnd()) return null;
         return if (v.is_number) Length{ .px = v.num } else v.len;
     }
-    // min/max/clamp: exact when every argument is the same single unit kind,
-    // otherwise approximate with the preferred (middle/first) argument.
     var parts: [8][]const Token = undefined;
     const n = Stream.splitCommas(body, &parts);
     if (n == 0 or n > parts.len) return null;
@@ -228,19 +345,19 @@ fn evalMath(name: []const u8, body: []const Token) ?Length {
     for (parts[0..n], 0..) |p, i| {
         var ps = Stream.init(p);
         const v = calcSum(&ps) orelse return null;
+        if (!ps.atEnd()) return null;
         vals[i] = if (v.is_number) Length{ .px = v.num } else v.len;
     }
     const is_clamp = std.ascii.eqlIgnoreCase(name, "clamp");
     if (is_clamp and n != 3) return null;
-    var all_px = true;
-    for (vals[0..n]) |v| all_px = all_px and v.isPureNumberLike();
-    if (all_px) {
-        if (is_clamp) return .{ .px = @max(vals[0].px, @min(vals[1].px, vals[2].px)) };
-        var r = vals[0].px;
-        for (vals[1..n]) |v| r = if (std.ascii.eqlIgnoreCase(name, "min")) @min(r, v.px) else @max(r, v.px);
-        return .{ .px = r };
+    if (is_clamp) {
+        const capped = vals[1].compare(vals[2], .min) orelse return null;
+        return capped.compare(vals[0], .max);
     }
-    return if (is_clamp) vals[1] else vals[0];
+    const op: Op = if (std.ascii.eqlIgnoreCase(name, "min")) .min else .max;
+    var result = vals[0];
+    for (vals[1..n]) |v| result = result.compare(v, op) orelse return null;
+    return result;
 }
 
 fn calcSum(s: *Stream) ?CalcVal {
@@ -273,7 +390,7 @@ fn addCalc(a: CalcVal, b: CalcVal, sign: f32) ?CalcVal {
         if (b.is_number and b.num == 0) return a;
         return null;
     }
-    return .{ .len = a.len.add(b.len.scale(sign)) };
+    return .{ .len = a.len.add(b.len.scale(sign)) orelse return null };
 }
 
 fn calcProduct(s: *Stream) ?CalcVal {
@@ -304,7 +421,7 @@ fn calcValue(s: *Stream) ?CalcVal {
     switch (t.tag) {
         .number => return .{ .is_number = true, .num = t.num },
         .dimension => return .{ .len = unitLength(t.num, t.text) orelse return null },
-        .percentage => return .{ .len = .{ .pct = t.num / 100 } },
+        .percentage => return .{ .len = Length.fromPct(t.num / 100) },
         .lparen => {
             var depth: usize = 1;
             const start = s.i;
@@ -393,6 +510,10 @@ pub const ColorValue = union(enum) {
 };
 
 pub fn parseColor(s: *Stream) ?ColorValue {
+    return parseColorDepth(s, 0);
+}
+
+fn parseColorDepth(s: *Stream, depth: u8) ?ColorValue {
     const save = s.i;
     const t = s.next();
     switch (t.tag) {
@@ -403,12 +524,57 @@ pub fn parseColor(s: *Stream) ?ColorValue {
         },
         .function => {
             const body = s.functionBody();
-            if (colorFunction(t.text, body)) |c| return .{ .rgba = c };
+            if (std.ascii.eqlIgnoreCase(t.text, "color-mix")) {
+                if (depth < 16) {
+                    if (mixSrgb(body, depth + 1)) |c| return .{ .rgba = c };
+                }
+            } else if (colorFunction(t.text, body)) |c| return .{ .rgba = c };
         },
         else => {},
     }
     s.i = save;
     return null;
+}
+
+const MixStop = struct {
+    color: Color,
+    percent: ?f32,
+
+    fn parse(s: *Stream, depth: u8) ?MixStop {
+        var percent: ?f32 = if (s.peek().tag == .percentage) s.next().num else null;
+        const color = parseColorDepth(s, depth) orelse return null;
+        if (color != .rgba) return null;
+        if (percent == null and s.peek().tag == .percentage) percent = s.next().num;
+        if (percent) |p| {
+            if (!(p >= 0 and p <= 100)) return null;
+        }
+        return .{ .color = color.rgba, .percent = percent };
+    }
+};
+
+/// Interpolate encoded sRGB channels with premultiplied alpha. A total
+/// below 100% attenuates the result without darkening the visible color.
+fn mixSrgb(body: []const Token, depth: u8) ?Color {
+    var s = Stream.init(body);
+    if (!s.eatIdent("in") or !s.eatIdent("srgb") or !s.eatComma()) return null;
+    const a = MixStop.parse(&s, depth) orelse return null;
+    if (!s.eatComma()) return null;
+    const b = MixStop.parse(&s, depth) orelse return null;
+    if (!s.atEnd()) return null;
+    const x = a.percent orelse (100 - (b.percent orelse 50));
+    const y = b.percent orelse (100 - x);
+    if (x + y == 0) return null;
+    const ax = x * @as(f32, @floatFromInt(a.color.a));
+    const by = y * @as(f32, @floatFromInt(b.color.a));
+    const total = ax + by;
+    if (total == 0) return Color.transparent;
+    var result = Color{ .a = byte(total / @max(100, x + y)) };
+    inline for (.{ "r", "g", "b" }) |field| {
+        const u: f32 = @floatFromInt(@field(a.color, field));
+        const v: f32 = @floatFromInt(@field(b.color, field));
+        @field(result, field) = byte((ax * u + by * v) / total);
+    }
+    return result;
 }
 
 pub fn parseHex(h: []const u8) ?Color {
@@ -673,4 +839,68 @@ test "colors" {
     const blue = parseStr(parseColor, "oklch(62.3% 0.214 259.815)").?.rgba;
     try std.testing.expect(@abs(@as(i32, blue.r) - 0x2b) <= 2 and @abs(@as(i32, blue.g) - 0x7f) <= 2 and @abs(@as(i32, blue.b) - 0xff) <= 3);
     try std.testing.expect(parseStr(parseColor, "currentColor").? == .current_color);
+}
+
+test "color-mix sRGB weights, nested functions and premultiplied alpha" {
+    const cases = [_]struct { []const u8, Color }{
+        .{ "color-mix(in srgb, red, blue)", Color.rgb(128, 0, 128) },
+        .{ "COLOR-MIX(IN sRGB, 25% red, blue)", Color.rgb(64, 0, 191) },
+        .{ "color-mix(in srgb, red, blue 25%)", Color.rgb(191, 0, 64) },
+        .{ "color-mix(in srgb, red 80%, blue 80%)", Color.rgb(128, 0, 128) },
+        .{ "color-mix(in srgb, red 25%, blue 25%)", Color.rgba(128, 0, 128, 128) },
+        .{ "color-mix(in srgb, #5b95ec 14%, transparent)", Color.rgba(91, 149, 236, 36) },
+        .{ "color-mix(in srgb, rgb(10, 20, 30) 3.5%, transparent)", Color.rgba(10, 20, 30, 9) },
+        .{ "color-mix(in srgb, #ff000055, blue)", Color.rgba(64, 0, 191, 170) },
+        .{ "color-mix(in srgb, transparent, transparent)", Color.transparent },
+        .{ "color-mix(in srgb, color-mix(in srgb, red, blue), black)", Color.rgb(64, 0, 64) },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[1], parseStr(parseColor, case[0]).?.rgba);
+}
+
+test "color-mix rejects invalid stops and unsupported interpolation" {
+    for ([_][]const u8{
+        "color-mix(in srgb, red 0%, blue 0%)",
+        "color-mix(in srgb, red -1%, blue)",
+        "color-mix(in srgb, red, blue 101%)",
+        "color-mix(in srgb, red, blue, green)",
+        "color-mix(in srgb, 1% red 2%, blue)",
+        "color-mix(in srgb, red blue)",
+        "color-mix(in srgb, red, unknown)",
+        "color-mix(in lab, red, blue)",
+    }) |src| try std.testing.expect(parseStr(parseColor, src) == null);
+}
+
+test "mixed-unit comparisons preserve layout basis, viewport, and container" {
+    const expect = std.testing.expectEqual;
+    const cap = parseStr(parseLen, "min(280px, calc(100% - 32px))").?;
+    const width = computeLength(cap, .{});
+    try std.testing.expect(width.hasPct());
+    try expect(@as(f32, 168), width.resolve(200));
+    try expect(@as(f32, 280), width.resolve(500));
+    const pos = computeLength(parseStr(parseLen, "max(3%, 50% - 325px)").?, .{});
+    try std.testing.expectApproxEqAbs(@as(f32, 15), pos.resolve(500), 0.001);
+    try expect(@as(f32, 175), pos.resolve(1000));
+    const height = parseStr(parseLen, "clamp(180px, calc(100dvh - 460px), 360px)").?;
+    try expect(@as(f32, 180), computeLength(height, .{ .vh = 600 }).px);
+    try expect(@as(f32, 240), computeLength(height, .{ .vh = 700 }).px);
+    try expect(@as(f32, 360), computeLength(height, .{ .vh = 900 }).px);
+    const menu = parseStr(parseLen, "min(340px, 330px, calc(100cqw - 28px))").?;
+    var used = false;
+    try expect(@as(f32, 272), computeLength(menu, .{ .cqw = 300, .cqw_used = &used }).px);
+    try std.testing.expect(used);
+    try expect(@as(f32, 330), computeLength(menu, .{ .vw = 600 }).px);
+}
+
+test "mixed-unit nested math and reversed clamp bounds" {
+    const len = parseStr(parseLen, "calc(100% - min(20vw, 4em) * 2)").?;
+    const computed = computeLength(len, .{ .vw = 200, .em = 20 });
+    try std.testing.expectEqual(@as(f32, 220), computed.resolve(300));
+    const bounds = parseStr(parseLen, "clamp(10rem, 50%, 100px)").?;
+    try std.testing.expectEqual(@as(f32, 160), computeLength(bounds, .{}).resolve(300));
+    const nested = parseStr(parseLen, "max(3em, min(80%, 240px))").?;
+    const width = computeLength(nested, .{});
+    try std.testing.expectEqual(@as(f32, 48), width.resolve(40));
+    try std.testing.expectEqual(@as(f32, 80), width.resolve(100));
+    try std.testing.expectEqual(@as(f32, 240), width.resolve(500));
+    try std.testing.expect(parseStr(parseLen, "min(100% bad, 20px)") == null);
 }

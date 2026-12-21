@@ -1,0 +1,350 @@
+// Shared Spark components. No platform types or JS objects cross the view boundary.
+// State is owned by the workspace or by a stable pane/tab record, never a paint.
+export class Event {
+  key: string = ""
+  shift: bool = false
+  ctrl: bool = false
+  alt: bool = false
+  meta: bool = false
+  button: i32 = 0
+  x: i32 = 0
+  y: i32 = 0
+  prevented: bool = false
+  stopped: bool = false
+  constructor(public action: string = "", public arg: string = "", public value: string = "") {}
+  preventDefault(): void { this.prevented = true }
+  stopPropagation(): void { this.stopped = true }
+}
+
+export class Request {
+  // A child can supply service data while the enclosing component handles
+  // the reply. Match the mount itself, including after close/reopen.
+  recipient: Request | null = null
+  options: State | null = null
+  constructor(public owner: State, public module: string, public event: Event, public slot: string = "") {}
+}
+
+export let currentMount: Request | null = null
+export function enter(mount: Request | null): void { currentMount = mount }
+
+// A synchronous observation of state read by a pure component. Keep the
+// array itself as well as its contents. Callers may sort or splice the raw
+// Array returned by rows() without going through a State setter.
+let tracking: ReadSet | null = null
+let trackId: u64 = 0
+let changeId: u64 = 0
+class SharedRevision { serial: u64 = 0 }
+
+class FieldMatch {
+  constructor(public state: State, public field: string, public expected: string, public result: bool) {}
+}
+
+export class ReadSet {
+  id: u64 = ++trackId
+  private states: State[] = []
+  private revisions: u64[] = []
+  private arrays: Array<Array<State>> = []
+  private copies: Array<Array<State>> = []
+  private seen: Set<Array<State>> = new Set<Array<State>>()
+  // A workspace root has many unrelated fields. Avoid invalidating every
+  // slate when a single field (for example, the current tab) changes.
+  private fieldOwner: Map<string,string> | null = null
+  private keys: string[] = []
+  private values: Array<string|null> = []
+  private observed: Set<string> = new Set<string>()
+  field(fields: Map<string,string>, key: string): void {
+    if (this.fieldOwner == null) this.fieldOwner = fields
+    else if (this.fieldOwner !== fields) { this.eligible = false; return }
+    if (this.observed.has(key)) return
+    this.observed.add(key)
+    this.keys.push(key)
+    this.values.push(fields.has(key) ? fields.get(key) : null)
+  }
+  private checks: FieldMatch[] | null = null
+  match(state: State, field: string, expected: string, result: bool): void {
+    if (this.checks == null) this.checks = []
+    const checks = this.checks!
+    // A list often repeats the same guard once per visible row.
+    if (checks.length) {
+      const last = checks[checks.length-1]
+      if (last.state === state && last.field == field && last.expected == expected) {
+        if (last.result != result) this.eligible = false
+        return
+      }
+    }
+    checks.push(new FieldMatch(state, field, expected, result))
+  }
+  private eligible: bool = true
+  private complete: bool = false
+  // While recording a parent view, both rendering a new child and
+  // reusing a cached child must contribute the child's dependencies.
+  private outer: ReadSet | null = null
+  private nested: ReadSet[] | null = null
+  private started: bool = false
+  private depend(child: ReadSet): void {
+    if (this.nested == null) this.nested = []
+    this.nested!.push(child)
+  }
+  // Observations are synchronous and single-use. Never reuse a partial read.
+  begin(): void {
+    assert(!this.started)
+    this.started = true
+    this.outer = tracking
+    tracking = this
+  }
+  end(): void {
+    assert(tracking === this)
+    const outer = this.outer
+    tracking = outer
+    this.outer = null
+    if (outer != null) outer.depend(this)
+    this.complete = true
+    this.observed.clear()
+    this.seen.clear()
+  }
+  invalidate(): void { this.eligible = false }
+  observe(s: State): void {
+    this.states.push(s)
+    this.revisions.push(s.revision())
+  }
+  list(items: State[]): void {
+    if (this.seen.has(items)) return
+    if (items.length > 16384) { this.eligible = false; return }
+    this.seen.add(items)
+    this.arrays.push(items)
+    this.copies.push(items.slice())
+  }
+  // Test an existing snapshot for reuse as part of a new observation.
+  // A miss must not introduce stale dependencies into the replacement.
+  reuse(): bool {
+    const owner = tracking
+    tracking = null
+    const valid = this.current()
+    tracking = owner
+    if (valid && owner != null) owner.depend(this)
+    return valid
+  }
+  current(): bool {
+    if (!this.eligible || !this.complete) return false
+    for (let i=0; i<this.states.length; i++)
+      if (this.states[i].revision() != this.revisions[i]) return false
+    const checks = this.checks
+    if (checks != null) for (let i=0; i<checks.length; i++) {
+      const test = checks[i]
+      if (test.state.matches(test.field, test.expected) != test.result) return false
+    }
+    const fields = this.fieldOwner
+    if (fields != null) for (let i=0; i<this.keys.length; i++) {
+      const name = this.keys[i], value = this.values[i]
+      if (value == null ? fields.has(name) : !fields.has(name) || fields.get(name) != value) return false
+    }
+    for (let i=0; i<this.arrays.length; i++) {
+      const live = this.arrays[i], copy = this.copies[i]
+      if (live.length != copy.length) return false
+      // State arrays contain object references. Compare the exact pointer
+      // sequence, including ordering and duplicates, in one contiguous pass.
+      if (live.length && memory.compare(live.dataStart,copy.dataStart,usize(live.length)*sizeof<usize>()) != 0) return false
+    }
+    const children = this.nested
+    if (children != null) for (let i=0; i<children.length; i++) {
+      if (!children[i].current()) return false
+    }
+    return true
+  }
+}
+
+export class State {
+  private stamp: u64 = 0
+  private serial: u64 = 0
+  private shared: SharedRevision | null = null
+  revision(): u64 {
+    const shared = this.shared
+    return shared != null && shared.serial > this.serial ? shared.serial : this.serial
+  }
+  @inline private read(): void {
+    const observer = tracking
+    if (observer != null && this.stamp != observer.id) {
+      this.stamp = observer.id
+      observer.observe(this)
+    }
+  }
+  @inline private changed(): void {
+    this.serial = ++changeId
+    const shared = this.shared
+    if (shared != null) shared.serial = this.serial
+  }
+  private parent: State | null
+  private fields: Map<string,string> = new Map<string,string>()
+  private children: Map<string,State> | null = null
+  private lists: Map<string,Array<State>> | null = null
+  slotKey: string = ""
+  component: string = ""
+  constructor(root: State | null = null) {
+    this.parent = root == null ? null : root.root()
+  }
+  root(): State {
+    const owner = this.parent
+    return owner == null ? this : owner
+  }
+  adopt(other: State): void {
+    if (this === other) return
+    // adopt shares storage by design. Mutations through either alias must
+    // invalidate earlier observations, even if one later adopts a third.
+    if (other.shared == null) other.shared = new SharedRevision()
+    this.shared = other.shared
+    this.serial = ++changeId
+    this.fields = other.fields
+    this.children = other.children
+    this.lists = other.lists
+  }
+  @inline private readField(key: string): void {
+    this.read()
+    const observer = tracking
+    if (observer != null && this.parent == null) observer.field(this.fields,key)
+  }
+  has(key: string): bool { this.readField(key); return this.fields.has(key) }
+  // Like get(key) == value. A pure view that observes only this condition
+  // stays current across changes that keep the result unchanged.
+  matches(key: string, value: string): bool {
+    const result = this.fields.has(key) ? this.fields.get(key) == value : value.length == 0
+    const observer = tracking
+    if (observer != null) observer.match(this,key,value,result)
+    return result
+  }
+  get(key: string, fallback: string = ""): string {
+    this.readField(key)
+    return this.fields.has(key) ? this.fields.get(key) : fallback
+  }
+  set(key: string, value: string): void {
+    // A derived value synchronized while building a view is an input too.
+    // If a host overwrites it later, the view must synchronize it again.
+    if (tracking != null) this.readField(key)
+    if (this.fields.has(key) && this.fields.get(key) == value) return
+    this.fields.set(key,value)
+    if (this.parent != null || this.shared != null) this.changed()
+  }
+  remove(key: string): void {
+    if (tracking != null) this.readField(key)
+    let changed = this.fields.delete(key) && (this.parent != null || this.shared != null)
+    const children = this.children, lists = this.lists
+    if (children != null && children.delete(key)) changed = true
+    if (lists != null && lists.delete(key)) changed = true
+    if (changed) this.changed()
+  }
+  flag(key: string): bool {
+    const value = this.get(key)
+    return value == "true" || value == "1"
+  }
+  setFlag(key: string, value: bool): void { this.set(key,value ? "true" : "false") }
+  num(key: string, fallback: i32 = 0): i32 {
+    const value = this.get(key)
+    if (!value.length) return fallback
+    const n = parseFloat(value)
+    return isFinite(n) ? i32(n) : fallback
+  }
+  setNum(key: string, value: i32): void { this.set(key,value.toString()) }
+  child(key: string): State {
+    this.read()
+    if (this.children == null) this.children = new Map<string,State>()
+    const children = this.children!
+    if (!children.has(key)) { children.set(key,new State(this)); this.changed() }
+    return children.get(key)
+  }
+  // Missing lists are common on leaf nodes. Observe the owning state so
+  // later creation is noticed without allocating an empty list. A present
+  // array still needs its own observation because callers can mutate it.
+  hasRows(key: string): bool {
+    this.read()
+    const lists = this.lists
+    return lists != null && lists.has(key) && this.rows(key).length > 0
+  }
+  rows(key: string): Array<State> {
+    this.read()
+    if (this.lists == null) this.lists = new Map<string,Array<State>>()
+    const lists = this.lists!
+    if (!lists.has(key)) { lists.set(key,new Array<State>()); this.changed() }
+    const list = lists.get(key)
+    const observer = tracking
+    if (observer != null) observer.list(list)
+    return list
+  }
+  send(action: string, arg: string = "", value: string = ""): void {
+    if (tracking != null) tracking!.invalidate()
+    const mount = currentMount
+    const req = new Request(this,mount == null ? this.component : mount.module,
+      new Event(action,arg,value),mount == null ? this.slotKey : mount.slot)
+    req.recipient = mount
+    if (routeEffect(req)) return
+    effects.push(req)
+  }
+  dispatch(module: string, action: string, arg: string = "", value: string = ""): void {
+    if (tracking != null) tracking!.invalidate()
+    pending.push(new Request(this,module,new Event(action,arg,value),this.slotKey))
+  }
+}
+
+export const pending = new Array<Request>()
+export const effects = new Array<Request>()
+
+export class Binding {
+  constructor(public type: string, public action: string, public arg: string) {}
+}
+
+export class View {
+  // Explicitly promise that this exact subtree, including its handlers and
+  // descendants, is immutable from this point. Regular mutable Views always
+  // retain their usual snapshot semantics.
+  immutable: bool = false
+  assumeImmutable(): View {
+    if (this.tag == "fragment") {
+      const kids = this.children
+      if (kids != null) for (let i=0;i<kids.length;i++) kids[i].assumeImmutable()
+    } else this.immutable = true
+    return this
+  }
+  owner: State | null = null
+  moduleName: string = ""
+  slotKey: string = ""
+  identity: string = ""
+  attributes: Map<string,string> | null = null
+  children: Array<View> | null = null
+  handlers: Array<Binding> | null = null
+  constructor(public tag: string, public classes: string = "", public text: string = "") {}
+  add(view: View): View {
+    if (this.children == null) this.children = new Array<View>()
+    this.children!.push(view)
+    return this
+  }
+  attr(name: string, value: string): View {
+    if (this.attributes == null) this.attributes = new Map<string,string>()
+    this.attributes!.set(name,value)
+    return this
+  }
+  read(name: string): string {
+    const attrs = this.attributes
+    return attrs != null && attrs.has(name) ? attrs.get(name) : ""
+  }
+  id(value: string): View { return this.attr("id",value) }
+  key(value: string): View { this.identity = value; return this }
+  style(css: string): View { return this.attr("style",css) }
+  on(type: string, action: string, arg: string = ""): View {
+    if (this.handlers == null) this.handlers = new Array<Binding>()
+    this.handlers!.push(new Binding(type,action,arg))
+    return this
+  }
+  cls(name: string, enabled: bool): View {
+    if (enabled && name.length) this.classes += (this.classes.length ? " " : "") + name
+    return this
+  }
+  icon(name: string, size: i32 = 16): View {
+    return this.add(h("icon").attr("name",name).attr("width",size.toString()).attr("height",size.toString()).attr("aria-hidden","true"))
+  }
+}
+export function h(tag: string, classes: string = "", text: string = ""): View {
+  return new View(tag,classes,text)
+}
+
+// The application may consume a request synchronously before it leaves WASM.
+function forward(_: Request): bool { return false }
+let routeEffect: (request: Request) => bool = forward
+export function intercept(handler: (request: Request) => bool): void { routeEffect = handler }

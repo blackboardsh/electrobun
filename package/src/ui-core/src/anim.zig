@@ -48,7 +48,7 @@ pub const Value = union(enum) {
         return switch (a) {
             .num => |x| x == b.num,
             .color => |x| x.eql(b.color),
-            .len => |x| x.px == b.len.px and x.pct == b.len.pct,
+            .len => |x| std.meta.eql(x, b.len),
             .transform => |x| x.eql(b.transform),
             .shadows => |x| x.eql(b.shadows),
             .filters => |x| x.eql(b.filters),

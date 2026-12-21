@@ -6,6 +6,7 @@ const std = @import("std");
 const objc = @import("objc.zig");
 const ui_mod = @import("../ui.zig");
 const events = @import("../events.zig");
+const ime = @import("ime.zig");
 const wgpu = @import("../render/wgpu.zig");
 const gpu = @import("../render/gpu.zig");
 const geom = @import("../geom.zig");
@@ -46,6 +47,7 @@ pub const Window = struct {
     start: f64 = 0,
     last_event: id = null,
     ime_rect: geom.Rect = .{},
+    composition_input: ime.Session = .{},
     frames: u64 = 0,
     force_render: bool = true,
     io: std.Io,
@@ -344,6 +346,10 @@ fn mods(event: id) events.Modifiers {
 fn mouseDown(self: id, _: SEL, event: id) callconv(.c) void {
     const w = win(self);
     w.last_event = event;
+    if (hasMarkedText(self, null)) {
+        unmarkText(self, null);
+        msg(void, msg(id, self, "inputContext", .{}), "discardMarkedText", .{});
+    }
     const p = location(self, event);
     w.ui.ix.pointerDown(p[0], p[1], 0, mods(event));
     w.last_event = null;
@@ -397,28 +403,7 @@ fn scrollWheel(self: id, _: SEL, event: id) callconv(.c) void {
     w.frame();
 }
 
-fn namedKey(code: u16) ?[]const u8 {
-    return switch (code) {
-        36, 76 => "Enter",
-        48 => "Tab",
-        51 => "Backspace",
-        53 => "Escape",
-        117 => "Delete",
-        115 => "Home",
-        119 => "End",
-        116 => "PageUp",
-        121 => "PageDown",
-        123 => "ArrowLeft",
-        124 => "ArrowRight",
-        125 => "ArrowDown",
-        126 => "ArrowUp",
-        122 => "F1",
-        120 => "F2",
-        99 => "F3",
-        118 => "F4",
-        else => null,
-    };
-}
+const namedKey = @import("macos_keys.zig").namedKey;
 
 fn keyDown(self: id, _: SEL, event: id) callconv(.c) void {
     const w = win(self);
@@ -426,6 +411,7 @@ fn keyDown(self: id, _: SEL, event: id) callconv(.c) void {
     const code = msg(u16, event, "keyCode", .{});
     const composing = hasMarkedText(self, null);
     if (!composing) {
+        if (w.composition_input.owner != null) w.composition_input.reset(w.ui.gpa);
         if (namedKey(code)) |k| {
             w.ui.ix.keyDown(k, m);
             w.frame();
@@ -460,56 +446,40 @@ fn stringOf(obj: id) []const u8 {
     return objc.utf8(obj);
 }
 
-fn insertText(self: id, _: SEL, text: id, _: NSRange) callconv(.c) void {
-    const w = win(self);
-    w.ui.ix.textInput(stringOf(text));
+fn fromRange(r: NSRange) ime.Range {
+    return .{ .start = r.location, .len = r.length };
 }
 
-fn setMarkedText(self: id, _: SEL, text: id, sel_range: NSRange, _: NSRange) callconv(.c) void {
+fn insertText(self: id, _: SEL, text: id, replacement: NSRange) callconv(.c) void {
     const w = win(self);
-    const s = stringOf(text);
-    // selection is in UTF-16 units; approximate as bytes for ASCII-dominant IMEs
-    w.ui.ix.setComposition(s, @intCast(@min(sel_range.location, s.len)));
+    w.composition_input.deliver(&w.ui.ix, null, 0, stringOf(text), .{ .utf16 = .{} }, fromRange(replacement));
+}
+
+fn setMarkedText(self: id, _: SEL, text: id, sel_range: NSRange, replacement: NSRange) callconv(.c) void {
+    const w = win(self);
+    w.composition_input.deliver(&w.ui.ix, null, 1, stringOf(text), .{ .utf16 = fromRange(sel_range) }, fromRange(replacement));
 }
 
 fn unmarkText(self: id, _: SEL) callconv(.c) void {
     const w = win(self);
-    const doc = w.ui.doc;
-    if (doc.focused == 0) return;
-    if (w.ui.ix.edits.get(doc.focused)) |e| {
-        if (e.composing) |cr| {
-            const committed = w.gpa.dupe(u8, e.text.items[cr[0]..cr[1]]) catch return;
-            defer w.gpa.free(committed);
-            w.ui.ix.textInput(committed);
-        }
-    }
+    w.composition_input.deliver(&w.ui.ix, null, 2, "", .{ .bytes = 0 }, .{});
 }
 
 fn hasMarkedText(self: id, _: SEL) callconv(.c) bool {
     const w = win(self);
-    const doc = w.ui.doc;
-    if (doc.focused == 0) return false;
-    const e = w.ui.ix.edits.get(doc.focused) orelse return false;
-    return e.composing != null;
+    return w.composition_input.active(&w.ui.ix);
 }
 
 fn markedRange(self: id, _: SEL) callconv(.c) NSRange {
     const w = win(self);
-    const doc = w.ui.doc;
-    const not_found = NSRange{ .location = std.math.maxInt(isize), .length = 0 };
-    if (doc.focused == 0) return not_found;
-    const e = w.ui.ix.edits.get(doc.focused) orelse return not_found;
-    const cr = e.composing orelse return not_found;
-    return .{ .location = cr[0], .length = cr[1] - cr[0] };
+    const ranges = w.composition_input.ranges(&w.ui.ix) orelse return .{ .location = std.math.maxInt(isize), .length = 0 };
+    return .{ .location = ranges[2], .length = ranges[3] };
 }
 
 fn selectedRange(self: id, _: SEL) callconv(.c) NSRange {
     const w = win(self);
-    const doc = w.ui.doc;
-    if (doc.focused == 0) return .{ .location = 0, .length = 0 };
-    const e = w.ui.ix.edits.get(doc.focused) orelse return .{ .location = 0, .length = 0 };
-    const s = e.selection();
-    return .{ .location = s[0], .length = s[1] - s[0] };
+    const ranges = w.composition_input.ranges(&w.ui.ix) orelse return .{ .location = 0, .length = 0 };
+    return .{ .location = ranges[0], .length = ranges[1] };
 }
 
 fn attributedSubstring(_: id, _: SEL, _: NSRange, _: ?*NSRange) callconv(.c) id {
@@ -532,6 +502,9 @@ fn characterIndex(_: id, _: SEL, _: CGPoint) callconv(.c) usize {
     return 0;
 }
 
-fn doCommand(_: id, _: SEL, _: SEL) callconv(.c) void {
-    // named keys are handled in keyDown before interpretKeyEvents
+fn doCommand(self: id, _: SEL, selector: SEL) callconv(.c) void {
+    if (selector == objc.sel("cancelOperation:")) {
+        const w = win(self);
+        w.composition_input.deliver(&w.ui.ix, null, 1, "", .{ .bytes = 0 }, .{});
+    }
 }

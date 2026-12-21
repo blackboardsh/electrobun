@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { desktopTemplateIds, mobileOnlyTemplateIds } from "./desktop-catalog.mjs";
 
 type TemplateManifest = {
 	dependencies?: Record<string, string>;
@@ -55,14 +56,7 @@ const expectedPackageFreeTemplates = [
 	"zig-ui",
 	"zig-wgpu",
 ] as const;
-const templateNames = readdirSync(templatesRoot, { withFileTypes: true })
-	.filter(
-		(entry) =>
-			entry.isDirectory() &&
-			existsSync(join(templatesRoot, entry.name, "electrobun.config.ts")),
-	)
-	.map((entry) => entry.name)
-	.sort();
+const templateNames = desktopTemplateIds(templatesRoot);
 
 function readManifest(templateName: string): TemplateManifest | undefined {
 	const path = join(templatesRoot, templateName, "package.json");
@@ -621,13 +615,34 @@ describe("Electrobun template package boundaries", () => {
 	});
 });
 
- test("JavaScript templates select Cottontail for UI and Bun otherwise, preserving entrypoints", async () => {
-   for (const entry of readdirSync(templatesRoot, { withFileTypes: true })) {
-     if (!entry.isDirectory()) continue;
-     const configPath = join(templatesRoot, entry.name, "electrobun.config.ts");
-     if (!existsSync(configPath)) continue;
+test("mobile examples have their native or Spark entrypoint and the expected UI", async () => {
+	for (const id of mobileOnlyTemplateIds) {
+		const root = join(templatesRoot, id);
+		const { default: { build } } = await import(join(root, "electrobun.config.ts"));
+		const native = id === "mobile-zig" || id === "mobile-rust";
+		const webview = native || id === "spark-mobile-webview";
+		expect(build.mainProcess).toBe(native ? id.slice("mobile-".length) : "spark");
+		expect(build.bun).toBeUndefined();
+		expect(build.cottontail).toBeUndefined();
+		const entry = native ? build.mobile.entrypoint : build.spark.entrypoint;
+		expect(entry).toBe(native ? (id === "mobile-zig" ? "src/main.zig" : "src/main.rs") : "main.ts");
+		expect(existsSync(join(root, entry))).toBe(true);
+		expect(build.mobile?.webview).toBe(webview ? "index.html" : undefined);
+		for (const file of webview ? ["index.html"] : ["view.html", "style.css"]) {
+			expect(existsSync(join(root, file))).toBe(true);
+		}
+		if (id === "spark-mobile-notes") {
+			expect(build.mobile.icon).toBe("icon.png");
+			expect(existsSync(join(root, build.mobile.icon))).toBe(true);
+		}
+	}
+});
+
+test("JavaScript templates select Cottontail for UI and Bun otherwise, preserving entrypoints", async () => {
+   for (const name of templateNames) {
+     const configPath = join(templatesRoot, name, "electrobun.config.ts");
      const { default: config } = await import(configPath);
-     if (entry.name.startsWith("spark-")) {
+     if (name.startsWith("spark-")) {
        expect(config.build.mainProcess).toBe("spark");
        expect(config.build.spark.entrypoint).toBe("main.ts");
        expect(config.build.bun).toBeUndefined();
@@ -635,9 +650,9 @@ describe("Electrobun template package boundaries", () => {
        continue;
      }
      if (["zig", "rust", "go", "odin"].includes(config.build.mainProcess)) continue;
-     const runtime = entry.name.startsWith("ui-") ? "cottontail" : "bun";
+     const runtime = name.startsWith("ui-") ? "cottontail" : "bun";
      expect(config.build.mainProcess).toBe(runtime);
      expect(config.build[runtime === "bun" ? "cottontail" : "bun"]).toBeUndefined();
-     expect(existsSync(join(templatesRoot, entry.name, config.build[runtime].entrypoint))).toBe(true);
+     expect(existsSync(join(templatesRoot, name, config.build[runtime].entrypoint))).toBe(true);
    }
  });

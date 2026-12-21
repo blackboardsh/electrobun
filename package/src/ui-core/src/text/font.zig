@@ -6,6 +6,36 @@ const std = @import("std");
 
 pub const FontId = u32;
 
+/// CPU glyph bitmaps and GPU atlases use the same rasterization bins.
+/// Keep all four fields at 32 bits so AutoHashMap can hash the whole key
+/// at once. A smaller subpixel field would introduce padding, saving no space.
+pub const RasterKey = struct {
+    font: FontId,
+    id: u32,
+    sub: u32,
+    scale: u32,
+
+    pub inline fn init(fid: FontId, id: u32, scale: f32, subpx: f32) RasterKey {
+        return .{ .font = fid, .id = id, .sub = @intFromFloat(@floor(subpx * 4)), .scale = @intFromFloat(scale * 100) };
+    }
+
+    pub inline fn offset(key: RasterKey) f32 {
+        return @as(f32, @floatFromInt(key.sub)) / 4;
+    }
+};
+
+test "glyph cache keys hash as one block and preserve subpixel and scale bins" {
+    try std.testing.expect(std.meta.hasUniqueRepresentation(RasterKey));
+    try std.testing.expectEqual(16, @sizeOf(RasterKey));
+    for (0..4) |i| {
+        const x = @as(f32, @floatFromInt(i)) / 4;
+        const key = RasterKey.init(17, 0x80012345, 1.25, x);
+        try std.testing.expectEqual(key, RasterKey.init(17, 0x80012345, 1.259, x + 0.249));
+        try std.testing.expectEqual(RasterKey{ .font = 17, .id = 0x80012345, .sub = @intCast(i), .scale = 125 }, key);
+        try std.testing.expectEqual(x, key.offset());
+    }
+}
+
 pub const FontSpec = struct {
     families: []const []const u8,
     size: f32,

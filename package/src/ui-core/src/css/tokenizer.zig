@@ -82,8 +82,9 @@ pub const Tokenizer = struct {
             const c = t.src[t.pos];
             if (isName(c)) {
                 t.pos += 1;
-            } else if (c == '\\' and t.pos + 1 < t.src.len) {
-                t.pos += 2;
+            } else if (c == '\\') {
+                // Even an incomplete escape at EOF must advance the scanner.
+                t.pos += @min(2, t.src.len - t.pos);
             } else break;
         }
         return t.src[start..t.pos];
@@ -132,7 +133,7 @@ pub const Tokenizer = struct {
                 t.pos += 1;
                 const s = t.pos;
                 while (t.pos < t.src.len and t.src[t.pos] != c) {
-                    if (t.src[t.pos] == '\\') t.pos += 1;
+                    if (t.src[t.pos] == '\\' and t.pos + 1 < t.src.len) t.pos += 1;
                     if (t.src[t.pos] == '\n') break;
                     t.pos += 1;
                 }
@@ -264,4 +265,16 @@ test "tokenize numbers" {
     _ = t.next();
     tok = t.next();
     try std.testing.expectEqual(@as(f32, 0.5), tok.num);
+}
+
+test "an incomplete final escape consumes exactly the remaining bytes" {
+    for ([_][]const u8{ "\\", ".foo\\", "\"text\\" }) |src| {
+        var t = Tokenizer.init(src);
+        while (t.pos < src.len) {
+            const pos = t.pos;
+            _ = t.next();
+            try std.testing.expect(t.pos > pos and t.pos <= src.len);
+        }
+        try std.testing.expectEqual(.eof, t.next().tag);
+    }
 }

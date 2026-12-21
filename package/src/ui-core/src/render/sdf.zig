@@ -135,27 +135,42 @@ pub fn gradientGeom(g: style_mod.Gradient, r: Rect) GradientGeom {
 
 /// Position along the gradient line in [0, 1] (before stop mapping).
 pub fn gradientT(g: style_mod.Gradient, r: Rect, x: f32, y: f32) f32 {
-    const gg = gradientGeom(g, r);
-    var t: f32 = switch (g.kind) {
-        .linear => ((x - gg.cx) * gg.dx + (y - gg.cy) * gg.dy) / gg.len + 0.5,
-        .radial => blk: {
-            const ux = (x - gg.cx) / gg.rx;
-            const uy = (y - gg.cy) / gg.ry;
-            break :blk @sqrt(ux * ux + uy * uy);
-        },
-        .conic => blk: {
-            var a = std.math.atan2(x - gg.cx, -(y - gg.cy)) - g.angle;
-            a = @mod(a, 2 * std.math.pi);
-            break :blk a / (2 * std.math.pi);
-        },
-    };
-    if (g.repeating) {
-        const range = stopRange(g, r);
-        const span = range[1] - range[0];
-        if (span > 0.0001) t = range[0] + @mod(t - range[0], span);
-    }
-    return std.math.clamp(t, 0, 1);
+    return GradientSampler.init(g, r).at(x, y);
 }
+
+/// Geometry and repeating-stop bounds are invariant across the whole fill.
+pub const GradientSampler = struct {
+    geometry: GradientGeom,
+    kind: @FieldType(style_mod.Gradient, "kind"),
+    angle: f32,
+    repeat: ?[2]f32,
+
+    pub fn init(g: style_mod.Gradient, r: Rect) GradientSampler {
+        return .{ .geometry = gradientGeom(g, r), .kind = g.kind, .angle = g.angle, .repeat = if (g.repeating) stopRange(g, r) else null };
+    }
+
+    pub fn at(g: *const GradientSampler, x: f32, y: f32) f32 {
+        const gg = g.geometry;
+        var t: f32 = switch (g.kind) {
+            .linear => ((x - gg.cx) * gg.dx + (y - gg.cy) * gg.dy) / gg.len + 0.5,
+            .radial => blk: {
+                const ux = (x - gg.cx) / gg.rx;
+                const uy = (y - gg.cy) / gg.ry;
+                break :blk @sqrt(ux * ux + uy * uy);
+            },
+            .conic => blk: {
+                var a = std.math.atan2(x - gg.cx, -(y - gg.cy)) - g.angle;
+                a = @mod(a, 2 * std.math.pi);
+                break :blk a / (2 * std.math.pi);
+            },
+        };
+        if (g.repeat) |range| {
+            const span = range[1] - range[0];
+            if (span > 0.0001) t = range[0] + @mod(t - range[0], span);
+        }
+        return std.math.clamp(t, 0, 1);
+    }
+};
 
 fn stopRange(g: style_mod.Gradient, r: Rect) [2]f32 {
     var pos: [64]f32 = undefined;
@@ -173,7 +188,7 @@ pub fn resolveStops(g: style_mod.Gradient, r: Rect, out: []f32) usize {
     var have: [64]bool = @splat(false);
     for (g.stops[0..n], 0..) |s, i| {
         if (s.pos) |p| {
-            out[i] = if (g.kind == .conic) p.pct + p.px / 360 else (p.px / len + p.pct);
+            out[i] = if (g.kind == .conic) p.resolve(360) / 360 else p.resolve(len) / len;
             have[i] = true;
         }
     }
@@ -284,3 +299,20 @@ test "rounded rect sdf" {
     try std.testing.expect(roundedRect(1, 1, r, Corners.all(10)) > 0);
 }
 
+
+test "gradient sampler preserves repeating stops across a translated rectangle" {
+    const r = Rect{ .x = 50, .y = 80, .w = 100, .h = 60 };
+    const g = style_mod.Gradient{
+        .kind = .linear,
+        .angle = 0,
+        .to_corner = null,
+        .circle = false,
+        .cx = .{},
+        .cy = .{},
+        .repeating = true,
+        .stops = &.{ .{ .color = .black, .pos = .{ .pct = 0.25 } }, .{ .color = .white, .pos = .{ .pct = 0.5 } } },
+    };
+    const sampler = GradientSampler.init(g, r);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.375), sampler.at(55, 117.5), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.375), sampler.at(105, 87.5), 0.0001);
+}

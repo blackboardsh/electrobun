@@ -81,6 +81,7 @@
 #include "../shared/windows_resource_paths.h"
 #include "../shared/windows_dpi.h"
 #include "../shared/windows_ui_frame_schedule.h"
+#include "../shared/ui_ime.h"
 #include "../shared/accelerator_parser.h"
 #include "../shared/chromium_flags.h"
 #include "../shared/webview2_permissions.h"
@@ -3825,6 +3826,9 @@ private:
     HandlePostMessage internalBridgeCallbackHandler;
     bool isSandboxed;
     HWND containerHwnd = nullptr;  // Container window for masking
+    EventRegistrationToken gotFocusToken{}, lostFocusToken{};
+    bool observingGotFocus = false;
+    bool observingLostFocus = false;
     electrobun::WebView2Window nativeWindow;
     electrobun::WebView2Clip clip;
     double pageZoomFactor = 1.0;
@@ -3886,6 +3890,8 @@ public:
     void notifyParentWindowPositionChanged() override {
         if (controller) controller->NotifyParentWindowPositionChanged();
     }
+
+    void observeKeyboardFocus(std::weak_ptr<WebView2View> owner, ContainerView* container);
 
     bool pendingKeyboardFocus = false;
 
@@ -4073,6 +4079,10 @@ public:
         }
 
         if (controller) {
+            // Close may dispatch focus changes synchronously. The view has
+            // already been retired, so it must no longer address the host.
+            if (observingGotFocus) controller->remove_GotFocus(gotFocusToken);
+            if (observingLostFocus) controller->remove_LostFocus(lostFocusToken);
             controller->Close();
             controller = nullptr;
         }
@@ -5002,6 +5012,7 @@ struct UIHostState {
     WNDPROC originalProc = nullptr;
     bool pointerInside = false;
     bool inFrame = false;
+    bool exposed = false;
     // the view takes keyboard focus with its window, as on macOS, until the
     // user focuses another view of the same window
     bool wantsFocus = true;
@@ -5009,6 +5020,7 @@ struct UIHostState {
     bool suppressChar = false;
     wchar_t highSurrogate = 0;
     bool composing = false;
+    electrobun::ime::ResultEcho imeEcho;
     double imeX = 0, imeY = 0, imeW = 0, imeH = 0;
     void* a11y = nullptr;  // UIA provider root (see uiA11y*)
 };
@@ -7359,6 +7371,32 @@ static bool isCurrentWebView2Container(WebView2View* view, ContainerView* contai
     return current != g_containerViews.end() && current->second.get() == container;
 }
 
+void WebView2View::observeKeyboardFocus(std::weak_ptr<WebView2View> owner, ContainerView* container) {
+    // A controller owns the handlers. Retain neither it nor the view, and
+    // ignore queued callbacks from a replaced or disposed controller.
+    const auto changed = [owner, container](ICoreWebView2Controller* sender, bool focused) {
+        const auto view = owner.lock();
+        if (!view || sender != view->controller.Get() || !isCurrentWebView2Container(view.get(), container) ||
+            !findRetainedAbstractView(view.get())) return;
+        // Remember the last sibling even when leaving the window. Native
+        // keyboard restoration is independent of host event subscriptions.
+        if (focused) container->RememberFocusedView(view.get());
+        if (view->webviewEventHandler) {
+            view->webviewEventHandler(view->webviewId, focused ? "webview-focus" : "webview-blur", "");
+        }
+    };
+    observingGotFocus = SUCCEEDED(controller->add_GotFocus(Callback<ICoreWebView2FocusChangedEventHandler>(
+        [changed](ICoreWebView2Controller* sender, IUnknown*) -> HRESULT {
+            changed(sender, true);
+            return S_OK;
+        }).Get(), &gotFocusToken));
+    observingLostFocus = SUCCEEDED(controller->add_LostFocus(Callback<ICoreWebView2FocusChangedEventHandler>(
+        [changed](ICoreWebView2Controller* sender, IUnknown*) -> HRESULT {
+            changed(sender, false);
+            return S_OK;
+        }).Get(), &lostFocusToken));
+}
+
 // Private native regression seam, not an SDK API. Holding exactly one selected
 // controller lets Kitchen prove pre-ready updates without depending on VM speed.
 // Stable apps cannot arm it accidentally; release test processes must opt in.
@@ -8096,16 +8134,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         }
 
                                         if (capturedHandler && !uri.empty()) {
-                                            std::string escapedUrl;
-                                            for (char c : uri) {
-                                                switch (c) {
-                                                    case '"': escapedUrl += "\\\""; break;
-                                                    case '\\': escapedUrl += "\\\\"; break;
-                                                    default: escapedUrl += c; break;
-                                                }
-                                            }
-                                            std::string eventData = "{\"url\":\"" + escapedUrl + "\"}";
-                                            capturedHandler(capturedWebviewId, _strdup("did-commit-navigation"), _strdup(eventData.c_str()));
+                                            // Like WebKit and CEF, send the URL itself. Only will-navigate carries a decision.
+                                            capturedHandler(capturedWebviewId, _strdup("did-commit-navigation"), _strdup(uri.c_str()));
                                         }
 
                                         return S_OK;
@@ -8140,17 +8170,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
                                         // Fire did-navigate event
                                         if (capturedHandler && !uri.empty()) {
-                                            // Escape URL for JSON
-                                            std::string escapedUrl;
-                                            for (char c : uri) {
-                                                switch (c) {
-                                                    case '"': escapedUrl += "\\\""; break;
-                                                    case '\\': escapedUrl += "\\\\"; break;
-                                                    default: escapedUrl += c; break;
-                                                }
-                                            }
-                                            std::string eventData = "{\"url\":\"" + escapedUrl + "\"}";
-                                            capturedHandler(capturedWebviewId, _strdup("did-navigate"), _strdup(eventData.c_str()));
+                                            // Like WebKit and CEF, send the URL itself. Only will-navigate carries a decision.
+                                            capturedHandler(capturedWebviewId, _strdup("did-navigate"), _strdup(uri.c_str()));
                                         }
 
                                         return S_OK;
@@ -8428,21 +8449,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             ctrl->put_IsVisible(view->pendingStartTransparent ? FALSE : TRUE);
                             view->setCreationComplete(true);
 
-                            // Remember keyboard focus independently of mouse
-                            // hover, so activation returns to the same sibling.
-                            // A weak owner avoids a controller/event-handler cycle.
-                            EventRegistrationToken focusToken{};
-                            ctrl->add_GotFocus(Callback<ICoreWebView2FocusChangedEventHandler>(
-                                [weakView = std::weak_ptr<WebView2View>(view), container](ICoreWebView2Controller*, IUnknown*) -> HRESULT {
-                                    const auto focusedView = weakView.lock();
-                                    if (focusedView && isCurrentWebView2Container(focusedView.get(), container)) {
-                                        container->RememberFocusedView(focusedView.get());
-                                    }
-                                    return S_OK;
-                                }).Get(), &focusToken);
+                            view->observeKeyboardFocus(view, container);
                             if (view->pendingKeyboardFocus) {
                                 view->pendingKeyboardFocus = false;
                                 view->focus();
+                                // The host can remove the view from its focus callback.
+                                if (!isCurrentWebView2Container(view.get(), container)) return S_OK;
                             }
 
                             // Register in global AbstractView map for navigation rules
@@ -9763,32 +9775,49 @@ static void uiSetMarkedText(WGPUView* view, const std::wstring& text, size_t car
     UIViewHandlers h = uiHandlersOf(view);
     if (!h.text) return;
     const std::string utf8 = uiUtf8(text);
-    const std::string prefix = uiUtf8(text.substr(0, std::min(caret, text.size())));
+    const std::string prefix = uiUtf8(text.substr(0, electrobun::ime::cursor(text, caret)));
     h.text(h.ctx, 1, utf8.c_str(), (uint32_t)prefix.size());
 }
 
+// Queue a boundary after messages already posted for this result. Do not
+// suppress an identical character produced by a later key or composition.
+static constexpr UINT kUIImeEndResult = WM_APP + 0x326;
+
 static void uiImeComposition(WGPUView* view, LPARAM flags) {
-    HIMC imc = ImmGetContext(view->hwnd);
+    const HWND hwnd = view->hwnd;
+    HIMC imc = ImmGetContext(hwnd);
     if (!imc) return;
-    UIViewHandlers h = uiHandlersOf(view);
-    if (flags & GCS_RESULTSTR) {
-        const std::string result = uiUtf8(uiImeString(imc, GCS_RESULTSTR));
+    const bool resultReady = (flags & GCS_RESULTSTR) != 0;
+    // Attribute-only updates do not cancel the preedit. A cursor-only
+    // change refers to the current string, which remains readable in IMM.
+    const bool update = (flags & GCS_COMPSTR) || (!resultReady && (flags & GCS_CURSORPOS));
+    const std::wstring result = resultReady ? uiImeString(imc, GCS_RESULTSTR) : L"";
+    const std::wstring comp = update ? uiImeString(imc, GCS_COMPSTR) : L"";
+    const LONG cursor = update ? ImmGetCompositionStringW(imc, GCS_CURSORPOS, nullptr, 0) : -1;
+    ImmReleaseContext(hwnd, imc);
+
+    if (resultReady) {
+        const bool marked = view->ui.composing;
         view->ui.composing = false;
-        if (h.text && !result.empty()) h.text(h.ctx, 0, result.c_str(), 0);
+        view->ui.highSurrogate = 0;
+        if (!result.empty()) {
+            const auto token = view->ui.imeEcho.begin(result);
+            if (!PostMessageW(hwnd, kUIImeEndResult, token, 0)) view->ui.imeEcho.reset();
+            UIViewHandlers h = uiHandlersOf(view);
+            // The optional hint in selLoc distinguishes an IME result from
+            // ordinary typing. Older engines ignore it on insertion.
+            if (h.text) h.text(h.ctx, 0, uiUtf8(result).c_str(), 1);
+        } else if (marked) {
+            uiSetMarkedText(view, L"", 0);
+        }
     }
-    if (flags & GCS_COMPSTR) {
-        const std::wstring comp = uiImeString(imc, GCS_COMPSTR);
-        LONG caret = (flags & GCS_CURSORPOS) ? ImmGetCompositionStringW(imc, GCS_CURSORPOS, nullptr, 0)
-                                             : (LONG)comp.size();
-        if (caret < 0) caret = (LONG)comp.size();
-        view->ui.composing = !comp.empty();
-        uiSetMarkedText(view, comp, (size_t)caret);
-    } else if (!(flags & GCS_RESULTSTR) && view->ui.composing) {
-        // composition cancelled (Esc): nothing left to show
+    if (update && !comp.empty()) {
+        view->ui.composing = true;
+        uiSetMarkedText(view, comp, cursor < 0 ? comp.size() : (size_t)cursor);
+    } else if ((update || !flags) && view->ui.composing) {
         view->ui.composing = false;
         uiSetMarkedText(view, L"", 0);
     }
-    ImmReleaseContext(view->hwnd, imc);
     uiUpdateImeWindow(view);
 }
 
@@ -9868,7 +9897,10 @@ static void uiHandleKey(WGPUView* view, UINT msg, WPARAM wParam, LPARAM lParam) 
     UINT vk = (UINT)wParam;
     // TranslateMessage posts a key's WM_CHARs before the next key-down is
     // read, so every key-down ends the previous key's suppression
-    if (down) view->ui.suppressChar = false;
+    if (down) {
+        view->ui.suppressChar = false;
+        view->ui.imeEcho.reset();
+    }
     // VK_PROCESSKEY: the input method consumed the key (composition).
     // VK_PACKET: text injected without a key (SendInput, on-screen keyboards,
     // some IMEs); it arrives as WM_CHAR, like an input method's insertText.
@@ -10037,6 +10069,7 @@ struct UIA11yNode {
 enum : uint16_t {
     kA11yFocused = 1 << 0,
     kA11yDisabled = 1 << 1,
+    kA11yToggleButton = 1 << 10,
     kA11yChecked = 1 << 2,
     kA11yMixed = 1 << 3,
     kA11yExpanded = 1 << 4,
@@ -10051,7 +10084,7 @@ enum UIA11yRole : uint8_t {
     kRoleStaticText, kRoleHeading, kRoleImage, kRoleList, kRoleListItem, kRoleSlider, kRoleProgress,
     kRoleComboBox, kRoleTab, kRoleTabList, kRoleDialog, kRoleMenu, kRoleMenuItem, kRoleSwitch,
     kRoleTable, kRoleRow, kRoleCell, kRoleToolbar, kRoleNavigation, kRoleMain, kRoleForm,
-    kRoleSeparator,
+    kRoleSeparator, kRoleStatus, kRoleAlert,
 };
 
 class UIARoot;
@@ -10110,11 +10143,14 @@ static long uiA11yControlType(uint8_t role) {
     case kRoleCell: return UIA_TextControlTypeId;
     case kRoleToolbar: return UIA_ToolBarControlTypeId;
     case kRoleSeparator: return UIA_SeparatorControlTypeId;
+    case kRoleStatus: return UIA_StatusBarControlTypeId;
+    case kRoleAlert: return UIA_GroupControlTypeId;
     default: return UIA_GroupControlTypeId;
     }
 }
 
-static bool uiA11ySupports(uint8_t role, PATTERNID pattern) {
+static bool uiA11ySupports(uint8_t role, PATTERNID pattern, uint16_t state) {
+    if (role == kRoleButton && (state & kA11yToggleButton)) return pattern == UIA_TogglePatternId;
     switch (pattern) {
     case UIA_InvokePatternId:
         return role == kRoleButton || role == kRoleLink || role == kRoleMenuItem;
@@ -10199,7 +10235,7 @@ public:
         *out = nullptr;
         const UIA11yNode* n = node();
         if (!n) return UIA_E_ELEMENTNOTAVAILABLE;
-        if (uiA11ySupports(n->role, pattern)) {
+        if (uiA11ySupports(n->role, pattern, n->state)) {
             *out = static_cast<IRawElementProviderSimple*>(this);
             AddRef();
         }
@@ -10220,6 +10256,10 @@ public:
         };
         switch (property) {
         case UIA_ControlTypePropertyId: setI4(uiA11yControlType(n->role)); break;
+        case UIA_LiveSettingPropertyId:
+            if (n->role == kRoleStatus) setI4(LiveSetting::Polite);
+            if (n->role == kRoleAlert) setI4(LiveSetting::Assertive);
+            break;
         case UIA_NamePropertyId:
             if (!n->name.empty()) {
                 out->vt = VT_BSTR;
@@ -10713,7 +10753,7 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, 
         if (n.state & kA11yFocused) focused = n.id;
         auto it = before.find(n.id);
         if (it == before.end()) continue;
-        if (it->second.second != n.value && uiA11ySupports(n.role, UIA_ValuePatternId)) {
+        if (it->second.second != n.value && uiA11ySupports(n.role, UIA_ValuePatternId, n.state)) {
             UIANode* p = new UIANode(view->webviewId, n.id);
             VARIANT oldV, newV;
             VariantInit(&oldV);
@@ -10727,7 +10767,7 @@ ELECTROBUN_EXPORT void wgpuViewSetAccessibilityTree(AbstractView* abstractView, 
             p->Release();
         }
         const uint16_t toggleBits = kA11yChecked | kA11yMixed;
-        if ((it->second.first & toggleBits) != (n.state & toggleBits) && uiA11ySupports(n.role, UIA_TogglePatternId)) {
+        if ((it->second.first & toggleBits) != (n.state & toggleBits) && uiA11ySupports(n.role, UIA_TogglePatternId, n.state)) {
             UIANode* p = new UIANode(view->webviewId, n.id);
             auto toggle = [](uint16_t s) {
                 return (long)((s & kA11yMixed) ? ToggleState_Indeterminate
@@ -10771,6 +10811,9 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
+        // Internal pacing paints have no update region. GDI components only
+        // need to replay unchanged pixels on a real exposure.
+        if (GetUpdateRect(hwnd, nullptr, FALSE)) view->ui.exposed = true;
         ValidateRect(hwnd, nullptr);
         uiPaintFrame(view);
         return 0;
@@ -10801,6 +10844,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: {
         view->ui.wantsFocus = true;
         uiTakeFocus(view);
+        uiCompleteComposition(view);
         SetCapture(hwnd);
         // DOM-ish button numbers as on macOS: 0 primary, 1 secondary, 2 other
         const double button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) ? 0
@@ -10836,7 +10880,14 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         uiHandleKey(view, msg, wParam, lParam);
         // keep Alt+F4, Alt+Space and menu access
         return DefWindowProcW(hwnd, msg, wParam, lParam);
+    case kUIImeEndResult:
+        view->ui.imeEcho.expire(wParam);
+        return 0;
+    case WM_IME_CHAR:
+        if (view->ui.imeEcho.consume((wchar_t)wParam)) return 0;
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_CHAR:
+        if (view->ui.imeEcho.consume((wchar_t)wParam)) return 0;
         uiHandleChar(view, (wchar_t)wParam);
         return 0;
     case WM_UNICHAR:
@@ -10855,6 +10906,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
     case WM_KILLFOCUS: {
         uiCompleteComposition(view);
+        view->ui.imeEcho.reset();
         view->ui.highSurrogate = 0;
         // focus moved to another view of this window: stop reclaiming it
         HWND next = (HWND)wParam;
@@ -10868,6 +10920,8 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         // the UI draws the composition inline
         return DefWindowProcW(hwnd, msg, wParam, lParam & ~ISC_SHOWUICOMPOSITIONWINDOW);
     case WM_IME_STARTCOMPOSITION:
+        view->ui.imeEcho.reset();
+        view->ui.suppressChar = false;
         view->ui.composing = true;
         uiUpdateImeWindow(view);
         return 0;
@@ -10939,6 +10993,7 @@ static void uiUninstallInput(WGPUView* view) {
     view->ui.installed = false;
     view->ui.originalProc = nullptr;
     view->ui.pointerInside = false;
+    view->ui.exposed = false;
     view->ui.highSurrogate = 0;
     // Retire after composition teardown, whose callbacks can request a frame.
     // The WGPU view may stay alive and accept a fresh UI attachment later.
@@ -11015,6 +11070,15 @@ ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
     WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
     if (!view) return;
     uiScheduleFrame(view->webviewId);
+}
+
+// Main-thread only. Kept until the next frame even when a nested paint
+// was deferred while the presenter was submitting a frame.
+ELECTROBUN_EXPORT bool wgpuViewTakeUIExposure(AbstractView* abstractView) {
+    WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
+    if (!view || !view->ui.exposed) return false;
+    view->ui.exposed = false;
+    return true;
 }
 
 // View size in logical px and the device scale. Main thread.

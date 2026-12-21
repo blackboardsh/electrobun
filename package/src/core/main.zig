@@ -535,6 +535,31 @@ fn rememberDefaultWebviewCallbacks(
     }
 }
 
+// Adapt only the final native call. A missing app callback must stay absent
+// in the registry and must never replace a managed child view's defaults.
+const NativeWebviewCallbacks = struct {
+    navigation: DecideNavigationHandler,
+    event: ?WebviewEventHandler,
+    event_bridge: WebviewPostMessageHandler = eventBridgeCoreTrampoline,
+
+    fn init(os: std.Target.Os.Tag, navigation: ?DecideNavigationHandler, event: ?WebviewEventHandler) NativeWebviewCallbacks {
+        return .{
+            .navigation = navigation orelse allowNavigation,
+            // WKWebView invokes navigation events unconditionally, even
+            // when it was selected as the fallback for a CEF request.
+            // Other wrappers test for a listener before intercepting Ctrl-click.
+            .event = if (os == .macos and event == null) ignoreEvent else event,
+        };
+    }
+
+    fn allowNavigation(_: u32, _: [*:0]const u8) callconv(.c) u32 {
+        // The wrapper continues to enforce its own navigation rules.
+        return 1;
+    }
+
+    fn ignoreEvent(_: u32, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {}
+};
+
 fn ensureHostMessageWakeupInitialized() bool {
     if (builtin.os.tag == .windows) {
         return false;
@@ -2504,6 +2529,13 @@ fn sendInternalBridgeResponse(
     _ = sendInternalMessageToWebview(host_webview_id, response_json.ptr);
 }
 
+// These transitions belong to the native window's keyboard responder.
+// Reserve them on both JavaScript event paths, including C string names.
+fn acceptsPageEventName(name: []const u8) bool {
+    return std.mem.indexOfScalar(u8, name, 0) == null and
+        !std.mem.eql(u8, name, "webview-focus") and !std.mem.eql(u8, name, "webview-blur");
+}
+
 fn dispatchStoredWebviewEvent(source_webview_id: u32, payload: std.json.Value) void {
     if (payload != .object) {
         return;
@@ -2515,6 +2547,7 @@ fn dispatchStoredWebviewEvent(source_webview_id: u32, payload: std.json.Value) v
     const webview_id = jsonU32(payload_object.get("id") orelse return) orelse return;
     if (webview_id != source_webview_id) return;
     const event_name = jsonString(payload_object.get("eventName") orelse return) orelse return;
+    if (!acceptsPageEventName(event_name)) return;
     const detail = jsonString(payload_object.get("detail") orelse return) orelse return;
 
     const event_name_z = allocator.dupeSentinel(u8, event_name, 0) catch return;
@@ -3006,12 +3039,15 @@ fn isValidEventBridgeMessage(source_webview_id: u32, message: []const u8) bool {
     const payload_object = payload.object;
     const claimed_webview_id = jsonU32(payload_object.get("id") orelse return false) orelse return false;
     if (claimed_webview_id != source_webview_id) return false;
-    if (jsonString(payload_object.get("eventName") orelse return false) == null) return false;
+    const event_name = jsonString(payload_object.get("eventName") orelse return false) orelse return false;
+    if (!acceptsPageEventName(event_name)) return false;
     if (jsonString(payload_object.get("detail") orelse return false) == null) return false;
     return true;
 }
 
 fn eventBridgeCoreTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.c) void {
+    // CEF can send events even without an app listener. Always give the
+    // wrapper this entry point and discard unobserved messages here.
     const state = lookupWebviewState(webview_id) orelse return;
     const handler = state.event_bridge_handler orelse return;
     const message_slice = std.mem.span(message);
@@ -3798,6 +3834,7 @@ export fn createWebview(
 
     set_next_webview_flags(start_transparent, start_passthrough);
 
+    const callbacks = NativeWebviewCallbacks.init(builtin.os.tag, navigation_callback, webview_event_handler);
     const webview_ptr = init_webview(
         webview_id,
         window,
@@ -3809,9 +3846,9 @@ export fn createWebview(
         height,
         auto_resize,
         partition_identifier,
-        navigation_callback,
-        webview_event_handler,
-        if (event_bridge_handler != null) eventBridgeCoreTrampoline else null,
+        callbacks.navigation,
+        callbacks.event,
+        callbacks.event_bridge,
         hostBridgeQueueTrampoline,
         internalBridgeCoreTrampoline,
         electrobun_preload_script.ptr,
@@ -5116,6 +5153,39 @@ export fn wgpuSurfacePresentMainThread(surface_ptr: ?*anyopaque) i32 {
     return wgpu_surface_present_main_thread(surface_ptr);
 }
 
+test "native webview callbacks tolerate omitted listeners without changing application policy" {
+    const Probe = struct {
+        var event_count: usize = 0;
+
+        fn deny(_: u32, _: [*:0]const u8) callconv(.c) u32 {
+            return 0;
+        }
+
+        fn event(_: u32, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+            event_count += 1;
+        }
+    };
+    inline for (.{ .macos, .linux, .windows }) |os| {
+        const omitted = NativeWebviewCallbacks.init(os, null, null);
+        try std.testing.expectEqual(1, omitted.navigation(7, "about:blank"));
+        if (os == .macos) {
+            const event = omitted.event orelse return error.MissingNativeEventCallback;
+            event(7, "will-navigate", "{}");
+            event(7, "did-navigate", "about:blank");
+        } else try std.testing.expect(omitted.event == null);
+        omitted.event_bridge(0, "no listener");
+
+        const partial = NativeWebviewCallbacks.init(os, Probe.deny, null);
+        try std.testing.expectEqual(0, partial.navigation(7, "about:blank"));
+        try std.testing.expectEqual(omitted.event, partial.event);
+        const explicit = NativeWebviewCallbacks.init(os, null, Probe.event);
+        try std.testing.expectEqual(@as(?WebviewEventHandler, Probe.event), explicit.event);
+        Probe.event_count = 0;
+        explicit.event.?(7, "did-navigate", "about:blank");
+        try std.testing.expectEqual(1, Probe.event_count);
+    }
+}
+
 test "event bridge requires the native sender identity" {
     try std.testing.expect(isValidEventBridgeMessage(
         17,
@@ -5129,6 +5199,20 @@ test "event bridge requires the native sender identity" {
         17,
         "{\"id\":\"webviewEvent\",\"type\":\"message\",\"payload\":{\"id\":17,\"eventName\":42,\"detail\":\"invalid\"}}",
     ));
+}
+
+test "native keyboard focus transitions are reserved on the page event bridge" {
+    try std.testing.expect(acceptsPageEventName("host-message"));
+    for ([_][]const u8{ "webview-focus", "webview-blur", "name\x00suffix" }) |name| {
+        try std.testing.expect(!acceptsPageEventName(name));
+        const message = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+            .id = "webviewEvent",
+            .type = "message",
+            .payload = .{ .id = 17, .eventName = name, .detail = "" },
+        }, .{});
+        defer std.testing.allocator.free(message);
+        try std.testing.expect(!isValidEventBridgeMessage(17, message));
+    }
 }
 
 test "host webview JSON events encode detail as data" {

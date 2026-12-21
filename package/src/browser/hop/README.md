@@ -22,7 +22,7 @@ The compiler Worker uses the stock AssemblyScript frontend with a virtual resolv
 
 The host mounts view.html and style.css. Use onclick={bump} with a named zero-argument export. The SDK uses AssemblyScript's UTF-16 strings. The guest writes numeric state through signal(name, value). A headless module can omit the Spark SDK entirely. There is no npm resolution, general-purpose filesystem or async task scheduler.
 
-GPU UI uses the same Zig template engine, portable text backend, frame builder and WGSL as desktop. The browser adapter draws single-pass frames, falling back to the CPU renderer for layers and image commands or if WebGPU is unavailable. The starter includes a subset font. The icon belongs to the shell. Input includes pointer events, keyboard navigation and typed text.
+GPU UI uses the same Zig template engine, portable text backend, frame builder and WGSL as desktop. The browser adapter draws images and nested CSS opacity groups on WebGPU. Each document owns its image bindings, so updating one panel can reuse the other panels’ textures. Opacity groups reuse one canvas-sized texture per nesting level. Filters, backdrops, groups beyond eight levels or 128 MiB of scratch textures, oversized images and embedded surfaces use CPU rendering. The CPU renderer also works without WebGPU. The starter includes a subset font. The icon belongs to the shell. Input includes pointer events, keyboard navigation and typed text.
 
 ## Embedded views
 
@@ -31,3 +31,85 @@ The starter declares one `<gpuview id="scene"></gpuview>` and one `<webview src=
 ## Tray actions
 
 Call tray("Show Hello Spark") to register a restore command. Add trayItem("Reset Counter", "reset") or trayCheckbox("Dark Mode", "toggleDark", dark) using the name of a zero-argument export. Call trayCheckbox again with the same handler to reflect changed state. The starter also publishes a numeric dark signal which changes the template class without reloading the app.
+
+## Accessibility
+
+Spark GPU UI uses the engine's computed accessibility tree for both top-level and child windows. The browser keeps a transparent semantic layer over the canvas. Labels, control states, editable values and reading order come from the same tree as the native adapter. Assistive actions use the UI engine's existing callbacks. Pointer input still targets the visible canvas. Rebuild both ui.wasm and runtime.js to enable this layer.
+
+After building the browser kit, set `MOBILE_PLAYWRIGHT` to the installed Playwright package directory and run `node test-accessibility.mjs`. It checks Chromium's accessibility tree and exercises the controls in Chromium and WebKit. This test doesn't verify a particular screen reader or mobile accessibility service.
+
+### Editing Markdown
+
+Use `<textarea id="body" markdown></textarea>` for editable Markdown.
+GPU UI styles headings, lists, emphasis, strikethrough, quotes, code and links.
+The delimiters are dimmed and remain editable. The field stores the original
+Markdown. It does not interpret HTML or load link targets.
+
+```js
+panel.markdownCommand("#body", "bold")
+panel.markdownMode("#body", false) // raw source
+panel.markdownMode("#body", true)
+const markdown = panel.field("#body")
+```
+
+Formatting operates on the selection and creates one undo step. Available
+commands are `bold`, `italic`, `strike`, `code`, `link`, `heading`, `quote`,
+`bullet`, `ordered`, `task`, `undo` and `redo`. The primary modifier with B or I
+applies bold or italic. In Zig call `ui.ix.markdownCommand(id, "bold")`.
+Set the field's `markdown` attribute to `"false"` for source mode and
+`"true"` for visual mode. Use `white-space:pre-wrap` to wrap prose.
+
+Click the bracketed marker in a task such as `- [ ] Review` to toggle it in
+one undo step. In a pointer handler, call `panel.markdownLinkAt("#body", x, y)`
+with panel-local coordinates to get the URL under a visual link label.
+The result is a string or null. Native `ui.ix.markdownLinkAt(id, x, y)`
+returns a borrowed slice valid until the next layout. Copy it before
+queueing work. GPU UI never opens the destination itself. Validate URLs
+and require an explicit user gesture before opening links in the host.
+
+### Sharing a canvas between trusted GPU UI panels
+
+Use `createWindowRenderer(host, kit)` from `components/surface.js` for a
+window with several opaque panels. The host must be positioned and sized.
+Pass the returned object as `windowRenderer` in each panel's `mountUI`
+options. Give the full-window background layer 0 and child panels layer 1.
+Each panel needs a positioned element within the host for input and
+accessibility. Use the same font data object for a given family throughout
+the window.
+
+The panels share a WebAssembly heap, font cache and renderer. Each document
+has independent fields, handlers, CSS and accessibility state. Only use this
+for panels belonging to the same trusted application. Keep guests isolated.
+
+For panels inside scrolling containers, pass `clipTo: [scrollContainer]`
+in the panel's `mountUI` options. Include outer clipping ancestors as needed.
+The renderer tracks scroll and resize events for those elements, preserving
+the panel's layout and limiting painting to their shared visible area.
+
+To display decoded pixels, use an element such as `<img src="slot:preview">`
+and call `panel.setImage("slot:preview", width, height, rgba)` with packed,
+straight-alpha RGBA8 bytes. The panel copies them. Reuse the same key to
+replace the image and call `panel.removeImage("slot:preview")` to release it.
+Keys are local to a document. Native Zig callers pass premultiplied RGBA8
+to `ui.images.setPixels` and release the binding with `ui.images.removePixels`.
+
+Call `panel.scrollTo("#viewport", 0, 0)` to reset a scrollable region after
+resizing its content. Coordinates are in logical pixels and clamp to the
+current layout. The method returns true when the scroll position changes.
+
+To switch palettes without remounting an editor, define CSS rules such as
+`body.light { --paper: #fff }` and use `var(--paper)` in descendant styles.
+Call `panel.bodyClass("light")` on the object returned by `mountUI`. This
+replaces that document's body classes. Use a space-separated string for
+multiple classes and an empty string to clear them. The change preserves
+fields, selection and undo history. Other panels keep their own classes.
+
+Invalidating a panel redraws its visible rectangle and any overlapping higher
+layers. Call a panel's `invalidate()` after moving it without resizing it.
+Layout changes redraw all panels. WebGPU retains pixels in a texture and
+copies it to the canvas for presentation. If a panel needs CPU compositing,
+the whole window switches to CPU for its remaining lifetime. Dispose each
+panel and then the window renderer when closing the window.
+
+Run `node test-window.mjs` with the same Playwright setup as the accessibility
+test to check shared memory, independent updates and document cleanup.

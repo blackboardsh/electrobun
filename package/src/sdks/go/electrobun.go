@@ -263,6 +263,77 @@ static void eb_call_ptr_ptr(void* fn, void* a, void* b) { ((eb_ptr_ptr_fn)fn)(a,
 
 typedef int (*eb_ptr_int_ret_fn)(void*);
 static int eb_call_ptr_int_ret(void* fn, void* value) { return ((eb_ptr_int_ret_fn)fn)(value); }
+
+// Dynamic GPU UI ABI. Only resolved when creating a GPUUI.
+static uint32_t ui_create(void *fn) {
+    return ((uint32_t (*)(void))fn)();
+}
+static uint32_t ui_create_headless(void *fn) {
+    return ((uint32_t (*)(void))fn)();
+}
+static void ui_destroy(void *fn, uint32_t a0) {
+    ((void (*)(uint32_t))fn)(a0);
+}
+static uint32_t ui_scope_create(void *fn, uint32_t a0, uint32_t a1) {
+    return ((uint32_t (*)(uint32_t, uint32_t))fn)(a0, a1);
+}
+static uint32_t ui_scope_set_number(void *fn, uint32_t a0, uint32_t a1, char* a2, size_t a3, double a4) {
+    return ((uint32_t (*)(uint32_t, uint32_t, char*, size_t, double))fn)(a0, a1, a2, a3, a4);
+}
+static uint32_t ui_scope_set_bool(void *fn, uint32_t a0, uint32_t a1, char* a2, size_t a3, bool a4) {
+    return ((uint32_t (*)(uint32_t, uint32_t, char*, size_t, bool))fn)(a0, a1, a2, a3, a4);
+}
+static uint32_t ui_scope_set_string(void *fn, uint32_t a0, uint32_t a1, char* a2, size_t a3, char* a4, size_t a5) {
+    return ((uint32_t (*)(uint32_t, uint32_t, char*, size_t, char*, size_t))fn)(a0, a1, a2, a3, a4, a5);
+}
+static bool ui_scope_set_action(void *fn, uint32_t a0, uint32_t a1, char* a2, size_t a3, uint32_t a4) {
+    return ((bool (*)(uint32_t, uint32_t, char*, size_t, uint32_t))fn)(a0, a1, a2, a3, a4);
+}
+static uint32_t ui_poll_action(void *fn, uint32_t a0) {
+    return ((uint32_t (*)(uint32_t))fn)(a0);
+}
+static uint32_t ui_template_compile(void *fn, uint32_t a0, char* a1, size_t a2) {
+    return ((uint32_t (*)(uint32_t, char*, size_t))fn)(a0, a1, a2);
+}
+static uint32_t ui_template_mount(void *fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {
+    return ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t))fn)(a0, a1, a2, a3, a4);
+}
+static size_t ui_add_stylesheet(void *fn, uint32_t a0, char* a1, size_t a2) {
+    return ((size_t (*)(uint32_t, char*, size_t))fn)(a0, a1, a2);
+}
+static uint32_t ui_query_selector(void *fn, uint32_t a0, uint32_t a1, char* a2, size_t a3) {
+    return ((uint32_t (*)(uint32_t, uint32_t, char*, size_t))fn)(a0, a1, a2, a3);
+}
+static char* ui_get_value(void *fn, uint32_t a0, uint32_t a1, size_t* a2) {
+    return ((char* (*)(uint32_t, uint32_t, size_t*))fn)(a0, a1, a2);
+}
+static void ui_set_value(void *fn, uint32_t a0, uint32_t a1, char* a2, size_t a3) {
+    ((void (*)(uint32_t, uint32_t, char*, size_t))fn)(a0, a1, a2, a3);
+}
+static bool ui_get_rect(void *fn, uint32_t a0, uint32_t a1, float* a2) {
+    return ((bool (*)(uint32_t, uint32_t, float*))fn)(a0, a1, a2);
+}
+static bool ui_attach_wgpu_view(void *fn, uint32_t a0, void* a1, char* a2) {
+    return ((bool (*)(uint32_t, void*, char*))fn)(a0, a1, a2);
+}
+static void ui_detach_view(void *fn, uint32_t a0) {
+    ((void (*)(uint32_t))fn)(a0);
+}
+static bool ui_update(void *fn, uint32_t a0, double a1) {
+    return ((bool (*)(uint32_t, double))fn)(a0, a1);
+}
+static void ui_pointer(void *fn, uint32_t a0, uint8_t a1, float a2, float a3, uint8_t a4, uint8_t a5) {
+    ((void (*)(uint32_t, uint8_t, float, float, uint8_t, uint8_t))fn)(a0, a1, a2, a3, a4, a5);
+}
+static void ui_resize(void *fn, uint32_t a0, float a1, float a2, float a3) {
+    ((void (*)(uint32_t, float, float, float))fn)(a0, a1, a2, a3);
+}
+static void ui_request_frame(void *fn, uint32_t a0) {
+    ((void (*)(uint32_t))fn)(a0);
+}
+static uint64_t ui_host_frames(void *fn, uint32_t a0) {
+    return ((uint64_t (*)(uint32_t))fn)(a0);
+}
 */
 import "C"
 
@@ -275,6 +346,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -2563,3 +2635,213 @@ func logsDir(home string) string {
 	}
 	return cacheDir(home)
 }
+
+var gpuUISymbols = []string{
+	"create",
+	"create_headless",
+	"destroy",
+	"scope_create",
+	"scope_set_number",
+	"scope_set_bool",
+	"scope_set_string",
+	"scope_set_action",
+	"poll_action",
+	"template_compile",
+	"template_mount",
+	"add_stylesheet",
+	"query_selector",
+	"get_value",
+	"set_value",
+	"get_rect",
+	"attach_wgpu_view",
+	"detach_view",
+	"update",
+	"pointer",
+	"resize",
+	"request_frame",
+	"host_frames",
+}
+
+// GPUUI owns a native UI document. Use it from one app goroutine. Define
+// signals and handlers before Mount. Pump events on that goroutine with
+// Dispatch and Close the document before removing its WGPU view.
+type GPUUI struct {
+	id, scope C.uint32_t
+	f         map[string]unsafe.Pointer
+	actions   []func()
+	attached  bool
+}
+
+func NewGPUUI() (*GPUUI, error) {
+	paths, err := ResolveBundlePaths()
+	if err != nil {
+		return nil, err
+	}
+	return openGPUUI(filepath.Join(paths.ExeDir, strings.Replace(coreLibraryName(), "ElectrobunCore", "ElectrobunUI", 1)), false)
+}
+
+var gpuUILock sync.Mutex
+var gpuUILibs = map[string]map[string]unsafe.Pointer{}
+
+func loadGPUUI(path string) (map[string]unsafe.Pointer, error) {
+	gpuUILock.Lock()
+	defer gpuUILock.Unlock()
+	if api := gpuUILibs[path]; api != nil {
+		return api, nil
+	}
+	p := C.CString(path)
+	defer C.free(unsafe.Pointer(p))
+	lib := C.eb_dlopen(p)
+	if lib == nil {
+		return nil, fmt.Errorf("GPU UI: %s: %s", path, cConstString(C.eb_dlerror()))
+	}
+	// The host library must stay resident while native callbacks can be queued.
+	api := make(map[string]unsafe.Pointer)
+	for _, key := range gpuUISymbols {
+		name := C.CString("ebui_" + key)
+		api[key] = C.eb_dlsym(lib, name)
+		C.free(unsafe.Pointer(name))
+		if api[key] == nil {
+			return nil, fmt.Errorf("missing ebui_%s in %s", key, path)
+		}
+	}
+	gpuUILibs[path] = api
+	return api, nil
+}
+
+func openGPUUI(path string, headless bool) (*GPUUI, error) {
+	api, err := loadGPUUI(path)
+	if err != nil {
+		return nil, err
+	}
+	u := &GPUUI{f: api}
+	if headless {
+		u.id = C.ui_create_headless(u.f["create_headless"])
+	} else {
+		u.id = C.ui_create(u.f["create"])
+	}
+	u.scope = C.ui_scope_create(u.f["scope_create"], u.id, 0)
+	if u.scope == 0 {
+		u.Close()
+		return nil, errors.New("GPU UI initialization failed")
+	}
+	return u, nil
+}
+func (u *GPUUI) Close() {
+	if u.id == 0 {
+		return
+	}
+	if u.attached {
+		C.ui_detach_view(u.f["detach_view"], u.id)
+	}
+	C.ui_destroy(u.f["destroy"], u.id)
+	u.id = 0
+	u.actions = nil
+}
+func (u *GPUUI) Attach(core *Core, viewID uint32) error {
+	if u.attached || u.id == 0 {
+		return errors.New("invalid GPU UI attachment")
+	}
+	view, err := core.GetWGPUViewPointer(viewID)
+	if err != nil {
+		return err
+	}
+	paths, err := ResolveBundlePaths()
+	if err != nil {
+		return err
+	}
+	p := C.CString(filepath.Join(paths.ExeDir, wgpuLibraryName()))
+	defer C.free(unsafe.Pointer(p))
+	if !bool(C.ui_attach_wgpu_view(u.f["attach_wgpu_view"], u.id, view, p)) {
+		return errors.New("GPU UI attachment failed")
+	}
+	u.attached = true
+	return nil
+}
+func uiBytes(s string) *C.char { return (*C.char)(unsafe.Pointer(unsafe.StringData(s))) }
+func (u *GPUUI) SetNumber(name string, v float64) bool {
+	return C.ui_scope_set_number(u.f["scope_set_number"], u.id, u.scope, uiBytes(name), C.size_t(len(name)), C.double(v)) != 0
+}
+func (u *GPUUI) SetBool(name string, v bool) bool {
+	return C.ui_scope_set_bool(u.f["scope_set_bool"], u.id, u.scope, uiBytes(name), C.size_t(len(name)), C.bool(v)) != 0
+}
+func (u *GPUUI) SetText(name, v string) bool {
+	return C.ui_scope_set_string(u.f["scope_set_string"], u.id, u.scope, uiBytes(name), C.size_t(len(name)), uiBytes(v), C.size_t(len(v))) != 0
+}
+func (u *GPUUI) On(name string, handler func()) bool {
+	if handler == nil || !bool(C.ui_scope_set_action(u.f["scope_set_action"], u.id, u.scope, uiBytes(name), C.size_t(len(name)), C.uint32_t(len(u.actions)+1))) {
+		return false
+	}
+	u.actions = append(u.actions, handler)
+	return true
+}
+func (u *GPUUI) Dispatch() int {
+	n := 0
+	for ; n < 256; n++ {
+		token := C.ui_poll_action(u.f["poll_action"], u.id)
+		if token == 0 || int(token) > len(u.actions) {
+			break
+		}
+		u.actions[token-1]()
+	}
+	return n
+}
+func (u *GPUUI) Mount(html, css string) error {
+	if css != "" && C.ui_add_stylesheet(u.f["add_stylesheet"], u.id, uiBytes(css), C.size_t(len(css))) == 0 {
+		return errors.New("GPU UI stylesheet failed")
+	}
+	tpl := C.ui_template_compile(u.f["template_compile"], u.id, uiBytes(html), C.size_t(len(html)))
+	if tpl == 0 || C.ui_template_mount(u.f["template_mount"], u.id, tpl, u.scope, 0, 0) == 0 {
+		return errors.New("GPU UI template failed")
+	}
+	return nil
+}
+func (u *GPUUI) node(selector string) C.uint32_t {
+	return C.ui_query_selector(u.f["query_selector"], u.id, 0, uiBytes(selector), C.size_t(len(selector)))
+}
+func (u *GPUUI) Value(selector string) (string, bool) {
+	node := u.node(selector)
+	if node == 0 {
+		return "", false
+	}
+	var n C.size_t
+	p := C.ui_get_value(u.f["get_value"], u.id, node, &n)
+	return C.GoStringN(p, C.int(n)), p != nil
+}
+func (u *GPUUI) SetValue(selector, v string) bool {
+	node := u.node(selector)
+	if node == 0 {
+		return false
+	}
+	C.ui_set_value(u.f["set_value"], u.id, node, uiBytes(v), C.size_t(len(v)))
+	return true
+}
+func (u *GPUUI) Bounds(selector string) (Rect, bool) {
+	var rect [4]C.float
+	node := u.node(selector)
+	if node == 0 || !bool(C.ui_get_rect(u.f["get_rect"], u.id, node, &rect[0])) {
+		return Rect{}, false
+	}
+	return NewRect(float64(rect[0]), float64(rect[1]), float64(rect[2]), float64(rect[3])), true
+}
+
+// PositionWebview aligns an existing OOPIF with a template slot after layout.
+func (u *GPUUI) PositionWebview(core *Core, id uint32, selector, masksJSON string) error {
+	rect, ok := u.Bounds(selector)
+	if !ok {
+		return errors.New("missing webview slot")
+	}
+	return core.ResizeWebview(id, rect, masksJSON)
+}
+func (u *GPUUI) Resize(w, h, scale float32) {
+	C.ui_resize(u.f["resize"], u.id, C.float(w), C.float(h), C.float(scale))
+}
+func (u *GPUUI) Update(seconds float64) bool {
+	return bool(C.ui_update(u.f["update"], u.id, C.double(seconds)))
+}
+func (u *GPUUI) Pointer(kind uint8, x, y float32) {
+	C.ui_pointer(u.f["pointer"], u.id, C.uint8_t(kind), C.float(x), C.float(y), 0, 0)
+}
+func (u *GPUUI) Frames() uint64 { return uint64(C.ui_host_frames(u.f["host_frames"], u.id)) }
+
+func (u *GPUUI) RequestFrame() { C.ui_request_frame(u.f["request_frame"], u.id) }

@@ -5,10 +5,20 @@ const std = @import("std");
 const Atomic = std.atomic.Value;
 
 pub const ReentrantLock = struct {
+    // This gate protects registration and handoff only. Calls into the UI,
+    // including reentrant callbacks, run with the gate released.
+    gate: std.Io.Mutex = .init,
+    first: ?*Waiter = null,
+    last: ?*Waiter = null,
     next: Atomic(u64) = .init(0),
     serving: Atomic(u64) = .init(0),
     owner: Atomic(u64) = .init(0),
     depth: u32 = 0,
+
+    const Waiter = struct {
+        turn: std.Io.Condition = .init,
+        next: ?*Waiter = null,
+    };
 
     fn threadId() u64 {
         return @as(u64, std.Thread.getCurrentId()) + 1;
@@ -34,17 +44,18 @@ pub const ReentrantLock = struct {
             self.depth += 1;
             return false;
         }
-        // Atomic addition wraps. This remains unambiguous across wraparound
-        // provided fewer than 2^64 acquisitions are outstanding at once.
+        // The synchronous C ABI only needs Threaded's OS wait/wake primitives.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        // Register the ticket and its wakeup address together, so an unlock
+        // cannot miss an arriving waiter or wake a later ticket instead.
         const ticket = self.next.fetchAdd(1, .monotonic);
-        var spins: u8 = 0;
-        while (self.serving.load(.acquire) != ticket) {
-            if (spins < 64) {
-                spins += 1;
-                std.atomic.spinLoopHint();
-            } else {
-                std.Thread.yield() catch {};
-            }
+        if (self.serving.load(.acquire) != ticket) {
+            var waiter: Waiter = .{};
+            if (self.last) |tail| tail.next = &waiter else self.first = &waiter;
+            self.last = &waiter;
+            while (self.serving.load(.acquire) != ticket) waiter.turn.waitUncancelable(io, &self.gate);
         }
         self.owner.store(me, .monotonic);
         self.depth = 1;
@@ -56,10 +67,20 @@ pub const ReentrantLock = struct {
         std.debug.assert(self.depth > 0);
         self.depth -= 1;
         if (self.depth != 0) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
         self.owner.store(0, .monotonic);
         // Publish all protected state before handing ownership to the next
         // reserved ticket. The next holder acquires from this release.
         _ = self.serving.fetchAdd(1, .release);
+        if (self.first) |waiter| {
+            self.first = waiter.next;
+            if (self.first == null) self.last = null;
+            // The waiter reacquires the gate before returning, keeping its
+            // stack storage alive until this signal is finished.
+            waiter.turn.signal(io);
+        }
     }
 };
 
@@ -200,4 +221,10 @@ test "fair recursive lock publishes state and excludes concurrent recursive writ
     try std.testing.expect(h.consistent);
     try std.testing.expectEqual(@as(usize, 32_000), h.value);
     try std.testing.expectEqual(~h.value, h.inverse);
+    // Each pair of recursive acquisitions uses one outer ticket, and no
+    // stack waiter may stay linked after the final owner hands off.
+    try std.testing.expectEqual(@as(u64, 16_000), h.mutex.next.load(.acquire));
+    try std.testing.expectEqual(h.mutex.next.load(.acquire), h.mutex.serving.load(.acquire));
+    try std.testing.expect(h.mutex.first == null and h.mutex.last == null);
+    try std.testing.expectEqual(@as(u64, 0), h.mutex.owner.load(.acquire));
 }

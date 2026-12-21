@@ -305,6 +305,30 @@ pub const AllowedProtocols = struct {
     app_data: bool = false,
 };
 
+/// Generate a fresh webview key in the core's comma-separated decimal format.
+/// The result borrows out. Wipe the buffer after use with std.crypto.secureZero.
+/// Most callers can simply omit WebviewOptions.secret_key.
+pub fn generateWebviewSecretKey(out: *[128]u8) ![:0]u8 {
+    return generateWebviewSecretKeyWithIo(defaultIo(), out);
+}
+
+fn generateWebviewSecretKeyWithIo(io: std.Io, out: *[128]u8) ![:0]u8 {
+    // 32 bytes × 3 digits, 31 commas and a terminating NUL fit in 128 bytes.
+    std.crypto.secureZero(u8, out);
+    var bytes: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &bytes);
+    try io.randomSecure(&bytes);
+    var len: usize = 0;
+    for (bytes, 0..) |byte, i| {
+        if (i != 0) {
+            out[len] = ',';
+            len += 1;
+        }
+        len += std.fmt.printInt(out[len..], byte, 10, .lower, .{});
+    }
+    return out[0..len :0];
+}
+
 pub const WebviewOptions = struct {
     window_id: u32,
     host_webview_id: u32 = 0,
@@ -314,6 +338,8 @@ pub const WebviewOptions = struct {
     auto_resize: bool = true,
     partition: []const u8 = "persist:default",
     callbacks: WebviewCallbacks = .{},
+    /// Empty generates a fresh key per view, including sandboxed views.
+    /// Explicit keys must contain 32 comma-separated decimal bytes.
     secret_key: []const u8 = "",
     preload: []const u8 = "",
     views_root: []const u8 = "",
@@ -1799,8 +1825,17 @@ pub const Core = struct {
         defer self.allocator.free(url_z);
         const partition_z = try self.dupeZ(options.partition);
         defer self.allocator.free(partition_z);
-        const secret_key_z = try self.dupeZ(options.secret_key);
-        defer self.allocator.free(secret_key_z);
+        var generated: [128]u8 = undefined;
+        const secret_key_z = if (options.secret_key.len == 0)
+            try generateWebviewSecretKey(&generated)
+        else
+            try self.dupeZ(options.secret_key);
+        defer if (options.secret_key.len == 0) {
+            std.crypto.secureZero(u8, &generated);
+        } else {
+            std.crypto.secureZero(u8, secret_key_z);
+            self.allocator.free(secret_key_z);
+        };
         const preload_z = try self.dupeZ(options.preload);
         defer self.allocator.free(preload_z);
         const views_root_z = try self.dupeZ(options.views_root);
@@ -3581,6 +3616,105 @@ test "updater native strings are freed on copy failure, parse failure, and unsup
     Native.return_null = true;
     try std.testing.expectError(error.UpdaterResponseUnavailable, core.updaterGetState());
     try std.testing.expectEqual(@as(usize, 3), Native.free_count);
+}
+
+test "webview key generation fits the maximum encoding and fails closed without entropy" {
+    const Source = struct {
+        fn maximum(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            if (bytes.len != 32) return error.EntropyUnavailable;
+            @memset(bytes, 255);
+        }
+        fn fail(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            bytes[0] = 42;
+            return error.EntropyUnavailable;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = std.testing.io.userdata };
+    var out: [128]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out);
+    vtable.randomSecure = Source.maximum;
+    const key = try generateWebviewSecretKeyWithIo(io, &out);
+    try std.testing.expectEqual(127, key.len);
+    try std.testing.expectEqual(0, out[127]);
+    var parts = std.mem.splitScalar(u8, key, ',');
+    for (0..32) |_| try std.testing.expectEqualStrings("255", parts.next().?);
+    try std.testing.expect(parts.next() == null);
+
+    vtable.randomSecure = Source.fail;
+    try std.testing.expectError(error.EntropyUnavailable, generateWebviewSecretKeyWithIo(io, &out));
+    try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+}
+
+test "webview creation generates per-view keys and preserves explicit keys and core errors" {
+    const Probe = struct {
+        var captured: [128]u8 = undefined;
+        var len: usize = 0;
+        var sandboxed: bool = false;
+
+        fn protocols(_: bool, _: bool) callconv(.c) void {}
+        fn lastError() callconv(.c) [*:0]const u8 {
+            return "";
+        }
+        fn create(
+            _: u32,
+            _: u32,
+            _: [*:0]const u8,
+            _: [*:0]const u8,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: f64,
+            _: bool,
+            _: [*:0]const u8,
+            _: ?DecideNavigationHandler,
+            _: ?WebviewEventHandler,
+            _: ?WebviewPostMessageHandler,
+            _: ?WebviewPostMessageHandler,
+            _: ?WebviewPostMessageHandler,
+            key: [*:0]const u8,
+            _: [*:0]const u8,
+            _: [*:0]const u8,
+            sandbox: bool,
+            _: bool,
+            _: bool,
+            _: bool,
+        ) callconv(.c) u32 {
+            sandboxed = sandbox;
+            const encoded = std.mem.span(key);
+            if (encoded.len > captured.len) return 0;
+            len = encoded.len;
+            @memcpy(captured[0..len], encoded);
+            return if (std.mem.eql(u8, encoded, "1,2")) 0 else 7;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.set_next_webview_allowed_protocols = Probe.protocols;
+    core.symbols.create_webview = Probe.create;
+    core.symbols.last_error = Probe.lastError;
+    defer std.crypto.secureZero(u8, &Probe.captured);
+    var previous: [128]u8 = undefined;
+    defer std.crypto.secureZero(u8, &previous);
+    var previous_len: usize = 0;
+    var options: WebviewOptions = .{ .window_id = 1 };
+    for ([_]bool{ true, true, false }) |sandbox| {
+        if (!sandbox) options.sandbox = false;
+        try std.testing.expectEqual(7, try core.createWebview(options));
+        try std.testing.expectEqual(sandbox, Probe.sandboxed);
+        const key = Probe.captured[0..Probe.len];
+        var parts = std.mem.splitScalar(u8, key, ',');
+        for (0..32) |_| _ = try std.fmt.parseInt(u8, parts.next() orelse return error.MissingKeyByte, 10);
+        try std.testing.expect(parts.next() == null);
+        try std.testing.expect(!std.mem.eql(u8, key, previous[0..previous_len]));
+        @memcpy(previous[0..key.len], key);
+        previous_len = key.len;
+    }
+    const supplied = " 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31 ";
+    try std.testing.expectEqual(7, try core.createWebview(.{ .window_id = 1, .secret_key = supplied }));
+    try std.testing.expectEqualStrings(supplied, Probe.captured[0..Probe.len]);
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.createWebview(.{ .window_id = 1, .secret_key = "1,2" }));
+    try std.testing.expectEqualStrings("1,2", Probe.captured[0..Probe.len]);
 }
 
 test "RPC transport config defaults to WebSocket and rejects invalid explicit modes" {

@@ -125,12 +125,17 @@ pub const Box = struct {
     /// scrollable overflow size measured from the padding-box origin
     scroll_w: f32 = 0,
     scroll_h: f32 = 0,
+    /// User-selected textarea border-box height. Keep it with the retained
+    /// box so a text edit or a new style snapshot cannot undo a drag.
+    resized_height: ?f32 = null,
     baseline: ?f32 = null,
     /// relative-positioning offset (applied at paint/hit time)
     rel_x: f32 = 0,
     rel_y: f32 = 0,
     /// IFC when every child is inline-level
     inline_layout: ?*InlineLayout = null,
+    minimap_width: f32 = 0,
+    editor_overview: bool = false,
     /// anonymous block boxes for inline runs in mixed content
     anon: std.ArrayList(AnonBlock) = .empty,
     /// the parent that laid out this box this pass (display:none => false)
@@ -149,12 +154,23 @@ pub const Box = struct {
     pub fn borderBox(b: *const Box) geom.Rect {
         return .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
     }
+    pub fn userHeight(b: *const Box, st: *const Style) ?f32 {
+        return if (st.resize == .vertical) b.resized_height else null;
+    }
     pub fn paddingBox(b: *const Box) geom.Rect {
         return .{ .x = b.border.left, .y = b.border.top, .w = @max(0, b.w - b.border.left - b.border.right), .h = @max(0, b.h - b.border.top - b.border.bottom) };
     }
     pub fn contentBox(b: *const Box) geom.Rect {
         const pb = b.border.add(b.padding);
-        return .{ .x = pb.left, .y = pb.top, .w = @max(0, b.w - pb.left - pb.right), .h = @max(0, b.h - pb.top - pb.bottom) };
+        return .{ .x = pb.left, .y = pb.top, .w = @max(0, b.w - pb.left - pb.right - b.minimap_width), .h = @max(0, b.h - pb.top - pb.bottom) };
+    }
+
+    fn invalidateCache(b: *Box) void {
+        // Lookups scan cache[0..cache_len]. Refill from slot zero so a
+        // fresh measurement cannot expose entries from the previous layout.
+        b.cache_len = 0;
+        b.cache_next = 0;
+        b.final = null;
     }
 
     fn clearLayoutData(b: *Box, gpa: Allocator) void {
@@ -186,6 +202,9 @@ pub const ReplacedHooks = struct {
     ctx: ?*anyopaque = null,
     /// natural size of an image-like element (img src loaded), if known
     natural_size: ?*const fn (ctx: ?*anyopaque, doc: *Document, node: NodeId) ?[2]f32 = null,
+    registered_size: ?*const fn (ctx: ?*anyopaque, slot: []const u8) ?[2]f32 = null,
+    control_images: ?*const fn (ctx: ?*anyopaque, node: NodeId, images: []const @import("markdown.zig").Image) []const @import("markdown_image.zig").Entry = null,
+    control_runs: ?*const fn (ctx: ?*anyopaque, node: NodeId) []const @import("paint.zig").TextRun = null,
     /// current text of a text control (input/textarea), if overridden
     control_text: ?*const fn (ctx: ?*anyopaque, doc: *Document, node: NodeId) ?[]const u8 = null,
 };
@@ -354,12 +373,8 @@ pub const Layout = struct {
         const n = L.doc.node(id);
         if (!n.flags.layout_dirty) return;
         if (boxOfNode(n)) |b| {
-            b.cache_len = 0;
-            b.final = null;
-            for (b.pseudo) |p| if (p) |pb| {
-                pb.cache_len = 0;
-                pb.final = null;
-            };
+            b.invalidateCache();
+            for (b.pseudo) |p| if (p) |pb| pb.invalidateCache();
         }
         var c = n.first_child;
         while (c != null_id) : (c = L.doc.node(c).next) L.invalidateDirty(c);
@@ -403,19 +418,30 @@ pub const Layout = struct {
         const cb_w = in.cb_w orelse 0;
         box.padding = resolvePadding(st, cb_w);
         box.border = st.borderWidths();
-        if (in.perform) box.clearLayoutData(L.gpa);
+        // A clean textarea with left-aligned, unwrapped text has no
+        // line coordinates that depend on the new containing block.
+        // Retain its shaping, line breaks and syntax when only the panel
+        // changes size. invalidateDirty clears final on text/style edits.
+        const reuse_text = box.final != null and box.inline_layout != null and
+            it.pseudo == .none and L.doc.node(it.node).tag == L.doc.atoms.textarea and
+            box.inline_layout.?.markdown == null and !L.doc.node(it.node).hasAttr(L.doc.atoms.placeholder) and
+            (st.white_space == .pre or st.white_space == .nowrap) and
+            (st.text_align == .left or st.text_align == .start) and st.line_clamp == null;
+        if (in.perform and !reuse_text) box.clearLayoutData(L.gpa);
 
         var out: Output = undefined;
         if (L.doc.node(it.node).kind == .text) {
             out = try L.layoutAnonText(it, st, box, in);
         } else if (it.pseudo == .none and isReplaced(L.doc, it.node)) {
-            out = try L.layoutReplaced(it, st, box, in);
-        } else if (st.isFlexContainer()) {
-            out = try L.layoutFlex(it, st, box, in);
-        } else if (st.isGridContainer()) {
-            out = try grid.layoutGrid(L, it, st, box, in);
+            out = try L.layoutReplaced(it, st, box, in, reuse_text);
         } else {
-            out = try L.layoutBlock(it, st, box, in);
+            const sized = ratioInputs(st, box, in);
+            out = if (st.isFlexContainer())
+                try L.layoutFlex(it, st, box, sized)
+            else if (st.isGridContainer())
+                try grid.layoutGrid(L, it, st, box, sized)
+            else
+                try L.layoutBlock(it, st, box, sized);
         }
         if (in.perform) {
             box.w = out.w;
@@ -431,7 +457,19 @@ pub const Layout = struct {
                 box.rel_x = 0;
                 box.rel_y = 0;
             }
-            if (st.position != .static and it.pseudo == .none) try L.layoutAbsolute(it, false);
+            if ((st.position != .static or st.hasTransform()) and it.pseudo == .none and it.node != L.doc.documentElement()) try L.layoutAbsolute(it, false);
+            // A list can lose its overflow without a wheel event, e.g. when
+            // filtering results or dragging a divider. Keep paint, hit tests
+            // and observed bounds on the same valid offset. Text controls
+            // own their caret margins and scroll anchors in Interaction.
+            if (it.pseudo == .none and st.clipsContent()) {
+                const node = L.doc.node(it.node);
+                if ((node.scroll_x != 0 or node.scroll_y != 0) and it.node != L.doc.documentElement() and !isReplaced(L.doc, it.node)) {
+                    const viewport = box.paddingBox();
+                    node.scroll_x = std.math.clamp(node.scroll_x, 0, @max(0, box.scroll_w - viewport.w));
+                    node.scroll_y = std.math.clamp(node.scroll_y, 0, @max(0, box.scroll_h - viewport.h));
+                }
+            }
         } else {
             const slot = box.cache_next;
             box.cache[slot] = .{ .in = in, .out = out };
@@ -481,13 +519,60 @@ pub const Layout = struct {
         };
         r.min_w = @max(r.min_w, pbw);
         r.min_h = @max(r.min_h, pbh);
+        // Apply before parent flex/grid sizing. The same preferred height
+        // must still obey live percentage constraints on viewport changes.
+        if (box.userHeight(st)) |h| r.h = clampH(r, h);
         return r;
+    }
+
+    // Flexbox measures the minimum content contribution independently
+    // of an item's preferred main size. The cross size still controls
+    // wrapping. Keep this consistent for block, flex and grid children.
+    pub fn containerSizes(st: *const Style, box: *const Box, in: Inputs) Resolved {
+        var r = resolveSizes(st, box, in.cb_w, in.cb_h);
+        if (!in.content_only) return r;
+        const pb = box.padding.add(box.border);
+        if (in.avail_h == .min_content) {
+            r.h = null;
+            r.min_h = pb.vertical();
+            r.max_h = std.math.inf(f32);
+        } else {
+            r.w = null;
+            r.min_w = pb.horizontal();
+            r.max_w = std.math.inf(f32);
+        }
+        return r;
+    }
+
+    /// Transfer a definite dimension to the auto axis before laying out
+    /// descendants. Known sizes are border boxes, but CSS ratios refer to
+    /// the box selected by box-sizing. A flex/grid allocation wins over CSS.
+    fn ratioInputs(st: *const Style, box: *const Box, in: Inputs) Inputs {
+        const ratio = st.aspect_ratio orelse return in;
+        if (in.content_only or (in.known_w != null and in.known_h != null)) return in;
+        const r = resolveSizes(st, box, in.cb_w, in.cb_h);
+        const pb = box.padding.add(box.border);
+        const dx = if (st.box_sizing == .content_box) pb.horizontal() else 0;
+        const dy = if (st.box_sizing == .content_box) pb.vertical() else 0;
+        var sized = in;
+        var w = in.known_w orelse r.w;
+        const h = in.known_h orelse r.h;
+        if (w == null and h == null and in.sizing == .fill and in.avail_w == .definite) {
+            const m = resolveMargins(st, in.cb_w orelse 0);
+            w = in.avail_w.definite - m.left - m.right;
+        }
+        if (w != null and h == null) {
+            sized.known_h = clampH(r, (clampW(r, w.?) - dx) / ratio + dy);
+        } else if (w == null and h != null) {
+            sized.known_w = clampW(r, (clampH(r, h.?) - dy) * ratio + dx);
+        }
+        return sized;
     }
 
     fn clampW(r: Resolved, w: f32) f32 {
         return @max(r.min_w, @min(w, r.max_w));
     }
-    fn clampH(r: Resolved, h: f32) f32 {
+    pub fn clampH(r: Resolved, h: f32) f32 {
         return @max(r.min_h, @min(h, r.max_h));
     }
 
@@ -529,12 +614,7 @@ pub const Layout = struct {
         var kids: std.ArrayList(Item) = .empty;
         try L.children(it, &kids, a);
         const pb = box.padding.add(box.border);
-        var r = resolveSizes(st, box, in.cb_w, in.cb_h);
-        if (in.content_only) {
-            r.w = null;
-            r.min_w = pb.horizontal();
-            r.max_w = std.math.inf(f32);
-        }
+        const r = containerSizes(st, box, in);
         const margins = resolveMargins(st, in.cb_w orelse 0);
         const mh = margins.left + margins.right;
 
@@ -562,8 +642,7 @@ pub const Layout = struct {
         const content_w = @max(0, bw - pb.horizontal());
 
         // definite height for percentage resolution of children
-        var def_h: ?f32 = in.known_h orelse r.h;
-        if (def_h == null and st.aspect_ratio != null and in.known_w == null and r.w != null) def_h = bw / st.aspect_ratio.?;
+        const def_h: ?f32 = in.known_h orelse r.h;
         const content_h_def: ?f32 = if (def_h) |h| @max(0, clampH(r, h) - pb.vertical()) else null;
 
         // When only measuring width, skip the children's vertical layout.
@@ -675,7 +754,8 @@ pub const Layout = struct {
                     prev_mb = mb;
                 },
                 .inline_run => {
-                    const il = try L.buildInline(it, st, kids.items[rn.start..rn.end], if (in.avail_w == .definite or in.known_w != null or r.w != null or in.perform) content_w else null, in.perform, content_w);
+                    const available = if (in.avail_w == .definite or in.known_w != null or r.w != null or in.perform) content_w else null;
+                    const il = try L.inlineRun(it, st, kids.items[rn.start..rn.end], available, in.perform, content_w, content_h_def);
                     const ky = y + prev_mb.resolve();
                     prev_mb = .{};
                     first = false;
@@ -727,8 +807,10 @@ pub const Layout = struct {
             if (st.display == .inline_block) out.last_baseline = bh;
         }
         if (in.perform) {
-            box.scroll_w = @max(box.w - box.border.horizontal(), max_right + pb.left - box.border.left + box.padding.right);
-            box.scroll_h = @max(box.h - box.border.vertical(), y - box.border.top + box.padding.bottom);
+            // compute() commits the new size only after this call returns.
+            // Using the old box here leaves a scrollbar after shrinking.
+            box.scroll_w = @max(out.w - box.border.horizontal(), max_right + pb.left - box.border.left + box.padding.right);
+            box.scroll_h = @max(out.h - box.border.vertical(), y - box.border.top + box.padding.bottom);
         }
         return out;
     }
@@ -817,6 +899,10 @@ pub const Layout = struct {
     // -----------------------------------------------------------------------
 
     pub fn buildInline(L: *Layout, owner: Item, owner_st: *const Style, kids: []const Item, avail: ?f32, perform: bool, cb_w: f32) !*InlineLayout {
+        return L.inlineRun(owner, owner_st, kids, avail, perform, cb_w, null);
+    }
+
+    fn inlineRun(L: *Layout, owner: Item, owner_st: *const Style, kids: []const Item, avail: ?f32, perform: bool, cb_w: f32, cb_h: ?f32) !*InlineLayout {
         var arena_state = std.heap.ArenaAllocator.init(L.gpa);
         defer arena_state.deinit();
         var b = inline_mod.Builder{ .L = L, .gpa = L.gpa, .arena = arena_state.allocator() };
@@ -824,7 +910,7 @@ pub const Layout = struct {
         if (owner.pseudo == .none and owner_st.display == .list_item and kids.len > 0) {
             try L.addMarker(&b, owner, owner_st);
         }
-        for (kids) |k| try L.collectInline(&b, k, cb_w, avail);
+        for (kids) |k| try L.collectInline(&b, k, cb_w, cb_h, avail);
         const clip = owner_st.overflow_x != .visible;
         return b.finish(.{ .owner = owner, .owner_style = owner_st, .avail = avail, .perform = perform, .indent = owner_st.text_indent.resolve(cb_w), .clip_x = clip });
     }
@@ -851,7 +937,7 @@ pub const Layout = struct {
         try b.addText(.{ .node = owner.node, .pseudo = .marker }, st, text);
     }
 
-    fn collectInline(L: *Layout, b: *inline_mod.Builder, k: Item, cb_w: f32, avail: ?f32) Allocator.Error!void {
+    fn collectInline(L: *Layout, b: *inline_mod.Builder, k: Item, cb_w: f32, cb_h: ?f32, avail: ?f32) Allocator.Error!void {
         const doc = L.doc;
         const n = doc.node(k.node);
         const kst = L.styleOf(k);
@@ -876,7 +962,7 @@ pub const Layout = struct {
                 return;
             }
             // inline-block pseudo: atomic box with the content as text
-            try L.addAtomicItem(b, k, kst, cb_w, avail);
+            try L.addAtomicItem(b, k, kst, cb_w, null, avail);
             return;
         }
         if (kst.isOutOfFlow()) {
@@ -894,17 +980,20 @@ pub const Layout = struct {
             try b.addOpen(k, kst, inlineEdge(kst, cb_w, true));
             var kids: std.ArrayList(Item) = .empty;
             try L.children(k, &kids, L.scratch.allocator());
-            for (kids.items) |c| try L.collectInline(b, c, cb_w, avail);
+            for (kids.items) |c| try L.collectInline(b, c, cb_w, cb_h, avail);
             try b.addClose(k, kst, inlineEdge(kst, cb_w, false));
             return;
         }
-        try L.addAtomicItem(b, k, kst, cb_w, avail);
+        // Inline textareas use the containing block for percentage drag
+        // limits. Anonymous lines and inline ancestors have no own height.
+        const resizable = n.tag == doc.atoms.textarea and kst.resize == .vertical;
+        try L.addAtomicItem(b, k, kst, cb_w, if (resizable) cb_h else null, avail);
     }
 
-    fn addAtomicItem(L: *Layout, b: *inline_mod.Builder, k: Item, kst: *const Style, cb_w: f32, avail: ?f32) !void {
+    fn addAtomicItem(L: *Layout, b: *inline_mod.Builder, k: Item, kst: *const Style, cb_w: f32, cb_h: ?f32, avail: ?f32) !void {
         const km = resolveMargins(kst, cb_w);
         const avail_w: Avail = if (avail) |av| .{ .definite = @max(0, av - km.left - km.right) } else .max_content;
-        const out = try L.compute(k, .{ .avail_w = avail_w, .cb_w = cb_w, .sizing = .fit, .perform = true });
+        const out = try L.compute(k, .{ .avail_w = avail_w, .cb_w = cb_w, .cb_h = cb_h, .sizing = .fit, .perform = true });
         const kb = try L.boxOf(k);
         kb.margin = km;
         try b.addAtomic(k, kst, out.w, out.h, out.last_baseline orelse out.baseline, km);
@@ -914,7 +1003,7 @@ pub const Layout = struct {
     // Replaced elements and form controls
     // -----------------------------------------------------------------------
 
-    fn layoutReplaced(L: *Layout, it: Item, st: *const Style, box: *Box, in: Inputs) !Output {
+    fn layoutReplaced(L: *Layout, it: Item, st: *const Style, box: *Box, in: Inputs, reuse_text: bool) !Output {
         const doc = L.doc;
         const n = doc.node(it.node);
         const w = &doc.atoms;
@@ -929,24 +1018,57 @@ pub const Layout = struct {
         var ratio: ?f32 = st.aspect_ratio;
         var il: ?*InlineLayout = null;
         if (is_text_control) {
-            const text = L.controlText(it.node);
-            const placeholder = if (text.len == 0) doc.node(it.node).getAttr(w.placeholder) else null;
-            var arena_state = std.heap.ArenaAllocator.init(L.gpa);
-            defer arena_state.deinit();
-            var b = inline_mod.Builder{ .L = L, .gpa = L.gpa, .arena = arena_state.allocator() };
-            const ns = style_mod.get(n);
-            if (placeholder) |ph| {
-                const ph_style: *const Style = if (ns) |s| (s.placeholder orelse st) else st;
-                try b.addText(.{ .node = it.node, .pseudo = .marker }, ph_style, ph);
-            } else {
-                try b.addText(.{ .node = it.node }, st, text);
-            }
             const fid = L.fonts.resolve(fontSpec(st));
             const m = L.fonts.metrics(fid);
             nat_h = st.line_height.resolve(st.font_size, (m.ascent + m.descent + m.line_gap) / st.font_size);
             const multiline = n.tag == w.textarea;
-            const known_content_w: ?f32 = if (in.known_w) |kw| kw - pbw else if (r.w) |rw| rw - pbw else null;
-            const lay = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline) known_content_w else null, .perform = in.perform, .clip_x = false });
+            const width = in.known_w orelse r.w;
+            const known_content_w: ?f32 = if (width) |vw| vw - pbw else null;
+            const overview = multiline and doc.getAttribute(it.node, "data-editor-overview") != null;
+            const minimap = @import("minimap.zig");
+            const map_width = if (overview)
+                minimap.reserveEditor(doc.getAttribute(it.node, "minimap"), known_content_w orelse 0, st.font_size)
+            else if (multiline)
+                minimap.reserve(doc.getAttribute(it.node, "minimap"), known_content_w orelse 0)
+            else
+                0;
+            if (in.perform) {
+                box.minimap_width = map_width;
+                box.editor_overview = overview;
+            }
+            const lay = if (reuse_text) box.inline_layout.? else blk: {
+                const text = L.controlText(it.node);
+                const placeholder = if (text.len == 0) doc.node(it.node).getAttr(w.placeholder) else null;
+                var arena_state = std.heap.ArenaAllocator.init(L.gpa);
+                defer arena_state.deinit();
+                var b = inline_mod.Builder{ .L = L, .gpa = L.gpa, .arena = arena_state.allocator() };
+                const ns = style_mod.get(n);
+                if (placeholder) |ph| {
+                    const ph_style: *const Style = if (ns) |s| (s.placeholder orelse st) else st;
+                    try b.addText(.{ .node = it.node, .pseudo = .marker }, ph_style, ph);
+                } else if (n.tag == w.textarea and @import("markdown.zig").enabled(doc.getAttribute(it.node, "markdown"))) {
+                    b.markdown_source = text;
+                    b.markdown_visual = std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown").?, "visual");
+                    b.image_atoms = b.markdown_visual and doc.getAttribute(it.node, "data-markdown-images") != null and
+                        !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-private") == null;
+                    if (n.hasAttr(w.readonly) and std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown").?, "ranges")) {
+                        b.markdown_runs = if (L.hooks.control_runs) |runs| runs(L.hooks.ctx, it.node) else &.{};
+                    }
+                } else {
+                    // Intrinsic textarea dimensions come from rows and
+                    // cols. Only the first line contributes its baseline.
+                    const first_line = !in.perform and multiline and st.white_space == .pre and st.line_clamp == null;
+                    try b.addText(.{ .node = it.node }, st, if (first_line) std.mem.sliceTo(text, '\n') else text);
+                }
+                const fresh = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline and known_content_w != null) known_content_w.? - map_width else null, .perform = in.perform, .clip_x = false });
+                if (in.perform and multiline and fresh.markdown == null and text.len > 0 and doc.getAttribute(it.node, "data-code-editor") != null) {
+                    const syntax = @import("code_syntax.zig");
+                    if (syntax.Language.parse(doc.getAttribute(it.node, "data-language") orelse "")) |lang| {
+                        fresh.syntax = syntax.tokenizeTheme(fresh.arena.allocator(), text, lang, doc.getAttribute(it.node, "data-syntax-theme") orelse "") catch &.{};
+                    }
+                }
+                break :blk fresh;
+            };
             il = lay;
             const line_h = nat_h;
             // intrinsic sizes as in HTML: `size` (input, default 20) or
@@ -992,13 +1114,29 @@ pub const Layout = struct {
             if (il) |l| {
                 if (n.tag != w.textarea) shiftInline(l, centerOffset(fh - pbh, l, false));
                 box.inline_layout = l;
-                box.scroll_w = @max(fw - box.border.horizontal(), l.width + box.padding.horizontal());
+                box.scroll_w = @max(fw - box.border.horizontal(), l.width + box.padding.horizontal() + box.minimap_width);
                 box.scroll_h = @max(fh - box.border.vertical(), l.height + box.padding.vertical());
+                if (box.editor_overview and l.lines.len > 0) {
+                    // Leave enough trailing space to place the last line at
+                    // the top and scroll five columns beyond the longest line.
+                    const height = fh - box.border.vertical();
+                    const extra = @max(0, height - box.padding.vertical() - l.lines[l.lines.len - 1].h);
+                    box.scroll_h = @max(height, l.height + box.padding.vertical() + extra);
+                    box.scroll_w = @max(box.scroll_w, l.width + box.padding.horizontal() + box.minimap_width + 5 * st.font_size * 0.602);
+                }
             } else {
                 box.scroll_w = fw - box.border.horizontal();
                 box.scroll_h = fh - box.border.vertical();
             }
-        } else if (il) |l| l.destroy(L.gpa);
+            if (box.userHeight(st) != null) {
+                // Enlarging a scrolled field can move the previous bottom
+                // past the new scroll limit. Preserve any still-valid offset.
+                const limit = @max(0, box.scroll_h - (fh - box.border.vertical()));
+                doc.node(it.node).scroll_y = @min(n.scroll_y, limit);
+            }
+        } else if (il) |l| {
+            if (!reuse_text) l.destroy(L.gpa);
+        }
         return out;
     }
 
@@ -1062,6 +1200,7 @@ pub const Layout = struct {
         auto_cs: bool = false,
         auto_ce: bool = false,
         base: f32 = 0,
+        scaled_shrink: f32 = 0,
         hyp: f32 = 0,
         min_main: f32 = 0,
         max_main: f32 = std.math.inf(f32),
@@ -1100,14 +1239,13 @@ pub const Layout = struct {
         const wrap = st.flex_wrap != .nowrap;
         const cross_reverse = st.flex_wrap == .wrap_reverse;
         const pb = box.padding.add(box.border);
-        const r = resolveSizes(st, box, in.cb_w, in.cb_h);
+        const r = containerSizes(st, box, in);
         const margins = resolveMargins(st, in.cb_w orelse 0);
 
         // container border-box width when known
         var bw: ?f32 = in.known_w orelse (if (r.w) |w| clampW(r, w) else null);
         if (bw == null and in.sizing == .fill and in.avail_w == .definite) bw = clampW(r, in.avail_w.definite - margins.left - margins.right);
         var bh: ?f32 = in.known_h orelse (if (r.h) |h| clampH(r, h) else null);
-        if (bh == null and st.aspect_ratio != null and bw != null) bh = bw.? / st.aspect_ratio.?;
 
         // collect items
         var kids: std.ArrayList(Item) = .empty;
@@ -1198,11 +1336,13 @@ pub const Layout = struct {
             f.min_cross = if (row) kr.min_h else kr.min_w;
             f.max_cross = if (row) kr.max_h else kr.max_w;
             f.max_main = if (row) kr.max_w else kr.max_h;
-            f.definite_cross = if (row) kr.h else kr.w;
+            // A known cross size bypasses the child's normal size resolver.
+            // Apply its min/max here, before measuring wrapped descendants.
+            if (if (row) kr.h else kr.w) |v| f.definite_cross = clampCross(f, v);
 
             var base: ?f32 = null;
             switch (f.st.flex_basis) {
-                .len => |l| if (!(l.pct != 0 and inner_main == null)) {
+                .len => |l| if (!(l.hasPct() and inner_main == null)) {
                     const v = l.resolve(inner_main orelse 0);
                     base = if (f.st.box_sizing == .border_box) @max(v, kpb_main) else v + kpb_main;
                 },
@@ -1212,7 +1352,9 @@ pub const Layout = struct {
             if (base == null) {
                 // content size
                 if (row) {
-                    const known_h: ?f32 = f.definite_cross;
+                    var known_h: ?f32 = f.definite_cross;
+                    if (known_h == null and f.st.aspect_ratio != null and !wrap and inner_cross != null and itemAlign(st, f.st) == .stretch and !f.auto_cs and !f.auto_ce)
+                        known_h = clampCross(f, inner_cross.? - f.outerCross(row));
                     const o = try L.compute(f.item, .{ .known_h = known_h, .avail_w = .max_content, .avail_h = if (inner_cross) |c| .{ .definite = c } else .max_content, .cb_w = cb_w, .cb_h = cb_h, .sizing = .fit, .perform = false });
                     base = o.w;
                 } else {
@@ -1223,6 +1365,9 @@ pub const Layout = struct {
                 }
             }
             f.base = base.?;
+            // Shrink by the inner flex base. Padding and borders never
+            // participate in the ratio, even with border-box sizing.
+            f.scaled_shrink = f.st.flex_shrink * @max(0, f.base - kpb_main);
             // automatic minimum size
             const spec_min: ?f32 = if (row) (if (f.st.min_width == .auto) null else kr.min_w) else (if (f.st.min_height == .auto) null else kr.min_h);
             if (spec_min) |sm| {
@@ -1237,7 +1382,7 @@ pub const Layout = struct {
                 } else {
                     var known_w: ?f32 = f.definite_cross;
                     if (known_w == null and inner_cross != null and itemAlign(st, f.st) == .stretch) known_w = clampCross(f, inner_cross.? - f.outerCross(row));
-                    const o = try L.compute(f.item, .{ .known_w = known_w, .avail_w = if (inner_cross) |c| .{ .definite = c - f.outerCross(row) } else .max_content, .avail_h = .min_content, .cb_w = cb_w, .cb_h = null, .sizing = .fit, .perform = false });
+                    const o = try L.compute(f.item, .{ .known_w = known_w, .avail_w = if (inner_cross) |c| .{ .definite = c - f.outerCross(row) } else .max_content, .avail_h = .min_content, .cb_w = cb_w, .cb_h = null, .sizing = .fit, .perform = false, .content_only = !isReplaced(L.doc, f.item.node) });
                     content_min = o.h;
                 }
                 if (spec_main) |sm| content_min = @min(content_min, sm);
@@ -1249,33 +1394,41 @@ pub const Layout = struct {
 
         // ---- lines ----
         var lines: std.ArrayList(FlexLine) = .empty;
+        // With auto height, max-height still limits a wrapping column.
+        // Keep the original indefinite basis for percentage sizes.
+        const line_limit = inner_main orelse @max(0, @max(r.min_h, r.max_h) - pb.vertical());
+        var longest: f32 = 0;
         {
             var start: usize = 0;
             var used: f32 = 0;
             for (items.items, 0..) |*f, i| {
                 const outer = f.hyp + f.outerMain(row);
-                if (wrap and inner_main != null and i > start and used + main_gap + outer > inner_main.? + 0.01) {
+                if (wrap and i > start and used + main_gap + outer > line_limit + 0.01) {
+                    longest = @max(longest, used);
                     try lines.append(a, .{ .start = start, .end = i });
                     start = i;
                     used = 0;
                 }
                 used += outer + (if (i > start) main_gap else 0);
             }
+            longest = @max(longest, used);
             try lines.append(a, .{ .start = start, .end = items.items.len });
         }
 
+        // Resolve the container before distributing free space. Clamping
+        // after flexing left a scrollable child taller than a capped dialog
+        // and left empty space in a pane with a minimum height.
+        if (!row and bh == null) {
+            bh = clampH(r, longest + pb.vertical());
+            inner_h = bh.? - pb.vertical();
+        }
+        const final_inner_main = (if (row) inner_w else inner_h).?;
+
         // ---- resolve flexible lengths ----
-        var max_line_main: f32 = 0;
         for (lines.items) |*line| {
             const li = items.items[line.start..line.end];
             const gaps = main_gap * @as(f32, @floatFromInt(@max(1, li.len) - 1));
-            var sum_hyp: f32 = 0;
-            for (li) |*f| sum_hyp += f.hyp + f.outerMain(row);
-            const container_main = inner_main orelse (sum_hyp + gaps);
-            resolveFlexible(li, container_main - gaps, row);
-            var used: f32 = gaps;
-            for (li) |*f| used += f.target + f.outerMain(row);
-            max_line_main = @max(max_line_main, used);
+            resolveFlexible(li, final_inner_main - gaps, row);
         }
 
         // ---- cross sizes ----
@@ -1310,22 +1463,14 @@ pub const Layout = struct {
         // container cross size
         var total_cross: f32 = 0;
         for (lines.items, 0..) |l, i| total_cross += l.cross + (if (i > 0) cross_gap else 0);
-        if (row) {
-            if (bh == null) {
-                bh = clampH(r, total_cross + pb.vertical());
-                inner_h = bh.? - pb.vertical();
-            }
-        } else {
-            if (bh == null) {
-                bh = clampH(r, max_line_main + pb.vertical());
-                inner_h = bh.? - pb.vertical();
-            }
+        if (row and bh == null) {
+            bh = clampH(r, total_cross + pb.vertical());
+            inner_h = bh.? - pb.vertical();
         }
-        const final_inner_main = (if (row) inner_w else inner_h).?;
         const final_inner_cross = (if (row) inner_h else inner_w).?;
 
         // align-content
-        if (wrap or lines.items.len > 1 or true) {
+        {
             const free = final_inner_cross - total_cross;
             var pos: f32 = 0;
             var between: f32 = cross_gap;
@@ -1337,7 +1482,9 @@ pub const Layout = struct {
             } else if (wrap) {
                 switch (ac) {
                     .center => pos = free / 2,
-                    .flex_end, .end => pos = free,
+                    .flex_end => pos = free,
+                    .end => pos = if (cross_reverse) 0 else free,
+                    .start => pos = if (cross_reverse) free else 0,
                     .space_between => if (lines.items.len > 1) {
                         between += @max(0, free) / (n_lines - 1);
                     },
@@ -1387,27 +1534,29 @@ pub const Layout = struct {
                     .space_between => if (li.len > 1 and free > 0) {
                         between += free / (n - 1);
                     },
-                    .space_around => if (free > 0) {
+                    .space_around => if (free > 0 and n > 0) {
                         pos = free / n / 2;
                         between += free / n;
                     } else {
-                        pos = free / 2;
+                        pos = if (main_reverse) free else 0;
                     },
                     .space_evenly => if (free > 0) {
                         pos = free / (n + 1);
                         between += free / (n + 1);
                     } else {
-                        pos = free / 2;
+                        pos = if (main_reverse) free else 0;
                     },
                     else => {},
                 }
             }
             for (li) |*f| {
-                const ms = if (row) f.margin.left else f.margin.top;
-                const me = if (row) f.margin.right else f.margin.bottom;
-                pos += ms + (if (f.auto_ms) auto_size else 0);
-                f.main_pos = pos;
-                pos += f.target + me + (if (f.auto_me) auto_size else 0) + between;
+                // Margins are physical. Reverse the packing direction,
+                // leaving each fixed or auto margin on its specified edge.
+                const ms = if (f.auto_ms) auto_size else if (row) f.margin.left else f.margin.top;
+                const me = if (f.auto_me) auto_size else if (row) f.margin.right else f.margin.bottom;
+                pos += if (main_reverse) me else ms;
+                f.main_pos = if (main_reverse) final_inner_main - pos - f.target else pos;
+                pos += f.target + (if (main_reverse) ms else me) + between;
             }
 
             for (li) |*f| {
@@ -1435,16 +1584,21 @@ pub const Layout = struct {
                 } else if (!f.auto_ce) {
                     switch (al) {
                         .center => cpos += free_c / 2,
-                        .flex_end, .end, .self_end => cpos += free_c,
+                        .flex_start, .stretch => if (cross_reverse) {
+                            cpos += free_c;
+                        },
+                        .flex_end => if (!cross_reverse) {
+                            cpos += free_c;
+                        },
+                        .end, .self_end => cpos += free_c,
                         .baseline => if (row) {
                             cpos = line.max_baseline - (o.baseline orelse o.h);
                         },
                         else => {},
                     }
                 }
-                if (cross_reverse) cpos = line.cross - cpos - cross;
-                f.cross_pos = line.pos + cpos;
-                if (cross_reverse) f.cross_pos = final_inner_cross - line.pos - line.cross + cpos;
+                const line_start = if (cross_reverse) final_inner_cross - line.pos - line.cross else line.pos;
+                f.cross_pos = line_start + cpos;
                 if (first_baseline == null and row) {
                     first_baseline = pb.top + f.cross_pos + (o.baseline orelse o.h);
                 } else if (first_baseline == null and !row and o.baseline != null) {
@@ -1452,14 +1606,12 @@ pub const Layout = struct {
                 }
                 if (in.perform) {
                     const kb = try L.boxOf(f.item);
-                    var mp = f.main_pos;
-                    if (main_reverse) mp = final_inner_main - f.main_pos - f.target;
                     if (row) {
-                        kb.x = pb.left + mp;
+                        kb.x = pb.left + f.main_pos;
                         kb.y = pb.top + f.cross_pos;
                     } else {
                         kb.x = pb.left + f.cross_pos;
-                        kb.y = pb.top + mp;
+                        kb.y = pb.top + f.main_pos;
                     }
                     kb.margin = f.margin;
                     kb.placed = true;
@@ -1512,7 +1664,12 @@ pub const Layout = struct {
                 continue;
             }
             _ = L.pending_abs.swapRemove(i);
-            try L.placeAbsolute(pa, cb, kst, is_root and kst.position == .fixed);
+            // The initial containing block is the viewport, even when the
+            // document itself grows taller. Positioned and transformed roots
+            // can still contain absolutely positioned descendants.
+            const parent = L.styleOf(cb);
+            const viewport = is_root and (kst.position == .fixed or (!parent.hasTransform() and parent.position == .static));
+            try L.placeAbsolute(pa, cb, kst, viewport);
         }
     }
 
@@ -1566,7 +1723,6 @@ pub const Layout = struct {
         if (known_w == null and left != null and right != null) known_w = clampW(r, cb_w - left.? - right.? - m.left - m.right);
         var known_h: ?f32 = r.h;
         if (known_h == null and top != null and bottom != null) known_h = clampH(r, cb_h - top.? - bottom.? - m.top - m.bottom);
-        if (known_w != null and known_h == null and kst.aspect_ratio != null) known_h = known_w.? / kst.aspect_ratio.?;
         const avail_w = if (left != null or right != null) cb_w - (left orelse 0) - (right orelse 0) - m.left - m.right else cb_w - m.left - m.right;
         const o = try L.compute(pa.item, .{ .known_w = known_w, .known_h = known_h, .avail_w = .{ .definite = @max(0, avail_w) }, .avail_h = .{ .definite = cb_h }, .cb_w = cb_w, .cb_h = cb_h, .sizing = .fit, .perform = true });
         var x: f32 = undefined;
@@ -1685,8 +1841,6 @@ fn itemAlign(container: *const Style, item_st: *const Style) props.Align {
     const a = if (item_st.align_self == .auto) container.align_items else item_st.align_self;
     return switch (a) {
         .normal, .auto => .stretch,
-        .start, .self_start => .flex_start,
-        .end, .self_end => .flex_end,
         else => a,
     };
 }
@@ -1739,7 +1893,7 @@ fn resolveFlexible(items: []Layout.FlexItem, avail: f32, row: bool) void {
                 unfrozen += 1;
                 if (grow) factor_sum += f.st.flex_grow else {
                     factor_sum += f.st.flex_shrink;
-                    scaled_sum += f.st.flex_shrink * f.base;
+                    scaled_sum += f.scaled_shrink;
                 }
             }
         }
@@ -1755,7 +1909,7 @@ fn resolveFlexible(items: []Layout.FlexItem, avail: f32, row: bool) void {
             if (grow) {
                 if (factor_sum > 0) t = f.base + free * (f.st.flex_grow / factor_sum);
             } else if (scaled_sum > 0) {
-                t = f.base + free * (f.st.flex_shrink * f.base / scaled_sum);
+                t = f.base + free * (f.scaled_shrink / scaled_sum);
             }
             const clamped = @max(f.min_main, @min(t, f.max_main));
             total_violation += clamped - t;
@@ -2009,6 +2163,33 @@ test "incremental relayout" {
     try std.testing.expect(t.L.cache_hits > 0);
 }
 
+test "nested flex remeasures a capped item immediately when its contents change" {
+    const t = try TestDoc.init(
+        \\<style>
+        \\body { margin: 0 }
+        \\#outer { display: flex; height: 400px }
+        \\#stack { display: flex; flex-direction: column; flex: 1; min-width: 0 }
+        \\#list { flex: 0 1 auto; max-height: 35%; overflow: auto }
+        \\#rest { flex: 1; min-height: 0 }
+        \\</style>
+        \\<div id="outer"><div id="stack">
+        \\<div id="list"><div style="height:120px"></div></div><div id="rest"></div>
+        \\</div></div>
+    , 300, 400);
+    defer t.deinit();
+    try expectRect(t.rect("#rest"), 0, 120, 300, 280);
+    const list = t.q("#list");
+    const extra = try t.doc.createElement("div");
+    try t.doc.setAttribute(extra, "style", "height:60px");
+    t.doc.appendChild(list, extra);
+    try t.relayout();
+    try expectRect(t.rect("#list"), 0, 0, 300, 140);
+    try expectRect(t.rect("#rest"), 0, 140, 300, 260);
+    t.doc.removeChild(extra);
+    try t.relayout();
+    try expectRect(t.rect("#rest"), 0, 120, 300, 280);
+}
+
 test "abs flex container centers text; code is monospace" {
     const t = try TestDoc.init(
         \\<style>body { margin: 0; font-size: 10px; line-height: 10px } .rel { position: relative; width: 200px; height: 100px }
@@ -2025,3 +2206,564 @@ test "abs flex container centers text; code is monospace" {
     try std.testing.expectEqualStrings("monospace", cs.font_family[0]);
 }
 
+test "aspect ratio transfers definite dimensions across block, flex, grid and absolute layout" {
+    // Same border-box coordinates in Chromium and WebKit.
+    const t = try TestDoc.init(
+        \\<style>body {margin:0} .ratio {aspect-ratio:2} .pad {padding:10px;box-sizing:content-box}</style>
+        \\<div id="a" class="ratio" style="height:40px"></div>
+        \\<div id="b" class="ratio pad" style="width:140px"></div>
+        \\<main style="display:flex;align-items:start;width:300px"><div id="c" class="ratio" style="flex:1"></div><div id="d" class="ratio" style="height:30px"></div></main>
+        \\<div id="e" class="ratio" style="display:grid;width:140px"></div>
+        \\<div id="f" class="ratio" style="position:absolute;height:25px;bottom:0;left:0"></div>
+        \\<div id="g" class="ratio"></div>
+        \\<main style="display:flex;width:300px;height:40px"><div id="h" class="ratio"></div></main>
+    , 400, 500);
+    defer t.deinit();
+    try expectRect(t.rect("#a"), 0, 0, 80, 40);
+    try expectRect(t.rect("#b"), 0, 40, 160, 90);
+    try expectRect(t.rect("#c"), 0, 130, 240, 120);
+    try expectRect(t.rect("#d"), 240, 130, 60, 30);
+    try expectRect(t.rect("#e"), 0, 250, 140, 70);
+    try expectRect(t.rect("#f"), 0, 475, 50, 25);
+    try expectRect(t.rect("#g"), 0, 320, 400, 200);
+    try expectRect(t.rect("#h"), 0, 520, 80, 40);
+}
+
+test "ratio respects constrained dimensions, box sizing and degenerate values" {
+    const t = try TestDoc.init(
+        \\<style>body {margin:0} div {width:160px;aspect-ratio: 2/1}</style>
+        \\<div id="a" style="padding:10px;box-sizing:border-box;max-width:120px"></div>
+        \\<div id="b" style="min-height:100px"></div>
+        \\<div id="c" style="height:25px"></div>
+        \\<div id="d" style="aspect-ratio:0"></div>
+        \\<div id="e" style="aspect-ratio:1/0"></div>
+        \\<div id="f" style="aspect-ratio:-1"></div>
+        \\<div id="g" style="display:flex;height:40px;width:auto"></div>
+    , 400, 500);
+    defer t.deinit();
+    try expectRect(t.rect("#a"), 0, 0, 120, 60);
+    try expectRect(t.rect("#b"), 0, 60, 160, 100);
+    try expectRect(t.rect("#c"), 0, 160, 160, 25);
+    try expectRect(t.rect("#d"), 0, 185, 160, 0);
+    try expectRect(t.rect("#e"), 0, 185, 160, 0);
+    try expectRect(t.rect("#f"), 0, 185, 160, 80);
+    try expectRect(t.rect("#g"), 0, 265, 80, 40);
+}
+
+test "absolute percentage inset uses transformed ancestor padding box" {
+    const t = try TestDoc.init(
+        \\<style>body {margin:0} main {transform:translateX(0px);width:200px;height:120px}</style>
+        \\<main><div id="a" style="position:absolute;right:10%;bottom:25%;width:50px;aspect-ratio:2"></div></main>
+    , 400, 500);
+    defer t.deinit();
+    try expectRect(t.rect("#a"), 130, 65, 50, 25);
+}
+
+test "visual markdown hides syntax while preserving source ranges, checkbox and adjacent quote hits" {
+    const t = std.testing;
+    const text = "# Head\n- [x] café\n- item\n>> quote\n[東京](https://test)\n";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='width:300px;font-size:16px;line-height:24px'>" ++ text ++ "</textarea>", 400, 300);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try t.expectEqual(6, il.lines.len);
+    try t.expectEqual(2, il.markdown_spans.len);
+    const task = il.markdown_spans[0];
+    try t.expectEqualStrings("[x]", text[task.start..task.end]);
+    const link = il.markdown_spans[1];
+    try t.expectEqualStrings("東京", text[link.start..link.end]);
+    var index: usize = 0;
+    for (il.frags) |f| {
+        if (!f.replacement) continue;
+        const g = il.glyphs[f.glyph_start];
+        try t.expectEqual(f.glyph_start + 1, f.glyph_end);
+        try t.expectEqual(f.text_start, g.src);
+        try t.expectEqual(([_]u32{ '☑', '•', '▎', '▎' })[index], g.id);
+        try t.expectEqualStrings(([_][]const u8{ "[x]", "-", ">", ">" })[index], text[f.text_start..f.text_end]);
+        const y = il.lines[f.line].y + 1;
+        try t.expectEqual(f.text_start, il.offsetAt(node, f.x + 1, y).?.int());
+        try t.expectEqual(f.text_end, il.offsetAt(node, f.x + f.w - 1, y).?.int());
+        index += 1;
+    }
+    try t.expectEqual(4, index);
+    try t.expectEqual(il.caretAt(node, .of(2)), il.caretAt(node, .of(0)));
+    const box = il.caretAt(node, .of(task.start + 1)).?;
+    try t.expect(box.x > 0 and box.x < il.caretAt(node, .of(task.end)).?.x);
+    try t.expectEqual(il.lines[1].y, il.caretAt(node, .of(task.start - 2)).?.y);
+    const end = il.caretAt(node, .of(text.len - 1)).?;
+    try t.expectEqual(il.lines[4].y, end.y);
+    try t.expectEqual(link.end, il.offsetAt(node, end.x, end.y + 1).?.int());
+    try t.expectEqual(il.lines[5].y, il.caretAt(node, .of(text.len)).?.y);
+}
+
+test "visual markdown preserves hard breaks, indentation and offsets across soft wraps" {
+    const t = std.testing;
+    const text = "**one two three four**\n\n  *indent*\n";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='padding:0;border:0;width:48px;white-space:pre-wrap;font-size:12px;line-height:20px'>" ++ text ++ "</textarea>", 200, 200);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try t.expect(il.lines.len > 4);
+    var y: f32 = 0;
+    for (0..text.len + 1) |off| {
+        const c = il.caretAt(node, .of(@intCast(off))).?;
+        try t.expect(c.y >= y);
+        if (off > 0 and text[off - 1] == '\n') try t.expect(c.y > y);
+        y = c.y;
+    }
+    const start = std.mem.indexOf(u8, text, "indent").?;
+    const pos = il.caretAt(node, .of(@intCast(start))).?;
+    try t.expectEqual(12, pos.x);
+    try t.expectEqual(start, il.offsetAt(node, pos.x + 1, pos.y + 1).?.int());
+}
+
+test "visual markdown keeps leading tabs and whitespace-only rows with a theme override" {
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='white-space:normal;font-size:16px;tab-size:2'>\t**a**\n  </textarea>", 200, 200);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try std.testing.expectEqual(2, il.lines.len);
+    try std.testing.expect(il.lines[1].h > 0);
+    try std.testing.expectEqual(16, il.caretAt(node, .of(3)).?.x);
+    try std.testing.expectEqual(16, il.caretAt(node, .of(9)).?.x);
+}
+
+test "visual markdown soft wrap includes the next opening delimiter but no preceding closing delimiter" {
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='padding:0;width:48px;white-space:pre-wrap;font-size:12px'>**first** **second**</textarea>", 200, 200);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try std.testing.expectEqual(2, il.lines.len);
+    try std.testing.expectEqual(il.lines[0].y, il.caretAt(node, .of(8)).?.y);
+    try std.testing.expectEqual(il.lines[1].y, il.caretAt(node, .of(11)).?.y);
+    try std.testing.expectEqual(12, il.offsetAt(node, 0, il.lines[1].y + 1).?.int());
+}
+
+test "visual markdown grid aligns mixed styles and blank cells with source offsets and horizontal overflow" {
+    const t = std.testing;
+    const src = "Above\r\n| A | C | Total |\r\n| --- | :---: | ---: |\r\n| **long name with spaces** |  | 1 |\r\n| 東京 | [web](https://a.test) | 345 |\r\n|  |  |  |\r\nBelow";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='padding:0;border:0;width:135px;font-size:14px;line-height:20px;overflow-wrap:anywhere'>" ++ src ++ "</textarea>", 300, 400);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const b = boxOfNode(doc.doc.node(node)).?;
+    const il = b.inline_layout.?;
+    const boxes = il.markdown_boxes;
+    try t.expectEqual(12, boxes.len);
+    try t.expectEqual(6, il.lines.len);
+    try t.expect(b.scroll_w > b.w);
+    try t.expectEqual(il.width, b.scroll_w);
+    for (boxes, 0..) |box, i| {
+        try t.expect(if (i < 3) box.kind == .header else box.kind == .cell);
+        try t.expectEqual(boxes[i % 3].x, box.x);
+        try t.expectEqual(boxes[i % 3].w, box.w);
+        if (i % 3 != 0) try t.expectEqual(boxes[i - 1].x + boxes[i - 1].w, box.x);
+        if (i >= 3) try t.expectEqual(boxes[i - 3].y + boxes[i - 3].h, box.y);
+        try t.expect(box.text_x > box.x and box.text_x < box.x + box.w);
+        for (il.frags[box.frag_start..box.frag_end]) |f| {
+            try t.expect(f.text_start >= box.start and f.text_end <= box.end);
+            try t.expect(f.x > box.x and f.x + f.w < box.x + box.w);
+            try t.expect(f.y > box.y and f.y + f.h < box.y + box.h);
+        }
+        const caret = il.caretAt(node, .of(box.start)).?;
+        try t.expectEqual(box.text_x, caret.x);
+        try t.expect(caret.y > box.y and caret.y + caret.h < box.y + box.h);
+        if (box.start == box.end) {
+            try t.expectEqual(box.start, il.offsetAt(node, box.x + 1, box.y + 1).?.int());
+            try t.expectEqual(box.start, il.offsetAt(node, box.x + box.w - 1, box.y + box.h - 1).?.int());
+        }
+    }
+    try t.expectEqual(boxes[4].x + boxes[4].w / 2, boxes[4].text_x);
+    try t.expectEqual(il.caretAt(node, .of(boxes[5].end)).?.x, il.caretAt(node, .of(boxes[8].end)).?.x);
+    try t.expectEqualStrings("web", src[il.markdown_spans[0].start..il.markdown_spans[0].end]);
+    try t.expectEqual(il.markdown_spans[0].start, il.offsetAt(node, boxes[7].text_x + 1, boxes[7].y + 2).?.int());
+    try t.expect(il.lines[5].y >= boxes[11].y + boxes[11].h);
+}
+
+test "visual markdown code blocks pad blank lines, preserve indentation and keep neighboring rows outside" {
+    const t = std.testing;
+    const src = "before\n```zig\n  const x = 123456789;\n\nx\n```\n```\n```\nafter";
+    const doc = try TestDoc.init("<textarea id='m' markdown='visual' style='width:86px;padding:0;border:0;font-size:14px;line-height:20px;overflow-wrap:anywhere'>" ++ src ++ "</textarea>", 300, 400);
+    defer doc.deinit();
+    const node = doc.q("#m");
+    const il = boxOfNode(doc.doc.node(node)).?.inline_layout.?;
+    try t.expectEqual(2, il.markdown_boxes.len);
+    try t.expectEqual(6, il.lines.len);
+    const code = il.markdown_boxes[0];
+    const blank = il.markdown_boxes[1];
+    try t.expect(code.kind == .code and blank.kind == .code);
+    try t.expect(code.w > 86 and code.h > 3 * 20);
+    try t.expectEqual(il.lines[0].h, code.y);
+    try t.expectEqual(code.y + code.h, blank.y);
+    try t.expectEqual(blank.y + blank.h, il.lines[5].y);
+    const top = il.lines[1];
+    try t.expect(top.y > code.y and top.x > code.x);
+    try t.expectEqual(top.x + 14, il.caretAt(node, .of(16)).?.x);
+    const pos = std.mem.lastIndexOf(u8, src, "```\nafter").?;
+    try t.expectEqual(pos, il.offsetAt(node, 1, il.lines[4].y + 1).?.int());
+    try t.expectEqual(pos, il.offsetAt(node, 1, blank.y + 1).?.int());
+}
+
+test "visual markdown large grid keeps final row and column reachable on both scroll axes" {
+    const t = std.testing;
+    const columns = 12;
+    const rows = 1024;
+    var html_src: std.ArrayList(u8) = .empty;
+    defer html_src.deinit(t.allocator);
+    try html_src.appendSlice(t.allocator, "<textarea id='big' markdown='visual' style='border:0;padding:0;width:320px;height:100px;font-size:14px;line-height:20px'>");
+    const start = html_src.items.len;
+    for (0..rows + 1) |r| {
+        if (r > 0) try html_src.append(t.allocator, '\n');
+        try html_src.append(t.allocator, '|');
+        for (0..columns) |c| try html_src.appendSlice(t.allocator, if (r == 1) " --- |" else if (c == columns - 1) "  |" else " row |");
+    }
+    const blank = html_src.items.len - start - 2;
+    try html_src.appendSlice(t.allocator, "</textarea>");
+    const doc = try TestDoc.init(html_src.items, 400, 300);
+    defer doc.deinit();
+    const node = doc.q("#big");
+    const b = boxOfNode(doc.doc.node(node)).?;
+    const il = b.inline_layout.?;
+    try t.expectEqual(columns * rows, il.markdown_boxes.len);
+    try t.expectEqual(rows, il.lines.len);
+    const last = il.markdown_boxes[il.markdown_boxes.len - 1];
+    try t.expectEqual(blank, last.start);
+    try t.expectEqual(last.x + last.w, b.scroll_w);
+    try t.expectEqual(last.y + last.h, b.scroll_h);
+    try t.expectEqual(blank, il.offsetAt(node, last.x + last.w - 2, last.y + last.h - 2).?.int());
+    const c = il.caretAt(node, .of(last.start)).?;
+    try t.expectEqual(last.text_x, c.x);
+    try t.expect(c.y > last.y and c.y + c.h < last.y + last.h);
+}
+
+test "unwrapped textareas retain shaped lines during paint-only restyles and pane resizes" {
+    const t = try TestDoc.init(
+        \\<style>body{margin:0}textarea{display:block;width:100%;font-size:12px}
+        \\#pane{width:360px}#code:hover{color:red}</style>
+        \\<div id="pane"><textarea id="code" data-code-editor data-language="ts">const x = 1;
+        \\const y = 2;</textarea></div>
+    , 500, 300);
+    defer t.deinit();
+    const id = t.q("#code");
+    const node = t.doc.node(id);
+    const box = boxOfNode(node).?;
+    const old_width = box.w;
+    const old_glyphs = box.inline_layout.?.glyphs.ptr;
+    const old_syntax = box.inline_layout.?.syntax.ptr;
+    var reads: usize = 0;
+    const Counter = struct {
+        fn read(ctx: ?*anyopaque, _: *Document, _: NodeId) ?[]const u8 {
+            const n: *usize = @ptrCast(@alignCast(ctx.?));
+            n.* += 1;
+            return null;
+        }
+    };
+    t.L.hooks = .{ .ctx = &reads, .control_text = Counter.read };
+    node.state.hover = true;
+    t.doc.markStyleDirty(id);
+    try t.relayout();
+    try std.testing.expectEqual(@as(usize, 0), reads);
+    try t.doc.setAttribute(t.q("#pane"), "style", "width:90px");
+    try t.relayout();
+    try std.testing.expect(box.w < old_width);
+    try std.testing.expectEqual(@as(usize, 0), reads);
+    try std.testing.expectEqual(old_glyphs, box.inline_layout.?.glyphs.ptr);
+    try std.testing.expectEqual(old_syntax, box.inline_layout.?.syntax.ptr);
+    try std.testing.expectEqual(@as(usize, 2), box.inline_layout.?.lines.len);
+    try t.doc.setText(node.first_child, "const x = 3;");
+    try t.relayout();
+    try std.testing.expect(reads > 0);
+    try std.testing.expectEqual(@as(usize, 1), box.inline_layout.?.lines.len);
+}
+
+test "placeholder changes and width-dependent text still trigger layout" {
+    const t = try TestDoc.init(
+        \\<style>#pane{width:400px}textarea{display:block;width:100%;font-size:12px;}</style>
+        \\<div id="pane"><textarea id="wrap">alpha beta gamma delta epsilon zeta eta theta</textarea>
+        \\<textarea id="empty"></textarea></div>
+    , 500, 300);
+    defer t.deinit();
+    const wrap = boxOfNode(t.doc.node(t.q("#wrap"))).?;
+    const empty_id = t.q("#empty");
+    const empty = t.doc.node(empty_id);
+    try std.testing.expect(style_mod.get(empty).?.placeholder == null);
+    const count = wrap.inline_layout.?.lines.len;
+    try t.doc.setAttribute(empty_id, "placeholder", "Enter a value");
+    try t.doc.setAttribute(t.q("#pane"), "style", "width:80px");
+    try t.relayout();
+    try std.testing.expect(wrap.inline_layout.?.lines.len > count);
+    try std.testing.expect(style_mod.get(empty).?.placeholder != null);
+    try std.testing.expect(boxOfNode(empty).?.inline_layout.?.glyphs.len > 0);
+    try t.doc.removeAttribute(empty_id, "placeholder");
+    try t.relayout();
+    try std.testing.expect(style_mod.get(empty).?.placeholder == null);
+    try std.testing.expectEqual(@as(usize, 0), boxOfNode(empty).?.inline_layout.?.glyphs.len);
+}
+
+test "shrinking a block does not keep the previous scroll extents" {
+    const t = try TestDoc.init(
+        \\<style>#pane {width:350px;height:240px;overflow:auto}</style>
+        \\<div id="pane"></div>
+    , 500, 300);
+    defer t.deinit();
+    const id = t.q("#pane");
+    const box = boxOfNode(t.doc.node(id)).?;
+    try t.doc.setAttribute(id, "style", "width:175.5px;height:239px");
+    try t.relayout();
+    try std.testing.expectEqual(box.w, box.scroll_w);
+    try std.testing.expectEqual(box.h, box.scroll_h);
+}
+
+test "measuring an unwrapped textarea only shapes its first logical line" {
+    const t = try TestDoc.init(
+        \\<textarea id="edit" wrap="off" style="display:none">first line
+        \\second line
+        \\third line</textarea>
+    , 500, 300);
+    defer t.deinit();
+    const id = t.q("#edit");
+    try t.doc.setAttribute(id, "style", "display:block;width:24px;height:20px");
+    _ = try t.engine.update(t.doc);
+    const shaped = t.L.shape_count;
+    var inputs = Inputs{ .avail_w = .max_content, .perform = false };
+    const measured = try t.L.compute(.{ .node = id }, inputs);
+    try std.testing.expectEqual(shaped + 1, t.L.shape_count);
+    inputs.perform = true;
+    const placed = try t.L.compute(.{ .node = id }, inputs);
+    try std.testing.expectEqual(measured, placed);
+    const box = boxOfNode(t.doc.node(id)).?;
+    try std.testing.expectEqual(@as(usize, 3), box.inline_layout.?.lines.len);
+    try std.testing.expect(box.scroll_w > box.w and box.scroll_h > box.h);
+}
+
+test "flex controls size padded panes by their shrinkable content and respect cross constraints" {
+    const t = try TestDoc.init(
+        \\<style>* { margin:0; box-sizing:border-box }
+        \\main { display:flex; width:336px; height:100px; gap:6px }
+        \\main > div { flex:0 1 200px; min-width:0 }
+        \\#left { padding:0 40px; height:140px; max-height:40px }
+        \\#right { height:20px; min-height:60px }</style>
+        \\<main><div id="left"></div><div id="right"></div></main>
+    , 440, 180);
+    defer t.deinit();
+    // The 70px deficit comes from the two contents in a 120:200 ratio.
+    try expectRect(t.rect("#left"), 0, 0, 173.75, 40);
+    try expectRect(t.rect("#right"), 179.75, 0, 156.25, 60);
+    try t.doc.setStyleProperty(t.q("main"), "width", "406px");
+    try t.relayout();
+    try expectRect(t.rect("#left"), 0, 0, 200, 40);
+    try expectRect(t.rect("#right"), 206, 0, 200, 60);
+}
+
+test "flex controls size an auto-height panel before distributing growth, shrinkage and gaps" {
+    const t = try TestDoc.init(
+        \\<style>* { margin:0; box-sizing:border-box }
+        \\main { display:flex; flex-direction:column; width:100px; max-height:140px; gap:10px }
+        \\#title { flex:none; height:40px }
+        \\#body { flex:1; overflow:auto; min-height:0 }
+        \\#rows { height:180px }</style>
+        \\<main><div id="title"></div><div id="body"><div id="rows"></div></div></main>
+    , 300, 220);
+    defer t.deinit();
+    const panel = t.q("main");
+    const body = t.q("#body");
+    try expectRect(t.rect("main"), 0, 0, 100, 140);
+    try expectRect(t.rect("#body"), 0, 50, 100, 90);
+    try std.testing.expectEqual(@as(f32, 180), boxOfNode(t.doc.node(body)).?.scroll_h);
+    try t.doc.setStyleProperty(t.q("#rows"), "height", "20px");
+    try t.relayout();
+    try expectRect(t.rect("main"), 0, 0, 100, 70);
+    try expectRect(t.rect("#body"), 0, 50, 100, 20);
+    // An explicit zero length differs from an unresolved zero percentage.
+    try t.doc.setStyleProperty(body, "flex-basis", "0px");
+    try t.relayout();
+    try expectRect(t.rect("#body"), 0, 50, 100, 0);
+    try t.doc.setStyleProperty(body, "flex-basis", "0%");
+    try t.relayout();
+    try expectRect(t.rect("#body"), 0, 50, 100, 20);
+    try t.doc.setStyleProperty(panel, "min-height", "120px");
+    try t.relayout();
+    try expectRect(t.rect("#body"), 0, 50, 100, 70);
+}
+
+test "flex controls share a clamped column height across wrapped lines" {
+    const t = try TestDoc.init(
+        \\<style>body { margin:0 }
+        \\main { display:flex; flex-flow:column wrap; width:100px; max-height:140px; gap:10px }
+        \\#one { flex:auto; height:90px }
+        \\#two { flex:none; height:110px }</style>
+        \\<main><div id="one"></div><div id="two"></div></main>
+    , 320, 220);
+    defer t.deinit();
+    try expectRect(t.rect("main"), 0, 0, 100, 110);
+    try expectRect(t.rect("#one"), 0, 0, 45, 110);
+    try expectRect(t.rect("#two"), 55, 0, 45, 110);
+}
+
+test "flex controls keep physical and auto margins on their own edges in reversed toolbars" {
+    const t = try TestDoc.init(
+        \\<style>body { margin:0 }
+        \\main { display:flex; flex-direction:row-reverse; width:320px; height:50px; gap:8px }
+        \\main > div { flex:none; width:60px }
+        \\#left { margin-left:18px; margin-right:4px }</style>
+        \\<main><div id="left"></div><div id="right"></div></main>
+    , 360, 180);
+    defer t.deinit();
+    try expectRect(t.rect("#left"), 256, 0, 60, 50);
+    try expectRect(t.rect("#right"), 170, 0, 60, 50);
+    try t.doc.setStyleProperty(t.q("#left"), "margin-left", "auto");
+    try t.relayout();
+    try expectRect(t.rect("#left"), 256, 0, 60, 50);
+    try expectRect(t.rect("#right"), 0, 0, 60, 50);
+    try t.doc.setStyleProperty(t.q("main"), "justify-content", "space-around");
+    try t.doc.setStyleProperty(t.q("main"), "width", "112px");
+    try t.relayout();
+    try expectRect(t.rect("#left"), 68, 0, 60, 50);
+    try expectRect(t.rect("#right"), 0, 0, 60, 50);
+}
+
+test "flex controls distinguish physical and flex starts when a toolbar wraps in reverse" {
+    const t = try TestDoc.init(
+        \\<style>body { margin:0 }
+        \\main { display:flex; flex-wrap:wrap-reverse; width:140px; height:120px; gap:8px;
+        \\       align-content:flex-start; align-items:flex-start }
+        \\main > div { width:110px; height:30px }
+        \\#one { height:40px; margin-top:12px; margin-bottom:2px }</style>
+        \\<main><div id="one"></div><div id="two"></div></main>
+    , 240, 190);
+    defer t.deinit();
+    try expectRect(t.rect("#one"), 0, 78, 110, 40);
+    try expectRect(t.rect("#two"), 0, 28, 110, 30);
+    try t.doc.setStyleProperty(t.q("main"), "align-content", "start");
+    try t.doc.setStyleProperty(t.q("main"), "align-items", "start");
+    try t.relayout();
+    try expectRect(t.rect("#one"), 0, 50, 110, 40);
+    try expectRect(t.rect("#two"), 0, 0, 110, 30);
+}
+
+test "flex controls capture a divider through reflow, clip panel content and cancel when hidden" {
+    const t = std.testing;
+    const events = @import("events.zig");
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try font.MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.useComponents();
+    try ui.setHtml(
+        \\<style>
+        \\body { margin:0 }
+        \\#window { height:136px; align-items:stretch; gap:0 }
+        \\#nav { width:144px; min-width:80px; max-width:260px; flex:none; overflow:hidden }
+        \\#oversize { width:900px; height:120px; background:#cc0000 }
+        \\#split { width:6px; flex:none; cursor:col-resize; background:#00aa44 }
+        \\#panel { container-type:inline-size; overflow:hidden }
+        \\#toolbar { height:30px; flex:none; background:#454545 }
+        \\#action { width:36px; height:30px; background:#224499 }
+        \\@container (max-width:220px) { #action { display:none } }
+        \\@media (max-width:320px) { #nav, #split { display:none } }
+        \\</style>
+        \\<main class="eb-app eb-row" id="window">
+        \\  <aside id="nav"><div id="oversize"></div></aside>
+        \\  <div id="split" data-pointer-capture="primary"></div>
+        \\  <section id="panel" class="eb-col eb-grow">
+        \\    <div id="toolbar"><div id="action"></div></div>
+        \\    <div class="eb-grow eb-scroll"></div>
+        \\  </section>
+        \\</main>
+    );
+    ui.resize(480, 136, 1);
+    _ = try ui.update();
+    const nav = ui.doc.elementById("nav");
+    const split = ui.doc.elementById("split");
+    const panel = ui.doc.elementById("panel");
+    const toolbar = ui.doc.elementById("toolbar");
+    const action = ui.doc.elementById("action");
+    try t.expectEqual(@as(f32, 330), boxOfNode(ui.doc.node(panel)).?.w);
+    const ix = &ui.ix;
+    try t.expectEqual(ui.doc.elementById("oversize"), ix.hitTest(143, 12));
+    try t.expectEqual(split, ix.hitTest(147, 12));
+    try t.expectEqual(action, ix.hitTest(154, 12));
+
+    const Probe = struct {
+        x: f32 = -1,
+        up: usize = 0,
+        cancelled: usize = 0,
+
+        fn on(ctx: ?*anyopaque, ev: *events.Event) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (ev.type) {
+                .pointermove => p.x = ev.x,
+                .pointerup => p.up += 1,
+                .pointercancel => p.cancelled += 1,
+                else => {},
+            }
+        }
+    };
+    var probe: Probe = .{};
+    _ = try ix.addListener(split, .pointermove, Probe.on, &probe);
+    _ = try ix.addListener(split, .pointerup, Probe.on, &probe);
+    _ = try ix.addListener(split, .pointercancel, Probe.on, &probe);
+    ix.pointerDown(147, 12, 0, .{});
+    ix.pointerMove(311, 12, .{});
+    try t.expect(ix.hasPointerCapture());
+    try t.expectEqual(@as(f32, 311), probe.x);
+    try t.expectEqual(.col_resize, ix.cursor);
+    var px: [24]u8 = undefined;
+    try ui.doc.setStyleProperty(nav, "width", try std.fmt.bufPrint(&px, "{d}px", .{probe.x - 3}));
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 214), boxOfNode(ui.doc.node(panel)).?.w);
+    try t.expectEqual(split, ix.hitTest(263, 12));
+    try t.expectEqual(toolbar, ix.hitTest(270, 12));
+    ix.pointerUp(415, 12, 0, .{});
+    try t.expectEqual(1, probe.up);
+    try t.expect(!ix.hasPointerCapture());
+    ui.resize(544, 136, 1);
+    _ = try ui.update();
+    try t.expectEqual(action, ix.hitTest(270, 12));
+    ix.pointerDown(263, 12, 0, .{});
+    try t.expect(ix.hasPointerCapture());
+    ui.resize(280, 136, 1);
+    _ = try ui.update();
+    try t.expectEqual(1, probe.cancelled);
+    try t.expect(!ix.hasPointerCapture());
+    try t.expectEqual(action, ix.hitTest(4, 12));
+    ix.pointerUp(4, 12, 0, .{});
+    try t.expectEqual(1, probe.up);
+}
+
+test "flex controls use content minima for specified-height children in a short pane" {
+    const t = try TestDoc.init(
+        \\<style>body { margin:0 }
+        \\main { display:flex; flex-direction:column; width:100px; max-height:140px; gap:10px }
+        \\#one { height:120px }
+        \\#two { height:140px; display:flex }</style>
+        \\<main><div id="one"></div><div id="two"></div></main>
+    , 240, 180);
+    defer t.deinit();
+    try expectRect(t.rect("#one"), 0, 0, 100, 60);
+    try expectRect(t.rect("#two"), 0, 70, 100, 70);
+}
+
+test "flex controls clamp both scroll axes when the content or available pane changes" {
+    const t = try TestDoc.init(
+        \\<style>body{margin:0}
+        \\#list{width:100px;height:60px;border:2px solid;padding:4px;box-sizing:border-box;overflow:auto}
+        \\#rows{width:240px;height:180px}</style>
+        \\<div id="list"><div id="rows"></div></div>
+    , 340, 220);
+    defer t.deinit();
+    const list = t.q("#list");
+    const node = t.doc.node(list);
+    node.scroll_x = 112;
+    node.scroll_y = 96;
+    try t.doc.setAttribute(t.q("#rows"), "style", "width:140px;height:100px");
+    try t.relayout();
+    try std.testing.expectEqual(@as(f32, 52), node.scroll_x);
+    try std.testing.expectEqual(@as(f32, 52), node.scroll_y);
+    try t.doc.setAttribute(list, "style", "width:120px;height:74px");
+    try t.relayout();
+    try std.testing.expectEqual(@as(f32, 32), node.scroll_x);
+    try std.testing.expectEqual(@as(f32, 38), node.scroll_y);
+    try t.doc.setAttribute(list, "style", "width:200px;height:140px");
+    try t.relayout();
+    try std.testing.expectEqual(@as(f32, 0), node.scroll_x);
+    try std.testing.expectEqual(@as(f32, 0), node.scroll_y);
+}

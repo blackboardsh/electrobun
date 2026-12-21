@@ -1,0 +1,130 @@
+#pragma once
+#import <AppKit/AppKit.h>
+
+// UI Core assigns a never-reused token per gesture. Returning to this view
+// uses the same retained gesture as before it crossed the window edge.
+using EBTextDragCallback = bool (*)(uintptr_t, uint32_t, double, double, uint32_t);
+enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
+@class EBTextDragView;
+
+@interface EBTextDrag : NSObject <NSDraggingSource, NSPasteboardItemDataProvider>
+@property(nonatomic, weak) EBTextDragView *owner;
+@property(nonatomic, assign) uintptr_t token;
+@property(nonatomic, assign) BOOL allowMove;
+@property(atomic, assign) EBTextDragCallback send;
+@property(atomic, copy) NSString *text;
+- (void)invalidate;
+@end
+
+@interface EBTextDragView : NSView
+@property(nonatomic, strong) NSEvent *ebDragEvent;
+@property(nonatomic, strong) EBTextDrag *ebTextDrag;
+- (uint32_t)modifierMaskFromEvent:(NSEvent *)event;
+- (BOOL)ebBeginDrag:(NSString *)text allowMove:(BOOL)move
+              token:(uintptr_t)token callback:(EBTextDragCallback)send;
+- (void)ebCancelDrag:(uintptr_t)token;
+@end
+
+@implementation EBTextDrag
+- (void)invalidate {
+  self.send = nullptr;
+  self.text = nil;
+  self.owner = nil;
+}
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+    sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+  EBTextDragCallback send = self.send;
+  if (!send || !send(self.token, EBDragAuthorize, 0, 0, 0))
+    return NSDragOperationNone;
+  return self.allowMove ? NSDragOperationCopy | NSDragOperationMove : NSDragOperationCopy;
+}
+// Never copy to the general pasteboard. Promise only plain text to this
+// drag's own item, rechecking the source when a receiver requests bytes.
+- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item
+    provideDataForType:(NSPasteboardType)type {
+  EBTextDragCallback send = self.send;
+  if (![type isEqualToString:NSPasteboardTypeString] || !send ||
+      !send(self.token, EBDragAuthorize, 0, 0, 0))
+    return;
+  NSString *text = self.text;
+  if (text) [item setString:text forType:type];
+}
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)point
+               operation:(NSDragOperation)operation {
+  EBTextDragCallback send = self.send;
+  if (send) send(self.token, EBDragEnd, 0, 0, 0);
+  [self.owner ebCancelDrag:self.token];
+  [self invalidate];
+}
+@end
+
+@implementation EBTextDragView
+- (uint32_t)modifierMaskFromEvent:(NSEvent *)event {
+  uint32_t mods = 0;
+  if ([event modifierFlags] & NSEventModifierFlagShift) mods |= 1;
+  if ([event modifierFlags] & NSEventModifierFlagControl) mods |= 2;
+  if ([event modifierFlags] & NSEventModifierFlagOption) mods |= 4;
+  if ([event modifierFlags] & NSEventModifierFlagCommand) mods |= 8;
+  return mods;
+}
+- (void)ebCancelDrag:(uintptr_t)token {
+  EBTextDrag *drag = self.ebTextDrag;
+  if (!drag || drag.token != token) return;
+  [drag invalidate];
+  self.ebTextDrag = nil;
+  [self unregisterDraggedTypes];
+}
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+  if (!window) [self ebCancelDrag:self.ebTextDrag.token];
+  [super viewWillMoveToWindow:window];
+}
+- (BOOL)ebBeginDrag:(NSString *)text allowMove:(BOOL)move
+              token:(uintptr_t)token callback:(EBTextDragCallback)send {
+  NSEvent *event = self.ebDragEvent;
+  if (!event || event != NSApp.currentEvent || event.type != NSEventTypeLeftMouseDragged ||
+      !self.window || event.window != self.window || self.ebTextDrag ||
+      !text.length || !token || !send || !send(token, EBDragAuthorize, 0, 0, 0))
+    return NO;
+  NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
+  if (NSPointInRect(at, self.bounds)) return NO;
+
+  EBTextDrag *drag = [EBTextDrag new];
+  drag.token = token;
+  drag.owner = self;
+  drag.send = send;
+  drag.text = text;
+  drag.allowMove = move;
+  NSPasteboardItem *item = [NSPasteboardItem new];
+  if (![item setDataProvider:drag forTypes:@[NSPasteboardTypeString]]) return NO;
+  NSDraggingItem *image = [[NSDraggingItem alloc] initWithPasteboardWriter:item];
+  [image setDraggingFrame:NSMakeRect(at.x - 4, at.y - 4, 24, 24)
+                 contents:[NSImage imageNamed:NSImageNameMultipleDocuments]];
+  self.ebTextDrag = drag;
+  [self registerForDraggedTypes:@[NSPasteboardTypeString]];
+  if (![self beginDraggingSessionWithItems:@[image] event:event source:drag]) {
+    [self ebCancelDrag:token];
+    return NO;
+  }
+  return YES;
+}
+// Never read arbitrary incoming pasteboard data or confuse another
+// window's source with the one that temporarily registered this view.
+- (NSDragOperation)ebRouteDrag:(id<NSDraggingInfo>)info kind:(uint32_t)kind {
+  EBTextDrag *drag = self.ebTextDrag;
+  if (!drag || info.draggingSource != drag || !drag.send) return NSDragOperationNone;
+  NSPoint p = [self convertPoint:info.draggingLocation fromView:nil];
+  double y = self.isFlipped ? p.y : self.bounds.size.height - p.y;
+  uint32_t mods = [self modifierMaskFromEvent:NSApp.currentEvent];
+  if (!drag.send(drag.token, kind, p.x, y, mods)) return NSDragOperationNone;
+  return drag.allowMove && !(mods & (2 | 4)) ? NSDragOperationMove : NSDragOperationCopy;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
+  return [self ebRouteDrag:info kind:EBDragMove];
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info {
+  return [self ebRouteDrag:info kind:EBDragMove];
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)info {
+  return [self ebRouteDrag:info kind:EBDragDrop] != NSDragOperationNone;
+}
+@end

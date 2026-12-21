@@ -76,3 +76,55 @@ pub const Cursor = struct {
         return std.mem.readInt(u32, (try c.bytes(4))[0..4], .little);
     }
 };
+
+/// Read the single SHORT orientation in the first TIFF directory. JPEG APP1
+/// has an Exif prefix while PNG eXIf and WebP EXIF can start at the TIFF data.
+pub fn exifOrientation(data: []const u8) ?u8 {
+    const t = if (std.mem.startsWith(u8, data, "Exif\x00\x00")) data[6..] else data;
+    if (t.len < 8) return null;
+    const endian: std.builtin.Endian = if (std.mem.eql(u8, t[0..2], "II")) .little else if (std.mem.eql(u8, t[0..2], "MM")) .big else return null;
+    const read = std.mem.readInt;
+    if (read(u16, t[2..4], endian) != 42) return null;
+    const ifd: usize = read(u32, t[4..8], endian);
+    if (ifd < 8 or ifd > t.len - 2) return null;
+    const n = read(u16, t[ifd..][0..2], endian);
+    var entries = t[ifd + 2 ..];
+    for (0..n) |_| {
+        if (entries.len < 12) return null;
+        if (read(u16, entries[0..2], endian) == 0x0112 and read(u16, entries[2..4], endian) == 3 and read(u32, entries[4..8], endian) == 1) {
+            const v = read(u16, entries[8..10], endian);
+            return if (v >= 1 and v <= 8) @intCast(v) else null;
+        }
+        entries = entries[12..];
+    }
+    return null;
+}
+
+/// Apply an EXIF orientation (1..8) by remapping pixels.
+pub fn orient(gpa: Allocator, img: Decoded, o: u8) Allocator.Error!Decoded {
+    if (o <= 1 or o > 8) return img;
+    const swap = o >= 5;
+    const nw = if (swap) img.h else img.w;
+    const nh = if (swap) img.w else img.h;
+    const out = try gpa.alloc(u8, img.px.len);
+    for (0..img.h) |y| for (0..img.w) |x| {
+        const dst = orientedIndex(img.w, img.h, x, y, o);
+        @memcpy(out[dst * 4 ..][0..4], img.px[(y * @as(usize, img.w) + x) * 4 ..][0..4]);
+    };
+    gpa.free(img.px);
+    return .{ .w = nw, .h = nh, .px = out };
+}
+
+/// Linear destination for an encoded pixel, with the axes swapped for 5-8.
+pub fn orientedIndex(w: usize, h: usize, x: usize, y: usize, o: u8) usize {
+    return switch (o) {
+        2 => y * w + (w - 1 - x),
+        3 => (h - 1 - y) * w + (w - 1 - x),
+        4 => (h - 1 - y) * w + x,
+        5 => x * h + y,
+        6 => x * h + (h - 1 - y),
+        7 => (w - 1 - x) * h + (h - 1 - y),
+        8 => (w - 1 - x) * h + y,
+        else => y * w + x,
+    };
+}

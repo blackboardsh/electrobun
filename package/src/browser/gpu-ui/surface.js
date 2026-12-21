@@ -1,4 +1,6 @@
 // Browser adapter for Electrobun UI. Guest Wasm never sees this memory.
+import { systemGlyphs } from './system-glyphs.js'
+
 export function surface(module, font, dispatch, upload) {
   let ui
   const memory = () => ui.memory.buffer
@@ -25,6 +27,7 @@ export function surface(module, font, dispatch, upload) {
     wasi_snapshot_preview1: wasi,
     surface: {
       dispatch,
+      systemGlyph: systemGlyphs(memory),
       upload(kind, x, y, w, h, p) {
         upload(
           kind,
@@ -47,5 +50,6 @@ export function surface(module, font, dispatch, upload) {
   }
   ui._initialize()
   if (!ui.init(...copy(font))) throw Error('Could not initialize GPU UI')
+  if (globalThis.document?.createElement) ui.enableSystemGlyphs?.()
   return { ui, copy }
 }

@@ -54,10 +54,24 @@ inputs explicit instead: write the value back from your state.
 - **Tab** / **Shift+Tab** move focus through focusable elements in document
   order, honoring `tabindex`. Buttons, inputs, selects, textareas, summaries,
   and elements with `tabindex` are focusable.
-- **Enter** / **Space** activate the focused button, summary, checkbox, or
-  radio.
-- `:focus-visible` matches keyboard focus; pointer clicks focus without the
-  ring.
+- **Enter** and **Space** activate buttons and summaries. **Enter** follows
+  links. Give custom `role="button"` or `role="link"` elements a
+  `tabindex="0"` to opt into Tab navigation.
+- **Space** toggles checkboxes and selects radio buttons. A named radio
+  group has one Tab stop per form. With no selection, the first eligible
+  radio receives focus. **Right** and **Down** select the next available
+  radio. **Left** and **Up** select the previous one. Both directions wrap.
+- On a range input, **Right** and **Up** increase the value by one step.
+  **Left** and **Down** decrease it. For `step="any"`, one keyboard step
+  is 1% of the span. **Page Up** and **Page Down** move by approximately
+  10% of the span, at least one step. **Home** and **End** move to the
+  allowed endpoints. Each change emits `input` followed by `change`.
+- In an open select menu, **Up**, **Down**, **Home**, and **End** move
+  the highlight past disabled options. **Enter** or **Space** commits,
+  **Escape** cancels, and **Tab** closes the menu and moves focus.
+- `:focus-visible` shows the keyboard focus ring. Pointer clicks show the
+  ring on text inputs. Using navigation or activation keys brings it back
+  on other controls.
 - `el.focus()`, `el.blur()`, and `el.scrollIntoView()` work from JavaScript.
 
 Window-level shortcuts: listen for `keydown` on a top-level element (events
@@ -78,6 +92,73 @@ from the focused element bubble to it), or use `GlobalShortcut` from
 - font fallback, including supported color emoji; see the
   [portable text limitations](/electrobun/apis/ui/html-css/#text);
 - `placeholder`, `maxlength`, `readonly`, `disabled`, and password masking.
+
+### Editing source code
+
+Add `data-code-editor` to a GPU UI textarea for a monospace, unwrapped
+editing surface. The shared GPU UI engine handles keyboard editing and
+scrolls the caret into view. Keep a visible hint for keyboard users.
+
+```html
+<textarea data-code-editor data-language="typescript" data-indent-size="2" aria-label="Source code"
+          style="width: 100%; height: 320px"></textarea>
+<p>Press Escape, then Tab to leave the editor.</p>
+```
+
+**Tab** inserts spaces to the next indent stop or indents the selected
+lines. **Shift+Tab** removes one level. **Enter** keeps the current line's
+leading whitespace. The default indent is two spaces and the supported
+range is one to eight. Use **Escape**, then **Tab** or **Shift+Tab** to
+move focus out of the editor. Use `wrap="off"` alone to turn off wrapping
+while keeping normal textarea keyboard navigation.
+
+Optional `data-language` adds color to keywords, numbers, comments and
+strings. Choose `typescript` (`ts`, `assemblyscript`), `javascript` (`js`),
+`zig` or `rust` (`rs`). Omit it for plain text. The palette follows the
+textarea's foreground color. Highlighting uses a lightweight scanner, so
+template interpolation, regular expressions and raw strings can have
+approximate colors. Editing and caret positions use the original text.
+
+#### Editing multiple lines
+
+These commands work in GPU UI code editors on desktop and in the browser.
+
+| Action | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| Select next match | Cmd+D | Ctrl+D | Ctrl+D |
+| Select all matches | Cmd+Shift+L | Ctrl+Shift+L | Ctrl+Shift+L |
+| Add or remove a cursor | Option+click | Alt+click | Alt+click |
+| Add a cursor above or below | Cmd+Option+↑/↓ | Ctrl+Alt+↑/↓ | Shift+Alt+↑/↓ |
+| Toggle line comments | Cmd+/ | Ctrl+/ | Ctrl+/ |
+| Move lines | Option+↑/↓ | Alt+↑/↓ | Alt+↑/↓ |
+| Duplicate lines | Shift+Option+↑/↓ | Shift+Alt+↑/↓ | Ctrl+Shift+Alt+↑/↓ |
+
+Place the caret inside an identifier to match whole words, or select a
+substring first to match it inside longer words. Typing replaces all
+selections in one undo step. Press **Escape** to return to one caret.
+
+Line commands act on the current line when there is no selection. A
+selection ending at the start of a line excludes that line. Multiple
+cursors on one line move or comment it once. The comment marker comes
+from `data-language`. Examples include `//` for TypeScript, `#` for Python
+and `--` for SQL. The command leaves unknown languages unchanged.
+
+#### Undo and document switching
+
+The engine stores full undo snapshots with a combined undo and redo budget
+of 8 MiB or 200 entries per control, whichever comes first. Edits to a
+document larger than the byte budget cannot preserve an undo snapshot.
+Zig hosts reusing a control for another file should call
+`ui.ix.resetEditor(id)` immediately after `try ui.ix.setValue(id, bytes)`.
+This clears history and composition and resets selection and scrolling,
+including when both files have identical contents.
+
+To retain undo and additional cursors across tabs, keep an
+`Interaction.EditorHistory` per document. Call `history.swap(edit)` before
+reusing the field and again after restoring the same document bytes and
+resetting the field. Store and restore the primary caret, anchor and scroll
+position separately. Use the same interaction allocator and release parked
+histories with `history.deinit(&ui.ix)` before destroying the host.
 
 ## Scrolling and dragging
 

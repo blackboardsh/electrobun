@@ -242,3 +242,149 @@ GPU-rendered interface.*
 | `eb-scroll` | `overflow: auto` |
 | `eb-muted` | Muted text color |
 | `eb-title` | Large page title |
+
+## Code editor
+
+Use the GPU UI text field directly from a markup template. The Zig engine owns
+selection, indentation, scrolling, highlighting and undo. The editor shares the
+text input event and value APIs with other textareas.
+
+```html
+<textarea id="source" data-code-editor data-language="typescript"
+  data-indent-size="2" wrap="off" aria-label="Source code"></textarea>
+```
+
+Set a monospace font and use `white-space: pre`. The lightweight scanner colors
+TypeScript, AssemblyScript, JavaScript, Zig and Rust. It provides no type checking
+or completion. Loading a new document with the browser adapter clears undo history.
+
+## Virtual lists and file trees
+
+Use these tags with the Zig GPU UI engine, including its WASM build. A host
+can set the `rows` attribute directly or publish a string signal named
+`files` in a template.
+
+```html
+<file-tree id="project" rows={files} row-height="26"
+  aria-label="Project files" onchange={choose}></file-tree>
+<virtual-list id="matches" rows={results}
+  bind:value={selectedId} aria-label="Search results"></virtual-list>
+```
+
+Each line contains a stable ID, a tab and a plain text label. With no tab
+the ID doubles as the label. In a tree, put children immediately after their
+parent and use one leading tab per level. For example, this string describes
+a folder with two files, followed by a top-level file.
+
+```js
+"dir1\tsrc\n\tfile1\tmain.zig\n\tfile2\tapp.css\nfile3\tREADME.md"
+```
+
+The app owns the files. Use unique IDs without tabs or line breaks. Escape
+tabs and line breaks in display names before building rows. When a user
+clicks a row or moves the selection with the keyboard, read the selected ID
+from the control's value in `choose`, or bind a string with `bind:value`.
+Folders start expanded and keep their collapse state by ID across updates.
+Left and Right navigate branches. Home, End, Page Up, Page Down and the
+vertical arrows work in both controls.
+
+```css
+file-tree { height: 320px; }
+file-tree > .eb-row:hover { background: #ebeaff; }
+file-tree > .eb-row.selected { background: #d1cffa; }
+```
+
+The engine reuses a bounded set of fixed-height rows as you scroll. It holds
+the complete input and row index in memory. For infinite feeds the application
+must load and supply further rows. Leave the tags empty so the engine can
+manage their children. The default row height is 24 CSS pixels and the
+supported range is 12–512. The experimental native HTML web export currently
+requires a separate browser component for these tags.
+
+## Browser components
+
+The experimental Spark browser kit includes separate ES modules in
+`api/hop/components`. Serve the kit at a URL such as `/kit/`. A browser or
+webview host can use these controls without running a Spark guest. The host
+supplies the file API and terminal transport. Keep the template trusted and
+pass file names and terminal output through value bindings.
+
+```js
+import { loadUI, mountUI } from '/kit/components/surface.js'
+import { codeEditor } from '/kit/components/editor.js'
+
+const base = new URL('/kit/', location.href)
+const ui = await loadUI(base)
+const font = await fetch(new URL('components/JetBrainsMono-Regular.ttf', base))
+const editor = codeEditor('source', () => console.log(editor.position().line))
+// Give the container a definite height in the host page.
+const surface = mountUI(document.querySelector('#workbench'), ui, {
+  fonts: { Code: new Uint8Array(await font.arrayBuffer()) },
+  html: editor.html,
+  css: editor.css + '#source { width:100%; height:100vh; }',
+  actions: editor.actions,
+})
+editor.attach(surface)
+editor.load('const count = 1', 'typescript')
+editor.focus()
+// Read editor.value() to save. Call surface.dispose() on unmount.
+```
+
+- Import `VirtualList` or `fileTreeView` from `components/tree.js` for fixed-height
+  scrolling. Supply expanded rows in display order with stable IDs and depths.
+  Merge the view's HTML, CSS, actions and values into the surface. In
+  `beforePaint`, call `view.render(surface, height)`. Route wheel and key events to
+  `view.tree.scroll(delta)` and `view.tree.key(key)`. The host can load more
+  rows on demand. Only the slots are virtualized, so the supplied rows still use memory.
+- Load `const { terminalView } = await import('/kit/components/terminal.js')`
+  when a terminal opens. Create a view with `terminalView('screen', { onData })`.
+  Send input from `onData` to a PTY, feed its output to `view.terminal.write(data)`
+  and call `view.render(surface, focused)` before painting. The initial text
+  renderer supports cursor motion and scrollback with a single foreground color.
+
+The JavaScript adapters run in the host. Spark AssemblyScript code can use the
+markup editor, file tree and virtual list directly with GPU UI. The JavaScript
+terminal adapter requires host code.
+Ship the font license alongside the font if you redistribute it.
+
+## Virtual lists and file trees
+
+The GPU UI template engine provides fixed-height lists for large collections.
+Give the element a bounded viewport. The engine reuses visible rows as the
+viewport scrolls. The backing data still occupies memory.
+
+```html
+<file-tree id="files" rows={items} bind:value={picked}
+  row-height="24" style="height:240px"></file-tree>
+```
+
+Set the text signal `items` to `"src\tsrc\n\tmain\tmain.ts\nreadme\tREADME.md"`
+using tab and newline escapes. Each line contains a stable key, a tab and a
+plain text label. Leading tabs give the depth in the tree. Selecting
+`main.ts` sets `picked` to `main`. Use `virtual-list` for flat rows.
+The app supplies the data and handles file operations.
+
+### Loading folders on demand
+
+Use `lazy` when opening a folder requires a filesystem or network request.
+
+```html
+<file-tree lazy id="projects" rows={items} bind:value={selected}
+  tabindex="0" onchange={choose}></file-tree>
+```
+
+In this mode the app controls expansion. Add a field between the key and the
+label for directories. Use `+` for a collapsed directory and `-` for an
+expanded one. Files still use two fields.
+
+```zig
+const collapsed = "src\t+\tSource\nreadme\tREADME.md";
+const expanded = "src\t-\tSource\n\tsrc/main\tmain.ts\nreadme\tREADME.md";
+```
+
+In a Zig handler, `e.data` contains the selected key for the duration of
+the callback. When `e.detail == 0`, update selection only. When
+`e.detail == 1`, open the file or toggle the folder. Copy the key before
+starting asynchronous work. Once the children arrive, update the rows
+signal with their indented entries and the parent's new state. An expanded
+directory with zero children stays visibly expanded.

@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { stageZigSdk } from "./stage-zig-sdk.mjs";
+import { generateSparkShaders, stageSparkShaders } from "./stage-spark-shaders.mjs";
+
+function project(t) {
+	const root = mkdtempSync(join(tmpdir(), "electrobun sdk "));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const sdk = join(root, ".hutch/devkit/zig-sdk");
+	const native = join(sdk, "spark-native");
+	mkdirSync(native, { recursive: true });
+	writeFileSync(join(native, "ui.inc"), "stale shader");
+	stageZigSdk(fileURLToPath(new URL("../src", import.meta.url)), sdk);
+	return { root, sdk, native, wgsl: join(sdk, "ui/render/ui.wgsl") };
+}
+
+const shaders = [
+	["shader.py", "ui.inc"],
+	["component_linux_shader.py", "component_linux_shader.inc"],
+	["component_windows_shader.py", "component_windows_shader.inc"],
+];
+
+test("the projected Zig SDK contains the component host and all platform includes", (t) => {
+	const { sdk, native, wgsl } = project(t);
+	for (const file of ["electrobun.zig", "ui/root.zig", "ui/host/frame_profile.zig"]) {
+		assert.ok(existsSync(join(sdk, file)), file);
+	}
+	assert.match(readFileSync(wgsl, "utf8"), /fn vs_main/);
+	const files = readdirSync(native);
+	for (const file of ["component_build.zig", "component_presenter.zig", "component_vm.zig",
+		"component_presenter.mm", "component_linux.cpp", "component_windows.cpp", "component_backdrop.h",
+		...shaders.map(([script]) => script)]) assert.ok(files.includes(file), file);
+	assert.ok(!files.some(file => /_test\.|\.inc$|\.wgsl$/.test(file)));
+	for (const file of files.filter(name => /\.(h|cpp|mm)$/.test(name))) {
+		const source = readFileSync(join(native, file), "utf8");
+		for (const [, header] of source.matchAll(/^\s*#\s*include\s*"([^"]+)"/gm)) {
+			assert.ok(files.includes(header) || shaders.some(([, out]) => out === header),
+				`${file} needs ${header}`);
+		}
+	}
+});
+
+test("portable SDK shaders match all three source generators, the UI and the archive", { skip: !process.env.NAGA }, t => {
+	const { root, native, wgsl, sdk } = project(t);
+	const inputs = join(root, "headers");
+	generateSparkShaders(native, wgsl, inputs);
+	const staged = stageSparkShaders(sdk, inputs);
+	assert.equal(staged.length, 3);
+	for (const [script, output] of shaders) {
+		const file = join(inputs, output);
+		const bytes = readFileSync(file);
+		assert.ok(staged.includes("spark-native/shaders/" + output));
+		assert.deepEqual(readFileSync(join(native, "shaders", output)), bytes);
+		assert.match(bytes.toString(), /^\/\/ naga-cli 30\.0\.2 sha256 [a-f0-9]{64}\n/);
+		for (const symbol of ["vs_main", "fs_main", "vs_fullscreen", "fs_backdrop"]) assert.ok(bytes.includes(symbol));
+		for (const path of [file, join(native, script), wgsl]) {
+			const before = readFileSync(path);
+			writeFileSync(path, "changed", { flag: "a" });
+			assert.throws(() => stageSparkShaders(sdk, inputs), /Stale GPU UI shader/);
+			writeFileSync(path, before);
+		}
+	}
+	rmSync(join(inputs, "ui.inc"));
+	assert.throws(() => stageSparkShaders(sdk, inputs), /ui\.inc/);
+});
+
+// ZWASM_SRC points to the unmodified pinned dependency. Keep this check
+// offline and isolate the package as well as its generated ARM64 source.
+test("the projected Spark VM builds for Windows ARM64 without changing zwasm", {
+	skip: !process.env.ZIG || !process.env.ZWASM_SRC,
+}, (t) => {
+	const { root } = project(t);
+	const host = fileURLToPath(new URL("../src/hop/native", import.meta.url));
+	cpSync(join(host, "build.zig.zon"), join(root, "build.zig.zon"));
+	cpSync(join(host, "fixture/component-vm/fixture.wasm"), join(root, "fixture.wasm"));
+	for (const file of ["build.zig", "build.zig.zon", "include", "src"]) {
+		cpSync(join(process.env.ZWASM_SRC, file), join(root, "zwasm", file), { recursive: true });
+	}
+	const handler = join(root, "zwasm/src/platform/signal.zig");
+	const original = readFileSync(handler, "utf8");
+	writeFileSync(join(root, "build.zig"), `
+const std = @import("std");
+const spark = @import(".hutch/devkit/zig-sdk/spark-native/component_build.zig");
+pub fn build(b: *std.Build) void {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu });
+    const zw = b.dependency("zwasm", .{
+        .target = target, .optimize = std.lang.Optimize.small,
+        .wasi = @as(enum { none }, .none), .engine = @as(enum { interp }, .interp),
+    });
+    const vm = spark.componentVm(b, b.path(".hutch/devkit/zig-sdk/spark-native"), zw);
+    const app = b.createModule(.{
+        .root_source_file = b.path("guest.zig"), .target = target, .optimize = .small,
+        .imports = &.{.{ .name = "component_vm", .module = vm }},
+    });
+    b.default_step.dependOn(&b.addTest(.{ .root_module = app }).step);
+}
+`);
+	writeFileSync(join(root, "guest.zig"), `
+const std = @import("std");
+const Vm = @import("component_vm").Vm;
+test "native component" {
+    var vm = try Vm.init(std.testing.allocator, @embedFile("fixture.wasm"));
+    defer vm.deinit();
+    try std.testing.expect(!Vm.canTryJit());
+    _ = try vm.call("__collect", &.{});
+}
+`);
+	execFileSync(process.env.ZIG, ["build", "-j1"], { cwd: root });
+	assert.equal(readFileSync(handler, "utf8"), original);
+});
+
+// Run with ZIG and NAGA set to absolute tool paths. This exercises the
+// documented build helper without installing or launching an application.
+test("type-check a component consumer using only its projected SDK", {
+	skip: !process.env.ZIG || !process.env.NAGA,
+}, (t) => {
+	const { root, sdk } = project(t);
+	writeFileSync(join(root, "build.zig"), `
+const std = @import("std");
+const presenter = @import(".hutch/devkit/zig-sdk/spark-native/component_build.zig");
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const ui = b.createModule(.{
+        .root_source_file = b.path(".hutch/devkit/zig-sdk/ui/root.zig"),
+        .target = target, .optimize = .Debug, .link_libc = true,
+    });
+    const app = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target, .optimize = .Debug, .link_libc = true,
+    });
+    app.addImport("electrobun_ui", ui);
+    presenter.add(b, app, ui, b.path(".hutch/devkit/zig-sdk/spark-native"));
+    const check = b.addExecutable(.{ .name = "check", .root_module = app });
+    b.default_step.dependOn(&check.step);
+}
+`);
+	writeFileSync(join(root, "main.zig"), `
+const ui = @import("electrobun_ui");
+extern fn nativeView() *anyopaque;
+pub fn main() !void {
+    const mounted = try @import("thunder_app").mount(nativeView());
+    defer mounted.destroy();
+    {
+        mounted.lock();
+        defer mounted.unlock();
+        _ = mounted.presentedFramesLocked();
+        const doc: *ui.Ui = mounted.ui();
+        try doc.setHtml("<div>Hello</div>");
+    }
+    mounted.requestFrame();
+}
+`);
+	// First exercise the local generation path, then upgrade this same project
+	// to the release SDK. The second build must work with no shader compiler.
+	execFileSync(process.env.ZIG, ["build", "-j1"], { cwd: root });
+	stageSparkShaders(sdk);
+	const env = { ...process.env, NAGA: join(root, "unavailable-naga") };
+	execFileSync(process.env.ZIG, ["build", "-j1"], { cwd: root, env });
+});

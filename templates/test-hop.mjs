@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
 // Run with node after installing package/src/browser/hop's pinned dependencies.
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { compile } from '../package/src/browser/hop/compiler.js'
 import { launch } from '../package/src/browser/hop/guest.js'
 import { portableTemplates } from './hop-catalog.mjs'
+import { desktopTemplateIds, mobileOnlyTemplateIds } from './desktop-catalog.mjs'
 
 // Reference window sizes before the virtual desktop clamps them to fit.
 // Bunny uses a fixed size inside the original range. Launcher starts expanded.
@@ -146,10 +147,11 @@ const root = import.meta.dirname
 const read = (...path) => readFileSync(join(root, ...path), 'utf8')
 const sdk = Object.fromEntries(['index.ts','thunder.ts','thumper.ts'].map(file =>
   [file, read('../package/src/sdks/hop', file)]))
-const legacy = readdirSync(root).filter(name =>
-  !name.startsWith('spark-') && existsSync(join(root, name, 'electrobun.config.ts')))
+const legacy = desktopTemplateIds(root).filter(name => !name.startsWith('spark-'))
 const broken = []
-for (const slug of [...legacy, "clouds"]) {
+const mobileTemplates = portableTemplates.filter(t => mobileOnlyTemplateIds.includes(t.id)).map(t => t.id.slice(6))
+assert.deepEqual(mobileTemplates.slice().sort(), ['mobile', 'mobile-kitchen-sink', 'mobile-notes'])
+for (const slug of [...legacy, "clouds", ...mobileTemplates]) {
   const dir = 'spark-' + slug
   if (process.argv.length > 2 && !process.argv.slice(2).includes(slug)) continue
   try {
@@ -159,11 +161,32 @@ for (const slug of [...legacy, "clouds"]) {
     if (existsSync(join(root,dir,'cube.ts'))) sources['cube.ts'] = read(dir,'cube.ts')
     if (existsSync(join(root,dir,'artwork.ts'))) sources['artwork.ts'] = read(dir,'artwork.ts')
     if (existsSync(join(root,dir,'shaders.ts'))) sources['shaders.ts'] = read(dir,'shaders.ts')
-    const binary = await compile(sources, sdk)
+    const mobile = mobileTemplates.includes(slug)
+    const binary = await compile(sources, mobile ? {
+      ...sdk, 'index.ts': sdk['index.ts'] + '\nexport function shareText(text:string):void { openExternal("spark-share:" + text) }\n',
+    } : sdk)
     const module = new WebAssembly.Module(binary)
     const exports = WebAssembly.Module.exports(module).map(e => e.name)
     assert.ok(exports.includes('start'))
     for (const [, handler] of html.matchAll(/on(?:click|input)=\{(\w+)\}/g)) assert.ok(exports.includes(handler), handler)
+    if (mobile) {
+      const invoke = launch(module, {files:new Map()})
+      const startup = invoke('start')
+      assert.ok(startup.find(c => c.kind === 'window')?.name)
+      if (slug === 'mobile') {
+        assert.equal(invoke('bump')[0].value, 1)
+        assert.equal(invoke('reset')[0].value, 0)
+      }
+      if (slug === 'mobile-notes') {
+        assert.equal(invoke('share', [], new Map([['draft', new TextEncoder().encode('Pocket')]]))[0].name, 'spark-share:Pocket')
+      }
+      if (slug === 'mobile-kitchen-sink') {
+        assert.equal(invoke('share', [], new Map([['message', new TextEncoder().encode('Hi')]]))[0].name, 'spark-share:Hi')
+        assert.equal(invoke('onResume')[0].value, 'Resumed 1')
+      }
+      console.log(dir, binary.length, 'bytes (mobile)')
+      continue
+    }
     if (['multi-window', 'ui-launcher', 'ui-color-picker'].includes(slug)) {
       // Require a virtual desktop and keep a plain worker free of OS imports.
       const virtual = launch(module, {assets:new Map()})

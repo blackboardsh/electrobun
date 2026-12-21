@@ -1,0 +1,9 @@
+[
+  {"name":"open",   "width":400,"height":200,"scale":1,   "editor":"let a = 7\nlog(a)","shell":"$ test\nok"},
+  {"name":"select", "width":400,"height":200,"scale":1,   "click":[155,12],"select":[4,5],"focus":"editor","editor":"let a = 7\nlog(a)","shell":"$ test\nok"},
+  {"name":"paste",  "width":400,"height":200,"scale":1,   "paste":"π","focus":"editor","editor":"let π = 7\nlog(a)","shell":"$ test\nok"},
+  {"name":"delete", "width":400,"height":200,"scale":1,   "key":"Backspace","focus":"editor","editor":"let  = 7\nlog(a)","shell":"$ test\nok"},
+  {"name":"resize", "width":484,"height":240,"scale":1.25,"focus":"editor","editor":"let  = 7\nlog(a)","shell":"$ test\nok"},
+  {"name":"output", "width":484,"height":240,"scale":1.25,"click":[140,192],"select":[2,6],"focus":"shell","paste":"ignore","editor":"let  = 7\nlog(a)","shell":"$ test\nok\nready"},
+  {"name":"reflow", "width":324,"height":160,"scale":2,   "focus":"shell","editor":"let  = 7\nlog(a)","shell":"$ test\nok\nready"}
+]

@@ -124,6 +124,7 @@ try {
 	mkdirSync(templatesDir, { recursive: true });
 	const validTemplate = createTemplate(templatesDir, "hello-world");
 	createTemplate(templatesDir, "angular");
+	createTemplate(templatesDir, "spark-mobile");
 	mkdirSync(join(templatesDir, "missing-config"));
 	writeFileSync(
 		join(templatesDir, "not-a-template"),
@@ -152,6 +153,7 @@ try {
 		" hello-world",
 		"hello-world ",
 		"HELLO-WORLD",
+		"spark-mobile",
 		"missing-config",
 		"not-a-template",
 	]) {

@@ -117,7 +117,32 @@ pub const Node = struct {
 /// `child_list` reports the parent; `inserted` the node that was inserted.
 pub const MutationKind = enum { attribute, child_list, text, state, inserted };
 
+/// Necessary (never sufficient) selector key. Atom collisions can only
+/// schedule extra work. An unkeyed compound opts out of the fast path.
+pub const Candidates = struct {
+    keys: std.StaticBitSet(1024) = .empty,
+    universal: bool = false,
+
+    pub fn add(c: *Candidates, key: Atom) void {
+        if (key == atom_mod.none) c.universal = true else c.keys.set(key % 1024);
+    }
+
+    fn matches(c: *const Candidates, n: *const Node) bool {
+        if (c.universal or c.keys.isSet(n.tag % 1024) or c.keys.isSet(n.id_attr % 1024)) return true;
+        for (n.classes.items) |key| if (c.keys.isSet(key % 1024)) return true;
+        for (n.attrs.items) |attr| if (c.keys.isSet(attr.name % 1024)) return true;
+        return false;
+    }
+};
+
 pub const Sensitivity = struct {
+    /// Reverse positional rules can change earlier siblings on a tail edit.
+    reverse_index: bool = true,
+    style_key: Atom = atom_mod.none,
+    reads_inline_style: bool = true,
+    has_hosts: Candidates = .{ .universal = true },
+    active: Candidates = .{ .universal = true },
+    focus_within: Candidates = .{ .universal = true },
     /// state bits that appear in non-subject compounds (e.g. `.group:hover .x`)
     ancestor_states: u16 = 0xffff,
     /// classes/ids/attributes appear in non-subject compounds
@@ -347,7 +372,7 @@ pub const Document = struct {
             b.prev = child;
         }
         p.child_count += 1;
-        doc.childrenChanged(parent);
+        doc.childrenChanged(parent, before == null_id, c.prev);
         doc.markStyleDirty(child);
         doc.markLayoutDirty(child);
         doc.notify(.child_list, parent);
@@ -361,6 +386,8 @@ pub const Document = struct {
         const p = doc.node(parent);
         if (c.prev != null_id) doc.node(c.prev).next = c.next else p.first_child = c.next;
         if (c.next != null_id) doc.node(c.next).prev = c.prev else p.last_child = c.prev;
+        const prev = c.prev;
+        const last = c.next == null_id;
         c.parent = null_id;
         c.prev = null_id;
         c.next = null_id;
@@ -369,24 +396,47 @@ pub const Document = struct {
         if (doc.hovered != null_id and doc.isInclusiveAncestor(child, doc.hovered)) doc.hovered = null_id;
         if (doc.active != null_id and doc.isInclusiveAncestor(child, doc.active)) doc.active = null_id;
         if (doc.focused != null_id and doc.isInclusiveAncestor(child, doc.focused)) doc.focused = null_id;
-        doc.childrenChanged(parent);
+        doc.childrenChanged(parent, last, prev);
         doc.notify(.child_list, parent);
     }
 
-    fn childrenChanged(doc: *Document, parent: NodeId) void {
+    fn childrenChanged(doc: *Document, parent: NodeId, last: bool, prev: NodeId) void {
+        const p = doc.node(parent);
+        if (last and prev != null_id and p.kind == .element and p.tag != doc.atoms.details and
+            doc.node(prev).kind == .element and !doc.sensitivity.reverse_index and
+            !doc.sensitivity.has_hosts.matches(p))
+        {
+            // Tail insertion/removal cannot affect :empty here. Only the
+            // previous element can gain or lose :last-child or :only-child.
+            doc.markStyleDirty(prev);
+            doc.markHasAncestors(parent);
+            doc.markLayoutDirty(parent);
+            p.flags.text_dirty = true;
+            return;
+        }
         // structural pseudo-classes (:first-child, :nth-child, :empty) and
         // sibling combinators: restyle the parent's subtree
         doc.markStyleDirty(parent);
         if (doc.sensitivity.siblings or doc.sensitivity.has) doc.node(parent).flags.force_subtree = true;
-        if (doc.sensitivity.has) {
-            var p = doc.node(parent).parent;
-            while (p != null_id) : (p = doc.node(p).parent) {
-                doc.node(p).flags.style_dirty = true;
-                doc.node(p).flags.force_subtree = true;
-            }
-        }
+        doc.selectorContextChanged(parent);
         doc.markLayoutDirty(parent);
         doc.node(parent).flags.text_dirty = true;
+    }
+
+    /// Only the first summary child controls a details element.
+    pub fn isDisclosureSummary(doc: *const Document, n: *const Node) bool {
+        if (n.tag != doc.atoms.summary or n.parent == null_id or doc.node(n.parent).tag != doc.atoms.details) return false;
+        var prev = n.prev;
+        while (prev != null_id) : (prev = doc.node(prev).prev) {
+            if (doc.node(prev).tag == doc.atoms.summary) return false;
+        }
+        return true;
+    }
+
+    pub fn isClosedDetailsContent(doc: *const Document, n: *const Node) bool {
+        if (n.parent == null_id) return false;
+        const p = doc.node(n.parent);
+        return p.tag == doc.atoms.details and !p.hasAttr(doc.atoms.open) and !doc.isDisclosureSummary(n);
     }
 
     pub fn isInclusiveAncestor(doc: *const Document, ancestor: NodeId, id: NodeId) bool {
@@ -469,7 +519,7 @@ pub const Document = struct {
         }
         doc.markStyleDirty(id);
         if (doc.sensitivity.ancestor_attrs) n.flags.force_subtree = true;
-        doc.selectorContextChanged(id);
+        if (name != w.style or doc.sensitivity.reads_inline_style) doc.selectorContextChanged(id);
         doc.markLayoutDirty(id);
         n.flags.text_dirty = true;
         doc.notify(.attribute, id);
@@ -485,9 +535,8 @@ pub const Document = struct {
             ar.* = std.heap.ArenaAllocator.init(doc.gpa);
             n.inline_arena = ar;
         }
-        var tmp: std.ArrayList(props.Declaration) = .empty;
-        try stylesheet.parseInline(n.inline_arena.?.allocator(), text, &tmp);
-        try n.inline_decls.appendSlice(doc.gpa, tmp.items);
+        errdefer n.inline_decls.clearRetainingCapacity();
+        try stylesheet.parseInlineInto(n.inline_arena.?.allocator(), doc.gpa, text, &n.inline_decls);
     }
 
     /// Set (or remove, when value is empty) a single inline style property,
@@ -522,32 +571,53 @@ pub const Document = struct {
         const new: u16 = @bitCast(state);
         if (old == new) return;
         n.state = state;
-        doc.markStyleDirty(id);
-        if ((old ^ new) & doc.sensitivity.ancestor_states != 0) n.flags.force_subtree = true;
-        doc.selectorContextChanged(id);
+        // A click propagates :active and :focus-within through every
+        // ancestor. Restyling the document element would force the entire
+        // tree to recompute even when only buttons observe those states.
+        var changed = old ^ new;
+        const active: u16 = @bitCast(State{ .active = true });
+        const within: u16 = @bitCast(State{ .focus_within = true });
+        if (changed & active != 0 and !doc.sensitivity.active.matches(n)) changed &= ~active;
+        if (changed & within != 0 and !doc.sensitivity.focus_within.matches(n)) changed &= ~within;
+        if (changed != 0) {
+            doc.markStyleDirty(id);
+            if (changed & doc.sensitivity.ancestor_states != 0) n.flags.force_subtree = true;
+            doc.selectorContextChanged(id);
+        } else {
+            doc.version += 1;
+            doc.needs_paint = true;
+            doc.markHasAncestors(id);
+        }
         doc.notify(.state, id);
     }
 
     /// A node's selector-visible data changed: siblings (via + ~) and
     /// ancestors (via :has) may need restyling.
     fn selectorContextChanged(doc: *Document, id: NodeId) void {
-        const n = doc.node(id);
-        if (n.parent == null_id) return;
-        if (doc.sensitivity.has) {
-            var p = n.parent;
-            while (p != null_id) : (p = doc.node(p).parent) {
-                doc.node(p).flags.style_dirty = true;
-                doc.node(p).flags.force_subtree = true;
-            }
-            doc.markStyleDirty(n.parent);
-        } else if (doc.sensitivity.siblings) {
-            var sib = n.next;
-            while (sib != null_id) : (sib = doc.node(sib).next) {
-                const sn = doc.node(sib);
-                sn.flags.style_dirty = true;
-                sn.flags.force_subtree = true;
-            }
-            doc.markStyleDirty(n.parent);
+        doc.markFollowingSiblings(id);
+        doc.markHasAncestors(id);
+    }
+
+    fn markFollowingSiblings(doc: *Document, id: NodeId) void {
+        if (!doc.sensitivity.siblings) return;
+        var sib = doc.node(id).next;
+        while (sib != null_id) : (sib = doc.node(sib).next) {
+            const sn = doc.node(sib);
+            sn.flags.style_dirty = true;
+            sn.flags.force_subtree = true;
+        }
+        // The caller already marked id dirty and propagated child_style_dirty.
+    }
+
+    fn markHasAncestors(doc: *Document, id: NodeId) void {
+        if (!doc.sensitivity.has) return;
+        var p = doc.node(id).parent;
+        while (p != null_id) : (p = doc.node(p).parent) {
+            const pn = doc.node(p);
+            if (!doc.sensitivity.has_hosts.matches(pn)) continue;
+            doc.markStyleDirty(p);
+            pn.flags.force_subtree = true;
+            doc.markFollowingSiblings(p);
         }
     }
 

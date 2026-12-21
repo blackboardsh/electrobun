@@ -14,6 +14,10 @@
             "link": "/electrobun/guides/quick-start/"
           },
           {
+            "label": "Mobile (experimental)",
+            "link": "/electrobun/guides/mobile/"
+          },
+          {
             "label": "Hot Reloading",
             "link": "/electrobun/guides/hot-reloading/"
           },

@@ -41,6 +41,7 @@ static bool wgpuDebugEnabled() {
 #include "dock.h"
 #include "window_geometry.h"
 #include "window_input.h"
+#include "text_drag.h"
 #import <UserNotifications/UserNotifications.h>
 #include <atomic>
 #include <mutex>
@@ -1040,8 +1041,11 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 @property(nonatomic, assign) BOOL allowAppData;
 @end
 
+@class WKWebViewImpl;
 @interface MyNavigationDelegate
     : NSObject <WKNavigationDelegate, WKDownloadDelegate>
+@property(nonatomic, weak) WKWebViewImpl *focusOwner;
+- (BOOL)isLiveFocusSource;
 @property(nonatomic, assign) DecideNavigationCallback zigCallback;
 @property(nonatomic, assign) WebviewEventHandler zigEventHandler;
 @property(nonatomic, assign) uint32_t webviewId;
@@ -1098,6 +1102,17 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
                allowViewsProtocol:(bool)allowViewsProtocol
              allowAppDataProtocol:(bool)allowAppDataProtocol;
 @end
+
+@interface ElectrobunWindow : ElectrobunInputWindow
+@property(nonatomic, weak) MyNavigationDelegate *reportedWebFocus;
+@property(nonatomic, assign) BOOL webFocusClosing;
+- (void)syncWebFocus;
+@end
+
+static void syncWKWebFocus(NSWindow *window) {
+  if ([window isKindOfClass:ElectrobunWindow.class])
+    [(ElectrobunWindow *)window syncWebFocus];
+}
 
 typedef void (*UIViewDestroyCallback)(void *);
 
@@ -2238,6 +2253,13 @@ static void schedulePendingResizeDrain() {
 @end
 
 @implementation MyNavigationDelegate
+- (BOOL)isLiveFocusSource {
+  WKWebViewImpl *owner = self.focusOwner;
+  return self.zigEventHandler && owner && !owner.isRemoved &&
+         owner.webView.navigationDelegate == self &&
+         (!globalAbstractViews || globalAbstractViews[@(self.webviewId)] == owner) &&
+         !g_eventLoopStopping.load();
+}
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:
@@ -2791,6 +2813,10 @@ static void schedulePendingResizeDrain() {
 // ----------------------- WKWebViewImpl -----------------------
 
 @implementation WKWebViewImpl
+- (void)setHidden:(BOOL)hidden {
+  [super setHidden:hidden];
+  syncWKWebFocus(self.webView.window);
+}
 
 - (BOOL)shouldSuppressMirrorMode {
   return !electrobunShouldEnableMirrorMode(self.webView, YES);
@@ -2826,6 +2852,9 @@ static void schedulePendingResizeDrain() {
     // and then call init from zig after the handle is added to the webviewMap
     // then we don't need this async stuff
     dispatch_async(dispatch_get_main_queue(), ^{
+      // Creation may still be queued when the owner is retired or replaced.
+      if (self.isRemoved || (globalAbstractViews && globalAbstractViews[@(webviewId)] != self))
+        return;
       // configuration
       WKWebViewConfiguration *configuration =
           [[WKWebViewConfiguration alloc] init];
@@ -2889,6 +2918,7 @@ static void schedulePendingResizeDrain() {
           [[MyNavigationDelegate alloc] init];
       navigationDelegate.zigCallback = navigationCallback;
       navigationDelegate.zigEventHandler = webviewEventHandler;
+      navigationDelegate.focusOwner = self;
       navigationDelegate.webviewId = webviewId;
       navigationDelegate.spellCheckConfigured =
           self.pendingSpellCheckConfigured;
@@ -3657,7 +3687,13 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
 @property(nonatomic, assign) BOOL fromTree;
 @end
 
-@interface WGPUInputView : NSView <NSTextInputClient>
+// Optional extension for engines that understand AppKit UTF-16 ranges.
+// The query returns (selection location, length, marked location, length).
+typedef void (*UIViewImeEdit)(void *, uint32_t, const char *, uintptr_t,
+                              uintptr_t, uintptr_t, uintptr_t);
+typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
+
+@interface WGPUInputView : EBTextDragView <NSTextInputClient>
 @property(nonatomic, assign) uint32_t wgpuViewId;
 @property(nonatomic, assign) void *uiCtx;
 @property(nonatomic, assign) UIViewPointerCallback uiPointer;
@@ -3667,6 +3703,11 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
 @property(nonatomic, strong) id uiDisplayLink;
 @property(nonatomic, assign) NSRect uiImeRect;
 @property(nonatomic, assign) BOOL uiComposing;
+@property(nonatomic, assign) UIViewImeEdit uiImeEdit;
+@property(nonatomic, assign) UIViewImeRanges uiImeRanges;
+@property(nonatomic, assign) NSRange uiMarkedSelection;
+@property(nonatomic, assign) NSUInteger uiMarkedLength;
+- (void)uiFinishComposition;
 @property(nonatomic, assign) BOOL uiFrameRequested;
 @property(nonatomic, assign) UIViewA11yRequestCallback uiA11yRequest;
 @property(nonatomic, assign) UIViewA11yActionCallback uiA11yAction;
@@ -3726,22 +3767,34 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
   (void)event;
   return YES;
 }
-- (uint32_t)modifierMaskFromEvent:(NSEvent *)event {
-  uint32_t mods = 0;
-  if ([event modifierFlags] & NSEventModifierFlagShift)
-    mods |= 1 << 0;
-  if ([event modifierFlags] & NSEventModifierFlagControl)
-    mods |= 1 << 1;
-  if ([event modifierFlags] & NSEventModifierFlagOption)
-    mods |= 1 << 2;
-  if ([event modifierFlags] & NSEventModifierFlagCommand)
-    mods |= 1 << 3;
-  return mods;
+// An Edit menu action is delivered instead of keyDown:. Send one command
+// through the same accelerator path, with no second text/IME insertion.
+// A raw WGPU view must leave these actions for its next responder.
+- (BOOL)respondsToSelector:(SEL)action {
+  if (action == @selector(cut:) || action == @selector(copy:) ||
+      action == @selector(paste:) || action == @selector(pasteAsPlainText:) ||
+      action == @selector(selectAll:) || action == @selector(undo:) ||
+      action == @selector(redo:)) {
+    return self.uiKey != nullptr && self.window.firstResponder == self;
+  }
+  return [super respondsToSelector:action];
 }
+
+- (void)uiEditKey:(const char *)key code:(uint32_t)code shift:(BOOL)shift {
+  if (!self.uiKey || self.window.firstResponder != self) return;
+  const uint32_t mods = 8 | (shift ? 1 : 0);
+  self.uiKey(self.uiCtx, code, mods, 1, 0, key, key);
+  if (self.uiKey) self.uiKey(self.uiCtx, code, mods, 0, 0, key, key);
+}
+- (void)cut:(id)sender { [self uiEditKey:"x" code:7 shift:NO]; }
+- (void)copy:(id)sender { [self uiEditKey:"c" code:8 shift:NO]; }
+- (void)paste:(id)sender { [self uiEditKey:"v" code:9 shift:NO]; }
+- (void)pasteAsPlainText:(id)sender { [self uiEditKey:"v" code:9 shift:YES]; }
+- (void)selectAll:(id)sender { [self uiEditKey:"a" code:0 shift:NO]; }
+- (void)undo:(id)sender { [self uiEditKey:"z" code:6 shift:NO]; }
+- (void)redo:(id)sender { [self uiEditKey:"z" code:6 shift:YES]; }
+
 - (void)flagsChanged:(NSEvent *)event {
-  WindowDelegate *delegate = (WindowDelegate *)self.window.delegate;
-  if (!delegate || !delegate.keyHandler)
-    return;
   const NSUInteger flags = [event modifierFlags];
   uint32_t isDown = 0;
   switch ([event keyCode]) {
@@ -3764,6 +3817,13 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
   default:
     return;
   }
+  if (self.uiKey && ([event keyCode] == 0x3A || [event keyCode] == 0x3D)) {
+    self.uiKey(self.uiCtx, (uint32_t)[event keyCode],
+               [self modifierMaskFromEvent:event], isDown, 0, "Alt", "Alt");
+    return;
+  }
+  WindowDelegate *delegate = (WindowDelegate *)self.window.delegate;
+  if (!delegate || !delegate.keyHandler) return;
   delegate.keyHandler(delegate.windowId, (uint32_t)[event keyCode],
                       [self modifierMaskFromEvent:event], isDown, 0);
 }
@@ -3773,15 +3833,25 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
 - (BOOL)becomeFirstResponder {
   return YES;
 }
+- (BOOL)resignFirstResponder {
+  [self uiFinishComposition];
+  return [super resignFirstResponder];
+}
 - (void)keyDown:(NSEvent *)event {
   if (self.uiKey) {
+    // Candidate navigation and acceptance belong to the input context.
+    // Routing Return/Backspace first can edit twice or send a PTY key.
+    if (self.uiText && self.uiComposing) {
+      [self interpretKeyEvents:@[ event ]];
+      return;
+    }
     const char *chars = [[event characters] UTF8String];
     const char *raw = [[event charactersIgnoringModifiers] UTF8String];
     uint32_t handled =
         self.uiKey(self.uiCtx, (uint32_t)[event keyCode],
                    [self modifierMaskFromEvent:event], 1,
                    [event isARepeat] ? 1 : 0, chars ? chars : "", raw ? raw : "");
-    if (self.uiText && (!handled || self.uiComposing)) {
+    if (self.uiText && !handled) {
       [self interpretKeyEvents:@[ event ]];
     }
     return;
@@ -3838,6 +3908,11 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
                  dx:(double)dx
                  dy:(double)dy {
   if (self.uiPointer) {
+    // A nested system webview can be first responder until the next click
+    // in GPU UI chrome. Keep software focus and AppKit edit routing aligned.
+    if (type == 1 && self.uiComposing) [self uiFinishComposition];
+    if (type == 1 && self.uiKey && self.window.firstResponder != self)
+      [self.window makeFirstResponder:self];
     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
     double localY = self.isFlipped ? p.y : self.bounds.size.height - p.y;
     self.uiPointer(self.uiCtx, type, p.x, localY, dx, dy,
@@ -3856,7 +3931,12 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
   [self emitPointer:0 event:event dx:0 dy:0];
 }
 - (void)mouseDragged:(NSEvent *)event {
-  [self emitPointer:0 event:event dx:0 dy:0];
+  self.ebDragEvent = event;
+  @try {
+    [self emitPointer:0 event:event dx:0 dy:0];
+  } @finally {
+    self.ebDragEvent = nil;
+  }
 }
 - (void)rightMouseDragged:(NSEvent *)event {
   [self emitPointer:0 event:event dx:0 dy:0];
@@ -3975,32 +4055,48 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
 }
 
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
-  if (!self.uiText)
-    return;
+  if (!self.uiText) return;
+  const BOOL marked = self.uiComposing;
   self.uiComposing = NO;
   const char *t = [[self uiStringOf:string] UTF8String];
-  self.uiText(self.uiCtx, 0, t ? t : "", 0);
+  if (self.uiImeEdit)
+    self.uiImeEdit(self.uiCtx, 0, t ?: "", 0, 0,
+                   replacementRange.location, replacementRange.length);
+  else
+    self.uiText(self.uiCtx, 0, t ?: "", marked ? 1 : 0);
 }
 
 - (void)setMarkedText:(id)string
         selectedRange:(NSRange)selectedRange
      replacementRange:(NSRange)replacementRange {
-  if (!self.uiText)
-    return;
+  if (!self.uiText) return;
   NSString *s = [self uiStringOf:string];
   self.uiComposing = s.length > 0;
-  // convert the UTF-16 selection offset to UTF-8 bytes
-  NSString *prefix = [s substringToIndex:MIN(selectedRange.location, s.length)];
-  uint32_t sel = (uint32_t)strlen([prefix UTF8String]);
-  const char *t = [s UTF8String];
-  self.uiText(self.uiCtx, 1, t ? t : "", sel);
+  self.uiMarkedLength = s.length;
+  NSUInteger start = MIN(selectedRange.location, s.length);
+  if (start && start < s.length && CFStringIsSurrogateLowCharacter([s characterAtIndex:start]))
+    --start;
+  self.uiMarkedSelection = NSMakeRange(start, MIN(selectedRange.length, s.length-start));
+  const char *t = s.UTF8String;
+  if (self.uiImeEdit)
+    self.uiImeEdit(self.uiCtx, 1, t ?: "", selectedRange.location, selectedRange.length,
+                   replacementRange.location, replacementRange.length);
+  else {
+    NSString *prefix = [s substringToIndex:start];
+    self.uiText(self.uiCtx, 1, t ?: "", (uint32_t)[prefix lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+  }
 }
 
 - (void)unmarkText {
-  if (!self.uiText)
-    return;
+  if (!self.uiText || !self.uiComposing) return;
   self.uiComposing = NO;
   self.uiText(self.uiCtx, 2, "", 0);
+}
+
+- (void)uiFinishComposition {
+  if (!self.uiComposing) return;
+  [self unmarkText];
+  [self.inputContext discardMarkedText];
 }
 
 - (BOOL)hasMarkedText {
@@ -4008,11 +4104,18 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
 }
 
 - (NSRange)markedRange {
-  return self.uiComposing ? NSMakeRange(0, 1) : NSMakeRange(NSNotFound, 0);
+  if (!self.uiComposing) return NSMakeRange(NSNotFound, 0);
+  uintptr_t ranges[4];
+  if (self.uiImeRanges && self.uiImeRanges(self.uiCtx, ranges))
+    return NSMakeRange(ranges[2], ranges[3]);
+  return NSMakeRange(0, self.uiMarkedLength);
 }
 
 - (NSRange)selectedRange {
-  return NSMakeRange(0, 0);
+  uintptr_t ranges[4];
+  if (self.uiImeRanges && self.uiImeRanges(self.uiCtx, ranges))
+    return NSMakeRange(ranges[0], ranges[1]);
+  return self.uiComposing ? self.uiMarkedSelection : NSMakeRange(0, 0);
 }
 
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
@@ -4038,7 +4141,12 @@ typedef void (*UIViewA11yActionCallback)(void *ctx, uint32_t nodeId,
 }
 
 - (void)doCommandBySelector:(SEL)selector {
-  // named keys are delivered through the key callback
+  if (selector == @selector(cancelOperation:) && self.uiComposing) {
+    [self setMarkedText:@"" selectedRange:NSMakeRange(0, 0)
+       replacementRange:NSMakeRange(NSNotFound, 0)];
+    [self.inputContext discardMarkedText];
+  }
+  // Ordinary named keys have already been delivered through the key callback.
 }
 @end
 
@@ -8096,6 +8204,11 @@ private:
   traceFullscreenState("will-close", self, notification.object);
   self.hasPendingFullscreenTarget = NO;
   NSWindow *window = [notification object];
+  if ([window isKindOfClass:ElectrobunWindow.class]) {
+    ElectrobunWindow *host = (ElectrobunWindow *)window;
+    host.webFocusClosing = YES;
+    host.reportedWebFocus = nil;
+  }
   if (self.closeHandler) {
     self.closeHandler(self.windowId);
   }
@@ -8185,8 +8298,10 @@ private:
       break;
     }
   }
+  syncWKWebFocus(window);
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
+  syncWKWebFocus(notification.object);
   if (self.blurHandler) {
     self.blurHandler(self.windowId);
   }
@@ -8695,6 +8810,13 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     WGPUInputView *view = uiInputViewOf(abstractView);
     if (!view)
       return;
+    if (view.uiCtx != ctx || !pointer) {
+      view.uiImeEdit = nullptr;
+      view.uiImeRanges = nullptr;
+      view.uiComposing = NO;
+      [view ebCancelDrag:view.ebTextDrag.token];
+      view.ebDragEvent = nil;
+    }
     view.uiCtx = ctx;
     view.uiPointer = pointer;
     view.uiKey = key;
@@ -8712,6 +8834,18 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
 extern "C" void wgpuViewRequestFrame(AbstractView *abstractView) {
   runOnMainThreadAsyncVoid(^{
     [uiInputViewOf(abstractView) uiRequestFrame];
+  });
+}
+
+// Install only on the attachment that registered the original callbacks.
+// wgpuViewSetUIHandlers clears these on detach, including older clients.
+extern "C" void wgpuViewSetUIImeHandlers(AbstractView *abstractView, void *ctx,
+                                          UIViewImeEdit edit, UIViewImeRanges ranges) {
+  runOnMainThreadSyncVoid(^{
+    WGPUInputView *view = uiInputViewOf(abstractView);
+    if (!view || view.uiCtx != ctx || !view.uiText) return;
+    view.uiImeEdit = edit;
+    view.uiImeRanges = ranges;
   });
 }
 
@@ -8742,6 +8876,25 @@ extern "C" void wgpuViewGetMetrics(AbstractView *abstractView, double *width,
   if ([layer isKindOfClass:[CAMetalLayer class]]) {
     layer.contentsScale = *scale;
   }
+}
+
+// Optional UI Core entry point. Only called from mouseDragged:, except
+// invalidation, which may arrive under the UI lock from any thread.
+extern "C" bool wgpuViewTextDrag(AbstractView *abstractView, const uint8_t *bytes,
+                                 size_t size, bool allowMove, uintptr_t token,
+                                 EBTextDragCallback send) {
+  if (!bytes) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [uiInputViewOf(abstractView) ebCancelDrag:token];
+    });
+    return true;
+  }
+  if (![NSThread isMainThread] || !size || size > 65536) return false;
+  WGPUInputView *view = uiInputViewOf(abstractView);
+  if (!view.uiPointer) return false;
+  NSString *text = [[NSString alloc] initWithBytes:bytes length:size
+                                          encoding:NSUTF8StringEncoding];
+  return [view ebBeginDrag:text allowMove:allowMove token:token callback:send];
 }
 
 // Begin a window drag from the current mouse-down event (main thread).
@@ -8863,6 +9016,9 @@ extern "C" void wgpuViewSetAccessibilityTree(AbstractView *abstractView, const u
     el.hostView = view;
     el.ctx = view.uiCtx;
     el.action = view.uiA11yAction;
+    // AppKit exposes a toggle button as a check box with a toggle subrole.
+    BOOL toggle = role == 1 && (state & (1 << 10));
+    if (!toggle && (el.stateBits & (1 << 10))) [el setAccessibilityValue:nil];
     el.roleCode = role;
     el.stateBits = state;
     el.localFrame = NSMakeRect(x, y, w, h);
@@ -8870,11 +9026,15 @@ extern "C" void wgpuViewSetAccessibilityTree(AbstractView *abstractView, const u
     el.fromTree = YES;
     NSAccessibilitySubrole sub = nil;
     [el setAccessibilityRole:ebaxRole(role, &sub)];
-    if (sub) [el setAccessibilitySubrole:sub];
+    if (toggle) {
+      [el setAccessibilityRole:NSAccessibilityCheckBoxRole];
+      sub = NSAccessibilityToggleSubrole;
+    }
+    [el setAccessibilitySubrole:sub];
     [el setAccessibilityLabel:name];
     if (role == 8) [el setAccessibilityValue:name];
-    if (role == 3 || role == 4 || role == 20) {
-      [el setAccessibilityValue:@((state & 4) ? 1 : 0)];
+    if (toggle || role == 3 || role == 4 || role == 20) {
+      [el setAccessibilityValue:@((state & 8) ? 2 : ((state & 4) ? 1 : 0))];
     } else if (role == 12 || role == 13) {
       [el setAccessibilityMinValue:@(mn)];
       [el setAccessibilityMaxValue:@(mx)];
@@ -9251,10 +9411,50 @@ extern "C" NSRect createNSRectWrapper(double x, double y, double width,
   return NSMakeRect(x, y, width, height);
 }
 
-@interface ElectrobunWindow : ElectrobunInputWindow
-@end
+@implementation ElectrobunWindow {
+  NSUInteger _responderChangeDepth;
+}
 
-@implementation ElectrobunWindow
+// AppKit may select an internal WebKit view or redirect a responder request.
+// Resolve the final owner after super has accepted or rejected the transfer.
+- (BOOL)makeFirstResponder:(NSResponder *)responder {
+  ++_responderChangeDepth;
+  BOOL changed = [super makeFirstResponder:responder];
+  --_responderChangeDepth;
+  [self syncWebFocus];
+  return changed;
+}
+
+- (MyNavigationDelegate *)currentWebFocus {
+  if (self.webFocusClosing || !self.isKeyWindow) return nil;
+  NSResponder *responder = self.firstResponder;
+  if (![responder isKindOfClass:NSView.class]) return nil;
+  NSView *view = (NSView *)responder;
+  while (view && ![view isKindOfClass:ElectrobunWebView.class])
+    view = view.superview;
+  if (!view || view.window != self || view.isHiddenOrHasHiddenAncestor) return nil;
+  id delegate = ((WKWebView *)view).navigationDelegate;
+  if (![delegate isKindOfClass:MyNavigationDelegate.class]) return nil;
+  MyNavigationDelegate *page = delegate;
+  return page.focusOwner.webView == view && page.isLiveFocusSource ? page : nil;
+}
+
+- (void)syncWebFocus {
+  if (_responderChangeDepth || self.webFocusClosing) return;
+  MyNavigationDelegate *old = self.reportedWebFocus;
+  MyNavigationDelegate *next = self.currentWebFocus;
+  if (old == next) return;
+  // Clear before calling out. A callback can close the window, remove the
+  // target, or synchronously redirect focus to a third responder.
+  self.reportedWebFocus = nil;
+  if (old.isLiveFocusSource)
+    old.zigEventHandler(old.webviewId, "webview-blur", "");
+  if (next && !self.reportedWebFocus && next == self.currentWebFocus) {
+    self.reportedWebFocus = next;
+    next.zigEventHandler(next.webviewId, "webview-focus", "");
+  }
+}
+
 - (BOOL)canBecomeKeyWindow {
   return YES;
 }

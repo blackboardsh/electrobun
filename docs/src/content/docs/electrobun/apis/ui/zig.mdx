@@ -52,6 +52,32 @@ fn run(core: *electrobun.Core, bundle_paths: *const electrobun.BundlePaths) !voi
 }
 ```
 
+## Mounting a native component with Thunder
+
+For a Zig host that owns the window and supplies its own component tree,
+the experimental Thunder presenter can draw directly into an Electrobun
+view without bundling Dawn. It takes the same `electrobun_ui` module your
+host already uses. In your project’s `build.zig`, after creating the
+application module `app` and the UI module `ui`, add:
+
+```zig
+const presenter = @import(".hutch/devkit/zig-sdk/spark-native/component_build.zig");
+presenter.add(b, app, ui, b.path(".hutch/devkit/zig-sdk/spark-native"));
+```
+
+The build needs Python 3. Install `naga-cli` 30.0.2 on the build host for
+shader translation. macOS also needs Xcode command line tools. The presenter
+targets Metal on macOS, Direct3D 12 on Windows and OpenGL on Linux with X11.
+Windows and Linux can build a CPU-only presenter without Naga.
+Use `HOP_FORCE_CPU=1` at launch to test the CPU path.
+
+Pass the view pointer from `getWGPUViewPointer` to
+`try @import("thunder_app").mount(view)`. Keep the returned handle for the
+window’s lifetime. Use `lock()` and `unlock()` around changes to `ui()`,
+call `requestFrame()` to wake an idle view, and call `destroy()` once
+outside the lock on teardown. A mount owns rendering and input for one
+view. The host still owns the window and any guest Wasm instance.
+
 ## Writing an app
 
 An app is a struct. The engine reads it at compile time:
@@ -169,3 +195,79 @@ mounted.lock();
 defer mounted.unlock(); // schedules a frame
 state.status.set("done");
 ```
+
+### Caret blinking in a host event loop
+
+By default, a focused input keeps requesting frames so the caret can
+blink. If your main process already runs a regular event loop, you can
+call `mounted.pollCaret()` on each tick while holding the UI lock. This
+opts the view into host-driven caret updates. Make the call even when
+there is no input. The engine requests a repaint when the caret changes
+visibility. Animations still schedule their own frames. Leave the default
+in place if your loop sleeps until the next user action.
+
+## Terminal input
+
+For a terminal backed by a pseudoterminal (PTY), use a focused textarea
+with `onkeydown` and `onbeforeinput`. The keyboard handler translates special
+keys such as arrows, Enter and Ctrl+C into terminal byte sequences.
+
+```zig
+pub fn terminalKey(self: *App, e: *ui.Event) void {
+    // Keep a way to leave the terminal with the keyboard.
+    if (e.mods.shift and std.mem.eql(u8, e.key, "Tab")) return;
+    var scratch: [16]u8 = undefined;
+    if (ui.terminal_input.key(e, &scratch)) |bytes| {
+        e.preventDefault();
+        e.stopPropagation();
+        self.queueInput(bytes);
+    }
+}
+```
+
+Implement `queueInput` to copy the bytes into your own bounded queue.
+The returned slice can point into `scratch`. Send input from a worker to
+avoid blocking the renderer. For printable characters, read `e.data` in
+`onbeforeinput` and call `e.preventDefault()` so that only the PTY updates
+the screen. Decide how to handle multiline paste before forwarding it to
+a shell. Use `ui.terminal_input.modeKey(e, &scratch, true)` when the shell
+requests application cursor keys. Check `e.from_clipboard` in the
+beforeinput handler to distinguish paste from ordinary typing.
+
+For a terminal backed by a screen model, call
+`ix.setViewport(id, text, runs)` on a textarea with wrapping disabled.
+The control copies both inputs. Pass ordered, non-overlapping
+`ui.paint.TextRun` entries using UTF-8 byte offsets and an exclusive end.
+Each run accepts optional foreground and background colors. Paint the
+terminal cursor as a color run over the existing character or a trailing
+space. The control suppresses its own blinking caret while displaying the
+viewport. The application controls scrolling by supplying the visible rows.
+
+### Search a code editor
+
+Use a textarea with `data-code-editor` and pass its node ID to the mounted
+UI's interaction handler. Call this while you hold the mounted UI lock.
+
+```zig
+var status: [128]u8 = undefined;
+const ix = &mounted.ui().ix;
+const message = try ix.editorCommand(editor_id, .next, "TODO", "", true, 256 * 1024, &status);
+```
+
+Copy the status message before reusing the buffer. Use `.next` and
+`.previous` to wrap through literal matches. Set the fifth argument to
+`false` to ignore ASCII case. Use `.replace` to replace a selected match
+or select the next one. Use `.all` for a single undoable edit. The fourth
+argument supplies the replacement and the sixth caps the result in bytes.
+The field's own length limit still applies. For `.go`, pass a one-based
+line or a line and column such as `"24:8"`. Columns count Unicode code
+points. The browser code editor exposes the same operations through
+`editor.command('go', '24:8')` and `editor.position()`.
+
+When reusing a field for several documents, swap its edit state into an
+empty `ui.events.Interaction.EditorHistory` with `history.swap(edit)` before
+loading the next document. This moves only the undo and redo stacks.
+Call `ix.resetEditor(editor_id)` after loading text and restore history
+only for the same document with matching contents. Use `history.bytes()`
+to budget retained snapshot text. Call `history.deinit(ix)` before
+destroying the owning UI.

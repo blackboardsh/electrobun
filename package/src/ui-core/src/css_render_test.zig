@@ -1,0 +1,280 @@
+const std = @import("std");
+const t = std.testing;
+const Ui = @import("ui.zig").Ui;
+const cpu = @import("render/cpu.zig");
+const style = @import("style.zig");
+const svg = @import("svg.zig");
+const Color = @import("geom.zig").Color;
+
+fn scene(markup: []const u8) !*Ui {
+    const ui = try Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    errdefer ui.destroy();
+    try ui.setHtml(markup);
+    ui.resize(240, 240, 1);
+    _ = try ui.update();
+    return ui;
+}
+
+fn pixels(ui: *Ui) !cpu.Image {
+    var image = try cpu.Image.init(t.allocator, 240, 240);
+    errdefer image.deinit(t.allocator);
+    var renderer = cpu.Renderer.init(t.allocator, ui.fonts);
+    defer renderer.deinit();
+    renderer.store = &ui.images;
+    try renderer.render(&ui.dl, &image, 1);
+    return image;
+}
+
+test "CSS rendering: negative pseudo layers leave controls on top and extend the hover area" {
+    const ui = try scene(
+        \\<style>
+        \\body{margin:0}
+        \\#menu{position:relative;z-index:3;left:10px;top:10px;width:160px;height:44px;background:#fff}
+        \\#menu::after{content:'';position:absolute;inset:-5px 0;z-index:-1;background:#db0893}
+        \\#menu::before{content:'';position:absolute;inset:0;z-index:-2;background:#f06020}
+        \\button{display:block;padding:0;border:0;width:95px;height:32px;background:#0456bb}
+        \\#over{position:absolute;left:50px;top:0;width:15px;height:28px;z-index:0;background:#007755}
+        \\</style><div id="menu"><button id="action"></button><div id="over"></div></div>
+    );
+    defer ui.destroy();
+    var image = try pixels(ui);
+    defer image.deinit(t.allocator);
+    try t.expectEqual(ui.doc.elementById("action"), ui.dl.hitTest(30, 20));
+    try t.expectEqual([4]u8{ 4, 86, 187, 255 }, image.get(30, 20));
+    try t.expectEqual(ui.doc.elementById("over"), ui.dl.hitTest(65, 20));
+    try t.expectEqual([4]u8{ 0, 119, 85, 255 }, image.get(65, 20));
+    try t.expectEqual(ui.doc.elementById("menu"), ui.dl.hitTest(30, 7));
+    try t.expectEqual([4]u8{ 219, 8, 147, 255 }, image.get(30, 7));
+    try t.expectEqual([4]u8{ 219, 8, 147, 255 }, image.get(132, 20));
+    try ui.doc.setStyleProperty(ui.doc.elementById("menu"), "overflow", "hidden");
+    _ = try ui.update();
+    try t.expect(ui.dl.hitTest(30, 7) != ui.doc.elementById("menu"));
+    try t.expectEqual(ui.doc.elementById("action"), ui.dl.hitTest(30, 20));
+}
+
+test "CSS rendering: SVG paint inherits variables, respects the cascade and invalidates the cache" {
+    const ui = try scene(
+        \\<style>
+        \\body{margin:0;--leaf:#059b22;--sky:#0555f0}
+        \\svg{display:block;color:#e49139}
+        \\#red{fill:#d90000}
+        \\</style><body id="body"><svg id="art" width="100" height="20" viewBox="0 0 100 20">
+        \\<rect width="20" height="20" fill="var(--leaf)"/>
+        \\<rect x="20" width="20" height="20" fill="none" style="fill:var(--sky)"/>
+        \\<rect x="40" width="20" height="20" fill="black" id="red"/>
+        \\<g fill="var(--missing, currentColor)" stroke="var(--leaf)">
+        \\<rect x="60" width="20" height="20"/>
+        \\<rect x="80" width="20" height="20" fill="none" color="#de9abc" stroke="currentColor"/>
+        \\</g></svg></body>
+    );
+    defer ui.destroy();
+    const art = ui.doc.elementById("art");
+    const pic = try svg.fromDom(t.allocator, ui.doc, art, Color.black);
+    defer {
+        pic.deinit();
+        t.allocator.destroy(pic);
+    }
+    try t.expectEqual(5, pic.shapes.len);
+    try t.expectEqual(Color.hex(0x059b22), pic.shapes[0].fill.?);
+    try t.expectEqual(Color.hex(0x0555f0), pic.shapes[1].fill.?);
+    try t.expectEqual(Color.hex(0xd90000), pic.shapes[2].fill.?);
+    try t.expectEqual(Color.hex(0xe49139), pic.shapes[3].fill.?);
+    try t.expectEqual(Color.hex(0x059b22), pic.shapes[3].stroke.?);
+    try t.expect(pic.shapes[4].fill == null);
+    try t.expectEqual(Color.hex(0xde9abc), pic.shapes[4].stroke.?);
+    var before = try pixels(ui);
+    defer before.deinit(t.allocator);
+    try t.expectEqual([4]u8{ 5, 155, 34, 255 }, before.get(10, 10));
+    try ui.doc.setStyleProperty(ui.doc.elementById("body"), "--leaf", "#aa11aa");
+    _ = try ui.update();
+    var after = try pixels(ui);
+    defer after.deinit(t.allocator);
+    try t.expectEqual([4]u8{ 170, 17, 170, 255 }, after.get(10, 10));
+    try t.expectEqual([4]u8{ 5, 85, 240, 255 }, after.get(30, 10));
+}
+
+fn svgRect(ui: *Ui) !@import("geom.zig").Rect {
+    for (ui.dl.cmds.items) |cmd| if (cmd == .image) return cmd.image.rect;
+    return error.MissingSvg;
+}
+
+test "CSS rendering: exact-size SVG keeps one-pixel detail without moving its hit box" {
+    const ui = try scene(
+        \\<style>body{margin:0}div{display:flex;align-items:center;justify-content:center;width:23px;height:23px}</style>
+        \\<div><svg id="icon" width="8" height="8" viewBox="0 0 8 8"><rect x="2" width="1" height="8" fill="#000"/></svg></div>
+    );
+    defer ui.destroy();
+    try t.expectEqual(ui.doc.elementById("icon"), ui.dl.hitTest(7.75, 9));
+    const rect = try svgRect(ui);
+    try t.expectEqual(@as(f32, 8), rect.x);
+    try t.expectEqual(@as(f32, 8), rect.y);
+    var image = try pixels(ui);
+    defer image.deinit(t.allocator);
+    try t.expectEqual([4]u8{ 255, 255, 255, 255 }, image.get(9, 10));
+    try t.expectEqual([4]u8{ 0, 0, 0, 255 }, image.get(10, 10));
+    try t.expectEqual([4]u8{ 255, 255, 255, 255 }, image.get(11, 10));
+
+    // Snap in device pixels. When a rounded raster size requires
+    // resampling, keep the original destination at that zoom.
+    for ([_]f32{ 2, 1.25, 1.3 }, [_]f32{ 7.5, 7.2, 7.5 }) |scale, x| {
+        ui.resize(240, 240, scale);
+        _ = try ui.update();
+        const scaled = try svgRect(ui);
+        try t.expectApproxEqAbs(x, scaled.x, 0.0001);
+        try t.expectApproxEqAbs(x, scaled.y, 0.0001);
+        try t.expectEqual(@as(f32, 8), scaled.w);
+    }
+}
+
+test "CSS rendering: exact-size SVG preserves fractional scrolling and transforms" {
+    const ui = try scene(
+        \\<style>body{margin:0}#outer{width:50px;height:50px;overflow:auto}
+        \\#inner{width:100px;height:100px;overflow:auto}#body{width:200px;height:200px}
+        \\svg{display:block;position:relative;left:12.5px;top:14.5px}</style>
+        \\<div id="outer"><div id="inner"><div id="body"><svg width="8" height="8">
+        \\<rect width="8" height="8"/></svg></div></div></div>
+    );
+    defer ui.destroy();
+    const outer = ui.doc.elementById("outer");
+    const inner = ui.doc.elementById("inner");
+    const start = try svgRect(ui);
+    try t.expectEqual(@as(f32, 13), start.x);
+    try t.expectEqual(@as(f32, 15), start.y);
+    try t.expect(ui.ix.scrollTo(outer, 0.25, 1.5));
+    try t.expect(ui.ix.scrollTo(inner, 0.5, 0.125));
+    _ = try ui.update();
+    const moved = try svgRect(ui);
+    try t.expectEqual(start.x - 0.75, moved.x);
+    try t.expectEqual(start.y - 1.625, moved.y);
+    // A deliberate transform controls its own positioning.
+    try ui.doc.setStyleProperty(inner, "transform", "translateX(0.25px)");
+    _ = try ui.update();
+    const transformed = try svgRect(ui);
+    try t.expectEqual(@as(f32, 12.5 - 0.75), transformed.x);
+    try t.expectEqual(@as(f32, 14.5 - 1.625), transformed.y);
+}
+
+fn click(ui: *Ui, x: f32, y: f32) !void {
+    ui.ix.pointerMove(x, y, .{});
+    ui.ix.pointerDown(x, y, 0, .{});
+    ui.ix.pointerUp(x, y, 0, .{});
+    _ = try ui.update();
+}
+
+test "CSS rendering: closed details hide explicit display, plain text and all but the first summary" {
+    const ui = try scene(
+        \\<style>body{margin:0}summary{display:flex;height:35px}button{display:block;width:80px;height:28px}</style>
+        \\<details id="panel"><summary id="toggle">More</summary><div id="row" style="display:flex!important;height:54px"><button id="submit">Submit</button></div>Secret<summary id="second">Later</summary></details><button id="outside">After</button>
+    );
+    defer ui.destroy();
+    const doc = ui.doc;
+    const row = doc.elementById("row");
+    const submit = doc.elementById("submit");
+    const outside = doc.elementById("outside");
+    const toggle = doc.elementById("toggle");
+    const second = doc.elementById("second");
+    try t.expectEqual(.none, style.of(doc, row).display);
+    try t.expectEqual(.none, style.of(doc, second).display);
+    try t.expectEqual(outside, ui.dl.hitTest(22, 48));
+    ui.ix.focusNext(false);
+    try t.expectEqual(toggle, doc.focused);
+    ui.ix.focusNext(false);
+    try t.expectEqual(outside, doc.focused);
+    try click(ui, 22, 18);
+    try t.expectEqual(.flex, style.of(doc, row).display);
+    try t.expectEqual(.flex, style.of(doc, second).display);
+    try t.expectEqual(submit, ui.dl.hitTest(22, 48));
+    try t.expect(ui.ix.contentOrigin(submit) != null);
+    try click(ui, 22, ui.ix.contentOrigin(second).?[1] + 10);
+    try t.expect(doc.node(doc.elementById("panel")).hasAttr(doc.atoms.open));
+    try click(ui, 22, 18);
+    try t.expectEqual(outside, ui.dl.hitTest(22, 48));
+    try t.expect(ui.ix.contentOrigin(row) == null);
+    try t.expect(ui.ix.contentOrigin(submit) == null);
+    const tree = try @import("a11y.zig").build(t.allocator, ui);
+    defer {
+        tree.deinit();
+        t.allocator.destroy(tree);
+    }
+    for (tree.nodes.items) |node| {
+        try t.expect(node.id != submit and node.id != second);
+        try t.expect(std.mem.indexOf(u8, node.name, "Secret") == null);
+    }
+}
+
+test "scrollbar hover uses track and thumb CSS without covering rows at rest" {
+    const ui = try scene(
+        \\<style>
+        \\body{margin:0;--thumb:#0ac421}
+        \\#list{overflow:auto;width:120px;height:100px}
+        \\#row{height:400px;background:#123456}
+        \\*::-webkit-scrollbar{width:8px;height:8px}
+        \\*::-webkit-scrollbar-thumb{background:transparent}
+        \\*:hover::-webkit-scrollbar-thumb{background:var(--thumb);border:2px solid transparent;background-clip:padding-box;border-radius:0}
+        \\*::-webkit-scrollbar-track{background:transparent}
+        \\</style><body><div id="list"><div id="row"></div></div></body>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("list");
+    const content = [4]u8{ 18, 52, 86, 255 };
+    var before = try pixels(ui);
+    defer before.deinit(t.allocator);
+    try t.expectEqual(content, before.get(116, 10));
+    ui.ix.pointerMove(40, 16, .{});
+    _ = try ui.update();
+    var during = try pixels(ui);
+    defer during.deinit(t.allocator);
+    try t.expectEqual([4]u8{ 10, 196, 33, 255 }, during.get(116, 10));
+    try t.expectEqual(content, during.get(113, 10));
+    try t.expectEqual(content, during.get(119, 10));
+    try t.expectEqual(content, during.get(116, 30));
+    try t.expectEqual(id, ui.dl.hitTest(116, 10));
+    ui.ix.pointerMove(145, 110, .{});
+    _ = try ui.update();
+    var after = try pixels(ui);
+    defer after.deinit(t.allocator);
+    try t.expectEqual(content, after.get(116, 10));
+    try t.expect(ui.ix.scrollBy(id, 0, 38));
+    _ = try ui.update();
+    try t.expectEqual(@as(f32, 38), ui.doc.node(id).scroll_y);
+}
+
+test "scrollbar drag preserves the grip, clamps outside, cancels and notices overflow changes" {
+    const ui = try scene(
+        \\<style>body{margin:0}#box{overflow:auto;width:100px;height:100px}#row{width:400px;height:400px}</style>
+        \\<body><div id="box"><div id="row"></div></div></body>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("box");
+    const n = ui.doc.node(id);
+    const ix = &ui.ix;
+    ix.pointerDown(96, 6, 0, .{});
+    try t.expect(ix.hasScrollbarDrag());
+    ix.pointerMove(75, 6, .{});
+    try t.expectEqual(@as(f32, 0), n.scroll_y);
+    ix.pointerMove(75, 40.5, .{});
+    try t.expectApproxEqAbs(@as(f32, 150), n.scroll_y, 0.01);
+    _ = try ui.update();
+    ix.pointerUp(230, 180, 0, .{});
+    try t.expectEqual(@as(f32, 300), n.scroll_y);
+    try t.expect(!ix.hasScrollbarDrag());
+    _ = try ui.update();
+    ix.pointerDown(46, 96, 0, .{});
+    try t.expectApproxEqAbs(@as(f32, 150), n.scroll_x, 0.01);
+    ix.keyDown("Escape", .{});
+    ix.pointerUp(-50, 96, 0, .{});
+    try t.expectApproxEqAbs(@as(f32, 150), n.scroll_x, 0.01);
+    _ = try ui.update();
+    ix.pointerDown(46, 96, 0, .{});
+    try t.expect(ix.hasScrollbarDrag());
+    try ui.doc.setStyleProperty(id, "scrollbar-width", "none");
+    _ = try ui.update();
+    ix.pointerMove(84, 96, .{});
+    try t.expect(!ix.hasScrollbarDrag());
+    ix.pointerUp(84, 96, 0, .{});
+    try t.expect(ui.dl.hitTest(96, 10) != id);
+    try t.expect(ix.scrollBy(id, -32, -32));
+    try t.expectApproxEqAbs(@as(f32, 118), n.scroll_x, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 268), n.scroll_y, 0.01);
+}

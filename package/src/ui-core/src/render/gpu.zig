@@ -9,7 +9,9 @@ const std = @import("std");
 const wgpu = @import("wgpu.zig");
 const geom = @import("../geom.zig");
 const paint = @import("../paint.zig");
+const backdrop_mod = @import("backdrop.zig");
 const font = @import("../text/font.zig");
+const platform_glyph = @import("../text/platform_glyph.zig");
 const style_mod = @import("../style.zig");
 const sdf = @import("sdf.zig");
 const images_mod = @import("../images.zig");
@@ -45,7 +47,6 @@ const Uniforms = extern struct {
     viewport: [4]f32, // w, h (device px), scale, 0
 };
 
-const GlyphKey = struct { font: font.FontId, id: u32, sub: u8, scale: u32 };
 const AtlasGlyph = struct { x: u16, y: u16, w: u16, h: u16, left: i32, top: i32, color: bool, empty: bool };
 
 const Atlas = struct {
@@ -127,7 +128,7 @@ pub const Renderer = struct {
 
     atlas: Atlas,
     color_atlas: Atlas,
-    glyphs: std.AutoHashMapUnmanaged(GlyphKey, AtlasGlyph) = .empty,
+    glyphs: std.AutoHashMapUnmanaged(font.RasterKey, AtlasGlyph) = .empty,
     lut: wgpu.Texture,
     lut_view: wgpu.TextureView,
     lut_rows: u32 = 0,
@@ -140,6 +141,18 @@ pub const Renderer = struct {
     targets: std.ArrayList(Target) = .empty,
     free_layers: std.ArrayList(u32) = .empty,
 
+    // External presenter ABI, one record per image. Words are 32-bit in
+    // browsers and pointer-sized natively to avoid truncation. First instance,
+    // document-local id, version, width, height, RGBA8 pointer.
+    image_draws: std.ArrayList([6]if (web) u32 else usize) = .empty,
+    image_limit: u32 = 0,
+    // [primitive offset, push=1/pop=0]. Pops point at a layer composite.
+    layer_commands: std.ArrayList([2]u32) = .empty,
+    layer_limit: u32 = 0,
+    // Opt-in extension: [offset, 2], [left, top], [right, bottom], then
+    // Kernel.emit records. Uses one scratch target at depth zero.
+    allow_backdrop: bool = false,
+    simple_backdrop: ?backdrop_mod.Plan = null,
     prims: std.ArrayList(Prim) = .empty,
     ops: std.ArrayList(Op) = .empty,
     blur_params: std.ArrayList([4]f32) = .empty,
@@ -153,6 +166,8 @@ pub const Renderer = struct {
     }
 
     pub fn deinitSinglePass(r: *Renderer) void {
+        r.image_draws.deinit(r.gpa);
+        r.layer_commands.deinit(r.gpa);
         r.glyphs.deinit(r.gpa);
         r.prims.deinit(r.gpa);
         r.ops.deinit(r.gpa);
@@ -168,15 +183,25 @@ pub const Renderer = struct {
     }
 
     pub fn browserFrame(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) ![]const u8 {
-        // Multi-pass compositing and image textures still use the CPU twin.
+        // Hosts must opt into image records and layer commands.
+        defer r.simple_backdrop = null;
         for (dl.cmds.items) |cmd| switch (cmd) {
-            .push_layer, .image, .surface => return error.RequiresCPU,
+            .surface => return error.RequiresCPU,
+            .push_layer => |l| {
+                if (r.layer_limit == 0) return error.RequiresCPU;
+                if (l.backdrop.len != 0) {
+                    if (!r.allow_backdrop) return error.RequiresCPU;
+                    r.simple_backdrop = backdrop_mod.plan(dl.cmds.items, w, h, scale) orelse return error.RequiresCPU;
+                }
+                for (l.filters) |filter| if (filter == .blur) return error.RequiresCPU;
+            },
+            .image => if (r.image_limit == 0) return error.RequiresCPU,
             else => {},
         };
         r.width = w;
         r.height = h;
         r.scale = scale;
-        try r.buildFrame(dl);
+        try r.buildFrame(dl, true);
         if (r.lut_rows > 0) r.sendAtlas(2, 0, 0, 256, r.lut_rows, r.lut_data.items.ptr);
         return std.mem.sliceAsBytes(r.prims.items);
     }
@@ -329,7 +354,9 @@ pub const Renderer = struct {
     fn createImageTex(r: *Renderer, w: u32, h: u32, rgba_premul: []const u8) !ImageTex {
         const api = r.api;
         const tex = api.deviceCreateTexture(r.ctx.device, &.{ .usage = wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_dst, .size = .{ .width = w, .height = h }, .format = wgpu.TextureFormat.rgba8_unorm }) orelse return error.Texture;
+        errdefer api.textureRelease(tex);
         const view = api.textureCreateView(tex, null) orelse return error.Texture;
+        errdefer api.textureViewRelease(view);
         api.queueWriteTexture(r.ctx.queue, &.{ .texture = tex }, rgba_premul.ptr, rgba_premul.len, &.{ .bytes_per_row = w * 4, .rows_per_image = h }, &.{ .width = w, .height = h });
         const entries = [_]wgpu.BindGroupEntry{.{ .binding = 0, .texture_view = view }};
         const bind = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl1, .entry_count = 1, .entries = &entries }) orelse return error.BindGroup;
@@ -340,12 +367,16 @@ pub const Renderer = struct {
     fn textureFor(r: *Renderer, id: u32) ?ImageTex {
         const store = r.store orelse return null;
         const img = store.get(id) orelse return null;
-        if (r.textures.get(id)) |t| {
+        if (r.textures.getPtr(id)) |t| {
             if (t.version == img.version) return t.tex;
+            const replacement = r.createImageTex(img.w, img.h, img.px) catch return null;
             releaseImage(r.api, t.tex);
+            t.* = .{ .tex = replacement, .version = img.version };
+            return replacement;
         }
+        r.textures.ensureUnusedCapacity(r.gpa, 1) catch return null;
         const tex = r.createImageTex(img.w, img.h, img.px) catch return null;
-        r.textures.put(r.gpa, id, .{ .tex = tex, .version = img.version }) catch return null;
+        r.textures.putAssumeCapacity(id, .{ .tex = tex, .version = img.version });
         return tex;
     }
 
@@ -382,21 +413,18 @@ pub const Renderer = struct {
     // Glyphs
     // ------------------------------------------------------------------
 
-    fn glyph(r: *Renderer, fid: font.FontId, id: u32, scale: f32, subpx: f32) ?AtlasGlyph {
-        const sub: u8 = @intFromFloat(@floor(subpx * 4));
-        const key = GlyphKey{ .font = fid, .id = id, .sub = sub, .scale = @intFromFloat(scale * 100) };
+    fn glyph(r: *Renderer, fid: font.FontId, id: u32, scale: f32, subpx: f32) error{AtlasFull}!?AtlasGlyph {
+        const key = font.RasterKey.init(fid, id, scale, subpx);
         if (r.glyphs.get(key)) |g| return if (g.empty) null else g;
-        const bm = r.fonts.rasterize(fid, id, scale, @as(f32, @floatFromInt(sub)) / 4) orelse {
+        // Also cap empty glyph records, which consume no atlas pixels.
+        if (r.glyphs.count() >= 32768) return error.AtlasFull;
+        const bm = r.fonts.rasterize(fid, id, scale, key.offset()) orelse {
             r.glyphs.put(r.gpa, key, .{ .x = 0, .y = 0, .w = 0, .h = 0, .left = 0, .top = 0, .color = false, .empty = true }) catch {};
             return null;
         };
         const color = bm.channels == 4;
         const atlas = if (color) &r.color_atlas else &r.atlas;
-        const pos = atlas.alloc(bm.width, bm.height) orelse blk: {
-            // atlas full: start over (glyphs re-rasterize on demand)
-            r.resetGlyphs();
-            break :blk atlas.alloc(bm.width, bm.height) orelse return null;
-        };
+        const pos = atlas.alloc(bm.width, bm.height) orelse return error.AtlasFull;
         if (color) {
             // BGRA premultiplied -> RGBA premultiplied
             const n = @as(usize, bm.width) * bm.height;
@@ -427,7 +455,12 @@ pub const Renderer = struct {
     // Frame building
     // ------------------------------------------------------------------
 
-    const ClipEntry = struct { rect: Rect, radii: Corners, xf: Transform, device: Rect };
+    // Each entry is the state of the entire stack at this depth. A long
+    // glyph run can reuse it without walking the same clips per quad.
+    const ClipEntry = struct {
+        bounds: Rect = .{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 },
+        rounded: ?struct { rect: Rect, radii: Corners, xf: Transform } = null,
+    };
 
     const Builder = struct {
         r: *Renderer,
@@ -474,25 +507,19 @@ pub const Renderer = struct {
             p.xf0 = .{ t.a, t.b, t.c, t.d };
             p.xf1[0] = t.e;
             p.xf1[1] = t.f;
-            // device-space rect clip: intersection of all clip bounds
-            var dev = Rect{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
-            for (b.clips.items) |c| dev = dev.intersect(c.device);
+            const clip = b.clips.getLastOrNull() orelse ClipEntry{};
+            const dev = clip.bounds;
+            if (dev.isEmpty()) return;
             const s = b.r.scale;
-            p.clip = .{ dev.x * s, dev.y * s, (dev.x + dev.w) * s, (dev.y + dev.h) * s };
-            // innermost rounded clip in the prim's own space (when it shares the transform)
-            var i = b.clips.items.len;
-            while (i > 0) {
-                i -= 1;
-                const c = b.clips.items[i];
-                if (c.radii.isZero()) continue;
+            p.clip = .{ dev.x * s, dev.y * s, dev.right() * s, dev.bottom() * s };
+            // Apply the innermost rounded clip only in its own space.
+            if (clip.rounded) |c| {
                 if (std.meta.eql(c.xf, t)) {
-                    p.clip_rect = .{ c.rect.x, c.rect.y, c.rect.w, c.rect.h };
-                    p.clip_radii = .{ c.radii.tl, c.radii.tr, c.radii.br, c.radii.bl };
+                    p.clip_rect = rectArr(c.rect);
+                    p.clip_radii = radiiArr(c.radii);
                     p.xf1[3] = 1;
                 }
-                break;
             }
-            if (dev.w <= 0 or dev.h <= 0) return;
             try b.r.prims.append(b.r.gpa, p);
         }
     };
@@ -526,7 +553,36 @@ pub const Renderer = struct {
         return row;
     }
 
-    fn buildFrame(r: *Renderer, dl: *const paint.DisplayList) !void {
+    fn buildFrame(r: *Renderer, dl: *const paint.DisplayList, comptime external: bool) !void {
+        // Earlier quads still reference the current atlas. If it fills,
+        // discard the entire pending frame before reusing any coordinates.
+        // Start from an empty atlas at most once, then use CPU for the frame.
+        var retry = r.glyphs.count() != 0;
+        while (true) {
+            if (!external) {
+                r.free_layers.clearRetainingCapacity();
+                var ti: u32 = 1;
+                while (ti < r.targets.items.len) : (ti += 1) try r.free_layers.append(r.gpa, ti);
+                std.mem.reverse(u32, r.free_layers.items);
+            }
+            r.buildFrameOnce(dl, external) catch |err| switch (err) {
+                error.AtlasFull => {
+                    r.resetGlyphs();
+                    if (!retry) return error.RequiresCPU;
+                    retry = false;
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+    }
+
+    fn buildFrameOnce(r: *Renderer, dl: *const paint.DisplayList, comptime external: bool) !void {
+        r.image_draws.clearRetainingCapacity();
+        r.layer_commands.clearRetainingCapacity();
+        var layer_stack: [8]struct { opacity: f32, filters: []const style_mod.Filter } = undefined;
+        var depth: usize = 0;
         r.prims.clearRetainingCapacity();
         r.ops.clearRetainingCapacity();
         r.blur_params.clearRetainingCapacity();
@@ -538,7 +594,7 @@ pub const Renderer = struct {
         // background
         try b.emit(.{ .bounds = .{ 0, 0, @as(f32, @floatFromInt(r.width)) / r.scale, @as(f32, @floatFromInt(r.height)) / r.scale }, .rect = .{ -1, -1, 1e6, 1e6 }, .color = premulF(dl.background), .xf1 = .{ 0, 0, kindBits(.rect), 0 } });
         const aa = 1.0 / r.scale;
-        for (dl.cmds.items) |cmd| switch (cmd) {
+        for (dl.cmds.items, 0..) |cmd, index| switch (cmd) {
             .rect => |c| {
                 if (c.color.a == 0) continue;
                 try b.setBind(null);
@@ -621,6 +677,13 @@ pub const Renderer = struct {
                 const ox: f32 = if (c.shadow) |sh| sh.x else 0;
                 const oy: f32 = if (c.shadow) |sh| sh.y else 0;
                 const col = premulF(if (c.shadow) |sh| sh.color else c.color);
+                // Atlas quads are already in device space. Shear only the
+                // ink, about the run baseline, reusing the regular atlas.
+                const ink_transform: Transform = if (c.italic and c.glyphs.len != 0) blk: {
+                    const origin = c.glyphs[0];
+                    const base = t.apply(.{ .x = origin.x + ox, .y = origin.y + oy }).y;
+                    break :blk .{ .c = -0.2, .e = base * 0.2 };
+                } else Transform.identity;
                 for (c.glyphs) |gi| {
                     // device-space pen position
                     const dp = t.apply(.{ .x = gi.x + ox, .y = gi.y + oy });
@@ -628,7 +691,9 @@ pub const Renderer = struct {
                     const dy = dp.y * r.scale;
                     const fx = @floor(dx);
                     const sub = if (axis) dx - fx else 0;
-                    const g = r.glyph(gi.font, gi.id, sc, sub) orelse continue;
+                    const ink_x = if (c.italic) dx + ink_transform.c * dy + ink_transform.e * r.scale else dx;
+                    if (platform_glyph.outside(gi.id, ink_x, dy, .{ .w = @floatFromInt(r.width), .h = @floatFromInt(r.height) }, c.italic)) continue;
+                    const g = try r.glyph(gi.font, gi.id, sc, sub) orelse continue;
                     const gx = fx + @as(f32, @floatFromInt(g.left));
                     const gy = @round(dy) - @as(f32, @floatFromInt(g.top));
                     const atlas_size: f32 = @floatFromInt(if (g.color) r.color_atlas.size else r.atlas.size);
@@ -638,18 +703,19 @@ pub const Renderer = struct {
                         .uv = .{ @as(f32, @floatFromInt(g.x)) / atlas_size, @as(f32, @floatFromInt(g.y)) / atlas_size, @as(f32, @floatFromInt(g.w)) / atlas_size, @as(f32, @floatFromInt(g.h)) / atlas_size },
                         .xf1 = .{ 0, 0, kindBits(if (g.color) .color_glyph else .glyph), 0 },
                     };
-                    // glyph quads are in device space already: identity transform
                     const saved = b.transforms.items[b.transforms.items.len - 1];
-                    b.transforms.items[b.transforms.items.len - 1] = Transform.identity;
+                    b.transforms.items[b.transforms.items.len - 1] = ink_transform;
                     p.rect = p.bounds;
                     try b.emit(p);
                     b.transforms.items[b.transforms.items.len - 1] = saved;
                 }
             },
             .image => |c| {
-                if (web) return error.RequiresCPU;
-                const img = r.textureFor(c.image) orelse continue;
-                try b.setBind(img.bind);
+                const img = if (external) (r.store orelse return error.RequiresCPU).get(c.image) orelse return error.RequiresCPU else r.textureFor(c.image) orelse continue;
+                if (external) {
+                    if (img.w > r.image_limit or img.h > r.image_limit) return error.RequiresCPU;
+                } else try b.setBind(img.bind);
+                const first = r.prims.items.len;
                 const iw: f32 = @floatFromInt(img.w);
                 const ih: f32 = @floatFromInt(img.h);
                 try b.emit(.{
@@ -657,14 +723,18 @@ pub const Renderer = struct {
                     .rect = rectArr(c.rect),
                     .radii = radiiArr(c.radii),
                     .uv = .{ c.src.x / iw, c.src.y / ih, c.src.w / iw, c.src.h / ih },
-                    .params = .{ c.opacity, 0, 0, 0 },
+                    .params = .{ c.opacity, if (c.pixelated) 1 else 0, 0, 0 },
                     .xf1 = .{ 0, 0, kindBits(.image), 0 },
                 });
+                if (external and r.prims.items.len > first) try r.image_draws.append(r.gpa, .{ @intCast(first), c.image, img.version, img.w, img.h, @intFromPtr(img.px.ptr) });
             },
             .surface => {},
             .push_clip => |c| {
                 const t = b.xf();
-                try b.clips.append(r.gpa, .{ .rect = c.rect, .radii = c.radii, .xf = t, .device = t.boundsOf(c.rect) });
+                var clip = b.clips.getLastOrNull() orelse ClipEntry{};
+                clip.bounds = clip.bounds.intersect(t.boundsOf(c.rect));
+                if (!c.radii.isZero()) clip.rounded = .{ .rect = c.rect, .radii = c.radii, .xf = t };
+                try b.clips.append(r.gpa, clip);
             },
             .pop_clip => _ = b.clips.pop(),
             .push_transform => |t| {
@@ -673,7 +743,25 @@ pub const Renderer = struct {
             },
             .pop_transform => _ = b.transforms.pop(),
             .push_layer => |l| {
-                if (web) return error.RequiresCPU;
+                if (external) {
+                    if (l.backdrop.len != 0) {
+                        const info = r.simple_backdrop orelse return error.RequiresCPU;
+                        const box = info.bounds;
+                        try r.layer_commands.appendSlice(r.gpa, &.{
+                            .{ @intCast(r.prims.items.len), 2 },
+                            .{ box[0], box[1] },
+                            .{ box[2], box[3] },
+                        });
+                        const kernel = backdrop_mod.Kernel.init(info.sigma);
+                        try kernel.emit(r.gpa, &r.layer_commands);
+                        continue;
+                    }
+                    if (depth >= @min(layer_stack.len, r.layer_limit)) return error.RequiresCPU;
+                    layer_stack[depth] = .{ .opacity = l.opacity, .filters = l.filters };
+                    depth += 1;
+                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 1 });
+                    continue;
+                }
                 if (l.backdrop.len > 0) try r.backdrop(&b, l.bounds, l.radii, l.backdrop);
                 try b.flush();
                 const layer = try r.acquireLayer();
@@ -683,7 +771,35 @@ pub const Renderer = struct {
                 b.pending_bind = null;
             },
             .pop_layer => {
-                if (web) return error.RequiresCPU;
+                if (external) {
+                    if (r.simple_backdrop) |info| if (index + 1 == info.end) continue;
+                    if (depth == 0) return error.RequiresCPU;
+                    depth -= 1;
+                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
+                    // The children already carry the transform and rounded clips.
+                    // Composite in device space once, including overflowing children.
+                    const layer = layer_stack[depth];
+                    var opacity = layer.opacity;
+                    var matrix: ?[12]f32 = null;
+                    for (layer.filters) |f| switch (f) {
+                        .blur => return error.RequiresCPU,
+                        .opacity => |o| opacity *= o,
+                        .drop_shadow => {}, // Same semantics as CPU and Dawn.
+                        else => matrix = composeMatrix(matrix, f),
+                    };
+                    const m = matrix orelse identityMatrix();
+                    const viewport = r.prims.items[0].bounds;
+                    try r.prims.append(r.gpa, .{
+                        .bounds = viewport,
+                        .rect = viewport,
+                        .color = .{ m[0], m[1], m[2], m[3] },
+                        .c1 = .{ m[4], m[5], m[6], m[7] },
+                        .c2 = .{ m[8], m[9], m[10], m[11] },
+                        .params = .{ opacity, if (matrix != null) 1 else 0, 0, 0 },
+                        .xf1 = .{ 0, 0, kindBits(.layer), 0 },
+                    });
+                    continue;
+                }
                 try b.flush();
                 const top = b.layer_stack.pop() orelse continue;
                 const layer = b.target;
@@ -729,6 +845,7 @@ pub const Renderer = struct {
                 try r.free_layers.append(r.gpa, layer);
             },
         };
+        if (external and depth != 0) return error.RequiresCPU;
         try b.flush();
     }
 
@@ -775,17 +892,39 @@ pub const Renderer = struct {
     // Submission
     // ------------------------------------------------------------------
 
+    // Standalone Dawn hosts present from this persistent BGRA texture.
+    // The browser and component presenters handle RequiresCPU themselves.
+    fn rasterFrame(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) !void {
+        const cpu = @import("cpu.zig");
+        var renderer = cpu.Renderer.init(r.gpa, r.fonts);
+        defer renderer.deinit();
+        renderer.store = r.store;
+        var image = try cpu.Image.initUninitialized(r.gpa, w, h);
+        defer image.deinit(r.gpa);
+        try renderer.render(dl, &image, scale);
+        var i: usize = 0;
+        while (i < image.px.len) : (i += 4) std.mem.swap(u8, &image.px[i], &image.px[i + 2]);
+        r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = r.targets.items[0].tex }, image.px.ptr, image.px.len, &.{ .bytes_per_row = w * 4, .rows_per_image = h }, &.{ .width = w, .height = h });
+    }
+
     /// Render a display list into the internal target. Call `present` (or
     /// `readPixels`) afterwards.
     pub fn render(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) !void {
         r.scale = scale;
         try r.ensureTargets(w, h);
-        // layer textures freed last frame are reusable again
-        r.free_layers.clearRetainingCapacity();
-        var ti: u32 = 1;
-        while (ti < r.targets.items.len) : (ti += 1) try r.free_layers.append(r.gpa, ti);
-        std.mem.reverse(u32, r.free_layers.items);
-        try r.buildFrame(dl);
+        if (r.store) |store| {
+            var it = r.textures.iterator();
+            while (it.next()) |entry| {
+                // A reused slot may now draw only a different mip level.
+                if (store.get(entry.key_ptr.*)) |img| if (img.version == entry.value_ptr.version) continue;
+                releaseImage(r.api, entry.value_ptr.tex);
+                r.textures.removeByPtr(entry.key_ptr);
+            }
+        }
+        r.buildFrame(dl, false) catch |err| switch (err) {
+            error.RequiresCPU => return r.rasterFrame(dl, w, h, scale),
+            else => return err,
+        };
         const api = r.api;
         const q = r.ctx.queue;
         const u = Uniforms{ .viewport = .{ @floatFromInt(w), @floatFromInt(h), scale, 0 } };
@@ -1039,4 +1178,157 @@ fn composeMatrix(prev: ?[12]f32, f: style_mod.Filter) [12]f32 {
         out[row * 4 + 3] = m[row * 4 + 0] * p[3] + m[row * 4 + 1] * p[7] + m[row * 4 + 2] * p[11] + m[row * 4 + 3];
     }
     return out;
+}
+
+test "native external presenter preserves wide pixel addresses and nested opacity batches" {
+    const gpa = std.testing.allocator;
+    const fonts = try font.MockBackend.create(gpa);
+    defer fonts.deinit();
+    var store = images_mod.Store.init(gpa);
+    defer store.deinit();
+    const image = try store.addPixels(1, 1, &.{ 5, 10, 15, 255 });
+    var renderer = Renderer.initBrowser(gpa, fonts);
+    defer renderer.deinitSinglePass();
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+    const rect = Rect{ .w = 5, .h = 5 };
+    for (0..2) |_| try dl.push(.{ .push_layer = .{ .opacity = 0.75, .bounds = rect } });
+    try dl.push(.{ .image = .{ .rect = rect, .src = .{ .w = 1, .h = 1 }, .radii = .{}, .image = image } });
+    for (0..2) |_| try dl.push(.pop_layer);
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
+    renderer.store = &store;
+    renderer.image_limit = 1024;
+    renderer.layer_limit = 1;
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
+    renderer.layer_limit = 2;
+    const bytes = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqual(4 * @sizeOf(Prim), bytes.len);
+    try std.testing.expectEqual(1, renderer.image_draws.items.len);
+    try std.testing.expectEqual(1, renderer.image_draws.items[0][0]);
+    try std.testing.expectEqual(@intFromPtr(store.get(image).?.px.ptr), renderer.image_draws.items[0][5]);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 1, 1 }, .{ 2, 0 }, .{ 3, 0 } }, renderer.layer_commands.items);
+    dl.cmds.items[0].push_layer.filters = &.{ .{ .brightness = 0.5 }, .{ .opacity = 0.5 } };
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    const outer = renderer.prims.items[3];
+    try std.testing.expectEqual(@as(f32, 0.5), outer.color[0]);
+    try std.testing.expectEqual([4]f32{ 0.375, 1, 0, 0 }, outer.params);
+    dl.cmds.items[0].push_layer.filters = &.{.{ .blur = 2 }};
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
+}
+
+test "an atlas reset rebuilds the entire frame once before falling back to CPU" {
+    const gpa = std.testing.allocator;
+    const fonts = try font.MockBackend.create(gpa);
+    defer fonts.deinit();
+    var renderer = Renderer.initBrowser(gpa, fonts);
+    defer renderer.deinitSinglePass();
+    renderer.atlas_upload = struct {
+        fn write(_: u32, _: u32, _: u32, _: u32, _: u32, _: [*]const u8) callconv(.c) void {}
+    }.write;
+    // Exactly two 6x11 mock glyphs fit, including their atlas padding.
+    renderer.atlas.size = 20;
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+    var ink = [_]paint.GlyphInstance{
+        .{ .id = 'A', .font = 0, .x = 0, .y = 20 },
+        .{ .id = 'B', .font = 0, .x = 16, .y = 20 },
+        .{ .id = 'C', .font = 0, .x = 32, .y = 20 },
+    };
+    try dl.push(.{ .glyphs = .{ .glyphs = ink[0..2], .color = .black, .size = 16 } });
+    _ = try renderer.browserFrame(&dl, 60, 30, 1);
+    ink[1].id = 'D';
+    const bytes = try renderer.browserFrame(&dl, 60, 30, 1);
+    try std.testing.expectEqual(3 * @sizeOf(Prim), bytes.len);
+    try std.testing.expectEqual(2, renderer.glyphs.count());
+    const a = renderer.glyphs.get(.{ .font = 0, .id = 'A', .sub = 0, .scale = 100 }).?;
+    const d = renderer.glyphs.get(.{ .font = 0, .id = 'D', .sub = 0, .scale = 100 }).?;
+    try std.testing.expect(a.x != d.x);
+
+    dl.cmds.items[0].glyphs.glyphs = &ink;
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 60, 30, 1));
+    try std.testing.expectEqual(0, renderer.glyphs.count());
+    dl.cmds.items[0].glyphs.glyphs = ink[1..];
+    _ = try renderer.browserFrame(&dl, 60, 30, 1);
+    try std.testing.expectEqual(2, renderer.glyphs.count());
+}
+
+test "backdrop is opt-in, clipped to device pixels and never changes the old layer protocol" {
+    const gpa = std.testing.allocator;
+    const fonts = try font.MockBackend.create(gpa);
+    defer fonts.deinit();
+    var renderer = Renderer.initBrowser(gpa, fonts);
+    defer renderer.deinitSinglePass();
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+    const rect = Rect{ .x = 1, .y = 4, .w = 30, .h = 20 };
+    const effect = paint.Cmd{ .push_layer = .{ .opacity = 1, .bounds = rect, .backdrop = &.{.{ .blur = 2 }} } };
+    try dl.push(effect);
+    try dl.push(.{ .rect = .{ .rect = rect, .radii = .{}, .color = .black } });
+    try dl.push(.pop_layer);
+    renderer.layer_limit = 1;
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 60, 60, 2));
+    renderer.allow_backdrop = true;
+    const bytes = try renderer.browserFrame(&dl, 60, 60, 2);
+    try std.testing.expectEqual(2 * @sizeOf(Prim), bytes.len);
+    const records = renderer.layer_commands.items;
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 2 }, .{ 2, 8 }, .{ 60, 48 } }, records[0..3]);
+    try std.testing.expectEqual(records.len, 4 + records[3][1]);
+    var sum: f32 = @bitCast(records[3][0]);
+    for (records[4..]) |pair| sum += 2 * @as(f32, @bitCast(pair[1]));
+    try std.testing.expectEqual(@as(f32, 1), sum);
+    renderer.layer_limit = 0;
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 60, 60, 2));
+    renderer.layer_limit = 1;
+    dl.cmds.items[0].push_layer.opacity = 0.75;
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 60, 60, 2));
+    dl.cmds.items[0] = effect;
+    try dl.push(effect);
+    try dl.push(.pop_layer);
+    try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 60, 60, 2));
+}
+
+test "nested clipping keeps transformed intersections and only the nearest rounded ancestor" {
+    const gpa = std.testing.allocator;
+    const fonts = try font.MockBackend.create(gpa);
+    defer fonts.deinit();
+    var renderer = Renderer.initBrowser(gpa, fonts);
+    defer renderer.deinitSinglePass();
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+
+    const outer = Rect{ .x = 1.25, .y = 2.5, .w = 42, .h = 30 };
+    const inner = Rect{ .x = 20, .w = 4, .h = 20 };
+    const ink = paint.Cmd{ .rect = .{ .rect = outer, .radii = .{}, .color = .black } };
+    try dl.push(.{ .push_clip = .{ .rect = outer, .radii = .all(3) } });
+    try dl.push(.{ .push_transform = Transform.translation(5, -1) });
+    try dl.push(.{ .push_clip = .{ .rect = .{ .x = 3, .y = 4, .w = 20, .h = 10 }, .radii = .{} } });
+    try dl.push(ink);
+    try dl.push(.pop_transform);
+    try dl.push(ink);
+    try dl.push(.{ .push_clip = .{ .rect = inner, .radii = .all(1) } });
+    try dl.push(ink);
+    try dl.push(.{ .push_clip = .{ .rect = .{ .x = 90, .w = 4, .h = 4 }, .radii = .{} } });
+    try dl.push(ink); // Empty intersection emits nothing.
+    try dl.push(.pop_clip);
+    try dl.push(.pop_clip);
+    try dl.push(ink);
+    try dl.push(.pop_clip);
+    try dl.push(ink);
+    try dl.push(.pop_clip);
+    try dl.push(ink);
+
+    _ = try renderer.browserFrame(&dl, 100, 80, 2);
+    const p = renderer.prims.items;
+    try std.testing.expectEqual(7, p.len);
+    try std.testing.expectEqual([4]f32{ 16, 6, 56, 26 }, p[1].clip);
+    try std.testing.expectEqual(0, p[1].xf1[3]); // Different transform from outer.
+    try std.testing.expectEqual(p[1].clip, p[2].clip);
+    try std.testing.expectEqual(1, p[2].xf1[3]);
+    try std.testing.expectEqual(Renderer.rectArr(outer), p[2].clip_rect);
+    try std.testing.expectEqual([4]f32{ 40, 6, 48, 26 }, p[3].clip);
+    try std.testing.expectEqual(Renderer.rectArr(inner), p[3].clip_rect);
+    try std.testing.expectEqual(p[2], p[4]);
+    try std.testing.expectEqual([4]f32{ 2.5, 5, 86.5, 65 }, p[5].clip);
+    try std.testing.expectEqual(p[0].clip, p[6].clip);
+    try std.testing.expectEqual(0, p[6].xf1[3]);
 }

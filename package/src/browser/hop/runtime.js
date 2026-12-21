@@ -1,9 +1,12 @@
+import {baseSDK, fullSDK} from './sdk-files.js'
+import { accessibility } from './accessibility.js'
 import { sceneResources } from './indexed.js'
 import { mountViews } from './views.js'
+import { syncCursor } from '../gpu-ui/cursor.js'
 import { surface } from '../gpu-ui/surface.js'
 import { gpuCanvas, pipeline } from '../gpu-ui/webgpu.js'
 
-export async function loadRuntime(fetchAsset = fetch) {
+export async function loadRuntime(fetchAsset = fetch, {components = false} = {}) {
   async function asset(name) {
     const response = await fetchAsset(name)
     if (!response.ok) throw Error('Missing asset ' + name)
@@ -22,7 +25,7 @@ export async function loadRuntime(fetchAsset = fetch) {
         return null
       }),
     asset('guest.js').then((r) => r.blob()),
-    Promise.all(['index.ts', 'thumper.ts', 'thunder.ts'].map(async name =>
+    Promise.all((components ? fullSDK : baseSDK).map(async name =>
       [name, await (await asset(name)).text()])).then(Object.fromEntries),
   ])
   // Keep the worker script available for fresh runs while offline.
@@ -39,7 +42,7 @@ export function prepare(runtime, compiled, files, onFault) {
   root.tabIndex = 0
   root.setAttribute(
     'aria-label',
-    'Hop app. Tab to focus the button, Enter to activate, Escape to return to code.',
+    'Spark app',
   )
   root.className = 'surface'
   const signals = new Map(),
@@ -159,7 +162,7 @@ export function prepare(runtime, compiled, files, onFault) {
   }
   // Snapshot editable fields only on actions. The guest runs in a worker
   // and cannot synchronously query the UI document.
-  const fieldIds = Array.from(files['view.html'].matchAll(/<(?:input|textarea|select)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
+  const fieldIds = Array.from(files['view.html'].matchAll(/<(?:input|textarea|select|file-tree|virtual-list)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   let buffer
   function snapshot() {
     if (!ui || !fieldIds.length) return
@@ -192,7 +195,9 @@ export function prepare(runtime, compiled, files, onFault) {
     ui = view.ui
     copy = view.copy
     bindHandlers(compiled, files['view.html'], ui, copy, handlers)
-    update(commands)
+    // Signal bindings must exist before mount, but editable fields don't
+    // exist until the document is mounted. Apply initial values afterwards.
+    update(commands.filter(command => command.kind !== 'setValue'))
     const firstChild = commands.find(c => c.kind === 'windowCommand' && c.value.op === 0)
     const firstTray = commands.find(c => c.kind === 'sparkTray' && c.value.op === 0)
     run.trayOnly = !!(run.tray || firstTray || firstChild) && !commands.some(c => c.kind === 'window')
@@ -200,6 +205,8 @@ export function prepare(runtime, compiled, files, onFault) {
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
+    update(commands.filter(command => command.kind === 'setValue'))
+    view.enableAccessibility(repaint, fail)
     layers = mountViews(root, view, runtime, ticker(0), passes)
     paint(400, 270, 1)
   }
@@ -256,7 +263,7 @@ export function prepare(runtime, compiled, files, onFault) {
     layers.attach()
     observer = new ResizeObserver(repaint)
     observer.observe(root)
-    attachInput(root, ui, copy, passes, repaint, fail)
+    attachInput(root, ui, copy, passes, repaint, fail, runtime.mobileInput)
     repaint()
   }
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
@@ -303,51 +310,66 @@ export function createSurface(runtime, root, dispatch = () => {}) {
   hardware.hidden = software.hidden = true
   root.append(hardware, software)
 
-  let gpu
-  if (runtime.graphics) {
-    try {
-      gpu = gpuCanvas(hardware, runtime.graphics)
-    } catch (e) {
-      console.warn(e)
-    }
-  }
-  let view
-  try {
-    view = surface(runtime.module, runtime.font, dispatch, (...args) =>
-      gpu.upload(...args),
-    )
-  } catch (e) {
-    gpu?.dispose()
-    throw e
-  }
+  let gpu, semantics, graphics = runtime.graphics
+  const view = surface(runtime.module, runtime.font, dispatch, (...args) => gpu.upload(...args))
   const { ui } = view
+  function suspend() {
+    // Older engines cannot invalidate glyph coordinates after texture loss.
+    if (gpu && !ui.suspendRenderer) return
+    gpu?.dispose()
+    gpu = undefined
+    ui.suspendRenderer?.()
+    hardware.width = hardware.height = software.width = software.height = 0
+  }
   function paint(w, h, scale) {
-    const n = gpu && ui.draw(w, h, scale)
-    const canvas = n ? hardware : software
+    if (graphics && !gpu) {
+      try {
+        gpu = gpuCanvas(hardware, graphics)
+      } catch {
+        result.fallbackReason = 'init-failed'
+        graphics = null
+      }
+    }
+    if (gpu && hardware.width !== w) hardware.width = w
+    if (gpu && hardware.height !== h) hardware.height = h
+    const n = gpu && gpu.paint(ui,w,h,scale)
+    if (gpu) result.fallbackReason = n ? undefined : 'frame-unsupported'
     hardware.hidden = !n
     software.hidden = !!n
-    if (canvas.width !== w) canvas.width = w
-    if (canvas.height !== h) canvas.height = h
-    if (n) {
-      gpu.draw(new Uint8Array(ui.memory.buffer, ui.data(), n), scale)
-    } else {
+    if (!n) {
+      if (software.width !== w) software.width = w
+      if (software.height !== h) software.height = h
       const p = ui.frame(w, h, scale)
       if (!p) throw Error('GPU UI frame failed')
-      const pixels = new Uint8ClampedArray(ui.memory.buffer, p, w * h * 4)
-      software.getContext('2d').putImageData(new ImageData(pixels, w, h), 0, 0)
+      const [x,y,width,height] = ui.frameDamage
+        ? new Uint32Array(ui.memory.buffer,ui.frameDamage(),4) : [0,0,w,h]
+      if (width && height) {
+        // Avoid wrapping the full Retina framebuffer on small updates.
+        const pixels = new Uint8ClampedArray(ui.memory.buffer, p + y*w*4, w*height*4)
+        software.getContext('2d').putImageData(new ImageData(pixels,w,height),0,y,x,0,width,height)
+      }
     }
+    syncCursor(root,ui)
+    semantics?.update()
     return n ? 'WebGPU' : 'CPU'
   }
 
-  return {
+  // A literal getter can leave the first surface captured in a shared
+  // object shape. Keep this status as data so later mounts are independent.
+  const result = {
     ...view,
+    fallbackReason: runtime.fallbackReason,
     paint,
+    suspend,
+    enableAccessibility(repaint, fail, tabPanels) { semantics = accessibility(root, ui, view.copy, repaint, fail, tabPanels) },
     dispose() {
+      semantics?.dispose()
       gpu?.dispose()
       hardware.remove()
       software.remove()
     },
   }
+  return result
 }
 
 function bindHandlers(compiled, html, ui, copy, handlers) {
@@ -383,10 +405,13 @@ function applySignal(ui, copy, signals, name, value) {
   } else ui.set(signals.get(name), value)
 }
 
-function attachInput(root, ui, copy, passes, repaint, fail) {
-  const input = (kind, x = 0, y = 0) => {
+function attachInput(root, ui, copy, passes, repaint, fail, mobileInput) {
+  const keyboard = mobileInput?.(root, ui, copy, repaint, fail)
+  const input = (kind, x = 0, y = 0, event) => {
     try {
-      ui.input(kind, x, y)
+      if (event && ui.pointerInput) ui.pointerInput(kind, x, y, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey, event.timeStamp / 1000)
+      else ui.input(kind, x, y)
+      if (kind <= 3) syncCursor(root,ui)
       repaint()
     } catch (e) {
       fail(e)
@@ -400,23 +425,31 @@ function attachInput(root, ui, copy, passes, repaint, fail) {
   ].entries()) {
     root.addEventListener(type, (e) => {
       if (e.target.closest(passes ? '.webview' : '.webview,.gpuview')) return
+      if (keyboard && !e.isPrimary) return
       if (i === 1 && !passes) {
-        root.focus()
+        if (!keyboard?.active()) root.focus()
         root.setPointerCapture(e.pointerId)
       }
       const r = root.getBoundingClientRect()
-      input(i, e.clientX - r.left, e.clientY - r.top)
+      // Mobile previews can scale the whole logical display to fit a pane.
+      // Keep the original pointer event intact for nested GPU surfaces.
+      const x = e.clientX - r.left, y = e.clientY - r.top
+      if (keyboard && r.width && r.height)
+        input(i, x * root.clientWidth / r.width, y * root.clientHeight / r.height, e)
+      else input(i, x, y, e)
+      if (keyboard && i === 2) keyboard.sync()
     })
   }
-  root.onblur = () => input(7)
+  root.onblur = () => { if (!keyboard) input(7) }
   root.onkeydown = (e) => {
     const overlay = passes && e.target.closest('.gpuview')
     if (e.target !== root && !overlay) return
-    if (e.key !== 'Tab' && !e.isComposing && !e.altKey) {
-      const primary = e.metaKey || e.ctrlKey
+    const primary = e.metaKey || e.ctrlKey
+    const lineShortcut = e.altKey && /^Arrow(Up|Down)$/.test(e.key)
+    if (e.key !== 'Tab' && !e.isComposing && (!e.altKey || lineShortcut)) {
       const printable = !primary && [...e.key].length === 1
-      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','Enter'].includes(e.key) || (primary && e.key === 'a')) &&
-          ui.editKey(...copy(e.key), e.shiftKey, primary, printable)) {
+      if ((printable || ['Backspace','Delete','Home','End','ArrowLeft','ArrowRight','ArrowDown','ArrowUp','PageDown','PageUp','Enter'].includes(e.key) || (primary && (['a','d','/'].includes(e.key.toLowerCase()) || (e.shiftKey && e.key.toLowerCase() === 'l')))) &&
+          ui.editKey(...copy(e.key), e.shiftKey, primary, printable, e.altKey, /Linux/.test(navigator.platform))) {
         e.preventDefault()
         repaint()
         return
@@ -429,12 +462,12 @@ function attachInput(root, ui, copy, passes, repaint, fail) {
     }
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault()
-      input(5)
+      input(ui.semantics && e.key === ' ' ? 8 : 5)
     }
   }
   root.onkeyup = (e) => {
     if (e.target !== root) return
-    if (e.key === 'Enter' || e.key === ' ') input(6)
+    if (e.key === 'Enter' || e.key === ' ') input(ui.semantics && e.key === ' ' ? 9 : 6)
   }
 }
 
@@ -449,7 +482,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, pa
   const signals = new Map()
   const view = createSurface(runtime, root, id => invoke(handlers.get(id)))
   const { ui, copy } = view
-  const fields = Array.from(html.matchAll(/<(?:input|textarea|select)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
+  const fields = Array.from(html.matchAll(/<(?:input|textarea|select|file-tree|virtual-list)\b[^>]*?\sid=["']([^"']+)["']/gi), m => m[1])
   const decoder = new TextDecoder()
   let layers
   let mounted = false, dead = false, raf = 0, buffer
@@ -476,6 +509,7 @@ function childSurface(runtime, compiled, host, html, css, invoke, fail, tick, pa
       if (!ui.mount(...copy(html), ...copy(css))) throw Error('Check child window UI markup and styles')
       mounted = true
       host.prepend(root)
+      view.enableAccessibility(repaint, fail)
       layers = mountViews(root, view, runtime, tick, passes)
       layers.attach()
       attachInput(root, ui, copy, passes, repaint, fail)

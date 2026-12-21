@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 // Keyword enums
 // ---------------------------------------------------------------------------
 
+pub const ContainerType = enum(u8) { normal, inline_size, size };
 pub const Display = enum(u8) { block, inline_, inline_block, flex, inline_flex, grid, inline_grid, none, contents, list_item };
 pub const Position = enum(u8) { static, relative, absolute, fixed, sticky };
 pub const BoxSizing = enum(u8) { content_box, border_box };
@@ -34,6 +35,7 @@ pub const Cursor = enum(u8) { auto, default, pointer, text, move, grab, grabbing
 pub const PointerEvents = enum(u8) { auto, none };
 pub const UserSelect = enum(u8) { auto, none, text, all, contain };
 pub const BorderStyle = enum(u8) { none, hidden, solid, dashed, dotted, double, groove, ridge, inset, outset };
+pub const ImageRendering = enum(u8) { auto, pixelated };
 pub const ObjectFit = enum(u8) { fill, contain, cover, none, scale_down };
 pub const WordBreak = enum(u8) { normal, break_all, keep_all, break_word };
 pub const OverflowWrap = enum(u8) { normal, break_word, anywhere };
@@ -46,6 +48,7 @@ pub const BackgroundClip = enum(u8) { border_box, padding_box, content_box, text
 pub const AnimationDirection = enum(u8) { normal, reverse, alternate, alternate_reverse };
 pub const AnimationFill = enum(u8) { none, forwards, backwards, both };
 pub const AnimationPlayState = enum(u8) { running, paused };
+pub const ScrollbarWidth = enum(u8) { auto, thin, none };
 pub const ScrollBehavior = enum(u8) { auto, smooth };
 pub const GridAutoFlow = enum(u8) { row, column, row_dense, column_dense };
 
@@ -157,6 +160,7 @@ pub const GridLine = struct {
 pub const PropId = enum(u16) {
     // layout
     display,
+    container_type,
     position,
     box_sizing,
     top,
@@ -221,6 +225,8 @@ pub const PropId = enum(u16) {
     vertical_align,
     // visual
     color,
+    fill,
+    stroke,
     background_color,
     background_image,
     background_size,
@@ -243,6 +249,7 @@ pub const PropId = enum(u16) {
     pointer_events,
     user_select,
     object_fit,
+    image_rendering,
     filter,
     backdrop_filter,
     // text
@@ -280,6 +287,7 @@ pub const PropId = enum(u16) {
     app_region,
     resize,
     scroll_behavior,
+    scrollbar_width,
     // shorthands (only stored when they contain var())
     margin,
     padding,
@@ -320,7 +328,8 @@ pub const PropId = enum(u16) {
 
     pub fn isInherited(p: PropId) bool {
         return switch (p) {
-            .color, .font_family, .font_size, .font_weight, .font_style, .line_height, .letter_spacing, .word_spacing, .text_align, .text_transform, .text_indent, .text_shadow, .white_space, .word_break, .overflow_wrap, .tab_size, .caret_color, .accent_color, .list_style_type, .cursor, .visibility, .pointer_events, .custom => true,
+            .fill, .stroke => true,
+            .color, .font_family, .font_size, .font_weight, .font_style, .line_height, .letter_spacing, .word_spacing, .text_align, .text_transform, .text_indent, .text_shadow, .white_space, .word_break, .overflow_wrap, .tab_size, .caret_color, .accent_color, .list_style_type, .cursor, .visibility, .pointer_events, .image_rendering, .custom => true,
             else => false,
         };
     }
@@ -411,8 +420,22 @@ pub fn parseDeclaration(
     important: bool,
     out: *std.ArrayList(Declaration),
 ) ParseError!void {
+    return parseDeclarationInto(arena, arena, name, value_toks, value_src, important, out);
+}
+
+/// Allow a stylesheet to reuse one growing list while the parsed values
+/// themselves (strings, gradients, etc.) still belong to its arena.
+pub fn parseDeclarationInto(
+    arena: Allocator,
+    list_allocator: Allocator,
+    name: []const u8,
+    value_toks: []const Token,
+    value_src: []const u8,
+    important: bool,
+    out: *std.ArrayList(Declaration),
+) ParseError!void {
     if (name.len > 2 and name[0] == '-' and name[1] == '-') {
-        try out.append(arena, .{
+        try out.append(list_allocator, .{
             .prop = .custom,
             .name = try arena.dupe(u8, name),
             .value = .{ .raw = try arena.dupe(u8, std.mem.trim(u8, value_src, " \t\r\n")) },
@@ -422,7 +445,7 @@ pub fn parseDeclaration(
     }
     const prop = PropId.fromName(name) orelse return error.Invalid;
     if (containsVar(value_toks)) {
-        try out.append(arena, .{ .prop = prop, .value = .{ .raw = try arena.dupe(u8, std.mem.trim(u8, value_src, " \t\r\n")) }, .important = important });
+        try out.append(list_allocator, .{ .prop = prop, .value = .{ .raw = try arena.dupe(u8, std.mem.trim(u8, value_src, " \t\r\n")) }, .important = important });
         return;
     }
     var s = Stream.init(value_toks);
@@ -434,16 +457,16 @@ pub fn parseDeclaration(
                 _ = s.next();
                 if (!s.atEnd()) return error.Invalid;
                 const k = std.meta.stringToEnum(Keyword, kw).?;
-                for (longhandsOf(prop)) |lp| try out.append(arena, .{ .prop = lp, .value = .{ .keyword = k }, .important = important });
-                if (longhandsOf(prop).len == 0) try out.append(arena, .{ .prop = prop, .value = .{ .keyword = k }, .important = important });
+                for (longhandsOf(prop)) |lp| try out.append(list_allocator, .{ .prop = lp, .value = .{ .keyword = k }, .important = important });
+                if (longhandsOf(prop).len == 0) try out.append(list_allocator, .{ .prop = prop, .value = .{ .keyword = k }, .important = important });
                 return;
             }
         }
     }
     const start_len = out.items.len;
     errdefer out.shrinkRetainingCapacity(start_len);
-    var p = Parser{ .arena = arena, .s = &s, .out = out, .important = important };
-    try p.parse(prop);
+    var p = Parser{ .arena = arena, .list_allocator = list_allocator, .s = &s, .out = out, .important = important, .property = prop };
+    try p.parse();
     if (!s.atEnd()) {
         out.shrinkRetainingCapacity(start_len);
         return error.Invalid;
@@ -501,6 +524,7 @@ fn enumFromIdent(comptime E: type, text: []const u8) ?E {
 fn enumFor(p: PropId) ?type {
     return switch (p) {
         .display => Display,
+        .container_type => ContainerType,
         .position => Position,
         .box_sizing => BoxSizing,
         .flex_direction => FlexDirection,
@@ -519,6 +543,7 @@ fn enumFor(p: PropId) ?type {
         .user_select => UserSelect,
         .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .outline_style => BorderStyle,
         .object_fit => ObjectFit,
+        .image_rendering => ImageRendering,
         .word_break => WordBreak,
         .overflow_wrap => OverflowWrap,
         .app_region => AppRegion,
@@ -528,6 +553,7 @@ fn enumFor(p: PropId) ?type {
         .background_repeat => BackgroundRepeat,
         .background_clip => BackgroundClip,
         .scroll_behavior => ScrollBehavior,
+        .scrollbar_width => ScrollbarWidth,
         .grid_auto_flow => GridAutoFlow,
         else => null,
     };
@@ -537,19 +563,26 @@ const Parser = struct {
     arena: Allocator,
     s: *Stream,
     out: *std.ArrayList(Declaration),
+    list_allocator: Allocator,
     important: bool,
 
+    // Keep the dispatch key with the parser. On arm64, the LLVM machine
+    // outliner in Zig 0.17 ReleaseSmall can overwrite a second argument
+    // while setting up this large switch, corrupting its jump-table index.
+    property: PropId = .custom,
+
     fn emit(p: *Parser, prop: PropId, v: Value) !void {
-        try p.out.append(p.arena, .{ .prop = prop, .value = v, .important = p.important });
+        try p.out.append(p.list_allocator, .{ .prop = prop, .value = v, .important = p.important });
     }
 
-    fn parse(p: *Parser, prop: PropId) ParseError!void {
+    fn parse(p: *Parser) ParseError!void {
+        const prop = p.property;
         const s = p.s;
         switch (prop) {
-            inline .display, .position, .box_sizing, .flex_direction, .flex_wrap, .justify_content, .justify_items, .justify_self, .align_items, .align_self, .align_content, .overflow_x, .overflow_y, .visibility, .font_style, .text_align, .white_space, .text_overflow, .text_transform, .cursor, .pointer_events, .user_select, .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .outline_style, .object_fit, .word_break, .overflow_wrap, .app_region, .vertical_align, .list_style_type, .resize, .background_repeat, .background_clip, .scroll_behavior => |pp| {
+            inline .display, .container_type, .position, .box_sizing, .flex_direction, .flex_wrap, .justify_content, .justify_items, .justify_self, .align_items, .align_self, .align_content, .overflow_x, .overflow_y, .visibility, .font_style, .text_align, .white_space, .text_overflow, .text_transform, .cursor, .pointer_events, .user_select, .border_top_style, .border_right_style, .border_bottom_style, .border_left_style, .outline_style, .object_fit, .image_rendering, .word_break, .overflow_wrap, .app_region, .vertical_align, .list_style_type, .resize, .background_repeat, .background_clip, .scroll_behavior, .scrollbar_width => |pp| {
                 const E = comptime enumFor(pp).?;
                 const v = try p.enumValue(E);
-                try p.emit(pp, .{ .enum_val = @intFromEnum(v) });
+                try p.emit(pp, .{ .enum_val = @backingInt(v) });
             },
             .grid_auto_flow => {
                 var col = false;
@@ -560,7 +593,7 @@ const Parser = struct {
                     if (std.ascii.eqlIgnoreCase(t.text, "column")) col = true else if (std.ascii.eqlIgnoreCase(t.text, "dense")) dense = true else if (!std.ascii.eqlIgnoreCase(t.text, "row")) return error.Invalid;
                 }
                 const v: GridAutoFlow = if (col) (if (dense) .column_dense else .column) else (if (dense) .row_dense else .row);
-                try p.emit(.grid_auto_flow, .{ .enum_val = @intFromEnum(v) });
+                try p.emit(.grid_auto_flow, .{ .enum_val = @backingInt(v) });
             },
             .top, .right, .bottom, .left, .width, .height, .min_width, .min_height, .margin_top, .margin_right, .margin_bottom, .margin_left, .flex_basis => {
                 try p.emit(prop, try p.lengthOrKeyword(&.{ .auto, .content, .min_content, .max_content, .fit_content }));
@@ -592,13 +625,19 @@ const Parser = struct {
             .aspect_ratio => {
                 if (s.eatIdent("auto")) return p.emit(prop, .{ .keyword = .auto });
                 const a = values.parseNumber(s) orelse return error.Invalid;
+                if (a < 0) return error.Invalid;
                 var r = a;
                 if (s.eatDelim('/')) {
                     const b = values.parseNumber(s) orelse return error.Invalid;
-                    if (b == 0) return error.Invalid;
-                    r = a / b;
+                    if (b < 0) return error.Invalid;
+                    r = if (b == 0) 0 else a / b;
                 }
+                if (r == 0 or !std.math.isFinite(r)) return p.emit(prop, .{ .keyword = .auto });
                 try p.emit(prop, .{ .number = r });
+            },
+            .fill, .stroke => {
+                if (s.eatIdent("none")) return p.emit(prop, .{ .keyword = .none });
+                try p.emit(prop, .{ .color = values.parseColor(s) orelse return error.Invalid });
             },
             .color, .background_color, .border_top_color, .border_right_color, .border_bottom_color, .border_left_color, .outline_color, .text_decoration_color, .caret_color, .accent_color => {
                 if (s.eatIdent("auto")) return p.emit(prop, .{ .keyword = .auto });
@@ -759,7 +798,7 @@ const Parser = struct {
                 var vs: [4]Value = undefined;
                 const n = try p.upTo4(&vs, struct {
                     fn f(pp: *Parser) ParseError!Value {
-                        return .{ .enum_val = @intFromEnum(try pp.enumValue(BorderStyle)) };
+                        return .{ .enum_val = @backingInt(try pp.enumValue(BorderStyle)) };
                     }
                 }.f);
                 try p.emitBox(longhandsOf(prop), vs[0..n]);
@@ -819,7 +858,7 @@ const Parser = struct {
                 };
                 for (sides) |w| {
                     try p.emit(w, .{ .length = width });
-                    try p.emit(styleFor(w), .{ .enum_val = @intFromEnum(style) });
+                    try p.emit(styleFor(w), .{ .enum_val = @backingInt(style) });
                     try p.emit(colorFor(w), .{ .color = color });
                 }
             },
@@ -853,16 +892,18 @@ const Parser = struct {
                 }
                 try p.emit(.flex_grow, .{ .number = grow orelse 1 });
                 try p.emit(.flex_shrink, .{ .number = shrink orelse 1 });
-                try p.emit(.flex_basis, basis orelse .{ .length = .{} });
+                // Browsers expand an omitted basis to 0%. In an indefinite
+                // column that measures the contents, unlike an explicit 0px.
+                try p.emit(.flex_basis, basis orelse .{ .length = Length.fromPct(0) });
             },
             .flex_flow => {
                 while (!s.atEnd()) {
                     const t = s.next();
                     if (t.tag != .ident) return error.Invalid;
                     if (enumFromIdent(FlexDirection, t.text)) |d| {
-                        try p.emit(.flex_direction, .{ .enum_val = @intFromEnum(d) });
+                        try p.emit(.flex_direction, .{ .enum_val = @backingInt(d) });
                     } else if (enumFromIdent(FlexWrap, t.text)) |w| {
-                        try p.emit(.flex_wrap, .{ .enum_val = @intFromEnum(w) });
+                        try p.emit(.flex_wrap, .{ .enum_val = @backingInt(w) });
                     } else return error.Invalid;
                 }
             },
@@ -875,16 +916,16 @@ const Parser = struct {
             .overflow => {
                 const a = try p.enumValue(Overflow);
                 const b = if (s.atEnd()) a else try p.enumValue(Overflow);
-                try p.emit(.overflow_x, .{ .enum_val = @intFromEnum(a) });
-                try p.emit(.overflow_y, .{ .enum_val = @intFromEnum(b) });
+                try p.emit(.overflow_x, .{ .enum_val = @backingInt(a) });
+                try p.emit(.overflow_y, .{ .enum_val = @backingInt(b) });
             },
             .place_items, .place_content, .place_self => {
                 const lh = longhandsOf(prop);
                 const a = try p.enumValue(Align);
                 var j: Justify = alignToJustify(a);
                 if (!s.atEnd()) j = try p.enumValue(Justify);
-                try p.emit(lh[0], .{ .enum_val = @intFromEnum(a) });
-                try p.emit(lh[1], .{ .enum_val = @intFromEnum(j) });
+                try p.emit(lh[0], .{ .enum_val = @backingInt(a) });
+                try p.emit(lh[1], .{ .enum_val = @backingInt(j) });
             },
             .background => try p.backgroundShorthand(),
             .font => try p.fontShorthand(),
@@ -967,7 +1008,7 @@ const Parser = struct {
         const t = s.peek();
         if (t.tag == .ident) {
             const table = .{
-                .{ "xx-small", 9.0 }, .{ "x-small", 10.0 }, .{ "small", 13.0 }, .{ "medium", 16.0 },
+                .{ "xx-small", 9.0 }, .{ "x-small", 10.0 }, .{ "small", 13.0 },    .{ "medium", 16.0 },
                 .{ "large", 18.0 },   .{ "x-large", 24.0 }, .{ "xx-large", 32.0 }, .{ "xxx-large", 48.0 },
             };
             inline for (table) |e| {
@@ -1296,7 +1337,7 @@ const Parser = struct {
                 if (eq(t.text, "opacity")) break :blk .{ .opacity = numOrPct(&bs) orelse 1 };
                 if (eq(t.text, "hue-rotate")) break :blk .{ .hue_rotate = values.parseAngle(&bs) orelse 0 };
                 if (eq(t.text, "drop-shadow")) {
-                    var sub = Parser{ .arena = p.arena, .s = &bs, .out = p.out, .important = false };
+                    var sub = Parser{ .arena = p.arena, .s = &bs, .out = p.out, .list_allocator = p.list_allocator, .important = false };
                     const l = try sub.shadowList();
                     break :blk .{ .drop_shadow = if (l.len > 0) l[0] else .{} };
                 }
@@ -1328,7 +1369,7 @@ const Parser = struct {
                 } else return error.Invalid;
                 if (!bs.eatComma()) return error.Invalid;
                 var pattern: std.ArrayList(Track) = .empty;
-                var sub = Parser{ .arena = p.arena, .s = &bs, .out = p.out, .important = false };
+                var sub = Parser{ .arena = p.arena, .s = &bs, .out = p.out, .list_allocator = p.list_allocator, .important = false };
                 while (!bs.atEnd()) try pattern.append(p.arena, try sub.track());
                 for (0..@min(count, 1000)) |_| try list.appendSlice(p.arena, pattern.items);
                 continue;
@@ -1362,7 +1403,7 @@ const Parser = struct {
             _ = s.next();
             const body = s.functionBody();
             var bs = Stream.init(body);
-            var sub = Parser{ .arena = p.arena, .s = &bs, .out = p.out, .important = false };
+            var sub = Parser{ .arena = p.arena, .s = &bs, .out = p.out, .list_allocator = p.list_allocator, .important = false };
             const mn = try p.arena.create(Track);
             mn.* = try sub.track();
             if (!bs.eatComma()) return error.Invalid;
@@ -1443,7 +1484,7 @@ const Parser = struct {
         }
         try p.emit(.background_color, .{ .color = color orelse .{ .rgba = geom.Color.transparent } });
         try p.emit(.background_image, .{ .images = images.items });
-        try p.emit(.background_repeat, .{ .enum_val = @intFromEnum(repeat orelse .repeat) });
+        try p.emit(.background_repeat, .{ .enum_val = @backingInt(repeat orelse .repeat) });
         try p.emit(.background_position, pos orelse .{ .pair = .{ .a = .{}, .b = .{} } });
         try p.emit(.background_size, size orelse .{ .bg_size = .{ .size = .{ .w = null, .h = null } } });
     }
@@ -1494,7 +1535,7 @@ const Parser = struct {
             } else lh = .{ .length = try p.length() };
         }
         const fam = try p.fontFamily();
-        try p.emit(.font_style, .{ .enum_val = @intFromEnum(style) });
+        try p.emit(.font_style, .{ .enum_val = @backingInt(style) });
         try p.emit(.font_weight, .{ .number = weight });
         try p.emit(.font_size, size);
         try p.emit(.line_height, lh);
@@ -1650,7 +1691,7 @@ pub fn parseGradient(arena: Allocator, name: []const u8, body: []const Token) Pa
                     continue;
                 } else if (t.tag == .ident and eq(t.text, "at")) {
                     _ = s.next();
-                    var pp = Parser{ .arena = arena, .s = &s, .out = undefined, .important = false };
+                    var pp = Parser{ .arena = arena, .s = &s, .out = undefined, .list_allocator = arena, .important = false };
                     const pos = try pp.position();
                     g.cx = pos.pair.a;
                     g.cy = pos.pair.b;

@@ -22,6 +22,10 @@ static void until(const std::function<bool()>& predicate, const char* message) {
     const auto deadline = GetTickCount64() + 20000;
     while (!predicate()) { require(GetTickCount64() < deadline, message); Sleep(20); }
 }
+// Use a distinct, offline URL so WebView2 raises SourceChanged even if
+// the initial document is already about:blank.
+static constexpr char initialUrl[] = "about:blank?navigation";
+static std::atomic<bool> commitMatches{false}, finishMatches{false};
 static std::atomic<int> navigated{0}, popups{0};
 static std::atomic<bool> ctrlDuringNavigation{false}, popupMatches{false};
 static LRESULT CALLBACK holdCtrlKey(int code, WPARAM wParam, LPARAM lParam) {
@@ -36,7 +40,10 @@ static LRESULT CALLBACK holdCtrlKey(int code, WPARAM wParam, LPARAM lParam) {
 static void event(uint32_t, const char* type, const char* detail) {
     if (std::string(type) == "will-navigate") {
         ctrlDuringNavigation = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    } else if (std::string(type) == "did-commit-navigation") {
+        commitMatches = detail && std::string(detail) == initialUrl;
     } else if (std::string(type) == "did-navigate") {
+        finishMatches = detail && std::string(detail) == initialUrl;
         ++navigated;
     } else if (std::string(type) == "new-window-open") {
         try {
@@ -102,13 +109,15 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
-            view = init(41, parent, "native", "about:blank", 0, 0, 100, 100, false,
+            view = init(41, parent, "native", initialUrl, 0, 0, 100, 100, false,
                 "persist:browser-regression", nullptr, event, nullptr, nullptr, nullptr,
                 "", "", "", false, true);
             require(view != nullptr, "Create browser view");
             until([] { return navigated.load() > 0 || popups.load() > 0; }, "Initial navigation missing");
             require(ctrlDuringNavigation, "Test requires Ctrl held during the initial navigation");
             require(navigated > 0 && popups == 0, "Host navigation was incorrectly treated as Ctrl-click");
+            require(commitMatches, "did-commit-navigation detail must be the URL string");
+            require(finishMatches, "did-navigate detail must be the URL string");
             evaluate(view, "window.open('about:blank?popup', '_blank')");
             until([] { return popups.load() > 0; }, "Popup request did not reach the app");
             require(popups == 1 && popupMatches, "Expected one popup event with requested URL");

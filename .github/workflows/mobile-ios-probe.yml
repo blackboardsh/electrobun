@@ -1,0 +1,63 @@
+name: Spark iOS simulator probe
+on:
+  push:
+    branches: [prototype/mobile-combined]
+    paths: ['package/src/mobile/ios/**', 'package/src/mobile/*.mjs', 'package/src/mobile/native/**', 'package/src/mobile/*.js', 'package/src/mobile/build.mjs', 'package/src/mobile/stage*.mjs', 'templates/spark-mobile*/**', 'templates/mobile-zig/**', 'templates/mobile-rust/**', '.github/workflows/mobile-ios-probe.yml']
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Spark compiler
+        run: |
+          npm ci --prefix package/src/browser/hop --no-fund --no-audit
+      - uses: actions/checkout@v4
+        with:
+          repository: blackboardsh/hutch
+          ref: 20750d92db35a2c90e4a265098813d6e38a66d75
+          path: mobile-hutch
+      - name: Build Hutch
+        working-directory: mobile-hutch
+        run: |
+          bash scripts/setup.sh
+          ./vendors/zig/zig build
+      - name: Build simulator and unsigned device apps through Hutch
+        run: |
+          xcodebuild -version
+          rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+          export ZIG="$PWD/mobile-hutch/vendors/zig/zig"
+          export HUTCH="$PWD/mobile-hutch/zig-out/bin/hutch-engine"
+          package/src/ui-core/build-browser.sh
+          node package/src/browser/hop/build.mjs
+          node --test package/src/mobile/{run-ios,distribution,stage}.test.mjs
+          node package/src/mobile/stage.mjs
+          export ELECTROBUN_MOBILE_SDK="$PWD/package/dist/mobile"
+          mkdir simulator
+          for app in spark-mobile mobile-zig mobile-rust spark-mobile-webview spark-mobile-kitchen-sink spark-mobile-notes; do
+            (
+              cd "templates/$app"
+              "$HUTCH" electrobun build --target=ios
+              "$HUTCH" electrobun build --target=ios --device
+              file build/device-ios/*.app/Spark | grep arm64
+              ditto -c -k --keepParent build/dev-ios/*.app "../../simulator/$app.zip"
+            )
+          done
+      - name: Launch all six apps in one iPhone Simulator
+        run: node package/src/mobile/ios/smoke.mjs templates/{spark-mobile*,mobile-zig,mobile-rust}/build/dev-ios/*.app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-simulator
+          retention-days: 5
+          path: |
+            spark-ios*.png
+            simulator/*.zip

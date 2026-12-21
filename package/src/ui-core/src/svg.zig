@@ -3,6 +3,7 @@
 //! attributes). Rasterization is done by the platform backend.
 const std = @import("std");
 const dom = @import("dom.zig");
+const style = @import("style.zig");
 const geom = @import("geom.zig");
 const values = @import("css/values.zig");
 const tok = @import("css/tokenizer.zig");
@@ -107,10 +108,37 @@ fn parseColorStr(s: []const u8, current: Color) ?Color {
     };
 }
 
+const PaintColors = struct { fill: ?Color, stroke: ?Color };
+
+fn resolveColor(value: ?values.ColorValue, current: Color) ?Color {
+    return switch (value orelse return null) {
+        .rgba => |color| color,
+        .current_color => current,
+    };
+}
+
+pub fn computedPaint(n: *const dom.Node) ?PaintColors {
+    const ns = style.get(n) orelse return null;
+    if (!ns.s.in_svg) return null;
+    return .{
+        .fill = resolveColor(ns.s.fill, ns.s.color),
+        .stroke = resolveColor(ns.s.stroke, ns.s.color),
+    };
+}
+
 fn applyPaint(doc: *const dom.Document, n: *const dom.Node, p: *Paint, current: Color) void {
-    // presentation attributes and the style attribute (simple declarations)
-    const names = [_][]const u8{ "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "opacity", "fill-opacity", "stroke-opacity", "fill-rule", "color" };
     var cur = current;
+    if (computedPaint(n)) |colors| {
+        p.fill = colors.fill;
+        p.stroke = colors.stroke;
+    } else {
+        // Standalone SVG documents may not have a style engine.
+        for ([_][]const u8{ "color", "fill", "stroke" }) |name| {
+            const v = styleValue(doc, n, name) orelse attr(doc, n, name) orelse continue;
+            applyOne(p, name, v, &cur);
+        }
+    }
+    const names = [_][]const u8{ "stroke-width", "stroke-linecap", "stroke-linejoin", "opacity", "fill-opacity", "stroke-opacity", "fill-rule" };
     for (names) |name| {
         const v = attr(doc, n, name) orelse styleValue(doc, n, name) orelse continue;
         applyOne(p, name, v, &cur);

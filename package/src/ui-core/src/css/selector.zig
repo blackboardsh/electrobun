@@ -105,11 +105,9 @@ pub fn parseList(arena: Allocator, interner: *Interner, toks: []const Token) Par
     var parts: [256][]const Token = undefined;
     const n = values.Stream.splitCommas(toks, &parts);
     if (n > parts.len) return error.Invalid;
-    var list: std.ArrayList(Selector) = .empty;
-    for (parts[0..n]) |p| {
-        try list.append(arena, try parseOne(arena, interner, p));
-    }
-    return list.items;
+    const list = try arena.alloc(Selector, n);
+    for (parts[0..n], list) |p, *sel| sel.* = try parseOne(arena, interner, p);
+    return list;
 }
 
 /// Forgiving variant for :is()/:where(): invalid entries are dropped.
@@ -127,6 +125,15 @@ fn parseForgiving(arena: Allocator, interner: *Interner, toks: []const Token) Pa
     return list.items;
 }
 
+// Most compounds have only one class, attribute or pseudo. The default
+// ArrayList growth would reserve a cache line for each of these tiny lists
+// for the lifetime of the stylesheet.
+fn appendPart(comptime T: type, arena: Allocator, list: *std.ArrayList(T), item: T) Allocator.Error!void {
+    if (list.items.len == list.capacity)
+        try list.ensureTotalCapacityPrecise(arena, @max(1, list.capacity *| 2));
+    list.appendAssumeCapacity(item);
+}
+
 pub fn parseOne(arena: Allocator, interner: *Interner, toks_in: []const Token) ParseError!Selector {
     var toks = toks_in;
     // trim whitespace
@@ -140,7 +147,7 @@ pub fn parseOne(arena: Allocator, interner: *Interner, toks_in: []const Token) P
     var pending_comb: ?Combinator = null;
     // relative selector (nested `> .a` or :has(> .a)) starts with a combinator
     if (combinatorOf(toks[0])) |c| {
-        try compounds.append(arena, .{ .nesting = true });
+        try appendPart(Compound, arena, &compounds, .{ .nesting = true });
         pending_comb = c;
         i = 1;
     }
@@ -157,11 +164,11 @@ pub fn parseOne(arena: Allocator, interner: *Interner, toks_in: []const Token) P
             continue;
         }
         if (compounds.items.len > 0) {
-            try combinators.append(arena, pending_comb orelse return error.Invalid);
+            try appendPart(Combinator, arena, &combinators, pending_comb orelse return error.Invalid);
         }
         pending_comb = null;
         const c = try parseCompound(arena, interner, toks, &i);
-        try compounds.append(arena, c);
+        try appendPart(Compound, arena, &compounds, c);
     }
     if (pending_comb != null and pending_comb.? != .descendant) return error.Invalid;
     if (compounds.items.len == 0) return error.Invalid;
@@ -228,7 +235,7 @@ fn parseCompound(arena: Allocator, interner: *Interner, toks: []const Token, ip:
                 },
                 '.' => {
                     if (i + 1 >= toks.len or toks[i + 1].tag != .ident) return error.Invalid;
-                    try classes.append(arena, try interner.intern(try unescapeIdent(arena, toks[i + 1].text)));
+                    try appendPart(Atom, arena, &classes, try interner.intern(try unescapeIdent(arena, toks[i + 1].text)));
                     i += 2;
                 },
                 else => break,
@@ -240,7 +247,7 @@ fn parseCompound(arena: Allocator, interner: *Interner, toks: []const Token, ip:
             .lbracket => {
                 i += 1;
                 const a = try parseAttr(arena, interner, toks, &i);
-                try attrs.append(arena, a);
+                try appendPart(AttrSel, arena, &attrs, a);
             },
             .colon => {
                 i += 1;
@@ -261,7 +268,7 @@ fn parseCompound(arena: Allocator, interner: *Interner, toks: []const Token, ip:
                             continue;
                         }
                     }
-                    try pseudos.append(arena, simplePseudo(pt.text) orelse return error.Invalid);
+                    try appendPart(Pseudo, arena, &pseudos, simplePseudo(pt.text) orelse return error.Invalid);
                 } else if (pt.tag == .function) {
                     i += 1;
                     const start = i;
@@ -278,7 +285,7 @@ fn parseCompound(arena: Allocator, interner: *Interner, toks: []const Token, ip:
                     }
                     const body = toks[start..i];
                     i += 1;
-                    try pseudos.append(arena, try functionalPseudo(arena, interner, pt.text, body));
+                    try appendPart(Pseudo, arena, &pseudos, try functionalPseudo(arena, interner, pt.text, body));
                 } else return error.Invalid;
             },
             else => break,

@@ -1,7 +1,8 @@
+import {fullSDK} from './sdk-files.js'
 import { build } from 'esbuild'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-const sdk = Object.fromEntries(['index.ts', 'thumper.ts', 'thunder.ts'].map(name => [
+const sdk = Object.fromEntries(fullSDK.map(name => [
   name, readFileSync(new URL('../../sdks/hop/' + name, import.meta.url), 'utf8'),
 ]))
 await build({

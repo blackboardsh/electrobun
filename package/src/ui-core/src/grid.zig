@@ -44,7 +44,7 @@ fn resolveTrackSize(t: props.Track, basis: ?f32, ctx: values.Ctx) ?f32 {
     return switch (t) {
         .fixed => |l| blk: {
             const lp = values.computeLength(l, ctx);
-            if (lp.pct != 0 and basis == null) break :blk null;
+            if (lp.hasPct() and basis == null) break :blk null;
             break :blk lp.resolve(basis orelse 0);
         },
         else => null,
@@ -79,7 +79,7 @@ fn expandTracks(a: std.mem.Allocator, list: props.TrackList, inner: ?f32, gap: f
 pub fn layoutGrid(L: *Layout, it: Item, st: *const Style, box: *Box, in: Inputs) !Output {
     const a = L.scratch.allocator();
     const pb = box.padding.add(box.border);
-    const r = Layout.resolveSizes(st, box, in.cb_w, in.cb_h);
+    const r = Layout.containerSizes(st, box, in);
     const margins = layout.resolveMargins(st, in.cb_w orelse 0);
     const ctx: values.Ctx = .{ .em = st.font_size, .rem = st.font_size, .vw = L.viewport_w, .vh = L.viewport_h };
 
@@ -295,7 +295,8 @@ pub fn layoutGrid(L: *Layout, it: Item, st: *const Style, box: *Box, in: Inputs)
         const avail_w = @max(0, cell_w - g.margin.left - g.margin.right);
         const avail_h = @max(0, cell_h - g.margin.top - g.margin.bottom);
         const known_w: ?f32 = if (ja == .stretch and g.st.width == .auto and g.st.margin[1] != .auto and g.st.margin[3] != .auto) avail_w else null;
-        const known_h: ?f32 = if (aa == .stretch and g.st.height == .auto and g.st.margin[0] != .auto and g.st.margin[2] != .auto) avail_h else null;
+        const stretch_h = aa == .stretch and g.st.height == .auto and g.st.margin[0] != .auto and g.st.margin[2] != .auto;
+        const known_h: ?f32 = if (stretch_h and (g.st.resize != .vertical or (try L.boxOf(g.item)).resized_height == null)) avail_h else null;
         const o = try L.compute(g.item, .{ .known_w = known_w, .known_h = known_h, .avail_w = .{ .definite = avail_w }, .avail_h = .{ .definite = avail_h }, .cb_w = cell_w, .cb_h = cell_h, .sizing = .fit, .perform = in.perform });
         var x = cell_x + g.margin.left;
         var y = cell_y + g.margin.top;

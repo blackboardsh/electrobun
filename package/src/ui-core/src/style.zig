@@ -4,6 +4,7 @@
 const std = @import("std");
 const dom = @import("dom.zig");
 const geom = @import("geom.zig");
+const scrollbar = @import("scrollbar.zig");
 const atom_mod = @import("atom.zig");
 const tok = @import("css/tokenizer.zig");
 const values = @import("css/values.zig");
@@ -56,7 +57,7 @@ pub const SizeVal = union(enum) {
 
     pub fn resolve(s: SizeVal, basis: ?f32) ?f32 {
         return switch (s) {
-            .len => |v| if (v.pct != 0 and basis == null) null else v.resolve(basis orelse 0),
+            .len => |v| if (v.hasPct() and basis == null) null else v.resolve(basis orelse 0),
             else => null,
         };
     }
@@ -134,6 +135,7 @@ pub const Image = union(enum) {
 pub const Style = struct {
     // box
     display: props.Display = .inline_,
+    container_type: props.ContainerType = .normal,
     position: props.Position = .static,
     box_sizing: props.BoxSizing = .content_box,
     inset: [4]LenAuto = .{ .auto, .auto, .auto, .auto }, // top right bottom left
@@ -178,6 +180,10 @@ pub const Style = struct {
     vertical_align: props.VerticalAlign = .baseline,
     // visual
     color: Color = Color.black,
+    // Inherited SVG paint. Resolve currentColor on the painted shape.
+    fill: ?values.ColorValue = .{ .rgba = Color.black },
+    stroke: ?values.ColorValue = null,
+    in_svg: bool = false,
     background_color: Color = .{},
     background_image: []const Image = &.{},
     background_size: props.BackgroundSize = .{ .size = .{ .w = null, .h = null } },
@@ -200,6 +206,7 @@ pub const Style = struct {
     pointer_events: props.PointerEvents = .auto,
     user_select: props.UserSelect = .auto,
     object_fit: props.ObjectFit = .fill,
+    image_rendering: props.ImageRendering = .auto,
     filter: []const Filter = &.{},
     backdrop_filter: []const Filter = &.{},
     // text
@@ -233,6 +240,7 @@ pub const Style = struct {
     app_region: props.AppRegion = .none,
     resize: props.Resize = .none,
     scroll_behavior: props.ScrollBehavior = .auto,
+    scrollbar_width: props.ScrollbarWidth = .auto,
     /// custom properties visible to this element
     customs: ?*const CustomMap = null,
 
@@ -319,6 +327,7 @@ pub const NodeStyle = struct {
     after: ?*Style = null,
     placeholder: ?*Style = null,
     marker: ?*Style = null,
+    scrollbars: ?*const scrollbar.Theme = null,
     /// keyframe animation names currently applied (for animation restarts)
     generation: u32 = 0,
 };
@@ -356,6 +365,8 @@ const RuleRef = struct {
     pseudo: sel_mod.PseudoElement,
 };
 
+const Observation = struct { id: NodeId, query: *const sheet_mod.MediaQuery };
+
 pub const Engine = struct {
     gpa: Allocator,
     ua_sheet: ?*sheet_mod.Stylesheet = null,
@@ -370,10 +381,18 @@ pub const Engine = struct {
     env_dirty: bool = true,
     root_font_size: f32 = 16,
     has_pseudo_rules: bool = false,
+    has_scrollbar_rules: bool = false,
     /// called when a node's computed style changes (old may be null)
     on_style_change: ?*const fn (ctx: ?*anyopaque, doc: *Document, id: NodeId, old: ?*const Style, new: *const Style) void = null,
     on_style_change_ctx: ?*anyopaque = null,
     scratch: std.ArrayList(Match) = .empty,
+    // One observation per container and breakpoint, shared by all matching
+    // descendants. Query pointers have the same lifetime as the rule index.
+    observations: std.AutoHashMapUnmanaged(Observation, bool) = .empty,
+    pseudo_host: ?*const Style = null,
+    cqw_used: bool = false,
+    container_width: ?f32 = null,
+    width_dependencies: std.AutoHashMapUnmanaged(NodeId, f32) = .empty,
     restyled: u32 = 0,
 
     pub fn init(gpa: Allocator) Engine {
@@ -390,6 +409,8 @@ pub const Engine = struct {
         e.registry.map.deinit(e.gpa);
         e.font_faces.deinit(e.gpa);
         e.scratch.deinit(e.gpa);
+        e.observations.deinit(e.gpa);
+        e.width_dependencies.deinit(e.gpa);
         if (e.ua_sheet) |s| {
             s.deinit();
             e.gpa.destroy(s);
@@ -403,6 +424,8 @@ pub const Engine = struct {
     }
 
     fn clearIndex(e: *Engine) void {
+        e.observations.clearRetainingCapacity();
+        e.width_dependencies.clearRetainingCapacity();
         inline for (.{ &e.by_id, &e.by_class, &e.by_tag }) |m| {
             var it = m.valueIterator();
             while (it.next()) |l| l.deinit(e.gpa);
@@ -428,8 +451,20 @@ pub const Engine = struct {
                 if (!found) try layer_names.append(e.gpa, n);
             }
         }
-        var sens: dom.Sensitivity = .{ .ancestor_states = 0, .ancestor_attrs = false, .siblings = false, .has = false };
+        var sens: dom.Sensitivity = .{
+            .ancestor_states = 0,
+            .ancestor_attrs = false,
+            .siblings = false,
+            .has = false,
+            .style_key = doc.atoms.style,
+            .reads_inline_style = false,
+            .reverse_index = false,
+            .has_hosts = .{},
+            .active = .{},
+            .focus_within = .{},
+        };
         e.has_pseudo_rules = false;
+        e.has_scrollbar_rules = false;
         var order_base: u32 = 0;
         const all = [_]?*sheet_mod.Stylesheet{e.ua_sheet};
         for (all) |ua| try e.indexSheet(ua.?, true, &layer_names, order_base, &sens);
@@ -471,6 +506,10 @@ pub const Engine = struct {
                     .pseudo = subj.pseudo_element,
                 };
                 if (subj.pseudo_element != .none) e.has_pseudo_rules = true;
+                switch (subj.pseudo_element) {
+                    .scrollbar, .scrollbar_thumb, .scrollbar_track => e.has_scrollbar_rules = true,
+                    else => {},
+                }
                 if (subj.id != atom_mod.none) {
                     try addTo(e.gpa, &e.by_id, subj.id, ref);
                 } else if (subj.classes.len > 0) {
@@ -529,7 +568,7 @@ pub const Engine = struct {
                         break :blk fresh;
                     };
                     ns.s = inheritFrom(&p.s);
-                    ns.s.display = .inline_;
+                    ns.s.display = if (doc.isClosedDetailsContent(n)) .none else .inline_;
                 }
             }
             n.flags.style_dirty = false;
@@ -545,6 +584,9 @@ pub const Engine = struct {
             // reserve first so retiring the replaced arena below cannot fail
             if (old != null) try doc.reserveRetired(1);
             const fresh = try e.computeNode(doc, id, if (parent) |p| &p.s else null);
+            // Closed details suppress their content as a unit, regardless
+            // of the display value supplied by author CSS or inline styles.
+            if (doc.isClosedDetailsContent(n)) fresh.s.display = .none;
             if (doc.documentElement() == id) e.root_font_size = fresh.s.font_size;
             // Children always recompute: they shallow-copy inherited slices
             // (font_family, text_shadow, custom properties) out of this
@@ -552,7 +594,9 @@ pub const Engine = struct {
             // pointing into the replaced arena (layoutEqual and
             // on_style_change read them), so it is retired, not freed.
             child_force = true;
-            const layout_changed = if (old) |o| !layoutEqual(&o.s, &fresh.s) or hasPseudo(o) or hasPseudo(fresh) else true;
+            const layout_changed = if (old) |o| !layoutEqual(&o.s, &fresh.s) or hasPseudo(o) or hasPseudo(fresh) or
+                (n.tag == doc.atoms.textarea and !n.flags.layout_dirty and doc.getAttribute(id, "markdown") != null and
+                    @import("markdown_style.zig").needsLayout(n, &fresh.s)) else true;
             if (layout_changed) {
                 n.flags.layout_dirty = true;
                 n.flags.text_dirty = true;
@@ -570,6 +614,7 @@ pub const Engine = struct {
                 o.after = fresh.after;
                 o.placeholder = fresh.placeholder;
                 o.marker = fresh.marker;
+                o.scrollbars = fresh.scrollbars;
                 std.mem.swap(std.heap.ArenaAllocator, &o.arena, &fresh.arena);
                 doc.retire(fresh, retiredNodeStyleFree);
             } else n.style = fresh;
@@ -582,8 +627,26 @@ pub const Engine = struct {
         n.flags.force_subtree = false;
         if (recurse) {
             const me = get(n).?;
+            const is_container = me.s.container_type != .normal;
+            const outer_width = e.container_width;
+            const outer_used = e.cqw_used;
+            if (is_container) {
+                e.container_width = measuredWidth(n);
+                e.cqw_used = false;
+            }
+            defer if (is_container) {
+                e.container_width = outer_width;
+                e.cqw_used = outer_used;
+            };
             var c = n.first_child;
             while (c != null_id) : (c = doc.node(c).next) try e.visit(doc, c, me, child_force, child_deep);
+            if (is_container and e.cqw_used) {
+                // An untouched sibling may still depend on the old measurement.
+                const entry = try e.width_dependencies.getOrPut(e.gpa, id);
+                if (!entry.found_existing) entry.value_ptr.* = e.container_width.?;
+            } else if (needs) {
+                _ = e.width_dependencies.remove(id);
+            }
         }
     }
 
@@ -598,6 +661,13 @@ pub const Engine = struct {
         var computer = Computer{ .e = e, .doc = doc, .id = id, .arena = a, .parent = parent };
         ns.s = try computer.compute(e.scratch.items, doc.node(id).inline_decls.items);
         if (e.has_pseudo_rules) {
+            e.pseudo_host = &ns.s;
+            defer e.pseudo_host = null;
+            // An overlay only affects painting and hit tests. Don't create
+            // generated layout children or keep three Styles for every node.
+            if (e.has_scrollbar_rules and ns.s.scrollbar_width != .none and
+                (ns.s.overflow_x == .scroll or ns.s.overflow_x == .auto or ns.s.overflow_y == .scroll or ns.s.overflow_y == .auto))
+                try e.collectScrollbarTheme(doc, id, ns, a);
             inline for (.{ .{ sel_mod.PseudoElement.before, "before" }, .{ sel_mod.PseudoElement.after, "after" }, .{ sel_mod.PseudoElement.placeholder, "placeholder" }, .{ sel_mod.PseudoElement.marker, "marker" } }) |pe| {
                 e.scratch.clearRetainingCapacity();
                 try e.collect(doc, id, pe[0]);
@@ -614,8 +684,45 @@ pub const Engine = struct {
         return ns;
     }
 
+    fn collectScrollbarTheme(e: *Engine, doc: *Document, id: NodeId, ns: *NodeStyle, a: Allocator) !void {
+        var theme: scrollbar.Theme = .{};
+        var matched = false;
+        for ([_]sel_mod.PseudoElement{ .scrollbar, .scrollbar_track, .scrollbar_thumb }) |pe| {
+            e.scratch.clearRetainingCapacity();
+            try e.collect(doc, id, pe);
+            if (e.scratch.items.len == 0) continue;
+            matched = true;
+            var pc = Computer{ .e = e, .doc = doc, .id = id, .arena = a, .parent = &ns.s, .is_pseudo = true };
+            const ps = try pc.compute(e.scratch.items, &.{});
+            switch (pe) {
+                .scrollbar => {
+                    theme.width = if (ps.display == .none) 0 else @max(0, ps.width.resolve(null) orelse theme.width);
+                    theme.height = if (ps.display == .none) 0 else @max(0, ps.height.resolve(null) orelse theme.height);
+                    theme.track = ps.background_color;
+                },
+                .scrollbar_track => theme.track = if (ps.display == .none) .{} else ps.background_color,
+                .scrollbar_thumb => {
+                    theme.thumb = if (ps.display == .none) .{} else ps.background_color;
+                    theme.inset = if (ps.background_clip == .border_box) .{} else ps.borderWidths();
+                    theme.radius = ps.radius[0].resolve(@min(theme.width, theme.height));
+                },
+                else => unreachable,
+            }
+        }
+        if (matched) {
+            const saved = try a.create(scrollbar.Theme);
+            saved.* = theme;
+            ns.scrollbars = saved;
+        }
+    }
+
     fn collect(e: *Engine, doc: *Document, id: NodeId, pseudo: sel_mod.PseudoElement) !void {
         const n = doc.node(id);
+        // A placeholder can only be laid out when its attribute exists.
+        // Otherwise the universal UA ::placeholder rule would allocate an
+        // arena-backed pseudo on every element and force a relayout on
+        // every restyle, including paint-only hover changes.
+        if (pseudo == .placeholder and !n.hasAttr(doc.atoms.placeholder)) return;
         if (n.id_attr != atom_mod.none) if (e.by_id.get(n.id_attr)) |l| try e.matchList(doc, id, l.items, pseudo);
         for (n.classes.items, 0..) |c, i| {
             // a class listed twice must not match rules twice
@@ -630,16 +737,81 @@ pub const Engine = struct {
         std.mem.sort(Match, e.scratch.items, {}, Match.lessThan);
     }
 
+    fn queryMatches(e: *Engine, doc: *Document, id: NodeId, query: *const sheet_mod.MediaQuery) !bool {
+        if (query.target == .viewport) return query.matches(e.env);
+        // A pseudo-element may query its own originating element.
+        var parent = if (e.pseudo_host != null) id else doc.node(id).parent;
+        while (parent != null_id) : (parent = doc.node(parent).parent) {
+            const host = if (parent == id) e.pseudo_host.? else of(doc, parent);
+            if (!eligible(host, query)) continue;
+            const result = try e.observations.getOrPut(e.gpa, .{ .id = parent, .query = query });
+            if (!result.found_existing) result.value_ptr.* = measuredMatch(doc.node(parent), query);
+            return result.value_ptr.*;
+        }
+        return false;
+    }
+
+    fn eligible(host: *const Style, query: *const sheet_mod.MediaQuery) bool {
+        return host.container_type == .size or
+            (query.target == .inline_size and host.container_type == .inline_size);
+    }
+
+    fn measuredWidth(node: *const Node) f32 {
+        const box = @import("layout.zig").boxOfNode(node) orelse return 0;
+        return box.contentBox().w;
+    }
+
+    fn measuredMatch(node: *const Node, query: *const sheet_mod.MediaQuery) bool {
+        const box = @import("layout.zig").boxOfNode(node) orelse return false;
+        const rect = box.contentBox();
+        return query.matches(.{ .width = rect.w, .height = rect.h });
+    }
+
+    /// Re-evaluate after layout, including flex and grid resizes that did not
+    /// touch the container's own CSS. Only dirty subtrees crossing a threshold.
+    pub fn refreshContainers(e: *Engine, doc: *Document) bool {
+        var changed = false;
+        var widths = e.width_dependencies.iterator();
+        while (widths.next()) |entry| {
+            const id = entry.key_ptr.*;
+            const node = doc.get(id);
+            if (node == null or of(doc, id).container_type == .normal) {
+                e.width_dependencies.removeByPtr(entry.key_ptr);
+                continue;
+            }
+            const width = measuredWidth(node.?);
+            if (width == entry.value_ptr.*) continue;
+            entry.value_ptr.* = width;
+            doc.markStyleDirty(id);
+            changed = true;
+        }
+        var it = e.observations.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const node = doc.get(key.id);
+            if (node == null or !eligible(of(doc, key.id), key.query)) {
+                e.observations.removeByPtr(entry.key_ptr);
+                continue;
+            }
+            const match = measuredMatch(node.?, key.query);
+            if (match == entry.value_ptr.*) continue;
+            entry.value_ptr.* = match;
+            doc.markStyleDirty(key.id);
+            changed = true;
+        }
+        return changed;
+    }
+
     fn matchList(e: *Engine, doc: *Document, id: NodeId, list: []const RuleRef, pseudo: sel_mod.PseudoElement) !void {
         for (list) |*r| {
             if (r.pseudo != pseudo) continue;
+            if (!matchSelector(doc, r.sel, id, pseudo, null)) continue;
             var media_ok = true;
-            for (r.media) |m| if (!m.matches(e.env)) {
+            for (r.media) |m| if (!try e.queryMatches(doc, id, m)) {
                 media_ok = false;
                 break;
             };
             if (!media_ok) continue;
-            if (!matchSelector(doc, r.sel, id, pseudo, null)) continue;
             try e.scratch.append(e.gpa, .{ .rule = r });
         }
     }
@@ -657,19 +829,63 @@ fn noteSensitivity(sel: *const Selector, sens: *dom.Sensitivity) void {
     }
     for (sel.compounds, 0..) |*c, i| {
         const is_subject = i == sel.compounds.len - 1;
-        noteCompound(c, is_subject, sens);
+        noteCompound(c, is_subject, sens, atom_mod.none);
     }
 }
 
-fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity) void {
+fn candidateKey(c: *const Compound) Atom {
+    if (c.id != atom_mod.none) return c.id;
+    if (c.classes.len > 0) return c.classes[0];
+    if (c.attrs.len > 0) return c.attrs[0].name;
+    return c.tag;
+}
+
+// A bare :is() or :where() requires at least one alternative to
+// match. A negated or unkeyed alternative must remain conservative.
+fn addCandidates(set: *dom.Candidates, c: *const Compound, key: Atom) void {
+    if (key == atom_mod.none) {
+        for (c.pseudos) |p| switch (p) {
+            .is, .where => |list| {
+                for (list) |s| set.add(candidateKey(s.subject()));
+                return;
+            },
+            else => {},
+        };
+    }
+    set.add(key);
+}
+
+fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, outer_key: Atom) void {
+    const key = if (outer_key != atom_mod.none) outer_key else candidateKey(c);
+    for (c.attrs) |attr| if (attr.name == sens.style_key) {
+        sens.reads_inline_style = true;
+    };
     if (!is_subject and (c.classes.len > 0 or c.id != atom_mod.none or c.attrs.len > 0)) sens.ancestor_attrs = true;
     for (c.pseudos) |p| {
         switch (p) {
-            .first_child, .last_child, .only_child, .nth_child, .nth_last_child, .first_of_type, .last_of_type, .only_of_type, .nth_of_type, .nth_last_of_type, .empty => sens.siblings = true,
-            .has => sens.has = true,
+            .first_child, .last_child, .only_child, .nth_child, .first_of_type, .nth_of_type, .empty => sens.siblings = true,
+            .nth_last_child, .last_of_type, .only_of_type, .nth_last_of_type => {
+                sens.siblings = true;
+                sens.reverse_index = true;
+            },
+            .active => addCandidates(&sens.active, c, key),
+            .focus_within => addCandidates(&sens.focus_within, c, key),
+            .has => |list| {
+                sens.has = true;
+                addCandidates(&sens.has_hosts, c, key);
+                for (list) |*s| {
+                    // A relative sibling selector can change an earlier
+                    // sibling, outside the ancestor chain. Keep the broad
+                    // invalidation path for such rules.
+                    for (s.combinators) |op| if (op == .next_sibling or op == .subsequent_sibling) {
+                        sens.has_hosts.universal = true;
+                    };
+                    noteSensitivity(s, sens);
+                }
+            },
             .not, .is, .where => |list| for (list) |*s| {
                 // nested selectors observe the state of their own compounds
-                for (s.compounds, 0..) |*nc, k| noteCompound(nc, is_subject and k == s.compounds.len - 1, sens);
+                for (s.compounds, 0..) |*nc, k| noteCompound(nc, is_subject and k == s.compounds.len - 1, sens, if (k == s.compounds.len - 1) key else atom_mod.none);
                 for (s.combinators) |cb| if (cb == .next_sibling or cb == .subsequent_sibling) {
                     sens.siblings = true;
                 };
@@ -752,6 +968,7 @@ fn customsEqual(a: ?*const CustomMap, b: ?*const CustomMap) bool {
 /// True when two styles produce identical layout (paint-only differences).
 pub fn layoutEqual(a: *const Style, b: *const Style) bool {
     if (a.display != b.display or a.position != b.position or a.box_sizing != b.box_sizing) return false;
+    if (a.resize != b.resize) return false;
     if (!std.meta.eql(a.inset, b.inset) or !std.meta.eql(a.width, b.width) or !std.meta.eql(a.height, b.height)) return false;
     if (!std.meta.eql(a.min_width, b.min_width) or !std.meta.eql(a.min_height, b.min_height)) return false;
     if (!std.meta.eql(a.max_width, b.max_width) or !std.meta.eql(a.max_height, b.max_height)) return false;
@@ -1067,8 +1284,18 @@ const Computer = struct {
         } else {
             c.s = .{};
         }
+        if (c.doc.node(c.id).tag == c.doc.atoms.svg) c.s.in_svg = true;
         // 1) custom properties, 2) font-size, 3) everything else
         inline for (.{ Pass.custom, Pass.font, Pass.rest }) |pass| {
+            // SVG presentation attributes participate in the cascade with
+            // zero specificity. Use the same var() resolution as CSS.
+            if (pass == .rest and c.s.in_svg and !c.is_pseudo) {
+                inline for (.{ PropId.color, PropId.fill, PropId.stroke }) |prop| {
+                    if (c.doc.getAttribute(c.id, @tagName(prop))) |raw| {
+                        try c.applyDecl(&.{ .prop = prop, .value = .{ .raw = raw } }, .rest);
+                    }
+                }
+            }
             // normal: matched rules ascending, then inline
             for (matches) |m| for (m.rule.decls) |*d| if (!d.important) try c.applyDecl(d, pass);
             for (inline_decls) |*d| if (!d.important) try c.applyDecl(d, pass);
@@ -1109,12 +1336,8 @@ const Computer = struct {
         switch (pass) {
             .custom => {
                 if (d.prop == .custom) {
-                    var val = d.value.raw;
-                    if (std.mem.indexOf(u8, val, "var(") != null) {
-                        val = (try c.substitute(val, 0)) orelse return;
-                    }
                     try c.custom_names.append(c.arena, d.name);
-                    try c.custom_vals.append(c.arena, val);
+                    try c.custom_vals.append(c.arena, d.value.raw);
                 }
                 return;
             },
@@ -1127,10 +1350,16 @@ const Computer = struct {
                 for (longhandsOrSelf(d.prop)) |lp| c.applyKeyword(lp, .unset);
                 return;
             };
+            // Only computed values outlive this pass. Keeping temporary
+            // token and declaration arrays per element multiplies the cost
+            // of a CSS variable by the number of elements that reference it.
+            const scratch = c.e.gpa;
             var list: std.ArrayList(Declaration) = .empty;
-            const toks = try tok.tokenizeAll(c.arena, substituted);
+            defer list.deinit(scratch);
+            var toks = try tok.tokenizeAll(scratch, substituted);
+            defer toks.deinit(scratch);
             const name = propName(d.prop);
-            props.parseDeclaration(c.arena, name, toks.items[0 .. toks.items.len - 1], substituted, d.important, &list) catch |err| switch (err) {
+            props.parseDeclarationInto(c.arena, scratch, name, toks.items[0 .. toks.items.len - 1], substituted, d.important, &list) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Invalid => {
                     for (longhandsOrSelf(d.prop)) |lp| c.applyKeyword(lp, .unset);
@@ -1154,13 +1383,21 @@ const Computer = struct {
             c.s.customs = parent_map;
             return;
         }
+        // Resolve aliases against the complete cascade on this element, then
+        // inherit computed values. A later theme override can change a token
+        // already referenced by an earlier declaration on the same element.
+        for (c.custom_vals.items) |*value| {
+            if (std.mem.indexOf(u8, value.*, "var(") != null) {
+                value.* = (try c.substitute(value.*, 0)) orelse "initial";
+            }
+        }
         const m = try c.arena.create(CustomMap);
         m.* = .{ .parent = parent_map, .owner = c.id, .names = c.custom_names.items, .vals = c.custom_vals.items };
         c.s.customs = m;
     }
 
     fn lookupVar(c: *Computer, name: []const u8) ?[]const u8 {
-        // during the custom pass, earlier declarations on this element are visible
+        // Last declaration in cascade order wins, including forward references.
         var i = c.custom_names.items.len;
         while (i > 0) {
             i -= 1;
@@ -1227,8 +1464,12 @@ const Computer = struct {
         return out.items;
     }
 
+    fn containerWidth(c: *const Computer) f32 {
+        return c.e.container_width orelse c.e.env.width;
+    }
+
     fn ctx(c: *const Computer) values.Ctx {
-        return .{ .em = c.s.font_size, .rem = c.e.root_font_size, .vw = c.e.env.width, .vh = c.e.env.height };
+        return .{ .em = c.s.font_size, .rem = c.e.root_font_size, .vw = c.e.env.width, .vh = c.e.env.height, .cqw = c.containerWidth(), .cqw_used = &c.e.cqw_used };
     }
 
     fn len(c: *const Computer, l: Length) LengthPct {
@@ -1279,9 +1520,10 @@ const Computer = struct {
         }
         const s = &c.s;
         switch (d.prop) {
-            .display => s.display = @enumFromInt(v.enum_val),
-            .position => s.position = @enumFromInt(v.enum_val),
-            .box_sizing => s.box_sizing = @enumFromInt(v.enum_val),
+            .display => s.display = @fromBackingInt(@intCast(v.enum_val)),
+            .container_type => s.container_type = @fromBackingInt(@intCast(v.enum_val)),
+            .position => s.position = @fromBackingInt(@intCast(v.enum_val)),
+            .box_sizing => s.box_sizing = @fromBackingInt(@intCast(v.enum_val)),
             .top => s.inset[0] = c.lenAuto(v),
             .right => s.inset[1] = c.lenAuto(v),
             .bottom => s.inset[2] = c.lenAuto(v),
@@ -1305,10 +1547,10 @@ const Computer = struct {
             .border_right_width => s.border_width[1] = snapBorder(c.px(v.length)),
             .border_bottom_width => s.border_width[2] = snapBorder(c.px(v.length)),
             .border_left_width => s.border_width[3] = snapBorder(c.px(v.length)),
-            .border_top_style => s.border_style[0] = @enumFromInt(v.enum_val),
-            .border_right_style => s.border_style[1] = @enumFromInt(v.enum_val),
-            .border_bottom_style => s.border_style[2] = @enumFromInt(v.enum_val),
-            .border_left_style => s.border_style[3] = @enumFromInt(v.enum_val),
+            .border_top_style => s.border_style[0] = @fromBackingInt(@intCast(v.enum_val)),
+            .border_right_style => s.border_style[1] = @fromBackingInt(@intCast(v.enum_val)),
+            .border_bottom_style => s.border_style[2] = @fromBackingInt(@intCast(v.enum_val)),
+            .border_left_style => s.border_style[3] = @fromBackingInt(@intCast(v.enum_val)),
             .border_top_color => c.setBorderColor(0, v.color),
             .border_right_color => c.setBorderColor(1, v.color),
             .border_bottom_color => c.setBorderColor(2, v.color),
@@ -1317,31 +1559,31 @@ const Computer = struct {
             .border_top_right_radius => s.radius[1] = c.len(v.length),
             .border_bottom_right_radius => s.radius[2] = c.len(v.length),
             .border_bottom_left_radius => s.radius[3] = c.len(v.length),
-            .flex_direction => s.flex_direction = @enumFromInt(v.enum_val),
-            .flex_wrap => s.flex_wrap = @enumFromInt(v.enum_val),
+            .flex_direction => s.flex_direction = @fromBackingInt(@intCast(v.enum_val)),
+            .flex_wrap => s.flex_wrap = @fromBackingInt(@intCast(v.enum_val)),
             .flex_grow => s.flex_grow = @max(0, v.number),
             .flex_shrink => s.flex_shrink = @max(0, v.number),
             .flex_basis => s.flex_basis = c.size(v),
             .order => s.order = if (v == .number) toI32(v.number) else 0,
-            .justify_content => s.justify_content = @enumFromInt(v.enum_val),
-            .justify_items => s.justify_items = @enumFromInt(v.enum_val),
-            .justify_self => s.justify_self = @enumFromInt(v.enum_val),
-            .align_items => s.align_items = @enumFromInt(v.enum_val),
-            .align_self => s.align_self = @enumFromInt(v.enum_val),
-            .align_content => s.align_content = @enumFromInt(v.enum_val),
+            .justify_content => s.justify_content = @fromBackingInt(@intCast(v.enum_val)),
+            .justify_items => s.justify_items = @fromBackingInt(@intCast(v.enum_val)),
+            .justify_self => s.justify_self = @fromBackingInt(@intCast(v.enum_val)),
+            .align_items => s.align_items = @fromBackingInt(@intCast(v.enum_val)),
+            .align_self => s.align_self = @fromBackingInt(@intCast(v.enum_val)),
+            .align_content => s.align_content = @fromBackingInt(@intCast(v.enum_val)),
             .row_gap => s.row_gap = if (v == .length) c.len(v.length) else .{},
             .column_gap => s.column_gap = if (v == .length) c.len(v.length) else .{},
             .grid_template_columns => s.grid_template_columns = v.tracks,
             .grid_template_rows => s.grid_template_rows = v.tracks,
             .grid_auto_columns => s.grid_auto_columns = v.tracks,
             .grid_auto_rows => s.grid_auto_rows = v.tracks,
-            .grid_auto_flow => s.grid_auto_flow = @enumFromInt(v.enum_val),
+            .grid_auto_flow => s.grid_auto_flow = @fromBackingInt(@intCast(v.enum_val)),
             .grid_column => s.grid_column = v.grid_line,
             .grid_row => s.grid_row = v.grid_line,
-            .overflow_x => s.overflow_x = @enumFromInt(v.enum_val),
-            .overflow_y => s.overflow_y = @enumFromInt(v.enum_val),
+            .overflow_x => s.overflow_x = @fromBackingInt(@intCast(v.enum_val)),
+            .overflow_y => s.overflow_y = @fromBackingInt(@intCast(v.enum_val)),
             .z_index => s.z_index = if (v == .number) toI32(v.number) else null,
-            .vertical_align => s.vertical_align = @enumFromInt(v.enum_val),
+            .vertical_align => s.vertical_align = @fromBackingInt(@intCast(v.enum_val)),
             .color => {
                 // currentColor on `color` means the inherited color
                 s.color = switch (v.color) {
@@ -1349,14 +1591,16 @@ const Computer = struct {
                     .current_color => if (c.parent) |p| p.color else Color.black,
                 };
             },
+            .fill => s.fill = if (v == .keyword) null else v.color,
+            .stroke => s.stroke = if (v == .keyword) null else v.color,
             .background_color => s.background_color = c.color(v.color),
             .background_image => s.background_image = try c.images(v.images),
             .background_size => s.background_size = v.bg_size,
             .background_position => s.background_position = .{ c.len(v.pair.a), c.len(v.pair.b) },
-            .background_repeat => s.background_repeat = @enumFromInt(v.enum_val),
-            .background_clip => s.background_clip = @enumFromInt(v.enum_val),
+            .background_repeat => s.background_repeat = @fromBackingInt(@intCast(v.enum_val)),
+            .background_clip => s.background_clip = @fromBackingInt(@intCast(v.enum_val)),
             .opacity => s.opacity = std.math.clamp(v.number, 0, 1),
-            .visibility => s.visibility = @enumFromInt(v.enum_val),
+            .visibility => s.visibility = @fromBackingInt(@intCast(v.enum_val)),
             .box_shadow => s.box_shadow = try c.shadows(v.shadows),
             .text_shadow => s.text_shadow = try c.shadows(v.shadows),
             .transform => s.transform = try c.transforms(v.transform),
@@ -1365,7 +1609,7 @@ const Computer = struct {
             .scale => s.scale = if (v == .scale2) .{ v.scale2.x, v.scale2.y } else null,
             .rotate => s.rotate = if (v == .number) v.number else null,
             .outline_width => s.outline_width = c.px(v.length),
-            .outline_style => s.outline_style = @enumFromInt(v.enum_val),
+            .outline_style => s.outline_style = @fromBackingInt(@intCast(v.enum_val)),
             .outline_color => switch (v.color) {
                 .rgba => |col| {
                     s.outline_color = col;
@@ -1374,10 +1618,11 @@ const Computer = struct {
                 .current_color => c.outline_cc = true,
             },
             .outline_offset => s.outline_offset = c.px(v.length),
-            .cursor => s.cursor = @enumFromInt(v.enum_val),
-            .pointer_events => s.pointer_events = @enumFromInt(v.enum_val),
-            .user_select => s.user_select = @enumFromInt(v.enum_val),
-            .object_fit => s.object_fit = @enumFromInt(v.enum_val),
+            .cursor => s.cursor = @fromBackingInt(@intCast(v.enum_val)),
+            .pointer_events => s.pointer_events = @fromBackingInt(@intCast(v.enum_val)),
+            .user_select => s.user_select = @fromBackingInt(@intCast(v.enum_val)),
+            .object_fit => s.object_fit = @fromBackingInt(@intCast(v.enum_val)),
+            .image_rendering => s.image_rendering = @fromBackingInt(@intCast(v.enum_val)),
             .filter => s.filter = try c.filters(v.filters),
             .backdrop_filter => s.backdrop_filter = try c.filters(v.filters),
             .font_family => s.font_family = v.font_family,
@@ -1385,25 +1630,28 @@ const Computer = struct {
                 // em/% are relative to the parent's font size
                 const parent_fs = if (c.parent) |p| p.font_size else 16;
                 const l = v.length;
-                const pxv = l.px + l.em * parent_fs + l.rem * (if (c.doc.documentElement() == c.id) 16 else c.e.root_font_size) + l.vw * c.e.env.width + l.vh * c.e.env.height;
+                var context = c.ctx();
+                context.em = parent_fs;
+                if (c.doc.documentElement() == c.id) context.rem = 16;
+                const pxv = values.computeLength(l, context).resolve(parent_fs);
                 s.font_size = @max(0, pxv);
             },
             .font_weight => {
                 const parent_w = if (c.parent) |p| p.font_weight else 400;
                 s.font_weight = if (v.number == -1) bolderOf(parent_w) else if (v.number == -2) lighterOf(parent_w) else v.number;
             },
-            .font_style => s.font_style = @enumFromInt(v.enum_val),
+            .font_style => s.font_style = @fromBackingInt(@intCast(v.enum_val)),
             .line_height => s.line_height = switch (v) {
                 .number => |n| .{ .number = n },
                 .length => |l| blk: {
                     const r = c.len(l);
-                    break :blk .{ .px = r.px + r.pct * s.font_size };
+                    break :blk .{ .px = r.resolve(s.font_size) };
                 },
                 else => .normal,
             },
             .letter_spacing => s.letter_spacing = if (v == .length) c.px(v.length) else 0,
             .word_spacing => s.word_spacing = if (v == .length) c.px(v.length) else 0,
-            .text_align => s.text_align = @enumFromInt(v.enum_val),
+            .text_align => s.text_align = @fromBackingInt(@intCast(v.enum_val)),
             .text_decoration_line => s.text_decoration = v.text_decoration,
             .text_decoration_color => switch (v.color) {
                 .rgba => |col| {
@@ -1412,26 +1660,27 @@ const Computer = struct {
                 },
                 .current_color => c.deco_cc = true,
             },
-            .text_transform => s.text_transform = @enumFromInt(v.enum_val),
-            .text_overflow => s.text_overflow = @enumFromInt(v.enum_val),
+            .text_transform => s.text_transform = @fromBackingInt(@intCast(v.enum_val)),
+            .text_overflow => s.text_overflow = @fromBackingInt(@intCast(v.enum_val)),
             .text_indent => s.text_indent = c.len(v.length),
-            .white_space => s.white_space = @enumFromInt(v.enum_val),
-            .word_break => s.word_break = @enumFromInt(v.enum_val),
-            .overflow_wrap => s.overflow_wrap = @enumFromInt(v.enum_val),
+            .white_space => s.white_space = @fromBackingInt(@intCast(v.enum_val)),
+            .word_break => s.word_break = @fromBackingInt(@intCast(v.enum_val)),
+            .overflow_wrap => s.overflow_wrap = @fromBackingInt(@intCast(v.enum_val)),
             .line_clamp => s.line_clamp = if (v == .number and v.number >= 1) @intFromFloat(@min(v.number, 100000)) else null,
             .tab_size => s.tab_size = if (v == .number) v.number else 8,
             .caret_color => s.caret_color = if (v == .color) c.color(v.color) else null,
             .accent_color => s.accent_color = if (v == .color) c.color(v.color) else null,
-            .list_style_type => s.list_style_type = @enumFromInt(v.enum_val),
+            .list_style_type => s.list_style_type = @fromBackingInt(@intCast(v.enum_val)),
             .content => s.content = if (v == .string) v.string else null,
             .transition_property => c.t_props = v.transition_props,
             .transition_duration => c.t_durs = v.times,
             .transition_delay => c.t_delays = v.times,
             .transition_timing_function => c.t_timings = v.timings,
             .animation => s.animations = v.animations,
-            .app_region => s.app_region = @enumFromInt(v.enum_val),
-            .resize => s.resize = @enumFromInt(v.enum_val),
-            .scroll_behavior => s.scroll_behavior = @enumFromInt(v.enum_val),
+            .app_region => s.app_region = @fromBackingInt(@intCast(v.enum_val)),
+            .resize => s.resize = @fromBackingInt(@intCast(v.enum_val)),
+            .scroll_behavior => s.scroll_behavior = @fromBackingInt(@intCast(v.enum_val)),
+            .scrollbar_width => s.scrollbar_width = @fromBackingInt(@intCast(v.enum_val)),
             .text_decoration, .margin, .padding, .inset, .border, .border_top, .border_right, .border_bottom, .border_left, .border_width, .border_style, .border_color, .border_radius, .flex, .flex_flow, .gap, .overflow, .background, .font, .outline, .place_items, .place_content, .place_self, .transition, .grid_template, .grid_area, .custom => {},
         }
     }
@@ -1659,6 +1908,9 @@ const initial_style: Style = .{};
 fn inheritFrom(p: *const Style) Style {
     var s: Style = .{};
     s.color = p.color;
+    s.fill = p.fill;
+    s.stroke = p.stroke;
+    s.in_svg = p.in_svg;
     s.font_family = p.font_family;
     s.font_size = p.font_size;
     s.font_weight = p.font_weight;
@@ -1671,6 +1923,7 @@ fn inheritFrom(p: *const Style) Style {
     s.text_indent = p.text_indent;
     s.text_shadow = p.text_shadow;
     s.white_space = p.white_space;
+    s.image_rendering = p.image_rendering;
     s.word_break = p.word_break;
     s.overflow_wrap = p.overflow_wrap;
     s.tab_size = p.tab_size;
@@ -1690,6 +1943,7 @@ fn inheritFrom(p: *const Style) Style {
 fn copyProp(dst: *Style, src: *const Style, p: PropId) void {
     switch (p) {
         .display => dst.display = src.display,
+        .container_type => dst.container_type = src.container_type,
         .position => dst.position = src.position,
         .box_sizing => dst.box_sizing = src.box_sizing,
         .top => dst.inset[0] = src.inset[0],
@@ -1753,6 +2007,8 @@ fn copyProp(dst: *Style, src: *const Style, p: PropId) void {
         .z_index => dst.z_index = src.z_index,
         .vertical_align => dst.vertical_align = src.vertical_align,
         .color => dst.color = src.color,
+        .fill => dst.fill = src.fill,
+        .stroke => dst.stroke = src.stroke,
         .background_color => dst.background_color = src.background_color,
         .background_image => dst.background_image = src.background_image,
         .background_size => dst.background_size = src.background_size,
@@ -1775,6 +2031,7 @@ fn copyProp(dst: *Style, src: *const Style, p: PropId) void {
         .pointer_events => dst.pointer_events = src.pointer_events,
         .user_select => dst.user_select = src.user_select,
         .object_fit => dst.object_fit = src.object_fit,
+        .image_rendering => dst.image_rendering = src.image_rendering,
         .filter => dst.filter = src.filter,
         .backdrop_filter => dst.backdrop_filter = src.backdrop_filter,
         .font_family => dst.font_family = src.font_family,
@@ -1805,6 +2062,7 @@ fn copyProp(dst: *Style, src: *const Style, p: PropId) void {
         .app_region => dst.app_region = src.app_region,
         .resize => dst.resize = src.resize,
         .scroll_behavior => dst.scroll_behavior = src.scroll_behavior,
+        .scrollbar_width => dst.scrollbar_width = src.scrollbar_width,
         else => {},
     }
 }
@@ -2016,4 +2274,148 @@ test "tailwind v4 style utilities" {
     t.doc.setState(a, .{ .hover = true });
     _ = try t.engine.update(t.doc);
     try std.testing.expect(of(t.doc, a).background_color.eql(Color.rgb(0x2b, 0x7f, 0xff)));
+}
+
+test "color-mix updates inherited Lens tokens when root theme and accent change" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\  :root { --dash-pane-divider: var(--dash-frame); }
+        \\  :root { --dash-frame: #0b0a0e; --accent-carrot: #f0763f; --accent-sky: #5b95ec; --dash-text: #f4f3f7; }
+        \\  :root[data-theme="light"] { --accent-carrot: #e8622a; --accent-sky: #3478e0; --dash-text: #1d1c24; }
+        \\  :root { --dash-accent: var(--accent-carrot); }
+        \\  :root[data-accent="sky"] { --dash-accent: var(--accent-sky); }
+        \\  :root, :root[data-theme] {
+        \\    --dash-accent-soft: color-mix(in srgb, var(--dash-accent) 14%, transparent);
+        \\    --dash-accent-hover: color-mix(in srgb, var(--dash-accent) 86%, var(--dash-text));
+        \\  }
+        \\  .chip { background: var(--dash-accent-soft); color: var(--dash-accent-hover);
+        \\          box-shadow: 0 0 0 2px color-mix(in srgb, var(--dash-accent) 10%, transparent); }
+        \\  .divider { background: var(--dash-pane-divider); }
+        \\</style>
+        \\<div><span class="chip">x</span><span class="divider"></span></div>
+    );
+    defer t.deinit();
+    const root = t.doc.documentElement();
+    try std.testing.expectEqual(Color.rgba(240, 118, 63, 36), t.styleOf(".chip").background_color);
+    try t.doc.setAttribute(root, "data-theme", "light");
+    _ = try t.engine.update(t.doc);
+    try std.testing.expectEqual(Color.rgba(232, 98, 42, 36), t.styleOf(".chip").background_color);
+    try t.doc.setAttribute(root, "data-accent", "sky");
+    _ = try t.engine.update(t.doc);
+    const chip = t.styleOf(".chip");
+    try std.testing.expectEqual(Color.rgba(52, 120, 224, 36), chip.background_color);
+    try std.testing.expectEqual(Color.rgb(49, 107, 198), chip.color);
+    try std.testing.expectEqual(@as(usize, 1), chip.box_shadow.len);
+    try std.testing.expectEqual(Color.rgba(52, 120, 224, 26), chip.box_shadow[0].color);
+    try std.testing.expectEqual(Color.hex(0x0b0a0e), t.styleOf(".divider").background_color);
+}
+
+test "mixed-unit computed lengths wait for the containing block" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\  #menu { --cap: 280px; width: min(var(--cap), calc(100% - 32px)); }
+        \\  #child { font-size: clamp(12px, 125%, 30px); line-height: max(150%, 22px); }
+        \\</style>
+        \\<div id="menu" style="font-size: 16px"><span id="child">Label</span></div>
+    );
+    defer t.deinit();
+    const w = t.styleOf("#menu").width;
+    try std.testing.expect(w.resolve(null) == null);
+    try std.testing.expectEqual(@as(f32, 168), w.resolve(200).?);
+    try std.testing.expectEqual(@as(f32, 280), w.resolve(400).?);
+    try std.testing.expectEqual(@as(f32, 20), t.styleOf("#child").font_size);
+    try std.testing.expectEqual(@as(f32, 30), t.styleOf("#child").line_height.px);
+}
+
+test "mixed-unit responsive minmax grid track" {
+    var t = try TestEnv.init(
+        \\<div id="tiles" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 290px), 1fr))"></div>
+    );
+    defer t.deinit();
+    const columns = t.styleOf("#tiles").grid_template_columns;
+    try std.testing.expectEqual(@as(usize, 1), columns.tracks.len);
+    const min = values.computeLength(columns.tracks[0].minmax.min.fixed, .{});
+    try std.testing.expectEqual(@as(f32, 230), min.resolve(230));
+    try std.testing.expectEqual(@as(f32, 290), min.resolve(600));
+}
+
+test "selector invalidation confines interaction changes to possible subjects" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ .scope:is(:active, :focus-within) .child { color:#111 }
+        \\ .scope:where(:has(> .selected)) + b { color:#222 }
+        \\ .item:has(i:active) { color:#333 }
+        \\</style>
+        \\<main><article>untouched</article><section class="scope"><i class="child"></i></section><b></b></main>
+        \\<div class="item"><i class="trigger"></i></div>
+    );
+    defer t.deinit();
+    const doc = t.doc;
+    const main = try querySelector(doc, doc.root, "main");
+    const scope = try querySelector(doc, doc.root, ".scope");
+    const child = try querySelector(doc, doc.root, ".child");
+    const trigger = try querySelector(doc, doc.root, ".trigger");
+    doc.setState(main, .{ .active = true, .focus_within = true });
+    doc.setState(scope, .{ .focus_within = true });
+    _ = try t.engine.update(doc);
+    try std.testing.expect(t.engine.restyled <= 3);
+    try std.testing.expect(of(doc, child).color.eql(Color.hex(0x111111)));
+    doc.setState(scope, .{});
+    try doc.setAttribute(child, "class", "selected");
+    doc.setState(trigger, .{ .active = true });
+    _ = try t.engine.update(doc);
+    try std.testing.expect(t.styleOf("b").color.eql(Color.hex(0x222222)));
+    try std.testing.expect(t.styleOf(".item").color.eql(Color.hex(0x333333)));
+    doc.removeChild(child);
+    doc.setState(trigger, .{});
+    _ = try t.engine.update(doc);
+    try std.testing.expect(t.styleOf("b").color.eql(Color.black));
+    try std.testing.expect(t.styleOf(".item").color.eql(Color.black));
+}
+
+test "selector invalidation preserves unkeyed nested and sibling-relative :has" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ section:has(+ .on) { color:#123 }
+        \\ :not(:has(> i:active)) > b { color:#234 }
+        \\</style>
+        \\<div><section></section><i></i><b></b></div>
+    );
+    defer t.deinit();
+    const doc = t.doc;
+    const id = try querySelector(doc, doc.root, "i");
+    try std.testing.expect(t.styleOf("b").color.eql(Color.hex(0x223344)));
+    try doc.setAttribute(id, "class", "on");
+    doc.setState(id, .{ .active = true });
+    _ = try t.engine.update(doc);
+    try std.testing.expect(t.styleOf("section").color.eql(Color.hex(0x112233)));
+    try std.testing.expect(t.styleOf("b").color.eql(Color.black));
+}
+
+test "selector invalidation handles tail insertions and inline styles in :has" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ :is(.scope,[data-scope]):has(> b[style]) + p { color:#123 }
+        \\ .scope:has(> b:last-child) { color:#234 }
+        \\ .list > b:last-child { color:#345 }
+        \\</style>
+        \\<div class="scope"><b></b></div><p></p>
+        \\<div class="list"><a></a><b></b></div>
+    );
+    defer t.deinit();
+    const doc = t.doc;
+    const child = try querySelector(doc, doc.root, ".scope > b");
+    const list = try querySelector(doc, doc.root, ".list");
+    const item = try doc.createElement("i");
+    try std.testing.expect(t.styleOf(".list > b").color.eql(Color.hex(0x334455)));
+    doc.appendChild(list, item);
+    try doc.setAttribute(child, "style", "top:2px");
+    _ = try t.engine.update(doc);
+    try std.testing.expect(t.styleOf("p").color.eql(Color.hex(0x112233)));
+    try std.testing.expect(t.styleOf(".list > b").color.eql(Color.black));
+    const scope = try querySelector(doc, doc.root, ".scope");
+    doc.appendChild(scope, item);
+    _ = try t.engine.update(doc);
+    try std.testing.expect(t.styleOf(".scope").color.eql(Color.black));
+    try std.testing.expect(t.styleOf(".list > b").color.eql(Color.hex(0x334455)));
 }
