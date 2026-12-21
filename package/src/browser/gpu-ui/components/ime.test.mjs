@@ -150,13 +150,29 @@ assert.equal(field('next'),'👌')
 // Multiple browser input fragments must form one committed, undoable edit.
 const editor=focus('editor')
 assert.equal(editor.tagName,'TEXTAREA')
-const formatKey={key:'Ï',code:'KeyF',altKey:true,shiftKey:true}
-assert.ok(editor.emit('keydown',formatKey))
-assert.equal(inputs.at(-1).key,'f')
-assert.equal(field('editor'),'abc')
-assert.equal(editor.emit('keydown',{...formatKey,getModifierState:k=>k==='AltGraph'}),false)
-assert.equal(editor.emit('keydown',{...formatKey,isComposing:true}),false)
-editor.emit('keyup',formatKey)
+// Match the keyboard layout to the event. Node's navigator.platform is
+// the CI host, even for a synthetic Option+Shift+F on a US Mac keyboard.
+function withKeyboard(platform,run) {
+  const original=Object.getOwnPropertyDescriptor(navigator,'platform')
+  Object.defineProperty(navigator,'platform',{value:platform,configurable:true})
+  try { run() }
+  finally {
+    if(original)Object.defineProperty(navigator,'platform',original)
+    else delete navigator.platform
+  }
+}
+const keyboards=[['MacIntel','Ï'],['Linux x86_64','F'],['Win32','F']]
+for(const [platform,key] of keyboards)withKeyboard(platform,()=>{
+  const formatKey={key,code:'KeyF',altKey:true,shiftKey:true}
+  const before=inputs.length
+  assert.ok(editor.emit('keydown',formatKey))
+  assert.ok(inputs.length>before)
+  assert.equal(inputs.at(-1).key,'f')
+  assert.equal(field('editor'),'abc')
+  assert.equal(editor.emit('keydown',{...formatKey,getModifierState:k=>k==='AltGraph'}),false)
+  assert.equal(editor.emit('keydown',{...formatKey,isComposing:true}),false)
+  editor.emit('keyup',formatKey)
+})
 assert.equal(field('editor'),'abc')
 assert.ok(ui.setSelectionRange(ui.focusedNode(),3,0))
 const multiline=(el,inputType,data)=>el.emit('beforeinput',{cancelable:true,inputType,data})
@@ -185,7 +201,15 @@ for(const expected of ['\none\ntwo!','\none\ntwo!雪','\none\ntwo!雪🐇']){
 }
 const notes=focus('notes')
 assert.equal(notes.tagName,'TEXTAREA')
-assert.equal(notes.emit('keydown',formatKey),false)
+for(const [platform] of keyboards)withKeyboard(platform,()=>{
+  // In an ordinary textarea, Option and AltGr belong to the input method.
+  const option=platform==='MacIntel'
+  const before=inputs.length
+  assert.equal(notes.emit('keydown',{key:'Ï',code:'KeyF',altKey:true,shiftKey:true,
+    ctrlKey:!option,getModifierState:k=>!option && k==='AltGraph'}),false)
+  assert.equal(inputs.length,before)
+  assert.equal(field('notes'),'')
+})
 multiline(editor,'insertText','stale')
 assert.ok(multiline(notes,'insertText','one\ntwo'))
 assert.equal(field('notes'),'one\ntwo')

@@ -56,7 +56,17 @@ pub const Header = struct {
     orientation: u8 = 1,
 
     pub fn decode(info: Header, gpa: A) Error!Decoded {
-        const picture = if (info.frame) |f| try firstFrame(gpa, info.size, f) else try still(gpa, info.data, info.size);
+        if (info.frame) |f| {
+            const riff = try frameRiff(gpa, f);
+            defer gpa.free(riff);
+            return info.finish(gpa, try still(gpa, riff, f.size));
+        }
+        return info.finish(gpa, try still(gpa, info.data, info.size));
+    }
+
+    // Takes ownership of the decoded frame, including on failure.
+    fn finish(info: Header, gpa: A, img: Decoded) Error!Decoded {
+        const picture = if (info.frame) |f| try onCanvas(gpa, info.size, f, img) else img;
         errdefer gpa.free(picture.px);
         return common.orient(gpa, picture, info.orientation);
     }
@@ -108,12 +118,11 @@ pub fn inspect(data: S) Error!Header {
 
 // The public still-image API of libwebp cannot decode an animation. Rewrap
 // only the first frame, then place its rectangle on a transparent canvas.
-fn firstFrame(gpa: A, size: Size, frame: Frame) Error!Decoded {
+fn frameRiff(gpa: A, frame: Frame) Error![]u8 {
     const has_alpha = eq(frame.data[0..4], "ALPH");
     const header: usize = if (has_alpha) 30 else 12;
     if (frame.data.len > std.math.maxInt(u32) - header) return invalid;
     const riff = try gpa.alloc(u8, header + frame.data.len);
-    defer gpa.free(riff);
     @memcpy(riff[0..4], "RIFF");
     std.mem.writeInt(u32, riff[4..8], @intCast(riff.len - 8), .little);
     @memcpy(riff[8..12], "WEBP");
@@ -123,7 +132,10 @@ fn firstFrame(gpa: A, size: Size, frame: Frame) Error!Decoded {
         std.mem.writeInt(u24, riff[27..30], @intCast(frame.size.h - 1), .little);
     }
     @memcpy(riff[header..], frame.data);
-    const img = try still(gpa, riff, frame.size);
+    return riff;
+}
+
+fn onCanvas(gpa: A, size: Size, frame: Frame, img: Decoded) Error!Decoded {
     if (std.meta.eql(size, frame.size)) return img;
     defer gpa.free(img.px);
     const out = common.allocRgba(gpa, size.w, size.h) orelse return error.OutOfMemory;
@@ -212,11 +224,47 @@ test "WebP rejects bad RIFF, bitstreams, frame boundaries, canvas and input trun
     try t.expectError(invalid, inspect(&bad_lossy));
 }
 
+test {
+    _ = @import("../platform/image_wic.zig");
+}
+
+test "WebP frame extraction, offset compositing and EXIF orientation are codec-independent" {
+    const gpa = t.allocator;
+    const exif = hex("455849461a00000049492a0008000000010012010300010000000600000000000000");
+    var data = animated ++ exif;
+    data[4] = data.len - 8;
+    data[20] |= 8;
+    data[24] = 3; // four-pixel-wide canvas
+    data[52] = 1; // two-pixel offset
+    const info = try inspect(&data);
+    const riff = try frameRiff(gpa, info.frame.?);
+    defer gpa.free(riff);
+    try t.expectEqualSlices(u8, &lossless, riff);
+    try t.expectError(error.OutOfMemory, frameRiff(t.failing_allocator, info.frame.?));
+    // Lossy frames with a separate ALPH chunk require a VP8X header.
+    var with_alpha = info.frame.?;
+    with_alpha.data = alpha[30..];
+    const wrapped = try frameRiff(gpa, with_alpha);
+    defer gpa.free(wrapped);
+    try t.expectEqualSlices(u8, &alpha, wrapped);
+    const result = try info.finish(gpa, .{ .w = 2, .h = 1, .px = try gpa.dupe(u8, &pixels) });
+    defer gpa.free(result.px);
+    try t.expectEqual(1, result.w);
+    try t.expectEqual(4, result.h);
+    try t.expectEqualSlices(u8, &(@as([8]u8, @splat(0)) ++ pixels), result.px);
+}
+
 test "WebP still and animated first frame, alpha, orientation and offset canvas" {
     const gpa = t.allocator;
     const header = try inspect(&lossless);
     const direct = header.decode(gpa) catch |err| switch (err) {
-        error.WebPUnavailable => return error.SkipZigTest,
+        error.WebPUnavailable => {
+            // WebP is an optional system codec. Verify consistent behavior of
+            // the public image API and the animated first-frame path without it.
+            try t.expectEqual(null, @import("../images.zig").decodeBytes(gpa, &lossless));
+            try t.expectError(error.WebPUnavailable, (try inspect(&animated)).decode(gpa));
+            return;
+        },
         else => return err,
     };
     defer gpa.free(direct.px);
