@@ -1595,7 +1595,7 @@ const Computer = struct {
             .stroke => s.stroke = if (v == .keyword) null else v.color,
             .background_color => s.background_color = c.color(v.color),
             .background_image => s.background_image = try c.images(v.images),
-            .background_size => s.background_size = v.bg_size,
+            .background_size => s.background_size = v.bg_size.*,
             .background_position => s.background_position = .{ c.len(v.pair.a), c.len(v.pair.b) },
             .background_repeat => s.background_repeat = @fromBackingInt(@intCast(v.enum_val)),
             .background_clip => s.background_clip = @fromBackingInt(@intCast(v.enum_val)),
@@ -2418,4 +2418,27 @@ test "selector invalidation handles tail insertions and inline styles in :has" {
     _ = try t.engine.update(doc);
     try std.testing.expect(t.styleOf(".scope").color.eql(Color.black));
     try std.testing.expect(t.styleOf(".list > b").color.eql(Color.hex(0x334455)));
+}
+
+test "stylesheet arena ownership survives repeated var substitutions and inline overrides" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\  #item { --x: 7px; translate: var(--x) 50%; background: left var(--x) / var(--x) 60%; }
+        \\  .other { transform-origin: 25% 15px; background-size: 21px auto; }
+        \\</style>
+        \\<div id="item"></div><div id="sibling" class="other"></div>
+    );
+    defer t.deinit();
+    const item = try querySelector(t.doc, t.doc.root, "#item");
+    for (0..32) |i| {
+        const odd = i % 2 == 1;
+        try t.doc.setAttribute(item, "style", if (odd) "--x: 15px" else "--x: 77px");
+        _ = try t.engine.update(t.doc);
+        const x: f32 = if (odd) 15 else 77;
+        try std.testing.expectEqual(x, t.styleOf("#item").translate.?[0].px);
+        try std.testing.expectEqual(x, t.styleOf("#item").background_position[1].px);
+        try std.testing.expectEqual(x, t.styleOf("#item").background_size.size.w.?.px);
+        try std.testing.expectEqual(@as(f32, 0.25), t.styleOf("#sibling").transform_origin[0].pct);
+        try std.testing.expectEqual(@as(f32, 21), t.styleOf("#sibling").background_size.size.w.?.px);
+    }
 }

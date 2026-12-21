@@ -43,6 +43,20 @@ const Face = struct {
     italic: bool,
     /// GPOS kern lookup indices, resolved on first use
     kern: ?[]u16 = null,
+
+    // Coverage checks and shaping both need the same cmap entry. Keep
+    // printable ASCII, including misses, on the immutable face so sizes
+    // and synthetic styles share one small table.
+    ascii: [95]u32 = @splat(unknown),
+
+    const unknown = std.math.maxInt(u32);
+
+    fn glyphIndex(face: *Face, cp: u21) u32 {
+        if (cp < ' ' or cp > '~') return face.font.glyphIndex(cp);
+        const slot = &face.ascii[cp - ' '];
+        if (slot.* == unknown) slot.* = face.font.glyphIndex(cp);
+        return slot.*;
+    }
 };
 
 /// A font file face found on disk but not loaded yet.
@@ -409,7 +423,7 @@ pub const PortableBackend = struct {
     // -----------------------------------------------------------------------
 
     fn covers(s: *PortableBackend, fi: u32, cp: u21) bool {
-        return s.faces.items[fi].font.glyphIndex(cp) != 0;
+        return s.faces.items[fi].glyphIndex(cp) != 0;
     }
 
     /// A face that has a glyph for `cp`, preferring `primary`. With `emoji`
@@ -574,9 +588,11 @@ pub const PortableBackend = struct {
 
         var buf: otf.GlyphBuf = .{};
         defer buf.deinit(s.gpa);
+        try buf.gids.ensureTotalCapacity(s.gpa, run.len);
+        try buf.clusters.ensureTotalCapacity(s.gpa, run.len);
         for (run) |u| {
-            try buf.gids.append(s.gpa, f.glyphIndex(u.cp));
-            try buf.clusters.append(s.gpa, u.cluster);
+            buf.gids.appendAssumeCapacity(face.glyphIndex(u.cp));
+            buf.clusters.appendAssumeCapacity(u.cluster);
         }
         // GSUB: composition (ccmp: emoji sequences, accents), required and
         // common ligatures, contextual alternates -- the browser defaults
@@ -981,6 +997,23 @@ test "resolve families, generic fallback and synthetic styles" {
     try std.testing.expect(s.instances.items[it].synth_italic);
     // same spec -> same id
     try std.testing.expectEqual(roboto, b.resolve(.{ .families = &.{"roboto"}, .size = 16 }));
+}
+
+test "shaping reuses printable cmap entries independently for each face" {
+    const b = try testBackend();
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    for (s.faces.items) |face| {
+        try std.testing.expectEqual(Face.unknown, face.ascii['f' - ' ']);
+        for (0..2) |_| {
+            for (0..129) |i| {
+                const cp: u21 = @intCast(i);
+                try std.testing.expectEqual(face.font.glyphIndex(cp), face.glyphIndex(cp));
+            }
+            try std.testing.expectEqual(face.font.glyphIndex('f'), face.ascii['f' - ' ']);
+            try std.testing.expectEqual(face.font.glyphIndex(0x3a9), face.glyphIndex(0x3a9));
+        }
+    }
 }
 
 test "shaping matches HarfBuzz advances (kerning) and ligatures" {

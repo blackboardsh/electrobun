@@ -1490,16 +1490,78 @@ pub fn applyGsub(gpa: Allocator, gsub: []const u8, features: []const u32, buf: *
         }
     }
     std.mem.sort(u16, all[0..n], {}, std.sort.asc(u16));
+    var present = glyphMask(buf.gids.items);
     for (all[0..n]) |li| {
+        // Fonts with code ligatures can have dozens of contextual lookups.
+        // Resolve the same lookup once per run, not once per character.
+        var subs: [64][]const u8 = undefined;
+        const l = Font.lookup(gsub, li, 7, &subs);
+        if (l.n == 0) continue;
+        const tables = subs[0..l.n];
+        const candidates = firstGlyphs(l.kind, tables) catch all_glyphs;
+        if (present & candidates == 0) continue;
         var i: usize = 0;
+        var changed = false;
         while (i < buf.gids.items.len) {
-            const adv = applyLookupAt(gpa, gsub, li, buf, i, 0) catch |e| switch (e) {
-                error.Malformed => null,
+            if (candidates & glyphBit(buf.gids.items[i]) == 0) {
+                i += 1;
+                continue;
+            }
+            const adv = applySubtables(gpa, gsub, l.kind, tables, buf, i, 0) catch |e| switch (e) {
+                // Nested lookups may have already changed the input.
+                error.Malformed => blk: {
+                    changed = true;
+                    break :blk null;
+                },
                 error.OutOfMemory => return error.OutOfMemory,
             };
+            if (adv != null) changed = true;
             i += adv orelse 1;
         }
+        if (changed) present = glyphMask(buf.gids.items);
     }
+}
+
+// A collision costs a normal OpenType check. Only a definite miss skips one.
+const all_glyphs = std.math.maxInt(u64);
+fn glyphBit(gid: u32) u64 {
+    return @as(u64, 1) << @as(u6, @truncate(gid));
+}
+
+fn glyphMask(glyphs: []const u32) u64 {
+    var mask: u64 = 0;
+    for (glyphs) |gid| mask |= glyphBit(gid);
+    return mask;
+}
+
+// Only index short, explicit coverage lists. For range tables, unsupported
+// formats or truncated data use the original checked lookup path.
+fn firstGlyphs(kind: u16, tables: []const []const u8) error{Malformed}!u64 {
+    var mask: u64 = 0;
+    for (tables) |st| {
+        var first: usize = 2;
+        switch (kind) {
+            1, 2, 4 => {},
+            5, 6 => switch (try u16At(st, 0)) {
+                1, 2 => {},
+                3 => {
+                    // Format 3 lists individual input coverage offsets.
+                    // A chained rule begins with the backtrack array.
+                    const input = if (kind == 6) 4 + 2 * @as(usize, try u16At(st, 2)) else @as(usize, 2);
+                    if (try u16At(st, input) == 0) return all_glyphs;
+                    first = input + @as(usize, if (kind == 6) 2 else 4);
+                },
+                else => return all_glyphs,
+            },
+            else => return all_glyphs,
+        }
+        const coverage = try from(st, try u16At(st, first));
+        if (try u16At(coverage, 0) != 1) return all_glyphs;
+        const count = try u16At(coverage, 2);
+        if (count > 32) return all_glyphs;
+        for (0..count) |j| mask |= glyphBit(try u16At(coverage, 4 + 2 * j));
+    }
+    return mask;
 }
 
 /// Try lookup `li` at position `i`; returns how many glyphs to advance past
@@ -1508,9 +1570,13 @@ fn applyLookupAt(gpa: Allocator, gsub: []const u8, li: u16, buf: *GlyphBuf, i: u
     if (depth > 8) return null;
     var subs: [64][]const u8 = undefined;
     const l = Font.lookup(gsub, li, 7, &subs);
+    return applySubtables(gpa, gsub, l.kind, subs[0..l.n], buf, i, depth);
+}
+
+fn applySubtables(gpa: Allocator, gsub: []const u8, kind: u16, tables: []const []const u8, buf: *GlyphBuf, i: usize, depth: u8) Error!?usize {
     const g = buf.gids.items[i];
-    for (subs[0..l.n]) |st| {
-        switch (l.kind) {
+    for (tables) |st| {
+        switch (kind) {
             1 => { // single
                 const format = try u16At(st, 0);
                 const ci = coverageIndex(try from(st, try u16At(st, 2)), g) orelse continue;
@@ -1535,7 +1601,7 @@ fn applyLookupAt(gpa: Allocator, gsub: []const u8, li: u16, buf: *GlyphBuf, i: u
                 try buf.replaceRange(gpa, i, r.len, &.{r.glyph});
                 return 1;
             },
-            5, 6 => if (try contextual(gpa, gsub, st, l.kind == 6, buf, i, depth)) |adv| return adv,
+            5, 6 => if (try contextual(gpa, gsub, st, kind == 6, buf, i, depth)) |adv| return adv,
             else => {},
         }
     }
@@ -1740,6 +1806,62 @@ test "advances and GPOS pair kerning match HarfBuzz" {
         };
     }
     try std.testing.expectEqual(@as(i32, 1249 - 1336), total);
+}
+
+test "GSUB input filters match explicit coverage and fall back conservatively" {
+    // A collision permits a full lookup even for a different glyph.
+    const single = "\x00\x01\x00\x06\x00\x01\x00\x01\x00\x02\x00\x03\x00\x40";
+    const selected = try firstGlyphs(1, &.{single});
+    try std.testing.expectEqual(glyphBit(3) | glyphBit(64), selected);
+    try std.testing.expect(glyphBit(67) & selected != 0);
+    try std.testing.expect(glyphBit(4) & selected == 0);
+
+    // Both contextual formats use the first *input* coverage. A chained
+    // context has an independent preceding-glyph coverage before it.
+    const simple = "\x00\x03\x00\x01\x00\x00\x00\x08\x00\x01\x00\x01\x00\x1d";
+    const chain = "\x00\x03\x00\x01\x00\x0e\x00\x01\x00\x14\x00\x00\x00\x00" ++
+        "\x00\x01\x00\x01\x00\x02\x00\x01\x00\x01\x00\x0c";
+    try std.testing.expectEqual(glyphBit(29), try firstGlyphs(5, &.{simple}));
+    try std.testing.expectEqual(glyphBit(12), try firstGlyphs(6, &.{chain}));
+    const range = "\x00\x01\x00\x06\x00\x01\x00\x02\x00\x01\x00\x0f\x00\x14\x00\x00";
+    try std.testing.expectEqual(@as(u64, all_glyphs), try firstGlyphs(1, &.{ single, range }));
+    try std.testing.expectEqual(@as(u64, all_glyphs), try firstGlyphs(9, &.{single}));
+    try std.testing.expectError(error.Malformed, firstGlyphs(6, &.{chain[0..21]}));
+}
+
+test "GSUB filtered lookups preserve glyphs and clusters across substitutions" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ source_sans, roboto }) |bytes| {
+        const font = try Font.parse(bytes, 0);
+        const table = font.tables.gsub;
+        for (default_gsub_features) |feature| {
+            var lookups: [64]u16 = undefined;
+            const n = Font.featureLookups(table, feature, &lookups);
+            if (n == 0) continue;
+            std.mem.sort(u16, lookups[0..n], {}, std.sort.asc(u16));
+            var reference: GlyphBuf = .{};
+            defer reference.deinit(gpa);
+            var filtered: GlyphBuf = .{};
+            defer filtered.deinit(gpa);
+            for ("office file fluff fj ffi fl fi 123 -> != ! <= || && == abc", 0..) |ch, index| {
+                try reference.gids.append(gpa, font.glyphIndex(ch));
+                try reference.clusters.append(gpa, @intCast(index));
+            }
+            try filtered.gids.appendSlice(gpa, reference.gids.items);
+            try filtered.clusters.appendSlice(gpa, reference.clusters.items);
+            for (lookups[0..n], 0..) |li, j| {
+                if (j != 0 and li == lookups[j - 1]) continue;
+                var i: usize = 0;
+                while (i < reference.gids.items.len) {
+                    const step = try applyLookupAt(gpa, table, li, &reference, i, 0);
+                    i += step orelse 1;
+                }
+            }
+            try applyGsub(gpa, table, &.{feature}, &filtered);
+            try std.testing.expectEqualSlices(u32, reference.gids.items, filtered.gids.items);
+            try std.testing.expectEqualSlices(u32, reference.clusters.items, filtered.clusters.items);
+        }
+    }
 }
 
 test "GSUB ligature: Source Sans ff" {

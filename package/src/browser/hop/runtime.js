@@ -302,6 +302,19 @@ export function prepare(runtime, compiled, files, onFault) {
   return run
 }
 
+// One loss observer per device. The promise must not pin disposed canvases.
+const deviceStates = new WeakMap()
+function deviceState(device) {
+  if (!device?.lost) return
+  let state = deviceStates.get(device)
+  if (!state) {
+    state = {lost:false}
+    deviceStates.set(device,state)
+    device.lost.then(() => { state.lost = true })
+  }
+  return state
+}
+
 // A document surface has its own UI instance and a shared graphics device.
 // No application Worker or template bindings are needed for a static page.
 export function createSurface(runtime, root, dispatch = () => {}) {
@@ -310,11 +323,13 @@ export function createSurface(runtime, root, dispatch = () => {}) {
   hardware.hidden = software.hidden = true
   root.append(hardware, software)
 
-  let gpu, semantics, graphics = runtime.graphics
+  let gpu, semantics, graphics = runtime.graphics, presentedScale
+  const state = deviceState(graphics?.device)
   const view = surface(runtime.module, runtime.font, dispatch, (...args) => gpu.upload(...args))
   const { ui } = view
   function suspend() {
     // Older engines cannot invalidate glyph coordinates after texture loss.
+    presentedScale = undefined
     if (gpu && !ui.suspendRenderer) return
     gpu?.dispose()
     gpu = undefined
@@ -322,6 +337,12 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     hardware.width = hardware.height = software.width = software.height = 0
   }
   function paint(w, h, scale) {
+    if (graphics && state?.lost) {
+      gpu?.dispose()
+      gpu = graphics = null
+      ui.suspendRenderer?.()
+      result.fallbackReason = 'device-lost'
+    }
     if (graphics && !gpu) {
       try {
         gpu = gpuCanvas(hardware, graphics)
@@ -330,12 +351,18 @@ export function createSurface(runtime, root, dispatch = () => {}) {
         graphics = null
       }
     }
+    // Only the owner knows an earlier submission reached this canvas.
+    // Reset before a draw so even a throwing submit cannot leave it valid.
+    const reuse = !!state && presentedScale === scale && !hardware.hidden &&
+      hardware.width === w && hardware.height === h && w > 0 && h > 0
+    presentedScale = undefined
     if (gpu && hardware.width !== w) hardware.width = w
     if (gpu && hardware.height !== h) hardware.height = h
-    const n = gpu && gpu.paint(ui,w,h,scale)
+    const n = gpu && gpu.paint(ui,w,h,scale,undefined,undefined,reuse)
+    if (n) presentedScale = scale
     if (gpu) result.fallbackReason = n ? undefined : 'frame-unsupported'
-    hardware.hidden = !n
-    software.hidden = !!n
+    if (hardware.hidden !== !n) hardware.hidden = !n
+    if (software.hidden !== !!n) software.hidden = !!n
     if (!n) {
       if (software.width !== w) software.width = w
       if (software.height !== h) software.height = h

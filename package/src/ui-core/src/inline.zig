@@ -812,6 +812,96 @@ pub const Builder = struct {
         return b.owner_wraps;
     }
 
+    /// Read-only terminals already supply visual rows. Shape each line with
+    /// the normal font backend, but avoid per-byte offset maps, cluster
+    /// sorting, wrap opportunities and line breaking for the entire screen.
+    pub fn plainViewport(b: *Builder, item: Item, st: *const Style, text: []const u8) !?*InlineLayout {
+        if (st.white_space != .pre or st.line_clamp != null or st.line_height == .normal or
+            st.text_transform != .none or resolveAlign(st.text_align) != .left or
+            verticalShift(st) != 0 or st.word_spacing != 0 or st.letter_spacing != 0 or
+            std.mem.indexOfAny(u8, text, "\t\r") != null) return null;
+        const fid = b.L.fonts.resolve(layout.fontSpec(st));
+        const m = b.L.fonts.metrics(fid);
+        const half = (lineHeightFor(st, m) - (m.ascent + m.descent)) / 2;
+        const ascent = m.ascent + half;
+        const height = (m.descent + half) + ascent;
+        const il = try b.gpa.create(InlineLayout);
+        il.* = .{ .arena = std.heap.ArenaAllocator.init(b.gpa) };
+        errdefer il.destroy(b.gpa);
+        const out = il.arena.allocator();
+        const n = std.mem.countScalar(u8, text, '\n') + 1;
+        il.lines = try out.alloc(Line, n);
+        var frags: std.ArrayList(Frag) = .empty;
+        var glyphs: std.ArrayList(PGlyph) = .empty;
+        var shaped: std.ArrayList(font.Glyph) = .empty;
+        try frags.ensureTotalCapacityPrecise(out, n);
+        try glyphs.ensureTotalCapacityPrecise(out, text.len);
+        var start: usize = 0;
+        for (il.lines, 0..) |*line, li| {
+            const row = std.mem.sliceTo(text[start..], '\n');
+            shaped.clearRetainingCapacity();
+            if (row.len > 0) try b.L.shapeCached(fid, row, &shaped, b.arena);
+            const gs = shaped.items;
+            const baseline = il.height + ascent;
+            const first: u32 = @intCast(frags.items.len);
+            var w: f32 = 0;
+            if (gs.len > 0) {
+                const begin: u32 = @intCast(glyphs.items.len);
+                var min_src = row.len;
+                var i: usize = 0;
+                while (i < gs.len) : (i += 1) {
+                    const g = gs[i];
+                    const cluster = @min(g.cluster, row.len);
+                    min_src = @min(min_src, cluster);
+                    try glyphs.append(out, .{ .id = g.id, .font = g.font, .x = w + g.x_offset, .y = g.y_offset, .advance = g.advance, .src = @intCast(start + cluster) });
+                    // The general builder advances the first glyph of a
+                    // cluster by the total cluster width, then zero.
+                    if (i == 0 or g.cluster != gs[i - 1].cluster) {
+                        var advance = g.advance;
+                        var j = i + 1;
+                        while (j < gs.len and gs[j].cluster == g.cluster) : (j += 1) advance += gs[j].advance;
+                        w += advance;
+                    }
+                }
+                frags.appendAssumeCapacity(.{
+                    .kind = .text,
+                    .item = item,
+                    .style = st,
+                    .line = @intCast(li),
+                    .x = 0,
+                    .y = baseline - m.ascent,
+                    .w = w,
+                    .h = m.ascent + m.descent,
+                    .baseline = baseline,
+                    .glyph_start = begin,
+                    .glyph_end = @intCast(glyphs.items.len),
+                    .text_start = @intCast(start + min_src),
+                    .text_end = @intCast(start + row.len),
+                });
+            }
+            line.* = .{
+                .x = 0,
+                .y = il.height,
+                .h = height,
+                .baseline = baseline,
+                .w = w,
+                .frag_start = first,
+                .frag_end = @intCast(frags.items.len),
+                .empty_offset = if (gs.len == 0) @intCast(start) else null,
+            };
+            il.width = @max(il.width, w);
+            il.height += height;
+            start += row.len + 1;
+        }
+        il.first_baseline = il.lines[0].baseline;
+        il.last_baseline = il.lines[n - 1].baseline;
+        il.frags = frags.items;
+        il.glyphs = glyphs.items;
+        il.min_content = il.width;
+        il.max_content = il.width;
+        return il;
+    }
+
     /// Lay out the collected content.
     pub fn finish(b: *Builder, in: Input) !*InlineLayout {
         const il = try b.gpa.create(InlineLayout);

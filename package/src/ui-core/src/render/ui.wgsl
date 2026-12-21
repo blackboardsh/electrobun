@@ -198,12 +198,19 @@ fn fs_main(in: VOut) -> @location(0) vec4f {
       let d = sdRoundRect(lp, p.rect, p.radii) * s;
       let c = clamp(0.5 - d, 0.0, 1.0);
       let uv = p.uv.xy + (lp - p.rect.xy) / p.rect.zw * p.uv.zw;
+      let folded = p.params.w > 0.0;
+      let alpha = select(p.params.x, p.params.z, folded);
       if (p.params.y > 0.5) {
         let size = vec2i(textureDimensions(tex));
         let xy = clamp(vec2i(uv * vec2f(size)), vec2i(0), size - vec2i(1));
-        color = textureLoad(tex, xy, 0) * p.params.x * c;
+        color = textureLoad(tex, xy, 0) * alpha * c;
       } else {
-        color = textureSampleLevel(tex, samp, uv, 0.0) * p.params.x * c;
+        color = textureSampleLevel(tex, samp, uv, 0.0) * alpha * c;
+      }
+      if (folded) {
+        // Match storing the coverage-adjusted image in an 8-bit layer
+        // before applying the group's opacity, without a temporary texture.
+        return unpack4x8unorm(pack4x8unorm(color * cov)) * p.params.w;
       }
     }
     default: { // layer composite (device-space sampling)

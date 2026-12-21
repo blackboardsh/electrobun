@@ -537,6 +537,7 @@ pub const Interaction = struct {
     now: f64 = 0,
     /// time of the last caret movement (blink restarts)
     caret_time: f64 = 0,
+    caret_moved: bool = false,
 
     pub fn init(gpa: Allocator, doc: *Document, L: *layout.Layout, dl: *paint.DisplayList) Interaction {
         return .{ .gpa = gpa, .doc = doc, .L = L, .dl = dl };
@@ -2947,10 +2948,19 @@ pub const Interaction = struct {
             e.position = null;
             e.table_context = null;
         }
-        ix.doc.markLayoutDirty(id);
-        ix.doc.node(id).flags.text_dirty = true;
-        // :placeholder-shown depends on emptiness
-        ix.doc.markStyleDirty(id);
+        const node = ix.doc.node(id);
+        node.flags.text_dirty = true;
+        if (node.tag == ix.doc.atoms.textarea and node.hasAttr(ix.doc.atoms.readonly) and
+            !node.hasAttr(ix.doc.atoms.placeholder) and ix.doc.getAttribute(id, "data-gpu-terminal") != null)
+        {
+            // No placeholder or DOM attribute changed. The host replaced
+            // the viewport contents, not the style of the textarea.
+            ix.L.dirtyViewport(id);
+        } else {
+            ix.doc.markLayoutDirty(id);
+            // :placeholder-shown depends on emptiness
+            ix.doc.markStyleDirty(id);
+        }
         if (ix.doc.focused == id) {
             ix.touchCaret(id);
         } else {
@@ -3021,6 +3031,7 @@ pub const Interaction = struct {
             e.center_after_layout = false;
         }
         ix.caret_time = ix.now;
+        ix.caret_moved = true;
         ix.doc.needs_paint = true;
         ix.ensureCaretVisible(id);
         ix.reportImeRect(id);

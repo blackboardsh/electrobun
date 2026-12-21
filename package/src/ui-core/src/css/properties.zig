@@ -370,6 +370,8 @@ pub const BackgroundSize = union(enum) {
     size: struct { w: ?Length, h: ?Length }, // null = auto
 };
 
+const LengthPair = struct { a: Length, b: Length };
+
 pub const Value = union(enum) {
     keyword: Keyword,
     enum_val: u8,
@@ -390,10 +392,10 @@ pub const Value = union(enum) {
     tracks: TrackList,
     grid_line: GridLine,
     text_decoration: TextDecoration,
-    pair: struct { a: Length, b: Length }, // transform-origin, background-position, translate
+    pair: *const LengthPair, // transform-origin, background-position, translate
     scale2: struct { x: f32, y: f32 },
     filters: []const Filter,
-    bg_size: BackgroundSize,
+    bg_size: *const BackgroundSize,
 };
 
 pub const Declaration = struct {
@@ -664,7 +666,7 @@ const Parser = struct {
                 const x = try p.length();
                 const y = values.parseLength(s, false) orelse Length{};
                 _ = values.parseLength(s, false); // z ignored
-                try p.emit(prop, .{ .pair = .{ .a = x, .b = y } });
+                try p.emit(prop, try p.pair(x, y));
             },
             .scale => {
                 if (s.eatIdent("none")) return p.emit(prop, .{ .keyword = .none });
@@ -728,11 +730,11 @@ const Parser = struct {
             .animation => try p.emit(prop, .{ .animations = try p.animationList() }),
             .background_image => try p.emit(prop, .{ .images = try p.imageList() }),
             .background_size => {
-                if (s.eatIdent("cover")) return p.emit(prop, .{ .bg_size = .cover });
-                if (s.eatIdent("contain")) return p.emit(prop, .{ .bg_size = .contain });
+                if (s.eatIdent("cover")) return p.emit(prop, .{ .bg_size = &.cover });
+                if (s.eatIdent("contain")) return p.emit(prop, .{ .bg_size = &.contain });
                 const w: ?Length = if (s.eatIdent("auto")) null else try p.length();
                 const h: ?Length = if (s.atEnd()) w else if (s.eatIdent("auto")) null else try p.length();
-                try p.emit(prop, .{ .bg_size = .{ .size = .{ .w = w, .h = h } } });
+                try p.emit(prop, try p.backgroundSize(w, h));
             },
             .filter, .backdrop_filter => {
                 if (s.eatIdent("none")) return p.emit(prop, .{ .filters = &.{} });
@@ -1164,6 +1166,20 @@ const Parser = struct {
         return list.items;
     }
 
+    // Keep multi-length values out of the common Declaration footprint.
+    // Their lifetime follows all other parsed strings, transforms and lists.
+    fn pair(p: *Parser, x: Length, y: Length) !Value {
+        const v = try p.arena.create(LengthPair);
+        v.* = .{ .a = x, .b = y };
+        return .{ .pair = v };
+    }
+
+    fn backgroundSize(p: *Parser, w: ?Length, h: ?Length) !Value {
+        const v = try p.arena.create(BackgroundSize);
+        v.* = .{ .size = .{ .w = w, .h = h } };
+        return .{ .bg_size = v };
+    }
+
     fn position(p: *Parser) ParseError!Value {
         const s = p.s;
         var x: Length = .{ .pct = 0.5 };
@@ -1182,7 +1198,7 @@ const Parser = struct {
             const l = try p.length();
             if (n == 0) x = l else y = l;
         }
-        return .{ .pair = .{ .a = x, .b = y } };
+        return p.pair(x, y);
     }
 
     fn decorationLine(p: *Parser) ParseError!TextDecoration {
@@ -1470,13 +1486,13 @@ const Parser = struct {
             }
             if (t.tag == .delim and t.delim == '/') {
                 _ = s.next();
-                if (s.eatIdent("cover")) size = .{ .bg_size = .cover } else if (s.eatIdent("contain")) size = .{ .bg_size = .contain } else {
+                if (s.eatIdent("cover")) size = .{ .bg_size = &.cover } else if (s.eatIdent("contain")) size = .{ .bg_size = &.contain } else {
                     const w: ?Length = if (s.eatIdent("auto")) null else try p.length();
                     var h: ?Length = w;
                     if (s.eatIdent("auto")) h = null else if (values.parseLength(s, false)) |l| {
                         h = l;
                     }
-                    size = .{ .bg_size = .{ .size = .{ .w = w, .h = h } } };
+                    size = try p.backgroundSize(w, h);
                 }
                 continue;
             }
@@ -1485,8 +1501,8 @@ const Parser = struct {
         try p.emit(.background_color, .{ .color = color orelse .{ .rgba = geom.Color.transparent } });
         try p.emit(.background_image, .{ .images = images.items });
         try p.emit(.background_repeat, .{ .enum_val = @backingInt(repeat orelse .repeat) });
-        try p.emit(.background_position, pos orelse .{ .pair = .{ .a = .{}, .b = .{} } });
-        try p.emit(.background_size, size orelse .{ .bg_size = .{ .size = .{ .w = null, .h = null } } });
+        try p.emit(.background_position, pos orelse .{ .pair = &.{ .a = .{}, .b = .{} } });
+        try p.emit(.background_size, size orelse .{ .bg_size = &.{ .size = .{ .w = null, .h = null } } });
     }
 
     fn fontShorthand(p: *Parser) ParseError!void {
@@ -1817,4 +1833,32 @@ test "shorthand expansion" {
 
     try std.testing.expectError(error.Invalid, testParse(a, "width", "banana"));
     try std.testing.expectError(error.Invalid, testParse(a, "not-a-prop", "1px"));
+}
+
+test "declarations keep multi-length payloads outside the common value" {
+    try std.testing.expect(@sizeOf(Value) <= @sizeOf(Length) + 8);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Parse multiple distinct values before reading any of them. Declaration
+    // storage and the parser's temporary stream can be reused after each rule.
+    const translate = try testParse(a, "translate", "12px 25%");
+    const origin = try testParse(a, "transform-origin", "50% 17px");
+    const size = try testParse(a, "background-size", "42px auto");
+    const bg = try testParse(a, "background", "left 19px / 75% 9px");
+    const defaults = try testParse(a, "background", "#ccc");
+    const cover = try testParse(a, "background-size", "cover");
+    try std.testing.expectEqual(@as(f32, 12), translate.items[0].value.pair.a.px);
+    try std.testing.expectEqual(@as(f32, 0.25), translate.items[0].value.pair.b.pct);
+    try std.testing.expectEqual(@as(f32, 0.5), origin.items[0].value.pair.a.pct);
+    try std.testing.expectEqual(@as(f32, 17), origin.items[0].value.pair.b.px);
+    try std.testing.expectEqual(@as(f32, 42), size.items[0].value.bg_size.size.w.?.px);
+    try std.testing.expect(size.items[0].value.bg_size.size.h == null);
+    try std.testing.expectEqual(@as(f32, 19), bg.items[3].value.pair.b.px);
+    try std.testing.expectEqual(@as(f32, 0.75), bg.items[4].value.bg_size.size.w.?.pct);
+    try std.testing.expectEqual(@as(f32, 9), bg.items[4].value.bg_size.size.h.?.px);
+    try std.testing.expectEqual(@as(f32, 0), defaults.items[3].value.pair.b.px);
+    try std.testing.expect(defaults.items[4].value.bg_size.size.w == null);
+    try std.testing.expect(cover.items[0].value.bg_size.* == .cover);
 }

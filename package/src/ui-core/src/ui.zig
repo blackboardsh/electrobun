@@ -314,7 +314,7 @@ pub const Ui = struct {
     pub fn tick(ui: *Ui, now: f64) void {
         ui.now = now;
         ui.ix.now = now;
-        if (ui.doc.focused != dom.null_id and ui.ix.edits.contains(ui.doc.focused)) {
+        if (ui.hasBlinkingCaret()) {
             const vis = ui.ix.caretVisible();
             if (vis != ui.paint_hooks.caret_visible) {
                 ui.paint_hooks.caret_visible = vis;
@@ -323,10 +323,29 @@ pub const Ui = struct {
         }
     }
 
+    // Match the insertion carets in paint.zig. A host-supplied text
+    // viewport owns its cursor, even with no color runs. A selection can
+    // coexist with a collapsed secondary caret in a multi-cursor editor.
+    fn hasBlinkingCaret(ui: *const Ui) bool {
+        const edit = ui.ix.edits.get(ui.doc.focused) orelse return false;
+        if (edit.styled) return false;
+        if (edit.anchor == edit.caret) return true;
+        for (edit.secondary.items) |range| if (range.anchor == range.caret) return true;
+        return false;
+    }
+
+    /// Milliseconds to the next caret transition for timer-driven hosts.
+    /// Round up so a fractional deadline cannot turn into a busy loop.
+    pub fn caretBlinkDelay(ui: *const Ui) ?u32 {
+        if (!ui.hasBlinkingCaret()) return null;
+        const elapsed = @max(0, ui.ix.now - ui.ix.caret_time);
+        return @intFromFloat(@ceil((0.5 - @mod(elapsed, 0.5)) * 1000));
+    }
+
     /// Whether the host should keep producing frames (caret blink, animations).
     pub fn wantsFrames(ui: *const Ui) bool {
         if (ui.animator.active()) return true;
-        return !ui.host_ticks_caret and ui.doc.focused != dom.null_id and ui.ix.edits.contains(ui.doc.focused);
+        return !ui.host_ticks_caret and ui.hasBlinkingCaret();
     }
 
     fn layoutWithContainers(ui: *Ui) !void {
@@ -366,6 +385,13 @@ pub const Ui = struct {
         ui.ix.afterLayout();
         // styles and layout now reference only live style data
         ui.doc.releaseRetired();
+        // Input may have arrived between frames, when the clock still
+        // referred to the last paint. Show a full first blink period.
+        if (ui.ix.caret_moved) {
+            ui.ix.caret_moved = false;
+            ui.ix.caret_time = ui.now;
+            ui.paint_hooks.caret_visible = true;
+        }
         if (!ui.doc.needs_paint) {
             ui.ix.refreshCursor();
             return false;
@@ -1311,6 +1337,53 @@ test "host-ticked caret repaints only on blink transitions" {
     try std.testing.expect(!ui.doc.needs_paint);
     ui.tick(1.1);
     try std.testing.expect(ui.doc.needs_paint and ui.paint_hooks.caret_visible);
+}
+
+test "caret timer sleeps for styled viewports and selections, restarts after idle" {
+    const t = std.testing;
+    const ui = try testUi("<textarea readonly id='term'></textarea><textarea data-code-editor id='src'></textarea>");
+    defer ui.destroy();
+    const term = ui.doc.elementById("term");
+    const src = ui.doc.elementById("src");
+    ui.ix.focus(term, true);
+    try ui.ix.setViewportWithCursor(term, "prompt", &.{}, 4);
+    _ = try ui.update();
+    try t.expect(ui.caretBlinkDelay() == null);
+    try t.expect(!ui.wantsFrames());
+    ui.tick(0.625);
+    try t.expect(!try ui.update());
+    try ui.ix.setViewport(term, "next", &.{});
+    try t.expect(try ui.update());
+    try t.expect(ui.caretBlinkDelay() == null);
+
+    // The input lands after a long idle interval. The last frame timestamp
+    // is stale until the host starts rendering the typed character.
+    ui.ix.focus(src, true);
+    ui.ix.textInput("abc");
+    ui.tick(10.25);
+    try t.expect(try ui.update());
+    try t.expect(ui.paint_hooks.caret_visible);
+    try t.expectEqual(500, ui.caretBlinkDelay().?);
+    ui.tick(10.375);
+    try t.expectEqual(375, ui.caretBlinkDelay().?);
+    ui.tick(10.7499);
+    try t.expectEqual(1, ui.caretBlinkDelay().?);
+    try t.expect(!try ui.update());
+    ui.tick(10.75);
+    try t.expect(try ui.update());
+    try t.expect(!ui.paint_hooks.caret_visible);
+    try t.expectEqual(500, ui.caretBlinkDelay().?);
+
+    try t.expect(ui.ix.setSelectionRange(src, 0, 2));
+    _ = try ui.update();
+    try t.expect(!ui.wantsFrames());
+    try t.expect(ui.caretBlinkDelay() == null);
+    const edit = try ui.ix.editState(src);
+    try edit.secondary.append(ui.ix.gpa, .{ .anchor = 3, .caret = 3 });
+    try t.expect(ui.wantsFrames());
+    try t.expectEqual(500, ui.caretBlinkDelay().?);
+    ui.ix.focus(dom.null_id, false);
+    try t.expect(ui.caretBlinkDelay() == null);
 }
 
 test "editor search selection, replace all, undo and redo" {

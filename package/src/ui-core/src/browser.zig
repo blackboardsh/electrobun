@@ -59,11 +59,16 @@ var renderer: cpu.Renderer = undefined;
 var image: ?cpu.Image = null;
 var cache = @import("render/damage.zig").Cache{ .arena = .init(a) };
 var pixels_valid = false;
+// Only drawFullCanvas may reuse a previously submitted GPU frame. CPU
+// rendering, changing documents or replacing resources revokes it.
+const Canvas = struct { w: u32, h: u32, scale: f32, image_limit: u32, layer_limit: u32, backdrop: bool };
+var last_canvas: ?Canvas = null;
 var dirty_pixels: [4]u32 = .{ 0, 0, 0, 0 };
 export fn frameDamage() *const [4]u32 {
     return &dirty_pixels;
 }
 fn invalidatePixels() void {
+    last_canvas = null;
     cache.invalidate();
     pixels_valid = false;
 }
@@ -74,6 +79,7 @@ extern "surface" fn systemGlyph(text: [*]const u8, len: usize, size: f32, flags:
 // Only the trusted browser adapter opts in, after initialization. Headless
 // and test hosts keep the embedded-font path.
 export fn enableSystemGlyphs() void {
+    last_canvas = null;
     const backend: *Portable = @ptrCast(@alignCast(gpu.fonts.ptr));
     backend.opts.platform_glyphs = systemGlyph;
 }
@@ -154,7 +160,7 @@ export fn set(id: u32, v: f64) void {
     active.rt.flush();
 }
 export fn setTransparent(enabled: bool) void {
-    ui.transparent = enabled;
+    ui.setTransparent(enabled);
 }
 export fn mount(p: [*]const u8, len: usize, css: [*]const u8, n: usize) bool {
     defer a.free(p[0..@max(1, len)]);
@@ -303,6 +309,7 @@ export fn input(kind: u32, x: f32, y: f32) void {
     active.rt.flush();
 }
 export fn frame(w: u32, h: u32, scale: f32) ?[*]u8 {
+    last_canvas = null;
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
     const changed = ui.update() catch return null;
     if (changed) active.semantic_dirty = true;
@@ -344,11 +351,15 @@ export fn suspendRenderer() void {
 }
 
 export fn draw(w: u32, h: u32, scale: f32) usize {
+    return drawFrame(w, h, scale, false);
+}
+fn drawFrame(w: u32, h: u32, scale: f32, reuse: bool) usize {
+    last_canvas = null;
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
     if (ui.update() catch return 0) {
         active.semantic_dirty = true;
         pixels_valid = false;
-    }
+    } else if (reuse) return std.math.maxInt(usize);
     primitives = gpu.browserFrame(&ui.dl, w, h, scale) catch return 0;
     // A temporary software fallback must not pin an extra RGBA snapshot
     // for the rest of a hardware-accelerated session.
@@ -357,13 +368,34 @@ export fn draw(w: u32, h: u32, scale: f32) usize {
 }
 // The image records and pixel addresses are valid until the next UI update.
 export fn drawImages(w: u32, h: u32, scale: f32, max_dimension: u32) usize {
+    return drawWithImages(w, h, scale, max_dimension, false);
+}
+fn drawWithImages(w: u32, h: u32, scale: f32, max_dimension: u32, reuse: bool) usize {
     gpu.store = &ui.images;
     gpu.image_limit = max_dimension;
     defer {
         gpu.store = null;
         gpu.image_limit = 0;
     }
-    return draw(w, h, scale);
+    return drawFrame(w, h, scale, reuse);
+}
+
+// -1 in JS means keep the visible canvas. Zero still requests CPU fallback.
+// A host may opt in only after submitting the last successful full draw.
+export fn drawFullCanvas(w: u32, h: u32, scale: f32, max_dimension: u32, max_layers: u32, backdrop: bool, reuse: bool) usize {
+    gpu.layer_limit = max_layers;
+    gpu.allow_backdrop = backdrop;
+    gpu.full_canvas = true;
+    defer {
+        gpu.full_canvas = false;
+        gpu.layer_limit = 0;
+        gpu.allow_backdrop = false;
+    }
+    const target = Canvas{ .w = w, .h = h, .scale = scale, .image_limit = max_dimension, .layer_limit = max_layers, .backdrop = backdrop };
+    const same = reuse and last_canvas != null and std.meta.eql(last_canvas.?, target);
+    const n = drawWithImages(w, h, scale, max_dimension, same);
+    if (n != 0 and active == default_document and documents.count() == 0) last_canvas = target;
+    return n;
 }
 export fn drawLayers(w: u32, h: u32, scale: f32, max_dimension: u32, max_layers: u32) usize {
     gpu.layer_limit = max_layers;
@@ -1121,6 +1153,5 @@ export fn setFrameTime(seconds: f64, reduced: bool) void {
 
 export fn nextFrameDelay() i32 {
     if (ui.animator.active()) return 0;
-    if (ui.wantsFrames()) return 250;
-    return -1;
+    return @intCast(ui.caretBlinkDelay() orelse return -1);
 }

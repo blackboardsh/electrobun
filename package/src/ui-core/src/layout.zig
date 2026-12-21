@@ -227,6 +227,8 @@ pub const Layout = struct {
     shape_cache: std.AutoHashMapUnmanaged(u64, []const font.Glyph) = .empty,
     shape_arena: std.heap.ArenaAllocator,
     shape_count: usize = 0,
+    cached_glyphs: usize = 0,
+    viewport_edit: ?struct { id: NodeId, version: u64 } = null,
     pending_abs: std.ArrayList(AbsPending) = .empty,
     scratch: std.heap.ArenaAllocator,
     /// statistics for the last pass
@@ -252,16 +254,22 @@ pub const Layout = struct {
             try out.appendSlice(a, g);
             return;
         }
-        if (L.shape_count > 20000) {
+        // Terminal redraws can produce thousands of unique, full-width rows.
+        // Keep only finished glyphs, never a shaping buffer's growth history.
+        const start = out.items.len;
+        try L.fonts.shape(fid, text, out, a);
+        const glyphs = out.items[start..];
+        const budget = 32768;
+        if (glyphs.len > budget) return;
+        if (L.shape_count >= 4096 or L.cached_glyphs + glyphs.len > budget) {
             L.shape_cache.clearRetainingCapacity();
-            _ = L.shape_arena.reset(.retain_capacity);
+            _ = L.shape_arena.reset(.{ .retain_with_limit = budget * @sizeOf(font.Glyph) });
             L.shape_count = 0;
+            L.cached_glyphs = 0;
         }
-        var tmp: std.ArrayList(font.Glyph) = .empty;
-        try L.fonts.shape(fid, text, &tmp, L.shape_arena.allocator());
-        try L.shape_cache.put(L.gpa, key, tmp.items);
+        try L.shape_cache.put(L.gpa, key, try L.shape_arena.allocator().dupe(font.Glyph, glyphs));
         L.shape_count += 1;
-        try out.appendSlice(a, tmp.items);
+        L.cached_glyphs += glyphs.len;
     }
 
     // -----------------------------------------------------------------------
@@ -337,12 +345,44 @@ pub const Layout = struct {
     // Entry point
     // -----------------------------------------------------------------------
 
+    /// Remember an isolated viewport edit. Preserve normal invalidation so
+    /// any other mutation before layout automatically takes the general path.
+    pub fn dirtyViewport(L: *Layout, id: NodeId) void {
+        const doc = L.doc;
+        const root = doc.node(doc.root);
+        const clean = !root.flags.layout_dirty and !root.flags.child_style_dirty and
+            !root.flags.style_dirty and !doc.sheets_dirty;
+        doc.markLayoutDirty(id);
+        if (clean) L.viewport_edit = .{ .id = id, .version = doc.version };
+    }
+
+    /// A fixed-size, absolutely positioned textarea cannot affect ancestor
+    /// sizing or baselines. Reuse its last containing block and keep other
+    /// boxes intact when this is the only changed content.
+    fn refreshViewport(L: *Layout) !bool {
+        const doc = L.doc;
+        const edit = L.viewport_edit orelse return false;
+        if (edit.version != doc.version) return false;
+        const n = doc.get(edit.id) orelse return false;
+        if (n.tag != doc.atoms.textarea or !n.flags.text_dirty) return false;
+        const box = boxOfNode(n) orelse return false;
+        const inputs = box.final orelse return false;
+        if (!box.placed or inputs.known_w == null or inputs.known_h == null or box.inline_layout == null or
+            style_mod.of(doc, edit.id).position != .absolute) return false;
+        box.invalidateCache();
+        _ = try L.compute(.{ .node = edit.id }, inputs);
+        L.clearDirty(doc.root);
+        return true;
+    }
+
     /// Lay out the document into a viewport. Returns true if anything was recomputed.
     pub fn run(L: *Layout, vw: f32, vh: f32) !bool {
         const doc = L.doc;
         const root_el = doc.documentElement();
         if (root_el == null_id) return false;
+        defer L.viewport_edit = null;
         if (vw != L.viewport_w or vh != L.viewport_h) {
+            L.viewport_edit = null;
             L.viewport_w = vw;
             L.viewport_h = vh;
             doc.node(root_el).flags.layout_dirty = true;
@@ -351,8 +391,9 @@ pub const Layout = struct {
         L.computed = 0;
         L.cache_hits = 0;
         _ = L.scratch.reset(.retain_capacity);
-        L.invalidateDirty(doc.root);
         L.pending_abs.clearRetainingCapacity();
+        if (try L.refreshViewport()) return true;
+        L.invalidateDirty(doc.root);
         const root = Item{ .node = root_el };
         const rb = try L.boxOf(root);
         const st = L.styleOf(root);
@@ -1055,6 +1096,11 @@ pub const Layout = struct {
                         b.markdown_runs = if (L.hooks.control_runs) |runs| runs(L.hooks.ctx, it.node) else &.{};
                     }
                 } else {
+                    if (in.perform and multiline and n.hasAttr(w.readonly) and doc.getAttribute(it.node, "data-gpu-terminal") != null and
+                        doc.getAttribute(it.node, "data-code-editor") == null)
+                    {
+                        if (try b.plainViewport(it, st, text)) |fast| break :blk fast;
+                    }
                     // Intrinsic textarea dimensions come from rows and
                     // cols. Only the first line contributes its baseline.
                     const first_line = !in.perform and multiline and st.white_space == .pre and st.line_clamp == null;
@@ -2766,4 +2812,127 @@ test "flex controls clamp both scroll axes when the content or available pane ch
     try t.relayout();
     try std.testing.expectEqual(@as(f32, 0), node.scroll_x);
     try std.testing.expectEqual(@as(f32, 0), node.scroll_y);
+}
+
+test "plain viewport matches general layout for terminal updates" {
+    const ui_mod = @import("ui.zig");
+    const gpa = std.testing.allocator;
+    const ui = try ui_mod.Ui.create(gpa, .{ .fonts = try font.MockBackend.create(gpa) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>textarea {white-space:pre;font-size:14px;line-height:18px;width:100px;height:60px;overflow:hidden}</style>
+        \\<textarea readonly id="a" data-gpu-terminal></textarea><textarea readonly id="b"></textarea>
+    );
+    ui.resize(420, 260, 1);
+    const a = ui.doc.elementById("a");
+    const b = ui.doc.elementById("b");
+    for ([_][]const u8{ "top\n  PID CPU%  \n 12345 0.3", "", "\n\n ", "🐇\né العربية ⭢\n", "abc\tdef\r\n", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }) |text| {
+        try ui.ix.setViewport(a, text, &.{});
+        try ui.ix.setViewport(b, text, &.{});
+        _ = try ui.update();
+        const ba = boxOfNode(ui.doc.node(a)).?;
+        const bb = boxOfNode(ui.doc.node(b)).?;
+        try std.testing.expectEqual(bb.scroll_w, ba.scroll_w);
+        try std.testing.expectEqual(bb.scroll_h, ba.scroll_h);
+        const fa = ba.inline_layout.?;
+        const fb = bb.inline_layout.?;
+        try std.testing.expectEqualSlices(inline_mod.Line, fb.lines, fa.lines);
+        try std.testing.expectEqualSlices(inline_mod.PGlyph, fb.glyphs, fa.glyphs);
+        try std.testing.expectEqual(fb.frags.len, fa.frags.len);
+        for (fa.frags, fb.frags) |x, y| {
+            var actual = x;
+            actual.item = y.item;
+            actual.style = y.style;
+            try std.testing.expect(std.meta.eql(y, actual));
+        }
+    }
+}
+
+test "plain viewport isolates an absolute terminal, but not resize or sibling edits" {
+    const ui_mod = @import("ui.zig");
+    const gpa = std.testing.allocator;
+    const ui = try ui_mod.Ui.create(gpa, .{ .fonts = try font.MockBackend.create(gpa) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>textarea {position:absolute;inset:8px;white-space:pre;font-size:14px;line-height:18px;overflow:hidden}</style>
+        \\<div style="position:relative;width:100%;height:100%"><textarea readonly id="term" data-gpu-terminal></textarea>
+        \\<button id="other">Sibling</button></div>
+    );
+    ui.resize(420, 260, 1);
+    const id = ui.doc.elementById("term");
+    try ui.ix.setViewport(id, "initial", &.{});
+    _ = try ui.update();
+    const term = boxOfNode(ui.doc.node(id)).?;
+    const old_w = term.w;
+    try ui.ix.setViewport(id, "new\n2\n3", &.{});
+    _ = try ui.update();
+    try std.testing.expectEqual(1, ui.layout.computed);
+    try std.testing.expectEqual(3, term.inline_layout.?.lines.len);
+    try ui.ix.setViewport(id, "resize", &.{});
+    ui.resize(580, 290, 1);
+    _ = try ui.update();
+    try std.testing.expect(ui.layout.computed > 1 and term.w > old_w);
+    try ui.ix.setViewport(id, "sibling", &.{});
+    const other = ui.doc.elementById("other");
+    try ui.doc.setAttribute(other, "style", "box-sizing:border-box;width:126px");
+    _ = try ui.update();
+    try std.testing.expect(ui.layout.computed > 1);
+    try std.testing.expectEqual(126, boxOfNode(ui.doc.node(other)).?.w);
+}
+
+test "shape cache bounds changing terminal rows and copies only newly appended glyphs" {
+    const t = try TestDoc.init("<div></div>", 800, 600);
+    defer t.deinit();
+    const gpa = std.testing.allocator;
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(gpa);
+    var row: [160]u8 = @splat('x');
+    for (0..512) |i| {
+        _ = try std.fmt.bufPrint(row[0..4], "{d:0>4}", .{i});
+        out.clearRetainingCapacity();
+        try t.L.shapeCached(0, &row, &out, gpa);
+        try std.testing.expectEqual(row.len, out.items.len);
+        try std.testing.expectEqual(row[3], out.items[3].id);
+        try std.testing.expect(t.L.cached_glyphs <= 32768);
+    }
+    try std.testing.expect(t.L.shape_count < 512);
+    try t.L.shapeCached(0, "abc", &out, gpa);
+    const used = t.L.cached_glyphs;
+    out.clearRetainingCapacity();
+    try t.L.shapeCached(0, "abc", &out, gpa);
+    try std.testing.expectEqual(3, out.items.len);
+    try std.testing.expectEqual(used, t.L.cached_glyphs);
+
+    out.clearRetainingCapacity();
+    const long = try gpa.alloc(u8, 32769);
+    defer gpa.free(long);
+    @memset(long, 'a');
+    try t.L.shapeCached(0, long, &out, gpa);
+    try std.testing.expectEqual(32769, out.items.len);
+    try std.testing.expectEqual(used, t.L.cached_glyphs);
+}
+
+test "shape cache arena ownership survives eviction by many short runs" {
+    const t = try TestDoc.init("<div></div>", 800, 600);
+    defer t.deinit();
+    const gpa = std.testing.allocator;
+    var before: std.ArrayList(font.Glyph) = .empty;
+    defer before.deinit(gpa);
+    var after: std.ArrayList(font.Glyph) = .empty;
+    defer after.deinit(gpa);
+    try t.L.shapeCached(0, "after", &after, gpa);
+    try t.L.shapeCached(0, "after", &before, gpa);
+    var buf: [4]u8 = undefined;
+    for (0..4100) |i| {
+        after.clearRetainingCapacity();
+        _ = try std.fmt.bufPrint(&buf, "{d:0>4}", .{i});
+        try t.L.shapeCached(0, &buf, &after, gpa);
+    }
+    try std.testing.expectEqual(@as(usize, 5), t.L.shape_count);
+    try std.testing.expectEqual(@as(usize, 20), t.L.cached_glyphs);
+    after.clearRetainingCapacity();
+    try t.L.shapeCached(0, "after", &after, gpa);
+    try std.testing.expectEqualSlices(font.Glyph, before.items, after.items);
 }

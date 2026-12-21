@@ -1,6 +1,6 @@
 // Browser counterpart of render/gpu.zig's primitive pipeline.
 // Surface diagnostics must never reflect driver strings, device IDs or errors.
-const reasons = new Set(['forced','webgpu-unavailable','adapter-unavailable','init-failed','frame-unsupported'])
+const reasons = new Set(['forced','webgpu-unavailable','adapter-unavailable','init-failed','frame-unsupported','device-lost'])
 export function reportRenderer(root,renderer,reason) {
   const gpu = renderer === 'WebGPU'
   const backend = gpu ? 'WebGPU' : 'CPU'
@@ -74,7 +74,7 @@ export function gpuCanvas(
     })
   const maps = [
     texture(1024, 1024, 'r8unorm'),
-    texture(1024, 1024),
+    null, // color glyphs share the dummy binding until the first RGBA upload
     texture(256, 512),
     texture(1, 1),
   ]
@@ -130,11 +130,10 @@ export function gpuCanvas(
   }
   // Reuse a texture across sibling opacity groups and across panels.
   const scratch = []
-  let blurOnly = false
-  function releaseLayers() {
-    blurOnly = false
-    for (const layer of scratch) layer.texture.destroy()
-    scratch.length = 0
+  let usedLayers = 0
+  function releaseLayers(keep = 0) {
+    while (scratch.length > keep) scratch.pop().texture.destroy()
+    usedLayers = 0
   }
   function createLayer() {
     const texture = device.createTexture({
@@ -152,7 +151,7 @@ export function gpuCanvas(
   function blur(encoder, output, kernel, pairs, x, y, right, bottom) {
     if (x >= right || y >= bottom) return
     const { width, height } = canvas
-    if (!scratch.length) blurOnly = true
+    usedLayers = Math.max(usedLayers, 1)
     const tmp = (scratch[0] ??= createLayer()).view
     params.set([(x + .5) / width, (y + .5) / height, (right - .5) / width, (bottom - .5) / height])
     params[6] = kernel[0]
@@ -191,6 +190,10 @@ export function gpuCanvas(
     backing?.width === canvas.width && backing.height === canvas.height
   return {
     upload(kind, x, y, w, h, bytes) {
+      if (kind === 1 && !maps[1]) {
+        maps[1] = texture(1024, 1024)
+        bindings = null
+      }
       queue.writeTexture(
         { texture: maps[kind], origin: [x, y] },
         bytes,
@@ -207,28 +210,35 @@ export function gpuCanvas(
       queue.submit([encoder.finish()])
     },
     release,
-    paint(ui, width, height, scale, rect, clip) {
+    paint(ui, width, height, scale, rect, clip, reuse) {
       const limit = device.limits.maxTextureDimension2D
       // Cap simultaneous scratch allocations at 128 MiB.
       const depth = Math.min(8, Math.floor(128 * 1024 * 1024 / (4 * canvas.width * canvas.height)))
       const draw = (backdrop && ui.drawEffects) || ui.drawLayers
-      const n = draw ? draw(width,height,scale,limit,depth)
+      // A shared window still has to redraw overlapping regions. Never
+      // acquire a swap texture when keeping a standalone canvas intact.
+      const full = !retained && !rect && !clip && reuse !== undefined && ui.drawFullCanvas
+      const n = full ? full(width,height,scale,limit,depth,!!backdrop,reuse)
+        : draw ? draw(width,height,scale,limit,depth)
         : (ui.drawImages ?? ui.draw)(width,height,scale,limit)
+      if (full && n === -1) return true
       if (!n) {
-        if (blurOnly) releaseLayers()
+        releaseLayers()
         release(ui)
         return false
       }
       const batch = prepare(ui, ui.imageCount?.() ?? 0)
       const count = ui.layerCount?.() ?? 0
       const layers = count && new Uint32Array(ui.memory.buffer,ui.layerCommands(),count*2)
-      this.draw(new Uint8Array(ui.memory.buffer,ui.data(),n),scale,rect,clip,batch,layers)
+      const bytes = new Uint8Array(ui.memory.buffer,ui.data(),n)
+      // Full canvases always start with the document background. Use the
+      // render pass clear for opaque backgrounds instead of shading it again.
+      const bg = full && scale >= 1 && width === canvas.width && height === canvas.height
+        ? new Float32Array(bytes.buffer,bytes.byteOffset + 48,4) : null
+      this.draw(bytes,scale,rect,clip,batch,layers,bg?.[3] === 1 ? bg : null)
       return true
     },
-    draw(bytes, scale, rect, clip = rect, batch, layers) {
-      // Return a temporary full-canvas blur target on dismissal. Existing
-      // opacity targets remain shared among the panels that need them.
-      if (!layers && blurOnly) releaseLayers()
+    draw(bytes, scale, rect, clip = rect, batch, layers, background) {
       const tex = scratch[0]?.texture
       if (tex && (tex.width !== canvas.width || tex.height !== canvas.height)) releaseLayers()
       // Regions cover their entire viewport opaquely. Resize invalidates them all.
@@ -247,10 +257,13 @@ export function gpuCanvas(
           size: bytes.length,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         })
+        bindings = null
+      }
+      if (!bindings) {
         bindings = group(0, [
           { buffer: uniform },
           { buffer: storage },
-          ...maps.slice(0, 3).map((t) => t.createView()),
+          ...maps.slice(0, 3).map((t) => (t ?? maps[3]).createView()),
           sampler,
         ])
       }
@@ -268,7 +281,7 @@ export function gpuCanvas(
           colorAttachments: [{
             view: depth ? scratch[depth-1].view : output,
             loadOp: clear ? 'clear' : 'load',
-            clearValue: [0, 0, 0, 0],
+            clearValue: !depth && background ? background : [0, 0, 0, 0],
             storeOp: 'store',
           }],
         })
@@ -278,7 +291,7 @@ export function gpuCanvas(
         return pass
       }
       let pass = begin(!(backing && rect))
-      let first = 0
+      let first = background ? 1 : 0
       function range(end, binding) {
         if (end <= first) return
         pass.setBindGroup(1,binding)
@@ -287,15 +300,19 @@ export function gpuCanvas(
       }
       let i = 0
       function until(end) {
+        // Only images sample group 1 in these spans. Keep fills, text and
+        // repeated images together until the texture or render pass changes.
+        let binding
         if (batch) {
           const {records,cache} = batch
           while (i < records.length && records[i] < end) {
-            range(records[i],images)
-            range(records[i]+1,cache.get(records[i+1]).binding)
+            const next = cache.get(records[i+1]).binding
+            if (binding && binding !== next) range(records[i],binding)
+            binding = next
             i += 6
           }
         }
-        range(end,images)
+        range(end,binding ?? images)
       }
       // Finish each group before sampling it. Applying opacity per child
       // instead would leak covered colors through overlapping primitives.
@@ -314,9 +331,9 @@ export function gpuCanvas(
           j += 6 + pairs * 2
           pass = begin(false)
         } else if (layers[j+1]) {
-          blurOnly = false
           scratch[depth] ??= createLayer()
           depth++
+          usedLayers = Math.max(usedLayers, depth)
           pass = begin(true)
         } else {
           const layer = scratch[--depth]
@@ -327,6 +344,8 @@ export function gpuCanvas(
       until(bytes.length / 224)
       pass.end()
       queue.submit([encoder.finish()])
+      // Shared windows may draw more regions before presentation.
+      if (!retained) releaseLayers(usedLayers)
     },
     present() {
       if (!matchesCanvas()) return
@@ -337,6 +356,7 @@ export function gpuCanvas(
         [canvas.width, canvas.height],
       )
       queue.submit([encoder.finish()])
+      releaseLayers(usedLayers)
     },
     dispose() {
       for (const ui of documents.keys()) release(ui)
@@ -346,7 +366,7 @@ export function gpuCanvas(
       for (const buffer of blurUniforms) buffer.destroy()
       uniform.destroy()
       storage?.destroy()
-      maps.forEach((t) => t.destroy())
+      maps.forEach((t) => t?.destroy())
     },
   }
 }

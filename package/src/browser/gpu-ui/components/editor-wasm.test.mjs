@@ -61,7 +61,21 @@ for (const primary of [8,2]) {
     for(let y=10+20*line;y<28+20*line;y++) for(let x=35;x<60;x++) shades.add(pixels[y*400+x])
     assert.ok(shades.size>1,'missing gutter line '+(line+1))
   }
+  assert.equal(ui.nextFrameDelay(),-1)
   ui.focusNode(id)
+  // Long idle before focus: show the caret right away, then wake only
+  // at a transition. An intervening frame preserves the blink phase.
+  ui.setFrameTime(8.625,false)
+  const visible=paint()
+  assert.equal(ui.nextFrameDelay(),500)
+  ui.setFrameTime(9,false)
+  assert.deepEqual(paint(),visible)
+  assert.equal(ui.nextFrameDelay(),125)
+  ui.setFrameTime(9.125,false)
+  assert.notDeepEqual(paint(),visible)
+  assert.equal(ui.nextFrameDelay(),500)
+  ui.setFrameTime(9.625,false)
+  assert.deepEqual(paint(),visible)
   // Mac/Linux shortcut layout is a host hint. A guest receives only
   // the four DOM modifier bits, even when the editor consumes the key.
   key('Home',primary | (primary===8 ? 32 : 16))

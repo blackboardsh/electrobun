@@ -149,6 +149,7 @@ pub const Renderer = struct {
     // [primitive offset, push=1/pop=0]. Pops point at a layer composite.
     layer_commands: std.ArrayList([2]u32) = .empty,
     layer_limit: u32 = 0,
+    full_canvas: bool = false,
     // Opt-in extension: [offset, 2], [left, top], [right, bottom], then
     // Kernel.emit records. Uses one scratch target at depth zero.
     allow_backdrop: bool = false,
@@ -501,6 +502,22 @@ pub const Renderer = struct {
             b.pending_bind = bind;
         }
 
+        // A fill of the same opaque color cannot change pixels strictly
+        // inside the previous solid quad. Never reason across layer changes.
+        fn alreadyFilled(b: *Builder, rect: Rect, color: Color) bool {
+            const r = b.r;
+            if (color.a != 255 or r.layer_commands.items.len != 0 or !b.xf().isIdentity()) return false;
+            const p = &r.prims.items[r.prims.items.len - 1];
+            if (p.xf1[2] != kindBits(.rect) or !std.meta.eql(p.color, premulF(color))) return false;
+            // The initial background always spans the entire target.
+            if (r.prims.items.len == 1) return r.scale >= 1;
+            if (!std.meta.eql(p.radii, [4]f32{ 0, 0, 0, 0 }) or !std.meta.eql(p.xf0, [4]f32{ 1, 0, 0, 1 }) or
+                p.xf1[0] != 0 or p.xf1[1] != 0 or p.xf1[3] != 0) return false;
+            const outer = rect.outset(2 / r.scale);
+            return outer.x >= p.rect[0] and outer.y >= p.rect[1] and outer.right() <= p.rect[0] + p.rect[2] and outer.bottom() <= p.rect[1] + p.rect[3] and
+                outer.x * r.scale >= p.clip[0] and outer.y * r.scale >= p.clip[1] and outer.right() * r.scale <= p.clip[2] and outer.bottom() * r.scale <= p.clip[3];
+        }
+
         fn emit(b: *Builder, p0: Prim) !void {
             var p = p0;
             const t = b.xf();
@@ -578,6 +595,26 @@ pub const Renderer = struct {
         }
     }
 
+    // An empty group or one textured quad needs no canvas-sized intermediate.
+    // Preserve groups with child overlap, filters or nested command records.
+    fn foldImageOpacity(r: *Renderer, opacity: f32) bool {
+        const push = r.layer_commands.getLast();
+        if (push[1] != 1) return false;
+        const first = push[0];
+        if (first != r.prims.items.len) {
+            if (first + 1 != r.prims.items.len) return false;
+            const prim = &r.prims.items[first];
+            if (prim.xf1[2] != kindBits(.image)) return false;
+            // Keep the direct alpha for older hosts. The current shader
+            // reproduces the former layer's UNORM conversion before opacity.
+            prim.params[2] = prim.params[0];
+            prim.params[3] = opacity;
+            prim.params[0] *= opacity;
+        }
+        _ = r.layer_commands.pop();
+        return true;
+    }
+
     fn buildFrameOnce(r: *Renderer, dl: *const paint.DisplayList, comptime external: bool) !void {
         r.image_draws.clearRetainingCapacity();
         r.layer_commands.clearRetainingCapacity();
@@ -597,6 +634,7 @@ pub const Renderer = struct {
         for (dl.cmds.items, 0..) |cmd, index| switch (cmd) {
             .rect => |c| {
                 if (c.color.a == 0) continue;
+                if (r.full_canvas and b.alreadyFilled(c.rect, c.color)) continue;
                 try b.setBind(null);
                 try b.emit(.{ .bounds = rectArr(c.rect.outset(aa)), .rect = rectArr(c.rect), .radii = radiiArr(c.radii), .color = premulF(c.color), .xf1 = .{ 0, 0, kindBits(.rect), 0 } });
             },
@@ -775,10 +813,12 @@ pub const Renderer = struct {
                     if (r.simple_backdrop) |info| if (index + 1 == info.end) continue;
                     if (depth == 0) return error.RequiresCPU;
                     depth -= 1;
+                    const layer = layer_stack[depth];
+                    // A backdrop has a variable-length payload, not a tail push/pop.
+                    if (depth == 0 and r.simple_backdrop == null and layer.filters.len == 0 and r.foldImageOpacity(layer.opacity)) continue;
                     try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
                     // The children already carry the transform and rounded clips.
                     // Composite in device space once, including overflowing children.
-                    const layer = layer_stack[depth];
                     var opacity = layer.opacity;
                     var matrix: ?[12]f32 = null;
                     for (layer.filters) |f| switch (f) {
@@ -1331,4 +1371,88 @@ test "nested clipping keeps transformed intersections and only the nearest round
     try std.testing.expectEqual([4]f32{ 2.5, 5, 86.5, 65 }, p[5].clip);
     try std.testing.expectEqual(p[0].clip, p[6].clip);
     try std.testing.expectEqual(0, p[6].xf1[3]);
+}
+
+test "opacity skips empty and single-image groups without flattening overlaps or filters" {
+    const gpa = std.testing.allocator;
+    const fonts = try font.MockBackend.create(gpa);
+    defer fonts.deinit();
+    var store = images_mod.Store.init(gpa);
+    defer store.deinit();
+    const image = try store.addPixels(1, 1, &.{ 5, 10, 15, 255 });
+    var renderer = Renderer.initBrowser(gpa, fonts);
+    defer renderer.deinitSinglePass();
+    renderer.store = &store;
+    renderer.image_limit = 1024;
+    renderer.layer_limit = 1;
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+    const rect = Rect{ .w = 5, .h = 5 };
+    const layer = paint.Cmd{ .push_layer = .{ .opacity = 0.5, .bounds = rect } };
+    const quad = paint.Cmd{ .image = .{ .rect = rect, .src = .{ .w = 1, .h = 1 }, .radii = .{}, .image = image, .opacity = 0.75 } };
+    try dl.push(layer);
+    try dl.push(.pop_layer);
+    try dl.push(layer);
+    try dl.push(quad);
+    try dl.push(.pop_layer);
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqual(0, renderer.layer_commands.items.len);
+    try std.testing.expectEqual(2, renderer.prims.items.len);
+    try std.testing.expectEqual(1, renderer.image_draws.items[0][0]);
+    try std.testing.expectEqual(0.375, renderer.prims.items[1].params[0]);
+    try std.testing.expectEqual(0.75, renderer.prims.items[1].params[2]);
+    try std.testing.expectEqual(0.5, renderer.prims.items[1].params[3]);
+
+    dl.cmds.items[2].push_layer.filters = &.{.{ .brightness = 0.5 }};
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 2, 0 } }, renderer.layer_commands.items);
+    try std.testing.expectEqual(0.75, renderer.prims.items[1].params[0]);
+
+    dl.cmds.items[2] = layer;
+    dl.cmds.items[4] = quad;
+    try dl.push(.pop_layer);
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 3, 0 } }, renderer.layer_commands.items);
+    try std.testing.expectEqual(2, renderer.image_draws.items[1][0]);
+}
+
+test "full canvas skips equal opaque fills only inside solid coverage" {
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    var renderer = Renderer.initBrowser(t.allocator, fonts);
+    defer renderer.deinitSinglePass();
+    var dl = paint.DisplayList.init(t.allocator);
+    defer dl.deinit();
+    const box = Rect{ .w = 320, .h = 260 };
+    const inner = box.outset(-8);
+    try dl.push(.{ .rect = .{ .rect = box, .radii = .{}, .color = .white } });
+    try dl.push(.{ .rect = .{ .rect = box, .radii = .{}, .color = .black } });
+    try dl.push(.{ .rect = .{ .rect = inner, .radii = .all(2), .color = .black } });
+    _ = try renderer.browserFrame(&dl, 320, 260, 1);
+    try t.expectEqual(4, renderer.prims.items.len);
+    renderer.full_canvas = true;
+    _ = try renderer.browserFrame(&dl, 320, 260, 1);
+    try t.expectEqual(2, renderer.prims.items.len);
+    dl.cmds.items[1].rect.radii = .all(22);
+    _ = try renderer.browserFrame(&dl, 320, 260, 1);
+    try t.expectEqual(3, renderer.prims.items.len);
+    dl.cmds.items[1].rect.radii = .{};
+    dl.cmds.items[2].rect.color = .rgba(0, 0, 0, 120);
+    _ = try renderer.browserFrame(&dl, 320, 260, 1);
+    try t.expectEqual(3, renderer.prims.items.len);
+    dl.cmds.clearRetainingCapacity();
+    try dl.push(.{ .push_clip = .{ .rect = box.outset(-32), .radii = .{} } });
+    try dl.push(.{ .rect = .{ .rect = box, .radii = .{}, .color = .black } });
+    try dl.push(.pop_clip);
+    try dl.push(.{ .rect = .{ .rect = inner, .radii = .{}, .color = .black } });
+    _ = try renderer.browserFrame(&dl, 320, 260, 1);
+    try t.expectEqual(3, renderer.prims.items.len);
+    dl.cmds.clearRetainingCapacity();
+    renderer.layer_limit = 1;
+    try dl.push(.{ .push_layer = .{ .bounds = box, .opacity = 0.5 } });
+    try dl.push(.{ .rect = .{ .rect = box, .radii = .{}, .color = .white } });
+    try dl.push(.pop_layer);
+    _ = try renderer.browserFrame(&dl, 320, 260, 1);
+    try t.expectEqual(3, renderer.prims.items.len);
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {loadUI,createWindowRenderer} from './surface.js'
-import {reportRenderer} from '../webgpu.js'
+import {gpuCanvas,reportRenderer} from '../webgpu.js'
 import {createSurface} from '../../hop/runtime.js'
 
 // Use the real loader and engine with isolated asset responses and GPU stubs.
@@ -55,6 +55,138 @@ assert.equal(region.fallbackReason,'init-failed')
 region.dispose()
 shared.dispose()
 
+// The real Wasm engine owns invalidation. Observe work at the WebGPU
+// boundary without a physical adapter or a browser event loop.
+{
+  globalThis.GPUTextureUsage={TEXTURE_BINDING:1,COPY_DST:2,RENDER_ATTACHMENT:4}
+  globalThis.GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4}
+  let submissions=0,acquired=0,writes=0,copies=0,throwOnSubmit=false,lose
+  const texture=()=>({createView:()=>({}),destroy(){}})
+  const clears=[],starts=[]
+  const pass={setPipeline(){},setBindGroup(){},draw(n,count,v,first){starts.push(first)},end(){}}
+  const device={
+    lost:new Promise(resolve=>{lose=resolve}),
+    limits:{maxTextureDimension2D:8192},
+    createTexture:texture,createSampler:()=>({}),createBindGroup:()=>({}),
+    createBuffer:({size})=>({size,destroy(){}}),
+    createCommandEncoder:()=>({beginRenderPass({colorAttachments:[color]}){
+      if(color.loadOp==='clear')clears.push([...color.clearValue])
+      return pass
+    },finish:()=>({})}),
+    queue:{writeBuffer(){writes++},writeTexture(){writes++},submit(){
+      if(throwOnSubmit)throw Error('submission failed')
+      submissions++
+    }},
+  }
+  const context={configure(){},unconfigure(){},getCurrentTexture(){acquired++;return texture()}}
+  const canvases=[]
+  document.createElement=()=>{
+    const el={style:{},remove(){},getContext(type,options){
+      if(type==='webgpu')return context
+      if(!options)return {putImageData(){copies++}}
+    }}
+    canvases.push(el)
+    return el
+  }
+  const graphics={device,format:'rgba8unorm',pipeline:{getBindGroupLayout:()=>({})}}
+  const v=createSurface({...kit,graphics},host),{ui,copy}=v
+  assert.ok(ui.mount(...copy('<div>Hello</div>'),...copy('body{margin:0}div{width:80px;height:40px;background:red}')))
+  const node=ui.findView(...copy('div'))
+  function draw(count,w=80,h=40,scale=1){
+    const start=[submissions,acquired,writes]
+    assert.equal(v.paint(w,h,scale),'WebGPU')
+    assert.equal(submissions-start[0],count)
+    assert.equal(acquired-start[1],count)
+    assert.equal(writes>start[2],!!count)
+  }
+  draw(1)
+  assert.deepEqual(clears[0],[1,1,1,1])
+  assert.equal(starts[0],1,'opaque background rendered by the initial clear')
+  draw(0)
+  ui.setTransparent(true)
+  draw(1)
+  assert.deepEqual(clears.at(-1),[0,0,0,0])
+  assert.equal(starts.at(-1),0,'transparent canvas keeps the complete primitive stream')
+  ui.setTransparent(false)
+  ui.styleProperty(node,...copy('opacity'),...copy('0.5'))
+  draw(1)
+  assert.deepEqual(clears.slice(-2),[[1,1,1,1],[0,0,0,0]],'child opacity targets still clear to transparent')
+  ui.styleProperty(node,...copy('opacity'),...copy('1'))
+  ui.styleProperty(node,...copy('background-color'),...copy('green'))
+  draw(1)
+  draw(0)
+  ui.setTransparent(true)
+  draw(1)
+  ui.setTransparent(false)
+  draw(1)
+  // An intervening legacy or CPU submission cannot establish GPU reuse.
+  assert.ok(ui.drawLayers(80,40,1,8192,8))
+  draw(1)
+  assert.ok(ui.frame(80,40,1))
+  draw(1)
+  device.limits.maxTextureDimension2D=4096
+  draw(1)
+  draw(0)
+  draw(1,100)
+  draw(1,100,40,2)
+  draw(0,100,40,2)
+  draw(1)
+  canvases[0].hidden=true
+  draw(1)
+  canvases[0].width=0
+  draw(1)
+  v.suspend()
+  draw(1)
+  draw(0)
+  // A replaced texture or font can change pending GPU resources without
+  // the document asking for a new display list.
+  const key='slot:fixture'
+  assert.ok(ui.mount(...copy('<img src="slot:fixture" style="position:absolute;top:0;left:0;width:5px;height:5px">'),...copy('')))
+  const payload=new Uint8Array([...new TextEncoder().encode(key),255,0,0,255])
+  assert.ok(ui.setImage(...copy(payload),key.length,1,1))
+  draw(1)
+  assert.equal(ui.imageCount(),1)
+  payload[key.length]=0
+  payload[key.length+1]=255
+  assert.ok(ui.setImage(...copy(payload),key.length,1,1))
+  draw(1)
+  draw(0)
+  ui.removeImage(...copy(key))
+  draw(1)
+  assert.ok(ui.addFont(...copy('Code'),...copy(font)))
+  draw(1)
+  draw(0)
+  // A failed submit cannot make the next invocation skip the changed frame.
+  ui.styleProperty(node,...copy('background-color'),...copy('blue'))
+  throwOnSubmit=true
+  assert.throws(()=>v.paint(80,40,1),/submission failed/)
+  throwOnSubmit=false
+  draw(1)
+  draw(0)
+  // Unsupported filters must keep using the software canvas until cleared.
+  ui.styleProperty(node,...copy('filter'),...copy('blur(2px)'))
+  assert.equal(v.paint(80,40,1),'CPU')
+  assert.ok(copies>0)
+  assert.equal(v.paint(80,40,1),'CPU')
+  ui.styleProperty(node,...copy('filter'),...copy('none'))
+  draw(1)
+  draw(0)
+  const extra=ui.newDocument()
+  ui.useDocument(0)
+  draw(1)
+  draw(1)
+  ui.dropDocument(extra)
+  draw(1)
+  draw(0)
+  const before=copies
+  lose()
+  await Promise.resolve()
+  assert.equal(v.paint(80,40,1),'CPU')
+  assert.equal(v.fallbackReason,'device-lost')
+  assert.ok(copies>before)
+  v.dispose()
+}
+
 const attrs=new Map()
 let writes=0
 const root={
@@ -69,4 +201,76 @@ reportRenderer(root,'CPU','private device name')
 assert.equal(attrs.get('data-renderer-fallback'),'unknown')
 reportRenderer(root,'WebGPU')
 assert.deepEqual([...attrs],[['data-renderer','WebGPU']])
+// Track full-size opacity textures, excluding atlases and retained backing.
+globalThis.GPUTextureUsage={RENDER_ATTACHMENT:1,TEXTURE_BINDING:2,COPY_DST:4,COPY_SRC:8}
+globalThis.GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4}
+for (const retained of [false,true]) {
+  const live=new Set()
+  let allocations=0,binding,atlas,atlasAllocations=0,bound,uploads=0,destroyed=0
+  const draws=[]
+  const noop=()=>{}
+  const device={
+    queue:{writeBuffer:noop,submit:noop,writeTexture({texture}){assert.equal(texture,atlas);uploads++}},
+    limits:{maxTextureDimension2D:8192},
+    createBuffer:({size})=>({size,destroy:noop}),
+    createBindGroup({entries}) {
+      if(entries.length>3){bound=entries[3].resource;return {}}
+    },
+    createSampler:noop,
+    createTexture({size:[width,height],usage,format}) {
+      const texture={width,height,createView:()=>texture,destroy(){
+        live.delete(texture)
+        if(texture===atlas)destroyed++
+      }}
+      if(width===1024&&height===1024&&format==='rgba8unorm'){atlas=texture;atlasAllocations++}
+      if(usage===3){live.add(texture);allocations++}
+      return texture
+    },
+    createCommandEncoder:()=>({copyTextureToTexture:noop,finish:noop,
+      beginRenderPass:()=>({setPipeline:noop,end:noop,
+        setBindGroup(i,group){if(i===1)binding=group},
+        draw(n,count,v,first){draws.push([first,count,binding])},
+      })}),
+  }
+  const canvas={width:1280,height:800,getContext:()=>({
+    configure:noop,unconfigure:noop,getCurrentTexture:()=>({createView:noop})
+  })}
+  const target=gpuCanvas(canvas,{device,pipeline:{getBindGroupLayout:noop}},{retained})
+  function frame(...layers){
+    target.draw(new Uint8Array(4*224),1,null,null,null,layers.length?layers:null)
+    if(retained){target.draw(new Uint8Array(224),1);target.present()}
+  }
+  frame(0,1,0,1,1,0,2,0)
+  assert.equal(live.size,2)
+  frame(0,1,1,0)
+  assert.equal(live.size,1)
+  assert.equal(allocations,2,'reuse the shallow texture across regions and frames')
+  frame()
+  assert.equal(live.size,0,'the last overlay closed')
+  assert.equal(atlasAllocations,0)
+  assert.equal(bound.width,1)
+  for(let x=0;x<2;x++){
+    target.upload(1,x,0,1,1,new Uint8Array(4))
+    frame()
+    assert.equal(atlasAllocations,1)
+    assert.equal(bound,atlas,'the same-sized draw must rebind after the first color glyph')
+  }
+  assert.equal(uploads,2)
+  frame(0,1,1,0)
+  assert.equal(target.paint({drawLayers:()=>0},1280,800,1),false)
+  assert.equal(live.size,0,'CPU fallback')
+  draws.length=0
+  const batch={
+    records:[1,1,0,0,0,0, 3,1,0,0,0,0, 5,2,0,0,0,0, 8,1,0,0,0,0],
+    cache:new Map([[1,{binding:'a'}],[2,{binding:'b'}]]),
+  }
+  target.draw(new Uint8Array(10*224),1,null,null,batch)
+  assert.deepEqual(draws.splice(0),[[0,5,'a'],[5,3,'b'],[8,2,'a']],
+    'merge text and repeated images up to the next texture')
+  target.draw(new Uint8Array(10*224),1,null,null,batch,[2,1,6,0])
+  assert.deepEqual(draws.splice(0),[[0,2,'a'],[2,3,'a'],[5,1,'b'],[6,1,undefined],[7,3,'a']],
+    'opacity boundaries and the layer composite still split runs')
+  target.dispose()
+  assert.equal(destroyed,1)
+}
 console.log('GPU UI renderer diagnostics passed')
