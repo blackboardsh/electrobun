@@ -11,7 +11,7 @@ import { desktopTemplateIds, mobileOnlyTemplateIds } from './desktop-catalog.mjs
 // Reference window sizes before the virtual desktop clamps them to fit.
 // Bunny uses a fixed size inside the original range. Launcher starts expanded.
 const referenceSizes = {
-  clouds: [980,600], all: [1180,820], 'bun-ui': [640,620], 'zig-ui': [640,620], bunny: [160,160],
+  "ui-kitchen-sink": [900,650], clouds: [980,600], all: [1180,820], 'bun-ui': [640,620], 'zig-ui': [640,620], bunny: [160,160],
   'go-maze-wgpu': [1120,740], 'hello-world': [800,800], 'multi-window': [700,600],
   'multitab-browser': [1400,900], 'notes-app': [900,650], 'odin-alchemy-wgpu': [1160,760],
   'odin-fluid-wgpu': [1180,760], 'odin-jelly-bunny-wgpu': [1100,760],
@@ -151,7 +151,7 @@ const legacy = desktopTemplateIds(root).filter(name => !name.startsWith('spark-'
 const broken = []
 const mobileTemplates = portableTemplates.filter(t => mobileOnlyTemplateIds.includes(t.id)).map(t => t.id.slice(6))
 assert.deepEqual(mobileTemplates.slice().sort(), ['mobile', 'mobile-kitchen-sink', 'mobile-notes'])
-for (const slug of [...legacy, "clouds", ...mobileTemplates]) {
+for (const slug of [...legacy, "clouds", "ui-kitchen-sink", ...mobileTemplates]) {
   const dir = 'spark-' + slug
   if (process.argv.length > 2 && !process.argv.slice(2).includes(slug)) continue
   try {
@@ -195,6 +195,12 @@ for (const slug of [...legacy, "clouds", ...mobileTemplates]) {
       desktopTest(slug, module)
       console.log(dir, binary.length, 'bytes (native imports)')
       continue
+    }
+    if (slug === 'ui-kitchen-sink') {
+      const {checkStudio}=await import('../kitchen/scripts/component-studio.mjs')
+      const css=read(dir,'style.css')
+      assert.ok(css.startsWith(read('../package/src/ui-core/src/components','electrobun.css')))
+      checkStudio(module,html,css,process.env.STUDIO_UI || join(root,'../package/src/ui-core/zig-out/browser'))
     }
     const browser = slug === 'multitab-browser'
     if (browser) assert.throws(() => launch(module), /Unsupported import/)

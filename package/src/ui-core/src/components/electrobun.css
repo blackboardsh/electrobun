@@ -243,3 +243,20 @@ button.eb-nav-item { width: 100%; height: auto; border: none; background: transp
 .eb-muted { color: var(--eb-muted); }
 .eb-title { font: 700 22px var(--eb-font); letter-spacing: -.4px; margin: 0; }
 .eb-scroll { overflow: auto; }
+
+/* Selection and numeric controls. The host owns the value and bounds. */
+.eb-chip, .eb-stepper button {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0 13px; height: 34px; font: 500 13px var(--eb-font);
+  color: var(--eb-fg); background: var(--eb-card); cursor: pointer;
+  border: 1px solid var(--eb-input); border-radius: 99px;
+}
+.eb-chip:hover, .eb-stepper button:hover { background: var(--eb-secondary-hover); }
+.eb-chip.active, .eb-chip[aria-pressed="true"] {
+  background: var(--eb-accent); color: var(--eb-accent-fg); border-color: var(--eb-primary);
+}
+.eb-chip:focus-visible, .eb-stepper button:focus-visible { outline: 2px solid var(--eb-primary); outline-offset: 2px; }
+.eb-stepper { display: inline-flex; align-items: center; gap: 8px; }
+.eb-stepper button { padding: 0; width: 34px; border-radius: var(--eb-radius); font-size: 18px; }
+.eb-stepper button:disabled { opacity: .45; cursor: default; }
+.eb-stepper output { min-width: 26px; text-align: center; font-weight: 600; }

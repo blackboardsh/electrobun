@@ -264,9 +264,9 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 	assert.equal(catalog.templates[0].name, "Hello Spark");
 	assert.match(catalog.templates[0].description, /counter/);
 	assert.ok(spark.every(t => t.name.includes("Spark")));
-	assert.deepEqual(spark.filter(t => t.id !== "spark-clouds").map(t => t.id).sort(),
+	assert.deepEqual(spark.filter(t => t.id !== "spark-clouds" && t.id !== "spark-ui-kitchen-sink").map(t => t.id).sort(),
 		catalog.templates.filter(t => t.mainProcess !== "spark").map(t => "spark-" + t.id).sort());
-	assert.equal(catalog.templates.length, 69);
+	assert.equal(catalog.templates.length, 70);
 	for (const id of mobileOnlyTemplateIds) {
 		assert.equal(catalog.templates.some((entry) => entry.id === id), false, id);
 		assert.equal(existsSync(join(repositoryRoot, ".template-release", "archives", id + ".tar.gz")), false, id);

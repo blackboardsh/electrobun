@@ -1,0 +1,80 @@
+// Exercise the published template itself through GPU UI, including hit testing.
+import assert from 'node:assert/strict'
+import {readFileSync} from 'node:fs'
+import {join} from 'node:path'
+import {surface} from '../../package/src/browser/gpu-ui/surface.js'
+import {launch} from '../../package/src/browser/hop/guest.js'
+
+export function checkStudio(module,html,css,assets){
+  const guest=launch(module),handlers=[null],events=[],signals=new Map(),values=new Map()
+  const {ui,copy}=surface(new WebAssembly.Module(readFileSync(join(assets,'ui.wasm'))),
+    readFileSync(join(assets,'Roboto-Subset.ttf')),id=>events.push(handlers[id]),()=>{})
+  for(const [,name] of html.matchAll(/on\w+=\{(\w+)\}/g)){
+    handlers.push(name)
+    assert.ok(ui.handler(...copy(name),handlers.length-1))
+  }
+  const buffer=ui.alloc(8192)
+  function invoke(name){
+    const fields=new Map()
+    if(name!=='start')for(const id of ['guest','project','code']){
+      const n=ui.fieldValue(...copy(id),buffer,8192)
+      fields.set(id,new Uint8Array(ui.memory.buffer,buffer,n).slice())
+    }
+    for(const c of guest(name,[],fields)){
+      if(c.kind==='setValue')ui.setField(...copy(c.name),...copy(c.value))
+      if(c.kind!=='signal')continue
+      values.set(c.name,c.value)
+      if(typeof c.value==='string')ui.textValue(...copy(c.name),...copy(c.value))
+      else if(signals.has(c.name))ui.set(signals.get(c.name),c.value)
+      else signals.set(c.name,ui.number(...copy(c.name),c.value))
+    }
+  }
+  invoke('start')
+  assert.ok(ui.mount(...copy(html),...copy(css)))
+  let time=0
+  function paint(w=900,h=650){
+    ui.setFrameTime(++time,1)
+    const p=ui.frame(w,h,1)
+    assert.ok(p)
+    return new Uint8Array(ui.memory.buffer,p,w*h*4).slice()
+  }
+  function bounds(q){
+    const view=ui.findView(...copy(q)),p=view&&ui.viewBounds(view)
+    assert.ok(p,q)
+    return [...new Float32Array(ui.memory.buffer,p,4)]
+  }
+  function click(q){
+    const [x,y,w,h]=bounds(q)
+    assert.ok(w>0&&h>0,q)
+    for(let i=0;i<3;i++)ui.pointerInput(i,x+w/2,y+h/2,0,0,0,0,++time)
+    assert.ok(events.length,'no action at '+q)
+    for(const name of events.splice(0))invoke(name)
+    return paint()
+  }
+  const first=paint()
+  const ink=click('#ink')
+  assert.equal(values.get('isInk'),1)
+  assert.notEqual(first[0],ink[0])
+  click('#plus')
+  assert.equal(values.get('seats'),3)
+  click('#remind')
+  assert.equal(values.get('notice'),'Reminder off')
+  click('#motion')
+  assert.equal(values.get('session'),'Motion')
+  click('#preview')
+  assert.equal(values.get('dialogHidden'),0)
+  click('#close')
+  assert.equal(values.get('dialogHidden'),1)
+  click('#workspace')
+  assert.equal(values.get('isWorkspace'),1)
+  click('#project')
+  assert.equal(values.get('selection'),'style.css')
+  click('#forest')
+  click('#controls')
+  assert.equal(values.get('isForest'),1)
+  assert.equal(values.get('seats'),3)
+  assert.equal(values.get('session'),'Motion')
+  paint(390,740)
+  const [x,y,w,h]=bounds('.form')
+  assert.ok(x>=0&&w+x<=391&&h>0&&bounds('.ticket')[1]>=y+h)
+}

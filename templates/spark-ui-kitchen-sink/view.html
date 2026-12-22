@@ -1,0 +1,69 @@
+<main class="eb-app studio" class:eb-light={light} class:eb-dark={isInk} class:forest={isForest}>
+  <header>
+    <div class="brand"><span class="mark">E</span><strong>Component Studio</strong></div>
+    <div class="eb-tabs" aria-label="Theme">
+      <button class="eb-tab" class:active={isPaper} onclick={paper}>Paper</button>
+      <button id="ink" class="eb-tab" class:active={isInk} onclick={ink}>Ink</button>
+      <button id="forest" class="eb-tab" class:active={isForest} onclick={forest}>Forest</button>
+    </div>
+  </header>
+  <nav class="eb-tabs eb-underline-tabs">
+    <button id="controls" class="eb-tab" class:active={isControls} onclick={controls}>Controls</button>
+    <button id="workspace" class="eb-tab" class:active={isWorkspace} onclick={workspace}>Workspace</button>
+  </nav>
+  <section class="columns" class:hide={isWorkspace}>
+    <article class="eb-card form">
+      <h2>Workshop registration</h2>
+      <label class="eb-field"><span class="eb-label">Guest name</span>
+        <input id="guest" class="eb-input" value="Alex Morgan" oninput={rename} maxlength="36">
+      </label>
+      <div class="eb-field"><span class="eb-label">Workshop</span>
+        <div class="choices">
+          <button class="eb-chip" class:active={type} onclick={typography}>Typography</button>
+          <button id="motion" class="eb-chip" class:active={isMotion} onclick={motion}>Motion</button>
+          <button class="eb-chip" class:active={isArt} onclick={art}>Illustration</button>
+        </div>
+      </div>
+      <div class="setting"><span>Guests</span>
+        <div class="eb-stepper">
+          <button id="minus" aria-label="Remove guest" disabled={first} onclick={subtract}>-</button>
+          <output>{seats}</output>
+          <button id="plus" aria-label="Add guest" disabled={last} onclick={add}>+</button>
+        </div>
+      </div>
+      <label class="setting"><span>Send a reminder</span>
+        <span class="eb-switch"><input id="remind" aria-label="Send a reminder" type="checkbox" checked={reminder} onchange={toggle}><span></span></span>
+      </label>
+      <button id="preview" class="eb-btn" onclick={preview}>Review pass</button>
+    </article>
+    <article class="ticket eb-card">
+      <div class="poster">
+        <div class="orb a"></div><div class="orb b"></div><div class="orb c"></div>
+        <div class="kicker">STUDIO SERIES</div><h1>{session}</h1>
+        <span>Sat, Jun 12   /   10 AM</span>
+      </div>
+      <div class="stub">
+        <div class="kicker">ADMIT</div>
+        <h2>{name}</h2>
+        <div class="setting"><span>{admission}</span><span class="eb-badge">{notice}</span></div>
+      </div>
+    </article>
+  </section>
+  <section class="columns" class:hide={isControls}>
+    <article class="eb-card form files"><h2>File tree</h2>
+      <file-tree id="project" rows={files} row-height="32" aria-label="Sample project" onchange={choose}></file-tree>
+      <span class="eb-badge">{selection}</span>
+    </article>
+    <article class="eb-card form"><h2>Code editor</h2>
+      <textarea id="code" data-code-editor data-language="typescript" aria-label="Editable example" wrap="off">const greeting = "Hello, Spark"
+const seats = 2</textarea>
+      <span class="eb-hint">Try editing, indenting and undoing a change.</span>
+    </article>
+  </section>
+  <div class="eb-overlay" class:hide={dialogHidden}>
+    <div class="eb-dialog form" role="dialog" aria-label="Review pass">
+      <h2>{session}</h2><strong>{name}</strong><span>{admission} · {notice}</span>
+      <button id="close" class="eb-btn" onclick={closePreview}>Back to controls</button>
+    </div>
+  </div>
+</main>

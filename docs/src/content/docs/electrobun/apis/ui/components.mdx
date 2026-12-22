@@ -18,6 +18,22 @@ Choose a control based on how much behavior you need.
 | Files or search results | [File tree or virtual list](#virtual-lists-and-file-trees) | Stable IDs, data and requests for more rows |
 | An interactive terminal in a browser host | [Terminal adapter](#browser-components) | PTY, transport and session lifetime |
 
+## Try Component Studio
+
+In a catalog that includes `spark-ui-kitchen-sink`, select **Component Studio**
+from the Spark templates in Dash or run either command in a new directory.
+
+```sh
+hutch electrobun init studio --template=spark-ui-kitchen-sink
+# Or use the npm bootstrap
+bunx electrobun init studio --template=spark-ui-kitchen-sink
+```
+
+Run `hutch run dev` inside `studio`. Change the workshop and guest count,
+then review the pass. Switch between Paper, Ink and Forest to see the same
+controls under different theme tokens. Open Workspace to try the file tree
+and edit the samples. Edits last until you close the app.
+
 ## Component stylesheet
 
 The stylesheet works with plain markup. In the JavaScript API, enable it
@@ -95,6 +111,21 @@ option or `ui.setDark()`), or force a scheme on any subtree with
 <label class="eb-switch"><input type="checkbox"><span></span></label>
 
 <input class="eb-slider" type="range" min="0" max="100">
+```
+
+### Chips and steppers
+
+Use a chip for a short filter or choice. Set `aria-pressed` on a toggle
+button and update it in your handler. The stepper groups two buttons around
+an output. Disable the appropriate button at either limit.
+
+```html
+<button class="eb-chip" aria-pressed="true">Motion</button>
+<div class="eb-stepper">
+  <button aria-label="Remove guest">-</button>
+  <output>2</output>
+  <button aria-label="Add guest">+</button>
+</div>
 ```
 
 ## Surfaces

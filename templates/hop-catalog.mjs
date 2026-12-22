@@ -5,6 +5,7 @@ import { join } from 'node:path'
 
 export const portableTemplates = [
   ['hello-world', 'Hello Spark'],
+  ['ui-kitchen-sink', 'Component Studio'],
   ['mobile', 'Mobile Counter'],
   ['mobile-notes', 'Pocket Notes'],
   ['mobile-kitchen-sink', 'Spark Lab'],
