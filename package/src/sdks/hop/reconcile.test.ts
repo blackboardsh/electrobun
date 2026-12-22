@@ -1,4 +1,4 @@
-import { h, State, ReadSet, effects, pending } from "./ui"
+import { h, View, State, ReadSet, effects, pending } from "./ui"
 import { lookup, packetLength, packetPointer, reconcile, reconcileUnchanged } from "./reconcile"
 
 function word(offset: usize): i32 { return load<i32>(packetPointer() + offset) }
@@ -13,7 +13,52 @@ function field(offset: usize, value: string): void {
   assert(String.UTF8.decodeUnsafe(packetPointer() + offset + 4, n) == value)
 }
 
+let rendered = 0
+function customItem(owner: State, row: State, index: i32): View {
+  rendered++
+  return h("button","",index.toString()).on("click","select",row.get("id"))
+}
+function testVirtualRows(): void {
+  const source = new State(), viewport = new State()
+  const data = source.rows("items"), blank = new State()
+  for (let i=0; i<100000; i++) data.push(blank)
+  const reads = new ReadSet()
+  reads.begin()
+  const range = viewport.virtualList(source.rowCount("items"),1000,100,20,40)
+  const visible = source.visibleRows("items",range)
+  rendered = 0
+  const buttons = range.render(source,"items",customItem)
+  assert(rendered == 9 && buttons.children!.length == 11)
+  assert(buttons.children![1].tag == "button" && buttons.children![1].text == "48")
+  const labels = range.render(source,"items")
+  assert(labels.children![1].read("role") == "listitem")
+  reads.end()
+  assert(range.start == 48 && range.end == 57 && visible.length == 9)
+  assert(range.before == 960 && range.after == 2000000-1140)
+  data[99999] = new State()
+  data[99999].set("label","latest")
+  assert(reads.current())
+  data[48] = new State()
+  assert(!reads.current())
+  const last = viewport.virtualList(data.length,2000000,100,20,0)
+  assert(source.visibleRows("items",last)[4].get("label") == "latest")
+  viewport.measureRow(0,100)
+  viewport.measureRow(2,30)
+  const measured = viewport.virtualList(data.length,120,30,20,0)
+  assert(measured.start == 2 && measured.end == 3 && measured.before == 120)
+  assert(measured.after == 2000000-60)
+  const again = new ReadSet()
+  again.begin()
+  source.visibleRows("items",measured)
+  again.end()
+  data.pop()
+  assert(!again.current())
+  const empty = viewport.virtualList(0,800,100,20,10)
+  assert(empty.start == 0 && empty.end == 0 && empty.before == 0 && empty.after == 0)
+}
+
 export function test(): void {
+  testVirtualRows()
   const root = h("div")
   const row = h("button", "main", "A").attr("title", "old").on("click", "open")
   row.owner = new State()

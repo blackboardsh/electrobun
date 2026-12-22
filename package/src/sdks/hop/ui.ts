@@ -39,7 +39,21 @@ class FieldMatch {
   constructor(public state: State, public field: string, public expected: string, public result: bool) {}
 }
 
+class ObservedSlice {
+  constructor(public source: State[], public length: i32, public start: i32, public items: State[]) {}
+  current(): bool {
+    return this.source.length == this.length && (!this.items.length ||
+      memory.compare(this.source.dataStart + usize(this.start) * sizeof<usize>(), this.items.dataStart,
+        usize(this.items.length) * sizeof<usize>()) == 0)
+  }
+}
+
 export class ReadSet {
+  private slices: ObservedSlice[] | null = null
+  range(items: State[], start: i32, end: i32): void {
+    if (this.slices == null) this.slices = []
+    this.slices!.push(new ObservedSlice(items, items.length, start, items.slice(start,end)))
+  }
   id: u64 = ++trackId
   private states: State[] = []
   private revisions: u64[] = []
@@ -145,6 +159,8 @@ export class ReadSet {
       // sequence, including ordering and duplicates, in one contiguous pass.
       if (live.length && memory.compare(live.dataStart,copy.dataStart,usize(live.length)*sizeof<usize>()) != 0) return false
     }
+    const slices = this.slices
+    if (slices != null) for (let i=0; i<slices.length; i++) if (!slices[i].current()) return false
     const children = this.nested
     if (children != null) for (let i=0; i<children.length; i++) {
       if (!children[i].current()) return false
@@ -153,7 +169,114 @@ export class ReadSet {
   }
 }
 
+export type RowRenderer = (owner: State, item: State, index: i32) => View
+
+// Reusable list geometry for arbitrary row views. Indices are zero-based
+// and end is exclusive. Fixed-height lists need no measurement storage.
+export class VirtualList {
+  start: i32 = 0
+  end: i32 = 0
+  before: i32 = 0
+  after: i32 = 0
+  private estimate: i32 = 0
+  private count: i32 = 0
+  private deltas: Map<i32,i32> | null = null
+  private offset(index: i32): i32 {
+    let value = index * this.estimate
+    const tree = this.deltas
+    if (tree != null) for (let i=index; i>0; i-=i & -i) {
+      if (tree.has(i)) value += tree.get(i)
+    }
+    return value
+  }
+  private indexAt(pixel: i32): i32 {
+    if (this.deltas == null) return min(this.count, pixel / this.estimate)
+    let lo = 0, hi = this.count
+    while (lo < hi) {
+      const mid = lo + ((hi-lo) >> 1)
+      if (this.offset(mid+1) <= pixel) lo = mid+1
+      else hi = mid
+    }
+    return lo
+  }
+  // Sparse prefix sums allow appending pages without rebuilding row offsets.
+  measure(index: i32, height: i32): bool {
+    if (index < 0 || index >= this.count || height < 1) return false
+    const delta = height - (this.offset(index+1)-this.offset(index))
+    if (!delta) return false
+    if (this.deltas == null) this.deltas = new Map<i32,i32>()
+    const tree = this.deltas!
+    for (let i=index+1; i>0; i+=i & -i)
+      tree.set(i, (tree.has(i) ? tree.get(i) : 0) + delta)
+    return true
+  }
+  render(owner: State, key: string, renderItem: RowRenderer | null = null): View {
+    const group = h("div","eb-virtual-rows").attr("role","list")
+    const items = owner.visibleRows(key,this)
+    if (this.before) group.add(this.spacer("before",this.before))
+    for (let i=0; i<items.length; i++) {
+      const index = this.start+i, item = items[i]
+      const row = renderItem != null ? renderItem(owner,item,index)
+        : h("div","eb-virtual-row",item.get("label",item.get("name")))
+          .attr("role","listitem").style("height:"+this.estimate.toString()+"px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis")
+      if (!row.identity.length) row.key(item.get("id",index.toString()))
+      group.add(row.attr("aria-posinset",(index+1).toString()).attr("aria-setsize",this.count.toString()))
+    }
+    if (this.after) group.add(this.spacer("after",this.after))
+    return group
+  }
+  private spacer(key: string, height: i32): View {
+    return h("div").key("space:"+key).attr("aria-hidden","true").style("height:"+height.toString()+"px;flex:none")
+  }
+  reset(): void { this.deltas = null }
+  update(count: i32, top: i32, height: i32, estimate: i32, overscan: i32): void {
+    estimate = max(1,estimate)
+    if (this.estimate != estimate || count < this.count) this.reset()
+    this.estimate = estimate
+    this.count = max(0,count)
+    const total = this.offset(this.count)
+    height = max(1,height)
+    top = max(0,min(top,total-height))
+    overscan = max(0,overscan)
+    this.start = this.indexAt(max(0,top-overscan))
+    this.end = min(this.count,this.indexAt(top+height+overscan-1)+1)
+    this.before = this.offset(this.start)
+    this.after = total-this.offset(this.end)
+  }
+}
+
 export class State {
+  private geometry: VirtualList | null = null
+  // Use a dedicated viewport state per list.
+  virtualList(count:i32, top:i32, height:i32, estimate:i32, overscan:i32 = 240): VirtualList {
+    this.read()
+    if (this.geometry == null) this.geometry = new VirtualList()
+    this.geometry!.update(count,top,height,estimate,overscan)
+    return this.geometry!
+  }
+  measureRow(index:i32, height:i32): void {
+    if (this.geometry != null && this.geometry!.measure(index,height)) this.changed()
+  }
+  resetRows(): void {
+    if (this.geometry != null) { this.geometry = null; this.changed() }
+  }
+  rowCount(key: string): i32 {
+    this.read()
+    const lists = this.lists
+    if (lists == null || !lists.has(key)) return 0
+    const items = lists.get(key)
+    if (tracking != null) tracking!.range(items,0,0)
+    return items.length
+  }
+  visibleRows(key: string, range: VirtualList): State[] {
+    this.read()
+    const lists = this.lists
+    if (lists == null || !lists.has(key)) return []
+    const items = lists.get(key)
+    const start = min(range.start,items.length), end = min(range.end,items.length)
+    if (tracking != null) tracking!.range(items,start,end)
+    return items.slice(start,end)
+  }
   private stamp: u64 = 0
   private serial: u64 = 0
   private shared: SharedRevision | null = null

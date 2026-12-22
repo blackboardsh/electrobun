@@ -123,3 +123,38 @@ This version has a fixed opaque pipeline. Canvas 2D approximates occlusion
 using triangle order and uses the first vertex color. Use v2 for retained
 geometry, textures, lighting, transparency and a depth-tested CPU fallback.
 See [Thunder VM checks](../../hop/native/VM.md).
+
+## Virtual lists in Spark GPU UI
+
+Keep the loaded records in a named list and use a dedicated viewport state.
+Pass the scroll offset, viewport height, estimated row height and buffer in
+logical pixels. The default renderer uses each record’s label or name. Pass a
+function for custom controls. Give each row a stable key.
+
+```ts
+function renderItem(owner: State, item: State, index: i32): View {
+  const id = item.get("id")
+  return h("button", "result", item.get("name")).key(id)
+    .on("click", "select", id)
+    .on("resize", "rowSize", index.toString())
+}
+
+function results(state: State): View {
+  const viewport = state.child("resultsViewport")
+  const range = viewport.virtualList(state.rowCount("results"),
+    viewport.num("top"), viewport.num("height", 400), 32, 160)
+  return h("div").style("height:400px;overflow-y:auto")
+    .on("layout", "scrollResults")
+    .add(range.render(state, "results", renderItem))
+}
+```
+
+For the layout event, save event.x as top and event.y as height. For variable
+heights, call viewport.measureRow(I32.parseInt(event.arg), event.y) on rowSize.
+Call viewport.resetRows() after reordering or replacing a dataset. Appending a
+page preserves measurements. The range starts at start and ends before end.
+Use end to request more data near the last loaded row. The component handles
+rendering and spacing. The application owns paging and pending requests.
+
+Only the buffered rows and total count are observed when rendering the range.
+Reading the full rows array elsewhere in that view still observes the whole list.
