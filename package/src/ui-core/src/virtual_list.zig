@@ -95,6 +95,8 @@ const List = struct {
     dirty: bool = true,
     changed: bool = true,
     selected: ?usize = null,
+    // Keep the selection that is actually on screen across batched key events.
+    selection_only: ?struct { previous: ?usize } = null,
     indicator: Id = 0,
     listeners: [7]u32 = @splat(0),
     press: ?struct { slot: Id, row: usize, x: f32, y: f32, drag: bool = false } = null,
@@ -164,6 +166,7 @@ const List = struct {
             hidden_depth = if (r.closed) r.depth else 999;
             l.visible.appendAssumeCapacity(i);
         }
+        l.selection_only = null;
         l.dirty = true;
     }
     fn parent(l: *List, i: usize) bool {
@@ -186,6 +189,15 @@ const List = struct {
         }
         return true;
     }
+    fn styleSelection(l: *List, id: Id, active: bool) !void {
+        const d = l.ui.doc;
+        try d.setAttribute(id, "aria-selected", if (active) "true" else "false");
+        const class = if (l.summary)
+            if (active) "eb-row eb-summary-row selected" else "eb-row eb-summary-row"
+        else if (active) "eb-row selected" else "eb-row";
+        try d.setAttribute(id, "class", class);
+    }
+
     fn refresh(l: *List) !bool {
         const d = l.ui.doc;
         const node = d.node(l.id);
@@ -209,6 +221,7 @@ const List = struct {
             };
             if (key.len > 0 and l.selected == null) try d.removeAttribute(l.id, "value");
             l.changed = false;
+            l.selection_only = null;
             l.dirty = true;
         }
         // A direct DOM host can replace the contents while retaining the list node.
@@ -222,6 +235,7 @@ const List = struct {
             l.top = 0;
             l.count = 0;
             l.slots.clearRetainingCapacity();
+            l.selection_only = null;
             l.dirty = true;
         }
         if (l.top == 0) {
@@ -241,6 +255,21 @@ const List = struct {
         if (!l.dirty and first == l.first and count == l.count) return false;
         l.retirePress(if (first == l.first) count else 0);
         l.indicate(0);
+        // Selection changes need neither slot rebinding nor host icon lookups.
+        // A moved viewport or structural update must still bind every slot.
+        if (l.selection_only) |pending| {
+            if (first == l.first and count == l.count) {
+                for ([_]?usize{ pending.previous, l.selected }) |maybe| {
+                    const pos = maybe orelse continue;
+                    if (pos >= first and pos < first + count)
+                        try l.styleSelection(l.slots.items[pos - first], pos == l.selected);
+                }
+                l.selection_only = null;
+                l.dirty = false;
+                return true;
+            }
+            l.selection_only = null;
+        }
         var buf: [192]u8 = undefined;
         try d.setAttribute(l.top, "style", try std.fmt.bufPrint(&buf, "height:{d}px", .{first * l.height}));
         try d.setAttribute(l.bottom, "style", try std.fmt.bufPrint(&buf, "height:{d}px", .{(n - first - count) * l.height}));
@@ -284,15 +313,13 @@ const List = struct {
             const row = l.rows.items[i];
             const branch = l.parent(i);
             const active = l.selected == v;
-            try d.setAttribute(id, "aria-selected", if (active) "true" else "false");
+            try l.styleSelection(id, active);
             if (l.summary) {
                 const summary = Summary.nodes(d, id) orelse return error.InvalidSummary;
-                try d.setAttribute(id, "class", if (active) "eb-row eb-summary-row selected" else "eb-row eb-summary-row");
                 try d.setAttribute(id, "style", try std.fmt.bufPrint(&buf, "display:block;box-sizing:border-box;height:{d}px", .{l.height}));
                 try summary.update(d, id, row.label);
                 continue;
             }
-            try d.setAttribute(id, "class", if (active) "eb-row selected" else "eb-row");
             try d.setAttribute(id, "aria-label", row.label);
             if (branch) try d.setAttribute(id, "aria-expanded", if (row.closed) "false" else "true") else try d.removeAttribute(id, "aria-expanded");
             if (l.icons) |icons| {
@@ -484,6 +511,7 @@ const List = struct {
             row.closed = !row.closed;
             l.flatten();
         }
+        if (!l.dirty) l.selection_only = .{ .previous = l.selected };
         l.selected = pos;
         l.dirty = true;
         const node = d.node(l.id);
@@ -536,6 +564,7 @@ pub const Registry = struct {
     pub fn setIcons(reg: *Registry, id: Id, resolver: IconResolver) !void {
         const list = reg.entries.get(id) orelse return error.MissingList;
         list.icons = resolver;
+        list.selection_only = null;
         list.dirty = true;
         list.ui.doc.needs_paint = true;
     }
@@ -848,11 +877,14 @@ test "virtual rows - decorated rows keep fixed geometry and retire unused icon s
     const d = ui.doc;
     const id = d.elementById("tree");
     const Icons = struct {
-        fn resolve(_: *anyopaque, _: []const u8, folder: bool, expanded: bool) []const u8 {
+        fn resolve(ctx: *anyopaque, _: []const u8, folder: bool, expanded: bool) []const u8 {
+            const calls: *usize = @ptrCast(@alignCast(ctx));
+            calls.* += 1;
             return if (!folder) "doc" else if (expanded) "open" else "closed";
         }
     };
-    try ui.virtual_lists.setIcons(id, .{ .context = ui, .resolve = Icons.resolve });
+    var calls: usize = 0;
+    try ui.virtual_lists.setIcons(id, .{ .context = &calls, .resolve = Icons.resolve });
     const rows = "a\tFolder\n\tb\t<file>\nc\tOther\nd\tLast";
     try d.setAttribute(id, "rows", rows);
     try d.setAttribute(id, "value", "b");
@@ -865,6 +897,21 @@ test "virtual rows - decorated rows keep fixed geometry and retire unused icon s
     const img = d.node(d.node(second).first_child).next;
     const caption = d.node(d.node(second).last_child).first_child;
     try t.expectEqualStrings("<file>", d.node(caption).text.items);
+    const bound = calls;
+    try t.expect(bound > 0);
+    ui.ix.focus(id, true);
+    ui.ix.keyDown("ArrowUp", .{});
+    ui.ix.keyDown("ArrowDown", .{});
+    ui.ix.keyDown("ArrowDown", .{});
+    _ = try ui.update();
+    const third = ui.virtual_lists.mountedRow(id, 2).?.slot;
+    try t.expectEqual(bound, calls);
+    try t.expectEqualStrings("false", d.getAttribute(second, "aria-selected").?);
+    try t.expectEqualStrings("true", d.getAttribute(third, "aria-selected").?);
+    try t.expectEqualStrings("eb-row selected", d.getAttribute(third, "class").?);
+
+    // Replacing the data before the next paint supersedes the pending selection.
+    ui.ix.keyDown("ArrowUp", .{});
     try d.setAttribute(id, "rows", "only\tOnly");
     _ = try ui.update();
     try t.expectEqual(id, ui.ix.hitTest(45, 35));
