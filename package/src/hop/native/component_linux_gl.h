@@ -74,6 +74,7 @@
     F(glViewport, void, int, int, int, int) \
     F(glClear, void, unsigned) \
     F(glDrawArraysInstanced, void, unsigned, int, int, int) \
+    F(glGetString, const unsigned char *, unsigned) \
     F(glGetError, unsigned)
 
 struct LinuxGL {
@@ -215,6 +216,12 @@ struct LinuxGL {
 #define LOAD_GL(name, ...) if (!(name = (decltype(name))eglGetProcAddress(#name))) return false;
         THUNDER_GL(LOAD_GL)
 #undef LOAD_GL
+        // Software Mesa can report a successful EGL pixmap blit while the
+        // XWayland child stays black. Use our direct bitmap path instead.
+        const char *renderer = (const char *)glGetString(0x1f01 /* GL_RENDERER */);
+        if (!renderer || !strncmp(renderer, "llvmpipe", 8) ||
+            !strncmp(renderer, "softpipe", 8) || !strncmp(renderer, "Software Rasterizer", 19))
+            return false;
         return setup();
     }
 

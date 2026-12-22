@@ -63,6 +63,19 @@ struct Surface {
         IDXGIFactory4 *factory = nullptr;
         LocalRelease<IDXGIFactory4> release_factory{factory};
         HR(createFactory(IID_PPV_ARGS(&factory)));
+#ifdef HOP_COMPONENT_UI_ONLY
+        // WARP is a software adapter and can fault asynchronously inside
+        // d3d10warp.dll. Use the UI bitmap presenter when no hardware works.
+        for (UINT i = 0; ; ++i) {
+            IDXGIAdapter1 *adapter = nullptr;
+            LocalRelease<IDXGIAdapter1> release_adapter{adapter};
+            if (FAILED(factory->EnumAdapters1(i, &adapter))) return false;
+            DXGI_ADAPTER_DESC1 info = {};
+            if (FAILED(adapter->GetDesc1(&info)) || (info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                continue;
+            if (SUCCEEDED(createDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) break;
+        }
+#else
         if (FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)))) {
             IDXGIAdapter *warp = nullptr;
             LocalRelease<IDXGIAdapter> release_warp{warp};
@@ -71,6 +84,7 @@ struct Surface {
             drop(warp);
             fprintf(stderr, "Thunder using WARP\n");
         }
+#endif
         D3D12_COMMAND_QUEUE_DESC q = {};
         HR(dev->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)));
         HR(dev->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator)));

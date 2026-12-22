@@ -19,6 +19,7 @@ static int unload(void *) { return 0; }
 
 static int handles[16];
 static Display *host = (Display *)&handles[0], *connection = (Display *)&handles[1];
+static const char *renderer = "hardware";
 static bool eglAvailable, failWait, failLink;
 static Window nextPixmap = 10, background;
 static unsigned pixmaps, presented, uploadedImages, uploadedRows, nextName, offset, drawn, restores, blits;
@@ -144,6 +145,7 @@ static void *lookup(void *library, const char *symbol) {
         assert(y0 == h && w1 == w && y1 == 0); ++blits;
     });
     EMPTY(glShaderSource); EMPTY(glCompileShader); EMPTY(glAttachShader); EMPTY(glLinkProgram);
+    API(glGetString, [](unsigned key) { assert(key == 0x1f01); return (const unsigned char *)renderer; });
     EMPTY(glUseProgram); EMPTY(glGetUniformLocation); EMPTY(glGetError); EMPTY(glBindBuffer);
     API(glScissor, [](int x,int y,int w,int h) {
         assert(clipped && x == 2 && y == 1 && w == 5 && h == 4);
@@ -241,4 +243,11 @@ int main() {
     assert(ui && componentNativeSoftware(ui) && restores == 6);
     assert(!liveConnections && !pixmaps);
     componentNativeDestroy(ui);
+    failLink = false;
+    renderer = "llvmpipe (LLVM 20.1.2, 128 bits)";
+    ui = (LinuxUI *)componentNativeCreate(32, handles);
+    assert(ui && componentNativeSoftware(ui) && restores == 7);
+    cpu(ui);
+    componentNativeDestroy(ui);
+    assert(!liveConnections && !pixmaps && presented == 8);
 }
