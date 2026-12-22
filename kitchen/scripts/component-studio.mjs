@@ -16,7 +16,7 @@ export function checkStudio(module,html,css,assets){
   const buffer=ui.alloc(8192)
   function invoke(name){
     const fields=new Map()
-    if(name!=='start')for(const id of ['guest','project','code']){
+    if(name!=='start')for(const id of ['guest','project','code','eventsList']){
       const n=ui.fieldValue(...copy(id),buffer,8192)
       fields.set(id,new Uint8Array(ui.memory.buffer,buffer,n).slice())
     }
@@ -69,6 +69,15 @@ export function checkStudio(module,html,css,assets){
   assert.equal(values.get('isWorkspace'),1)
   click('#project')
   assert.equal(values.get('selection'),'style.css')
+  assert.equal(values.get('events'),'')
+  click('#logs')
+  assert.equal(values.get('events').split('\n').length,80)
+  click('#nextPage')
+  assert.ok(values.get('events').startsWith('81\t'))
+  click('#eventsList')
+  assert.match(values.get('detail'),/^Build /)
+  click('#prevPage')
+  assert.equal(values.get('position'),'1 of 25')
   click('#forest')
   click('#controls')
   assert.equal(values.get('isForest'),1)

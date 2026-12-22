@@ -10,8 +10,9 @@
   <nav class="eb-tabs eb-underline-tabs">
     <button id="controls" class="eb-tab" class:active={isControls} onclick={controls}>Controls</button>
     <button id="workspace" class="eb-tab" class:active={isWorkspace} onclick={workspace}>Workspace</button>
+    <button id="logs" class="eb-tab" class:active={isLogs} onclick={logs}>Logs</button>
   </nav>
-  <section class="columns" class:hide={isWorkspace}>
+  <section class="columns" class:hide={hideControls}>
     <article class="eb-card form">
       <h2>Workshop registration</h2>
       <label class="eb-field"><span class="eb-label">Guest name</span>
@@ -49,7 +50,7 @@
       </div>
     </article>
   </section>
-  <section class="columns" class:hide={isControls}>
+  <section class="columns" class:hide={hideWorkspace}>
     <article class="eb-card form files"><h2>File tree</h2>
       <file-tree id="project" rows={files} row-height="32" aria-label="Sample project" onchange={choose}></file-tree>
       <span class="eb-badge">{selection}</span>
@@ -59,6 +60,18 @@
 const seats = 2</textarea>
       <span class="eb-hint">Try editing, indenting and undoing a change.</span>
     </article>
+  </section>
+  <section class="eb-card form history" class:hide={hideLogs}>
+    <div class="setting choices">
+      <h2>Build events</h2>
+      <div class="eb-stepper">
+        <button id="prevPage" aria-label="Previous page" disabled={atStart} onclick={previousPage}>&lt;</button>
+        <output>{position}</output>
+        <button id="nextPage" aria-label="Next page" disabled={atEnd} onclick={nextPage}>&gt;</button>
+      </div>
+    </div>
+    <virtual-list id="eventsList" rows={events} row-height="30" aria-label="Sample build events" onchange={inspectEvent}></virtual-list>
+    <div class="setting choices"><strong>{detail}</strong><span class="eb-badge">2,000 simulated events</span></div>
   </section>
   <div class="eb-overlay" class:hide={dialogHidden}>
     <div class="eb-dialog form" role="dialog" aria-label="Review pass">

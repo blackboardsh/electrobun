@@ -7,6 +7,11 @@ let reminder = true
 export function start(): void {
   window("Component Studio")
   size(900, 650)
+  text("events", "")
+  text("detail", "")
+  text("position", "")
+  signal("atStart", 1)
+  signal("atEnd", 0)
   paper()
   controls()
   text("files", "project\tstudio\n\tmain\tmain.ts\n\tview\tview.html\n\tstyle\tstyle.css")
@@ -26,13 +31,19 @@ export function paper(): void { theme(0) }
 export function ink(): void { theme(1) }
 export function forest(): void { theme(2) }
 
-export function controls(): void {
-  signal("isControls", 1)
-  signal("isWorkspace", 0)
+function section(i: i32): void {
+  signal("isControls", i == 0 ? 1 : 0)
+  signal("isWorkspace", i == 1 ? 1 : 0)
+  signal("isLogs", i == 2 ? 1 : 0)
+  signal("hideControls", i != 0 ? 1 : 0)
+  signal("hideWorkspace", i != 1 ? 1 : 0)
+  signal("hideLogs", i != 2 ? 1 : 0)
 }
-export function workspace(): void {
-  signal("isControls", 0)
-  signal("isWorkspace", 1)
+export function controls(): void { section(0) }
+export function workspace(): void { section(1) }
+export function logs(): void {
+  section(2)
+  if (!loaded) loadPage()
 }
 
 function render(): void {
@@ -70,4 +81,33 @@ export function choose(): void {
   current = next
   setValue("code", samples[current])
   text("selection", current == 0 ? "main.ts" : current == 1 ? "view.html" : "style.css")
+}
+
+// Generate just one page of sample build events. The list reuses the visible
+// row slots. In a connected app, fetch this page from the host on demand.
+let loaded = false
+let page = 0
+const pageSize = 80
+const pageCount = 25
+const stages = ["Read configuration", "Compile main.ts", "Package views", "Prepare icons", "Write bundle"]
+function loadPage(): void {
+  loaded = true
+  const rows = new Array<string>()
+  for (let i = 0; i < pageSize; i++) {
+    const index = page * pageSize + i
+    const id = (index + 1).toString()
+    rows.push(id + "\t#" + id + "    " + stages[index % stages.length])
+  }
+  text("events", rows.join("\n"))
+  text("detail", "Select a build event")
+  text("position", (page + 1).toString() + " of " + pageCount.toString())
+  signal("atStart", page == 0 ? 1 : 0)
+  signal("atEnd", page == pageCount - 1 ? 1 : 0)
+}
+export function previousPage(): void { if (page > 0) { page--; loadPage() } }
+export function nextPage(): void { if (page < pageCount - 1) { page++; loadPage() } }
+export function inspectEvent(): void {
+  const index = I32.parseInt(value("eventsList")) - 1
+  if (index >= 0 && index < pageCount * pageSize)
+    text("detail", "Build " + (1 + index / stages.length).toString() + " · " + stages[index % stages.length])
 }

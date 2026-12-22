@@ -305,3 +305,8 @@ textarea { font:14px/1.6 monospace; padding:12px; color:var(--eb-fg); border:1px
   .columns { flex-direction:column; }
   .form,.ticket { width:100%; flex:none; }
 }
+
+.history { flex:none; }
+virtual-list { height:290px; border:1px solid var(--eb-border); border-radius:8px; }
+virtual-list > .eb-row { padding:4px 12px; }
+virtual-list > .eb-row.selected { background:var(--eb-accent); color:var(--eb-accent-fg); }
