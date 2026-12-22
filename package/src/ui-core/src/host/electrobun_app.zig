@@ -80,12 +80,24 @@ pub fn Mounted(comptime T: type) type {
 
 /// Create a UI instance, attach it to `opts.view`, and mount `state`.
 pub fn mountApp(comptime T: type, state: *T, opts: MountOptions) Error!Mounted(T) {
+    return mountAppWithPresenter(T, state, opts, null);
+}
+
+/// Supply a presenter for this document without changing the app model or its
+/// lifetime. Attach runs outside the UI lock. On success the presenter must
+/// register with host.attachPresenter, so detach and destroy stay paired.
+pub fn mountAppWithPresenter(comptime T: type, state: *T, opts: MountOptions, comptime attach: ?*const fn (u32, *anyopaque) bool) Error!Mounted(T) {
+    if (attach != null and opts.dawn_path != null) return error.AttachFailed;
     const id = capi.ebui_create();
     if (id == 0) return error.CreateFailed;
     errdefer capi.ebui_destroy(id);
     // before attaching: the host picks how to present from it at the first frame
     if (opts.transparent) capi.ebui_set_transparent(id, true);
-    if (!host.ebui_attach_wgpu_view(id, opts.view, if (opts.dawn_path) |p| p.ptr else null)) return error.AttachFailed;
+    const attached = if (attach) |mount|
+        mount(id, opts.view)
+    else
+        host.ebui_attach_wgpu_view(id, opts.view, if (opts.dawn_path) |p| p.ptr else null);
+    if (!attached) return error.AttachFailed;
     errdefer host.ebui_detach_view(id);
 
     capi.lock();
@@ -94,6 +106,7 @@ pub fn mountApp(comptime T: type, state: *T, opts: MountOptions) Error!Mounted(T
     if (opts.components) _ = ui.doc.addStylesheet(ui_mod.Ui.components_css) catch return error.MountFailed;
     if (opts.dark) |d| ui.setColorScheme(d);
     const inner = app.mount(T, ui, state) catch return error.MountFailed;
+    errdefer inner.destroy();
     // app stylesheets come after the component sheet and T.style
     for (opts.css) |css| _ = ui.doc.addStylesheet(css) catch return error.MountFailed;
     return .{ .id = id, .inner = inner };
@@ -116,4 +129,48 @@ test "mountApp type-checks for a comptime app" {
         m.setDark(true);
         m.destroy();
     }
+}
+
+test "typed presenter receives the app document and failed attachment destroys it" {
+    const Counter = struct {
+        count: app.Signal(i64) = .init(0),
+        pub const template = "<button class='eb-btn'>{count}</button>";
+
+        var observed: u32 = 0;
+        var accept: bool = false;
+        var native_view: u8 = 0;
+        fn attach(id: u32, view: *anyopaque) bool {
+            capi.lock();
+            defer capi.unlock();
+            if (view != @as(*anyopaque, &native_view) or capi.engine(id) == null) return false;
+            observed = id;
+            return accept;
+        }
+        fn alive() bool {
+            capi.lock();
+            defer capi.unlock();
+            return capi.engine(observed) != null;
+        }
+    };
+    var state = Counter{};
+    const options: MountOptions = .{ .view = &Counter.native_view, .components = true, .dark = true };
+    try std.testing.expectError(error.AttachFailed, mountAppWithPresenter(Counter, &state, .{
+        .view = &Counter.native_view,
+        .dawn_path = "unused",
+    }, Counter.attach));
+    try std.testing.expectEqual(@as(u32, 0), Counter.observed);
+    try std.testing.expectError(error.AttachFailed, mountAppWithPresenter(Counter, &state, options, Counter.attach));
+    try std.testing.expect(Counter.observed != 0 and !Counter.alive());
+    Counter.accept = true;
+    {
+        const m = try mountAppWithPresenter(Counter, &state, options, Counter.attach);
+        defer m.destroy();
+        try std.testing.expectEqual(Counter.observed, m.id);
+        m.lock();
+        defer m.unlock();
+        try std.testing.expect(m.ui() == capi.engine(m.id).?);
+        state.count.set(3);
+        try std.testing.expectEqual(@as(i64, 3), state.count.peek());
+    }
+    try std.testing.expect(!Counter.alive());
 }

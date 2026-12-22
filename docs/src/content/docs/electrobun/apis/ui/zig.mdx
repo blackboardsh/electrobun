@@ -65,13 +65,32 @@ const presenter = @import(".hutch/devkit/zig-sdk/spark-native/component_build.zi
 presenter.add(b, app, ui, b.path(".hutch/devkit/zig-sdk/spark-native"));
 ```
 
-The build needs Python 3. Install `naga-cli` 30.0.2 on the build host for
-shader translation. macOS also needs Xcode command line tools. The presenter
+Released SDKs include generated shaders. When building from source,
+use Python 3 and `naga-cli` 30.0.2 for shader translation.
+macOS also needs Xcode command line tools. The presenter
 targets Metal on macOS, Direct3D 12 on Windows and OpenGL on Linux with X11.
 Windows and Linux can build a CPU-only presenter without Naga.
 Use `HOP_FORCE_CPU=1` at launch to test the CPU path.
 
-Pass the view pointer from `getWGPUViewPointer` to
+For a typed Zig app, keep your window, view and state from the example
+above. Replace the Dawn path setup and `mountApp` call with this code.
+
+```zig
+const thunder = @import("thunder_app");
+const mounted = try ui.electrobun.mountAppWithPresenter(App, &state, .{
+    .view = view,
+    .components = true,
+}, thunder.attach);
+```
+
+Store `mounted` for the window's lifetime. Call `mounted.destroy()` once
+outside the UI lock during teardown. The presenter attaches to the
+document created by the typed app. Its signals, handlers and styles use
+that same document. Omit `dawn_path` and disable `bundleWGPU` on each
+target unless another part of the app uses Dawn. The name
+`getWGPUViewPointer` refers to the native view shared by both paths.
+
+For a host that manages its own document instead, pass the view pointer from `getWGPUViewPointer` to
 `try @import("thunder_app").mount(view)`. Keep the returned handle for the
 window’s lifetime. Use `lock()` and `unlock()` around changes to `ui()`,
 call `requestFrame()` to wake an idle view, and call `destroy()` once

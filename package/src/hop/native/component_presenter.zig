@@ -50,6 +50,7 @@ const Slot = struct {
     context: ?*anyopaque = null,
     frame: ?FrameCallback = null,
     caret_pending: bool = false,
+    previous_caret: bool = false,
     backend: Backend = .pending,
     frames: u64 = 0,
     queue: host.frame_profile.FrameQueue = .{},
@@ -284,6 +285,7 @@ fn Callbacks(comptime index: usize) type {
         }
         fn release() void {
             const s = &slots[index].?;
+            if (eb.capi.engine(s.id)) |ui| ui.host_ticks_caret = s.previous_caret;
             if (s.gpu) |*r| r.deinitSinglePass();
             s.releaseRaster();
             deviceDestroy(s.device);
@@ -306,37 +308,66 @@ const presenters = blk: {
 /// The SDK view name is historical. No Dawn device is opened on this path.
 pub const MountError = error{ NativeWrapperUnavailable, CreateFailed, TooManyWindows, NoNativeLayer, AttachFailed };
 pub fn mount(view: *anyopaque) MountError!Mounted {
+    return dispatchMount(view, null);
+}
+
+/// Attach a caller-owned, unattached document. On success the caller must
+/// detach the view before destroying the document. Never hold the UI lock
+/// across this call. Compatible with electrobun.mountAppWithPresenter.
+pub fn attach(id: u32, view: *anyopaque) bool {
+    _ = dispatchMount(view, id) catch return false;
+    return true;
+}
+
+fn dispatchMount(view: *anyopaque, existing: ?u32) MountError!Mounted {
     // Dispatch before taking the lock. The SDK native host already applies
     // the same rule on detach, so it is safe to close from an app worker.
     const dispatch = eb.dynlib.loadedSymbol(eb.capi.ThreadDispatch, native_wrapper_names, "uiRunOnMainThread") orelse return error.NativeWrapperUnavailable;
     const Args = struct {
         native_view: *anyopaque,
+        existing_id: ?u32,
         result: MountError!Mounted = error.AttachFailed,
         fn run(ptr: ?*anyopaque) callconv(.c) void {
             const args: *@This() = @ptrCast(@alignCast(ptr.?));
-            args.result = mountOnMain(args.native_view);
+            args.result = mountOnMain(args.native_view, args.existing_id);
         }
     };
-    var args = Args{ .native_view = view };
+    var args = Args{ .native_view = view, .existing_id = existing };
     dispatch(Args.run, &args);
     return args.result;
 }
 
-fn mountOnMain(view: *anyopaque) MountError!Mounted {
-    const id = eb.capi.ebui_create();
+fn mountOnMain(view: *anyopaque, existing: ?u32) MountError!Mounted {
+    const id = existing orelse eb.capi.ebui_create();
     if (id == 0) return error.CreateFailed;
-    errdefer eb.capi.ebui_destroy(id);
+    errdefer if (existing == null) eb.capi.ebui_destroy(id);
+    // Reject stale IDs and duplicate attachment before creating a device.
+    if (existing != null) {
+        eb.capi.lock();
+        defer eb.capi.unlock();
+        const inst = eb.capi.instance(id) orelse return error.AttachFailed;
+        if (inst.request_frame != null) return error.AttachFailed;
+    }
     const index = for (slots, 0..) |entry, i| {
         if (entry == null) break i;
     } else return error.TooManyWindows;
     const device = deviceCreate(@intCast(index), view) orelse return error.NoNativeLayer;
     const ticket = next_ticket;
     next_ticket += 1;
-    slots[index] = .{ .id = id, .ticket = ticket, .device = device };
-    errdefer presenters[index].release();
     eb.capi.lock();
-    eb.capi.engine(id).?.host_ticks_caret = true;
+    const engine = eb.capi.engine(id) orelse {
+        eb.capi.unlock();
+        deviceDestroy(device);
+        return error.AttachFailed;
+    };
+    slots[index] = .{ .id = id, .ticket = ticket, .device = device, .previous_caret = engine.host_ticks_caret };
+    engine.host_ticks_caret = true;
     eb.capi.unlock();
+    errdefer {
+        eb.capi.lock();
+        defer eb.capi.unlock();
+        presenters[index].release();
+    }
     var presenter = presenters[index];
     const s = &slots[index].?;
     presenter.queue = &s.queue;

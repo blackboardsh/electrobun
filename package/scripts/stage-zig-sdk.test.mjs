@@ -143,7 +143,17 @@ pub fn build(b: *std.Build) void {
 const ui = @import("electrobun_ui");
 extern fn nativeView() *anyopaque;
 pub fn main() !void {
-    const mounted = try @import("thunder_app").mount(nativeView());
+    const thunder = @import("thunder_app");
+    const Model = struct {
+        count: ui.Signal(i64) = .init(0),
+        pub const template = "<button>{count}</button>";
+    };
+    var state = Model{};
+    const typed = try ui.electrobun.mountAppWithPresenter(Model, &state, .{
+        .view = nativeView(), .components = true,
+    }, thunder.attach);
+    defer typed.destroy();
+    const mounted = try thunder.mount(nativeView());
     defer mounted.destroy();
     {
         mounted.lock();
