@@ -75,6 +75,14 @@ export function runNativeSdkCommand(command, args, { cwd, env, log, timeoutMs })
   return new Promise((resolveResult, reject) => {
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: false });
     let output = "";
+    // Renderer stdout can arrive halfway through a native stderr marker.
+    // Only merge complete lines, preserving each stream's own ordering.
+    const partial = new Map();
+    let bytes = 0;
+    const record = (text) => {
+      appendFileSync(log, text);
+      output += text;
+    };
     let settled = false;
     let timeout;
     let cleanupDeadline;
@@ -97,6 +105,7 @@ export function runNativeSdkCommand(command, args, { cwd, env, log, timeoutMs })
       process.off("SIGTERM", interrupt);
       child.stdout.destroy();
       child.stderr.destroy();
+      for (const tail of partial.values()) if (tail) record(tail + "\n");
       if (failure) reject(failure);
       else resolveResult({ exitCode, signal, output, durationMs: Date.now() - started });
     };
@@ -110,11 +119,16 @@ export function runNativeSdkCommand(command, args, { cwd, env, log, timeoutMs })
     process.once("SIGINT", interrupt);
     process.once("SIGTERM", interrupt);
     for (const [stream, target] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      stream.setEncoding("utf8");
       stream.on("data", (chunk) => {
-        appendFileSync(log, chunk);
+        if (settled || bytes > 16 * 1024 * 1024) return;
+        bytes += Buffer.byteLength(chunk);
         target.write(chunk);
-        output += chunk.toString("utf8");
-        if (Buffer.byteLength(output) > 16 * 1024 * 1024) abort(new Error(`Native SDK output exceeded 16 MiB; see ${log}`));
+        const end = chunk.lastIndexOf("\n") + 1;
+        const prefix = partial.get(stream) || "";
+        if (end) record(prefix + chunk.slice(0, end));
+        partial.set(stream, end ? chunk.slice(end) : prefix + chunk);
+        if (bytes > 16 * 1024 * 1024) abort(new Error(`Native SDK output exceeded 16 MiB; see ${log}`));
       });
     }
     child.once("error", (error) => { failure = error; finish(null, null); });

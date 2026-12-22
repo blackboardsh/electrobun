@@ -125,3 +125,17 @@ test("command watchdog terminates an ordinary subprocess tree and retains failur
   }
   assert.equal(alive, false, `Timed-out native child ${pid} survived cleanup`);
 });
+
+test("renderer output cannot split a native pass marker across pipes", async (t) => {
+  const root = fixture(t);
+  const log = join(root, "interleaved.log");
+  const result = await runNativeSdkCommand(process.execPath, ["-e", String.raw`
+    process.stderr.write('[kitchen zig] completed test: resize -> ');
+    setTimeout(() => console.log('[webview:1] resize'), 75);
+    setTimeout(() => process.stderr.write('passed\n'), 150);
+  `], { cwd: root, env: process.env, log, timeoutMs: 5_000 });
+  assert.equal(result.exitCode, 0);
+  assert.match(result.output, /^\[kitchen zig\] completed test: resize -> passed$/m);
+  assert.match(result.output, /^\[webview:1\] resize$/m);
+  assert.equal(readFileSync(log, "utf8"), result.output);
+});
