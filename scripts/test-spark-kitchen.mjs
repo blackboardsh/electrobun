@@ -1,6 +1,7 @@
 // Smoke-test the compiler, Wasm runner, native wrapper and core about to ship.
 // Run in a graphical desktop (Linux CI supplies Xvfb).
 import { execFile, execFileSync } from 'node:child_process'
+import { testSparkRays } from './test-spark-rays.mjs'
 import { copyFileSync, writeFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -121,6 +122,7 @@ try {
     }
     console.log(fixture, 'passed')
   }
+  await testSparkRays({ temp, kit, resources, bin, suffix })
   console.log('Spark Kitchen passed')
 } finally {
   server.close()
