@@ -18,6 +18,7 @@ const packageSource = join(packageRoot, "src");
 
 const errors = [];
 const typecheckExamples = [];
+const sparkExamples = [];
 const counts = {
 	files: 0,
 	blocks: 0,
@@ -59,6 +60,12 @@ const validModes = new Set([
 ]);
 
 const contextPrelude = {
+	"spark-page": `
+declare const Spark: {
+  measureWebview(slot: Element, overlays?: string): string;
+  postMessage(text: string): void;
+};
+`,
 	"browser-window": `
 import type { BrowserWindow as __BrowserWindow } from "electrobun/main";
 declare const win: __BrowserWindow;
@@ -203,6 +210,10 @@ function validateBlock(file, node, historicalFile) {
 	const rawLanguage = (node.lang ?? "").toLowerCase();
 	const language = languageAliases.get(rawLanguage);
 	const meta = parseMeta(node.meta);
+	if (meta.sdk === "spark" && language === "typescript") {
+		sparkExamples.push({file, line, code: node.value});
+		return;
+	}
 	const mode = meta.docs ?? (
 		["javascript", "typescript"].includes(language)
 			? "typecheck"
@@ -325,6 +336,7 @@ function typecheck() {
 		allowImportingTsExtensions: true,
 		baseUrl: repoRoot,
 		paths: {
+			"/kit/components/*": ["package/src/browser/gpu-ui/components/*"],
 			electrobun: ["package/src/sdks/main/index.ts"],
 			"electrobun/main": ["package/src/sdks/main/index.ts"],
 			"electrobun/main/*": ["package/src/sdks/main/entries/*.ts"],
@@ -380,6 +392,25 @@ for (const file of documentationFiles) {
 }
 
 typecheck();
+
+// Spark imports resolve to the AssemblyScript SDK, not the Bun module.
+if (sparkExamples.length) {
+	const { main } = await import("assemblyscript/asc");
+	for (const { file, line, code } of sparkExamples) {
+		const result = await main(["example.ts", "--noEmit"], {
+			readFile(name) {
+				if (name === "example.ts") return code.replaceAll('from "electrobun"', 'from "./sdk/index"');
+				if (/^sdk\/[a-z]+\.ts$/.test(name)) {
+					const source = join(packageSource, "sdks/hop", name.slice(4));
+					if (existsSync(source)) return readFileSync(source, "utf8");
+				}
+				return null;
+			},
+		});
+		if (result.error) addError(file, line, result.stderr.toString() || result.error.message);
+		else counts.typechecked++;
+	}
+}
 
 if (errors.length > 0) {
 	console.error(`Documentation example validation failed with ${errors.length} error(s):`);

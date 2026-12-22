@@ -19,7 +19,7 @@ button handler. Each window gets its own GPU UI document and Thunder
 presenter. Both share the app's WebAssembly module, so keep any additional
 application state keyed by window ID.
 
-```ts
+```ts sdk=spark
 import { BrowserWindow, WindowEvent, currentUIWindowId } from "electrobun"
 
 const page = '<main><button onclick={increment}>Increment</button><h1>{label} · {count}</h1></main>'
@@ -74,11 +74,15 @@ Enable `bundleThunder` and give each GPU UI document up to one `gpuview`.
 The primary window can remain UI-only while additional windows render
 independently. For example, use this template in the `Ready` handler above.
 
-```ts
-win.mountUI(
-  '<main><gpuview id="scene"></gpuview></main>',
-  'body {margin:0} gpuview {display:block;width:200px;height:160px}'
-)
+```ts sdk=spark
+import { BrowserWindow } from "electrobun"
+
+export function mount(win: BrowserWindow): void {
+  win.mountUI(
+    '<main><gpuview id="scene"></gpuview></main>',
+    'body {margin:0} gpuview {display:block;width:200px;height:160px}'
+  )
+}
 ```
 
 All windows invoke the same exported `frame` function. Use
@@ -98,7 +102,7 @@ full-window view for passes and stick to one rendering mode across windows.
 This example opens a second window from an exported button handler. Use
 `build.copy` to include `preview.html` at `views/mainview/preview.html`.
 
-```ts
+```ts sdk=spark
 import { window, BrowserWindow, BrowserView, WindowEvent } from "electrobun"
 
 let preview: BrowserWindow | null = null
@@ -178,7 +182,7 @@ Pass a `WindowOptions` instance as the fifth argument. A hidden window lets
 you prepare the content before the first frame appears. The host copies
 the options during construction. You can reuse the object for other windows.
 
-```ts
+```ts sdk=spark
 import { BrowserWindow, WindowEvent, WindowOptions, showMessageBox } from "electrobun"
 
 let tool: BrowserWindow | null = null

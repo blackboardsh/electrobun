@@ -9,10 +9,19 @@ Electrobun UI is experimental. Class names and tokens may change between
 releases.
 </Aside>
 
-Electrobun UI ships a small design system as one plain CSS file. There are no
-component functions to import: components are HTML elements with `eb-*`
-classes, so they work with any markup, any framework, and identically in a
-webview. Enable it with `components: true`:
+Choose a control based on how much behavior you need.
+
+| Need | Start with | Your app supplies |
+| --- | --- | --- |
+| Forms, tabs, cards, menus and dialogs | The `eb-*` stylesheet below | State, event handlers, focus and dismissal for composite controls |
+| Editable source code | [Code editor](#code-editor) | Document storage, language services and completions |
+| Files or search results | [File tree or virtual list](#virtual-lists-and-file-trees) | Stable IDs, data and requests for more rows |
+| An interactive terminal in a browser host | [Terminal adapter](#browser-components) | PTY, transport and session lifetime |
+
+## Component stylesheet
+
+The stylesheet works with plain markup. In the JavaScript API, enable it
+with `components: true`.
 
 ```tsx
 createUIWindow({ title: "App", components: true }, () => <App />);
@@ -301,6 +310,72 @@ manage their children. The default row height is 24 CSS pixels and the
 supported range is 12–512. The experimental native HTML web export currently
 requires a separate browser component for these tags.
 
+### Loading folders on demand
+
+Use `lazy` when opening a folder requires a filesystem or network request.
+
+```html
+<file-tree lazy id="projects" rows={items} bind:value={selected}
+  tabindex="0" onchange={choose}></file-tree>
+```
+
+In this mode the app controls expansion. Add a field between the key and the
+label for directories. Use `+` for a collapsed directory and `-` for an
+expanded one. Files still use two fields.
+
+```zig
+const collapsed = "src\t+\tSource\nreadme\tREADME.md";
+const expanded = "src\t-\tSource\n\tsrc/main\tmain.ts\nreadme\tREADME.md";
+```
+
+In a Zig handler, `e.data` contains the selected key for the duration of
+the callback. When `e.detail == 0`, update selection only. When
+`e.detail == 1`, open the file or toggle the folder. Copy the key before
+starting asynchronous work. Once the children arrive, update the rows
+signal with their indented entries and the parent's new state. An expanded
+directory with zero children stays visibly expanded.
+
+### Custom rows in a Spark component
+
+Starting with `2.0.9-beta.41`, a host using the Spark component SDK can
+render a custom view for each visible item. Use this for a list with actions,
+variable heights or rich formatting. The example assumes the host projects
+the component SDK into `./sdk`. For a plain markup template, use
+`<virtual-list>` above.
+
+```ts sdk=spark
+import { State, View, h } from "./sdk/ui"
+
+function resultRow(owner: State, item: State, index: i32): View {
+  const id = item.get("id")
+  return h("button", "result", item.get("name")).key(id)
+    .on("click", "select", id)
+    .on("resize", "rowSize", index.toString())
+}
+
+export function results(state: State): View {
+  const viewport = state.child("resultsViewport")
+  const range = viewport.virtualList(state.rowCount("results"),
+    viewport.num("top"), viewport.num("height", 400), 32, 160)
+  return h("div").style("height:400px;overflow-y:auto")
+    .on("layout", "scrollResults")
+    .add(range.render(state, "results", resultRow))
+}
+```
+
+The last two arguments to `virtualList` give the estimated row height and
+the buffer on either side of the viewport in logical pixels. Omit
+`resultRow` to display each record's label or name. The range observes the
+count and buffered rows. Reading the entire list in the same view would
+subscribe it to offscreen changes too.
+
+In the layout handler, save `event.x` as `top` and `event.y` as `height`.
+For variable heights, call `viewport.measureRow(I32.parseInt(event.arg), event.y)`
+on resize. Call `viewport.resetRows()` when replacing or reordering records.
+Appending a page preserves measurements. Use the exclusive `range.end` to
+request more data as the user approaches the last loaded row. Track pending
+requests in the app to avoid loading the same page twice.
+
 ## Browser components
 
 The experimental Spark browser kit includes separate ES modules in
@@ -346,45 +421,3 @@ The JavaScript adapters run in the host. Spark AssemblyScript code can use the
 markup editor, file tree and virtual list directly with GPU UI. The JavaScript
 terminal adapter requires host code.
 Ship the font license alongside the font if you redistribute it.
-
-## Virtual lists and file trees
-
-The GPU UI template engine provides fixed-height lists for large collections.
-Give the element a bounded viewport. The engine reuses visible rows as the
-viewport scrolls. The backing data still occupies memory.
-
-```html
-<file-tree id="files" rows={items} bind:value={picked}
-  row-height="24" style="height:240px"></file-tree>
-```
-
-Set the text signal `items` to `"src\tsrc\n\tmain\tmain.ts\nreadme\tREADME.md"`
-using tab and newline escapes. Each line contains a stable key, a tab and a
-plain text label. Leading tabs give the depth in the tree. Selecting
-`main.ts` sets `picked` to `main`. Use `virtual-list` for flat rows.
-The app supplies the data and handles file operations.
-
-### Loading folders on demand
-
-Use `lazy` when opening a folder requires a filesystem or network request.
-
-```html
-<file-tree lazy id="projects" rows={items} bind:value={selected}
-  tabindex="0" onchange={choose}></file-tree>
-```
-
-In this mode the app controls expansion. Add a field between the key and the
-label for directories. Use `+` for a collapsed directory and `-` for an
-expanded one. Files still use two fields.
-
-```zig
-const collapsed = "src\t+\tSource\nreadme\tREADME.md";
-const expanded = "src\t-\tSource\n\tsrc/main\tmain.ts\nreadme\tREADME.md";
-```
-
-In a Zig handler, `e.data` contains the selected key for the duration of
-the callback. When `e.detail == 0`, update selection only. When
-`e.detail == 1`, open the file or toggle the folder. Copy the key before
-starting asynchronous work. Once the children arrive, update the rows
-signal with their indented entries and the parent's new state. An expanded
-directory with zero children stays visibly expanded.

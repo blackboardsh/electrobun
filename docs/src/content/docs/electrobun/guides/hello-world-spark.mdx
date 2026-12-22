@@ -123,7 +123,10 @@ The button in `view.html` names an exported function and reads a signal.
 
 In `main.ts`, change the increment and save. Each click now adds two.
 
-```ts
+```ts sdk=spark
+import { signal } from "electrobun"
+let count = 0
+
 export function bump(): void {
   count += 2
   signal("count", count)
@@ -139,12 +142,14 @@ The Hello Spark template uses `build.mainProcess: "spark"` and `build.spark.entr
 The cube lives in `cube.ts`. Thumper builds the scene and Thunder draws it into the template's `<gpuview>`. The adjacent `<webview>` hosts a web page. For an app with only standard GPU UI controls, remove the GPU view, scene setup and frame export. Then select the smaller runner on each platform you target.
 
 ```ts
-build: {
-  mainProcess: "spark",
-  spark: { entrypoint: "main.ts" },
-  mac: { bundleThunder: false },
-  win: { bundleThunder: false },
-  linux: { bundleThunder: false },
+const config = {
+  build: {
+    mainProcess: "spark",
+    spark: { entrypoint: "main.ts" },
+    mac: { bundleThunder: false },
+    win: { bundleThunder: false },
+    linux: { bundleThunder: false },
+  }
 }
 ```
 

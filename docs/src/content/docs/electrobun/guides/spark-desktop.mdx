@@ -10,7 +10,7 @@ the export passed to `onReady()` once the UI is mounted, or once the tray
 is installed for a tray-only app. A handler name refers to an exported
 function in the main module.
 
-```ts
+```ts sdk=spark
 import {
   window, onReady, setApplicationMenu, openFileDialog,
   dialogPath, readTextFile, setValue, showMessageBox, quit
@@ -80,7 +80,7 @@ contain a `label`, an `action` naming a zero-argument export, a `submenu`
 array, and boolean `enabled` and `checked` flags. Use
 `{"type":"separator"}` for a divider.
 
-```ts
+```ts sdk=spark
 import { showContextMenu, shortcut, unregisterShortcut } from "electrobun"
 
 export function showActions(): void {
@@ -123,7 +123,7 @@ text-only clipboard scoped to the desktop tab.
 Use an exported function name for work that should run after the UI is ready.
 A timer runs on the event loop, so keep the callback short.
 
-```ts
+```ts sdk=spark
 import { setInterval, clearInterval, signal } from "electrobun"
 
 let count = 0
@@ -154,7 +154,7 @@ name unchanged to `launchApplication(name)`. The host ignores unknown names.
 It resolves a registered app without interpreting the string as a command,
 path or URL. Names depend on the desktop and its language.
 
-```ts
+```ts sdk=spark
 import { applications, launchApplication, value } from "electrobun"
 
 export function launchSelection(): void {

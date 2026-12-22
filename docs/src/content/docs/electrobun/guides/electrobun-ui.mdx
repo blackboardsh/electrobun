@@ -10,12 +10,15 @@ ARM64. APIs may change between releases, including stable Electrobun releases.
 See [current limitations](#current-limitations).
 </Aside>
 
-Electrobun UI renders HTML, CSS, and JSX directly to the GPU from your main
-process. There is no webview and no browser engine: a small UI engine written
-in Zig parses your markup and CSS, runs layout and text shaping, and draws the
-result with instanced SDF quads through Dawn (WebGPU). Your app code drives it
-with fine-grained reactivity, so an update touches exactly the nodes that
-changed.
+Electrobun UI uses a Zig engine to lay out markup, shape text and paint
+controls in a native window. You can build the interface without a webview
+and embed a system webview just for content that needs a browser.
+
+This guide uses the JavaScript API and Dawn. For a new AssemblyScript app,
+start with [Spark and Thunder](/electrobun/guides/hello-world-spark/).
+See [renderer choices](/electrobun/apis/ui/overview/#which-renderer-ships-with-my-app)
+for the native SDKs and the [component catalog](/electrobun/apis/ui/components/)
+for reusable controls.
 
 ![Electrobun UI Kitchen Sink on macOS showing buttons, cards, tabs, gradients, and backdrop blur](../assets/ui/components-macos.png)
 

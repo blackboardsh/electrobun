@@ -12,7 +12,7 @@ the request ID when the response is ready or the request fails.
 Add `<button onclick={load}>Load</button><p>{message}</p>` to your view.
 Replace the example URL with a text endpoint you control.
 
-```ts
+```ts sdk=spark
 import { httpRequest, httpStatus, httpText, httpRelease, text } from "electrobun"
 
 export function load(): void {
@@ -44,7 +44,9 @@ on failure. This frees the host buffer. Your copied data remains available.
 
 ## Send a body and headers
 
-```ts
+```ts sdk=spark
+import { httpRequest } from "electrobun"
+
 const id = httpRequest(
   "POST", "https://example.org/notes", "received",
   '{"title":"New note"}',

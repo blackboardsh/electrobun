@@ -9,7 +9,7 @@ Call `selectFiles` in response to a user action. The first argument names
 an exported callback. Read `dialogPaths()` inside it. Cancelling the dialog
 returns an empty list.
 
-```ts
+```ts sdk=spark
 import {
   selectFiles, dialogPaths, systemPath, readTextFile, text
 } from "electrobun"
@@ -38,7 +38,7 @@ Use `selectFolder("folderSelected")` to request one folder. Pass `true`
 as the second argument to allow several. The optional third argument sets
 the starting location.
 
-```ts
+```ts sdk=spark
 import { dialogPaths, listFiles, readTextFile } from "electrobun"
 
 export function folderSelected(): void {
@@ -98,7 +98,7 @@ click handler. Instances work alongside the original `tray()` API. The
 functions `hideTray()`, `setTrayTitle()` and `removeTray()` still affect
 only the tray created with `tray()`.
 
-```ts
+```ts sdk=spark
 import { Tray, quit } from "electrobun"
 
 let sync!: Tray
@@ -147,7 +147,7 @@ an empty string. Some Linux desktops only expose menu selections.
 On macOS, Windows and Linux, register a named export to respond to clicks while your app is
 running. Pass a stable ID to match each notification to the relevant screen.
 
-```ts
+```ts sdk=spark
 import {
   window, focus, notificationCapabilities, onNotificationClick,
   showNotificationWithOptions, getNotificationClick

@@ -9,6 +9,24 @@ Electrobun UI is experimental on macOS, Windows, and Linux (X11). APIs may
 change between releases.
 </Aside>
 
+## Which renderer ships with my app?
+
+GPU UI is the shared layout, text, input and painting engine. The host chooses
+how to put that output on screen. Check your template and build settings.
+
+| Starting point | What ships |
+| --- | --- |
+| [Spark app](/electrobun/guides/hello-world-spark/) | The Spark runner uses Thunder for native presentation. GPU UI can fall back to CPU rendering. Dawn is unnecessary. |
+| `bun-ui` or `zig-ui` template | These starters enable `bundleWGPU` on each platform and include Dawn. The JavaScript API below uses this path. |
+| [Zig component host](/electrobun/apis/ui/zig/#mounting-a-native-component-with-thunder) | A Zig app can explicitly integrate the standalone Thunder presenter and supply its own component tree. |
+| Go, Rust or Odin WGPU bindings | These use the UI shared library and a WGPU view. |
+
+In a Spark app, leave `bundleThunder` enabled for a custom `<gpuview>` scene.
+Set it to `false` for a smaller UI-only runner. Buttons, text fields and
+other [GPU UI components](/electrobun/apis/ui/components/) still work.
+CPU fallback covers the UI and basic triangles. Check programmable shaders
+on the target device.
+
 ## Choosing a main process
 
 GPU UI can render the window chrome and controls while a system webview
@@ -52,7 +70,7 @@ import {
 } from "electrobun/main/ui";
 ```
 
-## How it works
+## How the JavaScript API works
 
 Your JSX is rendered by Warren's DOM renderer into a lightweight DOM shim
 (`UIDocument` / `UINode`). Every mutation the renderer makes — create node,

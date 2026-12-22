@@ -13,7 +13,7 @@ This example expects a WebSocket server at `ws://127.0.0.1:8080/echo`.
 Add `<p>{status}</p>` to your view. The app sends a message after the
 handshake and displays the first reply.
 
-```ts
+```ts sdk=spark
 import {
   window, text, socketConnect, socketSend, socketClose, socketText, SocketEvent,
 } from "electrobun"

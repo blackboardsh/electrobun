@@ -9,7 +9,7 @@ with `persist:` requests a persistent profile. `Session.defaultSession()`
 uses `persist:default`. Use a distinct profile when two windows need separate
 sign-ins.
 
-```ts
+```ts sdk=spark
 import { Session, text } from "electrobun"
 
 const account = Session.fromPartition("persist:work")

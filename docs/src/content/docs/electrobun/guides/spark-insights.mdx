@@ -14,17 +14,19 @@ Enable Insights for your app in Electrobun Cloud. In
 `electrobun.config.ts`, add this block alongside `app` and `build`.
 
 ```ts
-insights: {
-  appId: "YOUR_APP_ID",
-  enabled: false,
-},
+const config = {
+  insights: {
+    appId: "YOUR_APP_ID",
+    enabled: false,
+  },
+}
 ```
 
 This leaves collection off on a fresh installation. The core remembers
 the user's decision across updates. Call the following handlers from your
 settings controls when someone chooses to change their preference.
 
-```ts
+```ts sdk=spark
 import { Insights } from "electrobun"
 
 export function optIn(): void {

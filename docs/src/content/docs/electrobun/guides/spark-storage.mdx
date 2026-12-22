@@ -9,7 +9,7 @@ read-only resources, use [asset()](/electrobun/guides/hello-world-spark/#what-st
 
 ## Save a draft
 
-```ts
+```ts sdk=spark
 import { readTextFile, writeTextFile, text, value } from "electrobun"
 
 export function save(): void {
@@ -44,7 +44,7 @@ strings in your app's WebAssembly memory.
 
 ## Read a selected document
 
-```ts
+```ts sdk=spark
 import { dialogPath, openFileDialog, readTextFile, setValue, text } from "electrobun"
 
 export function choose(): void {

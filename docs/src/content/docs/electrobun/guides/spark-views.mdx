@@ -12,7 +12,7 @@ Create a `BrowserWindow` in `start()` and attach the system webview when
 that window is ready. With no call to `window()`, this app creates no
 primary GPU UI window.
 
-```ts
+```ts sdk=spark
 import { BrowserWindow, BrowserView, WindowEvent } from "electrobun"
 
 let shell!: BrowserWindow
@@ -44,20 +44,28 @@ engine controls how renderer processes are shared.
 In the chrome page, lay out an empty element for the active tab. Measure it
 together with any overlapping menus, then forward the result to Spark.
 
-```js
+```js context=spark-page
 const slot = document.querySelector("#tab-content")
-function syncTab() {
-  Spark.postMessage(Spark.measureWebview(slot, ".open-menu"))
+if (slot) {
+  const syncTab = () => {
+    if (slot.clientWidth && slot.clientHeight) {
+      Spark.postMessage(Spark.measureWebview(slot, ".open-menu"))
+    }
+  }
+  new ResizeObserver(syncTab).observe(slot)
+  window.addEventListener("scroll", syncTab, true)
 }
-new ResizeObserver(syncTab).observe(slot)
-window.addEventListener("scroll", syncTab, true)
 ```
 
 Call `syncTab()` after showing or hiding a menu, switching tabs, or moving
 the slot. For a hidden or empty slot, hide the native view instead.
 Use the chrome view's event handler to choose the destination.
 
-```ts
+```ts sdk=spark
+import { BrowserView } from "electrobun"
+let chrome!: BrowserView
+let activeTab!: BrowserView
+
 export function onChrome(id: i32): void {
   if (id == chrome.id && BrowserView.eventName(id) == "message") {
     activeTab.applyLayout(BrowserView.eventDetail(id))
@@ -80,12 +88,14 @@ its limited page renderer doesn't run this bundled page bridge.
 Copy the page into the app with `build.copy` in `electrobun.config.ts`.
 
 ```ts
-copy: { "pages": "views/mainview" }
+const config = {
+  copy: { "pages": "views/mainview" }
+}
 ```
 
 Create the view when its parent window is ready. Keep the handle if you want to send messages or resize the view later.
 
-```ts
+```ts sdk=spark
 import { window, BrowserWindow, WindowEvent, BrowserView } from "electrobun"
 
 let details: BrowserWindow | null = null
@@ -145,8 +155,10 @@ Call `focus()` after revealing the page. If the browser chrome is also a
 webview, focus the chrome when opening its menu and return focus to the
 selected page when closing it.
 
-```ts
-function switchTabs(previous: BrowserView, next: BrowserView): void {
+```ts sdk=spark
+import { BrowserView } from "electrobun"
+
+export function switchTabs(previous: BrowserView, next: BrowserView): void {
   previous.setHidden(true)
   next.setHidden(false)
   next.focus()
@@ -164,7 +176,7 @@ to reveal a menu drawn by GPU UI or by another webview. The revealed UI
 receives pointer events inside the cutout. Outside it, the page stays
 visible and interactive.
 
-```ts
+```ts sdk=spark
 import { BrowserView, Rect } from "electrobun"
 
 function updateMenu(tab: BrowserView, open: bool): bool {
@@ -208,7 +220,7 @@ Call `dispatch` in that view’s event callback so requests, replies and
 timeouts reach their handlers. This example serves a typed method and asks
 the page for its title after it loads.
 
-```ts
+```ts sdk=spark
 import {
   window, onReady, BrowserView, SparkRPC, RpcMethod, RpcResult, setTitle
 } from "electrobun"
