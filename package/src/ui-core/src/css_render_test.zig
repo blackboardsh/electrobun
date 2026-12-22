@@ -278,3 +278,65 @@ test "scrollbar drag preserves the grip, clamps outside, cancels and notices ove
     try t.expectApproxEqAbs(@as(f32, 118), n.scroll_x, 0.01);
     try t.expectApproxEqAbs(@as(f32, 268), n.scroll_y, 0.01);
 }
+
+test "CSS rendering: a clipped list paints only intersecting labels and icons, preserving hits and scrolling" {
+    const row =
+        \\<div><svg width="8" height="8"><rect width="8" height="8" fill="red"/></svg> label</div>
+    ;
+    const ui = try scene(
+        \\<style>body{margin:0}main{overflow:auto;height:48px;width:160px}
+        \\div{height:24px;overflow:hidden;white-space:nowrap}svg{vertical-align:top}</style>
+        \\<main id="list">
+    ++ comptime list: {
+        var rows: []const u8 = "";
+        for (0..100) |_| rows = rows ++ row;
+        break :list rows;
+    } ++ "</main>");
+    defer ui.destroy();
+    const list = ui.doc.elementById("list");
+    const last = ui.doc.node(list).last_child;
+    for ([_]f32{ 0, 96.5, 2400 }) |top| {
+        if (top != 0) {
+            try t.expect(ui.ix.scrollTo(list, 0, top));
+            _ = try ui.update();
+        }
+        var labels: usize = 0;
+        var icons: usize = 0;
+        for (ui.dl.cmds.items) |cmd| switch (cmd) {
+            .glyphs => labels += 1,
+            .image => icons += 1,
+            else => {},
+        };
+        try t.expect(labels >= 2 and labels <= 4);
+        try t.expect(icons >= 2 and icons <= 4);
+        var image = try pixels(ui);
+        defer image.deinit(t.allocator);
+        try t.expectEqual([4]u8{ 255, 0, 0, 255 }, image.get(3, 27));
+        try t.expectEqual([4]u8{ 255, 255, 255, 255 }, image.get(3, 51));
+        var retained = false;
+        for (ui.dl.hits.items) |hit| if (hit.node == last and !hit.text) {
+            retained = true;
+            break;
+        };
+        try t.expect(retained);
+    }
+    try t.expectEqual(last, ui.dl.hitTest(110, 34));
+}
+
+test "CSS rendering: clip culling keeps transformed and fixed descendants" {
+    const ui = try scene(
+        \\<style>body{margin:0}main{height:60px;overflow:hidden}
+        \\#row{height:20px;overflow:hidden;transform:translateY(-120px)}
+        \\#off{overflow:hidden;height:20px}
+        \\#floating{position:fixed;left:90px;top:20px;width:24px;height:24px;background:#00ff00}</style>
+        \\<main><div style="height:120px"></div><div id="row"><svg width="12" height="12" style="display:block">
+        \\<rect width="12" height="12" fill="red"/></svg></div>
+        \\<div id="off">Hidden<span id="floating">X</span></div></main>
+    );
+    defer ui.destroy();
+    var image = try pixels(ui);
+    defer image.deinit(t.allocator);
+    try t.expectEqual([4]u8{ 255, 0, 0, 255 }, image.get(6, 6));
+    try t.expectEqual([4]u8{ 0, 255, 0, 255 }, image.get(111, 41));
+    try t.expectEqual(ui.doc.elementById("floating"), ui.dl.hitTest(111, 41));
+}

@@ -265,6 +265,7 @@ pub const Painter = struct {
     clips: std.ArrayList(ClipEntry) = .empty,
     transforms: std.ArrayList(geom.Transform) = .empty,
     order: u32 = 0,
+    inside_layer: bool = false,
     scale: f32 = 1,
     /// no html/body background leaves the canvas transparent, not white
     transparent_canvas: bool = false,
@@ -305,6 +306,22 @@ pub const Painter = struct {
         var r = Rect{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
         for (p.clips.items) |c| r = r.intersect(c.rect);
         return r;
+    }
+
+    // Only reject ink constrained by explicit clipping, never infer text
+    // bounds from a line box. Glyphs, shadows and decorations may overhang.
+    // Layers may sample outside the clip and transforms change clip spaces.
+    fn clippedOut(p: *const Painter, bounds: ?Rect) bool {
+        if (p.inside_layer or p.transforms.items.len != 0 or p.clips.items.len == 0) return false;
+        const pad = 1 / p.scale;
+        const viewport = Rect{ .w = p.dl.width, .h = p.dl.height };
+        var area = viewport.outset(pad);
+        if (bounds) |r| area = area.intersect(r.outset(pad));
+        for (p.clips.items) |clip| {
+            area = area.intersect(clip.rect.outset(pad));
+            if (area.isEmpty()) return true;
+        }
+        return false;
     }
 
     fn addHit(p: *Painter, node: NodeId, st: *const Style, r: Rect, radii: Corners, text: bool) !void {
@@ -357,6 +374,9 @@ pub const Painter = struct {
             try p.dl.push(.{ .push_layer = .{ .opacity = st.opacity, .bounds = bb, .filters = st.filter, .backdrop = st.backdrop_filter, .radii = radiiOf(st, bb) } });
             pushed_layer = true;
         }
+        const enclosing_layer = p.inside_layer;
+        p.inside_layer = enclosing_layer or pushed_layer;
+        defer p.inside_layer = enclosing_layer;
         const layer_cmd = if (pushed_layer) p.dl.cmds.items.len - 1 else 0;
 
         var deferred: std.ArrayList(Deferred) = .empty;
@@ -777,6 +797,9 @@ pub const Painter = struct {
             return;
         }
         if (n.tag == w.svg) {
+            // SVG destinations can snap by at most half a device pixel.
+            // Keep the hit and decorations even if no raster is needed.
+            if (p.clippedOut(content)) return;
             const f = p.hooks.svg_image orelse return;
             const img = f(p.hooks.ctx, it.node, content.w, content.h, st.color) orelse return;
             const dst = p.svgDestination(it.node, content, img);
@@ -1435,6 +1458,9 @@ pub const Painter = struct {
             if (st.app_region == .drag) try p.dl.drag_regions.append(p.a(), r);
             if (f.item.pseudo == .none) try p.addHit(f.item.node, st, r, radii, false);
         }
+        // Keep collecting hit targets and visiting atomic children (a fixed
+        // child can escape overflow) even when no text pixels are visible.
+        const skip_text = p.clippedOut(null);
         // atomic inlines and text, in order
         for (il.frags) |f| {
             switch (f.kind) {
@@ -1447,6 +1473,7 @@ pub const Painter = struct {
                         if (doc.node(hn).kind == .text) hn = doc.node(hn).parent;
                         try p.addHit(hn, st, .{ .x = ox + f.x, .y = oy + p.lineTop(il, f), .w = f.w, .h = il.lines[f.line].h }, .{}, true);
                     }
+                    if (skip_text) continue;
                     const n_glyphs = f.glyph_end - f.glyph_start;
                     if (n_glyphs == 0) continue;
                     const out = try p.a().alloc(GlyphInstance, n_glyphs);
