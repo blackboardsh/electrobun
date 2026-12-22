@@ -431,7 +431,7 @@ pub const Painter = struct {
                 .rect => |x| x.rect,
                 .border => |x| x.rect,
                 .shadow => |x| if (x.inset) x.box else x.box.outset(x.spread + x.blur * 1.5 + 1).translate(x.offset_x, x.offset_y),
-                .gradient => |x| x.rect,
+                .gradient => |x| x.clip,
                 .image => |x| x.rect,
                 .surface => |x| x.rect,
                 .glyphs => |x| blk: {
@@ -619,7 +619,7 @@ pub const Painter = struct {
             while (k > 0) {
                 k -= 1;
                 switch (st.background_image[k]) {
-                    .gradient => |g| try p.dl.push(.{ .gradient = .{ .rect = bgPositioningArea(st, bb, box), .radii = clip_radii, .clip = clip_rect, .gradient = g } }),
+                    .gradient => |g| try p.dl.push(.{ .gradient = .{ .rect = gradientRect(st, bgPositioningArea(st, bb, box)), .radii = clip_radii, .clip = clip_rect, .gradient = g } }),
                     .url => |u| if (p.hooks.image_for) |f| if (f(p.hooks.ctx, u)) |img| {
                         const area = bgPositioningArea(st, bb, box);
                         const dst = bgImageRect(st, area, img.w, img.h);
@@ -1444,7 +1444,7 @@ pub const Painter = struct {
             };
             if (st.background_color.a > 0) try p.dl.push(.{ .rect = .{ .rect = r, .radii = radii, .color = st.background_color } });
             for (st.background_image) |img| switch (img) {
-                .gradient => |g| try p.dl.push(.{ .gradient = .{ .rect = r, .radii = radii, .clip = r, .gradient = g } }),
+                .gradient => |g| try p.dl.push(.{ .gradient = .{ .rect = gradientRect(st, r), .radii = radii, .clip = r, .gradient = g } }),
                 else => {},
             };
             if (bw.top > 0 or bw.bottom > 0 or (f.first and bw.left > 0) or (f.last and bw.right > 0)) {
@@ -1640,6 +1640,17 @@ pub fn computeTransform(st: *const Style, bb: Rect) geom.Transform {
 fn bgPositioningArea(st: *const Style, bb: Rect, box: *const Box) Rect {
     _ = st;
     return bb.inset(box.border);
+}
+
+// Gradients have no intrinsic aspect ratio. Each auto dimension fills
+// its own axis. Keep the sampling rectangle independent of the paint clip.
+fn gradientRect(st: *const Style, area: Rect) Rect {
+    if (st.background_size != .size) return area;
+    const sz = st.background_size.size;
+    const ctx = @import("css/values.zig").Ctx{};
+    const w = if (sz.w) |l| @import("css/values.zig").computeLength(l, ctx).resolve(area.w) else area.w;
+    const h = if (sz.h) |l| @import("css/values.zig").computeLength(l, ctx).resolve(area.h) else area.h;
+    return .{ .x = area.x + st.background_position[0].resolve(area.w - w), .y = area.y + st.background_position[1].resolve(area.h - h), .w = w, .h = h };
 }
 
 fn bgImageRect(st: *const Style, area: Rect, iw: f32, ih: f32) Rect {

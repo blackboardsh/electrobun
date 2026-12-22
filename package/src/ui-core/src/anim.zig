@@ -24,6 +24,7 @@ pub const Value = union(enum) {
     num: f32,
     color: Color,
     len: LengthPct,
+    position: [2]LengthPct,
     /// 2D transform resolved per box at paint time; we animate the op lists
     transform: TransformValue,
     shadows: ShadowsValue,
@@ -35,6 +36,7 @@ pub const Value = union(enum) {
             .num => |x| if (b == .num) return .{ .num = x + (b.num - x) * t },
             .color => |x| if (b == .color) return .{ .color = Color.lerp(x, b.color, std.math.clamp(t, 0, 1)) },
             .len => |x| if (b == .len) return .{ .len = LengthPct.lerp(x, b.len, t) },
+            .position => |x| if (b == .position) return .{ .position = .{ LengthPct.lerp(x[0], b.position[0], t), LengthPct.lerp(x[1], b.position[1], t) } },
             .transform => |x| if (b == .transform) return .{ .transform = x.lerp(b.transform, t, arena) },
             .shadows => |x| if (b == .shadows) return .{ .shadows = x.lerp(b.shadows, t, arena) },
             .filters => |x| if (b == .filters) return .{ .filters = x.lerp(b.filters, t, arena) },
@@ -49,6 +51,7 @@ pub const Value = union(enum) {
             .num => |x| x == b.num,
             .color => |x| x.eql(b.color),
             .len => |x| std.meta.eql(x, b.len),
+            .position => |x| std.meta.eql(x, b.position),
             .transform => |x| x.eql(b.transform),
             .shadows => |x| x.eql(b.shadows),
             .filters => |x| x.eql(b.filters),
@@ -231,21 +234,22 @@ fn filterIdentity(f: style_mod.Filter) style_mod.Filter {
 // ---------------------------------------------------------------------------
 
 pub const animatable = [_]PropId{
-    .opacity,                .color,              .background_color,          .border_top_color,           .border_right_color,
-    .border_bottom_color,    .border_left_color,  .outline_color,             .text_decoration_color,      .width,
-    .height,                 .min_width,          .min_height,                .max_width,                  .max_height,
-    .top,                    .right,              .bottom,                    .left,                       .margin_top,
-    .margin_right,           .margin_bottom,      .margin_left,               .padding_top,                .padding_right,
-    .padding_bottom,         .padding_left,       .border_top_width,          .border_right_width,         .border_bottom_width,
-    .border_left_width,      .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius,
-    .row_gap,                .column_gap,         .font_size,                 .letter_spacing,             .flex_grow,
-    .flex_shrink,            .transform,          .box_shadow,                .filter,                     .backdrop_filter,
-    .outline_width,          .outline_offset,     .visibility,                .z_index,                    .flex_basis,
+    .opacity,             .color,                  .background_color,        .border_top_color,           .border_right_color,
+    .border_bottom_color, .border_left_color,      .outline_color,           .text_decoration_color,      .width,
+    .height,              .min_width,              .min_height,              .max_width,                  .max_height,
+    .top,                 .right,                  .bottom,                  .left,                       .margin_top,
+    .margin_right,        .margin_bottom,          .margin_left,             .padding_top,                .padding_right,
+    .padding_bottom,      .padding_left,           .border_top_width,        .border_right_width,         .border_bottom_width,
+    .border_left_width,   .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius,
+    .row_gap,             .column_gap,             .font_size,               .letter_spacing,             .flex_grow,
+    .flex_shrink,         .transform,              .box_shadow,              .filter,                     .backdrop_filter,
+    .outline_width,       .outline_offset,         .visibility,              .z_index,                    .flex_basis,
+    .background_position,
 };
 
 pub fn affectsLayout(p: PropId) bool {
     return switch (p) {
-        .opacity, .color, .background_color, .border_top_color, .border_right_color, .border_bottom_color, .border_left_color, .outline_color, .text_decoration_color, .transform, .box_shadow, .filter, .backdrop_filter, .outline_width, .outline_offset, .visibility, .z_index, .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => false,
+        .opacity, .color, .background_position, .background_color, .border_top_color, .border_right_color, .border_bottom_color, .border_left_color, .outline_color, .text_decoration_color, .transform, .box_shadow, .filter, .backdrop_filter, .outline_width, .outline_offset, .visibility, .z_index, .border_top_left_radius, .border_top_right_radius, .border_bottom_right_radius, .border_bottom_left_radius => false,
         else => true,
     };
 }
@@ -268,6 +272,7 @@ pub fn read(s: *const Style, p: PropId) ?Value {
         .opacity => .{ .num = s.opacity },
         .color => .{ .color = s.color },
         .background_color => .{ .color = s.background_color },
+        .background_position => .{ .position = s.background_position },
         .border_top_color => .{ .color = s.border_color[0] },
         .border_right_color => .{ .color = s.border_color[1] },
         .border_bottom_color => .{ .color = s.border_color[2] },
@@ -324,6 +329,7 @@ pub fn write(s: *Style, p: PropId, v: Value) void {
         .opacity => s.opacity = std.math.clamp(v.num, 0, 1),
         .color => s.color = v.color,
         .background_color => s.background_color = v.color,
+        .background_position => s.background_position = v.position,
         .border_top_color => s.border_color[0] = v.color,
         .border_right_color => s.border_color[1] = v.color,
         .border_bottom_color => s.border_color[2] = v.color,
@@ -755,7 +761,20 @@ pub const Animator = struct {
         _ = a.frame_arena.reset(.retain_capacity);
         const fa = a.frame_arena.allocator();
         // keyframes first, transitions/springs override them
-        for (a.keyframes.items) |k| a.applyKeyframes(k, now, fa);
+        // Destroyed nodes never restyle to remove their animation. Retire
+        // their keyframes here so infinite animations stop requesting frames.
+        var live: usize = 0;
+        for (a.keyframes.items) |k| {
+            if (a.doc.get(k.node) == null) {
+                k.arena.deinit();
+                a.gpa.destroy(k);
+                continue;
+            }
+            a.keyframes.items[live] = k;
+            live += 1;
+            a.applyKeyframes(k, now, fa);
+        }
+        a.keyframes.items.len = live;
         var i: usize = 0;
         while (i < a.running.items.len) {
             const r = &a.running.items[i];

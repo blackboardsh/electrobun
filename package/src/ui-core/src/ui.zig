@@ -2518,3 +2518,39 @@ test "minified cover keeps fractional cropping and selects by device pixels" {
         }
     }
 }
+
+test "animated gradient background positioning clips ink and stops at hover end" {
+    const ui = try testUi(
+        \\<style>body { margin: 0 } div { width: 100px; height: 20px }
+        \\ [data-hot=true] { background-image: linear-gradient(110deg, red, blue) !important;
+        \\ background-size: 250% 100% !important; animation: shimmer 2.8s ease-in-out infinite }
+        \\ @keyframes shimmer { from { background-position: 75% 0 } to { background-position: -50% 0 } }
+        \\ </style><div id="hot"></div><div id="cold"></div>
+    );
+    defer ui.destroy();
+    const hot = ui.doc.elementById("hot");
+    try std.testing.expect(!ui.wantsFrames());
+    try ui.doc.setAttribute(hot, "data-hot", "true");
+    for ([_]f64{ 0, 1.4 }, [_]f32{ -112.5, -18.75 }) |time, x| {
+        ui.tick(time);
+        _ = try ui.update();
+        try std.testing.expect(ui.wantsFrames());
+        var count: usize = 0;
+        for (ui.dl.cmds.items) |cmd| if (cmd == .gradient) {
+            count += 1;
+            try std.testing.expectApproxEqAbs(x, cmd.gradient.rect.x, 0.1);
+            try std.testing.expectEqual(@as(f32, 250), cmd.gradient.rect.w);
+            try std.testing.expectEqual(@as(f32, 100), cmd.gradient.clip.w);
+        };
+        try std.testing.expectEqual(1, count);
+    }
+    try ui.doc.setAttribute(hot, "data-hot", "false");
+    _ = try ui.update();
+    try std.testing.expect(!ui.wantsFrames());
+    try ui.doc.setAttribute(hot, "data-hot", "true");
+    _ = try ui.update();
+    try std.testing.expect(ui.wantsFrames());
+    ui.destroyNode(hot);
+    _ = try ui.update();
+    try std.testing.expect(!ui.wantsFrames());
+}
