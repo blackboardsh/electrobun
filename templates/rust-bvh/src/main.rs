@@ -39,11 +39,15 @@ fn show(core: &Core, paths: &electrobun::BundlePaths) -> Result<(), String> {
     let mut window = WindowOptions::new("BVH Ray Inspector", Rect::new(140., 100., 760., 440.));
     window.callbacks.close = Some(close);
     let id = core.create_window(window)?;
-    let view = core.create_webview(WebviewOptions::new(
+    let mut options = WebviewOptions::new(
         id,
         "about:blank",
         Rect::new(0., 0., 760., 440.),
-    ))?;
+    );
+    // The native API requires a 32-byte key even for sandboxed HTML without RPC.
+    options.secret_key = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32";
+    options.callbacks.decide_navigation = Some(electrobun::allow_all_navigation);
+    let view = core.create_webview(options)?;
     core.load_html_in_webview(
         view,
         &include_str!("index.html").replace("{{results}}", &report()),
