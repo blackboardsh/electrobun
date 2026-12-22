@@ -151,13 +151,21 @@ test("static For inside a live Switch updates its rows without remounting the de
 	page.on("console", message => { if (message.type() === "warning") warnings.push(message.text()); });
 	await page.evaluate(() => { window.staticRows = window.warrenFixture.mountStaticRows(); });
 	await page.locator("#hold-Shift").click();
-	const state = await page.evaluate(() => {
+	const state = await page.evaluate(async () => {
+		// Warren can yield when the current host turn has spent its work
+		// budget. Observe each committed state before switching tabs again.
+		async function until(ready) {
+			for (let i = 0; i < 60 && !ready(); i++) {
+				await new Promise(resolve => requestAnimationFrame(resolve));
+			}
+		}
 		const rows = window.staticRows;
 		const desktop = document.querySelector("#static-desktop");
 		const shift = document.querySelector("#hold-Shift");
 		const initial = { pressed: shift.getAttribute("aria-pressed"), focused: document.activeElement === shift };
 		rows.setHeld(["Control"]);
 		rows.setReady(false);
+		await until(() => shift.disabled && shift.getAttribute("aria-pressed") === "false");
 		const updated = {
 			retained: document.querySelector("#static-desktop") === desktop && document.querySelector("#hold-Shift") === shift,
 			shiftPressed: shift.getAttribute("aria-pressed"),
@@ -166,9 +174,11 @@ test("static For inside a live Switch updates its rows without remounting the de
 			lifecycle: { ...rows.lifecycle },
 		};
 		rows.setTab("other");
+		await until(() => !document.querySelector("#static-desktop"));
 		rows.setHeld([]); rows.setReady(true);
 		const hidden = { text: document.querySelector("#static-rows").textContent, lifecycle: { ...rows.lifecycle } };
 		rows.setTab("desktop");
+		await until(() => document.querySelector("#static-desktop"));
 		const reopened = { newDesktop: document.querySelector("#static-desktop") !== desktop, lifecycle: { ...rows.lifecycle } };
 		rows.dispose(); rows.setHeld(["Shift"]);
 		return { initial, updated, hidden, reopened, disposed: { ...rows.lifecycle }, removed: !document.querySelector("#static-rows") };
