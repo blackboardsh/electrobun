@@ -166,7 +166,7 @@ jobs:
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
-      EXPECTED_HUTCH_VERSION: '0.32.0-canary.4'
+      EXPECTED_HUTCH_VERSION: '0.32.0-canary.5'
       # Track the compiled pair explicitly; the published template catalog must match it.
       EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
       EXPECTED_COTTONTAIL_VERSION: '0.7.3'
