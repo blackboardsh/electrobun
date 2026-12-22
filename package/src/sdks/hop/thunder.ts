@@ -226,3 +226,37 @@ export namespace Pass {
     encode(5, 0, 0, 0, 0, 0, 0, 0)
   }
 }
+
+// Native-only, experimental WGSL compute queries. One scene per runner.
+// The browser and UI-only runner expose no ray capability.
+@external("hop","rayCreate")
+declare function createRays(xyz:usize, count:i32, indices:usize, elements:i32, source:usize, length:i32):i32
+@external("hop","rayCommand")
+declare function rays(handle:i32, op:i32, ptr:usize, size:i32):i32
+
+export class RayScene {
+  private constructor(private id:i32) {}
+  static supported():bool { return rays(0,0,0,0)!=0 }
+
+  static create(xyz:Float32Array, indices:Uint32Array, metal:string):RayScene|null {
+    if (!RayScene.supported() || xyz.length%3 || indices.length%3) return null
+    const bytes = String.UTF8.encode(metal)
+    const handle = createRays(xyz.dataStart, xyz.length/3, indices.dataStart, indices.length,
+                              changetype<usize>(bytes), bytes.byteLength)
+    return handle ? new RayScene(handle) : null
+  }
+
+  // Twelve floats per column-major affine transform. Replaces the TLAS.
+  instances(transforms:Float32Array):bool {
+    return rays(this.id,3,transforms.dataStart,transforms.byteLength)!=0
+  }
+  write(buffer:ArrayBuffer):bool { return rays(this.id,4,changetype<usize>(buffer),buffer.byteLength)!=0 }
+  dispatch(threads:i32):bool { return rays(this.id,2,0,threads)!=0 }
+  // Present packed xyzwrgb triangles from storage during frame(), without readback.
+  present(vertices:i32):bool { return rays(this.id,6,0,vertices)!=0 }
+  read(buffer:ArrayBuffer):bool { return rays(this.id,5,changetype<usize>(buffer),buffer.byteLength)!=0 }
+  dispose():void {
+    if (this.id) rays(this.id,1,0,0)
+    this.id = 0
+  }
+}

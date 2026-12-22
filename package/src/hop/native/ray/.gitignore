@@ -1,0 +1,4 @@
+*.metal
+*.spv
+*.gputrace/
+example/shader.ts

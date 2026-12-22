@@ -1,0 +1,3 @@
+body { margin: 0; background: #141730; color: #fff8ed; }
+div { height: 58px; padding: 18px 24px; font-size: 17px; }
+gpuview { display: block; width: 100%; height: calc(100vh - 58px); }

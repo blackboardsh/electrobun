@@ -49,6 +49,8 @@ export function launch(module, snapshot) {
       scene.encode(...args)
     },
     input: channel => channel === 2 ? keys : pointerBits[channel] ?? 0,
+    rayCreate: () => 0,
+    rayCommand: () => 0,
     resource: gpu.resource,
     indexed(...args) {
       const value = gpu.indexed(...args)

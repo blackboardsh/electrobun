@@ -158,3 +158,10 @@ rendering and spacing. The application owns paging and pending requests.
 
 Only the buffered rows and total count are observed when rendering the range.
 Reading the full rows array elsewhere in that view still observes the whole list.
+
+## Experimental inline rays on macOS
+
+[Thunder ray queries](../../hop/native/ray/README.md) expose instanced
+triangles to application WGSL on M3 and newer Macs. Check
+`RayScene.supported()` before use. The example includes a moving shadow
+shader, a diagnostic readback fixture and a browser fallback.

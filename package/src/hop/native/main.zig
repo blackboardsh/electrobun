@@ -44,6 +44,10 @@ fn Bridge(comptime Context: type, comptime abi: std.builtin.CallingConvention, c
             var c = memory(ctx);
             return callback(&c, p1, p2, p3, p4, p5);
         }
+        fn call6(ctx: *Context, p1: i32, p2: i32, p3: i32, p4: i32, p5: i32, p6: i32) callconv(abi) R {
+            var c = memory(ctx);
+            return callback(&c, p1, p2, p3, p4, p5, p6);
+        }
         fn call8(ctx: *Context, op: i32, slot: i32, ptr: i32, len: i32, x: f32, y: f32, z: f32, w: f32) callconv(abi) R {
             var c = memory(ctx);
             return callback(&c, op, slot, ptr, len, x, y, z, w);
@@ -130,6 +134,60 @@ fn encodePass(c: *Caller, op: i32, slot: i32, ptr: i32, len: i32, x: f32, y: f32
 fn gpuInput(_: *Caller, channel: i32) i32 {
     const value = thunderInput(channel);
     return if (channel == 2) @intFromFloat(value) else @bitCast(value);
+}
+
+const Ray = opaque {};
+extern fn thunderRaySupported() c_int;
+extern fn thunderRayCreate([*]const u8, u32, [*]const u8, u32, [*]const u8, u32) ?*Ray;
+extern fn thunderRayDestroy(*Ray) void;
+extern fn thunderRayInstances(*Ray, [*]const u8, u32) c_int;
+extern fn thunderRayPresent(*Ray, u32) c_int;
+extern fn thunderRayDispatch(*Ray, u32) c_int;
+extern fn thunderRayTransfer(*Ray, [*]u8, u32, c_int) c_int;
+
+// This runner owns one guest. Never recycle handles across scene lifetimes.
+const native_rays = @import("builtin").os.tag == .macos and @import("hop_options").thunder;
+var active_ray: ?*Ray = null;
+var ray_generation: i32 = 0;
+fn releaseRay() void {
+    if (native_rays) if (active_ray) |s| thunderRayDestroy(s);
+    active_ray = null;
+}
+
+fn rayCreate(c: *Caller, ptr: i32, n: i32, ip: i32, m: i32, source: i32, length: i32) i32 {
+    if (!native_rays or active_ray != null or ray_generation == std.math.maxInt(i32)) return 0;
+    if (n < 3 or n > 1048576 or m < 3 or m > 3145728 or length <= 0 or length > 1048576) return 0;
+    const xyz = destination(c, ptr, n * 12) orelse return 0;
+    const indices = destination(c, ip, m * 4) orelse return 0;
+    const code = destination(c, source, length) orelse return 0;
+    if (@intFromPtr(xyz.ptr) % 4 != 0 or @intFromPtr(indices.ptr) % 4 != 0) return 0;
+    active_ray = thunderRayCreate(xyz.ptr, @intCast(n), indices.ptr, @intCast(m), code.ptr, @intCast(length)) orelse return 0;
+    ray_generation += 1;
+    return ray_generation;
+}
+
+fn rayCommand(c: *Caller, handle: i32, op: i32, ptr: i32, size: i32) i32 {
+    if (!native_rays) return 0;
+    if (op == 0) return thunderRaySupported();
+    const s = active_ray orelse return 0;
+    if (handle != ray_generation or size < 0) return 0;
+    if (op == 1) {
+        releaseRay();
+        return 1;
+    }
+    if (op == 6) {
+        if (!accepting_frame or failed or presenter.overlay) return 0;
+        if (thunderRayPresent(s, @intCast(size)) == 0) return 0;
+        accepting_frame = false;
+        return 1;
+    }
+    if (op == 2) return thunderRayDispatch(s, @intCast(size));
+    const buf = destination(c, ptr, size) orelse return 0;
+    return switch (op) {
+        3 => if (@rem(size, 48) == 0 and @intFromPtr(buf.ptr) % 4 == 0) thunderRayInstances(s, buf.ptr, @intCast(@divTrunc(size, 48))) else 0,
+        4, 5 => thunderRayTransfer(s, buf.ptr, @intCast(size), @intFromBool(op == 4)),
+        else => 0,
+    };
 }
 
 fn gpuResource(c: *Caller, kind: i32, ptr: i32, n: i32, ip: i32, m: i32) i32 {
@@ -1068,6 +1126,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     var linker = zw.Linker.init(&engine);
+    defer releaseRay();
+    try bind(&linker, "hop", "rayCreate", rayCreate);
+    try bind(&linker, "hop", "rayCommand", rayCommand);
     if (@import("hop_options").thunder) {
         try bind(&linker, "hop", "pass", encodePass);
         inline for (.{ .{ "hop", "submit", submit }, .{ "hop", "resource", gpuResource }, .{ "hop", "indexed", indexed }, .{ "hop", "input", gpuInput } }) |spec| {
