@@ -72,6 +72,7 @@ function op(code: i32, node: i32): void {
 
 class Retained {
   frozen: View | null = null
+  replayIndex: ReplayIndex | null = null
   depth: i32 = 0
   text: string = ""
   attrs: Map<string,string> | null = null
@@ -365,22 +366,35 @@ function sameChildren(old: Array<Retained>, view: View): bool {
   return true
 }
 
-// An unchanged branch still participates in binding lifetime and global
-// move/duplicate checks. Reuse a bounded-depth stack for traversal.
-function replay(node: Retained, stack: Array<Retained>, live: Map<i32,Listener>, moves: Moves): void {
-  stack.push(node)
-  while (stack.length && used >= 0) {
-    const item = stack.pop(), ids = item.listeners
-    if (ids != null) for (let i=0; i<ids.length; i++) live.set(ids[i], bindings.get(ids[i]))
-    const kids = item.children
-    if (kids == null) continue
-    for (let i=0; i<kids.length; i++) {
-      const child = kids[i]
-      if (child.key.startsWith("g")) {
-        if (moves.fresh.has(child.key)) { used = -1; return }
-        moves.fresh.set(child.key, child)
+// Lazily index only branches actually reused. The index belongs to a
+// mounted snapshot, not a View (which can also be mounted elsewhere).
+// Descendant IDs stay stable exactly as long as that snapshot is reused.
+class ReplayIndex {
+  ids: i32[] = []
+  globals: Retained[] = []
+  constructor(node: Retained, stack: Array<Retained>) {
+    stack.push(node)
+    while (stack.length) {
+      const item = stack.pop(), ids = item.listeners
+      if (ids != null) for (let i=0; i<ids.length; i++) this.ids.push(ids[i])
+      const kids = item.children
+      if (kids == null) continue
+      for (let i=0; i<kids.length; i++) {
+        const child = kids[i]
+        if (child.key.startsWith("g")) this.globals.push(child)
+        if (child.listeners != null || child.children != null) stack.push(child)
       }
-      if (child.listeners != null || child.children != null) stack.push(child)
+    }
+  }
+  replay(live: Map<i32,Listener>, moves: Moves): void {
+    for (let i=0; i<this.globals.length; i++) {
+      const child = this.globals[i]
+      if (moves.fresh.has(child.key)) { used = -1; return }
+      moves.fresh.set(child.key,child)
+    }
+    for (let i=0; i<this.ids.length; i++) {
+      const id = this.ids[i]
+      live.set(id,bindings.get(id))
     }
   }
 }
@@ -459,7 +473,9 @@ function patchTree(fresh: Retained, level: Level, live: Map<i32,Listener>, moves
         node.names = prior.names
         node.listeners = prior.listeners
         node.children = prior.children
-        replay(prior,frozen,live,moves)
+        const index = prior.replayIndex || new ReplayIndex(prior,frozen)
+        node.replayIndex = index
+        index.replay(live,moves)
         continue
       }
     }

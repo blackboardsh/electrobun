@@ -293,6 +293,13 @@ function replayViews(): void {
   reconcile(live)
   assert(packetLength() == 12 && lookup(3)!.event.action == "open")
 
+  for (let i=0; i<8; i++) {
+    reconcile(h("aside").add(panel).add(h("span","",i.toString())))
+    assert(lookup(3)!.owner === owner && packetLength() > 12)
+  }
+  reconcile(live)
+  assert(lookup(3)!.event.action == "open")
+
   // Replayed grandchildren still own their retain keys and listener IDs.
   const duplicate = h("button").attr("data-retain-key", "open-row")
   reconcile(h("aside").add(panel).add(duplicate))
