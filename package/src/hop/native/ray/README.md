@@ -1,4 +1,4 @@
-# Experimental Thunder ray queries on macOS
+# Experimental Thunder ray queries
 
 A compute shader can trace a ray against instanced triangles and use the
 intersection immediately. The moving shadows in [the demo](../../../../../templates/spark-bvh/shadows.wgsl)
@@ -7,8 +7,7 @@ existing vertex shader. No hit data returns to the CPU during animation.
 
 ## Run the demo
 
-Use macOS 14 or newer on an Apple GPU reporting both Metal ray tracing and
-Apple GPU family 9 (M3 or newer). Build from this checkout with the repository
+For inline queries, use macOS 14 or newer with a device reporting Metal ray tracing. M1 and M2 are supported. Build from this checkout with the repository
 Zig compiler, Xcode command line tools, Node, Python 3 and naga-cli 30.0.2.
 Install the Spark compiler dependencies in `package/src/browser/hop` first.
 From this directory, set `ZIG` and `NAGA` to absolute executable paths if
@@ -20,7 +19,7 @@ containing libNativeWrapper.dylib and libasar.dylib.
 ```
 
 Drag horizontally to rotate two triangles between a point light and a floor.
-On unsupported Macs the example reports the requirement in the ordinary UI.
+Without inline support the desktop example switches to RayBatch automatically.
 For an app built with Hutch, run the following before building with a devkit
 containing this runner and SDK. Keep bundleThunder enabled.
 
@@ -30,7 +29,17 @@ cd ../../../../../templates/spark-bvh
 hutch electrobun dev
 ```
 
-## Interface
+## Portable batches
+
+Use `RayBatch` or `bvh.h` for automatic backend selection and CPU retry.
+`generate.py` builds Metal from batch.wgsl and SPIR-V and HLSL from traversal.wgsl.
+Compile test_batch.cpp with metal.mm on macOS or bvh.cpp elsewhere.
+Pass the expected backend ID to prevent CPU fallback from masking a failure.
+Linux can opt into software Vulkan with THUNDER_TEST_SOFTWARE_VK=1.
+Compile with THUNDER_TEST_WARP and link dxgi to test DirectX 12 on WARP.
+Compile bvh.cpp with THUNDER_CPU_ONLY to test CPU traversal.
+
+## Inline Metal interface
 
 Import `RayScene` from `electrobun/thunder`. Check `RayScene.supported()` first.
 Spark OS, UI-only builds, older GPUs and other native platforms report false.
@@ -63,7 +72,7 @@ group 0 binding 1. See [the minimal fixture](query.wgsl).
 The pinned Naga CLI emits placeholder Metal bindings. The build script
 assigns the two slots and rejects other resource layouts. Name the query
 `q` because Naga generates a Metal local named `ray`. The CLI can also
-emit SPIR-V 1.4 for translation checks. There is no Vulkan runtime here.
+emit SPIR-V 1.4 for translation checks. The portable Vulkan path uses a separate compute shader.
 Only compile and load trusted application shaders. This native extension
 does not share WebGPU devices, bind groups or browser security guarantees.
 

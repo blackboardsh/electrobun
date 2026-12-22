@@ -234,12 +234,38 @@ declare function createRays(xyz:usize, count:i32, indices:usize, elements:i32, s
 @external("hop","rayCommand")
 declare function rays(handle:i32, op:i32, ptr:usize, size:i32):i32
 
+export enum RayBackend { None, CPU, Metal, MetalApple9, Vulkan, DirectX12 }
+
+// Portable batches use eight floats per input and overwrite them with hits.
+// Call backend() after tracing to detect fallback during dispatch.
+export class RayBatch {
+  private constructor(private id:i32) {}
+  static supported():bool { return rays(0,7,0,0)!=0 }
+  static create(xyz:Float32Array, indices:Uint32Array):RayBatch|null {
+    if (!RayBatch.supported() || xyz.length%3 || indices.length%3) return null
+    const id = createRays(xyz.dataStart,xyz.length/3,indices.dataStart,indices.length,0,0)
+    return id ? new RayBatch(id) : null
+  }
+  backend():RayBackend { return <RayBackend>rays(this.id,9,0,0) }
+  instances(transforms:Float32Array):bool {
+    return rays(this.id,3,transforms.dataStart,transforms.byteLength)!=0
+  }
+  trace(io:Float32Array):bool {
+    return rays(this.id,8,io.dataStart,io.byteLength)!=0
+  }
+  dispose():void {
+    if (this.id) rays(this.id,1,0,0)
+    this.id = 0
+  }
+}
+
 export class RayScene {
   private constructor(private id:i32) {}
   static supported():bool { return rays(0,0,0,0)!=0 }
+  static backend():RayBackend { return <RayBackend>rays(0,10,0,0) }
 
   static create(xyz:Float32Array, indices:Uint32Array, metal:string):RayScene|null {
-    if (!RayScene.supported() || xyz.length%3 || indices.length%3) return null
+    if (!metal.length || !RayScene.supported() || xyz.length%3 || indices.length%3) return null
     const bytes = String.UTF8.encode(metal)
     const handle = createRays(xyz.dataStart, xyz.length/3, indices.dataStart, indices.length,
                               changetype<usize>(bytes), bytes.byteLength)

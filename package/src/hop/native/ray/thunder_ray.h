@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "bvh.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -8,6 +9,7 @@ extern "C" {
 // Instances are column-major packed 4x3 affine transforms.
 typedef struct ThunderRayScene ThunderRayScene;
 int thunderRaySupported(void);
+int thunderRayBackend(void);
 ThunderRayScene *thunderRayCreate(const float *xyz, uint32_t vertexCount,
                                  const uint32_t *indices, uint32_t indexCount,
                                  const char *msl, uint32_t length);

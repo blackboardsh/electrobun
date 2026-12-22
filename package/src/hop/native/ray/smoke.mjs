@@ -17,7 +17,9 @@ export function frame(dt:f32,aspect:f32,dx:f32,dy:f32,pressed:i32):void {
   step(dt,aspect,dx,dy,pressed)
   if (++frames==8) {
     assert((scene!==null)==${process.argv.includes('--hardware')})
+    assert(scene!==null || batch!==null)
     if(scene) scene!.dispose()
+    if(batch) batch!.dispose()
     quit()
   }
 }`

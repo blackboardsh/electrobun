@@ -10,7 +10,7 @@ Changes since [v2.0.8](/electrobun/guides/changelog/v2-0-8/).
 main process to WebAssembly. Native Spark apps use **Thunder** to present GPU UI
 without bundling Dawn. **Thumper** is an optional scene library for 3D content.
 
-- Try experimental [Thunder BVH ray queries](/electrobun/guides/thunder-bvh/) on M3 or newer Macs with the `spark-bvh` and `rust-bvh` beta templates.
+- Try experimental [Thunder BVH ray queries](/electrobun/guides/thunder-bvh/) on desktop with automatic CPU fallback, Metal on M1 and newer, Vulkan compute on Linux and DirectX 12 compute on Windows with the `spark-bvh` and `rust-bvh` beta templates.
 - For a controls-only Spark app, set `bundleThunder: false` on each target to
   ship the smaller runner. GPU UI stays available. Leave the default enabled
   if you use `<gpuview>` for a custom scene.

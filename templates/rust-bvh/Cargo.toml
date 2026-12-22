@@ -18,3 +18,6 @@ debug = 0
 [profile.release]
 opt-level = "z"
 strip = "symbols"
+
+[build-dependencies]
+cc = "1"

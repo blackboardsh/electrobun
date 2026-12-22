@@ -21,11 +21,11 @@ export async function testSparkRays({ temp, kit, resources, bin, suffix }) {
     execFileSync('python3', [join(ray, 'compile.py'), join(ray, 'query.wgsl'), '--spark', translated], { timeout: 30000 })
     shader = readFileSync(translated, 'utf8')
     // Check the machine independently so a stubbed full runner can't pass
-    // unnoticed on a real M3+ Mac. CI VMs can lack Metal entirely.
+    // unnoticed on a ray-capable Mac. CI VMs can lack Metal entirely.
     const probe = join(temp, 'probe')
     execFileSync('xcrun', ['clang', '-x', 'objective-c', '-mmacosx-version-min=14',
       '-framework', 'Metal', '-framework', 'Foundation', '-o', probe, '-'], {
-      input: '#import <Metal/Metal.h>\nint main(void) { @autoreleasepool { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); puts(d.supportsRaytracing && [d supportsFamily:MTLGPUFamilyApple9] ? "yes" : "no"); } }',
+      input: '#import <Metal/Metal.h>\nint main(void) { @autoreleasepool { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); BOOL ok = d.supportsRaytracing; for (id<MTLDevice> gpu in MTLCopyAllDevices()) ok |= gpu.supportsRaytracing; puts(ok ? "yes" : "no"); } }',
       timeout: 30000,
     })
     const support = execFileSync(probe, { encoding: 'utf8', timeout: 10000 }).trim()
@@ -34,7 +34,7 @@ export async function testSparkRays({ temp, kit, resources, bin, suffix }) {
   }
   for (const name of ['hop', 'hop-ui']) {
     const enabled = name === 'hop' && expected
-    writeFileSync(join(temp, 'ray-fixture.ts'), shader + '\nexport const expected: bool = ' + enabled + '\n')
+    writeFileSync(join(temp, 'ray-fixture.ts'), shader + '\nexport const expected: bool = ' + enabled + '\nexport const portable: bool = ' + (name === 'hop') + '\n')
     execFileSync(process.execPath, [join(kit, 'hop-compiler.mjs'), source, guest], { timeout: 30000 })
     const imports = WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(guest)))
     for (const symbol of ['rayCreate', 'rayCommand']) {
@@ -51,6 +51,6 @@ export async function testSparkRays({ temp, kit, resources, bin, suffix }) {
       cwd: bin, env, timeout: 45000, killSignal: 'SIGKILL',
     })
     assert.match(stderr, /^Spark guest quit requested\r?$/m)
-    console.log(name, enabled ? 'ray queries passed' : 'unsupported ray capability passed')
+    console.log(name, name === 'hop' ? 'portable rays passed' : 'portable rays disabled', enabled ? 'inline rays passed' : 'inline rays disabled')
   }
 }

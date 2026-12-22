@@ -8,7 +8,7 @@ static double ms(Clock::time_point since) {
 }
 int main(int argc,char **argv) {
     @autoreleasepool {
-        auto d=MTLCreateSystemDefaultDevice();
+        auto d=thunderRayDevice();
         printf("Metal device %s, supportsRaytracing=%d, Apple9=%d\n", d.name.UTF8String,d.supportsRaytracing,[d supportsFamily:MTLGPUFamilyApple9]);
         if (!thunderRaySupported()) {
             assert(!thunderRayCreate(nullptr,0,nullptr,0,nullptr,0));

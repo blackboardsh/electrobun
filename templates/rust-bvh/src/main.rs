@@ -1,14 +1,7 @@
 use electrobun::{Core, Rect, WebviewOptions, WindowOptions};
 use std::{sync::OnceLock, thread, time::Duration};
 
-#[cfg(target_os = "macos")]
 mod query;
-#[cfg(not(target_os = "macos"))]
-mod query {
-    pub fn trace() -> Result<[[f32; 8]; 4], &'static str> {
-        Err("Metal ray queries require an M3 or newer Mac.")
-    }
-}
 
 static CORE: OnceLock<Core> = OnceLock::new();
 extern "C" fn close(_: u32) {
@@ -18,7 +11,7 @@ extern "C" fn close(_: u32) {
 }
 
 fn report() -> String {
-    let hits = match query::trace() {
+    let (hits, backend) = match query::trace() {
         Ok(hits) => hits,
         Err(message) => return format!("<p>{message}</p>"),
     };
@@ -31,7 +24,7 @@ fn report() -> String {
         };
         rows.push_str(&format!("<li><b>Ray {i}</b>{result}</li>"));
     }
-    format!("<p>Four parallel rays travel along +Z toward a triangle at z = 2.</p><ul>{rows}</ul>")
+    format!("<p>{backend} · Four parallel rays travel along +Z toward a triangle at z = 2.</p><ul>{rows}</ul>")
 }
 
 fn show(core: &Core, paths: &electrobun::BundlePaths) -> Result<(), String> {
@@ -39,13 +32,10 @@ fn show(core: &Core, paths: &electrobun::BundlePaths) -> Result<(), String> {
     let mut window = WindowOptions::new("BVH Ray Inspector", Rect::new(140., 100., 760., 440.));
     window.callbacks.close = Some(close);
     let id = core.create_window(window)?;
-    let mut options = WebviewOptions::new(
-        id,
-        "about:blank",
-        Rect::new(0., 0., 760., 440.),
-    );
+    let mut options = WebviewOptions::new(id, "about:blank", Rect::new(0., 0., 760., 440.));
     // The native API requires a 32-byte key even for sandboxed HTML without RPC.
-    options.secret_key = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32";
+    options.secret_key =
+        "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32";
     options.callbacks.decide_navigation = Some(electrobun::allow_all_navigation);
     let view = core.create_webview(options)?;
     core.load_html_in_webview(
@@ -57,7 +47,8 @@ fn show(core: &Core, paths: &electrobun::BundlePaths) -> Result<(), String> {
 
 fn main() -> Result<(), String> {
     if std::env::args().any(|arg| arg == "--check-rays") {
-        let hits = query::trace()?;
+        let (hits, backend) = query::trace()?;
+        println!("Backend {backend}");
         for (i, h) in hits.iter().enumerate() {
             println!("Ray {i}: {h:?}");
             let expected = i == 1 || i == 2;

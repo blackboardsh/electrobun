@@ -1,9 +1,12 @@
 # BVH Ray Queries · Spark
 
-Drag to rotate two shadow casters and trace 9,216 rays per frame on an M3 or newer Mac.
-
-Run `hutch run dev` on macOS 14 or later. The template includes translated Metal shaders.
-The app reports unsupported hardware when Metal ray queries are unavailable.
+Drag to rotate two shadow casters. Run `hutch run dev` with a desktop Thunder build.
+Metal ray tracing on macOS 14+ (including M1 and M2) uses an inline shader for
+9,216 tiles. When inline queries are unavailable the example uses 7,056 tiles
+and RayBatch. Thunder automatically tries Metal, Vulkan or DirectX 12 on the
+respective platforms, then CPU traversal. Check batch.backend() after tracing
+if you want to adapt the workload. Custom Metal shader edits apply only to
+the inline path. Keep the portable lighting in prepareRays and drawTiles in sync.
 
 - `main.ts` builds one triangle mesh and moves two instances.
 - `shadows.wgsl` traces one ray per floor tile toward the light and writes the tile's vertices.

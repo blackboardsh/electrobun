@@ -268,7 +268,7 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 		catalog.templates.filter(t => t.mainProcess !== "spark" && t.id !== "rust-bvh").map(t => "spark-" + t.id).sort());
 	assert.equal(catalog.templates.length, 72);
 	assert.match(spark.find(t => t.id === "spark-bvh").name, /BVH Ray Queries/);
-	for (const file of ["ray/metal.mm", "ray/thunder_ray.h", "ray/compile.py", "ray/query.wgsl", "src/main.rs", "src/query.rs", "src/query.metal"]) {
+	for (const file of ["ray/bvh.cpp", "ray/bvh.h", "ray/batch.spv.inc", "ray/batch.hlsl.inc", "ray/batch.metal.inc", "ray/metal.mm", "ray/thunder_ray.h", "ray/compile.py", "ray/query.wgsl", "src/main.rs", "src/query.rs", "src/query.metal"]) {
 		assert.ok(existsSync(join(repositoryRoot, ".template-release", "stage", "rust-bvh", file)), file);
 	}
 	for (const id of mobileOnlyTemplateIds) {

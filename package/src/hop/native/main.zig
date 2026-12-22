@@ -137,6 +137,15 @@ fn gpuInput(_: *Caller, channel: i32) i32 {
 }
 
 const Ray = opaque {};
+const BatchScene = opaque {};
+extern fn thunderBVHCreate([*]const u8, u32, [*]const u8, u32) ?*BatchScene;
+extern fn thunderBVHDestroy(*BatchScene) void;
+extern fn thunderBVHInstances(*BatchScene, [*]const u8, u32) c_int;
+extern fn thunderBVHTrace(*BatchScene, [*]u8, u32) c_int;
+extern fn thunderBVHBackend(*BatchScene) c_int;
+const batch_rays = @import("hop_options").thunder;
+var active_batch: ?*BatchScene = null;
+extern fn thunderRayBackend() c_int;
 extern fn thunderRaySupported() c_int;
 extern fn thunderRayCreate([*]const u8, u32, [*]const u8, u32, [*]const u8, u32) ?*Ray;
 extern fn thunderRayDestroy(*Ray) void;
@@ -151,24 +160,49 @@ var active_ray: ?*Ray = null;
 var ray_generation: i32 = 0;
 fn releaseRay() void {
     if (native_rays) if (active_ray) |s| thunderRayDestroy(s);
+    if (batch_rays) if (active_batch) |s| thunderBVHDestroy(s);
+    active_batch = null;
     active_ray = null;
 }
 
 fn rayCreate(c: *Caller, ptr: i32, n: i32, ip: i32, m: i32, source: i32, length: i32) i32 {
-    if (!native_rays or active_ray != null or ray_generation == std.math.maxInt(i32)) return 0;
-    if (n < 3 or n > 1048576 or m < 3 or m > 3145728 or length <= 0 or length > 1048576) return 0;
+    if (!batch_rays or active_batch != null or active_ray != null or ray_generation == std.math.maxInt(i32)) return 0;
+    if (n < 3 or n > 1048576 or m < 3 or m > 3145728 or length < 0 or length > 1048576) return 0;
     const xyz = destination(c, ptr, n * 12) orelse return 0;
     const indices = destination(c, ip, m * 4) orelse return 0;
-    const code = destination(c, source, length) orelse return 0;
+
     if (@intFromPtr(xyz.ptr) % 4 != 0 or @intFromPtr(indices.ptr) % 4 != 0) return 0;
-    active_ray = thunderRayCreate(xyz.ptr, @intCast(n), indices.ptr, @intCast(m), code.ptr, @intCast(length)) orelse return 0;
+    if (length == 0) {
+        active_batch = thunderBVHCreate(xyz.ptr, @intCast(n), indices.ptr, @intCast(m)) orelse return 0;
+    } else if (native_rays) {
+        const code = destination(c, source, length) orelse return 0;
+        active_ray = thunderRayCreate(xyz.ptr, @intCast(n), indices.ptr, @intCast(m), code.ptr, @intCast(length)) orelse return 0;
+    } else return 0;
     ray_generation += 1;
     return ray_generation;
 }
 
 fn rayCommand(c: *Caller, handle: i32, op: i32, ptr: i32, size: i32) i32 {
+    if (!batch_rays) return 0;
+    if (op == 7) return 1;
+    if (op == 10 and native_rays) return thunderRayBackend();
+    if (op == 0 and native_rays) return thunderRaySupported();
+    if (active_batch) |s| {
+        if (handle != ray_generation or size < 0) return 0;
+        if (op == 1) {
+            releaseRay();
+            return 1;
+        }
+        if (op == 9) return thunderBVHBackend(s);
+        const bytes = destination(c, ptr, size) orelse return 0;
+        if (@intFromPtr(bytes.ptr) % 4 != 0) return 0;
+        return switch (op) {
+            3 => if (@rem(size, 48) == 0) thunderBVHInstances(s, bytes.ptr, @intCast(@divTrunc(size, 48))) else 0,
+            8 => if (@rem(size, 32) == 0) thunderBVHTrace(s, bytes.ptr, @intCast(@divTrunc(size, 32))) else 0,
+            else => 0,
+        };
+    }
     if (!native_rays) return 0;
-    if (op == 0) return thunderRaySupported();
     const s = active_ray orelse return 0;
     if (handle != ray_generation or size < 0) return 0;
     if (op == 1) {

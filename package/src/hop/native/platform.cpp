@@ -346,3 +346,4 @@ extern "C" bool hopThunderTest() {
 }
 
 #include "applications.h"
+#include "ray/bvh.cpp"

@@ -1,16 +1,28 @@
 ---
 title: "BVH ray queries with Spark and Rust"
-description: "Trace moving shadows in Spark or inspect individual ray hits in Rust with Thunder and Metal."
+description: "Trace moving shadows in Spark or inspect individual ray hits in Rust with Thunder on desktop."
 ---
 
-A bounding volume hierarchy (BVH) lets the GPU skip groups of triangles a ray
+A bounding volume hierarchy (BVH) lets a ray query skip groups of triangles a ray
 cannot reach. Thunder builds that hierarchy for you. Your compute shader can
 ask whether a light is blocked, which triangle a ray hits, or how far away it is.
 
-**Experimental on macOS 14 or later.** Use a Mac with an M3 or newer Apple GPU
-that reports Metal ray tracing and Apple GPU family 9 support. A VM may hide
-those capabilities. Spark OS, Windows, Linux and CPU rendering don't run these
-queries. Keep Thunder enabled in the Spark build. Neither example needs Dawn.
+**Experimental on desktop.** Use `RayBatch` in Spark or `thunderBVHTrace` in
+Rust for automatic fallback. Keep Thunder enabled in Spark. Spark OS and
+UI-only builds do not expose these native APIs. Neither template needs Dawn.
+
+| Host | Portable query backend |
+| --- | --- |
+| macOS 14+ | Metal on a device reporting ray tracing, including M1 and M2 |
+| Linux | Vulkan compute |
+| Windows | DirectX 12 compute |
+| Unavailable GPU or failed dispatch | CPU traversal of the BVH |
+
+M1 and M2 use general GPU execution units. Apple family 9 and later GPUs
+have dedicated ray-tracing hardware. The Metal backend label reports the GPU
+family, not utilization. Vulkan and DirectX run a compute shader over a
+CPU-built tree. They don't require or use Vulkan ray-query extensions or DXR.
+A VM may expose only a software device.
 
 ## Pick a starting point
 
@@ -18,6 +30,48 @@ Run `hutch electrobun init --beta` and choose **Spark → BVH Ray Queries** for
 interactive shadows or **Rust → BVH Ray Inspector** for numerical results.
 Both projects include generated Metal shaders. You only need Naga if you
 change the WGSL. Run `hutch run build` in either project to package it.
+
+## Spark · Trace a portable batch
+
+```ts
+import { RayBatch, RayBackend } from "electrobun/thunder"
+
+export function probe(): bool {
+  const vertices = new Float32Array(9)
+  vertices[3] = vertices[7] = 1
+  const indices = new Uint32Array(3)
+  indices[1] = 1
+  indices[2] = 2
+  const scene = RayBatch.create(vertices, indices)
+  if (!scene) return false
+  const matrix = new Float32Array(12)
+  matrix[0] = matrix[4] = matrix[8] = 1
+  matrix[11] = 2
+  const ray = new Float32Array(8)
+  ray[0] = ray[1] = 0.25
+  ray[6] = 1
+  ray[7] = 100
+  const hit = scene.instances(matrix) && scene.trace(ray) && ray[0] == 1
+  if (scene.backend() == RayBackend.CPU) {
+    // Optionally reduce the next frame's ray count.
+  }
+  scene.dispose()
+  return hit
+}
+```
+
+Supply eight floats per ray in the order origin XYZ, minimum distance,
+direction XYZ, maximum distance. Use a unit direction for distances in world
+units. Tracing overwrites each row with hit kind, distance, triangle index,
+instance index, barycentric U and V, and two zeros. A miss returns eight zeros.
+Invalid inputs return false. Refill the input before tracing again.
+
+Check `backend()` after tracing if you need to adapt quality. Values are
+`CPU`, `Metal`, `MetalApple9`, `Vulkan`, `DirectX12` or `None` after disposal.
+An unsuccessful GPU dispatch switches the scene to CPU and retries that batch.
+Portable scenes allow up to 1,048,576 triangles **after instancing**, 65,536
+instances and 1,048,576 rays per call. Reuse the scene and only update the
+transforms when they change. Spark permits one live scene of either type.
 
 ## Spark · Draw moving shadows
 
@@ -27,12 +81,21 @@ cd shadows
 hutch run dev
 ```
 
-Drag horizontally to turn the two triangles. Each frame, `shadows.wgsl`
+Drag horizontally to turn the two triangles. On a Mac with inline Metal
+support, the template uses a custom shader and draws 128 × 72 tiles.
+If creation, dispatch or presentation fails, it switches to the portable
+112 × 63 grid in `main.ts`. Other desktop platforms use that grid directly.
+Custom Metal shader logic is specific to the inline path. Edit the portable
+lighting functions as well when changing the effect.
+
+### Inline Metal path
+
+Each frame, `shadows.wgsl`
 shoots one ray per floor tile toward a point light. Each invocation writes
 two colored triangles into a buffer that Thunder can draw directly.
 
 In `main.ts`, import `RayScene` from `electrobun/thunder`. Check
-`RayScene.supported()` before allocating anything. Use
+`RayScene.supported()` before allocating anything. Call `RayScene.backend()` to distinguish `Metal`, `MetalApple9` and `None`. Use
 `RayScene.create(xyz, indices, shader)` once at startup with packed XYZ
 positions in a `Float32Array`, triangle indices in a `Uint32Array` and the
 generated Metal string from `shaders.ts`. Handle a null result even on
@@ -66,20 +129,15 @@ cd inspector
 hutch run dev
 ```
 
-With Xcode Command Line Tools installed, `build.rs` compiles the included
-Metal bridge. The system webview displays the numbers. The native Rust
-process runs the queries through the C interface in `ray/thunder_ray.h`.
+The native Rust process calls the C interface in `ray/bvh.h`. The system
+webview displays the backend and results. Use a C++17 compiler and the
+platform SDK. On Linux install Vulkan headers before compiling to include
+GPU support. Without them the Rust template builds with CPU traversal.
 
-Follow `trace()` in `src/query.rs` to adapt the example.
-
-1. Check `thunderRaySupported`, then pass the mesh and generated shader to
-   `thunderRayCreate`. The Rust wrapper owns the returned pointer and calls
-   `thunderRayDestroy` in `Drop`. Keep access on one thread.
-2. Call `thunderRayInstances` with one transform translating the triangle
-   two units along Z. Change the final float to 3 and the hits move to distance 3.
-3. Use `thunderRayTransfer` with direction 1 to upload four origins, then
-   `thunderRayDispatch` with count 4. Direction 0 reads the results back.
-   The shader overwrites its inputs, so refill them before repeating the query.
+Follow `trace()` in `src/query.rs`. Create the scene with `thunderBVHCreate`,
+set transforms with `thunderBVHInstances`, then call `thunderBVHTrace`.
+Read `thunderBVHBackend` after dispatch. The Rust wrapper calls
+`thunderBVHDestroy` in `Drop`. Keep access on one thread.
 
 Each row of `[[f32; 8]; 4]` matches two WGSL vectors, for 128 bytes total.
 The first vector returns hit kind, distance, primitive index and instance
@@ -96,16 +154,16 @@ project root, then rebuild. Only compile and run trusted shaders.
 cargo install naga-cli --version 30.0.2 --locked
 # Spark
 python3 ray/compile.py shadows.wgsl --spark shaders.ts
-# Rust
-python3 ray/compile.py ray/query.wgsl --metal src/query.metal
+# Rust portable kernels from ray/batch.wgsl and ray/traversal.wgsl
+python3 ray/generate.py
 ```
 
-Keep `enable wgpu_ray_query;` and one compute entry point named `trace`
+For inline Metal only, keep `enable wgpu_ray_query;` and one compute entry point named `trace`
 with `@workgroup_size(1)`. Group 0 must contain an acceleration structure
 named `scene` at binding 0 and fixed-size read/write storage named `hits`
 at binding 1. Name the query variable `q` to avoid a generated Metal name
 collision. If you change the ray count, update the storage layout and host
 dispatch together.
 
-The current limits are 1,048,576 vertices, 1,048,576 opaque triangles,
+The inline limits are 1,048,576 vertices, 1,048,576 opaque triangles,
 65,536 instances, 16 MiB of storage and 1,048,576 workgroups per dispatch.

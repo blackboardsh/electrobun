@@ -30,17 +30,32 @@ struct ThunderRayScene {
 };
 
 static bool thunderRayCapable(id<MTLDevice> d) {
-    // Older Metal families may expose the API without hardware traversal.
-    return d.supportsRaytracing && [d supportsFamily:MTLGPUFamilyApple9];
+    // A Metal query can run without dedicated traversal hardware.
+    return d.supportsRaytracing;
+}
+static id<MTLDevice> thunderRayDevice() {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (thunderRayCapable(device)) return device;
+    for (id<MTLDevice> candidate in MTLCopyAllDevices()) {
+        if (thunderRayCapable(candidate)) return candidate;
+    }
+    return nil;
+}
+int thunderRayBackend(void) {
+    @autoreleasepool {
+        auto d = thunderRayDevice();
+        if (!d) return THUNDER_NONE;
+        return [d supportsFamily:MTLGPUFamilyApple9] ? THUNDER_APPLE9 : THUNDER_METAL;
+    }
 }
 int thunderRaySupported(void) {
-    @autoreleasepool { return thunderRayCapable(MTLCreateSystemDefaultDevice()); }
+    @autoreleasepool { return thunderRayCapable(thunderRayDevice()); }
 }
 
 ThunderRayScene *thunderRayCreate(const float *xyz, uint32_t n, const uint32_t *idx, uint32_t m,
                                  const char *msl, uint32_t length) {
     @autoreleasepool {
-        auto d = MTLCreateSystemDefaultDevice();
+        auto d = thunderRayDevice();
         if (!thunderRayCapable(d) || !xyz || !idx || !msl || n<3 || n>1048576 ||
             !m || m%3 || m>3145728 || !length || length>1048576) return nullptr;
         for (uint32_t i=0;i<n*3;i++) if (!std::isfinite(xyz[i])) return nullptr;
@@ -144,3 +159,4 @@ void thunderRayDestroy(ThunderRayScene *s) {
     if (s) s->~ThunderRayScene();
     free(s);
 }
+#include "bvh.cpp"
