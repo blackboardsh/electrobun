@@ -264,9 +264,13 @@ test("dry-run pins only staged Hutch configs and preserves repository inputs", a
 	assert.equal(catalog.templates[0].name, "Hello Spark");
 	assert.match(catalog.templates[0].description, /counter/);
 	assert.ok(spark.every(t => t.name.includes("Spark")));
-	assert.deepEqual(spark.filter(t => t.id !== "spark-clouds" && t.id !== "spark-ui-kitchen-sink").map(t => t.id).sort(),
-		catalog.templates.filter(t => t.mainProcess !== "spark").map(t => "spark-" + t.id).sort());
-	assert.equal(catalog.templates.length, 70);
+	assert.deepEqual(spark.filter(t => t.id !== "spark-bvh" && t.id !== "spark-clouds" && t.id !== "spark-ui-kitchen-sink").map(t => t.id).sort(),
+		catalog.templates.filter(t => t.mainProcess !== "spark" && t.id !== "rust-bvh").map(t => "spark-" + t.id).sort());
+	assert.equal(catalog.templates.length, 72);
+	assert.match(spark.find(t => t.id === "spark-bvh").name, /BVH Ray Queries/);
+	for (const file of ["ray/metal.mm", "ray/thunder_ray.h", "ray/compile.py", "ray/query.wgsl", "src/main.rs", "src/query.rs", "src/query.metal"]) {
+		assert.ok(existsSync(join(repositoryRoot, ".template-release", "stage", "rust-bvh", file)), file);
+	}
 	for (const id of mobileOnlyTemplateIds) {
 		assert.equal(catalog.templates.some((entry) => entry.id === id), false, id);
 		assert.equal(existsSync(join(repositoryRoot, ".template-release", "archives", id + ".tar.gz")), false, id);

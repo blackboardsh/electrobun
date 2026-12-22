@@ -79,6 +79,10 @@
               {
                 "label": "Cross-bundling",
                 "link": "/electrobun/guides/spark-bundling/"
+              },
+              {
+                "label": "BVH ray queries with Spark and Rust",
+                "link": "/electrobun/guides/thunder-bvh/"
               }
             ]
           },

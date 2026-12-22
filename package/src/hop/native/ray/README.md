@@ -1,7 +1,7 @@
 # Experimental Thunder ray queries on macOS
 
 A compute shader can trace a ray against instanced triangles and use the
-intersection immediately. The moving shadows in [the demo](example/shadows.wgsl)
+intersection immediately. The moving shadows in [the demo](../../../../../templates/spark-bvh/shadows.wgsl)
 are computed on the GPU. A GPU blit snapshots the packed triangles for Thunder's
 existing vertex shader. No hit data returns to the CPU during animation.
 
@@ -25,8 +25,8 @@ For an app built with Hutch, run the following before building with a devkit
 containing this runner and SDK. Keep bundleThunder enabled.
 
 ```sh
-python3 compile.py example/shadows.wgsl --spark example/shader.ts
-cd example
+python3 compile.py ../../../../../templates/spark-bvh/shadows.wgsl --spark ../../../../../templates/spark-bvh/shaders.ts
+cd ../../../../../templates/spark-bvh
 hutch electrobun dev
 ```
 

@@ -1,6 +1,6 @@
 import { window, size, text } from "electrobun"
 import { Frame, RayScene } from "electrobun/thunder"
-import { shader } from "./shader"
+import { shader } from "./shaders"
 
 let scene: RayScene | null = null
 const transforms = new Float32Array(24)

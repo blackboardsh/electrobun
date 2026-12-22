@@ -39,6 +39,6 @@ for slot, pattern in enumerate([r"metal::raytracing::instance_acceleration_struc
 if "user(fake" in source or "_buffer_sizes" in source:
     parser.error("Unexpected shader bindings")
 if args.metal:
-    args.metal.write_text(source)
+    args.metal.write_text("\n".join(line.rstrip() for line in source.splitlines()) + "\n")
 if args.spark:
     args.spark.write_text("export const shader = " + json.dumps(source) + "\n")

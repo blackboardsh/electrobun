@@ -52,6 +52,7 @@ const expectedPackageFreeTemplates = [
 	"all",
 	"go-maze-wgpu",
 	...odinWgpuTemplates,
+	"rust-bvh",
 	"rust-flock-wgpu",
 	"zig-ui",
 	"zig-wgpu",
@@ -225,7 +226,7 @@ describe("Electrobun template package boundaries", () => {
 			"spark-angular", "spark-react-tailwind-vite", "spark-solid", "spark-sqlite-crud",
 			"spark-svelte", "spark-tailwind-vanilla", "spark-vanilla-vite", "spark-vue",
 		]);
-		const hopNames = templateNames.filter(name => !name.startsWith("spark-")).map(name => "spark-" + name).concat("spark-clouds", "spark-ui-kitchen-sink");
+		const hopNames = templateNames.filter(name => !name.startsWith("spark-") && name !== "rust-bvh").map(name => "spark-" + name).concat("spark-bvh", "spark-clouds", "spark-ui-kitchen-sink");
 		expect(templateNames.filter(name => name.startsWith("spark-"))).toEqual(hopNames.sort());
 		for (const name of hopNames) {
 			const config = readFileSync(join(templatesRoot, name, "electrobun.config.ts"), "utf8");

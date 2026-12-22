@@ -217,6 +217,7 @@ test("Rust release bumps include the SDK's locked test build and consumer lockfi
 			"package/src/sdks/rust/Cargo.toml",
 			"package/src/sdks/rust/Cargo.lock",
 			"kitchen/Cargo.lock",
+			"templates/rust-bvh/Cargo.lock",
 			"templates/rust-flock-wgpu/Cargo.lock",
 		],
 	);
@@ -425,7 +426,7 @@ test("push:beta dry semantics produce 2.0.1-beta.0 from 2.0.0", () => {
 			version,
 		);
 		assertTemplateSourcesUnpinned(join(repositoryRoot, "templates"));
-		assert.equal(createRustSdkVersionUpdates(repositoryRoot, version).length, 4);
+		assert.equal(createRustSdkVersionUpdates(repositoryRoot, version).length, 5);
 	} finally {
 		rmSync(temporaryRoot, { recursive: true, force: true });
 	}

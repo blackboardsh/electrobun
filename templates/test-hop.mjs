@@ -147,11 +147,11 @@ const root = import.meta.dirname
 const read = (...path) => readFileSync(join(root, ...path), 'utf8')
 const sdk = Object.fromEntries(['index.ts','thunder.ts','thumper.ts'].map(file =>
   [file, read('../package/src/sdks/hop', file)]))
-const legacy = desktopTemplateIds(root).filter(name => !name.startsWith('spark-'))
+const legacy = desktopTemplateIds(root).filter(name => !name.startsWith('spark-') && name !== "rust-bvh")
 const broken = []
 const mobileTemplates = portableTemplates.filter(t => mobileOnlyTemplateIds.includes(t.id)).map(t => t.id.slice(6))
 assert.deepEqual(mobileTemplates.slice().sort(), ['mobile', 'mobile-kitchen-sink', 'mobile-notes'])
-for (const slug of [...legacy, "clouds", "ui-kitchen-sink", ...mobileTemplates]) {
+for (const slug of [...legacy, "bvh", "clouds", "ui-kitchen-sink", ...mobileTemplates]) {
   const dir = 'spark-' + slug
   if (process.argv.length > 2 && !process.argv.slice(2).includes(slug)) continue
   try {
@@ -194,6 +194,15 @@ for (const slug of [...legacy, "clouds", "ui-kitchen-sink", ...mobileTemplates])
       assert.deepEqual(startup.find(c=>c.kind==='size')?.value,referenceSizes[slug])
       desktopTest(slug, module)
       console.log(dir, binary.length, 'bytes (native imports)')
+      continue
+    }
+    if (slug === 'bvh') {
+      const guest = launch(module)
+      assert.match(guest('start').find(c => c.name === 'status').value, /Requires a Thunder/)
+      assert.equal(guest('frame', [.016,1,0,0,0])[0].kind, 'frame')
+      const native = new WebAssembly.Module(await compile(sources,sdk,()=>null,{native:true,optimize:true}))
+      assert.ok(WebAssembly.Module.imports(native).some(i => i.name === 'rayCommand'))
+      console.log(dir, binary.length, 'bytes (Metal ray queries)')
       continue
     }
     if (slug === 'ui-kitchen-sink') {

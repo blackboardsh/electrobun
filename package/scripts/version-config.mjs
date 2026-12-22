@@ -192,6 +192,10 @@ export function createRustSdkVersionUpdates(repositoryRoot, version) {
 			update: updateElectrobunCargoLockVersion,
 		},
 		{
+			path: join(repositoryRoot, "templates", "rust-bvh", "Cargo.lock"),
+			update: updateElectrobunCargoLockVersion,
+		},
+		{
 			path: join(
 				repositoryRoot,
 				"templates",
