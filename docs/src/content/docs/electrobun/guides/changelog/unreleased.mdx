@@ -4,4 +4,39 @@ title: "Unreleased"
 
 Changes since [v2.0.8](/electrobun/guides/changelog/v2-0-8/).
 
-No unreleased changes yet.
+## Spark and GPU UI
+
+[**Spark**](/electrobun/guides/hello-world-spark/) compiles an AssemblyScript
+main process to WebAssembly. Native Spark apps use **Thunder** to present GPU UI
+without bundling Dawn. **Thumper** is an optional scene library for 3D content.
+
+- For a controls-only Spark app, set `bundleThunder: false` on each target to
+  ship the smaller runner. GPU UI stays available. Leave the default enabled
+  if you use `<gpuview>` for a custom scene.
+- GPU UI and basic triangles can fall back to CPU rendering. Programmable
+  shaders still need a compatible graphics backend.
+- The [component catalog](/electrobun/apis/ui/components/) covers the
+  `eb-*` stylesheet, code editor, file tree and virtual lists. The browser
+  terminal adapter needs a host to connect it to a terminal session.
+- The experimental Spark component SDK adds [custom virtual rows](/electrobun/apis/ui/components/#custom-rows-in-a-spark-component)
+  with measured heights. Only the visible rows and a configurable buffer
+  need to participate in reactive updates. The app controls data fetching.
+
+## Existing GPU apps
+
+The `bun-ui` and `zig-ui` starters still enable `bundleWGPU` and include
+Dawn. Zig hosts can also [mount a component with Thunder](/electrobun/apis/ui/zig/#mounting-a-native-component-with-thunder).
+See [renderer choices](/electrobun/apis/ui/overview/#which-renderer-ships-with-my-app)
+before changing an existing build.
+
+### Direction under consideration
+
+We're exploring Thunder as the default GPU UI renderer across main processes,
+with Dawn available for apps that use WebGPU directly. We expect to focus
+new 3D work on Spark and Thumper while maintaining the Bun Three.js and
+Babylon.js integrations and their regression tests.
+
+**No migration is required.** Existing Three.js and Babylon.js scenes and
+plugins depend on their JavaScript engines. Moving them to Thumper would
+require a port. There is no announced deprecation or removal date for
+either integration.
