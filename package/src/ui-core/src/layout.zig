@@ -2078,6 +2078,31 @@ test "inline wrapping" {
     try std.testing.expectApproxEqAbs(@as(f32, 45), il.lines[0].w, 0.01);
 }
 
+test "clipped labels reuse the cached ellipsis for each font size" {
+    const t = try TestDoc.init(
+        \\<style>div { width:40px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:10px }</style>
+        \\<div id="first">abcdefghijkl</div><div id="next">mnopqrstuvwx</div><div id="big" style="font-size:20px">abcdefghijkl</div>
+    , 200, 100);
+    defer t.deinit();
+
+    // The generated glyph must already be cached, independently of the
+    // label text. The mock font advances by half its size.
+    const cached = t.L.shape_count;
+    var probe: std.ArrayList(font.Glyph) = .empty;
+    defer probe.deinit(std.testing.allocator);
+    for ([_][]const u8{ "#first", "#next", "#big" }, [_]f32{ 5, 5, 10 }) |selector, width| {
+        const il = boxOfNode(t.doc.node(t.q(selector))).?.inline_layout.?;
+        const tail = il.frags[il.frags.len - 1];
+        try std.testing.expect(tail.ellipsis);
+        try std.testing.expectEqual(width, tail.w);
+        const glyph = il.glyphs[tail.glyph_start];
+        try std.testing.expectEqual(0x2026, glyph.id);
+        probe.clearRetainingCapacity();
+        try t.L.shapeCached(glyph.font, "\u{2026}", &probe, std.testing.allocator);
+        try std.testing.expectEqual(cached, t.L.shape_count);
+    }
+}
+
 test "flex row with grow and gap" {
     const t = try TestDoc.init(
         \\<style>body { margin: 0 } .row { display: flex; gap: 10px; width: 300px; height: 50px }

@@ -1098,7 +1098,7 @@ pub const Builder = struct {
                 if (ellipsis_item) |ei| {
                     const it = &b.items.items[ei];
                     var eg: std.ArrayList(font.Glyph) = .empty;
-                    try b.L.fonts.shape(it.font, "\u{2026}", &eg, b.arena);
+                    try b.L.shapeCached(it.font, "\u{2026}", &eg, b.arena);
                     ellipsis_glyphs = eg.items;
                     for (eg.items) |g| ellipsis_w += g.advance;
                     // drop units until the ellipsis fits
