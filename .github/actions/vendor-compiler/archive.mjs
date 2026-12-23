@@ -37,6 +37,22 @@ export function unpack(file,pin,root,version) {
     rmSync(temp,{recursive:true,force:true})
   }
 }
+// Community mirror listed by Zig. Both sources must match the same
+// repository-pinned digest before bytes can be cached or extracted.
+export function download(file,pin,run=execFileSync,check=verify) {
+  const fetch=(url,seconds)=>{
+    run('curl',['--proto','=https','--proto-redir','=https','--connect-timeout','12','--max-time',String(seconds),'-fsSL',url,'-o',file],{stdio:'inherit'})
+    check(file,pin)
+  }
+  try {
+    fetch('https://pkg.hexops.org/zig/'+pin.name+'?source=electrobun-ci',90)
+  } catch {
+    rmSync(file,{force:true})
+    console.warn('Zig mirror unavailable or checksum mismatch. Trying ziglang.org.')
+    fetch(pin.url,1800)
+  }
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) {
   const version=readFileSync('package/src/shared/build-dependencies.ts','utf8').match(/ZIG_VERSION\s*=\s*"([^"]+)"/)?.[1]
   const pin=archive(version,process.env.RUNNER_OS,process.env.RUNNER_ARCH)
@@ -51,8 +67,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.met
     const file=join(cache,pin.name)
     if (mode==='seed') {
       mkdirSync(cache,{recursive:true})
-      execFileSync('curl',['--proto','=https','--retry','3','--max-time','1200','-fsSL',pin.url,'-o',file],{stdio:'inherit'})
-      verify(file,pin)
+      download(file,pin)
     } else if (mode==='restore') unpack(file,pin,root,version)
   }
 }
