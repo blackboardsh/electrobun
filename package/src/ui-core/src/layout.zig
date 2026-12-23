@@ -2998,3 +2998,29 @@ test "shape cache arena ownership survives eviction by many short runs" {
     try t.L.shapeCached(0, "after", &after, gpa);
     try std.testing.expectEqualSlices(font.Glyph, before.items, after.items);
 }
+
+test "paint-only attribute changes preserve layout, including descendants and borrowed inline tracks" {
+    const t = try TestDoc.init(
+        \\<style>body { margin:0 } .active { background:red } .big span {font-size:32px}</style>
+        \\<div id="grid" style="display:grid;grid-template-columns:90px 80px"><div><span>one</span></div><div id="end">end</div></div>
+    , 400, 200);
+    defer t.deinit();
+    const grid_id = t.q("#grid");
+    try std.testing.expectEqual(@as(f32, 90), t.rect("#end").x);
+    try t.doc.setAttribute(grid_id, "class", "active");
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(!try t.L.run(400, 200));
+    try std.testing.expect(t.doc.needs_paint);
+    try t.doc.setAttribute(grid_id, "style", "display:grid;grid-template-columns:90px 80px;opacity:.5");
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(!try t.L.run(400, 200));
+    t.doc.releaseRetired();
+    try t.doc.setAttribute(grid_id, "style", "display:grid;grid-template-columns:50px 80px;opacity:.5");
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(try t.L.run(400, 200));
+    try std.testing.expectEqual(@as(f32, 50), t.rect("#end").x);
+    try t.doc.setAttribute(grid_id, "class", "big");
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(try t.L.run(400, 200));
+    try std.testing.expectEqual(@as(f32, 32), style_mod.of(t.doc, t.q("span")).font_size);
+}

@@ -532,16 +532,37 @@ pub const Document = struct {
         doc.markStyleDirty(id);
         if (doc.sensitivity.ancestor_attrs) n.flags.force_subtree = true;
         if (name != w.style or doc.sensitivity.reads_inline_style) doc.selectorContextChanged(id);
-        doc.markLayoutDirty(id);
-        n.flags.text_dirty = true;
+        // Classes and inline declarations affect geometry through computed
+        // style. Let the style pass dirty layout only when metrics change.
+        // Editable controls consult layout_dirty before the pass and other
+        // attributes (e.g. width on images) can affect intrinsic sizing.
+        if ((name != w.class and name != w.style) or n.tag == w.input or n.tag == w.textarea) {
+            doc.markLayoutDirty(id);
+            n.flags.text_dirty = true;
+        }
         doc.notify(.attribute, id);
+    }
+
+    fn freeInlineArena(gpa: Allocator, ptr: *anyopaque) void {
+        const ar: *std.heap.ArenaAllocator = @ptrCast(@alignCast(ptr));
+        ar.deinit();
+        gpa.destroy(ar);
     }
 
     fn setInlineStyleText(doc: *Document, id: NodeId, text: []const u8) Allocator.Error!void {
         const n = doc.node(id);
         n.inline_decls.clearRetainingCapacity();
         if (n.inline_arena) |ar| {
-            _ = ar.reset(.retain_capacity);
+            // Computed styles can borrow font names and grid tracks from
+            // this arena. Keep those values valid for the old/new comparison
+            // and inherited styles. Scalar declarations allocate nothing.
+            if (n.style != null and ar.queryCapacity() != 0) {
+                try doc.reserveRetired(1);
+                const old = try doc.gpa.create(std.heap.ArenaAllocator);
+                old.* = ar.*;
+                doc.retire(old, freeInlineArena);
+                ar.* = std.heap.ArenaAllocator.init(doc.gpa);
+            } else _ = ar.reset(.retain_capacity);
         } else {
             const ar = try doc.gpa.create(std.heap.ArenaAllocator);
             ar.* = std.heap.ArenaAllocator.init(doc.gpa);
