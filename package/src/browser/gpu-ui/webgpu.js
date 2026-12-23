@@ -52,6 +52,79 @@ export async function pipeline(code) {
   return { device, format, pipeline, backdrop: await backdrop }
 }
 
+// Standalone canvases own their primitive buffer. Shared surfaces already
+// retain a window-sized texture and supply their own rectangles. A swap
+// texture is transient in both cases, so present the complete image to it.
+const stride = 56 // 224-byte Prim in render/gpu.zig
+function equal(a, b) {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; ++i) if (a[i] !== b[i]) return false
+  return true
+}
+
+// Transform the exact vertex quad used by vs_main. Old AND new bounds matter
+// for motion. The padding covers rounding, clipping and layer sampling. Reject
+// non-finite or extreme transforms whose f32 cancellation could exceed it.
+function include(rects, p, i, scale, width, height) {
+  const x = p[i], y = p[i+1], w = p[i+2], h = p[i+3]
+  const a = p[i+32]*scale, b = p[i+33]*scale, c = p[i+34]*scale, d = p[i+35]*scale
+  const tx = p[i+36]*scale, ty = p[i+37]*scale
+  const limit = (Math.abs(x)+Math.abs(w))*(Math.abs(a)+Math.abs(b)) +
+    (Math.abs(y)+Math.abs(h))*(Math.abs(c)+Math.abs(d)) + Math.abs(tx)+Math.abs(ty)
+  if (!(limit < 1e6)) return false
+  const u = a*x+c*y+tx, v = b*x+d*y+ty
+  let l = Math.max(0, Math.floor(u+Math.min(0,a*w)+Math.min(0,c*h))-2)
+  let t = Math.max(0, Math.floor(v+Math.min(0,b*w)+Math.min(0,d*h))-2)
+  let r = Math.min(width, Math.ceil(u+Math.max(0,a*w)+Math.max(0,c*h))+2)
+  let bottom = Math.min(height, Math.ceil(v+Math.max(0,b*w)+Math.max(0,d*h))+2)
+  if (r <= l || bottom <= t) return true
+  // Coalesce when the extra fragment cost is small relative to another
+  // draw of every batch. Always merge overlaps to avoid double blending.
+  for (let j = 0; j < rects.length;) {
+    const q = rects[j]
+    if (l >= q.l && t >= q.t && r <= q.r && bottom <= q.b) return true
+    const left = Math.min(l,q.l), top = Math.min(t,q.t)
+    const right = Math.max(r,q.r), end = Math.max(bottom,q.b)
+    const area = (r-l)*(bottom-t) + (q.r-q.l)*(q.b-q.t)
+    if ((l >= q.r || t >= q.b || r <= q.l || bottom <= q.t) &&
+        (right-left)*(end-top) > area * 1.25 + 1024) {
+      j++
+      continue
+    }
+    l = left; t = top; r = right; bottom = end
+    rects.splice(j,1)
+    j = 0
+  }
+  if (rects.length >= 8) return false
+  rects.push({l,t,r,b:bottom})
+  return true
+}
+
+function damage(previous, bytes, scale, width, height) {
+  const old = previous.words
+  const next = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)
+  const before = new Float32Array(old.buffer)
+  const after = new Float32Array(next.buffer, next.byteOffset, next.length)
+  const rects = [], writes = []
+  for (let i = 0; i < next.length; i++) {
+    if (old[i] === next[i]) continue
+    const start = i - i % stride
+    if (!include(rects,before,start,scale,width,height) ||
+        !include(rects,after,start,scale,width,height)) return null
+    const last = writes.at(-1)
+    if (last && start <= last.end + stride) last.end = start + stride
+    else if (writes.length < 16) writes.push({start,end:start+stride})
+    else return null
+    i = start + stride - 1
+  }
+  // Full redraw also avoids persisting a texture for repeatedly rewritten
+  // views, where the retained image and extra copy have no benefit.
+  const pixels = rects.reduce((sum,q) => sum + (q.r-q.l)*(q.b-q.t), 0)
+  if (!pixels || pixels >= width*height/2) return null
+  return {rects,writes,next}
+}
+
 export function gpuCanvas(
   canvas,
   { device, format, pipeline, backdrop },
@@ -63,7 +136,7 @@ export function gpuCanvas(
     device,
     format,
     alphaMode: 'premultiplied',
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | (retained ? GPUTextureUsage.COPY_DST : sampled),
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | (retained ? 0 : sampled),
   })
   const { queue } = device
   const texture = (width, height, format = 'rgba8unorm') =>
@@ -185,11 +258,46 @@ export function gpuCanvas(
       pass.end()
     }
   }
-  let storage, bindings, backing
+  let storage, bindings, backing, previous, lut
+  function forget() {
+    previous = undefined
+    if (!retained) {
+      backing?.destroy()
+      backing = undefined
+    }
+  }
+  // Only retain a texture after seeing a sparse change. A static window
+  // keeps no extra GPU surface. Do not grow without bound on large displays.
+  function snapshot(ui, bytes, width, height, scale, records, layers, reuse) {
+    if (bytes.length > 2*1024*1024 || width*height > 8*1024*1024) return
+    // A backdrop samples neighboring pixels. An opacity group can still
+    // redraw in its own scratch texture before its parent is scissored.
+    if (layers) for (let i=1; i<layers.length; i+=2) if (layers[i] === 2) return
+    if (reuse && previous?.ui === ui && previous.width === width && previous.height === height &&
+        previous.scale === scale && previous.words.byteLength === bytes.length &&
+        equal(previous.layers,layers) && equal(previous.records,records)) {
+      const diff = damage(previous, bytes, scale, width, height)
+      if (diff) {
+        for (const {start,end} of diff.writes)
+          previous.words.set(diff.next.subarray(start,end),start)
+        return {snapshot:previous, diff}
+      }
+    }
+    const words = new Uint32Array(bytes.buffer,bytes.byteOffset,bytes.length/4)
+    const copy = previous?.words.length === words.length ? previous.words : new Uint32Array(words.length)
+    copy.set(words)
+    return {snapshot:{ui,width,height,scale,words:copy,records:records?.slice(),layers:layers?.slice()}}
+  }
   const matchesCanvas = () =>
     backing?.width === canvas.width && backing.height === canvas.height
   return {
     upload(kind, x, y, w, h, bytes) {
+      // The engine sends all gradient rows on every draw. Ignore an exact
+      // repeat. Glyph changes and any different LUT invalidate old pixels.
+      const completeLut = !retained && kind === 2 && x === 0 && y === 0 && w === 256 && h <= 512
+      if (completeLut && equal(lut,bytes)) return
+      if (kind === 2) lut = undefined
+      previous = undefined
       if (kind === 1 && !maps[1]) {
         maps[1] = texture(1024, 1024)
         bindings = null
@@ -200,8 +308,10 @@ export function gpuCanvas(
         { bytesPerRow: w * (kind ? 4 : 1) },
         [w, h],
       )
+      if (completeLut) lut = bytes.slice()
     },
     clear() {
+      if (!retained) { forget(); return }
       if (!matchesCanvas()) return
       const encoder = device.createCommandEncoder()
       encoder.beginRenderPass({colorAttachments:[{
@@ -223,26 +333,34 @@ export function gpuCanvas(
         : (ui.drawImages ?? ui.draw)(width,height,scale,limit)
       if (full && n === -1) return true
       if (!n) {
+        forget()
         releaseLayers()
         release(ui)
         return false
       }
       const batch = prepare(ui, ui.imageCount?.() ?? 0)
       const count = ui.layerCount?.() ?? 0
-      const layers = count && new Uint32Array(ui.memory.buffer,ui.layerCommands(),count*2)
+      const layers = count ? new Uint32Array(ui.memory.buffer,ui.layerCommands(),count*2) : undefined
       const bytes = new Uint8Array(ui.memory.buffer,ui.data(),n)
       // Full canvases always start with the document background. Use the
       // render pass clear for opaque backgrounds instead of shading it again.
       const bg = full && scale >= 1 && width === canvas.width && height === canvas.height
         ? new Float32Array(bytes.buffer,bytes.byteOffset + 48,4) : null
-      this.draw(bytes,scale,rect,clip,batch,layers,bg?.[3] === 1 ? bg : null)
+      const opaque = bg?.[3] === 1
+      const plan = opaque && snapshot(ui,bytes,width,height,scale,batch?.records,layers,reuse)
+      this.draw(bytes,scale,rect,clip,batch,layers,opaque ? bg : null,plan)
+      previous = plan?.snapshot
       return true
     },
-    draw(bytes, scale, rect, clip = rect, batch, layers, background) {
+    draw(bytes, scale, rect, clip = rect, batch, layers, background, plan) {
+      // Mark invalid before any potentially throwing GPU calls.
+      previous = undefined
+      if (!retained && !plan?.diff) forget()
+      const partial = plan?.diff && matchesCanvas() ? plan.diff : null
       const tex = scratch[0]?.texture
       if (tex && (tex.width !== canvas.width || tex.height !== canvas.height)) releaseLayers()
       // Regions cover their entire viewport opaquely. Resize invalidates them all.
-      if (retained && !matchesCanvas()) {
+      if ((retained || plan?.diff) && !matchesCanvas()) {
         backing?.destroy()
         backing = device.createTexture({
           size: [canvas.width, canvas.height],
@@ -272,7 +390,10 @@ export function gpuCanvas(
         0,
         new Float32Array([width, height, scale, 0, rect?.x ?? 0, rect?.y ?? 0, canvas.width, canvas.height]),
       )
-      queue.writeBuffer(storage, 0, bytes)
+      if (partial) {
+        for (const {start,end} of partial.writes)
+          queue.writeBuffer(storage,start*4,bytes.subarray(start*4,end*4))
+      } else queue.writeBuffer(storage, 0, bytes)
       const encoder = device.createCommandEncoder()
       const output = (backing ?? context.getCurrentTexture()).createView()
       let depth = 0
@@ -290,12 +411,19 @@ export function gpuCanvas(
         pass.setBindGroup(0, bindings)
         return pass
       }
-      let pass = begin(!(backing && rect))
-      let first = background ? 1 : 0
+      // On partial redraw each scissor starts with the opaque viewport
+      // quad. A render-pass clear would erase the other retained pixels.
+      let pass = begin(!(backing && rect) && !partial)
+      let first = background && !partial ? 1 : 0
       function range(end, binding) {
         if (end <= first) return
         pass.setBindGroup(1,binding)
-        pass.draw(4,end-first,0,first)
+        if (partial && !depth) {
+          for (const q of partial.rects) {
+            pass.setScissorRect(q.l,q.t,q.r-q.l,q.b-q.t)
+            pass.draw(4,end-first,0,first)
+          }
+        } else pass.draw(4,end-first,0,first)
         first = end
       }
       let i = 0
@@ -343,6 +471,8 @@ export function gpuCanvas(
       }
       until(bytes.length / 224)
       pass.end()
+      if (!retained && backing) encoder.copyTextureToTexture(
+        { texture:backing }, { texture:context.getCurrentTexture() }, [canvas.width,canvas.height])
       queue.submit([encoder.finish()])
       // Shared windows may draw more regions before presentation.
       if (!retained) releaseLayers(usedLayers)
@@ -359,6 +489,7 @@ export function gpuCanvas(
       releaseLayers(usedLayers)
     },
     dispose() {
+      previous = lut = undefined
       for (const ui of documents.keys()) release(ui)
       backing?.destroy()
       releaseLayers()

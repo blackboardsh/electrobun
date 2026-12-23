@@ -273,4 +273,98 @@ for (const retained of [false,true]) {
   target.dispose()
   assert.equal(destroyed,1)
 }
+// Exercise standalone RGBA presentation with the WebGPU command
+// boundary stubbed. Prim records follow render/ui.wgsl.
+{
+  const noop=()=>{}
+  const scissors=[],writes=[]
+  let copies=0,atlas=0,live=0,fail=false
+  const device={
+    limits:{maxTextureDimension2D:8192},
+    queue:{writeBuffer(buffer, offset, bytes){
+      if (buffer.size>32) writes.push([offset,bytes.byteLength])
+    },writeTexture(){atlas++},submit(){if(fail)throw Error('device error')}},
+    createTexture({size:[width,height],usage}){
+      const retained=usage & GPUTextureUsage.COPY_SRC
+      if(retained)live++
+      return {width,height,createView:noop,destroy(){if(retained)live--}}
+    },
+    createBuffer:({size})=>({size,destroy:noop}),
+    createBindGroup:noop,createSampler:noop,
+    createCommandEncoder:()=>({finish:noop,copyTextureToTexture(){copies++},
+      beginRenderPass:()=>({setPipeline:noop,setBindGroup:noop,end:noop,draw:noop,
+        setScissorRect(...rect){scissors.push(rect)},
+      }),
+    }),
+  }
+  const canvas={width:1280,height:800,getContext:()=>({
+    configure:noop,unconfigure:noop,getCurrentTexture:()=>({createView:noop})
+  })}
+  const target=gpuCanvas(canvas,{device,pipeline:{getBindGroupLayout:noop}})
+  const data=new Float32Array(56*10)
+  const ui={memory:{buffer:data.buffer},data:()=>0,drawFullCanvas:()=>data.byteLength}
+  const frame=(reuse=true)=>{
+    scissors.length=writes.length=copies=0
+    assert.ok(target.paint(ui,canvas.width,canvas.height,1,undefined,undefined,reuse))
+    assert.ok(copies<=1)
+  }
+  function quad(index,x,y,w,h){
+    data.set([x,y,w,h],56*index)
+    data.set([1,0,0,1,0,0],56*index+32)
+    data[56*index+15]=1
+  }
+  quad(0,0,0,1280,800)
+  for(let i=1;i<10;i++)quad(i,100*i,50,40,40)
+  frame()
+  assert.equal(live,0,'a static viewport needs no backing copy')
+  data[56+12]=0.1
+  frame()
+  assert.equal(live,1,'a sparse change establishes the retained texture')
+  data[56+12]=0.2
+  data[56*2+12]=0.4
+  data[56*2]=144
+  data[56*9+12]=0.6
+  frame()
+  assert.deepEqual(scissors,[[98,48,144,44],[898,48,44,44]],'old and new positions, including a merged neighbor')
+  assert.deepEqual(writes,[[224,448],[9*224,224]])
+  assert.equal(copies,1)
+  data[56+36]=400
+  frame()
+  assert.equal(scissors.length,2,'a jump restores both old and new regions')
+  const lut=new Uint8Array(1024)
+  target.upload(2,0,0,256,1,lut)
+  data[56+36]=401
+  frame()
+  assert.equal(copies,0,'a changed gradient map forces a full redraw')
+  target.upload(2,0,0,256,1,lut)
+  assert.equal(atlas,1,'stable gradient map is not uploaded again')
+  data[56+36]=402
+  frame()
+  assert.equal(copies,1)
+  lut[3]=100
+  target.upload(2,0,0,256,1,lut)
+  data[56+36]=403
+  frame()
+  assert.equal(atlas,2)
+  assert.equal(copies,0,'LUT snapshot is independent of WASM memory')
+  for(let i=1;i<10;i++)quad(i,100*i,50,40,40)
+  frame()
+  for(let i=1;i<10;i++)data[56*i+12]=0.7
+  frame()
+  assert.equal(live,0,'too many dirty rectangles redraw directly')
+  quad(1,0,0,1200,720)
+  frame()
+  assert.equal(live,0,'large updates bypass retention')
+  data[56*3+12]=0.4
+  frame()
+  assert.equal(live,1)
+  data[56*3+12]=0.2
+  fail=true
+  assert.throws(()=>frame(),/device error/)
+  fail=false
+  data[56*3+12]=0.1
+  frame()
+  assert.equal(live,0,'a failed submission cannot seed another sparse frame')
+  target.dispose()
+}
 console.log('GPU UI renderer diagnostics passed')
