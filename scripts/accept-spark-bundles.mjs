@@ -92,7 +92,14 @@ async function launch(os, receipt, optimize) {
     assert.throws(() => statSync(guest), { code: 'ENOENT' })
   } else {
     assert.throws(() => statSync(module), { code: 'ENOENT' })
-    assert.ok(readFileSync(guest).includes('spark-guest-sha256:' + receipt.wasm), 'Wrong AOT input')
+    const library = readFileSync(guest)
+    assert.ok(library.includes('spark-guest-sha256:' + receipt.wasm), 'Wrong AOT input')
+    assert.ok(!library.includes('w2c_spark_'), 'Unstripped Spark guest symbols')
+    if (os === 'linux') assert.ok(!library.includes('.symtab'), 'Unexpected ELF symbol table')
+    if (os === 'windows') {
+      const pe = library.readUInt32LE(0x3c)
+      assert.equal(library.readUInt32LE(pe + 16), 0, 'Unexpected COFF symbols')
+    }
   }
   const hits = []
   const server = createServer((req, res) => {
