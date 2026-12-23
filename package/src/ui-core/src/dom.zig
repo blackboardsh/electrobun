@@ -53,7 +53,8 @@ pub const Flags = packed struct(u16) {
     /// descendants must be restyled too (a selector-relevant property of this
     /// node changed and some rule observes it from a descendant position)
     force_subtree: bool = true,
-    _pad: u10 = 0,
+    hover_only: bool = false,
+    _pad: u9 = 0,
 };
 
 pub const Attr = struct {
@@ -127,7 +128,7 @@ pub const Candidates = struct {
         if (key == atom_mod.none) c.universal = true else c.keys.set(key % 1024);
     }
 
-    fn matches(c: *const Candidates, n: *const Node) bool {
+    pub fn matches(c: *const Candidates, n: *const Node) bool {
         if (c.universal or c.keys.isSet(n.tag % 1024) or c.keys.isSet(n.id_attr % 1024)) return true;
         for (n.classes.items) |key| if (c.keys.isSet(key % 1024)) return true;
         for (n.attrs.items) |attr| if (c.keys.isSet(attr.name % 1024)) return true;
@@ -145,6 +146,8 @@ pub const Sensitivity = struct {
     /// :has() rules that depend only on attributes, classes or other states.
     hover_has_hosts: Candidates = .{ .universal = true },
     hover: Candidates = .{ .universal = true },
+    hover_ancestors: Candidates = .{ .universal = true },
+    hover_subjects: Candidates = .{ .universal = true },
     hover_siblings: Candidates = .{ .universal = true },
     active: Candidates = .{ .universal = true },
     focus_within: Candidates = .{ .universal = true },
@@ -620,8 +623,10 @@ pub const Document = struct {
             doc.version += 1;
             doc.needs_paint = true;
         } else if (changed != 0) {
+            const hover_only = (old ^ new) == hover and (!n.flags.style_dirty or n.flags.hover_only);
             doc.markStyleDirty(id);
-            if (changed & doc.sensitivity.ancestor_states != 0) n.flags.force_subtree = true;
+            n.flags.hover_only = hover_only;
+            if (!hover_only and changed & doc.sensitivity.ancestor_states != 0) n.flags.force_subtree = true;
             if ((old ^ new) == hover) {
                 if (doc.sensitivity.hover_siblings.matches(n)) doc.markFollowingSiblings(id);
                 doc.markHasAncestorsMatching(id, &doc.sensitivity.hover_has_hosts);
@@ -675,6 +680,7 @@ pub const Document = struct {
     pub fn markStyleDirty(doc: *Document, id: NodeId) void {
         const n = doc.node(id);
         n.flags.style_dirty = true;
+        n.flags.hover_only = false;
         var p = n.parent;
         while (p != null_id) {
             const pn = doc.node(p);

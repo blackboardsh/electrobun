@@ -328,6 +328,9 @@ pub const NodeStyle = struct {
     placeholder: ?*Style = null,
     marker: ?*Style = null,
     scrollbars: ?*const scrollbar.Theme = null,
+    // Sticky for this node's lifetime. A child can explicitly inherit
+    // a normally local property (including a slice in this node's arena).
+    child_reads_local: bool = false,
     /// keyframe animation names currently applied (for animation restarts)
     generation: u32 = 0,
 };
@@ -462,6 +465,8 @@ pub const Engine = struct {
             .has_hosts = .{},
             .hover_has_hosts = .{},
             .hover = .{},
+            .hover_ancestors = .{},
+            .hover_subjects = .{},
             .hover_siblings = .{},
             .active = .{},
             .focus_within = .{},
@@ -496,7 +501,7 @@ pub const Engine = struct {
                 }
             }
             for (rule.selectors) |*sel| {
-                _ = noteSensitivity(sel, sens, true, atom_mod.none);
+                _ = noteSensitivity(sel, sens, true, atom_mod.none, sel.subject());
                 const subj = sel.subject();
                 const ref: RuleRef = .{
                     .decls = rule.decls,
@@ -551,13 +556,14 @@ pub const Engine = struct {
         root.flags.child_style_dirty = false;
         root.flags.force_subtree = false;
         var c = root.first_child;
-        while (c != null_id) : (c = doc.node(c).next) try e.visit(doc, c, null, false, false);
+        while (c != null_id) : (c = doc.node(c).next) try e.visit(doc, c, null, false, false, false);
         return e.restyled > 0;
     }
 
     /// `force`: recompute this node. `deep`: recompute the whole subtree (an
-    /// ancestor's selector-visible state changed).
-    fn visit(e: *Engine, doc: *Document, id: NodeId, parent: ?*const NodeStyle, force: bool, deep: bool) Allocator.Error!void {
+    /// ancestor's selector-visible state changed). `hover_scan` visits
+    /// descendants but only recomputes possible subjects of hover rules.
+    fn visit(e: *Engine, doc: *Document, id: NodeId, parent: ?*const NodeStyle, force: bool, deep: bool, hover_scan: bool) Allocator.Error!void {
         const n = doc.node(id);
         if (n.kind != .element) {
             // text nodes get an anonymous-box style: inherited values only
@@ -579,8 +585,10 @@ pub const Engine = struct {
             n.flags.force_subtree = false;
             return;
         }
-        const needs = force or deep or n.flags.style_dirty;
+        const hover_target = hover_scan and doc.sensitivity.hover_subjects.matches(n);
+        const needs = force or deep or n.flags.style_dirty or hover_target;
         const child_deep = deep or n.flags.force_subtree;
+        const child_hover = hover_scan or (n.flags.hover_only and doc.sensitivity.hover_ancestors.matches(n));
         var child_force = false;
         if (needs) {
             const old = get(n);
@@ -591,15 +599,16 @@ pub const Engine = struct {
             // of the display value supplied by author CSS or inline styles.
             if (doc.isClosedDetailsContent(n)) fresh.s.display = .none;
             if (doc.documentElement() == id) e.root_font_size = fresh.s.font_size;
-            // Children always recompute: they shallow-copy inherited slices
-            // (font_family, text_shadow, custom properties) out of this
-            // node's arena, which is replaced below. Their old styles keep
-            // pointing into the replaced arena (layoutEqual and
-            // on_style_change read them), so it is retired, not freed.
-            child_force = true;
             const layout_changed = if (old) |o| !layoutEqual(&o.s, &fresh.s) or hasPseudo(o) or hasPseudo(fresh) or
                 (n.tag == doc.atoms.textarea and !n.flags.layout_dirty and doc.getAttribute(id, "markdown") != null and
                     @import("markdown_style.zig").needsLayout(n, &fresh.s)) else true;
+            // A hover change can skip unrelated descendants only when their
+            // inherited values and all borrowed pointers remain valid. Other
+            // mutations still cascade normally (e.g. container query changes).
+            const hover_change = !force and !child_deep and
+                (n.flags.hover_only or (hover_target and !n.flags.style_dirty));
+            child_force = !hover_change or layout_changed or (n.first_child != null_id and
+                (old.?.child_reads_local or !sameInheritedInputs(&old.?.s, &fresh.s)));
             if (layout_changed) {
                 n.flags.layout_dirty = true;
                 n.flags.text_dirty = true;
@@ -624,7 +633,8 @@ pub const Engine = struct {
             e.restyled += 1;
             doc.needs_paint = true;
         }
-        const recurse = needs or n.flags.child_style_dirty;
+        const recurse = child_force or child_deep or child_hover or n.flags.child_style_dirty;
+        n.flags.hover_only = false;
         n.flags.style_dirty = false;
         n.flags.child_style_dirty = false;
         n.flags.force_subtree = false;
@@ -642,12 +652,12 @@ pub const Engine = struct {
                 e.cqw_used = outer_used;
             };
             var c = n.first_child;
-            while (c != null_id) : (c = doc.node(c).next) try e.visit(doc, c, me, child_force, child_deep);
+            while (c != null_id) : (c = doc.node(c).next) try e.visit(doc, c, me, child_force, child_deep, child_hover);
             if (is_container and e.cqw_used) {
                 // An untouched sibling may still depend on the old measurement.
                 const entry = try e.width_dependencies.getOrPut(e.gpa, id);
                 if (!entry.found_existing) entry.value_ptr.* = e.container_width.?;
-            } else if (needs) {
+            } else if (child_force) {
                 _ = e.width_dependencies.remove(id);
             }
         }
@@ -829,12 +839,18 @@ fn addTo(gpa: Allocator, m: *std.AutoHashMapUnmanaged(Atom, std.ArrayList(RuleRe
 // Return whether this selector (including nested alternatives) reads :hover.
 // Only compounds to the left of + or ~ can make a hover change invalidate
 // following siblings. Keep unkeyed compounds conservative.
-fn noteSensitivity(sel: *const Selector, sens: *dom.Sensitivity, is_subject: bool, outer_key: Atom) bool {
+fn noteSensitivity(sel: *const Selector, sens: *dom.Sensitivity, is_subject: bool, outer_key: Atom, subject: *const Compound) bool {
     var hover = false;
     for (sel.compounds, 0..) |*c, i| {
         const last = i == sel.compounds.len - 1;
-        const reads_hover = noteCompound(c, is_subject and last, sens, if (last) outer_key else atom_mod.none);
+        const reads_hover = noteCompound(c, is_subject and last, sens, if (last) outer_key else atom_mod.none, subject);
         hover = hover or reads_hover;
+        if (reads_hover and !last) {
+            // Track the outer rule subject even inside :is() and :not().
+            // A broad subject deliberately falls back to all descendants.
+            addCandidates(&sens.hover_ancestors, c, candidateKey(c));
+            addCandidates(&sens.hover_subjects, subject, candidateKey(subject));
+        }
         if (!last) switch (sel.combinators[i]) {
             .next_sibling, .subsequent_sibling => {
                 sens.siblings = true;
@@ -868,7 +884,7 @@ fn addCandidates(set: *dom.Candidates, c: *const Compound, key: Atom) void {
     set.add(key);
 }
 
-fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, outer_key: Atom) bool {
+fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, outer_key: Atom, subject: *const Compound) bool {
     var hover = false;
     const key = if (outer_key != atom_mod.none) outer_key else candidateKey(c);
     for (c.attrs) |attr| if (attr.name == sens.style_key) {
@@ -899,14 +915,14 @@ fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, ou
                         sens.has_hosts.universal = true;
                         sens.hover_has_hosts.universal = true;
                     };
-                    if (noteSensitivity(s, sens, true, atom_mod.none)) {
+                    if (noteSensitivity(s, sens, true, atom_mod.none, subject)) {
                         hover = true;
                         addCandidates(&sens.hover_has_hosts, c, key);
                     }
                 }
             },
             .not, .is, .where => |list| for (list) |*s| {
-                if (noteSensitivity(s, sens, is_subject, key)) hover = true;
+                if (noteSensitivity(s, sens, is_subject, key, subject)) hover = true;
                 if (s.compounds.len > 1) sens.ancestor_attrs = true;
             },
             else => {},
@@ -1513,6 +1529,12 @@ const Computer = struct {
             .unset, .revert => p.isInherited(),
             else => return,
         };
+        if (inherit and !p.isInherited() and !c.is_pseudo) {
+            const parent = c.doc.node(c.id).parent;
+            if (parent != null_id) if (get(c.doc.node(parent))) |ns| {
+                ns.child_reads_local = true;
+            };
+        }
         const src: *const Style = if (inherit) (c.parent orelse &default_style) else &initial_style;
         copyProp(&c.s, src, p);
         switch (p) {
@@ -1924,36 +1946,23 @@ fn propName(p: PropId) []const u8 {
 
 const initial_style: Style = .{};
 
+const inherited_fields = .{
+    "color", "fill", "stroke", "in_svg", "font_family", "font_size", "font_weight", "font_style", "line_height", "letter_spacing", "word_spacing", "text_align", "text_transform", "text_indent", "text_shadow", "white_space", "image_rendering", "word_break", "overflow_wrap", "tab_size", "caret_color", "accent_color", "list_style_type", "cursor", "visibility", "pointer_events", "user_select", "customs",
+};
+
+fn sameInheritedInputs(a: *const Style, b: *const Style) bool {
+    if (a.container_type != b.container_type) return false;
+    // std.meta.eql compares slices by identity, deliberately. A value-equal
+    // slice in a new arena cannot keep children referencing the old arena.
+    inline for (inherited_fields) |field| {
+        if (!std.meta.eql(@field(a, field), @field(b, field))) return false;
+    }
+    return true;
+}
+
 fn inheritFrom(p: *const Style) Style {
     var s: Style = .{};
-    s.color = p.color;
-    s.fill = p.fill;
-    s.stroke = p.stroke;
-    s.in_svg = p.in_svg;
-    s.font_family = p.font_family;
-    s.font_size = p.font_size;
-    s.font_weight = p.font_weight;
-    s.font_style = p.font_style;
-    s.line_height = p.line_height;
-    s.letter_spacing = p.letter_spacing;
-    s.word_spacing = p.word_spacing;
-    s.text_align = p.text_align;
-    s.text_transform = p.text_transform;
-    s.text_indent = p.text_indent;
-    s.text_shadow = p.text_shadow;
-    s.white_space = p.white_space;
-    s.image_rendering = p.image_rendering;
-    s.word_break = p.word_break;
-    s.overflow_wrap = p.overflow_wrap;
-    s.tab_size = p.tab_size;
-    s.caret_color = p.caret_color;
-    s.accent_color = p.accent_color;
-    s.list_style_type = p.list_style_type;
-    s.cursor = p.cursor;
-    s.visibility = p.visibility;
-    s.pointer_events = p.pointer_events;
-    s.user_select = p.user_select;
-    s.customs = p.customs;
+    inline for (inherited_fields) |field| @field(s, field) = @field(p, field);
     // text-decoration is not inherited but propagates to inline descendants;
     // handled at paint time by walking ancestors
     return s;
@@ -2551,4 +2560,71 @@ test "hover invalidation only forces descendants of matching ancestor compounds"
     t.doc.setState(toolbar, .{});
     _ = try t.engine.update(t.doc);
     try std.testing.expect(!t.styleOf(".toolbar button").color.eql(Color.hex(0xaabbcc)));
+}
+
+test "hover scans the row action targets without cascading through unrelated descendants" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ *:hover::-webkit-scrollbar-thumb { background:#345 }
+        \\ .row:hover { background:#123 }
+        \\ .row:hover .actions { opacity:1 }
+        \\ .row:hover .refs { opacity:0 }
+        \\ .actions { opacity:0 }
+        \\ .unrelated:hover .avatar { color:red }
+        \\</style>
+        \\<div class="row"><section><span class="refs">tags</span></section>
+    ++ comptime blk: {
+        var rows: []const u8 = "";
+        for (0..32) |_| rows = rows ++ "<div><span>author</span><code>hash</code></div>";
+        break :blk rows;
+    } ++
+        \\<div class="actions"><button>go</button></div></div>
+    );
+    defer t.deinit();
+    const row = try querySelector(t.doc, t.doc.root, ".row");
+    try std.testing.expectEqual(@as(f32, 0), t.styleOf(".actions").opacity);
+    for ([_]bool{ true, false }) |hover| {
+        t.doc.setState(row, .{ .hover = hover });
+        _ = try t.engine.update(t.doc);
+        try std.testing.expectEqual(@as(f32, if (hover) 1 else 0), t.styleOf(".actions").opacity);
+        try std.testing.expectEqual(@as(f32, if (hover) 0 else 1), t.styleOf(".refs").opacity);
+        try std.testing.expectEqual(@as(u32, 3), t.engine.restyled);
+        t.doc.releaseRetired();
+    }
+}
+
+test "hover preserves arena-backed and explicit inheritance, nested selector subjects and batched changes" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ .group:hover { background-color:#123; box-shadow:0 1px 2px red }
+        \\ .copy { background-color:inherit; box-shadow:inherit }
+        \\ .nested:is(.outer:hover .nested) > b { opacity:.5 }
+        \\ .palette { --x:#123; text-shadow: 0 1px 2px red }
+        \\ .palette:hover { --x:#456 }
+        \\ .palette em { color:var(--x) }
+        \\ .other { font-size:23px }
+        \\</style>
+        \\<div class="group"><div class="copy"></div></div><div class="outer"><div class="nested"><b>x</b></div></div>
+        \\<div class="palette"><em>x</em></div>
+    );
+    defer t.deinit();
+    const group = try querySelector(t.doc, t.doc.root, ".group");
+    const palette = try querySelector(t.doc, t.doc.root, ".palette");
+    const outer = try querySelector(t.doc, t.doc.root, ".outer");
+    for ([_]bool{ true, false, true }) |hover| {
+        t.doc.setState(group, .{ .hover = hover });
+        t.doc.setState(outer, .{ .hover = hover });
+        t.doc.setState(palette, .{ .hover = hover });
+        _ = try t.engine.update(t.doc);
+        t.doc.releaseRetired();
+        try std.testing.expectEqual(@as(usize, @intFromBool(hover)), t.styleOf(".copy").box_shadow.len);
+        if (hover) try std.testing.expect(t.styleOf(".copy").background_color.eql(Color.hex(0x112233)));
+        try std.testing.expectEqual(@as(f32, if (hover) 0.5 else 1), t.styleOf("b").opacity);
+        try std.testing.expect(t.styleOf("em").color.eql(Color.hex(if (hover) 0x445566 else 0x112233)));
+        try std.testing.expectEqual(@as(f32, 2), t.styleOf("em").text_shadow[0].blur);
+    }
+    t.doc.setState(outer, .{});
+    try t.doc.setAttribute(outer, "class", "other");
+    _ = try t.engine.update(t.doc);
+    try std.testing.expectEqual(@as(f32, 23), t.styleOf("b").font_size);
 }
