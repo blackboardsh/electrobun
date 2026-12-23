@@ -1,0 +1,34 @@
+name: Reuse managed Zig
+description: Restore only the native Hutch Zig compiler prepared on main
+inputs:
+  seed:
+    description: Populate the default-branch cache on a fresh GitHub runner
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/cache.mjs" plan
+    - id: restore
+      if: steps.plan.outputs.present == 'false'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ steps.plan.outputs.path }}
+        key: ${{ steps.plan.outputs.key }}
+    - name: Provision compiler through Hutch
+      if: inputs.seed == 'true' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        HUTCH_NO_UPDATE_CHECK: '1'
+        HUTCH_RUNTIME: bun
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        hutch electrobun sync --env=dev
+        node cache.mjs verify
+    - name: Publish verified compiler to main cache
+      if: inputs.seed == 'true' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ steps.plan.outputs.path }}
+        key: ${{ steps.plan.outputs.key }}

@@ -171,6 +171,7 @@ jobs:
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
+      - uses: ./.github/actions/managed-compiler
       - name: Verify native Windows GPU runner architecture
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_gpu_only
         working-directory: package

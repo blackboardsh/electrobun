@@ -1,0 +1,34 @@
+name: Warm Zig toolchains
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1,4'
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+permissions:
+  contents: read
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-15-intel, windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - run: node --test .github/actions/managed-compiler/cache.test.mjs
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ./.github/actions/managed-compiler
+        with:
+          seed: 'true'

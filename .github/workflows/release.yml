@@ -236,6 +236,7 @@ jobs:
         with:
           channel: ${{ contains(env.EXPECTED_HUTCH_VERSION, '-') && 'canary' || 'production' }}
 
+      - uses: ./.github/actions/managed-compiler
       - name: Verify template toolchain compatibility
         run: node package/scripts/verify-release-toolchain.mjs --template-pairing --bun-only
 
