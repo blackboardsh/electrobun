@@ -147,9 +147,11 @@ fn roleFromAttr(r: []const u8) ?Role {
     return map.get(r);
 }
 
-fn attr(doc: *const dom.Document, n: *const dom.Node, name: []const u8) ?[]const u8 {
-    const a = doc.interner.lookup(name) orelse return null;
-    return n.getAttr(a);
+fn attr(doc: *const dom.Document, n: *const dom.Node, comptime name: []const u8) ?[]const u8 {
+    // A semantic pass reads the same attributes for every control. Resolve
+    // names at document creation rather than hashing strings per node.
+    const key = comptime if (std.mem.eql(u8, name, "aria-label")) "aria_label" else name;
+    return n.getAttr(@field(doc.atoms, key));
 }
 
 fn tagIs(doc: *const dom.Document, n: *const dom.Node, name: []const u8) bool {
@@ -232,13 +234,13 @@ fn collect(doc: *const dom.Document, id: NodeId, out: *std.ArrayList(u8), a: All
     while (c != null_id) : (c = doc.node(c).next) try collect(doc, c, out, a, include_hidden);
 }
 
-fn ariaTrue(doc: *const dom.Document, n: *const dom.Node, name: []const u8) bool {
+fn ariaTrue(doc: *const dom.Document, n: *const dom.Node, comptime name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(attr(doc, n, name) orelse "", "true");
 }
 
 // Use document ID references in author order. Read the referenced subtree
 // directly so self references and cycles cannot recurse through IDREFs.
-fn referencedText(doc: *const dom.Document, n: *const dom.Node, key: []const u8, fallback: []const u8, a: Allocator) ![]const u8 {
+fn referencedText(doc: *const dom.Document, n: *const dom.Node, comptime key: []const u8, fallback: []const u8, a: Allocator) ![]const u8 {
     const refs = attr(doc, n, key) orelse return fallback;
     var ids = std.mem.tokenizeAny(u8, refs, " \r\n\t\x0c");
     var buf: std.ArrayList(u8) = .empty;
