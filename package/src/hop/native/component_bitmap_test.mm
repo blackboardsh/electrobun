@@ -48,6 +48,16 @@ static void compare(ComponentBitmap &grid, CALayer *a, CALayer *b, int scale) {
     assert(grid.render(a,w,h,data,n,crossing)==size_t(4*128*128*4));
     assert(grid.tiles.firstObject.contents!=before);
     check();
+    const uint32_t islands[][4]={{5,4,1,1},{20,4,1,1},{w-2,h-1,1,1}};
+    id untouched=grid.tiles[2].contents;
+    src[4*w+5]=src[4*w+20]=src[w*h-2]=0xff716655;
+    assert(grid.renderRegions(a,w,h,data,n,islands,3)==size_t(128*128+(w%128)*(h%128))*4);
+    assert(grid.tiles[2].contents==untouched);
+    check();
+    const uint32_t invalidList[][4]={{0,0,1,1},{w,0,1,1}};
+    id unchanged=grid.tiles.firstObject.contents;
+    assert(!grid.renderRegions(a,w,h,data,n,invalidList,2));
+    assert(grid.tiles.firstObject.contents==unchanged);
     const uint32_t invalid[]={w-2,h-1,6,1};
     assert(!grid.render(a,w,h,data,n,invalid) && !grid.render(a,w,h,data,n-1,edge));
     // Retained images never alias mutable CPU memory.

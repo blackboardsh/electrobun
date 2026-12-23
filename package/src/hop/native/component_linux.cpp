@@ -13,6 +13,7 @@ struct LinuxUI {
     void *window;
     Display *display;
     LinuxGL gpu;
+    ComponentX11Bitmap bitmap;
 };
 
 // Mount, paint and release all run on the event thread, like the native
@@ -45,6 +46,7 @@ extern "C" void *componentNativeCreate(unsigned slot, void *view) {
 extern "C" void componentNativeDestroy(LinuxUI *ui) {
     if (!ui) return;
     ui->gpu.close();
+    ui->bitmap.close(ui->display);
     *ui = {};
 }
 
@@ -57,6 +59,14 @@ extern "C" void componentNativeAtlas(LinuxUI *ui, unsigned i, unsigned x, unsign
     if (!componentNativeSoftware(ui) && !ui->gpu.atlas(i, x, y, w, h, pixels)) ui->gpu.close();
 }
 
+extern "C" size_t componentNativeRasterRegions(LinuxUI *ui, unsigned w, unsigned h,
+                                               const void *bytes, size_t len,
+                                               const uint32_t (*regions)[4], size_t count) {
+    if (!ui || !ui->window || !componentNativeSoftware(ui) || !bytes ||
+        !w || !h || w > 65535 || h > 65535 || len != size_t(w)*h*4) return 0;
+    return submitBitmap(ui->window, ui->display, w, h, bytes, ui->bitmap, regions, count);
+}
+
 extern "C" bool componentNativeRender(LinuxUI *ui, unsigned w, unsigned h, float scale,
                                        const void *bytes, size_t len, bool raster,
                                        const uintptr_t (*images)[6], size_t imageCount,
@@ -65,6 +75,8 @@ extern "C" bool componentNativeRender(LinuxUI *ui, unsigned w, unsigned h, float
     if (!ui || !ui->window || !w || !h || w > 65535 || h > 65535 || (len && !bytes)) return false;
     if (raster) {
         // A single unsupported GPU frame doesn't invalidate the atlas.
+        if (componentNativeSoftware(ui))
+            return componentNativeRasterRegions(ui, w, h, bytes, len, nullptr, 0) != 0;
         return len == size_t(w)*h*4 && presentBitmap(ui->window, ui->display, w, h, bytes);
     }
     if (componentNativeSoftware(ui) || len % 224 || len > INT32_MAX ||

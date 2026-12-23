@@ -363,6 +363,18 @@ static void gdiDamage() {
     check(8,7,tile,2,1,3,3);
     check(8,7,edge,6,5,2,2);
     check(8,7,rows,0,3,8,2);
+    // Fill *all* source pixels with a different value, then request only
+    // opposite corners. A bounding-box copy would corrupt the middle.
+    const uint32_t corners[][4] = {{0,0,1,1}, {6,5,2,2}};
+    for (auto &p : rgba) p = 0xff557733;
+    auto src = reinterpret_cast<unsigned char *>(rgba);
+    assert(bitmap.submitRegions(dc,8,7,src,corners,2) == 5*4);
+    for (unsigned y = 0; y < 7; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            assert(GetPixel(dc,x,y) == ((!x && !y) || (x>=6 && y>=5) ? 0x557733 : expected[y*8+x]));
+    const uint32_t invalid[][4] = {{0,0,1,1}, {8,0,2,1}};
+    assert(bitmap.submitRegions(dc,8,7,src,invalid,2) == sizeof(rgba));
+    assert(GetPixel(dc,4,3) == 0x557733);
     check(8,7,outside,0,0,8,7); // invalid bounds
     check(7,6,tile,0,0,7,6); // resize changes pitch
     check(7,6,tile,2,1,3,3);

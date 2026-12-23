@@ -29,17 +29,30 @@ struct ComponentBitmap {
 
     size_t render(CALayer *parent, unsigned w, unsigned h,
                   const uint8_t *rgba, size_t len, const uint32_t dirty[4]) {
+        if (!dirty) return 0;
+        const uint32_t rect[][4]={{dirty[0],dirty[1],dirty[2],dirty[3]}};
+        return renderRegions(parent,w,h,rgba,len,rect,1);
+    }
+
+    size_t renderRegions(CALayer *parent, unsigned w, unsigned h,
+                         const uint8_t *rgba, size_t len, const uint32_t (*regions)[4], size_t count) {
         if (!parent || !rgba || !w || !h || w>65536 || h>65536 || len!=size_t(w)*h*4 ||
-            !dirty || dirty[0]>=w || dirty[1]>=h || !dirty[2] || !dirty[3] ||
-            dirty[2]>w-dirty[0] || dirty[3]>h-dirty[1]) return 0;
+            !regions || !count) return 0;
         const CGRect box=parent.bounds;
         const bool rebuild=!tiles || w!=width || h!=height || !CGRectEqualToRect(bounds,box);
         unsigned step=128;
         while (step*16<w || step*16<h) step*=2;
         const unsigned cols=(w+step-1)/step, rows=(h+step-1)/step;
-        const unsigned left=rebuild?0:dirty[0]/step, top=rebuild?0:dirty[1]/step;
-        const unsigned right=rebuild?cols:(dirty[0]+dirty[2]+step-1)/step;
-        const unsigned bottom=rebuild?rows:(dirty[1]+dirty[3]+step-1)/step;
+        // Mark before touching the layer tree. Multiple disjoint changes can
+        // share a tile, which only needs one snapshot and one contents update.
+        bool changed[16*16]={};
+        for (size_t k=0; k<count; ++k) {
+            const auto &r=regions[k];
+            if (r[0]>=w || r[1]>=h || !r[2] || !r[3] || r[2]>w-r[0] || r[3]>h-r[1]) return 0;
+            const unsigned right=(r[0]+r[2]+step-1)/step, bottom=(r[1]+r[3]+step-1)/step;
+            for (unsigned i=r[1]/step; i<bottom; ++i)
+                for (unsigned j=r[0]/step; j<right; ++j) changed[i*cols+j]=true;
+        }
         auto space=CGColorSpaceCreateDeviceRGB();
         if (!space) return 0;
         auto grid=rebuild?[NSMutableArray<CALayer *> arrayWithCapacity:rows*cols]:nil;
@@ -47,8 +60,9 @@ struct ComponentBitmap {
         [CATransaction setDisableActions:YES];
         size_t copied=0;
         bool complete=true;
-        for (unsigned i=top; i<bottom && complete; ++i) {
-            for (unsigned j=left; j<right; ++j) {
+        for (unsigned i=0; i<rows && complete; ++i) {
+            for (unsigned j=0; j<cols; ++j) {
+                if (!rebuild && !changed[i*cols+j]) continue;
                 const unsigned x=j*step, y=i*step;
                 const unsigned tw=MIN(step,w-x), th=MIN(step,h-y);
                 auto image=copyTile(rgba+4*(size_t(y)*w+x),size_t(w)*4,tw,th,space);
@@ -82,6 +96,12 @@ struct ComponentBitmap {
 };
 
 static ComponentBitmap bitmaps[33];
+
+extern "C" size_t componentMetalRasterRegions(MetalUI *metal, unsigned w, unsigned h,
+                                              const uint8_t *rgba, size_t len,
+                                              const uint32_t (*regions)[4], size_t count) {
+    return bitmaps[metal-presenters].renderRegions(metal->uiBitmap,w,h,rgba,len,regions,count);
+}
 
 extern "C" size_t componentMetalRaster(MetalUI *metal, unsigned w, unsigned h,
                                        const uint8_t *rgba, size_t len, const uint32_t dirty[4]) {

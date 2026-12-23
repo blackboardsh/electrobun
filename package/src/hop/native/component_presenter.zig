@@ -5,7 +5,7 @@
 //! submit_ms is elapsed host time from draw entry to return, including
 //! drawable waits. submit_cpu_ms measures the same thread's CPU time. No
 //! fence is inserted and neither value measures GPU completion. frame_bytes
-//! counts submitted primitive buffers or RGBA bytes (dirty regions on macOS CPU and Windows GDI). Separate atlas_bytes
+//! counts submitted primitive buffers or RGBA bytes (dirty regions on retained CPU surfaces). Separate atlas_bytes
 //! includes glyph and gradient transfers, excluding standalone textures.
 //! gpu includes all hardware primitive submissions. metal is its macOS
 //! subset. Presenting a CPU bitmap does not count as a GPU draw.
@@ -38,8 +38,7 @@ const hardware: Backend = switch (os) {
     .linux => .opengl,
     else => @compileError("unsupported native UI target"),
 };
-extern fn componentMetalRaster(*Device, u32, u32, [*]const u8, usize, *const [4]u32) usize;
-extern fn componentNativeRaster(*Device, u32, u32, [*]const u8, usize, *const [4]u32) usize;
+const deviceRasterRegions = @extern(*const fn (*Device, u32, u32, [*]const u8, usize, [*]const [4]u32, usize) callconv(.c) usize, .{ .name = prefix ++ "RasterRegions" });
 extern fn componentNativeRepaint(*Device, u32, u32, [*]const u8, usize) void;
 extern fn componentWakeAfter(u32, u64, *const fn (u64) callconv(.c) void) void;
 
@@ -423,10 +422,9 @@ fn raster(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, reason: []const 
     if (s.backend != .cpu) s.damage.valid = false;
     const dirty = try s.damage.render(&s.cpu.?, &engine.dl, image, scale);
     if (dirty[2] == 0 or dirty[3] == 0) return;
-    const bytes = if (os == .macos and deviceSoftware(s.device))
-        componentMetalRaster(s.device, w, h, image.px.ptr, image.px.len, &dirty)
-    else if (os == .windows and deviceSoftware(s.device))
-        componentNativeRaster(s.device, w, h, image.px.ptr, image.px.len, &dirty)
+    const regions = s.damage.rects();
+    const bytes = if (deviceSoftware(s.device))
+        deviceRasterRegions(s.device, w, h, image.px.ptr, image.px.len, regions.ptr, regions.len)
     else if (deviceRender(s.device, w, h, scale, image.px.ptr, image.px.len, true, null, 0, null, 0))
         image.px.len
     else
@@ -435,7 +433,9 @@ fn raster(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, reason: []const 
         s.damage.valid = false;
         return error.RasterPresent;
     }
-    if (s.queue.counters) |p| p.dirty_pixels += @as(u64, dirty[2]) * dirty[3];
+    if (s.queue.counters) |p| {
+        for (regions) |rect| p.dirty_pixels += @as(u64, rect[2]) * rect[3];
+    }
     s.presented(.cpu, reason, bytes);
 }
 

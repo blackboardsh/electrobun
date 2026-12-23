@@ -26,6 +26,9 @@ static unsigned pixmaps, presented, uploadedImages, uploadedRows, nextName, offs
 static int liveConnections;
 static unsigned blurDraws, blurUploads;
 static bool clipped;
+static bool regionTest;
+static unsigned cleared;
+static uint32_t server[5][8];
 static uint64_t delivered;
 static pthread_t eventThread;
 static int (*timer)(void *);
@@ -71,6 +74,12 @@ static void *lookup(void *library, const char *symbol) {
         assert(d == host && win == 5 && p); background = p; return 1;
     });
     API(XClearWindow, [](Display *, Window) { assert(background); ++presented; return 1; });
+    FAKE(XClearArea, [](Display *d, Window win, int x, int y, unsigned w, unsigned h, int exposures) {
+        assert(d == host && win == 5 && background && !exposures);
+        assert((!x && !y && w == 1 && h == 1) || (x == 6 && y == 3 && w == 2 && h == 2));
+        ++cleared;
+        return 1;
+    });
     EMPTY(XFlush); EMPTY(XSync); EMPTY(XDisplayString);
     API(XOpenDisplay, [](const char *) { ++liveConnections; return connection; });
     API(XCloseDisplay, [](Display *d) { assert(d == connection); --liveConnections; return 0; });
@@ -80,8 +89,12 @@ static void *lookup(void *library, const char *symbol) {
     FAKE(XDestroyImage, [](void *p) { free(p); return 1; });
     FAKE(XCreateGC, [](Display *, Window, unsigned long, void *) -> void * { return handles; });
     FAKE(XFreeGC, [](Display *, void *) { return 1; });
-    FAKE(XPutImage, [](Display *, Window, void *, void *data, int, int, int, int, unsigned w, unsigned h) {
-        assert(w == 1 && h == 1 && *(uint32_t *)data == 0xf0042301);
+    FAKE(XPutImage, [](Display *, Window p, void *, void *data, int, int, int x, int y, unsigned w, unsigned h) {
+        if (regionTest) {
+            assert(p == nextPixmap && x+w <= 8 && y+h <= 5);
+            for (unsigned row=0; row<h; ++row)
+                memcpy(&server[y+row][x], (uint32_t *)data + row*w, w*4);
+        } else assert(w == 1 && h == 1 && *(uint32_t *)data == 0xf0042301);
         return 1;
     });
 
@@ -203,6 +216,30 @@ int main() {
         assert(!liveConnections && !pixmaps);
     }
     assert(presented == 2);
+    // Retain a single background pixmap across updates. Check that only
+    // the islands are sent and that their contents have the correct stride.
+    regionTest = true;
+    auto *retained = (LinuxUI *)componentNativeCreate(0, handles);
+    assert(retained && componentNativeSoftware(retained));
+    uint32_t data[40] = {};
+    const uint32_t regions[][4] = {{0,0,1,1},{6,3,2,2}};
+    auto send = [&](unsigned w) {
+        return componentNativeRasterRegions(retained,w,5,data,w*5*4,regions,2);
+    };
+    assert(send(8) == sizeof(data) && pixmaps == 1);
+    const auto saved = background;
+    for (unsigned i=0; i<40; ++i) data[i] = 0xff000001+i;
+    assert(send(8) == 20 && pixmaps == 1 && background == saved && cleared == 2);
+    for (unsigned y=0; y<5; ++y) for (unsigned x=0; x<8; ++x) {
+        uint32_t color = (!x && !y) || (x>=6 && y>=3) ? (0xff000000 | ((y*8+x+1)<<16)) : 0;
+        assert(server[y][x] == color);
+    }
+    assert(send(7) == 7*5*4 && background != saved && pixmaps == 1);
+    assert(cleared == 2 && presented == 4);
+    componentNativeDestroy(retained);
+    assert(!pixmaps);
+    regionTest = false;
+    presented = 0;
     if (!vs_main_glsl) return 0;
 
     eglAvailable = true;
@@ -226,17 +263,17 @@ int main() {
     assert(draw(8) && drawn == 7 && uploadedRows == 1 && uploadedImages == 1 && blits == 1);
     assert(draw(8) && drawn == 7 && uploadedRows == 1 && uploadedImages == 1);
     images[0][2] = images[1][2] = 2;
-    assert(draw(16) && drawn == 7 && uploadedImages == 2 && restores == 4 && presented == 6);
+    assert(draw(16) && drawn == 7 && uploadedImages == 2 && restores == 4 && presented == 4);
     assert(blurUploads == 6 && blurDraws == 6 && !clipped);
     unsigned program = ui->gpu.blurProgram;
     ui->gpu.blurProgram = 0;
     assert(!draw(16) && !componentNativeSoftware(ui));
     ui->gpu.blurProgram = program;
     failWait = true;
-    assert(!draw(16) && componentNativeSoftware(ui) && restores == 5 && presented == 6);
+    assert(!draw(16) && componentNativeSoftware(ui) && restores == 5 && presented == 4);
     cpu(ui);
     componentNativeDestroy(ui);
-    assert(!liveConnections && !pixmaps && presented == 7);
+    assert(!liveConnections && !pixmaps && presented == 5);
 
     failLink = true;
     ui = (LinuxUI *)componentNativeCreate(32, handles);
@@ -249,5 +286,5 @@ int main() {
     assert(ui && componentNativeSoftware(ui) && restores == 7);
     cpu(ui);
     componentNativeDestroy(ui);
-    assert(!liveConnections && !pixmaps && presented == 8);
+    assert(!liveConnections && !pixmaps && presented == 6);
 }

@@ -616,16 +616,25 @@ extern "C" void componentNativeAtlas(WindowsUI *ui, unsigned i, unsigned x, unsi
 // Dirty bounds are in framebuffer pixels. A new/reshaped surface or an
 // exposed HWND has no usable prior contents. Older wrappers cannot distinguish
 // real exposures from internally paced frames, so retain full blits there.
-extern "C" size_t componentNativeRaster(WindowsUI *ui, unsigned w, unsigned h,
-                                         const void *bytes, size_t len, const uint32_t *dirty) {
+extern "C" size_t componentNativeRasterRegions(WindowsUI *ui, unsigned w, unsigned h,
+                                               const void *bytes, size_t len,
+                                               const uint32_t (*regions)[4], size_t count) {
     if (!ui || !ui->hwnd || ui->gpu.swap || !validDimensions(w, h) || !bytes ||
         len != size_t(w) * h * 4) return 0;
-    if (dirty && (!ui->takeExposure || ui->takeExposure(ui->view))) dirty = nullptr;
+    // One exposure decision and one device context for the entire frame.
+    if (regions && (!ui->takeExposure || ui->takeExposure(ui->view))) regions = nullptr;
     HDC dc = GetDC(ui->hwnd);
-    const size_t written = ui->bitmap.submit(dc, w, h, static_cast<const unsigned char *>(bytes), dirty);
+    const size_t written = ui->bitmap.submitRegions(dc, w, h, static_cast<const unsigned char *>(bytes), regions, count);
     if (dc) ReleaseDC(ui->hwnd, dc);
     ui->justPresented = written != 0;
     return written;
+}
+
+extern "C" size_t componentNativeRaster(WindowsUI *ui, unsigned w, unsigned h,
+                                       const void *bytes, size_t len, const uint32_t *dirty) {
+    if (!dirty) return componentNativeRasterRegions(ui, w, h, bytes, len, nullptr, 0);
+    const uint32_t rect[][4] = {{dirty[0], dirty[1], dirty[2], dirty[3]}};
+    return componentNativeRasterRegions(ui, w, h, bytes, len, rect, 1);
 }
 
 extern "C" bool componentNativeRender(WindowsUI *ui, unsigned w, unsigned h, float scale,
