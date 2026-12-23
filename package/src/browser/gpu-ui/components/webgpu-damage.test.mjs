@@ -58,6 +58,8 @@ async function compareFrames() {
   function setup() {
     const canvas = new OffscreenCanvas(640,320)
     const ctx = canvas.getContext('webgpu')
+    const configure = ctx.configure.bind(ctx)
+    ctx.configure = options => configure({...options,usage:options.usage | GPUTextureUsage.COPY_SRC})
     const target = gpuCanvas(canvas,graphics)
     const {ui,copy} = surface(module,font,()=>{},(...args)=>target.upload(...args))
     if (!ui.mount(...copy('<div id="a"></div><div id="b"></div><div id="group"><div id="child"></div></div>'),
@@ -69,11 +71,26 @@ async function compareFrames() {
     async function render(reuse,scale) {
       if (!target.paint(ui,canvas.width,canvas.height,scale,undefined,undefined,reuse))
         throw Error('unexpected CPU fallback')
-      // Read the actual presented texture via a 2D canvas, before the
-      // browser discards the WebGPU drawing buffer.
-      const output = new OffscreenCanvas(canvas.width,canvas.height).getContext('2d')
-      output.drawImage(canvas,0,0)
-      return output.getImageData(0,0,canvas.width,canvas.height).data
+      // Queue a readback of the presented texture before yielding. The
+      // cross-context drawImage path can return blank frames on Linux.
+      const {width,height} = canvas
+      const bytesPerRow = Math.ceil(width*4/256)*256
+      const buffer = device.createBuffer({
+        size:bytesPerRow*height, usage:GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      })
+      try {
+        const encoder = device.createCommandEncoder()
+        encoder.copyTextureToBuffer({texture:ctx.getCurrentTexture()},{buffer,bytesPerRow},[width,height])
+        device.queue.submit([encoder.finish()])
+        await buffer.mapAsync(GPUMapMode.READ)
+        const data = new Uint8Array(buffer.getMappedRange())
+        const pixels = new Uint8Array(width*height*4)
+        for (let y=0;y<height;y++)
+          pixels.set(data.subarray(y*bytesPerRow,y*bytesPerRow+width*4),y*width*4)
+        return pixels
+      } finally {
+        buffer.destroy()
+      }
     }
     return {change,render,canvas,target}
   }
