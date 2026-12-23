@@ -9,7 +9,96 @@ const Rect = geom.Rect;
 const backdrop = @import("backdrop.zig");
 const Raster = @import("cpu.zig").Image;
 
+// Every tile currently costs one foreground replay. Bound both the number of
+// replays and the bookkeeping, even for a terminal changing thousands of runs.
+const Tile = [4]u32;
+const Regions = struct {
+    tiles: [8]Tile = undefined,
+    count: usize = 0,
+    viewport: Tile = .{ 0, 0, 0, 0 },
+    replay: u64 = 0,
+
+    fn init(w: u32, h: u32, commands: usize) Regions {
+        // Estimate replay cost in pixels. More commands justify painting
+        // across a wider gap, but never spend over 1/128 of the target on it.
+        return .{
+            .viewport = .{ 0, 0, w, h },
+            .replay = @min(@as(u64, w) * h / 128, 512 + @as(u64, @min(commands, 4096)) * 4),
+        };
+    }
+
+    fn full(r: *Regions) void {
+        r.tiles[0] = r.viewport;
+        r.count = if (area(r.viewport) == 0) 0 else 1;
+    }
+
+    fn area(b: Tile) u64 {
+        return @as(u64, b[2]) * b[3];
+    }
+
+    fn join(a: Tile, b: Tile) Tile {
+        const x = @min(a[0], b[0]);
+        const y = @min(a[1], b[1]);
+        return .{ x, y, @max(a[0] + a[2], b[0] + b[2]) - x, @max(a[1] + a[3], b[1] + b[3]) - y };
+    }
+
+    fn add(r: *Regions, bounds: Rect) void {
+        const w = r.viewport[2];
+        const h = r.viewport[3];
+        const b = bounds.intersect(.{ .w = @floatFromInt(w), .h = @floatFromInt(h) });
+        if (b.isEmpty()) return;
+        const x: u32 = @intFromFloat(@floor(b.x));
+        const y: u32 = @intFromFloat(@floor(b.y));
+        var tile = Tile{ x, y, @min(w, @as(u32, @intFromFloat(@ceil(b.right())))) - x, @min(h, @as(u32, @intFromFloat(@ceil(b.bottom())))) - y };
+        // Always fold intersections, including ones introduced by a merge.
+        // Otherwise, only bridge gaps cheaper than another pass. When full,
+        // fold into the existing tile with the least extra area.
+        while (r.count > 0) {
+            var best: usize = 0;
+            var cost: u64 = std.math.maxInt(u64);
+            for (r.tiles[0..r.count], 0..) |old, i| {
+                const box = join(old, tile);
+                if (box[2] < old[2] + tile[2] and box[3] < old[3] + tile[3]) {
+                    if (std.meta.eql(old, box)) return;
+                    best = i;
+                    cost = 0;
+                    break;
+                }
+                const gap = area(box) - area(old) - area(tile);
+                if (gap < cost) {
+                    best = i;
+                    cost = gap;
+                }
+            }
+            if (cost > r.replay and r.count < r.tiles.len) break;
+            tile = join(r.tiles[best], tile);
+            r.count -= 1;
+            r.tiles[best] = r.tiles[r.count];
+        }
+        r.tiles[r.count] = tile;
+        r.count += 1;
+    }
+
+    fn finish(r: *Regions) Tile {
+        if (r.count == 0) return .{ 0, 0, 0, 0 };
+        var box = r.tiles[0];
+        var pixels = area(box);
+        for (r.tiles[1..r.count]) |t| {
+            box = join(box, t);
+            pixels += area(t) + r.replay;
+        }
+        // A dense update gains little from clipping and strided clears.
+        const total = area(r.viewport);
+        if (pixels >= total - total / 8) {
+            r.full();
+            return r.viewport;
+        }
+        return box;
+    }
+};
+
 pub const Cache = struct {
+    regions: Regions = .{},
     arena: std.heap.ArenaAllocator,
     previous: []const Cmd = &.{},
     valid: bool = false,
@@ -20,7 +109,14 @@ pub const Cache = struct {
     prefix: []const Cmd = &.{},
     versions: []const u32 = &.{},
 
+    /// Non-overlapping device rectangles painted by the last successful render.
+    /// Borrowed until the next render or invalidation. Empty for an idle frame.
+    pub fn rects(c: *const Cache) []const [4]u32 {
+        return c.regions.tiles[0..c.regions.count];
+    }
+
     pub fn invalidate(c: *Cache) void {
+        c.regions.count = 0;
         c.valid = false;
         c.dropUnderlay();
     }
@@ -81,7 +177,7 @@ pub const Cache = struct {
         return if (store.get(id)) |img| img.version else 0;
     }
 
-    /// Repaint a retained CPU target and return its dirty device rectangle.
+    /// Repaint a retained CPU target and return the union of its dirty rectangles.
     /// Invalidate the cache when replacing the framebuffer or image store.
     pub fn render(c: *Cache, renderer: *@import("cpu.zig").Renderer, dl: *const paint.DisplayList, target: *@import("cpu.zig").Image, scale: f32) ![4]u32 {
         const w = target.w;
@@ -90,22 +186,13 @@ pub const Cache = struct {
         const info = try c.split(renderer, &foreground, w, h, scale);
         if (info == null) c.dropUnderlay();
         const base = if (c.underlay) |*img| img else null;
-        const damage = c.region(&foreground, scale, renderer);
+        const resized = c.regions.viewport[2] != w or c.regions.viewport[3] != h;
+        c.regions = Regions.init(w, h, foreground.cmds.items.len);
+        if (resized or c.compare(&foreground, scale, renderer, &c.regions) == null) c.regions.full();
         c.valid = false;
-        var dirty: [4]u32 = .{ 0, 0, 0, 0 };
-        if (damage) |area| {
-            const b = area.intersect(.{ .w = @floatFromInt(w), .h = @floatFromInt(h) });
-            if (!b.isEmpty()) {
-                const x: u32 = @intFromFloat(@floor(b.x));
-                const y: u32 = @intFromFloat(@floor(b.y));
-                const width = @min(w, @as(u32, @intFromFloat(@ceil(b.right())))) - x;
-                const height = @min(h, @as(u32, @intFromFloat(@ceil(b.bottom())))) - y;
-                try renderer.renderOver(&foreground, target, scale, x, y, width, height, base);
-                dirty = .{ x, y, width, height };
-            }
-        } else {
-            try renderer.renderOver(&foreground, target, scale, 0, 0, w, h, base);
-            dirty = .{ 0, 0, w, h };
+        const dirty = c.regions.finish();
+        for (c.rects()) |tile| {
+            try renderer.renderOver(&foreground, target, scale, tile[0], tile[1], tile[2], tile[3], base);
         }
         c.remember(&foreground, scale) catch return dirty;
         if (info) |plan| {
@@ -309,6 +396,9 @@ pub const Cache = struct {
         return true;
     }
     pub fn region(c: *Cache, dl: *const paint.DisplayList, scale: f32, renderer: *@import("cpu.zig").Renderer) ?Rect {
+        return c.compare(dl, scale, renderer, null);
+    }
+    fn compare(c: *Cache, dl: *const paint.DisplayList, scale: f32, renderer: *@import("cpu.zig").Renderer, regions: ?*Regions) ?Rect {
         if (!c.valid or scale != c.scale or !std.meta.eql(c.bg, dl.background)) return null;
         for (dl.cmds.items) |cmd| if (cmd == .push_layer and (cmd.push_layer.filters.len != 0 or cmd.push_layer.backdrop.len != 0)) return null;
         const root = geom.Transform.scaling(scale, scale);
@@ -350,11 +440,13 @@ pub const Cache = struct {
             const drop_old = !hold_old and prev != null and (!scan or now == null or !nearby(&b, prev.?.cmds[0]));
             const drop_new = !hold_new and now != null and (!scan or !drop_old or prev == null or !nearby(&a, now.?.cmds[0]));
             if (drop_old) {
-                area = area.unite(a.visible(prev.?, renderer) orelse return null);
+                const bounds = a.visible(prev.?, renderer) orelse return null;
+                if (regions) |r| r.add(bounds) else area = area.unite(bounds);
                 prev = a.next() catch return null;
             }
             if (drop_new) {
-                area = area.unite(b.visible(now.?, renderer) orelse return null);
+                const bounds = b.visible(now.?, renderer) orelse return null;
+                if (regions) |r| r.add(bounds) else area = area.unite(bounds);
                 now = b.next() catch return null;
             }
         }
@@ -618,4 +710,141 @@ test "damage lookahead rejects moved rows but verifies exact matches at the same
     var before = walk;
     before.cmds = items[0..4];
     try std.testing.expect(!Cache.nearby(&before, items[4]));
+}
+
+test "damage separates distant edits, merges inexpensive gaps and falls back on dense coverage" {
+    const t = std.testing;
+    const a = Rect{ .x = 0, .y = 1, .w = 20, .h = 30 };
+    const b = a.translate(50, 0);
+    // The 900-pixel gap is cheaper than replaying the long list, but
+    // more expensive than a second replay of a two-command display list.
+    for ([_]usize{ 2, 500 }, [_]usize{ 2, 1 }) |commands, expected| {
+        var r = Regions.init(640, 480, commands);
+        r.add(a);
+        r.add(b);
+        r.add(a);
+        try t.expectEqual(Tile{ 0, 1, 70, 30 }, r.finish());
+        try t.expectEqual(expected, r.count);
+    }
+
+    var dense = Regions.init(640, 480, 200);
+    dense.add(.{ .x = -1, .w = 600, .h = 600 });
+    try t.expectEqual(Tile{ 0, 0, 640, 480 }, dense.finish());
+    try t.expectEqual(1, dense.count);
+
+    // More islands than fit in the fixed array. Forced merges must not
+    // discard any updates, overlap another tile or escape the viewport.
+    var sparse = Regions.init(1000, 1000, 5);
+    var marks: [23]Rect = undefined;
+    for (&marks, 0..) |*mark, i| {
+        mark.* = .{
+            .x = @as(f32, @floatFromInt(i % 5 * 230)) - 1.25,
+            .y = @as(f32, @floatFromInt(i / 5 * 210)) + 0.25,
+            .w = 7,
+            .h = 6,
+        };
+        sparse.add(mark.*);
+    }
+    _ = sparse.finish();
+    try t.expect(sparse.count > 1 and sparse.count <= 8);
+    const tiles = sparse.tiles[0..sparse.count];
+    for (tiles, 0..) |tile, i| {
+        try t.expect(tile[0] + tile[2] <= 1000 and tile[1] + tile[3] <= 1000);
+        for (tiles[0..i]) |other| {
+            const both = Regions.join(tile, other);
+            try t.expect(both[2] >= tile[2] + other[2] or both[3] >= tile[3] + other[3]);
+        }
+    }
+    for (marks) |mark| {
+        for (tiles) |tile| {
+            const box = Rect{ .x = @floatFromInt(tile[0]), .y = @floatFromInt(tile[1]), .w = @floatFromInt(tile[2]), .h = @floatFromInt(tile[3]) };
+            if (box.intersect(mark).eql(mark.intersect(.{ .w = 1000, .h = 1000 }))) break;
+        } else return error.DroppedDamage;
+    }
+}
+
+test "damage of linked gradients and clipped scrolling matches full repaint at fractional scale" {
+    const t = std.testing;
+    const cpu = @import("cpu.zig");
+    const gpa = t.allocator;
+    const fonts = try @import("../text/font.zig").MockBackend.create(gpa);
+    defer fonts.deinit();
+    var renderer = cpu.Renderer.init(gpa, fonts);
+    defer renderer.deinit();
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+    var cache = Cache{ .arena = .init(gpa) };
+    defer cache.deinit();
+    var target = try Raster.init(gpa, 600, 360);
+    defer target.deinit(gpa);
+    var expected = try Raster.init(gpa, target.w, target.h);
+    defer expected.deinit(gpa);
+    const stops = [_]@import("../style.zig").GradientStop{
+        .{ .color = .rgba(88, 111, 8, 120), .pos = null },
+        .{ .color = .rgba(16, 79, 245, 231), .pos = null },
+    };
+    const spots = [_]Rect{
+        .{ .x = 12, .y = 238, .w = 100, .h = 22 },
+        .{ .x = 365, .y = 20, .w = 97, .h = 20 },
+    };
+    for (0..12) |step| {
+        dl.reset();
+        dl.background = .white;
+        // Translucent unchanged content crosses each partial repaint edge.
+        try dl.push(.{ .rect = .{ .rect = .{ .x = 18, .y = 0, .w = 450, .h = 288 }, .color = .rgba(140, 86, 49, 114), .radii = .all(6) } });
+        for (spots, 0..) |clip, i| {
+            try dl.push(.{ .push_clip = .{ .rect = clip, .radii = .all(3) } });
+            // A scroll clip inside the header clip, with an offscreen row.
+            try dl.push(.{ .push_clip = .{ .rect = clip.translate(1.5, 0), .radii = .{} } });
+            const offset: f32 = if (step >= 4 and step <= 7) @floatFromInt((step - 3) * 2) else 0;
+            try dl.push(.{ .push_transform = geom.Transform.translation(0, -offset) });
+            for (0..3) |row| try dl.push(.{ .rect = .{
+                .rect = clip.translate(0, @as(f32, @floatFromInt(row * 17)) - 12),
+                .color = .rgba(55, 50, 177, 70),
+                .radii = .all(4),
+            } });
+            try dl.push(.pop_transform);
+            if (step != 9 or i == 0) {
+                const phase: f32 = @floatFromInt(@as(usize, @min(step, 4)) * 6);
+                const bar = Rect{ .x = clip.x - phase, .y = clip.y, .w = clip.w * 2, .h = clip.h };
+                try dl.push(.{ .gradient = .{ .clip = clip, .rect = bar, .radii = .all(3), .gradient = .{
+                    .kind = .linear,
+                    .angle = 1.7,
+                    .to_corner = null,
+                    .circle = false,
+                    .cx = .{},
+                    .cy = .{},
+                    .repeating = false,
+                    .stops = &stops,
+                } } });
+            }
+            try dl.push(.pop_clip);
+            try dl.push(.pop_clip);
+        }
+        // An unsupported filter must revert to full redraw, even if all
+        // preceding commands would have produced only a few small regions.
+        if (step == 10) {
+            try dl.push(.{ .push_layer = .{ .bounds = spots[0], .opacity = 1, .filters = &.{.{ .blur = 1 }} } });
+            try dl.push(.{ .rect = .{ .rect = spots[0], .color = .black, .radii = .{} } });
+            try dl.push(.pop_layer);
+        }
+        const dirty = try cache.render(&renderer, &dl, &target, 1.25);
+        try renderer.render(&dl, &expected, 1.25);
+        try t.expectEqualSlices(u8, expected.px, target.px);
+        const tiles = cache.rects();
+        switch (step) {
+            0, 10, 11 => try t.expectEqualSlices(Tile, &.{.{ 0, 0, target.w, target.h }}, tiles),
+            1...8 => {
+                try t.expectEqual(2, tiles.len);
+                try t.expectEqual(dirty, Regions.join(tiles[0], tiles[1]));
+                try t.expect(Regions.area(tiles[0]) + Regions.area(tiles[1]) < Regions.area(dirty) / 10);
+            },
+            9 => try t.expectEqual(1, tiles.len),
+            else => unreachable,
+        }
+        if (step < 10) {
+            _ = try cache.render(&renderer, &dl, &target, 1.25);
+            try t.expectEqual(0, cache.rects().len);
+        }
+    }
 }
