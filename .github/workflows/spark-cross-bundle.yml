@@ -31,6 +31,9 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
       - name: Compile once and bundle from published devkits
         env:
           RELEASE_TAG: ${{ inputs.tag }}

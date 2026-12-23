@@ -37,7 +37,6 @@ function build() {
   const resources = join(work, 'Resources')
   const host = join(work, 'linux-x64')
   const config = join(work, 'app.json')
-  writeFileSync(config, JSON.stringify(app))
   mkdirSync(dir, { recursive: true })
   for (const key of targets) {
     const kit = join(work, key)
@@ -55,7 +54,10 @@ function build() {
         'http://127.0.0.1:' + port + '/ping', '--compiler', join(host, 'hop-compiler.mjs'))
     }
     const out = join(work, 'app-' + key)
-    node(join(host, 'spark-bundle.mjs'), kit, resources, out, config)
+    for (const optimize of ['releaseSmall', 'releaseFast']) {
+      writeFileSync(config, JSON.stringify({ ...app, optimize }))
+      node(join(host, 'spark-bundle.mjs'), kit, resources, join(out, optimize), config)
+    }
     const wasm = sha(join(resources, 'main.wasm'))
     const tar = join(dir, key + '.tar.gz')
     execFileSync('tar', ['-czf', tar, '-C', out, '.'])
@@ -73,12 +75,25 @@ async function run() {
   const tar = join(dir, target + '.tar.gz')
   assert.equal(sha(tar), receipt.archive)
   execFileSync('tar', ['-xzf', tar, '-C', work])
-  const root = join(work, app.name + (os === 'macos' ? '.app/Contents' : ''))
+  for (const optimize of ['releaseSmall', 'releaseFast']) {
+    await launch(os, receipt, optimize)
+  }
+}
+async function launch(os, receipt, optimize) {
+  const root = join(work, optimize, app.name + (os === 'macos' ? '.app/Contents' : ''))
   const bin = join(root, os === 'macos' ? 'MacOS' : 'bin')
   const dawn = readdirSync(root, { recursive: true }).filter(file =>
     /^(?:lib)?(?:webgpu_)?dawn(?:[._-]|$)/i.test(basename(file)))
   assert.deepEqual(dawn, [], 'Spark bundles must run without Dawn')
-  assert.equal(sha(join(root, 'Resources/main.wasm')), receipt.wasm)
+  const module = join(root, 'Resources/main.wasm')
+  const guest = join(bin, 'spark-guest.' + ({ macos: 'dylib', windows: 'dll', linux: 'so' })[os])
+  if (optimize === 'releaseSmall') {
+    assert.equal(sha(module), receipt.wasm)
+    assert.throws(() => statSync(guest), { code: 'ENOENT' })
+  } else {
+    assert.throws(() => statSync(module), { code: 'ENOENT' })
+    assert.ok(readFileSync(guest).includes('spark-guest-sha256:' + receipt.wasm), 'Wrong AOT input')
+  }
   const hits = []
   const server = createServer((req, res) => {
     hits.push([req.method, req.url])
@@ -94,10 +109,12 @@ async function run() {
     })
     console.log(stdout, stderr)
     assert.deepEqual(hits, [['GET', '/ping'], ['GET', '/ping/passed']])
-    console.log('Cross-bundled Spark Kitchen passed', receipt)
+    console.log('Cross-bundled Spark Kitchen passed', optimize, receipt)
   } finally {
+    const closed = once(server, 'close')
     server.close()
     server.closeAllConnections()
+    await closed
   }
 }
 try {
