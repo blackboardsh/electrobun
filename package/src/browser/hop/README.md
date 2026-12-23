@@ -67,6 +67,14 @@ returns a borrowed slice valid until the next layout. Copy it before
 queueing work. GPU UI never opens the destination itself. Validate URLs
 and require an explicit user gesture before opening links in the host.
 
+### Redrawing small regions
+
+A standalone Spark surface can update up to eight separate rectangles in one frame. For example, highlighting a sidebar item and a distant tab leaves the space between them untouched. The renderer merges overlapping or nearby regions when that costs less than separate draws. Resizing, changing scale, large changes or effects that require sampling neighboring pixels can trigger a full redraw.
+
+The CPU renderer keeps its pixels and copies changed regions to Canvas 2D. Custom software hosts can read `frameDamageCount()` and `frameDamageRects()` after `frame()`. Each rectangle is four consecutive unsigned 32-bit values in device pixels, ordered x, y, width, height. Read the current Wasm memory buffer and consume the rectangles before switching documents or drawing another frame. Zero regions means the retained destination already matches. If the destination was cleared, copy the full framebuffer. The older `frameDamage()` returns the enclosing rectangle.
+
+WebGPU allocates a backing texture on demand for sparse changes. It updates changed primitive ranges and clips drawing to affected regions. Presenting still copies the complete texture to the browser. The engine advances animation time on the CPU. Eligible gradient animations reuse the paint list and patch the gradient coordinates in the existing GPU batch.
+
 ### Sharing a canvas between trusted GPU UI panels
 
 Use `createWindowRenderer(host, kit)` from `components/surface.js` for a

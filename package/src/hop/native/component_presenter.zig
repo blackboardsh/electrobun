@@ -58,6 +58,7 @@ const Slot = struct {
     interval: ?f64 = null,
 
     gpu: ?eb.gpu.Renderer = null,
+    gpu_target: ?struct { w: u32, h: u32, scale: f32 } = null,
     cpu: ?eb.cpu.Renderer = null,
     image: ?eb.cpu.Image = null,
     damage: eb.damage.Cache = .{ .arena = .init(alloc) },
@@ -382,6 +383,8 @@ fn mountOnMain(view: *anyopaque, existing: ?u32) MountError!Mounted {
 }
 
 fn draw(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, upload: @FieldType(eb.gpu.Renderer, "atlas_upload")) !void {
+    const previous = s.gpu_target;
+    s.gpu_target = null;
     if (!deviceSoftware(s.device)) {
         if (s.gpu == null) {
             s.gpu = eb.gpu.Renderer.initBrowser(alloc, engine.fonts);
@@ -392,11 +395,14 @@ fn draw(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, upload: @FieldType
         gpu.image_limit = 8192;
         gpu.allow_backdrop = true;
         gpu.layer_limit = @intCast(@min(8, 128 * 1024 * 1024 / (@as(u64, w) * h * 4)));
-        const bytes = gpu.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
+        const reuse = if (previous) |target| engine.composite_only and target.w == w and target.h == h and target.scale == scale else false;
+        const patched = if (reuse) gpu.recomposeGradients(&engine.dl) else null;
+        const bytes = patched orelse gpu.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
             error.RequiresCPU => return raster(s, engine, w, h, scale, "unsupported frame"),
             else => return err,
         };
         if (deviceRender(s.device, w, h, scale, bytes.ptr, bytes.len, false, gpu.image_draws.items.ptr, gpu.image_draws.items.len, gpu.layer_commands.items.ptr, gpu.layer_commands.items.len)) {
+            s.gpu_target = .{ .w = w, .h = h, .scale = scale };
             s.presented(hardware, "native", bytes.len);
             return;
         }

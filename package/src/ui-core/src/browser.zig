@@ -67,6 +67,16 @@ var dirty_pixels: [4]u32 = .{ 0, 0, 0, 0 };
 export fn frameDamage() *const [4]u32 {
     return &dirty_pixels;
 }
+// Device pixels, borrowed until the next frame or document switch. Older
+// clients still read the enclosing rectangle through frameDamage().
+export fn frameDamageCount() u32 {
+    if (!pixels_valid or dirty_pixels[2] == 0 or dirty_pixels[3] == 0) return 0;
+    return @intCast(cache.rects().len);
+}
+export fn frameDamageRects() ?[*]const [4]u32 {
+    if (frameDamageCount() == 0) return null;
+    return cache.rects().ptr;
+}
 fn invalidatePixels() void {
     last_canvas = null;
     cache.invalidate();
@@ -312,7 +322,7 @@ export fn frame(w: u32, h: u32, scale: f32) ?[*]u8 {
     last_canvas = null;
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
     const changed = ui.update() catch return null;
-    if (changed) active.semantic_dirty = true;
+    if (changed and !ui.composite_only) active.semantic_dirty = true;
     if (image) |*old| if (old.w != w or old.h != h) {
         invalidatePixels();
         old.deinit(a);
@@ -357,8 +367,16 @@ fn drawFrame(w: u32, h: u32, scale: f32, reuse: bool) usize {
     last_canvas = null;
     ui.resize(@as(f32, @floatFromInt(w)) / scale, @as(f32, @floatFromInt(h)) / scale, scale);
     if (ui.update() catch return 0) {
-        active.semantic_dirty = true;
+        if (!ui.composite_only) active.semantic_dirty = true;
         pixels_valid = false;
+        // Reuse is restricted to an unchanged standalone target that the
+        // host successfully presented. Other paints rebuild the GPU batch.
+        if (reuse and ui.composite_only) {
+            if (gpu.recomposeGradients(&ui.dl)) |bytes| {
+                primitives = bytes;
+                return primitives.len;
+            }
+        }
     } else if (reuse) return std.math.maxInt(usize);
     primitives = gpu.browserFrame(&ui.dl, w, h, scale) catch return 0;
     // A temporary software fallback must not pin an extra RGBA snapshot

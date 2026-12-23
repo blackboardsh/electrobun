@@ -315,6 +315,14 @@ function deviceState(device) {
   return state
 }
 
+// Wrap only the affected scanlines, without repacking or copying pixel rows.
+// putImageData clips to the rectangle within that strip.
+function blit(canvas, buffer, p, stride, x, y, width, height) {
+  if (!width || !height) return
+  const pixels = new Uint8ClampedArray(buffer, p + y * stride * 4, stride * height * 4)
+  canvas.getContext('2d').putImageData(new ImageData(pixels, stride, height), 0, y, x, 0, width, height)
+}
+
 // A document surface has its own UI instance and a shared graphics device.
 // No application Worker or template bindings are needed for a static page.
 export function createSurface(runtime, root, dispatch = () => {}) {
@@ -364,16 +372,24 @@ export function createSurface(runtime, root, dispatch = () => {}) {
     if (hardware.hidden !== !n) hardware.hidden = !n
     if (software.hidden !== !!n) software.hidden = !!n
     if (!n) {
+      const resized = software.width !== w || software.height !== h
       if (software.width !== w) software.width = w
       if (software.height !== h) software.height = h
       const p = ui.frame(w, h, scale)
       if (!p) throw Error('GPU UI frame failed')
-      const [x,y,width,height] = ui.frameDamage
-        ? new Uint32Array(ui.memory.buffer,ui.frameDamage(),4) : [0,0,w,h]
-      if (width && height) {
-        // Avoid wrapping the full Retina framebuffer on small updates.
-        const pixels = new Uint8ClampedArray(ui.memory.buffer, p + y*w*4, w*height*4)
-        software.getContext('2d').putImageData(new ImageData(pixels,w,height),0,y,x,0,width,height)
+      // Read after frame(), which may grow Wasm memory. A canvas resize
+      // clears the destination even when the engine has retained pixels.
+      if (resized || !ui.frameDamage) {
+        blit(software, ui.memory.buffer, p, w, 0, 0, w, h)
+      } else {
+        const count = ui.frameDamageCount ? ui.frameDamageCount() : 1
+        if (count) {
+          const ptr = ui.frameDamageRects ? ui.frameDamageRects() : ui.frameDamage()
+          const rects = new Uint32Array(ui.memory.buffer, ptr, 4 * count)
+          for (let i = 0; i < rects.length; i += 4) {
+            blit(software, ui.memory.buffer, p, w, rects[i], rects[i+1], rects[i+2], rects[i+3])
+          }
+        }
       }
     }
     syncCursor(root,ui)
