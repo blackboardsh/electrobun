@@ -25,14 +25,14 @@ test('scissored WebGPU frames match forced full draws byte for byte', { skip: !k
     return route.abort()
   })
   await page.goto('https://gpu.test/')
-  const result = await page.evaluate(compareFrames)
+  const result = await page.evaluate(compareFrames, process.platform === 'linux' || process.env.ELECTROBUN_TEST_TEXTURE_TARGET === '1')
   assert.ok(result, 'Chromium requires a WebGPU adapter')
   assert.deepEqual(result.errors, [])
   assert.ok(result.partial >= 3, 'expected multiple independent partial redraws')
   assert.ok(result.sparse, 'expected a partial primitive upload')
 })
 
-async function compareFrames() {
+async function compareFrames(textureTarget) {
   const { gpuCanvas, pipeline } = await import('/webgpu.js')
   const { surface } = await import('/surface.js')
   const graphics = await pipeline(await (await fetch('/ui.wgsl')).text())
@@ -55,8 +55,25 @@ async function compareFrames() {
     if (offset && data.byteLength < buffer.size) sparse = true
     return write.call(this,buffer,offset,data,...rest)
   }
+  // Linux headless Chromium can lose the GPU device importing a canvas
+  // shared image. Exercise the same WebGPU pipeline against a fresh real
+  // GPUTexture each frame, independent of the OS compositor.
+  function textureCanvas() {
+    let config, current
+    const ctx = {
+      configure(options) { config = options },
+      getCurrentTexture() {
+        return current ??= device.createTexture({
+          size:[canvas.width,canvas.height],format:config.format,usage:config.usage,
+        })
+      },
+      unconfigure() { current?.destroy(); current = undefined },
+    }
+    const canvas = {width:640,height:320,getContext:()=>ctx,discard:ctx.unconfigure}
+    return canvas
+  }
   function setup() {
-    const canvas = new OffscreenCanvas(640,320)
+    const canvas = textureTarget ? textureCanvas() : new OffscreenCanvas(640,320)
     const ctx = canvas.getContext('webgpu')
     const configure = ctx.configure.bind(ctx)
     ctx.configure = options => configure({...options,usage:options.usage | GPUTextureUsage.COPY_SRC})
@@ -90,6 +107,7 @@ async function compareFrames() {
         return pixels
       } finally {
         buffer.destroy()
+        canvas.discard?.()
       }
     }
     return {change,render,canvas,target}
