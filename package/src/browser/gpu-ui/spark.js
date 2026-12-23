@@ -111,11 +111,19 @@ export async function mountSpark(host,{instantiate,guest,runtime,css,init,effect
       flush()
     }finally{painting=false}
   }
+  // A host-only input writes directly to a native adapter (e.g. PTY).
+  // Guest state changes still schedule via replies and explicit invalidation.
+  // Existing truthy handlers retain their normal guest frame.
+  function handled(result){
+    if(!result)return false
+    if(result!=='host-only')schedule()
+    return true
+  }
   function key(e){
     const ui=surface.ui, id=ui.focusedNode()
     const secret=id && (ui.textInputFlags ? ui.textInputFlags(id)&2 : ui.isPassword(id))
     const cancelDrag=e.key==='Escape' && ui.hasInternalDrag?.()
-    if(!secret && !cancelDrag && shortcut?.(app,e)){schedule();return true}
+    if(!secret && !cancelDrag && handled(shortcut?.(app,e)))return true
     const down=e.type==='keydown'
     const keyName=e.key!=='f' && editorFormatShortcut(ui,id,e)?'f':e.key
     const flags=surface.ui.patchKey(...copy(keyName),keyboardModifiers(e),down)
@@ -144,11 +152,7 @@ export async function mountSpark(host,{instantiate,guest,runtime,css,init,effect
     try{afterPaint?.(renderer,overlays)}finally{overlays.finish()}
   }
   surface=mountUI(host,runtime,{html:'',css,fonts,dispatch,key,keyup:key,textDrag:typeof dragText==='function'?flush:undefined,
-    textInput:textInput && (text=>{
-      if(stopped || !textInput(app,text))return false
-      schedule()
-      return true
-    }),
+    textInput:textInput && (text=>!stopped && handled(textInput(app,text))),
     beforePaint:()=>surface.ui.setFrameTime(performance.now()/1000,motion.matches),afterPaint:painted,error})
   const overlays=createHostOverlays(host,surface.ui,find)
   const observer=new ResizeObserver(()=>{

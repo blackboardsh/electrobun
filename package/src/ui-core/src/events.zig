@@ -2146,7 +2146,10 @@ pub const Interaction = struct {
                 ix.gpa.free(e.focus_value);
                 e.focus_value = ix.gpa.dupe(u8, e.text.items) catch &.{};
                 e.release_tab = false;
-                if (keyboard and !ix.codeEditor(id) and !ix.markdownField(id)) {
+                // Terminal focus routes keys to the PTY. TUI mouse reporting
+                // consumes the press, so no local caret placement follows.
+                const terminal = doc.node(id).hasAttr(doc.atoms.readonly) and doc.getAttribute(id, "data-gpu-terminal") != null;
+                if (keyboard and !terminal and !ix.codeEditor(id) and !ix.markdownField(id)) {
                     e.anchor = 0;
                     e.caret = @intCast(e.text.items.len);
                 }
@@ -6074,6 +6077,30 @@ test "programmatic text selection honors UTF-8 boundaries and direction without 
     const e = try ui.ix.editState(id);
     try t.expectEqual(@as(u32, 6), e.anchor);
     try t.expectEqual(@as(u32, 2), e.caret);
+}
+
+test "keyboard focus preserves terminal selection and selects ordinary field text" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    try ui.setHtml("<textarea readonly data-gpu-terminal id='term'></textarea><input id='query'>");
+    const ix = &ui.ix;
+    const term = ui.doc.elementById("term");
+    const query = ui.doc.elementById("query");
+    try ix.setViewportWithCursor(term, "Codex", &.{}, 2);
+    try ix.setValue(query, "find");
+    try t.expect(ix.setSelectionRange(term, 3, 1));
+    ix.focus(query, true);
+    const field = try ix.editState(query);
+    try t.expect(field.anchor == 0 and field.caret == 4);
+    ix.focus(term, true);
+    const screen = try ix.editState(term);
+    try t.expect(screen.anchor == 3 and screen.caret == 1);
+    ix.blur();
+    try t.expect(ix.setSelectionRange(term, 2, 2));
+    ix.focus(term, true);
+    try t.expect(screen.anchor == 2 and screen.caret == 2);
 }
 
 test "IME on styled viewport follows the live cursor independently of selection" {
