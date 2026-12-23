@@ -461,6 +461,7 @@ pub const Engine = struct {
             .reverse_index = false,
             .has_hosts = .{},
             .hover_has_hosts = .{},
+            .hover = .{},
             .hover_siblings = .{},
             .active = .{},
             .focus_within = .{},
@@ -881,7 +882,10 @@ fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, ou
                 sens.siblings = true;
                 sens.reverse_index = true;
             },
-            .hover => hover = true,
+            .hover => {
+                hover = true;
+                addCandidates(&sens.hover, c, key);
+            },
             .active => addCandidates(&sens.active, c, key),
             .focus_within => addCandidates(&sens.focus_within, c, key),
             .has => |list| {
@@ -2527,4 +2531,24 @@ test "hover invalidation preserves sibling-relative :has and unkeyed siblings" {
     _ = try t.engine.update(t.doc);
     try std.testing.expect(t.styleOf("aside").color.eql(Color.black));
     try std.testing.expect(t.styleOf("b").color.eql(Color.black));
+}
+
+test "hover invalidation only forces descendants of matching ancestor compounds" {
+    var t = try TestEnv.init(
+        \\<style>.toolbar:is(:hover,:focus) button { color:#abc }</style>
+        \\<section><button>Other</button></section>
+        \\<div class="toolbar"><button>Action</button></div>
+    );
+    defer t.deinit();
+    const section = try querySelector(t.doc, t.doc.root, "section");
+    const toolbar = try querySelector(t.doc, t.doc.root, ".toolbar");
+    t.doc.setState(section, .{ .hover = true });
+    try std.testing.expect(!try t.engine.update(t.doc));
+    try std.testing.expect(t.doc.node(section).state.hover);
+    t.doc.setState(toolbar, .{ .hover = true });
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(t.styleOf(".toolbar button").color.eql(Color.hex(0xaabbcc)));
+    t.doc.setState(toolbar, .{});
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(!t.styleOf(".toolbar button").color.eql(Color.hex(0xaabbcc)));
 }

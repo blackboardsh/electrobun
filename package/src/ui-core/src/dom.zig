@@ -144,6 +144,7 @@ pub const Sensitivity = struct {
     /// Hover without other mutations cannot change structural selectors or
     /// :has() rules that depend only on attributes, classes or other states.
     hover_has_hosts: Candidates = .{ .universal = true },
+    hover: Candidates = .{ .universal = true },
     hover_siblings: Candidates = .{ .universal = true },
     active: Candidates = .{ .universal = true },
     focus_within: Candidates = .{ .universal = true },
@@ -583,10 +584,16 @@ pub const Document = struct {
         const within: u16 = @bitCast(State{ .focus_within = true });
         if (changed & active != 0 and !doc.sensitivity.active.matches(n)) changed &= ~active;
         if (changed & within != 0 and !doc.sensitivity.focus_within.matches(n)) changed &= ~within;
-        if (changed != 0) {
+        const hover: u16 = @bitCast(State{ .hover = true });
+        if ((old ^ new) == hover and !doc.sensitivity.hover.matches(n)) {
+            // No selector can read this hover bit. Replacing the element's
+            // style arena would also rebuild every child inheriting slices
+            // from it. Keep native scrollbar paint and state observers live.
+            doc.version += 1;
+            doc.needs_paint = true;
+        } else if (changed != 0) {
             doc.markStyleDirty(id);
             if (changed & doc.sensitivity.ancestor_states != 0) n.flags.force_subtree = true;
-            const hover: u16 = @bitCast(State{ .hover = true });
             if ((old ^ new) == hover) {
                 if (doc.sensitivity.hover_siblings.matches(n)) doc.markFollowingSiblings(id);
                 doc.markHasAncestorsMatching(id, &doc.sensitivity.hover_has_hosts);
