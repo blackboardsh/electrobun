@@ -29,6 +29,14 @@ struct guest {
 /* WABT uses one jump target per thread. Do not overwrite it on reentry. */
 static WASM_RT_THREAD_LOCAL int busy;
 
+/* Spark traps synchronously, never from a signal handler (required above).
+ * Use WABT's no-signal-mask jump path, preserving the same initialized,
+ * thread-local trap target and depth restoration as wasm_rt_impl_try().
+ * On Windows both paths use setjmp. Keep the checkpoint inside the caller. */
+#define SPARK_TRY() \
+    (WASM_RT_SAVE_STACK_DEPTH(), wasm_rt_set_unwind_target(&g_wasm_rt_jmp_buf), \
+     WASM_RT_SETJMP_EXN(g_wasm_rt_jmp_buf))
+
 static inline uint64_t pack_u32(u32 x) { return x; }
 static inline uint64_t pack_u64(u64 x) { return x; }
 static inline uint64_t pack_f32(f32 x) { u32 v; memcpy(&v, &x, 4); return v; }
@@ -63,7 +71,7 @@ API struct guest* spark_aot_v1_open(void *ctx, host_call invoke) {
     g->invoke = invoke;
     busy = 1;
     wasm_rt_init();
-    if (wasm_rt_impl_try()) {
+    if (SPARK_TRY()) {
         spark_aot_v1_close(g);
         busy = 0;
         return NULL;
@@ -76,7 +84,7 @@ API int spark_aot_v1_call(struct guest *g, uint32_t index, const uint64_t *args,
     if (busy) return 4;
     if (index >= export_count || count + 1 != strlen(exports[index].signature)) return 3;
     busy = 1;
-    if (wasm_rt_impl_try()) {
+    if (SPARK_TRY()) {
         busy = 0;
         return g->aborted ? 1 : 2;
     }

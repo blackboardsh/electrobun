@@ -3,6 +3,10 @@ const std = @import("std");
 const zw = @import("guest.zig");
 const t = std.testing;
 
+test {
+    _ = @import("component_vm.zig");
+}
+
 const State = struct {
     seen: i32 = 0,
     number: f64 = 0,

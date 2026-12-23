@@ -116,10 +116,7 @@ pub const Vm = struct {
     /// Allocate a pinned AssemblyScript string (runtime id 2, UTF-16LE).
     /// Input is host memory and must not alias the guest.
     pub fn lower(self: *Vm, text: []const u8) !u32 {
-        // calcUtf16LeLen assumes a complete code point after each lead byte.
-        // A host string can end in a truncated UTF-8 sequence.
-        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
-        const units = try std.unicode.calcUtf16LeLen(text);
+        const units = try utf16Units(text);
         if (units > std.math.maxInt(u32) / 2) return error.StringTooLong;
         const length = units * 2;
         const ptr = try self.call("__new", &.{ length, 2 });
@@ -133,12 +130,20 @@ pub const Vm = struct {
     /// view expires on the next guest call, including pin/unpin/lower.
     pub fn stringUtf16Le(self: *Vm, ptr: u32) ![]const u16 {
         if (ptr == 0) return &.{};
+        // No guest calls between reading the header and borrowing the body.
+        const mem = (self.state.guest.memory() orelse return error.NoGuestMemory).slice();
+        return readString(mem, ptr);
+    }
+
+    fn readString(mem: []const u8, ptr: u32) ![]const u16 {
         if (ptr < 8 or ptr % 2 != 0) return error.BadGuestString;
-        const header = try self.bytes(ptr - 8, 8);
+        if (ptr > mem.len) return error.GuestOutOfBounds;
+        const header = mem[ptr - 8 .. ptr];
         if (std.mem.readInt(u32, header[0..4], .little) != 2) return error.BadGuestString;
         const length = std.mem.readInt(u32, header[4..8], .little);
         if (length % 2 != 0) return error.BadGuestString;
-        const src: []align(2) const u8 = @alignCast(try self.bytes(ptr, length));
+        if (length > mem.len - ptr) return error.GuestOutOfBounds;
+        const src: []align(2) const u8 = @alignCast(mem[ptr..][0..length]);
         return std.mem.bytesAsSlice(u16, src);
     }
 
@@ -147,3 +152,41 @@ pub const Vm = struct {
         return std.unicode.utf16LeToUtf8Alloc(allocator, try self.stringUtf16Le(ptr));
     }
 };
+
+// After validating, count one unit for each leading byte and a second
+// for four-byte code points. This avoids decoding to scalar values both
+// when sizing the buffer and again when writing it.
+fn utf16Units(text: []const u8) !usize {
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+    var units: usize = 0;
+    for (text) |b| {
+        units += @intFromBool(b & 0xc0 != 0x80);
+        units += @intFromBool(b >= 0xf0);
+    }
+    return units;
+}
+
+test "AOT UTF-16 sizing validates UTF-8 and counts surrogate pairs" {
+    for ([_][]const u8{ "", "a", "alphabetical", "x\x00y", "é", "こんにちは", "a😀é中𐐷" }) |text| {
+        try std.testing.expectEqual(try std.unicode.calcUtf16LeLen(text), try utf16Units(text));
+    }
+    for ([_][]const u8{ "\x80", "\xc0\x80", "x\xf0\x9f", "\xed\xa0\x80", "\xf4\x90\x80\x80" }) |text| {
+        try std.testing.expectError(error.InvalidUtf8, utf16Units(text));
+    }
+}
+
+test "AOT borrowed strings validate runtime header and body against one memory view" {
+    const t = std.testing;
+    var bytes: [12]u8 align(2) = .{ 2, 0, 0, 0, 4, 0, 0, 0, 'a', 0, 'b', 0 };
+    try t.expectEqualSlices(u16, &.{ 'a', 'b' }, try Vm.readString(&bytes, 8));
+    try t.expectError(error.GuestOutOfBounds, Vm.readString(bytes[0..10], 8));
+    try t.expectError(error.GuestOutOfBounds, Vm.readString(&bytes, 14));
+    try t.expectError(error.BadGuestString, Vm.readString(&bytes, 6));
+    try t.expectError(error.BadGuestString, Vm.readString(&bytes, 9));
+    bytes[4] = 3;
+    try t.expectError(error.BadGuestString, Vm.readString(&bytes, 8));
+    bytes[4] = 0;
+    try t.expectEqual(0, (try Vm.readString(bytes[0..8], 8)).len);
+    bytes[0] = 1;
+    try t.expectError(error.BadGuestString, Vm.readString(&bytes, 8));
+}
