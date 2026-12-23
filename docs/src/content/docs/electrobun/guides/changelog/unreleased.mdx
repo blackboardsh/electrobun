@@ -23,6 +23,20 @@ without bundling Dawn. **Thumper** is an optional scene library for 3D content.
   with measured heights. Only the visible rows and a configurable buffer
   need to participate in reactive updates. The app controls data fetching.
 
+### GPU UI rendering and large lists
+
+- Paint-only changes can skip layout. Hover styles now update fewer unrelated
+  descendants. GPU UI can reuse drawing commands and hit targets for unchanged
+  groups of labels and rows, with a cache capped at 256 KiB per display list.
+- The CPU renderer speeds up rounded controls and checks for changed text
+  during scrolling. Fixed overlays stay anchored when their container scrolls.
+- Accessibility snapshots can reuse unchanged labels and control state while
+  updating bounds as elements move.
+- Spark’s [virtual lists](/electrobun/apis/ui/components/#custom-rows-in-a-spark-component)
+  can reuse custom rows that remain in view as you scroll. Use `cachedRow`
+  for pure renderers whose dependencies are tracked. Use `render` for rows
+  that depend on external state.
+
 ### Experimental Spark ahead-of-time compilation
 
 Set `build.spark.optimize` to `"releaseFast"` to compile trusted desktop app
