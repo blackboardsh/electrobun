@@ -23,6 +23,27 @@ without bundling Dawn. **Thumper** is an optional scene library for 3D content.
   with measured heights. Only the visible rows and a configurable buffer
   need to participate in reactive updates. The app controls data fetching.
 
+### Experimental Spark ahead-of-time compilation
+
+Set `build.spark.optimize` to `"releaseFast"` to compile trusted desktop app
+code to a native library for each target. The build strips symbols by default
+and omits the original Wasm module. The default `"releaseSmall"` mode ships
+the Wasm module and runs it with the interpreter.
+
+We compiled the same **1.66 MiB** Dash UI Wasm module for all six desktop
+targets. The stripped native library added about **3.3 MiB** on average
+compared with shipping the Wasm module alone.
+
+| Target | ARM64 | x64 |
+| --- | ---: | ---: |
+| macOS | 5.03 MiB | 4.75 MiB |
+| Windows | 4.94 MiB | 4.97 MiB |
+| Linux | 5.02 MiB | 4.92 MiB |
+
+These are uncompressed UI library sizes before release signing. They exclude
+the host executable, runtime dependencies and assets. The size difference
+will vary by app.
+
 ## Existing GPU apps
 
 The `bun-ui` and `zig-ui` starters still enable `bundleWGPU` and include
