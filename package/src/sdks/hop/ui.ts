@@ -200,6 +200,17 @@ export class ReadSet {
 
 export type RowRenderer = (owner: State, item: State, index: i32) => View
 
+class SavedRow {
+  mount: Request | null = currentMount
+  module: string
+  slot: string
+  constructor(public owner: State, public item: State, public render: RowRenderer,
+              public reads: ReadSet, public view: View) {
+    this.module = owner.component
+    this.slot = owner.slotKey
+  }
+}
+
 // Reusable list geometry for arbitrary row views. Indices are zero-based
 // and end is exclusive. Fixed-height lists need no measurement storage.
 export class VirtualList {
@@ -239,17 +250,43 @@ export class VirtualList {
       tree.set(i, (tree.has(i) ? tree.get(i) : 0) + delta)
     return true
   }
-  render(owner: State, key: string, renderItem: RowRenderer | null = null): View {
+  // Opt in only for pure rows that read tracked state and return a fresh,
+  // complete subtree. Unlike render(), these views must not be mutated.
+  private saved: Map<i32,SavedRow> | null = null
+  cachedRow(owner: State, item: State, index: i32, renderItem: RowRenderer): View {
+    assert(index >= this.start && index < this.end)
+    if (this.saved == null) this.saved = new Map<i32,SavedRow>()
+    const saved = this.saved!
+    if (saved.has(index)) {
+      const prior = saved.get(index)
+      if (prior.item === item && prior.owner === owner && prior.mount === currentMount &&
+          prior.module == owner.component && prior.slot == owner.slotKey &&
+          prior.render === renderItem && prior.reads.reuse()) return prior.view
+    }
+    const reads = new ReadSet()
+    reads.begin()
+    const row = this.row(owner,item,index,renderItem)
+    reads.end()
+    if (reads.current()) saved.set(index,new SavedRow(owner,item,renderItem,reads,row.assumeImmutable()))
+    else saved.delete(index)
+    return row
+  }
+  private row(owner: State, item: State, index: i32, renderItem: RowRenderer | null): View {
+    const row = renderItem != null ? renderItem(owner,item,index)
+      : h("div","eb-virtual-row",item.get("label",item.get("name")))
+        .attr("role","listitem").style("height:"+this.estimate.toString()+"px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis")
+    if (!row.identity.length) row.key(item.get("id",index.toString()))
+    return row.attr("aria-posinset",(index+1).toString()).attr("aria-setsize",this.count.toString())
+  }
+  render(owner: State, key: string, renderItem: RowRenderer | null = null, cache: bool = false): View {
     const group = h("div","eb-virtual-rows").attr("role","list")
     const items = owner.visibleRows(key,this)
+    if (!cache || renderItem == null) this.saved = null
     if (this.before) group.add(this.spacer("before",this.before))
     for (let i=0; i<items.length; i++) {
       const index = this.start+i, item = items[i]
-      const row = renderItem != null ? renderItem(owner,item,index)
-        : h("div","eb-virtual-row",item.get("label",item.get("name")))
-          .attr("role","listitem").style("height:"+this.estimate.toString()+"px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis")
-      if (!row.identity.length) row.key(item.get("id",index.toString()))
-      group.add(row.attr("aria-posinset",(index+1).toString()).attr("aria-setsize",this.count.toString()))
+      group.add(cache && renderItem != null ? this.cachedRow(owner,item,index,renderItem)
+        : this.row(owner,item,index,renderItem))
     }
     if (this.after) group.add(this.spacer("after",this.after))
     return group
@@ -257,11 +294,13 @@ export class VirtualList {
   private spacer(key: string, height: i32): View {
     return h("div").key("space:"+key).attr("aria-hidden","true").style("height:"+height.toString()+"px;flex:none")
   }
-  reset(): void { this.deltas = null }
+  reset(): void { this.deltas = null; this.saved = null }
   update(count: i32, top: i32, height: i32, estimate: i32, overscan: i32): void {
     estimate = max(1,estimate)
     if (this.estimate != estimate || count < this.count) this.reset()
     this.estimate = estimate
+    if (count != this.count) this.saved = null // aria-setsize changed
+    const oldStart = this.start, oldEnd = this.end
     this.count = max(0,count)
     const total = this.offset(this.count)
     height = max(1,height)
@@ -271,6 +310,18 @@ export class VirtualList {
     this.end = min(this.count,this.indexAt(top+height+overscan-1)+1)
     this.before = this.offset(this.start)
     this.after = total-this.offset(this.end)
+    // Retain only the overlap. Never keep a per-record cache for the full list.
+    const saved = this.saved
+    if (saved != null && (this.start != oldStart || this.end != oldEnd)) {
+      if (this.start >= oldEnd || this.end <= oldStart) this.saved = null
+      else {
+        const keys = saved.keys()
+        for (let i=0; i<keys.length; ++i) {
+          const index = keys[i]
+          if (index < this.start || index >= this.end) saved.delete(index)
+        }
+      }
+    }
   }
 }
 

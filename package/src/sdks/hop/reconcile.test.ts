@@ -1,4 +1,4 @@
-import { h, View, State, ReadSet, effects, pending } from "./ui"
+import { h, View, State, ReadSet, effects, pending, enter, Request, Event } from "./ui"
 import { lookup, packetLength, packetPointer, reconcile, reconcileUnchanged } from "./reconcile"
 
 function word(offset: usize): i32 { return load<i32>(packetPointer() + offset) }
@@ -57,7 +57,72 @@ function testVirtualRows(): void {
   assert(empty.start == 0 && empty.end == 0 && empty.before == 0 && empty.after == 0)
 }
 
+function retainedItem(owner: State, item: State, index: i32): View {
+  rendered++
+  const row = h("button","",owner.get("prefix")+item.get("label"))
+    .on("click","select",item.get("id"))
+  row.owner = owner
+  return row
+}
+function testRetainedRows(): void {
+  const source = new State(), viewport = new State(), items = source.rows("items")
+  for (let i=0; i<100; ++i) {
+    const item = new State(source)
+    item.set("id",i.toString())
+    item.set("label","row "+i.toString())
+    items.push(item)
+  }
+  rendered = 0
+  let range = viewport.virtualList(items.length,1000,100,20,40)
+  const first = range.render(source,"items",retainedItem,true)
+  assert(rendered == 9 && first.children![2].identity == "49")
+  range = viewport.virtualList(items.length,1020,100,20,40)
+  const reads = new ReadSet()
+  reads.begin()
+  const second = range.render(source,"items",retainedItem,true)
+  reads.end()
+  assert(rendered == 10 && second.children![1] === first.children![2])
+  assert(second.children![1].read("aria-posinset") == "50")
+  items[48].set("label","offscreen")
+  assert(reads.current())
+  items[49].set("label","changed")
+  assert(!reads.current())
+  const changed = range.render(source,"items",retainedItem,true)
+  assert(rendered == 11 && changed.children![1].text == "changed")
+  const temp = items[50]
+  items[50] = items[51]
+  items[51] = temp
+  const reordered = range.render(source,"items",retainedItem,true)
+  assert(rendered == 13 && reordered.children![2].identity == "51")
+  assert(reordered.children![2].handlers![0].arg == "51")
+  source.set("prefix","new ")
+  const updated = range.render(source,"items",retainedItem,true)
+  assert(rendered == 22 && updated.children![1].text == "new changed")
+  const mount = new Request(source,"list",new Event("mount"))
+  enter(mount)
+  range.render(source,"items",retainedItem,true)
+  assert(rendered == 31)
+  enter(null)
+  range.render(source,"items",customItem,true)
+  assert(rendered == 40)
+  range.render(source,"items",retainedItem,true)
+  assert(rendered == 49)
+  items.pop()
+  range = viewport.virtualList(items.length,1020,100,20,40)
+  const shorter = range.render(source,"items",retainedItem,true)
+  assert(rendered == 58 && shorter.children![1].read("aria-setsize") == "99")
+  // Returning from a non-overlapping window builds fresh views. The cache
+  // never retains the data or handlers of every row previously visited.
+  viewport.virtualList(items.length,0,100,20,40)
+  range = viewport.virtualList(items.length,1020,100,20,40)
+  range.render(source,"items",retainedItem,true)
+  assert(rendered == 67)
+  range.render(source,"items",retainedItem)
+  assert(rendered == 76)
+}
+
 export function test(): void {
+  testRetainedRows()
   testVirtualRows()
   const root = h("div")
   const row = h("button", "main", "A").attr("title", "old").on("click", "open")

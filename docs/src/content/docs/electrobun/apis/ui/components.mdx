@@ -401,6 +401,19 @@ the buffer on either side of the viewport in logical pixels. Omit
 count and buffered rows. Reading the entire list in the same view would
 subscribe it to offscreen changes too.
 
+For expensive custom rows, use `range.render(state, "results", resultRow, true)`
+to reuse rows shared by consecutive windows. The cache only retains rows in the
+current window, including its buffer. Reuse requires the same record, index,
+renderer, owner and mount, with all observed state still current. Changing
+the list length rebuilds the rows to refresh `aria-setsize`.
+
+Opt in only for a pure renderer that returns a fresh, complete view and reads
+all changing inputs from tracked `State`. Give each record a stable key. Avoid
+mutating the returned views or relying on untracked globals, clocks or effects.
+If you assemble a filtered list yourself, call
+`range.cachedRow(state, item, index, resultRow)` for each buffered index and
+track the filtered membership in the parent.
+
 In the layout handler, save `event.x` as `top` and `event.y` as `height`.
 For variable heights, call `viewport.measureRow(I32.parseInt(event.arg), event.y)`
 on resize. Call `viewport.resetRows()` when replacing or reordering records.
