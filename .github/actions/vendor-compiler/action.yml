@@ -1,0 +1,35 @@
+name: Reuse pristine Zig
+description: Restore the checksum-pinned upstream compiler independently of Hutch and CEF
+inputs:
+  seed:
+    description: Seed the archive cache on main
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: plan
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        SEED: ${{ inputs.seed }}
+      run: node "$GITHUB_ACTION_PATH/archive.mjs" plan
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      id: archive
+      if: steps.plan.outputs.key != ''
+      with:
+        path: .ci-zig-archive
+        key: ${{ steps.plan.outputs.key }}
+    - if: steps.archive.outputs.cache-hit == 'true' && inputs.seed != 'true'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: node "$GITHUB_ACTION_PATH/archive.mjs" restore
+    - if: steps.plan.outputs.key != '' && inputs.seed == 'true' && github.ref == 'refs/heads/main' && steps.archive.outputs.cache-hit != 'true'
+      id: seed
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: node "$GITHUB_ACTION_PATH/archive.mjs" seed
+    - if: steps.seed.outcome == 'success'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: .ci-zig-archive
+        key: ${{ steps.plan.outputs.key }}

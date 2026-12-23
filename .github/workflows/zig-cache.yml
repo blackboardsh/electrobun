@@ -1,6 +1,11 @@
 name: Warm Zig toolchains
 on:
   workflow_dispatch:
+    inputs:
+      vendor_only:
+        type: boolean
+        default: false
+        description: Only warm pristine archives
   schedule:
     - cron: '23 4 * * 1,4'
 env:
@@ -25,10 +30,15 @@ jobs:
         with:
           node-version: '24.22.1'
           package-manager-cache: false
-      - run: node --test .github/actions/managed-compiler/cache.test.mjs
-      - uses: ./.github/actions/install-hutch
+      - run: node --test .github/actions/managed-compiler/cache.test.mjs .github/actions/vendor-compiler/archive.test.mjs
+      - uses: ./.github/actions/vendor-compiler
+        with:
+          seed: 'true'
+      - if: inputs.vendor_only != true
+        uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - uses: ./.github/actions/managed-compiler
+      - if: inputs.vendor_only != true
+        uses: ./.github/actions/managed-compiler
         with:
           seed: 'true'

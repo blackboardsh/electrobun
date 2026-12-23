@@ -269,6 +269,8 @@ jobs:
           job: vm
           ref: ${{ inputs.ref || github.ref }}
 
+      - uses: ./.github/actions/vendor-compiler
+
       - name: Install dependencies
         working-directory: package
         run: hutch run install
