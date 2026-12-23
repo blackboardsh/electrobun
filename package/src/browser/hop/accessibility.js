@@ -4,9 +4,9 @@ const roles = ('group button link checkbox radio textbox textbox text heading im
   'combobox tab tablist dialog menu menuitem switch table row cell toolbar navigation main form separator status alert').split(' ')
 const decoder = new TextDecoder()
 let surfaceId = 0
-// Only retain flags on the mirror. In particular, never cache a second copy
+// Only retain numeric metadata on the mirror. Never cache a second copy
 // of app text, source buffers or credentials.
-const previousBits = Symbol('semantic state')
+const previous = Symbol('semantic state')
 const protectedField = 1 << 11
 
 function attr(el, name, value) {
@@ -117,15 +117,16 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
     function float() { off += 4; return data.getFloat32(off - 4, true) }
     function string() {
       const length = uint()
+      if (!length) return ''
       off += length
       return decoder.decode(new Uint8Array(data.buffer, off - length, length))
     }
     const next = new Map(), parents = [], count = uint()
-    const top = { el: mirror, x: 0, y: 0 }
+    const rootParent = { el: mirror, x: 0, y: 0 }
     let active, focused
     const lists = tabPanels && new Map()
     for (let i = 0; i < count; i++) {
-      const id = uint(), parent = parents[uint()] ?? top
+      const id = uint(), parent = parents[uint()] ?? rootParent
       const kind = data.getUint8(off++), role = roles[kind], level = data.getUint8(off++)
       const bits = data.getUint16(off, true)
       off += 2
@@ -133,10 +134,12 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
       const min = float(), max = float(), now = float()
       const name = string(), value = string(), desc = string()
       let el = elements.get(id)
-      if (el?.dataset.kind !== String(kind)) {
+      let state = el?.[previous]
+      if (state?.kind !== kind) {
         el?.remove()
         el = create(id, kind)
         el.dataset.kind = kind
+        state = el[previous] = {kind}
       }
       next.set(id, el)
       parents.push({ el, x, y })
@@ -144,9 +147,17 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
       const before = parent.last ? parent.last.nextSibling : parent.el.firstChild
       if (before !== el) parent.el.insertBefore(el, before)
       parent.last = el
-      const style = 'position:absolute;pointer-events:none;box-sizing:border-box;padding:0;border:0;margin:0;left:' +
-        (x - parent.x) + 'px;top:' + (y - parent.y) + 'px;width:' + w + 'px;height:' + h + 'px'
-      attr(el, 'style', style)
+      // A changed row delivers a complete snapshot. Compare parent-relative
+      // geometry before formatting CSS or touching unchanged DOM attributes.
+      const left = x - parent.x, top = y - parent.y
+      if (state.left !== left || state.top !== top || state.w !== w || state.h !== h) {
+        attr(el, 'style', 'position:absolute;pointer-events:none;box-sizing:border-box;padding:0;border:0;margin:0;left:' +
+          left + 'px;top:' + top + 'px;width:' + w + 'px;height:' + h + 'px')
+        state.left = left
+        state.top = top
+        state.w = w
+        state.h = h
+      }
       if (role === 'text') {
         if (el.textContent !== name) el.textContent = name
         continue
@@ -154,14 +165,21 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
       if (bits & 1) active = el.id
       attr(el, 'aria-label', name)
       attr(el, 'aria-description', desc)
-      attr(el, 'aria-level', level || null)
-      const old = el[previousBits]
+      if (state.level !== level) {
+        attr(el, 'aria-level', level || null)
+        state.level = level
+      }
+      const old = state.bits
       if (old !== bits) {
-        el[previousBits] = bits
+        state.bits = bits
         attr(el, 'aria-disabled', bits & 2 ? true : null)
         attr(el, 'aria-expanded', bits & 48 ? !!(bits & 16) : role === 'combobox' ? false : null)
         attr(el, 'aria-required', bits & 128 ? true : null)
         attr(el, 'aria-readonly', bits & 256 ? true : null)
+        if (role === 'checkbox' || role === 'radio' || role === 'switch')
+          attr(el, 'aria-checked', bits & 8 ? 'mixed' : !!(bits & 4))
+        if (role === 'button') attr(el, 'aria-pressed', bits & 1024 ? (bits & 8 ? 'mixed' : !!(bits & 4)) : null)
+        if (role === 'tab') attr(el, 'aria-selected', !!(bits & 64))
       }
       if (tabPanels && (role === 'button' || (role === 'tab' && tabPanels.has(id)))) {
         if (bits & 2 || !(bits & 512)) attr(el, 'tabindex', null)
@@ -179,10 +197,6 @@ export function accessibility(root, ui, copy, repaint, fail, tabPanels) {
           }
         }
       } else if (old !== bits) attr(el, 'tabindex', bits & 512 || role === 'textbox' ? -1 : null)
-      if (['checkbox','radio','switch'].includes(role))
-        attr(el, 'aria-checked', bits & 8 ? 'mixed' : !!(bits & 4))
-      if (role === 'button') attr(el, 'aria-pressed', bits & 1024 ? (bits & 8 ? 'mixed' : !!(bits & 4)) : null)
-      if (role === 'tab') attr(el, 'aria-selected', !!(bits & 64))
       if (role === 'slider' || role === 'progressbar') {
         attr(el, 'aria-valuemin', min)
         attr(el, 'aria-valuemax', max)
