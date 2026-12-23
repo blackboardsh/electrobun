@@ -630,6 +630,7 @@ pub const Engine = struct {
                 std.mem.swap(std.heap.ArenaAllocator, &o.arena, &fresh.arena);
                 doc.retire(fresh, retiredNodeStyleFree);
             } else n.style = fresh;
+            doc.invalidatePaint(id);
             e.restyled += 1;
             doc.needs_paint = true;
         }

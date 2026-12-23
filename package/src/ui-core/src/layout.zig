@@ -420,6 +420,10 @@ pub const Layout = struct {
             doc.node(root_el).flags.layout_dirty = true;
         }
         if (!doc.node(root_el).flags.layout_dirty and !doc.node(doc.root).flags.layout_dirty) return false;
+        // Paint captures absolute coordinates and may also depend on
+        // anonymous inline fragments. Retire them before any reflow.
+        doc.layout_epoch +%= 1;
+        doc.has_paint_slots = false;
         L.computed = 0;
         L.cache_hits = 0;
         _ = L.scratch.reset(.retain_capacity);

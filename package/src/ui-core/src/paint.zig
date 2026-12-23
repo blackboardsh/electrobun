@@ -83,6 +83,7 @@ pub const HitRegion = struct {
 
 pub const DisplayList = struct {
     arena: std.heap.ArenaAllocator,
+    retained: Retained = .{},
     cmds: std.ArrayList(Cmd) = .empty,
     /// hit-test regions in paint order (last = topmost)
     hits: std.ArrayList(HitRegion) = .empty,
@@ -99,6 +100,7 @@ pub const DisplayList = struct {
         return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
     }
     pub fn deinit(dl: *DisplayList) void {
+        dl.arena.child_allocator.free(dl.retained.buffer);
         dl.arena.deinit();
     }
     pub fn reset(dl: *DisplayList) void {
@@ -268,6 +270,127 @@ const PaintMark = struct {
     }
 };
 
+/// Cache non-overlapping, self-contained normal-flow runs. The first paint
+/// after layout never records. Subsequent paint-only frames can reuse labels,
+/// rows and whole static groups. The single allocation includes all glyphs,
+/// commands, hit regions and metadata, and is bounded per display list.
+const Retained = struct {
+    const Entry = struct {
+        node: NodeId,
+        x: f32,
+        y: f32,
+        clip: Rect,
+        ink: Rect,
+        revision: u64,
+        scroll_x: f32,
+        scroll_y: f32,
+        cmds: []const Cmd,
+        hits: []const HitRegion,
+    };
+    const limit = 256 * 1024;
+    buffer: []u8 = &.{},
+    storage: std.heap.FixedBufferAllocator = undefined,
+    entries: []Entry = &.{},
+    count: usize = 0,
+    epoch: ?u64 = null,
+    owner: ?*Document = null,
+    scale: f32 = 0,
+    recording: bool = false,
+    reused: usize = 0,
+    cold_frames: u8 = 0,
+    empty_sample: bool = false,
+
+    fn begin(r: *Retained, p: *Painter) void {
+        // Scroll offsets or style edits can invalidate most of a sample.
+        // Rebuild only after sustained misses, never twice in one frame.
+        if (r.count != 0 and r.reused * 2 < r.count) {
+            r.cold_frames += 1;
+            if (r.cold_frames == 16) r.count = 0;
+        } else r.cold_frames = 0;
+        p.doc.paint_revision +%= 1;
+        if (r.recording and r.count == 0) r.empty_sample = true;
+        r.reused = 0;
+        r.recording = false;
+        if (r.epoch != p.doc.layout_epoch or r.owner != p.doc or r.scale != p.scale) {
+            r.count = 0;
+            r.empty_sample = false;
+            r.epoch = p.doc.layout_epoch;
+            r.owner = p.doc;
+            r.scale = p.scale;
+            return;
+        }
+        if (r.count != 0 or r.empty_sample or p.dl.hits.items.len < 16) return;
+        const gpa = p.dl.arena.child_allocator;
+        const size = @min(limit, p.dl.hits.items.len *| 256);
+        if (size > r.buffer.len) {
+            const next = gpa.alloc(u8, size) catch return;
+            gpa.free(r.buffer);
+            r.buffer = next;
+        }
+        r.cold_frames = 0;
+        r.storage = .init(r.buffer);
+        r.entries = r.storage.allocator().alloc(Entry, r.buffer.len / 512) catch return;
+        r.recording = true;
+    }
+
+    fn replay(r: *Retained, p: *Painter, n: *const dom.Node, x: f32, y: f32) !bool {
+        const slot = n.paint_slot;
+        if (slot == 0 or slot > r.count) return false;
+        const entry = &r.entries[slot - 1];
+        if (entry.node != n.id or entry.revision != n.paint_revision or
+            entry.x != x or entry.y != y or entry.scroll_x != n.scroll_x or entry.scroll_y != n.scroll_y or
+            !entry.clip.eql(p.currentClip()) or !entry.ink.eql(p.currentInk())) return false;
+        try p.dl.cmds.appendSlice(p.a(), entry.cmds);
+        try p.dl.hits.appendSlice(p.a(), entry.hits);
+        r.reused += 1;
+        return true;
+    }
+
+    fn capture(r: *Retained, p: *Painter, mark: PaintMark, n: *dom.Node, x: f32, y: f32) void {
+        const dl = p.dl;
+        if (mark.drag_regions != dl.drag_regions.items.len or mark.no_drag_regions != dl.no_drag_regions.items.len or
+            mark.surfaces != dl.surfaces.items.len) return;
+        const cmds = dl.cmds.items[mark.cmds..];
+        const hits = dl.hits.items[mark.hits..];
+        if (cmds.len == 0 or (cmds.len < 3 and hits.len < 4)) return;
+        // Keep only value commands and make glyphs independent of both
+        // the frame arena and the style/shape data retired by Ui.update.
+        for (cmds) |c| switch (c) {
+            .glyphs, .rect, .border, .shadow, .push_clip, .pop_clip => {},
+            else => return,
+        };
+        const a = r.storage.allocator();
+        const start = r.storage.end_index;
+        const copy = a.dupe(Cmd, cmds) catch return;
+        for (copy) |*cmd| if (cmd.* == .glyphs) {
+            cmd.glyphs.glyphs = a.dupe(GlyphInstance, cmd.glyphs.glyphs) catch {
+                r.storage.end_index = start;
+                return;
+            };
+        };
+        const targets = a.dupe(HitRegion, hits) catch {
+            r.storage.end_index = start;
+            return;
+        };
+        r.entries[r.count] = .{
+            .node = n.id,
+            .revision = n.paint_revision,
+            .x = x,
+            .y = y,
+            .clip = p.currentClip(),
+            .ink = p.currentInk(),
+            .scroll_x = n.scroll_x,
+            .scroll_y = n.scroll_y,
+            .cmds = copy,
+            .hits = targets,
+        };
+        r.count += 1;
+        n.paint_slot = @intCast(r.count);
+        p.doc.has_paint_slots = true;
+        if (r.count == r.entries.len) r.recording = false;
+    }
+};
+
 const Deferred = struct {
     it: Item,
     z: i32,
@@ -291,9 +414,12 @@ pub const Painter = struct {
     scale: f32 = 1,
     /// no html/body background leaves the canvas transparent, not white
     transparent_canvas: bool = false,
+    /// Increment whenever a subtree depends on external paint state.
+    dynamic: usize = 0,
 
     pub fn paint(p: *Painter) !void {
         const doc = p.doc;
+        p.dl.retained.begin(p);
         p.dl.reset();
         p.dl.width = p.L.viewport_w;
         p.dl.height = p.L.viewport_h;
@@ -327,6 +453,10 @@ pub const Painter = struct {
 
     fn currentClip(p: *const Painter) Rect {
         return if (p.clip_path) |path| path.hit else unbounded;
+    }
+
+    fn currentInk(p: *const Painter) Rect {
+        return if (p.clip_path) |path| path.ink else unbounded;
     }
 
     fn pushClip(p: *Painter, entry: ClipEntry) !void {
@@ -548,6 +678,7 @@ pub const Painter = struct {
     }
 
     fn defer_(p: *Painter, list: *std.ArrayList(Deferred), it: Item, st: *const Style, px: f32, py: f32) !void {
+        p.dynamic += 1;
         p.order += 1;
         const origin = if (st.position == .fixed) p.L.fixedParentOrigin(it) else [2]f32{ px, py };
         try list.append(p.a(), .{
@@ -569,6 +700,14 @@ pub const Painter = struct {
         const bb = Rect{ .x = x, .y = y, .w = box.w, .h = box.h };
         const visible = st.visibility == .visible;
         const radii = radiiOf(st, bb);
+        // Replaced content consults external hooks. Clip containers have
+        // independent scroll positions. Image URLs can become ready without
+        // a style or layout change. Propagate the boundary to all ancestors.
+        const replaced = it.pseudo == .none and layout.isReplaced(doc, it.node);
+        if (p.dl.retained.recording) {
+            if (replaced or st.background_image.len != 0) p.dynamic += 1;
+            if (st.clipsContent()) p.dynamic += 1;
+        }
         const is_root = it.pseudo == .none and it.node == doc.documentElement();
         const is_body = it.pseudo == .none and doc.node(it.node).tag == doc.atoms.body and doc.node(it.node).parent == doc.documentElement();
 
@@ -583,7 +722,7 @@ pub const Painter = struct {
         if (flow) |mark| mark.* = PaintMark.capture(p.dl);
 
         // replaced content
-        if (it.pseudo == .none and layout.isReplaced(doc, it.node)) {
+        if (replaced) {
             if (visible) try p.paintReplaced(it, st, box, bb);
             if (visible and doc.node(it.node).tag == doc.atoms.textarea) {
                 const pad = bb.inset(box.border);
@@ -653,6 +792,24 @@ pub const Painter = struct {
             }
             const kx = cx + kb.x + kb.rel_x;
             const ky = cy + kb.y + kb.rel_y;
+            const cache = &p.dl.retained;
+            const node = doc.node(k.node);
+            if ((cache.recording or cache.count != 0) and k.pseudo == .none and node.first_child != null_id and
+                !p.inside_layer and p.transforms.items.len == 0 and !p.clippedOut(null))
+            {
+                if (!cache.recording and try cache.replay(p, node, kx, ky)) continue;
+                if (cache.recording) {
+                    const mark = PaintMark.capture(p.dl);
+                    // The root's own scroll offset is part of the key.
+                    // A descendant's independent scroll blocks capture.
+                    const before = p.dynamic + @as(usize, @intFromBool(kst.clipsContent()));
+                    const count = cache.count;
+                    try p.paintElement(k, kst, kb, kx, ky, deferred, null);
+                    // A descendant capture already owns part of this range.
+                    if (p.dynamic == before and count == cache.count and cache.recording) cache.capture(p, mark, node, kx, ky);
+                    continue;
+                }
+            }
             try p.paintElement(k, kst, kb, kx, ky, deferred, null);
         }
     }

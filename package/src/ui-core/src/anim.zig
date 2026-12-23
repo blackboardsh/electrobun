@@ -831,6 +831,7 @@ pub const Animator = struct {
     }
 
     fn markDirty(a: *Animator, id: NodeId, p: PropId) void {
+        a.doc.invalidatePaint(id);
         a.doc.needs_paint = true;
         if (affectsLayout(p)) a.doc.markLayoutDirty(id);
     }

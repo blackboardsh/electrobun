@@ -445,3 +445,96 @@ test "CSS rendering: positioned siblings replay a nested clip once per run acros
         try t.expectEqual(if (scrolled) [4]u8{ 0, 255, 0, 255 } else [4]u8{ 0, 0, 255, 255 }, image.get(40, 30));
     }
 }
+
+// Render the same, already laid-out tree into a fresh display list. This
+// also catches stale caret/text hit targets that a pixel diff cannot see.
+fn expectFullPaint(ui: *Ui) !void {
+    const paint = @import("paint.zig");
+    var full = paint.DisplayList.init(t.allocator);
+    defer full.deinit();
+    var painter = paint.Painter{ .doc = ui.doc, .L = &ui.layout, .dl = &full, .hooks = ui.paint_hooks, .scale = ui.scale };
+    try painter.paint();
+    try t.expectEqualDeep(full.cmds.items, ui.dl.cmds.items);
+    try t.expectEqualDeep(full.hits.items, ui.dl.hits.items);
+    try t.expectEqualDeep(full.drag_regions.items, ui.dl.drag_regions.items);
+    try t.expectEqualDeep(full.surfaces.items, ui.dl.surfaces.items);
+    var actual = try pixels(ui);
+    defer actual.deinit(t.allocator);
+    var expected = try cpu.Image.init(t.allocator, 240, 240);
+    defer expected.deinit(t.allocator);
+    var renderer = cpu.Renderer.init(t.allocator, ui.fonts);
+    defer renderer.deinit();
+    renderer.store = &ui.images;
+    try renderer.render(&full, &expected, 1);
+    try t.expectEqualSlices(u8, expected.px, actual.px);
+}
+
+test "CSS rendering: retained flow groups preserve pixels and hits through hover, scroll and replacement" {
+    const ui = try scene(
+        \\<style>body{margin:0}section{overflow:auto;width:210px;height:140px}
+        \\div{padding:2px;height:26px;background:#abcdef;border:1px solid #f84}
+        \\span:hover{color:red;pointer-events:none}div:hover{background:#55e}
+        \\#pin{position:fixed;left:190px;top:9px;z-index:8;background:#a88}
+        \\</style><section id="s"><div>A<span id="a">one</span></div><div id="b">two</div>
+        \\<div>three</div><div>four</div><div>five</div><div>six</div><div>seven</div>
+        \\<div>eight</div><div>nine</div><div>ten</div></section><aside id="pin">!</aside>
+    );
+    defer ui.destroy();
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    try t.expect(ui.dl.retained.count >= 6);
+    try t.expect(ui.dl.retained.buffer.len <= 256 * 1024);
+    try expectFullPaint(ui);
+    // Invalidate just the descendant, then its row and the next row.
+    ui.doc.setState(ui.doc.elementById("a"), .{ .hover = true });
+    _ = try ui.update();
+    try t.expect(ui.dl.retained.reused >= 5);
+    try expectFullPaint(ui);
+    ui.ix.pointerMove(65, 43, .{});
+    _ = try ui.update();
+    try t.expect(ui.dl.retained.reused >= 4);
+    try expectFullPaint(ui);
+    try t.expect(ui.ix.scrollTo(ui.doc.elementById("s"), 0, 60));
+    _ = try ui.update();
+    try t.expectEqual(0, ui.dl.retained.reused);
+    try expectFullPaint(ui);
+    try t.expect(ui.ix.scrollTo(ui.doc.elementById("s"), 0, 0));
+    _ = try ui.update();
+    try t.expect(ui.dl.retained.reused >= 4);
+    try expectFullPaint(ui);
+    ui.doc.destroy(ui.doc.elementById("b"));
+    _ = try ui.update();
+    try t.expectEqual(0, ui.dl.retained.count);
+    try expectFullPaint(ui);
+}
+
+test "CSS rendering: retained clipped labels track scroll offsets and animated colors" {
+    const ui = try scene(
+        \\<style>body{margin:0}div{height:18px;width:140px;overflow:hidden;border:1px solid #666;
+        \\background:red;white-space:nowrap}</style><div id="row">a long line to scroll horizontally</div>
+        \\<div>label</div><div>label</div><div>label</div><div>label</div>
+        \\<div>label</div><div>label</div><div>label</div><div>label</div>
+    );
+    defer ui.destroy();
+    const id = ui.doc.elementById("row");
+    for (0..2) |_| {
+        ui.doc.needs_paint = true;
+        _ = try ui.update();
+    }
+    try t.expect(ui.doc.node(id).paint_slot != 0);
+    const prior = ui.dl.retained.reused;
+    try t.expect(prior > 1);
+    ui.doc.node(id).scroll_x = 17;
+    ui.doc.needs_paint = true;
+    _ = try ui.update();
+    try t.expectEqual(prior - 1, ui.dl.retained.reused);
+    try expectFullPaint(ui);
+    ui.doc.node(id).scroll_x = 0;
+    try ui.animator.springTo(id, .background_color, .{ .color = Color.hex(0x003399) }, .{});
+    for (0..3) |frame| {
+        ui.tick(@as(f64, @floatFromInt(frame + 1)) / 60);
+        _ = try ui.update();
+        try t.expectEqual(prior - 1, ui.dl.retained.reused);
+        try expectFullPaint(ui);
+    }
+}

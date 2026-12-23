@@ -93,8 +93,10 @@ pub const Node = struct {
     style: ?*anyopaque = null,
     /// layout box; owned by the layout system
     box: ?*anyopaque = null,
-    /// render-side cache (text shaping etc.)
-    render_cache: ?*anyopaque = null,
+    /// One-based hint into the display list. Only valid for a matching node
+    /// in the current layout. Never a pointer into a previous frame.
+    paint_slot: u32 = 0,
+    paint_revision: u64 = 0,
 
     scroll_x: f32 = 0,
     scroll_y: f32 = 0,
@@ -183,6 +185,9 @@ pub const Document = struct {
     /// selectors may depend on
     needs_full_restyle: bool = true,
     needs_paint: bool = true,
+    layout_epoch: u64 = 0,
+    has_paint_slots: bool = false,
+    paint_revision: u64 = 0,
 
     focused: NodeId = null_id,
     hovered: NodeId = null_id,
@@ -676,6 +681,20 @@ pub const Document = struct {
     // -----------------------------------------------------------------------
     // Dirty bits
     // -----------------------------------------------------------------------
+
+    /// A paint-only style change can invalidate a retained ancestor even
+    /// when no layout work is scheduled (including inherited text color).
+    pub fn invalidatePaint(doc: *Document, id: NodeId) void {
+        if (!doc.has_paint_slots) return;
+        var current = id;
+        while (current != null_id) {
+            const n = doc.node(current);
+            // Coalesce sibling changes along their shared ancestor path.
+            if (n.paint_revision == doc.paint_revision) break;
+            n.paint_revision = doc.paint_revision;
+            current = n.parent;
+        }
+    }
 
     pub fn markStyleDirty(doc: *Document, id: NodeId) void {
         const n = doc.node(id);
