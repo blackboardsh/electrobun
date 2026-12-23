@@ -467,6 +467,24 @@ inside metadata, and non-JSON objects are rejected. The complete notification
 options must fit within 64 KiB of UTF-8 JSON, and an explicit `id` must contain
 1–256 UTF-8 bytes.
 
+On macOS, `actions` adds buttons. Pressing one reports its `id` as
+`actionIdentifier`:
+
+```ts
+Utils.showNotification({
+  title: "Export complete",
+  actions: [
+    { id: "open", title: "Open" },
+    { id: "later", title: "Later" },
+  ],
+});
+```
+
+Action ids must be unique, contain 1–256 UTF-8 bytes, and not be `default`. Pressing a
+button does not bring the app forward. Windows, Linux, and the legacy macOS
+notification API show the notification without buttons;
+`Utils.notificationCapabilities.actions` is `false` on Windows and Linux.
+
 Click events are delivered to the running main process. Notifications clicked
 after the app has quit are not guaranteed to relaunch it or replay events into a
 new process. Use a packaged app with notification permission to verify delivery
