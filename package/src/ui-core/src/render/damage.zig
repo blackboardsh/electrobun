@@ -363,7 +363,22 @@ pub const Cache = struct {
     // A single virtualized row can carry over 100 stack instructions.
     // Limit resynchronization cost when most of the viewport changes.
     fn nearby(w: *const Walk, target: Cmd) bool {
-        for (w.cmds[w.index..][0..@min(w.cmds.len - w.index, 512)]) |cmd| if (same(target, cmd)) return true;
+        const tag = std.meta.activeTag(target);
+        for (w.cmds[w.index..][0..@min(w.cmds.len - w.index, 512)]) |*cmd| {
+            if (std.meta.activeTag(cmd.*) != tag) continue;
+            // Scrolling runs change vertical position together. Reject them
+            // before copying the command and comparing every glyph or edge.
+            switch (target) {
+                .rect => |r| if (r.rect.y != cmd.rect.rect.y) continue,
+                .border => |b| if (b.rect.y != cmd.border.rect.y) continue,
+                .glyphs => |g| {
+                    const other = cmd.glyphs.glyphs;
+                    if (g.glyphs.len != other.len or (other.len != 0 and g.glyphs[0].y != other[0].y)) continue;
+                },
+                else => {},
+            }
+            if (same(target, cmd.*)) return true;
+        }
         return false;
     }
 };
@@ -579,4 +594,28 @@ test "deep clip stacks preserve damage across sibling replacements and transform
             else => try std.testing.expectEqual(target.w, dirty[2]),
         }
     }
+}
+
+test "damage lookahead rejects moved rows but verifies exact matches at the same Y" {
+    const glyphs = [_]paint.GlyphInstance{
+        .{ .font = 0, .id = 'A', .x = 4, .y = 16 },
+        .{ .font = 0, .id = 'B', .x = 12, .y = 16 },
+    };
+    var changed = glyphs;
+    changed[1].id = 'C';
+    var moved = glyphs;
+    moved[0].y = 30;
+    const items = [_]Cmd{
+        .{ .rect = .{ .rect = .{ .y = 16, .w = 32, .h = 32 }, .radii = .{}, .color = .black } },
+        .{ .glyphs = .{ .glyphs = &.{}, .color = .black, .size = 16 } },
+        .{ .glyphs = .{ .glyphs = &moved, .color = .black, .size = 16 } },
+        .{ .glyphs = .{ .glyphs = &changed, .color = .black, .size = 16 } },
+        .{ .glyphs = .{ .glyphs = &glyphs, .color = .black, .size = 16 } },
+    };
+    const walk = Cache.Walk{ .cmds = &items, .scope = .{ .transform = .identity } };
+    try std.testing.expect(Cache.nearby(&walk, items[1]));
+    try std.testing.expect(Cache.nearby(&walk, items[4]));
+    var before = walk;
+    before.cmds = items[0..4];
+    try std.testing.expect(!Cache.nearby(&before, items[4]));
 }
