@@ -1770,6 +1770,13 @@ pub const Layout = struct {
         return .{ x, y };
     }
 
+    /// Fixed boxes are stored relative to their parent's layout origin.
+    /// Recover it without the paint-time scroll or relative offsets.
+    pub fn fixedParentOrigin(L: *Layout, item: Item) [2]f32 {
+        const parent = if (item.pseudo == .none) L.doc.node(item.node).parent else item.node;
+        return L.offsetToAncestor(.{ .node = parent }, L.doc.documentElement());
+    }
+
     fn placeAbsolute(L: *Layout, pa: AbsPending, cb: Item, kst: *const Style, viewport: bool) !void {
         const cbb = L.getBox(cb).?;
         var cb_x: f32 = cbb.border.left;

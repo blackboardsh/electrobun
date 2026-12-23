@@ -302,13 +302,16 @@ test "CSS rendering: a clipped list paints only intersecting labels and icons, p
         }
         var labels: usize = 0;
         var icons: usize = 0;
+        var clips: usize = 0;
         for (ui.dl.cmds.items) |cmd| switch (cmd) {
             .glyphs => labels += 1,
             .image => icons += 1,
+            .push_clip => clips += 1,
             else => {},
         };
         try t.expect(labels >= 2 and labels <= 4);
         try t.expect(icons >= 2 and icons <= 4);
+        try t.expect(clips <= 1 + labels + icons);
         var image = try pixels(ui);
         defer image.deinit(t.allocator);
         try t.expectEqual([4]u8{ 255, 0, 0, 255 }, image.get(3, 27));
@@ -373,5 +376,72 @@ test "CSS rendering: a sole inline run paints once after flex and retains intera
         var image = try pixels(ui);
         defer image.deinit(t.allocator);
         try t.expectEqual(@as(u8, if (open) 0 else 255), image.get(130, 10)[0]);
+    }
+}
+
+test "CSS rendering: positioned siblings replay a nested clip once per run across scrolling" {
+    const ui = try scene(
+        \\<style>body{margin:0}main{width:80px;height:60px;overflow:hidden;border-radius:12px}
+        \\section{width:120px;height:40px;overflow:auto;scrollbar-width:none}
+        \\div{position:relative;height:20px;background:#ff0000}
+        \\#blue{background:#0000ff}#last{background:#00ff00}
+        \\#popup{display:none;position:fixed;left:110px;top:4px;width:12px;height:12px;
+        \\background:#ff0000;box-shadow:12px 0 2px #000}</style>
+        \\<main><section id="list"><div></div><div id="blue"></div><div></div>
+        \\<div></div><aside id="popup"></aside><div></div><div></div><div></div><div id="last"></div></section></main>
+    );
+    defer ui.destroy();
+    const list = ui.doc.elementById("list");
+    const last = ui.doc.elementById("last");
+    const popup = ui.doc.elementById("popup");
+    var renderer = cpu.Renderer.init(t.allocator, ui.fonts);
+    defer renderer.deinit();
+    var cache = @import("render/damage.zig").Cache{ .arena = .init(t.allocator) };
+    defer cache.deinit();
+    var target = try cpu.Image.init(t.allocator, 240, 240);
+    defer target.deinit(t.allocator);
+    for (0..4) |step| {
+        const scrolled = step > 0;
+        const opened = step == 2;
+        if (step == 1) {
+            try t.expect(ui.ix.scrollTo(list, 0, 120));
+            _ = try ui.update();
+        }
+        if (step >= 2) {
+            try ui.doc.setStyleProperty(popup, "display", if (opened) "block" else "none");
+            _ = try ui.update();
+        }
+        var pushes: usize = 0;
+        var pops: usize = 0;
+        for (ui.dl.cmds.items) |cmd| switch (cmd) {
+            .push_clip => pushes += 1,
+            .pop_clip => pops += 1,
+            else => {},
+        };
+        // Both original clips have empty flow. Only retain the replay for
+        // all eight rows. An intervening fixed overlay splits that run.
+        try t.expectEqual(@as(usize, if (opened) 4 else 2), pushes);
+        try t.expectEqual(opened, ui.dl.hitTest(115, 10) == popup);
+        try t.expectEqual(pushes, pops);
+        const visible = if (scrolled) last else ui.doc.elementById("blue");
+        try t.expectEqual(visible, ui.dl.hitTest(40, 30));
+        try t.expect(ui.dl.hitTest(86, 30) != visible);
+        var retained = false;
+        for (ui.dl.hits.items) |hit| if (hit.node == last) {
+            retained = true;
+            try t.expectEqual(80, hit.clip.w);
+            try t.expectEqual(40, hit.clip.h);
+        };
+        try t.expect(retained);
+        var image = try pixels(ui);
+        defer image.deinit(t.allocator);
+        _ = try cache.render(&renderer, &ui.dl, &target, 1);
+        try t.expectEqualSlices(u8, image.px, target.px);
+        try t.expectEqual(opened, image.get(128, 10)[0] < 128);
+        const white = [4]u8{ 255, 255, 255, 255 };
+        try t.expectEqual(white, image.get(0, 0));
+        try t.expectEqual(white, image.get(86, 30));
+        try t.expectEqual(white, image.get(40, 46));
+        try t.expectEqual(if (scrolled) [4]u8{ 0, 255, 0, 255 } else [4]u8{ 0, 0, 255, 255 }, image.get(40, 30));
     }
 }

@@ -57,7 +57,7 @@ pub const Cmd = union(enum) {
     image: struct { rect: Rect, radii: Corners, image: u32, src: Rect, opacity: f32 = 1, pixelated: bool = false, version: u32 = 0 },
     /// a native surface (webview, wgpu view) occupies this rect
     surface: struct { rect: Rect, node: NodeId },
-    push_clip: struct { rect: Rect, radii: Corners },
+    push_clip: ClipEntry,
     pop_clip,
     push_layer: struct { opacity: f32, bounds: Rect, filters: []const style_mod.Filter = &.{}, backdrop: []const style_mod.Filter = &.{}, radii: Corners = .{} },
     pop_layer,
@@ -218,6 +218,28 @@ pub const TextState = struct {
 };
 
 const ClipEntry = struct { rect: Rect, radii: Corners };
+const unbounded = Rect{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
+
+/// Immutable for this frame. Sibling stacking contexts retain one pointer
+/// rather than copying their entire clip stack on deferral and again on use.
+/// Keep exact hit bounds separate from the one-device-pixel ink margin.
+const ClipPath = struct {
+    parent: ?*const ClipPath,
+    depth: usize,
+    entry: ClipEntry,
+    hit: Rect,
+    ink: Rect,
+
+    fn replay(path: *const ClipPath, dl: *DisplayList) !void {
+        // Renderers still need every original rounded clip in parent-first
+        // order. Walk backwards into the reserved slice without recursion.
+        const cmds = try dl.cmds.addManyAsSlice(dl.a(), path.depth);
+        var current: ?*const ClipPath = path;
+        while (current) |clip| : (current = clip.parent) {
+            cmds[clip.depth - 1] = .{ .push_clip = clip.entry };
+        }
+    }
+};
 
 /// A boundary between complete paint sequences. Keep hit testing and native
 /// surfaces in the same order as the commands that draw them.
@@ -253,7 +275,7 @@ const Deferred = struct {
     /// absolute position of the element's parent box origin
     px: f32,
     py: f32,
-    clips: []const ClipEntry,
+    clip_path: ?*const ClipPath,
     transforms: []const geom.Transform,
 };
 
@@ -262,7 +284,7 @@ pub const Painter = struct {
     L: *layout.Layout,
     dl: *DisplayList,
     hooks: Hooks = .{},
-    clips: std.ArrayList(ClipEntry) = .empty,
+    clip_path: ?*const ClipPath = null,
     transforms: std.ArrayList(geom.Transform) = .empty,
     order: u32 = 0,
     inside_layer: bool = false,
@@ -299,29 +321,47 @@ pub const Painter = struct {
     }
 
     fn currentInverse(p: *const Painter) geom.Transform {
+        if (p.transforms.items.len == 0) return geom.Transform.identity;
         return p.currentTransform().invert() orelse geom.Transform.identity;
     }
 
-    fn currentClip(p: *Painter) Rect {
-        var r = Rect{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
-        for (p.clips.items) |c| r = r.intersect(c.rect);
-        return r;
+    fn currentClip(p: *const Painter) Rect {
+        return if (p.clip_path) |path| path.hit else unbounded;
+    }
+
+    fn pushClip(p: *Painter, entry: ClipEntry) !void {
+        const pad = 1 / p.scale;
+        const viewport = Rect{ .w = p.dl.width, .h = p.dl.height };
+        const ink = if (p.clip_path) |path| path.ink else viewport.outset(pad);
+        const path = try p.a().create(ClipPath);
+        path.* = .{
+            .parent = p.clip_path,
+            .depth = if (p.clip_path) |parent| parent.depth + 1 else 1,
+            .entry = entry,
+            .hit = p.currentClip().intersect(entry.rect),
+            .ink = ink.intersect(entry.rect.outset(pad)),
+        };
+        try p.dl.push(.{ .push_clip = entry });
+        p.clip_path = path;
+    }
+
+    fn popClip(p: *Painter) !void {
+        // A clipped-out label may still contribute hits or deferred boxes
+        // without producing ink. Those already retain their own clip data.
+        if (p.dl.cmds.getLast() == .push_clip) {
+            _ = p.dl.cmds.pop();
+        } else try p.dl.push(.pop_clip);
+        p.clip_path = p.clip_path.?.parent;
     }
 
     // Only reject ink constrained by explicit clipping, never infer text
     // bounds from a line box. Glyphs, shadows and decorations may overhang.
     // Layers may sample outside the clip and transforms change clip spaces.
     fn clippedOut(p: *const Painter, bounds: ?Rect) bool {
-        if (p.inside_layer or p.transforms.items.len != 0 or p.clips.items.len == 0) return false;
-        const pad = 1 / p.scale;
-        const viewport = Rect{ .w = p.dl.width, .h = p.dl.height };
-        var area = viewport.outset(pad);
-        if (bounds) |r| area = area.intersect(r.outset(pad));
-        for (p.clips.items) |clip| {
-            area = area.intersect(clip.rect.outset(pad));
-            if (area.isEmpty()) return true;
-        }
-        return false;
+        const path = p.clip_path orelse return false;
+        if (p.inside_layer or p.transforms.items.len != 0) return false;
+        if (bounds) |r| return path.ink.intersect(r.outset(1 / p.scale)).isEmpty();
+        return path.ink.isEmpty();
     }
 
     fn addHit(p: *Painter, node: NodeId, st: *const Style, r: Rect, radii: Corners, text: bool) !void {
@@ -396,12 +436,11 @@ pub const Painter = struct {
         var i: usize = 0;
         if (deferred.items.len > 0 and deferred.items[0].z < 0) {
             const negative = PaintMark.capture(p.dl);
-            while (i < deferred.items.len and deferred.items[i].z < 0) : (i += 1) {
-                try p.paintDeferred(deferred.items[i]);
-            }
+            while (i < deferred.items.len and deferred.items[i].z < 0) i += 1;
+            try p.paintDeferred(deferred.items[0..i]);
             flow.insertBefore(p.dl, negative);
         }
-        for (deferred.items[i..]) |d| try p.paintDeferred(d);
+        try p.paintDeferred(deferred.items[i..]);
 
         if (pushed_layer) {
             // the layer must cover everything painted into it: shadows and
@@ -467,38 +506,58 @@ pub const Painter = struct {
         return acc;
     }
 
-    fn paintDeferred(p: *Painter, d: Deferred) !void {
-        // re-establish the clip/transform context captured at deferral
-        const saved_clips = p.clips;
+    fn paintDeferred(p: *Painter, items: []const Deferred) !void {
+        // Positioned siblings in a scroll container typically have the same
+        // clip path. Keep the original stacking order and replay that path
+        // only once per consecutive run. A transform starts its own run.
+        var i: usize = 0;
+        while (i < items.len) {
+            const first = i;
+            i += 1;
+            if (items[first].transforms.len == 0) {
+                while (i < items.len and items[i].clip_path == items[first].clip_path and items[i].transforms.len == 0) i += 1;
+            }
+            try p.paintDeferredRun(items[first..i]);
+        }
+    }
+
+    fn paintDeferredRun(p: *Painter, items: []const Deferred) !void {
+        const d = items[0];
+        const saved_path = p.clip_path;
         const saved_tf = p.transforms;
-        p.clips = .empty;
+        p.clip_path = d.clip_path;
         p.transforms = .empty;
         for (d.transforms) |t| {
             try p.dl.push(.{ .push_transform = t });
             try p.transforms.append(p.a(), t);
         }
-        for (d.clips) |c| {
-            try p.dl.push(.{ .push_clip = .{ .rect = c.rect, .radii = c.radii } });
-            try p.clips.append(p.a(), c);
+        if (d.clip_path) |path| try path.replay(p.dl);
+        const start = p.dl.cmds.items.len;
+        for (items) |item| try p.paintStackingContext(item.it, item.px, item.py, false);
+        if (d.clip_path) |path| {
+            if (p.dl.cmds.items.len == start) {
+                p.dl.cmds.shrinkRetainingCapacity(start - path.depth);
+            } else {
+                const pops = try p.dl.cmds.addManyAsSlice(p.a(), path.depth);
+                @memset(pops, .pop_clip);
+            }
         }
-        try p.paintStackingContext(d.it, d.px, d.py, false);
-        for (d.clips) |_| try p.dl.push(.pop_clip);
         for (d.transforms) |_| try p.dl.push(.pop_transform);
-        p.clips = saved_clips;
+        p.clip_path = saved_path;
         p.transforms = saved_tf;
     }
 
     fn defer_(p: *Painter, list: *std.ArrayList(Deferred), it: Item, st: *const Style, px: f32, py: f32) !void {
         p.order += 1;
-        // fixed elements escape scroll clips of ancestors (but keep transforms)
-        const clips: []const ClipEntry = if (st.position == .fixed) &.{} else try p.a().dupe(ClipEntry, p.clips.items);
+        const origin = if (st.position == .fixed) p.L.fixedParentOrigin(it) else [2]f32{ px, py };
         try list.append(p.a(), .{
             .it = it,
             .z = st.z_index orelse 0,
             .order = p.order,
-            .px = px,
-            .py = py,
-            .clips = clips,
+            .px = origin[0],
+            .py = origin[1],
+            // Fixed descendants escape scroll clips, but keep transforms.
+            .clip_path = if (st.position == .fixed) null else p.clip_path,
             .transforms = try p.a().dupe(geom.Transform, p.transforms.items),
         });
     }
@@ -541,13 +600,10 @@ pub const Painter = struct {
 
         // clip for overflow
         const clip = st.clipsContent();
-        var pushed_clip = false;
         if (clip) {
             const pad = Rect{ .x = x + box.border.left, .y = y + box.border.top, .w = @max(0, box.w - box.border.horizontal()), .h = @max(0, box.h - box.border.vertical()) };
             const inner_r = radii.shrink(@max(box.border.left, box.border.top));
-            try p.dl.push(.{ .push_clip = .{ .rect = pad, .radii = inner_r } });
-            try p.clips.append(p.a(), .{ .rect = pad, .radii = inner_r });
-            pushed_clip = true;
+            try p.pushClip(.{ .rect = pad, .radii = inner_r });
         }
         const sx: f32 = if (clip) p.doc.node(it.node).scroll_x else 0;
         const sy: f32 = if (clip) p.doc.node(it.node).scroll_y else 0;
@@ -565,9 +621,8 @@ pub const Painter = struct {
             try p.paintBlockChildren(it, st, cx, cy, deferred);
         }
 
-        if (pushed_clip) {
-            try p.dl.push(.pop_clip);
-            _ = p.clips.pop();
+        if (clip) {
+            try p.popClip();
             // scrollbars for scroll containers
             if (visible) try p.paintScrollbars(it, st, box, bb, 0);
         }
@@ -878,9 +933,7 @@ pub const Painter = struct {
                 clip.rect.x += gutter.w;
                 clip.rect.w -= gutter.w;
             }
-            try p.clips.append(p.a(), clip);
-            defer _ = p.clips.pop();
-            try p.dl.push(.{ .push_clip = .{ .rect = clip.rect, .radii = clip.radii } });
+            try p.pushClip(clip);
             const ox = content.x - scroll_x;
             const oy = content.y - scroll_y;
             if (numbered and active < il.lines.len and (ts == null or (ts.?.anchor == ts.?.caret and ts.?.extra_selections.len == 0))) {
@@ -1006,7 +1059,7 @@ pub const Painter = struct {
                     try p.dl.push(.{ .rect = .{ .rect = .{ .x = @round((ox + c.x) * p.scale) / p.scale, .y = oy + c.y, .w = 1.5, .h = c.h }, .radii = .{}, .color = caret_color } });
                 }
             };
-            try p.dl.push(.pop_clip);
+            try p.popClip();
             if (map) |g| try minimap.draw(p.dl, g, il, p.L.controlText(it.node), st.color, palette.?, ts != null and ts.?.show_minimap_thumb);
             if (box.editor_overview and il.lines.len > 0 and content.h >= 4) {
                 if (ts) |state| {
