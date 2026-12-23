@@ -16,6 +16,105 @@
 }
 @end
 
+// Read the drawable, not the backing texture. This also checks that the
+// retained pixels were copied onto each fresh drawable.
+static NSData *readback(MetalUI &m, TestLayer *layer) {
+    const auto w=layer.result.width, h=layer.result.height;
+    auto frame=[layer.device newBufferWithLength:w*h*4 options:MTLResourceStorageModeShared];
+    auto cmd=[m.uiQueue commandBuffer];
+    auto blit=[cmd blitCommandEncoder];
+    [blit copyFromTexture:layer.result sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+          sourceSize:MTLSizeMake(w,h,1) toBuffer:frame destinationOffset:0 destinationBytesPerRow:w*4 destinationBytesPerImage:w*h*4];
+    [blit endEncoding];
+    [cmd commit]; [cmd waitUntilCompleted];
+    return cmd.error ? nil : [NSData dataWithBytes:frame.contents length:w*h*4];
+}
+
+static int compareRetained(id<MTLDevice> device) {
+    MetalUI m{}, ref{};
+    MetalUI *presenters[]={&m,&ref};
+    for (MetalUI *ui : presenters) {
+        auto layer=[TestLayer layer];
+        layer.frame=CGRectMake(0,0,256,128);
+        layer.device=device;
+        layer.framebufferOnly=NO;
+        ui->uiLayer=layer;
+        if (!ui->initMetalUI()) return 10;
+    }
+    float p[6][56]={};
+    auto rect=[&](int i,float x,float y,float w,float h) {
+        p[i][0]=p[i][4]=x; p[i][1]=p[i][5]=y;
+        p[i][2]=p[i][6]=w; p[i][3]=p[i][7]=h;
+    };
+    for (auto &r:p) {
+        r[15]=r[28]=r[32]=r[35]=r[54]=r[55]=1;
+        r[42]=r[43]=1e9;
+    }
+    // Two disjoint gradients, one image, and an isolated opacity group.
+    rect(0,0,0,256,128);
+    p[0][4]=p[0][5]=-1; p[0][6]=p[0][7]=1e6;
+    for (int i=1;i<=2;++i) {
+        rect(i,i==1 ? 4 : 200,i==1 ? 4 : 100,40,20);
+        p[i][38]=3; p[i][16]=p[i][0]+20; p[i][18]=1; p[i][20]=40; p[i][24]=.5/512;
+    }
+    rect(3,120,70,16,16); p[3][38]=6;
+    rect(4,4,90,40,20); p[4][12]=1;
+    rect(5,0,0,256,128); p[5][38]=7; p[5][28]=.5;
+    uint8_t lut[256][4]={}, texel[]={0,255,0,255};
+    for (int i=0;i<256;++i) { lut[i][0]=i; lut[i][3]=255; }
+    uintptr_t images[][6]={{3,1,1,1,1,(uintptr_t)texel}};
+    uint32_t ops[][2]={{4,1},{5,0}};
+    NSData *previous=nil;
+    auto compare=[&](bool retained) -> bool {
+        @autoreleasepool {
+            ref.history={}; // always render a full frame
+            for (MetalUI *ui : presenters) {
+                ui->thunderAtlas(2,0,0,256,1,lut);
+                if (!ui->thunderUIRender(p[0][2],128,1,p,sizeof(p),false,images,1,ops,2)) return false;
+            }
+            auto actual=readback(m,(TestLayer *)m.uiLayer);
+            auto expected=readback(ref,(TestLayer *)ref.uiLayer);
+            if (!!m.history.texture!=retained || ![actual isEqualToData:expected] ||
+                [actual isEqualToData:previous]) return false;
+            previous=actual;
+            return true;
+        }
+    };
+    if (!compare(false)) return 11;
+    auto move=[&] { ++p[1][16]; --p[2][16]; };
+    move();
+    if (!compare(true)) return 12; // seed
+    move();
+    MetalUIDamage damage{};
+    if (!m.history.sparse(damage,p,sizeof(p),256,128,1) || damage.count!=2 ||
+        !compare(true) || m.layers[0]) return 13; // untouched layer skipped
+    p[4][36]=20;
+    if (!compare(true) || !m.layers[0]) return 14;
+    p[4][36]=p[4][37]=-1000;
+    if (!compare(true)) return 15;
+    ++images[0][2]; texel[0]=255;
+    if (!compare(false)) return 16;
+    move();
+    if (!compare(true)) return 17;
+    ops[0][0]=3; // include image in opacity group
+    if (!compare(false)) return 18;
+    move();
+    if (!compare(true)) return 19;
+    for (auto &t:lut) t[1]=255;
+    if (!compare(false)) return 20;
+    move();
+    if (!compare(true)) return 21;
+    p[0][2]=320;
+    if (!compare(false)) return 22;
+    move();
+    if (!compare(true)) return 23;
+    p[0][15]=.5;
+    if (!compare(false)) return 24;
+    m.thunderUIRelease();
+    ref.thunderUIRelease();
+    return 0;
+}
+
 int main() {
     @autoreleasepool {
         auto layer=[TestLayer layer];layer.device=MTLCreateSystemDefaultDevice();
@@ -86,5 +185,6 @@ int main() {
         // The retained texture must be released after dismissing the scrim.
         if (!m.thunderUIRender(64,64,1,scene,sizeof(scene),false) || m.layers[0]) return 9;
         m.thunderUIRelease();
+        return compareRetained(layer.device);
     }
 }

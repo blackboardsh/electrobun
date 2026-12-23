@@ -36,6 +36,147 @@ static bool presentBitmap(CALayer *bitmap, unsigned w, unsigned h, const void *r
     return true;
 }
 
+// A Metal drawable has no guaranteed previous contents. For repeated sparse
+// updates, retain one private color texture and copy it to each new drawable.
+// The submitted shared buffer already holds an immutable primitive snapshot.
+struct MetalUIDamage {
+    MTLScissorRect regions[8];
+    size_t count;
+
+    static size_t area(MTLScissorRect r) { return r.width * r.height; }
+
+    // Match vs_main's device-space quad. Rotations, skew, layer composites
+    // and large coordinates take the normal full path rather than rounding
+    // a possibly imprecise bound inward.
+    static bool bounds(const float *p, float scale, unsigned w, unsigned h, MTLScissorRect &r) {
+        if (p[32] != 1 || p[33] != 0 || p[34] != 0 || p[35] != 1 || !(p[38] < 7)) return false;
+        for (int i=0; i<4; ++i) if (!(fabsf(p[i]) < 65536)) return false;
+        if (!(fabsf(p[36]) < 65536 && fabsf(p[37]) < 65536) || p[2] < 0 || p[3] < 0) return false;
+        const double x = (double(p[0])+p[36])*scale, y = (double(p[1])+p[37])*scale;
+        auto left = (size_t)fmax(0, floor(x)-2), top = (size_t)fmax(0, floor(y)-2);
+        auto right = (size_t)fmax(0, fmin(w, ceil(x + p[2]*scale)+2));
+        auto bottom = (size_t)fmax(0, fmin(h, ceil(y + p[3]*scale)+2));
+        r = right <= left || bottom <= top ? MTLScissorRect{} : MTLScissorRect{left,top,right-left,bottom-top};
+        return true;
+    }
+
+    // Avoid multiplying the image bindings and draw calls by the number of
+    // regions. Only submit a batch to the scissors it can actually touch.
+    unsigned mask(const float *p, size_t n, float s, unsigned w, unsigned h) const {
+        const unsigned all = (1u << count)-1;
+        unsigned bits = 0;
+        for (size_t i=0; i<n && bits!=all; ++i) {
+            MTLScissorRect a;
+            if (!bounds(p+56*i,s,w,h,a)) return all;
+            for (size_t j=0; j<count; ++j) {
+                auto b = regions[j];
+                if (a.x < b.x+b.width && a.y < b.y+b.height && b.x < a.x+a.width && b.y < a.y+a.height)
+                    bits |= 1u<<j;
+            }
+        }
+        return bits;
+    }
+
+    bool add(const float *p, float scale, unsigned w, unsigned h) {
+        MTLScissorRect r;
+        if (!bounds(p,scale,w,h,r)) return false;
+        if (!r.width || !r.height) return true;
+        for (size_t i=0; i<count;) {
+            auto a = regions[i];
+            size_t l = MIN(a.x,r.x), t = MIN(a.y,r.y);
+            MTLScissorRect merged{l,t,MAX(a.x+a.width,r.x+r.width)-l,MAX(a.y+a.height,r.y+r.height)-t};
+            // Overlapping scissors would blend translucent pixels twice.
+            // A nearby pair also merits one draw when little area is wasted.
+            bool overlap = merged.width < a.width+r.width && merged.height < a.height+r.height;
+            if (overlap || area(merged) <= area(a)+area(r)+2048) {
+                r = merged;
+                regions[i] = regions[--count];
+                i = 0;
+            } else ++i;
+        }
+        if (count == 8) return false;
+        regions[count++] = r;
+        return true;
+    }
+};
+
+struct MetalUIHistory {
+    id<MTLBuffer> batch;
+    id<MTLTexture> texture;
+    NSData *images, *layers;
+    unsigned width, height;
+    float scale;
+
+    static bool match(NSData *d, const void *bytes, size_t n) {
+        return d.length == n && (!n || !memcmp(d.bytes,bytes,n));
+    }
+
+    // A scissored redraw replays the opaque document background first.
+    // Enforce the canonical full-surface quad from render/gpu.zig, including
+    // its oversized square fill and device clip, before reusing old pixels.
+    static bool covers(const float *p, unsigned w, unsigned h, float scale) {
+        return p[0]==0 && p[1]==0 && p[2]==float(w)/scale && p[3]==float(h)/scale &&
+               p[4]==-1 && p[5]==-1 && p[6]==1e6f && p[7]==1e6f &&
+               p[8]==0 && p[9]==0 && p[10]==0 && p[11]==0 && p[15]==1 &&
+               p[32]==1 && p[33]==0 && p[34]==0 && p[35]==1 &&
+               p[36]==0 && p[37]==0 && p[38]==0 && p[39]==0 &&
+               p[40]<=0 && p[41]<=0 && p[42]>=w && p[43]>=h;
+    }
+
+    bool sparse(MetalUIDamage &damage, const void *bytes, size_t len,
+                unsigned w, unsigned h, float s) const {
+        if (!batch || width!=w || height!=h || scale!=s || batch.length!=len) return false;
+        const auto from = static_cast<const float *>(batch.contents);
+        const auto to = static_cast<const float *>(bytes);
+        for (size_t i=0; i<len/sizeof(float); i+=56) {
+            if (memcmp(from+i,to+i,224)==0) continue;
+            if (!i || !damage.add(from+i,s,w,h) || !damage.add(to+i,s,w,h)) return false;
+        }
+        size_t area=0;
+        for (size_t i=0; i<damage.count; ++i) area+=damage.area(damage.regions[i]);
+        // Extra draw calls and a whole-frame copy are only worthwhile on
+        // small regions. Also cap total vertex work across all scissors.
+        return area*3 < size_t(w)*h && len*damage.count <= 4*1024*1024;
+    }
+
+    bool prepare(MetalUIDamage &damage, id<MTLTexture> output, unsigned w, unsigned h, float s,
+                 const void *bytes, size_t len, const uintptr_t (*records)[6], size_t imageCount,
+                 const uint32_t (*ops)[2], size_t opCount) {
+        if (output.framebufferOnly || output.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+            output.width != w || output.height != h || size_t(w)*h > 8*1024*1024 ||
+            !(s>=1 && s<=8) || !len || len%224 || len>2*1024*1024 ||
+            imageCount>1024 || opCount>1024 || !covers(static_cast<const float *>(bytes),w,h,s))
+            return false;
+        // A backdrop samples pixels outside the scissors. Opacity groups
+        // are legal because they are rendered in full into separate layers.
+        for (size_t i=0; i<opCount; ++i) if (ops[i][1]>1 || !ops[i][0]) return false;
+        size_t nr=imageCount*sizeof(*records), no=opCount*sizeof(*ops);
+        if (!match(images,records,nr) || !match(layers,ops,no)) {
+            images = nr ? [NSData dataWithBytes:records length:nr] : nil;
+            layers = no ? [NSData dataWithBytes:ops length:no] : nil;
+            batch = nil;
+        }
+        if (!sparse(damage,bytes,len,w,h,s)) {
+            texture = nil;
+            damage.count = 0;
+        } else if (!texture && damage.count) {
+            // Avoid allocating for static windows. The first sparse change
+            // seeds the texture in full, subsequent changes load and patch it.
+            auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:output.pixelFormat
+                                   width:w height:h mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget;
+            texture = [output.device newTextureWithDescriptor:d];
+            damage.count = 0;
+        }
+        width=w;
+        height=h;
+        scale=s;
+        batch=nil; // A failed render must not leave a valid snapshot.
+        return true;
+    }
+};
+
 // Single-pass GPU UI presentation. The shader is generated by shader.py.
 static NSString *const uiShader =
 #include "ui.inc"
@@ -46,6 +187,8 @@ struct MetalUI {
     CAMetalLayer *uiLayer;
     CALayer *uiBitmap;
     unsigned frames;
+    MetalUIHistory history;
+    NSData *lastGradient;
     id<MTLCommandQueue> uiQueue;
     id<MTLRenderPipelineState> uiPipeline, blitPipeline, backdropPipeline;
     id<MTLSamplerState> uiSampler;
@@ -67,6 +210,8 @@ struct MetalUI {
         images = nil;
         [uiBitmap removeFromSuperlayer];
         uiBitmap = nil;
+        history = {};
+        lastGradient = nil;
         frames = 0;
         uiLayer = nil;
         uiQueue = nil;
@@ -77,6 +222,8 @@ struct MetalUI {
     }
 
     bool initMetalUI() {
+        history = {};
+        lastGradient = nil;
         uiLayer.presentsWithTransaction = NO;
         id<MTLDevice> device = uiLayer.device;
         uiQueue = [device newCommandQueue];
@@ -129,6 +276,16 @@ struct MetalUI {
 
     void thunderAtlas(unsigned i,unsigned x,unsigned y,unsigned w,unsigned h,const void *bytes) {
         if (i >= 3 || x+w > maps[i].width || y+h > maps[i].height) return;
+        // The engine submits the same LUT again when a gradient moves.
+        // Skip identical uploads. A real atlas edit revokes retained pixels.
+        if (i == 2) {
+            if (!x && !y && w == 256) {
+                const size_t len = size_t(w)*h*4;
+                if (MetalUIHistory::match(lastGradient,bytes,len)) return;
+                lastGradient = [NSData dataWithBytes:bytes length:len];
+            } else lastGradient = nil;
+        }
+        history.batch = nil;
         [maps[i] replaceRegion:MTLRegionMake2D(x,y,w,h) mipmapLevel:0 withBytes:bytes bytesPerRow:w*(i ? 4 : 1)];
     }
 
@@ -145,16 +302,22 @@ struct MetalUI {
         if (!CGSizeEqualToSize(uiLayer.drawableSize,CGSizeMake(w,h))) uiLayer.drawableSize=CGSizeMake(w,h);
         auto surface = [uiLayer nextDrawable];
         if (!surface) {
+            history = {};
             uiBitmap = bitmapLayer(uiLayer);
             return raster && thunderUIRender(w,h,scale,bytes,len,true);
         }
+        MetalUIDamage damage{};
+        bool eligible = !raster && history.prepare(damage,surface.texture,w,h,scale,bytes,len,records,imageCount,ops,opCount);
+        if (!eligible) history = {};
+        auto target = history.texture ?: surface.texture;
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = surface.texture;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = damage.count ? MTLLoadActionLoad : MTLLoadActionClear;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         auto cmd = [uiQueue commandBuffer];
         auto enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return false;
         [enc setFragmentSamplerState:uiSampler atIndex:0];
         if (raster) {
             auto texture = atlasTexture(w,h,false);
@@ -180,12 +343,19 @@ struct MetalUI {
             };
             bind();
             NSUInteger first = 0, next = 0, depth = 0, peak = 0;
-            auto current = imageCount ? [NSMutableDictionary dictionaryWithCapacity:imageCount] : nil;
+            // Damage implies identical image bindings and a complete previous set.
+            auto current = damage.count ? images : (imageCount ? [NSMutableDictionary dictionaryWithCapacity:imageCount] : nil);
             auto draw = [&](NSUInteger end, id<MTLTexture> texture) {
                 if (end <= first) return;
-                [enc setFragmentTexture:texture atIndex:3];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
-                     instanceCount:end-first baseInstance:first];
+                const size_t clips = depth ? 0 : damage.count;
+                const unsigned mask = clips ? damage.mask(static_cast<const float *>(bytes)+56*first,end-first,scale,w,h) : 1;
+                if (mask) [enc setFragmentTexture:texture atIndex:3];
+                for (size_t i=0; i<(clips ? clips : 1); ++i) {
+                    if (!(mask & (1u<<i))) continue;
+                    if (clips) [enc setScissorRect:damage.regions[i]];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+                         instanceCount:end-first baseInstance:first];
+                }
                 first = end;
             };
             auto until = [&](NSUInteger end) -> bool {
@@ -200,7 +370,7 @@ struct MetalUI {
                         [tex replaceRegion:MTLRegionMake2D(0,0,r[3],r[4]) mipmapLevel:0
                              withBytes:reinterpret_cast<const void *>(r[5]) bytesPerRow:r[3]*4];
                     }
-                    current[key] = tex;
+                    if (!damage.count) current[key] = tex;
                     draw(r[0]+1, tex);
                 }
                 draw(end, maps[3]);
@@ -223,6 +393,20 @@ struct MetalUI {
                 auto at = ops[i][0];
                 auto op = ops[i][1];
                 if (at < first || at > len / 224 || op > 2 || !until(at)) { [enc endEncoding]; return false; }
+                // A leaf opacity group samples its children at the same device
+                // positions. When all child quads miss all damage (including
+                // the filtering fringe), its clear texture contributes nothing.
+                if (damage.count && !depth && op==1 && i+1<opCount && ops[i+1][1]==0) {
+                    const auto end = ops[i+1][0];
+                    if (end >= at && end < len/224 &&
+                        static_cast<const float *>(bytes)[56*end+38] == 7 && !damage.mask(
+                        static_cast<const float *>(bytes)+56*at,end-at,scale,w,h)) {
+                        first = end+1;
+                        while (next<imageCount && records[next][0]<first) ++next;
+                        ++i;
+                        continue;
+                    }
+                }
                 [enc endEncoding];
                 // Child layers are sampled only after ending their render
                 // pass. Restore the parent with load, preserving prior draws.
@@ -253,9 +437,10 @@ struct MetalUI {
                     if (!depth || at >= len / 224) return false;
                     --depth;
                 }
-                pass.colorAttachments[0].texture = depth ? layers[depth-1] : surface.texture;
+                pass.colorAttachments[0].texture = depth ? layers[depth-1] : target;
                 pass.colorAttachments[0].loadAction = op == 1 ? MTLLoadActionClear : MTLLoadActionLoad;
                 enc = [cmd renderCommandEncoderWithDescriptor:pass];
+                if (!enc) return false;
                 bind();
                 if (op == 0) draw(at+1, layers[depth]);
             }
@@ -264,8 +449,15 @@ struct MetalUI {
             // textures still in flight, including pre-resize allocations.
             for (auto i=peak; i<8; ++i) layers[i] = nil;
             images = current;
+            if (eligible) history.batch = buffer;
         }
         [enc endEncoding];
+        if (history.texture) {
+            auto copy = [cmd blitCommandEncoder];
+            if (!copy) { history = {}; return false; }
+            [copy copyFromTexture:history.texture toTexture:surface.texture];
+            [copy endEncoding];
+        }
         [cmd presentDrawable:surface];
         [cmd commit];
         frames++;
