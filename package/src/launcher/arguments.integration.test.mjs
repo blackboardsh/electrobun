@@ -29,9 +29,9 @@ const reportScript = `
 `;
 
 const channels = ["dev", "canary"];
-for (const [mainProcess, channel] of ["zig", "rust", "go", "odin", "bun", "cottontail", "spark", "hop"]
-  .flatMap(runtime => channels.map(channel => [runtime, channel]))) {
-  test(`${channel} launcher forwards exact arguments and stdin to ${mainProcess}, including launches without input`, {
+for (const [mainProcess, channel, fast] of ["zig", "rust", "go", "odin", "bun", "cottontail", "spark", "hop"]
+  .flatMap(runtime => channels.flatMap(channel => (runtime === "spark" ? [false, true] : [false]).map(fast => [runtime, channel, fast])))) {
+  test(`${channel} launcher forwards exact arguments and stdin to ${mainProcess}${fast ? " releaseFast" : ""}, including launches without input`, {
     skip: !launcher, timeout: 60_000,
   }, async () => {
     const directory = await mkdtemp(join(tmpdir(), "electrobun arguments é "));
@@ -55,9 +55,11 @@ for (const [mainProcess, channel] of ["zig", "rust", "go", "odin", "bun", "cotto
       if ((mainProcess === "spark" || mainProcess === "hop")) {
         // Node is the stand-in runtime. Inspect argv and stdin before its
         // module loader tries to execute the guest as a Node Wasm module.
+        const guest = fast ? "spark-guest." + ({win32:"dll",darwin:"dylib",linux:"so"})[process.platform] : "main.wasm";
+        if (fast) await writeFile(join(bin, guest), "");
         const preload = join(resources, "report.cjs");
         await writeFile(preload, `
-          require("node:assert/strict").equal(require("node:path").basename(process.argv[1]), "main.wasm");
+          require("node:assert/strict").equal(require("node:path").basename(process.argv[1]), ${JSON.stringify(guest)});
           ${reportScript}
           process.exit(0);
         `);

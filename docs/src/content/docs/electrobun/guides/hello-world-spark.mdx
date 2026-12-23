@@ -3,7 +3,7 @@ title: Hello Spark
 description: Build a desktop app with AssemblyScript, GPU UI and a WebAssembly main process.
 ---
 
-Spark apps use AssemblyScript for application logic. Hutch compiles that code to WebAssembly and packages it with a small native runner. The desktop app uses the operating system's webview and Electrobun's GPU UI.
+Spark apps use AssemblyScript for application logic. Hutch compiles that code to WebAssembly. For desktop distribution, you can also compile the module ahead of time to native machine code. The desktop app uses the operating system's webview and Electrobun's GPU UI.
 
 ## Build online
 
@@ -35,7 +35,7 @@ WebAssembly module and connects it to the screen, input and operating system.
 
 | | Spark OS in Dash | Native desktop build |
 | --- | --- | --- |
-| App code | The browser runs WebAssembly in a worker | Electrobun’s Zig runner executes WebAssembly with zwasm |
+| App code | The browser runs WebAssembly in a worker | The Zig runner loads Wasm or a precompiled native library |
 | GPU UI | The Zig UI engine compiles to WebAssembly | The same engine compiles to native code |
 | Thunder | Browser graphics APIs, including WebGPU and WebGL 2 | Metal on macOS, Direct3D 12 on Windows and Vulkan on Linux |
 | Windows and tray | Dash simulates the desktop inside the preview | The host operating system manages windows and tray menus |
@@ -154,6 +154,35 @@ const config = {
 ```
 
 GPU UI stays available in both runners, including software rendering. Spark scenes do not require Dawn or `bundleWGPU`.
+
+## Choose a desktop optimization mode
+
+Set `build.spark.optimize` in `electrobun.config.ts`. Use the same Spark code for both modes.
+
+```ts
+export default {
+  build: {
+    mainProcess: "spark",
+    spark: { entrypoint: "main.ts", optimize: "releaseFast" },
+  },
+}
+```
+
+| Mode | Desktop bundle | Choose it when |
+| --- | --- | --- |
+| `releaseSmall` (default) | The runner interprets `Resources/main.wasm`. | You want short builds or a portable guest. |
+| `releaseFast` | The runner loads a stripped native library next to the executable. | You want faster startup or spend substantial CPU time in Spark code. |
+
+The experimental `releaseFast` pipeline uses WABT’s wasm2c and Zig’s C compiler at build time.
+It adds a compilation step per target. The final app omits the guest Wasm file.
+Use matching versions of Hutch and the Electrobun devkit with AOT support.
+A missing compiler or an unsupported guest fails the build. To opt back into
+the interpreter, set `releaseSmall` or remove the option.
+
+Use AOT only for trusted application code. The native guest uses memory and
+stack checks, but has no interpreter instruction budget. Sign the native
+library with the rest of the app. Spark OS previews continue to run Wasm.
+The choice of renderer and `bundleThunder` are independent of the guest engine.
 
 ## Package the app
 

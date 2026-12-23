@@ -37,14 +37,17 @@ pub fn build(b: *std.Build) void {
     }
 
     const thunder = b.option(bool, "bundle-thunder", "Include app-controlled Thunder scenes") orelse true;
+    const aot = b.option(bool, "aot", "Load a precompiled Spark guest instead of interpreting Wasm") orelse false;
     const jit = b.option(bool, "hop-jit", "Experimental Hop JIT for Apple silicon") orelse false;
+    if (jit and aot) @panic("Select one Spark runtime");
     if (jit and (!thunder or target.result.os.tag != .macos or target.result.cpu.arch != .aarch64))
         @panic("Hop JIT requires the macOS arm64 Thunder runner");
     const options = b.addOptions();
+    options.addOption(bool, "aot", aot);
     options.addOption(bool, "jit", jit);
     options.addOption(bool, "thunder", thunder);
     const exe = b.addExecutable(.{
-        .name = if (thunder) "hop" else "hop-ui",
+        .name = if (aot) (if (thunder) "hop-fast" else "hop-ui-fast") else if (thunder) "hop" else "hop-ui",
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
             .target = target,
@@ -63,7 +66,9 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "user32", "gdi32", "shell32", "ole32", "uuid", "ws2_32" }) |lib|
             exe.root_module.linkSystemLibrary(lib, .{});
     }
-    const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = if (jit) @as(enum { interp, both }, .both) else .interp });
-    exe.root_module.addImport("zwasm", zw.module("zwasm"));
+    if (!aot) {
+        const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = if (jit) @as(enum { interp, both }, .both) else .interp });
+        exe.root_module.addImport("zwasm", zw.module("zwasm"));
+    } else exe.root_module.strip = true;
     b.installArtifact(exe);
 }

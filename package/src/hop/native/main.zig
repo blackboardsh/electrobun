@@ -6,7 +6,13 @@ const loop = @import("loop.zig");
 const std = @import("std");
 const eb = @import("electrobun");
 const ui = @import("electrobun_ui");
-const zw = @import("zwasm");
+const aot = @import("hop_options").aot;
+const zw = if (aot) @import("aot/guest.zig") else @import("zwasm");
+const guest_file = switch (@import("builtin").os.tag) {
+    .windows => "spark-guest.dll",
+    .macos => "spark-guest.dylib",
+    else => "spark-guest.so",
+};
 const Caller = struct { bytes: ?[]u8 };
 
 // Both backends derive their argument types from the same native callback.
@@ -1134,7 +1140,7 @@ fn begin(_: ?*anyopaque) callconv(.c) void {
 }
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const launched = args.len > 1 and std.mem.endsWith(u8, args[1], ".wasm");
+    const launched = args.len > 1 and (if (aot) eq(std.fs.path.basename(args[1]), guest_file) else std.mem.endsWith(u8, args[1], ".wasm"));
     const first: usize = if (launched) 2 else 1;
     smoke = args.len > first and eq(args[first], "--smoke");
     kitchen_test = !launched and args.len > first and eq(args[first], "--kitchen-test");
@@ -1147,9 +1153,12 @@ pub fn main(init: std.process.Init) !void {
     rt = Runtime.init(a);
     scope = try rt.scope(0);
     var engine = try zw.Engine.init(a, .{});
-    const module_path = try resource("main.wasm");
+    // Always derive the library path from the trusted executable directory.
+    // Launcher arguments are only checked for consistency.
+    const module_path = if (aot) try std.fs.path.join(a, &.{ paths.exe_dir, guest_file }) else try resource("main.wasm");
     if (launched and !eq(try std.fs.path.resolve(a, &.{args[1]}), try std.fs.path.resolve(a, &.{module_path}))) return error.UnexpectedModule;
-    var mod = try engine.compile(try read("main.wasm"));
+    var mod = try engine.compile(if (aot) module_path else try read("main.wasm"));
+    defer if (aot) mod.deinit();
     var imports = try mod.imports(a);
     defer imports.deinit();
 
@@ -1274,6 +1283,7 @@ pub fn main(init: std.process.Init) !void {
         try bind(&linker, spec[0], spec[1], spec[2]);
     }
     guest = try linker.instantiate(&mod, .{ .engine = if (@import("hop_options").jit) .jit else .interp, .max_memory_pages = .{ .limited = 256 }, .fuel = .{ .limited = 50000000 } });
+    defer if (aot) guest.deinit();
     if (smoke) std.debug.print("engine {s}\n", .{@tagName(guest.engine())});
     animated = guest.exportFuncSig("frame") != null;
     const exports = try mod.exports(a);

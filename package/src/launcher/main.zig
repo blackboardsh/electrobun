@@ -436,7 +436,20 @@ pub fn main(init: std.process.Init) !void {
             command = &[_][]const u8{main_binary_path};
         },
         .bun, .cottontail, .spark, .hop => {
-            const main_script = try std.fs.path.join(arena_alloc, &.{ exe_dir, "..", "Resources", if (main_process == .spark or main_process == .hop) "main.wasm" else "main.js" });
+            const main_script = script: {
+                const spark = main_process == .spark or main_process == .hop;
+                if (spark) {
+                    const lib = try std.fs.path.join(arena_alloc, &.{ exe_dir, switch (builtin.os.tag) {
+                        .windows => "spark-guest.dll",
+                        .macos => "spark-guest.dylib",
+                        else => "spark-guest.so",
+                    } });
+                    if (std.Io.Dir.accessAbsolute(io, lib, .{})) |_| {
+                        break :script lib;
+                    } else |err| if (err != error.FileNotFound) return err;
+                }
+                break :script try std.fs.path.join(arena_alloc, &.{ exe_dir, "..", "Resources", if (spark) "main.wasm" else "main.js" });
+            };
             const runtime_name = switch (main_process) {
                 .spark => if (builtin.os.tag == .windows) "spark.exe" else "spark",
                 .hop => if (builtin.os.tag == .windows) "hop.exe" else "hop",

@@ -228,6 +228,12 @@ export interface ElectrobunConfig {
 
 		/** Spark source or precompiled Wasm alongside view.html, style.css and an icon. */
 		spark?: {
+			/**
+			 * Desktop guest packaging. releaseSmall ships Wasm. releaseFast
+			 * compiles trusted guest code to a stripped, target-native library.
+			 * @default "releaseSmall"
+			 */
+			optimize?: "releaseSmall" | "releaseFast";
 			/** @default "main.ts" */
 			entrypoint?: string;
 			/** GPU UI template path relative to the project. Defaults to view.html beside the entrypoint. */
