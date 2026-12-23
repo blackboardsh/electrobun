@@ -163,8 +163,11 @@ export async function runNativeSdkArchitecture({ devkit = process.env.HUTCH_ELEC
       // Reset output so an old packaged main cannot satisfy architecture proof.
       rmSync(directory, { recursive: true, force: true });
       const variantEnvironment = { ...environment, ELECTROBUN_KITCHEN_MAIN_PROCESS: variant.sdk, ELECTROBUN_KITCHEN_RENDERER: variant.renderer };
+      // The first variant also provisions Hutch's managed Zig compiler.
+      // Cold downloads on secondary CI runners can exceed ten minutes.
+      const timeoutMs = (variant === variants[0] ? 25 : 10) * 60_000;
       const build = await runNativeSdkCommand(hutch, ["electrobun", "build"],
-        { cwd: kitchenRoot, env: variantEnvironment, log: join(diagnostics, `${variant.key}-build.log`), timeoutMs: 10 * 60_000 });
+        { cwd: kitchenRoot, env: variantEnvironment, log: join(diagnostics, `${variant.key}-build.log`), timeoutMs });
       assert.equal(build.exitCode, 0, `${variant.key}: native SDK build failed`);
       assert.equal(build.signal, null, `${variant.key}: native SDK build terminated by a signal`);
       const entry = findNativeSdkEntry(directory, { ...target, coreLibrary: manifest.layout.runtime.coreLibrary });
