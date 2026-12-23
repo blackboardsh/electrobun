@@ -173,6 +173,9 @@ pub const Document = struct {
     sheets_dirty: bool = true,
     /// incremented whenever anything that affects rendering changes
     version: u64 = 1,
+    /// Changes to the DOM inputs of accessibility snapshots. Paint-only state
+    /// changes (e.g. :hover) may change geometry without changing any names.
+    semantic_revision: u64 = 1,
     /// a structural/attribute change happened somewhere that sibling or :has
     /// selectors may depend on
     needs_full_restyle: bool = true,
@@ -456,6 +459,7 @@ pub const Document = struct {
     pub fn setText(doc: *Document, id: NodeId, content: []const u8) Allocator.Error!void {
         const n = doc.node(id);
         if (std.mem.eql(u8, n.text.items, content)) return;
+        doc.semantic_revision +%= 1;
         n.text.clearRetainingCapacity();
         try n.text.appendSlice(doc.gpa, content);
         n.flags.text_dirty = true;
@@ -507,6 +511,9 @@ pub const Document = struct {
     fn attributeChanged(doc: *Document, id: NodeId, name: Atom) Allocator.Error!void {
         const n = doc.node(id);
         const w = &doc.atoms;
+        // Style and class can affect layout and visibility, checked separately
+        // at snapshot time. Neither supplies accessible text or control state.
+        if (name != w.class and name != w.style) doc.semantic_revision +%= 1;
         if (name == w.class) {
             n.classes.clearRetainingCapacity();
             if (n.getAttr(w.class)) |v| {
@@ -683,6 +690,7 @@ pub const Document = struct {
     }
 
     fn notify(doc: *Document, kind: MutationKind, id: NodeId) void {
+        if (kind == .child_list) doc.semantic_revision +%= 1;
         if (doc.observer) |o| o(doc, kind, id, doc.observer_ctx);
     }
 

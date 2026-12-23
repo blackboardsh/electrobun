@@ -16,7 +16,7 @@ const Document = struct {
     scope: rx.ScopeId = undefined,
     mounter: tpl.Mounter = undefined,
     mounts: std.ArrayList(struct { template: *tpl.Template, instance: *tpl.Instance }) = .empty,
-    semantic_bytes: std.ArrayList(u8) = .empty,
+    semantic: ax.Cache = .{},
     semantic_dirty: bool = true,
     clipboard: []const u8 = "",
     link_scratch: std.heap.ArenaAllocator = .init(a),
@@ -40,7 +40,7 @@ const Document = struct {
             entry.template.destroy();
         }
         doc.mounts.deinit(a);
-        doc.semantic_bytes.deinit(a);
+        doc.semantic.deinit(a);
         a.free(doc.clipboard);
         doc.link_scratch.deinit();
         doc.rt.deinit();
@@ -647,9 +647,9 @@ fn dispatchEditKey(p: [*]u8, len: usize, mods: events.Modifiers, printable: bool
 const ax = @import("a11y.zig");
 export fn semantics() ?[*]const u8 {
     if (!active.semantic_dirty) return null;
-    const changed = ax.snapshot(a, ui, &active.semantic_bytes) catch return null;
+    const changed = active.semantic.update(a, ui) catch return null;
     active.semantic_dirty = false;
-    return if (changed) active.semantic_bytes.items.ptr else null;
+    return if (changed) active.semantic.bytes.items.ptr else null;
 }
 export fn isPassword(id: u32) bool {
     return std.ascii.eqlIgnoreCase(ui.doc.getAttribute(id, "type") orelse "", "password");

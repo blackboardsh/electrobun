@@ -92,6 +92,11 @@ pub const Tree = struct {
     fn collect(t: *Tree, ui: *ui_mod.Ui) !void {
         const root = ui.doc.documentElement();
         if (root == null_id) return;
+        try t.collectBounds(ui);
+        try visit(t, ui, root, no_parent);
+    }
+
+    fn collectBounds(t: *Tree, ui: *ui_mod.Ui) !void {
         // Layout origins don't include CSS transforms. Use the same border
         // box and clip as pointer hit testing, including ancestor transforms.
         // A single reverse pass keeps the primary element's box ahead of
@@ -114,7 +119,31 @@ pub const Tree = struct {
             const rect = transform.boundsOf(if (visible.isEmpty()) hit.rect else visible);
             try t.painted.put(t.arena.allocator(), hit.node, rect);
         }
-        try visit(t, ui, root, no_parent);
+    }
+
+    fn bounds(t: *const Tree, ui: *ui_mod.Ui, n: *const dom.Node) ?Rect {
+        if (n.kind == .text) {
+            // Loose text uses the nearest laid-out ancestor's content origin.
+            var host = n.parent;
+            while (host != null_id and ui.doc.node(host).kind == .element) : (host = ui.doc.node(host).parent) {
+                const b = layout.boxOfNode(ui.doc.node(host)) orelse continue;
+                if (!b.placed) continue;
+                if (t.painted.get(host)) |r| return r;
+                const o = ui.ix.contentOrigin(host) orelse return null;
+                return .{ .x = o[0], .y = o[1], .w = b.w, .h = b.h };
+            }
+            return null;
+        }
+        if (t.painted.get(n.id)) |r| return r;
+        if (layout.boxOfNode(n)) |box| if (ui.ix.contentOrigin(n.id)) |o| {
+            return .{
+                .x = o[0] - box.border.left - box.padding.left,
+                .y = o[1] - box.border.top - box.padding.top,
+                .w = box.w,
+                .h = box.h,
+            };
+        };
+        return .{};
     }
 
     fn append(t: *Tree, n: Node) !void {
@@ -305,17 +334,7 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
         // loose text directly in a container becomes static text
         const trimmed = std.mem.trim(u8, n.text.items, " \t\r\n");
         if (trimmed.len == 0) return;
-        // frame of the nearest laid-out ancestor (inline elements have no box)
-        var host = n.parent;
-        while (host != null_id and doc.node(host).kind == .element) : (host = doc.node(host).parent) {
-            if (layout.boxOfNode(doc.node(host))) |hb| if (hb.placed) break;
-        }
-        if (host == null_id or doc.node(host).kind != .element) return;
-        const b = layout.boxOfNode(doc.node(host)) orelse return;
-        const rect = t.painted.get(host) orelse blk: {
-            const o = ui.ix.contentOrigin(host) orelse return;
-            break :blk Rect{ .x = o[0], .y = o[1], .w = b.w, .h = b.h };
-        };
+        const rect = t.bounds(ui, n) orelse return;
         try t.append(.{ .id = id, .parent = parent_index, .role = .static_text, .x = rect.x, .y = rect.y, .w = rect.w, .h = rect.h, .name = if (t.stream != null) trimmed else try a.dupe(u8, trimmed), .value = "" });
         return;
     }
@@ -397,32 +416,17 @@ fn visit(t: *Tree, ui: *ui_mod.Ui, id: NodeId, parent_index: u32) Allocator.Erro
             now = std.math.clamp(parseF(attr(doc, n, "aria-valuenow")) orelse now, min, max);
             value = attr(doc, n, "aria-valuetext") orelse "";
         }
-        const b = layout.boxOfNode(n);
-        var x: f32 = 0;
-        var y: f32 = 0;
-        var w: f32 = 0;
-        var h: f32 = 0;
-        if (t.painted.get(id)) |rect| {
-            x = rect.x;
-            y = rect.y;
-            w = rect.w;
-            h = rect.h;
-        } else if (b) |box| if (ui.ix.contentOrigin(id)) |o| {
-            x = o[0] - box.border.left - box.padding.left;
-            y = o[1] - box.border.top - box.padding.top;
-            w = box.w;
-            h = box.h;
-        };
+        const rect = t.bounds(ui, n) orelse unreachable;
         try t.append(.{
             .id = id,
             .parent = parent_index,
             .role = r.role,
             .level = r.level,
             .state = state,
-            .x = x,
-            .y = y,
-            .w = w,
-            .h = h,
+            .x = rect.x,
+            .y = rect.y,
+            .w = rect.w,
+            .h = rect.h,
             .name = name,
             .value = value,
             .description = try referencedText(doc, n, "aria-describedby", attr(doc, n, "aria-description") orelse attr(doc, n, "title") orelse "", a),
@@ -457,6 +461,7 @@ const Snapshot = struct {
     cursor: usize = 4,
     count: u32 = 0,
     changed: bool = false,
+    cache: ?*Cache = null,
 
     fn bytes(self: *Snapshot, value: []const u8) !void {
         const end = self.cursor + value.len;
@@ -471,17 +476,36 @@ const Snapshot = struct {
         self.cursor = end;
     }
     fn node(self: *Snapshot, n: Node) !void {
+        if (self.cache) |cache| {
+            try cache.rows.append(self.gpa, .{ .id = n.id, .offset = self.cursor + bounds_offset });
+        }
         const header = record(n);
         try self.bytes(&header);
-        for ([_][]const u8{ n.name, n.value, n.description }) |s| {
+        for ([_][]const u8{ n.name, n.value, n.description }, 0..) |s, i| {
             var len: [4]u8 = undefined;
             std.mem.writeInt(u32, &len, @intCast(s.len), .little);
             try self.bytes(&len);
+            if (i == 1 and !n.state.protected) {
+                if (self.cache) |cache| switch (n.role) {
+                    .text_field, .text_area, .combo_box => try cache.fields.append(self.gpa, .{ .id = n.id, .offset = self.cursor, .len = s.len }),
+                    else => {},
+                };
+            }
             try self.bytes(s);
         }
         self.count += 1;
     }
 };
+
+const bounds_offset = 12;
+
+fn encodeBounds(rect: Rect) [16]u8 {
+    var encoded: [16]u8 = undefined;
+    inline for (.{ rect.x, rect.y, rect.w, rect.h }, 0..) |v, i| {
+        std.mem.writeInt(u32, encoded[i * 4 ..][0..4], @bitCast(v), .little);
+    }
+    return encoded;
+}
 
 fn record(n: Node) [40]u8 {
     var header: [40]u8 = undefined;
@@ -490,17 +514,22 @@ fn record(n: Node) [40]u8 {
     header[8] = @backingInt(n.role);
     header[9] = n.level;
     std.mem.writeInt(u16, header[10..12], @bitCast(n.state), .little);
-    inline for (.{ n.x, n.y, n.w, n.h, n.min, n.max, n.now }, 0..) |v, i| {
-        std.mem.writeInt(u32, header[12 + i * 4 ..][0..4], @bitCast(v), .little);
+    header[bounds_offset..][0..16].* = encodeBounds(.{ .x = n.x, .y = n.y, .w = n.w, .h = n.h });
+    inline for (.{ n.min, n.max, n.now }, 0..) |v, i| {
+        std.mem.writeInt(u32, header[bounds_offset + 16 + i * 4 ..][0..4], @bitCast(v), .little);
     }
     return header;
 }
 
 pub fn snapshot(gpa: Allocator, ui: *ui_mod.Ui, out: *std.ArrayList(u8)) !bool {
+    return writeSnapshot(gpa, ui, out, null);
+}
+
+fn writeSnapshot(gpa: Allocator, ui: *ui_mod.Ui, out: *std.ArrayList(u8), cache: ?*Cache) !bool {
     errdefer out.clearRetainingCapacity();
     const first = out.items.len < 4;
     if (first) try out.resize(gpa, 4);
-    var stream = Snapshot{ .out = out, .gpa = gpa, .changed = first };
+    var stream = Snapshot{ .out = out, .gpa = gpa, .changed = first, .cache = cache };
     var t = Tree{ .arena = std.heap.ArenaAllocator.init(gpa), .stream = &stream };
     defer t.deinit();
     try t.collect(ui);
@@ -509,6 +538,103 @@ pub fn snapshot(gpa: Allocator, ui: *ui_mod.Ui, out: *std.ArrayList(u8)) !bool {
     out.shrinkRetainingCapacity(stream.cursor);
     return true;
 }
+
+/// One synchronous host's last serialized tree. Keep byte offsets rather
+/// than DOM pointers or a duplicate copy of labels and editor contents.
+/// A repaint can move or clip controls without changing their semantics.
+pub const Cache = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    rows: std.ArrayList(struct { id: NodeId, offset: usize }) = .empty,
+    fields: std.ArrayList(struct { id: NodeId, offset: usize, len: usize }) = .empty,
+    flags: std.ArrayList(u8) = .empty,
+    revision: u64 = 0,
+    focused: NodeId = null_id,
+
+    pub fn deinit(self: *Cache, a: Allocator) void {
+        self.bytes.deinit(a);
+        self.rows.deinit(a);
+        self.fields.deinit(a);
+        self.flags.deinit(a);
+        self.* = .{};
+    }
+
+    // Check every slot, including hidden labels, inline text and controls
+    // below leaf roles. These can affect names even without an exposed row.
+    fn nodeFlags(doc: *const dom.Document, slot: ?*dom.Node) u8 {
+        const n = slot orelse return 0;
+        const st = style_mod.of(doc, n.id);
+        var flags: u8 = 1;
+        if (st.display == .none) flags |= 2;
+        if (st.visibility != .visible) flags |= 4;
+        if (n.state.checked) flags |= 8;
+        if (layout.boxOfNode(n)) |b| {
+            flags |= if (b.placed) @as(u8, 16) else 32;
+        }
+        return flags;
+    }
+
+    fn canReuse(self: *const Cache, ui: *ui_mod.Ui) bool {
+        const doc = ui.doc;
+        if (self.bytes.items.len == 0 or self.revision != doc.semantic_revision or
+            self.focused != doc.focused or self.flags.items.len != doc.nodes.items.len) return false;
+        // Editor and select values can change independently of attributes.
+        for (self.fields.items) |field| {
+            if (!std.mem.eql(u8, self.bytes.items[field.offset..][0..field.len], ui.ix.value(field.id))) return false;
+        }
+        for (doc.nodes.items, self.flags.items) |slot, flags| {
+            if (nodeFlags(doc, slot) != flags) return false;
+        }
+        return true;
+    }
+
+    fn updateBounds(self: *Cache, a: Allocator, ui: *ui_mod.Ui) !?bool {
+        var tree = Tree{ .arena = std.heap.ArenaAllocator.init(a) };
+        defer tree.deinit();
+        try tree.collectBounds(ui);
+        var changed = false;
+        for (self.rows.items) |row| {
+            const n = ui.doc.get(row.id) orelse return null;
+            const rect = tree.bounds(ui, n) orelse return null;
+            const encoded = encodeBounds(rect);
+            const old = self.bytes.items[row.offset..][0..16];
+            if (!std.mem.eql(u8, old, &encoded)) {
+                @memcpy(old, &encoded);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /// Call after layout and paint, using one cache per document. Hosts
+    /// consume bytes synchronously and only need a new packet on change.
+    pub fn update(self: *Cache, a: Allocator, ui: *ui_mod.Ui) !bool {
+        errdefer self.bytes.clearRetainingCapacity();
+        if (self.canReuse(ui)) {
+            if (try self.updateBounds(a, ui)) |changed| return changed;
+            // An inline text host disappeared mid-pass. Some bounds may
+            // already have changed, so force a complete packet.
+            self.bytes.clearRetainingCapacity();
+        }
+        self.rows.clearRetainingCapacity();
+        self.fields.clearRetainingCapacity();
+        self.flags.clearRetainingCapacity();
+        // When streaming a changing document, avoid indexing the whole
+        // packet just to throw the index away on the next frame. The first
+        // stable frame rebuilds it. Every document has at least a root slot.
+        const index = self.bytes.items.len == 0 or self.revision == ui.doc.semantic_revision;
+        const changed = try writeSnapshot(a, ui, &self.bytes, if (index) self else null);
+        // Closing a large editor should not pin its peak packet allocation.
+        if (self.bytes.capacity > 256 * 1024 and self.bytes.items.len < self.bytes.capacity / 4)
+            self.bytes.shrinkAndFree(a, self.bytes.items.len);
+        if (index) {
+            try self.flags.resize(a, ui.doc.nodes.items.len);
+            for (ui.doc.nodes.items, self.flags.items) |slot, *flags| flags.* = nodeFlags(ui.doc, slot);
+        }
+        self.focused = ui.doc.focused;
+        self.revision = ui.doc.semantic_revision;
+        return changed;
+    }
+};
 
 /// Serialize for the native host. Per node: id u32, parent u32, role u8,
 /// level u8, state u16, x y w h f32, min max now f32, name/value/description
@@ -804,6 +930,8 @@ test "accessibility centers track translated, scrolled and clipped menu rows" {
     ui.resize(480, 300, 1);
     _ = try ui.update();
     const id = ui.doc.elementById("target");
+    var cache: Cache = .{};
+    defer cache.deinit(gpa);
     var packet: std.ArrayList(u8) = .empty;
     defer packet.deinit(gpa);
     for ([_]f32{ 0, 20, 50 }, [_]f32{ 20, 40, 30 }) |scroll, expected_height| {
@@ -811,6 +939,8 @@ test "accessibility centers track translated, scrolled and clipped menu rows" {
             try std.testing.expect(ui.ix.scrollTo(ui.doc.elementById("list"), 0, scroll));
             _ = try ui.update();
         }
+        if (scroll > 0) try std.testing.expect(cache.canReuse(ui));
+        try std.testing.expect(try cache.update(gpa, ui));
         const tree = try build(gpa, ui);
         defer {
             tree.deinit();
@@ -828,6 +958,135 @@ test "accessibility centers track translated, scrolled and clipped menu rows" {
         defer reference.deinit(gpa);
         try serialize(tree, gpa, &reference);
         try std.testing.expectEqualSlices(u8, reference.items, packet.items);
+        try std.testing.expectEqualSlices(u8, reference.items, cache.bytes.items);
         try std.testing.expect(!try snapshot(gpa, ui, &packet));
     }
+}
+
+fn checkCache(cache: *Cache, ui: *ui_mod.Ui, expected_change: bool) !void {
+    const t = std.testing;
+    _ = try ui.update();
+    try t.expectEqual(expected_change, try cache.update(t.allocator, ui));
+    const tree = try build(t.allocator, ui);
+    defer {
+        tree.deinit();
+        t.allocator.destroy(tree);
+    }
+    var reference: std.ArrayList(u8) = .empty;
+    defer reference.deinit(t.allocator);
+    try serialize(tree, t.allocator, &reference);
+    try t.expectEqualSlices(u8, reference.items, cache.bytes.items);
+    try t.expect(!try cache.update(t.allocator, ui));
+    try t.expect(cache.canReuse(ui));
+}
+
+test "accessibility cache reuses semantic rows on hover but recomputes transformed geometry and names" {
+    const t = std.testing;
+    const ui = try ui_mod.Ui.create(t.allocator, .{ .fonts = try font.MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>
+        \\button { width:150px; height:30px }
+        \\button:hover { background:red }
+        \\.moved { transform:translate(24px, 20px) }
+        \\.invisible { visibility:hidden }
+        \\.absent { display:none }
+        \\</style>
+        \\<div id="group"><button id="btn">Save <span id="extra">as</span></button></div>
+    );
+    var cache: Cache = .{};
+    defer cache.deinit(t.allocator);
+    try checkCache(&cache, ui, true);
+    const doc = ui.doc;
+    const group = doc.elementById("group");
+    const btn = doc.elementById("btn");
+    const extra = doc.elementById("extra");
+    doc.setState(btn, .{ .hover = true });
+    _ = try ui.update();
+    // Recollecting the button's name would need a scratch allocation.
+    try t.expect(!try cache.update(t.failing_allocator, ui));
+    try doc.setAttribute(group, "class", "moved");
+    _ = try ui.update();
+    try t.expect(cache.canReuse(ui));
+    try checkCache(&cache, ui, true);
+    // The child has no row of its own, but participates in the button name.
+    try doc.setAttribute(extra, "class", "invisible");
+    try checkCache(&cache, ui, true);
+    try doc.setAttribute(extra, "class", "absent");
+    try checkCache(&cache, ui, false);
+    try doc.removeAttribute(extra, "class");
+    try checkCache(&cache, ui, true);
+    try doc.setText(doc.node(extra).first_child, "now");
+    try checkCache(&cache, ui, true);
+    try doc.setAttribute(extra, "aria-hidden", "true");
+    try checkCache(&cache, ui, true);
+    try doc.setAttribute(btn, "aria-labelledby", "extra");
+    try checkCache(&cache, ui, true);
+    try doc.setText(doc.node(extra).first_child, "later");
+    try checkCache(&cache, ui, true);
+    // Parsing into an existing label joins adjacent text nodes.
+    try @import("html.zig").parseInto(doc, extra, " today", .{});
+    try checkCache(&cache, ui, true);
+    try doc.setAttribute(group, "class", "absent");
+    try checkCache(&cache, ui, true);
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, cache.bytes.items);
+}
+
+test "accessibility cache tracks form state, protected values, focus and replaced nodes" {
+    const t = std.testing;
+    const ui = try ui_mod.Ui.create(t.allocator, .{ .fonts = try font.MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<label for="name">Name</label><input id="name" value="Alice">
+        \\<input id="checked" type="checkbox">
+    );
+    var cache: Cache = .{};
+    defer cache.deinit(t.allocator);
+    try checkCache(&cache, ui, true);
+    const doc = ui.doc;
+    const field = doc.elementById("name");
+    const check = doc.elementById("checked");
+    ui.ix.focus(field, true);
+    try checkCache(&cache, ui, true);
+    try ui.ix.setValue(field, "Helen");
+    try checkCache(&cache, ui, true);
+    try doc.setAttribute(field, "data-private", "");
+    try checkCache(&cache, ui, true);
+    try t.expect(std.mem.indexOf(u8, cache.bytes.items, "Helen") == null);
+    try ui.ix.setValue(field, "Secret");
+    try checkCache(&cache, ui, false);
+    try t.expect(std.mem.indexOf(u8, cache.bytes.items, "Secret") == null);
+    doc.setState(check, .{ .checked = true });
+    try checkCache(&cache, ui, true);
+    try doc.setAttribute(check, "aria-disabled", "true");
+    try checkCache(&cache, ui, true);
+    try doc.setAttribute(check, "aria-description", "Remember");
+    try checkCache(&cache, ui, true);
+    ui.destroyNode(check);
+    const replacement = try doc.createElement("button");
+    doc.appendChild(doc.node(field).parent, replacement);
+    try checkCache(&cache, ui, true);
+    try ui.setHtml("<main>New document</main>");
+    try checkCache(&cache, ui, true);
+}
+
+test "accessibility cache releases a large packet when a document closes" {
+    const t = std.testing;
+    const ui = try ui_mod.Ui.create(t.allocator, .{ .fonts = try font.MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml("<button id='b'>Run</button>");
+    var cache: Cache = .{};
+    defer cache.deinit(t.allocator);
+    const caption = try t.allocator.alloc(u8, 300 * 1024);
+    defer t.allocator.free(caption);
+    @memset(caption, 'A');
+    try ui.doc.setAttribute(ui.doc.elementById("b"), "aria-label", caption);
+    try checkCache(&cache, ui, true);
+    try t.expect(cache.bytes.capacity > 256 * 1024);
+    try ui.setHtml("<button>Done</button>");
+    try checkCache(&cache, ui, true);
+    try t.expect(cache.bytes.capacity < 256 * 1024);
 }

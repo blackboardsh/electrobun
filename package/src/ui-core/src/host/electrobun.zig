@@ -173,6 +173,7 @@ const View = struct {
     in_frame: bool = false,
     /// an assistive technology has queried the view
     a11y_active: bool = false,
+    semantic: a11y.Cache = .{},
     a11y_version: u64 = 0,
     a11y_time: f64 = 0,
     /// presented frames (tests)
@@ -493,6 +494,7 @@ fn retireView(ui_id: u32) ?*View {
 }
 
 fn releaseView(hv: *View) void {
+    hv.semantic.deinit(gpa);
     if (hv.presenter) |p| p.release() else {
         hv.renderer.deinit();
         if (dawn_api) |api| api.surfaceRelease(hv.surface);
@@ -860,7 +862,7 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
             hv.capture_h = hv.px_h;
         }
     }
-    if (hv.a11y_active and ui.doc.version != hv.a11y_version and now() - hv.a11y_time > 0.1) pushA11y(hv, ui);
+    if (hv.a11y_active and ui.doc.version != hv.a11y_version and now() - hv.a11y_time > 0.1) pushA11y(hv, ui, false);
     var animate = false;
     if (hv.presenter) |p| if (p.scene_frame) |frame| {
         animate = frame(now(), w, h, scale);
@@ -868,21 +870,16 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     if (animate or ui.wantsFrames()) hv.request(n);
 }
 
-fn pushA11y(hv: *View, ui: *ui_mod.Ui) void {
+fn pushA11y(hv: *View, ui: *ui_mod.Ui, requested: bool) void {
     const n = native orelse return;
     const f = n.setA11yTree orelse return;
+    _ = ui.update() catch return;
+    const changed = hv.semantic.update(gpa, ui) catch return;
     hv.a11y_version = ui.doc.version;
     hv.a11y_time = now();
-    _ = ui.update() catch {};
-    const tree = a11y.build(gpa, ui) catch return;
-    defer {
-        tree.deinit();
-        gpa.destroy(tree);
-    }
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(gpa);
-    a11y.serialize(tree, gpa, &buf) catch return;
-    f(hv.view, buf.items.ptr, buf.items.len);
+    // Answer explicit requests even if the wrapper has cleared its copy.
+    // Repeated automatic pushes would reparse the tree and emit UIA events.
+    if (requested or changed) f(hv.view, hv.semantic.bytes.items.ptr, hv.semantic.bytes.items.len);
 }
 
 fn onA11yRequest(ctx: ?*anyopaque) callconv(.c) void {
@@ -891,7 +888,7 @@ fn onA11yRequest(ctx: ?*anyopaque) callconv(.c) void {
     const hv = liveView(ctx) orelse return;
     const ui = uiOf(hv) orelse return;
     hv.a11y_active = true;
-    pushA11y(hv, ui);
+    pushA11y(hv, ui, true);
 }
 
 fn onA11yAction(ctx: ?*anyopaque, node: u32, action: u32, value: [*:0]const u8) callconv(.c) void {
@@ -1651,4 +1648,43 @@ test "native IME callbacks track UTF16 selection, replacements and one commit pe
     onText(ctx, 1, "q", 1);
     onText(ctx, 0, "q", 1);
     try t.expectEqualStrings("fixed", ix.value(readonly));
+}
+
+test "accessibility host always answers requests and skips unchanged automatic packets" {
+    const Harness = struct {
+        pushes: usize = 0,
+        nodes: u32 = 0,
+        fn receive(view: ?*anyopaque, bytes: [*]const u8, len: usize) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(view.?));
+            std.debug.assert(len >= 4);
+            self.pushes += 1;
+            self.nodes = std.mem.readInt(u32, bytes[0..4], .little);
+        }
+    };
+    const t = std.testing;
+    const saved_native = native;
+    defer native = saved_native;
+    var fixture: Native = undefined;
+    fixture.setA11yTree = Harness.receive;
+    native = fixture;
+    var h: Harness = .{};
+    var hv = View{ .callback_id = 0, .ui_id = 0, .view = &h, .surface = undefined, .renderer = undefined };
+    defer hv.semantic.deinit(gpa);
+    const ui = try ui_mod.Ui.create(t.allocator, .{ .fonts = try @import("../text/font.zig").MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml("<button id='b'>Run</button>");
+    pushA11y(&hv, ui, true);
+    try t.expectEqual(@as(usize, 1), h.pushes);
+    try t.expectEqual(@as(u32, 1), h.nodes);
+    const b = ui.doc.elementById("b");
+    ui.doc.setState(b, .{ .hover = true });
+    pushA11y(&hv, ui, false);
+    try t.expectEqual(@as(usize, 1), h.pushes);
+    pushA11y(&hv, ui, true);
+    try t.expectEqual(@as(usize, 2), h.pushes);
+    try ui.doc.setAttribute(b, "aria-hidden", "true");
+    pushA11y(&hv, ui, false);
+    try t.expectEqual(@as(usize, 3), h.pushes);
+    try t.expectEqual(@as(u32, 0), h.nodes);
 }

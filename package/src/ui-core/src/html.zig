@@ -155,6 +155,7 @@ const Parser = struct {
         const last = p.doc.node(parent).last_child;
         if (last != dom.null_id and p.doc.node(last).kind == .text) {
             try p.doc.node(last).text.appendSlice(p.doc.gpa, p.text_buf.items);
+            p.doc.semantic_revision +%= 1;
             return;
         }
         const t = try p.doc.createText(p.text_buf.items);
