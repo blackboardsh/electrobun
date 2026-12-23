@@ -554,19 +554,35 @@ pub const Painter = struct {
         const cx = x - sx;
         const cy = y - sy;
 
-        // inline content
-        if (visible or true) {
-            const pb = box.padding.add(box.border);
-            if (box.inline_layout) |il| try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy, &.{}, null);
+        // With a sole inline run, layout already put all children in its
+        // fragments (including atomic boxes). An out-of-flow child creates
+        // a separate block run, so mixed content still takes the full path.
+        const pb = box.padding.add(box.border);
+        if (box.inline_layout) |il| {
+            try p.paintInline(il, cx + pb.left, cy + pb.top, deferred, cx, cy, &.{}, null);
+        } else {
             for (box.anon.items) |an| try p.paintInline(an.il, cx + pb.left, cy + an.y, deferred, cx, cy, &.{}, null);
+            try p.paintBlockChildren(it, st, cx, cy, deferred);
         }
 
-        // block-level children (tree order); positioned ones are deferred
-        var kids: std.ArrayList(Item) = .empty;
-        try p.L.children(it, &kids, p.a());
-        for (kids.items) |k| {
+        if (pushed_clip) {
+            try p.dl.push(.pop_clip);
+            _ = p.clips.pop();
+            // scrollbars for scroll containers
+            if (visible) try p.paintScrollbars(it, st, box, bb, 0);
+        }
+        if (visible) try p.paintOutline(st, bb, radii);
+    }
+
+    fn paintBlockChildren(p: *Painter, it: Item, st: *const Style, cx: f32, cy: f32, deferred: *std.ArrayList(Deferred)) Allocator.Error!void {
+        const doc = p.doc;
+        var kids = p.L.childIterator(it);
+        while (kids.next()) |k| {
             if (doc.node(k.node).kind == .text and k.pseudo == .none) {
-                // anonymous text blocks in flex/grid containers
+                // Only flex/grid use anonymous text boxes. After switching
+                // to block flow a cached box can still hold the old label,
+                // now painted by the inline run above.
+                if (!st.isFlexContainer() and !st.isGridContainer()) continue;
                 const kb = p.L.getBox(k) orelse continue;
                 if (!kb.placed) continue;
                 if (kb.inline_layout) |il| try p.paintInline(il, cx + kb.x, cy + kb.y, deferred, cx, cy, &.{}, null);
@@ -584,14 +600,6 @@ pub const Painter = struct {
             const ky = cy + kb.y + kb.rel_y;
             try p.paintElement(k, kst, kb, kx, ky, deferred, null);
         }
-
-        if (pushed_clip) {
-            try p.dl.push(.pop_clip);
-            _ = p.clips.pop();
-            // scrollbars for scroll containers
-            if (visible) try p.paintScrollbars(it, st, box, bb, 0);
-        }
-        if (visible) try p.paintOutline(st, bb, radii);
     }
 
     fn paintBoxDecorations(p: *Painter, it: Item, st: *const Style, box: *Box, bb: Rect, radii: Corners, skip_bg: bool) !void {

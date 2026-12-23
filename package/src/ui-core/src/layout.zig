@@ -323,22 +323,54 @@ pub const Layout = struct {
         return true;
     }
 
+    /// Iterate in tree order without materializing a temporary list. The
+    /// child links and generated content must stay stable during the walk.
+    pub const ChildIterator = struct {
+        doc: *const Document,
+        owner: NodeId = null_id,
+        child: NodeId = null_id,
+        before: bool = false,
+        after: bool = false,
+
+        pub fn next(it: *ChildIterator) ?Item {
+            if (it.before) {
+                it.before = false;
+                return .{ .node = it.owner, .pseudo = .before };
+            }
+            while (it.child != null_id) {
+                const id = it.child;
+                const n = it.doc.node(id);
+                it.child = n.next;
+                if (n.kind == .comment) continue;
+                if (n.kind == .element and style_mod.get(n) == null) continue;
+                return .{ .node = id };
+            }
+            if (it.after) {
+                it.after = false;
+                return .{ .node = it.owner, .pseudo = .after };
+            }
+            return null;
+        }
+    };
+
+    pub fn childIterator(L: *const Layout, owner: Item) ChildIterator {
+        var it = ChildIterator{ .doc = L.doc };
+        if (owner.pseudo != .none) return it;
+        const n = L.doc.node(owner.node);
+        if (n.kind != .element or isReplaced(L.doc, owner.node)) return it;
+        it.owner = owner.node;
+        it.child = n.first_child;
+        if (style_mod.get(n)) |s| {
+            it.before = s.before != null;
+            it.after = s.after != null;
+        }
+        return it;
+    }
+
     /// Layout children of an element: ::before, element/text children, ::after.
     pub fn children(L: *const Layout, owner: Item, out: *std.ArrayList(Item), a: Allocator) !void {
-        if (owner.pseudo != .none) return;
-        const n = L.doc.node(owner.node);
-        if (n.kind != .element) return;
-        if (isReplaced(L.doc, owner.node)) return;
-        const ns = style_mod.get(n);
-        if (ns) |s| if (s.before != null) try out.append(a, .{ .node = owner.node, .pseudo = .before });
-        var c = n.first_child;
-        while (c != null_id) : (c = L.doc.node(c).next) {
-            const cn = L.doc.node(c);
-            if (cn.kind == .comment) continue;
-            if (cn.kind == .element and style_mod.get(cn) == null) continue;
-            try out.append(a, .{ .node = c });
-        }
-        if (ns) |s| if (s.after != null) try out.append(a, .{ .node = owner.node, .pseudo = .after });
+        var it = L.childIterator(owner);
+        while (it.next()) |item| try out.append(a, item);
     }
 
     // -----------------------------------------------------------------------
@@ -859,9 +891,8 @@ pub const Layout = struct {
     fn shiftChildren(L: *Layout, it: Item, box: *Box, dy: f32) void {
         if (box.inline_layout) |il| shiftInline(il, dy);
         for (box.anon.items) |*an| an.y += dy;
-        var kids: std.ArrayList(Item) = .empty;
-        L.children(it, &kids, L.scratch.allocator()) catch return;
-        for (kids.items) |k| {
+        var kids = L.childIterator(it);
+        while (kids.next()) |k| {
             if (L.getBox(k)) |kb| if (kb.placed) {
                 kb.y += dy;
             };
@@ -1019,9 +1050,8 @@ pub const Layout = struct {
         if (kst.display == .inline_ and !isReplaced(doc, k.node)) {
             if (L.getBox(k)) |kb| kb.placed = false;
             try b.addOpen(k, kst, inlineEdge(kst, cb_w, true));
-            var kids: std.ArrayList(Item) = .empty;
-            try L.children(k, &kids, L.scratch.allocator());
-            for (kids.items) |c| try L.collectInline(b, c, cb_w, cb_h, avail);
+            var kids = L.childIterator(k);
+            while (kids.next()) |c| try L.collectInline(b, c, cb_w, cb_h, avail);
             try b.addClose(k, kst, inlineEdge(kst, cb_w, false));
             return;
         }

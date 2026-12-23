@@ -340,3 +340,38 @@ test "CSS rendering: clip culling keeps transformed and fixed descendants" {
     try t.expectEqual([4]u8{ 0, 255, 0, 255 }, image.get(111, 41));
     try t.expectEqual(ui.doc.elementById("floating"), ui.dl.hitTest(111, 41));
 }
+
+test "CSS rendering: a sole inline run paints once after flex and retains interactive positioned children" {
+    const ui = try scene(
+        \\<style>body{margin:0}main{display:flex;width:160px;line-height:20px;position:relative}
+        \\#icon{display:inline-block;width:20px;height:20px;vertical-align:top;background:#ff0000}
+        \\#popup{display:none;position:absolute;left:120px;top:0;width:20px;height:20px;background:#00ff00}
+        \\</style><main id="row">label<!--skip--><span id="icon"></span><span id="popup"></span></main>
+    );
+    defer ui.destroy();
+    const row = ui.doc.elementById("row");
+    const icon = ui.doc.elementById("icon");
+    const popup = ui.doc.elementById("popup");
+    try ui.doc.setStyleProperty(row, "display", "block");
+    for ([_]bool{ false, true, false }) |open| {
+        try ui.doc.setStyleProperty(popup, "display", if (open) "block" else "none");
+        _ = try ui.update();
+        const box = ui.layout.getBox(.{ .node = row }).?;
+        try t.expectEqual(!open, box.inline_layout != null);
+        var labels: usize = 0;
+        var icons: usize = 0;
+        for (ui.dl.hits.items) |hit| {
+            if (hit.node == row and hit.text) labels += 1;
+            if (hit.node == icon) {
+                icons += 1;
+                try t.expectEqual(icon, ui.dl.hitTest(hit.rect.x + 2, hit.rect.y + 2));
+            }
+        }
+        try t.expectEqual(1, labels);
+        try t.expectEqual(1, icons);
+        try t.expectEqual(open, ui.dl.hitTest(130, 10) == popup);
+        var image = try pixels(ui);
+        defer image.deinit(t.allocator);
+        try t.expectEqual(@as(u8, if (open) 0 else 255), image.get(130, 10)[0]);
+    }
+}
