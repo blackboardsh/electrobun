@@ -21,7 +21,7 @@ export default {
 	app: {
 		name: appName,
 		identifier: appIdentifier,
-		version: "2.0.9-beta.50",
+		version: "2.0.9-beta.51",
 		urlSchemes: ["electrobun-playground"],
 	},
 	runtime: {
