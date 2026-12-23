@@ -39,6 +39,23 @@ class FieldMatch {
   constructor(public state: State, public field: string, public expected: string, public result: bool) {}
 }
 
+// One leaf component can project a few fields from a frequently changing
+// record. Save its inputs once, then only compare them after a revision
+// change. Lists and geometry still take the regular whole-record path.
+class FieldProjection {
+  revision: u64
+  keys: string[] = []
+  values: Array<string|null> = []
+  names: string[] = []
+  children: State[] = []
+  constructor(public source: State) { this.revision = source.revision() }
+  field(fields: Map<string,string>, key: string): void {
+    if (this.keys.indexOf(key) >= 0) return
+    this.keys.push(key)
+    this.values.push(fields.has(key) ? fields.get(key) : null)
+  }
+}
+
 class ObservedSlice {
   constructor(public source: State[], public length: i32, public start: i32, public items: State[]) {}
   current(): bool {
@@ -49,6 +66,13 @@ class ObservedSlice {
 }
 
 export class ReadSet {
+  projection: FieldProjection | null = null
+  // Like begin(), but unrelated fields on this record need not wake
+  // this observer. Workspace roots already track individual fields.
+  beginFields(record: State): void {
+    this.begin()
+    if (record !== record.root()) this.projection = new FieldProjection(record)
+  }
   private slices: ObservedSlice[] | null = null
   range(items: State[], start: i32, end: i32): void {
     if (this.slices == null) this.slices = []
@@ -112,6 +136,8 @@ export class ReadSet {
     tracking = outer
     this.outer = null
     if (outer != null) outer.depend(this)
+    const projection = this.projection
+    if (projection != null && projection.revision != projection.source.revision()) this.eligible = false
     this.complete = true
     this.observed.clear()
     this.seen.clear()
@@ -142,6 +168,9 @@ export class ReadSet {
     if (!this.eligible || !this.complete) return false
     for (let i=0; i<this.states.length; i++)
       if (this.states[i].revision() != this.revisions[i]) return false
+    const projection = this.projection
+    if (projection != null && projection.revision != projection.source.revision() &&
+        !projection.source.checkProjection(projection)) return false
     const checks = this.checks
     if (checks != null) for (let i=0; i<checks.length; i++) {
       const test = checks[i]
@@ -320,10 +349,30 @@ export class State {
     this.children = other.children
     this.lists = other.lists
   }
+  checkProjection(snapshot: FieldProjection): bool {
+    for (let i=0; i<snapshot.keys.length; i++) {
+      const key = snapshot.keys[i], value = snapshot.values[i]
+      if (value == null ? this.fields.has(key) :
+          !this.fields.has(key) || this.fields.get(key) != value) return false
+    }
+    const children = this.children
+    for (let i=0; i<snapshot.names.length; i++) {
+      const name = snapshot.names[i]
+      if (children == null || !children.has(name) || children.get(name) !== snapshot.children[i]) return false
+    }
+    snapshot.revision = this.revision()
+    return true
+  }
   @inline private readField(key: string): void {
-    this.read()
     const observer = tracking
-    if (observer != null && this.parent == null) observer.field(this.fields,key)
+    if (observer == null) return
+    const projection = observer.projection
+    if (projection != null && projection.source === this) {
+      projection.field(this.fields,key)
+      return
+    }
+    this.read()
+    if (this.parent == null) observer.field(this.fields,key)
   }
   has(key: string): bool { this.readField(key); return this.fields.has(key) }
   // Like get(key) == value. A pure view that observes only this condition
@@ -347,7 +396,8 @@ export class State {
     if (this.parent != null || this.shared != null) this.changed()
   }
   remove(key: string): void {
-    if (tracking != null) this.readField(key)
+    // Removing a key also removes children and lists under that name.
+    if (tracking != null) { this.read(); this.readField(key) }
     let changed = this.fields.delete(key) && (this.parent != null || this.shared != null)
     const children = this.children, lists = this.lists
     if (children != null && children.delete(key)) changed = true
@@ -367,11 +417,17 @@ export class State {
   }
   setNum(key: string, value: i32): void { this.set(key,value.toString()) }
   child(key: string): State {
-    this.read()
+    const projection: FieldProjection | null = tracking == null ? null : tracking!.projection
+    if (projection == null || projection.source !== this) this.read()
     if (this.children == null) this.children = new Map<string,State>()
     const children = this.children!
     if (!children.has(key)) { children.set(key,new State(this)); this.changed() }
-    return children.get(key)
+    const child = children.get(key)
+    if (projection != null && projection.source === this && projection.names.indexOf(key) < 0) {
+      projection.names.push(key)
+      projection.children.push(child)
+    }
+    return child
   }
   // Missing lists are common on leaf nodes. Observe the owning state so
   // later creation is noticed without allocating an empty list. A present
