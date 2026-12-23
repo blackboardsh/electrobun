@@ -460,6 +460,8 @@ pub const Engine = struct {
             .reads_inline_style = false,
             .reverse_index = false,
             .has_hosts = .{},
+            .hover_has_hosts = .{},
+            .hover_siblings = .{},
             .active = .{},
             .focus_within = .{},
         };
@@ -493,7 +495,7 @@ pub const Engine = struct {
                 }
             }
             for (rule.selectors) |*sel| {
-                noteSensitivity(sel, sens);
+                _ = noteSensitivity(sel, sens, true, atom_mod.none);
                 const subj = sel.subject();
                 const ref: RuleRef = .{
                     .decls = rule.decls,
@@ -823,14 +825,24 @@ fn addTo(gpa: Allocator, m: *std.AutoHashMapUnmanaged(Atom, std.ArrayList(RuleRe
     try gop.value_ptr.append(gpa, ref);
 }
 
-fn noteSensitivity(sel: *const Selector, sens: *dom.Sensitivity) void {
-    for (sel.combinators) |c| {
-        if (c == .next_sibling or c == .subsequent_sibling) sens.siblings = true;
-    }
+// Return whether this selector (including nested alternatives) reads :hover.
+// Only compounds to the left of + or ~ can make a hover change invalidate
+// following siblings. Keep unkeyed compounds conservative.
+fn noteSensitivity(sel: *const Selector, sens: *dom.Sensitivity, is_subject: bool, outer_key: Atom) bool {
+    var hover = false;
     for (sel.compounds, 0..) |*c, i| {
-        const is_subject = i == sel.compounds.len - 1;
-        noteCompound(c, is_subject, sens, atom_mod.none);
+        const last = i == sel.compounds.len - 1;
+        const reads_hover = noteCompound(c, is_subject and last, sens, if (last) outer_key else atom_mod.none);
+        hover = hover or reads_hover;
+        if (!last) switch (sel.combinators[i]) {
+            .next_sibling, .subsequent_sibling => {
+                sens.siblings = true;
+                if (reads_hover) addCandidates(&sens.hover_siblings, c, candidateKey(c));
+            },
+            else => {},
+        };
     }
+    return hover;
 }
 
 fn candidateKey(c: *const Compound) Atom {
@@ -855,7 +867,8 @@ fn addCandidates(set: *dom.Candidates, c: *const Compound, key: Atom) void {
     set.add(key);
 }
 
-fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, outer_key: Atom) void {
+fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, outer_key: Atom) bool {
+    var hover = false;
     const key = if (outer_key != atom_mod.none) outer_key else candidateKey(c);
     for (c.attrs) |attr| if (attr.name == sens.style_key) {
         sens.reads_inline_style = true;
@@ -868,6 +881,7 @@ fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, ou
                 sens.siblings = true;
                 sens.reverse_index = true;
             },
+            .hover => hover = true,
             .active => addCandidates(&sens.active, c, key),
             .focus_within => addCandidates(&sens.focus_within, c, key),
             .has => |list| {
@@ -879,16 +893,16 @@ fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, ou
                     // invalidation path for such rules.
                     for (s.combinators) |op| if (op == .next_sibling or op == .subsequent_sibling) {
                         sens.has_hosts.universal = true;
+                        sens.hover_has_hosts.universal = true;
                     };
-                    noteSensitivity(s, sens);
+                    if (noteSensitivity(s, sens, true, atom_mod.none)) {
+                        hover = true;
+                        addCandidates(&sens.hover_has_hosts, c, key);
+                    }
                 }
             },
             .not, .is, .where => |list| for (list) |*s| {
-                // nested selectors observe the state of their own compounds
-                for (s.compounds, 0..) |*nc, k| noteCompound(nc, is_subject and k == s.compounds.len - 1, sens, if (k == s.compounds.len - 1) key else atom_mod.none);
-                for (s.combinators) |cb| if (cb == .next_sibling or cb == .subsequent_sibling) {
-                    sens.siblings = true;
-                };
+                if (noteSensitivity(s, sens, is_subject, key)) hover = true;
                 if (s.compounds.len > 1) sens.ancestor_attrs = true;
             },
             else => {},
@@ -909,6 +923,7 @@ fn noteCompound(c: *const Compound, is_subject: bool, sens: *dom.Sensitivity, ou
             if (p == .disabled or p == .enabled) sens.ancestor_attrs = true;
         }
     }
+    return hover;
 }
 
 const Match = struct {
@@ -2441,4 +2456,75 @@ test "stylesheet arena ownership survives repeated var substitutions and inline 
         try std.testing.expectEqual(@as(f32, 0.25), t.styleOf("#sibling").transform_origin[0].pct);
         try std.testing.expectEqual(@as(f32, 21), t.styleOf("#sibling").background_size.size.w.?.px);
     }
+}
+
+test "hover invalidation skips unrelated rows, tabs and attribute-only :has hosts" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ .tab:has([data-region]) { color:#123 }
+        \\ .row:hover { color:#456 }
+        \\ .other:is(:hover, :focus) ~ b { color:#abc }
+        \\ .tree:has(i:hover) { color:#def }
+        \\ .row + .row { display:block }
+        \\</style>
+        \\<div class="tab"><i class="row"></i><i class="row"></i><b data-region></b></div>
+        \\<div class="tab"><i class="row"></i></div>
+    );
+    defer t.deinit();
+    const row = try querySelector(t.doc, t.doc.root, ".row");
+    t.doc.setState(row, .{ .hover = true });
+    _ = try t.engine.update(t.doc);
+    try std.testing.expectEqual(@as(u32, 1), t.engine.restyled);
+    try std.testing.expect(of(t.doc, row).color.eql(Color.hex(0x445566)));
+    t.doc.setState(row, .{});
+    _ = try t.engine.update(t.doc);
+    try std.testing.expectEqual(@as(u32, 1), t.engine.restyled);
+    try std.testing.expect(of(t.doc, row).color.eql(Color.hex(0x112233)));
+}
+
+test "hover invalidation preserves nested sibling and ancestor selectors on enter and leave" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ .action:is(:hover, :focus) ~ b { color:#abc }
+        \\ :where(.parent, .alt):has(> .action:not(:not(:hover))) > em { color:#def }
+        \\ .parent:has(> .action:hover) + strong { color:#456 }
+        \\</style>
+        \\<div><i class="action"></i><b></b></div>
+        \\<section class="parent"><i class="action"></i><em></em></section><strong></strong>
+    );
+    defer t.deinit();
+    const sibling = try querySelector(t.doc, t.doc.root, "div .action");
+    const action = try querySelector(t.doc, t.doc.root, ".parent .action");
+    t.doc.setState(sibling, .{ .hover = true });
+    t.doc.setState(action, .{ .hover = true });
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(t.styleOf("b").color.eql(Color.hex(0xaabbcc)));
+    try std.testing.expect(t.styleOf("em").color.eql(Color.hex(0xddeeff)));
+    try std.testing.expect(t.styleOf("strong").color.eql(Color.hex(0x445566)));
+    t.doc.setState(sibling, .{});
+    t.doc.setState(action, .{});
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(t.styleOf("b").color.eql(Color.black));
+    try std.testing.expect(t.styleOf("em").color.eql(Color.black));
+    try std.testing.expect(t.styleOf("strong").color.eql(Color.black));
+}
+
+test "hover invalidation preserves sibling-relative :has and unkeyed siblings" {
+    var t = try TestEnv.init(
+        \\<style>
+        \\ aside:has(+ :hover) { color:#abc }
+        \\ :hover + b { color:#def }
+        \\</style>
+        \\<div><aside></aside><i></i><b></b></div>
+    );
+    defer t.deinit();
+    const row = try querySelector(t.doc, t.doc.root, "i");
+    t.doc.setState(row, .{ .hover = true });
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(t.styleOf("aside").color.eql(Color.hex(0xaabbcc)));
+    try std.testing.expect(t.styleOf("b").color.eql(Color.hex(0xddeeff)));
+    t.doc.setState(row, .{});
+    _ = try t.engine.update(t.doc);
+    try std.testing.expect(t.styleOf("aside").color.eql(Color.black));
+    try std.testing.expect(t.styleOf("b").color.eql(Color.black));
 }

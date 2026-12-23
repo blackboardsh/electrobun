@@ -141,6 +141,10 @@ pub const Sensitivity = struct {
     style_key: Atom = atom_mod.none,
     reads_inline_style: bool = true,
     has_hosts: Candidates = .{ .universal = true },
+    /// Hover without other mutations cannot change structural selectors or
+    /// :has() rules that depend only on attributes, classes or other states.
+    hover_has_hosts: Candidates = .{ .universal = true },
+    hover_siblings: Candidates = .{ .universal = true },
     active: Candidates = .{ .universal = true },
     focus_within: Candidates = .{ .universal = true },
     /// state bits that appear in non-subject compounds (e.g. `.group:hover .x`)
@@ -582,7 +586,11 @@ pub const Document = struct {
         if (changed != 0) {
             doc.markStyleDirty(id);
             if (changed & doc.sensitivity.ancestor_states != 0) n.flags.force_subtree = true;
-            doc.selectorContextChanged(id);
+            const hover: u16 = @bitCast(State{ .hover = true });
+            if ((old ^ new) == hover) {
+                if (doc.sensitivity.hover_siblings.matches(n)) doc.markFollowingSiblings(id);
+                doc.markHasAncestorsMatching(id, &doc.sensitivity.hover_has_hosts);
+            } else doc.selectorContextChanged(id);
         } else {
             doc.version += 1;
             doc.needs_paint = true;
@@ -610,11 +618,15 @@ pub const Document = struct {
     }
 
     fn markHasAncestors(doc: *Document, id: NodeId) void {
+        doc.markHasAncestorsMatching(id, &doc.sensitivity.has_hosts);
+    }
+
+    fn markHasAncestorsMatching(doc: *Document, id: NodeId, hosts: *const Candidates) void {
         if (!doc.sensitivity.has) return;
         var p = doc.node(id).parent;
         while (p != null_id) : (p = doc.node(p).parent) {
             const pn = doc.node(p);
-            if (!doc.sensitivity.has_hosts.matches(pn)) continue;
+            if (!hosts.matches(pn)) continue;
             doc.markStyleDirty(p);
             pn.flags.force_subtree = true;
             doc.markFollowingSiblings(p);
