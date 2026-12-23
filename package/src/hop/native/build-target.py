@@ -38,7 +38,7 @@ def main():
     parser.add_argument("--devkit", type=Path, help="Target directory containing libNativeWrapper and its dependencies")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--stage-devkit", type=Path,
-                        help="Stage host compiler and both target runners without creating a fixture")
+                        help="Stage Spark compilers and target runners without creating a fixture")
     parser.add_argument("--hop-jit", action="store_true", help="Experimental Apple silicon JIT runner")
     args = parser.parse_args()
     if args.stage_devkit and (args.smoke or args.devkit):
@@ -66,6 +66,9 @@ def main():
             run("git", "apply", patch, cwd=dest / "zwasm")
     for source in [*HERE.glob("*.zig"), HERE / "rpc.js", HERE / "build.zig.zon"]:
         shutil.copyfile(source, dest / source.name)
+    (dest / "aot").mkdir(exist_ok=True)
+    for name in ["component_vm.zig", "guest.zig"]:
+        shutil.copyfile(HERE / "aot" / name, dest / "aot" / name)
     shutil.copyfile(SRC / "sdks/zig/thunder.zig", dest / "thunder.zig")
 
     if args.os == "macos":
@@ -91,19 +94,27 @@ def main():
     scene_flags = [flags[0], "-Doptimize=ReleaseFast"] if args.os == "macos" else flags
     if args.hop_jit:
         scene_flags.append("-Dhop-jit=true")
-    run(ZIG, "build", *scene_flags, "-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
-        "-Dui=" + str(SRC / "ui-core/src/root.zig"), cwd=dest)
+    sdk_flags = ["-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
+                 "-Dui=" + str(SRC / "ui-core/src/root.zig")]
+    run(ZIG, "build", *scene_flags, *sdk_flags, cwd=dest)
     if args.stage_devkit:
         stage = args.stage_devkit.resolve()
         stage.mkdir(parents=True, exist_ok=True)
-        run(ZIG, "build", *flags, "-Dbundle-thunder=false",
-            "-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
-            "-Dui=" + str(SRC / "ui-core/src/root.zig"), cwd=dest)
-        for name in ["hop", "hop-ui"]:
+        run(ZIG, "build", *flags, "-Dbundle-thunder=false", *sdk_flags, cwd=dest)
+        # Static guests have their own runner. Never enable the interpreter
+        # or JIT when a releaseFast application is missing its native library.
+        for thunder in ["true", "false"]:
+            run(ZIG, "build", "-Dtarget=" + zig_target, "-Doptimize=ReleaseFast", "-Daot=true",
+                "-Dbundle-thunder=" + thunder, *sdk_flags, cwd=dest)
+        for name in ["hop", "hop-ui", "hop-fast", "hop-ui-fast"]:
             exe = name + (".exe" if win else "")
             shutil.copy2(dest / "zig-out/bin" / exe, stage / exe)
         run("node", SRC / "browser/hop/build-compiler.mjs", stage / "hop-compiler.mjs")
         shutil.copyfile(HERE / "spark-bundle.mjs", stage / "spark-bundle.mjs")
+        tools = stage / "spark-aot"
+        tools.mkdir(exist_ok=True)
+        for name in ["compile.mjs", "gen-bridge.mjs", "bridge.c"]:
+            shutil.copyfile(HERE / "aot" / name, tools / name)
         return
     run(ZIG, "build", *flags, "-p", dest / "core", cwd=SRC / "core")
     folder = dest / "fixture"

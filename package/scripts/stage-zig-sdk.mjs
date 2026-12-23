@@ -7,6 +7,8 @@ export const componentFiles = [
 	"component_build.zig",
 	"component_presenter.zig",
 	"component_vm.zig",
+	"aot/component_vm.zig",
+	"aot/guest.zig",
 	"software.h",
 	"bitmap.h",
 	"component_presenter.mm",
@@ -25,7 +27,7 @@ export const componentFiles = [
 export function stageZigSdk(src, sdk) {
 	const components = join(sdk, "spark-native");
 	rmSync(components, { recursive: true, force: true });
-	mkdirSync(components, { recursive: true });
+	mkdirSync(join(components, "aot"), { recursive: true });
 	copyFileSync(join(src, "sdks/zig/electrobun.zig"), join(sdk, "electrobun.zig"));
 	// The UI module owns the single WGSL source used by all presenters.
 	cpSync(join(src, "ui-core/src"), join(sdk, "ui"), { recursive: true, force: true });

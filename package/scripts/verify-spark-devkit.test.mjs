@@ -1,25 +1,31 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { stageZigSdk } from "./stage-zig-sdk.mjs";
-import { verifySparkArchive, verifySparkExports, verifySparkFiles } from "./verify-spark-devkit.mjs";
+import { aotTools, verifySparkArchive, verifySparkExports, verifySparkFiles } from "./verify-spark-devkit.mjs";
 
 function manifest(os) {
 	const runtime = { coreLibrary: "core", nativeWrapper: "wrapper", nativeWrapperCef: os === "linux" ? "cef-wrapper" : "wrapper" };
 	return { target: { os, arch: "arm64" }, layout: { runtime, sdks: { zig: { root: "zig-sdk" } } } };
 }
 
-test("the release must include a current projected SDK and both Spark runners", t => {
+for (const os of ["linux", "macos", "win"]) test(os + " release includes the projected SDK, AOT compiler and all Spark runners", t => {
 	const dir = mkdtempSync(join(tmpdir(), "spark release "));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const sdk = join(dir, "zig-sdk");
 	stageZigSdk(fileURLToPath(new URL("../src", import.meta.url)), sdk);
-	const release = manifest("linux");
-	for (const name of ["hop", "hop-ui", "hop-compiler.mjs", "spark-bundle.mjs", "core", "wrapper", "cef-wrapper"]) {
+	const release = manifest(os);
+	const suffix = os === "win" ? ".exe" : "";
+	const host = fileURLToPath(new URL("../src/hop/native/", import.meta.url));
+	const runners = ["hop", "hop-ui", "hop-fast", "hop-ui-fast"].map(name => name + suffix);
+	mkdirSync(join(dir, "spark-aot"));
+	for (const name of aotTools) copyFileSync(join(host, "aot", name), join(dir, "spark-aot", name));
+	copyFileSync(join(host, "spark-bundle.mjs"), join(dir, "spark-bundle.mjs"));
+	for (const name of [...runners, "hop-compiler.mjs", "core", "wrapper", "cef-wrapper"]) {
 		writeFileSync(join(dir, name), name);
 	}
 	const required = verifySparkFiles(dir, release);
@@ -35,8 +41,18 @@ test("the release must include a current projected SDK and both Spark runners", 
 	writeFileSync(join(sdk, "spark-native/component_vm.zig"), "stale");
 	assert.throws(() => verifySparkFiles(dir, release), /Stale.*component_vm.zig/);
 	stageZigSdk(fileURLToPath(new URL("../src", import.meta.url)), sdk);
-	rmSync(join(dir, "hop-ui"));
-	assert.throws(() => verifySparkFiles(dir, release), /hop-ui/);
+	for (const name of runners) {
+		assert.ok(required.has(name));
+		rmSync(join(dir, name));
+		assert.throws(() => verifySparkFiles(dir, release), /hop/);
+		writeFileSync(join(dir, name), name);
+	}
+	for (const name of aotTools) {
+		assert.ok(required.has("spark-aot/" + name));
+		writeFileSync(join(dir, "spark-aot", name), "stale");
+		assert.throws(() => verifySparkFiles(dir, release), /Stale.*spark-aot/);
+		copyFileSync(join(host, "aot", name), join(dir, "spark-aot", name));
+	}
 });
 
 for (const os of ["linux", "macos", "win"]) test(os + " verifies exports from each release library", () => {

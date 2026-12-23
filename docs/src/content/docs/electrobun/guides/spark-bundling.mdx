@@ -21,7 +21,7 @@ macOS arm64 archives are extracted under `kits`.
 Create a fresh `Resources` directory. Put your Spark view, stylesheet,
 `icon.png` and Windows `icon.ico` there. Place bundled assets under
 `Resources/app/assets` and child pages under `Resources/app/views`.
-Include only files intended for distribution. The tool copies the entire tree.
+Include only files intended for distribution. The tool copies the resource tree.
 
 Create `app.json` with your app metadata.
 
@@ -44,6 +44,31 @@ node kits/linux-x64/spark-bundle.mjs kits/linux-x64 Resources out/linux-x64 app.
 Each output must be new. Set `"thunder": false` in the metadata only for
 apps without Thunder scenes. Use an archive format that preserves executable
 permissions when transferring the result.
+
+## Cross-compile a native guest
+
+The default `"optimize": "releaseSmall"` includes `Resources/main.wasm` in
+each output. For experimental ahead-of-time (AOT) builds, set
+`"optimize": "releaseFast"` in the portable bundler's `app.json`. With
+Hutch, this setting lives at `build.spark.optimize` in `electrobun.config.ts`.
+
+Run the same commands above. Each target build compiles the intermediate
+`main.wasm` to a stripped native library and excludes the main module from
+the output. Webviews can still include their own WASM assets. Keep the
+input separate from the directory you distribute.
+
+| Target | Library next to the Spark runner |
+| --- | --- |
+| macOS arm64 or x64 | `Contents/MacOS/spark-guest.dylib` |
+| Windows arm64 or x64 | `bin/spark-guest.dll` |
+| Linux arm64 or x64 | `bin/spark-guest.so` |
+
+Use a trusted release devkit with the appropriate fast runner and build
+tools. The build host needs Zig and the pinned WABT archive, which the
+compiler can download and verify on first use. Set `ZIG` to the absolute
+path of the release's Zig compiler if it isn't on `PATH`. The end user
+needs neither tool. Native code runs with the app's permissions, so use
+AOT only for code you trust.
 
 ## Test the bundle
 

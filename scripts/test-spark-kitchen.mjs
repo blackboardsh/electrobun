@@ -56,6 +56,33 @@ try {
     assert.equal(hits, 2, 'Kitchen must exercise the HTTP client')
     if (cpu) assert.match(stderr + stdout, /Thunder CPU UI/)
   }
+  if (process.argv.includes('--release-fast')) {
+    // Exercise the compiler and runner from this target's release devkit,
+    // including target library discovery via the real launcher.
+    const config = join(temp, 'fast.json')
+    const out = join(temp, 'fast')
+    const mac = process.platform === 'darwin'
+    const name = 'Spark Kitchen'
+    writeFileSync(config, JSON.stringify({
+      name, identifier: 'dev.electrobun.kitchen.fast', version: '1.0.0', optimize: 'releaseFast',
+    }))
+    const zig = fileURLToPath(new URL('../package/vendors/zig/zig' + suffix, import.meta.url))
+    execFileSync(process.execPath, [join(kit, 'spark-bundle.mjs'), kit, resources, out, config], {
+      stdio: 'inherit', timeout: 300000, env: { ...process.env, ZIG: zig },
+    })
+    const root = join(out, name + (mac ? '.app/Contents' : ''))
+    const cwd = join(root, mac ? 'MacOS' : 'bin')
+    const ext = mac ? '.dylib' : suffix ? '.dll' : '.so'
+    assert.ok(readFileSync(join(cwd, 'spark-guest' + ext)).length)
+    assert.ok(!readdirSync(root, { recursive: true }).some(path => path.endsWith('.wasm')))
+    hits = 0
+    const { stdout, stderr } = await promisify(execFile)(join(cwd, 'launcher' + suffix), [], {
+      cwd, timeout: 90000, killSignal: 'SIGKILL',
+    })
+    console.log(stdout, stderr)
+    assert.equal(hits, 2, 'Native Spark Kitchen must complete both HTTP checks')
+    console.log('Spark Kitchen releaseFast passed without guest WASM')
+  }
   for (const fixture of ['session-check', 'window-check', 'multi-ui-check', 'scenes-check', 'rpc-check', 'tray-check', 'tabs-check', 'web-chrome-check']) {
     if (!process.argv.includes('--' + fixture)) continue
     if (fixture === 'tray-check') {

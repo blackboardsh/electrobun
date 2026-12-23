@@ -48,7 +48,11 @@ still reject browser downloads without Developer ID signing and notarization.
 With the package vendor Zig toolchain, Node, Python, Git and naga-cli installed, run
 `npm ci --prefix ../../browser/hop` then `python3 build-target.py --stage-devkit /path/to/devkit`.
 Use an existing target devkit containing the matching launcher, core and native wrapper.
-The script adds the host compiler and two runners. Hutch selects one per app.
+The script adds the AssemblyScript compiler, the Spark AOT build tools and
+four runners. Hutch chooses a single runner based on Thunder support and
+`build.spark.optimize`. The default `releaseSmall` packages `main.wasm`.
+`releaseFast` compiles a stripped native guest for the chosen OS and
+architecture and omits the original guest WASM from the bundle.
 For Windows builds naga-cli is unnecessary.
 
 The compiler accepts AssemblyScript modules beside or below the entrypoint.

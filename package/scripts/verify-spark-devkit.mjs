@@ -53,24 +53,27 @@ export function verifySparkExports(root, { target: { os, arch }, layout: { runti
 
 // Validate exactly what Hutch projects. Generic native-devkit schema checks
 // deliberately allow older releases where Zig had only the top-level SDK.
+export const aotTools = ["compile.mjs", "gen-bridge.mjs", "bridge.c"];
+
 export function verifySparkFiles(root, manifest) {
 	const { runtime, sdks: { zig } } = manifest.layout;
 	const src = fileURLToPath(new URL("../src", import.meta.url));
 	const suffix = manifest.target.os === "win" ? ".exe" : "";
 	const entries = new Set([runtime.coreLibrary, runtime.nativeWrapper, runtime.nativeWrapperCef,
-		"hop" + suffix, "hop-ui" + suffix, "hop-compiler.mjs", "spark-bundle.mjs"]);
-	function source(from, to) {
-		const file = zig.root + "/" + to;
+		"hop" + suffix, "hop-ui" + suffix, "hop-fast" + suffix, "hop-ui-fast" + suffix, "hop-compiler.mjs"]);
+	function source(from, file) {
 		if (!readFileSync(join(src, from)).equals(readFileSync(join(root, file)))) {
 			throw Error("Stale Spark SDK file: " + file);
 		}
 		entries.add(file);
 	}
-	source("sdks/zig/electrobun.zig", "electrobun.zig");
-	for (const name of componentFiles) source("hop/native/" + name, "spark-native/" + name);
+	source("hop/native/spark-bundle.mjs", "spark-bundle.mjs");
+	for (const name of aotTools) source("hop/native/aot/" + name, "spark-aot/" + name);
+	source("sdks/zig/electrobun.zig", zig.root + "/electrobun.zig");
+	for (const name of componentFiles) source("hop/native/" + name, zig.root + "/spark-native/" + name);
 	for (const path of readdirSync(join(src, "ui-core/src"), { recursive: true })) {
 		const name = path.replaceAll("\\", "/");
-		if (lstatSync(join(src, "ui-core/src", name)).isFile()) source("ui-core/src/" + name, "ui/" + name);
+		if (lstatSync(join(src, "ui-core/src", name)).isFile()) source("ui-core/src/" + name, zig.root + "/ui/" + name);
 	}
 	for (const file of entries) {
 		const stat = lstatSync(join(root, file));
