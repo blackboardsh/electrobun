@@ -436,14 +436,21 @@ const Ctx = struct {
         return true;
     }
 
-    // A conservative inner box leaves rounded corners and antialiased
-    // edges to the same signed-distance calculation as before.
+    // Rounded corners cut into the box only where BOTH axes are near
+    // an edge. Reserve the radius on the longer axis alone, keeping an
+    // antialiasing margin on all sides. Even a pill has a straight core.
+    fn straightCore(rect: Rect, radius: f32, margin: f32) Rect {
+        const x = if (rect.w >= rect.h) radius + margin else margin;
+        const y = if (rect.w >= rect.h) margin else radius + margin;
+        return rect.inset(.{ .left = x, .right = x, .top = y, .bottom = y });
+    }
+
     fn covered(t: Transform, rect: Rect, radii: Corners) Rect {
         // Check before boundsOf normalizes a negative extent (e.g. an
         // inset shadow whose spread consumes the entire opening).
         if (rect.isEmpty() or t.b != 0 or t.c != 0 or t.a == 0 or @abs(t.a) != @abs(t.d)) return .{};
-        const pad = @max(radii.tl, radii.tr, radii.bl, radii.br) * @abs(t.a) + 1;
-        return t.boundsOf(rect).inset(.all(pad));
+        const radius = @max(radii.tl, radii.tr, radii.bl, radii.br) * @abs(t.a);
+        return straightCore(t.boundsOf(rect), radius, 1);
     }
 
     fn clipInterior(c: *Ctx, bounds: Rect) Rect {
@@ -554,9 +561,9 @@ const Ctx = struct {
         const colors = [4][4]f32{ premulF(sides[0].color), premulF(sides[1].color), premulF(sides[2].color), premulF(sides[3].color) };
         // No coverage strictly inside the inner border. Skip that span
         // on each scanline for axis-aligned frames.
-        const inset = @max(inner_r.tl, inner_r.tr, inner_r.bl, inner_r.br) + s;
-        const skip = t.boundsOf(inner.inset(.{ .left = inset, .top = inset, .right = inset, .bottom = inset }));
-        const fast = t.b == 0 and t.c == 0 and inner.w > 2 * inset and inner.h > 2 * inset;
+        const core = straightCore(inner, @max(inner_r.tl, inner_r.tr, inner_r.bl, inner_r.br), s);
+        const skip = t.boundsOf(core);
+        const fast = t.b == 0 and t.c == 0 and !core.isEmpty();
         const uniform = sides[0].color.eql(sides[1].color) and sides[1].color.eql(sides[2].color) and sides[2].color.eql(sides[3].color);
         var y = b[1];
         while (y < b[3]) : (y += 1) {
@@ -1607,4 +1614,49 @@ test "small translucent marks respect nested clips and the damage tile stride" {
     try std.testing.expect(!ctx.solidBox(.{ .x = 25, .y = 14, .w = 18, .h = 4 }, .all(2), ink));
     try ctx.exec(.{ .push_clip = .{ .rect = .{ .x = 28.25, .y = 12, .w = 18, .h = 24 }, .radii = .all(2) } });
     try std.testing.expect(!ctx.solidBox(.{ .x = 25, .y = 14, .w = 18, .h = 1 }, .{}, ink));
+}
+
+test "rounded rows and columns keep their straight spans without losing clip or border coverage" {
+    const gpa = std.testing.allocator;
+    const fonts = try font.MockBackend.create(gpa);
+    defer fonts.deinit();
+    var renderer = Renderer.init(gpa, fonts);
+    defer renderer.deinit();
+    var dl = paint.DisplayList.init(gpa);
+    defer dl.deinit();
+    var result = try Image.init(gpa, 120, 120);
+    defer result.deinit(gpa);
+    var expected = try Image.init(gpa, result.w, result.h);
+    defer expected.deinit(gpa);
+
+    const ink = Color.rgba(10, 29, 71, 151);
+    const edge = paint.BorderSide{ .width = 1.25, .style = .solid, .color = Color.rgba(183, 112, 91, 239) };
+    const widths = geom.Edges.all(edge.width);
+    for ([_]bool{ true, false }) |wide| {
+        const r = Rect{ .x = 2.25, .y = 3.5, .w = if (wide) 84 else 16, .h = if (wide) 16 else 84 };
+        const inner = r.inset(widths);
+        for ([_]Corners{ .all(8), .{ .tl = 2, .bl = 8, .br = 3 } }) |radii| {
+            const core = Ctx.covered(.identity, r, radii);
+            try std.testing.expectEqual(@as(f32, 66 * 14), core.w * core.h);
+            dl.reset();
+            try dl.push(.{ .push_clip = .{ .rect = r, .radii = radii } });
+            try dl.push(.{ .rect = .{ .rect = r, .radii = radii, .color = ink } });
+            try dl.push(.{ .border = .{ .rect = r, .radii = radii, .sides = @splat(edge) } });
+            try dl.push(.pop_clip);
+            for ([_]f32{ 1, 1.25 }) |scale| {
+                try renderer.render(&dl, &result, scale);
+                @memset(expected.px, 255);
+                const inv = Transform.scaling(scale, scale).invert().?;
+                const s = scaleOf(inv);
+                for (0..result.h) |y| for (0..result.w) |x| {
+                    const p = inv.apply(.{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 });
+                    const outer = std.math.clamp(0.5 - sdf.roundedRect(p.x, p.y, r, radii) / s, 0, 1);
+                    const hole = std.math.clamp(0.5 - sdf.roundedRect(p.x, p.y, inner, sdf.innerRadii(radii, widths)) / s, 0, 1);
+                    Ctx.blend(&expected, @intCast(x), @intCast(y), premulF(ink), outer * outer);
+                    Ctx.blend(&expected, @intCast(x), @intCast(y), premulF(edge.color), @max(0, outer - hole) * outer);
+                };
+                try std.testing.expectEqualSlices(u8, expected.px, result.px);
+            }
+        }
+    }
 }
