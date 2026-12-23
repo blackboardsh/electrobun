@@ -1,6 +1,10 @@
 // Present the CPU renderer's RGBA8 output straight to NativeWrapper's child.
 #ifdef _WIN32
-static bool presentBitmap(void *window, void *, unsigned w, unsigned h, const void *pixels) {
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool writeBitmap(HDC dc, unsigned x, unsigned y, unsigned w, unsigned h, const void *pixels) {
     BITMAPV4HEADER header = {};
     header.bV4Size = sizeof(header);
     header.bV4Width = w;
@@ -11,14 +15,72 @@ static bool presentBitmap(void *window, void *, unsigned w, unsigned h, const vo
     header.bV4RedMask = 0xff;
     header.bV4GreenMask = 0xff00;
     header.bV4BlueMask = 0xff0000;
-    auto dc = GetDC((HWND)window);
-    if (!dc)
-        return false;
-    int lines = SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, pixels,
-                                   (BITMAPINFO *)&header, DIB_RGB_COLORS);
-    ReleaseDC((HWND)window, dc);
-    return lines > 0;
+    return SetDIBitsToDevice(dc, x, y, w, h, 0, 0, 0, h, pixels,
+                             (BITMAPINFO *)&header, DIB_RGB_COLORS) > 0;
 }
+
+static bool presentBitmap(void *window, void *, unsigned w, unsigned h, const void *pixels) {
+    auto dc = GetDC((HWND)window);
+    if (!dc) return false;
+    bool ok = writeBitmap(dc, 0, 0, w, h, pixels);
+    ReleaseDC((HWND)window, dc);
+    return ok;
+}
+
+// One buffer per view. The presenter owns the complete, current RGBA surface.
+// GDI needs tightly packed scanlines, so copy narrow rectangles into bounded
+// scratch space. Wide or oversized updates can use full rows directly.
+struct ComponentGdiBitmap {
+    unsigned width, height;
+    unsigned char *scratch;
+    size_t capacity;
+
+    void close() {
+        free(scratch);
+        *this = {};
+    }
+
+    size_t submit(HDC dc, unsigned w, unsigned h, const unsigned char *pixels,
+                  const uint32_t *dirty) {
+        const bool retained = width == w && height == h;
+        width = height = 0; // any failure requires a complete refresh
+        if (!dc || !pixels || !w || !h || w > 16384 || h > 16384) return 0;
+        if (retained && dirty && dirty[0] < w && dirty[1] < h && dirty[2] && dirty[3]) {
+            unsigned x = dirty[0], y = dirty[1];
+            unsigned dx = dirty[2] < w - x ? dirty[2] : w - x;
+            unsigned dy = dirty[3] < h - y ? dirty[3] : h - y;
+            const auto *source = pixels + size_t(y) * w * 4;
+            const size_t bytes = size_t(dx) * dy * 4;
+            if (dx < w && bytes <= 1024 * 1024) {
+                if (bytes > capacity) {
+                    const size_t size = (bytes + 65535) & ~size_t(65535);
+                    if (auto *p = static_cast<unsigned char *>(realloc(scratch, size))) {
+                        scratch = p;
+                        capacity = size;
+                    }
+                }
+                if (bytes <= capacity) {
+                    for (unsigned row = 0; row < dy; ++row)
+                        memcpy(scratch + row * dx * 4, source + (row * w + x) * 4, dx * 4);
+                    source = scratch;
+                }
+            }
+            if (source != scratch) {
+                x = 0;
+                dx = w;
+            }
+            if (writeBitmap(dc, x, y, dx, dy, source)) {
+                width = w;
+                height = h;
+                return size_t(dx) * dy * 4;
+            }
+        }
+        if (!writeBitmap(dc, 0, 0, w, h, pixels)) return 0;
+        width = w;
+        height = h;
+        return size_t(w) * h * 4;
+    }
+};
 #else
 // Use the same Xlib connection and default visual as the child. Install a
 // background pixmap so the server can also repaint static UI on exposure.

@@ -1,5 +1,6 @@
-// Portable C++17 tests. On Windows also test the actual HLSL and D3D12
-// recorder offscreen with WARP, with no window or message loop:
+// Portable C++17 tests. On Windows include GDI damage tests on a memory DC:
+//   zig c++ -std=c++17 component_windows_test.cpp -luser32 -lgdi32 -o test.exe
+// Optionally test actual HLSL and D3D12 recording offscreen with WARP:
 //   python component_windows_shader.py out
 //   zig c++ -std=c++17 -DHOP_TEST_WARP -Iout component_windows_test.cpp -luser32 -lgdi32 -o out/test.exe
 #include "component_windows_frame.h"
@@ -315,7 +316,71 @@ static void warp() {
 }
 #endif
 
+#ifdef _WIN32
+#ifndef HOP_TEST_WARP
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include "bitmap.h"
+#endif
+
+// Keep GDI tests independent of GPU or WARP support. Compare every pixel,
+// including untouched pixels outside each update, on a real offscreen DC.
+static void gdiDamage() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    assert(dc);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 8;
+    info.bmiHeader.biHeight = -7;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *bits = nullptr;
+    HBITMAP target = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    assert(target && bits);
+    auto old = SelectObject(dc, target);
+    assert(old);
+    ComponentGdiBitmap bitmap = {};
+    uint32_t rgba[56], expected[56] = {};
+    unsigned color = 0;
+    auto check = [&](unsigned w, unsigned h, const uint32_t *dirty,
+                     unsigned left, unsigned top, unsigned dx, unsigned dy) {
+        ++color;
+        for (unsigned y = 0; y < h; ++y)
+            for (unsigned x = 0; x < w; ++x)
+                rgba[y*w+x] = 0xff000000 | RGB(x + 40, y + 20, color);
+        assert(bitmap.submit(dc, w, h, reinterpret_cast<unsigned char *>(rgba), dirty) == dx*dy*4);
+        for (unsigned y = top; y < top + dy; ++y)
+            for (unsigned x = left; x < left + dx; ++x)
+                expected[y*8+x] = rgba[y*w+x] & 0xffffff;
+        for (unsigned y = 0; y < 7; ++y)
+            for (unsigned x = 0; x < 8; ++x)
+                assert(GetPixel(dc, x, y) == expected[y*8+x]);
+    };
+    const uint32_t tile[] = {2,1,3,3}, edge[] = {6,5,UINT32_MAX,UINT32_MAX};
+    const uint32_t rows[] = {0,3,8,2}, outside[] = {8,0,2,1};
+    check(8,7,tile,0,0,8,7); // initial paint
+    check(8,7,tile,2,1,3,3);
+    check(8,7,edge,6,5,2,2);
+    check(8,7,rows,0,3,8,2);
+    check(8,7,outside,0,0,8,7); // invalid bounds
+    check(7,6,tile,0,0,7,6); // resize changes pitch
+    check(7,6,tile,2,1,3,3);
+    check(7,6,nullptr,0,0,7,6); // exposure
+    assert(!bitmap.submit(nullptr,7,6,reinterpret_cast<unsigned char *>(rgba),tile));
+    check(7,6,tile,0,0,7,6); // invalidated after failed present
+    bitmap.close();
+    SelectObject(dc, old);
+    DeleteObject(target);
+    DeleteDC(dc);
+    puts("Windows GDI damage pixels passed");
+}
+#endif
+
 int main() {
+#ifdef _WIN32
+    gdiDamage();
+#endif
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
     warp();
 #endif
