@@ -81,7 +81,23 @@ pub const HitRegion = struct {
     inv: geom.Transform,
 };
 
+// A command index, not a pointer: the display list grows while painting
+// and negative stacking contexts can rotate an already painted range.
+const AnimationSlot = struct {
+    node: NodeId,
+    prop: props.PropId,
+    index: usize,
+    area: Rect,
+};
+
 pub const DisplayList = struct {
+    // Bound both host-side mapping and per-frame matching cost. Dense
+    // animations continue through the ordinary painter.
+    pub const max_animation_slots = 64;
+    animation_slots: std.ArrayList(AnimationSlot) = .empty,
+    animation_overflow: bool = false,
+    gradient_only: bool = false,
+    generation: u64 = 0,
     arena: std.heap.ArenaAllocator,
     retained: Retained = .{},
     cmds: std.ArrayList(Cmd) = .empty,
@@ -106,6 +122,10 @@ pub const DisplayList = struct {
     pub fn reset(dl: *DisplayList) void {
         _ = dl.arena.reset(.retain_capacity);
         dl.cmds = .empty;
+        dl.animation_slots = .empty;
+        dl.animation_overflow = false;
+        dl.gradient_only = false;
+        dl.generation +%= 1;
         dl.hits = .empty;
         dl.surfaces = .empty;
         dl.drag_regions = .empty;
@@ -116,6 +136,69 @@ pub const DisplayList = struct {
     }
     pub fn push(dl: *DisplayList, c: Cmd) !void {
         try dl.cmds.append(dl.a(), c);
+    }
+
+    fn rememberAnimation(dl: *DisplayList, node: NodeId, prop: props.PropId, area: Rect, index: usize) void {
+        if (dl.animation_overflow) return;
+        if (dl.animation_slots.items.len >= max_animation_slots) {
+            dl.animation_overflow = true;
+            return;
+        }
+        dl.animation_slots.append(dl.a(), .{ .node = node, .prop = prop, .index = index, .area = area }) catch {
+            dl.animation_overflow = true;
+        };
+    }
+
+    /// Only called for an otherwise unchanged scene. Return null to repaint
+    /// normally if even one property would change stacking or hit geometry.
+    pub fn composite(dl: *DisplayList, animator: *const @import("anim.zig").Animator) ?bool {
+        dl.gradient_only = false;
+        if (dl.animation_overflow or dl.animation_slots.items.len == 0 or
+            animator.running.items.len != 0 or animator.keyframes.items.len == 0 or animator.keyframes.items.len > max_animation_slots) return null;
+        var changed = false;
+        var gradients = true;
+        for (animator.keyframes.items) |k| {
+            const node = animator.doc.get(k.node) orelse return null;
+            const ns = style_mod.get(node) orelse return null;
+            if (ns.child_reads_local) return null;
+            const st = &ns.s;
+            for (k.props_used) |prop| {
+                var found = false;
+                for (dl.animation_slots.items) |slot| {
+                    if (slot.node != k.node or slot.prop != prop) continue;
+                    found = true;
+                    const cmd = &dl.cmds.items[slot.index];
+                    switch (prop) {
+                        .background_position => {
+                            // Mixed raster/gradient backgrounds also move
+                            // image quads and may need their own clips.
+                            for (st.background_image) |bg| if (bg != .gradient) return null;
+                            const rect = gradientRect(st, slot.area);
+                            if (!cmd.gradient.rect.eql(rect)) changed = true;
+                            cmd.gradient.rect = rect;
+                        },
+                        .opacity => {
+                            gradients = false;
+                            if (st.opacity <= 0.001 or st.opacity >= 1) return null;
+                            if (cmd.push_layer.opacity != st.opacity) changed = true;
+                            cmd.push_layer.opacity = st.opacity;
+                        },
+                        .transform => {
+                            gradients = false;
+                            const t = computeTransform(st, slot.area);
+                            if (!st.hasTransform() or t.isIdentity()) return null;
+                            if (!std.meta.eql(cmd.push_transform, t)) changed = true;
+                            cmd.push_transform = t;
+                        },
+                        else => return null,
+                    }
+                }
+                if (!found) return null;
+            }
+        }
+        dl.gradient_only = gradients;
+        if (changed and !gradients) dl.generation +%= 1;
+        return changed;
     }
 
     /// Topmost node under a window-space point.
@@ -261,6 +344,14 @@ const PaintMark = struct {
     }
 
     fn insertBefore(flow: PaintMark, dl: *DisplayList, negative: PaintMark) void {
+        const end = dl.cmds.items.len;
+        for (dl.animation_slots.items) |*slot| {
+            if (slot.index >= negative.cmds) {
+                slot.index -= negative.cmds - flow.cmds;
+            } else if (slot.index >= flow.cmds) {
+                slot.index += end - negative.cmds;
+            }
+        }
         inline for (comptime std.meta.fieldNames(PaintMark)) |name| {
             const start = @field(flow, name);
             const mid = @field(negative, name);
@@ -522,6 +613,8 @@ pub const Painter = struct {
         const y = py + box.y + box.rel_y;
         const bb = Rect{ .x = x, .y = y, .w = box.w, .h = box.h };
 
+        const animate = it.pseudo == .none and st.animations.len != 0;
+        const mark = if (animate) PaintMark.capture(p.dl) else undefined;
         // transform
         var pushed_transform = false;
         if (st.hasTransform()) {
@@ -571,6 +664,20 @@ pub const Painter = struct {
             flow.insertBefore(p.dl, negative);
         }
         try p.paintDeferred(deferred.items[i..]);
+
+        if (animate and pushed_layer and st.filter.len == 0 and st.backdrop_filter.len == 0)
+            p.dl.rememberAnimation(it.node, .opacity, bb, layer_cmd);
+        // Only move a decorative leaf when nothing else depends on its
+        // transform: no nested layer bounds, input, semantics or child view.
+        if (animate and pushed_transform and !enclosing_layer and !is_root and
+            p.doc.node(it.node).first_child == null_id and st.pointer_events == .none and
+            !layout.isReplaced(p.doc, it.node) and
+            std.mem.eql(u8, p.doc.getAttribute(it.node, "aria-hidden") orelse "", "true") and
+            deferred.items.len == 0 and p.dl.hits.items.len == mark.hits and
+            p.dl.surfaces.items.len == mark.surfaces and p.dl.drag_regions.items.len == mark.drag_regions and
+            p.dl.no_drag_regions.items.len == mark.no_drag_regions and !st.clipsContent() and
+            st.filter.len == 0 and st.backdrop_filter.len == 0)
+            p.dl.rememberAnimation(it.node, .transform, bb, mark.cmds);
 
         if (pushed_layer) {
             // the layer must cover everything painted into it: shadows and
@@ -815,7 +922,6 @@ pub const Painter = struct {
     }
 
     fn paintBoxDecorations(p: *Painter, it: Item, st: *const Style, box: *Box, bb: Rect, radii: Corners, skip_bg: bool) !void {
-        _ = it;
         // outer shadows (painted before the background, clipped outside)
         var i = st.box_shadow.len;
         while (i > 0) {
@@ -839,7 +945,12 @@ pub const Painter = struct {
             while (k > 0) {
                 k -= 1;
                 switch (st.background_image[k]) {
-                    .gradient => |g| try p.dl.push(.{ .gradient = .{ .rect = gradientRect(st, bgPositioningArea(st, bb, box)), .radii = clip_radii, .clip = clip_rect, .gradient = g } }),
+                    .gradient => |g| {
+                        const area = bgPositioningArea(st, bb, box);
+                        if (it.pseudo == .none and st.animations.len != 0)
+                            p.dl.rememberAnimation(it.node, .background_position, area, p.dl.cmds.items.len);
+                        try p.dl.push(.{ .gradient = .{ .rect = gradientRect(st, area), .radii = clip_radii, .clip = clip_rect, .gradient = g } });
+                    },
                     .url => |u| if (p.hooks.image_for) |f| if (f(p.hooks.ctx, u)) |img| {
                         const area = bgPositioningArea(st, bb, box);
                         const dst = bgImageRect(st, area, img.w, img.h);
@@ -1662,7 +1773,11 @@ pub const Painter = struct {
             };
             if (st.background_color.a > 0) try p.dl.push(.{ .rect = .{ .rect = r, .radii = radii, .color = st.background_color } });
             for (st.background_image) |img| switch (img) {
-                .gradient => |g| try p.dl.push(.{ .gradient = .{ .rect = gradientRect(st, r), .radii = radii, .clip = r, .gradient = g } }),
+                .gradient => |g| {
+                    if (f.item.pseudo == .none and st.animations.len != 0)
+                        p.dl.rememberAnimation(f.item.node, .background_position, r, p.dl.cmds.items.len);
+                    try p.dl.push(.{ .gradient = .{ .rect = gradientRect(st, r), .radii = radii, .clip = r, .gradient = g } });
+                },
                 else => {},
             };
             if (bw.top > 0 or bw.bottom > 0 or (f.first and bw.left > 0) or (f.last and bw.right > 0)) {

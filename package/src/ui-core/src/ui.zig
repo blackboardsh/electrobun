@@ -63,6 +63,9 @@ pub const Ui = struct {
     reduced_motion: bool = false,
     /// set when the display list changed since the last `takeFrame`
     frame_dirty: bool = true,
+    /// A retained animation changed pixels without changing layout, input,
+    /// native surfaces or accessibility. Valid for the latest update only.
+    composite_only: bool = false,
 
     pub fn create(gpa: Allocator, opts: Options) !*Ui {
         const ui = try gpa.create(Ui);
@@ -361,23 +364,36 @@ pub const Ui = struct {
 
     fn prepareEditorLayout(ix: *events.Interaction) bool {
         const ui: *Ui = @fieldParentPtr("ix", ix);
-        ui.prepareLayout() catch return false;
+        _ = ui.prepareLayout(false) catch return false;
         return true;
     }
 
-    fn prepareLayout(ui: *Ui) !void {
+    fn prepareLayout(ui: *Ui, allow_composite: bool) !bool {
         ui.styles.setEnv(.{ .width = ui.width, .height = ui.height, .dark = ui.dark, .reduced_motion = ui.reduced_motion, .resolution = ui.scale });
         ui.animator.now = if (ui.animator.now == 0) ui.now else ui.animator.now;
         ui.animator.reduced_motion = ui.reduced_motion;
-        _ = try ui.styles.update(ui.doc);
+        const restyled = try ui.styles.update(ui.doc);
+        const clean = allow_composite and !restyled and !ui.doc.needs_paint and !ui.ix.caret_moved and ui.animator.running.items.len == 0;
+        const epoch = ui.doc.layout_epoch;
+        const version = ui.doc.version;
         ui.animator.apply(ui.now);
         try ui.layoutWithContainers();
+        if (clean and ui.doc.needs_paint and epoch == ui.doc.layout_epoch and version == ui.doc.version) {
+            if (ui.dl.composite(&ui.animator)) |changed| {
+                // Virtual lists and input can still request a full repaint below.
+                ui.doc.needs_paint = false;
+                return changed;
+            }
+        }
+        return false;
     }
 
     /// Run style, layout and paint as needed. Returns true if a new frame is ready.
     pub fn update(ui: *Ui) !bool {
+        ui.composite_only = false;
         ui.applyAutofocus();
-        try ui.prepareLayout();
+        const composited = try ui.prepareLayout(true);
+        errdefer ui.doc.needs_paint = true;
         if (try ui.virtual_lists.refresh(ui)) {
             _ = try ui.styles.update(ui.doc);
             try ui.layoutWithContainers();
@@ -394,7 +410,9 @@ pub const Ui = struct {
         }
         if (!ui.doc.needs_paint) {
             ui.ix.refreshCursor();
-            return false;
+            ui.composite_only = composited;
+            if (composited) ui.frame_dirty = true;
+            return composited;
         }
         var painter = paint.Painter{ .doc = ui.doc, .L = &ui.layout, .dl = &ui.dl, .hooks = ui.paint_hooks, .scale = ui.scale, .transparent_canvas = ui.transparent };
         try painter.paint();
@@ -2535,6 +2553,7 @@ test "animated gradient background positioning clips ink and stops at hover end"
         ui.tick(time);
         _ = try ui.update();
         try std.testing.expect(ui.wantsFrames());
+        try std.testing.expectEqual(time != 0, ui.composite_only);
         var count: usize = 0;
         for (ui.dl.cmds.items) |cmd| if (cmd == .gradient) {
             count += 1;
@@ -2544,8 +2563,10 @@ test "animated gradient background positioning clips ink and stops at hover end"
         };
         try std.testing.expectEqual(1, count);
     }
+    try std.testing.expect(!try ui.update()); // Same phase has no new pixels.
     try ui.doc.setAttribute(hot, "data-hot", "false");
     _ = try ui.update();
+    try std.testing.expect(!ui.composite_only);
     try std.testing.expect(!ui.wantsFrames());
     try ui.doc.setAttribute(hot, "data-hot", "true");
     _ = try ui.update();
@@ -2553,4 +2574,76 @@ test "animated gradient background positioning clips ink and stops at hover end"
     ui.destroyNode(hot);
     _ = try ui.update();
     try std.testing.expect(!ui.wantsFrames());
+}
+
+test "animated gradient compositor matches a rebuilt batch, including reordered z layers" {
+    const t = std.testing;
+    const gpu = @import("render/gpu.zig");
+    const ui = try testUi(
+        \\<style>body{margin:0} div, span {width:100px;height:20px;background-image:linear-gradient(110deg,red,blue);
+        \\ background-size:250% 100%;animation:shimmer 2s linear infinite}
+        \\ @keyframes shimmer {from { background-position:75% 0 } to { background-position:-50% 0 }}
+        \\ </style><div>title</div><div style="position:absolute;left:50px;z-index:-1"></div>
+        \\<span>inline</span><img src="slot:avatar" style="width:2px;height:2px">
+    );
+    defer ui.destroy();
+    try ui.images.setPixels("slot:avatar", 1, 1, &.{ 255, 0, 0, 255 });
+    _ = try ui.update();
+    var presenter = gpu.Renderer.initBrowser(ui.gpa, ui.fonts);
+    defer presenter.deinitSinglePass();
+    presenter.store = &ui.images;
+    presenter.image_limit = 1024;
+    presenter.atlas_upload = struct {
+        fn upload(_: u32, _: u32, _: u32, _: u32, _: u32, _: [*]const u8) callconv(.c) void {}
+    }.upload;
+    const generation = ui.dl.generation;
+    const before = try ui.gpa.dupe(u8, try presenter.browserFrame(&ui.dl, 400, 300, 1));
+    defer ui.gpa.free(before);
+    ui.tick(0.5);
+    try t.expect(try ui.update());
+    try t.expect(ui.composite_only);
+    try t.expectEqual(generation, ui.dl.generation);
+    const after = try ui.gpa.dupe(u8, presenter.recomposeGradients(&ui.dl).?);
+    defer ui.gpa.free(after);
+    try t.expect(!std.mem.eql(u8, before, after));
+    ui.doc.needs_paint = true;
+    try t.expect(try ui.update());
+    try t.expect(!ui.composite_only);
+    try t.expect(presenter.recomposeGradients(&ui.dl) == null);
+    try t.expectEqualSlices(u8, after, try presenter.browserFrame(&ui.dl, 400, 300, 1));
+    ui.tick(1);
+    try t.expect(try ui.update());
+    try t.expect(presenter.recomposeGradients(&ui.dl) != null);
+    try ui.images.setPixels("slot:avatar", 1, 1, &.{ 0, 0, 255, 255 });
+    try t.expect(presenter.recomposeGradients(&ui.dl) == null);
+}
+
+test "compositor only moves inert leaves and opacity within existing layers" {
+    const t = std.testing;
+    const ui = try testUi(
+        \\<style>div {width:10px;height:10px;background-color:red;pointer-events:none;
+        \\ animation:move 2s linear infinite}
+        \\ @keyframes move {from {transform:translateX(1px);opacity:0.25} to {transform:translateX(40px);opacity:0.75}}
+        \\ </style><div aria-hidden="true" id="icon"></div>
+    );
+    defer ui.destroy();
+    ui.tick(0.5);
+    try t.expect(try ui.update());
+    try t.expect(ui.composite_only);
+    try t.expect(!ui.dl.gradient_only);
+    const cmds = try ui.gpa.dupe(paint.Cmd, ui.dl.cmds.items);
+    defer ui.gpa.free(cmds);
+    ui.doc.needs_paint = true;
+    try t.expect(try ui.update());
+    try t.expectEqual(cmds.len, ui.dl.cmds.items.len);
+    for (cmds, ui.dl.cmds.items) |old, new| switch (old) {
+        .push_transform => try t.expectEqual(old.push_transform, new.push_transform),
+        .push_layer => try t.expectEqual(old.push_layer.opacity, new.push_layer.opacity),
+        else => {},
+    };
+    try ui.doc.setAttribute(ui.doc.elementById("icon"), "style", "pointer-events:auto");
+    _ = try ui.update();
+    ui.tick(1);
+    try t.expect(try ui.update());
+    try t.expect(!ui.composite_only);
 }

@@ -141,6 +141,13 @@ pub const Renderer = struct {
     targets: std.ArrayList(Target) = .empty,
     free_layers: std.ArrayList(u32) = .empty,
 
+    // Valid only after a successful external frame. The UI owns the
+    // generation and advances it on every change except gradient movement.
+    gradient_source: ?*const paint.DisplayList = null,
+    gradient_generation: u64 = 0,
+    gradient_commands: usize = 0,
+    gradient_indices: [paint.DisplayList.max_animation_slots]u32 = undefined,
+
     // External presenter ABI, one record per image. Words are 32-bit in
     // browsers and pointer-sized natively to avoid truncation. First instance,
     // document-local id, version, width, height, RGBA8 pointer.
@@ -183,7 +190,33 @@ pub const Renderer = struct {
         return .{ .gpa = gpa, .fonts = fonts, .atlas = atlas, .color_atlas = .{ .tex = undefined, .view = undefined, .size = 1024, .format_bpp = 4 }, .api = undefined, .ctx = undefined, .format = 0, .pipeline = undefined, .blur_pipeline = undefined, .blit_pipeline = undefined, .bgl0 = undefined, .bgl1 = undefined, .blur_bgl = undefined, .sampler = undefined, .nearest = undefined, .uniforms = undefined, .blur_uniforms = undefined, .lut = undefined, .lut_view = undefined, .dummy = undefined };
     }
 
+    /// Caller has already checked that the same backend/target is in use.
+    /// Keep geometry, clips, atlas rows and glyphs. A linear gradient's
+    /// position changes only its center, even under a parent transform.
+    pub fn recomposeGradients(r: *Renderer, dl: *const paint.DisplayList) ?[]const u8 {
+        if (!dl.gradient_only or r.gradient_source != dl or r.gradient_generation != dl.generation or r.gradient_commands != dl.cmds.items.len) return null;
+        for (r.image_draws.items) |draw| {
+            const img = (r.store orelse return null).get(@intCast(draw[1])) orelse return null;
+            if (img.version != draw[2] or img.w != draw[3] or img.h != draw[4] or @intFromPtr(img.px.ptr) != draw[5]) return null;
+        }
+        var updated = false;
+        for (dl.animation_slots.items, 0..) |slot, i| {
+            if (slot.prop != .background_position) continue;
+            const index = r.gradient_indices[i];
+            if (index >= r.prims.items.len) return null;
+            const primitive = &r.prims.items[index];
+            if (primitive.xf1[2] != kindBits(.gradient)) return null;
+            const rect = dl.cmds.items[slot.index].gradient.rect;
+            primitive.c1[0] = rect.x + rect.w / 2;
+            primitive.c1[1] = rect.y + rect.h / 2;
+            updated = true;
+        }
+        if (!updated) return null;
+        return std.mem.sliceAsBytes(r.prims.items);
+    }
+
     pub fn browserFrame(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) ![]const u8 {
+        r.gradient_source = null;
         // Hosts must opt into image records and layer commands.
         defer r.simple_backdrop = null;
         for (dl.cmds.items) |cmd| switch (cmd) {
@@ -203,6 +236,11 @@ pub const Renderer = struct {
         r.height = h;
         r.scale = scale;
         try r.buildFrame(dl, true);
+        if (dl.animation_slots.items.len != 0 and !dl.animation_overflow) {
+            r.gradient_source = dl;
+            r.gradient_generation = dl.generation;
+            r.gradient_commands = dl.cmds.items.len;
+        }
         if (r.lut_rows > 0) r.sendAtlas(2, 0, 0, 256, r.lut_rows, r.lut_data.items.ptr);
         return std.mem.sliceAsBytes(r.prims.items);
     }
@@ -571,6 +609,7 @@ pub const Renderer = struct {
     }
 
     fn buildFrame(r: *Renderer, dl: *const paint.DisplayList, comptime external: bool) !void {
+        r.gradient_source = null;
         // Earlier quads still reference the current atlas. If it fills,
         // discard the entire pending frame before reusing any coordinates.
         // Start from an empty atlas at most once, then use CPU for the frame.
@@ -617,6 +656,7 @@ pub const Renderer = struct {
 
     fn buildFrameOnce(r: *Renderer, dl: *const paint.DisplayList, comptime external: bool) !void {
         r.image_draws.clearRetainingCapacity();
+        if (external) @memset(r.gradient_indices[0..dl.animation_slots.items.len], std.math.maxInt(u32));
         r.layer_commands.clearRetainingCapacity();
         var layer_stack: [8]struct { opacity: f32, filters: []const style_mod.Filter } = undefined;
         var depth: usize = 0;
@@ -683,6 +723,7 @@ pub const Renderer = struct {
             },
             .gradient => |c| {
                 try b.setBind(null);
+                const first = r.prims.items.len;
                 const row = try r.lutRow(c.gradient, c.rect);
                 const gg = sdf.gradientGeom(c.gradient, c.rect);
                 var range = [2]f32{ 0, 1 };
@@ -706,6 +747,11 @@ pub const Renderer = struct {
                     .params = .{ c.gradient.angle, 0, 0, 0 },
                     .xf1 = .{ 0, 0, kindBits(.gradient), 0 },
                 });
+                if (external and c.gradient.kind == .linear and r.prims.items.len > first) {
+                    for (dl.animation_slots.items, 0..) |slot, i| {
+                        if (slot.index == index and slot.prop == .background_position) r.gradient_indices[i] = @intCast(first);
+                    }
+                }
             },
             .glyphs => |c| {
                 try b.setBind(null);
