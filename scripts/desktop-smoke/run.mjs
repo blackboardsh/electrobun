@@ -175,7 +175,7 @@ export async function prepareRelease({ version, platform, output }, timePhase = 
         ref: process.env.GITHUB_REF, revision: process.env.GITHUB_SHA, version, scratch } });
     if (toolchainCache) await timePhase('cache.restore', () => toolchainCache.restore());
     else if (process.env.SMOKE_ZIG_SOURCE) {
-      await timePhase('cache.zig', () => stageManagedZig(process.env.SMOKE_ZIG_SOURCE, env.HUTCH_HOME, options.platform));
+      await timePhase('cache.zig', () => stageManagedZig(process.env.SMOKE_ZIG_SOURCE, env.HUTCH_HOME, platform));
     }
   } catch (error) {
     console.warn(`[desktop-smoke cache] cache preparation unavailable: ${error.message}; continuing with fresh installation`);
