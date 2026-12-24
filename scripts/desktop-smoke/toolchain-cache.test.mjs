@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createToolchainCache, fingerprintToolchain } from './toolchain-cache.mjs';
+import { createToolchainCache, fingerprintToolchain, stageManagedZig } from './toolchain-cache.mjs';
 import { createSmokeScratch } from './run.mjs';
 
 const platform = `${{ darwin: 'macos', win32: 'windows', linux: 'linux' }[process.platform]}-${process.arch}`;
@@ -151,4 +151,17 @@ test('unavailable cache setup leaves the ordinary compiler environment unchanged
   writeFileSync(join(root, 'volume/compiler-v1', platform, 'go'), 'cannot create a directory');
   assert.throws(() => setup(root, 'unavailable', { env }), /EEXIST/);
   assert.deepEqual(env, snapshot);
+}));
+
+test('hosted smoke imports only an exact managed compiler into an isolated home', () => fixture(root => {
+  const { options } = setup(root, 'host');
+  const source = install(options);
+  const fresh = join(root, 'fresh');
+  writeFileSync(join(options.hutchHome, 'unrelated'), 'private');
+  stageManagedZig(source, fresh, platform);
+  assert.deepEqual(readdirSync(fresh), ['toolchains']);
+  writeFileSync(join(fresh, 'toolchains', 'zig', '0.17.0', platform, compiler), 'changed');
+  assert.equal(readFileSync(join(source, compiler), 'utf8'), 'compiler');
+  writeFileSync(join(source, '.hutch-toolchain'), '0.16.0');
+  assert.throws(() => stageManagedZig(source, fresh, platform), /Unexpected Zig cache path/);
 }));

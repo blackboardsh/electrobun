@@ -4,6 +4,10 @@ inputs:
   seed:
     description: Populate the default-branch cache on a fresh GitHub runner
     default: 'false'
+outputs:
+  restored-path:
+    description: Compiler directory only on an exact cache hit
+    value: ${{ steps.restore.outputs.cache-hit == 'true' && steps.plan.outputs.path || '' }}
 runs:
   using: composite
   steps:

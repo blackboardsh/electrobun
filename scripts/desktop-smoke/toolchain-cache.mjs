@@ -22,6 +22,24 @@ function installedRoot(root, kind, version, platform) {
   for (const binary of binaries) assert.ok(lstatSync(join(root, binary)).isFile(), `Missing compiler ${binary}`);
 }
 
+// Only the exact GitHub cache hit enters the otherwise fresh acceptance home.
+// Preserve Hutch's version layout so a different SDK pin still installs normally.
+export function stageManagedZig(source, home, platform) {
+  assert.ok(platforms.includes(platform));
+  const version = readFileSync(join(source, '.hutch-toolchain'), 'utf8').trim();
+  assert.match(version, versionPattern);
+  const suffix = join('toolchains', 'zig', version, platform);
+  assert.ok(source.endsWith(sep + suffix), 'Unexpected Zig cache path');
+  installedRoot(source, 'zig', version, platform);
+  const target = join(home, suffix);
+  const staging = target + '.' + randomUUID();
+  try {
+    copyToolchain(source, staging);
+    installedRoot(staging, 'zig', version, platform);
+    renameSync(staging, target);
+  } finally { rmSync(staging, { recursive: true, force: true }); }
+}
+
 // Hash complete installed inputs, including internal symlinks and file modes.
 // A corrupt/incomplete snapshot falls back to Hutch's normal download path.
 export function fingerprintToolchain(root) {

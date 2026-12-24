@@ -15,7 +15,7 @@ import { startBunnyDiagnostics } from './bunny-diagnostics.mjs';
 import { applyBunnySourceOverlay } from './bunny-source-overlay.mjs';
 import { kitchenDesktopPlan, runDesktopDriver } from './driver-plan.mjs';
 import { prepareSmokeTemplateRuntime } from './template-runtime.mjs';
-import { createToolchainCache } from './toolchain-cache.mjs';
+import { createToolchainCache, stageManagedZig } from './toolchain-cache.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const publicBase = 'https://electrobun-artifacts.blackboard.sh/electrobun/templates';
@@ -174,6 +174,9 @@ export async function prepareRelease({ version, platform, output }, timePhase = 
       provenance: { runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
         ref: process.env.GITHUB_REF, revision: process.env.GITHUB_SHA, version, scratch } });
     if (toolchainCache) await timePhase('cache.restore', () => toolchainCache.restore());
+    else if (process.env.SMOKE_ZIG_SOURCE) {
+      await timePhase('cache.zig', () => stageManagedZig(process.env.SMOKE_ZIG_SOURCE, env.HUTCH_HOME, options.platform));
+    }
   } catch (error) {
     console.warn(`[desktop-smoke cache] cache preparation unavailable: ${error.message}; continuing with fresh installation`);
   }

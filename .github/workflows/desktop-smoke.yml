@@ -100,6 +100,10 @@ jobs:
       - name: Set up native Windows archive tooling
         if: matrix.runner == 'windows-2022' && runner.os == 'Windows' && runner.environment == 'self-hosted'
         uses: ./.github/actions/setup-windows-tar
+      - name: Restore managed Zig for isolated smoke installation
+        if: runner.environment == 'github-hosted'
+        id: compiler
+        uses: ./.github/actions/managed-compiler
       - name: Cache desktop compiler toolchains on Namespace
         if: runner.environment == 'self-hosted' && (matrix.runner == 'ubuntu-24.04' || matrix.runner == 'ubuntu-24.04-arm' || matrix.runner == 'macos-26' || matrix.runner == 'windows-2022')
         uses: ./.github/actions/namespace-desktop-smoke-cache
@@ -242,6 +246,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           SMOKE_PLATFORM: ${{ matrix.platform }}
+          SMOKE_ZIG_SOURCE: ${{ steps.compiler.outputs.restored-path }}
           SMOKE_SCENARIOS: ${{ github.event_name == 'workflow_dispatch' && inputs.scenarios || 'all' }}
           XDG_SESSION_TYPE: x11
           LIBGL_ALWAYS_SOFTWARE: '1'
@@ -259,6 +264,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           SMOKE_PLATFORM: ${{ matrix.platform }}
+          SMOKE_ZIG_SOURCE: ${{ steps.compiler.outputs.restored-path }}
           SMOKE_SCENARIOS: ${{ github.event_name == 'workflow_dispatch' && inputs.scenarios || 'all' }}
           SMOKE_BUNNY_DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.bunny_diagnostics && '1' || '0' }}
           SMOKE_BUNNY_SOURCE_OVERLAY: ${{ github.event_name == 'workflow_dispatch' && inputs.bunny_source_overlay && '1' || '0' }}
@@ -279,6 +285,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           SMOKE_PLATFORM: ${{ matrix.platform }}
+          SMOKE_ZIG_SOURCE: ${{ steps.compiler.outputs.restored-path }}
           SMOKE_SCENARIOS: ${{ github.event_name == 'workflow_dispatch' && inputs.scenarios || 'all' }}
           SMOKE_BUNNY_DIAGNOSTICS: ${{ github.event_name == 'workflow_dispatch' && inputs.bunny_diagnostics && '1' || '0' }}
           SMOKE_BUNNY_NATIVE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.bunny_native_only && '1' || '0' }}
