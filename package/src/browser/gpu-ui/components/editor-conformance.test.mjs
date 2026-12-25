@@ -392,3 +392,28 @@ test('editor overview uses pane width, keeps a separate full-file rail and scrol
     assert.equal(scroll(),3600*18)
   }
 })
+
+for (const mode of ['false', 'visual']) test('WASM highlights fenced Markdown code without moving the caret in '+(mode==='false'?'source':'visual')+' mode', {skip:!kit}, () => {
+  const value = 'γ\n```ts\nconst α = 42; // comment\n```'
+  function render(attrs) {
+    const {ui, id, copy} = mount(value, 'markdown="'+mode+'" '+attrs)
+    ui.styleProperty(id, ...copy('color'), ...copy('#000000'))
+    ui.styleProperty(id, ...copy('background'), ...copy('#ffffff'))
+    const offset = Buffer.byteLength('γ\n```ts\nconst α')
+    assert.ok(ui.setSelectionRange(id, offset, offset))
+    const p = ui.frame(460, 220, 1)
+    assert.ok(p)
+    const pixels = new Uint32Array(ui.memory.buffer, p, 460 * 220).slice()
+    return {pixels, caret:Array.from(new Float32Array(ui.memory.buffer, ui.imeRect(), 4))}
+  }
+  const plain = render('')
+  const syntax = render('data-markdown-syntax')
+  assert.deepEqual(syntax.caret, plain.caret)
+  // Visual mode already colors untagged code. Check that the tagged
+  // code row changed and the first line of prose did not.
+  const y = Math.floor(plain.caret[1])
+  const count = (top, height) => plain.pixels.subarray(top*460,(top+height)*460)
+    .filter((pixel,i)=>pixel!==syntax.pixels[top*460+i]).length
+  assert.ok(count(y,18)>40)
+  assert.equal(count(0,18),0)
+})

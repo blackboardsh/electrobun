@@ -224,6 +224,18 @@ tab-separated text. By default cells stay on one line. Wide tables and
 fenced code scroll horizontally. Switch to source mode to edit the delimiters
 directly.
 
+Add `data-markdown-syntax` to highlight fenced blocks in either mode. Tag a
+fence with JavaScript, TypeScript, AssemblyScript, Spark, JSON, Zig, Rust,
+Python or shell. Common aliases such as `js`, `ts`, `py` and `sh` work too.
+Untagged and unknown languages keep the default styling.
+
+Add `data-multi-cursor` to a textarea for Alt/Option-click, Cmd/Ctrl+D
+(select next occurrence), Cmd/Ctrl+Shift+L (select all occurrences), and
+Cmd/Ctrl+Alt+Up/Down (add a caret above or below). Visual Markdown skips
+hidden markup and link destinations when matching. Paste one line per
+selection to distribute the lines in document order. Undo restores all
+selections together. Escape returns to one caret.
+
 In the browser call `panel.markdownMode(selector, 'visual')` to enable this
 view. Read the current destination with `panel.markdownCurrentLink(selector)`
 and apply an address with `panel.markdownSetLink(selector, href)`. An empty

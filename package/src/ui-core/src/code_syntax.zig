@@ -9,11 +9,15 @@ pub const Language = enum {
     json,
     zig,
     rust,
+    python,
+    shell,
 
     pub fn parse(name: []const u8) ?Language {
         const eq = std.ascii.eqlIgnoreCase;
-        if (eq(name, "typescript") or eq(name, "ts") or eq(name, "assemblyscript")) return .typescript;
-        if (eq(name, "javascript") or eq(name, "js")) return .javascript;
+        if (eq(name, "py") or eq(name, "python") or eq(name, "python3")) return .python;
+        if (eq(name, "sh") or eq(name, "shell") or eq(name, "bash") or eq(name, "zsh")) return .shell;
+        if (eq(name, "tsx") or eq(name, "spark") or eq(name, "typescript") or eq(name, "ts") or eq(name, "assemblyscript")) return .typescript;
+        if (eq(name, "jsx") or eq(name, "mjs") or eq(name, "javascript") or eq(name, "js")) return .javascript;
         if (eq(name, "json") or eq(name, "jsonc") or eq(name, "json5")) return .json;
         if (eq(name, "zig")) return .zig;
         if (eq(name, "rust") or eq(name, "rs")) return .rust;
@@ -121,11 +125,13 @@ fn contains(words: []const u8, word: []const u8) bool {
 fn keyword(lang: Language, word: []const u8) bool {
     if (word.len > 16) return false;
     if (lang == .json) return contains("true false null", word);
+    if (lang == .python) return contains("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield", word);
+    if (lang == .shell) return contains("case do done elif else esac export fi for function if in local return then until while", word);
     if (contains("break const continue else false for if return true while", word)) return true;
     switch (lang) {
         .zig => return contains("addrspace align allowzero and anyframe anytype asm async await callconv catch comptime defer enum errdefer error export extern fn inline linksection noalias noinline nosuspend null opaque or orelse packed pub resume struct suspend switch test threadlocal try undefined union unreachable usingnamespace var volatile", word),
         .rust => return contains("as async await crate dyn enum extern fn impl in let loop match mod move mut pub ref self Self static struct super trait type unsafe use where yield", word),
-        .json => unreachable,
+        .json, .python, .shell => unreachable,
         .typescript, .javascript => {
             if (lang == .typescript and contains("abstract any as boolean declare enum implements infer interface keyof namespace never number private protected public readonly string type unknown", word)) return true;
             return contains("async await case catch class debugger default delete do export extends finally from function get import in instanceof let new null of set static super switch this throw try typeof undefined var void with yield", word);
@@ -157,7 +163,7 @@ fn typeName(lang: Language, word: []const u8) bool {
         },
         .rust => return contains("bool char str f32 f64 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize", word),
         .typescript => return contains("any bigint boolean never number object string symbol unknown void i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 bool", word),
-        .javascript, .json => return false,
+        .javascript, .json, .shell, .python => return false,
     }
 }
 
@@ -167,6 +173,33 @@ fn bracket(depth: usize) Kind {
 
 fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed: bool) ![]Kind {
     const kinds = try gpa.alloc(Kind, text.len);
+    fill(kinds, text, lang, themed);
+    return kinds;
+}
+
+/// Fence offsets refer to the original Markdown, including line breaks and
+/// invisible delimiters. Only allocate if the document uses a known lexer.
+pub fn fenced(a: std.mem.Allocator, text: []const u8, blocks: []const @import("markdown_blocks.zig").Block, theme: []const u8) ![]const Kind {
+    var kinds: []Kind = &.{};
+    const themed = Palette.parseTheme(theme) != null;
+    for (blocks) |block| {
+        if (block != .code) continue;
+        const code = block.code;
+        if (code.body == code.end_body) continue;
+        const open = std.mem.trimStart(u8, text[code.start..code.body], " \t");
+        var info = std.mem.tokenizeAny(u8, std.mem.trimStart(u8, open, open[0..1]), " \t\r\n");
+        const lang = Language.parse(info.next() orelse continue) orelse continue;
+        if (kinds.len == 0) {
+            kinds = try a.alloc(Kind, text.len);
+            @memset(kinds, .plain);
+        }
+        fill(kinds[code.body..code.end_body], text[code.body..code.end_body], lang, themed);
+    }
+    return kinds;
+}
+
+fn fill(kinds: []Kind, text: []const u8, lang: Language, themed: bool) void {
+    const hash_comment = lang == .python or lang == .shell;
     var nesting: usize = 0;
     // Retain matching pairs while the user types an incomplete expression.
     // For extreme nesting, keep cycling by depth without growing the stack.
@@ -179,10 +212,10 @@ fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed
         i += 1;
         const next = if (i < text.len) text[i] else 0;
         var kind: Kind = .plain;
-        if ((c == '/' and next == '/') or (lang == .zig and c == '\\' and next == '\\')) {
-            kind = if (c == '/') .comment else .string;
+        if ((hash_comment and c == '#') or (!hash_comment and c == '/' and next == '/') or (lang == .zig and c == '\\' and next == '\\')) {
+            kind = if (c == '/' or c == '#') .comment else .string;
             i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
-        } else if (lang != .zig and c == '/' and next == '*') {
+        } else if (!hash_comment and lang != .zig and c == '/' and next == '*') {
             kind = .comment;
             i += 1;
             var depth: usize = 1;
@@ -240,7 +273,6 @@ fn tokenizeImpl(gpa: std.mem.Allocator, text: []const u8, lang: Language, themed
         };
         @memset(kinds[start..i], kind);
     }
-    return kinds;
 }
 
 const sample = "#012345 aabbcc 123456 abcDEF #876543 FEDCBA 000000 456789";

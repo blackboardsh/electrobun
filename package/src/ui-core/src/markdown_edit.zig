@@ -11,13 +11,13 @@ pub const Move = enum { left, right, word_left, word_right, home, end, start, fi
 pub const Action = enum { backspace, delete, insert };
 pub const Result = struct { text: []u8, caret: u32 };
 
-const View = struct {
+pub const View = struct {
     src: S,
     kinds: []const u16,
     pairs: []const md.Pair,
     structure: []const blocks.Block,
 
-    fn init(a: A, src: S, editing: bool, images: bool) !View {
+    pub fn init(a: A, src: S, editing: bool, images: bool) !View {
         const kinds = try a.alloc(u16, src.len);
         var pairs: std.ArrayList(md.Pair) = .empty;
         const structure = try blocks.blocks(a, src);
@@ -97,7 +97,14 @@ const View = struct {
         return null;
     }
 
-    fn snapped(v: View, pos: usize) usize {
+    pub fn literal(v: View, lo: usize, hi: usize) bool {
+        for (v.kinds[lo..hi]) |kind| {
+            if (md.hidden(kind) or md.replacement(kind) != null or md.imageBody(kind) or md.imageStart(kind)) return false;
+        }
+        return true;
+    }
+
+    pub fn snapped(v: View, pos: usize) usize {
         if (v.block(pos)) |b| switch (b) {
             .code => |code| return v.glyphStart(std.math.clamp(pos, code.body, code.end_body)),
             .table => |grid| {
@@ -232,6 +239,10 @@ pub fn move(a: A, src: S, range: Range, direction: Move, shift: bool) !Range {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const v = try View.init(scratch.allocator(), src, false, range.images);
+    return moveIn(v, range, direction, shift);
+}
+pub fn moveIn(v: View, range: Range, direction: Move, shift: bool) Range {
+    const src = v.src;
     const anchor = v.snapped(range.anchor);
     const caret = v.snapped(range.caret);
     const collapse = !shift and anchor != caret;
@@ -251,6 +262,26 @@ pub fn visible(a: A, src: S, range: Range) ![]u8 {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const v = try View.init(scratch.allocator(), src, false, range.images);
+    return visibleIn(a, scratch.allocator(), v, range);
+}
+pub fn copyRanges(a: A, src: S, ranges: anytype, images: bool) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const v = try View.init(scratch.allocator(), src, false, images);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    for (ranges) |r| {
+        if (r.anchor == r.caret) continue;
+        const slice = try visibleIn(a, scratch.allocator(), v, .{ .anchor = r.anchor, .caret = r.caret, .images = images });
+        defer a.free(slice);
+        if (slice.len == 0) continue;
+        if (text.items.len > 0) try text.append(a, '\n');
+        try text.appendSlice(a, slice);
+    }
+    return text.toOwnedSlice(a);
+}
+fn visibleIn(a: A, tmp: A, v: View, range: Range) ![]u8 {
+    const src = v.src;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     var i = v.glyphStart(@min(src.len, range.anchor, range.caret));
@@ -260,7 +291,7 @@ pub fn visible(a: A, src: S, range: Range) ![]u8 {
     for (v.structure) |b| if (b == .table) {
         for (b.table.cells, 0..) |cell, j| {
             if (j % b.table.columns != 0 and cell.start > start and cell.start <= end)
-                try boundaries.append(scratch.allocator(), cell.start);
+                try boundaries.append(tmp, cell.start);
         }
     };
     var next: usize = 0;
@@ -474,16 +505,21 @@ fn keepColumns(a: A, tmp: A, v: View, removed: []const bool, insertion: usize, i
 /// Replace visible glyphs without slicing source delimiters. A selection
 /// crossing a pair keeps its opening or closing markup beside surviving text.
 pub fn edit(a: A, src: S, range: Range, action: Action, input: S) !?Result {
-    var insert = input;
-    if (range.anchor > src.len or range.caret > src.len or !std.unicode.utf8ValidateSlice(insert)) return null;
+    if (range.anchor > src.len or range.caret > src.len or !std.unicode.utf8ValidateSlice(input)) return null;
     // Select All includes the raw boundaries. Selecting the same displayed
     // words from inside their delimiters should instead inherit the style.
     if (range.anchor != range.caret and @min(range.anchor, range.caret) == 0 and @max(range.anchor, range.caret) == src.len)
-        return try splice(a, src, 0, src.len, insert);
+        return try splice(a, src, 0, src.len, input);
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const v = try View.init(tmp, src, true, range.images);
+    return editIn(a, tmp, v, range, action, input);
+}
+
+fn editIn(a: A, tmp: A, v: View, range: Range, action: Action, input: S) !?Result {
+    const src = v.src;
+    var insert = input;
     var left: usize = @min(range.anchor, range.caret);
     var right: usize = @max(range.anchor, range.caret);
     // Raw selections can enter from source mode, IME or a host command.
@@ -536,9 +572,9 @@ pub fn edit(a: A, src: S, range: Range, action: Action, input: S) !?Result {
         return try typeAt(a, v, @intCast(left), insert);
     }
     if (left != right and std.mem.indexOfScalar(u8, insert, '\n') != null) {
-        const deleted = (try edit(a, src, range, .insert, "")) orelse return null;
+        const deleted = (try editIn(a, tmp, v, range, .insert, "")) orelse return null;
         defer a.free(deleted.text);
-        return try edit(a, deleted.text, .{ .anchor = deleted.caret, .caret = deleted.caret, .images = range.images }, .insert, insert);
+        return try editIn(a, tmp, try View.init(tmp, deleted.text, true, range.images), .{ .anchor = deleted.caret, .caret = deleted.caret, .images = range.images }, .insert, insert);
     }
     if (left == right) {
         const pos = v.snapped(left);
@@ -611,6 +647,90 @@ pub fn edit(a: A, src: S, range: Range, action: Action, input: S) !?Result {
     if (insert.len == 0) caret = repairSpaces(v, removed, out, insertion, caret);
     errdefer a.free(out);
     return try keepColumns(a, tmp, v, removed, insertion, insert, .{ .text = out, .caret = @intCast(caret) });
+}
+
+/// Apply all visual selections against the same projection. Most typing,
+/// deletions and replace-all edits are plain text splices. Resolve edits
+/// crossing hidden markup through the structural editor, and splice only
+/// the part it changed. Never mutate a live selection on failure.
+pub fn editMany(a: A, src: S, ranges: anytype, action: Action, extend: ?Move, input: S, split: bool, images: bool, limit: usize) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const v = try View.init(arena.allocator(), src, true, images);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var pieces = std.mem.splitScalar(u8, input, '\n');
+    var pos: usize = 0;
+    for (ranges) |*r| {
+        var piece = if (split) std.mem.trimEnd(u8, pieces.next().?, "\r") else input;
+        var range = Range{ .anchor = r.anchor, .caret = r.caret, .images = images };
+        if (range.caret > src.len) return error.InvalidSelection;
+        if (extend) |dir| if (range.anchor == range.caret) {
+            range = moveIn(v, range, dir, true);
+        };
+        var lo = @min(range.anchor, range.caret);
+        var hi = @max(range.anchor, range.caret);
+        const op: Action = if (extend != null) .insert else action;
+        if (lo == hi) {
+            const point: u32 = @intCast(v.snapped(lo));
+            lo = point;
+            hi = point;
+            if (op == .backspace and lo > 0) lo = @intCast(v.glyphStart(lo - 1));
+            if (op == .delete and hi < src.len) hi = @intCast(v.glyphEnd(hi));
+        }
+        const d = v.block(lo);
+        const code = d != null and d.? == .code;
+        var plain = v.literal(lo, hi) and std.mem.indexOfAny(u8, src[lo..hi], "\r\n") == null;
+        if (code) {
+            const b = d.?.code;
+            plain = plain and lo >= b.body and hi <= b.end_body and b.body < b.end_body and
+                std.mem.indexOfAny(u8, piece, "`~\r\n") == null;
+            if (piece.len == 0 and plain)
+                plain = std.mem.indexOfAny(u8, src[v.lineStart(lo)..v.lineEnd(hi)], "`~") == null;
+        } else {
+            plain = plain and d == null and std.mem.indexOfAny(u8, piece, "\r\n") == null;
+            // Deleting the final glyph of a style pair or heading also
+            // removes its delimiters. Boundary spaces may need rebasing.
+            if (piece.len == 0 or std.ascii.isWhitespace(piece[0]) or std.ascii.isWhitespace(piece[piece.len - 1])) {
+                if ((lo > 0 and md.hidden(v.kinds[lo - 1])) or (hi < src.len and md.hidden(v.kinds[hi]))) plain = false;
+            }
+        }
+        var allocation: ?[]u8 = null;
+        defer if (allocation) |bytes| a.free(bytes);
+        var cursor: usize = 0;
+        if (!plain) {
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            if (try editIn(a, scratch.allocator(), v, range, op, piece)) |result| {
+                allocation = result.text;
+                const min = @min(lo, result.caret);
+                lo = @intCast(std.mem.findDiff(u8, src[0..min], result.text[0..min]) orelse min);
+                var right = result.text.len;
+                var original = src.len;
+                while (original > hi and right > result.caret and src[original - 1] == result.text[right - 1]) {
+                    original -= 1;
+                    right -= 1;
+                }
+                hi = @intCast(original);
+                piece = result.text[lo..right];
+                cursor = right - result.caret;
+            } else {
+                lo = @intCast(v.snapped(r.caret));
+                hi = lo;
+                piece = "";
+            }
+        }
+        if (lo < pos and (piece.len > 0 or cursor > 0)) return error.OverlappingEdits;
+        if (lo > pos) try out.appendSlice(a, src[pos..lo]);
+        if (out.items.len + piece.len > limit) return error.TooLarge;
+        try out.appendSlice(a, piece);
+        pos = @max(pos, hi);
+        const caret: u32 = @intCast(out.items.len - cursor);
+        r.* = .{ .caret = caret, .anchor = caret };
+    }
+    if (out.items.len + src.len - pos > limit) return error.TooLarge;
+    try out.appendSlice(a, src[pos..]);
+    return out.toOwnedSlice(a);
 }
 
 const t = std.testing;

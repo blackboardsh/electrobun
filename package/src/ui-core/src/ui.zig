@@ -2647,3 +2647,22 @@ test "compositor only moves inert leaves and opacity within existing layers" {
     try t.expect(try ui.update());
     try t.expect(!ui.composite_only);
 }
+
+test "Notes editor highlights Markdown fences in source and visual modes" {
+    const t = std.testing;
+    const syntax = @import("code_syntax.zig");
+    const ui = try testUi("<textarea id='notes' data-markdown-syntax style='width:480px;height:480px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("notes");
+    const text = "β const\r\n```ts title\r\nconst a = 12;\r\n```\r\n~~~py\ndef x(): # foo\n~~~\n```unknown\nconst b = 5\n```";
+    try ui.ix.setValue(id, text);
+    for ([_][]const u8{ "false", "visual" }) |mode| {
+        try ui.doc.setAttribute(id, "markdown", mode);
+        _ = try ui.update();
+        const il = layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?;
+        try t.expectEqual(text.len, il.syntax.len);
+        for ([_][]const u8{ "const", "const a", "12", "def", "# foo", "const b" }, [_]syntax.Kind{ .plain, .keyword, .number, .keyword, .comment, .plain }) |part, kind| {
+            try t.expectEqual(kind, il.syntax[std.mem.indexOf(u8, text, part).?]);
+        }
+    }
+}

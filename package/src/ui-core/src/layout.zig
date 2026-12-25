@@ -1141,7 +1141,10 @@ pub const Layout = struct {
                     try b.addText(.{ .node = it.node }, st, if (first_line) std.mem.sliceTo(text, '\n') else text);
                 }
                 const fresh = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline and known_content_w != null) known_content_w.? - map_width else null, .perform = in.perform, .clip_x = false });
-                if (in.perform and multiline and fresh.markdown == null and text.len > 0 and doc.getAttribute(it.node, "data-code-editor") != null) {
+                if (in.perform and multiline and text.len > 0 and !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-markdown-syntax") != null) {
+                    const blocks = if (b.markdown_visual) b.blocks else try @import("markdown_blocks.zig").blocks(b.arena, text);
+                    fresh.syntax = try @import("code_syntax.zig").fenced(fresh.arena.allocator(), text, blocks, doc.getAttribute(it.node, "data-syntax-theme") orelse "");
+                } else if (in.perform and multiline and fresh.markdown == null and text.len > 0 and doc.getAttribute(it.node, "data-code-editor") != null) {
                     const syntax = @import("code_syntax.zig");
                     if (syntax.Language.parse(doc.getAttribute(it.node, "data-language") orelse "")) |lang| {
                         fresh.syntax = syntax.tokenizeTheme(fresh.arena.allocator(), text, lang, doc.getAttribute(it.node, "data-syntax-theme") orelse "") catch &.{};
