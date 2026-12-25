@@ -43,7 +43,21 @@ fn fenceSize(line: S) usize {
 fn closesFence(raw: S, fence: S) bool {
     return std.mem.startsWith(u8, raw, fence) and std.mem.trim(u8, raw[fenceSize(raw)..], " \t").len == 0;
 }
-const Fence = struct { open: Line, close: ?Line };
+// Accept a language and body on the same line only when both delimiters
+// are present. Use source offsets so styling and toggling agree on the body.
+fn compactFence(line: Line, raw: S, width: usize) ?Code {
+    const tail = std.mem.trimEnd(u8, raw[width..], " \t");
+    if (!std.mem.endsWith(u8, tail, raw[0..width])) return null;
+    const inner = std.mem.trimStart(u8, tail[0 .. tail.len - width], " \t");
+    const sep = std.mem.indexOfAny(u8, inner, " \t") orelse return null;
+    _ = @import("code_syntax.zig").Language.parse(inner[0..sep]) orelse return null;
+    const body = std.mem.trimStart(u8, inner[sep..], " \t");
+    if (body.len == 0) return null;
+    const start = line.end - raw.len + tail.len - body.len;
+    return .{ .start = line.start, .end = line.end, .body = start, .end_body = start + std.mem.trimEnd(u8, body, " \t").len };
+}
+
+const Fence = struct { open: Line, close: ?Line, compact: ?Code = null };
 fn fenceAt(s: S, pos: usize) ?Fence {
     var start: usize = 0;
     var open: ?Line = null;
@@ -60,6 +74,11 @@ fn fenceAt(s: S, pos: usize) ?Fence {
             if (start > pos) break;
             const n = fenceSize(raw);
             if (n > 0) {
+                if (compactFence(line, raw, n)) |compact| {
+                    if (pos < line.next or line.end == s.len) return .{ .open = line, .close = line, .compact = compact };
+                    start = line.next;
+                    continue;
+                }
                 open = line;
                 fence = raw[0..n];
             }
@@ -79,8 +98,8 @@ pub fn codeBlock(a: Allocator, s: S, anchor: u32, caret: u32) !Edit {
         const close = block.close orelse return error.UnclosedFence;
         if (high > close.next) return error.CrossesBlock;
         const start = block.open.start;
-        const body = block.open.next;
-        const end = if (close.start > body) Line.at(s, close.start - 1).end else body;
+        const body = if (block.compact) |c| c.body else block.open.next;
+        const end = if (block.compact) |c| c.end_body else if (close.start > body) Line.at(s, close.start - 1).end else body;
         try out.appendSlice(a, s[body..end]);
         return result(a, &out, start, close.end, start + (std.math.clamp(@as(usize, anchor), body, end) - body), start + (std.math.clamp(@as(usize, caret), body, end) - body));
     }
@@ -223,6 +242,10 @@ pub fn blocks(a: Allocator, src: S) ![]const Block {
         const raw = std.mem.trimStart(u8, line.value(src), " \t");
         const width = fenceSize(raw);
         if (width != 0) {
+            if (compactFence(line, raw, width)) |compact| {
+                try out.append(a, .{ .code = compact });
+                continue;
+            }
             // Ignore all content in an unclosed fence. No visual block
             // should hide the incomplete Markdown while it's being typed.
             var end_body = pos;
@@ -504,4 +527,22 @@ test "markdown visual blocks recover after malformed rows and preserve empty ins
     const inserted = (try blocks(a, edit.replacement))[0].table;
     try t.expectEqual(9, inserted.cells.len);
     try t.expectEqual(edit.caret, inserted.cells[0].start);
+}
+
+test "compact annotated code retains source offsets and leaves following fences independent" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src = "β\r\n  ``` JavaScript\tconsole.log('hi') ```  \r\n~~~py\r\nprint(1)\r\n~~~";
+    const items = try blocks(a, src);
+    try t.expectEqual(2, items.len);
+    const first = items[0].code;
+    try t.expectEqualStrings("console.log('hi')", src[first.body..first.end_body]);
+    const toggle = try codeBlock(a, src, @intCast(first.end_body), @intCast(first.body));
+    try t.expectEqualStrings(src[first.body..first.end_body], toggle.replacement);
+    try t.expectEqual(first.start, toggle.caret);
+    const second = items[1].code;
+    const later = try codeBlock(a, src, @intCast(second.body), @intCast(second.body));
+    try t.expectEqualStrings("print(1)", later.replacement);
 }

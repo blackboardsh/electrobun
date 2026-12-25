@@ -36,6 +36,7 @@ pub const Kind = enum(u8) {
     bracket1,
     bracket2,
     bracket3,
+    function_call,
 
     pub fn color(kind: Kind, base: Color) Color {
         return Palette.forEditor(base, .transparent).color(kind, base);
@@ -104,6 +105,7 @@ pub const Palette = struct {
         var result = Color.hex(switch (kind) {
             .plain => return base,
             .keyword => self.keyword,
+            .function_call => self.type_name orelse self.keyword,
             .string => self.string,
             .number => self.number,
             .comment => self.comment,
@@ -255,7 +257,11 @@ fn fill(kinds: []Kind, text: []const u8, lang: Language, themed: bool) void {
             while (i < text.len and identifier(text[i])) i += 1;
             if (themed and typeName(lang, text[start..i])) {
                 kind = .type_name;
-            } else if (c == '@' or keyword(lang, text[start..i])) kind = .keyword;
+            } else if (c == '@' or keyword(lang, text[start..i])) {
+                kind = .keyword;
+            } else if (js and std.mem.startsWith(u8, std.mem.trimStart(u8, text[i..], " \t"), "(")) {
+                kind = .function_call;
+            }
         } else if (themed) switch (c) {
             '(', '[', '{' => {
                 kind = bracket(nesting);

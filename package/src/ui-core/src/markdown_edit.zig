@@ -11,6 +11,28 @@ pub const Move = enum { left, right, word_left, word_right, home, end, start, fi
 pub const Action = enum { backspace, delete, insert };
 pub const Result = struct { text: []u8, caret: u32 };
 
+/// A collapsed caret outside the outermost formatting. Block separators
+/// are materialized only on input, so navigation never edits the document.
+pub const Outside = struct {
+    after: bool,
+    inner: u32,
+    block: bool,
+
+    pub fn insert(edge: Outside, a: A, src: S, input: S, nl: S) !Result {
+        const separator: S = if (edge.block)
+            (if (input[if (edge.after) 0 else input.len - 1] == '\n') "" else nl)
+        else if (!edge.after and src[0] == '_' and std.ascii.isAlphanumeric(input[input.len - 1]))
+            " " // An underscore following a word cannot open emphasis.
+        else
+            "";
+        if (edge.after) {
+            const text = try std.mem.concat(a, u8, &.{ src, separator, input });
+            return .{ .text = text, .caret = @intCast(text.len) };
+        }
+        return .{ .text = try std.mem.concat(a, u8, &.{ input, separator, src }), .caret = @intCast(input.len) };
+    }
+};
+
 pub const View = struct {
     src: S,
     kinds: []const u16,
@@ -128,6 +150,28 @@ pub const View = struct {
             if (md.hidden(v.kinds[i - 1])) return v.forward(i);
         }
         return i;
+    }
+
+    pub fn outside(v: View, pos: u32, after: bool) ?Outside {
+        const len = v.src.len;
+        if (len == 0) return null;
+        const raw = if (after) len else 0;
+        const structured = v.block(raw) != null;
+        const inner = if (after and !structured) v.backward(len) else v.snapped(raw);
+        if (pos != raw and pos != inner and v.snapped(pos) != inner) return null;
+        const start = if (after) v.lineStart(len) else 0;
+        const line = std.mem.trimStart(u8, v.src[start..], " \t");
+        const block_style = structured or linePrefix(line);
+        if (!block_style and inner == raw) return null;
+        return .{ .after = after, .inner = @intCast(inner), .block = block_style };
+    }
+
+    fn linePrefix(line: S) bool {
+        const commands = @import("markdown_commands.zig");
+        inline for (.{ .heading, .ordered, .bullet, .task }) |cmd| {
+            if (commands.prefixLen(cmd, line) != 0) return true;
+        }
+        return std.mem.startsWith(u8, line, ">");
     }
 
     fn lineEdge(v: View, pos: usize, right: bool) usize {
@@ -409,6 +453,14 @@ fn cellInput(a: A, insert: S) !S {
 fn codeEdit(a: A, tmp: A, src: S, code: blocks.Code, left: usize, right: usize, insert: S) !Result {
     const body = try std.mem.concat(tmp, u8, &.{ src[code.body..left], insert, src[right..code.end_body] });
     const open = std.mem.trimStart(u8, src[code.start..code.body], " \t");
+    // Keep compact fences compact while typing. Expand both boundaries
+    // together when a single line can no longer represent the literal body.
+    const compact = std.mem.indexOfScalar(u8, open, '\n') == null;
+    if (compact and body.len != 0 and std.mem.indexOfScalar(u8, body, '\n') == null and
+        std.mem.trim(u8, body, " \t").len == body.len)
+    {
+        return try splice(a, src, left, right, insert);
+    }
     const marker = open[0];
     var width: usize = 0;
     while (width < open.len and open[width] == marker) width += 1;
@@ -424,6 +476,12 @@ fn codeEdit(a: A, tmp: A, src: S, code: blocks.Code, left: usize, right: usize, 
     const nl: S = if (std.mem.startsWith(u8, ending, "\n") or std.mem.startsWith(u8, ending, "\r\n")) "" else if (std.mem.endsWith(u8, open, "\r\n")) "\r\n" else "\n";
     const start = code.body - open.len;
     const close = code.end - std.mem.trimStart(u8, ending, " \t\r\n").len;
+    if (compact) {
+        const eol: S = if (std.mem.indexOf(u8, src, "\r\n") != null) "\r\n" else "\n";
+        const header = std.mem.trimEnd(u8, open, " \t");
+        const out = try std.mem.concat(a, u8, &.{ src[0..start], extra, header, eol, body, eol, extra, src[close..] });
+        return .{ .text = out, .caret = @intCast(start + extra.len + header.len + eol.len + (left - code.body) + insert.len) };
+    }
     const out = try std.mem.concat(a, u8, &.{ src[0..start], extra, open, body, nl, src[code.end_body..close], extra, src[close..] });
     return .{ .text = out, .caret = @intCast(left + insert.len + extra.len) };
 }
@@ -911,4 +969,14 @@ test "visual edit consecutive words retain typed spaces at cell edges" {
     defer t.allocator.free(put.text);
     try expectEdit(put.text, at(put.caret), .insert, "word", "| A word | B |\n|---|---|");
     try expectEdit(put.text, at(put.caret), .backspace, "", src);
+}
+
+test "visual edit preserves compact code and expands both fences for multiline input" {
+    const src = "```javascript console.log('hi') ```";
+    try expectEdit(src, rangeOf(src, "hi"), .insert, "hello", "```javascript console.log('hello') ```");
+    try expectEdit(src, rangeOf(src, "console.log('hi')"), .insert, "", "```javascript\n\n```");
+    const split = (try edit(t.allocator, src, at(rangeOf(src, "console").caret), .insert, "\n")).?;
+    defer t.allocator.free(split.text);
+    try t.expectEqualStrings("```javascript\nconsole\n.log('hi')\n```", split.text);
+    try t.expectEqual(rangeOf(split.text, ".log").anchor, split.caret);
 }
