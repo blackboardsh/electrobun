@@ -10,6 +10,12 @@ export type NotificationData =
 	| NotificationData[]
 	| { [key: string]: NotificationData };
 
+export type NotificationAction = {
+	/** Reported as `actionIdentifier` when the button is pressed. */
+	id: string;
+	title: string;
+};
+
 export type NotificationOptions = {
 	/** The notification title. */
 	title: string;
@@ -24,6 +30,8 @@ export type NotificationOptions = {
 	data?: NotificationData;
 	/** Present while this app is active. Defaults to true. */
 	showWhenFocused?: boolean;
+	/** Buttons shown with the notification. Currently macOS only. */
+	actions?: NotificationAction[];
 };
 
 export type NotificationClick = {
@@ -40,6 +48,7 @@ export type NormalizedNotificationOptions = {
 	silent: boolean;
 	showWhenFocused: boolean;
 	data?: NotificationData;
+	actions?: NotificationAction[];
 };
 
 export const MAX_NOTIFICATION_BYTES = 64 * 1024;
@@ -93,6 +102,24 @@ function copyJsonData(
 	}
 }
 
+function copyActions(value: unknown): NotificationAction[] {
+	if (!Array.isArray(value)) throw new TypeError("Notification actions must be an array");
+	const ids = new Set(["default"]); // Reported for a click on the notification itself.
+	return Array.from(value, (action) => {
+		const { id, title } = action ?? {};
+		if (typeof id !== "string" || typeof title !== "string") {
+			throw new TypeError("Notification action id and title must be strings");
+		}
+		if (!title.length) throw new RangeError("Notification action title must not be empty");
+		if (!id.length || encoder.encode(id).length > 256) {
+			throw new RangeError("Notification action id must contain 1 to 256 UTF-8 bytes");
+		}
+		if (ids.has(id)) throw new RangeError(`Notification action id "${id}" is reserved or duplicated`);
+		ids.add(id);
+		return { id, title };
+	});
+}
+
 /** Normalize once before crossing FFI so stored metadata cannot change later. */
 export function normalizeNotificationOptions(
 	options: NotificationOptions,
@@ -122,6 +149,7 @@ export function normalizeNotificationOptions(
 		silent: options.silent ?? false,
 		showWhenFocused: options.showWhenFocused ?? true,
 		...(options.data === undefined ? {} : { data: copyJsonData(options.data) }),
+		...(options.actions === undefined ? {} : { actions: copyActions(options.actions) }),
 	};
 	if (encoder.encode(JSON.stringify(normalized)).length > MAX_NOTIFICATION_BYTES) {
 		throw new RangeError("Notification options must fit within 64 KiB of JSON");

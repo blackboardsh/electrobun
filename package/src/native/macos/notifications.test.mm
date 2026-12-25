@@ -9,6 +9,9 @@
 @property(nonatomic, copy) void (^authorization)(BOOL, NSError *);
 @property(nonatomic) NSUInteger authorizationCount;
 @property(nonatomic, strong) NSMutableArray<UNNotificationRequest *> *requests;
+@property(nonatomic, copy) NSArray *delivered;
+@property(nonatomic, copy) NSSet<UNNotificationCategory *> *categories;
+@property(nonatomic, copy) void (^categoryQuery)(void);
 @end
 @implementation TestNotificationCenter
 - (instancetype)init { if ((self = [super init])) _requests = [NSMutableArray array]; return self; }
@@ -22,6 +25,12 @@
   [self.requests addObject:request];
   completion(nil);
 }
+- (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray<UNNotification *> *))completion { completion(self.delivered ?: @[]); }
+- (void)getNotificationCategoriesWithCompletionHandler:(void (^)(NSSet<UNNotificationCategory *> *))completion {
+  NSSet<UNNotificationCategory *> *existing = self.categories ?: [NSSet set];
+  self.categoryQuery = ^{ completion(existing); };
+}
+- (void)setNotificationCategories:(NSSet<UNNotificationCategory *> *)categories { _categories = [categories copy]; }
 @end
 
 #pragma clang diagnostic push
@@ -90,6 +99,65 @@ static void pumpUntil(BOOL (^ready)(void)) {
     [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
   }
   CHECK(ready());
+}
+
+static NSDictionary *withActions(NSString *identifier, NSArray *actions) {
+  return @{@"id": identifier, @"title": @"Export", @"actions": actions};
+}
+
+static UNNotificationCategory *category(TestNotificationCenter *center, NSString *identifier) {
+  for (UNNotificationCategory *entry in center.categories) {
+    if ([entry.identifier isEqual:identifier]) return entry;
+  }
+  return nil;
+}
+
+static void testActions() {
+  TestNotificationCenter *center = [TestNotificationCenter new];
+  ElectrobunNotificationController *controller = [[ElectrobunNotificationController alloc] initWithCenter:center legacyCenter:nil];
+  NSArray *actions = @[@{@"id": @"open", @"title": @"Open"}, @{@"id": @"later", @"title": @"Later"}];
+  center.categories = [NSSet setWithObject:[UNNotificationCategory categoryWithIdentifier:@"app-owned" actions:@[] intentIdentifiers:@[] options:0]];
+
+  // Delivery waits for registration, and later submissions keep their order.
+  CHECK([controller submit:withActions(@"first", actions)]);
+  center.authorization(YES, nil);
+  CHECK([controller submit:options(@"plain", YES, NO)]);
+  CHECK(center.requests.count == 0 && center.authorizationCount == 1);
+  center.categoryQuery();
+  CHECK(center.requests.count == 2);
+  CHECK([center.requests[0].identifier isEqual:@"first"] && [center.requests[1].identifier isEqual:@"plain"]);
+  CHECK(center.requests[1].content.categoryIdentifier.length == 0);
+  NSString *first = center.requests[0].content.categoryIdentifier;
+  CHECK(([[category(center, first).actions valueForKey:@"identifier"] isEqual:@[@"open", @"later"]]));
+  CHECK(([[category(center, first).actions valueForKey:@"title"] isEqual:@[@"Open", @"Later"]]));
+
+  // Categories survive while their notification is delivered, then are dropped.
+  TestNotification *delivered = [TestNotification new];
+  delivered.request = center.requests[0];
+  center.delivered = @[delivered];
+  CHECK([controller submit:withActions(@"second", actions)]);
+  center.authorization(YES, nil);
+  center.categoryQuery();
+  CHECK(center.categories.count == 3 && category(center, first) && category(center, @"app-owned"));
+  // Reusing an identifier replaces its actions.
+  CHECK([controller submit:withActions(@"first", @[actions[1]])]);
+  center.authorization(YES, nil);
+  center.categoryQuery();
+  CHECK(center.categories.count == 2 && category(center, first).actions.count == 1 && category(center, @"app-owned"));
+
+  for (id invalid in @[@"open", @[@"open"], @[@{@"id": @"open"}], @[@{@"id": @"", @"title": @"Open"}],
+                       @[@{@"id": @"open", @"title": @""}], @[@{@"id": @"default", @"title": @"Open"}],
+                       @[actions[0], actions[0]]]) {
+    CHECK(![controller submit:withActions(@"bad", invalid)]);
+  }
+
+  CHECK([controller submit:withActions(@"denied", actions)]);
+  center.authorization(NO, nil);
+  CHECK([controller submit:withActions(@"shutdown", actions)]);
+  center.authorization(YES, nil);
+  [controller shutdown];
+  center.categoryQuery();
+  CHECK(center.requests.count == 4 && center.categories.count == 2);
 }
 
 int main() {
@@ -165,8 +233,11 @@ int main() {
     click.userInfo = legacy.requests[0].userInfo;
     [development userNotificationCenter:(NSUserNotificationCenter *)legacy didActivateNotification:(NSUserNotification *)click];
     CHECK(events.count == 3 && [events.lastObject[@"id"] isEqual:@"legacy"]);
+    CHECK(([development submit:withActions(@"legacy-actions", @[@{@"id": @"open", @"title": @"Open"}])]));
+    CHECK(legacy.requests.count == 2); // delivered without buttons
     [development shutdown];
-    puts("PASS: notification authorization, metadata, foreground policy, callbacks and shutdown");
+    testActions();
+    puts("PASS: notification authorization, metadata, foreground policy, callbacks, actions and shutdown");
   }
   return 0;
 }

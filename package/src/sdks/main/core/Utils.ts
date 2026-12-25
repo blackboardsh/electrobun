@@ -12,7 +12,7 @@ import {
 	type NotificationClick,
 	type NotificationOptions,
 } from "./notificationOptions";
-export type { NotificationClick, NotificationData, NotificationOptions } from "./notificationOptions";
+export type { NotificationAction, NotificationClick, NotificationData, NotificationOptions } from "./notificationOptions";
 
 export const moveToTrash = (path: string) => {
 	return ffi.request.moveToTrash({ path });
@@ -78,6 +78,7 @@ export const isDockIconVisible = (): boolean => {
  * @param options.body - The main body text
  * @param options.subtitle - A subtitle (macOS shows this between title and body)
  * @param options.silent - If true, no sound will be played
+ * @param options.actions - Buttons, reported to onNotificationClick by id (macOS only)
  *
  * @example
  * // Simple notification
@@ -121,6 +122,7 @@ export const notificationCapabilities = Object.freeze({
 	// capabilities only after the entry point has finished loading.
 	get clickEvents() { return hasNotificationCallbacks; },
 	get foregroundPresentation() { return hasNotificationCallbacks; },
+	get actions() { return hasNotificationCallbacks && OS === "macos"; },
 });
 
 let isQuitting = false;
