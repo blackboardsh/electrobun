@@ -184,6 +184,15 @@ export function test(): void {
   assert(word(8) == 2 && word(16) == retained)
   field(20,"data-language")
   field(37,"zig")
+  const extensions=["go","odin","c","cpp","mm","m","html","css","spark","C"]
+  const languageIds=["go","odin","c","cpp","objective-cpp","objective-c","html","css","typescript","cpp"]
+  for(let i=0;i<extensions.length;i++){
+    editor.attributes!.set("path","file."+extensions[i])
+    reconcile(root)
+    assert(word(8)==2 && word(16)==retained)
+    field(20,"data-language")
+    field(37,languageIds[i])
+  }
   root.children!.reverse()
   reconcile(root)
   assert(word(8) == 2 && word(12) == 3)

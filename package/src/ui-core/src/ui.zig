@@ -2691,3 +2691,33 @@ test "Notes editor paints JavaScript calls and strings in compact and multiline 
         try t.expectEqual(2 * "'hi'".len, strings);
     }
 }
+
+test "native and markup keywords paint in standalone editors and both Markdown modes" {
+    const t = std.testing;
+    const ui = try testUi("<textarea id='editor' data-code-editor style='color:white;background:#111;width:380px;height:260px;white-space:pre-wrap'></textarea>");
+    defer ui.destroy();
+    const id = ui.doc.elementById("editor");
+    for ([_][]const u8{ "go", "odin", "c", "cpp", "objective-c", "objective-cpp", "html", "css" }, [_][]const u8{ "func run()", "run :: proc()", "typedef int X;", "namespace App {}", "@interface App", "@implementation App", "<main>demo</main>", "body { color: black; }" }) |label, code| {
+        try ui.doc.setAttribute(id, "data-language", label);
+        for ([_][]const u8{ "editor", "false", "visual" }) |mode| {
+            if (mode[0] == 'e') {
+                try ui.doc.removeAttribute(id, "data-markdown-syntax");
+                try ui.doc.setAttribute(id, "markdown", "false");
+                try ui.ix.setValue(id, code);
+            } else {
+                try ui.doc.setAttribute(id, "data-markdown-syntax", "");
+                try ui.doc.setAttribute(id, "markdown", mode);
+                const src = try std.mem.concat(t.allocator, u8, &.{ "\x60\x60\x60", label, "\n", code, "\n\x60\x60\x60" });
+                defer t.allocator.free(src);
+                try ui.ix.setValue(id, src);
+            }
+            _ = try ui.update();
+            var painted = false;
+            for (ui.dl.cmds.items) |cmd| {
+                if (cmd == .glyphs and cmd.glyphs.color.eql(geom.Color.hex(0xd8acff))) painted = true;
+            }
+            if (!painted) std.debug.print("No highlighted token for {s} in {s}\n", .{ label, mode });
+            try t.expect(painted);
+        }
+    }
+}

@@ -295,9 +295,32 @@ text input event and value APIs with other textareas.
   data-indent-size="2" wrap="off" aria-label="Source code"></textarea>
 ```
 
-Set a monospace font and use `white-space: pre`. The lightweight scanner colors
-TypeScript, AssemblyScript, JavaScript, Zig and Rust. It provides no type checking
-or completion. Loading a new document with the browser adapter clears undo history.
+Set a monospace font and use `white-space: pre`. Spark’s `<code-editor>`
+infers highlighting from its `path`. Set `language` to override it, for
+example when a `.h` file contains C++.
+
+| Source | Language labels |
+| --- | --- |
+| Spark, Bun and scripts | `spark`, `assemblyscript`, `typescript`, `javascript`, `python`, `shell` |
+| Native code | `zig`, `rust`, `go`, `odin`, `c`, `cpp`, `objective-c`, `objective-cpp` |
+| Webviews and GPU UI | `html`, `gpuui`, `css`, `svg` |
+| Data | `json`, `jsonc`, `json5` |
+
+HTML highlighting includes embedded styles, scripts, and GPU UI bindings.
+JSX and TSX use the JavaScript and TypeScript scanners. These scanners
+highlight tokens. The host supplies type checking and completion. Loading
+a new document with the browser adapter clears undo history.
+
+Add `data-markdown-syntax` to a Markdown textarea to use these same language
+labels in fenced code blocks. This works in both visual and source modes.
+
+```html
+<textarea markdown="visual" data-markdown-syntax aria-label="Notes"></textarea>
+```
+
+At the first formatted character, use Left or Up to type outside the
+formatting. At the end, use Right or Down. Moving the caret leaves the
+Markdown unchanged until you type.
 
 ## Virtual lists and file trees
 
