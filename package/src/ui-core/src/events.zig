@@ -1603,6 +1603,7 @@ pub const Interaction = struct {
                     if (ix.selectGutterLine(focus_target, e, x, y, mods.shift, false)) return;
                     if (ix.offsetAtPoint(focus_target, x, y)) |off| {
                         if (mods.alt and !mods.ctrl and !mods.meta and !mods.shift and ix.multiCursor(focus_target)) {
+                            if (ix.doc.getAttribute(focus_target, "data-markdown-autolink") != null and ix.markdownLinkAt(focus_target, x, y) != null) return;
                             ix.toggleCaret(focus_target, e, off);
                             ix.drag_select = null_id;
                             return;
@@ -4801,7 +4802,7 @@ pub const Interaction = struct {
 
     fn markdownSpanAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?@import("markdown.zig").Span {
         const n = ix.doc.get(id) orelse return null;
-        if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.disabled) or n.flags.layout_dirty or !@import("markdown.zig").enabled(ix.doc.getAttribute(id, "markdown"))) return null;
+        if (n.tag != ix.doc.atoms.textarea or n.hasAttr(ix.doc.atoms.disabled) or n.flags.layout_dirty or (!@import("markdown.zig").enabled(ix.doc.getAttribute(id, "markdown")) and ix.doc.getAttribute(id, "data-markdown-autolink") == null)) return null;
         const b = layout.boxOfNode(n) orelse return null;
         const il = b.inline_layout orelse return null;
         if (il.markdown_spans.len == 0) return null;

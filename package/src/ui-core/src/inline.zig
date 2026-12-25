@@ -441,6 +441,8 @@ pub const Builder = struct {
     owner_wraps: bool = true,
     markdown_source: ?[]const u8 = null,
     markdown_visual: bool = false,
+    autolink_prefix: ?[]const u8 = null,
+    raw_links: bool = false,
     image_atoms: bool = false,
     visual_kinds: []const u16 = &.{},
     blocks: []const markdown_blocks.Block = &.{},
@@ -497,6 +499,7 @@ pub const Builder = struct {
                 try b.items.ensureTotalCapacityPrecise(b.arena, runs);
             }
         } else il.markdown_spans = try md.classify(src, kinds, output);
+        if (b.autolink_prefix) |prefix| il.markdown_spans = try md.autoLinks(src, kinds, output, if (b.raw_links) &.{} else il.markdown_spans, prefix, b.raw_links);
         const styles = try output.create(InlineLayout.MarkdownStyles);
         styles.* = .empty;
         var start: usize = 0;

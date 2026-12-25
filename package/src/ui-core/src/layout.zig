@@ -1118,15 +1118,18 @@ pub const Layout = struct {
                 defer arena_state.deinit();
                 var b = inline_mod.Builder{ .L = L, .gpa = L.gpa, .arena = arena_state.allocator() };
                 const ns = style_mod.get(n);
+                const prefix = if (n.tag == w.textarea and !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-private") == null) doc.getAttribute(it.node, "data-markdown-autolink") else null;
                 if (placeholder) |ph| {
                     const ph_style: *const Style = if (ns) |s| (s.placeholder orelse st) else st;
                     try b.addText(.{ .node = it.node, .pseudo = .marker }, ph_style, ph);
-                } else if (n.tag == w.textarea and @import("markdown.zig").enabled(doc.getAttribute(it.node, "markdown"))) {
+                } else if (n.tag == w.textarea and (@import("markdown.zig").enabled(doc.getAttribute(it.node, "markdown")) or (prefix != null and std.mem.find(u8, text, prefix.?) != null))) {
+                    b.autolink_prefix = prefix;
+                    b.raw_links = !@import("markdown.zig").enabled(doc.getAttribute(it.node, "markdown"));
                     b.markdown_source = text;
-                    b.markdown_visual = std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown").?, "visual");
+                    b.markdown_visual = std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown") orelse "", "visual");
                     b.image_atoms = b.markdown_visual and doc.getAttribute(it.node, "data-markdown-images") != null and
                         !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-private") == null;
-                    if (n.hasAttr(w.readonly) and std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown").?, "ranges")) {
+                    if (n.hasAttr(w.readonly) and std.ascii.eqlIgnoreCase(doc.getAttribute(it.node, "markdown") orelse "", "ranges")) {
                         b.markdown_runs = if (L.hooks.control_runs) |runs| runs(L.hooks.ctx, it.node) else &.{};
                     }
                 } else {
