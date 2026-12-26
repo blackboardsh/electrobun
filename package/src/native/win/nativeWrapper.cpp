@@ -4991,7 +4991,9 @@ typedef void (*UIViewA11yRequestCallback)(void* ctx);
 typedef void (*UIViewA11yActionCallback)(void* ctx, uint32_t nodeId, uint32_t action,
                                          const char* value);
 
+using UIFileDropCallback = bool (*)(void*, double, double, const char*);
 struct UIViewHandlers {
+    UIFileDropCallback fileDrop = nullptr;
     void* ctx = nullptr;
     UIViewPointerCallback pointer = nullptr;
     UIViewKeyCallback key = nullptr;
@@ -10799,6 +10801,28 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     if (!view) return DefWindowProcW(hwnd, msg, wParam, lParam);
     const WNDPROC original = view->ui.originalProc;
     switch (msg) {
+    case WM_DROPFILES: {
+        HDROP files = reinterpret_cast<HDROP>(wParam);
+        POINT pt{};
+        const UIViewHandlers h = uiHandlersOf(view);
+        const double scale = uiScaleOf(view);
+        if (h.fileDrop && DragQueryPoint(files, &pt) &&
+            h.fileDrop(h.ctx, pt.x / scale, pt.y / scale, nullptr)) {
+            UINT count = DragQueryFileW(files, 0xffffffff, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                UINT len = DragQueryFileW(files, i, nullptr, 0);
+                if (!len || len > 32767) continue;
+                std::wstring path(len + 1, L'\0');
+                if (DragQueryFileW(files, i, path.data(), len + 1) != len) continue;
+                path.resize(len);
+                std::string utf8;
+                if (electrobun::wideToUtf8(path, utf8))
+                    h.fileDrop(h.ctx, pt.x / scale, pt.y / scale, utf8.c_str());
+            }
+        }
+        DragFinish(files);
+        return 0;
+    }
     case WM_NCHITTEST:
         // STATIC windows are transparent to the mouse
         return view->isMousePassthroughEnabled ? HTTRANSPARENT : HTCLIENT;
@@ -10986,6 +11010,7 @@ static void uiUninstallInput(WGPUView* view) {
     }
     uiCompleteComposition(view);
     if (view->hwnd) {
+        DragAcceptFiles(view->hwnd, FALSE);
         if (GetCapture() == view->hwnd) ReleaseCapture();
         SetWindowLongPtrW(view->hwnd, GWLP_WNDPROC, (LONG_PTR)view->ui.originalProc);
         RemovePropW(view->hwnd, kUIViewProp);
@@ -11046,6 +11071,7 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
+        view->ui.handlers.fileDrop = nullptr;
         view->ui.handlers.ctx = ctx;
         view->ui.handlers.pointer = pointer;
         view->ui.handlers.key = key;
@@ -11062,6 +11088,23 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
         } else {
             uiUninstallInput(view);
         }
+    });
+}
+
+ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, void* ctx,
+                                                     UIFileDropCallback callback) {
+    auto* view = dynamic_cast<WGPUView*>(abstractView);
+    if (!view) return;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (ctx != view->ui.handlers.ctx || !view->ui.handlers.pointer) return;
+        view->ui.handlers.fileDrop = callback;
+    }
+    MainThreadDispatcher::dispatch_async([id = view->webviewId, ctx]() {
+        auto* current = uiViewById(id);
+        if (!current || !current->hwnd) return;
+        const auto h = uiHandlersOf(current);
+        if (h.ctx == ctx) DragAcceptFiles(current->hwnd, h.fileDrop != nullptr);
     });
 }
 

@@ -29,6 +29,8 @@ const A11yActionCb = *const fn (?*anyopaque, u32, u32, [*:0]const u8) callconv(.
 // Optional system text drag. A null payload invalidates this session.
 // The wrapper calls back with 0 move, 1 local drop, 2 external end or
 // cancellation, 3 authorization check before supplying the pasteboard.
+const FileDropCb = *const fn (?*anyopaque, f64, f64, ?[*:0]const u8) callconv(.c) bool;
+const FileDropFn = *const fn (?*anyopaque, ?*anyopaque, FileDropCb) callconv(.c) void;
 const TextDragCb = *const fn (usize, u32, f64, f64, u32) callconv(.c) bool;
 const TextDragFn = *const fn (?*anyopaque, ?[*]const u8, usize, bool, usize, TextDragCb) callconv(.c) bool;
 const TextOffer = struct { bytes: []u8, move: bool };
@@ -50,6 +52,7 @@ const Native = struct {
     getNativeDisplay: ?*const fn (?*anyopaque) callconv(.c) ?*anyopaque,
     /// modal on macOS: returns after release, true if the window moved
     beginWindowDrag: *const fn (?*anyopaque) callconv(.c) bool,
+    fileDrop: ?FileDropFn = null,
     textDrag: ?TextDragFn = null,
     setCursor: *const fn ([*:0]const u8) callconv(.c) void,
     setA11yHandlers: ?*const fn (?*anyopaque, ?*anyopaque, ?A11yRequestCb, ?A11yActionCb) callconv(.c) void,
@@ -110,6 +113,7 @@ fn loadNative() ?Native {
         .getNativeHandle = sym(@FieldType(Native, "getNativeHandle"), "wgpuViewGetNativeHandle") orelse return null,
         .getNativeDisplay = sym(*const fn (?*anyopaque) callconv(.c) ?*anyopaque, "wgpuViewGetNativeDisplay"),
         .beginWindowDrag = sym(@FieldType(Native, "beginWindowDrag"), "wgpuViewBeginWindowDrag") orelse return null,
+        .fileDrop = sym(FileDropFn, "wgpuViewSetUIFileDropHandler"),
         .textDrag = if (builtin.os.tag == .macos) sym(TextDragFn, "wgpuViewTextDrag") else null,
         .setCursor = sym(@FieldType(Native, "setCursor"), "uiSetCursor") orelse return null,
         .setA11yHandlers = sym(*const fn (?*anyopaque, ?*anyopaque, ?A11yRequestCb, ?A11yActionCb) callconv(.c) void, "wgpuViewSetAccessibilityHandlers"),
@@ -350,6 +354,7 @@ fn publish(n: Native, hv: ?*View) bool {
     // Publish only the fully initialized context. AppKit handler registration
     // waits for main, whose existing frame callbacks may need the UI lock.
     n.setUIHandlers(attached.view, callbackContext(attached), onPointer, onKey, onText, onFrame);
+    if (n.fileDrop) |install| install(attached.view, callbackContext(attached), onFileDrop);
     if (n.setImeHandlers) |install| install(attached.view, callbackContext(attached), onImeEdit, onImeRanges);
     if (n.setA11yHandlers) |f| f(attached.view, callbackContext(attached), onA11yRequest, onA11yAction);
     n.setUIDestroyHandler(attached.view, callbackContext(attached), onNativeViewDestroyed);
@@ -630,6 +635,23 @@ test "native secondary presses become DOM right clicks" {
     try std.testing.expectEqual(@as(u8, 0), domButton(0));
     try std.testing.expectEqual(@as(u8, 2), domButton(1));
     try std.testing.expectEqual(@as(u8, 1), domButton(2));
+}
+
+fn onFileDrop(ctx: ?*anyopaque, x: f64, y: f64, name: ?[*:0]const u8) callconv(.c) bool {
+    capi.lock();
+    defer capi.unlock();
+    const hv = liveView(ctx) orelse return false;
+    const input = inputFor(hv) orelse return false;
+    const drop = input.file_drop orelse return false;
+    if (hv.text_session != 0 or !std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+    const path = if (name) |ptr| std.mem.span(ptr) else "";
+    if (name != null and (!std.fs.path.isAbsolute(path) or !std.unicode.utf8ValidateSlice(path))) return false;
+    const accepted = drop(input.context, @floatCast(x), @floatCast(y), path);
+    if (accepted and name != null) {
+        hv.input();
+        if (native) |n| hv.request(n);
+    }
+    return accepted;
 }
 
 fn onPointer(ctx: ?*anyopaque, kind: u32, x: f64, y: f64, a: f64, b: f64, mods_raw: u32) callconv(.c) void {
@@ -1406,6 +1428,47 @@ test "native view destruction retires UI before free and makes later detach harm
     Harness.destroyNative(callbackContext(&hv));
     try std.testing.expectEqual(@as(usize, 2), h.releases);
     try std.testing.expect(viewFor(hv.ui_id) == null);
+}
+
+test "native file drops require a live opt-in receiver and absolute UTF-8 paths" {
+    const t = std.testing;
+    const Harness = struct {
+        probes: usize = 0,
+        paths: usize = 0,
+        fn send(_: *anyopaque, _: capi.NativeInput.Event) capi.NativeInput.Result {
+            return .pass;
+        }
+        fn drop(context: *anyopaque, x: f32, y: f32, path: []const u8) bool {
+            const h: *@This() = @ptrCast(@alignCast(context));
+            if (x != 15.5 or y != 23) return false;
+            if (path.len == 0) h.probes += 1 else h.paths += 1;
+            return true;
+        }
+    };
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const saved = native;
+    defer native = saved;
+    native = null;
+    var h = Harness{};
+    var hv = View{ .callback_id = std.math.maxInt(usize) - 17, .ui_id = id, .view = &h, .renderer = undefined, .surface = undefined };
+    try views.append(gpa, &hv);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    try t.expect(!onFileDrop(ctx, 15.5, 23, null));
+    const inst = capi.instance(id).?;
+    inst.native_input = .{ .context = &h, .send = Harness.send, .file_drop = Harness.drop };
+    try t.expect(onFileDrop(ctx, 15.5, 23, null));
+    try t.expect(!onFileDrop(ctx, 15.5, 23, "relative.png"));
+    try t.expect(!onFileDrop(ctx, 15.5, 23, "/invalid-\xff.png"));
+    const file = if (builtin.os.tag == .windows) "C:\\images\\café.png" else "/images/café.png";
+    try t.expect(!onFileDrop(ctx, 17, 23, file));
+    try t.expect(onFileDrop(ctx, 15.5, 23, file));
+    hv.callback_id -= 1;
+    try t.expect(!onFileDrop(ctx, 15.5, 23, file));
+    try t.expectEqual(1, h.probes);
+    try t.expectEqual(1, h.paths);
 }
 
 test "native text drag hands off once outside the view and invalidates canceled and retired sessions" {

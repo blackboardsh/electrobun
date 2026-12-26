@@ -197,6 +197,22 @@ with the updated UI Core host, and regenerate its guest. Run the focused
 tests with `zig build test -Dtest-filter=drag`. The separate
 `native/macos/text_drag.test.mm` probe needs Cocoa and uses a fake receiver.
 
+### Native file drops
+
+A native host can set `capi.NativeInput.file_drop` to handle files dragged
+from the desktop. The callback receives its input context, logical x and y
+in the view, and a borrowed UTF-8 path. An empty path probes whether the
+point accepts file drops. Return false outside the drop target. On drop,
+the host calls once per absolute path. Copy the path while holding the UI
+lock and validate and read it outside the callback. An application should
+treat each dropped path as untrusted and check size, type and permissions
+before use. File data is never sent directly into guest code.
+
+Rebuild both the UI Core host and `libNativeWrapper` for this hook. The
+optional `wgpuViewSetUIFileDropHandler` export uses AppKit file URLs,
+Windows Shell file drops, or GTK URI lists. Linux windows using standalone
+CEF/X11 lack the GTK destination. Older wrappers leave file drops disabled.
+
 ### Inline code suggestions
 
 Use `ix.setEditorSuggestion(id, expected, caret, insert)` on a focused

@@ -18,6 +18,15 @@ static bool receive(uintptr_t token, uint32_t kind, double x, double y, uint32_t
   return true;
 }
 
+static bool fileDrop(void *ctx, double x, double y, const char *path) {
+  assert(x == 50 && y == 20);
+  if (path) {
+    assert(!strcmp(path, "/tmp/image one.png") || !strcmp(path, "/tmp/image two.png"));
+    ++*static_cast<int *>(ctx);
+  }
+  return true;
+}
+
 @interface TextTarget : NSObject
 @property(nonatomic, copy) NSString *received;
 @property(nonatomic, strong) id draggingSource;
@@ -27,6 +36,14 @@ static bool receive(uintptr_t token, uint32_t kind, double x, double y, uint32_t
   assert([type isEqual:NSPasteboardTypeString]);
   self.received = value;
   return YES;
+}
+- (NSDragOperation)draggingSourceOperationMask { return NSDragOperationCopy; }
+- (id)draggingPasteboard { return self; }
+- (NSArray *)types { return @[NSPasteboardTypeFileURL]; }
+- (NSArray *)readObjectsForClasses:(NSArray *)classes options:(NSDictionary *)options {
+  assert([classes.firstObject isEqual:[NSURL class]] && [options[NSPasteboardURLReadingFileURLsOnlyKey] boolValue]);
+  return @[[NSURL fileURLWithPath:@"/tmp/image one.png"], [NSURL URLWithString:@"https://example.test/img"],
+           [NSURL URLWithString:@"file://other/tmp/remote.png"], [NSURL fileURLWithPath:@"/tmp/image two.png"]];
 }
 - (NSPoint)draggingLocation { return NSMakePoint(50, 80); }
 @end
@@ -81,5 +98,13 @@ int main() {
     assert(!target.received && drops == 1);
     [replacement draggingSession:(id)target endedAtPoint:NSZeroPoint operation:NSDragOperationNone];
     assert(ends == 1 && !view.ebTextDrag && !replacement.text && !replacement.send);
+    int files = 0;
+    target.draggingSource = nil;
+    view.ebFileContext = &files;
+    view.ebFileDrop = fileDrop;
+    assert([view draggingEntered:(id)target] == NSDragOperationCopy && !files);
+    assert([view performDragOperation:(id)target] && files == 2);
+    view.ebFileDrop = nullptr;
+    assert(![view performDragOperation:(id)target] && files == 2);
   }
 }

@@ -112,6 +112,9 @@ pub const NativeInput = struct {
 
     context: *anyopaque,
     send: *const fn (*anyopaque, Event) Result,
+    /// Native drag destination, in logical view coordinates. An empty path
+    /// probes acceptance. Borrowed UTF-8 paths are delivered only on drop.
+    file_drop: ?*const fn (*anyopaque, f32, f32, []const u8) bool = null,
 };
 
 pub const Instance = struct {

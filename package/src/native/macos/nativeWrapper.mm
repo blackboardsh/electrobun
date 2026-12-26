@@ -8814,7 +8814,10 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
       view.uiImeEdit = nullptr;
       view.uiImeRanges = nullptr;
       view.uiComposing = NO;
+      view.ebFileContext = nullptr;
+      view.ebFileDrop = nullptr;
       [view ebCancelDrag:view.ebTextDrag.token];
+      [view ebUpdateDragTypes];
       view.ebDragEvent = nil;
     }
     view.uiCtx = ctx;
@@ -8827,6 +8830,17 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
       view.uiDisplayLink = nil;
       view.uiFrameRequested = NO;
     }
+  });
+}
+
+extern "C" void wgpuViewSetUIFileDropHandler(AbstractView *abstractView, void *ctx,
+                                              EBFileDropCallback callback) {
+  runOnMainThreadSyncVoid(^{
+    WGPUInputView *view = uiInputViewOf(abstractView);
+    if (!view || view.uiCtx != ctx || !view.uiPointer) return;
+    view.ebFileContext = ctx;
+    view.ebFileDrop = callback;
+    [view ebUpdateDragTypes];
   });
 }
 

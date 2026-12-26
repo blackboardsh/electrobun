@@ -4156,12 +4156,14 @@ typedef void (*UIViewA11yRequestCallback)(void* ctx);
 typedef void (*UIViewA11yActionCallback)(void* ctx, uint32_t nodeId,
                                          uint32_t action, const char* value);
 
+using UIFileDropCallback = bool (*)(void*, double, double, const char*);
 struct UIViewHandlers {
     void* ctx = nullptr;
     UIViewPointerCallback pointer = nullptr;
     UIViewKeyCallback key = nullptr;
     UIViewTextCallback text = nullptr;
     UIViewFrameCallback frame = nullptr;
+    UIFileDropCallback fileDrop = nullptr;
 };
 
 // UI-core state of one WGPU view. `handlers` is set from any thread (under
@@ -8604,6 +8606,84 @@ static double uiScaleOf(WGPUViewImpl* view) {
     return uiScaleFactor(view->xDisplay);
 }
 
+// GTK owns Xdnd on the toplevel. Translate the actual child under the
+// pointer instead of guessing the topmost GPU view from its rectangle.
+struct UIFileDestination {
+    void* ctx;
+    UIFileDropCallback send;
+    double x, y;
+};
+static bool uiFileTarget(GtkWidget* window, int x, int y, UIFileDestination& target) {
+    auto* gdk = gtk_widget_get_window(window);
+    if (!gdk) return false;
+    auto* display = gdk_x11_display_get_xdisplay(gdk_window_get_display(gdk));
+    const Window parent = GDK_WINDOW_XID(gdk);
+    const int scale = gdk_window_get_scale_factor(gdk);
+    int dx, dy;
+    Window child = None, unused;
+    if (!XTranslateCoordinates(display, parent, parent, x * scale, y * scale, &dx, &dy, &child)) return false;
+    auto* view = uiViewForInputWindow(child);
+    if (!view || view->parentXWindow != parent || view->xDisplay != display || view->isRemoved) return false;
+    if (!XTranslateCoordinates(display, parent, child, x * scale, y * scale, &dx, &dy, &unused)) return false;
+    const auto h = uiHandlersOf(view);
+    const double s = uiScaleOf(view);
+    target = {h.ctx, h.fileDrop, dx / s, dy / s};
+    return h.fileDrop && h.fileDrop(h.ctx, target.x, target.y, nullptr);
+}
+
+static gboolean uiFileMotion(GtkWidget* w, GdkDragContext* drag, gint x, gint y, guint time, gpointer) {
+    UIFileDestination target;
+    if (!(gdk_drag_context_get_actions(drag) & GDK_ACTION_COPY) ||
+        gtk_drag_dest_find_target(w, drag, nullptr) == GDK_NONE || !uiFileTarget(w, x, y, target))
+        return FALSE;
+    gdk_drag_status(drag, GDK_ACTION_COPY, time);
+    return TRUE;
+}
+static gboolean uiFileDrop(GtkWidget* w, GdkDragContext* drag, gint x, gint y, guint time, gpointer) {
+    UIFileDestination target;
+    auto type = gtk_drag_dest_find_target(w, drag, nullptr);
+    if (!(gdk_drag_context_get_actions(drag) & GDK_ACTION_COPY) || type == GDK_NONE ||
+        !uiFileTarget(w, x, y, target)) return FALSE;
+    g_object_set_data(G_OBJECT(drag), "eb-file-context", target.ctx);
+    gtk_drag_get_data(w, drag, type, time);
+    return TRUE;
+}
+static void uiFileReceived(GtkWidget* w, GdkDragContext* drag, gint x, gint y,
+                           GtkSelectionData* data, guint, guint time, gpointer) {
+    void *ctx = g_object_steal_data(G_OBJECT(drag), "eb-file-context");
+    if (!ctx) return;
+    UIFileDestination target;
+    bool accepted = false;
+    if (uiFileTarget(w, x, y, target) && target.ctx == ctx) {
+        gchar** uris = gtk_selection_data_get_uris(data);
+        for (int i = 0; uris && uris[i]; ++i) {
+            char* host = nullptr;
+            char* path = g_filename_from_uri(uris[i], &host, nullptr);
+            if (path && *path == '/' && (!host || !*host || !g_ascii_strcasecmp(host, "localhost")) &&
+                g_utf8_validate(path, -1, nullptr))
+                accepted |= target.send(ctx, target.x, target.y, path);
+            g_free(host);
+            g_free(path);
+        }
+        g_strfreev(uris);
+    }
+    gtk_drag_finish(drag, accepted, FALSE, time);
+}
+static void uiInstallFileDestination(WGPUViewImpl* view) {
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display || !GDK_IS_X11_DISPLAY(display) || gdk_x11_display_get_xdisplay(display) != view->xDisplay) return;
+    auto* gdk = gdk_x11_window_lookup_for_display(display, view->parentXWindow);
+    gpointer widget = nullptr;
+    if (gdk) gdk_window_get_user_data(gdk, &widget);
+    if (!GTK_IS_WINDOW(widget) || g_object_get_data(G_OBJECT(widget), "eb-file-destination")) return;
+    g_object_set_data(G_OBJECT(widget), "eb-file-destination", GINT_TO_POINTER(1));
+    GtkTargetEntry uri = {const_cast<gchar*>("text/uri-list"), 0, 0};
+    gtk_drag_dest_set(GTK_WIDGET(widget), static_cast<GtkDestDefaults>(0), &uri, 1, GDK_ACTION_COPY);
+    g_signal_connect(widget, "drag-motion", G_CALLBACK(uiFileMotion), nullptr);
+    g_signal_connect(widget, "drag-drop", G_CALLBACK(uiFileDrop), nullptr);
+    g_signal_connect(widget, "drag-data-received", G_CALLBACK(uiFileReceived), nullptr);
+}
+
 // ---- frames ----
 
 static gboolean uiFrameTick(gpointer data) {
@@ -9225,6 +9305,21 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
         } else {
             uiUninstallInput(view);
         }
+    });
+}
+
+ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, void* ctx,
+                                                     UIFileDropCallback callback) {
+    auto* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    if (!view) return;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (ctx != view->ui.handlers.ctx || !view->ui.handlers.pointer) return;
+        view->ui.handlers.fileDrop = callback;
+    }
+    dispatch_async_main_void([id = view->webviewId, ctx]() {
+        auto* current = uiViewById(id);
+        if (current && uiHandlersOf(current).ctx == ctx) uiInstallFileDestination(current);
     });
 }
 
