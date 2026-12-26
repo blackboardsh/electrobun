@@ -5,6 +5,8 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { selectHutchBinary } from "../../scripts/hutch-launcher.mjs";
 
 // Run against a freshly built launcher using ELECTROBUN_TEST_LAUNCHER. A copied
 // Node binary independently records the argv and stdin received by each runtime shape;
@@ -103,3 +105,94 @@ for (const [mainProcess, channel, fast] of ["zig", "rust", "go", "odin", "bun", 
     }
   });
 }
+
+// Unlike the stand-in runtime above, exercise the actual script launcher and
+// Bun Worker. A minimal native-core stub permits headless execution on Linux.
+function bunRuntimeBinary() {
+  let binary = process.env.ELECTROBUN_TEST_BUN;
+  if (!binary) {
+    const result = spawnSync(selectHutchBinary(), ["-p", "process.execPath"], {
+      cwd: fileURLToPath(new URL("../../", import.meta.url)),
+      env: { ...process.env, HUTCH_RUNTIME: "bun", HUTCH_NO_UPDATE_CHECK: "1" },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `Locate Bun: ${result.stderr}`);
+    binary = result.stdout.trim();
+    assert.ok(binary, "Hutch must return a Bun executable");
+  }
+  binary = resolve(binary);
+  const identity = spawnSync(binary, [
+    "-e", "if (!process.versions.bun || process.versions.cottontail) process.exit(1)",
+  ], { encoding: "utf8", timeout: 15_000 });
+  assert.ifError(identity.error);
+  assert.equal(identity.status, 0, "The Worker argument test must run real Bun");
+  return binary;
+}
+
+test("Linux launcher forwards application arguments into the Bun Worker", {
+  skip: process.platform !== "linux" ? "headless native stub requires Linux"
+    : !launcher ? "set ELECTROBUN_TEST_LAUNCHER" : false,
+  timeout: 60_000,
+}, async (t) => {
+  const bun = bunRuntimeBinary();
+  const directory = await mkdtemp(join(tmpdir(), "electrobun-worker-arguments-"));
+  const bin = join(directory, "bin");
+  const resources = join(directory, "Resources");
+  const app = join(resources, "app", "bun");
+  const report = join(directory, "worker-argv.json");
+  const worker = join(app, "index.js");
+  const script = join(resources, "main.js");
+  const source = fileURLToPath(new URL("./main.ts", import.meta.url));
+  const core = join(directory, "core-stub.c");
+  function run(command, args, options = {}) {
+    const result = spawnSync(command, args, { cwd: directory, encoding: "utf8", timeout: 15_000, ...options });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }
+  try {
+    await Promise.all([mkdir(bin), mkdir(app, { recursive: true })]);
+    await Promise.all([
+      copyFile(launcher, join(bin, "launcher")),
+      copyFile(bun, join(bin, "bun")),
+      writeFile(join(resources, "build.json"), JSON.stringify({ mainProcess: "bun" })),
+      writeFile(worker, `
+        import { writeFileSync } from "node:fs";
+        writeFileSync(process.env.WORKER_ARGV_REPORT, JSON.stringify(process.argv));
+      `),
+      writeFile(core, `
+        #include <stdint.h>
+        int32_t electrobun_core_run_main_thread(const char *id, const char *name, const char *channel, int32_t flags) {
+          return 0;
+        }
+        const char *electrobun_core_last_error(void) {
+          return "";
+        }
+      `),
+    ]);
+    run(bun, ["build", source, "--target", "bun", "--outfile", script]);
+    run("cc", ["-shared", "-fPIC", "-o", join(bin, "libElectrobunCore.so"), core]);
+
+    const args = ["--hello", "myapp://open/a%20b", ...applicationArgs];
+    for (const channel of channels) {
+      // This unmanaged fixture must never register an installed application.
+      await writeFile(join(resources, "version.json"), JSON.stringify({ channel }));
+      for (const [name, inputs] of [["no application arguments", []], ["exact application arguments", args]]) {
+        await t.test(`${channel}: ${name}`, async () => {
+          await rm(report, { force: true });
+          run(join(bin, "launcher"), inputs, {
+            env: { ...process.env, WORKER_ARGV_REPORT: report },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          const argv = JSON.parse(await readFile(report, "utf8"));
+          // Keep Bun's executable and Worker entrypoint in positions 0 and 1;
+          // only the application arguments should be appended.
+          assert.deepEqual(argv, [join(bin, "bun"), worker, ...inputs]);
+        });
+      }
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

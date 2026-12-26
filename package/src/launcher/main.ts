@@ -246,7 +246,12 @@ ${fileData.toString("utf8")}
 	process.on("SIGINT", () => {});
 	process.on("SIGTERM", () => {});
 
+	// Cottontail exposes a Bun compatibility version too; preserve its launcher behavior.
+	const isRealBunRuntime = typeof process.versions?.["cottontail"] !== "string"
+		&& typeof process.versions?.bun === "string";
 	new Worker(appEntrypointPath, {
+		// Bun supplies the executable and Worker entrypoint; forward only app arguments.
+		...(isRealBunRuntime ? { argv: process.argv.slice(2) } : {}),
 		// consider adding a preload with error handling
 		// preload: [''];
 	});
