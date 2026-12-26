@@ -4829,6 +4829,114 @@ pub const Interaction = struct {
         return null;
     }
 
+    pub const MarkdownCodeHit = struct {
+        start: u32,
+        right: f32,
+        top: f32,
+        language: []const u8,
+    };
+
+    fn codeTag(src: []const u8, code: @import("markdown_blocks.zig").Code) ?[2]u32 {
+        if (code.body > src.len or code.start >= code.body) return null;
+        const raw = std.mem.trimStart(u8, src[code.start..code.body], " \t");
+        if (raw.len < 3 or (raw[0] != 96 and raw[0] != '~')) return null;
+        const tag = std.mem.trimStart(u8, std.mem.trimStart(u8, raw, raw[0..1]), " \t");
+        const start = code.body - tag.len;
+        return .{ @intCast(start), @intCast(start + (std.mem.indexOfAny(u8, tag, " \t\r\n") orelse tag.len)) };
+    }
+
+    /// Match the entire painted row, including blank space and code padding.
+    pub fn markdownCodeAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?MarkdownCodeHit {
+        if (!ix.markdownField(id) or ix.editBlocked(id) or !std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+        const n = ix.doc.node(id);
+        const b = layout.boxOfNode(n) orelse return null;
+        const il = b.inline_layout orelse return null;
+        if (il.markdown_fences.len == 0 or n.flags.layout_dirty) return null;
+        const origin = ix.contentOrigin(id) orelse return null;
+        const content = b.contentBox();
+        if (x < origin[0] or x >= origin[0] + content.w or y < origin[1] or y >= origin[1] + content.h) return null;
+        const py = y - origin[1] + n.scroll_y;
+        var top: f32 = 0;
+        const off = if (ix.visualMarkdown(id)) blk: {
+            // Use the painted rectangle (including both padding bands), even
+            // for empty blocks with no glyphs or fences next to a table.
+            var first: usize = 0;
+            var end = il.markdown_boxes.len;
+            while (first < end) {
+                const mid = (first + end) / 2;
+                if (il.markdown_boxes[mid].y <= py) first = mid + 1 else end = mid;
+            }
+            if (first == 0) return null;
+            const box = il.markdown_boxes[first - 1];
+            if (box.kind != .code or py >= box.y + box.h) return null;
+            top = box.y;
+            break :blk box.start;
+        } else ix.offsetAtPoint(id, x, y) orelse return null;
+        var lo: usize = 0;
+        var hi = il.markdown_fences.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (il.markdown_fences[mid].end < off) lo = mid + 1 else hi = mid;
+        }
+        if (lo == il.markdown_fences.len) return null;
+        const code = il.markdown_fences[lo];
+        if (code.start > off) return null;
+        const e = ix.editState(id) catch return null;
+        const tag = codeTag(e.text.items, code) orelse return null;
+        const tag_name = e.text.items[tag[0]..tag[1]];
+        const lang = @import("code_syntax.zig").Language.parse(tag_name);
+        if (!ix.visualMarkdown(id)) {
+            const first = il.caretAt(id, TextOffset.of(@intCast(code.start))) orelse return null;
+            const last = il.caretAt(id, TextOffset.of(@intCast(code.end))) orelse return null;
+            if (py < first.y or py >= last.y + last.h) return null;
+            top = first.y;
+        }
+        return .{ .start = @intCast(code.start), .right = origin[0] + content.w, .top = @max(origin[1] + 24, origin[1] + top - n.scroll_y), .language = if (lang) |l| @tagName(l) else if (tag_name.len == 0 or std.ascii.eqlIgnoreCase(tag_name, "text")) "text" else "other" };
+    }
+
+    fn shiftedCodePosition(pos: u32, range: [2]u32, size: u32) u32 {
+        if (pos <= range[0]) return pos;
+        if (pos <= range[1]) return range[0] + size;
+        return pos - (range[1] - range[0]) + size;
+    }
+
+    /// A single undo step, retaining every selection and the scroll position.
+    pub fn markdownSetLanguage(ix: *Interaction, id: NodeId, start: u32, language: []const u8) bool {
+        if (!ix.markdownField(id) or ix.editBlocked(id)) return false;
+        const n = ix.doc.node(id);
+        if (n.flags.layout_dirty) return false;
+        if (!std.mem.eql(u8, language, "text") and @import("code_syntax.zig").Language.parse(language) == null) return false;
+        const b = layout.boxOfNode(n) orelse return false;
+        const il = b.inline_layout orelse return false;
+        const e = ix.editState(id) catch return false;
+        if (e.composing != null or e.text.items.len > history_limit) return false;
+        for (il.markdown_fences) |code| {
+            if (code.start != start) continue;
+            const range = codeTag(e.text.items, code) orelse return false;
+            const old = e.text.items[range[0]..range[1]];
+            if (std.ascii.eqlIgnoreCase(old, language)) return false;
+            const size = e.text.items.len - old.len + language.len;
+            if (size > history_limit or ix.exceedsMaxLength(id, e.text.items, range[0], range[1], language)) return false;
+            e.text.ensureTotalCapacity(ix.gpa, size) catch return false;
+            ix.pushUndo(e);
+            e.text.replaceRangeAssumeCapacity(range[0], old.len, language);
+            const len: u32 = @intCast(language.len);
+            e.caret = shiftedCodePosition(e.caret, range, len);
+            e.anchor = shiftedCodePosition(e.anchor, range, len);
+            if (e.outside) |*edge| edge.inner = shiftedCodePosition(edge.inner, range, len);
+            for (e.secondary.items) |*r| {
+                r.caret = shiftedCodePosition(r.caret, range, len);
+                r.anchor = shiftedCodePosition(r.anchor, range, len);
+            }
+            e.goal_x = null;
+            ix.textChangedAfter(id, range);
+            e.reveal_after_layout = false;
+            _ = ix.fire(.input, id);
+            return true;
+        }
+        return false;
+    }
+
     /// Returns a URL borrowed until the next layout. Unlike offsetAtPoint,
     /// this only accepts a glyph inside a visible link label.
     pub fn markdownLinkAt(ix: *Interaction, id: NodeId, x: f32, y: f32) ?[]const u8 {
@@ -6413,5 +6521,49 @@ test "Notes editor toggles Alt-click carets and types on adjacent lines in both 
         ix.textInput("!");
         try t.expectEqualStrings("!one two\n!red fox", e.text.items);
         ix.keyDown("Escape", .{});
+    }
+}
+
+test "markdown language edits both presentations without consuming the selection" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try @import("text/font.zig").MockBackend.create(t.allocator) });
+    defer ui.destroy();
+    ui.owns_fonts = true;
+    const ix = &ui.ix;
+    ui.resize(480, 380, 1);
+    const source = "~~~\r\nβ\r\n~~~\r\n\n```js abc()```";
+    for ([_][]const u8{ "visual", "false" }) |mode| {
+        try ui.setHtml("<textarea style='width:420px;height:310px;white-space:pre-wrap' id='a' markdown='visual' data-markdown-syntax data-multi-cursor></textarea>");
+        const id = ui.doc.elementById("a");
+        try ui.doc.setAttribute(id, "markdown", mode);
+        try ix.setValue(id, source);
+        _ = try ui.update();
+        const origin = ix.contentOrigin(id).?;
+        const hit = ix.markdownCodeAt(id, origin[0] + 25, origin[1] + 7) orelse return error.MissingCode;
+        try t.expectEqualStrings("text", hit.language);
+        const e = try ix.editState(id);
+        ix.focus(id, false);
+        const start = std.mem.indexOf(u8, e.text.items, "β").?;
+        const tail = std.mem.indexOf(u8, e.text.items, "abc").?;
+        try t.expect(ix.setSelectionRange(id, @intCast(start + 2), @intCast(start)));
+        try e.secondary.append(ix.gpa, .{ .anchor = @intCast(tail), .caret = @intCast(tail + 3) });
+        try t.expect(!ix.markdownSetLanguage(id, 1, "rust"));
+        try t.expect(!ix.markdownSetLanguage(id, 0, "js\ninvalid"));
+        try t.expect(ix.markdownSetLanguage(id, hit.start, "rust"));
+        try t.expect(std.mem.startsWith(u8, e.text.items, "~~~rust"));
+        try t.expectEqual(start + 6, e.anchor);
+        try t.expectEqual(start + 4, e.caret);
+        try t.expectEqual(tail + 7, e.secondary.items[0].caret);
+        _ = try ui.update();
+        const second = std.mem.indexOf(u8, e.text.items, "```js").?;
+        try t.expect(ix.markdownSetLanguage(id, @intCast(second), "text"));
+        _ = try ui.update();
+        try t.expectEqual(2, layout.boxOfNode(ui.doc.node(id)).?.inline_layout.?.markdown_fences.len);
+        try t.expect(std.mem.endsWith(u8, e.text.items, "```text abc()```"));
+        ix.keyDown("z", .{ .ctrl = true, .meta = true });
+        try t.expect(std.mem.endsWith(u8, e.text.items, "```js abc()```"));
+        ix.keyDown("z", .{ .ctrl = true, .meta = true });
+        try t.expectEqual(start + 2, e.anchor);
+        try t.expectEqual(tail + 3, e.secondary.items[0].caret);
     }
 }

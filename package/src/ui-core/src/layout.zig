@@ -1146,6 +1146,20 @@ pub const Layout = struct {
                 const fresh = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline and known_content_w != null) known_content_w.? - map_width else null, .perform = in.perform, .clip_x = false });
                 if (in.perform and multiline and text.len > 0 and !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-markdown-syntax") != null) {
                     const blocks = if (b.markdown_visual) b.blocks else try @import("markdown_blocks.zig").blocks(b.arena, text);
+                    // Parser storage is scratch. Keep just the code ranges for
+                    // hover and language edits, in source order in both modes.
+                    var count: usize = 0;
+                    for (blocks) |block| {
+                        if (block == .code) count += 1;
+                    }
+                    const fences = try fresh.arena.allocator().alloc(@import("markdown_blocks.zig").Code, count);
+                    var index: usize = 0;
+                    for (blocks) |block| {
+                        if (block != .code) continue;
+                        fences[index] = block.code;
+                        index += 1;
+                    }
+                    fresh.markdown_fences = fences;
                     fresh.syntax = try @import("code_syntax.zig").fenced(fresh.arena.allocator(), text, blocks, doc.getAttribute(it.node, "data-syntax-theme") orelse "");
                 } else if (in.perform and multiline and fresh.markdown == null and text.len > 0 and doc.getAttribute(it.node, "data-code-editor") != null) {
                     const syntax = @import("code_syntax.zig");

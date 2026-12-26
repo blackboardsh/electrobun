@@ -273,7 +273,7 @@ pub fn position(il: *text.InlineLayout, list: []const blocks.Block, scratch: A, 
                     if (row.empty_offset != null) row.empty_offset = @intCast(std.math.clamp(@as(usize, il.visual_starts[index]), code.body, code.end_body));
                 }
                 const last = rows[rows.len - 1];
-                try boxes.append(output, .{ .kind = .code, .padding_y = pad, .x = 0, .y = top, .w = width, .h = last.y + last.h + pad - top });
+                try boxes.append(output, .{ .kind = .code, .start = @intCast(code.start), .end = @intCast(code.end), .padding_y = pad, .x = 0, .y = top, .w = width, .h = last.y + last.h + pad - top });
                 il.width = @max(il.width, width);
                 dy += pad;
             },

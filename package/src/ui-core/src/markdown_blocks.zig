@@ -50,7 +50,7 @@ fn compactFence(line: Line, raw: S, width: usize) ?Code {
     if (!std.mem.endsWith(u8, tail, raw[0..width])) return null;
     const inner = std.mem.trimStart(u8, tail[0 .. tail.len - width], " \t");
     const sep = std.mem.indexOfAny(u8, inner, " \t") orelse return null;
-    _ = @import("code_syntax.zig").Language.parse(inner[0..sep]) orelse return null;
+    if (!std.ascii.eqlIgnoreCase(inner[0..sep], "text")) _ = @import("code_syntax.zig").Language.parse(inner[0..sep]) orelse return null;
     const body = std.mem.trimStart(u8, inner[sep..], " \t");
     if (body.len == 0) return null;
     const start = line.end - raw.len + tail.len - body.len;

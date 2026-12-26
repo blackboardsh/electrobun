@@ -136,6 +136,7 @@ pub const InlineLayout = struct {
     /// Source line per visual row in a wrapped, numbered code field. Ordinary
     /// fields use the row index directly and need no additional storage.
     code_lines: []const u32 = &.{},
+    markdown_fences: []const markdown_blocks.Code = &.{},
     markdown_boxes: []const MarkdownBox = &.{},
     /// Quotes can span soft lines above and below the visible window.
     markdown_quotes: []const u32 = &.{},
