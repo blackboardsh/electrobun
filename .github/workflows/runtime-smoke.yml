@@ -11,7 +11,13 @@ env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
 jobs:
   focused-editor:
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x64, runner: windows-2025}
+          - {arch: arm64, runner: windows-11-arm}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
@@ -23,14 +29,21 @@ jobs:
           package-manager-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: x64
+          arch: ${{ matrix.arch }}
       - uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
           run-id: 52186328962
-          name: shared-wrapper-x64
+          name: shared-wrapper-${{ matrix.arch }}
           path: package
-      - name: Check page capture, cancellation and application menu
+      - name: Prepare the hosted secondary desktop
+        if: matrix.arch == 'arm64'
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && matrix.runner == 'windows-11-arm' && 'github' || 'unsupported' }}
+        run: |
+          & ./scripts/prepare-windows-desktop.ps1
+      - name: Check ctrl key delivery on first page and embedded document
         shell: node ../scripts/ci-desktop-shell.mjs {0} 175
         working-directory: package
         run: |
