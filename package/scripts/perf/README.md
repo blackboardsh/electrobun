@@ -28,3 +28,9 @@ an advisory flags a worsening bigger than both 10% and four robust standard
 deviations estimated from median absolute deviation. Inspect raw samples and
 repeat interleaved runs before concluding a regression. Never gate releases
 from noisy timing data alone.
+
+The performance workflow on main saves UI history in a separate Actions cache
+and uploads the full report as an artifact twice weekly. Cache eviction restarts
+the comparison window. A new CPU model or kernel may also start a fresh series.
+Increment the history key version when changing a workload. Alerts in the run
+summary are advisory and never skip validation.
