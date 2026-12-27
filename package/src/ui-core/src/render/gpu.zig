@@ -673,7 +673,7 @@ pub const Renderer = struct {
     }
 
     // An empty group or one textured quad needs no canvas-sized intermediate.
-    // Preserve groups with child overlap, filters or nested command records.
+    // Preserve groups with child overlap, other effects or nested commands.
     fn foldImageOpacity(r: *Renderer, opacity: f32) bool {
         const push = r.layer_commands.getLast();
         if (push[1] != 1) return false;
@@ -898,19 +898,24 @@ pub const Renderer = struct {
                     if (depth == 0) return error.RequiresCPU;
                     depth -= 1;
                     const layer = layer_stack[depth];
-                    // A backdrop has a variable-length payload, not a tail push/pop.
-                    if (depth == 0 and r.simple_backdrop == null and layer.filters.len == 0 and r.foldImageOpacity(layer.opacity)) continue;
-                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
-                    // The children already carry the transform and rounded clips.
-                    // Composite in device space once, including overflowing children.
                     var opacity = layer.opacity;
                     var matrix: ?[12]f32 = null;
+                    var opacity_only = true;
                     for (layer.filters) |f| switch (f) {
                         .blur => return error.RequiresCPU,
                         .opacity => |o| opacity *= o,
-                        .drop_shadow => {}, // Same semantics as CPU and Dawn.
-                        else => matrix = composeMatrix(matrix, f),
+                        .drop_shadow => opacity_only = false, // Preserve the group.
+                        else => {
+                            opacity_only = false;
+                            matrix = composeMatrix(matrix, f);
+                        },
                     };
+                    // A backdrop has a variable-length payload, not a tail push/pop.
+                    // CSS opacity() filters multiply the same final group alpha.
+                    if (depth == 0 and r.simple_backdrop == null and opacity_only and r.foldImageOpacity(opacity)) continue;
+                    try r.layer_commands.append(r.gpa, .{ @intCast(r.prims.items.len), 0 });
+                    // The children already carry the transform and rounded clips.
+                    // Composite in device space once, including overflowing children.
                     const m = matrix orelse identityMatrix();
                     const viewport = r.prims.items[0].bounds;
                     try r.prims.append(r.gpa, .{
@@ -1488,7 +1493,7 @@ test "nested clipping keeps transformed intersections and only the nearest round
     try std.testing.expectEqual(0, p[6].xf1[3]);
 }
 
-test "opacity skips empty and single-image groups without flattening overlaps or filters" {
+test "opacity skips empty and single-image groups without flattening overlaps or color filters" {
     const gpa = std.testing.allocator;
     const fonts = try font.MockBackend.create(gpa);
     defer fonts.deinit();
@@ -1517,6 +1522,18 @@ test "opacity skips empty and single-image groups without flattening overlaps or
     try std.testing.expectEqual(0.375, renderer.prims.items[1].params[0]);
     try std.testing.expectEqual(0.75, renderer.prims.items[1].params[2]);
     try std.testing.expectEqual(0.5, renderer.prims.items[1].params[3]);
+
+    dl.cmds.items[2].push_layer.filters = &.{ .{ .opacity = 0.5 }, .{ .opacity = 0.25 } };
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqual(0, renderer.layer_commands.items.len);
+    try std.testing.expectEqual(2, renderer.prims.items.len);
+    try std.testing.expectEqual(1, renderer.image_draws.items[0][0]);
+    try std.testing.expectEqual([4]f32{ 0.046875, 0, 0.75, 0.0625 }, renderer.prims.items[1].params);
+
+    dl.cmds.items[2].push_layer.filters = &.{ .{ .opacity = 0.5 }, .{ .brightness = 0.5 } };
+    _ = try renderer.browserFrame(&dl, 32, 32, 1);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 1, 1 }, .{ 2, 0 } }, renderer.layer_commands.items);
+    try std.testing.expectEqual(0.25, renderer.prims.items[2].params[0]);
 
     dl.cmds.items[2].push_layer.filters = &.{.{ .brightness = 0.5 }};
     _ = try renderer.browserFrame(&dl, 32, 32, 1);
