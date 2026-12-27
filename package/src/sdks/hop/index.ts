@@ -529,6 +529,14 @@ declare function uiWindow(op: i32, handle: i32, name: string, aux: usize, capaci
 // Additional window ID during its UI handler or Thunder frame, zero otherwise.
 export function currentUIWindowId(): i32 { return uiWindow(6, 0, "", 0, 0) }
 
+// Snapshot of live BrowserWindow IDs in ascending order, including hidden
+// windows. Zero identifies an attached primary. Older hosts return null.
+export function listWindowIds(): Int32Array | null {
+  const ids = new Int32Array(33) // Primary plus up to 32 children.
+  const result = windowCommand(24, 0, "", i32(ids.dataStart), ids.byteLength)
+  return result > 0 && result <= ids.length + 1 ? ids.subarray(0, result - 1) : null
+}
+
 export class BrowserWindow {
   readonly id: i32
 

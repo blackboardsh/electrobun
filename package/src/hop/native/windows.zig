@@ -57,6 +57,49 @@ pub fn resolve(id: i32) ?u32 {
     const w = lookup(id) orelse return null;
     return if (w.native == 0) null else w.native;
 }
+// Only BrowserWindow handles belonging to this guest qualify. Native IDs
+// and unrelated windows created by the host must stay private. Slot reuse
+// can put a newer child before an older one in the backing array.
+pub fn listWindowIds(out: []u8) i32 {
+    var ids: [children.len + 1]i32 = undefined;
+    var n: usize = 0;
+    if (primary.native != 0) {
+        ids[0] = 0;
+        n = 1;
+    }
+    for (children) |w| {
+        if (w.id <= 0 or w.native == 0) continue;
+        ids[n] = w.id;
+        n += 1;
+    }
+    const bytes = std.mem.sliceAsBytes(ids[0..n]);
+    if (bytes.len > out.len) return 0;
+    std.mem.sort(i32, ids[0..n], {}, std.sort.asc(i32));
+    @memcpy(out[0..bytes.len], bytes);
+    // Reserve zero for an invalid buffer or a legacy host without this op.
+    return @intCast(n + 1);
+}
+
+test "window list includes only live guest handles and sorts reused slots" {
+    defer {
+        primary = .{ .id = 0 };
+        children = @splat(.{});
+    }
+    var ids: [4]i32 = @splat(-1);
+    const out = std.mem.asBytes(&ids);
+    try std.testing.expectEqual(1, listWindowIds(out));
+    children[0] = .{ .id = 8, .native = 102 };
+    children[1] = .{ .id = 5, .native = 101 };
+    children[2] = .{ .id = 9 }; // Pending creation.
+    try std.testing.expectEqual(0, listWindowIds(out[0..7]));
+    try std.testing.expectEqual(-1, ids[0]);
+    try std.testing.expectEqual(3, listWindowIds(out));
+    try std.testing.expectEqualSlices(i32, &.{ 5, 8, -1, -1 }, &ids);
+    attachPrimary(100);
+    try std.testing.expectEqual(4, listWindowIds(out));
+    try std.testing.expectEqualSlices(i32, &.{ 0, 5, 8, -1 }, &ids);
+}
+
 fn byNative(native: u32) ?*Window {
     if (native == 0) return null;
     if (primary.native == native) return &primary;
