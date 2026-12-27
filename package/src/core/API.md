@@ -30,6 +30,42 @@ invalid_argument. Core retains neither pointer.
   Enumeration neither retains windows nor reports focus or stacking order.
   Hosts with guest-local IDs must map and filter the results by owner.
 
+## Window controls
+
+```c
+uint32_t electrobunSetWindowContentLimits(uint32_t id, double min_width, double min_height,
+                                         double max_width, double max_height);
+uint32_t electrobunSetWindowResizable(uint32_t id, bool enabled);
+uint32_t electrobunSetWindowParent(uint32_t child, uint32_t parent, bool modal);
+```
+
+Limits apply to content in logical units. Each call replaces all four values.
+Zero removes the application limit on that dimension. Values must be finite
+and between 0 and 1,000,000 inclusive. A nonzero maximum cannot be smaller
+than its minimum. Native limits and pixel rounding still apply.
+Resizability controls interactive user resizing independently of these limits.
+
+Set a nonzero owner ID for a child, or pass parent zero and modal false to
+detach. Set up a hidden child before showing it to avoid briefly displaying
+a modeless window. The relationship is transient ownership between top-level
+windows. Closing an owner detaches its surviving children. Closing a focused
+child allows the wrapper to restore focus to its surviving visible owner.
+Only a visible modal child blocks interaction with the owner. A hidden modal
+child still reserves its owner's modal slot until detached or closed.
+
+Core returns invalid_handle for pending or closed windows and invalid_argument
+for cycles or a modal child without an owner. A second modal child on the same
+owner or an overlapping parent change returns would_block. Retry after the
+transition finishes or the existing modal child detaches. Do not spin in a
+native callback. Native UI dispatch can synchronously run application code.
+
+Each optional wrapper export inserts Native after electrobun in its name and
+takes a borrowed pointer immediately before each window ID. A detached owner
+uses a null pointer and ID zero. The wrapper must check pointer and ID together
+on its UI thread before use, preserve the old relationship on failure, and
+handle visibility, detachment and focus locally. No registry lock is held
+during native dispatch. Missing operations return unavailable.
+
 ## Status codes
 
 New status-returning operations use the unsigned 32-bit values in

@@ -7,6 +7,7 @@ const insights = @import("insights.zig");
 const installation_identity = @import("installation_identity.zig");
 const updater = @import("updater.zig");
 const updater_protocol = @import("updater_protocol.zig");
+const ownership = @import("window_ownership.zig");
 const navigation_rules = @import("navigation_rules.zig");
 
 const allocator = std.heap.c_allocator;
@@ -149,6 +150,7 @@ const TrayState = struct {
 
 const WindowState = struct {
     ptr: WindowPtr,
+    links: ownership.Links = .{},
     transparent: bool,
     close_handler: ?WindowCloseHandler,
     should_close_handler: ?WindowShouldCloseHandler,
@@ -391,6 +393,7 @@ var next_wgpu_view_id: u32 = 1;
 var tray_registry = std.AutoHashMap(u32, TrayState).init(allocator);
 var window_registry = std.AutoHashMap(u32, WindowState).init(allocator);
 var window_registry_mutex: synchronization.Mutex = .init;
+var window_parent_change = false; // Protected by window_registry_mutex.
 var webview_registry = std.AutoHashMap(u32, WebviewState).init(allocator);
 var webview_registry_mutex: synchronization.Mutex = .init;
 var wgpu_view_registry = std.AutoHashMap(u32, WgpuViewState).init(allocator);
@@ -3059,6 +3062,7 @@ fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
 
     window_registry_mutex.lockUncancelable(coreIo());
     if (window_registry.fetchRemove(window_id)) |removed| {
+        ownership.closed(&window_registry, window_id, removed.value.links);
         close_handler = removed.value.close_handler;
     }
     window_registry_mutex.unlock(coreIo());
@@ -3569,6 +3573,154 @@ test "checked window calls and optional probes do not inherit earlier handle err
     try std.testing.expectEqualStrings("WGPUView 0 not found", std.mem.span(electrobun_core_last_error()));
     setWindowTitle(7, "missing");
     try std.testing.expectEqualStrings("Window 7 not found", std.mem.span(electrobun_core_last_error()));
+}
+
+const NativeContentLimits = *const fn (WindowPtr, u32, f64, f64, f64, f64) callconv(.c) u32;
+const NativeResizable = *const fn (WindowPtr, u32, bool) callconv(.c) u32;
+const NativeParent = *const fn (WindowPtr, u32, WindowPtr, u32, bool) callconv(.c) u32;
+
+fn windowStatus(code: u32) api.Status {
+    return std.enums.fromInt(api.Status, code) orelse .failed;
+}
+
+export fn electrobunSetWindowContentLimits(id: u32, min_w: f64, min_h: f64, max_w: f64, max_h: f64) api.Status {
+    for ([_]f64{ min_w, min_h, max_w, max_h }) |v| {
+        if (!std.math.isFinite(v) or v < 0 or v > 1_000_000) return .invalid_argument;
+    }
+    if ((max_w != 0 and min_w > max_w) or (max_h != 0 and min_h > max_h)) return .invalid_argument;
+    const ptr = getWindowPointer(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(NativeContentLimits, "electrobunNativeSetWindowContentLimits") orelse return .unavailable;
+    return windowStatus(set(ptr, id, min_w, min_h, max_w, max_h));
+}
+
+export fn electrobunSetWindowResizable(id: u32, enabled: bool) api.Status {
+    const ptr = getWindowPointer(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(NativeResizable, "electrobunNativeSetWindowResizable") orelse return .unavailable;
+    return windowStatus(set(ptr, id, enabled));
+}
+
+export fn electrobunSetWindowParent(child: u32, parent: u32, modal: bool) api.Status {
+    return setWindowParent(child, parent, modal, lookupOptionalNativeSymbol);
+}
+
+fn setWindowParent(child: u32, parent: u32, modal: bool, comptime lookup: anytype) api.Status {
+    const io = coreIo();
+    const child_ptr, const parent_ptr = blk: {
+        window_registry_mutex.lockUncancelable(io);
+        defer window_registry_mutex.unlock(io);
+        if (window_parent_change) return .would_block;
+        const state = window_registry.getPtr(child) orelse return .invalid_handle;
+        const ptr = state.ptr orelse return .invalid_handle;
+        const valid = ownership.validate(&window_registry, child, parent, modal);
+        if (valid != .ok) return valid;
+        const owner = if (parent == 0) null else window_registry.getPtr(parent).?.ptr;
+        window_parent_change = true;
+        break :blk .{ ptr, owner };
+    };
+
+    // UI dispatch may synchronously trigger focus, close or SDK callbacks.
+    // Never wait on the UI thread under a lock. During dispatch only closes
+    // can remove edges, so a valid new edge cannot acquire a cycle.
+    const status: api.Status = if (lookup(NativeParent, "electrobunNativeSetWindowParent")) |set|
+        windowStatus(set(child_ptr, child, parent_ptr, parent, modal))
+    else
+        .unavailable;
+
+    window_registry_mutex.lockUncancelable(io);
+    defer window_registry_mutex.unlock(io);
+    defer window_parent_change = false;
+    if (status != .ok) return status;
+    const current = window_registry.getPtr(child) orelse return .invalid_handle;
+    if (current.ptr != child_ptr) return .invalid_handle;
+    if (parent != 0) {
+        const owner = window_registry.getPtr(parent);
+        if (owner == null or owner.?.ptr != parent_ptr) {
+            // The native reparent succeeded but the new owner closed before
+            // dispatch returned. Its surviving children are now independent.
+            ownership.attach(&window_registry, child, 0, false);
+            return .invalid_handle;
+        }
+    }
+    ownership.attach(&window_registry, child, parent, modal);
+    return .ok;
+}
+
+test "window controls reject invalid dimensions and stale or pending handles before native dispatch" {
+    const previous = window_registry;
+    window_registry = .init(std.testing.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    try window_registry.put(3, std.mem.zeroes(WindowState));
+    for ([_]f64{ -1, std.math.nan(f64), std.math.inf(f64), 1_000_001 }) |invalid| {
+        try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, invalid, 1, 0, 0));
+        try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, 0, 0, 0, invalid));
+    }
+    try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, 8, 0, 7, 0));
+    try std.testing.expectEqual(.invalid_argument, electrobunSetWindowContentLimits(3, 0, 8, 0, 7));
+    for ([_]u32{ 0, 3, 42 }) |id| {
+        try std.testing.expectEqual(.invalid_handle, electrobunSetWindowContentLimits(id, 3.5, 10, 3.5, 0));
+        try std.testing.expectEqual(.invalid_handle, electrobunSetWindowResizable(id, false));
+        try std.testing.expectEqual(.invalid_handle, electrobunSetWindowParent(id, 0, false));
+    }
+    try std.testing.expectEqual(.failed, windowStatus(1234));
+}
+
+test "window ownership commits only successful transitions across reentrant native closes" {
+    const Mock = struct {
+        var calls: usize = 0;
+        var response: u32 = 0;
+        var closing: u32 = 0;
+        fn lookup(comptime T: type, comptime _: [:0]const u8) ?T {
+            return apply;
+        }
+        fn missing(comptime T: type, comptime _: [:0]const u8) ?T {
+            return null;
+        }
+        fn apply(child: WindowPtr, id: u32, parent: WindowPtr, owner: u32, modal: bool) callconv(.c) u32 {
+            calls += 1;
+            std.debug.assert(getWindowPointer(id) == child);
+            std.debug.assert(getWindowPointer(owner) == parent);
+            std.debug.assert(modal);
+            std.debug.assert(electrobunSetWindowParent(id, 0, false) == .would_block);
+            if (closing != 0) windowCloseTrampoline(closing);
+            return response;
+        }
+    };
+    const t = std.testing;
+    const previous = window_registry;
+    window_registry = .init(t.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    var tokens = [_]u8{ 0, 0, 0 };
+    for (&tokens, 1..) |*token, id| {
+        var state = std.mem.zeroes(WindowState);
+        state.ptr = token;
+        try window_registry.put(@intCast(id), state);
+    }
+    try t.expectEqual(.unavailable, setWindowParent(2, 1, true, Mock.missing));
+    try t.expectEqual(.ok, setWindowParent(2, 1, true, Mock.lookup));
+    try t.expectEqual(.invalid_argument, setWindowParent(1, 2, false, Mock.lookup));
+    try t.expectEqual(.would_block, setWindowParent(3, 1, true, Mock.lookup));
+    try t.expectEqual(1, Mock.calls);
+    Mock.response = @backingInt(api.Status.denied);
+    try t.expectEqual(.denied, setWindowParent(2, 3, true, Mock.lookup));
+    try t.expectEqual(1, window_registry.get(2).?.links.parent);
+    try t.expectEqual(2, window_registry.get(1).?.links.modal_child);
+    Mock.response = 0;
+    Mock.closing = 3;
+    try t.expectEqual(.invalid_handle, setWindowParent(2, 3, true, Mock.lookup));
+    try t.expectEqual(0, window_registry.get(2).?.links.parent);
+    try t.expectEqual(ownership.Links{}, window_registry.get(1).?.links);
+    Mock.closing = 0;
+    try t.expectEqual(.ok, setWindowParent(2, 1, true, Mock.lookup));
+    Mock.closing = 2;
+    try t.expectEqual(.invalid_handle, setWindowParent(2, 1, true, Mock.lookup));
+    try t.expectEqual(ownership.Links{}, window_registry.get(1).?.links);
+    try t.expect(!window_parent_change);
 }
 
 export fn setWindowTitle(window_id: u32, title: [*:0]const u8) void {
