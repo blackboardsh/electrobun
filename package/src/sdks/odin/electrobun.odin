@@ -5026,7 +5026,8 @@ createResourceWebview :: proc(self: ^Core, options: WebviewOptions, origin: stri
 	   s.electrobunCancelWebviewResource == nil { return 0, .Unavailable }
 	if wake == nil || !options.allowed_protocols.views || !valid_launch_text(origin, 261) ||
 	   !strings.has_prefix(origin, "views://") || len(origin) <= 8 ||
-	   !strings.has_prefix(options.url, origin) || len(options.url) <= len(origin) || options.url[len(origin)] != '/' {
+	   !strings.has_prefix(options.url, origin) || len(options.url) <= len(origin) || options.url[len(origin)] != '/' ||
+	   strings.has_prefix(options.url[len(origin):], "/__electrobun_resource/") {
 		return 0, .InvalidArgument
 	}
 	value: [262]u8
@@ -5147,7 +5148,7 @@ createPolicyWebview :: proc(self: ^Core, options: WebviewOptions, policy: Webvie
 @(private = "file")
 create_guarded_webview :: proc(self: ^Core, options: WebviewOptions, configure: ConfigureWebviewPolicyFn, cfg: cstring, wake: WebviewRequestWakeHandler) -> (webview_id: u32, status: CoreStatus) {
 	cb := options.callbacks
-	if !options.sandbox || options.host_webview_id != 0 || options.preload != "" ||
+	if !options.sandbox || options.allowed_protocols.app_data || options.host_webview_id != 0 || options.preload != "" ||
 	   cb.event_bridge != nil || cb.host_bridge != nil || cb.bun_bridge != nil || cb.internal_bridge != nil {
 		return 0, .Denied
 	}

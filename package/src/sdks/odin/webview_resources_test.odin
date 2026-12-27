@@ -4,7 +4,7 @@ import "core:testing"
 
 resource_test_payload: string
 resource_test_writes: int
-resource_test_stage: enum { Empty, Installed, Loaded, Removed }
+resource_test_stage: enum { None, Empty, Installed, Loaded, Removed }
 resource_test_install_status: u32
 resource_test_create :: proc "c" (
 	_: u32, _: u32, renderer: cstring, url: cstring, _: f64, _: f64, _: f64, _: f64, _: bool, _: cstring,
@@ -60,6 +60,15 @@ webview_resources_bind_before_load_and_retry_without_partial_writes :: proc(t: ^
 	core.symbols.electrobunCancelWebviewResource = proc "c" (_: u32, _: u64) -> u32 { return 0 }
 	_, wrong := createResourceWebview(&core, opts, "views://ap", wake)
 	testing.expect(t, wrong == .InvalidArgument)
+	resource_test_stage = .None
+	unsafe := opts
+	unsafe.allowed_protocols.app_data = true
+	_, app_data := createResourceWebview(&core, unsafe, "views://app", wake)
+	testing.expect(t, app_data == .Denied && resource_test_stage == .None)
+	unsafe = opts
+	unsafe.url = "views://app/__electrobun_resource/private"
+	_, reserved := createResourceWebview(&core, unsafe, "views://app", wake)
+	testing.expect(t, reserved == .InvalidArgument && resource_test_stage == .None)
 	resource_test_install_status = 1
 	_, unsupported := createResourceWebview(&core, opts, "views://app", wake)
 	testing.expect(t, unsupported == .Unavailable && resource_test_stage == .Removed)
