@@ -27,6 +27,7 @@
 #include "dawn/native/D3D12Backend.h"
 #include <wrl.h>
 #include <WebView2.h>
+#include "webview2_navigation.h"
 #include <WebView2EnvironmentOptions.h>
 #include <map>
 #include <algorithm>
@@ -439,6 +440,10 @@ using namespace Microsoft::WRL;
 
 // Ensure the exported functions have appropriate visibility
 #define ELECTROBUN_EXPORT __declspec(dllexport)
+
+extern "C" ELECTROBUN_EXPORT void setWebviewLifecycleHandler(electrobun::lifecycle::Handler handler) {
+    electrobun::lifecycle::setHandler(handler);
+}
 
 extern "C" ELECTROBUN_EXPORT void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dispatcher) {
     electrobun::configureMenuCallbackDispatcher(dispatcher);
@@ -872,6 +877,8 @@ private:
 // Forward declaration for CEF client (needed for load handler)
 class ElectrobunCefClient;
 
+static lifecycle::CefNavigation* cefNavigation(ElectrobunCefClient* client, CefBrowser* browser);
+
 // CEF Load Handler for debugging navigation
 class ElectrobunLoadHandler : public CefLoadHandler {
 public:
@@ -888,6 +895,11 @@ public:
     void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType transition_type) override;
     void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) override;
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) override {
+        if (frame && frame->IsMain()) {
+            if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+                navigation->fail(webview_id_, failedUrl.ToString(), errorCode, errorCode == ERR_ABORTED);
+            }
+        }
         std::cout << "[CEF] LoadError: " << static_cast<int>(errorCode)
                   << " - " << errorText.ToString()
                   << " for URL: " << failedUrl.ToString() << std::endl;
@@ -1334,6 +1346,14 @@ public:
         return nullptr;
     }
 
+    void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
+                                   int errorCode, const CefString&) override {
+        if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+            navigation->rendererGone(webview_id_, errorCode ? errorCode : static_cast<int32_t>(status),
+                status == TS_PROCESS_CRASHED ? "crashed" : "terminated");
+        }
+    }
+
     // Handle navigation requests with Ctrl+click detection
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
                        CefRefPtr<CefFrame> frame,
@@ -1372,6 +1392,11 @@ public:
 
                 std::string eventData = "{\"url\":\"" + escapedUrl +
                                        "\",\"isCmdClick\":true,\"modifierFlags\":0}";
+                if (frame && frame->IsMain()) {
+                    if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+                        navigation->before(webview_id_, url, false, false);
+                    }
+                }
                 printf("[CEF OnBeforeBrowse] Firing new-window-open: %s\n", eventData.c_str());
                 // Use strdup to create persistent copies for the FFI callback
                 webview_event_handler_(webview_id_, _strdup("new-window-open"), _strdup(eventData.c_str()));
@@ -1386,6 +1411,12 @@ public:
         bool shouldAllow = true;
         if (abstract_view_) {
             shouldAllow = checkNavigationRules(abstract_view_, url);
+        }
+
+        if (frame && frame->IsMain()) {
+            if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
+                navigation->before(webview_id_, url, shouldAllow, is_redirect);
+            }
         }
 
         // Fire will-navigate event with allowed status
@@ -2313,6 +2344,12 @@ public:
         // Don't execute scripts here - they should execute on each navigation
     }
 
+    // CEF popups can reuse the same client. Only the app-owned browser
+    // should report events for this view, and only while attached.
+    lifecycle::CefNavigation* navigationFor(CefBrowser* browser) {
+        return browser_ && browser && browser_->IsSame(browser) ? &navigation_ : nullptr;
+    }
+
     void MarkInitialBrowserCreationPending() {
         if (m_lifeSpanHandler) {
             m_lifeSpanHandler->MarkInitialBrowserCreationPending();
@@ -2670,6 +2707,7 @@ public:
     }
 
 private:
+    lifecycle::CefNavigation navigation_;
     uint32_t webview_id_;
     HandlePostMessage event_bridge_handler_;
     HandlePostMessage bun_bridge_handler_;
@@ -2805,21 +2843,37 @@ void SetBrowserOnClient(CefRefPtr<ElectrobunCefClient> client, CefRefPtr<CefBrow
     }
 }
 
+static lifecycle::CefNavigation* cefNavigation(ElectrobunCefClient* client, CefBrowser* browser) {
+    return client && lifecycle::hasHandler() ? client->navigationFor(browser) : nullptr;
+}
+
 // ElectrobunLoadHandler method implementations (defined after ElectrobunCefClient class)
 void ElectrobunLoadHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType transition_type) {
     // NOTE: OnLoadStart is now a fallback - primary injection happens via GetResourceResponseFilter
     // This ensures preload scripts are in the HTML before parsing, guaranteeing execution order
-    if (frame->IsMain() && webview_event_handler_) {
-        std::string url = frame->GetURL().ToString();
-        webview_event_handler_(webview_id_, _strdup("did-commit-navigation"), _strdup(url.c_str()));
+    if (frame->IsMain()) {
+        auto* navigation = cefNavigation(client_.get(), browser.get());
+        if (navigation || webview_event_handler_) {
+            std::string url = frame->GetURL().ToString();
+            if (navigation) navigation->commit(webview_id_, url);
+            if (webview_event_handler_) {
+                webview_event_handler_(webview_id_, _strdup("did-commit-navigation"), _strdup(url.c_str()));
+            }
+        }
     }
 }
 
 void ElectrobunLoadHandler::OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) {
     // Fire did-navigate event
-    if (frame->IsMain() && webview_event_handler_) {
-        std::string url = frame->GetURL().ToString();
-        webview_event_handler_(webview_id_, _strdup("did-navigate"), _strdup(url.c_str()));
+    if (frame->IsMain()) {
+        auto* navigation = cefNavigation(client_.get(), browser.get());
+        if (navigation || webview_event_handler_) {
+            std::string url = frame->GetURL().ToString();
+            if (navigation) navigation->finish(webview_id_, url, httpStatusCode);
+            if (webview_event_handler_) {
+                webview_event_handler_(webview_id_, _strdup("did-navigate"), _strdup(url.c_str()));
+            }
+        }
     }
 
     // Call load end callback for deferred operations (like transparency)
@@ -3739,6 +3793,7 @@ private:
     bool removed = false;
 
 public:
+    std::shared_ptr<WebView2Navigation> navigation;
     std::string partitionIdentifier;
     std::string pendingUrl;
     std::string pendingHtml;  // Stored inline HTML for loading after async creation
@@ -3970,6 +4025,7 @@ public:
     
     void remove() override {
         removed = true;
+        navigation.reset();
         isCreationComplete = false;
         nativeWindow.reset();
         g_pendingResizeQueue.remove(this);
@@ -7930,7 +7986,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // Capture webviewId and handler for event handlers
                             uint32_t capturedWebviewId = view->webviewId;
                             WebviewEventHandler capturedHandler = view->webviewEventHandler;
-                            auto latestNavigationId = std::make_shared<UINT64>(0);
+                            view->navigation = std::make_shared<WebView2Navigation>(capturedWebviewId);
+                            std::weak_ptr<WebView2Navigation> navigation = view->navigation;
 
                             // Add views:// scheme support - TEST ADDITION
                             webview->AddWebResourceRequestedFilter(L"views://*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -8080,12 +8137,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // Ordinary navigation only applies navigation policy.
                             webview->add_NavigationStarting(
                                 Callback<ICoreWebView2NavigationStartingEventHandler>(
-                                    [capturedWebviewId, capturedHandler, latestNavigationId](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                                    [capturedWebviewId, capturedHandler, navigation](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
                                         printf("[WebView2] NavigationStarting fired for webview %u\n", capturedWebviewId);
-                                        UINT64 navigationId = 0;
-                                        if (SUCCEEDED(args->get_NavigationId(&navigationId))) {
-                                            *latestNavigationId = navigationId;
-                                        }
+                                        auto current = navigation.lock();
+                                        if (!current) return S_OK;
                                         // Read the target URL for navigation rules
                                         wchar_t* uriWStr = nullptr;
                                         args->get_Uri(&uriWStr);
@@ -8106,6 +8161,8 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                 shouldAllow = it->second->shouldAllowNavigationToURL(uri);
                                             }
                                         }
+
+                                        current->begin(args, uri, shouldAllow);
 
                                         // Fire will-navigate event with allowed status
                                         if (capturedHandler) {
@@ -8131,6 +8188,21 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         return S_OK;
                                     }).Get(),
                                 nullptr);
+
+                            // ContentLoading identifies the navigation and distinguishes
+                            // browser error pages. Keep SourceChanged for legacy events.
+                            webview->add_ContentLoading(
+                                Callback<ICoreWebView2ContentLoadingEventHandler>(
+                                    [navigation](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) -> HRESULT {
+                                        if (auto current = navigation.lock()) current->commit(args);
+                                        return S_OK;
+                                    }).Get(), nullptr);
+                            webview->add_ProcessFailed(
+                                Callback<ICoreWebView2ProcessFailedEventHandler>(
+                                    [navigation](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                                        if (auto current = navigation.lock()) current->processFailed(args);
+                                        return S_OK;
+                                    }).Get(), nullptr);
 
                             // SourceChanged with IsNewDocument is WebView2's commit point:
                             // the main-frame URL has changed, but loading has not completed.
@@ -8161,20 +8233,21 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     }).Get(),
                                 nullptr);
 
-                            // Add NavigationCompleted handler for successful navigations only.
+                            // Legacy did-navigate still fires only on successful navigations.
                             webview->add_NavigationCompleted(
                                 Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                                    [capturedWebviewId, capturedHandler, latestNavigationId](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                                    [capturedWebviewId, capturedHandler, navigation](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
                                         printf("[WebView2] NavigationCompleted fired for webview %u\n", capturedWebviewId);
                                         UINT64 navigationId = 0;
-                                        if (FAILED(args->get_NavigationId(&navigationId)) ||
-                                            navigationId != *latestNavigationId) {
+                                        auto current = navigation.lock();
+                                        if (!current || FAILED(args->get_NavigationId(&navigationId)) ||
+                                            navigationId != current->latestId) {
                                             return S_OK;
                                         }
                                         BOOL isSuccess = FALSE;
-                                        if (FAILED(args->get_IsSuccess(&isSuccess)) || !isSuccess) {
-                                            return S_OK;
-                                        }
+                                        if (FAILED(args->get_IsSuccess(&isSuccess))) return S_OK;
+                                        current->complete(args, isSuccess != FALSE);
+                                        if (!isSuccess) return S_OK;
 
                                         // Get current URL
                                         wchar_t* uriWStr = nullptr;

@@ -54,6 +54,8 @@ static void event(uint32_t, const char* type, const char* detail) {
     }
 }
 
+#include "windows_navigation_test.h"
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* exception) -> LONG {
@@ -76,6 +78,7 @@ int wmain(int argc, wchar_t** argv) {
     using Init = void*(*)(uint32_t, void*, const char*, const char*, double, double, double, double,
         bool, const char*, DecideNavigationCallback, WebviewEventHandler, HandlePostMessage,
         HandlePostMessage, HandlePostMessage, const char*, const char*, const char*, bool, bool);
+    auto subscribe = symbol<void(*)(navigationTest::Handler)>(module, "setWebviewLifecycleHandler");
     auto init = symbol<Init>(module, "initWebview");
     auto remove = symbol<void(*)(void*)>(module, "webviewRemove");
     auto evaluate = symbol<void(*)(void*, const char*)>(module, "evaluateJavaScriptWithNoCompletion");
@@ -109,6 +112,7 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
+            subscribe(navigationTest::receive);
             view = init(41, parent, "native", initialUrl, 0, 0, 100, 100, false,
                 "persist:browser-regression", nullptr, event, nullptr, nullptr, nullptr,
                 "", "", "", false, true);
@@ -121,6 +125,7 @@ int wmain(int argc, wchar_t** argv) {
             evaluate(view, "window.open('about:blank?popup', '_blank')");
             until([] { return popups.load() > 0; }, "Popup request did not reach the app");
             require(popups == 1 && popupMatches, "Expected one popup event with requested URL");
+            navigationTest::check(module, view);
             remove(view);
             view = nullptr;
             std::puts("PASS: Ctrl-held host navigation and real WebView2 popup routing");

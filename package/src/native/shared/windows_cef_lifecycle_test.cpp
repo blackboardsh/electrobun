@@ -54,6 +54,8 @@ static void testOSRBitmapResize() {
     require(DeleteDC(dc), "Release OSR test DC");
 }
 
+#include "windows_navigation_test.h"
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -78,6 +80,7 @@ int wmain(int argc, wchar_t** argv) {
     using Init = void*(*)(uint32_t, void*, const char*, const char*, double, double, double, double,
         bool, const char*, DecideNavigationCallback, WebviewEventHandler, HandlePostMessage,
         HandlePostMessage, HandlePostMessage, const char*, const char*, const char*, bool, bool);
+    auto subscribe = symbol<void(*)(navigationTest::Handler)>(module, "setWebviewLifecycleHandler");
     auto init = symbol<Init>(module, "initWebview");
     auto getState = symbol<bool(*)(uint32_t, char*, uint32_t)>(module, "cefTestGetState");
     auto holdCreation = symbol<bool(*)()>(module, "cefTestHoldNextCreation");
@@ -241,6 +244,13 @@ int wmain(int argc, wchar_t** argv) {
                     require(SetWindowRgn(parent, nullptr, FALSE), "Clear fixture-owned OSR owner region");
                 }
             }
+            subscribe(navigationTest::receive);
+            void* lifecycleView = init(41, parent, "cef", navigationTest::target, 0, 0, 100, 100,
+                false, "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(lifecycleView != nullptr, "Create native lifecycle view");
+            navigationTest::check(module, lifecycleView);
+            remove(lifecycleView);
+            until(drained, "Lifecycle test browser did not close");
             // Removing an async view before OnAfterCreated must close the
             // eventually-created browser too, without reattaching it.
             for (uint32_t i = 0; i < 8; ++i) remove(create(300 + i, (i % 2) != 0));
