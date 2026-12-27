@@ -1027,6 +1027,10 @@ ReadFileDropFn :: proc "c" (u32, [^]u8, u32, ^u32, ^f64, ^f64, ^u32) -> u32
 DragFilesFn :: proc "c" (u32, [^]cstring, u32, u32, DragFilesWakeHandler, ^u64) -> u32
 ReadDragFilesFn :: proc "c" (u32, u64, ^u32) -> u32
 ReleaseDragFilesFn :: proc "c" (u32, u64) -> u32
+WebviewOutputWakeHandler :: proc "c" (token: u64)
+WebviewOutputCapabilitiesFn :: proc "c" (u32, ^u32) -> u32
+StartWebviewOutputFn :: proc "c" (u32, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
+WebviewOutputCommandFn :: proc "c" (u32, u64) -> u32
 SaveAsWakeHandler :: proc "c" (token: u64)
 SaveAsFn :: proc "c" (u32, cstring, cstring, cstring, SaveAsWakeHandler, ^u64) -> u32
 ReadSaveAsFn :: proc "c" (u32, u64, [^]u8, u32, ^u32) -> u32
@@ -1208,6 +1212,11 @@ Symbols :: struct {
 	electrobunDragFiles:                    DragFilesFn,
 	electrobunReadDragFiles:                ReadDragFilesFn,
 	electrobunReleaseDragFiles:             ReleaseDragFilesFn,
+	electrobunWebviewOutputCapabilities:    WebviewOutputCapabilitiesFn,
+	electrobunStartWebviewOutput:           StartWebviewOutputFn,
+	electrobunReadWebviewOutput:            WebviewOutputCommandFn,
+	electrobunCancelWebviewOutput:          WebviewOutputCommandFn,
+	electrobunReleaseWebviewOutput:         WebviewOutputCommandFn,
 	electrobunSaveAs:                       SaveAsFn,
 	electrobunReadSaveAs:                   ReadSaveAsFn,
 	electrobunCancelSaveAs:                 SaveAsCommandFn,
@@ -3449,6 +3458,120 @@ releaseDragFiles :: proc(self: ^Core, handle: DragFilesHandle) -> CoreStatus {
 	return core_status(release(handle.view_id, handle.token))
 }
 
+WebviewOutputKind :: enum u32 { PrintDialog = 1, PDF = 2, PNG = 4 }
+WebviewOutputCapabilities :: struct {
+	print_dialog, pdf, png: bool,
+	print_settings, pdf_settings: bool,
+	print_dialog_launch_only: bool, // Ok confirms UI launch only. Cancellation cannot dismiss it.
+}
+WebviewOutputHandle :: struct {
+	webview_id: u32,
+	token: u64,
+}
+
+// Page dimensions and margins are in points (72 per inch). Swap width and
+// height for landscape. Omit settings entirely for the renderer's defaults.
+WebviewPageSettings :: struct {
+	width: f64,
+	height: f64,
+	margin_top: f64 `json:"marginTop"`,
+	margin_right: f64 `json:"marginRight"`,
+	margin_bottom: f64 `json:"marginBottom"`,
+	margin_left: f64 `json:"marginLeft"`,
+}
+
+webviewOutputCapabilities :: proc(self: ^Core, webview_id: u32) -> (caps: WebviewOutputCapabilities, status: CoreStatus) {
+	query := self.symbols.electrobunWebviewOutputCapabilities
+	if query == nil { return {}, .Unavailable }
+	if webview_id == 0 { return {}, .InvalidHandle }
+	flags: u32
+	status = core_status(query(webview_id, &flags))
+	if status != .Ok { return {}, status }
+	return {
+		print_dialog = flags & 1 != 0, pdf = flags & 2 != 0, png = flags & 4 != 0,
+		print_settings = flags & 8 != 0, pdf_settings = flags & 16 != 0,
+		print_dialog_launch_only = flags & 32 != 0,
+	}, .Ok
+}
+
+@(private = "file")
+valid_page_axis :: proc(length, first, last: f64) -> bool {
+	return length >= 36 && length <= 14400 && first >= 0 && last >= 0 && first + last <= length - 1
+}
+
+// Trusted host only. PrintDialog always opens a dialog and takes no path.
+// PDF and PNG require an absolute new file in an existing directory. PNG
+// captures the visible viewport. Only one live operation per view.
+// The permanent wake can run before start returns. Only schedule a drain
+// there. Read immediately after start and again on wakes until terminal.
+startWebviewOutput :: proc(
+	self: ^Core, webview_id: u32, kind: WebviewOutputKind, path := "",
+	settings: Maybe(WebviewPageSettings) = nil, wake: WebviewOutputWakeHandler = nil,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	s := &self.symbols
+	if s.electrobunStartWebviewOutput == nil || s.electrobunReadWebviewOutput == nil ||
+	   s.electrobunCancelWebviewOutput == nil || s.electrobunReleaseWebviewOutput == nil {
+		return {}, .Unavailable
+	}
+	if webview_id == 0 { return {}, .InvalidHandle }
+	if kind == .PrintDialog {
+		if path != "" { return {}, .InvalidArgument }
+	} else {
+		if kind != .PDF && kind != .PNG { return {}, .InvalidArgument }
+		suffix := ".pdf" if kind == .PDF else ".png"
+		if !valid_file_path(path) || len(path) < 4 || !strings.equal_fold(path[len(path)-4:], suffix) {
+			return {}, .InvalidArgument
+		}
+	}
+
+	page: [512]u8
+	options: cstring
+	if p, custom := settings.?; custom {
+		if kind == .PNG || !valid_page_axis(p.width, p.margin_left, p.margin_right) ||
+		   !valid_page_axis(p.height, p.margin_top, p.margin_bottom) {
+			return {}, .InvalidArgument
+		}
+		builder := strings.builder_from_bytes(page[:len(page)-1])
+		format := json.Marshal_Options{spec = .JSON}
+		if json.marshal_to_builder(&builder, p, &format) != nil { return {}, .Failed }
+		options = cstring(&page[0])
+	}
+	destination: cstring
+	if kind != .PrintDialog {
+		value, err := strings.clone_to_cstring(path, self.allocator)
+		if err != nil { return {}, .Failed }
+		destination = value
+	}
+	defer if destination != nil { delete(destination, self.allocator) }
+	token: u64
+	status = core_status(s.electrobunStartWebviewOutput(webview_id, u32(kind), destination, options, wake, &token))
+	if status != .Ok { return {}, status }
+	if token == 0 { return {}, .Failed }
+	return {webview_id, token}, .Ok
+}
+
+@(private = "file")
+webview_output_command :: proc(command: WebviewOutputCommandFn, handle: WebviewOutputHandle) -> CoreStatus {
+	if command == nil { return .Unavailable }
+	if handle.webview_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(command(handle.webview_id, handle.token))
+}
+
+// Repeatable. WouldBlock indicates pending.
+readWebviewOutput :: proc(self: ^Core, handle: WebviewOutputHandle) -> CoreStatus {
+	return webview_output_command(self.symbols.electrobunReadWebviewOutput, handle)
+}
+
+// Best effort. Cancellation cannot retract completed output or submitted print.
+cancelWebviewOutput :: proc(self: ^Core, handle: WebviewOutputHandle) -> CoreStatus {
+	return webview_output_command(self.symbols.electrobunCancelWebviewOutput, handle)
+}
+
+// Release every terminal result and keep the wake alive until then.
+releaseWebviewOutput :: proc(self: ^Core, handle: WebviewOutputHandle) -> CoreStatus {
+	return webview_output_command(self.symbols.electrobunReleaseWebviewOutput, handle)
+}
+
 SaveAsOptions :: struct {
 	folder: string, // Absolute starting folder or empty for the platform default.
 	filename: string,
@@ -4705,6 +4828,9 @@ optional_core_symbol :: proc(name: string) -> bool {
 		return true
 	case "electrobunSetFileDrop", "electrobunReadFileDrop", "electrobunDragFiles",
 	     "electrobunReadDragFiles", "electrobunReleaseDragFiles":
+		return true
+	case "electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
+	     "electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput":
 		return true
 	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
 		return true
