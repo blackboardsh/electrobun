@@ -100,6 +100,9 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[win, "Test Go Kitchen callback isolation", "win/test:go-webview-observations"],
 		[linux, "Test Zig Kitchen callback isolation", "linux/test:zig-webview-observations"],
 		[mac, "Test packaged Spark sidecars in both optimization modes", "macos/spark-sidecars"],
+		[mac, "Test packaged Spark sidecars on legacy macOS tags", "macos/spark-sidecars"],
+		[mac, "Test POSIX sidecar ownership with the release devkit", "macos/posix-sidecar-owner"],
+		[linux, "Test POSIX sidecar ownership with the release devkit", "linux/posix-sidecar-owner"],
 		[linux, "Test packaged Spark sidecars in both optimization modes", "linux/spark-sidecars"],
 		[win, "Test packaged Spark sidecars in both optimization modes", "win/spark-sidecars"],
 		[mac, "Verify Spark bitmap and Metal presenter pixels", "macos/spark-metal-presenters"],
@@ -127,6 +130,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(mac, "Verify Spark native UI presenters"), null);
 	assert.equal(groupFor(win, "Verify Spark bitmap and Metal presenter pixels"), null);
 	assert.equal(groupFor(linux, "Test Windows release validation contract"), null);
+	assert.equal(groupFor(win, "Test POSIX sidecar ownership with the release devkit"), null);
+	assert.equal(groupFor(win, "Test packaged Spark sidecars on legacy macOS tags"), null);
 	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
 	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
 	assert.equal(groupFor(win, "Verify Linux UI frame scheduling"), null);

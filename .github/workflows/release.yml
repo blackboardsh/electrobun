@@ -559,15 +559,34 @@ jobs:
           ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
         run: node package/src/hop/native/test-sockets.mjs
 
+      - name: Test POSIX sidecar ownership with the release devkit
+        if: runner.os != 'Windows' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/core/test-sidecar-owner.py') != '')
+        timeout-minutes: 4
+        run: |
+          python3 -u package/src/core/test-sidecar-owner.py package/dist/launcher \
+            package/dist/libElectrobunSidecars.${{ runner.os == 'macOS' && 'dylib' || 'so' }}
+
       # build-target.py tests the worker itself on each native host. Exercise
       # the packaged supervisor, guest handles, signing and app teardown here.
       - name: Test packaged Spark sidecars in both optimization modes
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-sidecars.test.mjs') != ''
         timeout-minutes: 15
         shell: node scripts/ci-desktop-shell.mjs {0} 850
         env:
           HUTCH_NO_UPDATE_CHECK: '1'
           ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
         run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/src/hop/native/test-sidecars.mjs package/dist --pinned
+
+      # Older tagged runners accept an absolute engine path and run on Mac.
+      - name: Test packaged Spark sidecars on legacy macOS tags
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS' && hashFiles('package/src/hop/native/test-sidecars.test.mjs') == ''
+        timeout-minutes: 10
+        env:
+          HUTCH_NO_UPDATE_CHECK: '1'
+        run: |
+          engine="$(hutch self path "$EXPECTED_HUTCH_VERSION")"
+          test "$("$engine" --version)" = "$EXPECTED_HUTCH_VERSION"
+          node package/src/hop/native/test-sidecars.mjs package/dist "$engine"
 
       # Kitchen's releaseFast relaunch fixture compiles its own guest in a
       # separate process. The vendored compiler is not on the runner's PATH.
@@ -620,7 +639,9 @@ jobs:
           export ZWASM_SRC="$PWD/package/src/hop/native/build/targets/x86_64-linux-gnu/zwasm"
           NAGA="$(command -v naga)"
           export NAGA
-          python3 -B package/src/hop/native/test-build-target.py
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f package/src/hop/native/test-build-target.py ]]; then
+            python3 -B package/src/hop/native/test-build-target.py
+          fi
           node --test package/scripts/stage-spark-sdk.test.mjs package/scripts/stage-zig-sdk.test.mjs package/scripts/verify-spark-devkit.test.mjs package/scripts/spark-bundle.test.mjs
           node --test package/src/browser/gpu-ui/components/*.test.mjs
 
@@ -715,7 +736,7 @@ jobs:
 
       - name: Test Windows release validation contract
         if: matrix.platform == 'win32'
-        run: node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/windows-signing-batches.test.mjs
+        run: hutch test:windows-release-contract
         working-directory: package
 
       # Exercise the extra certificate isolation/cleanup contract once. The

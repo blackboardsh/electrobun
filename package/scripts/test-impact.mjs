@@ -206,6 +206,8 @@ featureEdges.push(
 	[syncBuilder, syncComparison],
 	[src + "core/sidecar_owner.c", src + "core/sidecar_abi.zig"],
 	[".github/workflows/launcher-stdio.yml", ownerProbe],
+	[".github/workflows/release.yml", ownerProbe],
+	["package/build.ts", ownerProbe],
 	...["launcher/main.zig", "launcher/build.zig", "core/build.zig", "core/sidecar_abi.zig",
 		"core/sidecar_owner_fixture.c", "core/sidecar_owner_transport_test.c", "core/sidecar_owner.c",
 		"core/sidecar_spawn.c"].map(name => [src + name, ownerProbe]),
