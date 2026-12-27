@@ -29,6 +29,7 @@ export class Tray {
 	width = 16;
 	height = 16;
 	menu: Array<MenuItemConfig> | null = null;
+	private readonly clickHandlers: Array<(event: unknown) => void> = [];
 	private menuActions: ReturnType<typeof ffi.internal.createMenuActionScope> | undefined;
 
 	constructor({
@@ -64,9 +65,16 @@ export class Tray {
 			}
 
 			this.id = trayId;
+			// A failed first creation leaves no native ID to own the menu or
+			// receive clicks. Restore only on creation, never on ordinary show.
+			if (this.menu) this.replaceMenu(this.menu, false);
+			for (const handler of this.clickHandlers) {
+				electrobunEventEmitter.on(`tray-clicked-${trayId}`, handler);
+			}
 			this.visible = true;
 			return true;
 		} catch (error) {
+			if (this.id) this.releaseNativeTray();
 			console.warn("Tray creation failed:", error);
 			console.warn(
 				"System tray functionality may not be available on this platform",
@@ -173,8 +181,8 @@ export class Tray {
 	}
 
 	on(name: "tray-clicked", handler: (event: unknown) => void) {
-		const specificName = `${name}-${this.id}`;
-		electrobunEventEmitter.on(specificName, handler);
+		if (this.id) electrobunEventEmitter.on(`${name}-${this.id}`, handler);
+		this.clickHandlers.push(handler);
 	}
 
 	setVisible(visible: boolean) {
@@ -202,17 +210,27 @@ export class Tray {
 		return ffi.request.getTrayBounds({ id: this.id });
 	}
 
-	remove() {
-		console.log("Tray.remove() called for id:", this.id);
+	private releaseNativeTray() {
 		const trayId = this.id;
 		if (trayId) {
 			ffi.request.removeTray({ id: trayId });
+			for (const handler of this.clickHandlers) {
+				electrobunEventEmitter.off(`tray-clicked-${trayId}`, handler);
+			}
 		}
 		this.visible = false;
 		delete TrayMap[trayId];
 		this.menuActions?.dispose();
 		this.menuActions = undefined;
 		this.id = 0;
+	}
+
+	remove() {
+		const trayId = this.id;
+		console.log("Tray.remove() called for id:", trayId);
+		this.releaseNativeTray();
+		this.menu = null;
+		this.clickHandlers.length = 0;
 		console.log("Tray removed from TrayMap");
 	}
 
