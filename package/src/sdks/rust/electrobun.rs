@@ -235,6 +235,55 @@ pub enum DesktopError {
     UnknownStatus(u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginItemState {
+    Disabled,
+    Enabled,
+    RequiresApproval,
+    NotFound,
+}
+
+impl LoginItemState {
+    fn decode(value: u32) -> Result<Self, DesktopError> {
+        match value {
+            0 => Ok(Self::Disabled),
+            1 => Ok(Self::Enabled),
+            2 => Ok(Self::RequiresApproval),
+            3 => Ok(Self::NotFound),
+            _ => Err(DesktopError::InvalidResponse),
+        }
+    }
+}
+
+/// Setting a login item can be denied pending explicit OS approval.
+/// Other failures carry no reliable state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginItemError {
+    pub status: DesktopError,
+    pub state: Option<LoginItemState>,
+}
+
+impl From<DesktopError> for LoginItemError {
+    fn from(status: DesktopError) -> Self {
+        Self {
+            status,
+            state: None,
+        }
+    }
+}
+
+impl std::fmt::Display for LoginItemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "login item update failed ({:?}, {:?})",
+            self.status, self.state
+        )
+    }
+}
+
+impl std::error::Error for LoginItemError {}
+
 /// Launch operations use the same status codes as the other desktop APIs.
 pub use DesktopError as LaunchError;
 
@@ -4508,6 +4557,66 @@ impl Core {
         self.ensure_last_call_succeeded()
     }
 
+    /// Read the current OS login-item state without prompting.
+    pub fn get_login_item(&self) -> Result<LoginItemState, DesktopError> {
+        let get: unsafe extern "C" fn(*mut u32) -> u32 =
+            self.desktop_symbol("electrobunGetLoginItem")?;
+        let mut state = u32::MAX;
+        desktop_status(unsafe { get(&mut state) }, 0)?;
+        LoginItemState::decode(state)
+    }
+
+    /// Request a login-item change in response to an explicit user choice.
+    pub fn set_login_item(&self, enabled: bool) -> Result<LoginItemState, LoginItemError> {
+        let set: unsafe extern "C" fn(bool, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunSetLoginItem")?;
+        let mut state = u32::MAX;
+        if let Err(status) = desktop_status(unsafe { set(enabled, &mut state) }, 0) {
+            return Err(LoginItemError {
+                status,
+                state: (status == DesktopError::Denied && state == 2)
+                    .then_some(LoginItemState::RequiresApproval),
+            });
+        }
+        Ok(LoginItemState::decode(state)?)
+    }
+
+    /// Relaunch with application arguments only, preserving empty strings and `--`.
+    /// Rust's quit-requested notification cannot return a decision, so supply
+    /// the same application approval policy here. It must not quit the app.
+    /// A veto returns Cancelled without calling Core. On success Core handles
+    /// shutdown itself. A failed launch leaves this process running.
+    pub fn relaunch(
+        &self,
+        argv: &[&str],
+        before_quit: impl FnOnce() -> bool,
+    ) -> Result<(), DesktopError> {
+        const LIMIT: usize = 64 * 1024;
+        if argv.len() > 4096 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let mut json = String::from("[");
+        for (index, arg) in argv.iter().enumerate() {
+            if index != 0 {
+                json.push(',');
+            }
+            if json.len() + arg.len() + 3 > LIMIT || arg.contains('\0') {
+                return Err(DesktopError::InvalidArgument);
+            }
+            json.push_str(&json_string_literal(arg));
+            if json.len() >= LIMIT {
+                return Err(DesktopError::InvalidArgument);
+            }
+        }
+        json.push(']');
+        let launch: unsafe extern "C" fn(*const u8, u32) -> u32 =
+            self.desktop_symbol("electrobunRelaunchApproved")?;
+        if !before_quit() {
+            return Err(DesktopError::Cancelled);
+        }
+        desktop_status(unsafe { launch(json.as_ptr(), json.len() as u32) }, 0)
+    }
+
     /// Override the default quit behaviour. Pass `None` to restore the SDK
     /// default (stop the event loop so `run_main_thread` returns).
     pub fn set_quit_requested_handler(
@@ -6507,6 +6616,92 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
         );
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn login_item_distinguishes_approval_and_ignores_failed_outputs() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunGetLoginItem(uint32_t *out) {
+    static uint32_t n = 0;
+    *out = n++;
+    return n == 6 ? 4 : 0;
+}
+EB_EXPORT uint32_t electrobunSetLoginItem(bool enabled, uint32_t *out) {
+    static int denied = 0;
+    *out = enabled ? 2 : 0;
+    return enabled ? (denied++ ? 4 : 2) : 0;
+}
+"#,
+        );
+        use LoginItemState::*;
+        for state in [Disabled, Enabled, RequiresApproval, NotFound] {
+            assert_eq!(core.get_login_item(), Ok(state));
+        }
+        assert_eq!(core.get_login_item(), Err(DesktopError::InvalidResponse));
+        assert_eq!(core.get_login_item(), Err(DesktopError::Failed));
+        assert_eq!(
+            core.set_login_item(true),
+            Err(LoginItemError {
+                status: DesktopError::Denied,
+                state: Some(RequiresApproval),
+            })
+        );
+        assert_eq!(core.set_login_item(true), Err(DesktopError::Failed.into()));
+        assert_eq!(core.set_login_item(false), Ok(Disabled));
+    }
+
+    #[test]
+    fn relaunch_validates_arguments_before_approval_and_never_quits_on_error() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunRelaunchApproved(const uint8_t *req, uint32_t len) {
+    const char expected[] = "[\"\",\"--\",\"a b\",\"a b\",\"\\\"\"]";
+    record("launch\n");
+    if (len == 65536) return 0;
+    return len == sizeof(expected) - 1 && !memcmp(req, expected, len) ? 0 : 4;
+}
+"#,
+        );
+        for arg in ["a\0b".into(), "x".repeat(65533), "\n".repeat(32767)] {
+            assert_eq!(
+                core.relaunch(&[&arg], || unreachable!()),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            core.relaunch(&[""; 4097], || unreachable!()),
+            Err(DesktopError::InvalidArgument)
+        );
+        assert_eq!(core.relaunch(&[], || false), Err(DesktopError::Cancelled));
+        assert_eq!(core.relaunch(&[], || true), Err(DesktopError::Failed));
+        assert_eq!(
+            core.relaunch(&["", "--", "a b", "a b", "\""], || true),
+            Ok(())
+        );
+        assert_eq!(core.relaunch(&[&"x".repeat(65532)], || true), Ok(()));
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "launch\nlaunch\nlaunch\nunload\n"
+        );
+    }
+
+    #[test]
+    fn lifecycle_extensions_are_optional() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        assert_eq!(core.get_login_item(), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.set_login_item(true),
+            Err(DesktopError::Unavailable.into())
+        );
+        assert_eq!(
+            core.relaunch(&[], || unreachable!()),
+            Err(DesktopError::Unavailable)
+        );
     }
 
     #[test]
