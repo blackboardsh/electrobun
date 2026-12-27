@@ -7474,7 +7474,7 @@ static WebviewAllowedProtocols getWebviewAllowedProtocols(uint32_t webviewId) {
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
   ElectrobunSchemeHandler(uint32_t webviewId)
-      : webviewId_(webviewId), hasResponse_(false), offset_(0) {}
+      : webviewId_(webviewId), hasResponse_(false) {}
 
   bool Open(CefRefPtr<CefRequest> request, bool &handle_request,
             CefRefPtr<CefCallback> callback) override {
@@ -7483,14 +7483,12 @@ public:
 
     // CEF calls Open from a worker thread, so we need to handle this on the
     // main thread to avoid threading issues with Bun's JS runtime
-    __block std::string responseDataBlock;
     __block std::string mimeTypeBlock;
     __block bool hasResponseBlock = false;
 
     dispatch_sync(dispatch_get_main_queue(), ^{
-      responseData_.clear();
+      auto& responseData = body_.startFile();
       hasResponse_ = false;
-      offset_ = 0;
 
       WebviewAllowedProtocols allowed = getWebviewAllowedProtocols(webviewId_);
       if (urlStr.find("views://") == 0 && allowed.views) {
@@ -7510,9 +7508,8 @@ public:
           NSLog(
               @"DEBUG CEF: Handling views://internal/index.html for webview %u",
               webviewId_);
-          const auto html = webviewHTML.snapshot(webviewId_);
+          body_.startHTML(webviewHTML.snapshot(webviewId_));
           mimeTypeBlock = "text/html";
-          responseDataBlock = html ? *html : "<html><body>No content set</body></html>";
           hasResponseBlock = true;
         } else {
           NSLog(@"DEBUG CEF: Attempting to read views file: %s",
@@ -7522,8 +7519,7 @@ public:
             NSLog(@"DEBUG CEF: Successfully read views file, length: %lu",
                   (unsigned long)data.length);
             mimeTypeBlock = electrobun::mimeTypeForPath(relativePath);
-            responseDataBlock.assign((const char *)data.bytes,
-                                     (const char *)data.bytes + data.length);
+            if (data.length) responseData.assign((const char *)data.bytes, data.length);
             hasResponseBlock = true;
           } else {
             NSLog(@"DEBUG CEF: Failed to read views file: %s", urlStr.c_str());
@@ -7536,8 +7532,7 @@ public:
         if (data) {
           mimeTypeBlock =
               electrobun::mimeTypeForPath(normalizedPath.UTF8String);
-          responseDataBlock.assign((const char *)data.bytes,
-                                   (const char *)data.bytes + data.length);
+          if (data.length) responseData.assign((const char *)data.bytes, data.length);
           hasResponseBlock = true;
         }
       } else {
@@ -7547,7 +7542,6 @@ public:
 
     // Copy the results back to the member variables
     mimeType_ = mimeTypeBlock;
-    responseData_.assign(responseDataBlock.begin(), responseDataBlock.end());
     hasResponse_ = hasResponseBlock;
     handle_request = true;
 
@@ -7565,7 +7559,7 @@ public:
 
     response->SetMimeType(mimeType_);
     response->SetStatus(200);
-    response_length = responseData_.size();
+    response_length = body_.size();
 
     CefResponse::HeaderMap headers;
     headers.insert(std::make_pair("Access-Control-Allow-Origin", "*"));
@@ -7574,15 +7568,11 @@ public:
 
   bool Read(void *data_out, int bytes_to_read, int &bytes_read,
             CefRefPtr<CefResourceReadCallback> callback) override {
-    bytes_read = 0;
-    if (!hasResponse_ || offset_ >= responseData_.size()) {
+    if (!hasResponse_) {
+      bytes_read = 0;
       return false;
     }
-    size_t remaining = responseData_.size() - offset_;
-    bytes_read = std::min(bytes_to_read, static_cast<int>(remaining));
-    memcpy(data_out, responseData_.data() + offset_, bytes_read);
-    offset_ += bytes_read;
-    return true;
+    return body_.read(data_out, bytes_to_read, bytes_read);
   }
 
   void Cancel() override {
@@ -7592,9 +7582,8 @@ public:
 private:
   uint32_t webviewId_;
   std::string mimeType_;
-  std::vector<char> responseData_;
+  electrobun::WebviewResponseBody body_;
   bool hasResponse_;
-  size_t offset_;
 
   IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
   DISALLOW_COPY_AND_ASSIGN(ElectrobunSchemeHandler);

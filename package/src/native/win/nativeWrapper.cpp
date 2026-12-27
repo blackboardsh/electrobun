@@ -522,10 +522,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 static electrobun::WebviewHTML webviewHTML;
 
 // Both Windows engines use the placeholder for empty as well as missing HTML.
-static std::string inlineHTMLForWebview(uint32_t id) {
+static electrobun::WebviewHTML::Snapshot inlineHTMLForWebview(uint32_t id) {
     const auto html = webviewHTML.snapshot(id);
-    if (html && !html->empty()) return *html;
-    return "<html><body><h1>No content set</h1></body></html>";
+    if (html && !html->empty()) return html;
+    static const auto placeholder = std::make_shared<const std::string>(
+        "<html><body><h1>No content set</h1></body></html>");
+    return placeholder;
 }
 
 // Global map to store container views by window handle
@@ -1249,9 +1251,10 @@ static std::string loadAppDataFile(const std::string& url) {
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
     ElectrobunSchemeHandler(uint32_t webviewId)
-        : webviewId_(webviewId), offset_(0), hasResponse_(false) {}
+        : webviewId_(webviewId), hasResponse_(false) {}
 
     bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
+        hasResponse_ = false;
         handle_request = true;
 
         std::string url = request->GetURL();
@@ -1259,24 +1262,13 @@ public:
         if (!protocolAllowed(webviewId_, appData)) return false;
         std::string path = normalizeViewsRelativePath(url);
 
-        std::string content;
-        // Check for internal/index.html (inline HTML content)
-        if (appData) {
-            content = loadAppDataFile(url);
-        } else if (path == "internal/index.html") {
-            content = inlineHTMLForWebview(webviewId_);
+        if (!appData && path == "internal/index.html") {
+            body_.startHTML(inlineHTMLForWebview(webviewId_));
         } else {
-            content = loadViewsFile(path);
+            body_.startFile() = appData ? loadAppDataFile(url) : loadViewsFile(path);
         }
         mimeType_ = electrobun::mimeTypeForPath(path);
-
-        if (!content.empty()) {
-            responseData_.assign(content.begin(), content.end());
-            hasResponse_ = true;
-        } else {
-            hasResponse_ = false;
-        }
-
+        hasResponse_ = body_.size() != 0;
         return hasResponse_;
     }
 
@@ -1287,20 +1279,15 @@ public:
         headers.emplace("Access-Control-Allow-Origin", "*");
         headers.emplace("X-Content-Type-Options", "nosniff");
         response->SetHeaderMap(headers);
-        response_length = static_cast<int64_t>(responseData_.size());
+        response_length = static_cast<int64_t>(body_.size());
     }
 
     bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
-        bytes_read = 0;
-        if (!hasResponse_ || offset_ >= responseData_.size()) {
+        if (!hasResponse_) {
+            bytes_read = 0;
             return false;
         }
-        size_t remaining = responseData_.size() - offset_;
-        bytes_read = (bytes_to_read < static_cast<int>(remaining)) ? 
-                     bytes_to_read : static_cast<int>(remaining);
-        memcpy(data_out, responseData_.data() + offset_, bytes_read);
-        offset_ += bytes_read;
-        return true;
+        return body_.read(data_out, bytes_to_read, bytes_read);
     }
 
     void Cancel() override {}
@@ -1308,9 +1295,8 @@ public:
 private:
     uint32_t webviewId_;
     std::string mimeType_;
-    std::vector<char> responseData_;
+    electrobun::WebviewResponseBody body_;
     bool hasResponse_;
-    size_t offset_;
     IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
 };
 
@@ -8305,7 +8291,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             if (isAppData) {
                                                 content = loadAppDataFile(uriStr);
                                             } else if (filePath == "internal/index.html") {
-                                                content = inlineHTMLForWebview(capturedWebviewId);
+                                                content = *inlineHTMLForWebview(capturedWebviewId);
                                             } else {
                                                 content = loadViewsFile(filePath);
                                             }
@@ -16215,7 +16201,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     if (path == "internal/index.html") {
         // Handle internal HTML content using stored content
         ::log("DEBUG Windows: Handling views://internal/index.html");
-        responseData = inlineHTMLForWebview(webviewId);
+        responseData = *inlineHTMLForWebview(webviewId);
         mimeType = "text/html";
     } else {
         // Handle other file requests

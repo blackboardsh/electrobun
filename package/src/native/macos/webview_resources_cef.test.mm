@@ -56,6 +56,44 @@ static void listener(uint32_t id, const char *text) {
   else abort();
 }
 
+// Open runs on a CEF worker and dispatches to the UI thread. Exercise the
+// same handler directly without interrupting the resource page's navigation.
+static std::atomic<bool> checkedHTML;
+static void checkInlineHTML() {
+  auto request = CefRequest::Create();
+  request->SetURL("views://internal/index.html");
+  setWebviewHTMLContent(70, "original");
+  setWebviewHTMLContent(71, "independent");
+  CefRefPtr<ElectrobunSchemeHandler> handler = new ElectrobunSchemeHandler(70);
+  bool handled = false;
+  assert(handler->Open(request, handled, nullptr) && handled);
+  auto response = CefResponse::Create();
+  int64_t length = -1;
+  CefString redirect;
+  handler->GetResponseHeaders(response, length, redirect);
+  assert(length == 8 && response->GetMimeType().ToString() == "text/html");
+  char chunk[3];
+  int count = 0;
+  assert(handler->Read(chunk, 3, count, nullptr) && count == 3);
+  std::string result(chunk, count);
+  setWebviewHTMLContent(70, "replacement");
+  while (handler->Read(chunk, 3, count, nullptr)) result.append(chunk, count);
+  assert(result == "original" && count == 0);
+  setWebviewHTMLContent(70, "");
+  assert(handler->Open(request, handled, nullptr));
+  assert(!handler->Read(chunk, 3, count, nullptr) && count == 0);
+  setWebviewHTMLContent(70, nullptr);
+  assert(handler->Open(request, handled, nullptr));
+  result.clear();
+  while (handler->Read(chunk, 3, count, nullptr)) result.append(chunk, count);
+  assert(result == "<html><body>No content set</body></html>");
+  request->SetURL("appdata://internal/index.html");
+  assert(!handler->Open(request, handled, nullptr));
+  assert(!handler->Read(chunk, 3, count, nullptr));
+  assert(*webviewHTML.snapshot(71) == "independent");
+  setWebviewHTMLContent(71, nullptr);
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     [ElectrobunNSApplication sharedApplication];
@@ -113,13 +151,17 @@ int main(int argc, char **argv) {
     assert(result == 0);
     [view loadURL:"views://fixture/index.html"];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      assert(webviewHTML.snapshot(6));
+      assert(checkedHTML.load() && webviewHTML.snapshot(6));
       webviewRemove(view);
       assert(!getWebviewHTMLContent(6));
       assert([response isEqualToData:[@"retire with view" dataUsingEncoding:NSUTF8StringEncoding]]);
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         CefQuitMessageLoop();
       });
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      @autoreleasepool { checkInlineHTML(); }
+      checkedHTML.store(true);
     });
     CefRunMessageLoop();
     CefShutdown();

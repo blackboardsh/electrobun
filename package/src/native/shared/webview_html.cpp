@@ -1,5 +1,7 @@
 #include "webview_html.h"
+#include <algorithm>
 #include <cstdlib>
+#include <utility>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -60,6 +62,39 @@ char* WebviewHTML::copyForFFI(uint32_t id) const {
     auto* copy = static_cast<char*>(std::malloc(size));
     if (copy) std::memcpy(copy, html->c_str(), size);
     return copy;
+}
+
+std::string& WebviewResponseBody::startFile() {
+    html_.reset();
+    offset_ = 0;
+    file_.clear();
+    return file_;
+}
+
+void WebviewResponseBody::startHTML(WebviewHTML::Snapshot html) {
+    offset_ = 0;
+    std::string().swap(file_);
+    html_ = std::move(html);
+    if (!html_) file_ = "<html><body>No content set</body></html>";
+}
+
+const std::string& WebviewResponseBody::bytes() const {
+    return html_ ? *html_ : file_;
+}
+
+size_t WebviewResponseBody::size() const { return bytes().size(); }
+
+bool WebviewResponseBody::read(void* output, int capacity, int& count) {
+    count = 0;
+    const auto& body = bytes();
+    if (!output || capacity <= 0 || offset_ >= body.size()) return false;
+    // Clamp before narrowing. Large documents can exceed INT_MAX even
+    // though the CEF read buffer accepts only an int byte count.
+    const auto n = std::min(body.size() - offset_, static_cast<size_t>(capacity));
+    std::memcpy(output, body.data() + offset_, n);
+    offset_ += n;
+    count = static_cast<int>(n);
+    return true;
 }
 
 } // namespace electrobun

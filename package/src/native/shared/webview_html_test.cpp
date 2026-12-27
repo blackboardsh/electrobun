@@ -100,7 +100,48 @@ static void concurrentReaders() {
     assert(!store.snapshot(2));
 }
 
+static void responseReads() {
+    WebviewHTML store;
+    electrobun::WebviewResponseBody body;
+    int owner;
+    store.attach(23, &owner);
+    const std::string original(65537, 'x');
+    store.set(23, original.c_str());
+    std::weak_ptr<const std::string> held = store.snapshot(23);
+    body.startHTML(store.snapshot(23));
+    assert(body.size() == original.size());
+    char buffer[1024];
+    int count = -1;
+    assert(!body.read(nullptr, 1, count) && count == 0);
+    assert(!body.read(buffer, -1, count) && count == 0);
+    assert(!body.read(buffer, 0, count) && count == 0);
+    assert(body.read(buffer, 1, count) && count == 1);
+    std::string result(buffer, count);
+    store.set(23, "new");
+    store.retire(23, &owner);
+    assert(!held.expired());
+    while (body.read(buffer, sizeof(buffer), count)) {
+        assert(count > 0 && count <= static_cast<int>(sizeof(buffer)));
+        result.append(buffer, count);
+    }
+    assert(result == original && count == 0);
+    assert(!body.read(buffer, 1, count) && count == 0);
+
+    // A file can contain NULs. Beginning the next response releases the old
+    // snapshot and rewinds the read position.
+    body.startFile().assign("a\0b", 3);
+    assert(held.expired());
+    assert(body.read(buffer, 10, count) && count == 3 && !std::memcmp(buffer, "a\0b", 3));
+    store.set(23, "");
+    body.startHTML(store.snapshot(23));
+    assert(body.size() == 0 && !body.read(buffer, 1, count) && count == 0);
+    body.startHTML(nullptr);
+    assert(body.read(buffer, sizeof(buffer), count));
+    assert(std::string(buffer, count) == "<html><body>No content set</body></html>");
+}
+
 int main() {
+    responseReads();
     ffiCopiesAndEmptyHTML();
     delayedCloseAndReuse();
     releaseAfterLastReader();

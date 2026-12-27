@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -33,6 +34,26 @@ public:
 private:
     struct State;
     std::unique_ptr<State> state_;
+};
+
+// One CEF resource response. File loaders write into an owned buffer;
+// inline documents instead retain a snapshot for the entire read sequence.
+class
+#ifndef _WIN32
+    __attribute__((visibility("hidden")))
+#endif
+    WebviewResponseBody {
+public:
+    std::string& startFile();
+    void startHTML(WebviewHTML::Snapshot html);
+    std::size_t size() const;
+    bool read(void* output, int capacity, int& count);
+
+private:
+    WebviewHTML::Snapshot html_;
+    std::string file_;
+    std::size_t offset_ = 0;
+    const std::string& bytes() const;
 };
 
 } // namespace electrobun

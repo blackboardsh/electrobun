@@ -686,9 +686,10 @@ bool isCEFAvailable() {
 // CEF views:// scheme handler implementation
 class ViewsResourceHandler : public CefResourceHandler {
 public:
-    explicit ViewsResourceHandler(uint32_t webviewId) : offset_(0), webviewId_(webviewId) {}
+    explicit ViewsResourceHandler(uint32_t webviewId) : webviewId_(webviewId) {}
     
     bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
+        auto& data = body_.startFile();
         std::string url = request->GetURL();
         const bool appData = url.rfind("appdata://", 0) == 0;
         if (!protocolAllowed(webviewId_, appData)) {
@@ -699,7 +700,7 @@ public:
         // Parse the URI to get everything after views://
         std::string fullPath = normalizeViewsRelativePath(url);
         if (appData) {
-            if (!readContainedFile(appDataRoot(), fullPath, data_)) {
+            if (!readContainedFile(appDataRoot(), fullPath, data)) {
                 handle_request = false;
                 return false;
             }
@@ -710,8 +711,7 @@ public:
         
         // Check if this is the internal HTML request
         if (fullPath == "internal/index.html") {
-            const auto html = webviewHTML.snapshot(webviewId_);
-            data_ = html ? *html : "<html><body>No content set</body></html>";
+            body_.startHTML(webviewHTML.snapshot(webviewId_));
             mimeType_ = "text/html";
             handle_request = true;
             return true;
@@ -728,7 +728,7 @@ public:
         }
         
         // If viewsRoot is set, try to read from that directory first
-        if (!viewsRootPath.empty() && readContainedFile(viewsRootPath, fullPath, data_)) {
+        if (!viewsRootPath.empty() && readContainedFile(viewsRootPath, fullPath, data)) {
             mimeType_ = mimeTypeForPath(fullPath);
             handle_request = true;
             return true;
@@ -764,13 +764,13 @@ public:
                     
                     if (fileData && fileSize > 0) {
                         // Create std::string that copies the buffer while holding the lock
-                        data_ = std::string(reinterpret_cast<const char*>(fileData), fileSize);
+                        data = std::string(reinterpret_cast<const char*>(fileData), fileSize);
                         // Free the ASAR buffer before releasing the lock
                         asar_free_buffer(fileData, fileSize);
                     }
                 }
 
-                if (!data_.empty()) {
+                if (!data.empty()) {
                     mimeType_ = mimeTypeForPath(fullPath);
                     handle_request = true;
                     return true;
@@ -780,7 +780,7 @@ public:
 
         // Fallback to flat files for non-ASAR builds or missing entries.
         g_autofree gchar* viewsDir = g_build_filename(resourcesDir, "app", "views", nullptr);
-        handle_request = readContainedFile(viewsDir, fullPath, data_);
+        handle_request = readContainedFile(viewsDir, fullPath, data);
         if (handle_request) mimeType_ = mimeTypeForPath(fullPath);
         return handle_request;
     }
@@ -793,32 +793,20 @@ public:
         headers.emplace("Access-Control-Allow-Origin", "*");
         headers.emplace("X-Content-Type-Options", "nosniff");
         response->SetHeaderMap(headers);
-        response_length = data_.length();
+        response_length = body_.size();
     }
     
     bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
-        bool has_data = false;
-        bytes_read = 0;
-        
-        if (offset_ < data_.length()) {
-            int transfer_size = std::min(bytes_to_read, static_cast<int>(data_.length() - offset_));
-            memcpy(data_out, data_.c_str() + offset_, transfer_size);
-            offset_ += transfer_size;
-            bytes_read = transfer_size;
-            has_data = true;
-        }
-        
-        return has_data;
+        return body_.read(data_out, bytes_to_read, bytes_read);
     }
-    
+
     void Cancel() override {
         // Nothing to cancel
     }
     
 private:
-    std::string data_;
+    electrobun::WebviewResponseBody body_;
     std::string mimeType_;
-    size_t offset_;
     uint32_t webviewId_;
     
     IMPLEMENT_REFCOUNTING(ViewsResourceHandler);
