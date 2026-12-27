@@ -1,5 +1,6 @@
 #pragma once
 #import <AppKit/AppKit.h>
+#include "local_file_url.h"
 
 using EBDeliverFile = uint32_t (*)(uint32_t, uint64_t, double, double, uint32_t, const char *);
 using EBFileDragDone = void (*)(uint64_t, uint32_t, uint32_t);
@@ -50,8 +51,7 @@ static uint32_t ebFileAction(uint32_t mask) {
   size_t remaining = 1 << 20;
   for (NSURL *url in urls) {
     if (!_deliver) break; // A previous delivery can synchronously detach.
-    if (!url.isFileURL || (url.host.length && ![url.host isEqual:@"localhost"]) ||
-        url.user || url.password || url.port || url.query || url.fragment) continue;
+    if (!url.isFileURL || !ebLocalFilePath(url.absoluteString)) continue;
     NSString *path = url.path;
     const char *bytes = path.UTF8String;
     NSUInteger length = [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding];

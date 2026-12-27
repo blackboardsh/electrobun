@@ -43,7 +43,7 @@ static bool fileDrop(void *ctx, double x, double y, const char *path) {
 - (NSArray *)readObjectsForClasses:(NSArray *)classes options:(NSDictionary *)options {
   assert([classes.firstObject isEqual:[NSURL class]] && [options[NSPasteboardURLReadingFileURLsOnlyKey] boolValue]);
   return @[[NSURL fileURLWithPath:@"/tmp/image one.png"], [NSURL URLWithString:@"https://example.test/img"],
-           [NSURL URLWithString:@"file://other/tmp/remote.png"], [NSURL fileURLWithPath:@"/tmp/image two.png"]];
+           [NSURL URLWithString:@"file://other/tmp/remote.png"], [NSURL URLWithString:@"file:///tmp/embedded%00nul"], [NSURL fileURLWithPath:@"/tmp/image two.png"]];
 }
 - (NSPoint)draggingLocation { return NSMakePoint(50, 80); }
 @end
@@ -74,6 +74,7 @@ static EBTextDrag *attach(EBTextDragView *view) {
 @implementation ScopedFile
 - (BOOL)isFileURL { return YES; }
 - (NSString *)path { return @"/tmp/image 🐝.png"; }
+- (NSString *)absoluteString { return @"file:///tmp/image%20%F0%9F%90%9D.png"; }
 - (NSString *)host { return nil; }
 - (NSString *)user { return nil; }
 - (NSString *)password { return nil; }
@@ -105,6 +106,7 @@ static uint32_t deliver(uint32_t id, uint64_t generation, double x, double y,
                         uint32_t offered, const char *path) {
   assert(id == 42 && generation == UINT64_MAX && x == 50 && y == 20);
   if (!path) { probes++; return requested; }
+  if (strcmp(path, "/tmp/image 🐝.png")) fprintf(stderr, "Unexpected synthetic path: %s\n", path);
   assert(!strcmp(path, "/tmp/image 🐝.png"));
   deliveries++;
   detach.ebReceiver = nil;

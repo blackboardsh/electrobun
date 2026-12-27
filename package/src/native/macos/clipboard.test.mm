@@ -14,7 +14,10 @@ static uint32_t collect(void *context, const uint8_t *bytes, uint32_t length) {
 
 static Items readItems(NSPasteboard *board, uint32_t format, uint32_t expected = 0) {
   Items items;
-  assert(clip::read(board, format, &items, collect) == expected);
+  const auto actual = clip::read(board, format, &items, collect);
+  if (actual != expected) fprintf(stderr, "Private pasteboard format %u expected %u got %u at revision %ld\n",
+                                  format, expected, actual, (long)board.changeCount);
+  assert(actual == expected);
   return items;
 }
 
@@ -78,8 +81,12 @@ static void test(NSPasteboard *board) {
   assert([board setString:@(huge.c_str()) forType:NSPasteboardTypeString]);
   assert(readItems(board, 1, 4).empty());
 
+  assert([ebLocalFilePath(@"file:///tmp/literal%2500") isEqualToString:@"/tmp/literal%00"]);
+  assert(!ebLocalFilePath(@"file:///tmp/invalid%00suffix"));
+  assert(!ebLocalFilePath(@"file:///tmp/invalid%FFsuffix"));
   for (NSString *url in @[@"https://example.com/a", @"file://server/path", @"file:relative",
                           @"file://%FF/path", @"file:///bad%00path", @"file:///a?query", @"file:///bad%FFpath"]) {
+    assert(!ebLocalFilePath(url));
     [board clearContents];
     assert([board setString:url forType:NSPasteboardTypeFileURL]);
     assert([board setString:@"public text" forType:NSPasteboardTypeString]);

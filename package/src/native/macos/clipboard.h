@@ -1,6 +1,7 @@
 #pragma once
 
 #import <AppKit/AppKit.h>
+#include "local_file_url.h"
 #include <cstring>
 
 namespace electrobun::macClipboard {
@@ -68,13 +69,8 @@ static inline NSData *localPath(NSData *data) {
   if (!data.length || data.length > 3 * maxPath + 32) return nil;
   NSString *string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
   if (!string) return nil;
-  NSURLComponents *url = [[NSURLComponents alloc] initWithString:string encodingInvalidCharacters:NO];
-  if (![url.scheme.lowercaseString isEqualToString:@"file"] || url.port ||
-      url.percentEncodedUser || url.percentEncodedPassword ||
-      url.percentEncodedQuery || url.percentEncodedFragment ||
-      (url.encodedHost.length && ![url.encodedHost.lowercaseString isEqualToString:@"localhost"])) return nil;
-  NSString *path = url.path;
-  if (![path hasPrefix:@"/"]) return nil;
+  NSString *path = ebLocalFilePath(string);
+  if (!path) return nil;
   NSData *bytes = [path dataUsingEncoding:NSUTF8StringEncoding];
   if (!bytes.length || bytes.length > maxPath || memchr(bytes.bytes, 0, bytes.length)) return nil;
   return bytes;

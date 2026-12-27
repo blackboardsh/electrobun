@@ -160,7 +160,7 @@ enum : uint32_t { EBDragMove, EBDragDrop, EBDragEnd, EBDragAuthorize };
       options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
     bool accepted = false;
     for (NSURL *url in files) {
-      if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"])) continue;
+      if (!url.isFileURL || !ebLocalFilePath(url.absoluteString)) continue;
       const char *path = url.fileSystemRepresentation;
       if (path && path[0] == '/') accepted |= callback(ctx, p.x, y, path);
     }
