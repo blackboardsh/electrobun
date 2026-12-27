@@ -46,7 +46,8 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
   services: `startSidecar getInstallationId insightsTrack insightsTrackJson insightsIdentify insightsReset insightsSetEnabled
     insightsGetInstallationId insightsFlush updaterAvailable updaterCheck updaterDownload updaterRequestApply
     updaterApproveApply updaterReconcile updaterCancel updaterGetState updaterGetEvents`,
-  hostOwned: `readClipboard writeClipboard readClipboardFiles
+  hostOwned: `getSecret setSecret deleteSecret freeSecret
+    readClipboard writeClipboard readClipboardFiles
     createPolicyWebview readWebviewRequest replyWebviewRequest
     load close setWebviewHostTransportEnabled configureWebviewRuntimeFromExecutableDir defaultWindowStyle
     sendHostMessageToWebview popNextQueuedHostMessage freeCoreString installationConfigure installationConfigureJson
@@ -71,6 +72,7 @@ async function runtimeExports(file) {
 }
 
 review('Bun named runtime exports', await runtimeExports('main/index.ts'), {
+  hostOwned: "Secrets",
   counterparts: 'BrowserWindow WindowState BrowserView Tray Updater Insights ApplicationMenu ContextMenu GlobalShortcut Screen SystemAppearance Session',
   partial: 'GpuWindow Utils Dock PATHS BuildConfig app',
   // Spark exposes status codes and byte streams via sidecarStart/read/write.
