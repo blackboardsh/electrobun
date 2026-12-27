@@ -8,6 +8,9 @@
 struct AbstractView;
 extern "C" {
 void wgpuRunGPUTest(void*);
+void wgpuViewRemove(AbstractView*);
+void closeWindow(void*);
+void stopEventLoop();
 void wgpuToggleGPUTestShader(void*);
 void* wgpuViewGetNativeHandle(AbstractView*);
 void* wgpuViewGetNativeDisplay(AbstractView*);
@@ -49,6 +52,8 @@ void expectReleaseBeforeDestroy(AbstractView* view, Display* sibling) {
 }
 
 AbstractView* replacement;
+AbstractView* removing;
+void* closing;
 } // namespace
 
 EB_CUBE_FAKE_EXPORT void checkCubeReplacement(AbstractView* child, AbstractView* sibling) {
@@ -62,7 +67,9 @@ EB_CUBE_FAKE_EXPORT void checkCubeReplacement(AbstractView* child, AbstractView*
     nextFrame();
     const auto normal = gpu.pipeline;
     gpu.device = delayed;
+    const auto before = releases();
     std::thread(deliverDevice).join();
+    awaitRelease(before + 1);
 
     // Neither a late device completion nor a toggle from the previous owner
     // may change the replacement's pipeline.
@@ -102,4 +109,47 @@ EB_CUBE_FAKE_EXPORT void checkCubeStopped() {
     assert(!guarded && !gpu.beforeSurfaceRelease);
     checkHandles(true);
     gpu = {};
+}
+
+// Detach while the host's GLib callback still holds a frame. SDK identity
+// must disappear immediately, but the old native XID must outlive Dawn.
+EB_CUBE_FAKE_EXPORT void removeCubeDuringPresent(AbstractView* view, Display* sibling, void* parent) {
+    wgpuRunGPUTest(view);
+    nextFrame();
+    expectReleaseBeforeDestroy(view, sibling);
+    removing = view;
+    closing = parent;
+    gpu.beforePresent = [] {
+        gpu.beforePresent = nullptr;
+        if (closing) closeWindow(std::exchange(closing, nullptr));
+        else wgpuViewRemove(removing);
+        assert(!wgpuViewGetNativeHandle(removing) && !wgpuViewGetNativeDisplay(removing));
+        XWindowAttributes attrs{};
+        assert(guarded && XGetWindowAttributes(observer, guarded, &attrs));
+        removing = nullptr;
+    };
+    until([] { return !removing && !guarded; });
+    checkCubeStopped();
+}
+
+EB_CUBE_FAKE_EXPORT void destroyCubeExternally(AbstractView* view, Display* sibling) {
+    wgpuRunGPUTest(view);
+    nextFrame();
+    XDestroyWindow(sibling, reinterpret_cast<Window>(wgpuViewGetNativeHandle(view)));
+    XSync(sibling, False);
+    until([&] { return wgpuViewGetNativeHandle(view) == nullptr; });
+    checkCubeStopped();
+}
+
+// The caller enters gtk_main after arming this callback.
+EB_CUBE_FAKE_EXPORT void shutdownOnNextPresent(AbstractView* view, Display* sibling) {
+    wgpuRunGPUTest(view);
+    expectReleaseBeforeDestroy(view, sibling);
+    removing = view;
+    gpu.beforePresent = [] {
+        gpu.beforePresent = nullptr;
+        stopEventLoop();
+        assert(!wgpuViewGetNativeHandle(removing) && guarded);
+        removing = nullptr;
+    };
 }

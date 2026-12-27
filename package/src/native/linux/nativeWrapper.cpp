@@ -25,6 +25,7 @@
 #include <memory>
 #include <pthread.h>
 #include <map>
+#include <unordered_map>
 #include <iostream>
 #include <cstring>
 #include <dlfcn.h>
@@ -380,6 +381,7 @@ struct X11Window {
     ContainerView* containerView = nullptr;  // Associated container for webview management
     windows::X11Policy policy;
     bool transparent = false;  // Track if window is transparent
+    bool retiring = false;
 
     // The WM applies move/resize requests asynchronously, so an immediate
     // XGetWindowAttributes still reports the old geometry. Report the latest
@@ -3970,6 +3972,7 @@ struct UIViewHandlers {
 struct UIViewHost {
     std::mutex mutex;
     UIViewHandlers handlers;
+    bool retired = false; // protected by mutex
     void* destroyCtx = nullptr;
     UIViewDestroyCallback destroy = nullptr;
     bool installed = false;      // input mask/XIC set up on the X window
@@ -4005,6 +4008,10 @@ class WGPUViewImpl : public AbstractView {
 public:
     GtkWidget* viewWidget = nullptr;
     std::shared_ptr<X11Connection> connection; // empty for GDK-owned displays
+    std::weak_ptr<ContainerView> container; // GTK owns the view, never the reverse
+    gulong focusHandler = 0;
+    unsigned cubeSessions = 0;
+    bool pendingSurfaceDestroy = false;
     Display* xDisplay = nullptr;
     Window parentXWindow = 0;
     Window xWindow = 0;
@@ -4400,14 +4407,26 @@ public:
     void toggleDevTools() override {}
 
     void remove() override {
+        if (isRemoved) return;
+        isRemoved = true;
         stopWgpuTestForView(this);
         uiHostViewRemoved(this);
+        // A present callback can remove the view it is drawing into.
+        // Its session must release Dawn's surface before the native XID.
+        if (cubeSessions) pendingSurfaceDestroy = true;
+        else destroyDrawingSurface();
+    }
+
+    void destroyDrawingSurface() {
         if (xDisplay && xWindow) {
+            XWindowAttributes attrs{};
             if (inputXWindow) {
-                x11DestroyWindowSafe(xDisplay, inputXWindow);
+                if (!pendingSurfaceDestroy || x11GetWindowAttributesSafe(xDisplay, inputXWindow, &attrs))
+                    x11DestroyWindowSafe(xDisplay, inputXWindow);
                 inputXWindow = 0;
             }
-            x11DestroyWindowSafe(xDisplay, xWindow);
+            if (!pendingSurfaceDestroy || x11GetWindowAttributesSafe(xDisplay, xWindow, &attrs))
+                x11DestroyWindowSafe(xDisplay, xWindow);
             if (inputCursor) {
                 XFreeCursor(xDisplay, inputCursor);
                 inputCursor = 0;
@@ -4426,12 +4445,30 @@ public:
             viewWidget = nullptr;
             widget = nullptr;
         }
-        isRemoved = true;
     }
 
     bool canGoBack() override { return false; }
     bool canGoForward() override { return false; }
 };
+
+// Opaque SDK addresses are never safe to dereference before lookup. The
+// weak index shares the ID registry's mutex and does not keep a removed
+// CEF connection alive while queued work waits for the UI thread.
+static std::unordered_map<const void*, std::weak_ptr<WGPUViewImpl>> g_wgpuHandles;
+
+static std::weak_ptr<WGPUViewImpl> lookupWGPUView(const void* handle) {
+    std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+    auto it = g_wgpuHandles.find(handle);
+    if (it == g_wgpuHandles.end()) return {};
+    return it->second;
+}
+
+// Event thread only. A retained owner can outlive its native surface.
+static std::shared_ptr<WGPUViewImpl> liveWGPUView(const std::weak_ptr<WGPUViewImpl>& owner) {
+    auto view = owner.lock();
+    if (!view || view->isRemoved) return {};
+    return view;
+}
 
 // WebKit gets focus explicitly through webviewFocus or a real GTK press.
 // Automatic focus during window creation must not displace a GPU input child.
@@ -5583,6 +5620,9 @@ public:
     GtkWidget* overlay;
     std::vector<std::shared_ptr<AbstractView>> abstractViews;
     AbstractView* activeWebView = nullptr;
+    bool retiring = false;
+    unsigned cubeSessions = 0;
+    bool pendingWindowDestroy = false;
     uint32_t windowId;
     WindowCloseCallback closeCallback;
     WindowShouldCloseHandler shouldCloseCallback;
@@ -5827,7 +5867,7 @@ static gboolean onWindowDeleteEvent(GtkWidget* widget, GdkEvent* event, gpointer
         GtkWidget* window = GTK_WIDGET(data);
         gtk_widget_destroy(window);
         return G_SOURCE_REMOVE;
-    }, widget, nullptr);
+    }, g_object_ref(widget), g_object_unref);
     
     // Return TRUE to prevent the default handler from running
     // We're handling the destruction ourselves
@@ -5986,37 +6026,70 @@ static std::map<Window, uint32_t> g_x11_window_to_id;
 static std::map<Window, uint32_t> g_x11_child_window_to_parent_id;
 static std::mutex g_x11WindowsMutex;
 
-static void removeWGPUViewsForParentWindow(Window parent_window) {
-    std::vector<std::shared_ptr<WGPUViewImpl>> views_to_remove;
+// All native view publication and retirement runs on the event thread.
+// Unlink by identity before invoking any callbacks: a destroy handler may
+// remove again or publish a third owner under the same SDK ID.
+static void retireWGPUView(const std::shared_ptr<WGPUViewImpl>& view) {
+    if (!view || view->isRemoved) return;
     {
         std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-        for (auto it = g_wgpuViewMap.begin(); it != g_wgpuViewMap.end();) {
-            auto wgpu_view = std::dynamic_pointer_cast<WGPUViewImpl>(it->second);
-            if (wgpu_view && wgpu_view->parentXWindow == parent_window &&
-                !wgpu_view->isRemoved) {
-                views_to_remove.push_back(wgpu_view);
-                it = g_wgpuViewMap.erase(it);
-            } else {
-                ++it;
-            }
+        auto it = g_wgpuViewMap.find(view->webviewId);
+        if (it != g_wgpuViewMap.end() && it->second.get() == view.get()) g_wgpuViewMap.erase(it);
+        g_wgpuHandles.erase(view.get());
+    }
+    g_pendingResizeQueue.remove(view.get());
+    if (view->connection) {
+        std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+        g_x11_child_window_to_parent_id.erase(view->xWindow);
+        g_x11_child_window_to_parent_id.erase(view->inputXWindow);
+    }
+    if (auto container = view->container.lock()) {
+        if (container->activeWebView == view.get()) container->activeWebView = nullptr;
+        std::erase(container->abstractViews, view);
+        if (view->focusHandler && g_signal_handler_is_connected(container->window, view->focusHandler)) {
+            g_signal_handler_disconnect(container->window, view->focusHandler);
+            view->focusHandler = 0;
         }
     }
+    view->remove();
+}
 
-    // The resize queue and X11 child routing table both store non-owning view
-    // state, so detach them before releasing the registry's shared_ptr.
-    for (const auto& view : views_to_remove) {
-        g_pendingResizeQueue.remove(view.get());
-
-        if (view->xWindow) {
-            std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-            g_x11_child_window_to_parent_id.erase(view->xWindow);
-            if (view->inputXWindow) {
-                g_x11_child_window_to_parent_id.erase(view->inputXWindow);
-            }
-        }
-
-        view->remove();
+static AbstractView* publishWGPUView(const std::shared_ptr<WGPUViewImpl>& view) {
+    std::shared_ptr<WGPUViewImpl> previous;
+    {
+        std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+        auto& slot = g_wgpuViewMap[view->webviewId];
+        previous = std::dynamic_pointer_cast<WGPUViewImpl>(slot);
+        g_pendingResizeQueue.track(view, slot);
+        if (previous) g_wgpuHandles.erase(previous.get());
+        slot = view;
+        g_wgpuHandles[view.get()] = view;
     }
+    retireWGPUView(previous);
+    return view->isRemoved ? nullptr : view.get();
+}
+
+// With no parent the event loop is shutting down. Detach outstanding UI
+// callbacks before the event sources and the private X11 connections go away.
+static void retireWGPUViews(Display* display = nullptr, Window parent = 0) {
+    std::vector<std::shared_ptr<WGPUViewImpl>> views;
+    {
+        std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+        for (const auto& [id, entry] : g_wgpuViewMap) {
+            auto view = std::dynamic_pointer_cast<WGPUViewImpl>(entry);
+            if (view && (!display || (view->xDisplay == display && view->parentXWindow == parent)))
+                views.push_back(std::move(view));
+        }
+    }
+    for (const auto& view : views) retireWGPUView(view);
+}
+
+static void removeWGPUViewsForContainer(ContainerView* container) {
+    container->retiring = true;
+    // GTK drawing areas have no parentXWindow. Snapshot before retirement,
+    // since both detach and the user callback can mutate abstractViews.
+    const auto views = container->abstractViews;
+    for (const auto& view : views) retireWGPUView(std::dynamic_pointer_cast<WGPUViewImpl>(view));
 }
 
 static uint32_t modifiersFromX11State(unsigned int state) {
@@ -6756,6 +6829,7 @@ struct ManagedLinuxWindow {
 };
 
 static void closingX11Window(X11Window& closing) {
+    closing.retiring = true;
     // X11 transient hints do not own the parent. Explicitly clear them before
     // destroying its XID, which the server can eventually reuse.
     std::vector<std::shared_ptr<X11Window>> children;
@@ -7166,7 +7240,7 @@ gboolean process_x11_events(gpointer data) {
             // This function takes registry locks internally, so it must remain
             // outside g_x11WindowsMutex.
             removeCEFViewsForParentWindow(closingWindow->window);
-            removeWGPUViewsForParentWindow(closingWindow->window);
+            retireWGPUViews(closingWindow->display, closingWindow->window);
             closingWindow->connection->retireParent(closingWindow->window);
         }
     }
@@ -7189,13 +7263,15 @@ void runCEFEventLoop() {
         fprintf(stderr, "CEF: initialization failed; running GTK loop for clean shutdown\n");
         initializeGTK();
         gtk_main();
-        stopWgpuTestForWindow(0);
+        g_eventLoopStopping.store(true);
+        retireWGPUViews();
         g_shutdownComplete.store(true);
         return;
     }
     
     CefRunMessageLoop();
-    stopWgpuTestForWindow(0);
+    g_eventLoopStopping.store(true);
+    retireWGPUViews();
     stopX11EventSources();
     
     // Cleanup CEF on shutdown
@@ -7214,7 +7290,8 @@ void runGTKEventLoop() {
     // Note: GDK_BACKEND=x11 forced for Wayland compatibility
 
     gtk_main();
-    stopWgpuTestForWindow(0);
+    g_eventLoopStopping.store(true);
+    retireWGPUViews();
     g_shutdownComplete.store(true);
 }
 
@@ -7490,19 +7567,24 @@ ELECTROBUN_EXPORT void* createGTKWindow(uint32_t windowId, double x, double y, d
         // Connect window delete event to handle X button clicks properly
         g_signal_connect(window, "delete-event", G_CALLBACK(onWindowDeleteEvent), container.get());
 
-        // A GTK toplevel can own a raw X11 drawing child.
-        g_signal_connect(window, "unrealize", G_CALLBACK(onGpuTestSurfaceUnrealize), nullptr);
-
-        // Connect destroy signal to clean up the container.
-        // Note: cleanupWebviewsForWindow() may have already erased the container from
-        // g_containers. We guard with windowId > 0 and hold g_containersMutex so the
-        // erase is safe and idempotent.
-        g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget* widget, gpointer user_data) {
-            ContainerView* container = static_cast<ContainerView*>(user_data);
-            if (container && container->windowId > 0) {
-                std::lock_guard<std::mutex> lock(g_containersMutex);
-                g_containers.erase(container->windowId);
-            }
+        // Keep callback data valid even when a close handler reuses this
+        // window's numeric ID. The container owns no reference to the widget.
+        g_object_set_data_full(G_OBJECT(window), "electrobun-container",
+            new std::shared_ptr<ContainerView>(container), [](gpointer data) {
+                delete static_cast<std::shared_ptr<ContainerView>*>(data);
+            });
+        g_signal_connect(window, "unrealize", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            removeWGPUViewsForContainer(static_cast<ContainerView*>(data));
+        }), container.get());
+        g_signal_connect(window, "realize", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            static_cast<ContainerView*>(data)->retiring = false;
+        }), container.get());
+        g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            auto* container = static_cast<ContainerView*>(data);
+            removeWGPUViewsForContainer(container);
+            std::lock_guard<std::mutex> lock(g_containersMutex);
+            auto it = g_containers.find(container->windowId);
+            if (it != g_containers.end() && it->second.get() == container) g_containers.erase(it);
         }), container.get());
 
         // Connect window focus event
@@ -8042,22 +8124,28 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         return nullptr;
     }
 
+    if (g_eventLoopStopping.load()) return nullptr;
     waitForGTKInit();
 
-    auto view = std::make_shared<WGPUViewImpl>(webviewId);
-    view->fullSize = autoResize;
-    view->pendingStartTransparent = startTransparent;
-    view->pendingStartPassthrough = startPassthrough;
+    return dispatch_sync_main([&]() -> AbstractView* {
+        if (g_eventLoopStopping.load()) return nullptr;
+        auto view = std::make_shared<WGPUViewImpl>(webviewId);
+        view->fullSize = autoResize;
+        view->pendingStartTransparent = startTransparent;
+        view->pendingStartPassthrough = startPassthrough;
 
-    dispatch_sync_main_void([&]() {
         GdkRectangle frame = {(int)x, (int)y, (int)width, (int)height};
-        if (isCEFAvailable()) {
-            X11Window* x11win = static_cast<X11Window*>(window);
-            if (!x11win || !x11win->display || !x11win->window) {
-                fprintf(stderr, "ERROR: Failed to create X11-backed WGPUView\n");
-                view->creationFailed = true;
-                return;
+        auto* windowWidget = static_cast<GtkWidget*>(window);
+        auto container = getContainerViewForWindow(windowWidget);
+        if (!container) {
+            std::shared_ptr<X11Window> x11win;
+            {
+                std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+                for (const auto& [id, parent] : g_x11_windows) {
+                    if (parent.get() == window) { x11win = parent; break; }
+                }
             }
+            if (!x11win || x11win->retiring || !x11win->display || !x11win->window) return nullptr;
 
             view->connection = x11win->connection;
             if (!view->createX11Child(
@@ -8069,8 +8157,7 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                 height,
                 "CEF"
             )) {
-                view->creationFailed = true;
-                return;
+                return nullptr;
             }
             if (!view->createX11InputChild(
                 x11win->display,
@@ -8103,16 +8190,11 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                 view->pendingStartPassthrough = false;
             }
             XFlush(x11win->display);
-            return;
+            return publishWGPUView(view);
         }
 
-        GtkWidget* windowWidget = static_cast<GtkWidget*>(window);
-        auto container = getContainerViewForWindow(windowWidget);
-        if (!container) {
-            fprintf(stderr, "ERROR: Failed to create container for WGPUView\n");
-            view->creationFailed = true;
-            return;
-        }
+        if (container->retiring || gtk_widget_in_destruction(windowWidget)) return nullptr;
+        view->container = container;
 
         // GTK transparent toplevels use an RGBA visual, while Dawn/Vulkan expects
         // the WGPU surface window to support opaque alpha. Use a default-visual
@@ -8135,8 +8217,8 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                 }
                 container->abstractViews.insert(container->abstractViews.begin(), view);
                 // a native-UI view takes keyboard focus with its window
-                g_signal_connect(windowWidget, "focus-in-event", G_CALLBACK(uiOnToplevelFocusIn),
-                                 GUINT_TO_POINTER(webviewId));
+                view->focusHandler = g_signal_connect(windowWidget, "focus-in-event",
+                    G_CALLBACK(uiOnToplevelFocusIn), GUINT_TO_POINTER(webviewId));
                 XMapRaised(display, view->xWindow);
                 if (view->inputXWindow) {
                     XMapRaised(display, view->inputXWindow);
@@ -8152,7 +8234,7 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                     view->pendingStartPassthrough = false;
                 }
                 XFlush(display);
-                return;
+                return publishWGPUView(view);
             }
         }
 
@@ -8171,9 +8253,9 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         // A parent can destroy the fallback widget before the SDK retires its view.
         g_signal_connect_data(view->viewWidget, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
             if (auto owner = static_cast<std::weak_ptr<WGPUViewImpl>*>(data)->lock()) {
-                stopWgpuTestForView(owner.get());
                 owner->viewWidget = nullptr;
                 owner->widget = nullptr;
+                retireWGPUView(owner);
             }
         }), new std::weak_ptr<WGPUViewImpl>(view), [](gpointer data, GClosure*) {
             delete static_cast<std::weak_ptr<WGPUViewImpl>*>(data);
@@ -8195,27 +8277,8 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
             view->setPassthrough(true);
             view->pendingStartPassthrough = false;
         }
+        return publishWGPUView(view);
     });
-
-    if (view->creationFailed) {
-        return nullptr;
-    }
-
-    std::shared_ptr<AbstractView> replaced;
-    {
-        std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-        auto& slot = g_wgpuViewMap[webviewId];
-        g_pendingResizeQueue.track(view, slot);
-        replaced = std::move(slot);
-        slot = view;
-    }
-    if (replaced) {
-        dispatch_sync_main_void([replaced]() {
-            stopWgpuTestForView(dynamic_cast<WGPUViewImpl*>(replaced.get()));
-        });
-    }
-
-    return view.get();
 }
 
 ELECTROBUN_EXPORT void loadURLInWebView(AbstractView* abstractView, const char* urlString) {
@@ -8233,62 +8296,38 @@ ELECTROBUN_EXPORT void wgpuViewSetFrame(AbstractView* abstractView, double x, do
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetTransparent(AbstractView* abstractView, bool transparent) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([&]() {
-        abstractView->setTransparent(transparent);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || g_eventLoopStopping.load()) return;
+    dispatch_sync_main_void([owner, transparent]() {
+        if (auto view = liveWGPUView(owner)) view->setTransparent(transparent);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetPassthrough(AbstractView* abstractView, bool enablePassthrough) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([&]() {
-        abstractView->setPassthrough(enablePassthrough);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || g_eventLoopStopping.load()) return;
+    dispatch_sync_main_void([owner, enablePassthrough]() {
+        if (auto view = liveWGPUView(owner)) view->setPassthrough(enablePassthrough);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetHidden(AbstractView* abstractView, bool hidden) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([&]() {
-        abstractView->setHidden(hidden);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || g_eventLoopStopping.load()) return;
+    dispatch_sync_main_void([owner, hidden]() {
+        if (auto view = liveWGPUView(owner)) view->setHidden(hidden);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewRemove(AbstractView* abstractView) {
-    if (!abstractView) return;
-    dispatch_sync_main_void([abstractView]() {
-        std::shared_ptr<AbstractView> retainedView;
-        {
-            std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-            auto it = std::find_if(
-                g_wgpuViewMap.begin(),
-                g_wgpuViewMap.end(),
-                [abstractView](const auto& entry) {
-                    return entry.second.get() == abstractView;
-                });
-            if (it == g_wgpuViewMap.end()) {
-                return;
-            }
-            retainedView = it->second;
-            g_wgpuViewMap.erase(it);
-        }
-
-        g_pendingResizeQueue.remove(retainedView.get());
-
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(retainedView.get());
-        if (view && view->xWindow) {
-            std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-            g_x11_child_window_to_parent_id.erase(view->xWindow);
-            if (view->inputXWindow) {
-                g_x11_child_window_to_parent_id.erase(view->inputXWindow);
-            }
-        }
-        retainedView->remove();
-    });
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired() || (g_eventLoopStopping.load() && !isEventLoopThread())) return;
+    dispatch_sync_main_void([owner]() { retireWGPUView(owner.lock()); });
 }
 
 ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView* abstractView) {
     if (!abstractView) return nullptr;
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return nullptr;
     if (view->xWindow) {
         return reinterpret_cast<void*>(static_cast<uintptr_t>(view->xWindow));
@@ -8303,7 +8342,7 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView* abstractView) {
 }
 
 ELECTROBUN_EXPORT void* wgpuViewGetNativeDisplay(AbstractView* abstractView) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return nullptr;
     if (view->xDisplay) return view->xDisplay;
     if (view->viewWidget) {
@@ -8381,12 +8420,13 @@ static UIViewHandlers uiHandlersOf(WGPUViewImpl* view) {
     return view->ui.handlers;
 }
 
-static WGPUViewImpl* uiViewForInputWindow(Window window) {
+static std::shared_ptr<WGPUViewImpl> uiViewForInputWindow(Window window) {
     if (!window || g_uiHostViewCount.load() == 0) return nullptr;
     std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
     for (auto& [id, abstractView] : g_wgpuViewMap) {
         auto* view = dynamic_cast<WGPUViewImpl*>(abstractView.get());
-        if (view && view->ui.installed && view->xDisplay && uiInputWindowOf(view) == window) return view;
+        if (view && view->ui.installed && view->xDisplay && uiInputWindowOf(view) == window)
+            return std::static_pointer_cast<WGPUViewImpl>(abstractView);
     }
     return nullptr;
 }
@@ -8595,12 +8635,13 @@ static void uiSendPreedit(WGPUViewImpl* view, size_t caret) {
 }
 
 static int uiPreeditStart(XIC, XPointer clientData, XPointer) {
-    if (WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData)) view->ui.preedit.clear();
+    if (auto view = lookupWGPUView(clientData).lock()) view->ui.preedit.clear();
     return -1;
 }
 
 static void uiPreeditDone(XIC, XPointer clientData, XPointer) {
-    WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData);
+    auto owner = lookupWGPUView(clientData).lock();
+    auto* view = owner.get();
     if (!view || view->ui.preedit.empty()) return;
     view->ui.preedit.clear();
     uiSendPreedit(view, 0);
@@ -8620,7 +8661,8 @@ static void uiResetPreedit(WGPUViewImpl* view) {
 }
 
 static void uiPreeditDraw(XIC, XPointer clientData, XPointer callData) {
-    WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData);
+    auto owner = lookupWGPUView(clientData).lock();
+    auto* view = owner.get();
     auto* draw = (XIMPreeditDrawCallbackStruct*)callData;
     if (!view || !draw) return;
     std::u32string& preedit = view->ui.preedit;
@@ -8640,7 +8682,8 @@ static void uiPreeditDraw(XIC, XPointer clientData, XPointer callData) {
 }
 
 static void uiPreeditCaret(XIC, XPointer clientData, XPointer callData) {
-    WGPUViewImpl* view = uiViewById((uint32_t)(uintptr_t)clientData);
+    auto owner = lookupWGPUView(clientData).lock();
+    auto* view = owner.get();
     auto* caret = (XIMPreeditCaretCallbackStruct*)callData;
     if (!view || !caret) return;
     if (caret->direction == XIMAbsolutePosition) {
@@ -8665,7 +8708,9 @@ static void uiCreateXic(WGPUViewImpl* view, Window window, long* filterMask) {
     XIMStyle style = 0;
     XIM im = uiXimFor(view, &style);
     if (!im) return;
-    XPointer client = (XPointer)(uintptr_t)view->webviewId;
+    // Retiring the old XIC can fire callbacks after its numeric ID was
+    // reused. Resolve the original attachment by address instead.
+    XPointer client = reinterpret_cast<XPointer>(view);
     XIMCallback start = {client, (XIMProc)uiPreeditStart};
     XIMCallback done = {client, (XIMProc)uiPreeditDone};
     XIMCallback draw = {client, (XIMProc)uiPreeditDraw};
@@ -8790,7 +8835,7 @@ static void uiHandleKey(WGPUViewImpl* view, XKeyEvent* ev, bool marked) {
     if (!uiIsPrintable(text)) text.clear();
     const uint32_t handled = h.key(h.ctx, 0, mods, down ? 1 : 0, repeat ? 1 : 0,
                                    down ? text.c_str() : "", key.c_str());
-    if (down && !handled && !text.empty() && h.text) {
+    if (down && !handled && !text.empty() && h.text && !view->isRemoved) {
         h.text(h.ctx, 0, text.c_str(), 0);
     }
 }
@@ -8868,7 +8913,8 @@ static gboolean uiOnToplevelFocusIn(GtkWidget*, GdkEvent*, gpointer data) {
 // while it already has focus, without a focus-in-event): take it back,
 // unless the user clicked into another view (wantsFocus is then false).
 static gboolean uiReclaimFocus(gpointer data) {
-    WGPUViewImpl* view = uiViewById(GPOINTER_TO_UINT(data));
+    auto owner = liveWGPUView(*static_cast<std::weak_ptr<WGPUViewImpl>*>(data));
+    auto* view = owner.get();
     if (!view || !view->ui.installed || !view->ui.wantsFocus || !view->xDisplay) return G_SOURCE_REMOVE;
     electrobun::focusChildOfCurrentToplevel(view->xDisplay, view->parentXWindow, uiInputWindowOf(view));
     return G_SOURCE_REMOVE;
@@ -8876,7 +8922,8 @@ static gboolean uiReclaimFocus(gpointer data) {
 
 static bool uiHostHandleXEvent(XEvent* event) {
     if (g_uiHostViewCount.load() == 0) return false;
-    WGPUViewImpl* view = uiViewForInputWindow(event->xany.window);
+    auto owner = uiViewForInputWindow(event->xany.window);
+    auto* view = owner.get();
     if (!view) {
         if (event->type == ButtonPress) uiReleaseFocusOnPressElsewhere(event->xany.window);
         if (event->type == FocusIn) uiRedirectFocus(&event->xfocus);
@@ -8910,6 +8957,7 @@ static bool uiHostHandleXEvent(XEvent* event) {
         const double button = b.button == 1 ? 0 : b.button == 3 ? 1 : 2;
         if (event->type == ButtonPress) {
             uiResetPreedit(view);
+            if (view->isRemoved) return true;
             uiReleaseFocusOnPressElsewhere(event->xany.window);
             view->ui.wantsFocus = true;
             electrobun::WebKitFocus::focusGPU(view->xDisplay, view->parentXWindow);
@@ -8939,6 +8987,7 @@ static bool uiHostHandleXEvent(XEvent* event) {
         // (keycode 0): Xlib recognizes it by a one-shot flag that an
         // intervening forwarded key event can clear, so never drop it.
         if (XFilterEvent(event, None) && event->xkey.keycode != 0) return true;
+        if (view->isRemoved) return true;
         uiHandleKey(view, &event->xkey, marked);
         return true;
     }
@@ -8947,10 +8996,12 @@ static bool uiHostHandleXEvent(XEvent* event) {
         return true;
     case FocusOut:
         if (event->xfocus.mode == NotifyNormal) uiResetPreedit(view);
+        if (view->isRemoved) return true;
         if (view->ui.xic) XUnsetICFocus(view->ui.xic);
         view->ui.keysDown.clear();
         if (event->xfocus.mode == NotifyNormal && view->ui.wantsFocus)
-            g_idle_add(uiReclaimFocus, GUINT_TO_POINTER(view->webviewId));
+            g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, uiReclaimFocus, new std::weak_ptr(owner),
+                [](gpointer data) { delete static_cast<std::weak_ptr<WGPUViewImpl>*>(data); });
         return true;
     default:
         return false;
@@ -9016,6 +9067,7 @@ static void uiUninstallInput(WGPUViewImpl* view) {
 static void uiHostViewRemoved(WGPUViewImpl* view) {
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
+        view->ui.retired = true;
         view->ui.frames.bind(false);
         view->ui.handlers = {};
     }
@@ -9042,7 +9094,7 @@ ELECTROBUN_EXPORT void uiRunOnMainThread(void (*callback)(void*), void* ctx) {
 // Called on the native event thread by the UI host, outside the UI core lock.
 ELECTROBUN_EXPORT void wgpuViewSetUIDestroyHandler(AbstractView* abstractView, void* ctx,
                                                    UIViewDestroyCallback destroy) {
-    auto* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return;
     view->ui.destroyCtx = ctx;
     view->ui.destroy = destroy;
@@ -9054,44 +9106,44 @@ ELECTROBUN_EXPORT void wgpuViewSetUIDestroyHandler(AbstractView* abstractView, v
 ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* ctx,
                                              UIViewPointerCallback pointer, UIViewKeyCallback key,
                                              UIViewTextCallback text, UIViewFrameCallback frame) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (view->ui.retired) return;
         view->ui.frames.bind(frame != nullptr);
         view->ui.handlers = {ctx, pointer, key, text, frame};
     }
-    const uint32_t id = view->webviewId;
-    dispatch_async_main_void([id]() {
-        WGPUViewImpl* view = uiViewById(id);
-        if (!view) return;
-        const auto h = uiHandlersOf(view);
+    dispatch_async_main_void([owner = std::weak_ptr(view)]() {
+        auto current = liveWGPUView(owner);
+        if (!current) return;
+        const auto h = uiHandlersOf(current.get());
         if (h.pointer || h.key || h.text || h.frame) {
-            uiInstallInput(view);
+            uiInstallInput(current.get());
         } else {
-            uiUninstallInput(view);
+            uiUninstallInput(current.get());
         }
     });
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, void* ctx,
                                                      UIFileDropCallback callback) {
-    auto* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
         if (ctx != view->ui.handlers.ctx || !view->ui.handlers.pointer) return;
         view->ui.handlers.fileDrop = callback;
     }
-    dispatch_async_main_void([id = view->webviewId, ctx]() {
-        auto* current = uiViewById(id);
-        if (current && uiHandlersOf(current).ctx == ctx) uiInstallFileDestination(current);
+    dispatch_async_main_void([owner = std::weak_ptr(view), ctx]() {
+        auto current = liveWGPUView(owner);
+        if (current && uiHandlersOf(current.get()).ctx == ctx) uiInstallFileDestination(current.get());
     });
 }
 
 // Request one frame callback at the next refresh tick (any thread).
 ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view) return;
     const uint32_t id = view->webviewId;
     const auto token = view->ui.frames.token();
@@ -9105,8 +9157,8 @@ ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
 // thread, so the caller can fall back immediately if scheduling fails.
 ELECTROBUN_EXPORT bool wgpuViewRequestFrameAfter(AbstractView* abstractView, uint32_t delayMs) {
     if (!delayMs || !isEventLoopThread()) return false;
-    auto* view = dynamic_cast<WGPUViewImpl*>(abstractView);
-    return view && uiScheduleFrame(view, delayMs);
+    auto view = lookupWGPUView(abstractView).lock();
+    return view && uiScheduleFrame(view.get(), delayMs);
 }
 
 // View size in logical px and the device scale. Main thread.
@@ -9115,9 +9167,9 @@ ELECTROBUN_EXPORT void wgpuViewGetMetrics(AbstractView* abstractView, double* wi
     *width = 0;
     *height = 0;
     *scale = 1;
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view || !view->xDisplay) return;
-    *scale = uiScaleOf(view);
+    *scale = uiScaleOf(view.get());
     *width = view->visualBounds.width / *scale;
     *height = view->visualBounds.height / *scale;
 }
@@ -9125,17 +9177,16 @@ ELECTROBUN_EXPORT void wgpuViewGetMetrics(AbstractView* abstractView, double* wi
 // Caret rectangle (view coordinates, logical px) for the IME candidate window.
 ELECTROBUN_EXPORT void wgpuViewSetImeRect(AbstractView* abstractView, double x, double y, double w,
                                           double h) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
-    if (!view) return;
-    const uint32_t id = view->webviewId;
-    dispatch_async_main_void([id, x, y, w, h]() {
-        WGPUViewImpl* view = uiViewById(id);
+    auto owner = lookupWGPUView(abstractView);
+    if (owner.expired()) return;
+    dispatch_async_main_void([owner, x, y, w, h]() {
+        auto view = liveWGPUView(owner);
         if (!view) return;
         view->ui.imeX = x;
         view->ui.imeY = y;
         view->ui.imeW = w;
         view->ui.imeH = h;
-        uiUpdateImeSpot(view);
+        uiUpdateImeSpot(view.get());
     });
 }
 
@@ -9145,10 +9196,10 @@ ELECTROBUN_EXPORT void wgpuViewSetImeRect(AbstractView* abstractView, double x, 
 // the window manager via _NET_WM_MOVERESIZE and returns true) or the button
 // is released (returns false, so the press still counts as a click).
 ELECTROBUN_EXPORT bool wgpuViewBeginWindowDrag(AbstractView* abstractView) {
-    WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    auto view = lookupWGPUView(abstractView).lock();
     if (!view || !view->xDisplay || !view->ui.pressValid) return false;
     Display* display = view->xDisplay;
-    const Window window = uiInputWindowOf(view);
+    const Window window = uiInputWindowOf(view.get());
     const int threshold = 4;
     int rootX = view->ui.pressRootX;
     int rootY = view->ui.pressRootY;
@@ -9370,27 +9421,14 @@ ELECTROBUN_EXPORT void* wgpuInstanceCreateSurfaceMainThread(void* instance, void
 }
 
 ELECTROBUN_EXPORT void* wgpuCreateSurfaceForView(void* wgpuInstance, AbstractView* abstractView) {
-    if (!wgpuInstance || !abstractView) return nullptr;
-    if (!ensureWgpuSymbols()) return nullptr;
+    auto owner = lookupWGPUView(abstractView);
+    if (!wgpuInstance || owner.expired() || g_eventLoopStopping.load() || !ensureWgpuSymbols()) return nullptr;
 
-    return runOnMainThreadSyncPtr([&]() -> void* {
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
-        if (!view) return nullptr;
-
+    return runOnMainThreadSyncPtr([owner, wgpuInstance]() -> void* {
+        auto view = liveWGPUView(owner);
         Display* display = nullptr;
         Window window = 0;
-
-        if (view->xDisplay && view->xWindow) {
-            display = view->xDisplay;
-            window = view->xWindow;
-        } else if (view->viewWidget) {
-            GdkWindow* gdkWindow = gtk_widget_get_window(view->viewWidget);
-            if (!gdkWindow) return nullptr;
-            display = gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
-            window = GDK_WINDOW_XID(gdkWindow);
-        }
-
-        if (!display || !window) return nullptr;
+        if (!view || !view->resolveX11DrawingSurface(display, window)) return nullptr;
 
         WGPUSurfaceSourceXlibWindow xlibSource = {};
         xlibSource.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
@@ -9510,6 +9548,23 @@ struct LinuxCube {
     Window window = 0;
     std::unique_ptr<cube::Session, decltype(&cube::stop)> session{nullptr, cube::stop};
     GSource* timer = nullptr;
+
+    explicit LinuxCube(const std::shared_ptr<WGPUViewImpl>& owner) : view(owner) {
+        ++view->cubeSessions;
+        if (auto host = view->container.lock()) ++host->cubeSessions;
+    }
+
+    ~LinuxCube() {
+        session.reset();
+        if (--view->cubeSessions == 0 && view->pendingSurfaceDestroy) view->destroyDrawingSurface();
+        if (auto host = view->container.lock()) {
+            if (--host->cubeSessions == 0 && host->pendingWindowDestroy) {
+                host->pendingWindowDestroy = false;
+                gtk_widget_destroy(host->window);
+                g_object_unref(host->window);
+            }
+        }
+    }
 };
 static std::shared_ptr<LinuxCube> activeCube;
 
@@ -9530,27 +9585,7 @@ static void stopWgpuTestForView(WGPUViewImpl* view) {
 }
 
 static void onGpuTestSurfaceUnrealize(GtkWidget* widget, gpointer) {
-    if (!activeCube) return;
-    if (activeCube->view->viewWidget == widget) {
-        stopWgpuTestForWindow(0);
-        return;
-    }
-    GdkWindow* parent = gtk_widget_get_window(widget);
-    if (parent && activeCube->view->parentXWindow == GDK_WINDOW_XID(parent) &&
-        activeCube->display == gdk_x11_display_get_xdisplay(gdk_window_get_display(parent))) {
-        stopWgpuTestForWindow(0);
-    }
-}
-
-// Resolve the opaque handle without dereferencing it. Recheck its registration
-// on the UI thread because removal or ID reuse may race the dispatch.
-static std::weak_ptr<WGPUViewImpl> lookupCubeView(void* handle) {
-    if (!handle || g_eventLoopStopping.load() || g_shutdownComplete.load()) return {};
-    std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-    for (const auto& [id, entry] : g_wgpuViewMap) {
-        if (entry.get() == handle) return std::dynamic_pointer_cast<WGPUViewImpl>(entry);
-    }
-    return {};
+    if (activeCube && activeCube->view->viewWidget == widget) stopWgpuTestForWindow(0);
 }
 
 static bool cubeViewIsCurrent(const std::shared_ptr<WGPUViewImpl>& view) {
@@ -9560,7 +9595,11 @@ static bool cubeViewIsCurrent(const std::shared_ptr<WGPUViewImpl>& view) {
 
 static bool tickLinuxCube(LinuxCube& test) {
     XWindowAttributes attrs = {};
-    if (!x11GetWindowAttributesSafe(test.display, test.window, &attrs)) return false;
+    if (!x11GetWindowAttributesSafe(test.display, test.window, &attrs)) {
+        // A foreign X11 client can destroy the drawable independently.
+        retireWGPUView(test.view);
+        return false;
+    }
     if (attrs.map_state != IsViewable) return cube::tick(test.session.get(), {});
 
     cube::Frame frame{static_cast<uint32_t>(std::max(1, attrs.width)),
@@ -9587,13 +9626,13 @@ static gboolean gpuTestTimerProc(gpointer) {
 }
 
 ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {
-    auto owner = lookupCubeView(abstractView);
+    if (g_eventLoopStopping.load() || g_shutdownComplete.load()) return;
+    auto owner = lookupWGPUView(abstractView);
     if (owner.expired()) return;
     runOnMainThreadSyncVoid([owner]() {
         auto view = owner.lock();
         if (!cubeViewIsCurrent(view)) return;
-        auto test = std::make_shared<LinuxCube>();
-        test->view = view;
+        auto test = std::make_shared<LinuxCube>(view);
         XWindowAttributes attrs = {};
         if (!view->resolveX11DrawingSurface(test->display, test->window) ||
             !x11GetWindowAttributesSafe(test->display, test->window, &attrs)) {
@@ -9625,7 +9664,8 @@ ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {
 }
 
 ELECTROBUN_EXPORT void wgpuToggleGPUTestShader(void* abstractView) {
-    auto owner = lookupCubeView(abstractView);
+    if (g_eventLoopStopping.load() || g_shutdownComplete.load()) return;
+    auto owner = lookupWGPUView(abstractView);
     if (owner.expired()) return;
     runOnMainThreadSyncVoid([owner]() {
         auto view = owner.lock();
@@ -11146,7 +11186,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
     printf("[stopEventLoop] Initiating clean event loop exit\n");
 
     runOnMainThreadAsyncVoid([]() {
-        stopWgpuTestForWindow(0);
+        retireWGPUViews();
         displayWake = nullptr;
         displayObserver.stop();
         appearanceObserver.stop();
@@ -11304,51 +11344,27 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
     }
     
     if (container) {
-        // Clean up all webviews in this container
-        for (auto& webview : container->abstractViews) {
-            if (webview) {
+        dispatch_sync_main_void([container]() {
+            removeWGPUViewsForContainer(container.get());
+            const auto browsers = container->abstractViews;
+            for (const auto& webview : browsers) {
+                if (!webview) continue;
                 if (auto* page = dynamic_cast<WebKitWebViewImpl*>(webview.get())) {
                     page->focusRetired.store(true);
                     page->output.retire();
+                    page->releasePartitionContextIfNeeded();
                 } else if (auto* cef = dynamic_cast<CEFWebViewImpl*>(webview.get())) {
                     if (cef->client) cef->client->output.retire();
                 }
                 g_pendingResizeQueue.remove(webview.get());
             }
-        }
-
-        dispatch_sync_main_void([container]() {
-            for (auto& webview : container->abstractViews) {
-                if (auto* webKitView = dynamic_cast<WebKitWebViewImpl*>(webview.get())) {
-                    webKitView->releasePartitionContextIfNeeded();
-                } else if (auto* gpu = dynamic_cast<WGPUViewImpl*>(webview.get())) {
-                    stopWgpuTestForView(gpu);
-                }
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            for (const auto& webview : browsers) {
+                if (webview) unregisterBrowserViewLocked(webview.get());
             }
         });
-
-        {
-            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            for (auto& webview : container->abstractViews) {
-                if (webview && !dynamic_cast<WGPUViewImpl*>(webview.get())) {
-                    unregisterBrowserViewLocked(webview.get());
-                }
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-            for (auto& webview : container->abstractViews) {
-                if (webview && dynamic_cast<WGPUViewImpl*>(webview.get())) {
-                    auto it = g_wgpuViewMap.find(webview->webviewId);
-                    if (it != g_wgpuViewMap.end() &&
-                        it->second.get() == webview.get()) {
-                        g_wgpuViewMap.erase(it);
-                    }
-                }
-            }
-        }
     }
-    
+
     // Mark cleanup as complete
     {
         std::lock_guard<std::mutex> cleanup_lock(s_cleanupMutex);
@@ -11399,15 +11415,23 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 }
             }
             
+            if (containerRef && containerRef->pendingWindowDestroy) return;
             windows::closing(GTK_WINDOW(gtkWindow));
             // Call the close callback before destroying the widget.
             if (closeCallback && windowId > 0) {
                 closeCallback(windowId);
             }
             
-            // gtk_widget_destroy fires the "destroy" signal synchronously.
-            // containerRef keeps the ContainerView alive so the signal handler's
-            // raw ContainerView* user_data is valid for the duration of the call.
+            if (containerRef) {
+                removeWGPUViewsForContainer(containerRef.get());
+                // Keep the toplevel's child XIDs valid through a reentrant
+                // close from Dawn. The final session finishes this close.
+                if (containerRef->cubeSessions) {
+                    g_object_ref(gtkWindow);
+                    containerRef->pendingWindowDestroy = true;
+                    return;
+                }
+            }
             gtk_widget_destroy(gtkWindow);
         } else {
             // It's an X11 window
@@ -11443,7 +11467,7 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 // close callback. Also cover native adapters and abnormal window
                 // teardown before destroying the X11 parent.
                 removeCEFViewsForParentWindow(x11_window);
-                removeWGPUViewsForParentWindow(x11_window);
+                retireWGPUViews(x11win->display, x11_window);
                 
                 // Remove the X11 window from global maps.
                 {
