@@ -668,6 +668,7 @@ static AppReopenHandler g_appReopenHandler = nullptr;
 static QuitRequestedHandler g_quitRequestedHandler = nullptr;
 static std::atomic<bool> g_shutdownComplete{false};
 static std::atomic<bool> g_eventLoopStopping{false};
+static electrobun::MacDisplayChanges g_displayChanges(g_eventLoopStopping);
 
 typedef struct {
 } MenuItemConfig;
@@ -8007,6 +8008,7 @@ private:
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
+  g_displayChanges.set(nullptr);
   electrobunResetDock(NSApp);
 }
 
@@ -8302,6 +8304,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       retainObjCObject(delegate);
       [NSApp finishLaunching];
       CefRunMessageLoop();
+      g_displayChanges.set(nullptr);
       CefShutdown();
       electrobun::clearMacOSPartitionDataStoreRegistry();
       g_shutdownComplete.store(true);
@@ -8312,6 +8315,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     [app setDelegate:delegate];
     retainObjCObject(delegate);
     [app run];
+    g_displayChanges.set(nullptr);
     electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
   }
@@ -8331,6 +8335,7 @@ extern "C" void stopEventLoop() {
     // CEF's message loop is integrated with the Cocoa run loop.
     // dispatch_async to the main queue is processed by CefRunMessageLoop().
     dispatch_async(dispatch_get_main_queue(), ^{
+      g_displayChanges.set(nullptr);
       shutdownNotifications();
       electrobunResetDock(NSApp);
       CefQuitMessageLoop();
@@ -8339,6 +8344,7 @@ extern "C" void stopEventLoop() {
     // [NSApp stop:nil] is thread-safe per Apple docs
     // Post a dummy event to ensure the run loop wakes up and processes the stop
     dispatch_async(dispatch_get_main_queue(), ^{
+      g_displayChanges.set(nullptr);
       shutdownNotifications();
       electrobunResetDock(NSApp);
       [[NSApplication sharedApplication] stop:nil];
@@ -10635,6 +10641,23 @@ extern "C" const char *getAllDisplays(void) {
 
 extern "C" const char *getPrimaryDisplay(void) {
   return electrobun::copyMacOSDisplaysJSON(true);
+}
+
+extern "C" void freeDisplayJSON(const char *json) {
+  electrobun::freeMacOSDisplayJSON(json);
+}
+
+extern "C" uint32_t setDisplayChangeHandler(electrobun::MacDisplayChanges::Wake handler) {
+  if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+  __block uint32_t result = 0;
+  electrobun::runMacOSMainThread(^{
+    if (g_eventLoopStopping.load()) {
+      if (handler) result = 9;
+      return;
+    }
+    g_displayChanges.set(handler);
+  });
+  return result;
 }
 
 extern "C" const char *getCursorScreenPoint(void) {
