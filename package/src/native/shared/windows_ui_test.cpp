@@ -23,6 +23,7 @@
 void runWindowsUIFrameScheduleTests();
 void runPendingResizeQueueTests();
 void runWindowsHotkeysTests();
+void runWindowsAsarTests(const std::filesystem::path& directory);
 void runWindowsUIFrameScheduleDesktopTests();
 
 static LRESULT CALLBACK testWindowProc(
@@ -326,6 +327,7 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(
         electrobun::windowsExtendedLengthPath(longDirectory), filesystemError);
     assert(!filesystemError);
+    runWindowsAsarTests(electrobun::windowsExtendedLengthPath(longDirectory));
     {
         std::ofstream output(
             electrobun::windowsExtendedLengthPath(longFile),

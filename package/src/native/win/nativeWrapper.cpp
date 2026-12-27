@@ -80,6 +80,8 @@
 #include "../shared/windows_dialog_options.h"
 #include "../shared/windows_profile_paths.h"
 #include "../shared/windows_resource_paths.h"
+#include "../shared/windows_asar.h"
+#include "../shared/windows_asset_stream.h"
 #include "../shared/windows_dpi.h"
 #include "display_observer.h"
 #include "power.h"
@@ -123,279 +125,40 @@ static std::mutex g_dcompBridgeMapMutex;
 
 using namespace electrobun;
 
-// Simple ASAR reader implementation for Windows (no external dependency)
-#include <fstream>
-#include <map>
-#include <variant>
-#include <string>
-#include <sstream>
-#include <algorithm>
-
-// Minimal JSON parser for ASAR headers
-struct AsarFileEntry {
-    size_t offset;
-    size_t size;
-};
-
-struct AsarDirEntry {
-    std::map<std::string, std::variant<AsarFileEntry, AsarDirEntry>> files;
-};
-
-class AsarArchive {
-public:
-    std::ifstream file;
-    AsarDirEntry root;
-    size_t dataOffset;
-
-    static AsarArchive* open(const std::filesystem::path& path) {
-        auto archive = new AsarArchive();
-        archive->file.open(
-            electrobun::windowsExtendedLengthPath(path), std::ios::binary);
-        if (!archive->file.is_open()) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Read header size (8 bytes, little-endian)
-        uint64_t headerSize;
-        archive->file.read(reinterpret_cast<char*>(&headerSize), 8);
-        if (!archive->file || headerSize == 0 || headerSize > 100 * 1024 * 1024) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Read JSON header
-        std::string headerJson(headerSize, '\0');
-        archive->file.read(&headerJson[0], headerSize);
-        if (!archive->file) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Parse JSON header (simple parser for ASAR format)
-        if (!archive->parseHeader(headerJson)) {
-            delete archive;
-            return nullptr;
-        }
-
-        // Calculate data offset with 4-byte alignment padding
-        size_t headerEnd = 8 + headerSize;
-        size_t padding = (headerEnd % 4 == 0) ? 0 : (4 - headerEnd % 4);
-        archive->dataOffset = headerEnd + padding;
-
-        return archive;
-    }
-
-    std::vector<uint8_t> readFile(const std::string& path) {
-        // Split path by '/'
-        std::vector<std::string> segments;
-        std::string segment;
-        std::istringstream pathStream(path);
-        while (std::getline(pathStream, segment, '/')) {
-            if (!segment.empty()) segments.push_back(segment);
-        }
-
-        // Traverse directory structure
-        std::map<std::string, std::variant<AsarFileEntry, AsarDirEntry>>* current = &root.files;
-        for (size_t i = 0; i < segments.size(); i++) {
-            auto it = current->find(segments[i]);
-            if (it == current->end()) return {};
-
-            if (i == segments.size() - 1) {
-                // Last segment should be a file
-                if (std::holds_alternative<AsarFileEntry>(it->second)) {
-                    const auto& entry = std::get<AsarFileEntry>(it->second);
-
-                    // Clear any error flags and seek to file data
-                    file.clear();
-                    file.seekg(dataOffset + entry.offset, std::ios::beg);
-
-                    if (!file.good()) return {};
-
-                    std::vector<uint8_t> buffer(entry.size);
-                    file.read(reinterpret_cast<char*>(buffer.data()), entry.size);
-
-                    if (!file.good()) return {};
-
-                    return buffer;
-                }
-                return {};
-            } else {
-                // Intermediate segment should be a directory
-                if (std::holds_alternative<AsarDirEntry>(it->second)) {
-                    current = &std::get<AsarDirEntry>(it->second).files;
-                } else {
-                    return {};
-                }
-            }
-        }
-
-        return {};
-    }
-
-private:
-    // Simple JSON parser specifically for ASAR header format
-    bool parseHeader(const std::string& json) {
-        size_t pos = json.find("\"files\"");
-        if (pos == std::string::npos) return false;
-
-        pos = json.find('{', pos);
-        if (pos == std::string::npos) return false;
-
-        return parseObject(json, pos, root.files);
-    }
-
-    bool parseObject(const std::string& json, size_t& pos, std::map<std::string, std::variant<AsarFileEntry, AsarDirEntry>>& map) {
-        pos++; // skip opening {
-
-        while (pos < json.size()) {
-            // Skip whitespace
-            while (pos < json.size() && std::isspace(json[pos])) pos++;
-
-            if (pos >= json.size()) return false;
-            if (json[pos] == '}') {
-                pos++;
-                return true;
-            }
-            if (json[pos] == ',') {
-                pos++;
-                continue;
-            }
-
-            // Parse key
-            if (json[pos] != '"') return false;
-            std::string key = parseString(json, pos);
-
-            // Skip whitespace and colon
-            while (pos < json.size() && (std::isspace(json[pos]) || json[pos] == ':')) pos++;
-
-            // Parse value object
-            if (json[pos] != '{') return false;
-            size_t valueStart = pos;
-
-            // Check if it's a file or directory by looking for "size" or "files"
-            size_t checkPos = pos;
-            int braceCount = 0;
-            bool hasSize = false;
-            bool hasFiles = false;
-
-            while (checkPos < json.size()) {
-                if (json[checkPos] == '{') braceCount++;
-                if (json[checkPos] == '}') {
-                    braceCount--;
-                    if (braceCount == 0) break;
-                }
-                if (json.substr(checkPos, 6) == "\"size\"") hasSize = true;
-                if (json.substr(checkPos, 7) == "\"files\"") hasFiles = true;
-                checkPos++;
-            }
-
-            if (hasFiles) {
-                // Directory
-                AsarDirEntry dir;
-                size_t filesPos = json.find("\"files\"", pos);
-                filesPos = json.find('{', filesPos);
-                if (!parseObject(json, filesPos, dir.files)) return false;
-                map[key] = dir;
-
-                // Skip to end of this object
-                braceCount = 1;
-                pos++;
-                while (pos < json.size() && braceCount > 0) {
-                    if (json[pos] == '{') braceCount++;
-                    if (json[pos] == '}') braceCount--;
-                    pos++;
-                }
-            } else if (hasSize) {
-                // File
-                AsarFileEntry entry;
-
-                // Parse size
-                size_t sizePos = json.find("\"size\"", pos);
-                sizePos = json.find(':', sizePos) + 1;
-                while (std::isspace(json[sizePos])) sizePos++;
-                entry.size = std::stoul(json.substr(sizePos));
-
-                // Parse offset
-                size_t offsetPos = json.find("\"offset\"", pos);
-                offsetPos = json.find('\"', offsetPos + 8) + 1;
-                entry.offset = std::stoul(json.substr(offsetPos));
-
-                map[key] = entry;
-
-                // Skip to end of this object
-                braceCount = 1;
-                pos++;
-                while (pos < json.size() && braceCount > 0) {
-                    if (json[pos] == '{') braceCount++;
-                    if (json[pos] == '}') braceCount--;
-                    pos++;
-                }
-            }
-        }
-
-        return true;
-    }
-
-    std::string parseString(const std::string& json, size_t& pos) {
-        pos++; // skip opening quote
-        std::string result;
-        while (pos < json.size() && json[pos] != '"') {
-            if (json[pos] == '\\') {
-                pos++;
-                if (pos < json.size()) result += json[pos++];
-            } else {
-                result += json[pos++];
-            }
-        }
-        pos++; // skip closing quote
-        return result;
-    }
-};
-
-// Global ASAR archive handle (lazy-loaded) with thread-safe initialization
-static AsarArchive* g_asarArchive = nullptr;
-static std::once_flag g_asarArchiveInitFlag;
-static std::mutex g_asarReadMutex; // Mutex to protect ASAR read operations
-
-// Export ASAR functions for launcher to use (compatible with libasar.dll API)
+// Keep the launcher ABI compatible with libasar.dll. The destination is
+// allocated exactly once and owned by the caller until asar_free_buffer.
 extern "C" __declspec(dllexport) void* asar_open(const char* path) {
     if (!path) return nullptr;
-    std::wstring widePath;
-    if (!electrobun::utf8ToWide(path, widePath)) return nullptr;
-    AsarArchive* archive = AsarArchive::open(
-        std::filesystem::path(widePath));
-    return static_cast<void*>(archive);
+    try {
+        std::wstring widePath;
+        if (!electrobun::utf8ToWide(path, widePath)) return nullptr;
+        return electrobun::WindowsAsarArchive::open(
+            electrobun::windowsExtendedLengthPath(widePath)).release();
+    } catch (...) { return nullptr; }
 }
 
 extern "C" __declspec(dllexport) uint8_t* asar_read_file(void* archive, const char* path, uint64_t* size) {
-    if (!archive) return nullptr;
-
-    AsarArchive* asar = static_cast<AsarArchive*>(archive);
-    std::vector<uint8_t> data = asar->readFile(std::string(path));
-
-    if (data.empty()) {
-        *size = 0;
-        return nullptr;
-    }
-
-    *size = data.size();
-    uint8_t* buffer = new uint8_t[data.size()];
-    std::memcpy(buffer, data.data(), data.size());
-    return buffer;
+    if (!size) return nullptr;
+    *size = 0;
+    if (!archive || !path) return nullptr;
+    auto* asar = static_cast<electrobun::WindowsAsarArchive*>(archive);
+    std::unique_ptr<uint8_t[]> buffer;
+    size_t length = 0;
+    if (!asar->readFile(path, [&](size_t bytes) {
+        buffer.reset(new uint8_t[bytes]);
+        length = bytes;
+        return reinterpret_cast<char*>(buffer.get());
+    })) return nullptr;
+    *size = length;
+    return buffer.release();
 }
 
-extern "C" __declspec(dllexport) void asar_free_buffer(uint8_t* buffer, uint64_t size) {
-    if (buffer) {
-        delete[] buffer;
-    }
+extern "C" __declspec(dllexport) void asar_free_buffer(uint8_t* buffer, uint64_t) {
+    delete[] buffer;
 }
 
 extern "C" __declspec(dllexport) void asar_close(void* archive) {
-    if (archive) {
-        AsarArchive* asar = static_cast<AsarArchive*>(archive);
-        delete asar;
-    }
+    delete static_cast<electrobun::WindowsAsarArchive*>(archive);
 }
 
 // Push macro definitions to avoid conflicts with Windows headers
@@ -1205,8 +968,9 @@ static void EnsureDevToolsWindowClassRegistered() {
     });
 }
 
-// Forward declarations for functions defined later in the file
-std::string loadViewsFile(const std::string& path);
+// WebView2 can receive an archive entry directly in its response stream.
+// Loose files, CEF and custom scripts retain the string interface.
+std::string loadViewsFile(const std::string& path, IStream** archiveStream = nullptr);
 
 static std::string loadAppDataFile(const std::string& url) {
     const std::string relative = normalizeViewsRelativePath(url);
@@ -2988,7 +2752,6 @@ void setupViewsSchemeHandler(ICoreWebView2* webview, uint32_t webviewId);
 void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args, 
                              const std::wstring& uri, 
                              uint32_t webviewId);
-std::string loadViewsFile(const std::string& path);
 void updateActiveWebviewForMousePosition(ContainerView* container, POINT mousePos);
 
 void log(const std::string& message) {
@@ -8268,13 +8031,14 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             return E_INVALIDARG;
                                         }
                                         
-                                        // ::log("[WebView2] Request URI converted successfully");
+                                        CoTaskMemFree(uri);
                                         
                                         const bool isAppData = uriStr.rfind("appdata://", 0) == 0;
                                         const bool isViews = uriStr.rfind("views://", 0) == 0;
                                         if ((isViews || isAppData) && protocolAllowed(capturedWebviewId, isAppData)) {
                                             std::string filePath = normalizeViewsRelativePath(uriStr);
                                             std::string content;
+                                            ComPtr<IStream> contentStream;
 
                                             // Check for internal/index.html (inline HTML content)
                                             if (isAppData) {
@@ -8282,10 +8046,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             } else if (filePath == "internal/index.html") {
                                                 content = *inlineHTMLForWebview(capturedWebviewId);
                                             } else {
-                                                content = loadViewsFile(filePath);
+                                                content = loadViewsFile(filePath, contentStream.GetAddressOf());
                                             }
 
-                                            if (!content.empty()) {
+                                            if (contentStream || !content.empty()) {
                                                 // ::log("[WebView2] Loaded views file content, creating response");
 
                                                 // Create response (simplified)
@@ -8307,14 +8071,9 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                     wMimeType = L"application/octet-stream";
                                                 }
 
-                                                // Create memory stream
-                                                ComPtr<IStream> contentStream;
-                                                HGLOBAL hGlobal = GlobalAlloc(GMEM_MOVEABLE, content.size());
-                                                if (hGlobal) {
-                                                    void* pData = GlobalLock(hGlobal);
-                                                    memcpy(pData, content.c_str(), content.size());
-                                                    GlobalUnlock(hGlobal);
-                                                    CreateStreamOnHGlobal(hGlobal, TRUE, &contentStream);
+                                                if (!contentStream) {
+                                                    contentStream.Attach(electrobun::WindowsAssetStream::copy(content));
+                                                    if (!contentStream) return E_OUTOFMEMORY;
                                                 }
 
                                                 std::wstring headers = L"Content-Type: " + wMimeType + L"\r\nAccess-Control-Allow-Origin: *";
@@ -8323,19 +8082,18 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                                 }
 
                                                 ComPtr<ICoreWebView2WebResourceResponse> response;
-                                                env->CreateWebResourceResponse(
+                                                const HRESULT result = env->CreateWebResourceResponse(
                                                     contentStream.Get(),
                                                     200,
                                                     L"OK",
                                                     headers.c_str(),
                                                     &response);
 
-                                                args->put_Response(response.Get());
-                                                // ::log("[WebView2] Successfully served views:// file");
+                                                if (FAILED(result) || !response) return FAILED(result) ? result : E_FAIL;
+                                                return args->put_Response(response.Get());
                                             }
                                         }
                                         
-                                        CoTaskMemFree(uri);
                                         return S_OK;
                                     }).Get(),
                                 nullptr);
@@ -16282,6 +16040,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
         path = "index.html"; // Default
     }
     
+    ComPtr<IStream> stream;
     std::string responseData;
     std::string mimeType = "text/html";
     
@@ -16292,10 +16051,10 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
         mimeType = "text/html";
     } else {
         // Handle other file requests
-        responseData = loadViewsFile(path);
+        responseData = loadViewsFile(path, stream.GetAddressOf());
         mimeType = electrobun::mimeTypeForPath(path);
         
-        if (responseData.empty()) {
+        if (!stream && responseData.empty()) {
             responseData = "<html><body><h1>404 - Views file not found</h1><p>Path: " + path + "</p></body></html>";
             mimeType = "text/html";
             ::log("Views file not found, returning 404");
@@ -16312,31 +16071,14 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     }
     
     try {
-        // Create memory stream first
-        ComPtr<IStream> stream;
-        HGLOBAL hGlobal = GlobalAlloc(GMEM_MOVEABLE, responseData.length());
-        if (!hGlobal) {
-            ::log("ERROR: Failed to allocate global memory");
-            return;
+        if (!stream) {
+            stream.Attach(electrobun::WindowsAssetStream::copy(responseData));
+            if (!stream) {
+                ::log("ERROR: Failed to create views resource stream");
+                return;
+            }
         }
-        
-        void* pData = GlobalLock(hGlobal);
-        if (!pData) {
-            GlobalFree(hGlobal);
-            ::log("ERROR: Failed to lock global memory");
-            return;
-        }
-        
-        memcpy(pData, responseData.c_str(), responseData.length());
-        GlobalUnlock(hGlobal);
-        
-        HRESULT streamResult = CreateStreamOnHGlobal(hGlobal, TRUE, &stream);
-        if (FAILED(streamResult)) {
-            GlobalFree(hGlobal);
-            ::log("ERROR: Failed to create stream on global");
-            return;
-        }
-        
+
         // Create the response
         ComPtr<ICoreWebView2WebResourceResponse> response;
         std::wstring mimeTypeW;
@@ -16352,7 +16094,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
             headers.c_str(),           // headers
             &response);
         
-        if (FAILED(responseResult)) {
+        if (FAILED(responseResult) || !response) {
             ::log("ERROR: Failed to create web resource response");
             return;
         }
@@ -16371,7 +16113,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
 }
 
 // Helper functions
-std::string loadViewsFile(const std::string& path) {
+std::string loadViewsFile(const std::string& path, IStream** archiveStream) {
     const std::filesystem::path resourcesDir =
         electrobun::windowsResourcesDirectory();
     if (resourcesDir.empty()) {
@@ -16380,39 +16122,31 @@ std::string loadViewsFile(const std::string& path) {
     }
 
     const std::filesystem::path asarPath = resourcesDir / L"app.asar";
-    const std::string asarPathLog = electrobun::windowsPathForLog(asarPath);
-
-    // Check if ASAR archive exists
     if (electrobun::windowsRegularFileExists(asarPath)) {
-        // Thread-safe lazy-load ASAR archive on first use
-        std::call_once(g_asarArchiveInitFlag, [asarPath, asarPathLog]() {
-            g_asarArchive = AsarArchive::open(asarPath);
-            if (g_asarArchive) {
-                ::log("DEBUG loadViewsFile: Opened ASAR archive at " + asarPathLog);
-            } else {
-                ::log("ERROR loadViewsFile: Failed to open ASAR archive at " + asarPathLog);
+        static const auto archive = [&] {
+            auto result = electrobun::WindowsAsarArchive::open(electrobun::windowsExtendedLengthPath(asarPath));
+            if (!result) ::log("ERROR loadViewsFile: Failed to open ASAR archive at " +
+                               electrobun::windowsPathForLog(asarPath));
+            return result;
+        }();
+        if (archive) {
+            electrobun::WindowsAssetStream buffer;
+            std::string content;
+            bool found = false;
+            if (archive->readFile("views/" + path, [&](size_t bytes) {
+                found = true;
+                if (archiveStream) return buffer.allocate(bytes);
+                content.resize(bytes);
+                return content.data();
+            })) {
+                if (archiveStream) *archiveStream = buffer.detach();
+                return content;
             }
-        });
-
-        // If ASAR archive is loaded, try to read from it
-        if (g_asarArchive) {
-            // The ASAR contains the entire app directory, so prepend "views/" to the path
-            std::string asarFilePath = "views/" + path;
-
-            // Protect ASAR read operations with mutex to prevent race conditions
-            // when multiple assets are requested concurrently
-            std::vector<uint8_t> fileData;
-            {
-                std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                fileData = g_asarArchive->readFile(asarFilePath);
-            }
-
-            if (!fileData.empty()) {
-                ::log("DEBUG loadViewsFile: Read " + std::to_string(fileData.size()) + " bytes from ASAR for " + path);
-                return std::string(fileData.begin(), fileData.end());
-            } else {
-                ::log("DEBUG loadViewsFile: File not found in ASAR: " + path);
-                // Fall through to flat file reading
+            // Never substitute a loose file for an archive entry on an
+            // allocation error or short read.
+            if (found) {
+                ::log("ERROR loadViewsFile: Failed to read ASAR entry");
+                return {};
             }
         }
     }
