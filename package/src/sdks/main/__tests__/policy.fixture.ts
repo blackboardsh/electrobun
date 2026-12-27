@@ -8,6 +8,7 @@ import type { RPCTransport } from "../../../shared/rpc";
 
 const calls: string[] = [];
 let code = 0;
+const policyViews = new Set<number>();
 let remote = false;
 let legacyCore = false;
 let expectedPartition: string | null = null;
@@ -19,6 +20,7 @@ const webviewPolicy = createWebviewPolicies(() => remote ? undefined : ({
 		const packet = JSON.parse(new TextDecoder().decode(config.subarray(0, -1)));
 		assert.equal(!!wake, packet.methods.length > 0);
 		calls.push("configure");
+		if (code === 0) policyViews.add(id);
 		return code;
 	},
 	electrobunReadWebviewRequest: () => 8,
@@ -27,9 +29,9 @@ const webviewPolicy = createWebviewPolicies(() => remote ? undefined : ({
 
 let downloadCode = 0;
 const downloads = createDownloads(() => remote ? undefined : ({
-	electrobunConfigureWebviewDownloads() {
+	electrobunConfigureWebviewDownloads(id) {
 		calls.push("downloads");
-		return downloadCode;
+		return policyViews.has(id) ? 2 : downloadCode;
 	},
 	electrobunReadWebviewDownload: () => 8,
 	electrobunControlWebviewDownload: () => assert.fail("unexpected control"),
@@ -88,13 +90,17 @@ mock.module("../proc/native", () => ({
 				if (options.id === 8) {
 					assert.equal(options.url, url);
 					calls.push("load");
-					BrowserView.getById(8)!.rpcHandler!("first message");
+					const view = BrowserView.getById(8)!;
+					if (!view.sandbox) view.rpcHandler!("first message");
 					return;
 				}
 				assert.deepEqual(options, { id: 7, url: isResource ? "views://app/page.html" : url });
 				calls.push("load");
 			},
-			webviewRemove() { calls.push("remove"); },
+			webviewRemove({ id }: { id: number }) {
+				policyViews.delete(id);
+				calls.push("remove");
+			},
 			closeWindow({ winId }: { winId: number }) {
 				assert.equal(winId, 5);
 				calls.push("close");
@@ -189,15 +195,25 @@ assert.equal(BrowserWindow.getById(5), undefined);
 assert.equal(BrowserView.getById(8), undefined);
 
 expectedPartition = "persist:fixture";
-const downloadOptions = { ...options, partition: expectedPartition, onDownload() {} };
+// Native policy and host downloads are mutually exclusive. No initial
+// navigation may run when Core rejects the second control.
+assert.throws(() => new BrowserWindow({ ...options, partition: expectedPartition, onDownload() {} }), /denied/);
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "remove", "rollback"]);
+assert.equal(BrowserWindow.getById(5), undefined);
+assert.equal(BrowserView.getById(7), undefined);
+
+expectedPartition = networkPartition;
+const downloadOptions = { url, frame: options.frame, sandbox: true, partition: expectedPartition, onDownload() {} };
 const optedIn = new BrowserWindow(downloadOptions);
-assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "load"]);
+assert.deepEqual(calls.splice(0), ["window", "ordinary", "downloads", "load"]);
+assert.equal(optedIn.webview.sandbox, true);
 assert.equal(optedIn.webview.acceptDownload(1, "fake"), "invalid_handle");
 optedIn.webview.remove();
-assert.deepEqual(calls.splice(0), ["remove"]);
+optedIn.close();
+assert.deepEqual(calls.splice(0), ["remove", "close"]);
 downloadCode = 1;
 assert.throws(() => new BrowserWindow(downloadOptions), /unavailable/);
-assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "remove", "rollback"]);
+assert.deepEqual(calls.splice(0), ["window", "ordinary", "downloads", "remove", "rollback"]);
 isResource = true;
 expectedPartition = null;
 const resourceOptions = {

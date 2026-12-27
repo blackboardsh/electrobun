@@ -2,10 +2,11 @@ import type { Pointer } from "bun:ffi";
 import { isAbsolute } from "node:path";
 import { statuses } from "./coreStatus";
 import { toCString } from "./ffiCString";
-import { maxPath } from "./filePathResult";
 import type { SaveAsOptions, SaveAsResult } from "./saveAs";
 import { DesktopError } from "./windowDisplay";
 
+// Core's download destination limit excludes the C string terminator.
+const maxDestinationBytes = 16 * 1024;
 const phases = ["requested", "started", "progress", "completed", "cancelled", "failed", "paused"] as const;
 export type DownloadStatus = typeof statuses[number];
 export type DownloadSaveOptions = Omit<SaveAsOptions, "windowId">;
@@ -99,10 +100,10 @@ export function createDownloads(
 		if (action === "accept") {
 			if (!transfer.requested) return "denied";
 			if (transfer.dialog) return "would_block";
-			if (typeof path !== "string" || path.length > maxPath || !isAbsolute(path) ||
+			if (typeof path !== "string" || path.length > maxDestinationBytes || !isAbsolute(path) ||
 				/[\0\uD800-\uDFFF]/u.test(path)) return "invalid_argument";
 			destination = toCString(path);
-			if (destination.length > maxPath + 1) return "invalid_argument";
+			if (destination.length > maxDestinationBytes + 1) return "invalid_argument";
 		}
 		if ((action === "pause" && !transfer.canPause) || (action === "resume" && !transfer.canResume)) {
 			return "unavailable";
