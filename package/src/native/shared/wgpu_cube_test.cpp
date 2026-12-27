@@ -1,6 +1,7 @@
-// A CPU-only Dawn double. Compile with wgpu_cube.cpp and the staged Dawn
-// headers. No driver, window or dynamic library is required.
+// A CPU-only Dawn double. Link the cube and request objects against the
+// staged Dawn headers. No driver, window or dynamic library is required.
 #include "wgpu_cube_fake.h"
+#include "wgpu_cleanup.h"
 
 namespace {
 using namespace electrobun::cube;
@@ -157,6 +158,9 @@ void replacement(bool awaitingDevice, bool completeBeforeStop) {
     gpu.adapter = adapter;
     gpu.device = device;
     std::thread(complete).join();
+    // The retired session's callback hands off release on another stack.
+    // Drain it before touching the non-atomic fake objects again.
+    assert(electrobun::wgpu::waitForCleanup());
     draw(next);
     assert(gpu.pipeline == previous);
     stop(next);
