@@ -19,7 +19,7 @@ mock.module("../events/eventEmitter", () => ({
 	},
 }));
 mock.module("../proc/native", () => ({
-	native: null,
+	native: {},
 	hasNotificationCallbacks: false,
 	ffi: {
 		lifecycle: {
@@ -75,3 +75,12 @@ state = 3;
 assert.deepEqual(utils.getLoginItem(), { status: "ok", state: "not_found" });
 code = undefined;
 assert.deepEqual(utils.getLoginItem(), { status: "unavailable", state: null });
+
+code = 0;
+assert.equal(utils.relaunch(args), "ok");
+assert.equal(utils.requestQuitApproval(), null);
+assert.equal(utils.quit(), false);
+assert.equal(utils.relaunch(args), "cancelled");
+assert.equal(calls, 4);
+assert.equal(emitted, 7);
+process.exit(77); // Must leave Core in charge of the reserved relaunch code.

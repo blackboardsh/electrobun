@@ -134,7 +134,7 @@ export const notificationCapabilities = Object.freeze({
 	get foregroundPresentation() { return hasNotificationCallbacks; },
 });
 
-let isQuitting = false;
+let shutdown: "quit" | "relaunch" | null = null;
 const quitApprovalBrand = Symbol("ElectrobunQuitApproval");
 
 export interface QuitApproval {
@@ -145,7 +145,7 @@ let activeQuitApproval: QuitApproval | null = null;
 
 /** Ask before-quit handlers once, without starting native shutdown yet. */
 export const requestQuitApproval = (): QuitApproval | null => {
-	if (isQuitting || activeQuitApproval) return null;
+	if (shutdown || activeQuitApproval) return null;
 
 	const approval = Object.freeze({
 		[quitApprovalBrand]: true as const,
@@ -188,7 +188,7 @@ export const quitAfterApproval = (
 		throw new Error("Invalid or expired quit approval");
 	}
 	activeQuitApproval = null;
-	isQuitting = true;
+	shutdown = "quit";
 	try {
 		if (native) {
 			ffi.request.quitGracefully({ code, timeoutMs: 5000 });
@@ -196,7 +196,7 @@ export const quitAfterApproval = (
 			process.exit(code);
 		}
 	} catch (error) {
-		isQuitting = false;
+		shutdown = null;
 		throw error;
 	}
 };
@@ -221,11 +221,12 @@ export const relaunch = (args: readonly string[] = []): LifecycleStatus => {
 	if (!approval) return "cancelled";
 	try {
 		const status = ffi.lifecycle.relaunchApproved(bytes);
+		// Core can queue a stop and return to the native event loop. Consume
+		// approval without issuing another quit or replacing its exit code.
+		if (status === 0) shutdown = "relaunch";
 		return status === undefined ? "unavailable" : statuses[status] ?? "failed";
 	} finally {
-		// Core only returns on failure. Leave observers and updater intact
-		// until it has committed the restart, and allow another quit attempt.
-		cancelQuitApproval(approval);
+		activeQuitApproval = null;
 	}
 };
 
@@ -240,7 +241,8 @@ export const quit = (code = 0): boolean => {
 const _originalProcessExit = process.exit;
 process.exit = ((code?: number) => {
 	if (native) {
-		if (isQuitting) {
+		if (shutdown === "relaunch") return;
+		if (shutdown === "quit") {
 			ffi.request.quitGracefully({ code: code ?? 0, timeoutMs: 0 });
 			return;
 		}
