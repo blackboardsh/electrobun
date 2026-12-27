@@ -258,6 +258,9 @@ pub const PortableBackend = struct {
         for (s.faces.items, 0..) |f, i| {
             if (!std.ascii.eqlIgnoreCase(f.family, family)) continue;
             const sc = matchScore(f.weight, f.italic, weight, italic);
+            // Scores are nonnegative and ties keep the first face. An exact
+            // match needs neither first-use discovery nor another index walk.
+            if (sc == 0) return @intCast(i);
             if (sc < best_score) {
                 best_score = sc;
                 best = @intCast(i);
@@ -272,6 +275,7 @@ pub const PortableBackend = struct {
             if (sc < best_score) {
                 best_score = sc;
                 best_sys = i;
+                if (sc == 0) break;
             }
         }
         if (best_sys) |i| if (s.loadSys(i)) |fi| return fi;
@@ -1126,6 +1130,66 @@ test "portable font index checks the header and directory bounds before reading 
     try f.check(12 + 64 * 16 - 1, &.{});
     f.u16be(4, 65);
     try f.check(f.data.len, &.{});
+}
+
+test "portable font index defers discovery until a registered face needs a fallback glyph" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "regular.ttf", .data = testdata.fonts.roboto });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "emoji.ttf", .data = testdata.fonts.noto_emoji });
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false, .extra_dirs = &.{path} });
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    // Both a second registration and the font on disk tie with the first.
+    try t.expect(b.registerFont("Roboto", testdata.fonts.source_sans, 400, false));
+    try t.expect(b.registerFont("roboto", testdata.fonts.source_sans, 400, false));
+    const spec: font.FontSpec = .{ .families = &.{" 'ROBOTO' "}, .size = 16 };
+    const id = b.resolve(spec);
+    try t.expectEqual(@as(u32, 0), s.instances.items[id].face.?);
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(t.allocator);
+    try b.shape(id, "ABC", &out, t.allocator);
+    try t.expect(!s.sys_scanned and s.threaded == null);
+    out.clearRetainingCapacity();
+    // The registered subset has no Greek. Discover and load the system
+    // face for the missing character, then choose color for emoji.
+    try b.shape(id, "AΩ😀", &out, t.allocator);
+    try t.expect(s.sys_scanned and s.sys.items.len == 2);
+    try t.expectEqual(3, out.items.len);
+    try t.expect(out.items[0].font == id and out.items[1].font != id and out.items[1].id != 0);
+    try t.expect(b.isColor(out.items[2].font));
+    try t.expectEqual(id, b.resolve(spec));
+}
+
+test "portable font index still compares earlier families and better system styles" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "regular.ttf", .data = testdata.fonts.roboto });
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false, .extra_dirs = &.{path} });
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    try t.expect(b.registerFont(platform.sans[0], testdata.fonts.source_sans, 400, false));
+    const generic_id = b.resolve(.{ .families = &.{"system-ui"}, .size = 16 });
+    try t.expectEqual(@as(u32, 0), s.instances.items[generic_id].face.?);
+    try t.expect(!s.sys_scanned);
+    try t.expect(b.registerFont("Roboto", testdata.fonts.source_sans, 500, false));
+    try t.expect(b.registerFont("Roboto", testdata.fonts.source_sans, 400, true));
+    const families: []const []const u8 = &.{ "Roboto", "system-ui" };
+    const italic = b.resolve(.{ .families = families, .size = 16, .italic = true });
+    try t.expectEqual(@as(u32, 2), s.instances.items[italic].face.?);
+    try t.expect(!s.sys_scanned);
+    // A 500 face scores close to 400, but a regular face on disk wins.
+    const regular = b.resolve(.{ .families = families, .size = 16 });
+    try t.expect(s.sys_scanned);
+    try t.expectEqual(s.sys.items[0].face.?, s.instances.items[regular].face.?);
+    try t.expect(regular != generic_id and regular != italic);
+    try t.expectEqual(regular, b.resolve(.{ .families = &.{"Roboto"}, .size = 16 }));
 }
 
 test "resolve families, generic fallback and synthetic styles" {
