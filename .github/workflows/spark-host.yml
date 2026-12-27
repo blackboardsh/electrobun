@@ -1,6 +1,11 @@
 name: Spark host checks
 on:
   workflow_dispatch:
+    inputs:
+      scene_baseline:
+        description: Optional full SHA to compare CPU composition in ABBA order
+        type: string
+        default: ''
 
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
@@ -27,6 +32,8 @@ jobs:
         run: sh package/src/hop/native/test-linux.sh
       - name: Measure Spark overlay composition
         uses: ./.github/actions/spark-scene
+        with:
+          baseline: ${{ inputs.scene_baseline }}
 
   webkitgtk:
     runs-on: ubuntu-24.04
@@ -91,3 +98,5 @@ jobs:
           node scripts/test-spark-webview2.mjs
       - name: Measure Spark overlay composition
         uses: ./.github/actions/spark-scene
+        with:
+          baseline: ${{ inputs.scene_baseline }}
