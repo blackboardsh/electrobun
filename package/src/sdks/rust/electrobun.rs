@@ -489,7 +489,7 @@ impl<'a> WindowOptions<'a> {
 /// webview ID. Never block, unwind, or drop the final Core reference here.
 pub type WebviewLifecycleWakeHandler = extern "C" fn(u32);
 type SetLifecycleWakeFn = unsafe extern "C" fn(Option<WebviewLifecycleWakeHandler>) -> u32;
-type ReadLifecycleFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
+type ReadWebviewJsonFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebviewLifecyclePhase {
@@ -569,6 +569,262 @@ impl WebviewLifecycleEvent {
             code: get("code")?.parse().map_err(|_| InvalidResponse)?,
             reason: string("reason")?,
         })
+    }
+}
+
+fn read_webview_json<T>(
+    read: ReadWebviewJsonFn,
+    webview_id: u32,
+    limit: usize,
+    decode: impl FnOnce(&[u8]) -> Result<T, DesktopError>,
+) -> Result<T, DesktopError> {
+    use DesktopError::*;
+    // No heap allocation for an empty drain. If the queue overflows,
+    // the next entry can grow between calls, so retry once at the cap.
+    let mut small = [0u8; 2048];
+    let mut large;
+    let mut buf: &mut [u8] = &mut small;
+    loop {
+        let mut len = 0;
+        let status = unsafe { read(webview_id, buf.as_mut_ptr(), buf.len() as u32, &mut len) };
+        match desktop_status(status, len) {
+            Err(BufferTooSmall(n)) if n > buf.len() && n <= limit => {
+                large = vec![0; limit];
+                buf = &mut large;
+            }
+            Ok(()) if len > 0 && len as usize <= buf.len() => {
+                return decode(&buf[..len as usize]);
+            }
+            Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Permanent dispatcher. Only schedule a drain by view ID, even when called
+/// inline. Never block, unwind, remove the view or access UI from this callback.
+pub type WebviewRequestWakeHandler = extern "C" fn(u32);
+type ReplyWebviewRequestFn = unsafe extern "C" fn(u32, u64, bool, *const c_char) -> u32;
+const MAX_POLICY_ID: u64 = (1 << 53) - 1;
+
+/// Allow the verified document to request normal browser/OS consent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewGrant {
+    Camera,
+    Microphone,
+    Geolocation,
+}
+
+/// Exact native main-frame policy. Core validates the canonical lowercase
+/// HTTPS or views:// origin, method names and unique grants before installation.
+pub struct WebviewPolicy<'a> {
+    pub origin: &'a str,
+    pub methods: &'a [&'a str],
+    pub grants: &'a [WebviewGrant],
+}
+
+impl WebviewPolicy<'_> {
+    fn encode(&self) -> Result<CString, DesktopError> {
+        use DesktopError::InvalidArgument;
+        if self.origin.len() > 280
+            || self.origin.contains('\0')
+            || self.methods.len() > 64
+            || self.grants.len() > 3
+            || (self.methods.is_empty() && self.grants.is_empty())
+        {
+            return Err(InvalidArgument);
+        }
+        let mut json = format!(
+            r#"{{"origin":{},"methods":["#,
+            json_string_literal(self.origin)
+        );
+        for (i, name) in self.methods.iter().enumerate() {
+            if !(1..=64).contains(&name.len())
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            {
+                return Err(InvalidArgument);
+            }
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&json_string_literal(name));
+        }
+        json.push_str(r#"],"grants":["#);
+        for (i, grant) in self.grants.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(match grant {
+                WebviewGrant::Camera => r#""camera""#,
+                WebviewGrant::Microphone => r#""microphone""#,
+                WebviewGrant::Geolocation => r#""geolocation""#,
+            });
+        }
+        json.push_str("]}");
+        CString::new(json).map_err(|_| InvalidArgument)
+    }
+}
+
+/// An authenticated request envelope. The params remain untrusted: validate
+/// their schema and application-level authorization before taking any action.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WebviewRequest {
+    pub webview_id: u32,
+    pub request_id: u64,
+    /// Independent of the lifecycle event counter.
+    pub document_epoch: u64,
+    pub origin: String,
+    pub method: String,
+    pub params_json: String,
+}
+
+impl WebviewRequest {
+    fn decode(id: u32, policy: &WebviewPolicy<'_>, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let json = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        // The request envelope adds one level around up to 64 levels of params.
+        let fields = json_object_fields_with_depth(json, 65).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, value)| (name == key).then_some(*value))
+                .ok_or(InvalidResponse)
+        };
+        let view = get("webviewId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let request_id = get("requestId")?.parse().map_err(|_| InvalidResponse)?;
+        let document_epoch = get("documentEpoch")?.parse().map_err(|_| InvalidResponse)?;
+        let origin = insights_decode_string(get("origin")?).ok_or(InvalidResponse)?;
+        let method = insights_decode_string(get("method")?).ok_or(InvalidResponse)?;
+        let params = get("params")?;
+        if view != id
+            || !(1..=MAX_POLICY_ID).contains(&request_id)
+            || !(1..=MAX_POLICY_ID).contains(&document_epoch)
+            || origin != policy.origin
+            || !policy.methods.contains(&method.as_str())
+            || params.len() > 32768
+        {
+            return Err(InvalidResponse);
+        }
+        Ok(Self {
+            webview_id: id,
+            request_id,
+            document_epoch,
+            origin,
+            method,
+            params_json: params.to_owned(),
+        })
+    }
+}
+
+/// Dropping this handle removes the view and detaches its dispatcher.
+/// Keep it alive while the view is in use and recreate it on renderer loss.
+#[must_use = "dropping this handle removes the policy WebView"]
+pub struct PolicyWebview<'a> {
+    core: &'a Core,
+    id: u32,
+    policy: WebviewPolicy<'a>,
+    read: ReadWebviewJsonFn,
+    reply: ReplyWebviewRequestFn,
+}
+
+impl Core {
+    /// Create an empty sandboxed view, install the strict native policy, then
+    /// load options.url. Supply the existing comma-separated 32-byte secret
+    /// required by the creation ABI. No legacy preload or message callbacks.
+    /// Unsupported backends return Unavailable without any bridge fallback.
+    pub fn create_policy_webview<'a>(
+        &'a self,
+        mut options: WebviewOptions<'_>,
+        policy: WebviewPolicy<'a>,
+        wake: Option<WebviewRequestWakeHandler>,
+    ) -> Result<PolicyWebview<'a>, DesktopError> {
+        use DesktopError::*;
+        let callbacks = &options.callbacks;
+        if !options.sandbox
+            || !options.preload.is_empty()
+            || options.allowed_protocols.app_data
+            || options.host_webview_id != 0
+            || options.url.is_empty()
+            || options.url.contains('\0')
+            || options.secret_key.is_empty()
+            || callbacks.event.is_some()
+            || callbacks.event_bridge.is_some()
+            || callbacks.host_bridge.is_some()
+            || callbacks.bun_bridge.is_some()
+            || callbacks.internal_bridge.is_some()
+            || (!policy.methods.is_empty() && wake.is_none())
+        {
+            return Err(InvalidArgument);
+        }
+        let json = policy.encode()?;
+        let configure: unsafe extern "C" fn(
+            u32,
+            *const c_char,
+            Option<WebviewRequestWakeHandler>,
+        ) -> u32 = self.desktop_symbol("electrobunConfigureWebviewPolicy")?;
+        let read = self.desktop_symbol("electrobunReadWebviewRequest")?;
+        let reply = self.desktop_symbol("electrobunReplyWebviewRequest")?;
+        let target = mem::replace(&mut options.url, "");
+        let id = self.create_webview(options).map_err(|_| Failed)?;
+        // Establish ownership before either fallible step. On any error, Drop
+        // removes the view before the user can interact with an unbound page.
+        let view = PolicyWebview {
+            core: self,
+            id,
+            policy,
+            read,
+            reply,
+        };
+        desktop_status(unsafe { configure(id, json.as_ptr(), wake) }, 0)?;
+        self.load_url_in_webview(id, target).map_err(|_| Failed)?;
+        Ok(view)
+    }
+}
+
+impl PolicyWebview<'_> {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Use one reader. Drain after creation and each wake until WouldBlock.
+    pub fn read_request(&self) -> Result<WebviewRequest, DesktopError> {
+        read_webview_json(self.read, self.id, 65536, |bytes| {
+            WebviewRequest::decode(self.id, &self.policy, bytes)
+        })
+    }
+
+    /// Reply once with one complete JSON value. Navigation or destruction
+    /// invalidates outstanding IDs. Never retry through a legacy transport.
+    pub fn reply(
+        &self,
+        request_id: u64,
+        success: bool,
+        result_json: &str,
+    ) -> Result<(), DesktopError> {
+        if !(1..=MAX_POLICY_ID).contains(&request_id) || result_json.len() > 32768 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let start = insights_skip_space(result_json, 0);
+        let end =
+            insights_json_value_end(result_json, start, 64).ok_or(DesktopError::InvalidArgument)?;
+        if insights_skip_space(result_json, end) != result_json.len() {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let result = CString::new(result_json).map_err(|_| DesktopError::InvalidArgument)?;
+        desktop_status(
+            unsafe { (self.reply)(self.id, request_id, success, result.as_ptr()) },
+            0,
+        )
+    }
+}
+
+impl Drop for PolicyWebview<'_> {
+    fn drop(&mut self) {
+        let _ = self.core.remove_webview(self.id);
     }
 }
 
@@ -1808,9 +2064,13 @@ fn insights_json_string(source: &str, key: &str) -> Option<String> {
 }
 
 fn insights_json_object_fields(source: &str) -> Option<Vec<(String, &str)>> {
+    json_object_fields_with_depth(source, 64)
+}
+
+fn json_object_fields_with_depth(source: &str, depth: usize) -> Option<Vec<(String, &str)>> {
     let source = source.trim();
     // Validate the complete object, including trailing members and values.
-    if !source.starts_with('{') || insights_json_value_end(source, 0, 0)? != source.len() {
+    if !source.starts_with('{') || insights_json_value_end(source, 0, depth)? != source.len() {
         return None;
     }
     let mut fields = Vec::new();
@@ -1827,7 +2087,7 @@ fn insights_json_object_fields(source: &str) -> Option<Vec<(String, &str)>> {
         }
         offset = insights_skip_space(source, end) + 1; // Validated colon.
         offset = insights_skip_space(source, offset);
-        let end = insights_json_value_end(source, offset, 0)?;
+        let end = insights_json_value_end(source, offset, 64)?;
         fields.push((key, &source[offset..end]));
         offset = insights_skip_space(source, end);
         if source.as_bytes().get(offset) == Some(&b'}') {
@@ -1915,13 +2175,11 @@ fn insights_decode_string(source: &str) -> Option<String> {
 }
 
 fn insights_json_value_end(source: &str, start: usize, depth: usize) -> Option<usize> {
-    if depth > 64 {
-        return None;
-    }
     let bytes = source.as_bytes();
     match *bytes.get(start)? {
         b'"' => insights_json_string_end(source, start),
         b'{' | b'[' => {
+            let depth = depth.checked_sub(1)?;
             let object = bytes[start] == b'{';
             let close = if object { b'}' } else { b']' };
             let mut offset = insights_skip_space(source, start + 1);
@@ -1938,7 +2196,7 @@ fn insights_json_value_end(source: &str, start: usize, depth: usize) -> Option<u
                 }
                 offset = insights_skip_space(
                     source,
-                    insights_json_value_end(source, offset, depth + 1)?,
+                    insights_json_value_end(source, offset, depth)?,
                 );
                 if bytes.get(offset) == Some(&close) {
                     return Some(offset + 1);
@@ -2504,7 +2762,7 @@ impl<'a> UpdaterJson<'a> {
                 return Ok(values);
             }
             let end =
-                insights_json_value_end(source, offset, 0).ok_or_else(|| Self::invalid(key))?;
+                insights_json_value_end(source, offset, 64).ok_or_else(|| Self::invalid(key))?;
             values.push(parse(&source[offset..end])?);
             offset = insights_skip_space(source, end);
             if source.as_bytes().get(offset) == Some(&b',') {
@@ -3371,7 +3629,7 @@ pub struct Core {
     installation: InstallationSymbols,
     insights: InsightsSymbols,
     insights_configured: AtomicBool,
-    lifecycle_read: std::sync::OnceLock<Result<ReadLifecycleFn, DesktopError>>,
+    lifecycle_read: std::sync::OnceLock<Result<ReadWebviewJsonFn, DesktopError>>,
     lifecycle_unregister: Mutex<Option<SetLifecycleWakeFn>>,
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
@@ -4095,7 +4353,7 @@ impl Core {
         Err("window list changed repeatedly during enumeration".into())
     }
 
-    fn lifecycle_reader(&self) -> Result<ReadLifecycleFn, DesktopError> {
+    fn lifecycle_reader(&self) -> Result<ReadWebviewJsonFn, DesktopError> {
         *self
             .lifecycle_read
             .get_or_init(|| self.desktop_symbol("electrobunReadWebviewLifecycleEvent"))
@@ -4128,29 +4386,9 @@ impl Core {
         &self,
         webview_id: u32,
     ) -> Result<WebviewLifecycleEvent, DesktopError> {
-        use DesktopError::*;
-        const LIMIT: usize = 32768;
-        let read = self.lifecycle_reader()?;
-        // No heap allocation for an empty drain. If the queue overflows,
-        // the next entry can grow between calls, so retry once at the cap.
-        let mut small = [0u8; 2048];
-        let mut large;
-        let mut buf: &mut [u8] = &mut small;
-        loop {
-            let mut len = 0;
-            let status = unsafe { read(webview_id, buf.as_mut_ptr(), buf.len() as u32, &mut len) };
-            match desktop_status(status, len) {
-                Err(BufferTooSmall(n)) if n > buf.len() && n <= LIMIT => {
-                    large = vec![0; LIMIT];
-                    buf = &mut large;
-                }
-                Ok(()) if len > 0 && len as usize <= buf.len() => {
-                    return WebviewLifecycleEvent::decode(webview_id, &buf[..len as usize]);
-                }
-                Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
-                Err(error) => return Err(error),
-            }
-        }
+        read_webview_json(self.lifecycle_reader()?, webview_id, 32768, |bytes| {
+            WebviewLifecycleEvent::decode(webview_id, bytes)
+        })
     }
 
     pub fn create_webview(&self, options: WebviewOptions<'_>) -> Result<u32, String> {
@@ -6676,7 +6914,24 @@ static void record(const char *value) {{ FILE *f = _wfopen(L{log_path}, L"ab"); 
 #define fixture_strdup strdup
 static void record(const char *value) {{ FILE *f = fopen({log_path}, "ab"); if (f) {{ fputs(value, f); fclose(f); }} }}
 #endif
-EB_EXPORT const char *electrobun_core_last_error(void) {{ return ""; }}
+static const char *fixture_error = "";
+EB_EXPORT const char *electrobun_core_last_error(void) {{ return fixture_error; }}
+EB_EXPORT void setNextWebviewAllowedProtocols(bool views, bool app_data) {{ (void)views; (void)app_data; }}
+typedef void (*Post)(uint32_t, const char *);
+EB_EXPORT uint32_t createWebview(uint32_t window, uint32_t host, const char *renderer, const char *url,
+    double x, double y, double w, double h, bool resize, const char *partition,
+    uint32_t (*navigate)(uint32_t, const char *), void (*event)(uint32_t, const char *, const char *),
+    Post bridge, Post host_bridge, Post internal, const char *secret, const char *preload, const char *root,
+    bool sandbox, bool transparent, bool passthrough, bool spelling) {{
+    if (!sandbox || *url || *preload || !*secret || event || bridge || host_bridge || internal) return 0;
+    record("empty\n");
+    return 71;
+}}
+EB_EXPORT void loadURLInWebView(uint32_t id, const char *url) {{
+    if (id != 71 || strstr(url,"/fail")) {{ fixture_error="failed"; record("load-failed\n"); }}
+    else record("load\n");
+}}
+EB_EXPORT void webviewRemove(uint32_t id) {{ fixture_error=""; record("remove-view\n"); }}
 EB_EXPORT char *getPrimaryDisplay(void) {{ record("primary\n"); return "{{\"id\":7}}"; }}
 EB_EXPORT char *getAllDisplays(void) {{ record("all\n"); return "[{{\"id\":7}}]"; }}
 EB_EXPORT void setExitOnLastWindowClosed(bool enabled) {{ (void)enabled; }}
@@ -6729,6 +6984,10 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             .next()
             .unwrap();
         let implemented = [
+            "setNextWebviewAllowedProtocols",
+            "createWebview",
+            "loadURLInWebView",
+            "webviewRemove",
             "electrobun_core_last_error",
             "getPrimaryDisplay",
             "getAllDisplays",
@@ -7050,6 +7309,176 @@ EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p,
         assert_eq!(rect_values(pixel), [6., -1.5, 150.75, 30.]);
         let inverse = core.physical_to_logical(&displays[1], pixel).unwrap();
         assert_eq!(rect_values(inverse), rect_values(rect));
+    }
+
+    fn policy_options() -> WebviewOptions<'static> {
+        let mut options = WebviewOptions::new(3, "https://app.example.org/start", Rect::default());
+        options.secret_key =
+            "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31";
+        options
+    }
+
+    fn test_policy() -> WebviewPolicy<'static> {
+        WebviewPolicy {
+            origin: "https://app.example.org",
+            methods: &["getTheme"],
+            grants: &[WebviewGrant::Camera],
+        }
+    }
+
+    #[test]
+    fn policy_webview_is_empty_until_native_enforcement_and_removes_on_error() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static int calls, consumed, replied;
+    EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *json, void (*wake)(uint32_t)) {
+        if (id != 71) return 6;
+        record("configure-policy\n");
+        if (!wake && !strcmp(json,"{\"origin\":\"views://app\",\"methods\":[],\"grants\":[\"geolocation\",\"microphone\"]}")) return 0;
+        if (!wake || strcmp(json,"{\"origin\":\"https://app.example.org\",\"methods\":[\"getTheme\"],\"grants\":[\"camera\"]}")) return 5;
+        if (!calls++) return 1;
+        wake(id);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewRequest(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (id != 71) return 6;
+        if (consumed) return 8;
+        *len = 34000;
+        if (cap < *len) return 7;
+        const char event[] = "{\"webviewId\":71,\"requestId\":9007199254740991,\"documentEpoch\":12,\"origin\":\"https://app.example.org\",\"method\":\"getTheme\",\"params\":{\"msg\":\"x\",\"n\":12345678901234567890}}";
+        memset(dst, ' ', *len);
+        memcpy(dst,event,sizeof(event)-1);
+        consumed = 1;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReplyWebviewRequest(uint32_t id,uint64_t req,bool success,const char *value) {
+        if (id != 71 || req != UINT64_C(9007199254740991) || !success || strcmp(value,"\"light\"")) return 5;
+        if (replied++) return 2;
+        record("reply\n");
+        return 0;
+    }
+    "#,
+        );
+        static WAKE: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(id: u32) {
+            WAKE.store(id as usize, Ordering::Release);
+        }
+        assert!(matches!(
+            core.create_policy_webview(policy_options(), test_policy(), Some(wake)),
+            Err(DesktopError::Unavailable)
+        ));
+        let mut failed = policy_options();
+        failed.url = "https://app.example.org/fail";
+        assert!(matches!(
+            core.create_policy_webview(failed, test_policy(), Some(wake)),
+            Err(DesktopError::Failed)
+        ));
+        let view = core
+            .create_policy_webview(policy_options(), test_policy(), Some(wake))
+            .unwrap();
+        assert_eq!(WAKE.load(Ordering::Acquire), view.id() as usize);
+        let request = view.read_request().unwrap();
+        assert_eq!(request.request_id, MAX_POLICY_ID);
+        assert_eq!(request.document_epoch, 12);
+        assert_eq!(request.method, "getTheme");
+        assert_eq!(
+            request.params_json,
+            r#"{"msg":"x","n":12345678901234567890}"#
+        );
+        assert_eq!(view.read_request(), Err(DesktopError::WouldBlock));
+        for bad in ["null null", "[1,]", "\0", &" ".repeat(32769)] {
+            assert_eq!(
+                view.reply(request.request_id, true, bad),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        view.reply(request.request_id, true, r#""light""#).unwrap();
+        assert_eq!(
+            view.reply(request.request_id, true, r#""light""#),
+            Err(DesktopError::Denied)
+        );
+        drop(view);
+        let grants = WebviewPolicy {
+            origin: "views://app",
+            methods: &[],
+            grants: &[WebviewGrant::Geolocation, WebviewGrant::Microphone],
+        };
+        let mut options = policy_options();
+        options.url = "views://app/index.html";
+        drop(core.create_policy_webview(options, grants, None).unwrap());
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            concat!(
+                "empty\nconfigure-policy\nremove-view\n",
+                "empty\nconfigure-policy\nload-failed\nremove-view\n",
+                "empty\nconfigure-policy\nload\nreply\nremove-view\n",
+                "empty\nconfigure-policy\nload\nremove-view\nunload\n",
+            )
+        );
+    }
+
+    #[test]
+    fn policy_never_falls_back_to_legacy_channels_or_partial_symbols() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *json, void (*wake)(uint32_t)) {
+    record("unexpected installation\n");
+    return 0;
+}
+"#,
+        );
+        extern "C" fn wake(_: u32) {}
+        assert!(matches!(
+            core.create_policy_webview(policy_options(), test_policy(), Some(wake)),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.create_policy_webview(policy_options(), test_policy(), None),
+            Err(DesktopError::InvalidArgument)
+        ));
+        for i in 0..5 {
+            let mut options = policy_options();
+            match i {
+                0 => options.sandbox = false,
+                1 => options.preload = "legacy",
+                2 => options.callbacks.host_bridge = Some(noop_webview_post_message),
+                3 => options.callbacks.internal_bridge = Some(noop_webview_post_message),
+                _ => options.allowed_protocols.app_data = true,
+            }
+            assert!(matches!(
+                core.create_policy_webview(options, test_policy(), Some(wake)),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn policy_requests_reject_cross_view_unlisted_and_invalid_data() {
+        let request = r#"{"webviewId":71,"requestId":1,"documentEpoch":9,"origin":"https://app.example.org","method":"getTheme","params":null}"#;
+        let nested = |depth| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        let decode = |event: &str| WebviewRequest::decode(71, &test_policy(), event.as_bytes());
+        assert_eq!(
+            decode(&request.replace("null", &nested(64)))
+                .unwrap()
+                .params_json,
+            nested(64)
+        );
+        for bad in [
+            request.replace("71", "72"),
+            request.replace("app.example.org", "app.example.org.invalid"),
+            request.replace("getTheme", "setTheme"),
+            request.replace(":9", ":0"),
+            request.replace(":1,", ":9007199254740992,"),
+            request.replace("null", &nested(65)),
+            request.replace("null", "null,\"method\":\"getTheme\""),
+        ] {
+            assert_eq!(decode(&bad), Err(DesktopError::InvalidResponse));
+        }
     }
 
     #[test]
