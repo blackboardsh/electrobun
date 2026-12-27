@@ -10,7 +10,11 @@ const work = mkdtempSync(join(tmpdir(), "spark-windows-"))
 after(() => rmSync(work, { recursive: true, force: true }))
 copyFileSync(new URL("./index.ts", import.meta.url), join(work, "index.ts"))
 writeFileSync(join(work, "fixture.ts"), `
-import { BrowserWindow, Display, Rect, focusWindow, bestDisplay, logicalToPhysical, physicalToLogical, onDisplayChange } from "./index"
+import { pointerPassthrough, BrowserWindow, Display, Rect, focusWindow, bestDisplay, logicalToPhysical, physicalToLogical, onDisplayChange } from "./index"
+export function overlay(): void {
+  pointerPassthrough(true)
+  pointerPassthrough(false)
+}
 export function check(): void {
   const owner = BrowserWindow.primary()
   const child = new BrowserWindow("Inspector")
@@ -40,8 +44,8 @@ const compiler = process.env.ASC ? [process.env.ASC] : [
 ]
 execFileSync(compiler[0], [...compiler.slice(1), "fixture.ts", "-o", "fixture.wasm", "--runtime", "stub"], { cwd: work })
 const module = new WebAssembly.Module(readFileSync(join(work, "fixture.wasm")))
-function instantiate(windowCommand) {
-  return new WebAssembly.Instance(module, { hop: { windowCommand }, env: { abort() { assert.fail("guest aborted") } } }).exports
+function instantiate(windowCommand, pointerPassthrough = () => assert.fail("unexpected passthrough")) {
+  return new WebAssembly.Instance(module, { hop: { windowCommand, pointerPassthrough }, env: { abort() { assert.fail("guest aborted") } } }).exports
 }
 
 test("guest preserves primary versus detach and packs display snapshots in logical units", () => {
@@ -75,4 +79,12 @@ test("guest preserves primary versus detach and packs display snapshots in logic
 
 test("legacy hosts return false and null for unsupported operations", () => {
   instantiate(() => 0).unsupported()
+})
+
+test("pointer passthrough is an explicit boolean launch option", () => {
+  const values = []
+  const guest = instantiate(() => 0, value => values.push(value))
+  assert.deepEqual(values, [])
+  guest.overlay()
+  assert.deepEqual(values, [1, 0])
 })

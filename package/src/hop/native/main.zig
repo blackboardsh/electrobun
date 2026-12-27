@@ -402,6 +402,11 @@ fn asset(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
 var window_frame: eb.Rect = .{ .x = 0, .y = 0, .width = 940, .height = 610 };
 var topmost = false;
 var translucent = false;
+var pointer_passthrough = false;
+extern fn hopEnablePointerPassthrough(window: *anyopaque, always_on_top: bool) bool;
+fn pointerPassthrough(_: *Caller, enabled: i32) void {
+    if (window_id == 0) pointer_passthrough = enabled != 0;
+}
 fn alwaysOnTop(_: *Caller, enabled: i32) void {
     topmost = enabled != 0;
 }
@@ -448,7 +453,7 @@ const WindowAction = struct {
                 if (core.isWindowFullScreen(window_id)) try core.setWindowFullScreen(window_id, false);
                 if (core.isWindowMaximized(window_id)) try core.unmaximizeWindow(window_id);
                 try core.restoreWindow(window_id);
-                try core.showWindow(window_id, true);
+                try core.showWindow(window_id, !pointer_passthrough);
             },
             .center => try core.centerWindow(window_id),
             .focus => try core.activateWindow(window_id),
@@ -1310,7 +1315,7 @@ fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
         // Activating a visible HWND does not restore it from the taskbar.
         if (@import("builtin").os.tag == .windows and core.isWindowMinimized(window_id))
             core.restoreWindow(window_id) catch |e| fatal(e);
-        core.showWindow(window_id, true) catch |e| fatal(e);
+        core.showWindow(window_id, !pointer_passthrough) catch |e| fatal(e);
         return;
     }
     ui.capi.lock();
@@ -1364,9 +1369,19 @@ fn launch() !void {
         return;
     }
     const frame = window_frame;
-    window_id = try core.createWindow(.{ .callbacks = windows.callbacks, .title = title, .frame = frame, .centered = true, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
+    window_id = try core.createWindow(.{ .callbacks = windows.callbacks, .title = title, .frame = frame, .centered = true, .hidden = pointer_passthrough, .transparent = translucent, .style = if (translucent) .{ .borderless = true, .titled = false, .closable = false, .miniaturizable = false, .resizable = false } else .{}, .title_bar_style = if (translucent) "hidden" else "default" });
     windows.attachPrimary(window_id);
-    if (topmost) try core.setWindowAlwaysOnTop(window_id, true);
+    if (pointer_passthrough) {
+        // Never show a click-blocking overlay if a platform lacks support.
+        const GetWindow = *const fn (u32) callconv(.c) ?*anyopaque;
+        const get = core.lib.lookup(GetWindow, "getWindowPointer") orelse return error.PointerPassthroughUnavailable;
+        const native = get(window_id) orelse return error.NoWindow;
+        if (!hopEnablePointerPassthrough(native, topmost)) return error.PointerPassthroughUnavailable;
+        try core.showWindow(window_id, false);
+    }
+    // The Win32 passthrough path sets the level without activating the overlay.
+    if (topmost and !(pointer_passthrough and @import("builtin").os.tag == .windows))
+        try core.setWindowAlwaysOnTop(window_id, true);
     view_id = try core.createWGPUView(.{ .window_id = window_id, .frame = frame, .auto_resize = true });
     const view = (try core.getWGPUViewPointer(view_id)) orelse return error.NoView;
     // NativeWrapper queues CAMetalLayer creation on the main queue.
@@ -1604,6 +1619,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "hide", hideApp },
         .{ "hop", "alwaysOnTop", alwaysOnTop },
         .{ "hop", "transparent", transparent },
+        .{ "hop", "pointerPassthrough", pointerPassthrough },
         .{ "hop", "size", setSize },
         .{ "hop", "shortcut", desktop.shortcut },
         .{ "hop", "sampleColor", sampleColor },

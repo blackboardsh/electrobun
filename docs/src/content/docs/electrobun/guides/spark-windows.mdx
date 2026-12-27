@@ -12,6 +12,31 @@ For an app made entirely of independent browser windows, create them in
 `start()` and omit the call to `window()`. No primary GPU UI window will be
 created. A tray app stays alive when its last independent window closes.
 
+## Let clicks pass through a desktop overlay
+
+Call `pointerPassthrough(true)` in `start()` to let the operating system
+send pointer events through the entire primary window to whatever is
+underneath. Give users a way to quit outside the overlay, such as the tray.
+
+```ts sdk=spark
+import { window, transparent, alwaysOnTop, pointerPassthrough, tray } from "electrobun"
+
+export function start(): void {
+  window("Companion")
+  transparent(true)
+  alwaysOnTop(true)
+  pointerPassthrough(true)
+  tray("Show Companion")
+}
+```
+
+The default is `false`. Changing this setting after the window opens has
+no effect. Transparency alone keeps your app interactive. Passthrough
+doesn't hide the system cursor or report clicks in other apps. To follow
+the pointer, use `getCursorScreenPoint()` and `move(x, y)` separately.
+Use a matching desktop SDK and runtime. If the platform can't enable
+passthrough, startup fails before the overlay appears.
+
 ## Give each window its own GPU UI
 
 The two counters below use the same template, signal names and exported

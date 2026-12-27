@@ -107,6 +107,7 @@
 #include "../shared/linux_x11_geometry.h"
 #include "wayland_screen_capture.h"
 #include "window_resize_handles.h"
+#include "pointer_passthrough.h"
 #include "window_management.h"
 #include "display_observer.h"
 #include "system_appearance.h"
@@ -7800,6 +7801,17 @@ void activateGTKWindow(void* window) {
     });
 }
 
+// Spark calls this optional entry point once, before showing the primary window.
+ELECTROBUN_EXPORT bool enableWindowPointerPassthrough(void* window) {
+    if (!window) return false;
+    return dispatch_sync_main([&]() {
+        if (usesGtkWindow(window))
+            return electrobun::enableGtkPointerPassthrough(GTK_WIDGET(window));
+        auto* x11 = static_cast<X11Window*>(window);
+        return electrobun::enableX11PointerPassthrough(x11->display, x11->window);
+    });
+}
+
 ELECTROBUN_EXPORT void showWindow(void* window, bool activate) {
     if (!usesGtkWindow(window)) {
         if (activate) {
@@ -11883,7 +11895,7 @@ ELECTROBUN_EXPORT void setWindowAlwaysOnTop(void* window, bool alwaysOnTop) {
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_set_keep_above(GTK_WINDOW(gtkWindow), alwaysOnTop ? TRUE : FALSE);
                 // Focus the window when setting always on top to ensure visibility
-                if (alwaysOnTop) {
+                if (alwaysOnTop && gtk_window_get_accept_focus(GTK_WINDOW(gtkWindow))) {
                     gtk_window_present(GTK_WINDOW(gtkWindow));
                 }
             }

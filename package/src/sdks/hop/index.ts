@@ -73,6 +73,9 @@ export function asset(path: string): Uint8Array {
 export declare function alwaysOnTop(enabled: bool): void
 @external("hop", "transparent")
 export declare function transparent(enabled: bool): void
+/** Let pointer events pass through the primary desktop window to apps underneath. */
+@external("hop", "pointerPassthrough")
+export declare function pointerPassthrough(enabled: bool): void
 @external("hop", "size")
 export declare function size(width: f32, height: f32): void
 @external("hop", "shortcut")

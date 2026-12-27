@@ -1,5 +1,6 @@
 #include <gtk/gtk.h>
 #include "../window_management.h"
+#include "../pointer_passthrough.h"
 #include <gdk/gdkx.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/shape.h>
@@ -414,6 +415,34 @@ static void verifyDisplayChanges() {
     workOffset = 0;
 }
 
+static void verifyPointerPassthrough() {
+    Display* x = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
+    auto emptyInput = [x](Window window) {
+        int count = -1, ordering = 0;
+        XRectangle* rects = XShapeGetRectangles(x, window, ShapeInput, &count, &ordering);
+        if (rects) XFree(rects);
+        return count == 0;
+    };
+    Window raw = XCreateSimpleWindow(x, DefaultRootWindow(x), 0, 0, 80, 80, 0, 0, 0);
+    require(!emptyInput(raw), "Normal X11 windows must accept input");
+    require(electrobun::enableX11PointerPassthrough(x, raw), "X11 passthrough unavailable");
+    require(emptyInput(raw), "X11 overlay still accepts input");
+    XDestroyWindow(x, raw);
+
+    GtkWidget* widget = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_decorated(GTK_WINDOW(widget), FALSE);
+    require(electrobun::enableGtkPointerPassthrough(widget), "GTK passthrough unavailable");
+    require(!gtk_window_get_accept_focus(GTK_WINDOW(widget)), "GTK overlay can take focus");
+    for (int i = 0; i < 2; ++i) {
+        gtk_widget_show_all(widget);
+        pump();
+        require(emptyInput(GDK_WINDOW_XID(gtk_widget_get_window(widget))), "GTK overlay still accepts input");
+        gtk_widget_hide(widget);
+    }
+    gtk_widget_destroy(widget);
+    pump();
+}
+
 int main(int argc, char** argv) {
     if (!gtk_init_check(&argc, &argv)) {
         std::fprintf(stderr, "Cannot initialize GTK; set DISPLAY to an X11 server.\n");
@@ -427,6 +456,7 @@ int main(int argc, char** argv) {
     GtkWidget* content = gtk_drawing_area_new();
     gtk_container_add(GTK_CONTAINER(window), content);
     try {
+        verifyPointerPassthrough();
         verifyDisplayChanges();
         verifyWindowManagement();
         electrobun::attachGtkWindowResizeHandles(window);

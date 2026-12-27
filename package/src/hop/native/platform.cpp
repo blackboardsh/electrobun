@@ -74,6 +74,7 @@ extern "C" bool hopRepaintAfterResize(uint32_t id) {
 #endif
 
 using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);
+#include "pointer_passthrough.h"
 using SetHandlers = void (*)(void *, void *, Pointer, SceneKey, void *, void (*)(void *, double));
 using Handle = void *(*)(void *);
 #ifdef _WIN32
