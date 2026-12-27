@@ -5,7 +5,11 @@ permissions:
   contents: read
 jobs:
   browser:
-    runs-on: namespace-profile-linux-x64
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [namespace-profile-linux-x64, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
@@ -32,4 +36,9 @@ jobs:
           export ELECTROBUN_TEST_PLAYWRIGHT="$deps/node_modules/playwright"
           export SPARK_ESBUILD="$deps/node_modules/esbuild"
           cd ../browser/hop
-          node test-window.mjs
+          node test-accessibility-stream.mjs
+          node test-accessibility.mjs
+          for i in 1 2 3 4 5; do
+            echo "Focus suite $i"
+            node test-window.mjs
+          done
