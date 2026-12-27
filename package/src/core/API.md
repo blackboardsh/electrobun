@@ -1,0 +1,74 @@
+# Additive desktop Core ABI
+
+Existing entry points keep their current ownership and error conventions. SDKs
+supporting older Core libraries must resolve new symbols optionally and report
+an unavailable capability if the symbol is missing. Privileged entry points are
+for the trusted host. Never forward native pointers, process-wide registries or
+arbitrary command names to web content.
+
+## Window enumeration
+
+```c
+uint32_t electrobunListWindowIds(uint32_t *ids, uint32_t capacity, uint32_t *out_count);
+```
+
+This synchronous operation may run on any host thread. The caller owns both
+outputs and supplies separate writable storage. Capacity counts uint32_t
+elements. A missing count pointer or a null array with positive capacity returns
+invalid_argument. Core retains neither pointer.
+
+- On ok, read the first *out_count* IDs, in ascending numeric order. The
+  registry includes hidden, minimized, GPU and browser windows created through
+  this Core instance. It excludes pending native creation, OS-owned dialogs,
+  other processes and windows already removed before close notification.
+- On buffer_too_small, *out_count* is the required capacity and the array
+  remains untouched. A null array with zero capacity is a size probe and
+  succeeds for an empty registry. Prefer a small local buffer for the first call.
+  Retry if the number of windows grew, with a finite retry limit.
+- Each call takes a fresh snapshot under the registry lock and sorts after
+  unlocking. Each ID is borrowed. A window can close before the next call.
+  Enumeration neither retains windows nor reports focus or stacking order.
+  Hosts with guest-local IDs must map and filter the results by owner.
+
+## Status codes
+
+New status-returning operations use the unsigned 32-bit values in
+[api.zig](api.zig). Never reinterpret a failure as an empty result or read the
+legacy global last error to determine an operation's status.
+
+| Value | Meaning |
+| --- | --- |
+| 0 ok | The synchronous operation succeeded, or an asynchronous start was accepted. |
+| 1 unavailable | The current platform, backend or Core lacks this capability. |
+| 2 denied | OS or host policy prevented access. |
+| 3 cancelled | The user dismissed the operation or cancellation won the completion race. |
+| 4 failed | The operation failed for another reason. Treat unknown future codes as failures. |
+| 5 invalid_argument | A parameter violates the contract. |
+| 6 invalid_handle | An identifier is unknown, stale or belongs to a different owner. |
+| 7 buffer_too_small | Retry with the reported capacity. |
+| 8 would_block | No progress is possible until readiness changes. |
+| 9 closed | A valid resource has reached its end and still needs release. |
+
+## Rules for future asynchronous operations
+
+Window enumeration creates no asynchronous resources. Apply the following
+rules when adding an asynchronous API.
+
+- Issue a nonzero opaque uint64_t handle scoped to its owner and kind.
+  Validate both on use and prevent stale handles from referring to subsequent
+  allocations. Preserve all 64 bits in bindings. Existing window, tray and
+  view IDs keep their existing widths.
+- Borrow input buffers for the call only. Copy any input needed after return.
+  Document the release operation for transferred payloads. Borrowed callback
+  data expires on callback return, so queued callbacks must own their data.
+- A rejected start returns a status immediately without a callback or handle.
+  An accepted start publishes the handle before dispatching events on the
+  owner's event queue. Preserve order per handle. Never run user code while
+  holding registry locks.
+- Exactly one terminal result wins between completion and cancellation.
+  Cancellation requests are idempotent while pending. Ignore late results,
+  release their storage and stop producing events after the terminal result.
+  Deliver prior events first. Do not infer ordering across unrelated handles.
+- Release once after terminal delivery. On owner teardown invalidate its
+  handles, cancel pending work, reclaim outstanding payloads and suppress
+  callbacks into the destroyed owner. A vetoed quit keeps the owner alive.

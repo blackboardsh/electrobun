@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 // calling conventions, queued ownership and contended message ordering while
 // the primary architecture runs the complete updater/Insights integration suite.
 export const CORE_ARCHITECTURE_TESTS = Object.freeze([
+  "window list ABI returns complete ordered snapshots and excludes closed or pending windows",
   "notification callback owns metadata until runtime releases it",
   "menu callback owns action bytes across menu removal and delayed consumption",
   "menu callback mode switches preserve the in-flight payload ownership",

@@ -1,4 +1,5 @@
 const std = @import("std");
+const api = @import("api.zig");
 const builtin = @import("builtin");
 const synchronization = @import("synchronization.zig");
 const insights = @import("insights.zig");
@@ -3451,6 +3452,88 @@ export fn createWindow(
     }
 
     return window_id;
+}
+
+/// Snapshot Core-managed windows into caller-owned storage. Never expose
+/// reserved IDs while createWindow is still waiting for a native pointer.
+export fn electrobunListWindowIds(ids: ?[*]u32, capacity: u32, out_count: ?*u32) api.Status {
+    const count = out_count orelse return .invalid_argument;
+    if (capacity != 0 and ids == null) return .invalid_argument;
+    var n: u32 = 0;
+
+    {
+        window_registry_mutex.lockUncancelable(coreIo());
+        defer window_registry_mutex.unlock(coreIo());
+        // Only a potentially undersized buffer needs a separate count pass.
+        if (window_registry.count() > capacity) {
+            var values = window_registry.valueIterator();
+            while (values.next()) |window| {
+                if (window.ptr != null) n += 1;
+            }
+            if (n > capacity) {
+                count.* = n;
+                return .buffer_too_small;
+            }
+            n = 0;
+        }
+        var it = window_registry.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.ptr == null) continue;
+            ids.?[n] = entry.key_ptr.*;
+            n += 1;
+        }
+    }
+    count.* = n;
+    if (n > 1) std.sort.heap(u32, ids.?[0..n], {}, std.sort.asc(u32));
+    return .ok;
+}
+
+test "window list ABI returns complete ordered snapshots and excludes closed or pending windows" {
+    const list: *const fn (?[*]u32, u32, ?*u32) callconv(.c) api.Status = &electrobunListWindowIds;
+    const previous = window_registry;
+    window_registry = .init(std.testing.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    var count: u32 = 99;
+    try std.testing.expectEqual(0, @backingInt(list(null, 0, &count)));
+    try std.testing.expectEqual(0, count);
+    try std.testing.expectEqual(5, @backingInt(list(null, 1, &count)));
+    try std.testing.expectEqual(5, @backingInt(list(null, 0, null)));
+
+    var token: u8 = 0;
+    const live = WindowState{
+        .ptr = &token,
+        .transparent = false,
+        .close_handler = null,
+        .should_close_handler = null,
+        .move_handler = null,
+        .resize_handler = null,
+        .focus_handler = null,
+        .blur_handler = null,
+        .key_handler = null,
+    };
+    try window_registry.put(41, live);
+    try window_registry.put(3, live);
+    var pending = live;
+    pending.ptr = null;
+    try window_registry.put(5, pending);
+    try std.testing.expectEqual(7, @backingInt(list(null, 0, &count)));
+    try std.testing.expectEqual(2, count);
+    var ids = [_]u32{ 77, 88, 99 };
+    try std.testing.expectEqual(7, @backingInt(list(&ids, 1, &count)));
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqualSlices(u32, &.{ 77, 88, 99 }, &ids);
+    try std.testing.expectEqual(0, @backingInt(list(&ids, 2, &count)));
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 41, 99 }, &ids);
+
+    windowCloseTrampoline(3);
+    window_registry.getPtr(5).?.ptr = &token;
+    try std.testing.expectEqual(0, @backingInt(list(&ids, ids.len, &count)));
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 41, 99 }, &ids);
 }
 
 export fn getWindowPointer(window_id: u32) WindowPtr {
