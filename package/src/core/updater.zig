@@ -569,6 +569,13 @@ pub const Engine = struct {
         }
         const staged = try protocol.loadPrepared(self.allocator, self.io, self.config);
         defer staged.deinit();
+        // Another instance may replace the shared stage after our check.
+        // A cold-start apply can still use a prepared update without a check.
+        if (self.checked) |selection| {
+            if (selection.manifest) |manifest| {
+                if (!protocol.preparedMatches(staged.value, manifest)) return error.PreparedUpdateChanged;
+            }
+        }
         if (std.mem.eql(u8, staged.value.hash, self.config.local.hash)) {
             self.emit(op, "no-update", "Already on latest version", .{ .currentHash = self.config.local.hash });
             return;
@@ -708,7 +715,7 @@ const TestFixture = struct {
             .platform = protocol.native_platform,
             .arch = protocol.native_arch,
             .retained_tar_path = tar,
-            .artifact_file = "canary-macos-arm64-Fixture.app.tar.zst",
+            .artifact_file = testManifest(self.engine.config, hash).artifact.file,
         }, 0o600);
     }
 
@@ -1099,8 +1106,26 @@ test "reconciliation maps real success and failure files into public state and s
 
 const ManifestServer = struct {
     listener: Io.net.Server,
-    body: []const u8,
-    fn serve(self: *@This()) !void {
+
+    fn init(engine: *Engine) !ManifestServer {
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try address.listen(std.testing.io, .{});
+        errdefer listener.deinit(std.testing.io);
+        engine.config.base_url = try std.fmt.allocPrint(engine.config.arena.allocator(), "http://127.0.0.1:{d}", .{listener.socket.address.getPort()});
+        return .{ .listener = listener };
+    }
+
+    fn check(self: *@This(), engine: *Engine, hash: []const u8) !void {
+        const body = try std.json.Stringify.valueAlloc(std.testing.allocator, testManifest(engine.config, hash), .{});
+        defer std.testing.allocator.free(body);
+        var serving = try Io.concurrent(std.testing.io, serve, .{ self, body });
+        defer serving.cancel(std.testing.io) catch {};
+        const id = try testRequest(engine, .{ .schemaVersion = 1, .action = "check" });
+        try testState(engine, &id, .completed);
+        try serving.await(std.testing.io);
+    }
+
+    fn serve(self: *@This(), body: []const u8) !void {
         const io = std.testing.io;
         const connection = try self.listener.accept(io);
         defer connection.close(io);
@@ -1115,7 +1140,7 @@ const ManifestServer = struct {
         }
         var write_buffer: [4096]u8 = undefined;
         var writer = connection.writer(io, &write_buffer);
-        try writer.interface.print("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.body.len, self.body });
+        try writer.interface.print("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
         try writer.interface.flush();
     }
 };
@@ -1141,27 +1166,76 @@ test "real checks compare hashes at identical versions and do not prepare downlo
     for ([_]bool{ true, false }) |changed| {
         var fixture = try TestFixture.init();
         defer fixture.deinit();
-        const a = std.testing.allocator;
-        const manifest = testManifest(fixture.engine.config, if (changed) "next123" else fixture.engine.config.local.hash);
-        const body = try std.json.Stringify.valueAlloc(a, manifest, .{});
-        defer a.free(body);
-        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
-        var server = ManifestServer{ .listener = try address.listen(std.testing.io, .{}), .body = body };
+        var server = try ManifestServer.init(&fixture.engine);
         defer server.listener.deinit(std.testing.io);
-        const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.listener.socket.address.getPort()});
-        defer a.free(base);
-        fixture.engine.config.base_url = base;
-        var serving = try Io.concurrent(std.testing.io, ManifestServer.serve, .{&server});
-        defer serving.cancel(std.testing.io) catch {};
         try fixture.engine.start();
-        const id = try testRequest(&fixture.engine, .{ .schemaVersion = 1, .action = "check" });
-        try testState(&fixture.engine, &id, .completed);
-        try serving.await(std.testing.io);
+        try server.check(&fixture.engine, if (changed) "next123" else fixture.engine.config.local.hash);
         try std.testing.expectEqual(changed, fixture.engine.info.updateAvailable);
         try std.testing.expect(!fixture.engine.info.updateReady);
         try std.testing.expectEqualStrings("1.0.0", fixture.engine.info.version);
         var iterator = fixture.temporary.dir.iterate();
         while (try iterator.next(std.testing.io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".electrobun-prepare-"));
+    }
+}
+
+test "requestApply rejects a same-version replacement before approval until a fresh check selects it" {
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const engine = &fixture.engine;
+    var server = try ManifestServer.init(engine);
+    defer server.listener.deinit(std.testing.io);
+    try fixture.writePrepared("next123");
+    try engine.start();
+    try server.check(engine, "next123");
+    try std.testing.expect(engine.info.updateReady);
+
+    // Another instance finishes preparing a different build after our check.
+    try fixture.writePrepared("other456");
+    const stale = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+    try testState(engine, &stale, .failed);
+    try std.testing.expect(std.mem.indexOf(u8, engine.info.@"error", "PreparedUpdateChanged") != null);
+    try std.testing.expectEqualStrings("next123", engine.info.hash);
+    try std.testing.expect(!engine.info.updateReady and !engine.quit_ready);
+    try std.testing.expect(engine.approval_operation == null);
+    try fixture.noApplyResources();
+
+    try server.check(engine, "other456");
+    try std.testing.expect(engine.info.updateReady);
+    try std.testing.expectEqualStrings("other456", engine.info.hash);
+    const retry = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+    const token = try testApproval(engine, &retry);
+    _ = try testRequest(engine, .{ .schemaVersion = 1, .action = "approveApply", .operationId = &retry, .approvalId = &token, .approved = false });
+    try testState(engine, &retry, .cancelled);
+    try fixture.noApplyResources();
+}
+
+test "requestApply checks the selected version and artifact even when the build hash matches" {
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const engine = &fixture.engine;
+    var server = try ManifestServer.init(engine);
+    defer server.listener.deinit(std.testing.io);
+    try fixture.writePrepared("next123");
+    try engine.start();
+    try server.check(engine, "next123");
+    try std.testing.expect(engine.info.updateReady);
+
+    const original = try protocol.loadPrepared(engine.allocator, engine.io, engine.config);
+    defer original.deinit();
+    const path = try protocol.preparedPath(engine.allocator, engine.config.channel_root);
+    defer engine.allocator.free(path);
+    for ([_]enum { version, artifact }{ .version, .artifact }) |field| {
+        var changed = original.value;
+        switch (field) {
+            .version => changed.version = "1.0.1",
+            .artifact => changed.artifact_file = "different.tar.zst",
+        }
+        try protocol.atomicWriteJson(engine.allocator, engine.io, engine.config.channel_root, path, changed, 0o600);
+        const stale = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+        try testState(engine, &stale, .failed);
+        try std.testing.expect(std.mem.indexOf(u8, engine.info.@"error", "PreparedUpdateChanged") != null);
+        try std.testing.expect(!engine.info.updateReady and !engine.quit_ready);
+        try fixture.noApplyResources();
     }
 }
 
