@@ -82,6 +82,7 @@
 #include "../shared/windows_dpi.h"
 #include "display_observer.h"
 #include "window_controls.h"
+#include "save_as.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
 #include "../shared/windows_ui_frame_schedule.h"
@@ -5694,6 +5695,20 @@ static WindowData* appWindowData(HWND hwnd) {
     return reinterpret_cast<WindowData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 }
 
+static electrobun::WindowsSaveAs g_saveAs;
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSaveAs(
+    void* window, uint32_t windowId, const char* folder, const char* filename,
+    const char* extensions, uint64_t token, electrobun::WindowsSaveAs::Done done) {
+    if (g_eventLoopStopping.load()) return 9;
+    return g_saveAs.start(static_cast<HWND>(window), windowId, folder, filename,
+                          extensions, token, done);
+}
+
+extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelSaveAs(uint64_t token) {
+    g_saveAs.cancel(token);
+}
+
 static WindowData* checkedWindow(HWND hwnd, uint32_t id) {
     auto* data = appWindowData(hwnd);
     return data && !data->closing && data->windowId == id ? data : nullptr;
@@ -5727,6 +5742,7 @@ static BOOL CALLBACK detachOwnedWindow(HWND child, LPARAM context) {
 
 static void prepareWindowClose(HWND hwnd, WindowData* data) {
     data->closing = true;
+    const auto closingId = data->windowId;
     // DestroyWindow would otherwise recursively destroy owned top-level
     // windows without routing their close notifications through Core.
     EnumThreadWindows(GetCurrentThreadId(), detachOwnedWindow, reinterpret_cast<LPARAM>(hwnd));
@@ -5738,6 +5754,7 @@ static void prepareWindowClose(HWND hwnd, WindowData* data) {
         SetActiveWindow(controls.owner);
         SetFocus(controls.owner);
     }
+    g_saveAs.closeOwner(hwnd, closingId);
 }
 
 // A failed PostMessage otherwise returns a zero-initialized value from
@@ -6393,6 +6410,11 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     switch (msg) {
         case WM_EXECUTE_SYNC_BLOCK:
             MainThreadDispatcher::handleSyncTask(lParam);
+            return 0;
+        case electrobun::WindowsSaveAs::message:
+            g_saveAs.dispatch(wParam, [](HWND owner, uint32_t id) {
+                return !g_eventLoopStopping.load() && checkedWindow(owner, id) != nullptr;
+            });
             return 0;
         case WM_EXECUTE_ASYNC_BLOCK:
             MainThreadDispatcher::handleSyncTask(lParam);
@@ -9077,6 +9099,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
     
     // Initialize the dispatcher
     MainThreadDispatcher::initialize(messageWindow);
+    g_saveAs.initialize(messageWindow);
     
     // Initialize CEF if available
     if (isCEFAvailable()) {
@@ -9184,6 +9207,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             DispatchMessageW(&msg);
         }
     }
+    g_saveAs.shutdown();
     displayObserver.set(g_hInstanceDll, nullptr);
     g_hotkeys.join();
     g_shutdownComplete.store(true);
@@ -9222,11 +9246,13 @@ ELECTROBUN_EXPORT void stopEventLoop() {
     if (isCEFAvailable() && g_cef_initialized.load()) {
         MainThreadDispatcher::dispatch_async([]() {
             // An app can contain WebView2 views even when CEF is available.
+            g_saveAs.shutdown();
             closeWebView2ViewsOnMainThread();
             beginCEFShutdownOnMainThread();
         });
     } else {
         MainThreadDispatcher::dispatch_async([]() {
+            g_saveAs.shutdown();
             closeWebView2ViewsOnMainThread();
             if (g_mainThreadId != 0) {
                 PostThreadMessage(g_mainThreadId, WM_QUIT, 0, 0);
