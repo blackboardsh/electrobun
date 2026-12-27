@@ -795,6 +795,8 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput",
 		"electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest",
 		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
+		"electrobunSetTrayTooltip", "electrobunSetTrayClickHandler", "electrobunSetTrayMenuTrigger",
+		"electrobunPopupTrayMenu", "electrobunUpdateTrayMenu", "electrobunGetTrayBounds", "electrobunGetTrayPopupBounds",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
 		"electrobunWriteClipboard", "electrobunReadClipboard",
 		"notificationCapabilities", "setNotificationHandler", "showNotificationWithOptions",
@@ -2004,11 +2006,15 @@ func (c *Core) SetTrayImage(trayID uint32, image string) error {
 
 // SetTrayMenuJSON replaces the items while retaining the existing tray callback.
 func (c *Core) SetTrayMenuJSON(trayID uint32, menuJSON string) error {
-	var menu any
-	if json.Unmarshal([]byte(menuJSON), &menu) != nil || !validTrayMenu(menu, 0) {
+	if !validTrayMenuJSON(menuJSON) {
 		return errors.New("invalid tray menu")
 	}
 	return c.replaceTrayValue("setTrayMenu", trayID, menuJSON)
+}
+
+func validTrayMenuJSON(menuJSON string) bool {
+	var menu any
+	return json.Unmarshal([]byte(menuJSON), &menu) == nil && validTrayMenu(menu, 0)
 }
 
 // Mirror Spark's menu checks before passing JSON to native menu parsers.
@@ -2057,7 +2063,11 @@ func (c *Core) replaceTrayValue(name string, trayID uint32, value string) error 
 func (c *Core) RemoveTray(trayID uint32) error {
 	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("removeTray"), C.uint32_t(trayID))
-	return c.ensureLastCallSucceeded()
+	if err := c.ensureLastCallSucceeded(); err != nil {
+		return err
+	}
+	setTrayClickCallback(trayID, nil)
+	return nil
 }
 
 func (c *Core) GetTrayBounds(trayID uint32) (Rect, error) {
@@ -2646,6 +2656,7 @@ func (c *Core) SetExitOnLastWindowClosed(enabled bool) error {
 
 func (c *Core) StopEventLoop() error {
 	// Native registration is UI-owned. Detach before stopping the loop.
+	c.detachTrayClicks()
 	c.shutdownPower()
 	_ = c.SetSystemAppearanceChangeHandler(nil)
 	_ = c.SetDisplayChangeHandler(nil)
@@ -2753,6 +2764,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer invalidateWebviews(0)
 	defer invalidateFileViews(0)
 	defer c.SetDisplayChangeHandler(nil)
+	defer c.detachTrayClicks()
 	defer c.shutdownPower()
 	defer c.SetSystemAppearanceChangeHandler(nil)
 	defer c.SetWebviewLifecycleWakeHandler(nil)
