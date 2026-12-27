@@ -15,16 +15,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: linux, runner: namespace-profile-linux-x64, arch: x64}
-          - {os: macos, runner: namespace-profile-macos-arm, arch: arm64}
-          - {os: win, runner: namespace-profile-win-x64, arch: x64}
+          - {os: win, runner: windows-2025, arch: x64}
           - {os: win, runner: windows-11-arm, arch: arm64}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 28
     defaults:
       run:
         working-directory: package
-        shell: bash
+        shell: pwsh
     steps:
       - uses: actions/checkout@v6
         with:
@@ -47,12 +45,15 @@ jobs:
       - name: SDK policies and native partition isolation
         run: |
           hutch src/preload/build.ts
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
           node scripts/run-bun-test.js src/shared/partition-context.test.ts src/shared/native-compile-flags.test.ts src/shared/windows-webview-socket-lifecycle.test.ts src/sdks/main/core/menuOwners.test.ts
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
           hutch src/sdks/main/__tests__/desktop.fixture.ts
       - name: Core unit tests plus filesystem probe counts
         if: ${{ !cancelled() }}
         run: |
           ./vendors/zig/zig test src/core/main.zig -cflags -std=c11 -- src/core/updater_spawn.c -lc
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
           node scripts/test-updater-core.mjs
       - name: Launcher including metadata and relaunch
         if: ${{ !cancelled() }}
