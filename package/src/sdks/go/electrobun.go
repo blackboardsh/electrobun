@@ -776,6 +776,9 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 	// Older Cores still load. Optional desktop operations report ErrUnsupported.
 	for _, name := range []string{
 		"electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent", "electrobunClaimInstance", "electrobunReleaseInstance",
+		"electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
+		"electrobunCopyDisplayJSON", "electrobunBestDisplay", "electrobunLogicalToPhysical",
+		"electrobunPhysicalToLogical", "electrobunSetDisplayChangeHandler",
 		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
 		"notificationCapabilities", "setNotificationHandler", "showNotificationWithOptions",
@@ -2052,25 +2055,34 @@ func (c *Core) IsDockIconVisible() bool {
 	return bool(C.eb_call_bool_ret(c.symbol("isDockIconVisible")))
 }
 
-func (c *Core) GetPrimaryDisplay() (Display, error) {
+func legacyDisplayJSON(c *Core, get unsafe.Pointer) ([]byte, error) {
 	defer pinCoreCall()()
-	ptr := C.eb_call_string_ret(c.symbol("getPrimaryDisplay"))
-	if ptr == nil {
-		return Display{}, errors.New(c.lastErrorPinned())
-	}
-	jsonValue := C.GoString(ptr)
-	return ParseDisplayJSON(jsonValue), nil
-}
-
-func (c *Core) GetAllDisplays() ([]Display, error) {
-	defer pinCoreCall()()
-	ptr := C.eb_call_string_ret(c.symbol("getAllDisplays"))
+	ptr := C.eb_call_string_ret(get)
 	if ptr == nil {
 		return nil, errors.New(c.lastErrorPinned())
 	}
-	jsonValue := C.GoString(ptr)
+	return []byte(C.GoString(ptr)), nil
+}
+
+func (c *Core) GetPrimaryDisplay() (Display, error) {
+	data, err := c.displayJSON(true)
+	if err != nil {
+		return Display{}, err
+	}
+	var display Display
+	if err := json.Unmarshal(data, &display); err != nil {
+		return Display{}, err
+	}
+	return display, nil
+}
+
+func (c *Core) GetAllDisplays() ([]Display, error) {
+	data, err := c.displayJSON(false)
+	if err != nil {
+		return nil, err
+	}
 	var displays []Display
-	if err := json.Unmarshal([]byte(jsonValue), &displays); err != nil {
+	if err := json.Unmarshal(data, &displays); err != nil {
 		return nil, err
 	}
 	return displays, nil
@@ -2610,6 +2622,7 @@ func (c *Core) SetExitOnLastWindowClosed(enabled bool) error {
 
 func (c *Core) StopEventLoop() error {
 	// Native registration is UI-owned. Detach before stopping the loop.
+	_ = c.SetDisplayChangeHandler(nil)
 	callbackMu.RLock()
 	hasListener := notificationHandler != nil
 	callbackMu.RUnlock()
@@ -2703,6 +2716,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer freeChannel()
 	defer pinCoreCall()()
 	defer c.detachLaunchWake()
+	defer c.SetDisplayChangeHandler(nil)
 	status := C.eb_call_run_main_thread(c.symbol("electrobun_core_run_main_thread"), identifier, name, channel, 0)
 	if status != 0 {
 		return errors.New(c.lastErrorPinned())
