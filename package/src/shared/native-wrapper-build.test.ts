@@ -3,7 +3,7 @@ import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper } from "../.
 
 const linuxWrapperObjects = linuxWrapper.objects;
 
-const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture", "webview_html", "wgpu_cube"];
+const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture", "webview_html", "wgpu_cube", "wgpu_request"];
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 test("one CPU builds each shared GTK and CEF object serially", async () => {
@@ -14,7 +14,7 @@ test("one CPU builds each shared GTK and CEF object serially", async () => {
 		busy = true;
 		await nextTurn();
 		const name = sources[built.length];
-		const folder = name === "webview_html" || name === "wgpu_cube" ? "shared" : "linux";
+		const folder = name === "webview_html" || name.startsWith("wgpu_") ? "shared" : "linux";
 		expect(source).toBe(`src/native/${folder}/${name}.cpp`);
 		built.push(object);
 		busy = false;
@@ -33,6 +33,7 @@ test("macOS compiles Objective-C++ and C++ sources into separate link inputs", a
 		["src/native/macos/ui_text.cpp", "src/native/macos/build/ui_text.o"],
 		["src/native/shared/webview_html.cpp", "src/native/macos/build/webview_html.o"],
 		["src/native/shared/wgpu_cube.cpp", "src/native/macos/build/wgpu_cube.o"],
+		["src/native/shared/wgpu_request.cpp", "src/native/macos/build/wgpu_request.o"],
 	]));
 	expect(macosWrapper.objects).toEqual([...built.values()]);
 });

@@ -363,6 +363,7 @@ featureEdges.push(
 	["package/scripts/macos-release.js", macResources],
 	[native + "win/cef_process_helper_win.cpp", winCef],
 	...[native + "shared/wgpu_cube.cpp", native + "shared/wgpu_cube_test.cpp", src + "shared/build-dependencies.ts",
+		native + "shared/wgpu_request.cpp", native + "shared/wgpu_request_test.cpp",
 		"package/hutch.config.ts"].map(input => [input, cubeRunner]),
 	...[native + "macos/ui_text.cpp", "package/build.ts", wrapperManifest,
 		src + "shared/native-compile-flags.ts"].map(input => [input, macTextTest]),
@@ -1228,7 +1229,7 @@ export function analyze(base, head, changed) {
 	for (const file of changed) {
 		if (dataFixtures.has(file) || desktopBridge(file) ||
 			[textBitmap, macWrapperScript, native + "macos/ui_text.cpp"].includes(file) ||
-			file.startsWith(native + "shared/wgpu_cube") || linuxHarness.test(file) ||
+			file.startsWith(native + "shared/wgpu_") || linuxHarness.test(file) ||
 			cefFixtures.has(file) || file === native + "shared/cef_viewport_png.h" ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
 			(!file.startsWith(src) && !file.startsWith("templates/")) ||

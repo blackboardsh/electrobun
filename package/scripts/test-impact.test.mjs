@@ -2099,8 +2099,8 @@ test("cube fake exports reach only the Windows and Linux consumers while the fak
 		native + "linux/tests/run_cef_parent_lifetime.sh");
 	for (const [path, source] of [
 		[fake, ""], [exports, '#include "wgpu_cube_fake.h"'],
-		[shared + "windows_session_integration_test.cpp", '#include "wgpu_cube_fake_exports.h"'],
-		[native + "linux/tests/cef_parent_lifetime_test.cpp", '#include "../../shared/wgpu_cube_fake_exports.h"'],
+		[shared + "windows_cube_test.cpp", '#include "wgpu_cube_fake_exports.h"'],
+		[native + "linux/tests/wgpu_cube_fixture.cpp", '#include "../../shared/wgpu_cube_fake_exports.h"'],
 		[native + "macos/webview_resources_cef.test.mm", '#include "../shared/wgpu_cube_fake.h"'],
 		[shared + "wgpu_cube_test.cpp", '#include "wgpu_cube_fake.h"'], ["package/scripts/test-wgpu-cube.mjs", ""],
 	]) tree.files.set(path, source);

@@ -111,7 +111,7 @@ if [[ "${ELECTROBUN_CEF_ASSET_BENCH:-}" == 1 ]]; then
 fi
 xcrun clang++ "${flags[@]}" -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgsend-selector-stubs \
   -I"$V/cef" -I"$V/wgpu/macos-$arch/include" "$P/webview_resources_cef.test.mm" \
-  "$P/../shared/webview_html.cpp" "$P/../shared/wgpu_cube.cpp" \
+  "$P/../shared/webview_html.cpp" "$P/../shared/wgpu_cube.cpp" "$P/../shared/wgpu_request.cpp" \
   "$V/zig-asar/libasar.dylib" -framework Cocoa -framework WebKit -framework QuartzCore \
   -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit \
   -F"$V/cef/Release" -framework 'Chromium Embedded Framework' \
