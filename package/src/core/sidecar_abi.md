@@ -112,7 +112,8 @@ macOS uses kqueue process events. Linux uses `pidfd_open` where available.
 When seccomp is active or cannot be ruled out, the launcher avoids probing
 that syscall because a filter could terminate it. In this case, or on older
 kernels and headers, each active helper uses one blocking `waitid(WNOWAIT)`
-observer with a 128 KiB stack and one eventfd (at most 16 observers). The
+observer with a 1 MiB stack (including static TLS on glibc) and one eventfd
+(at most 16 observers). The
 launcher joins the observer after signalling the group and before reaping
 the leader. Resource exhaustion fails that start independently. The sandbox
 must permit spawning, waiting, signalling, threading and eventfd creation.

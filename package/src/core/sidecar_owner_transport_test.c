@@ -176,6 +176,12 @@ static void scenario(int mask) {
 }
 
 int main(int argc,char **argv) {
+#if defined(__linux__) && defined(EB_TEST_FORCE_WAITID)
+    // Match Zig's static TLS footprint even when testing with a C launcher.
+    // glibc can reject pthread_create before clone if this does not fit.
+    static _Thread_local volatile unsigned char signal_stack[256 * 1024];
+    signal_stack[argc] = 1;
+#endif
     if (argc==2 && !strcmp(argv[1],"echo")) {
         alarm(5);
         char c;

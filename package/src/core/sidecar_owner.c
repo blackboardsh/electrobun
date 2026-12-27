@@ -267,7 +267,9 @@ static int observe_exit(struct helper *child, int use_pidfd) {
     if (watch && !pthread_attr_init(&attr)) {
         watch->pid = child->pid;
         watch->event = event;
-        int rc = pthread_attr_setstacksize(&attr, 128 * 1024);
+        // glibc fits static TLS into the pthread stack mapping. Zig's
+        // launcher alone reserves 256 KiB for its thread-local signal stack.
+        int rc = pthread_attr_setstacksize(&attr, 1024 * 1024);
         if (!rc) rc = pthread_create(&watch->thread, &attr, await_exit, watch);
         pthread_attr_destroy(&attr);
         if (!rc) {
