@@ -3,6 +3,7 @@ const ui = @import("electrobun_ui");
 const device = @import("component_device.zig");
 test {
     _ = @import("component_presenter.zig");
+    _ = @import("view_sources.zig");
 }
 const expect = std.testing.expect;
 const width = 240;

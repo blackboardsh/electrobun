@@ -1305,23 +1305,31 @@ fn attach(view: ?*anyopaque) callconv(.c) void {
 }
 
 const presenter = @import("presenter.zig");
+const view_sources = @import("view_sources.zig");
 export fn thunderOverlayEnabled() bool {
     return presenter.overlay;
 }
 fn mountView(view: *anyopaque) !void {
-    const id = ui.capi.ebui_create();
-    if (id == 0 or !presenter.attach(id, view)) return error.AttachFailed;
-    if (translucent or presenter.overlay) ui.capi.ebui_set_transparent(id, true);
     {
+        // Compilation uses a private document. Do both reads and compile
+        // before taking the shared UI lock or installing frame callbacks.
+        const tpl = try view_sources.compileOwned(a, try read("view.html"));
+        errdefer tpl.destroy(); // Live reactive bindings retain this template.
+        const css = try read("style.css");
+        const id = ui.capi.ebui_create();
+        if (id == 0 or !presenter.attach(id, view)) {
+            a.free(css);
+            return error.AttachFailed;
+        }
+        if (translucent or presenter.overlay) ui.capi.ebui_set_transparent(id, true);
         ui.capi.lock();
         defer ui.capi.unlock();
-        const engine = ui.capi.engine(id) orelse return error.NoUI;
-        _ = try engine.doc.addStylesheet(try read("style.css"));
-        const tpl = try ui.template.compile(a, try read("view.html"), null);
+        const engine = try view_sources.styleOwned(a, css, ui.capi.engine(id));
         mount = .{ .gpa = a, .ui = engine, .rt = &rt };
-        _ = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
-        mounted = true;
+        const instance = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
+        errdefer instance.destroy();
         try surfaces.watch(&core, window_id, view_id, id, smoke);
+        mounted = true;
     }
     try installTray();
     desktop.didMount();
