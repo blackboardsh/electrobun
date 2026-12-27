@@ -1,5 +1,4 @@
 // Run with a sidecar-capable Hutch, a matching native devkit and macOS command line tools.
-import { bundleSpark } from './spark-bundle.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -35,51 +34,45 @@ function run(app, identifier, optimize) {
   }
 }
 
-const cwd = mkdtempSync(join(tmpdir(), 'Spark sidecars 雪 '))
-try {
-  const identifier = 'org.electrobun.sidecars.' + randomUUID()
-  const config = {
-    app: { name: 'Sidecar Probe', identifier, version: '0.0.1' },
-    release: { generatePatch: false },
-    build: {
-      mac: { bundleMode: 'expanded', createDmg: false, codesign: true, notarize: false },
-      mainProcess: 'spark',
-      spark: { entrypoint: 'main.ts', optimize: 'releaseSmall' },
-      sidecars: {
-        echo: { root: 'workers', mainProcess: 'spark', spark: { entrypoint: 'echo.ts' }, launch: { allowArgs: true } },
-        witness: { root: 'Vendor 名', binary: 'witness' },
+function buildAndRun(optimize) {
+  const cwd = mkdtempSync(join(tmpdir(), 'Spark sidecars 雪 '))
+  try {
+    const identifier = 'org.electrobun.sidecars.' + randomUUID()
+    const config = {
+      app: { name: 'Sidecar Probe', identifier, version: '0.0.1' },
+      release: { generatePatch: false },
+      build: {
+        mac: { bundleMode: 'expanded', createDmg: false, codesign: true, notarize: false },
+        mainProcess: 'spark',
+        spark: { entrypoint: 'main.ts', optimize },
+        sidecars: {
+          echo: { root: 'workers', mainProcess: 'spark', spark: { entrypoint: 'echo.ts' }, launch: { allowArgs: true } },
+          witness: { root: 'Vendor 名', binary: 'witness' },
+        },
       },
-    },
+    }
+    writeFileSync(join(cwd, 'electrobun.config.ts'), 'export default ' + JSON.stringify(config))
+    writeFileSync(join(cwd, 'hutch.config.ts'), 'export default ' + JSON.stringify({ electrobun: { version: product.version } }))
+    writeFileSync(join(cwd, 'view.html'), '<body></body>')
+    writeFileSync(join(cwd, 'style.css'), '')
+    copyFileSync(join(import.meta.dirname, '../../sdks/hop/starter/icon.png'), join(cwd, 'icon.png'))
+    mkdirSync(join(cwd, 'workers'))
+    mkdirSync(join(cwd, 'Vendor 名'))
+    copyFileSync(join(fixture, 'main.ts'), join(cwd, 'main.ts'))
+    copyFileSync(join(fixture, 'echo.ts'), join(cwd, 'workers/echo.ts'))
+    execFileSync('xcrun', ['clang', join(fixture, 'witness.c'), '-o', 'Vendor 名/witness'], { cwd })
+    execFileSync(hutch, ['electrobun', 'build', '--env=dev'], {
+      cwd, stdio: 'inherit', env: { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit },
+    })
+    const app = join(cwd, 'build', 'dev-' + target.os + '-' + target.arch, 'Sidecar Probe-dev.app')
+    // A successful launch alone can't detect a silent fallback to the interpreter.
+    assert.equal(existsSync(join(app, 'Contents/Resources/main.wasm')), optimize === 'releaseSmall')
+    assert.equal(existsSync(join(app, 'Contents/MacOS/spark-guest.dylib')), optimize === 'releaseFast')
+    run(app, identifier, optimize)
+  } finally {
+    rmSync(cwd, { recursive: true })
   }
-  writeFileSync(join(cwd, 'electrobun.config.ts'), 'export default ' + JSON.stringify(config))
-  writeFileSync(join(cwd, 'hutch.config.ts'), 'export default ' + JSON.stringify({ electrobun: { version: product.version } }))
-  writeFileSync(join(cwd, 'view.html'), '<body></body>')
-  writeFileSync(join(cwd, 'style.css'), '')
-  copyFileSync(join(import.meta.dirname, '../../sdks/hop/starter/icon.png'), join(cwd, 'icon.png'))
-  mkdirSync(join(cwd, 'workers'))
-  mkdirSync(join(cwd, 'Vendor 名'))
-  copyFileSync(join(fixture, 'main.ts'), join(cwd, 'main.ts'))
-  copyFileSync(join(fixture, 'echo.ts'), join(cwd, 'workers/echo.ts'))
-  execFileSync('xcrun', ['clang', join(fixture, 'witness.c'), '-o', 'Vendor 名/witness'], { cwd })
-  execFileSync(hutch, ['electrobun', 'build', '--env=dev'], {
-    cwd, stdio: 'inherit', env: { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit },
-  })
-  const app = join(cwd, 'build', 'dev-' + target.os + '-' + target.arch, 'Sidecar Probe-dev.app')
-  const resources = join(app, 'Contents/Resources')
-  assert(existsSync(join(resources, 'main.wasm')))
-  run(app, identifier, 'releaseSmall')
-
-  // Hutch's dev build selects the interpreter. Repackage the same resources
-  // with the AOT guest and runner, keeping the staged helpers and manifest.
-  const fastId = identifier + '.fast'
-  const fast = bundleSpark({ devkit, resources, output: cwd, name: 'Sidecar Fast',
-    identifier: fastId, version: config.app.version, thunder: false, optimize: 'releaseFast' })
-  const supervisor = 'Contents/MacOS/libElectrobunSidecars.dylib'
-  copyFileSync(join(app, supervisor), join(fast, supervisor))
-  assert(existsSync(join(fast, 'Contents/MacOS/spark-guest.dylib')))
-  assert(!existsSync(join(fast, 'Contents/Resources/main.wasm')))
-  execFileSync('codesign', ['--force', '--deep', '-s', '-', fast])
-  run(fast, fastId, 'releaseFast')
-} finally {
-  rmSync(cwd, { recursive: true })
 }
+
+buildAndRun('releaseSmall')
+buildAndRun('releaseFast')
