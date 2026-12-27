@@ -80,6 +80,7 @@
 #include "../shared/windows_profile_paths.h"
 #include "../shared/windows_resource_paths.h"
 #include "../shared/windows_dpi.h"
+#include "../shared/windows_osr_bitmap.h"
 #include "../shared/windows_ui_frame_schedule.h"
 #include "../shared/ui_ime.h"
 #include "../shared/accelerator_parser.h"
@@ -1854,102 +1855,49 @@ private:
 class OSRWindow {
 public:
     OSRWindow(HWND parent, int x, int y, int width, int height)
-        : parent_(parent), pixel_buffer_(nullptr),
-          buffer_width_(0), buffer_height_(0), buffer_size_(0),
-          browser_(nullptr) {
-    }
-
-    ~OSRWindow() {
-        if (pixel_buffer_) {
-            free(pixel_buffer_);
-            pixel_buffer_ = nullptr;
-        }
-    }
+        : parent_(parent), browser_(nullptr) {}
 
     void SetBrowser(CefRefPtr<CefBrowser> browser) {
         browser_ = browser;
     }
 
     void UpdateBuffer(const void* buffer, int width, int height) {
-        if (!buffer || width <= 0 || height <= 0 || !parent_) {
-            return;
-        }
+        if (!parent_ || !buffer || width <= 0 || height <= 0) return;
 
-        size_t required_size = (size_t)width * (size_t)height * 4; // BGRA
-
-        // Reallocate buffer if needed
-        if (buffer_size_ < required_size) {
-            if (pixel_buffer_) {
-                free(pixel_buffer_);
+        HDC hdc = GetDC(nullptr);
+        if (!hdc) return;
+        HDC memDC = CreateCompatibleDC(hdc);
+        if (memDC) {
+            HBITMAP bitmap = electrobun::createOSRBitmap(memDC, buffer, width, height);
+            if (bitmap) {
+                HGDIOBJ previous = SelectObject(memDC, bitmap);
+                if (previous) {
+                    UpdateLayeredWindow(hdc, memDC, width, height);
+                    SelectObject(memDC, previous);
+                }
+                DeleteObject(bitmap);
             }
-            pixel_buffer_ = (unsigned char*)malloc(required_size);
-            if (!pixel_buffer_) {
-                buffer_size_ = 0;
-                return;
-            }
-            buffer_size_ = required_size;
+            DeleteDC(memDC);
         }
-
-        memcpy(pixel_buffer_, buffer, required_size);
-        buffer_width_ = width;
-        buffer_height_ = height;
-
-        UpdateLayeredWindow();
+        ReleaseDC(nullptr, hdc);
     }
 
-    void UpdateLayeredWindow() {
-        if (!parent_ || !pixel_buffer_ || buffer_width_ == 0 || buffer_height_ == 0) {
-            return;
+    void UpdateLayeredWindow(HDC hdc, HDC memDC, int width, int height) {
+        RECT rect{};
+        if (!GetWindowRect(parent_, &rect)) return;
+        POINT ptSrc = {0, 0};
+        POINT ptDest = {rect.left, rect.top};
+        SIZE size = {width, height};
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+
+        // Transparent windows are created for composition
+        // (WS_EX_NOREDIRECTIONBITMAP); this CPU path needs a layered one.
+        const LONG exStyle = GetWindowLong(parent_, GWL_EXSTYLE);
+        if (!(exStyle & WS_EX_LAYERED)) {
+            SetWindowLong(parent_, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
         }
 
-        HDC hdc = GetDC(NULL);
-        HDC memDC = CreateCompatibleDC(hdc);
-
-        BITMAPINFO bmi = {};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = buffer_width_;
-        bmi.bmiHeader.biHeight = -buffer_height_; // Top-down DIB
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        void* bits = nullptr;
-        HBITMAP hBitmap = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-
-        if (hBitmap && bits) {
-            // Copy pixel buffer to DIB section
-            memcpy(bits, pixel_buffer_, buffer_size_);
-
-            HBITMAP oldBitmap = (HBITMAP)SelectObject(memDC, hBitmap);
-
-            POINT ptSrc = {0, 0};
-            SIZE size = {buffer_width_, buffer_height_};
-            BLENDFUNCTION blend = {};
-            blend.BlendOp = AC_SRC_OVER;
-            blend.SourceConstantAlpha = 255;
-            blend.AlphaFormat = AC_SRC_ALPHA;
-
-            // Get the window's current position for UpdateLayeredWindow
-            RECT rect;
-            GetWindowRect(parent_, &rect);
-            POINT ptDest = {rect.left, rect.top};
-
-            // Transparent windows are created for composition
-            // (WS_EX_NOREDIRECTIONBITMAP); this CPU path needs a layered one.
-            const LONG exStyle = GetWindowLong(parent_, GWL_EXSTYLE);
-            if (!(exStyle & WS_EX_LAYERED)) {
-                SetWindowLong(parent_, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-            }
-
-            // Update the parent window's layer with the CEF-rendered content
-            ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
-
-            SelectObject(memDC, oldBitmap);
-            DeleteObject(hBitmap);
-        }
-
-        DeleteDC(memDC);
-        ReleaseDC(NULL, hdc);
+        ::UpdateLayeredWindow(parent_, hdc, &ptDest, &size, memDC, &ptSrc, 0, &blend, ULW_ALPHA);
     }
 
     HWND GetHWND() const { return parent_; }
@@ -2064,10 +2012,6 @@ public:
 
 private:
     HWND parent_;
-    unsigned char* pixel_buffer_;
-    int buffer_width_;
-    int buffer_height_;
-    size_t buffer_size_;
     CefRefPtr<CefBrowser> browser_;
 };
 

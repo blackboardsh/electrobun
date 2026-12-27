@@ -7,6 +7,8 @@
 #include <string>
 #include <thread>
 #include "callbacks.h"
+#include "windows_osr_bitmap.h"
+#include <vector>
 #pragma comment(lib, "windowsapp.lib")
 
 using namespace electrobun;
@@ -28,6 +30,30 @@ struct Region {
     ~Region() { DeleteObject(value); }
 };
 
+static void testOSRBitmapResize() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    require(dc != nullptr, "Create OSR test DC");
+    const SIZE sizes[] = {{640, 480}, {17, 3}, {1, 1}, {37, 83}, {83, 37}};
+    for (auto [width, height] : sizes) {
+        std::vector<uint32_t> frame(width * height);
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] = 0xff000000u | static_cast<uint32_t>(i);
+        HBITMAP bitmap = createOSRBitmap(dc, frame.data(), width, height);
+        require(bitmap != nullptr, "Copy current CEF frame to DIB");
+        BITMAP info{};
+        require(GetObjectW(bitmap, sizeof(info), &info) == sizeof(info) &&
+            info.bmBits && info.bmWidth == width && info.bmHeight == height &&
+            info.bmWidthBytes == width * 4 && info.bmBitsPixel == 32,
+            "DIB must fit the current physical size after shrink and grow");
+        require(std::memcmp(info.bmBits, frame.data(), frame.size() * 4) == 0, "Preserve BGRA rows");
+        require(DeleteObject(bitmap), "Release OSR bitmap");
+    }
+    const uint32_t pixel = 0;
+    require(!createOSRBitmap(dc, nullptr, 1, 1) && !createOSRBitmap(dc, &pixel, 1, 0) &&
+        !createOSRBitmap(dc, &pixel, -1, 1) && !createOSRBitmap(dc, &pixel, INT32_MAX, 1) &&
+        !createOSRBitmap(dc, &pixel, 65536, 65536), "Reject invalid OSR geometry");
+    require(DeleteDC(dc), "Release OSR test DC");
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -43,6 +69,7 @@ int wmain(int argc, wchar_t** argv) {
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner)));
         return EXCEPTION_EXECUTE_HANDLER;
     });
+    testOSRBitmapResize();
     require(argc == 2, "Pass the freshly built native wrapper DLL");
     HMODULE module = LoadLibraryW(argv[1]);
     require(module != nullptr, "LoadLibraryW failed");
