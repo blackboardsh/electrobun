@@ -13,6 +13,7 @@ const fixtures = [
   "test-macos-text-drag.sh",
   "test-macos-frame-policy.sh",
   "test-macos-webview-policy.sh",
+  "test-macos-webview-downloads.sh",
   "test-macos-inspector-layout.sh",
   "test-macos-spell-check.sh",
   "test-macos-cookies.sh",

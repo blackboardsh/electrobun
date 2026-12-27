@@ -31,6 +31,7 @@ static bool wgpuDebugEnabled() {
 #include "frame_policy.h"
 #include "webview_lifecycle.h"
 #include "webview_creation.h"
+#include "webview_downloads.h"
 #include "cookie_properties.h"
 #include "partition_data_store.h"
 #include "global_shortcuts.h"
@@ -1059,6 +1060,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 @property(nonatomic, strong)
     NSMutableDictionary<NSValue *, NSString *> *downloadPaths;
 @property(nonatomic, strong) NSMutableSet<WKDownload *> *observedDownloads;
+- (void)retireLegacyDownloads;
 @property(nonatomic, assign) BOOL spellCheckConfigured;
 @property(nonatomic, assign) BOOL spellCheckEnabled;
 @property(nonatomic, assign) BOOL hasFinishedNavigation;
@@ -1088,6 +1090,10 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
+@property(nonatomic, strong) EBDownloads *downloads;
+@property(nonatomic) BOOL downloadsClosed;
+- (BOOL)canDownload;
+- (void)closeDownloads;
 @property(nonatomic) BOOL policyEligible;
 @property(nonatomic, copy) BOOL (^navigationGuard)(NSString *url);
 @property(nonatomic, strong) EBWebviewPolicy *strictPolicy;
@@ -2304,18 +2310,18 @@ static void schedulePendingResizeDrain() {
 - (void)webView:(WKWebView *)webView
      navigationAction:(WKNavigationAction *)navigationAction
     didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
-  if (self.navigationGuard) return [download cancel:nil];
+  if (!self.focusOwner.canDownload) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation action became download");
-  download.delegate = self;
+  download.delegate = self.focusOwner.downloads ?: (id<WKDownloadDelegate>)self;
 }
 
 // Called when navigationResponse policy returns .download
 - (void)webView:(WKWebView *)webView
     navigationResponse:(WKNavigationResponse *)navigationResponse
      didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
-  if (self.navigationGuard) return [download cancel:nil];
+  if (!self.focusOwner.canDownload) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation response became download");
-  download.delegate = self;
+  download.delegate = self.focusOwner.downloads ?: (id<WKDownloadDelegate>)self;
 }
 
 // WKDownloadDelegate methods
@@ -2325,6 +2331,14 @@ static void schedulePendingResizeDrain() {
                  completionHandler:
                      (void (^)(NSURL *_Nullable destination))completionHandler
     API_AVAILABLE(macos(11.3)) {
+  WKWebViewImpl *owner = self.focusOwner;
+  if (!owner.canDownload) return completionHandler(nil);
+  // The host may have opted in between navigation and the response.
+  if (owner.downloads) {
+    [owner.downloads download:download decideDestinationUsingResponse:response
+            suggestedFilename:suggestedFilename completionHandler:completionHandler];
+    return;
+  }
   NSLog(@"DEBUG WKWebView Download: Deciding destination for %@",
         suggestedFilename);
 
@@ -2391,11 +2405,21 @@ static void schedulePendingResizeDrain() {
                            strdup([eventData UTF8String]));
     }
 
-    completionHandler(destinationURL);
+    completionHandler(owner.canDownload ? destinationURL : nil);
   } else {
     NSLog(@"ERROR WKWebView Download: Could not find Downloads directory");
     completionHandler(nil);
   }
+}
+
+- (void)retireLegacyDownloads {
+  for (WKDownload *download in self.observedDownloads) {
+    download.delegate = nil;
+    [download.progress removeObserver:self forKeyPath:@"fractionCompleted"];
+    [download cancel:nil];
+  }
+  [self.observedDownloads removeAllObjects];
+  [self.downloadPaths removeAllObjects];
 }
 
 - (void)downloadDidFinish:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
@@ -2787,6 +2811,20 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 }
 
 @implementation WKWebViewImpl
+
+- (BOOL)canDownload {
+  return !self.downloadsClosed && !self.isRemoved && !self.strictPolicy &&
+         !self.navigationGuard && !g_eventLoopStopping.load() &&
+         globalAbstractViews[@(self.webviewId)] == self;
+}
+
+- (void)closeDownloads {
+  if (self.downloadsClosed) return;
+  self.downloadsClosed = YES;
+  [self.downloads close];
+  MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+  [navigation retireLegacyDownloads];
+}
 
 - (void)setNavigationRulesFromJSON:(const char *)json {
   if (!self.navigationGuard) return [super setNavigationRulesFromJSON:json];
@@ -3202,6 +3240,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  [self closeDownloads];
   [self.strictPolicy detach];
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
@@ -8117,6 +8156,14 @@ private:
 
 @end
 
+static void closeWebviewDownloads(NSWindow *owner) {
+  for (AbstractView *view in globalAbstractViews.allValues) {
+    if (![view isKindOfClass:WKWebViewImpl.class]) continue;
+    WKWebViewImpl *wk = (WKWebViewImpl *)view;
+    if (!owner || wk.webView.window == owner) [wk closeDownloads];
+  }
+}
+
 static void closeFileDrags(NSWindow *owner) {
   for (NSWindow *window in owner ? @[owner] : NSApp.windows) {
     for (NSView *view in [window.contentView.subviews copy])
@@ -8135,6 +8182,7 @@ static void closeFileDrags(NSWindow *owner) {
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
   g_eventLoopStopping.store(true);
+  closeWebviewDownloads(nil);
   closeFileDrags(nil);
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
@@ -8247,6 +8295,7 @@ static void closeFileDrags(NSWindow *owner) {
     ElectrobunWindow *host = (ElectrobunWindow *)window;
     host.webFocusClosing = YES;
     host.reportedWebFocus = nil;
+    closeWebviewDownloads(window);
     closeFileDrags(window);
     electrobun::closeSavePanels(window);
     electrobun::windowClosing(window);
@@ -8476,6 +8525,7 @@ extern "C" void stopEventLoop() {
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
       electrobun::closeWebviewOutputs();
+      closeWebviewDownloads(nil);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -8489,6 +8539,7 @@ extern "C" void stopEventLoop() {
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
       electrobun::closeWebviewOutputs();
+      closeWebviewDownloads(nil);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -9464,6 +9515,44 @@ extern "C" bool webviewSetSpellCheck(AbstractView *abstractView, bool enabled) {
   return runOnMainThreadSyncBool(^bool {
     return [abstractView setSpellCheck:enabled ? YES : NO] == YES;
   });
+}
+
+extern "C" uint32_t installWebviewDownloads(uint32_t viewId, EBDownloadObserver observer) {
+  if (!viewId || !observer) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(viewId)];
+    if (!tracked || tracked.isRemoved) return;
+    if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+    WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+    if (!owner.canDownload || owner.downloads) { status = 2; return; }
+    EBDownloads *downloads = [EBDownloads new];
+    downloads.viewId = viewId;
+    downloads.observer = observer;
+    __weak WKWebViewImpl *weakOwner = owner;
+    downloads.live = ^BOOL{ return weakOwner.canDownload; };
+    owner.downloads = downloads;
+    status = 0;
+  });
+  return status;
+}
+
+extern "C" uint32_t controlWebviewDownload(uint32_t viewId, uint32_t downloadId,
+                                           uint32_t action, const char *destination) {
+  if (!viewId || !downloadId || action < 1 || action > 4 ||
+      ((action == 1) != (destination != nullptr))) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(viewId)];
+    if (![tracked isKindOfClass:WKWebViewImpl.class] || tracked.isRemoved) return;
+    EBDownloads *downloads = ((WKWebViewImpl *)tracked).downloads;
+    if (!downloads) { status = 2; return; }
+    NSString *path = destination ? [NSString stringWithUTF8String:destination] : nil;
+    status = [downloads control:downloadId action:action path:path];
+  });
+  return status;
 }
 
 // The immutable guard is installed on a new, empty sandbox. Updates through
