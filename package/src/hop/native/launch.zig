@@ -34,6 +34,8 @@ pub fn Launch(comptime Caller: type, comptime Host: type, comptime Desktop: type
             argv = args;
         }
 
+        fn deferOpen() callconv(.c) void {}
+
         pub fn claim(c: *Caller, p: i32) i32 {
             const app = info orelse return -9;
             // A primary receives secondary launches on a listener thread.
@@ -57,6 +59,19 @@ pub fn Launch(comptime Caller: type, comptime Host: type, comptime Desktop: type
             }, .{ .emit_null_optional_fields = false }) catch return -4;
             defer a.free(json);
             if (json.len > max_bytes) return -5;
+            // Install Core's persistent AppKit bridge before forwarding can
+            // start. A transient wake flushes cold opens into the FIFO, but
+            // consumes nothing. Detach immediately so legacy onOpenURL apps
+            // keep receiving opens even if they never call onLaunch. A later
+            // onLaunch subscription gets a fresh wake for pending entries.
+            if (@import("builtin").os.tag == .macos and handler == null) {
+                if (Host.backend.lib.lookup(Set, "electrobunSetLaunchWakeHandler")) |attach| {
+                    const attached = status(attach(deferOpen));
+                    if (attached != 0) return attached;
+                    const detached = status(attach(null));
+                    if (detached != 0) return detached;
+                }
+            }
             var primary: u32 = 0;
             const result = status(call(json.ptr, @intCast(json.len), &primary));
             if (result != 0) return result;
@@ -311,4 +326,92 @@ test "listener drains cold opens once, stops on detach and resumes for warm laun
     Bridge.shutdown();
     try expect(2, Mock.releases);
     try std.testing.expect(Mock.registered == null);
+}
+
+test "cold AppKit open precedes forwarding even when Spark subscribes after claiming" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const Mock = struct {
+        const Self = @This();
+        const Caller = struct { name: []const u8 = "" };
+        const Bridge = Launch(Caller, Self, Self);
+        const action: []const u8 = "receive";
+        const handlers = struct {
+            const items: []const *const []const u8 = &.{&action};
+        };
+        const backend = struct {
+            const lib = struct {
+                fn lookup(comptime T: type, comptime name: []const u8) ?T {
+                    return @field(Self, name);
+                }
+            };
+        };
+        var installed = false;
+        var registered: ?Wake = null;
+        var fifo: [2]u8 = undefined;
+        var count: usize = 0;
+        var consumed: usize = 0;
+        var delivered: usize = 0;
+        var caller: Caller = .{};
+        fn electrobunSetLaunchWakeHandler(w: ?Wake) callconv(.c) u32 {
+            // Core installs the AppKit bridge once, even across wake detaches.
+            if (w != null and !installed) {
+                installed = true;
+                fifo[count] = 'C';
+                count += 1;
+            }
+            registered = w;
+            if (w) |signal| if (count > consumed) signal();
+            return 0;
+        }
+        fn electrobunClaimInstance(_: [*]const u8, _: u32, primary: *u32) callconv(.c) u32 {
+            primary.* = 1;
+            // Simulate a secondary delivering while the primary starts.
+            if (count < fifo.len) {
+                fifo[count] = 'F';
+                count += 1;
+            }
+            return 0;
+        }
+        fn electrobunReadLaunchEvent(out: ?[*]u8, _: u32, len: *u32) callconv(.c) u32 {
+            if (consumed == count) return 8;
+            len.* = 1;
+            out.?[0] = fifo[consumed];
+            consumed += 1;
+            return 0;
+        }
+        fn electrobunReleaseInstance() callconv(.c) u32 {
+            return 0;
+        }
+        fn read(c: *Caller, _: i32) ![]u8 {
+            return a.dupe(u8, c.name);
+        }
+        fn validLaunchHandler(_: []const u8) bool {
+            return true;
+        }
+        fn launchURL(_: []const u8) void {}
+        fn shutdownURL() void {}
+        fn dispatch(_: []const u8, _: ?i32) void {
+            std.debug.assert(Bridge.current[0] == fifo[delivered]);
+            delivered += 1;
+        }
+    };
+    const B = Mock.Bridge;
+    const t = std.testing;
+    B.configure(.{ .identifier = "app", .channel = "dev", .name = "Test" }, &.{});
+    defer B.shutdown();
+    try t.expectEqual(1, B.claim(&Mock.caller, 0));
+    // A legacy-only app must have access to the unclaimed URLs at this point.
+    try t.expect(Mock.registered == null);
+    try t.expectEqual(0, Mock.consumed);
+    Mock.caller.name = Mock.action;
+    try t.expectEqual(0, B.listen(&Mock.caller, 0));
+    try t.expect(B.posted.load(.acquire));
+    B.drain(null);
+    try t.expectEqualStrings("CF", &Mock.fifo);
+    try t.expectEqual(2, Mock.delivered);
+    const active = Mock.registered.?;
+    Mock.caller.name = "";
+    try t.expectEqual(0, B.releaseInstance(&Mock.caller));
+    try t.expectEqual(1, B.claim(&Mock.caller, 0));
+    try t.expect(Mock.registered == active);
 }
