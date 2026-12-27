@@ -1,5 +1,6 @@
 const std = @import("std");
 const api = @import("api.zig");
+const relaunch = @import("relaunch.zig");
 const launch = @import("launch.zig");
 const builtin = @import("builtin");
 const synchronization = @import("synchronization.zig");
@@ -5827,6 +5828,31 @@ test "sidecar shutdown is terminal and never loads a helper library" {
     try std.testing.expectEqual(api.Status.ok, loader.shutdown(0));
     try std.testing.expectEqual(api.Status.closed, loader.load());
     try std.testing.expect(loader.get() == null);
+}
+
+var relaunch_pending: std.atomic.Value(bool) = .init(false);
+
+/// Only the trusted main process may call this, after its normal quit veto
+/// checks. Failure does not begin teardown. Success takes the ordinary exit path.
+export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
+    if (json == null or len == 0 or len > relaunch.max_bytes) return .invalid_argument;
+    if (relaunch_pending.swap(true, .acq_rel)) return .would_block;
+    defer relaunch_pending.store(false, .release);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ticket = if (builtin.os.tag == .windows)
+        (std.process.Environ{ .block = .global }).getAlloc(a, relaunch.key) catch return .unavailable
+    else
+        std.mem.span(std.c.getenv(relaunch.key) orelse return .unavailable);
+    if (!ensureNativeWrapperLoaded()) return .unavailable;
+    relaunch.publish(a, coreIo(), ticket, json.?[0..len]) catch |err| return switch (err) {
+        error.InvalidTicket, error.NoMailbox => .unavailable,
+        error.OutOfMemory => .failed,
+        else => .invalid_argument,
+    };
+    quitGracefully(relaunch.exit_code, 5000);
+    return .failed;
 }
 
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
