@@ -1,5 +1,6 @@
 const std = @import("std");
 const api = @import("api.zig");
+const launch = @import("launch.zig");
 const builtin = @import("builtin");
 const synchronization = @import("synchronization.zig");
 const insights = @import("insights.zig");
@@ -3166,6 +3167,7 @@ export fn electrobun_core_run_main_thread(
         name,
         if (install_root_name) |value| value.ptr else channel,
     );
+    shutdownLaunchEvents();
     updaterShutdown();
     insightsShutdown();
     native_wrapper_state.force_exit(mainThreadExitCode(exit_code));
@@ -5160,11 +5162,78 @@ export fn sessionClearStorageData(
     session_clear_storage_data(partition_identifier, storage_types_json);
 }
 
+var launch_events: launch.Queue = .{ .allocator = allocator };
+var launch_bridge_mutex: synchronization.Mutex = .init;
+var launch_bridge: enum { idle, attached, closed } = .idle;
+const NativeURLSetter = *const fn (?URLOpenHandler) callconv(.c) void;
+
+fn enqueueLaunchURL(url: []const u8) api.Status {
+    return launch_events.openURL(coreIo(), url);
+}
+
+fn enqueueSecondInstance(argv: []const []const u8, cwd: []const u8) api.Status {
+    return launch_events.secondInstance(coreIo(), argv, cwd);
+}
+
+fn nativeLaunchURL(url: [*:0]const u8) callconv(.c) void {
+    // AppKit has no backpressure channel. Never log URLs or OAuth payloads.
+    _ = enqueueLaunchURL(std.mem.span(url));
+}
+
+fn installLaunchBridge() api.Status {
+    // Windows and Linux use the launcher's association arguments. Their
+    // legacy native URL setters are stubs. AppKit buffers until registration.
+    if (builtin.os.tag != .macos) return .ok;
+    launch_bridge_mutex.lockUncancelable(coreIo());
+    defer launch_bridge_mutex.unlock(coreIo());
+    switch (launch_bridge) {
+        .closed => return .closed,
+        .attached => return .ok,
+        .idle => {},
+    }
+    const set = lookupNativeSymbol(NativeURLSetter, "setURLOpenHandler") orelse return .unavailable;
+    // Install before registering either consumer. The first native setter
+    // can synchronously deliver cold opens, which only append to our FIFO.
+    set(nativeLaunchURL);
+    launch_bridge = .attached;
+    return .ok;
+}
+
+fn shutdownLaunchEvents() void {
+    launch_events.close(coreIo());
+    if (builtin.os.tag == .macos) {
+        launch_bridge_mutex.lockUncancelable(coreIo());
+        const attached = launch_bridge == .attached;
+        launch_bridge = .closed;
+        launch_bridge_mutex.unlock(coreIo());
+        if (attached) {
+            if (lookupOptionalNativeSymbol(NativeURLSetter, "setURLOpenHandler")) |set| set(null);
+        }
+    }
+}
+
+export fn electrobunSetLaunchWakeHandler(handler: ?launch.Wake) api.Status {
+    if (handler != null) {
+        const status = installLaunchBridge();
+        if (status != .ok) return status;
+    }
+    return launch_events.setWake(coreIo(), handler);
+}
+
+export fn electrobunReadLaunchEvent(bytes: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const len = out_length orelse return .invalid_argument;
+    if (bytes == null and capacity != 0) return .invalid_argument;
+    return launch_events.read(coreIo(), if (bytes) |data| data[0..capacity] else &.{}, len);
+}
+
 export fn setURLOpenHandler(handler: ?URLOpenHandler) void {
     clearLastError();
-    const SetURLOpenHandlerFn = *const fn (?URLOpenHandler) callconv(.c) void;
-    const set_url_open_handler = lookupNativeSymbol(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return;
-    set_url_open_handler(handler);
+    if (handler != null and installLaunchBridge() != .ok) {
+        setLastError("URL delivery unavailable", .{});
+        return;
+    }
+    if (launch_events.setLegacy(coreIo(), handler) != .ok)
+        setLastError("Launch queue closed", .{});
 }
 
 export fn setAppReopenHandler(handler: ?AppReopenHandler) void {
@@ -5194,6 +5263,7 @@ export fn setExitOnLastWindowClosed(enabled: bool) void {
 }
 
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
+    shutdownLaunchEvents();
     updaterShutdown();
     insightsShutdown();
     clearLastError();
@@ -5237,6 +5307,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 }
 
 export fn forceExit(code: c_int) void {
+    shutdownLaunchEvents();
     updaterShutdown();
     insightsShutdown();
     clearLastError();
@@ -5725,4 +5796,21 @@ test "tray replacement rejects stale IDs and preserves a valid menu after bad in
         try std.testing.expect(electrobun_core_last_error()[0] != 0);
         try std.testing.expectEqualStrings(good, tray_registry.get(1).?.menu_config.?);
     }
+}
+
+test "launch ABI validates storage and consumes exactly one complete payload" {
+    defer {
+        launch_events.close(coreIo());
+        launch_events = .{ .allocator = allocator };
+    }
+    try std.testing.expectEqual(.ok, enqueueSecondInstance(&.{ "one", "two" }, "/tmp"));
+    var n: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunReadLaunchEvent(null, 0, null));
+    try std.testing.expectEqual(.invalid_argument, electrobunReadLaunchEvent(null, 1, &n));
+    try std.testing.expectEqual(.buffer_too_small, electrobunReadLaunchEvent(null, 0, &n));
+    const bytes = try std.testing.allocator.alloc(u8, n);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(.ok, electrobunReadLaunchEvent(bytes.ptr, n, &n));
+    try std.testing.expectEqualStrings("{\"kind\":\"second-instance\",\"argv\":[\"one\",\"two\"],\"cwd\":\"/tmp\"}", bytes);
+    try std.testing.expectEqual(.would_block, electrobunReadLaunchEvent(null, 0, &n));
 }

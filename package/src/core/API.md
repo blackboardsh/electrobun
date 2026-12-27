@@ -84,3 +84,41 @@ Do not free it. New status-returning operations report their outcome directly.
 Release each non-null `clipboardReadImage` result exactly once with
 `clipboardFreeImage` from the same Core instance. Do not use the host allocator.
 For bounded caller-owned reads, use `clipboardCopyPNG` instead.
+
+## Launch events
+
+```c
+uint32_t electrobunSetLaunchWakeHandler(void (*handler)(void));
+uint32_t electrobunReadLaunchEvent(uint8_t *bytes, uint32_t capacity, uint32_t *out_length);
+```
+
+The trusted main process registers one wake callback. The callback can run
+synchronously during registration or on a producer thread. Only schedule a
+drain on the application loop in the callback. Do not wait on that loop or
+stop the launcher from the callback. Keep it alive until unregistered with
+NULL. Detaching from inside a callback does not cancel that in-flight call.
+
+Each wake covers the entire queue. Read until `would_block` (empty), including
+events that arrived during the drain. Each successful read removes one event
+and copies exactly `*out_length` UTF-8 JSON bytes without a terminator. The
+caller owns the output. NULL with zero capacity probes the length. A short
+buffer returns `buffer_too_small` and the required size without consuming the
+event. Use a single reader. Ignore unknown future fields.
+
+- `{"kind":"url","url":"example://path"}` preserves the original encoded URL.
+- `{"kind":"file","url":"file:///tmp/example%20file"}` identifies file URLs.
+- `{"kind":"second-instance","argv":["--","file"],"cwd":"/tmp"}` carries the
+  application arguments and original working directory.
+
+While a wake handler is installed, the queue consumes URL and file opens
+instead of the legacy callback. On detach any unclaimed URLs become available
+to the legacy callback again. Separate identical opens remain separate events.
+Late SDKs should register before reading so AppKit can transfer pending opens.
+The queue is process-local, volatile, and cleared on shutdown. Never log
+launch payloads or forward them to untrusted web content.
+
+The queue accepts up to 128 entries and 2 MiB of payload storage, including
+legacy URL copies. Each event accepts up to 256 KiB of input text, 4,096
+arguments and 1 MiB of JSON. Reject malformed UTF-8 and embedded NULs. Failed
+admission leaves previous entries intact. Forwarding code must acknowledge
+only accepted events and handle backpressure. AppKit has no retry channel.
