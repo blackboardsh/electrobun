@@ -3413,6 +3413,68 @@ impl PowerEvent {
 pub type PowerEventHandler = extern "C" fn(u32, u32, u32, u32);
 type SetPowerEventFn = unsafe extern "C" fn(Option<PowerEventHandler>) -> u32;
 
+// Core has one observer per loaded library. Track Rust clients by stable
+// allocation identity, independent of Core moves and reused callback addresses.
+struct PowerClient(SetPowerEventFn);
+
+#[derive(Default)]
+struct PowerSlot {
+    owner: Option<usize>,
+    changing: bool,
+}
+
+impl PowerClient {
+    fn change(
+        &self,
+        handler: Option<PowerEventHandler>,
+        dropping: bool,
+    ) -> Result<(), DesktopError> {
+        use std::collections::BTreeMap;
+        static SLOTS: Mutex<BTreeMap<usize, PowerSlot>> = Mutex::new(BTreeMap::new());
+        let slots = || SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let setter = self.0 as usize;
+        let client = self as *const Self as usize;
+        let replacing = {
+            let mut all = slots();
+            if handler.is_none() && !all.contains_key(&setter) {
+                return Ok(());
+            }
+            let slot = all.entry(setter).or_default();
+            if slot.changing {
+                // A replacement in progress owns cleanup if it fails after
+                // the old client has gone away.
+                if dropping && slot.owner == Some(client) {
+                    slot.owner = None;
+                }
+                return Err(DesktopError::WouldBlock);
+            }
+            if handler.is_none() && slot.owner != Some(client) {
+                return Ok(());
+            }
+            slot.changing = true;
+            slot.owner.is_some()
+        };
+        // Native dispatch may synchronously reenter the SDK.
+        let result = desktop_status(unsafe { (self.0)(handler) }, 0);
+        let mut all = slots();
+        let slot = all.get_mut(&setter).unwrap();
+        if result.is_ok() || dropping {
+            slot.owner = handler.map(|_| client);
+        }
+        if slot.owner.is_some() {
+            slot.changing = false;
+        } else {
+            if result.is_err() && replacing && !dropping {
+                drop(all);
+                unsafe { (self.0)(None) };
+                all = slots();
+            }
+            all.remove(&setter);
+        }
+        result
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SleepInhibitorKind {
@@ -3475,19 +3537,18 @@ impl Core {
     }
 
     /// Register once on the owner thread and read [Core::get_power_state]
-    /// for the initial snapshot. Pass None to detach before stopping the UI.
+    /// for the initial snapshot. A successful registration replaces the prior
+    /// process-wide handler. Only the current Rust owner detaches on None or drop.
+    /// Serialize changes through this SDK instance. Registrations made outside
+    /// it cannot be tracked. Pass None to detach before stopping the UI.
     pub fn set_power_event_handler(
         &self,
         handler: Option<PowerEventHandler>,
     ) -> Result<(), DesktopError> {
         let set: SetPowerEventFn = self.desktop_symbol("electrobunSetPowerEventHandler")?;
-        let mut unregister = self
-            .power_unregister
-            .try_lock()
-            .map_err(|_| DesktopError::WouldBlock)?;
-        desktop_status(unsafe { set(handler) }, 0)?;
-        *unregister = handler.map(|_| set);
-        Ok(())
+        self.power_client
+            .get_or_init(|| Box::new(PowerClient(set)))
+            .change(handler, false)
     }
 
     /// Acquire a scoped inhibitor using a short human-readable UTF-8 reason.
@@ -5651,7 +5712,7 @@ pub struct Core {
     lifecycle_unregister: Mutex<Option<SetLifecycleWakeFn>>,
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
-    power_unregister: Mutex<Option<SetPowerEventFn>>,
+    power_client: std::sync::OnceLock<Box<PowerClient>>,
     inhibitors: std::sync::OnceLock<Result<Inhibitors, DesktopError>>,
     appearance_unregister: Mutex<Option<SetAppearanceFn>>,
     display_unregister: Mutex<Option<SetDisplayChangeFn>>,
@@ -5827,7 +5888,7 @@ impl Core {
             lifecycle_unregister: Mutex::new(None),
             launch: Mutex::new(LaunchState::default()),
             notification_unregister: Mutex::new(None),
-            power_unregister: Mutex::new(None),
+            power_client: std::sync::OnceLock::new(),
             inhibitors: std::sync::OnceLock::new(),
             appearance_unregister: Mutex::new(None),
             display_unregister: Mutex::new(None),
@@ -7786,13 +7847,8 @@ impl Drop for Core {
         if let Some(unregister) = launch.unregister.take() {
             unsafe { unregister(None) };
         }
-        if let Some(unregister) = self
-            .power_unregister
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            unsafe { unregister(None) };
+        if let Some(client) = self.power_client.get() {
+            let _ = client.change(None, true);
         }
         if let Some(Ok(functions)) = self.inhibitors.get_mut() {
             // Outstanding tokens can remain if their guards were forgotten.
@@ -8948,6 +9004,17 @@ mod updater_tests {
     }
 
     struct FixtureDir(PathBuf);
+
+    impl FixtureDir {
+        fn client(&self) -> Core {
+            Core::load_bundle(BundlePaths {
+                exe_dir: self.0.clone(),
+                resources_dir: self.0.join("Resources"),
+            })
+            .unwrap()
+        }
+    }
+
     impl Drop for FixtureDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
@@ -9125,11 +9192,7 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             "{}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        let core = Core::load_bundle(BundlePaths {
-            exe_dir: directory.0.clone(),
-            resources_dir: directory.0.join("Resources"),
-        })
-        .unwrap();
+        let core = directory.client();
         (directory, log, core)
     }
 
@@ -10073,6 +10136,85 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
     }
 
     #[test]
+    fn power_replacement_survives_displaced_client_teardown() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (dir, log, first) = load_fixture(
+            r#"
+    typedef void (*PowerWake)(uint32_t,uint32_t,uint32_t,uint32_t);
+    static PowerWake observer;
+    EB_EXPORT uint32_t electrobunSetPowerEventHandler(PowerWake wake) {
+        observer=wake;
+        record(wake?"attach\n":"detach\n");
+        return 0;
+    }
+    EB_EXPORT void emitPower(void) {if (observer) observer(0,0,0,0);}
+    "#,
+        );
+        let second = dir.client();
+        static EVENTS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(_: u32, _: u32, _: u32, _: u32) {
+            EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // Even identical callback addresses can belong to different clients.
+        first.set_power_event_handler(Some(wake)).unwrap();
+        second.set_power_event_handler(Some(wake)).unwrap();
+        let emit: unsafe extern "C" fn() = second._lib.symbol("emitPower").unwrap();
+        drop(first);
+        unsafe { emit() };
+        assert_eq!(EVENTS.load(Ordering::Relaxed), 1);
+        drop(second);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\nattach\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn power_failed_replacement_finishes_reentrant_owner_teardown() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (dir, log, first) = load_fixture(
+            r#"
+    typedef void (*PowerWake)(uint32_t,uint32_t,uint32_t,uint32_t);
+    static PowerWake observer;
+    EB_EXPORT uint32_t electrobunSetPowerEventHandler(PowerWake wake) {
+        if (observer && wake) {
+            wake(0,0,0,0);
+            record("reject\n");
+            return 4;
+        }
+        observer=wake;
+        record(wake?"attach\n":"detach\n");
+        return 0;
+    }
+    "#,
+        );
+        let second = dir.client();
+        static FIRST: Mutex<Option<Core>> = Mutex::new(None);
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        extern "C" fn wake(_: u32, _: u32, _: u32, _: u32) {
+            if let Some(first) = FIRST.lock().unwrap().take() {
+                BUSY.store(
+                    first.set_power_event_handler(None) == Err(DesktopError::WouldBlock),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        first.set_power_event_handler(Some(wake)).unwrap();
+        *FIRST.lock().unwrap() = Some(first);
+        second.set_power_event_handler(None).unwrap();
+        assert_eq!(
+            second.set_power_event_handler(Some(wake)),
+            Err(DesktopError::Failed)
+        );
+        assert!(BUSY.load(Ordering::Relaxed));
+        drop(second);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\nreject\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
     fn power_clients_release_only_their_successfully_acquired_tokens() {
         let _lock = TEST_LOCK.lock().unwrap();
         let (dir, log, owner) = load_fixture(
@@ -10098,19 +10240,12 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
     "#,
         );
         use SleepInhibitorKind::*;
-        let client = || {
-            Core::load_bundle(BundlePaths {
-                exe_dir: dir.0.clone(),
-                resources_dir: dir.0.join("Resources"),
-            })
-            .unwrap()
-        };
         let first = owner.acquire_sleep_inhibitor(IdleSystem, "first").unwrap();
         assert!(matches!(
-            client().acquire_sleep_inhibitor(IdleSystem, "deny"),
+            dir.client().acquire_sleep_inhibitor(IdleSystem, "deny"),
             Err(DesktopError::Failed)
         ));
-        let other = client();
+        let other = dir.client();
         mem::forget(
             other
                 .acquire_sleep_inhibitor(IdleSystemAndDisplay, "second")
