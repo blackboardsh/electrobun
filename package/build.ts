@@ -81,6 +81,7 @@ const { values: args } = parseArgs({
 		"core-only": {
 			type: "boolean",
 		},
+		"windows-zig-sample": { type: "boolean" },
 		"vendor-cef-only": { type: "boolean" },
 		"vendor-rust-only": {
 			type: "boolean",
@@ -229,9 +230,20 @@ function outputMissingOrOlder(outputPath: string, inputPaths: string[]): boolean
 	});
 }
 
-// TODO: setup file watchers
+// The opt-in probe records the actual release commands without running setup,
+// native compilation, JS bundling, or publishing anything to the devkit.
+const zigSample: { args: string[]; cwd: string }[] | null = args["windows-zig-sample"] ? [] : null;
 try {
-	if (args["vendor-cef-only"]) {
+	if (zigSample) {
+		if (OS !== "win" || ARCH !== ZIG_HOST_ARCH || !args.release ||
+			Object.keys(args).some((key) => !["release", "windows-zig-sample"].includes(key))) {
+			throw new Error("Use the Windows Zig benchmark driver with a native release target");
+		}
+		verifyVendoredZig();
+		await Promise.all(zigProjects());
+		const { measureZigSample } = await import("./scripts/perf/windows/zig-build.mjs");
+		await measureZigSample(zigSample, PATH.zig.BIN, runInherited, ARCH, ZIG_VERSION);
+	} else if (args["vendor-cef-only"]) {
 		// Compile and link process_helper with the same recipe as the release
 		// before exporting a library to the default-branch cache.
 		if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");
@@ -377,6 +389,14 @@ function runInherited(command: string, args: string[], cwd = process.cwd()) {
 	}
 }
 
+function runWindowsZig(args: string[], cwd: string) {
+	if (zigSample) {
+		zigSample.push({ args, cwd });
+		return;
+	}
+	runInherited(PATH.zig.BIN, args, cwd);
+}
+
 async function runZigBuild(
 	projectDir: string,
 	zigArgs: string[],
@@ -385,8 +405,7 @@ async function runZigBuild(
 	const optimizeArgs =
 		CHANNEL === "release" ? [`-Doptimize=${releaseOptimize}`] : [];
 	if (OS === "win") {
-		runInherited(
-			PATH.zig.BIN,
+		runWindowsZig(
 			["build", ...optimizeArgs, ...zigArgs],
 			join(process.cwd(), "src", projectDir),
 		);
@@ -684,13 +703,11 @@ async function build() {
 	console.log("Building preload script...");
 	await buildPreload();
 
-	await Promise.all([
-		buildSelfExtractor(),
-		buildCore(),
-		buildUI(),
-		buildLauncher(),
-		buildMainJs(),
-	]);
+	await Promise.all([...zigProjects(), buildMainJs()]);
+}
+
+function zigProjects() {
+	return [buildSelfExtractor(), buildCore(), buildUI(), buildLauncher()];
 }
 
 async function buildForNpm() {
@@ -2572,7 +2589,7 @@ async function buildUI() {
 	// with a stack trace at the faulty line instead of corrupting memory
 	const optimize = CHANNEL === "release" ? "ReleaseSmall" : "ReleaseSafe";
 	if (OS === "win") {
-		runInherited(PATH.zig.BIN, ["build", `-Doptimize=${optimize}`, ...zigArgs], join(process.cwd(), "src", "ui-core"));
+		runWindowsZig(["build", `-Doptimize=${optimize}`, ...zigArgs], join(process.cwd(), "src", "ui-core"));
 		return;
 	}
 	await $`cd src/ui-core && ../../vendors/zig/zig build -Doptimize=${optimize} ${zigArgs}`;
