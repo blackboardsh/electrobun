@@ -45,6 +45,27 @@ const stageSdk = "package/scripts/stage-zig-sdk.mjs";
 const stageShaders = "package/scripts/stage-spark-shaders.mjs";
 const nativeBuild = src + "hop/native/build-target.py";
 const nativeBuildTest = src + "hop/native/test-build-target.py";
+const releaseScript = "package/scripts/package-release.js";
+const releaseWorkflow = ".github/workflows/release.yml";
+const linuxSymbolTest = "package/scripts/linux-release-symbols.test.mjs";
+// Staging rewrites selected binaries in dist before the ABI checks run.
+// Other binaries in the same tarball are not inputs to these two helpers.
+const symbolStages = [
+	{
+		module: "package/scripts/linux-release-symbols.mjs",
+		binaries: [native + "linux/nativeWrapper.cpp", native + "linux/global_shortcuts.cpp",
+			native + "linux/wayland_screen_capture.cpp", native + "linux/wayland_pipewire_capture.cpp",
+			src + "shared/linux-wrapper-build.ts",
+			src + "extractor/build.zig", src + "extractor/main.zig", src + "extractor/headless_installer.zig"],
+		checks: ["package/scripts/verify-linux-elf-abi.test.ts"],
+	},
+	{
+		module: "package/scripts/macos-release-symbols.mjs",
+		binaries: [native + "macos/nativeWrapper.mm", src + "core/build.zig", src + "core/main.zig",
+			nativeBuild, src + "hop/native/build.zig", src + "hop/native/main.zig", "package/scripts/macos-release.js"],
+		checks: ["package/scripts/verify-macho-deployment-target.test.ts", "package/scripts/verify-macho-code-signing.test.ts"],
+	},
+];
 const nativeBuildInputs = new Set(["hop/native/build.zig.zon", "hop/native/zwasm-hop-jit.patch",
 	"hop/probe/windows-arm64.patch"].map(name => src + name));
 const windowsLauncher = src + "launcher/windows_process_identity.integration.test.mjs";
@@ -67,6 +88,8 @@ const observationTasks = new Map();
 // These names are either generated inside a scratch project or covered
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
+	["package/scripts/validate-native-devkit.test.mjs", ["build.ts", "cottontail-version.ts",
+		"verify-macho-deployment-target.js", "verify-macho-code-signing.js", "verify-linux-elf-abi.js"]],
 	[sparkTemplates, [...sparkTemplateSources, "view.html", "index.ts", "thunder.ts", "thumper.ts"]],
 	["package/scripts/perf/bindings/bench.test.mjs", ["bench.zig", "bench.mjs"]],
 	["package/scripts/perf/rpc/bench.test.mjs", ["bench.mjs"]],
@@ -221,7 +244,8 @@ featureEdges.push(
 	[syncBuilder, syncComparison],
 	[src + "core/sidecar_owner.c", src + "core/sidecar_abi.zig"],
 	[".github/workflows/launcher-stdio.yml", ownerProbe],
-	[".github/workflows/release.yml", ownerProbe],
+	[releaseWorkflow, ownerProbe],
+	[releaseWorkflow, src + "shared/linux-abi-release-contract.test.ts"],
 	["package/build.ts", ownerProbe],
 	// These AssemblyScript tests are supplied to the Wasm compiler as
 	// virtual project files, so there is no Node import to follow.
@@ -399,6 +423,12 @@ const taskConsumers = new Map([
 // A fixture can read a production source as text, so preserve fallback for
 // sources whose only evidence is one of these test commands.
 const fixtureTasks = new Map([
+	["package/scripts/verify-linux-elf-abi.test.ts", ["test:linux-abi"]],
+	["package/scripts/verify-macho-deployment-target.test.ts", ["test:deployment-target"]],
+	["package/scripts/verify-macho-code-signing.test.ts", ["test:signing"]],
+	["package/scripts/validate-native-devkit.test.mjs", ["test:devkit-manifest"]],
+	["package/scripts/electrobun-version-runtime.test.mjs", ["test:devkit-manifest"]],
+	[src + "shared/native-devkit-manifest.test.ts", ["test:devkit-manifest"]],
 	...syncContracts.map(file => [file, ["dev:test", "test:vm"]]),
 	[updaterLifecycle, ["test:updater-lifecycle", "test:vm"]],
 	...[updaterFixture, "package/scripts/updater-lifecycle-host.test.mjs", "package/scripts/updater-lifecycle-target.test.mjs"]
@@ -567,7 +597,13 @@ function reverseGraph(files, inputPaths) {
 			edge(file, src + "shared/native-symbol-contract.test.ts");
 		}
 	}
-	return consumers;
+	// A helper can ship with its own tests before packaging imports it.
+	const stages = symbolStages.filter(({ module }) => consumers.get(module)?.has(releaseScript));
+	for (const { module, binaries, checks } of stages) {
+		for (const binary of binaries) edge(binary, module);
+		for (const check of checks) if (files.has(check)) edge(module, check);
+	}
+	return { consumers, stages };
 }
 
 function report() {
@@ -615,10 +651,15 @@ export function analyze(base, head, changed) {
 		for (const input of changed) {
 			if (!tree.files.has(input) && !tree.inputPaths?.has(input)) continue;
 			const parents = new Map([[input, null]]);
+			// Direct edits to shared packaging affect each active branch. Walking
+			// back through its imports would also send ELF changes to Mach-O.
+			if (input === releaseScript || input === releaseWorkflow || input === "package/build.ts") {
+				for (const { module } of graph.stages) parents.set(module, input);
+			}
 			let classified = false;
 			let fixtureMatch = false;
 			for (const file of parents.keys()) {
-				const consumers = graph.get(file);
+				const consumers = graph.consumers.get(file);
 				remainingWork -= 1 + (consumers?.size ?? 0);
 				if (remainingWork < 0) {
 					result.fallback.push("Dependency walk limit exceeded. No advisory evidence. Retain full coverage.");
@@ -680,6 +721,7 @@ export function analyze(base, head, changed) {
 				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
 				if (file === linuxX11Source) probe("linux-x11-event-source", ["linux"]);
 				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
+				if (file === linuxSymbolTest) probe("linux-release-symbols", ["linux"]);
 				if (file === macFocus) probe("test:vm", ["macos"]);
 				if (file === winUi) {
 					probe("windows-native-harness", ["win"]);
@@ -700,7 +742,11 @@ export function analyze(base, head, changed) {
 				if (file === "package/scripts/test-windows-browser-behavior.mjs") probe("test:windows-browser-behavior", ["win"]);
 				if (file === "package/scripts/test-windows-cef-lifecycle.mjs") probe("test:windows-cef-lifecycle", ["win"]);
 				if (file === "package/scripts/test-macos-webview-resources.sh") probe("macos-cef-resources", ["macos"]);
-				if (file === macRunner) probe("test:macos-native", ["macos"]);
+				if (file === macRunner) {
+					// The macOS symbols check is nested in the native unit command,
+					// so a failure appears in the enclosing desktop validation step.
+					for (const suite of ["test:macos-native", "test:unit", "test:vm"]) probe(suite, ["macos"]);
+				}
 				if (file === winRunner || file === "package/scripts/test-windows-native-harness.test.mjs") probe("windows-native-harness", ["win"]);
 				if (file === "scripts/test-spark-webview2.mjs") probe("spark-host", ["win"]);
 				if ((linuxHarness.test(file) && file !== linuxCefParent) || file === "package/scripts/test-webkit-lifecycle.mjs" ||

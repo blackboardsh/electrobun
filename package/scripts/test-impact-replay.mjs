@@ -40,6 +40,7 @@ const mappings = [
 	["build (", "linux-ui-frame", /^Verify Linux UI frame scheduling$/, ["linux"]],
 	["build (", "linux-x11-event-source", /^Verify Linux X11 event source$/, ["linux"]],
 	["build (", "linux-cef-parent", /^Verify Linux CEF parent lifetime$/, ["linux"]],
+	["build (", "linux-release-symbols", /^Test Linux runtime symbol staging$/, ["linux"]],
 	["spark-cross-bundle / launch (", "spark-cross-bundle", /^Run downloaded (Linux bundle on X11|Windows bundle on the interactive desktop|desktop bundle)$/],
 	["desktop-smoke / smoke (", "desktop-smoke", /^Smoke published templates \((Linux|macOS|Windows)\)$/],
 	["template-acceptance (", "template-acceptance", /^Accept published templates on (Linux|desktop)$/],

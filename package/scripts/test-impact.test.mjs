@@ -961,6 +961,114 @@ test("an optional Spark image probe is only attributed to the revision containin
 	assert.equal(r.recommendations.find(s => s.suite === "spark-bindings").revision, "new");
 });
 
+test("symbol staging follows each release binary, verifier and host without crossing platform branches", () => {
+	const scripts = "package/scripts/";
+	const workflow = ".github/workflows/release.yml";
+	const release = scripts + "package-release.js";
+	const runner = scripts + "test-macos-native.mjs";
+	const abi = src + "shared/linux-abi-release-contract.test.ts";
+	const linux = scripts + "linux-release-symbols.mjs";
+	const mac = scripts + "macos-release-symbols.mjs";
+	const linuxTest = scripts + "linux-release-symbols.test.mjs";
+	const macTest = scripts + "macos-release-symbols.test.mjs";
+	const wrapper = src + "native/linux/nativeWrapper.cpp";
+	const header = src + "native/linux/helper.h";
+	const shortcuts = src + "native/linux/global_shortcuts.cpp";
+	const shared = src + "native/shared/webview_html.cpp";
+	const windows = src + "native/win/nativeWrapper.cpp";
+	const extractor = src + "extractor/headless_installer.zig";
+	const core = src + "core/main.zig";
+	const build = "package/build.ts";
+	const staged = 'await import("./macos-release-symbols.mjs");';
+	const old = { revision: "mac", inputPaths: new Set([workflow]), files: new Map([
+		[release, staged], [build, ""], [abi, 'read("package-release.js")'],
+		[mac, ""], [macTest, 'import "./macos-release-symbols.mjs"'], [runner, '["macos-release-symbols.test.mjs"]'],
+		[core, ""], [wrapper, '#include "helper.h"'], [header, ""], [extractor, ""], [shortcuts, ""], [shared, ""], [windows, ""],
+		[src + "hop/native/main.zig", ""], [src + "native/macos/nativeWrapper.mm", ""],
+		[scripts + "verify-macho-deployment-target.test.ts", 'import "./verify-macho-deployment-target.js"'],
+		[scripts + "verify-macho-code-signing.test.ts", 'import "./verify-macho-code-signing.js"'],
+		[scripts + "verify-macho-deployment-target.js", ""], [scripts + "verify-macho-code-signing.js", ""],
+		[scripts + "verify-linux-elf-abi.test.ts", 'import "./verify-linux-elf-abi.js"'],
+		[scripts + "verify-linux-elf-abi.js", ""],
+	]) };
+	const current = { ...old, revision: "both", files: new Map([...old.files,
+		[release, staged + '\nawait import("./linux-release-symbols.mjs");'],
+		[linux, ""], [linuxTest, 'import "./linux-release-symbols.mjs"'],
+	]) };
+	// Both helper and unit test may land before the packaging entry point
+	// actually imports them. A filename mention isn't enough to stage a kit.
+	const dormant = { ...current, revision: "dormant", files: new Map([...current.files,
+		[release, staged + '\n// linux-release-symbols.mjs will be enabled later'],
+	]) };
+	assert.deepEqual(targets(analyze(dormant, dormant, [workflow, header]), "linux-release-symbols"), []);
+	assert.deepEqual(targets(analyze(dormant, dormant, [linux]), "linux-release-symbols"), ["linux"]);
+	const trace = analyze(dormant, current, [header]).recommendations.find(s => s.suite === "linux-release-symbols");
+	assert.equal(trace.revision, "both");
+	assert.deepEqual(trace.chain, [header, wrapper, linux, linuxTest]);
+	for (const [base, head] of [[old, current], [current, old]]) {
+		for (const input of [header, wrapper, shortcuts, extractor, linux, linuxTest]) {
+			const r = analyze(base, head, [input]);
+			assert.deepEqual(targets(r, "linux-release-symbols"), ["linux"], input);
+			assert.equal(r.recommendations.find(s => s.suite === "linux-release-symbols").revision, "both");
+			assert.ok(r.testFiles.includes(linuxTest) && !r.testFiles.includes(macTest), input);
+			assert.deepEqual(targets(r, "test:macos-native"), []);
+			assert.equal(r.requiredCoverage, "full");
+			assert.equal(r.advisoryOnly, true);
+		}
+		for (const input of [mac, macTest, core, src + "hop/native/main.zig", src + "native/macos/nativeWrapper.mm"]) {
+			const r = analyze(base, head, [input]);
+			assert.deepEqual(targets(r, "test:macos-native"), ["macos"], input);
+			if (input === mac || input === macTest) {
+				for (const suite of ["test:vm", "architecture-checks"]) assert.deepEqual(targets(r, suite), ["macos"], suite);
+				if (input === macTest) assert.deepEqual(targets(r, "test:unit"), ["macos"]);
+			}
+			assert.deepEqual(targets(r, "linux-release-symbols"), [], input);
+			assert.ok(r.testFiles.includes(macTest) && r.testFiles.includes(runner));
+		}
+		for (const input of [workflow, release, build, shared]) {
+			const r = analyze(base, head, [input]);
+			assert.ok(r.testFiles.includes(macTest) && r.testFiles.includes(linuxTest), input);
+			if (input !== shared) assert.ok(r.fallback.length);
+			if (input === workflow) assert.ok(r.testFiles.includes(abi));
+		}
+	}
+	assert.deepEqual(targets(analyze(old, old, [header]), "linux-release-symbols"), []);
+	const windowsChecks = analyze(old, current, [windows]).testFiles;
+	assert.ok(!windowsChecks.includes(macTest) && !windowsChecks.includes(linuxTest));
+	for (const [stage, verifier, suite, other] of [
+		[linux, "verify-linux-elf-abi", "test:linux-abi", "test:signing"],
+		[mac, "verify-macho-deployment-target", "test:deployment-target", "test:linux-abi"],
+		[mac, "verify-macho-code-signing", "test:signing", "test:linux-abi"],
+	]) {
+		for (const input of [stage, scripts + verifier + ".js", scripts + verifier + ".test.ts"]) {
+			const result = analyze(current, current, [input]);
+			assert.ok(result.testFiles.includes(scripts + verifier + ".test.ts"));
+			assert.deepEqual(targets(result, suite), ["linux", "macos", "win"], input);
+			assert.deepEqual(targets(result, other), []);
+		}
+	}
+});
+
+test("release metadata fixtures follow the packager but keep scratch build and ABI stubs local", () => {
+	const scripts = "package/scripts/";
+	const validator = scripts + "validate-native-devkit.test.mjs";
+	const checker = scripts + "verify-linux-elf-abi.js";
+	const packager = scripts + "package-release.js";
+	const production = src + "shared/native-devkit-manifest.ts";
+	const tree = { revision: "kit", files: new Map([
+		[validator, 'copy("package-release.js"); stub("verify-linux-elf-abi.js"); stub("build.ts");'],
+		[production, ""], [src + "shared/native-devkit-manifest.test.ts", 'import "./native-devkit-manifest"'],
+		[packager, ""], [checker, ""], ["package/build.ts", ""],
+	]) };
+	for (const input of [production, packager, validator]) {
+		const report = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(report, "test:devkit-manifest"), ["linux", "macos", "win"], input);
+	}
+	for (const input of [checker, "package/build.ts"]) {
+		assert.ok(!analyze(tree, tree, [input]).testFiles.includes(validator), input);
+	}
+});
+
 test("native harnesses follow actual shell, compiler and nested test invocations", () => {
 	for (const [header, fixture, runner, suite, platform, nested] of [
 		["linux/tray_image.h", "linux/tests/image_codec_test.cpp", src + "native/linux/tests/run_image_codec.sh",

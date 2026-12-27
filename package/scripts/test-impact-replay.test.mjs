@@ -112,6 +112,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
 		[linux, "Verify Linux X11 event source", "linux/linux-x11-event-source"],
 		[linux, "Verify Linux CEF parent lifetime", "linux/linux-cef-parent"],
+		[linux, "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
+		["build (ubuntu-24.04-arm, linux, arm64, linux, linux)", "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
 		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
 		[linux, "Verify portable Spark SDK and projected Zig host", "linux/spark-sdk"],
 		[win, "Test launcher application argument forwarding", "win/launcher-arguments"],
@@ -135,6 +137,11 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
 	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
 	assert.equal(groupFor(win, "Verify Linux UI frame scheduling"), null);
+	assert.equal(groupFor(mac, "Test Linux runtime symbol staging"), null);
+	assert.equal(groupFor(win, "Test Linux runtime symbol staging"), null);
+	assert.equal(groupFor(linux, "Archive original Linux runtime symbols"), null);
+	assert.equal(groupFor(mac, "Archive original macOS runtime symbols"), null);
+	assert.equal(groupFor(linux, "Build for linux-x64"), null);
 	assert.equal(groupFor(win, "Verify Windows Kitchen signatures"), null);
 	assert.equal(groupFor(mac, "Test normal installer lifecycle on Windows"), null);
 	assert.equal(groupFor(mac, "Build for darwin-x64"), null);
