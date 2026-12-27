@@ -916,6 +916,231 @@ impl WGPUViewOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TrayButton {
+    Unknown,
+    Left,
+    Right,
+    Middle,
+}
+
+/// Owned copy of the detailed activation. Alt includes Option and Meta includes Command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct TrayClick {
+    pub button: TrayButton,
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl TrayClick {
+    fn decode(json: &str) -> Option<Self> {
+        let fields = insights_json_object_fields(json)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, val)| (name == key).then_some(*val))?
+                .parse::<u32>()
+                .ok()
+        };
+        let button = match get("button")? {
+            0 => TrayButton::Unknown,
+            1 => TrayButton::Left,
+            2 => TrayButton::Right,
+            3 => TrayButton::Middle,
+            _ => return None,
+        };
+        let flags = get("modifiers")?;
+        Some(Self {
+            button,
+            shift: flags & 1 != 0,
+            control: flags & 2 != 0,
+            alt: flags & 4 != 0,
+            meta: flags & 8 != 0,
+        })
+    }
+}
+
+/// Called before an automatic menu opens. May run on a native thread.
+/// Enqueue the owned event; never block or unwind in the callback.
+pub type TrayClickHandler = extern "C" fn(u32, TrayClick);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TrayMenuTrigger {
+    PlatformDefault = 0,
+    Left = 1,
+    Right = 2,
+    LeftOrRight = 3,
+    Manual = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TrayMenuPosition {
+    Tray,
+    Cursor,
+    Logical { x: f64, y: f64 },
+}
+
+extern "C" fn tray_click_callback(id: u32, json: *const c_char) {
+    if json.is_null() {
+        return;
+    }
+    let handler = TRAY_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|tray| tray.id == id)
+        .and_then(|tray| tray.click);
+    if let Some(handler) = handler {
+        // The native JSON is borrowed only until this callback returns.
+        if let Some(click) = unsafe { CStr::from_ptr(json) }
+            .to_str()
+            .ok()
+            .and_then(TrayClick::decode)
+        {
+            handler(id, click);
+        }
+    }
+}
+
+fn tray_rect(read: impl FnOnce(*mut f64) -> u32) -> Result<Rect, DesktopError> {
+    let mut out = [f64::NAN; 4];
+    desktop_status(read(out.as_mut_ptr()), 0)?;
+    let [x, y, w, h] = out;
+    if !out.iter().all(|n| n.is_finite())
+        || w <= 0.0
+        || h <= 0.0
+        || !(x + w).is_finite()
+        || !(y + h).is_finite()
+    {
+        return Err(DesktopError::InvalidResponse);
+    }
+    Ok(Rect::new(x, y, w, h))
+}
+
+impl Core {
+    /// Serialize tray mutations on the owner thread. Empty text clears the tooltip.
+    pub fn set_tray_tooltip(&self, id: u32, text: &str) -> Result<(), DesktopError> {
+        if text.len() > 4096 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let text = CString::new(text).map_err(|_| DesktopError::InvalidArgument)?;
+        let set: unsafe extern "C" fn(u32, *const c_char) -> u32 =
+            self.desktop_symbol("electrobunSetTrayTooltip")?;
+        desktop_status(unsafe { set(id, text.as_ptr()) }, 0)
+    }
+
+    /// Add detailed clicks without changing the original tray action handler.
+    /// Serialize on the owner thread. Pass None to detach. Failed replacements
+    /// keep the prior handler. An in-flight click may complete after removal.
+    pub fn set_tray_click_handler(
+        &self,
+        id: u32,
+        handler: Option<TrayClickHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, Option<StatusItemHandler>) -> u32 =
+            self.desktop_symbol("electrobunSetTrayClickHandler")?;
+        let owned = |tray: &&mut TrayRegistration| tray.owner == self.tray_owner && tray.id == id;
+        {
+            let mut trays = TRAY_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+            let tray = trays
+                .iter_mut()
+                .find(owned)
+                .ok_or(DesktopError::InvalidHandle)?;
+            if tray.updating_click {
+                return Err(DesktopError::WouldBlock);
+            }
+            tray.updating_click = true;
+        }
+        let result = desktop_status(
+            unsafe {
+                set(
+                    id,
+                    handler.map(|_| tray_click_callback as StatusItemHandler),
+                )
+            },
+            0,
+        );
+        let mut trays = TRAY_HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
+        let tray = trays
+            .iter_mut()
+            .find(owned)
+            .ok_or(DesktopError::InvalidHandle)?;
+        tray.updating_click = false;
+        if result.is_ok() {
+            tray.click = handler;
+        }
+        result
+    }
+
+    pub fn set_tray_menu_trigger(
+        &self,
+        id: u32,
+        trigger: TrayMenuTrigger,
+    ) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, u32) -> u32 =
+            self.desktop_symbol("electrobunSetTrayMenuTrigger")?;
+        desktop_status(unsafe { set(id, trigger as u32) }, 0)
+    }
+
+    /// Display the cached menu. Menu actions can remove the tray during this call.
+    pub fn popup_tray_menu(&self, id: u32, position: TrayMenuPosition) -> Result<(), DesktopError> {
+        let (mode, x, y) = match position {
+            TrayMenuPosition::Tray => (0, 0., 0.),
+            TrayMenuPosition::Cursor => (1, 0., 0.),
+            TrayMenuPosition::Logical { x, y } if x.is_finite() && y.is_finite() => (2, x, y),
+            _ => return Err(DesktopError::InvalidArgument),
+        };
+        let popup: unsafe extern "C" fn(u32, u32, f64, f64) -> u32 =
+            self.desktop_symbol("electrobunPopupTrayMenu")?;
+        desktop_status(unsafe { popup(id, mode, x, y) }, 0)
+    }
+
+    /// Atomically replace the menu items. Create the tray with an action
+    /// handler for menu actions. A rejected update preserves the prior menu.
+    pub fn update_tray_menu_json(&self, id: u32, menu: &str) -> Result<(), DesktopError> {
+        if menu.len() > 1 << 20 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let json = CString::new(menu).map_err(|_| DesktopError::InvalidArgument)?;
+        let set: unsafe extern "C" fn(u32, *const c_char) -> u32 =
+            self.desktop_symbol("electrobunUpdateTrayMenu")?;
+        desktop_status(unsafe { set(id, json.as_ptr()) }, 0)
+    }
+
+    /// Current visible tray rectangle in global top-left logical coordinates.
+    /// Never substitute legacy coordinates if this query is unavailable.
+    pub fn get_visible_tray_bounds(&self, id: u32) -> Result<Rect, DesktopError> {
+        let get: unsafe extern "C" fn(u32, *mut f64) -> u32 =
+            self.desktop_symbol("electrobunGetTrayBounds")?;
+        tray_rect(|out| unsafe { get(id, out) })
+    }
+
+    /// Logical popup placement clamped to the tray monitor's work area.
+    pub fn get_tray_popup_bounds(
+        &self,
+        id: u32,
+        width: f64,
+        height: f64,
+        gap: f64,
+    ) -> Result<Rect, DesktopError> {
+        if ![width, height, gap].iter().all(|n| n.is_finite())
+            || width <= 0.
+            || height <= 0.
+            || gap < 0.
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let get: unsafe extern "C" fn(u32, f64, f64, f64, *mut f64) -> u32 =
+            self.desktop_symbol("electrobunGetTrayPopupBounds")?;
+        tray_rect(|out| unsafe { get(id, width, height, gap, out) })
+    }
+}
+
 pub struct TrayOptions<'a> {
     pub title: &'a str,
     pub image: &'a str,
@@ -4527,7 +4752,9 @@ type SetNotificationHandlerFn = unsafe extern "C" fn(Option<NotificationHandler>
 struct TrayRegistration {
     owner: usize,
     id: u32,
-    handler: StatusItemHandler,
+    handler: Option<StatusItemHandler>,
+    click: Option<TrayClickHandler>,
+    updating_click: bool,
 }
 
 static NEXT_TRAY_OWNER: AtomicUsize = AtomicUsize::new(1);
@@ -4539,7 +4766,7 @@ extern "C" fn tray_callback(id: u32, action: *const c_char) {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|tray| tray.id == id)
-        .map(|tray| tray.handler);
+        .and_then(|tray| tray.handler);
     if let Some(handler) = handler {
         handler(id, action);
     }
@@ -5795,13 +6022,13 @@ impl Core {
         if tray_id == 0 {
             return Err(self.last_error());
         }
-        if let Some(handler) = handler {
-            TRAY_HANDLERS.lock().unwrap().push(TrayRegistration {
-                owner: self.tray_owner,
-                id: tray_id,
-                handler,
-            });
-        }
+        TRAY_HANDLERS.lock().unwrap().push(TrayRegistration {
+            owner: self.tray_owner,
+            id: tray_id,
+            handler,
+            click: None,
+            updating_click: false,
+        });
         Ok(tray_id)
     }
 
@@ -5839,12 +6066,9 @@ impl Core {
     /// Replace a menu on a tray created with [Self::create_tray_with_handler].
     /// Windows ignores menus without a handler, so report this error directly.
     pub fn set_tray_menu_json(&self, tray_id: u32, menu_json: &str) -> Result<(), String> {
-        if !TRAY_HANDLERS
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|tray| tray.owner == self.tray_owner && tray.id == tray_id)
-        {
+        if !TRAY_HANDLERS.lock().unwrap().iter().any(|tray| {
+            tray.owner == self.tray_owner && tray.id == tray_id && tray.handler.is_some()
+        }) {
             return Err("tray menus require create_tray_with_handler".into());
         }
         let set: unsafe extern "C" fn(u32, *const c_char) = self._lib.symbol("setTrayMenu")?;
@@ -5859,7 +6083,7 @@ impl Core {
         TRAY_HANDLERS
             .lock()
             .unwrap()
-            .retain(|tray| tray.id != tray_id);
+            .retain(|tray| tray.owner != self.tray_owner || tray.id != tray_id);
         unsafe {
             (self.symbols.remove_tray)(tray_id);
         }
@@ -9160,6 +9384,173 @@ EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
                 text: Some(""),
                 ..empty
             }),
+            Err(DesktopError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn detailed_tray_clicks_coexist_with_actions_and_ignore_stale_callbacks() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static TrayHandler detail[8],late;
+    static int menu;
+    EB_EXPORT uint32_t electrobunSetTrayClickHandler(uint32_t id,TrayHandler handler){
+        if(id>=8)return 6;
+        if(handler && detail[id])return 8;
+        if(handler)late=handler;
+        detail[id]=handler;
+        return 0;
+    }
+    EB_EXPORT void activateTray(uint32_t id) {
+        if(detail[id])detail[id](id,"{\"button\":2,\"modifiers\":13}");
+        if(handlers[id])handlers[id](id,"click");
+    }
+    EB_EXPORT void lateTray(uint32_t id){late(id,"{\"button\":3,\"modifiers\":2}");}
+    EB_EXPORT uint32_t electrobunSetTrayTooltip(uint32_t id,const char* text){
+        return !strcmp(text,"tip") || !*text ? 0:5;
+    }
+    EB_EXPORT uint32_t electrobunSetTrayMenuTrigger(uint32_t id,uint32_t mode){return mode==4?0:1;}
+    EB_EXPORT uint32_t electrobunUpdateTrayMenu(uint32_t id,const char* json){
+        if(strcmp(json,"[{\"label\":\"Test\"}]"))return 5;
+        menu=1;return 0;
+    }
+    EB_EXPORT uint32_t electrobunPopupTrayMenu(uint32_t id,uint32_t mode,double x,double y){
+        if(!menu)return 1;
+        if(mode==2)return x==-124.25 && y==3.5 ? 0:5;
+        return mode<2 && !x && !y?0:5;
+    }
+    "#,
+        );
+        static CLICK: Mutex<Option<TrayClick>> = Mutex::new(None);
+        static ACTIONS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn click(_: u32, value: TrayClick) {
+            if let Ok(mut slot) = CLICK.try_lock() {
+                *slot = Some(value);
+            }
+        }
+        extern "C" fn other(_: u32, _: TrayClick) {}
+        extern "C" fn action(_: u32, _: *const c_char) {
+            ACTIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        let activate: unsafe extern "C" fn(u32) = core._lib.symbol("activateTray").unwrap();
+        let late: unsafe extern "C" fn(u32) = core._lib.symbol("lateTray").unwrap();
+        let options = || TrayOptions {
+            title: "Demo",
+            image: "",
+            is_template: false,
+            width: 18,
+            height: 20,
+        };
+        let id = core.create_tray_with_handler(options(), action).unwrap();
+        core.set_tray_tooltip(id, "tip").unwrap();
+        core.set_tray_tooltip(id, "").unwrap();
+        for invalid in ["bad\0text", &"é".repeat(2049)] {
+            assert_eq!(
+                core.set_tray_tooltip(id, invalid),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        core.set_tray_menu_trigger(id, TrayMenuTrigger::Manual)
+            .unwrap();
+        assert_eq!(
+            core.popup_tray_menu(id, TrayMenuPosition::Tray),
+            Err(DesktopError::Unavailable)
+        );
+        core.update_tray_menu_json(id, r#"[{"label":"Test"}]"#)
+            .unwrap();
+        assert_eq!(
+            core.update_tray_menu_json(id, "{}"),
+            Err(DesktopError::InvalidArgument)
+        );
+        for pos in [
+            TrayMenuPosition::Cursor,
+            TrayMenuPosition::Tray,
+            TrayMenuPosition::Logical { x: -124.25, y: 3.5 },
+        ] {
+            core.popup_tray_menu(id, pos).unwrap();
+        }
+        core.set_tray_click_handler(id, Some(click)).unwrap();
+        assert_eq!(
+            core.set_tray_click_handler(id, Some(other)),
+            Err(DesktopError::WouldBlock)
+        );
+        unsafe { activate(id) };
+        assert_eq!(
+            CLICK.lock().unwrap().take(),
+            Some(TrayClick {
+                button: TrayButton::Right,
+                shift: true,
+                control: false,
+                alt: true,
+                meta: true
+            })
+        );
+        core.set_tray_click_handler(id, None).unwrap();
+        unsafe { activate(id) };
+        assert_eq!(CLICK.lock().unwrap().take(), None);
+        assert_eq!(ACTIONS.load(Ordering::Relaxed), 2);
+        let plain = core.create_tray(options()).unwrap();
+        core.set_tray_click_handler(plain, Some(click)).unwrap();
+        unsafe { activate(plain) };
+        assert!(CLICK.lock().unwrap().take().is_some());
+        core.remove_tray(plain).unwrap();
+        unsafe { late(plain) };
+        assert!(CLICK.lock().unwrap().is_none());
+        assert_eq!(
+            core.set_tray_click_handler(plain, Some(click)),
+            Err(DesktopError::InvalidHandle)
+        );
+        drop(core);
+        assert_eq!(ACTIONS.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "interactive\nplain\nremove\nremove\nunload\n"
+        );
+    }
+
+    #[test]
+    fn tray_geometry_uses_fresh_top_left_bounds_and_partial_older_core_support() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunGetTrayBounds(uint32_t id,double *rect){
+        rect[0]=-800.5;rect[1]=-33;rect[2]=19;rect[3]=id==4?0:20;
+        return id==5?1:0;
+    }
+    EB_EXPORT uint32_t electrobunGetTrayPopupBounds(uint32_t id,double w,double h,double gap,double *rect){
+        if(id!=3)return 6;
+        rect[0]=-850;rect[1]=-13+gap;rect[2]=w;rect[3]=h;
+        return 0;
+    }
+    "#,
+        );
+        assert_eq!(
+            rect_values(core.get_visible_tray_bounds(3).unwrap()),
+            [-800.5, -33., 19., 20.]
+        );
+        assert!(matches!(
+            core.get_visible_tray_bounds(4),
+            Err(DesktopError::InvalidResponse)
+        ));
+        assert!(matches!(
+            core.get_visible_tray_bounds(5),
+            Err(DesktopError::Unavailable)
+        ));
+        assert_eq!(
+            rect_values(core.get_tray_popup_bounds(3, 200., 130., 2.).unwrap()),
+            [-850., -11., 200., 130.]
+        );
+        assert!(matches!(
+            core.get_tray_popup_bounds(3, 200., 130., -1.),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert_eq!(
+            core.set_tray_tooltip(3, "test"),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.set_tray_click_handler(3, None),
             Err(DesktopError::Unavailable)
         );
     }
