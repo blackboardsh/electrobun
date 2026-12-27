@@ -201,6 +201,15 @@ const WebviewState = struct {
 const WgpuViewState = struct {
     ptr: WgpuViewPtr,
     window_id: u32,
+    drag: ?*file_drag.View = null,
+
+    fn ensureDrag(self: *WgpuViewState) !*file_drag.View {
+        if (self.drag) |drag| return drag;
+        const drag = try allocator.create(file_drag.View);
+        drag.* = .{};
+        self.drag = drag;
+        return drag;
+    }
 };
 
 const WebviewRuntimeState = struct {
@@ -3173,6 +3182,7 @@ export fn electrobun_core_run_main_thread(
         name,
         if (install_root_name) |value| value.ptr else channel,
     );
+    shutdownFileDrags();
     shutdownSaveAs();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(500);
@@ -4672,6 +4682,9 @@ export fn removeWGPUView(wgpu_view_id: u32) void {
     const removed = wgpu_view_registry.fetchRemove(wgpu_view_id);
     wgpu_view_registry_mutex.unlock(coreIo());
 
+    if (removed) |entry| {
+        if (entry.value.drag) |drag| drag.destroy();
+    }
     const wgpu_view = if (removed) |entry| entry.value.ptr else null;
     if (wgpu_view == null) {
         return;
@@ -4679,6 +4692,309 @@ export fn removeWGPUView(wgpu_view_id: u32) void {
 
     const remove_wgpu_view = lookupNativeSymbol(RemoveWGPUViewFn, "wgpuViewRemove") orelse return;
     remove_wgpu_view(wgpu_view);
+}
+
+const file_drag = @import("file_drag.zig");
+var file_drags_closed = false;
+// Tokens encode their view id for O(1) completion routing. Never recycle a
+// generation, including on rejected starts or when a view id is reused.
+var file_drag_generation: u32 = 0x44000000;
+
+fn nextDragToken(id: u32) ?u64 {
+    if (file_drag_generation == 0x50000000) return null;
+    defer file_drag_generation += 1;
+    return (@as(u64, file_drag_generation) << 32) | id;
+}
+
+fn dragState(id: u32) ?*file_drag.View {
+    const state = wgpu_view_registry.getPtr(id) orelse return null;
+    return state.drag;
+}
+
+fn shutdownFileDrags() void {
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    file_drags_closed = true;
+    var views = wgpu_view_registry.valueIterator();
+    while (views.next()) |view| {
+        if (view.drag) |drag| drag.destroy();
+        view.drag = null;
+    }
+}
+
+export fn electrobunSetFileDrop(id: u32, actions: u32, wake: ?file_drag.DropWake) api.Status {
+    return setFileDrop(id, actions, wake, lookupOptionalNativeSymbol);
+}
+
+fn setFileDrop(id: u32, actions: u32, wake: ?file_drag.DropWake, comptime lookup: anytype) api.Status {
+    if (actions > 3 or (actions == 0 and wake != null)) return .invalid_argument;
+    const install = lookup(file_drag.Install, "electrobunNativeSetFileDrop") orelse return .unavailable;
+    const io = coreIo();
+    const ptr, const generation, const replacement = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        if (file_drags_closed) return .closed;
+        const view = wgpu_view_registry.getPtr(id) orelse return .invalid_handle;
+        const ptr = view.ptr orelse return .invalid_handle;
+        if (view.drag == null and actions == 0) return .ok;
+        const drag = view.ensureDrag() catch return .failed;
+        if (drag.installing != 0) return .would_block;
+        if (actions == 0 and drag.target == null) return .ok;
+        const generation = nextDragToken(id) orelse return .failed;
+        const target = if (actions == 0) null else allocator.create(file_drag.Drop) catch return .failed;
+        if (target) |drop| drop.* = .{ .generation = generation, .actions = actions, .wake = wake };
+        drag.installing = generation;
+        break :blk .{ ptr, generation, target };
+    };
+    const result = windowStatus(install(ptr, id, if (replacement == null) 0 else generation, if (replacement == null) null else deliverFileDrop));
+    var discard = replacement;
+    defer if (discard) |target| target.destroy();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    if (drag.installing != generation) return .invalid_handle;
+    drag.installing = 0;
+    if (result == .ok) {
+        discard = drag.target;
+        drag.target = replacement;
+    }
+    return result;
+}
+
+fn deliverFileDrop(id: u32, generation: u64, x: f64, y: f64, offered: u32, path: ?[*:0]const u8) callconv(.c) u32 {
+    const io = coreIo();
+    const action, const notify = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        const drag = dragState(id) orelse return 0;
+        const target = drag.target orelse return 0;
+        if (drag.installing != 0 or target.generation != generation) return 0;
+        const accepted = target.accept(x, y, offered, path);
+        if (accepted == 0 or path == null or target.count > 1) return accepted;
+        break :blk .{ accepted, target.wake };
+    };
+    if (notify) |dispatch| dispatch(id);
+    return action;
+}
+
+export fn electrobunReadFileDrop(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32, out_x: ?*f64, out_y: ?*f64, out_action: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    const action = out_action orelse return .invalid_argument;
+    action.* = 0;
+    const x = out_x orelse return .invalid_argument;
+    const y = out_y orelse return .invalid_argument;
+    if (dst == null and capacity != 0) return .invalid_argument;
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    const target = drag.target orelse return .invalid_handle;
+    return target.read(dst, capacity, length, x, y, action);
+}
+
+export fn electrobunDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?file_drag.DragWake, out: ?*u64) api.Status {
+    return startDragFiles(id, paths, count, actions, wake, out, lookupOptionalNativeSymbol);
+}
+
+fn startDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?file_drag.DragWake, out: ?*u64, comptime lookup: anytype) api.Status {
+    const handle = out orelse return .invalid_argument;
+    handle.* = 0;
+    const files = paths orelse return .invalid_argument;
+    if (actions == 0 or actions > 3 or !file_drag.valid(files, count)) return .invalid_argument;
+    const start = lookup(file_drag.Start, "electrobunNativeDragFiles") orelse return .unavailable;
+    const io = coreIo();
+    const ptr, const token = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        if (file_drags_closed) return .closed;
+        const view = wgpu_view_registry.getPtr(id) orelse return .invalid_handle;
+        const ptr = view.ptr orelse return .invalid_handle;
+        const drag = view.ensureDrag() catch return .failed;
+        if (drag.source != null) return .would_block;
+        const token = nextDragToken(id) orelse return .failed;
+        drag.source = .{ .token = token, .actions = actions, .wake = wake };
+        break :blk .{ ptr, token };
+    };
+    const result = windowStatus(start(ptr, id, files, count, actions, token, dragFilesDone));
+    const notify = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        const drag = dragState(id) orelse return .invalid_handle;
+        const source = drag.find(token) orelse return .invalid_handle;
+        if (result != .ok) {
+            drag.source = null;
+            return result;
+        }
+        handle.* = token;
+        source.published = true;
+        break :blk if (source.status != .would_block) wake else null;
+    };
+    if (notify) |dispatch| dispatch(token);
+    return .ok;
+}
+
+fn dragFilesDone(token: u64, status: u32, action: u32) callconv(.c) void {
+    const io = coreIo();
+    const notify = blk: {
+        wgpu_view_registry_mutex.lockUncancelable(io);
+        defer wgpu_view_registry_mutex.unlock(io);
+        const drag = dragState(@truncate(token)) orelse return;
+        const source = drag.find(token) orelse return;
+        break :blk source.finish(status, action);
+    };
+    if (notify) |dispatch| dispatch(token);
+}
+
+export fn electrobunReadDragFiles(id: u32, token: u64, out_action: ?*u32) api.Status {
+    const action = out_action orelse return .invalid_argument;
+    action.* = 0;
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    const source = drag.find(token) orelse return .invalid_handle;
+    if (!source.published) return .invalid_handle;
+    action.* = source.action;
+    return source.status;
+}
+
+export fn electrobunReleaseDragFiles(id: u32, token: u64) api.Status {
+    const io = coreIo();
+    wgpu_view_registry_mutex.lockUncancelable(io);
+    defer wgpu_view_registry_mutex.unlock(io);
+    const drag = dragState(id) orelse return .invalid_handle;
+    const source = drag.find(token) orelse return .invalid_handle;
+    if (!source.published) return .invalid_handle;
+    drag.source = null;
+    return .ok;
+}
+
+test "file drag routes only live views, copies payloads, and preserves failed registrations" {
+    const Mock = struct {
+        const path = if (builtin.os.tag == .windows) "C:\\résumé.txt" else "/résumé.txt";
+        const files = [_]?[*:0]const u8{path};
+        var generation: u64 = 0;
+        var drop_wakes: usize = 0;
+        var drag_wakes: usize = 0;
+        var result: u32 = 0;
+        var complete_inline = false;
+        var token: u64 = 0;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeSetFileDrop")) return install;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeDragFiles")) return start;
+            return null;
+        }
+        fn install(ptr: WgpuViewPtr, id: u32, next: u64, callback: ?file_drag.Deliver) callconv(.c) u32 {
+            std.debug.assert(ptr == lookupWgpuViewPtr(id));
+            std.debug.assert((next == 0) == (callback == null));
+            if (result == 0) generation = next;
+            return result;
+        }
+        fn start(ptr: WgpuViewPtr, id: u32, _: file_drag.PathList, _: u32, _: u32, handle: u64, done: file_drag.Done) callconv(.c) u32 {
+            std.debug.assert(ptr == lookupWgpuViewPtr(id));
+            if (complete_inline) done(handle, 0, 1);
+            return result;
+        }
+        fn dropWake(id: u32) callconv(.c) void {
+            std.debug.assert(lookupWgpuViewPtr(id) != null);
+            drop_wakes += 1;
+        }
+        fn dragWake(handle: u64) callconv(.c) void {
+            var action: u32 = 0;
+            std.debug.assert(token == handle);
+            std.debug.assert(electrobunReadDragFiles(1, handle, &action) != .would_block);
+            drag_wakes += 1;
+        }
+        fn begin() api.Status {
+            return startDragFiles(1, &files, 1, 1, dragWake, &token, lookup);
+        }
+    };
+    const t = std.testing;
+    const previous = wgpu_view_registry;
+    wgpu_view_registry = .init(t.allocator);
+    defer {
+        shutdownFileDrags();
+        file_drags_closed = false;
+        wgpu_view_registry.deinit();
+        wgpu_view_registry = previous;
+    }
+    var byte: u8 = 0;
+    try wgpu_view_registry.put(1, .{ .ptr = &byte, .window_id = 2 });
+    try t.expectEqual(.invalid_handle, setFileDrop(2, 1, null, Mock.lookup));
+    try t.expectEqual(.invalid_argument, setFileDrop(1, 4, null, Mock.lookup));
+    try t.expectEqual(.ok, setFileDrop(1, 3, Mock.dropWake, Mock.lookup));
+    const first = Mock.generation;
+    try t.expectEqual(1, deliverFileDrop(1, first, 1, 2, 3, null));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 4, null));
+    try t.expectEqual(0, deliverFileDrop(1, first, std.math.nan(f64), 2, 1, null));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 1, "relative"));
+    try t.expectEqual(0, Mock.drop_wakes);
+    var file = Mock.path.*;
+    try t.expectEqual(2, deliverFileDrop(1, first, 1.5, 2.75, 2, &file));
+    @memset(&file, 'x');
+    for (1..64) |_| try t.expectEqual(1, deliverFileDrop(1, first, 1, 2, 1, Mock.path));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 1, Mock.path));
+    try t.expectEqual(1, Mock.drop_wakes);
+    var x: f64 = 0;
+    var y: f64 = 0;
+    var length: u32 = 0;
+    var action: u32 = 0;
+    var buf: [Mock.path.len]u8 = undefined;
+    try t.expectEqual(.buffer_too_small, electrobunReadFileDrop(1, null, 0, &length, &x, &y, &action));
+    try t.expectEqual(buf.len, length);
+    try t.expectEqual(.ok, electrobunReadFileDrop(1, &buf, buf.len, &length, &x, &y, &action));
+    try t.expectEqualStrings(Mock.path, &buf);
+    try t.expect(x == 1.5 and y == 2.75 and action == 2);
+    Mock.result = 4;
+    try t.expectEqual(.failed, setFileDrop(1, 1, null, Mock.lookup));
+    try t.expectEqual(2, deliverFileDrop(1, first, 1, 2, 2, Mock.path));
+    Mock.result = 0;
+    try t.expectEqual(.ok, setFileDrop(1, 1, null, Mock.lookup));
+    try t.expectEqual(.would_block, electrobunReadFileDrop(1, null, 0, &length, &x, &y, &action));
+    try t.expectEqual(0, deliverFileDrop(1, first, 1, 2, 1, Mock.path));
+    try t.expectEqual(.ok, setFileDrop(1, 0, null, Mock.lookup));
+    try t.expectEqual(.invalid_handle, electrobunReadFileDrop(1, null, 0, &length, &x, &y, &action));
+
+    try t.expectEqual(.invalid_argument, startDragFiles(1, &Mock.files, 65, 1, null, &Mock.token, Mock.lookup));
+    try t.expectEqual(.invalid_argument, startDragFiles(1, &.{null}, 1, 1, null, &Mock.token, Mock.lookup));
+    Mock.result = 2;
+    try t.expectEqual(.denied, Mock.begin());
+    try t.expectEqual(0, Mock.token);
+    Mock.result = 0;
+    Mock.complete_inline = true;
+    try t.expectEqual(.ok, Mock.begin());
+    try t.expectEqual(1, Mock.drag_wakes);
+    try t.expectEqual(.ok, electrobunReadDragFiles(1, Mock.token, &action));
+    try t.expectEqual(1, action);
+    try t.expectEqual(.invalid_handle, electrobunReleaseDragFiles(2, Mock.token));
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    Mock.complete_inline = false;
+    try t.expectEqual(.ok, Mock.begin());
+    const stale = Mock.token;
+    try t.expectEqual(.would_block, electrobunReadDragFiles(1, stale, &action));
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, stale));
+    try t.expectEqual(.ok, Mock.begin());
+    dragFilesDone(stale, 0, 1);
+    dragFilesDone(Mock.token, 3, 0);
+    dragFilesDone(Mock.token, 0, 1);
+    try t.expectEqual(.cancelled, electrobunReadDragFiles(1, Mock.token, &action));
+    try t.expectEqual(0, action);
+    try t.expectEqual(2, Mock.drag_wakes);
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    try t.expectEqual(.ok, Mock.begin());
+    dragFilesDone(Mock.token, 0, 2);
+    try t.expectEqual(.failed, electrobunReadDragFiles(1, Mock.token, &action));
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    try t.expectEqual(.ok, Mock.begin());
+    try t.expectEqual(.ok, setFileDrop(1, 1, Mock.dropWake, Mock.lookup));
+    wgpu_view_registry.getPtr(1).?.ptr = null; // avoid native library in the test
+    removeWGPUView(1);
+    dragFilesDone(Mock.token, 0, 1);
+    try t.expectEqual(3, Mock.drag_wakes);
+    try t.expectEqual(0, deliverFileDrop(1, Mock.generation, 1, 2, 1, Mock.path));
+    try t.expectEqual(.invalid_handle, electrobunReadDragFiles(1, Mock.token, &action));
 }
 
 export fn getWGPUViewNativeHandle(wgpu_view_id: u32) WgpuViewPtr {
@@ -6069,6 +6385,7 @@ test "sidecar shutdown is terminal and never loads a helper library" {
 }
 
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
+    shutdownFileDrags();
     shutdownSaveAs();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(@intCast(std.math.clamp(timeout_ms, 0, 500)));
@@ -6099,6 +6416,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
 }
 
 export fn stopEventLoop() void {
+    shutdownFileDrags();
     shutdownSaveAs();
     _ = electrobunSetDisplayChangeHandler(null);
     clearLastError();
@@ -6118,6 +6436,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 }
 
 export fn forceExit(code: c_int) void {
+    shutdownFileDrags();
     shutdownSaveAs();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(0);
