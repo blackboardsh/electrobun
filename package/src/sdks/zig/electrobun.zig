@@ -150,6 +150,24 @@ pub const Renderer = enum {
     cef,
 };
 
+pub const LoginItemState = enum(u32) {
+    disabled = 0,
+    enabled = 1,
+    requires_approval = 2,
+    not_found = 3,
+
+    fn decode(value: u32) !LoginItemState {
+        if (value > 3) return error.ElectrobunCoreFailure;
+        return @fromBackingInt(@intCast(value));
+    }
+};
+
+pub const LoginItemResult = struct {
+    state: LoginItemState,
+    /// The OS requires user approval before this change can take effect.
+    denied: bool,
+};
+
 pub const InstanceOptions = struct {
     identifier: []const u8,
     channel: []const u8,
@@ -164,15 +182,20 @@ pub const InstanceOptions = struct {
     }
 
     fn validate(options: InstanceOptions) !void {
-        if (options.identifier.len == 0 or options.argv.len > 4096) return error.InvalidArgument;
+        if (options.identifier.len == 0) return error.InvalidArgument;
         for ([_][]const u8{ options.identifier, options.channel, options.profile orelse "" }) |text| {
             if (text.len > 4096 or !validText(text)) return error.InvalidArgument;
         }
         const cwd = options.cwd orelse "";
         const limit = 256 * 1024;
         if (cwd.len > limit or !validText(cwd)) return error.InvalidArgument;
-        var remaining = limit - cwd.len;
-        for (options.argv) |arg| {
+        try validateArgs(options.argv, limit - cwd.len);
+    }
+
+    fn validateArgs(args: []const []const u8, limit: usize) !void {
+        if (args.len > 4096) return error.InvalidArgument;
+        var remaining = limit;
+        for (args) |arg| {
             if (arg.len > remaining or !validText(arg)) return error.InvalidArgument;
             remaining -= arg.len;
         }
@@ -1512,6 +1535,9 @@ pub const Core = struct {
     const ReadLaunchEventFn = *const fn (?[*]u8, u32, *u32) callconv(.c) u32;
     const SetURLOpenHandlerFn = *const fn (?URLOpenHandler) callconv(.c) void;
     const SetAppReopenHandlerFn = *const fn (?AppReopenHandler) callconv(.c) void;
+    const GetLoginItemFn = *const fn (*u32) callconv(.c) u32;
+    const SetLoginItemFn = *const fn (bool, *u32) callconv(.c) u32;
+    const RelaunchApprovedFn = *const fn ([*]const u8, u32) callconv(.c) u32;
     const SetQuitRequestedHandlerFn = *const fn (?QuitRequestedHandler) callconv(.c) void;
     const SetExitOnLastWindowClosedFn = *const fn (bool) callconv(.c) void;
     const StopEventLoopFn = *const fn () callconv(.c) void;
@@ -1671,6 +1697,9 @@ pub const Core = struct {
         read_launch_event: ?ReadLaunchEventFn,
         set_url_open_handler: SetURLOpenHandlerFn,
         set_app_reopen_handler: SetAppReopenHandlerFn,
+        get_login_item: ?GetLoginItemFn,
+        set_login_item: ?SetLoginItemFn,
+        relaunch_approved: ?RelaunchApprovedFn,
         set_quit_requested_handler: SetQuitRequestedHandlerFn,
         set_exit_on_last_window_closed: SetExitOnLastWindowClosedFn,
         stop_event_loop: StopEventLoopFn,
@@ -1849,6 +1878,9 @@ pub const Core = struct {
                 .read_launch_event = lib.lookup(ReadLaunchEventFn, "electrobunReadLaunchEvent"),
                 .set_url_open_handler = lib.lookup(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return error.MissingCoreSymbol,
                 .set_app_reopen_handler = lib.lookup(SetAppReopenHandlerFn, "setAppReopenHandler") orelse return error.MissingCoreSymbol,
+                .get_login_item = lib.lookup(GetLoginItemFn, "electrobunGetLoginItem"),
+                .set_login_item = lib.lookup(SetLoginItemFn, "electrobunSetLoginItem"),
+                .relaunch_approved = lib.lookup(RelaunchApprovedFn, "electrobunRelaunchApproved"),
                 .set_quit_requested_handler = lib.lookup(SetQuitRequestedHandlerFn, "setQuitRequestedHandler") orelse return error.MissingCoreSymbol,
                 .set_exit_on_last_window_closed = lib.lookup(SetExitOnLastWindowClosedFn, "setExitOnLastWindowClosed") orelse return error.MissingCoreSymbol,
                 .stop_event_loop = lib.lookup(StopEventLoopFn, "stopEventLoop") orelse return error.MissingCoreSymbol,
@@ -3302,6 +3334,42 @@ pub const Core = struct {
     pub fn setAppReopenHandler(self: *Core, handler: ?AppReopenHandler) !void {
         self.symbols.set_app_reopen_handler(handler);
         try self.ensureLastCallSucceeded();
+    }
+
+    pub fn getLoginItem(self: *Core) !LoginItemState {
+        const get = self.symbols.get_login_item orelse return error.Unavailable;
+        var state: u32 = std.math.maxInt(u32);
+        try checkCoreStatus(get(&state));
+        return LoginItemState.decode(state);
+    }
+
+    /// A denial requiring user approval returns both the denial and state.
+    /// Other denials without a usable state return error.Denied.
+    pub fn setLoginItem(self: *Core, enabled: bool) !LoginItemResult {
+        const set = self.symbols.set_login_item orelse return error.Unavailable;
+        var state: u32 = std.math.maxInt(u32);
+        const status = set(enabled, &state);
+        if (status == 2 and state == @backingInt(LoginItemState.requires_approval)) {
+            return .{ .state = .requires_approval, .denied = true };
+        }
+        try checkCoreStatus(status);
+        return .{ .state = try LoginItemState.decode(state), .denied = false };
+    }
+
+    /// Pass application arguments only and the same approval function used by
+    /// your quit handler. The void quit handler itself may exit, so approve
+    /// must only decide whether to proceed. A veto returns error.Cancelled.
+    /// Core quits on success. Keep the app running on error.
+    pub fn relaunch(self: *Core, args: []const []const u8, approve: *const fn () bool) !void {
+        const run = self.symbols.relaunch_approved orelse return error.Unavailable;
+        const limit = 64 * 1024;
+        try InstanceOptions.validateArgs(args, limit);
+        const buffer = try self.allocator.alloc(u8, limit);
+        defer self.allocator.free(buffer);
+        var writer = std.Io.Writer.fixed(buffer);
+        std.json.Stringify.value(args, .{}, &writer) catch return error.InvalidArgument;
+        if (!approve()) return error.Cancelled;
+        try checkCoreStatus(run(buffer.ptr, @intCast(writer.end)));
     }
 
     /// Override the default quit behaviour. Pass `null` to restore the SDK
@@ -4946,4 +5014,79 @@ test "display change handler may detach during a wake and failed registrations r
     core.symbols.set_display_change_handler = Native.set;
     try core.setDisplayChangeHandler(Native.detach);
     try std.testing.expect(!Native.attached and !core.display_change_registered);
+}
+
+test "login items distinguish user approval from other denials and tolerate older Core" {
+    const Native = struct {
+        var status: u32 = 0;
+        var state: u32 = 0;
+
+        fn get(out: *u32) callconv(.c) u32 {
+            out.* = state;
+            return status;
+        }
+
+        fn set(enabled: bool, out: *u32) callconv(.c) u32 {
+            if (status == 0) state = @intFromBool(enabled);
+            return get(out);
+        }
+    };
+    var core: Core = undefined;
+    core.symbols.get_login_item = null;
+    core.symbols.set_login_item = null;
+    try std.testing.expectError(error.Unavailable, core.getLoginItem());
+    try std.testing.expectError(error.Unavailable, core.setLoginItem(true));
+    core.symbols.get_login_item = Native.get;
+    core.symbols.set_login_item = Native.set;
+    try std.testing.expectEqual(LoginItemState.disabled, try core.getLoginItem());
+    const enabled = try core.setLoginItem(true);
+    try std.testing.expect(!enabled.denied and enabled.state == .enabled);
+    try std.testing.expectEqual(LoginItemState.disabled, (try core.setLoginItem(false)).state);
+    Native.state = 3;
+    try std.testing.expectEqual(LoginItemState.not_found, try core.getLoginItem());
+    Native.state = 4;
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getLoginItem());
+    Native.status = 2;
+    try std.testing.expectError(error.Denied, core.setLoginItem(true));
+    Native.state = 2;
+    const pending = try core.setLoginItem(true);
+    try std.testing.expect(pending.denied and pending.state == .requires_approval);
+    try std.testing.expectError(error.Denied, core.getLoginItem());
+}
+
+test "relaunch validates before approval and calls Core only after approval" {
+    const Native = struct {
+        var approved: bool = false;
+        var approvals: usize = 0;
+        var calls: usize = 0;
+        fn approve() bool {
+            approvals += 1;
+            return approved;
+        }
+        fn run(data: [*]const u8, len: u32) callconv(.c) u32 {
+            calls += 1;
+            if (!approved or approvals != calls + 1) return 4;
+            if (!std.mem.eql(u8, data[0..len], "[\"\",\"--x\",\"--x\",\"--\",\"🐇\",\"a\\\"b\"]")) return 5;
+            return if (calls == 1) 2 else 0;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.relaunch_approved = null;
+    const args = &[_][]const u8{ "", "--x", "--x", "--", "🐇", "a\"b" };
+    try std.testing.expectError(error.Unavailable, core.relaunch(args, Native.approve));
+    core.symbols.relaunch_approved = Native.run;
+    try std.testing.expectError(error.InvalidArgument, core.relaunch(&.{"a\x00b"}, Native.approve));
+    try std.testing.expectError(error.InvalidArgument, core.relaunch(&.{"\xff"}, Native.approve));
+    const many: [4097][]const u8 = @splat("");
+    try std.testing.expectError(error.InvalidArgument, core.relaunch(&many, Native.approve));
+    const escaped: [32768]u8 = @splat('"');
+    try std.testing.expectError(error.InvalidArgument, core.relaunch(&.{&escaped}, Native.approve));
+    try std.testing.expectEqual(0, Native.approvals);
+    try std.testing.expectError(error.Cancelled, core.relaunch(args, Native.approve));
+    try std.testing.expectEqual(0, Native.calls);
+    Native.approved = true;
+    try std.testing.expectError(error.Denied, core.relaunch(args, Native.approve));
+    try core.relaunch(args, Native.approve);
+    try std.testing.expectEqual(2, Native.calls);
 }

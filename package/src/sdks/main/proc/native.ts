@@ -2562,6 +2562,15 @@ const _ffiImpl = {
 };
 
 export const ffi = {
+	// Never route login settings or restart arguments over the worker bridge.
+	lifecycle: {
+		getLoginItem: (state: Uint32Array) =>
+			trusted ? loginSymbols()?.electrobunGetLoginItem(state) : undefined,
+		setLoginItem: (enabled: boolean, state: Uint32Array) =>
+			trusted ? loginSymbols()?.electrobunSetLoginItem(enabled, state) : undefined,
+		relaunchApproved: (bytes: Uint8Array) =>
+			trusted ? relaunchSymbols()?.electrobunRelaunchApproved(bytes, bytes.length) : undefined,
+	},
 	// Window ownership is process-local. Never forward it via the host proxy.
 	windowControls: createWindowControls(() => trusted ? windowOps() : undefined),
 	request: createFfiRequestProxy(_ffiImpl.request as unknown as Record<string, Function>) as typeof _ffiImpl.request,
@@ -3089,6 +3098,13 @@ if (native) native_.symbols.setJSUtils(getMimeType, getHTMLForWebviewSync);
 const launchSymbols = optionalSymbols(coreFileName, {
 	electrobunSetLaunchWakeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
 	electrobunReadLaunchEvent: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+});
+const loginSymbols = optionalSymbols(coreFileName, {
+	electrobunGetLoginItem: { args: [FFIType.ptr], returns: FFIType.u32 },
+	electrobunSetLoginItem: { args: [FFIType.bool, FFIType.ptr], returns: FFIType.u32 },
+});
+const relaunchSymbols = optionalSymbols(coreFileName, {
+	electrobunRelaunchApproved: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
 });
 const instanceSymbols = optionalSymbols(coreFileName, {
 	electrobunClaimInstance: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
