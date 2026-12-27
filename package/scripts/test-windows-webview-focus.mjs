@@ -8,14 +8,8 @@ import { msvcEnvironment } from "./windows-msvc-environment.mjs";
 import { windowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 
 const localOnly = process.argv[2] === "--local-siblings";
-const activateFixture = process.argv[2] === "--activate-fixture";
-assert.ok(process.argv.length === 2 || (process.argv.length === 3 && (localOnly || activateFixture)),
-  "Usage: test-windows-webview-focus.mjs [--local-siblings | --activate-fixture]");
-if (activateFixture) {
-  assert.ok(process.platform === "win32" && process.env.GITHUB_ACTIONS === "true" &&
-    process.env.RUNNER_ENVIRONMENT === "github-hosted" && process.env.RUNNER_OS === "Windows" &&
-    process.env.RUNNER_ARCH === "ARM64", "Fixture activation requires a disposable GitHub-hosted Windows ARM64 runner");
-}
+assert.ok(process.argv.length === 2 || (process.argv.length === 3 && localOnly),
+  "Usage: test-windows-webview-focus.mjs [--local-siblings]");
 
 if (process.platform !== "win32") {
   console.log("Windows WebView2 focus integration test skipped on this platform.");
@@ -25,7 +19,6 @@ if (process.platform !== "win32") {
   const wrapper = resolve(process.env.ELECTROBUN_NATIVE_WRAPPER_DLL);
   assert.ok(existsSync(wrapper), "Native wrapper must exist");
   const arch = windowsBinaryArchitecture(wrapper);
-  if (activateFixture) assert.equal(arch, "arm64", "Expected native ARM64 fixture");
   const env = msvcEnvironment({ arch });
   const temporaryRoot = realpathSync(tmpdir());
   const directory = mkdtempSync(join(temporaryRoot, "electrobun-webview-focus-native-"));
@@ -43,7 +36,7 @@ if (process.platform !== "win32") {
       `/Fo${join(directory, "webview-focus-regression.obj")}`, `/Fe${executable}`, "user32.lib", "ole32.lib"], env, 180_000);
     // The default suite requires an interactive desktop and restores the
     // previous foreground. Never fall back silently to the PTY-only suite.
-    const args = [wrapper, ...process.argv.slice(2)];
+    const args = localOnly ? [wrapper, "--local-siblings"] : [wrapper];
     const output = run(executable, args, { ...env, LOCALAPPDATA: join(directory, "appdata") }, 180_000);
     if (localOnly) {
       assert.match(output, /^PASS: Local WebView2 sibling native focus, blur and retirement/m);
