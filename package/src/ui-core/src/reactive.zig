@@ -262,8 +262,8 @@ pub const Runtime = struct {
                     rt.notify(o);
                 },
                 .effect => if (!on.scheduled) {
+                    rt.pending.append(rt.gpa, o) catch continue;
                     on.scheduled = true;
-                    rt.pending.append(rt.gpa, o) catch {};
                 },
                 .signal => {},
             }
@@ -777,4 +777,34 @@ test "computed string copy failure retains the old value and retries without ali
     try t.expectEqualStrings("second", rt.get(id).string);
     rt.dispose(id);
     try t.expectEqual(id, try rt.signal(.nil));
+}
+
+test "an effect can be scheduled again after pending queue growth fails" {
+    const t = std.testing;
+    const Counter = struct {
+        source: NodeId,
+        runs: usize = 0,
+        seen: f64 = 0,
+
+        fn observe(ctx: ?*anyopaque, rt: *Runtime) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.runs += 1;
+            self.seen = rt.get(self.source).number;
+        }
+    };
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var rt = Runtime.init(failing.allocator());
+    defer rt.deinit();
+    var counter = Counter{ .source = try rt.signal(.{ .number = 0 }) };
+    _ = try rt.effect(Counter.observe, &counter);
+    try t.expectEqual(1, counter.runs);
+
+    failing.fail_index = failing.alloc_index;
+    try rt.set(counter.source, .{ .number = 1 });
+    try t.expect(failing.has_induced_failure);
+    try t.expectEqual(1, counter.runs);
+    failing.fail_index = std.math.maxInt(usize);
+    try rt.set(counter.source, .{ .number = 2 });
+    try t.expectEqual(2, counter.runs);
+    try t.expectEqual(2, counter.seen);
 }
