@@ -77,7 +77,9 @@ static bool waitForStableFrame(NSWindow *window) {
       previous = current;
       changed = now;
     }
-    return now - changed >= 0.25;
+    // Fill can reach its final frame well before AppKit completes tiling.
+    // Dispatching Return to Previous Size during live resize can be ignored.
+    return !window.inLiveResize && now - changed >= 0.25;
   });
 }
 
@@ -128,6 +130,7 @@ public:
     : window(observed), stages([NSMutableArray array]), events([NSMutableArray array]),
       observers([NSMutableArray array]), started(NSProcessInfo.processInfo.systemUptime) {
     for (NSString *name in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification,
+      NSWindowWillStartLiveResizeNotification, NSWindowDidEndLiveResizeNotification,
       NSWindowDidChangeScreenNotification, NSWindowDidChangeBackingPropertiesNotification,
       NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification]) {
       id observer = [NSNotificationCenter.defaultCenter addObserverForName:name object:window
@@ -331,7 +334,7 @@ static void checkNativeFillRestore() {
     if ([window respondsToSelector:restore])
       reinterpret_cast<void (*)(id, SEL, id)>([window methodForSelector:restore])(
         window, restore, nil);
-    CHECK(waitUntil([&] { return samePixelFrame(window.frame, before); }),
+    CHECK(waitUntil([&] { return !window.inLiveResize && samePixelFrame(window.frame, before); }),
       "native Return to Previous Size must restore the original window frame");
     diagnostic.record(@"final");
     diagnostic.report();
