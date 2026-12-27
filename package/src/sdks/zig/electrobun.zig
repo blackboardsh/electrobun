@@ -449,6 +449,45 @@ pub const WebviewOptions = struct {
     spell_check: bool = false,
 };
 
+pub const WebviewPolicy = struct {
+    pub const Grant = enum { camera, microphone, geolocation };
+
+    /// Exact lowercase HTTPS or views:// origin, without a trailing slash.
+    origin: []const u8,
+    methods: []const []const u8 = &.{},
+    grants: []const Grant = &.{},
+};
+
+/// A separate options type keeps custom preloads, legacy bridge callbacks
+/// and app-data protocol access out of the strict creation path.
+pub const PolicyWebviewOptions = struct {
+    window_id: u32,
+    policy: WebviewPolicy,
+    wake: ?WebviewRequestWakeHandler = null,
+    url: []const u8 = "",
+    renderer: Renderer = .native,
+    frame: Rect = .{},
+    auto_resize: bool = true,
+    partition: []const u8 = "persist:default",
+    views_root: []const u8 = "",
+    start_transparent: bool = false,
+    start_passthrough: bool = false,
+    spell_check: bool = false,
+};
+
+pub const WebviewRequestWakeHandler = *const fn (webview_id: u32) callconv(.c) void;
+pub const WebviewRequest = struct {
+    webviewId: u32,
+    requestId: u64,
+    documentEpoch: u64,
+    origin: []const u8,
+    method: []const u8,
+    params: std.json.Value,
+
+    const max_bytes = 65536;
+    const max_id = (1 << 53) - 1;
+};
+
 pub const WGPUViewOptions = struct {
     window_id: u32,
     frame: Rect = .{},
@@ -1624,7 +1663,9 @@ pub const Core = struct {
     const ReleaseInstanceFn = *const fn () callconv(.c) u32;
     const ClaimInstanceFn = *const fn ([*]const u8, u32, *u32) callconv(.c) u32;
     const SetWebviewLifecycleWakeHandlerFn = *const fn (?WebviewLifecycleWakeHandler) callconv(.c) u32;
-    const ReadWebviewLifecycleEventFn = *const fn (u32, [*]u8, u32, *u32) callconv(.c) u32;
+    const ConfigureWebviewPolicyFn = *const fn (u32, [*:0]const u8, ?WebviewRequestWakeHandler) callconv(.c) u32;
+    const ReplyWebviewRequestFn = *const fn (u32, u64, bool, [*:0]const u8) callconv(.c) u32;
+    const ReadWebviewPayloadFn = *const fn (u32, [*]u8, u32, *u32) callconv(.c) u32;
     const SetLaunchWakeHandlerFn = *const fn (?LaunchWakeHandler) callconv(.c) u32;
     const ReadLaunchEventFn = *const fn (?[*]u8, u32, *u32) callconv(.c) u32;
     const SetURLOpenHandlerFn = *const fn (?URLOpenHandler) callconv(.c) void;
@@ -1797,7 +1838,10 @@ pub const Core = struct {
         release_instance: ?ReleaseInstanceFn,
         claim_instance: ?ClaimInstanceFn,
         set_webview_lifecycle_wake_handler: ?SetWebviewLifecycleWakeHandlerFn,
-        read_webview_lifecycle_event: ?ReadWebviewLifecycleEventFn,
+        configure_webview_policy: ?ConfigureWebviewPolicyFn,
+        read_webview_request: ?ReadWebviewPayloadFn,
+        reply_webview_request: ?ReplyWebviewRequestFn,
+        read_webview_lifecycle_event: ?ReadWebviewPayloadFn,
         set_launch_wake_handler: ?SetLaunchWakeHandlerFn,
         read_launch_event: ?ReadLaunchEventFn,
         set_url_open_handler: SetURLOpenHandlerFn,
@@ -1989,7 +2033,10 @@ pub const Core = struct {
                 .release_instance = lib.lookup(ReleaseInstanceFn, "electrobunReleaseInstance"),
                 .claim_instance = lib.lookup(ClaimInstanceFn, "electrobunClaimInstance"),
                 .set_webview_lifecycle_wake_handler = lib.lookup(SetWebviewLifecycleWakeHandlerFn, "electrobunSetWebviewLifecycleWakeHandler"),
-                .read_webview_lifecycle_event = lib.lookup(ReadWebviewLifecycleEventFn, "electrobunReadWebviewLifecycleEvent"),
+                .configure_webview_policy = lib.lookup(ConfigureWebviewPolicyFn, "electrobunConfigureWebviewPolicy"),
+                .read_webview_request = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewRequest"),
+                .reply_webview_request = lib.lookup(ReplyWebviewRequestFn, "electrobunReplyWebviewRequest"),
+                .read_webview_lifecycle_event = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewLifecycleEvent"),
                 .set_launch_wake_handler = lib.lookup(SetLaunchWakeHandlerFn, "electrobunSetLaunchWakeHandler"),
                 .read_launch_event = lib.lookup(ReadLaunchEventFn, "electrobunReadLaunchEvent"),
                 .set_url_open_handler = lib.lookup(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return error.MissingCoreSymbol,
@@ -2413,6 +2460,72 @@ pub const Core = struct {
         return webview_id;
     }
 
+    /// Create an empty sandbox, install the native policy, then navigate.
+    /// A missing capability fails closed. Never retry as a privileged view.
+    /// The wake must only schedule a drain and remain live until removeWebview.
+    /// On renderer loss, discard pending requests and recreate the view.
+    pub fn createPolicyWebview(self: *Core, options: PolicyWebviewOptions) !u32 {
+        const configure = self.symbols.configure_webview_policy orelse return error.Unavailable;
+        const policy = options.policy;
+        if (policy.methods.len != 0) {
+            if (options.wake == null) return error.InvalidArgument;
+            if (self.symbols.read_webview_request == null or self.symbols.reply_webview_request == null) return error.Unavailable;
+        } else if (policy.grants.len == 0) return error.InvalidArgument;
+        if (policy.methods.len > 64 or policy.grants.len > 3 or policy.origin.len == 0 or
+            policy.origin.len > 280 or !validText(policy.origin) or !validText(options.url) or
+            !validText(options.partition) or !validText(options.views_root)) return error.InvalidArgument;
+        for (policy.methods) |method| {
+            if (method.len == 0 or method.len > 64 or !validText(method)) return error.InvalidArgument;
+        }
+        // Core validates canonical origins, method names and uniqueness before
+        // installing anything. Serialize into a bounded NUL-terminated buffer.
+        var data: [8193]u8 = undefined;
+        var writer = std.Io.Writer.fixed(data[0..8192]);
+        std.json.Stringify.value(policy, .{}, &writer) catch return error.InvalidArgument;
+        data[writer.end] = 0;
+        const id = try self.createWebview(.{
+            .window_id = options.window_id,
+            .renderer = options.renderer,
+            .url = "",
+            .sandbox = true,
+            .allowed_protocols = .{ .views = std.mem.startsWith(u8, policy.origin, "views://") },
+            .frame = options.frame,
+            .auto_resize = options.auto_resize,
+            .partition = options.partition,
+            .views_root = options.views_root,
+            .start_transparent = options.start_transparent,
+            .start_passthrough = options.start_passthrough,
+            .spell_check = options.spell_check,
+        });
+        errdefer self.symbols.webview_remove(id);
+        try checkCoreStatus(configure(id, data[0..writer.end :0].ptr, options.wake));
+        if (options.url.len != 0) try self.loadURLInWebview(id, options.url);
+        return id;
+    }
+
+    /// Drain on the owning thread until error.WouldBlock. The parsed result
+    /// owns its strings and params. Call deinit() after processing it.
+    pub fn readWebviewRequest(self: *Core, webview_id: u32) !std.json.Parsed(WebviewRequest) {
+        const read = self.symbols.read_webview_request orelse return error.Unavailable;
+        const parsed = try self.readWebviewPayload(WebviewRequest, read, webview_id);
+        errdefer parsed.deinit();
+        const req = parsed.value;
+        if (req.requestId == 0 or req.requestId > WebviewRequest.max_id or
+            req.documentEpoch == 0 or req.documentEpoch > WebviewRequest.max_id or
+            req.origin.len == 0 or req.method.len == 0 or req.method.len > 64) return error.ElectrobunCoreFailure;
+        return parsed;
+    }
+
+    /// Reply once with a JSON value. Navigation invalidates the receipt.
+    pub fn replyWebviewRequest(self: *Core, webview_id: u32, request_id: u64, success: bool, result_json: []const u8) !void {
+        const reply = self.symbols.reply_webview_request orelse return error.Unavailable;
+        if (request_id == 0 or request_id > WebviewRequest.max_id or result_json.len == 0 or
+            result_json.len > 32768 or !validText(result_json)) return error.InvalidArgument;
+        const result = try self.dupeZ(result_json);
+        defer self.allocator.free(result);
+        try checkCoreStatus(reply(webview_id, request_id, success, result.ptr));
+    }
+
     pub fn resizeWebview(self: *Core, webview_id: u32, frame: Rect, masks_json: []const u8) !void {
         const masks_json_z = try self.dupeZ(masks_json);
         defer self.allocator.free(masks_json_z);
@@ -2504,23 +2617,27 @@ pub const Core = struct {
     /// Call deinit() on the parsed result when done.
     pub fn readWebviewLifecycleEvent(self: *Core, webview_id: u32) !std.json.Parsed(WebviewLifecycleEvent) {
         const read = self.symbols.read_webview_lifecycle_event orelse return error.Unavailable;
+        return self.readWebviewPayload(WebviewLifecycleEvent, read, webview_id);
+    }
+
+    fn readWebviewPayload(self: *Core, comptime Payload: type, read: ReadWebviewPayloadFn, webview_id: u32) !std.json.Parsed(Payload) {
         var small: [2048]u8 = undefined;
         var buffer: []u8 = &small;
         defer if (buffer.len > small.len) self.allocator.free(buffer);
         var len: u32 = 0;
         var status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
         if (status == 7) {
-            if (len <= small.len or len > WebviewLifecycleEvent.max_bytes) return error.ElectrobunCoreFailure;
+            if (len <= small.len or len > Payload.max_bytes) return error.ElectrobunCoreFailure;
             // Queue overflow can replace the head between reads. Cover the
             // largest event in one retry, with no allocation on empty reads.
-            buffer = try self.allocator.alloc(u8, WebviewLifecycleEvent.max_bytes);
+            buffer = try self.allocator.alloc(u8, Payload.max_bytes);
             len = 0;
             status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
             if (status == 7) return error.ElectrobunCoreFailure;
         }
         try checkCoreStatus(status);
         if (len == 0 or len > buffer.len) return error.ElectrobunCoreFailure;
-        const parsed = try std.json.parseFromSlice(WebviewLifecycleEvent, self.allocator, buffer[0..len], .{
+        const parsed = try std.json.parseFromSlice(Payload, self.allocator, buffer[0..len], .{
             .allocate = .alloc_always,
             .ignore_unknown_fields = true,
         });
@@ -5721,4 +5838,143 @@ test "outgoing drag validates the batch before dispatch and supports release whi
     Native.status = 3;
     try std.testing.expectError(error.Cancelled, core.readDragFiles(27, cancelled));
     try core.releaseDragFiles(27, cancelled);
+}
+
+test "strict webview policy installs before navigation and removes on failure without fallback" {
+    const Native = struct {
+        var created: u32 = 0;
+        var installed: u32 = 0;
+        var loaded: u32 = 0;
+        var removed: u32 = 0;
+        var status: u32 = 0;
+        var fail_load = false;
+        fn protocols(views: bool, app: bool) callconv(.c) void {
+            std.debug.assert(!views and !app);
+        }
+        fn create(_: u32, _: u32, _: [*:0]const u8, url: [*:0]const u8, _: f64, _: f64, _: f64, _: f64, _: bool, _: [*:0]const u8, _: ?DecideNavigationHandler, event: ?WebviewEventHandler, public: ?WebviewPostMessageHandler, host: ?WebviewPostMessageHandler, internal: ?WebviewPostMessageHandler, key: [*:0]const u8, preload: [*:0]const u8, _: [*:0]const u8, sandbox: bool, _: bool, _: bool, _: bool) callconv(.c) u32 {
+            std.debug.assert(sandbox and url[0] == 0 and preload[0] == 0 and key[0] != 0);
+            std.debug.assert(event == null and public == null and host == null and internal == null);
+            created += 1;
+            return created;
+        }
+        fn configure(id: u32, json: [*:0]const u8, handler: ?WebviewRequestWakeHandler) callconv(.c) u32 {
+            std.debug.assert(id == created);
+            if (handler) |dispatch| {
+                std.debug.assert(dispatch == wake);
+                std.debug.assert(std.mem.eql(u8, std.mem.span(json),
+                    \\{"origin":"https://app.example","methods":["getTheme"],"grants":["camera"]}
+                ));
+            } else std.debug.assert(std.mem.eql(u8, std.mem.span(json),
+                \\{"origin":"https://app.example","methods":[],"grants":["camera"]}
+            ));
+            installed = id;
+            return status;
+        }
+        fn load(id: u32, url: [*:0]const u8) callconv(.c) void {
+            std.debug.assert(id == installed and status == 0);
+            std.debug.assert(std.mem.eql(u8, std.mem.span(url), "https://app.example/home"));
+            loaded += 1;
+        }
+        fn remove(id: u32) callconv(.c) void {
+            std.debug.assert(id == created);
+            removed += 1;
+        }
+        fn lastError() callconv(.c) [*:0]const u8 {
+            return if (fail_load) "load failed" else "";
+        }
+        fn wake(_: u32) callconv(.c) void {}
+        fn read(_: u32, _: [*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            return 8;
+        }
+        fn reply(_: u32, _: u64, _: bool, _: [*:0]const u8) callconv(.c) u32 {
+            return 6;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.configure_webview_policy = null;
+    core.symbols.read_webview_request = null;
+    core.symbols.reply_webview_request = null;
+    core.symbols.set_next_webview_allowed_protocols = Native.protocols;
+    core.symbols.create_webview = Native.create;
+    core.symbols.load_url_in_webview = Native.load;
+    core.symbols.webview_remove = Native.remove;
+    core.symbols.last_error = Native.lastError;
+    const options: PolicyWebviewOptions = .{
+        .window_id = 42,
+        .url = "https://app.example/home",
+        .policy = .{ .origin = "https://app.example", .grants = &.{.camera} },
+    };
+    try t.expectError(error.Unavailable, core.createPolicyWebview(options));
+    core.symbols.configure_webview_policy = Native.configure;
+    var rpc = options;
+    rpc.policy.methods = &.{"getTheme"};
+    try t.expectError(error.InvalidArgument, core.createPolicyWebview(rpc));
+    rpc.wake = Native.wake;
+    try t.expectError(error.Unavailable, core.createPolicyWebview(rpc));
+    rpc.url = "https://app.example\x00bad";
+    rpc.policy.methods = &.{};
+    try t.expectError(error.InvalidArgument, core.createPolicyWebview(rpc));
+    try t.expectEqual(0, Native.created);
+    Native.status = 1;
+    try t.expectError(error.Unavailable, core.createPolicyWebview(options));
+    try t.expectEqual(1, Native.removed);
+    try t.expectEqual(0, Native.loaded);
+    Native.status = 0;
+    Native.fail_load = true;
+    try t.expectError(error.ElectrobunCoreFailure, core.createPolicyWebview(options));
+    try t.expectEqual(2, Native.removed);
+    Native.fail_load = false;
+    try t.expectEqual(3, try core.createPolicyWebview(options));
+    try t.expectEqual(2, Native.loaded);
+    try t.expectEqual(2, Native.removed);
+    try core.removeWebview(3);
+    core.symbols.read_webview_request = Native.read;
+    core.symbols.reply_webview_request = Native.reply;
+    rpc.url = "";
+    rpc.policy.methods = &.{"getTheme"};
+    try t.expectEqual(4, try core.createPolicyWebview(rpc));
+    try t.expectEqual(2, Native.loaded);
+    try core.removeWebview(4);
+}
+
+test "strict webview policy requests own nested data and preserve receipt identity" {
+    const Native = struct {
+        var replied = false;
+        fn read(id: u32, dst: [*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            const body =
+                \\{"webviewId":15,"requestId":9007199254740991,"documentEpoch":17,"origin":"views://app","method":"getTheme","params":{"name":"dark"}}
+            ;
+            if (id == 0) return 8;
+            len.* = 65536;
+            if (capacity < len.*) return 7;
+            @memcpy(dst[0..body.len], body);
+            @memset(dst[body.len..len.*], ' ');
+            return 0;
+        }
+        fn reply(id: u32, request: u64, ok: bool, result: [*:0]const u8) callconv(.c) u32 {
+            std.debug.assert(id == 15 and request == 9007199254740991 and ok);
+            std.debug.assert(std.mem.eql(u8, std.mem.span(result), "true"));
+            if (replied) return 6;
+            replied = true;
+            return 0;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.read_webview_request = Native.read;
+    core.symbols.reply_webview_request = Native.reply;
+    try t.expectError(error.WouldBlock, core.readWebviewRequest(0));
+    try t.expectError(error.ElectrobunCoreFailure, core.readWebviewRequest(14));
+    const parsed = try core.readWebviewRequest(15);
+    defer parsed.deinit();
+    const req = parsed.value;
+    try t.expectEqualStrings("dark", req.params.object.get("name").?.string);
+    try t.expectEqualStrings("getTheme", req.method);
+    try t.expectEqual(17, req.documentEpoch);
+    try t.expectError(error.InvalidArgument, core.replyWebviewRequest(15, req.requestId, true, "true\x00false"));
+    try core.replyWebviewRequest(15, req.requestId, true, "true");
+    try t.expectError(error.InvalidHandle, core.replyWebviewRequest(15, req.requestId, true, "true"));
 }
