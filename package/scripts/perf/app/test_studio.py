@@ -24,6 +24,29 @@ class TestStudio(unittest.TestCase):
         self.assertLessEqual(values["spawn_ms"], values["mount_ms"])
         self.assertLessEqual(values["mount_ms"], values["bitmap_submit_ms"])
 
+    def input_report(self, sequence):
+        reader, writer = os.pipe()
+        with os.fdopen(writer, "wb") as feed:
+            feed.write(b"Child process spawned with PID 99\nHop ready\n")
+            for i in sequence:
+                feed.write(f"Studio input {i} {i * 1000000}\n".encode())
+        with os.fdopen(reader, "rb") as stream:
+            durations = []
+            _, values = studio.await_mount(stream, time.monotonic(), False, input_ms=durations)
+        return values, durations
+
+    def test_input_excludes_first_response(self):
+        values, durations = self.input_report(range(1, 22))
+        self.assertIn("first_interactive_ms", values)
+        self.assertEqual(durations, list(range(2, 22)))
+        self.assertEqual(values["input_p50_ms"], 11.5)
+        self.assertEqual(values["input_p95_ms"], 20)
+
+    def test_input_requires_ordered_acknowledgements(self):
+        for sequence in (range(1, 21), [1] * 21):
+            with self.assertRaises(RuntimeError):
+                self.input_report(sequence)
+
     def test_software_must_submit(self):
         reader, writer = os.pipe()
         with os.fdopen(writer, "wb") as feed:

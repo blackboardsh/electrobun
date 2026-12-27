@@ -37,3 +37,31 @@ template, with no concurrent builds. Keep the windows unobscured and do not
 interact. Record the devkit commit and hardware alongside the report. The
 Core digest distinguishes rebuilds with the same version. For idle experiments,
 sample at least 60 seconds and review the spread before drawing conclusions.
+
+## First interaction and guest response
+
+```sh
+python3 scripts/perf/app/studio.py --devkit /absolute/path/to/devkit --input --samples 5 > input.json
+```
+
+The optional `spark-input` suite uses a separate single-button Spark fixture.
+It needs macOS command line tools. It links a test driver into the temporary
+bundle that re-exports its own copy of the stock wrapper, with a distinct
+install name and ad hoc signature. It makes no changes to the devkit, posts
+no system-wide input and requires no accessibility privileges.
+
+The driver dispatches AppKit mouse events directly to the fixture NSWindow.
+The real GPU UI listener runs the guest's press handler, changes its reactive
+label and sets the window title to a new sequence number. The driver checks
+that title on the next main queue turn. Missing or reordered replies fail.
+
+- `first_interactive_ms` is an upper bound from launch until the first
+  successful click acknowledgement reaches the harness. It includes driver
+  loading, startup retries (10 ms nominal spacing), and log delivery.
+- `input_p50_ms` and `input_p95_ms` measure dispatch to observed title
+  change on the main thread for the next 20 clicks per launch, separated
+  by at least 33 ms. Each row includes individual times under `inputMs`.
+  The report aggregates those per-launch statistics by median.
+- These metrics exclude physical input and screen presentation latency.
+  `--cpu` also requires the initial bitmap submission marker. No idle
+  or bundle size measurements are made in this instrumented fixture.
