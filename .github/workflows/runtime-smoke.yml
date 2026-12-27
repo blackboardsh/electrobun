@@ -2,6 +2,11 @@ name: Spark native runner diagnostics
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild the runners and rerun all tests instead of reusing c1dbb158 binaries
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +49,7 @@ jobs:
           version: 0.17.0
           use-cache: false
       - name: Check the native runner and install the pinned compiler dependencies
+        if: inputs.rebuild
         run: |
           python - <<'PY'
           import platform
@@ -53,6 +59,7 @@ jobs:
           test "$(zig version)" = 0.17.0
           npm ci --prefix package/src/browser/hop --no-fund --no-audit
       - name: Fetch beta.59 shaders
+        if: inputs.rebuild
         uses: actions/download-artifact@v7
         with:
           github-token: ${{ github.token }}
@@ -60,6 +67,7 @@ jobs:
           name: spark-sdk-shaders
           path: .scene-ci/shaders
       - name: Verify all shader stamps against this checkout
+        if: inputs.rebuild
         run: |
           node --input-type=module <<'JS'
           import { mkdirSync, copyFileSync } from 'node:fs'
@@ -78,8 +86,26 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libpipewire-0.3-0 \
             libgl1-mesa-dri mesa-vulkan-drivers libvulkan1 xvfb xauth dbus-x11 openbox xdotool x11-utils x11-xserver-utils
-          cargo install naga-cli --version 30.0.2 --locked
+      - name: Install the pinned shader compiler for a fresh build
+        if: inputs.rebuild
+        run: cargo install naga-cli --version 30.0.2 --locked
+      - name: Download the existing native runners, Core and shader compiler
+        if: ${{ !inputs.rebuild }}
+        uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52167032210'
+          name: scene-driver
+          path: .scene-ci
+      - name: Restore the c1dbb158 scene driver
+        if: ${{ !inputs.rebuild }}
+        run: |
+          tar -xzf .scene-ci/scene-driver.tgz -C .scene-ci
+          echo "$PWD/.scene-ci" >> "$GITHUB_PATH"
+          .scene-ci/naga --version
+          sha256sum .scene-ci/{kit/{hop,hop-fast},core/lib/libElectrobunCore.so}
       - name: Build native releaseSmall and releaseFast runners with and without Thunder
+        if: inputs.rebuild
         run: |
           unset ZIG
           python package/src/hop/native/build-target.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} \
@@ -94,12 +120,14 @@ jobs:
           }
           JS
       - name: Test scene input, ownership, scheduling, blur and retained retries
+        if: inputs.rebuild
         run: |
           zig c++ -std=c++17 -O1 -fno-rtti -fno-exceptions -nostdinc++ -nostdlib++ \
             package/src/hop/native/indexed_test.cpp -o .scene-ci/indexed-test${{ runner.os == 'Windows' && '.exe' || '' }}
           ./.scene-ci/indexed-test
           node package/scripts/perf/scene/bench.mjs --zig zig --samples 2
       - name: Exercise the native UI presenter
+        if: inputs.rebuild
         run: |
           shaders=.scene-ci/sdk/spark-native/shaders
           if [[ "$RUNNER_OS" == macOS ]]; then
@@ -108,12 +136,12 @@ jobs:
             node package/src/hop/native/test-presenters.mjs "$shaders"
           fi
       - name: Check browser fallback, older hosts and all native Cloud Lab selectors
-        if: runner.os == 'Linux'
+        if: inputs.rebuild
         run: |
           node package/src/browser/hop/test-bindings.mjs
           node templates/test-hop.mjs clouds
       - name: Verify the window blur handler and component device
-        if: runner.os == 'Linux'
+        if: inputs.rebuild
         working-directory: package/src/hop/native
         run: |
           zig test --dep electrobun -Mroot=windows.zig -Melectrobun=../../sdks/zig/electrobun.zig -lc
@@ -127,17 +155,18 @@ jobs:
           name: electrobun-core-linux-x64
           path: .scene-ci/published
       - name: Build current Linux Core and drive both native guests on a private display
-        if: runner.os == 'Linux'
+        if: inputs.rebuild
         timeout-minutes: 8
         run: |
           (cd package/src/core && zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSmall -p "$GITHUB_WORKSPACE/.scene-ci/core")
           cp "$(which naga)" .scene-ci/naga
           tar -C .scene-ci -czf scene-driver.tgz kit core naga
       - uses: actions/upload-artifact@v7
+        if: inputs.rebuild
         with:
           name: scene-driver
           path: scene-driver.tgz
           retention-days: 2
       - name: Exercise idle and wake
         run: |
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24' bash .github/diagnostics/scene-linux.sh
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash .github/diagnostics/scene-linux.sh

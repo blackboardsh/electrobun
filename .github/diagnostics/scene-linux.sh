@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # Diagnostic branch only. Invoke inside a fresh Xvfb and DBus session.
 set -euo pipefail
-[[ "${GITHUB_ACTIONS:-}" == true && "${XAUTHORITY:-}" == */xvfb-run.*/Xauthority ]] ||
+[[ "${GITHUB_ACTIONS:-}" == true && "${XAUTHORITY:-}" == */xvfb-run.*/Xauthority &&
+    "${DISPLAY:-}" =~ ^:[0-9]+$ && -s "$XAUTHORITY" ]] ||
   { echo "Requires the isolated CI Xvfb display" >&2; exit 1; }
+export LC_ALL=C
+xset q >/dev/null
+if XAUTHORITY=/dev/null xset q >/dev/null 2>&1; then
+  echo "Refusing to inject input on a display accepting anonymous clients" >&2
+  exit 1
+fi
 cd .scene-ci
 mkdir -p published/files app/bin app/Resources
 tar -xzf published/electrobun-core-linux-x64.tar.gz -C published/files
@@ -89,15 +96,21 @@ export GDK_BACKEND=x11 GDK_SCALE=1 GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 LIBGL
 export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
 test -s "$VK_DRIVER_FILES"
 unset HOP_FORCE_CPU
-xset r off
-xdotool mousemove 2 2
 openbox --sm-disable >openbox.log 2>&1 &
 wm=$!
 finish() {
   status=$?
   trap - EXIT
+  set +e
+  if [[ "${held:-0}" == 1 ]]; then xdotool keyup w; fi
+  if [[ "${repeat:-}" == on ]]; then xset r on; fi
+  if [[ -n "${original_focus:-}" ]]; then
+    xdotool windowfocus "$original_focus"
+  fi
   if ((status)); then
-    xwininfo -root -tree || true
+    xprop -root _NET_CLIENT_LIST _NET_ACTIVE_WINDOW
+    xwininfo -root -tree | head -60
+    xdotool getwindowfocus -f
     tail -n 60 ./*.log || true
   fi
   for pid in "${app_pid:-}" "${peer_pid:-}" "$wm"; do
@@ -106,19 +119,38 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
+# Let Openbox claim the screen before mapping clients. During its initial
+# scan a newly created xmessage could exist in the X tree yet remain unmapped.
+timeout 10 bash -c 'until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id # 0x"; do sleep .1; done'
+original_focus=$(xdotool getwindowfocus -f 2>/dev/null || true)
+repeat=$(xset q | awk '/auto repeat:/{print $3;exit}')
+xset r off
+xdotool mousemove 2 2
 wait_title() {
   echo "Waiting for $1" >&2
-  local until=$((SECONDS+15)) id
-  while (( SECONDS < until )); do
-    id=$(xwininfo -root -tree | awk -v t="\"$1\"" 'index($0,t) && !id {id=$1} END {print id}')
-    if [[ -n "$id" ]] && xwininfo -id "$id" | grep -q 'Map State: IsViewable'; then
-      printf '%d\n' "$id"
-      return 0
-    fi
+  local deadline=$((SECONDS+15)) id title state
+  while (( SECONDS < deadline )); do
+    for id in $(xprop -root _NET_CLIENT_LIST | grep -oE '0x[0-9A-Fa-f]+' || true); do
+      id=$((id))
+      [[ -z "${2:-}" || "$id" == "$2" ]] || continue
+      title=$(xdotool getwindowname "$id" 2>/dev/null || true)
+      [[ "$title" == "$1" ]] || continue
+      state=$(xwininfo -id "$id" -stats | awk '/Map State:/{print $3}')
+      if [[ "$state" == IsViewable ]]; then
+        echo "Confirmed $title ($id, $state)" >&2
+        echo "$id"
+        return 0
+      fi
+    done
     sleep 0.08
   done
   echo "No visible window named $1" >&2
   return 1
+}
+activate() {
+  timeout 5 xdotool windowactivate --sync "$1"
+  test "$(xdotool getactivewindow)" = "$1"
+  echo "Active $1, keyboard focus $(xdotool getwindowfocus -f)"
 }
 xmessage -title 'Scene peer' -geometry 130x70+15+15 'Focus peer' >peer.log 2>&1 &
 peer_pid=$!
@@ -128,18 +160,22 @@ for host in hop hop-fast; do
   timeout -k 2 55 ./app/bin/"$host" >"$host.log" 2>&1 &
   app_pid=$!
   view=$(wait_title 'Scene ready')
-  timeout 5 xdotool windowactivate --sync "$view"
+  activate "$view"
   xdotool mousemove --window "$view" 160 100 click 1
+  held=1
   xdotool keydown w
-  wait_title 'Scene press'
+  wait_title 'Scene press' "$view"
   xdotool keyup w
-  wait_title 'Scene release'
+  held=0
+  wait_title 'Scene release' "$view"
+  held=1
   xdotool keydown w
-  wait_title 'Scene blur armed'
+  wait_title 'Scene blur armed' "$view"
   # Keep W physically held. The application must clear it on deactivation.
-  timeout 5 xdotool windowactivate --sync "$peer"
-  wait_title 'Scene blur cleared'
+  activate "$peer"
+  wait_title 'Scene blur cleared' "$view"
   xdotool keyup w
+  held=0
   wait "$app_pid"
   app_pid=
   cat "$host.log"
