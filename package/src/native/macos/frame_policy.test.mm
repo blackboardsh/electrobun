@@ -9,12 +9,34 @@
 #include <string>
 #include <sys/socket.h>
 #include <thread>
+#include <vector>
 #include <unistd.h>
 
 #include "frame_policy.h"
+#include "webview_lifecycle.h"
 #include "../shared/navigation_rules.h"
 
 static int failures = 0;
+namespace lifecycle = electrobun::lifecycle;
+struct Event {
+    uint32_t view, phase;
+    std::string url;
+    int32_t code;
+    std::string reason;
+};
+static std::vector<Event> events;
+static void receive(uint32_t id, uint32_t phase, const char *url, int32_t code, const char *reason) {
+    events.push_back({id, phase, url ?: "", code, reason ?: ""});
+}
+static bool phases(std::initializer_list<uint32_t> expected) {
+    if (events.size() != expected.size()) return false;
+    size_t i = 0;
+    for (uint32_t phase : expected) {
+        if (events[i].view != 31 || events[i].phase != phase) return false;
+        ++i;
+    }
+    return true;
+}
 #define CHECK(condition, message) do { \
     if (!(condition)) { std::fprintf(stderr, "FAIL: %s\n", message); ++failures; } \
 } while (false)
@@ -64,6 +86,10 @@ public:
                     response += module ? "application/javascript" : "text/html";
                     if (!module) response += "\r\nContent-Security-Policy: sandbox allow-scripts allow-forms allow-downloads";
                     response += "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+                    if (std::string(request, size).starts_with("GET /redirect "))
+                        response = "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n";
+                    if (std::string(request, size).starts_with("GET /final "))
+                        response = "HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nOK";
                     size_t offset = 0;
                     while (offset < response.size()) {
                         const auto written = send(client, response.data() + offset, response.size() - offset, 0);
@@ -85,8 +111,9 @@ public:
     }
 };
 
-@interface FramePolicyProbe : NSObject <WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply>
+@interface FramePolicyProbe : EBWebviewLifecycle <WKURLSchemeHandler, WKScriptMessageHandler, WKScriptMessageHandlerWithReply>
 @property(nonatomic, copy) NSString *childURL;
+@property(nonatomic) BOOL allowFixtureNavigation;
 @property(nonatomic, assign) NSUInteger allowedChildren;
 @property(nonatomic, assign) NSUInteger deniedMainNavigations;
 @property(nonatomic, assign) NSUInteger acceptedMainMessages;
@@ -100,6 +127,11 @@ public:
 - (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task
 {
     (void)webView;
+    if ([task.request.URL.path isEqual:@"/failed"]) {
+        [task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut
+            userInfo:@{ NSURLErrorFailingURLErrorKey: task.request.URL }]];
+        return;
+    }
     NSString *html = [NSString stringWithFormat:
         @"<!doctype html><title>Trusted window</title><script>"
          "window.addEventListener('message',e=>{if(e.data?.ready)window.webkit.messageHandlers.report.postMessage(e.data)});"
@@ -125,7 +157,11 @@ public:
     if (electrobun::shouldApplyMainFrameNavigationRules(action)) {
         allow = electrobun::checkNavigationRulesForUrl(
             std::vector<std::string>{"^*", "views://dashui/index.html"}, action.request.URL.absoluteString.UTF8String);
-        if (!allow) ++self.deniedMainNavigations;
+        if (self.allowFixtureNavigation) allow = true;
+        if (!allow) {
+            ++self.deniedMainNavigations;
+            [self blockedNavigation:action];
+        }
     } else {
         ++self.allowedChildren;
     }
@@ -186,8 +222,11 @@ int main()
         [configuration.userContentController addScriptMessageHandler:probe name:@"report"];
         [configuration.userContentController addScriptMessageHandlerWithReply:probe contentWorld:[WKContentWorld pageWorld] name:@"privilegedReply"];
         WKWebView *view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 640, 480) configuration:configuration];
+        CHECK(![probe respondsToSelector:@selector(webViewWebContentProcessDidTerminate:)], "legacy views retain default recovery");
+        lifecycle::setHandler(receive);
+        probe.webviewId = 31;
         view.navigationDelegate = probe;
-        [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"views://dashui/index.html"]]];
+        WKNavigation *initial = [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"views://dashui/index.html"]]];
         CHECK(waitUntil([&] { return probe.childReady && probe.rejectedChildMessages == 1; }), "sandboxed iframe module must render while its direct native bridge call is rejected");
         CHECK(probe.allowedChildren >= 1, "the real iframe navigation must bypass main-document rules");
         CHECK(server.requests == 2, "both child HTML and ES module must load");
@@ -196,16 +235,52 @@ int main()
         CHECK(probe.acceptedMainReplyMessages == 1, "trusted main bridge replies must still work");
         CHECK(probe.rejectedChildReplyMessages == 1, "opaque child native reply calls must be rejected");
 
+        CHECK(waitUntil([&] { return phases({lifecycle::started, lifecycle::committed, lifecycle::finished}); }),
+              "only main-document phases are delivered for a page with an iframe");
+        CHECK(!events.empty() && events.back().url == "views://dashui/index.html", "finished URL identifies the main document");
+        events.clear();
         NSString *script = [NSString stringWithFormat:@"location.href='%@'", probe.childURL];
         [view evaluateJavaScript:script completionHandler:nil];
         CHECK(waitUntil([&] { return probe.deniedMainNavigations == 1; }), "same child URL must be rejected as a top-level navigation");
         CHECK([view.URL.absoluteString isEqualToString:@"views://dashui/index.html"], "trusted main URL must remain unchanged");
         CHECK(server.requests == 2, "blocked top-level navigation must not request the child URL");
+        CHECK(phases({lifecycle::blocked}) && events.back().reason == "policy", "blocked navigation has no start");
+        events.clear();
+        probe.allowFixtureNavigation = YES;
+        NSString *redirect = [NSString stringWithUTF8String:(server.origin + "/redirect").c_str()];
+        WKNavigation *next = [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:redirect]]];
+        CHECK(waitUntil([&] { return phases({lifecycle::started, lifecycle::redirected, lifecycle::committed, lifecycle::finished}); }),
+              "an HTTP redirect stays within one navigation");
+        CHECK(events.size() >= 2 && events[0].url == server.origin + "/redirect" && events[1].url == server.origin + "/final",
+              "WebKit reports the original URL followed by the redirect destination");
+        CHECK(!events.empty() && events.back().url == server.origin + "/final" && events.back().code == 201,
+              "final response URL and status come from WebKit");
+        events.clear();
+        WKNavigation *failed = [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"views://dashui/failed"]]];
+        CHECK(waitUntil([&] { return phases({lifecycle::started, lifecycle::failed}); }), "provisional error ends the navigation");
+        CHECK(!events.empty() && events.back().code == NSURLErrorTimedOut && events.back().url == "views://dashui/failed",
+              "preserve native error code and failing URL");
+        [probe webView:view didFinishNavigation:failed];
+        CHECK(events.size() == 2, "a late finish after error must be ignored");
+        events.clear();
+
+        // Replay out-of-order callbacks with real, distinct WKNavigation objects.
+        [probe webView:view didStartProvisionalNavigation:initial];
+        [probe webView:view didStartProvisionalNavigation:next];
+        NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
+        [probe webView:view didFailProvisionalNavigation:initial withError:error];
+        [probe webView:view didFinishNavigation:initial];
+        [probe webView:view didFailNavigation:next withError:error];
+        [probe webViewWebContentProcessDidTerminate:view];
+        [probe webViewWebContentProcessDidTerminate:view];
+        CHECK(phases({lifecycle::started, lifecycle::started, lifecycle::cancelled, lifecycle::rendererGone}),
+              "ignore stale callbacks and duplicate process termination");
+        lifecycle::setHandler(nullptr);
         view.navigationDelegate = nil;
         [view stopLoading];
         [configuration.userContentController removeAllScriptMessageHandlers];
     }
     if (failures) return 1;
-    std::printf("PASS: macOS iframe loading, main-document navigation, and native bridge isolation\n");
+    std::printf("PASS: macOS iframe loading, main-document lifecycle, and native bridge isolation\n");
     return 0;
 }

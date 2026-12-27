@@ -29,6 +29,7 @@ static bool wgpuDebugEnabled() {
 #include "pending_resize_queue.h"
 #include "url_open_queue.h"
 #include "frame_policy.h"
+#include "webview_lifecycle.h"
 #include "cookie_properties.h"
 #include "partition_data_store.h"
 #include "global_shortcuts.h"
@@ -670,6 +671,10 @@ static MacURLOpenQueue g_urlOpens;
 static AppReopenHandler g_appReopenHandler = nullptr;
 static QuitRequestedHandler g_quitRequestedHandler = nullptr;
 static std::atomic<bool> g_shutdownComplete{false};
+extern "C" void setWebviewLifecycleHandler(electrobun::lifecycle::Handler handler) {
+  electrobun::lifecycle::setHandler(handler);
+}
+
 static std::atomic<bool> g_eventLoopStopping{false};
 static electrobun::MacDisplayChanges g_displayChanges(g_eventLoopStopping);
 
@@ -1040,13 +1045,11 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 @end
 
 @class WKWebViewImpl;
-@interface MyNavigationDelegate
-    : NSObject <WKNavigationDelegate, WKDownloadDelegate>
+@interface MyNavigationDelegate : EBWebviewLifecycle <WKDownloadDelegate>
 @property(nonatomic, weak) WKWebViewImpl *focusOwner;
 - (BOOL)isLiveFocusSource;
 @property(nonatomic, assign) DecideNavigationCallback zigCallback;
 @property(nonatomic, assign) WebviewEventHandler zigEventHandler;
-@property(nonatomic, assign) uint32_t webviewId;
 @property(nonatomic, strong)
     NSMutableDictionary<NSValue *, NSString *> *downloadPaths;
 @property(nonatomic, strong) NSMutableSet<WKDownload *> *observedDownloads;
@@ -2188,8 +2191,11 @@ static void schedulePendingResizeDrain() {
 
 @implementation MyNavigationDelegate
 - (BOOL)isLiveFocusSource {
+  return self.zigEventHandler && self.isLiveLifecycleSource;
+}
+- (BOOL)isLiveLifecycleSource {
   WKWebViewImpl *owner = self.focusOwner;
-  return self.zigEventHandler && owner && !owner.isRemoved &&
+  return owner && !owner.isRemoved &&
          owner.webView.navigationDelegate == self &&
          (!globalAbstractViews || globalAbstractViews[@(self.webviewId)] == owner) &&
          !g_eventLoopStopping.load();
@@ -2211,8 +2217,9 @@ static void schedulePendingResizeDrain() {
             @"{\"url\":\"%@\",\"isCmdClick\":true,\"modifierFlags\":%lu}",
             newURL.absoluteString,
             (unsigned long)navigationAction.modifierFlags];
-    self.zigEventHandler(self.webviewId, strdup("new-window-open"),
-                         strdup([eventData UTF8String]));
+    if (self.zigEventHandler)
+      self.zigEventHandler(self.webviewId, strdup("new-window-open"),
+                           strdup([eventData UTF8String]));
     decisionHandler(WKNavigationActionPolicyCancel);
     return;
   }
@@ -2237,51 +2244,39 @@ static void schedulePendingResizeDrain() {
   NSString *eventData = [NSString
       stringWithFormat:@"{\"url\":\"%@\",\"allowed\":%@}",
                        newURL.absoluteString, shouldAllow ? @"true" : @"false"];
-  self.zigEventHandler(self.webviewId, strdup("will-navigate"),
-                       strdup([eventData UTF8String]));
+  if (self.zigEventHandler)
+    self.zigEventHandler(self.webviewId, strdup("will-navigate"),
+                         strdup([eventData UTF8String]));
 
   // Check if this navigation action should trigger a download
   if (navigationAction.shouldPerformDownload) {
     decisionHandler(WKNavigationActionPolicyDownload);
   } else {
+    if (!shouldAllow) [self blockedNavigation:navigationAction];
     decisionHandler(shouldAllow ? WKNavigationActionPolicyAllow
                                 : WKNavigationActionPolicyCancel);
   }
 }
 
 - (void)webView:(WKWebView *)webView
-    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
-                      decisionHandler:(void (^)(WKNavigationResponsePolicy))
-                                          decisionHandler {
-  // If the response cannot be shown (e.g., binary file, attachment), trigger
-  // download
-  if (!navigationResponse.canShowMIMEType) {
-    NSLog(@"DEBUG WKWebView Download: Cannot show MIME type, triggering "
-          @"download for %@",
-          navigationResponse.response.URL.absoluteString);
-    decisionHandler(WKNavigationResponsePolicyDownload);
-  } else {
-    decisionHandler(WKNavigationResponsePolicyAllow);
-  }
-}
-
-- (void)webView:(WKWebView *)webView
     didFinishNavigation:(WKNavigation *)navigation {
+  [super webView:webView didFinishNavigation:navigation];
   self.hasFinishedNavigation = YES;
   if (self.spellCheckConfigured) {
     electrobun::setContinuousSpellChecking(webView, self.spellCheckEnabled);
   }
 
   NSString *urlString = webView.URL.absoluteString ?: @"";
-  if (urlString.length > 0) {
+  if (urlString.length > 0 && self.zigEventHandler) {
     self.zigEventHandler(self.webviewId, strdup("did-navigate"),
                          strdup(urlString.UTF8String));
   }
 }
 - (void)webView:(WKWebView *)webView
     didCommitNavigation:(WKNavigation *)navigation {
+  [super webView:webView didCommitNavigation:navigation];
   NSString *urlString = webView.URL.absoluteString ?: @"";
-  if (urlString.length > 0) {
+  if (urlString.length > 0 && self.zigEventHandler) {
     self.zigEventHandler(self.webviewId, strdup("did-commit-navigation"),
                          strdup(urlString.UTF8String));
   }
@@ -5790,6 +5785,8 @@ private:
   // separate from Chromium's current origin value and restore it after loads.
   double requested_page_zoom_ = 0;
   bool owner_detached_ = false;
+  bool IsLiveLifecycleSource() const;
+  electrobun::lifecycle::CefNavigation lifecycle_;
 
   // OSR (Off-Screen Rendering) support
   CEFOSRView *osr_view_ = nullptr;
@@ -6425,6 +6422,8 @@ public:
       webview_event_handler_(webview_id_, strdup("will-navigate"),
                              strdup(eventData.c_str()));
     }
+    if (frame->IsMain() && IsLiveLifecycleSource())
+      lifecycle_.before(webview_id_, url, shouldAllow, is_redirect);
     return !shouldAllow; // Return true to cancel the navigation
   }
 
@@ -6455,9 +6454,11 @@ public:
   virtual void OnLoadStart(CefRefPtr<CefBrowser> browser,
                            CefRefPtr<CefFrame> frame,
                            TransitionType transition_type) override {
-    if (frame->IsMain()) ApplyRequestedPageZoom(browser);
-    if (frame->IsMain() && webview_event_handler_) {
-      std::string url = frame->GetURL().ToString();
+    if (!frame->IsMain()) return;
+    ApplyRequestedPageZoom(browser);
+    std::string url = frame->GetURL().ToString();
+    if (IsLiveLifecycleSource()) lifecycle_.commit(webview_id_, url);
+    if (webview_event_handler_) {
       char *eventCopy = strdup("did-commit-navigation");
       char *urlCopy = strdup(url.c_str());
       webview_event_handler_(webview_id_, eventCopy, urlCopy);
@@ -6475,12 +6476,11 @@ public:
 
   void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                  int httpStatusCode) override {
-    if (frame->IsMain()) ApplyRequestedPageZoom(browser);
-    if (frame->IsMain() && webview_event_handler_) {
-      // Create a persistent copy of the URL string using strdup
-      // The callback is invoked asynchronously and the local std::string would
-      // be destroyed
-      std::string url = frame->GetURL().ToString();
+    if (!frame->IsMain()) return;
+    ApplyRequestedPageZoom(browser);
+    std::string url = frame->GetURL().ToString();
+    if (IsLiveLifecycleSource()) lifecycle_.finish(webview_id_, url, httpStatusCode);
+    if (webview_event_handler_) {
       char *urlCopy = strdup(url.c_str());
       webview_event_handler_(webview_id_, "did-navigate", urlCopy);
 
@@ -6491,6 +6491,20 @@ public:
             free((void *)urlCopy);
           });
     }
+  }
+
+  void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                   ErrorCode error, const CefString &text, const CefString &url) override {
+    if (frame->IsMain() && IsLiveLifecycleSource())
+      lifecycle_.fail(webview_id_, url.ToString(), error, error == ERR_ABORTED);
+  }
+
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
+                                 int error, const CefString &text) override {
+    if (!IsLiveLifecycleSource()) return;
+    const char *reason = status == TS_PROCESS_OOM ? "out-of-memory" :
+                         status == TS_PROCESS_WAS_KILLED ? "killed" : "crashed";
+    lifecycle_.rendererGone(webview_id_, error ? error : (int32_t)status, reason);
   }
 
   virtual bool
@@ -7119,6 +7133,13 @@ void RemoteDevToolsClosed(void *ctx, int target_id) {
              allowAppDataProtocol:(bool)allowAppDataProtocol;
 
 @end
+
+bool ElectrobunClient::IsLiveLifecycleSource() const {
+  if (owner_detached_ || g_eventLoopStopping.load()) return false;
+  AbstractView *owner = globalAbstractViews[@(webview_id_)];
+  return [owner isKindOfClass:CEFWebViewImpl.class] && !owner.isRemoved &&
+         ((CEFWebViewImpl *)owner).client.get() == this;
+}
 
 bool initializeCEF() {
   static bool initialized = false;
