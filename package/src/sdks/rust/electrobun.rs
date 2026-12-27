@@ -632,8 +632,8 @@ pub struct SaveAsOptions<'a> {
 /// wake, and an already queued token may no longer have a live request.
 pub type SaveAsWakeHandler = extern "C" fn(u64);
 
-const SAVE_PATH_LIMIT: usize = 131072;
-type SaveAsActionFn = unsafe extern "C" fn(u32, u64) -> u32;
+const FILE_PATH_LIMIT: usize = 131072;
+type FileRequestActionFn = unsafe extern "C" fn(u32, u64) -> u32;
 
 /// One nonblocking request tied to its originating Core and window.
 /// Retain it until completion. Dropping it abandons the dialog.
@@ -643,8 +643,8 @@ pub struct SaveAs<'core> {
     window_id: u32,
     token: u64,
     read: unsafe extern "C" fn(u32, u64, *mut u8, u32, *mut u32) -> u32,
-    cancel: SaveAsActionFn,
-    release: SaveAsActionFn,
+    cancel: FileRequestActionFn,
+    release: FileRequestActionFn,
 }
 
 impl Core {
@@ -661,7 +661,7 @@ impl Core {
         let folder = options.starting_folder;
         let name = options.filename;
         if window_id == 0
-            || folder.len() > SAVE_PATH_LIMIT
+            || folder.len() > FILE_PATH_LIMIT
             || (!folder.is_empty() && !std::path::Path::new(folder).is_absolute())
             || name.len() > 255
             || matches!(name, "." | "..")
@@ -737,37 +737,9 @@ impl SaveAs<'_> {
         if self.token == 0 {
             return Err(InvalidHandle);
         }
-        let mut len = 0;
-        let status =
-            unsafe { (self.read)(self.window_id, self.token, ptr::null_mut(), 0, &mut len) };
-        match desktop_status(status, len) {
-            Err(BufferTooSmall(n)) if (1..=SAVE_PATH_LIMIT).contains(&n) => {}
-            Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
-            Err(error) => return Err(error),
-        }
-        let mut bytes = vec![0; len as usize];
-        let mut written = 0;
-        let status = unsafe {
-            (self.read)(
-                self.window_id,
-                self.token,
-                bytes.as_mut_ptr(),
-                len,
-                &mut written,
-            )
-        };
-        match desktop_status(status, written) {
-            Err(BufferTooSmall(_)) => return Err(InvalidResponse),
-            result => result?,
-        }
-        if written != len || bytes.contains(&0) {
-            return Err(InvalidResponse);
-        }
-        let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| InvalidResponse)?);
-        if !path.is_absolute() {
-            return Err(InvalidResponse);
-        }
-        Ok(path)
+        read_file_path(|bytes, capacity, len| unsafe {
+            (self.read)(self.window_id, self.token, bytes, capacity, len)
+        })
     }
 
     /// The first terminal outcome wins, even if cancellation races a selection.
@@ -798,6 +770,267 @@ impl Drop for SaveAs<'_> {
             let _ = self.release();
         }
     }
+}
+
+/// Permitted operations. Copy is preferred if both are supported. Moving
+/// a file is never requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FileActions {
+    Copy = 1,
+    Link = 2,
+    CopyOrLink = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAction {
+    Copy,
+    Link,
+}
+
+impl FileAction {
+    fn decode(action: u32) -> Result<Self, DesktopError> {
+        match action {
+            1 => Ok(Self::Copy),
+            2 => Ok(Self::Link),
+            _ => Err(DesktopError::InvalidResponse),
+        }
+    }
+}
+
+/// One accepted file, in logical coordinates relative to the view's top left.
+#[derive(Debug, PartialEq)]
+pub struct FileDrop {
+    pub path: PathBuf,
+    pub x: f64,
+    pub y: f64,
+    pub action: FileAction,
+}
+
+/// Permanent, thread-safe dispatcher. Enqueue the view ID only, even when
+/// invoked inline. The owner must revalidate the registration before reading.
+pub type FileDropWakeHandler = extern "C" fn(u32);
+/// Permanent, thread-safe dispatcher. Enqueue the token only. A wake may
+/// precede the return from drag_files, arrive after release, or be omitted
+/// when the view is destroyed. Never wait or unwind inside a dispatcher.
+pub type DragFilesWakeHandler = extern "C" fn(u64);
+
+/// Observe one drag from a live WGPU view. Releasing or dropping this
+/// handle abandons observation and cannot retract an OS drag already started.
+#[must_use = "dropping the request releases its result"]
+pub struct DragFiles<'core> {
+    _core: &'core Core,
+    view_id: u32,
+    token: u64,
+    actions: FileActions,
+    read: unsafe extern "C" fn(u32, u64, *mut u32) -> u32,
+    release: FileRequestActionFn,
+}
+
+impl Core {
+    /// Override GPU UI file drops on this WGPU view. Use (None, None) to
+    /// detach. Replacing or detaching clears unread drops, as does view
+    /// destruction. Revoke any guest permissions scoped to the old registration.
+    /// Call on the owner thread without holding UI locks. Detach before
+    /// destroying the view. Core drop also detaches remaining registrations.
+    pub fn set_file_drop(
+        &self,
+        view_id: u32,
+        actions: Option<FileActions>,
+        wake: Option<FileDropWakeHandler>,
+    ) -> Result<(), DesktopError> {
+        if view_id == 0 || (actions.is_none() && wake.is_some()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let set: SetFileDropFn = self.desktop_symbol("electrobunSetFileDrop")?;
+        if actions.is_some() {
+            let _: ReadFileDropFn = self.desktop_symbol("electrobunReadFileDrop")?;
+        }
+        // Reserve this view during native dispatch, which may wake inline.
+        // Never hold the lock across a UI call. A failed replacement keeps
+        // the previous registration eligible for cleanup before unload.
+        let previous = {
+            let mut targets = self.drop_targets.lock().unwrap_or_else(|e| e.into_inner());
+            match targets.insert(view_id, None) {
+                Some(None) => return Err(DesktopError::WouldBlock),
+                previous => previous.flatten(),
+            }
+        };
+        let result = desktop_status(
+            unsafe { set(view_id, actions.map_or(0, |a| a as u32), wake) },
+            0,
+        );
+        let active = match result {
+            Ok(()) => actions.map(|_| set),
+            Err(DesktopError::InvalidHandle) => None,
+            Err(_) => previous,
+        };
+        let mut targets = self.drop_targets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = targets.get_mut(&view_id) {
+            if active.is_some() {
+                *slot = active;
+            } else {
+                targets.remove(&view_id);
+            }
+        }
+        result
+    }
+
+    /// Drain FIFO drops on the owner thread until [DesktopError::WouldBlock].
+    /// Use a single consumer per WGPU view. Grant guests read access only to
+    /// files received by this view, only during the current registration.
+    pub fn read_file_drop(&self, view_id: u32) -> Result<FileDrop, DesktopError> {
+        if view_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let read: ReadFileDropFn = self.desktop_symbol("electrobunReadFileDrop")?;
+        let (mut x, mut y, mut action) = (0.0, 0.0, 0);
+        let path = read_file_path(|bytes, capacity, len| {
+            x = f64::NAN;
+            y = f64::NAN;
+            action = 0;
+            unsafe { read(view_id, bytes, capacity, len, &mut x, &mut y, &mut action) }
+        })?;
+        if !x.is_finite() || !y.is_finite() {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(FileDrop {
+            path,
+            x,
+            y,
+            action: FileAction::decode(action)?,
+        })
+    }
+
+    /// Start a drag during a primary pointer gesture on this WGPU view.
+    /// Do not hold UI locks. Verify host authorization for each path first:
+    /// guest-provided filenames alone are never evidence of access.
+    pub fn drag_files(
+        &self,
+        view_id: u32,
+        paths: &[&str],
+        actions: FileActions,
+        wake: Option<DragFilesWakeHandler>,
+    ) -> Result<DragFiles<'_>, DesktopError> {
+        use DesktopError::InvalidArgument;
+        if view_id == 0 || !(1..=64).contains(&paths.len()) {
+            return Err(InvalidArgument);
+        }
+        let mut remaining = 1 << 20;
+        let mut strings = Vec::with_capacity(paths.len());
+        for &path in paths {
+            if path.len() > FILE_PATH_LIMIT
+                || path.len() > remaining
+                || !std::path::Path::new(path).is_absolute()
+            {
+                return Err(InvalidArgument);
+            }
+            remaining -= path.len();
+            strings.push(CString::new(path).map_err(|_| InvalidArgument)?);
+        }
+        let pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+        let start: unsafe extern "C" fn(
+            u32,
+            *const *const c_char,
+            u32,
+            u32,
+            Option<DragFilesWakeHandler>,
+            *mut u64,
+        ) -> u32 = self.desktop_symbol("electrobunDragFiles")?;
+        let read = self.desktop_symbol("electrobunReadDragFiles")?;
+        let release = self.desktop_symbol("electrobunReleaseDragFiles")?;
+        let mut token = 0;
+        desktop_status(
+            unsafe {
+                start(
+                    view_id,
+                    pointers.as_ptr(),
+                    pointers.len() as u32,
+                    actions as u32,
+                    wake,
+                    &mut token,
+                )
+            },
+            0,
+        )?;
+        if token == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(DragFiles {
+            _core: self,
+            view_id,
+            token,
+            actions,
+            read,
+            release,
+        })
+    }
+}
+
+type SetFileDropFn = unsafe extern "C" fn(u32, u32, Option<FileDropWakeHandler>) -> u32;
+type ReadFileDropFn =
+    unsafe extern "C" fn(u32, *mut u8, u32, *mut u32, *mut f64, *mut f64, *mut u32) -> u32;
+
+impl DragFiles<'_> {
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// Repeatable terminal result. On WouldBlock wait for a wake or a later
+    /// application event. Release after observing success, cancellation or error.
+    pub fn read(&self) -> Result<FileAction, DesktopError> {
+        let mut action = 0;
+        desktop_status(
+            unsafe { (self.read)(self.view_id, self.token, &mut action) },
+            0,
+        )?;
+        if action & self.actions as u32 == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        FileAction::decode(action)
+    }
+
+    pub fn release(mut self) -> Result<(), DesktopError> {
+        let token = mem::take(&mut self.token);
+        desktop_status(unsafe { (self.release)(self.view_id, token) }, 0)
+    }
+}
+
+impl Drop for DragFiles<'_> {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            unsafe { (self.release)(self.view_id, self.token) };
+        }
+    }
+}
+
+// Save As and file drops use the same length probe and bounded path ABI.
+fn read_file_path(
+    mut read: impl FnMut(*mut u8, u32, &mut u32) -> u32,
+) -> Result<PathBuf, DesktopError> {
+    use DesktopError::*;
+    let mut len = 0;
+    let status = read(ptr::null_mut(), 0, &mut len);
+    match desktop_status(status, len) {
+        Err(BufferTooSmall(n)) if (1..=FILE_PATH_LIMIT).contains(&n) => {}
+        Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+        Err(error) => return Err(error),
+    }
+    let mut bytes = vec![0; len as usize];
+    let mut written = 0;
+    let status = read(bytes.as_mut_ptr(), len, &mut written);
+    match desktop_status(status, written) {
+        Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+        result => result?,
+    }
+    if written != len || bytes.contains(&0) {
+        return Err(InvalidResponse);
+    }
+    let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| InvalidResponse)?);
+    if !path.is_absolute() {
+        return Err(InvalidResponse);
+    }
+    Ok(path)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3054,6 +3287,7 @@ pub struct Core {
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
     display_unregister: Mutex<Option<SetDisplayChangeFn>>,
+    drop_targets: Mutex<std::collections::HashMap<u32, Option<SetFileDropFn>>>,
     tray_owner: usize,
     updater: UpdaterBinding,
 }
@@ -3224,6 +3458,7 @@ impl Core {
             launch: Mutex::new(LaunchState::default()),
             notification_unregister: Mutex::new(None),
             display_unregister: Mutex::new(None),
+            drop_targets: Mutex::default(),
             tray_owner: NEXT_TRAY_OWNER.fetch_add(1, Ordering::Relaxed),
             insights_configured: AtomicBool::new(false),
             updater,
@@ -4113,7 +4348,12 @@ impl Core {
         unsafe {
             (self.symbols.remove_wgpu_view)(wgpu_view_id);
         }
-        self.ensure_last_call_succeeded()
+        self.ensure_last_call_succeeded()?;
+        self.drop_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&wgpu_view_id);
+        Ok(())
     }
 
     pub fn get_wgpu_view_pointer(&self, wgpu_view_id: u32) -> Result<*mut c_void, String> {
@@ -5108,6 +5348,16 @@ impl Drop for Core {
             .take()
         {
             unsafe { unregister(None) };
+        }
+        for (view, setter) in self
+            .drop_targets
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            if let Some(set) = setter {
+                unsafe { set(view, 0, None) };
+            }
         }
         // Unregister all tray callbacks before native removal. Removing a
         // tray can itself run the event loop and dispatch pending clicks.
@@ -6948,6 +7198,182 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
         assert_eq!(
             core.claim_instance(&app, None, &["--", "a b"], None),
             Ok(InstanceRole::Forwarded)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn file_drop_wakes_inline_drains_one_item_per_read_and_detaches() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static uint32_t mask, index_;
+    EB_EXPORT uint32_t electrobunSetFileDrop(uint32_t id, uint32_t actions, void (*wake)(uint32_t)) {
+        if (id != 42) return 6;
+        if (mask && actions == 1) return 8;
+        if (!actions) record("detach\n");
+        mask = actions;
+        index_ = 0;
+        if (wake) wake(id);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadFileDrop(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len,
+                                             double *x, double *y, uint32_t *action) {
+        if (id != 42 || !mask) return 6;
+        if (index_ == 2) return 8;
+        if (!x || !y || !action) return 5;
+        const char *path = index_ ? ROOT "b" : ROOT "a,\xe9\x9b\xaa";
+        *len = (uint32_t)strlen(path);
+        if (!dst && !cap) return 7;
+        if (cap != *len || !dst) return 5;
+        memcpy(dst, path, *len);
+        *x = 7.25; *y = 0.5;
+        *action = mask == 3 ? ++index_ : 3;
+        return 0;
+    }
+    "#,
+        );
+        static VIEW: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(view: u32) {
+            VIEW.store(view as usize, Ordering::Release);
+        }
+        assert_eq!(
+            core.set_file_drop(42, None, Some(wake)),
+            Err(DesktopError::InvalidArgument)
+        );
+        core.set_file_drop(42, Some(FileActions::CopyOrLink), Some(wake))
+            .unwrap();
+        assert_eq!(VIEW.load(Ordering::Acquire), 42);
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        for (file, action) in [("a,雪", FileAction::Copy), ("b", FileAction::Link)] {
+            assert_eq!(
+                core.read_file_drop(42).unwrap(),
+                FileDrop {
+                    path: PathBuf::from(root).join(file),
+                    x: 7.25,
+                    y: 0.5,
+                    action,
+                }
+            );
+        }
+        assert_eq!(core.read_file_drop(42), Err(DesktopError::WouldBlock));
+        core.set_file_drop(42, Some(FileActions::Link), None)
+            .unwrap();
+        assert_eq!(core.read_file_drop(42), Err(DesktopError::InvalidResponse));
+        core.set_file_drop(42, None, None).unwrap();
+        assert_eq!(core.read_file_drop(42), Err(DesktopError::InvalidHandle));
+        core.set_file_drop(42, Some(FileActions::Link), Some(wake))
+            .unwrap();
+        assert_eq!(
+            core.set_file_drop(42, Some(FileActions::Copy), None),
+            Err(DesktopError::WouldBlock)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "detach\ndetach\nunload\n");
+    }
+
+    #[test]
+    fn drag_files_forwards_gesture_errors_and_releases_each_observation_once() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    EB_EXPORT uint32_t electrobunDragFiles(uint32_t id, const char *const *paths, uint32_t n,
+                                          uint32_t actions, void (*wake)(uint64_t), uint64_t *token) {
+        if (n != 2 || strcmp(paths[0], ROOT "a b") || strcmp(paths[1], ROOT "x,y") || actions != 1) return 5;
+        if (id == 1) return 2;
+        *token = ((uint64_t)1 << 48) + id;
+        if (wake) wake(*token);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadDragFiles(uint32_t id, uint64_t token, uint32_t *action) {
+        if (token != ((uint64_t)1 << 48) + id) return 6;
+        if (id == 2) return 8;
+        if (id == 3) return 3;
+        *action = id == 4 ? 2 : 1;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseDragFiles(uint32_t id, uint64_t token) {
+        if (token != ((uint64_t)1 << 48) + id) return 6;
+        record("release\n");
+        return 0;
+    }
+    "#,
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        let paths = if cfg!(windows) {
+            ["C:/a b", "C:/x,y"]
+        } else {
+            ["/a b", "/x,y"]
+        };
+        let start = |id| core.drag_files(id, &paths, FileActions::Copy, Some(wake));
+        assert!(matches!(start(1), Err(DesktopError::Denied)));
+        assert_eq!(WAKE.load(Ordering::Acquire), 0);
+        assert_eq!(start(2).unwrap().read(), Err(DesktopError::WouldBlock));
+        assert_eq!(start(3).unwrap().read(), Err(DesktopError::Cancelled));
+        assert_eq!(start(4).unwrap().read(), Err(DesktopError::InvalidResponse));
+        let drag = start(5).unwrap();
+        assert_eq!(drag.token(), (1 << 48) + 5);
+        assert_eq!(WAKE.load(Ordering::Acquire), drag.token());
+        assert_eq!(drag.read(), Ok(FileAction::Copy));
+        assert_eq!(drag.read(), Ok(FileAction::Copy));
+        drag.release().unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "release\nrelease\nrelease\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn file_transfer_requires_all_symbols_and_valid_paths_before_start() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunDragFiles(uint32_t id, const char *const *paths, uint32_t n,
+                                          uint32_t actions, void (*wake)(uint64_t), uint64_t *token) {
+        record("started\n");
+        return 4;
+    }
+    EB_EXPORT uint32_t electrobunSetFileDrop(uint32_t id, uint32_t actions, void (*wake)(uint32_t)) {
+        record("attached\n");
+        return 4;
+    }
+    "#,
+        );
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let path = format!("{root}{}", "a".repeat(131072 - root.len()));
+        let drag = |paths: &[&str]| core.drag_files(42, paths, FileActions::Link, None);
+        assert!(matches!(
+            drag(&[path.as_str(); 8]),
+            Err(DesktopError::Unavailable)
+        ));
+        for invalid in [
+            &[][..],
+            &["relative"],
+            &[&format!("{root}\0")],
+            &[&format!("{path}a")],
+            &[root; 65],
+            &[path.as_str(); 9],
+        ] {
+            assert!(matches!(drag(invalid), Err(DesktopError::InvalidArgument)));
+        }
+        assert_eq!(
+            core.set_file_drop(42, Some(FileActions::Copy), None),
+            Err(DesktopError::Unavailable)
         );
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
