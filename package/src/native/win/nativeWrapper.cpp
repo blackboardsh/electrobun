@@ -83,6 +83,7 @@
 #include "display_observer.h"
 #include "window_controls.h"
 #include "save_as.h"
+#include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
 #include "../shared/windows_ui_frame_schedule.h"
@@ -3298,10 +3299,10 @@ public:
     }
     
     template<typename Func>
-    static void dispatch_async(Func&& func) {
+    static bool dispatch_async(Func&& func) {
         if (!g_messageWindow) {
             func();
-            return;
+            return true;
         }
         auto task = new std::function<void()>(std::forward<Func>(func));
         if (!PostMessage(
@@ -3310,7 +3311,9 @@ public:
                 0,
                 reinterpret_cast<LPARAM>(task))) {
             delete task;
+            return false;
         }
+        return true;
     }
 };
 
@@ -4940,6 +4943,7 @@ static bool uiHostRedirectFocus(HWND topLevel);
 class WGPUView : public AbstractView {
 public:
     UIHostState ui;
+    ComPtr<file_drag::Target> dropTarget; // main thread, separate from legacy UI handlers
 
     WGPUView(uint32_t webviewId) {
         this->webviewId = webviewId;
@@ -10824,7 +10828,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         POINT pt{};
         const UIViewHandlers h = uiHandlersOf(view);
         const double scale = uiScaleOf(view);
-        if (h.fileDrop && DragQueryPoint(files, &pt) &&
+        if (!view->dropTarget && h.fileDrop && DragQueryPoint(files, &pt) &&
             h.fileDrop(h.ctx, pt.x / scale, pt.y / scale, nullptr)) {
             UINT count = DragQueryFileW(files, 0xffffffff, nullptr, 0);
             for (UINT i = 0; i < count; ++i) {
@@ -10991,6 +10995,9 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case EM_SETSEL:
         uiShortcut(view, "a", 2);
         return 0;
+    case WM_DESTROY:
+        file_drag::detach(hwnd, view->dropTarget);
+        break;
     case WM_NCDESTROY: {
         uiRetireFrameSchedule(view->webviewId, hwnd);
         RemovePropW(hwnd, kUIViewProp);
@@ -11046,6 +11053,7 @@ static void uiUninstallInput(WGPUView* view) {
 ELECTROBUN_EXPORT void wgpuViewCompositionRelease(AbstractView* abstractView);
 
 static void uiHostViewRemoved(WGPUView* view) {
+    file_drag::detach(view->hwnd, view->dropTarget);
     // Retire the UI attachment while its native surface is still valid. Both
     // registration and removal run on the event thread. Clear the hook before
     // invoking it, and hold no mutex: detach reenters the handler setters.
@@ -11122,8 +11130,62 @@ ELECTROBUN_EXPORT void wgpuViewSetUIFileDropHandler(AbstractView* abstractView, 
         auto* current = uiViewById(id);
         if (!current || !current->hwnd) return;
         const auto h = uiHandlersOf(current);
-        if (h.ctx == ctx) DragAcceptFiles(current->hwnd, h.fileDrop != nullptr);
+        if (h.ctx == ctx) DragAcceptFiles(current->hwnd, !current->dropTarget && h.fileDrop != nullptr);
     });
+}
+
+// Only retained WGPU surfaces opt into OLE. Never dereference a caller's
+// pointer before matching the live registry entry on the event thread.
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetFileDrop(
+    void* ptr, uint32_t id, uint64_t generation, file_drag::Deliver deliver) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* view = uiViewById(id);
+        if (!view || view != ptr || !IsWindow(view->hwnd)) return 6;
+        const auto hwnd = view->hwnd;
+        const auto result = file_drag::attach(hwnd, view->dropTarget, id, generation, deliver);
+        if (uiViewById(id) == view && view->hwnd == hwnd) {
+            const auto h = uiHandlersOf(view);
+            DragAcceptFiles(hwnd, !view->dropTarget && h.fileDrop != nullptr);
+        }
+        return result;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
+    void* ptr, uint32_t id, const char* const* files, uint32_t count,
+    uint32_t actions, uint64_t token, file_drag::Done done) {
+    if (!files || !count || count > file_drag::maxFiles || !done || !actions || (actions & ~3u)) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (!MainThreadDispatcher::message_window()) return 1;
+    try {
+        std::vector<std::wstring> paths(count);
+        size_t total = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!files[i]) return 5;
+            const size_t len = strnlen(files[i], file_drag::maxPath + 1);
+            if (len > file_drag::maxPath || (total += len) > file_drag::maxTotal ||
+                !utf8ToWide({files[i], len}, paths[i]) || !std::filesystem::path(paths[i]).is_absolute())
+                return 5;
+        }
+        // Shell drag runs a nested message loop. Start after the pointer
+        // callback has returned and released the UI lock.
+        return dispatchWindowOperation([&]() -> uint32_t {
+            auto* source = uiViewById(id);
+            if (!source || source != ptr || !IsWindow(source->hwnd)) return 6;
+            if (!file_drag::ownsGesture(source->hwnd)) return 2;
+            const bool posted = MainThreadDispatcher::dispatch_async([=, paths = std::move(paths)] {
+                uint32_t action = 0, status = 6;
+                auto* view = uiViewById(id);
+                if (g_eventLoopStopping.load()) status = 9;
+                else if (view && view == ptr && IsWindow(view->hwnd)) {
+                    try { status = file_drag::start(view->hwnd, paths, actions, action); }
+                    catch (...) { status = 4; }
+                }
+                done(token, status, action);
+            });
+            return posted ? 0 : 4;
+        });
+    } catch (...) { return 4; }
 }
 
 // Request one frame callback at the next display refresh (any thread).
