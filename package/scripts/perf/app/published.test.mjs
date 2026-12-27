@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { systemTarBinary } from "../../windows-tar.mjs";
-import { measure, plan, stage } from "./published.mjs";
+import { measure, plan, runnerLabel, stage } from "./published.mjs";
 
 const version = "2.0.9-beta.55";
 const env = {STUDIO_VERSION: version, STUDIO_TARGET: "linux-x64", STUDIO_CPU: "true", STUDIO_SAMPLES: "4", STUDIO_WORKLOAD: "all"};
@@ -36,6 +36,44 @@ test("only native desktop targets, exact published betas and balanced round coun
   assert.throws(() => linux({STUDIO_WORKLOAD: "metal-editor", STUDIO_CPU: "false"}), /Metal/);
   const metal = plan({...env, STUDIO_TARGET: "macos-arm64", STUDIO_CPU: "false", STUDIO_WORKLOAD: "metal-editor"}, "darwin", "arm64");
   assert.deepEqual(metal.jobs[0].args.slice(-2), ["--editor", "--metal-timing"]);
+});
+
+test("hosted profiles stay isolated across attempts and anonymous local runners never pool", () => {
+  const host = {GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1", STUDIO_RUNNER: "local"};
+  assert.equal(runnerLabel("linux-x64", host), "linux-x64-123-1");
+  assert.equal(runnerLabel("linux-x64", {...host, GITHUB_RUN_ATTEMPT: "2"}), "linux-x64-123-2");
+  assert.throws(() => runnerLabel("linux-x64", {GITHUB_ACTIONS: "true"}));
+  assert.notEqual(runnerLabel("linux-x64", {}), runnerLabel("linux-x64", {}));
+  assert.equal(runnerLabel("linux-x64", {STUDIO_RUNNER: "desk-60hz"}), "linux-x64-local-desk-60hz");
+});
+
+test("calibration runs the baseline five times before each comparison and rejects unmatched controls", async t => {
+  const options = {STUDIO_SAMPLES: "4+controls", STUDIO_BASELINE: "2.0.9-beta.54"};
+  assert.throws(() => linux({...options, STUDIO_BASELINE: ""}), /studio_baseline/);
+  assert.throws(() => linux({...options, STUDIO_WORKLOAD: "idle"}), /job limit/);
+  const calls = [];
+  const config = linux(options);
+  const results = join(scratch(t), "reports");
+  const prepare = (work, version) => ({kit: version, receipt: {version}});
+  const run = (_node, args, count = 5) => {
+    const flag = key => args[args.indexOf(key) + 1];
+    const devkitVersion = flag("--devkit");
+    const baseline = {devkitVersion: flag("--baseline-devkit")};
+    assert.equal(baseline.devkitVersion, options.STUDIO_BASELINE);
+    assert.equal(flag("--samples"), "4");
+    calls.push({devkitVersion, history: flag("--paired-history"), runner: flag("--runner")});
+    return JSON.stringify({devkitVersion, baseline, pairing: {control: devkitVersion === baseline.devkitVersion},
+      pairedComparison: {priorControls: count, alerts: []}});
+  };
+  await measure(config, results, {prepare, run: (node, args) => run(node, args)});
+  assert.equal(calls.length, 18);
+  assert.equal(new Set(calls.map(call => call.runner)).size, 1);
+  assert.equal(new Set(calls.map(call => call.history)).size, 3);
+  for (const {name} of config.jobs) {
+    assert.deepEqual(calls.splice(0, 6).map(call => call.devkitVersion), [...Array(5).fill(options.STUDIO_BASELINE), version]);
+    for (const suffix of ["", "-control-1", "-control-5"]) assert.ok(existsSync(join(results, name + suffix + ".json")));
+  }
+  await assert.rejects(measure(config, join(scratch(t), "bad"), {prepare, run: (node, args) => run(node, args, 4)}), /distinct controls/);
 });
 
 test("single, same-kit and two-kit runs preserve both modes and archive each workload separately", async t => {

@@ -110,6 +110,14 @@ steps. They do not imply that a job already runs in release CI.
   `spark-host` workflow. It compiles the shared compositor with a simulated
   readback and sink. Changes to the real caller also warrant this check.
   The fixture cannot establish GPU or display latency.
+- `linux/spark-scene-idle` exercises scene wakeups and input in packaged
+  releaseSmall and releaseFast apps. Replay recognizes the Linux x64
+  build only. `linux/linux-cef-lifecycle` checks the Bun + CEF Kitchen app.
+  Failures in that probe are reported by the enclosing VM or architecture job.
+- `macos/macos-cef-resources` checks resource ownership with the CEF helper.
+  `win/test:windows-sessions` checks session isolation and UI reattachment.
+  The Windows focus, menu, CEF lifecycle and browser behavior probes also load
+  the staged wrapper. Replay scores only the separately named release steps.
 - `spark-rpc` is the manual macOS timer comparison in `performance.yml`.
   It instruments the native scheduler and links the bridge and Zig SDK.
   `performance-contracts` identifies Node and Python harness tests. All

@@ -792,6 +792,48 @@ jobs:
           node scripts/test-windows-sessions.mjs
           if ($LASTEXITCODE -ne 0) { throw "Windows session and UI reattachment tests failed" }
 
+      - name: Verify Windows menu command routing
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-menus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows menu command routing tests failed" }
+
+      - name: Verify Windows browser behavior
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-browser-behavior.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows browser behavior tests failed" }
+
+      - name: Verify Windows WebView focus
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-webview-focus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView focus tests failed" }
+
+      - name: Verify Windows CEF teardown and resources
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          $env:ELECTROBUN_CEF_DIR = (Resolve-Path .\dist\cef).Path
+          $env:ELECTROBUN_CEF_HELPER = (Resolve-Path .\dist\process_helper.exe).Path
+          # The fixture hardlinks hundreds of MB of CEF files, so its private
+          # temporary directory must be on the release devkit's volume.
+          $env:TEMP = (Resolve-Path .\src\native\win\build).Path
+          $env:TMP = $env:TEMP
+          node scripts/test-windows-cef-lifecycle.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows CEF teardown and resources tests failed" }
+
       - name: Test Windows release launcher identity and full exit status
         if: matrix.platform == 'win32'
         shell: node ../scripts/ci-desktop-shell.mjs {0} 600

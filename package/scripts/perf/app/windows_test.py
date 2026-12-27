@@ -13,7 +13,7 @@ import windows
 START = "spawn_ms 5\r\nmount_ms 20\r\nmounted_view_ms 32\r\n"
 CPU = "bitmap_submit_ms 30\nrenderer cpu\n"
 IDLE = "idle_ms 1000.25\ncpu_percent 0.8\nrss_bytes 1048576\nprivate_commit_bytes 900000\n"
-ACKS = "".join(f"ack {i} {99 if i == 1 else i - 1} {i * 200}\n" for i in range(1, 22))
+ACKS = "ack_method wm-gettext-v1\n" + "".join(f"ack {i} {99 if i == 1 else i - 1} {i * 200}\n" for i in range(1, 22))
 
 
 class WindowsTest(unittest.TestCase):
@@ -61,7 +61,14 @@ class WindowsTest(unittest.TestCase):
             self.assertEqual(values["first_interactive_ms"], 200)
             self.assertEqual(values["input_p50_ms"], 10.5)
             self.assertEqual(values["input_p95_ms"], 19)
+            self.assertEqual(evidence["ackMethod"], "wm-gettext-v1")
             self.assertEqual(evidence["ackSinceLaunchMs"][-1], 4200)
+
+    def test_reject_old_or_ambiguous_acknowledgement_method(self):
+        for method in ("", "ack_method cached\n", "ack_method wm-gettext-v1\n" * 2):
+            records = method + ACKS.split("\n", 1)[1]
+            with self.subTest(method=method), self.assertRaises(ValueError):
+                windows.parse(START + CPU + records, "input", True, False, [], {})
 
     def test_reject_invalid_launches(self):
         for records in [START, CPU, START + CPU + CPU, START + "renderer cpu",

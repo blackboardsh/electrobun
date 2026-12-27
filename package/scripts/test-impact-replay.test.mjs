@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { collect, groupFor, replay, score } from "./test-impact-replay.mjs";
+import { analyze } from "./test-impact.mjs";
 
 const run = { id: 10, run_attempt: 1, head_sha: "a".repeat(40), conclusion: "success" };
 const timing = { started_at: "2026-11-01T00:00:00Z", completed_at: "2026-11-01T00:00:10Z" };
@@ -91,6 +92,37 @@ test("all pages preserve the first failure after retry and deduplicate carried-f
 	assert.equal(r.estimatedManualCandidateSeconds, 0);
 });
 
+test("Windows release wrapper failures match only the exact registered command on both architectures", () => {
+	const steps = [
+		["menus", "Verify Windows menu command routing"],
+		["browser-behavior", "Verify Windows browser behavior"],
+		["webview-focus", "Verify Windows WebView focus"],
+		["cef-lifecycle", "Verify Windows CEF teardown and resources"],
+	];
+	const workflow = ".github/workflows/release.yml";
+	const script = name => "scripts/test-windows-" + name + ".mjs";
+	const old = { revision: "local", files: new Map(steps.map(([name]) => ["package/" + script(name), ""])) };
+	for (const [name, step] of steps) {
+		const registered = { revision: "release", files: new Map([...old.files,
+			[workflow, "- name: " + step + "\n  working-directory: package\n  run: |\n    node " + script(name)],
+		]) };
+		const prediction = analyze(old, registered, [workflow]);
+		assert.equal(prediction.requiredCoverage, "full");
+		assert.deepEqual(prediction.testFiles, ["package/" + script(name)]);
+		for (const job of ["build (windows-2022, win32, x64, win, win)", "build (windows-11-arm, win32, arm64, win, win)"]) {
+			const failures = steps.map(([, label]) => ({ group: groupFor(job, label) }));
+			const scored = score(prediction, { failures, successfulSteps: [], runnerSeconds: 0 }, false);
+			assert.equal(groupFor(job, step), "win/test:windows-" + name);
+			assert.deepEqual(scored.misses, failures.filter(f => f.group !== "win/test:windows-" + name));
+			assert.equal(scored.misses.length, steps.length - 1);
+			assert.equal(groupFor(job, step + " diagnostics"), null);
+		}
+		for (const job of ["build (linux-x64)", "build (macos-arm64)", "test-vm / test:vm (windows-2022)"]) {
+			assert.equal(groupFor(job, step), null);
+		}
+	}
+});
+
 test("standalone release fixtures are attributed only to their own steps and platforms", () => {
 	const mac = "build (macos-15-intel, darwin, x64, darwin, macos)";
 	const win = "build (windows-11-arm, win32, arm64, win, win)";
@@ -109,9 +141,14 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Verify Spark native UI presenters", "linux/spark-native-presenters"],
 		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
 		[linux, "Verify Spark X11 exposure recovery", "linux/spark-x11-exposure"],
+		[linux, "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
+		["build (linux-x64)", "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
 		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
 		[linux, "Verify Linux X11 event source", "linux/linux-x11-event-source"],
 		[linux, "Verify Linux CEF parent lifetime", "linux/linux-cef-parent"],
+		[mac, "Verify macOS CEF resource ownership", "macos/macos-cef-resources"],
+		[win, "Verify Windows sessions and UI reattachment", "win/test:windows-sessions"],
+		["build (windows-2025, win32, x64, win, win)", "Verify Windows sessions and UI reattachment", "win/test:windows-sessions"],
 		[linux, "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
 		["build (ubuntu-24.04-arm, linux, arm64, linux, linux)", "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
 		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
@@ -136,7 +173,14 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(win, "Test packaged Spark sidecars on legacy macOS tags"), null);
 	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
 	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
+	for (const job of [mac, win, "build (linux-arm64)", "build (ubuntu-24.04-arm, linux, arm64, linux, linux)"]) {
+		assert.equal(groupFor(job, "Verify Linux Spark scene idle and input"), null);
+	}
 	assert.equal(groupFor(win, "Verify Linux UI frame scheduling"), null);
+	assert.equal(groupFor(linux, "Verify macOS CEF resource ownership"), null);
+	assert.equal(groupFor(win, "Verify macOS CEF resource ownership"), null);
+	assert.equal(groupFor(mac, "Verify Windows sessions and UI reattachment"), null);
+	assert.equal(groupFor(linux, "Verify Windows sessions and UI reattachment"), null);
 	assert.equal(groupFor(mac, "Test Linux runtime symbol staging"), null);
 	assert.equal(groupFor(win, "Test Linux runtime symbol staging"), null);
 	assert.equal(groupFor(linux, "Archive original Linux runtime symbols"), null);

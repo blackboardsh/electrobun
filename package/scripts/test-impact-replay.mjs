@@ -40,6 +40,12 @@ const mappings = [
 	["build (", "linux-ui-frame", /^Verify Linux UI frame scheduling$/, ["linux"]],
 	["build (", "linux-x11-event-source", /^Verify Linux X11 event source$/, ["linux"]],
 	["build (", "linux-cef-parent", /^Verify Linux CEF parent lifetime$/, ["linux"]],
+	["build (", "macos-cef-resources", /^Verify macOS CEF resource ownership$/, ["macos"]],
+	["build (", "test:windows-sessions", /^Verify Windows sessions and UI reattachment$/, ["win"]],
+	["build (", "test:windows-menus", /^Verify Windows menu command routing$/, ["win"]],
+	["build (", "test:windows-browser-behavior", /^Verify Windows browser behavior$/, ["win"]],
+	["build (", "test:windows-webview-focus", /^Verify Windows WebView focus$/, ["win"]],
+	["build (", "test:windows-cef-lifecycle", /^Verify Windows CEF teardown and resources$/, ["win"]],
 	["build (", "linux-release-symbols", /^Test Linux runtime symbol staging$/, ["linux"]],
 	["spark-cross-bundle / launch (", "spark-cross-bundle", /^Run downloaded (Linux bundle on X11|Windows bundle on the interactive desktop|desktop bundle)$/],
 	["desktop-smoke / smoke (", "desktop-smoke", /^Smoke published templates \((Linux|macOS|Windows)\)$/],
@@ -47,6 +53,8 @@ const mappings = [
 ];
 
 export function groupFor(job, step) {
+	if (step === "Verify Linux Spark scene idle and input")
+		return linuxX64Builds.has(job) ? "linux/spark-scene-idle" : null;
 	// The reusable producer has no matrix label. Only its Linux contract
 	// tests count here. Compilation, packaging and transfer remain unmapped.
 	if (job === "windows-core / build-core-tests" && step === "Test synchronization package contracts")
@@ -113,6 +121,7 @@ export function collect(run, pages) {
 // replace a missing release check. Accept explicit target labels and the
 // expanded Actions matrix tuples. An unknown layout cannot certify a base.
 const coverage = new Map();
+const linuxX64Builds = new Set();
 function requireCheck(suite, step, ...jobs) {
 	if (!coverage.has(suite)) coverage.set(suite, []);
 	coverage.get(suite).push({ step, jobs });
@@ -144,6 +153,7 @@ for (const [runner, os, arch, platform, name, display] of [
 		requireCheck("ui-core", "Compare native and Wasm component frames (CPU)", "ui-core / " + target);
 	}
 	if (target === "linux-x64") {
+		for (const job of build) linuxX64Builds.add(job);
 		requireCheck("ui-core", "Test component input in WebKit and Chromium", "ui-core / " + target);
 		requireCheck("test:native-symbol-contract", "Test cross-platform native symbol contracts", ...build);
 	}

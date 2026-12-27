@@ -2,7 +2,7 @@
 // Never evaluate a tag as source or accept a URL from the dispatch form.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, createReadStream, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,7 +32,13 @@ export function plan(env, platform = process.platform, arch = process.arch) {
   assert.equal(env.STUDIO_TARGET, target, "Use native Node for the requested target");
   const candidate = beta(env.STUDIO_VERSION);
   const baseline = env.STUDIO_BASELINE ? beta(env.STUDIO_BASELINE) : undefined;
-  const {STUDIO_CPU: cpu, STUDIO_SAMPLES: samples, STUDIO_WORKLOAD: workload} = env;
+  const {STUDIO_CPU: cpu, STUDIO_SAMPLES: requested, STUDIO_WORKLOAD: workload} = env;
+  const controls = requested === "4+controls";
+  if (controls) {
+    assert.ok(baseline, "4+controls requires a published studio_baseline");
+    assert.notEqual(workload, "idle", "Six long idle runs exceed the job limit. Use startup for short idle calibration");
+  }
+  const samples = controls ? "4" : requested;
   assert.ok(["true", "false"].includes(cpu) && ["2", "4", "8"].includes(samples), "Invalid Studio settings");
   const flags = {
     startup: ["--idle-seconds", "5"], idle: ["--idle-seconds", "60"],
@@ -46,7 +52,7 @@ export function plan(env, platform = process.platform, arch = process.arch) {
     name, args: ["--suite", "app", "--samples", samples, "--mode", "both", "--order", "abba",
       ...(cpu === "true" ? ["--cpu"] : []), ...flags[name]],
   }));
-  return {candidate, baseline, target, platform, arch, jobs};
+  return {candidate, baseline, target, platform, arch, jobs, ...(controls && {controls: 5})};
 }
 
 function download(url, path, limit) {
@@ -54,10 +60,16 @@ function download(url, path, limit) {
     "--retry", "4", "--max-time", "120", "--max-filesize", String(limit), "--output", path, url], {stdio: "inherit"});
 }
 
+export function releaseUrls(version, platform, arch) {
+  const release = "https://github.com/blackboardsh/electrobun/releases/download/v" + beta(version);
+  return {indexUrl: release + "/" + ARTIFACT_INDEX_FILENAME,
+    url: release + "/electrobun-core-" + hosts[platform].asset + "-" + arch + ".tar.gz"};
+}
+
 export async function stage(work, version, {target, platform, arch}, get = download) {
-  const root = join(work, beta(version));
-  const release = "https://github.com/blackboardsh/electrobun/releases/download/v" + version;
-  const indexUrl = release + "/" + ARTIFACT_INDEX_FILENAME;
+  const expected = releaseUrls(version, platform, arch);
+  const {indexUrl} = expected;
+  const root = join(work, version);
   const path = join(root, ARTIFACT_INDEX_FILENAME);
   mkdirSync(root);
   get(indexUrl, path, 1024 * 1024);
@@ -70,7 +82,7 @@ export async function stage(work, version, {target, platform, arch}, get = downl
   const selected = index.platforms[target];
   assert.deepEqual(selected.target, {os: hosts[platform].os, arch}, "Incorrect release target");
   const {url, size, sha256} = selected.core;
-  assert.equal(url, release + "/electrobun-core-" + hosts[platform].asset + "-" + arch + ".tar.gz", "Unexpected release archive URL");
+  assert.equal(url, expected.url, "Unexpected release archive URL");
   assert.ok(Number.isSafeInteger(size) && size > 0 && size <= 512 * 1024 * 1024, "Invalid archive size");
   assert.match(sha256, /^[0-9a-f]{64}$/);
   const archive = join(root, "core.tar.gz");
@@ -91,6 +103,17 @@ export async function stage(work, version, {target, platform, arch}, get = downl
   return {kit, receipt: {version, indexUrl, indexSha256: createHash("sha256").update(bytes).digest("hex"), url, size, sha256}};
 }
 
+// A hosted target label alone does not identify a machine. Dedicated local
+// runners can opt into a stable display, power and hardware profile.
+export function runnerLabel(target, env) {
+  if (env.GITHUB_ACTIONS === "true" || env.GITHUB_RUN_ID) {
+    assert.match(env.GITHUB_RUN_ID ?? "", /^[1-9]\d*$/);
+    assert.match(env.GITHUB_RUN_ATTEMPT ?? "", /^[1-9]\d*$/);
+    return [target, env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT].join("-");
+  }
+  return target + "-local-" + (env.STUDIO_RUNNER?.trim() || randomUUID());
+}
+
 export async function measure(config, results, {prepare = stage, run = execFileSync, summary} = {}) {
   mkdirSync(results);
   const work = mkdtempSync(join(tmpdir(), "studio-kits-"));
@@ -108,15 +131,28 @@ export async function measure(config, results, {prepare = stage, run = execFileS
       });
     }
     const script = resolve(import.meta.dirname, "../run.mjs");
-    const runner = [config.target, process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT].join("-");
+    const runner = runnerLabel(config.target, process.env);
     for (const {name, args} of config.jobs) {
-      const command = [script, ...args, "--runner", runner, "--devkit", kits.get(config.candidate).kit];
-      if (config.baseline) command.push("--baseline-devkit", kits.get(config.baseline).kit);
-      const output = run(process.execPath, command, {stdio: ["ignore", "pipe", "inherit"], maxBuffer: 64 * 1024 * 1024});
-      const report = JSON.parse(output);
-      assert.equal(report.devkitVersion, config.candidate);
-      assert.equal(report.baseline?.devkitVersion, config.baseline);
-      writeFileSync(join(results, name + ".json"), output);
+      // Each invocation rebuilds its own two apps and runs its own warmups.
+      // Share the verified kits, never a launch or a measured frame.
+      function sample(version, file) {
+        const command = [script, ...args, "--runner", runner, "--devkit", kits.get(version).kit];
+        if (config.baseline) command.push("--baseline-devkit", kits.get(config.baseline).kit);
+        if (config.controls) command.push("--paired-history", join(work, name + ".jsonl"));
+        const output = run(process.execPath, command, {stdio: ["ignore", "pipe", "inherit"], maxBuffer: 64 * 1024 * 1024});
+        const report = JSON.parse(output);
+        assert.equal(report.devkitVersion, version);
+        assert.equal(report.baseline?.devkitVersion, config.baseline);
+        writeFileSync(join(results, file + ".json"), output);
+        return report;
+      }
+      for (let i = 1; i <= (config.controls ?? 0); i++) {
+        const check = sample(config.baseline, name + "-control-" + i);
+        assert.ok(check.pairing.control, "The baseline apps must have identical binary fingerprints");
+      }
+      const report = sample(config.candidate, name);
+      if (config.controls) assert.equal(report.pairedComparison.priorControls, config.controls,
+        "Expected five distinct controls matching the candidate's baseline and measurement profile");
       if (summary) {
         const rows = Object.keys({...report.metrics, ...report.balancedDeltas}).map(key => {
           const delta = report.balancedDeltas?.[key];
@@ -124,6 +160,7 @@ export async function measure(config, results, {prepare = stage, run = execFileS
         });
         appendFileSync(summary, [`### ${config.target} · ${name} · ${config.candidate}`,
           config.baseline ? `Balanced deltas are candidate minus ${config.baseline}.` : "Single published kit.",
+          ...(config.controls ? [`Matched ${config.controls} controls. Advisory alerts — ${report.pairedComparison.alerts.join(", ") || "none"}. See JSON for each metric's eligibility and threshold.`] : []),
           "", "| Metric | Candidate median | Balanced delta | Delta MAD | Blocks |", "|---|---:|---:|---:|---:|", ...rows, "", ""].join("\n"));
       }
     }
