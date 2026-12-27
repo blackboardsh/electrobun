@@ -2156,6 +2156,8 @@ pub const Core = struct {
     const ConfigureWebviewDownloadsFn = *const fn (u32, WebviewDownloadWakeHandler) callconv(.c) u32;
     const ControlWebviewDownloadFn = *const fn (u32, u32, u32, ?[*:0]const u8) callconv(.c) u32;
     const WebviewOutputCapabilitiesFn = *const fn (u32, *u32) callconv(.c) u32;
+    const GetWebviewOutputDocumentFn = *const fn (u32, *u64) callconv(.c) u32;
+    const StartWebviewOutputForDocumentFn = *const fn (u32, u64, u32, ?[*:0]const u8, ?[*:0]const u8, ?WebviewOutputWakeHandler, *u64) callconv(.c) u32;
     const StartWebviewOutputFn = *const fn (u32, u32, ?[*:0]const u8, ?[*:0]const u8, ?WebviewOutputWakeHandler, *u64) callconv(.c) u32;
     const WebviewOutputActionFn = *const fn (u32, u64) callconv(.c) u32;
     const ConfigureWebviewPolicyFn = *const fn (u32, [*:0]const u8, ?WebviewRequestWakeHandler) callconv(.c) u32;
@@ -2360,6 +2362,8 @@ pub const Core = struct {
         read_webview_download: ?ReadWebviewPayloadFn,
         control_webview_download: ?ControlWebviewDownloadFn,
         webview_output_capabilities: ?WebviewOutputCapabilitiesFn,
+        get_webview_output_document: ?GetWebviewOutputDocumentFn,
+        start_webview_output_for_document: ?StartWebviewOutputForDocumentFn,
         start_webview_output: ?StartWebviewOutputFn,
         read_webview_output: ?WebviewOutputActionFn,
         cancel_webview_output: ?WebviewOutputActionFn,
@@ -2586,6 +2590,8 @@ pub const Core = struct {
                 .read_webview_download = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewDownload"),
                 .control_webview_download = lib.lookup(ControlWebviewDownloadFn, "electrobunControlWebviewDownload"),
                 .webview_output_capabilities = lib.lookup(WebviewOutputCapabilitiesFn, "electrobunWebviewOutputCapabilities"),
+                .get_webview_output_document = lib.lookup(GetWebviewOutputDocumentFn, "electrobunGetWebviewOutputDocument"),
+                .start_webview_output_for_document = lib.lookup(StartWebviewOutputForDocumentFn, "electrobunStartWebviewOutputForDocument"),
                 .start_webview_output = lib.lookup(StartWebviewOutputFn, "electrobunStartWebviewOutput"),
                 .read_webview_output = lib.lookup(WebviewOutputActionFn, "electrobunReadWebviewOutput"),
                 .cancel_webview_output = lib.lookup(WebviewOutputActionFn, "electrobunCancelWebviewOutput"),
@@ -3102,10 +3108,37 @@ pub const Core = struct {
     /// through release. It can run inline or on another thread and should
     /// only schedule a read. Read immediately after starting and on wakes.
     pub fn startWebviewOutput(self: *Core, webview_id: u32, options: WebviewOutputOptions, wake: ?WebviewOutputWakeHandler) !u64 {
-        const start = self.symbols.start_webview_output orelse return error.Unavailable;
-        if (self.symbols.read_webview_output == null or self.symbols.cancel_webview_output == null or
-            self.symbols.release_webview_output == null) return error.Unavailable;
+        if (self.symbols.start_webview_output == null or !self.canFinishWebviewOutput()) return error.Unavailable;
+        return self.beginWebviewOutput(webview_id, null, options, wake);
+    }
 
+    fn canFinishWebviewOutput(self: *Core) bool {
+        return self.symbols.read_webview_output != null and self.symbols.cancel_webview_output != null and self.symbols.release_webview_output != null;
+    }
+
+    fn canGuardWebviewOutput(self: *Core) bool {
+        return self.symbols.get_webview_output_document != null and self.symbols.start_webview_output_for_document != null and self.canFinishWebviewOutput();
+    }
+
+    /// Capture the renderer's opaque document identity before prompting for
+    /// a destination. Navigation invalidates it. No release is required.
+    pub fn getWebviewOutputDocument(self: *Core, webview_id: u32) !u64 {
+        if (!self.canGuardWebviewOutput()) return error.Unavailable;
+        var document: u64 = 0;
+        try checkCoreStatus(self.symbols.get_webview_output_document.?(webview_id, &document));
+        if (document == 0) return error.ElectrobunCoreFailure;
+        return document;
+    }
+
+    /// Same operation lifetime as startWebviewOutput. A stale document returns
+    /// error.Cancelled before dispatch. Never retry without the document.
+    pub fn startWebviewOutputForDocument(self: *Core, webview_id: u32, document: u64, options: WebviewOutputOptions, wake: ?WebviewOutputWakeHandler) !u64 {
+        if (document == 0) return error.InvalidArgument;
+        if (!self.canGuardWebviewOutput()) return error.Unavailable;
+        return self.beginWebviewOutput(webview_id, document, options, wake);
+    }
+
+    fn beginWebviewOutput(self: *Core, webview_id: u32, document: ?u64, options: WebviewOutputOptions, wake: ?WebviewOutputWakeHandler) !u64 {
         const path = options.path orelse "";
         switch (options.kind) {
             .print => if (path.len != 0) return error.InvalidArgument,
@@ -3125,7 +3158,12 @@ pub const Core = struct {
         const destination = if (path.len != 0) try self.dupeZ(path) else null;
         defer if (destination) |value| self.allocator.free(value);
         var token: u64 = 0;
-        try checkCoreStatus(start(webview_id, @backingInt(options.kind), if (destination) |value| value.ptr else null, json, wake, &token));
+        const ptr = if (destination) |value| value.ptr else null;
+        const kind = @backingInt(options.kind);
+        try checkCoreStatus(if (document) |ticket|
+            self.symbols.start_webview_output_for_document.?(webview_id, ticket, kind, ptr, json, wake, &token)
+        else
+            self.symbols.start_webview_output.?(webview_id, kind, ptr, json, wake, &token));
         if (token == 0) return error.ElectrobunCoreFailure;
         return token;
     }
@@ -7317,6 +7355,16 @@ test "webview output validates destinations and page settings before asynchronou
             std.debug.assert(token == handle);
             wakes += 1;
         }
+        var current: u64 = 0xfedcba9876543211;
+        fn capture(id: u32, out: *u64) callconv(.c) u32 {
+            if (id != 7) return 8;
+            out.* = current;
+            return 0;
+        }
+        fn guarded(id: u32, ticket: u64, kind: u32, path: ?[*:0]const u8, json: ?[*:0]const u8, callback: ?WebviewOutputWakeHandler, token: *u64) callconv(.c) u32 {
+            if (ticket != current) return 3;
+            return start(id, kind, path, json, callback, token);
+        }
         fn start(id: u32, kind: u32, path: ?[*:0]const u8, json: ?[*:0]const u8, callback: ?WebviewOutputWakeHandler, token: *u64) callconv(.c) u32 {
             std.debug.assert(id == 7);
             starts += 1;
@@ -7394,6 +7442,31 @@ test "webview output validates destinations and page settings before asynchronou
     try t.expectError(error.Cancelled, core.readWebviewOutput(7, token));
     try core.releaseWebviewOutput(7, token);
     try t.expectError(error.InvalidHandle, core.readWebviewOutput(7, token));
+
+    core.symbols.get_webview_output_document = Stub.capture;
+    core.symbols.start_webview_output_for_document = null;
+    try t.expectError(error.Unavailable, core.getWebviewOutputDocument(7));
+    try t.expectError(error.Unavailable, core.startWebviewOutputForDocument(7, 1, options, Stub.wake));
+    core.symbols.start_webview_output_for_document = Stub.guarded;
+    core.symbols.get_webview_output_document = null;
+    try t.expectError(error.Unavailable, core.startWebviewOutputForDocument(7, 1, options, Stub.wake));
+    core.symbols.get_webview_output_document = Stub.capture;
+    try t.expectError(error.WouldBlock, core.getWebviewOutputDocument(8));
+    try t.expectError(error.InvalidArgument, core.startWebviewOutputForDocument(7, 0, options, Stub.wake));
+    const document = try core.getWebviewOutputDocument(7);
+    try t.expectEqual(Stub.current, document);
+    Stub.current += 1;
+    try t.expectError(error.Cancelled, core.startWebviewOutputForDocument(7, document, options, Stub.wake));
+    try t.expectEqual(1, Stub.wakes);
+    const next = try core.getWebviewOutputDocument(7);
+    try t.expectError(error.InvalidArgument, core.startWebviewOutputForDocument(7, next, .{ .kind = .pdf }, Stub.wake));
+    Stub.state = 0;
+    const guarded = try core.startWebviewOutputForDocument(7, next, options, Stub.wake);
+    try t.expectEqual(2, Stub.wakes);
+    try core.readWebviewOutput(7, guarded);
+    try core.releaseWebviewOutput(7, guarded);
+    Stub.current = 0;
+    try t.expectError(error.ElectrobunCoreFailure, core.getWebviewOutputDocument(7));
 }
 
 test "webview download opt-in requires the complete API and only accepts explicit host paths" {
