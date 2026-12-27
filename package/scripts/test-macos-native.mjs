@@ -22,6 +22,7 @@ const fixtures = [
   "test-macos-window-input.mjs",
   "test-macos-window-geometry.mjs",
   "test-macos-notifications.sh",
+  "test-macos-login-item.sh",
   "test-macos-overlay-clipping.mjs",
 ];
 
