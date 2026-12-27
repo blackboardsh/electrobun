@@ -51,14 +51,21 @@ struct Sink {
     }
 };
 static Sink uiSurfaces[sceneSlots];
+static const uint32_t *fresh;
+static bool drawOnly, presentOnly;
 struct Feed {
     struct { const void *mapped; size_t capacity; } readback;
     bool presented;
-    unsigned w, h;
+    unsigned width, height;
     bool init(int = 0) { return true; }
-    bool encode(int, int, const void *, int, float, float, float, float) { abort(); }
+    bool encode(int op, int, const void *, int, float output, float, float, float) {
+        if (op == 4 && output < 0) readback = {fresh, size_t(width) * height * 4};
+        else if (op == 5) presented = readback.mapped != nullptr;
+        else return false;
+        return true;
+    }
     void close() {}
-    void frame(unsigned width, unsigned height) { w = width; h = height; presented = false; }
+    void frame(unsigned w, unsigned h) { width = w; height = h; presented = false; }
 };
 struct Scene {
     Feed passRenderer;
@@ -67,20 +74,21 @@ struct Scene {
     unsigned frames, overlayW, overlayH;
     unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
     unsigned sceneW, sceneH;
-    bool pressed, overlayActive, hasFrame, overlayDirty;
+    bool pressed, overlayActive, hasFrame, overlayDirty, readbackChanged;
 };
 static Scene scenes[sceneSlots];
 static Scene &target() { return scenes[currentSlot]; }
-static const uint32_t *fresh;
 static unsigned sceneW, sceneH, mappedFrames;
+extern "C" bool thunderPass(int, int, const void *, int, float, float, float, float);
 static bool thunderFrame(unsigned, float, float, float, float, int32_t) {
     auto &feed = target().passRenderer;
-    check(feed.w == sceneW && feed.h == sceneH, "scene dimensions");
+    check(feed.width == sceneW && feed.height == sceneH, "scene dimensions");
     if (fresh) {
         ++mappedFrames;
-        feed.presented = true;
-        feed.readback = {fresh, size_t(sceneW) * sceneH * 4};
+        check(thunderPass(4,0,nullptr,0,-1,0,0,0), "scene output");
     }
+    if ((fresh && !drawOnly) || presentOnly)
+        check(thunderPass(5,0,nullptr,0,0,0,0,0), "scene presentation");
     return true;
 }
 
@@ -145,12 +153,37 @@ static void preflight() {
         ui[0] = 0;
         ui[34] = 0;
         check(overlayUpdateRegions(7,5,ui,corners,2) == 8, "two rectangles");
+        frame(nullptr,7,5,true);
+        const uint32_t center[][4] = {{3,2,1,1}};
+        check(overlayUpdateRegions(7,5,ui,center,1) == 4, "interior damage");
         pixels[4] = 0xff667788;
         frame(pixels,7,5,true);
         check(!memcmp(uiSurfaces[0].pixels,pixels,sizeof(pixels)), "fresh scene outside damage");
+        drawOnly = true;
+        pixels[4] = 0xff887766;
+        check(overlayUpdateRegions(7,5,ui,center,1) == 4, "damage with draw only");
+        frame(pixels,7,5,true);
+        check(!memcmp(uiSurfaces[0].pixels,pixels,sizeof(pixels)), "unpresented scene during UI update");
+        pixels[8] = 0xff222233;
+        frame(pixels,7,5,false);
+        drawOnly = false;
+        frame(nullptr,7,5,false);
+        check(overlayUpdateRegions(7,5,ui,center,1) == 4, "damage after draw only");
+        frame(nullptr,7,5,true);
+        check(!memcmp(uiSurfaces[0].pixels,pixels,sizeof(pixels)), "unpresented scene before UI update");
         sceneW = 4; sceneH = 3;
+        presentOnly = true;
         frame(nullptr,7,5,true,.5);
+        presentOnly = false;
         check(!memcmp(uiSurfaces[0].pixels,ui,sizeof(ui)), "stale scene after scale change");
+        for (unsigned j = 0; j < 12; ++j) pixels[j] = 0xff000000 + j;
+        frame(pixels,7,5,true,.5);
+        ui[17] = 0xffbbccdd;
+        check(overlayUpdateRegions(7,5,ui,center,1) == 4, "scaled partial update");
+        frame(nullptr,7,5,true,.5);
+        for (unsigned j = 0; j < 35; ++j)
+            check(((const uint32_t *)uiSurfaces[0].pixels)[j] == (j == 17 ? ui[j] :
+                pixels[(j/7*3/5)*4 + (j%7*4/7)]), "scaled paused composite");
 #endif
         sceneW = 3; sceneH = 4;
 #ifdef THUNDER_OVERLAY_REGIONS
