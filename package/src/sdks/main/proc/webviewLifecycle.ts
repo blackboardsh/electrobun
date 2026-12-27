@@ -13,6 +13,17 @@ export type WebviewLifecycleEvent = Readonly<{
 
 export type WebviewLifecycleHandler = (event: WebviewLifecycleEvent) => void;
 
+/** Latest native main-document observation. A provisional URL never replaces the last commit. */
+export type WebviewLifecycleState = Readonly<{
+	webviewId: number;
+	sequence: number;
+	navigationId: number;
+	documentEpoch: number;
+	loading: boolean;
+	rendererGone: boolean;
+	committedURL: string;
+}>;
+
 // Older Bun FFI implementations can crash on concurrent threadsafe callback
 // delivery. Cottontail provides its own implementation and a Bun version shim.
 export function supportsLifecycleWake(versions: { bun?: string; cottontail?: string }) {
@@ -22,8 +33,10 @@ export function supportsLifecycleWake(versions: { bun?: string; cottontail?: str
 }
 
 type Wake = (id: number) => void;
+type ReadRecord = (id: number, dst: Uint8Array, capacity: number, used: Uint32Array) => number;
 type Source = {
-	read: (id: number, dst: Uint8Array, capacity: number, used: Uint32Array) => number;
+	read: ReadRecord;
+	readState?: ReadRecord;
 	detach: () => void;
 };
 
@@ -37,6 +50,32 @@ export function webviewLifecycleObserver(attach: (wake: Wake) => Source | undefi
 	let bytes: Uint8Array | undefined;
 	const used = new Uint32Array(1);
 	const decoder = new TextDecoder();
+
+	function getState(id: number): WebviewLifecycleState | null {
+		const read = source?.readState;
+		if (!read || !Number.isInteger(id) || id <= 0 || id > 0xffffffff) return null;
+		// Listeners are called only after decoding their event. A snapshot
+		// inside a listener can therefore reuse the same scratch buffer.
+		const dst = bytes ??= new Uint8Array(32768);
+		used[0] = 0;
+		if (read(id, dst, dst.length, used) !== 0) return null;
+		const n = used[0]!;
+		if (!n || n > dst.length) return null;
+		let value: WebviewLifecycleState;
+		try {
+			value = JSON.parse(decoder.decode(dst.subarray(0, n)));
+		} catch {
+			return null;
+		}
+		if (value?.webviewId !== id ||
+			!Number.isSafeInteger(value.sequence) || value.sequence <= 0 ||
+			!Number.isSafeInteger(value.documentEpoch) || value.documentEpoch < 0 ||
+			!Number.isSafeInteger(value.navigationId) || value.navigationId < 0 ||
+			value.loading !== (value.navigationId !== 0) ||
+			typeof value.rendererGone !== "boolean" || (value.rendererGone && value.loading) ||
+			typeof value.committedURL !== "string") return null;
+		return Object.freeze(value);
+	}
 
 	function schedule(id: number) {
 		if (!listeners.size || pending.has(id)) return;
@@ -79,6 +118,7 @@ export function webviewLifecycleObserver(attach: (wake: Wake) => Source | undefi
 
 	return {
 		schedule,
+		getState,
 		subscribe(handler: WebviewLifecycleHandler) {
 			if (stopped) return null;
 			if (typeof handler !== "function") throw new TypeError("Expected a lifecycle handler");

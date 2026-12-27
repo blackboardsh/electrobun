@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import {
-	supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleEvent,
+	supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleEvent, type WebviewLifecycleState,
 } from "./webviewLifecycle";
 
-function fixture() {
+function fixture(readState?: (id: number, dst: Uint8Array, capacity: number, used: Uint32Array) => number) {
 	const queue = new Map<number, WebviewLifecycleEvent[]>();
 	const buffers = new Set<Uint8Array>();
 	let wake!: (id: number) => void;
@@ -13,6 +13,7 @@ function fixture() {
 		wake = callback;
 		attached++;
 		return {
+			...(readState ? { readState } : {}),
 			read(id, dst, capacity, used) {
 				buffers.add(dst);
 				const event = queue.get(id)?.shift();
@@ -51,6 +52,77 @@ test("missing symbols and unsafe Bun versions never subscribe", () => {
 	expect(supportsLifecycleWake({ cottontail: "1", bun: "1.3.13" })).toBe(true);
 	const observer = webviewLifecycleObserver(() => undefined);
 	expect(observer.subscribe(() => {})).toBeNull();
+});
+
+const committed: WebviewLifecycleState = {
+	webviewId: 7, sequence: 40, navigationId: 0, documentEpoch: 3,
+	committedURL: "views://test/絵", loading: false, rendererGone: false,
+};
+
+test("snapshots inside a listener recover from a gap without consuming or changing queued events", async () => {
+	const f = fixture((id, dst, capacity, used) => {
+		expect(f.buffers.has(dst)).toBe(true);
+		expect(capacity).toBe(dst.length);
+		if (id !== 7) return 6;
+		const bytes = new TextEncoder().encode(JSON.stringify(committed));
+		used[0] = bytes.length;
+		dst.set(bytes);
+		return 0;
+	});
+	expect(f.observer.getState(7)).toBeNull();
+	const events: WebviewLifecycleEvent[] = [];
+	const results: (WebviewLifecycleState | null)[] = [];
+	const off = f.observer.subscribe(event => {
+		events.push(event);
+		results.push(f.observer.getState(event.webviewId));
+	})!;
+	const first = f.add(7, 1, "started");
+	const last = f.add(7, 40, "finished");
+	f.wake(7);
+	await Promise.resolve();
+	expect(events).toEqual([first, last]);
+	expect(results).toEqual([committed, committed]);
+	expect(Object.isFrozen(results[0])).toBe(true);
+	expect(f.observer.getState(7)).toEqual(committed);
+	expect(f.observer.getState(8)).toBeNull();
+	expect(f.buffers.size).toBe(1);
+	off();
+	expect(f.observer.getState(7)).toBeNull();
+});
+
+test("an old Core still delivers events without state, and invalid snapshots never escape", async () => {
+	const old = fixture();
+	const ids: number[] = [];
+	const off = old.observer.subscribe(event => ids.push(event.webviewId))!;
+	old.add(8, 1, "started");
+	old.wake(8);
+	expect(old.observer.getState(8)).toBeNull();
+	await Promise.resolve();
+	expect(ids).toEqual([8]);
+	off();
+
+	let response = "";
+	const f = fixture((_id, dst, capacity, used) => {
+		const bytes = new TextEncoder().encode(response);
+		used[0] = bytes.length;
+		dst.set(bytes.subarray(0, capacity));
+		return 0;
+	});
+	f.observer.subscribe(() => {});
+	for (response of ["", "{", "null", "x".repeat(32769)]) expect(f.observer.getState(7)).toBeNull();
+	for (const changes of [
+		{ webviewId: 8 }, { sequence: 0 }, { navigationId: -1 }, { documentEpoch: 1.5 },
+		{ loading: true }, { navigationId: 9 }, { rendererGone: true, loading: true, navigationId: 4 },
+		{ committedURL: undefined }, { rendererGone: 0 },
+	]) {
+		response = JSON.stringify({ ...committed, ...changes });
+		expect(f.observer.getState(7)).toBeNull();
+	}
+	const pending = { ...committed, loading: true, navigationId: 6 };
+	response = JSON.stringify(pending);
+	expect(f.observer.getState(7)).toEqual(pending);
+	f.observer.stop();
+	expect(f.observer.getState(7)).toBeNull();
 });
 
 test("drains creation and wakes once per event with sequence gaps and owned payloads", async () => {
