@@ -74,6 +74,19 @@ test("only the Linux Windows fixture contract can be scored in the release produ
 	assert.equal(groupFor("build (windows-11-arm)", "Stage the same-run Windows Core fixtures"), null);
 });
 
+test("the shared SPIR-V check is attributable only to the Linux x64 shader producer", () => {
+	const producer = "Managed SDK and native core (linux-x64)";
+	const step = "Test Spark shader generation and stage SPIR-V";
+	assert.equal(groupFor(producer, step), "linux/spark-shader-generation");
+	for (const command of ["Generate GPU UI SDK shaders", "Upload GPU UI SDK shaders", step + " diagnostics"]) {
+		assert.equal(groupFor(producer, command), null);
+	}
+	for (const job of ["build (linux-x64)", "Managed SDK and native core (linux-arm64)",
+		"Managed SDK and native core (macos-arm64)", "Managed SDK and native core (windows-x64)"]) {
+		assert.equal(groupFor(job, step), null);
+	}
+});
+
 test("all pages preserve the first failure after retry and deduplicate carried-forward jobs", () => {
 	const failing = job(1, "ui-core / linux-arm64", "Test", { conclusion: "failure",
 		steps: [{ name: "Test", conclusion: "failure" }, { name: "Upload", conclusion: "failure" }] });

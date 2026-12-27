@@ -46,6 +46,11 @@ const stageSdkTest = "package/scripts/stage-zig-sdk.test.mjs";
 const vmGuest = src + "hop/native/fixture/component-vm/fixture.wasm";
 const vmTest = src + "hop/native/component_vm_test.zig";
 const stageShaders = "package/scripts/stage-spark-shaders.mjs";
+const shaderTest = "package/scripts/stage-spark-shaders.test.mjs";
+const spirv = src + "hop/native/spirv.py";
+const spirvTest = src + "hop/native/test-spirv.py";
+const sceneFragment = src + "hop/native/fixture/scene/shade.wgsl";
+const vulkanInclude = "@linux/shader.inc";
 const nativeBuild = src + "hop/native/build-target.py";
 const nativeBuildTest = src + "hop/native/test-build-target.py";
 const releaseScript = "package/scripts/package-release.js";
@@ -127,7 +132,8 @@ const skipBasenames = new Map([
 	[sparkSidecarContract, ["index.js"]],
 	["package/scripts/perf/windows/zig-build.test.mjs", ["build.ts"]],
 	[sparkKitchen, ["main.ts", "compile.mjs"]],
-	[stageSdkTest, ["main.zig", "build.zig", "component_vm_test.zig"]],
+	[stageSdkTest, ["main.zig", "build.zig", "guest.zig", "component_vm_test.zig"]],
+	[shaderTest, ["main.zig", "build.zig", "root.zig"]],
 	["package/scripts/stage-spark-sdk.test.mjs", ["main.ts"]],
 	["package/scripts/spark-bundle.test.mjs", ["compile.mjs"]],
 ]);
@@ -168,7 +174,7 @@ const desktopWorkflows = new Map([
 	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
 	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
 ]);
-const nativeReleaseProbes = new Set([macResources, sceneIdle, ...winDllTasks.keys()]);
+const nativeReleaseProbes = new Set([macResources, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
 const uiHost = src + "ui-core/src/host/electrobun.zig";
@@ -583,8 +589,8 @@ function workflowProbeEdges(files, edge) {
 	for (const step of files.get(releaseWorkflow)?.split(/^[ \t]*- name:/m) ?? []) {
 		if (step === releaseSetup) prepared = true;
 		for (const line of step.split("\n")) {
-			const command = line.trim().replace(/^run:\s*/, "").replace(/^ZIG="[^"]*"\s+/, "");
-			const match = /^(?:node|bash)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
+			const command = line.trim().replace(/^run:\s*/, "").replace(/^(?:ZIG|ELECTROBUN_SPARK_SPIRV)="[^"]*"\s+/, "");
+			const match = /^(?:node(?:\s+--test)?|bash|python3(?:\s+-B)?)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
 			if (!match) continue;
 			const runner = "package/" + match[1];
 			if (!nativeReleaseProbes.has(runner) || !files.has(runner)) continue;
@@ -662,6 +668,22 @@ function reverseGraph(files, inputPaths) {
 		if (file === stageShaders && body.includes("compileRayFixture")) {
 			for (const input of ["compile.py", "query.wgsl"]) edge(src + "hop/native/ray/" + input, file);
 		}
+		// Thunder's Linux backend consumes WGSL literals extracted from browser
+		// modules. Local and pre-staged bytecode produce the same C++ include.
+		if (file === spirv) {
+			for (const name of ["thunder.js", "indexed-renderer.js"]) {
+				if (body.includes(name)) edge(browserHop + name, file);
+			}
+			if (body.includes("shader.inc") && files.get(nativeBuild)?.includes("spirv.py")) edge(file, vulkanInclude);
+			// The standalone scene fragment is not compiled into the runtime.
+			if (body.includes("fixture/scene/shade.wgsl")) {
+				if (files.has(spirvTest)) edge(sceneFragment, spirvTest);
+				if (files.get(sceneIdle)?.includes("spirv.py")) edge(sceneFragment, sceneIdle);
+			}
+		}
+		if (file === spirvTest && body.includes("import spirv")) edge(spirv, file);
+		if (file === sceneIdle && body.includes("spirv.py")) edge(spirv, file);
+		if (file === src + "hop/native/vulkan_backend.h" && body.includes('"shader.inc"')) edge(vulkanInclude, file);
 		// stageZigSdk copies the entire UI module and a fixed list of native
 		// files. Read that revision's staging list without loading its JS.
 		if (file === stageSdk) {
@@ -674,6 +696,7 @@ function reverseGraph(files, inputPaths) {
 		}
 		if (file === stageSdkTest) {
 			// The projected SDK used the guest before it also ran the host tests.
+			if (body.includes("aot/guest.zig")) local("../src/hop/native/aot/guest.zig");
 			if (body.includes("fixture/component-vm/fixture.wasm")) edge(vmGuest, file);
 			if (files.has(vmTest) && body.includes("component_vm_test.zig")) edge(vmTest, file);
 		}
@@ -866,6 +889,8 @@ export function analyze(base, head, changed) {
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
 				if (file === uiWorkflow) probe("ui-core");
+				if (file === vulkanInclude) probe("spark-native-build", ["linux"]);
+				if (file === shaderTest || file === spirvTest) probe("spark-shader-generation", ["linux"]);
 				if (browserProbes.has(file)) {
 					tests.add(file);
 					if (graph.consumers.get(uiWorkflow)?.has(file)) probe("ui-core", ["linux"]);

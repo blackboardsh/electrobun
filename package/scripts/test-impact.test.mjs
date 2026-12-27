@@ -440,6 +440,74 @@ test("UI workflow links the browser Wasm output, surface entry point and individ
 	assert.deepEqual(targets(analyze(old, old, [workflow]), "ui-core"), ["linux", "macos", "win"]);
 });
 
+test("browser WGSL feeds the Linux Vulkan include and packaged scene only where the generator runs", () => {
+	const hop = src + "hop/native/";
+	const generator = hop + "spirv.py";
+	const build = hop + "build-target.py";
+	const header = hop + "vulkan_backend.h";
+	const platform = hop + "platform.cpp";
+	const scene = hop + "fixture/scene/check.sh";
+	const inputs = ["thunder.js", "indexed-renderer.js"].map(file => src + "browser/hop/" + file);
+	const before = trackedFiles(generator);
+	for (const input of [...inputs, build, scene, "unrelated/thunder.js"]) before.files.set(input, "");
+	before.files.set(header, '#include "shader.inc"');
+	before.files.set(platform, '#include "vulkan_backend.h"');
+	const after = { revision: "linux", files: new Map([...before.files, [build, 'run(sys.executable, "spirv.py", dest)']]) };
+	for (const [base, head] of [[before, after], [after, before]]) {
+		for (const input of [...inputs, generator]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "spark-native-build"), ["linux"], input);
+			const smoke = result.recommendations.find(s => s.suite === "spark-scene-idle");
+			assert.equal(smoke?.revision, "linux");
+			assert.deepEqual(smoke.chain, [...(input === generator ? [] : [input]), generator,
+				"@linux/shader.inc", header, platform, scene]);
+			assert.ok(result.testFiles.includes(scene));
+			assert.equal(result.requiredCoverage, "full");
+		}
+	}
+	assert.deepEqual(targets(analyze(after, after, ["unrelated/thunder.js"]), "spark-scene-idle"), []);
+});
+
+test("the portable shader producer follows staged and local Vulkan inputs without sharing scratch SDK filenames", () => {
+	const native = src + "hop/native/";
+	const scripts = "package/scripts/";
+	const workflow = ".github/workflows/release.yml";
+	const shader = native + "fixture/scene/shade.wgsl";
+	const scene = native + "fixture/scene/check.sh";
+	const builder = native + "spirv.py";
+	const python = native + "test-spirv.py";
+	const node = scripts + "stage-spark-shaders.test.mjs";
+	const sdk = scripts + "stage-zig-sdk.test.mjs";
+	const project = scripts + "stage-zig-sdk-fixture.mjs";
+	const ui = src + "ui-core/src/render/ui.wgsl";
+	const indexed = src + "browser/hop/indexed-renderer.js";
+	const before = { revision: "local", files: new Map([
+		[scene, ""], [workflow, ""], [builder, 'read("indexed-renderer.js")'], [indexed, ""],
+		[ui, ""], [scripts + "stage-spark-shaders.mjs", ""], [scripts + "stage-zig-sdk.mjs", ""],
+	]) };
+	const current = { revision: "staged", files: new Map([...before.files,
+		[scene, 'python3 "$src/../../spirv.py" --scene "$work"'], [shader, ""],
+		[builder, 'read("indexed-renderer.js")\nread("fixture/scene/shade.wgsl")'], [python, "import spirv"],
+		[project, 'import "./stage-zig-sdk.mjs"'], [sdk, 'import "./stage-zig-sdk-fixture.mjs"; write("guest.zig")'],
+		[node, 'import "./stage-zig-sdk-fixture.mjs"; import "./stage-spark-shaders.mjs"; write("main.zig"); write("build.zig")'],
+		[workflow, 'run: |\n  ELECTROBUN_SPARK_SPIRV="$dir" python3 -B src/hop/native/test-spirv.py\n  node --test scripts/stage-spark-shaders.test.mjs'],
+		["other/main.zig", ""], ["other/build.zig", ""], ["other/guest.zig", ""],
+	]) };
+	for (const input of [workflow, shader, builder, python, indexed, ui, project, node]) {
+		const result = analyze(before, current, [input]);
+		assert.deepEqual(targets(result, "spark-shader-generation"), ["linux"], input);
+		assert.equal(result.recommendations.find(s => s.suite === "spark-shader-generation").revision, "staged");
+		assert.equal(result.requiredCoverage, "full");
+	}
+	const shade = analyze(before, current, [shader]);
+	assert.ok(shade.testFiles.includes(python) && shade.testFiles.includes(scene));
+	assert.deepEqual(targets(shade, "spark-native-build"), []);
+	const runtime = analyze(before, current, [project]);
+	assert.ok(runtime.testFiles.includes(node) && runtime.testFiles.includes(sdk));
+	const scratch = analyze(before, current, ["other/main.zig", "other/build.zig", "other/guest.zig"]);
+	assert.ok(!scratch.testFiles.includes(node) && !scratch.testFiles.includes(sdk));
+});
+
 test("the staged component VM test follows its checked-in guest and Zig imports without reading binary fixtures", () => {
 	const native = src + "hop/native/";
 	const sdk = "package/scripts/stage-zig-sdk.test.mjs";

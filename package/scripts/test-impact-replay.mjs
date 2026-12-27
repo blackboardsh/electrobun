@@ -54,6 +54,8 @@ const mappings = [
 ];
 
 export function groupFor(job, step) {
+	if (job === "Managed SDK and native core (linux-x64)" && step === "Test Spark shader generation and stage SPIR-V")
+		return "linux/spark-shader-generation";
 	if (step === "Verify Linux Spark scene idle and input")
 		return linuxX64Builds.has(job) ? "linux/spark-scene-idle" : null;
 	// The reusable producer has no matrix label. Only its Linux contract
