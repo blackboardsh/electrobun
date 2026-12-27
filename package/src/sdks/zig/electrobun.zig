@@ -494,7 +494,7 @@ pub const WebviewPageSettings = struct {
     marginBottom: f64,
     marginLeft: f64,
 
-    fn valid(self: WebviewPageSettings) bool {
+    pub fn valid(self: WebviewPageSettings) bool {
         for ([_]f64{ self.width, self.height }) |size| {
             if (!std.math.isFinite(size) or size < 36 or size > 14400) return false;
         }
