@@ -31,7 +31,7 @@ jobs:
       - name: Test app measurements and Metal timing parser
         run: python3 -B -m unittest discover -s package/scripts/perf/app
       - name: Test report tools
-        run: node --test package/scripts/test-impact.test.mjs package/scripts/perf/*.test.mjs package/scripts/perf/*/*.test.mjs
+        run: node --test package/scripts/test-impact*.test.mjs package/scripts/perf/*.test.mjs package/scripts/perf/*/*.test.mjs
       - name: Report only, always preserve full coverage
         if: github.event_name == 'workflow_dispatch'
         env:
