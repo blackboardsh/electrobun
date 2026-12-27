@@ -124,8 +124,13 @@ and validate incoming URLs before using them. Windows and Linux do not
 currently deliver these events through the native wrapper.
 
 `clipboardFormats()` returns an array of available formats. Check for
-`"text"` before calling `clipboardReadText()`. Spark OS has a separate,
-text-only clipboard scoped to the desktop tab.
+`"text"` before calling `clipboardReadText()`, which reads up to 64 KiB.
+For a larger paste, call `clipboardReadTextBounded(maxBytes)` with a UTF-8
+byte limit from 1 to 1,048,576. Choose the limit before reading. Each call
+allocates a buffer of that size and reads the current clipboard once.
+Both functions return an empty string for missing, empty or oversized text.
+An invalid limit returns an empty string without reading the clipboard.
+Spark OS has a separate clipboard scoped to the desktop tab.
 
 ## Use an icon in a tray or on the clipboard
 
