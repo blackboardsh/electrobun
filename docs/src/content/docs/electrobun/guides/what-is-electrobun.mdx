@@ -24,6 +24,10 @@ Electrobun 2.x is a few focused pieces, each doing one job:
   handles JavaScript dependencies by default; projects may explicitly select
   npm, Bun, pnpm, or Yarn instead. Cargo, Go modules, and other language package
   managers remain authoritative for their ecosystems.
+- [Spark](/electrobun/guides/hello-world-spark/) is a preview runtime for
+  AssemblyScript compiled to WebAssembly. Start here to build a desktop app
+  in your browser. Spark can combine [GPU UI controls](/electrobun/guides/spark-gallery/),
+  [3D scenes](/electrobun/guides/spark-graphics/) and webviews in one project.
 - **Bun** is the default main-process runtime for JavaScript and TypeScript,
   and the default runner for Hutch scripts and tests.
 - **Cottontail** is an experimental, opt-in runtime built with Zig on
@@ -36,8 +40,9 @@ Electrobun 2.x is a few focused pieces, each doing one job:
 - **CEF** is an optional pinned Chromium renderer, for apps that want the same
   browser engine everywhere more than they want a small download.
 
-You're not locked into TypeScript for the main process, either. Swap in Bun,
-Zig, Rust, Go, or Odin and keep the same Hutch build and packaging workflow.
+Hutch also supports native main processes in Zig, Rust, Go and Odin.
+[Compare runtimes](/electrobun/guides/native-main-process/) before choosing
+the language and platform APIs for your app.
 
 ## Why Electrobun
 
