@@ -11,6 +11,25 @@ struct SceneInput {
     uint32_t keys;
     float pixelWidth, pixelHeight, wheel;
     bool secondary, reducedMotion, waiting;
+
+    // An independent scene can receive both edges between display ticks.
+    // Keep taps separate from held controls until the next guest frame.
+    uint32_t pressedKeys = 0;
+    bool primaryPress = false, usePressPosition = false;
+    double pressX = 0, pressY = 0;
+    void press(double px, double py) {
+        primaryPress = true;
+        pressX = px;
+        pressY = py;
+    }
+    bool sampleButton(bool held) {
+        usePressPosition = primaryPress && !held;
+        return held || primaryPress;
+    }
+    void clearPresses() {
+        pressedKeys = 0;
+        primaryPress = usePressPosition = false;
+    }
 };
 #include "scene_slot.h"
 static SceneInput inputs[sceneSlots];
@@ -23,6 +42,7 @@ static bool releaseSceneControls(bool &pressed, double &dx, double &dy) {
     auto &input = sceneInput();
     const bool held = input.keys || pressed || input.secondary;
     input.keys = 0;
+    input.clearPresses();
     input.secondary = pressed = false;
     input.wheel = 0;
     dx = dy = 0;
@@ -55,7 +75,7 @@ extern "C" float thunderInput(int32_t channel) {
 #elif !defined(__APPLE__)
     if (channel == 10) return 1; // Packaged SPIR-V
 #endif
-    if (channel == 2) return float(sceneInput().keys);
+    if (channel == 2) return float(sceneInput().keys | sceneInput().pressedKeys);
     if (channel == 3) return float(sceneInput().width);
     if (channel == 4) return float(sceneInput().height);
     if (channel == 5) return sceneInput().reducedMotion;
@@ -63,16 +83,17 @@ extern "C" float thunderInput(int32_t channel) {
     if (channel == 7) return sceneInput().pixelHeight;
     if (channel == 8) return sceneInput().wheel;
     if (channel == 9) return sceneInput().secondary;
-    if (!sceneInput().moved || sceneInput().width <= 0 || sceneInput().height <= 0) return 0;
-    if (channel == 0) return float(2 * sceneInput().x / sceneInput().width - 1);
-    if (channel == 1) return float(1 - 2 * sceneInput().y / sceneInput().height);
+    const auto &input = sceneInput();
+    if (!input.moved || input.width <= 0 || input.height <= 0) return 0;
+    if (channel == 0) return float(2 * (input.usePressPosition ? input.pressX : input.x) / input.width - 1);
+    if (channel == 1) return float(1 - 2 * (input.usePressPosition ? input.pressY : input.y) / input.height);
     return 0;
 }
 
-static uint32_t sceneKey(void *view, uint32_t code, uint32_t, uint32_t down, uint32_t,
+static uint32_t sceneKey(void *view, uint32_t code, uint32_t mods, uint32_t down, uint32_t repeat,
                          const char *, const char *key) {
     SceneScope scope(view ? slotForView(view) : currentSlot);
-    if (currentSlot >= sceneSlots) return 0;
+    if (currentSlot >= sceneSlots || (down && (mods & 14))) return 0;
     if (!key) key = "";
     uint32_t bit;
     if (code == 123 || !strcmp(key, "ArrowLeft")) bit = 1;
@@ -99,10 +120,16 @@ static uint32_t sceneKey(void *view, uint32_t code, uint32_t, uint32_t down, uin
     }
     // A focused editor or modified shortcut may have owned the press.
     // Only consume and wake for releases of keys held by this scene.
-    if (down) sceneInput().keys |= bit;
-    else {
-        if (!(sceneInput().keys & bit)) return 0;
-        sceneInput().keys &= ~bit;
+    auto &input = sceneInput();
+    if (down) {
+        if (repeat && !(input.keys & bit)) return 0;
+        // Overlay callbacks pass a null view. Their wait-for-input path
+        // must observe the live release before deciding to sleep again.
+        if (view && !(input.keys & bit)) input.pressedKeys |= bit;
+        input.keys |= bit;
+    } else {
+        if (!(input.keys & bit)) return 0;
+        input.keys &= ~bit;
     }
     return 1;
 }

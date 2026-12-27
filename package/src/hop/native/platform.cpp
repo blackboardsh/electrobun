@@ -266,8 +266,10 @@ static void pointer(void *view, uint32_t kind, double x, double y, double button
     if (kind == 3) sceneInput().wheel -= scroll;
     if ((kind == 1 || kind == 2) && button == 1) sceneInput().secondary = kind == 1;
     auto &state = target();
-    if (kind == 1 && button == 0)
+    if (kind == 1 && button == 0) {
+        if (view) sceneInput().press(x, y);
         state.pressed = true;
+    }
     if (kind == 0 && state.pressed) {
         state.dx += x - state.lastX;
         state.dy += y - state.lastY;
@@ -322,8 +324,10 @@ static void draw(void *view, double now) {
         sceneInput().pixelHeight = round(h * scale);
         FrameScope frameScope;
         auto &state = target();
-        if (!thunderFrame(currentSlot,fmin(.05, fmax(0., now - state.lastTime)), w / h, state.dx, state.dy, state.pressed))
+        if (!thunderFrame(currentSlot,fmin(.05, fmax(0., now - state.lastTime)), w / h, state.dx, state.dy,
+                          sceneInput().sampleButton(state.pressed)))
             return;
+        sceneInput().clearPresses();
         sceneInput().wheel = 0;
         state.lastTime = now;
         state.dx = state.dy = 0;
@@ -339,6 +343,8 @@ static void release(void *view) {
     sceneInput() = {};
     retainedScene().close();
     auto &state = target();
+    state.pressed = false;
+    state.dx = state.dy = 0;
     state.scene.close();
     free(state.vertices);
     state.vertices = nullptr;

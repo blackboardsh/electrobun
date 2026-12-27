@@ -190,8 +190,10 @@ static void pointer(void *view, uint32_t kind, double x, double y, double button
     if (kind == 3) sceneInput().wheel -= scroll;
     if ((kind == 1 || kind == 2) && button == 1) sceneInput().secondary = kind == 1;
     auto &state = metalScene();
-    if (kind == 1 && button == 0) state.dragging = true;
-    else if (kind == 0 && state.dragging) { state.dx += x-state.x0; state.dy += y-state.lastY; }
+    if (kind == 1 && button == 0) {
+        if (view && !thunderOverlayEnabled()) sceneInput().press(x, y);
+        state.dragging = true;
+    } else if (kind == 0 && state.dragging) { state.dx += x-state.x0; state.dy += y-state.lastY; }
     else if (kind == 2) state.dragging = false;
     state.x0 = x;
     state.lastY = y;
@@ -203,6 +205,8 @@ static void pointer(void *view, uint32_t kind, double x, double y, double button
 
 static uint32_t keyInput(void *view, uint32_t code, uint32_t mods, uint32_t down, uint32_t repeat,
                          const char *chars, const char *key) {
+    if (view && !thunderOverlayEnabled())
+        return sceneKey(view, code, mods, down, repeat, chars, key);
     SceneScope scope(view ? slotForView(view) : currentSlot);
     const auto handled = sceneKey(nullptr, code, mods, down, repeat, chars, key);
     if (handled && sceneInput().waiting) thunderOverlayRequestFrame(currentSlot);
@@ -260,7 +264,8 @@ static void draw(void *view, double time) {
     bool ok;
     {
         OverlayTick tick(thunderOverlayEnabled());
-        ok = thunderFrame(currentSlot,fmin(.05,fmax(0.,time-state.lastTick)),w/h,state.dx,state.dy,state.dragging);
+        ok = thunderFrame(currentSlot,fmin(.05,fmax(0.,time-state.lastTick)),w/h,state.dx,state.dy,
+                          sceneInput().sampleButton(state.dragging));
     }
     sceneInput().wheel=0;
     if (!ok) {
@@ -268,6 +273,7 @@ static void draw(void *view, double time) {
         fprintf(stderr,"Thunder frame failed\n");
         return;
     }
+    sceneInput().clearPresses();
     state.dx = state.dy = 0;
     state.lastTick = time;
     CGSize pixels = CGSizeMake(round(w*scale),round(h*scale));
