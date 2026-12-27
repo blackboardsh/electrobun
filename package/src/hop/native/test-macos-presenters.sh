@@ -9,7 +9,7 @@ shaders=${1:-"$work"}
 if [ "$shaders" = "$work" ]; then
     python3 shader.py "$work"
 fi
-for test in component_bitmap_test component_metal_test; do
+for test in default_menu_macos_test component_bitmap_test component_metal_test; do
     xcrun clang++ -std=c++20 -fobjc-arc -I"$shaders" -framework Cocoa \
         -framework Metal -framework QuartzCore "$test.mm" -o "$work/$test"
     "$work/$test" || {

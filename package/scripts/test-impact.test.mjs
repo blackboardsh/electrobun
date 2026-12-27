@@ -233,6 +233,20 @@ test("dynamic UI frame bindings reach every staged wrapper and the macOS Dawn ch
 	assert.deepEqual(targets(analyze(tree, tree, [wgpu]), "spark-metal-presenters"), ["macos"]);
 });
 
+test("Mac Quit and veto coverage follows the menu implementation included in the presenter test", () => {
+	const folder = src + "hop/native/";
+	const app = folder + "applications.mm";
+	const menu = folder + "default_menu_macos_test.mm";
+	const runner = folder + "test-macos-presenters.sh";
+	const tree = trackedFiles(app, menu, runner);
+	for (const input of [app, menu]) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "spark-metal-presenters"), ["macos"]);
+		assert.deepEqual(r.recommendations.find(s => s.suite === "spark-metal-presenters").chain,
+			input === menu ? [menu, runner] : [app, menu, runner]);
+	}
+});
+
 test("X11 exposure checks follow the real guest, runner, shared bitmap header and Linux view", () => {
 	const native = src + "hop/native/";
 	const folder = native + "fixture/exposure/";
