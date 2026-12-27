@@ -128,9 +128,6 @@ private:
         ~Encode() { cairo_surface_destroy(image); }
     };
 
-    // One sequence across every view on the GTK thread. Stop issuing
-    // tickets on overflow instead of retargeting a stale document.
-    inline static uint64_t nextDocument_ = 1;
     uint64_t document_ = 0;
     bool retired_ = false;
     uint64_t token_ = 0;
@@ -157,7 +154,7 @@ private:
     static void changed(WebKitWebView*, WebKitLoadEvent event, gpointer data) {
         auto& self = *static_cast<WebKitOutput*>(data);
         if (event == WEBKIT_LOAD_STARTED || event == WEBKIT_LOAD_COMMITTED) {
-            self.document_ = event == WEBKIT_LOAD_COMMITTED && nextDocument_ ? nextDocument_++ : 0;
+            self.document_ = event == WEBKIT_LOAD_COMMITTED ? nextOutputDocument() : 0;
             cancel(self.token_);
         }
     }

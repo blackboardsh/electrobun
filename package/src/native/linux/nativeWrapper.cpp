@@ -195,6 +195,7 @@ using electrobun::OperationGuard;
 #include "include/views/cef_display.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_task.h"
+#include "../shared/webview_output_cef.h"
 #include "../shared/webview_resources_cef.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_context_menu_handler.h"
@@ -967,6 +968,7 @@ private:
 public:
     CefWebviewResources resources;
     std::shared_ptr<electrobun::CefAssetOwner> assetOwner;
+    CefWebviewOutput output;
 
     ElectrobunClient(uint32_t webviewId,
                      HandlePostMessage eventBridgeHandler,
@@ -1097,6 +1099,7 @@ public:
     void DetachOwnerCallbacks() {
         if (assetOwner) assetOwner->retire();
         owner_detached_.store(true);
+        output.retire();
         resources.revoke();
         navigation_.cancel();
         CancelLayoutInterval();
@@ -1369,6 +1372,7 @@ public:
             }
         }
 
+        if (shouldAllow && frame->IsMain()) output.invalidate(browser);
         if (frame->IsMain() && observesBrowser(browser))
             lifecycle_.before(webview_id_, url, shouldAllow, is_redirect);
         // Fire will-navigate event with allowed status
@@ -1428,6 +1432,7 @@ public:
     void OnLoadStart(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override {
+        output.commit(browser, frame);
         if (frame->IsMain()) resources.commit(browser, frame);
         if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
@@ -1445,6 +1450,7 @@ public:
     void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                   CefRefPtr<CefFrame> frame,
                   int httpStatusCode) override {
+        output.loaded(browser, frame);
         if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-end", url, httpStatusCode);
@@ -1464,6 +1470,7 @@ public:
                      ErrorCode errorCode, const CefString& errorText,
                      const CefString& failedUrl) override {
         if (frame->IsMain()) {
+            output.invalidate(browser);
             const auto url = failedUrl.ToString();
             if (observesBrowser(browser)) resources.revoke();
             if (observesBrowser(browser))
@@ -1477,6 +1484,7 @@ public:
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                    TerminationStatus status, int errorCode,
                                    const CefString& errorString) override {
+        output.invalidate(browser);
         if (observesBrowser(browser)) {
             resources.revoke();
             const char* reason = status == TS_PROCESS_OOM ? "memory-limit" :
@@ -1599,6 +1607,7 @@ public:
         traceCEFNavigation(webview_id_, "browser-created", "");
         
         // Set the browser reference
+        output.attach(browser);
         resources.attach(browser);
         SetBrowser(browser);
         ResolveInitialBrowserCreationPending();
@@ -1765,6 +1774,7 @@ public:
     // Critical: Handle browser cleanup to prevent use-after-free
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
         browserAssets.close(browser->GetIdentifier());
+        output.close(browser);
         if (observesBrowser(browser)) resources.revoke();
         traceCEFNavigation(webview_id_, "browser-close", "");
         navigation_.cancel();
@@ -10385,6 +10395,8 @@ ELECTROBUN_EXPORT void webviewRemove(AbstractView* abstractView) {
         if (auto* page = dynamic_cast<WebKitWebViewImpl*>(viewPtr.get())) {
             page->focusRetired.store(true);
             page->output.retire();
+        } else if (auto* cef = dynamic_cast<CEFWebViewImpl*>(viewPtr.get())) {
+            if (cef->client) cef->client->output.retire();
         }
         g_pendingResizeQueue.remove(viewPtr.get());
 
@@ -10642,25 +10654,36 @@ ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
     });
 }
 
-static uint32_t outputView(uint32_t id, std::shared_ptr<WebKitWebViewImpl>& view) {
-    std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-    auto it = g_webviewMap.find(id);
-    if (it == g_webviewMap.end() || !it->second || it->second->isRemoved) return 6;
-    view = std::dynamic_pointer_cast<WebKitWebViewImpl>(it->second);
-    if (!view) return 1; // CEF
-    return view->webview && !view->focusRetired.load() ? 0 : 6;
+static uint32_t withOutputView(uint32_t id,
+    const std::function<uint32_t(WebKitWebViewImpl*, CEFWebViewImpl*)>& perform) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it == g_webviewMap.end() || !it->second || it->second->isRemoved ||
+                it->second->removalRequested) return 6;
+            owner = it->second;
+        }
+        if (auto* view = dynamic_cast<WebKitWebViewImpl*>(owner.get())) {
+            if (!view->webview || view->focusRetired.load()) return 6;
+            return perform(view, nullptr);
+        }
+        auto* cef = dynamic_cast<CEFWebViewImpl*>(owner.get());
+        if (!cef || cef->parentTransparent || !cef->client) return 1;
+        if (auto status = cef->client->output.available(cef->browser)) return status;
+        return perform(nullptr, cef);
+    });
 }
 
 ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id, uint32_t* flags) {
     if (!flags) return 5;
     *flags = 0;
-    if (g_eventLoopStopping.load()) return 9;
-    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
-    return dispatch_sync_main([=]() -> uint32_t {
-        if (g_eventLoopStopping.load()) return 9;
-        std::shared_ptr<WebKitWebViewImpl> view;
-        if (auto status = outputView(id, view)) return status;
-        *flags = WebKitOutput::capabilities;
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl*) -> uint32_t {
+        *flags = view ? WebKitOutput::capabilities : CefWebviewOutput::capabilities;
         return 0;
     });
 }
@@ -10668,42 +10691,44 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id
 ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t id, uint64_t* document) {
     if (!document) return 5;
     *document = 0;
-    if (g_eventLoopStopping.load()) return 9;
-    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
-    return dispatch_sync_main([=]() -> uint32_t {
-        if (g_eventLoopStopping.load()) return 9;
-        std::shared_ptr<WebKitWebViewImpl> view;
-        if (auto status = outputView(id, view)) return status;
-        return view->output.document(WEBKIT_WEB_VIEW(view->webview), document);
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef) {
+        return view ? view->output.document(WEBKIT_WEB_VIEW(view->webview), document)
+                    : cef->client->output.document(cef->browser, document);
     });
 }
 
-static uint32_t startWebKitOutput(uint32_t id, uint64_t document, uint32_t kind,
+static uint32_t startViewOutput(uint32_t id, uint64_t document, uint32_t kind,
     const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
-    if (g_eventLoopStopping.load()) return 9;
-    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
-    return dispatch_sync_main([=]() -> uint32_t {
-        if (g_eventLoopStopping.load()) return 9;
-        std::shared_ptr<WebKitWebViewImpl> view;
-        if (auto status = outputView(id, view)) return status;
-        return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done, document);
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef) -> uint32_t {
+        if (view) return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done, document);
+        if (!token || !done) return 5;
+        if (kind != CefWebviewOutput::capabilities || settings) return 1;
+        auto* display = cef->parentXDisplay;
+        const auto window = cef->browser->GetHost()->GetWindowHandle();
+        if (!display || !window) return 1;
+        WakeBufferedX11Input wake{display};
+        XWindowAttributes bounds{};
+        if (!XGetWindowAttributes(display, window, &bounds) || bounds.map_state != IsViewable) return 1;
+        return cef->client->output.start(cef->browser, kind, settings, token, done, document,
+                                         bounds.width, bounds.height);
     });
 }
 
 ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
     uint32_t id, uint32_t kind, const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
-    return startWebKitOutput(id, 0, kind, settings, token, done);
+    return startViewOutput(id, 0, kind, settings, token, done);
 }
 
 ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutputForDocument(
     uint32_t id, uint64_t document, uint32_t kind, const EBPageSettings* settings,
     uint64_t token, EBWebviewOutputDone done) {
     if (!document) return 5;
-    return startWebKitOutput(id, document, kind, settings, token, done);
+    return startViewOutput(id, document, kind, settings, token, done);
 }
 
 ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
     WebKitOutput::cancel(token);
+    CefWebviewOutput::cancel(token);
 }
 
 ELECTROBUN_EXPORT void setWebviewNavigationRules(AbstractView* abstractView, const char* rulesJson) {
@@ -11813,6 +11838,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         displayObserver.stop();
         appearanceObserver.stop();
         WebKitOutput::stop();
+        CefWebviewOutput::stop();
         powerObserver.stop();
         saveAsDialogs.stop();
         notificationController.stop();
@@ -11971,6 +11997,8 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
                 if (auto* page = dynamic_cast<WebKitWebViewImpl*>(webview.get())) {
                     page->focusRetired.store(true);
                     page->output.retire();
+                } else if (auto* cef = dynamic_cast<CEFWebViewImpl*>(webview.get())) {
+                    if (cef->client) cef->client->output.retire();
                 }
                 g_pendingResizeQueue.remove(webview.get());
             }
