@@ -17,6 +17,28 @@ import studio
 
 @unittest.skipUnless(os.name == "posix", "uses POSIX process groups and selectable pipes")
 class TestStudio(unittest.TestCase):
+    def test_editor_excludes_button_probe(self):
+        with patch("studio.sys.argv", ["studio", "--input", "--editor"]), \
+                patch("studio.sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            studio.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--editor", stderr.getvalue().splitlines()[-1])
+
+    def test_editor_workload(self):
+        document = studio.editor_document()
+        self.assertTrue(document.isascii())
+        self.assertEqual(len(document.splitlines()), 2000)
+        self.assertEqual(len(document), 122890)
+        self.assertEqual(document.index("const entry_1000 = "), 60890)
+
+    @unittest.skipUnless(os.environ.get("HUTCH_ELECTROBUN_DEVKIT_ROOT"), "requires a trusted Hop compiler")
+    def test_editor_guest_acknowledges_only_valid_edits(self):
+        kit = Path(os.environ["HUTCH_ELECTROBUN_DEVKIT_ROOT"]).resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            resources = studio.compile_fixture(kit, Path(folder), studio.EDITOR, os.environ.copy())
+            subprocess.run(["node", studio.EDITOR / "check.mjs", resources / "main.wasm"],
+                           input=studio.editor_document(), text=True, timeout=30, check=True)
+
     def test_order_is_balanced_for_each_mode(self):
         roles = ("baseline", "candidate")
         initial = [(role, mode) for mode in studio.MODES for role in roles]

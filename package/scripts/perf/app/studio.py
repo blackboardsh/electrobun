@@ -26,6 +26,13 @@ TEMPLATE = PACKAGE.parent / "templates/spark-ui-kitchen-sink"
 MODES = ("releaseSmall", "releaseFast")
 SETTLE_SECONDS = 1.5
 INPUT = Path(__file__).resolve().parent / "input"
+EDITOR = INPUT.parent / "editor"
+
+
+def editor_document():
+    # Keep the document and insertion point aligned with ui/bench.zig.
+    return "".join("const entry_%d = { name: 'Electrobun', status: 'pending' };\n" % line
+                   for line in range(2000))
 
 
 class Usage(ctypes.Structure):
@@ -68,17 +75,21 @@ class Sampler:
         }
 
 
-def install_input_driver(app):
+def install_input_driver(app, editor=False):
     # Link a test-only shim in the scratch bundle. Re-export the real wrapper
     # with a distinct install name so dyld resolves the original implementation.
     folder = app / "Contents/MacOS"
     wrapper = folder / "libNativeWrapper.dylib"
     original = wrapper.rename(folder / "PerfOriginal.dylib")
+    flags = []
+    if editor:
+        caret = editor_document().index("const entry_1000 = ")
+        flags.append(f"-DEDITOR_CARET={caret}")
     for command in (
         ["xcrun", "install_name_tool", "-id", "@loader_path/PerfOriginal.dylib", original],
         ["codesign", "--force", "--sign", "-", original],
         ["xcrun", "clang", "-O2", "-dynamiclib", "-fobjc-arc", "-framework", "AppKit",
-         INPUT / "driver.m", "-install_name", "@executable_path/libNativeWrapper.dylib",
+         *flags, INPUT / "driver.m", "-install_name", "@executable_path/libNativeWrapper.dylib",
          "-Xlinker", "-reexport_library", "-Xlinker", original, "-o", wrapper],
     ):
         subprocess.run(command, check=True, stdout=sys.stderr, timeout=60)
@@ -89,6 +100,11 @@ def compile_fixture(kit, work, template, env):
     resources.mkdir()
     for name in ("view.html", "style.css"):
         shutil.copyfile(template / name, resources / name)
+    if template == EDITOR:
+        # Opening braces introduce template expressions. Let Spark insert
+        # the literal character at mount, before the first text edit.
+        view = resources / "view.html"
+        view.write_text(view.read_text().replace("DOCUMENT", editor_document().replace("{", "{openBrace}")))
     subprocess.run(["node", kit / "hop-compiler.mjs", template / "main.ts", resources / "main.wasm"],
                    check=True, stdout=sys.stderr, env=env, timeout=120)
     return resources
@@ -142,7 +158,7 @@ def build(kit, work, modes, resources, workload, env, instrument):
             if digest(apps[mode] / "Contents/Resources" / name) != expected:
                 raise RuntimeError(f"Bundler changed {name} for {mode} in {work}")
         if instrument:
-            install_input_driver(apps[mode])
+            install_input_driver(apps[mode], instrument == EDITOR)
     return apps
 
 
@@ -286,8 +302,9 @@ def main():
     parser.add_argument("--mode", choices=(*MODES, "both"), default="both")
     parser.add_argument("--size-breakdown", action="store_true", help="Report per-file raw, stripped and gzip sizes")
     parser.add_argument("--cpu", action="store_true")
-    parser.add_argument("--input", action="store_true",
-                        help="Use an instrumented button app instead of idle Component Studio")
+    fixtures = parser.add_mutually_exclusive_group()
+    fixtures.add_argument("--input", action="store_true", help="Use an instrumented button app")
+    fixtures.add_argument("--editor", action="store_true", help="Type into a 2,000-line code editor")
     args = parser.parse_args()
     if args.warmups < 1:
         parser.error("Require at least one warmup")
@@ -295,7 +312,12 @@ def main():
         parser.error("--seed requires --order shuffle")
     if args.order == "shuffle" and args.seed is None:
         args.seed = 0
-    if args.input:
+    instrument, suite = None, "spark-studio"
+    if args.editor:
+        instrument, suite = EDITOR, "spark-editor"
+    elif args.input:
+        instrument, suite = INPUT, "spark-input"
+    if instrument:
         args.idle_seconds = 0
     if args.samples < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds < 0:
         parser.error("Require positive samples and a nonnegative finite idle duration")
@@ -324,20 +346,25 @@ def main():
         work = Path(folder).resolve()
         # Compile once to keep compiler changes out of runtime comparisons.
         compiler = kits.get("baseline", kits["candidate"])
-        resources = compile_fixture(compiler, work, INPUT if args.input else TEMPLATE, env)
+        resources = compile_fixture(compiler, work, instrument or TEMPLATE, env)
         workload = {name: digest(resources / name) for name in ("main.wasm", "style.css", "view.html")}
-        apps = {role: build(kit, work / role, modes, resources, workload, env, args.input)
+        apps = {role: build(kit, work / role, modes, resources, workload, env, instrument)
                 for role, kit in kits.items()}
         sizes = {(role, mode): sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
                  for role in kits for mode, app in apps[role].items()}
         for role, mode in schedule(modes, kits, args.warmups, args.order, args.seed):
-            run(apps[role][mode], sampler, args.cpu, 0, [] if args.input else None)
+            run(apps[role][mode], sampler, args.cpu, 0, [] if instrument else None)
         launches = schedule(modes, kits, args.samples, args.order, args.seed)
         for index, (role, mode) in enumerate(launches):
-            durations = [] if args.input else None
+            durations = [] if instrument else None
             values = run(apps[role][mode], sampler, args.cpu, args.idle_seconds, durations)
             row = {"launchIndex": index, "mode": mode, "values": values}
-            if args.input:
+            if args.editor:
+                row["editAckMs"] = durations
+                values["first_edit_ack_ms"] = values.pop("first_interactive_ms")
+                for percentile in ("p50", "p95"):
+                    values[f"edit_ack_{percentile}_ms"] = values.pop(f"input_{percentile}_ms")
+            elif args.input:
                 row["inputMs"] = durations
             else:
                 values["bundle_bytes"] = sizes[role, mode]
@@ -352,11 +379,11 @@ def main():
             result.update(binarySha256=binaries, coreSha256=binaries[modes[0]]["libElectrobunCore.dylib"],
                           metrics=summarize(result["samples"], backend))
     report = {
-        "schemaVersion": 1, "suite": "spark-input" if args.input else "spark-studio",
+        "schemaVersion": 1, "suite": suite,
         "macOS": platform.mac_ver()[0], "arch": arch, "workloadSha256": workload,
         "order": args.order, "seed": args.seed, "warmups": args.warmups,
         "requestedRenderer": backend, "idleSeconds": args.idle_seconds,
-        "settleSeconds": 0 if args.input else SETTLE_SECONDS, **results["candidate"],
+        "settleSeconds": 0 if instrument else SETTLE_SECONDS, **results["candidate"],
     }
     if "baseline" in results:
         report["baseline"] = results["baseline"]

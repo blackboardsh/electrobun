@@ -30,7 +30,7 @@ export function compare(report, history) {
 function run() {
   const {values: v} = parseArgs({options:{
     suite:{type:"string",default:"ui"}, history:{type:"string"}, runner:{type:"string"},
-    help:{type:"boolean"}, input:{type:"boolean"}, "size-breakdown":{type:"boolean"}, devkit:{type:"string"}, cpu:{type:"boolean"}, samples:{type:"string"},
+    help:{type:"boolean"}, input:{type:"boolean"}, editor:{type:"boolean"}, "size-breakdown":{type:"boolean"}, devkit:{type:"string"}, cpu:{type:"boolean"}, samples:{type:"string"},
     "baseline-devkit":{type:"string"}, warmups:{type:"string"}, order:{type:"string"}, seed:{type:"string"},
     "idle-seconds":{type:"string"}, mode:{type:"string"}, zig:{type:"string"}
   }});
@@ -40,7 +40,7 @@ function run() {
   }
   const definitions = {
     ui: [process.execPath, "scripts/perf/ui/bench.mjs", ["samples","zig"]],
-    app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input","size-breakdown","baseline-devkit","warmups","order","seed"]],
+    app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input","editor","size-breakdown","baseline-devkit","warmups","order","seed"]],
     ipc: [process.execPath, "scripts/perf/ipc/bench.mjs", ["devkit","samples"]]
   };
   if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, app or ipc");

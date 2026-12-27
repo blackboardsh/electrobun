@@ -41,7 +41,7 @@ sample at least 60 seconds and review the spread before drawing conclusions.
 ## Interleaved comparison
 
 Use two compatible devkits on the same Mac. Point both paths at the same
-devkit for an A/A noise check. Both fixtures support paired runs.
+devkit for an A/A noise check. All fixtures support paired runs.
 
 ```sh
 python3 scripts/perf/app/studio.py --devkit /tmp/candidate --baseline-devkit /tmp/baseline \
@@ -124,3 +124,39 @@ report against `xcrun dwarfdump --uuid` on the original before using
 in an app may be a renamed hop or hop-ui. The optimizer leaves both fast
 runners unchanged. Original files retain local symbols that the compiler
 emitted. They do not add source line information absent from the build.
+
+## Large code editor
+
+```sh
+node scripts/perf/run.mjs --suite app --editor --devkit /tmp/candidate \
+  --baseline-devkit /tmp/baseline --samples 6 --order abba > editor.json
+HUTCH_ELECTROBUN_DEVKIT_ROOT=/tmp/baseline python3 -B scripts/perf/app/test_studio.py
+```
+
+The optional `spark-editor` fixture uses the same test-only wrapper technique
+as `--input`. Choose one fixture per invocation. The unwrapped
+`data-code-editor` has a 640 px viewport, 18 px line height and the same
+2,000 numbered lines as the [UI benchmark](../ui/README.md). Setting the
+devkit variable for the tests enables a headless check of the compiled
+guest against correct, missing and misplaced edits.
+
+The driver calls AppKit's `insertText:replacementRange:` on the fixture
+window's first responder. The initial insertion uses a zero-length range
+before `const entry_1000`. Each of 20 subsequent insertions uses the live
+caret, with at least 33 ms between attempts. The guest's input handler
+copies the document into a reusable buffer via `hop.readValue`, verifies
+its length, the growing run of x characters and surrounding context,
+then acknowledges each edit through the window title. A mismatch fails
+the run. The driver never posts global input or uses the clipboard.
+
+- `first_edit_ack_ms` measures launch through receipt of the first verified
+  edit marker. It includes window creation, mounting and the initial edit.
+- `edit_ack_p50_ms` and `edit_ack_p95_ms` measure AppKit text dispatch
+  through observation of the updated title on the main queue, including
+  guest verification and the full document copy. Each launch records
+  the 20 individual durations in `editAckMs`.
+- The acknowledgement can precede layout and painting. These timings
+  exclude physical keystroke delivery and do not establish when the edit
+  reached the screen. Use the UI benchmark to check update and CPU raster
+  costs. Even with `--cpu`, the initial bitmap marker only confirms startup
+  submission and cannot identify a frame containing a particular edit.

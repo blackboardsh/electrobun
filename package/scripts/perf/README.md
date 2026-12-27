@@ -9,6 +9,7 @@ hutch test:perf --suite app --devkit dist --samples 5 --idle-seconds 10
 hutch test:perf --suite app --devkit dist --samples 5 --cpu
 hutch test:perf --suite app --devkit dist --baseline-devkit ../baseline --order abba --samples 8
 hutch test:perf --suite app --devkit dist --input --samples 5
+hutch test:perf --suite app --devkit dist --editor --samples 6
 hutch test:perf --suite ipc --devkit dist --samples 30
 ```
 
@@ -20,6 +21,8 @@ animation callback are input-response proxies. Measure physical input and scanou
 externally. For Spark host counters enable HOP_UI_PROFILE=1. The macOS app suite with
 `--input` uses a separate instrumented button app to measure AppKit event
 dispatch through a guest response observed in the window title.
+Use `--editor` for verified insertions halfway through 2,000 lines of code.
+These acknowledgements can arrive before rendering finishes.
 
 For Metal timing, run a single macOS Spark UI process with
 `HOP_UI_METAL_TIMING=1` and redirect stderr to metal.log. Run

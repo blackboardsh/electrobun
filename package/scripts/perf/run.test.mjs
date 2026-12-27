@@ -12,10 +12,12 @@ test("alerts require matched history and account for noise and direction", () =>
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 test("paired comparisons cannot contaminate single-build histories", () => {
-  const result = spawnSync(process.execPath, [
-    fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", "app",
-    "--baseline-devkit", "control", "--runner", "local", "--history", "unused",
-  ], {encoding:"utf8"});
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Keep paired comparisons separate/);
+  for (const flags of [[], ["--editor"]]) {
+    const result = spawnSync(process.execPath, [
+      fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", "app", ...flags,
+      "--baseline-devkit", "control", "--runner", "local", "--history", "unused",
+    ], {encoding:"utf8"});
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Keep paired comparisons separate/);
+  }
 });
