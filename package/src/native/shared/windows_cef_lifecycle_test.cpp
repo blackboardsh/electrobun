@@ -57,6 +57,7 @@ static void testOSRBitmapResize() {
 }
 
 #include "windows_navigation_test.h"
+#include "windows_cef_output_test.h"
 
 namespace resourceTest {
 struct Headers {
@@ -259,6 +260,7 @@ int wmain(int argc, wchar_t** argv) {
                 void* view = create(id, osr);
                 hide(view, true); // Includes hiding before async creation finishes.
                 until([&] { return state(id).GetNamedBoolean(L"ready"); }, "CEF browser never became ready");
+                outputTest::unavailable(module, id);
                 if (!osr) {
                     HWND child = reinterpret_cast<HWND>(static_cast<uintptr_t>(state(id).GetNamedNumber(L"hwnd")));
                     require(child && child != parent, "Expected a separate CEF child HWND");
@@ -324,6 +326,20 @@ int wmain(int argc, wchar_t** argv) {
             navigationTest::check(module, lifecycleView);
             remove(lifecycleView);
             until(drained, "Lifecycle test browser did not close");
+            // Show only this private test window. The capture target is covered
+            // by an opaque sibling and must come from CEF's compositor.
+            subscribe(outputTest::navigation);
+            require(SetWindowPos(parent, nullptr, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE |
+                                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER), "Show CEF output fixture");
+            void* outputView = init(outputTest::id, parent, "cef", outputTest::url, 0, 0, 128, 96,
+                false, "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(outputView != nullptr, "Create isolated CEF output view");
+            outputTest::check(module, outputView, child(outputTest::id));
+            until(drained, "Output fixture browser did not close");
+            ShowWindow(parent, SW_HIDE);
+            subscribe(nullptr);
+            require(outputTest::calls == 4, "Duplicate completion after CEF view removal");
+            std::puts("PASS: covered CEF viewport PNG, same-URL tickets and cancellation");
             // Removing an async view before OnAfterCreated must close the
             // eventually-created browser too, without reattaching it.
             for (uint32_t i = 0; i < 8; ++i) remove(create(300 + i, (i % 2) != 0));
@@ -341,6 +357,7 @@ int wmain(int argc, wchar_t** argv) {
     });
     loop("dev.electrobun.cef-lifecycle-regression", "CEF lifecycle regression", "dev");
     worker.join();
+    if (!status) require(outputTest::calls == 4, "Late CEF completion during shutdown");
     DestroyWindow(parent);
     return status;
 }

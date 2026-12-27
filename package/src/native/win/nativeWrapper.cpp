@@ -185,6 +185,7 @@ extern "C" __declspec(dllexport) void asar_close(void* archive) {
 #include "include/cef_task.h"
 #include "include/views/cef_display.h"
 #include "../shared/webview_resources_cef.h"
+#include "../shared/webview_output_cef.h"
 #include "include/wrapper/cef_helpers.h"
 
 // Restore macro definitions
@@ -689,6 +690,7 @@ struct CefResourceOwner {
 class ElectrobunLoadHandler : public CefLoadHandler {
 public:
     std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     uint32_t webview_id_ = 0;
     WebviewEventHandler webview_event_handler_ = nullptr;
     CefRefPtr<ElectrobunCefClient> client_ = nullptr;
@@ -703,6 +705,7 @@ public:
     void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) override;
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) override {
         if (frame && frame->IsMain()) {
+            if (output) output->invalidate(browser);
             if (resources) resources->revoke(browser);
             if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
                 navigation->fail(webview_id_, failedUrl.ToString(), errorCode, errorCode == ERR_ABORTED);
@@ -729,6 +732,7 @@ void SetWebViewOnWebView2View(HWND containerWindow, void* webview);
 class ElectrobunLifeSpanHandler : public CefLifeSpanHandler {
 public:
     std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     void MarkInitialBrowserCreationPending() {
         bool expected = false;
         if (initial_browser_creation_pending_.compare_exchange_strong(
@@ -814,6 +818,7 @@ public:
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
         std::cout << "[CEF] OnBeforeClose: Browser ID " << browser->GetIdentifier() << " closing" << std::endl;
 
+        if (output) output->close(browser);
         browserAssets.close(browser->GetIdentifier());
         if (resources) resources->revoke(browser);
         untrackCEFBrowser(browser);
@@ -1083,6 +1088,7 @@ public:
 class ElectrobunRequestHandler : public CefRequestHandler {
 public:
     std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     uint32_t webview_id_ = 0;
     WebviewEventHandler webview_event_handler_ = nullptr;
     AbstractView* abstract_view_ = nullptr;
@@ -1119,6 +1125,7 @@ public:
 
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
                                    int errorCode, const CefString&) override {
+        if (output) output->invalidate(browser);
         if (resources) resources->revoke(browser);
         if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
             navigation->rendererGone(webview_id_, errorCode ? errorCode : static_cast<int32_t>(status),
@@ -1187,6 +1194,7 @@ public:
         }
 
         if (frame && frame->IsMain()) {
+            if (shouldAllow && output) output->invalidate(browser);
             if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
                 navigation->before(webview_id_, url, shouldAllow, is_redirect);
             }
@@ -1952,14 +1960,16 @@ private:
 class ElectrobunCefClient : public CefClient, public CefDisplayHandler {
 public:
     std::shared_ptr<CefResourceOwner> resources;
+    std::shared_ptr<CefWebviewOutput> output;
     WebviewEventHandler webview_event_handler_ = nullptr;
 
     ElectrobunCefClient(uint32_t webviewId,
                        HandlePostMessage eventBridgeHandler,
                        HandlePostMessage bunBridgeHandler,
                        HandlePostMessage internalBridgeHandler,
-                       bool sandbox)
-        : webview_id_(webviewId),
+                       bool sandbox, const std::shared_ptr<CefWebviewOutput>& viewOutput)
+        : output(viewOutput),
+          webview_id_(webviewId),
           event_bridge_handler_(eventBridgeHandler),
           bun_bridge_handler_(bunBridgeHandler),
           webview_tag_handler_(internalBridgeHandler),
@@ -1969,6 +1979,9 @@ public:
         m_loadHandler->SetClient(this); // Set client reference for load handler
         m_lifeSpanHandler = new ElectrobunLifeSpanHandler();
         m_requestHandler = new ElectrobunRequestHandler();
+        m_loadHandler->output = output;
+        m_lifeSpanHandler->output = output;
+        m_requestHandler->output = output;
         if (sandbox) {
             resources = std::make_shared<CefResourceOwner>();
             m_loadHandler->resources = resources;
@@ -2125,6 +2138,7 @@ public:
 
     void SetBrowser(CefRefPtr<CefBrowser> browser) {
         browser_ = browser;
+        if (output) output->attach(browser);
         if (resources && browser) {
             resources->browserId = browser->GetIdentifier();
             resources->routes.attach(browser);
@@ -2443,6 +2457,7 @@ public:
     }
 
     void PrepareForBrowserClose() {
+        if (output) output->retire();
         if (resources) resources->routes.revoke();
         devtools_stopping_.store(true);
         if (m_lifeSpanHandler) {
@@ -2641,6 +2656,7 @@ void ElectrobunLoadHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr
     // NOTE: OnLoadStart is now a fallback - primary injection happens via GetResourceResponseFilter
     // This ensures preload scripts are in the HTML before parsing, guaranteeing execution order
     if (frame->IsMain()) {
+        if (output) output->commit(browser, frame);
         if (resources) resources->routes.commit(browser, frame);
         auto* navigation = cefNavigation(client_.get(), browser.get());
         if (navigation || webview_event_handler_) {
@@ -2657,6 +2673,7 @@ void ElectrobunLoadHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr
 void ElectrobunLoadHandler::OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) {
     // Fire did-navigate event
     if (frame->IsMain()) {
+        if (output) output->loaded(browser, frame);
         auto* navigation = cefNavigation(client_.get(), browser.get());
         if (navigation || webview_event_handler_) {
             std::string url = frame->GetURL().ToString();
@@ -3202,6 +3219,7 @@ public:
     RECT visualBounds = {};
     bool creationFailed = false;
     std::shared_ptr<electrobun::CefAssetOwner> assetOwner;
+    std::shared_ptr<CefWebviewOutput> cefOutput;
     bool isViewHidden = false;
 
     // Public view frames are DIPs. Keep the canonical logical rectangle so
@@ -3430,7 +3448,7 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
 
     // Release a displaced owner after unlocking. Destruction can call CEF.
     std::shared_ptr<AbstractView> previous;
-    std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
+    std::unique_lock<std::mutex> lock(g_retainedAbstractViewsMutex);
     auto& slot = g_retainedAbstractViews[view->webviewId];
     previous = std::move(slot);
     if (previous && previous->assetOwner) previous->assetOwner->retire();
@@ -3446,6 +3464,9 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     g_pendingResizeQueue.track(view, previous);
     slot = view;
     if (view->assetOwner) view->assetOwner->activate();
+    lock.unlock();
+    // Completion can reenter the registry. Only retire the displaced owner.
+    if (previous && previous != view && previous->cefOutput) previous->cefOutput->retire();
 }
 
 static std::shared_ptr<AbstractView> retainedWebviewById(uint32_t id) {
@@ -4395,6 +4416,7 @@ public:
     }
     
     void remove() override {
+        if (cefOutput) cefOutput->retire();
         if (assetOwner) assetOwner->retire();
         g_cefTestHeldCreations.erase(webviewId);
         if (browser) {
@@ -7513,42 +7535,64 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestReleaseController(uint32_t webview
     });
 }
 
-template<class Action>
-static uint32_t withOutputDocument(uint32_t viewId, Action action, uint32_t unstable = 1) {
+template<class Native, class Cef>
+static uint32_t withOutputDocument(uint32_t viewId, Native native, Cef cef, uint32_t unstable = 1) {
     // Retain before queuing so ID reuse cannot retarget an approved output.
-    std::shared_ptr<WebView2View> view;
-    {
-        std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
-        auto found = g_retainedAbstractViews.find(viewId);
-        if (found == g_retainedAbstractViews.end()) return 6;
-        view = std::dynamic_pointer_cast<WebView2View>(found->second);
-    }
-    if (!view) return 1; // Other renderers need their own output implementation.
+    auto owner = retainedWebviewById(viewId);
+    if (!owner) return 6;
     return dispatchWindowOperation([=]() -> uint32_t {
-        if (view->isRemoved()) return 6;
-        auto navigation = view->navigation;
-        const auto browser = view->getWebView();
-        if (!navigation || navigation->gone || !browser) return unstable;
-        if (!navigation->output.observing) return 1;
-        return action(navigation->output, browser.Get());
+        if (retainedWebviewById(viewId) != owner) return 6;
+        if (auto* view = dynamic_cast<WebView2View*>(owner.get())) {
+            if (view->isRemoved()) return 6;
+            auto navigation = view->navigation;
+            const auto browser = view->getWebView();
+            if (!navigation || navigation->gone || !browser) return unstable;
+            if (!navigation->output.observing) return 1;
+            return native(navigation->output, browser.Get());
+        }
+        auto* view = dynamic_cast<CEFView*>(owner.get());
+        if (!view || !view->cefOutput || view->isOSRMode() || view->isHidden()) return 1;
+        if (view->hasCreationFailed()) return 6;
+        const auto browser = view->getBrowser();
+        if (auto status = view->cefOutput->available(browser)) return status;
+        const auto host = browser->GetHost();
+        const HWND window = host ? host->GetWindowHandle() : nullptr;
+        RECT bounds{};
+        // A covered child still owns a compositor surface. Never inspect the
+        // desktop or use a parent HWND as a substitute for a hidden/OSR view.
+        if (!window || !IsChild(view->parentWindow, window) || !IsWindowVisible(window) ||
+            IsIconic(GetAncestor(window, GA_ROOT)) || !GetClientRect(window, &bounds) ||
+            bounds.right <= 0 || bounds.bottom <= 0) return 1;
+        return cef(*view->cefOutput, browser, bounds);
     });
 }
 
 extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(
     uint32_t viewId, uint32_t* flags) {
     if (!flags) return 5;
+    *flags = 0;
     return withOutputDocument(viewId, [=](wvoutput::Document&, ICoreWebView2* browser) -> uint32_t {
         *flags = wvoutput::capabilities(browser);
         return 0;
+    }, [=](CefWebviewOutput&, CefRefPtr<CefBrowser>, const RECT&) -> uint32_t {
+        *flags = CefWebviewOutput::capabilities;
+        return 0;
     });
+}
+
+static uint32_t startWebviewOutput(uint32_t viewId, uint64_t expected, uint32_t kind,
+    const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2* browser) {
+        return document.start(browser, kind, settings, token, done, expected);
+    }, [=](CefWebviewOutput& output, CefRefPtr<CefBrowser> browser, const RECT& bounds) {
+        return output.start(browser, kind, settings, token, done, expected, bounds.right, bounds.bottom);
+    }, expected ? 3 : 1);
 }
 
 extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
     uint32_t viewId, uint32_t kind, const EBPageSettings* settings, uint64_t token,
     EBWebviewOutputDone done) {
-    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2* browser) {
-        return document.start(browser, kind, settings, token, done);
-    });
+    return startWebviewOutput(viewId, 0, kind, settings, token, done);
 }
 
 extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(
@@ -7557,6 +7601,8 @@ extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(
     *ticket = 0;
     return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2*) {
         return document.capture(ticket);
+    }, [=](CefWebviewOutput& output, CefRefPtr<CefBrowser> browser, const RECT&) {
+        return output.document(browser, ticket);
     }, 8);
 }
 
@@ -7564,13 +7610,12 @@ extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutputForDocum
     uint32_t viewId, uint64_t expected, uint32_t kind, const EBPageSettings* settings,
     uint64_t token, EBWebviewOutputDone done) {
     if (!expected) return 5;
-    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2* browser) {
-        return document.start(browser, kind, settings, token, done, expected);
-    }, 3);
+    return startWebviewOutput(viewId, expected, kind, settings, token, done);
 }
 
 extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
     wvoutput::Operation::cancel(token);
+    CefWebviewOutput::cancel(token);
 }
 
 extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char* output, uint32_t capacity) {
@@ -8865,7 +8910,9 @@ static std::shared_ptr<CEFView> createCEFView(uint32_t webviewId,
         }
 
         // Create CEF client with bridge handlers
-        auto client = new ElectrobunCefClient(webviewId, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler, sandbox);
+        if (!transparent) view->cefOutput = std::make_shared<CefWebviewOutput>();
+        auto client = new ElectrobunCefClient(webviewId, eventBridgeHandler, bunBridgeHandler,
+                                              internalBridgeHandler, sandbox, view->cefOutput);
 
         // Configure OSR mode for transparent windows
         if (transparent) {
@@ -9288,6 +9335,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         return;
     }
 
+    CefWebviewOutput::stop();
     g_hotkeys.stop();
     std::cout << "[stopEventLoop] Initiating clean event loop exit" << std::endl;
 
