@@ -1,13 +1,22 @@
-name: Exercise Linux scene packages
+name: Paired Zig callback compilation
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 jobs:
-  scene:
-    runs-on: namespace-profile-linux-x64
-    timeout-minutes: 10
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: namespace-profile-linux-x64, order: current, arch: x64 }
+          - { runner: namespace-profile-linux-arm, order: previous, arch: arm64 }
+          - { runner: namespace-profile-macos-arm, order: previous, arch: arm64 }
+          - { runner: macos-15-intel, order: current, arch: x64 }
+          - { runner: windows-2025, order: previous, arch: x64 }
+          - { runner: windows-11-arm, order: current, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@v6
         with:
@@ -20,32 +29,25 @@ jobs:
         with:
           version: 0.17.0
           use-cache: false
-      - name: Install Linux test dependencies
+      - run: node --test kitchen/scripts/zig-observations.test.mjs
+      - name: Time the two native builds against the same sources with isolated caches
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          FIRST: ${{ matrix.order }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libpipewire-0.3-0 \
-            libgl1-mesa-dri mesa-vulkan-drivers libvulkan1 xvfb xauth dbus-x11 openbox xdotool x11-utils x11-xserver-utils
-      - name: Fetch the matching native runners
-        uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52167032210'
-          name: scene-driver
-          path: host
-      - name: Retrieve base devkit
-        uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52154198817'
-          name: electrobun-core-linux-x64
-          path: base
-      - name: Stage matching Spark binaries
-        run: |
-          mkdir -p package/dist
-          tar -xf base/*.tar.gz -C package/dist
-          tar -xf host/*.tgz -C host
-          ls host/kit
-          cp host/kit/hop{,-fast,-compiler.mjs} host/kit/spark-bundle.mjs host/core/lib/libElectrobunCore.so package/dist/
-          echo "$PWD/host" >> "$GITHUB_PATH"
-      - name: Package and drive a native scene
-        run: ZIG="$(command -v zig)" bash package/src/hop/native/fixture/scene/check.sh package/dist
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict'
+          import {execFileSync} from 'node:child_process'
+          import {join} from 'node:path'
+          const win = process.platform === 'win32'
+          const zig = execFileSync(win ? 'where.exe':'which', ['zig'], {encoding:'utf8'}).trim().split(/\r?\n/)[0]
+          assert.equal(process.arch,process.env.TARGET_ARCH)
+          const programs={previous:'old-observations.mjs', current:'test-zig-webview-observations.mjs'}
+          for(const name of (process.env.FIRST==='current'?['current','previous']:['previous','current'])){
+            const start = performance.now()
+            execFileSync(process.execPath,['kitchen/scripts/'+programs[name]],{stdio:'inherit',env:{
+              ...process.env,ZIG_BINARY:zig,ZIG_GLOBAL_CACHE_DIR:join(process.env.RUNNER_TEMP,name+'-global')}})
+            console.log('ZIG_RESULT',name,process.arch,Math.round(performance.now()-start))
+          }
+          JS
