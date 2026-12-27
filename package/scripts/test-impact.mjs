@@ -55,15 +55,17 @@ const nativeBuild = src + "hop/native/build-target.py";
 const nativeBuildTest = src + "hop/native/test-build-target.py";
 const releaseScript = "package/scripts/package-release.js";
 const releaseWorkflow = ".github/workflows/release.yml";
+const linuxSymbols = "package/scripts/linux-release-symbols.mjs";
 const linuxSymbolTest = "package/scripts/linux-release-symbols.test.mjs";
 // Staging rewrites selected binaries in dist before the ABI checks run.
 // Other binaries in the same tarball are not inputs to these two helpers.
+const linuxWrapperInputs = [native + "linux/nativeWrapper.cpp", native + "linux/global_shortcuts.cpp",
+	native + "linux/wayland_screen_capture.cpp", native + "linux/wayland_pipewire_capture.cpp",
+	src + "shared/linux-wrapper-build.ts"];
 const symbolStages = [
 	{
-		module: "package/scripts/linux-release-symbols.mjs",
-		binaries: [native + "linux/nativeWrapper.cpp", native + "linux/global_shortcuts.cpp",
-			native + "linux/wayland_screen_capture.cpp", native + "linux/wayland_pipewire_capture.cpp",
-			src + "shared/linux-wrapper-build.ts",
+		module: linuxSymbols,
+		binaries: [...linuxWrapperInputs,
 			src + "extractor/build.zig", src + "extractor/main.zig", src + "extractor/headless_installer.zig"],
 		checks: ["package/scripts/verify-linux-elf-abi.test.ts"],
 	},
@@ -154,6 +156,13 @@ const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|
 const linuxFrame = native + "linux/tests/run_ui_frame.sh";
 const linuxX11Source = native + "linux/tests/run_x11_event_source.sh";
 const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
+const cefTests = native + "linux/tests/";
+const cefIsolated = cefTests + "verify_cef_isolated.sh";
+const cefBuild = cefTests + "build_cef_output.sh";
+const cefProbes = [native + "shared/cef_viewport_png_test.cpp", cefTests + "cef_output_test.cpp",
+	cefTests + "cef_output_wrapper_test.cpp", cefTests + "cef_resources_test.cpp"];
+const cefFixtures = new Set([...cefProbes, cefTests + "cef_output_fixture.h", cefBuild, cefIsolated,
+	cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile"]);
 const linuxCefLifecycle = "package/scripts/test-linux-cef-lifecycle.mjs";
 const linuxCefUnit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
 const linuxKitchenCef = "kitchen/src/tests/macos-cef.test.ts";
@@ -174,7 +183,7 @@ const desktopWorkflows = new Map([
 	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
 	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
 ]);
-const nativeReleaseProbes = new Set([macResources, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
+const nativeReleaseProbes = new Set([macResources, cefIsolated, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
@@ -348,7 +357,14 @@ featureEdges.push(
 	[native + "macos/cef_process_helper_mac.cc", macResources],
 	["package/scripts/macos-release.js", macResources],
 	[native + "win/cef_process_helper_win.cpp", winCef],
-	...[macResources, winCef, linuxCefLifecycle].map(runner => [src + "shared/cef-version.ts", runner]),
+	// The isolated verifier links both vendor CEF and the staged wrapper.
+	// It does not run the Kitchen app or depend on its VM launcher.
+	...cefProbes.map(input => [input, cefBuild]),
+	...[cefBuild, cefTests + "run_cef_output.sh", cefTests + "cef_runtime.Dockerfile",
+		...linuxWrapperInputs, native + "linux/cef_loader.cpp", native + "linux/cef_process_helper_linux.cpp",
+		"package/scripts/verify-linux-elf-abi.js", src + "shared/build-dependencies.ts"]
+		.map(input => [input, cefIsolated]),
+	...[macResources, winCef, linuxCefLifecycle, cefIsolated].map(runner => [src + "shared/cef-version.ts", runner]),
 	...[linuxKitchenCef, native + "linux/nativeWrapper.cpp", native + "linux/cef_process_helper_linux.cpp",
 		"kitchen/scripts/kitchen-matrix.ts", src + "launcher/main.zig", src + "core/main.zig",
 		src + "sdks/main/core/BrowserView.ts", src + "sdks/main/core/BrowserWindow.ts"]
@@ -862,6 +878,10 @@ export function analyze(base, head, changed) {
 					if (nativeReleaseProbes.has(runner)) parents.set(runner, input);
 				}
 			}
+			// Symbol staging also consumes installer binaries. Only edits to the
+			// staging code itself affect this probe through that path.
+			if (input === linuxSymbols && graph.stages.some(stage => stage.module === input) &&
+				graph.consumers.get(releaseWorkflow)?.has(cefIsolated)) parents.set(cefIsolated, input);
 			let classified = false;
 			let fixtureMatch = false;
 			for (const file of parents.keys()) {
@@ -953,6 +973,7 @@ export function analyze(base, head, changed) {
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
 				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
 				if (file === linuxX11Source) probe("linux-x11-event-source", ["linux"]);
+				if (file === cefIsolated) probe("cef-isolated", ["linux"]);
 				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
 				if (file === portableCef) probe("cef-find-session");
 				if (file === assetBenchmark) probe("asset-read-benchmark", ["linux", "win"]);
@@ -1024,7 +1045,7 @@ export function analyze(base, head, changed) {
 					suggest("core-sidecars");
 					suggest("sdk-architecture");
 				}
-				if ((fixture.test(file) && !desktopWorkflows.has(file)) || linuxHarness.test(file)) {
+				if ((fixture.test(file) && !desktopWorkflows.has(file)) || linuxHarness.test(file) || cefFixtures.has(file)) {
 					if (tree.files.has(file)) tests.add(file);
 					// A source-read test can run on another OS without requiring
 					// that OS's entire VM. Never treat it as a production import.
@@ -1068,7 +1089,9 @@ export function analyze(base, head, changed) {
 					suggest("spark-kitchen");
 					suggest("test:native-symbol-contract");
 				}
-				if (desktopBridge(file) || coreFeatures.has(file)) {
+				// Linux CEF probe names also begin with cef_output or cef_resources.
+				// These are consumers of the bridge, never SDK entry points.
+				if ((desktopBridge(file) && !cefFixtures.has(file)) || coreFeatures.has(file)) {
 					suggest("sdk-architecture");
 					suggest("test:updater-unit");
 				}
@@ -1132,6 +1155,7 @@ export function analyze(base, head, changed) {
 	}
 	for (const file of changed) {
 		if (dataFixtures.has(file) || desktopBridge(file) || linuxHarness.test(file) ||
+			cefFixtures.has(file) || file === native + "shared/cef_viewport_png.h" ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
 			(!file.startsWith(src) && !file.startsWith("templates/")) ||
 			(!base.files.has(file) && !head.files.has(file)) ||

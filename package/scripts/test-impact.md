@@ -114,6 +114,12 @@ steps. They do not imply that a job already runs in release CI.
   releaseSmall and releaseFast apps. Replay recognizes the Linux x64
   build only. `linux/linux-cef-lifecycle` checks the Bun + CEF Kitchen app.
   Failures in that probe are reported by the enclosing VM or architecture job.
+- `linux/cef-isolated` covers both Linux release architectures. The isolated
+  verifier tests the viewport decoder, vendor CEF, staged native wrapper
+  and resource handling. Its runtime image, scripts and private C++ fixtures
+  affect this check independently of Kitchen. Shared decoder and output
+  headers also reach macOS and Windows through their native wrappers.
+  Editing the verifier or its Dockerfile still requires full validation.
 - `macos/macos-cef-resources` checks resource ownership with the CEF helper.
   `win/test:windows-sessions` checks session isolation and UI reattachment.
   The Windows focus, menu, CEF lifecycle and browser behavior probes also load
