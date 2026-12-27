@@ -490,15 +490,17 @@ pub const ResourceWebviewOptions = struct {
 };
 
 // Match CefWebviewResources::reserved for the initial navigation only.
-// The browser can resolve dot segments before native request interception.
+// The browser lets ".." pop an empty segment in "a//..". Only leading
+// empties can be ignored because CEF compares the first nonempty segment.
 fn reservedResourceRoute(allocator: std.mem.Allocator, path: []const u8) !bool {
     const route = "__electrobun_resource";
     if (std.mem.startsWith(u8, path, "/" ++ route ++ "/")) return true;
     const end = std.mem.findAny(u8, path, "?#") orelse path.len;
-    var segments = std.mem.tokenizeAny(u8, path[0..end], "/\\");
+    var segments = std.mem.splitAny(u8, path[0..end], "/\\");
     var depth: usize = 0;
     var reserved = false;
     while (segments.next()) |raw| {
+        if (raw.len == 0 and depth == 0) continue;
         const scratch = if (std.mem.indexOfScalar(u8, raw, '%') != null) try allocator.dupe(u8, raw) else null;
         defer if (scratch) |buf| allocator.free(buf);
         const part = if (scratch) |buf| std.Uri.percentDecodeInPlace(buf) else raw;

@@ -62,7 +62,8 @@ func electrobunGoResourceWake(id C.uint32_t) {
 }
 
 // Match CefWebviewResources::reserved for the initial navigation only.
-// The browser can resolve dot segments before native request interception.
+// The browser lets ".." pop an empty segment in "a//..". Only leading
+// empties can be ignored because CEF compares the first nonempty segment.
 func reservedResourceRoute(path string) bool {
 	const route = "__electrobun_resource"
 	if strings.HasPrefix(path, "/"+route+"/") {
@@ -72,7 +73,10 @@ func reservedResourceRoute(path string) bool {
 		path = path[:i]
 	}
 	depth, reserved := 0, false
-	for raw := range strings.FieldsFuncSeq(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+	for raw := range strings.SplitSeq(strings.ReplaceAll(path, "\\", "/"), "/") {
+		if raw == "" && depth == 0 {
+			continue
+		}
 		part, err := url.PathUnescape(raw)
 		if err != nil {
 			return false // Invalid paths remain subject to native URL validation.
