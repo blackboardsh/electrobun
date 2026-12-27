@@ -1204,6 +1204,8 @@ test("packaged sidecars follow the portable workers, compiler, Zig SDK and RPC a
 	const verifier = src + "hop/native/test-sidecars.test.mjs";
 	const witness = src + "hop/native/fixture/sidecar/witness.c";
 	const worker = src + "hop/native/fixture/sidecar/linger.ts";
+	const imageHost = src + "hop/native/images.zig";
+	const imageCore = src + "core/native_image.zig";
 	const reader = src + "sdks/main/__tests__/sidecar-rpc-echo.zig";
 	const rpc = src + "sdks/main/__tests__/sidecar-rpc.app.ts";
 	const sdk = src + "sdks/zig/sidecar_rpc.zig";
@@ -1215,11 +1217,12 @@ test("packaged sidecars follow the portable workers, compiler, Zig SDK and RPC a
 		[runner, 'import "../../../scripts/test-native-sdk-architecture.mjs"; const app = "index.ts", worker = "index.js";'],
 		[helper, 'import "./native-sdk-architecture-policy.mjs";'], [policy, ""],
 		[verifier, 'import "./test-sidecars.mjs"; const file = "index.js";'], [worker, ""], [sdk, ""],
+		[imageHost, ""], [imageCore, ""],
 		[reader, 'const rpc = @import("rpc");'], ["scratch/index.ts", ""], ["scratch/index.js", ""],
 	]) };
 	assert.deepEqual(targets(analyze(old, old, [witness]), "spark-sidecars"), ["macos"]);
 	for (const [before, after] of [[old, portable], [portable, old]]) {
-		for (const input of [witness, worker, reader, rpc, sdk, icon, helper, policy]) {
+		for (const input of [witness, worker, reader, rpc, sdk, icon, helper, policy, imageHost, imageCore]) {
 			const result = analyze(before, after, [input]);
 			assert.deepEqual(targets(result, "spark-sidecars"), ["linux", "macos", "win"], input);
 			assert.ok(result.testFiles.includes(verifier));

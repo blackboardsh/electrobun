@@ -471,7 +471,7 @@ for (const name of ["hop/native/fixture/sidecar/echo.ts", "hop/native/worker.zig
 }
 for (const name of ["hop/native/fixture/sidecar/main.ts", "hop/native/fixture/sidecar/witness.c",
 	"launcher/main.zig", "hop/native/main.zig",
-	"hop/native/sidecars.zig", "hop/native/lifecycle.zig", "sdks/hop/index.ts",
+	"hop/native/sidecars.zig", "hop/native/lifecycle.zig", "hop/native/images.zig", "sdks/hop/index.ts",
 	"hop/native/aot/compile.mjs", "hop/native/aot/gen-bridge.mjs", "hop/native/aot/bridge.c"]) {
 	featureEdges.push([src + name, sparkSidecars]);
 }
