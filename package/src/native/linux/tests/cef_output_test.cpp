@@ -43,6 +43,8 @@ class Step final : public CefTask {
             assert(output.available(browser) == 0);
             assert(output.start(browser, 2, nullptr, 9, done, first, width, height) == 1);
             assert(output.start(browser, 4, nullptr, 9, done, first, 0, 1) == 4);
+            // Other internal host commands can already have consumed ids.
+            assert(browser->GetHost()->ExecuteDevToolsMethod(27, "Page.getLayoutMetrics", nullptr) == 27);
             cover();
             assert(capture(1, first) == 0);
             assert(capture(9, first) == 8);

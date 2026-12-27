@@ -5,7 +5,6 @@
 #include "include/cef_browser.h"
 #include "include/cef_task.h"
 #include <atomic>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,13 +20,15 @@ class CefWebviewOutput {
     struct Job {
         const uint64_t token;
         const EBWebviewOutputDone done;
-        const int browser, message;
+        const int browser;
         const std::string frame;
+        int message = 0, early = 0;
+        uint32_t earlyStatus = 4;
         CefRefPtr<CefRegistration> registration;
         std::unique_ptr<uint8_t[]> reply;
         size_t size = 0;
-        Job(uint64_t t, EBWebviewOutputDone cb, int id, int msg, const std::string& f)
-            : token(t), done(cb), browser(id), message(msg), frame(f) {}
+        Job(uint64_t t, EBWebviewOutputDone cb, int id, const std::string& f)
+            : token(t), done(cb), browser(id), frame(f) {}
     };
 
     // Cancellation, timeout, teardown and worker completion compete for
@@ -79,8 +80,27 @@ class CefWebviewOutput {
         return main && main->IsValid() && main->IsMain() && main->GetIdentifier() == frame;
     }
 
+    static void dispatch(const std::shared_ptr<Job>& job, uint32_t status) {
+        if (status) return finish(*job, status);
+        job->registration = nullptr;
+        CefRefPtr<Decode> task = new (std::nothrow) Decode(job);
+        if (!task || !CefPostTask(TID_FILE_USER_VISIBLE, task)) finish(*job, 4);
+    }
+
     class Observer final : public CefDevToolsMessageObserver {
         std::weak_ptr<Job> job_;
+        static uint32_t receive(Job& job, CefRefPtr<CefBrowser> browser, bool success,
+                                const void* result, size_t length) {
+            if (!stable(browser, job.frame)) return 3;
+            if (!success || !result || !length || length > cef_png::maxReply) return 4;
+            job.reply.reset(new (std::nothrow) uint8_t[length]);
+            if (!job.reply) return 4;
+            // The result is borrowed only during this callback. Navigation
+            // can still cancel the active job while this buffer is decoding.
+            std::memcpy(job.reply.get(), result, length);
+            job.size = length;
+            return 0;
+        }
     public:
         explicit Observer(const std::shared_ptr<Job>& job) : job_(job) {}
         void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
@@ -90,26 +110,22 @@ class CefWebviewOutput {
         }
         void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser, int message, bool success,
                                     const void* result, size_t length) override {
-            auto job = job_.lock();
-            if (!job || job->reply || !browser || browser->GetIdentifier() != job->browser ||
-                job->message != message) return;
-            if (!stable(browser, job->frame)) return finish(*job, 3);
-            if (!success || !result || !length || length > cef_png::maxReply) return finish(*job, 4);
-            job->reply.reset(new (std::nothrow) uint8_t[length]);
-            if (!job->reply) return finish(*job, 4);
-            // The result is borrowed only during this callback. A navigation
-            // still cancels the active job while this buffer is decoding.
-            std::memcpy(job->reply.get(), result, length);
-            job->size = length;
             CefRefPtr<Observer> keepAlive(this);
-            job->registration = nullptr;
-            CefRefPtr<Decode> task = new (std::nothrow) Decode(job);
-            if (!task || !CefPostTask(TID_FILE_USER_VISIBLE, task)) finish(*job, 4);
+            auto job = job_.lock();
+            if (!job || !browser || browser->GetIdentifier() != job->browser || message <= 0) return;
+            if (!job->message) {
+                // A synchronous callback can arrive before ExecuteDevToolsMethod
+                // returns the assigned id. Until then it cannot authorize output.
+                job->early = message;
+                job->earlyStatus = receive(*job, browser, success, result, length);
+            } else if (job->message == message && !job->reply) {
+                dispatch(job, receive(*job, browser, success, result, length));
+            }
         }
         IMPLEMENT_REFCOUNTING(Observer);
     };
 
-    int browser_ = 0, message_ = 0;
+    int browser_ = 0;
     std::string frame_;
     uint64_t ticket_ = 0;
     bool loaded_ = false;
@@ -173,7 +189,10 @@ public:
         if (auto status = document(browser, &ticket)) return status == 8 && expected ? 3 : status;
         if (expected && ticket != expected) return 3;
         if (!cef_png::bounded(width, height)) return 4;
-        if (message_ == (std::numeric_limits<int>::max)()) return 4;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (active_.count(token_) || active_.count(token)) return 8;
+        }
         auto host = browser->GetHost();
         auto params = CefDictionaryValue::Create();
         if (!host || !params || !params->SetString("format", "png") ||
@@ -181,9 +200,7 @@ public:
             !params->SetBool("captureBeyondViewport", false)) return 4;
         std::shared_ptr<Job> job;
         try {
-            // Assign this browser's increasing method id before submission,
-            // including for errors that can complete synchronously.
-            job = std::make_shared<Job>(token, done, browser_, ++message_, frame_);
+            job = std::make_shared<Job>(token, done, browser_, frame_);
             CefRefPtr<Observer> observer = new (std::nothrow) Observer(job);
             if (!observer) return 4;
             job->registration = host->AddDevToolsMessageObserver(observer);
@@ -201,8 +218,10 @@ public:
         } catch (const std::bad_alloc&) {
             return 4;
         }
-        if (host->ExecuteDevToolsMethod(job->message, "Page.captureScreenshot", params) != job->message &&
-            take(token, job.get())) return 4;
+        job->message = host->ExecuteDevToolsMethod(0, "Page.captureScreenshot", params);
+        if (job->message <= 0) return take(token, job.get()) ? 4 : 0;
+        if (job->early == job->message) dispatch(job, job->earlyStatus);
+        else if (job->early) job->reply.reset();
         return 0;
     }
 
