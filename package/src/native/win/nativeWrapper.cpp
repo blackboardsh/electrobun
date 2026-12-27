@@ -67,7 +67,7 @@
 #include "../shared/mime_types.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -93,6 +93,7 @@
 #include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
+#include "../shared/windows_cef_pump.h"
 #include "../shared/windows_ui_frame_schedule.h"
 #include "../shared/ui_ime.h"
 #include "../shared/accelerator_parser.h"
@@ -519,6 +520,17 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     return TRUE;
 }
 
+static electrobun::WebviewHTML webviewHTML;
+
+// Both Windows engines use the placeholder for empty as well as missing HTML.
+static electrobun::WebviewHTML::Snapshot inlineHTMLForWebview(uint32_t id) {
+    const auto html = webviewHTML.snapshot(id);
+    if (html && !html->empty()) return html;
+    static const auto placeholder = std::make_shared<const std::string>(
+        "<html><body><h1>No content set</h1></body></html>");
+    return placeholder;
+}
+
 // Global map to store container views by window handle
 static std::map<HWND, std::unique_ptr<ContainerView>> g_containerViews;
 static GetMimeType g_getMimeType = nullptr;
@@ -528,10 +540,6 @@ static GetHTMLForWebviewSync g_getHTMLForWebviewSync = nullptr;
 static std::string g_electrobunChannel = "";
 static std::string g_electrobunIdentifier = "";
 static std::string g_electrobunName = "";
-
-// Webview content storage (replaces JSCallback approach)
-static std::map<uint32_t, std::string> webviewHTMLContent;
-static std::mutex webviewHTMLMutex;
 
 // Forward declaration for AbstractView
 class AbstractView;
@@ -791,7 +799,11 @@ extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
     return windowsSecret::perform(api, g_mainThreadId.load(), op, service, account, data, length, used);
 }
 
-static std::atomic<HWND> g_cefPumpWindow{nullptr};
+static electrobun::WindowsCefPump g_cefPump;
+static void runCEFMessagePump() {
+    g_cefPump.run(CefDoMessageLoopWork);
+}
+
 static constexpr UINT_PTR CEF_SHUTDOWN_TIMER_ID = 3;
 static constexpr UINT CEF_SHUTDOWN_TIMEOUT_MS = 3000;
 static constexpr int CEF_GRACEFUL_SHUTDOWN_WAIT_MS = 15000;
@@ -821,7 +833,7 @@ static void quitCEFMessageLoopWhenDrained() {
     if (g_eventLoopStopping.load() &&
         g_cefBrowsers.empty() &&
         g_pendingCefBrowserCreations.load() == 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
         }
@@ -848,10 +860,6 @@ static void untrackCEFBrowser(CefRefPtr<CefBrowser> browser) {
     }
 }
 
-// Simple CEF App class for minimal implementation
-// Hidden window message for CEF external message pump scheduling
-#define WM_CEF_SCHEDULE_WORK (WM_USER + 100)
-
 class ElectrobunCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
@@ -859,20 +867,7 @@ public:
     }
 
     void OnScheduleMessagePumpWork(int64_t delay_ms) override {
-        // Called by CEF when it needs CefDoMessageLoopWork to be called.
-        // With external_message_pump=true, CEF does NOT internally pump Windows messages,
-        // preventing it from stealing WebView2 messages.
-        if (!g_eventLoopStopping.load()) {
-            const HWND pumpWindow = g_cefPumpWindow.load();
-            if (!pumpWindow) return;
-            if (delay_ms <= 0) {
-                // Immediate work needed
-                ::PostMessage(pumpWindow, WM_CEF_SCHEDULE_WORK, 0, 0);
-            } else {
-                // Schedule work after delay
-                SetTimer(pumpWindow, 1, (UINT)delay_ms, nullptr);
-            }
-        }
+        if (!g_eventLoopStopping.load()) g_cefPump.schedule(delay_ms);
     }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
@@ -1244,9 +1239,10 @@ static std::string loadAppDataFile(const std::string& url) {
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
     ElectrobunSchemeHandler(uint32_t webviewId)
-        : webviewId_(webviewId), offset_(0), hasResponse_(false) {}
+        : webviewId_(webviewId), hasResponse_(false) {}
 
     bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
+        hasResponse_ = false;
         handle_request = true;
 
         std::string url = request->GetURL();
@@ -1254,30 +1250,13 @@ public:
         if (!protocolAllowed(webviewId_, appData)) return false;
         std::string path = normalizeViewsRelativePath(url);
 
-        std::string content;
-        // Check for internal/index.html (inline HTML content)
-        if (appData) {
-            content = loadAppDataFile(url);
-        } else if (path == "internal/index.html") {
-            const char* htmlContent = getWebviewHTMLContent(webviewId_);
-            if (htmlContent && strlen(htmlContent) > 0) {
-                content = std::string(htmlContent);
-                free((void*)htmlContent);
-            } else {
-                content = "<html><body><h1>No content set</h1></body></html>";
-            }
+        if (!appData && path == "internal/index.html") {
+            body_.startHTML(inlineHTMLForWebview(webviewId_));
         } else {
-            content = loadViewsFile(path);
+            body_.startFile() = appData ? loadAppDataFile(url) : loadViewsFile(path);
         }
         mimeType_ = electrobun::mimeTypeForPath(path);
-
-        if (!content.empty()) {
-            responseData_.assign(content.begin(), content.end());
-            hasResponse_ = true;
-        } else {
-            hasResponse_ = false;
-        }
-
+        hasResponse_ = body_.size() != 0;
         return hasResponse_;
     }
 
@@ -1288,20 +1267,15 @@ public:
         headers.emplace("Access-Control-Allow-Origin", "*");
         headers.emplace("X-Content-Type-Options", "nosniff");
         response->SetHeaderMap(headers);
-        response_length = static_cast<int64_t>(responseData_.size());
+        response_length = static_cast<int64_t>(body_.size());
     }
 
     bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
-        bytes_read = 0;
-        if (!hasResponse_ || offset_ >= responseData_.size()) {
+        if (!hasResponse_) {
+            bytes_read = 0;
             return false;
         }
-        size_t remaining = responseData_.size() - offset_;
-        bytes_read = (bytes_to_read < static_cast<int>(remaining)) ? 
-                     bytes_to_read : static_cast<int>(remaining);
-        memcpy(data_out, responseData_.data() + offset_, bytes_read);
-        offset_ += bytes_read;
-        return true;
+        return body_.read(data_out, bytes_to_read, bytes_read);
     }
 
     void Cancel() override {}
@@ -1309,9 +1283,8 @@ public:
 private:
     uint32_t webviewId_;
     std::string mimeType_;
-    std::vector<char> responseData_;
+    electrobun::WebviewResponseBody body_;
     bool hasResponse_;
-    size_t offset_;
     IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
 };
 
@@ -3713,6 +3686,7 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     if (!view) return;
 
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
+    webviewHTML.attach(view->webviewId, view.get());
     g_retainedAbstractViews[view->webviewId] = view;
 }
 
@@ -3759,6 +3733,7 @@ static void releaseRetainedAbstractView(AbstractView* view) {
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
     auto it = g_retainedAbstractViews.find(view->webviewId);
     if (it != g_retainedAbstractViews.end() && it->second.get() == view) {
+        webviewHTML.retire(view->webviewId, view);
         g_retainedAbstractViews.erase(it);
     }
 }
@@ -4225,6 +4200,8 @@ public:
     }
     
     void remove() override {
+        // Creation failure and event-loop shutdown can bypass container removal.
+        webviewHTML.retire(webviewId, this);
         removed = true;
         if (navigation) navigation->output.invalidate();
         if (downloads) downloads->shutdown();
@@ -8305,13 +8282,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             if (isAppData) {
                                                 content = loadAppDataFile(uriStr);
                                             } else if (filePath == "internal/index.html") {
-                                                const char* htmlContent = getWebviewHTMLContent(capturedWebviewId);
-                                                if (htmlContent && strlen(htmlContent) > 0) {
-                                                    content = std::string(htmlContent);
-                                                    free((void*)htmlContent);
-                                                } else {
-                                                    content = "<html><body><h1>No content set</h1></body></html>";
-                                                }
+                                                content = *inlineHTMLForWebview(capturedWebviewId);
                                             } else {
                                                 content = loadViewsFile(filePath);
                                             }
@@ -8962,7 +8933,7 @@ static void beginCEFShutdownOnMainThread() {
     }
 
     if (!browsers.empty() || g_pendingCefBrowserCreations.load() != 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             SetTimer(
                 pumpWindow,
@@ -8997,7 +8968,7 @@ static bool drainCEFForShutdownOnMainThread(int timeoutMs) {
     while ((!g_cefBrowsers.empty() ||
             g_pendingCefBrowserCreations.load() != 0) &&
            std::chrono::steady_clock::now() < deadline) {
-        CefDoMessageLoopWork();
+        runCEFMessagePump();
 
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -9414,9 +9385,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             // internally pump Windows messages. This prevents CEF from stealing
             // WebView2 messages while still processing CEF work on a timer.
             //
-            // OnScheduleMessagePumpWork posts WM_CEF_SCHEDULE_WORK for immediate
-            // work and uses SetTimer for delayed work. We also keep a baseline
-            // timer to ensure CEF always gets serviced.
+            // Immediate work is posted. Explicit delays are one-shot and
+            // separate from the baseline, which also services browser teardown.
             WNDCLASSW cefPumpWc = {0};
             cefPumpWc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
                 if (msg == WM_TIMER && wParam == CEF_SHUTDOWN_TIMER_ID) {
@@ -9432,8 +9402,10 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                     }
                     return 0;
                 }
-                if (msg == WM_CEF_SCHEDULE_WORK || msg == WM_TIMER) {
-                    CefDoMessageLoopWork();
+                if (msg == WM_NCDESTROY) g_cefPump.detach(hwnd);
+                if (msg == electrobun::WindowsCefPump::message || msg == WM_TIMER) {
+                    if ((msg == WM_TIMER && wParam == 2) || g_cefPump.take(hwnd, msg, wParam))
+                        runCEFMessagePump();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -9444,14 +9416,15 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const HWND cefPumpWindow = CreateWindowW(
                 L"CefPumpWindowClass", L"", 0, 0, 0, 0, 0,
                 HWND_MESSAGE, NULL, g_hInstanceDll, NULL);
-            g_cefPumpWindow.store(cefPumpWindow);
+            g_cefPump.attach(cefPumpWindow);
 
             // Baseline timer ensures CEF always gets serviced even if
-            // OnScheduleMessagePumpWork misses a beat
-            SetTimer(cefPumpWindow, 2, 16, nullptr);
+            // OnScheduleMessagePumpWork misses a beat. A null HWND would
+            // create a thread timer with no pump window to dispatch it.
+            if (cefPumpWindow) SetTimer(cefPumpWindow, 2, 16, nullptr);
 
             // Kick off initial CEF work
-            CefDoMessageLoopWork();
+            runCEFMessagePump();
 
             // Standard Windows message loop
             MSG msg;
@@ -9468,9 +9441,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const bool browsersDrained =
                 drainCEFForShutdownOnMainThread(CEF_SHUTDOWN_TIMEOUT_MS);
 
-            const HWND pumpWindow = g_cefPumpWindow.exchange(nullptr);
-            if (pumpWindow) {
-                KillTimer(pumpWindow, 1);
+            if (const HWND pumpWindow = g_cefPump.window()) {
+                g_cefPump.detach(pumpWindow);
                 KillTimer(pumpWindow, 2);
                 KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
                 DestroyWindow(pumpWindow);
@@ -16173,38 +16145,12 @@ ELECTROBUN_EXPORT void setJSUtils(GetMimeType getMimeType, GetHTMLForWebviewSync
     ::log("setJSUtils called but using map-based approach instead of callbacks");
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" ELECTROBUN_EXPORT void setWebviewHTMLContent(uint32_t webviewId, const char* htmlContent) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    if (htmlContent) {
-        webviewHTMLContent[webviewId] = std::string(htmlContent);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Set HTML for webview %u", webviewId);
-        ::log(logMsg);
-    } else {
-        webviewHTMLContent.erase(webviewId);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Cleared HTML for webview %u", webviewId);
-        ::log(logMsg);
-    }
+    webviewHTML.set(webviewId, htmlContent);
 }
 
 extern "C" ELECTROBUN_EXPORT const char* getWebviewHTMLContent(uint32_t webviewId) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    auto it = webviewHTMLContent.find(webviewId);
-    if (it != webviewHTMLContent.end()) {
-        char* result = _strdup(it->second.c_str());
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: Retrieved HTML for webview %u", webviewId);
-        ::log(logMsg);
-        return result;
-    } else {
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: No HTML found for webview %u", webviewId);
-        ::log(logMsg);
-        return nullptr;
-    }
+    return webviewHTML.copyForFFI(webviewId);
 }
 
 // Adding a few Windows-specific functions for interop if needed
@@ -16304,15 +16250,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     if (path == "internal/index.html") {
         // Handle internal HTML content using stored content
         ::log("DEBUG Windows: Handling views://internal/index.html");
-        const char* htmlContent = getWebviewHTMLContent(webviewId);
-        if (htmlContent && strlen(htmlContent) > 0) {
-            responseData = std::string(htmlContent);
-            free((void*)htmlContent); // Free the strdup'd memory
-            ::log("DEBUG Windows: Retrieved HTML content from storage");
-        } else {
-            responseData = "<html><body><h1>No content set</h1></body></html>";
-            ::log("DEBUG Windows: No HTML content found, using fallback");
-        }
+        responseData = *inlineHTMLForWebview(webviewId);
         mimeType = "text/html";
     } else {
         // Handle other file requests

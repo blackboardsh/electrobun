@@ -1765,8 +1765,8 @@ async function vendorCEF() {
 			await $`rm -f src/native/build/process_helper src/native/build/process_helper.exe`;
 			await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 			await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
-			await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-			await $`rm -f src/native/macos/build/nativeWrapper.o ${linuxWrapperObjects}`;
+			await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj src/native/win/build/webview_html.obj`;
+			await $`rm -f src/native/macos/build/nativeWrapper.o src/native/macos/build/webview_html.o ${linuxWrapperObjects}`;
 		}
 	} else if (existsSync(cefDir) && !existsSync(versionFile)) {
 		// CEF dir exists but no version file (legacy state) — force re-vendor
@@ -1777,8 +1777,8 @@ async function vendorCEF() {
 		await $`rm -f src/native/build/process_helper src/native/build/process_helper.exe`;
 		await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 		await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
-		await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-		await $`rm -f src/native/macos/build/nativeWrapper.o ${linuxWrapperObjects}`;
+		await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj src/native/win/build/webview_html.obj`;
+		await $`rm -f src/native/macos/build/nativeWrapper.o src/native/macos/build/webview_html.o ${linuxWrapperObjects}`;
 	}
 
 	if (recipe?.platform === "macos") {
@@ -2265,8 +2265,12 @@ async function buildNative() {
 		});
 		writeNativeCompileFlags("macos", compileFlags);
 		await $`mkdir -p src/native/macos/build`;
+		const cppFlags = compileFlags.filter(
+			(flag) => !flag.startsWith("-fobjc-") && !flag.startsWith("-fno-objc-"),
+		);
+		await $`xcrun --sdk macosx clang++ -c src/native/shared/webview_html.cpp -o src/native/macos/build/webview_html.o ${cppFlags}`;
 		await $`xcrun --sdk macosx clang++ -c src/native/macos/nativeWrapper.mm -o src/native/macos/build/nativeWrapper.o ${compileFlags}`;
-		await $`mkdir -p src/native/build && xcrun --sdk macosx clang++ ${macosClangTargetFlags} -o src/native/build/libNativeWrapper.dylib src/native/macos/build/nativeWrapper.o ./vendors/zig-asar/libasar.dylib -framework Cocoa -framework WebKit -framework QuartzCore -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit -F./vendors/cef/Release -weak_framework 'Chromium Embedded Framework' -L./vendors/cef/build/libcef_dll_wrapper -lcef_dll_wrapper -stdlib=libc++ -shared -install_name @executable_path/libNativeWrapper.dylib -Wl,-rpath,@executable_path`;
+		await $`mkdir -p src/native/build && xcrun --sdk macosx clang++ ${macosClangTargetFlags} -o src/native/build/libNativeWrapper.dylib src/native/macos/build/nativeWrapper.o src/native/macos/build/webview_html.o ./vendors/zig-asar/libasar.dylib -framework Cocoa -framework WebKit -framework QuartzCore -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit -F./vendors/cef/Release -weak_framework 'Chromium Embedded Framework' -L./vendors/cef/build/libcef_dll_wrapper -lcef_dll_wrapper -stdlib=libc++ -shared -install_name @executable_path/libNativeWrapper.dylib -Wl,-rpath,@executable_path`;
 	} else if (OS === "win") {
 		const webview2Include = join(
 			process.cwd(),
@@ -2322,8 +2326,9 @@ async function buildNative() {
 				"cl",
 				"/c",
 				...compileFlags,
-				"/Fosrc/native/win/build/nativeWrapper.obj",
+				"/Fosrc\\native\\win\\build\\",
 				"src/native/win/nativeWrapper.cpp",
+				"src/native/shared/webview_html.cpp",
 			]),
 		);
 
@@ -2333,7 +2338,7 @@ async function buildNative() {
 		// d3d12.lib: D3D12 types used by D3D11On12 interop
 		// DELAYLOAD webgpu_dawn.dll: only loaded when zero-copy bridge is used
 		await runMsvcCommand(
-			`link /DLL /MANIFEST:EMBED /OUT:src/native/win/build/libNativeWrapper.dll user32.lib ole32.lib shell32.lib shlwapi.lib advapi32.lib dcomp.lib d2d1.lib d3d12.lib kernel32.lib comctl32.lib ${wgpuLib} "${webview2Lib}" "${cefLib}" "${cefWrapperLib}" delayimp.lib /DELAYLOAD:libcef.dll /DELAYLOAD:webgpu_dawn.dll libcmt.lib /IMPLIB:src/native/win/build/libNativeWrapper.lib src/native/win/build/nativeWrapper.obj`,
+			`link /DLL /MANIFEST:EMBED /OUT:src/native/win/build/libNativeWrapper.dll user32.lib ole32.lib shell32.lib shlwapi.lib advapi32.lib dcomp.lib d2d1.lib d3d12.lib kernel32.lib comctl32.lib ${wgpuLib} "${webview2Lib}" "${cefLib}" "${cefWrapperLib}" delayimp.lib /DELAYLOAD:libcef.dll /DELAYLOAD:webgpu_dawn.dll libcmt.lib /IMPLIB:src/native/win/build/libNativeWrapper.lib src/native/win/build/nativeWrapper.obj src/native/win/build/webview_html.obj`,
 		);
 	} else if (OS === "linux") {
 		// Skip package checks in CI or continue anyway if packages are missing

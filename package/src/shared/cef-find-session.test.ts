@@ -26,8 +26,8 @@ function removeTemporaryDirectory(directory: string) {
 	rmSync(directory, { recursive: true, force: true });
 }
 
-function compileAndRunBehaviorProgram(name: string) {
-	const behaviorSourcePath = join(sharedRoot, `${name}.cpp`);
+function compileAndRunBehaviorProgram(name: string, ...units: string[]) {
+	const sources = [`${name}.cpp`, ...units].map(file => join(sharedRoot, file));
 	const directory = mkdtempSync(join(tmpdir(), "electrobun-cef-"));
 	const executablePath = join(
 		directory,
@@ -52,7 +52,7 @@ function compileAndRunBehaviorProgram(name: string) {
 						"/std:c++17",
 						"/EHsc",
 						`/I${sharedRoot}`,
-						behaviorSourcePath,
+						...sources,
 						`/Fe${executablePath}`,
 					]
 			: [
@@ -61,7 +61,8 @@ function compileAndRunBehaviorProgram(name: string) {
 						"-Wall",
 						"-Wextra",
 						`-I${sharedRoot}`,
-						behaviorSourcePath,
+						...(units.length && process.platform === "linux" ? ["-pthread"] : []),
+						...sources,
 						"-o",
 						executablePath,
 					];
@@ -120,4 +121,8 @@ describe("CEF find session", () => {
 
 it("rejects desktop capture before CEF device consent or cached grants", () => {
 	compileAndRunBehaviorProgram("cef_capture_consent_test");
+}, 120_000);
+
+it("retains immutable inline HTML during replacement and view retirement", () => {
+	compileAndRunBehaviorProgram("webview_html_test", "webview_html.cpp");
 }, 120_000);

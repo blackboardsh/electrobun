@@ -64,7 +64,7 @@ fetch('/__electrobun_resource/iframe').then(
 </script>
 HTML
 xcrun clang++ -std=c++20 -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgsend-selector-stubs \
-  -I"$V/cef" -I"$V/wgpu/macos-$(uname -m)/include" "$P/webview_resources_cef.test.mm" \
+  -I"$V/cef" -I"$V/wgpu/macos-$(uname -m)/include" "$P/webview_resources_cef.test.mm" "$P/../shared/webview_html.cpp" \
   "$V/zig-asar/libasar.dylib" -framework Cocoa -framework WebKit -framework QuartzCore \
   -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit \
   -F"$V/cef/Release" -framework 'Chromium Embedded Framework' \
