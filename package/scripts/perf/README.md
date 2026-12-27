@@ -47,6 +47,7 @@ the graphical tests. Keep those windows visible and run one suite at a time.
 ```sh
 hutch test:perf --suite ui --samples 60
 hutch test:perf --suite scene --samples 60
+hutch test:perf --suite bindings --samples 10
 hutch test:perf --suite app --devkit dist --samples 5 --idle-seconds 10
 hutch test:perf --suite app --devkit dist --samples 5 --cpu
 hutch test:perf --suite app --devkit dist --baseline-devkit ../baseline --order abba --samples 8
@@ -121,3 +122,18 @@ before the 5 s timeout. The default five samples per case alternate run order.
 Compare both sides’ source hashes, raw samples and medians. CPU and wall times
 are nanoseconds. OS interrupt wakeups and timer callbacks are separate counters.
 This isolates scheduler cost. Use the IPC suite for end-to-end WebView latency.
+
+## Spark binding updates
+
+From `package`, run `node scripts/perf/run.mjs --suite bindings --samples 10`.
+Both ReleaseSmall and ReleaseFast alternate which decoder runs first per pair.
+Each side starts with a fresh reactive scope, warms up for 1,024 batches and
+times 100,000 batches of ten Studio binding updates. Each batch decodes ten
+names and three short strings from simulated guest memory. Two values change.
+The benchmark checks reactive versions and final values after timing.
+
+Raw pairs contain total elapsed nanoseconds. Metrics report median nanoseconds
+per ten-update batch and the median within-pair ratio of temporary to owned
+time. A ratio below one favors temporary storage. This measures decoding,
+cleanup and reactive state updates. Guest execution, the host call boundary,
+layout, rendering and presentation are outside the timed region.
