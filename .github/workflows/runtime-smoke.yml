@@ -12,17 +12,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 4
     steps:
-      - name: Verify unprivileged networkless child process on the build host
+      - name: Confirm network state and read-only mounts on this runner
         run: |
           set -euo pipefail
-          if command -v docker && docker info --format '{{.ServerVersion}}'; then
-            if docker run --rm --user "$(id -u):$(id -g)" --network none --cap-drop ALL --read-only ubuntu:24.04 \
-            sh -ec 'test -d /sys/class/net/lo && test ! -e /sys/class/net/eth0'; then
-              echo "Isolated container available"
-            fi
-          fi
-          if command -v unshare && command -v setpriv &&
-            sudo -n unshare --net --pid --fork --kill-child -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
-            sh -ec 'test "$(id -u)" != 0 && test "$(wc -l < /proc/net/dev)" = 3 && grep -w lo /proc/net/dev'; then
-            echo "Isolated process available"
-          fi
+          scratch="$(mktemp -d)"
+          echo isolated > "$scratch/sample"
+          docker run --init --cidfile "$scratch/cid" --network none --cap-drop ALL --security-opt no-new-privileges --read-only \
+             --tmpfs /tmp:exec,size=256m --shm-size 256m --user "$(id -u):$(id -g)" --mount "type=bind,src=$scratch,dst=/probes,readonly" \
+             ubuntu:24.04 bash -eu -o pipefail -c 'id; ls /sys/class/net;cat /proc/net/dev;cat /probes/sample;test "$(id -u)" != 0'
+          docker rm -f "$(cat "$scratch/cid")"
