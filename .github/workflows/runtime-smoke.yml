@@ -1,35 +1,52 @@
-name: Measure Spark Studio reactive updates
+name: Spark SDK and binding acceptance
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  bindings:
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [ubuntu-24.04, namespace-profile-macos-arm]
-    runs-on: ${{ matrix.target }}
+  guest:
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+        working-directory: package/src/browser/hop
+      - run: node package/src/browser/hop/test-bindings.mjs
+      - run: node templates/test-hop.mjs clouds
+  bindings:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ubuntu-24.04, namespace-profile-macos-arm, windows-2025]
+    runs-on: ${{ matrix.target }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Replay 100k Component Studio update batches in both orders
+      - run: zig test package/src/hop/native/guest_string.zig
+      - run: node --test package/scripts/perf/bindings/bench.test.mjs package/scripts/perf/run.test.mjs
+      - name: Compare both production paths and force the history writer
+        working-directory: package
+        shell: bash
         run: |
-          set -eo pipefail
-          if [[ -f package/src/hop/native/guest_string.zig ]]; then
-            zig test package/src/hop/native/guest_string.zig
-          fi
-          for mode in ReleaseSmall ReleaseFast; do
-            zig run bench-signal.zig -O "$mode" -lc 2>&1 | tee "$mode.csv"
-          done
+          node scripts/perf/run.mjs --suite bindings --samples 10 --history ../history.jsonl --runner '${{ runner.os }}-${{ runner.arch }}' > ../timings.json
+          node -p "require('../timings.json').metrics"
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
           name: spark-binding-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
-          path: '*.csv'
+          path: |
+            history.jsonl
+            timings.json
 
