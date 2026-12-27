@@ -1598,6 +1598,36 @@ function runShortcutPreflightDiagnosticsTest() {
 	assert.equal(registryExists("stable"), false);
 }
 
+// Only the update-refresh fixture opts in. These names cannot collide with
+// installed user applications and no default handler is selected.
+const launchId = "EB" + createHash("sha256").update(identifier + "\0stable").digest("hex").slice(0, 32);
+const launchScheme = "eb-" + token;
+const launchSuffix = ".eb" + token;
+
+function assertLaunchRegistration(paths, installed) {
+	const capabilities = "Software\\Electrobun\\" + launchId + "\\Capabilities";
+	const classes = "Software\\Classes\\";
+	const fileId = launchId + ".File";
+	const urlId = launchId + ".URL";
+	const checks = [
+		["Software\\RegisteredApplications", launchId, capabilities],
+		[capabilities + "\\URLAssociations", launchScheme, urlId],
+		[capabilities + "\\FileAssociations", launchSuffix, fileId],
+		[classes + launchSuffix + "\\OpenWithProgids", fileId, ""],
+		[classes + urlId, "URL Protocol", ""],
+		...[fileId, urlId].map((id) => [
+			classes + id + "\\shell\\open\\command", "", '"' + paths.launcher + '" --electrobun-open -- "%1"',
+		]),
+	];
+	const script = checks.map(([key, field, expected]) => {
+		const read = "[Microsoft.Win32.Registry]::GetValue(" +
+			psLiteral("HKEY_CURRENT_USER\\" + key) + ", " + psLiteral(field) + ", $null)";
+		const compare = installed ? "$null -eq $actual -or $actual -cne " + psLiteral(expected) : "$null -ne $actual";
+		return "$actual = " + read + "; if (" + compare + ") { throw " + psLiteral("Unexpected " + key + "/" + field) + " }";
+	}).join("\n");
+	runPowerShell("$ErrorActionPreference = 'Stop'\n" + script);
+}
+
 function runUpdateRefreshTest(extractor) {
 	console.log("Testing manager replacement and registration refresh after update...");
 	const installation = install("stable");
@@ -1605,6 +1635,15 @@ function runUpdateRefreshTest(extractor) {
 	const oldManagerHash = sha256File(paths.manager);
 	const oldNonce = installation.manifest.install_nonce;
 	const channelEntriesBeforeRefresh = readdirSync(paths.root).sort();
+	assertLaunchRegistration(paths, false);
+	writeFileSync(
+		join(paths.app, "Resources", "launch-associations.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			urlSchemes: [launchScheme],
+			fileAssociations: [{ name: "文書 File", ext: [launchSuffix.slice(1)] }],
+		}),
+	);
 	writeFileSync(
 		join(paths.app, "Resources", "version.json"),
 		JSON.stringify(
@@ -1651,6 +1690,7 @@ function runUpdateRefreshTest(extractor) {
 		"manager refresh did not rotate its install nonce",
 	);
 	assertRegistration("stable", updatedVersion);
+	assertLaunchRegistration(paths, true);
 	assert.deepEqual(
 		readdirSync(paths.root).sort(),
 		channelEntriesBeforeRefresh,
@@ -1661,6 +1701,7 @@ function runUpdateRefreshTest(extractor) {
 		manifest: refreshedManifest,
 		paths,
 	});
+	assertLaunchRegistration(paths, false);
 	resetChannel("stable");
 }
 
