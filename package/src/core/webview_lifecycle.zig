@@ -25,9 +25,15 @@ const Track = struct {
     navigation: u64 = 0,
     epoch: u64 = 0,
     state: enum { idle, provisional, committed, gone } = .idle,
+    committed_url: []const u8 = "",
 
     fn active(self: Track) bool {
         return self.state == .provisional or self.state == .committed;
+    }
+
+    fn clearCommit(self: *Track, allocator: A) void {
+        allocator.free(self.committed_url);
+        self.committed_url = "";
     }
 };
 
@@ -59,6 +65,8 @@ pub const Stream = struct {
     pub fn clear(self: *Stream) void {
         for (self.entries.items) |entry| self.allocator.free(entry.data);
         self.entries.clearAndFree(self.allocator);
+        var tracks = self.tracks.valueIterator();
+        while (tracks.next()) |track| track.clearCommit(self.allocator);
         self.tracks.clearAndFree(self.allocator);
     }
 
@@ -67,7 +75,7 @@ pub const Stream = struct {
     }
 
     pub fn discard(self: *Stream, id: u32) void {
-        _ = self.tracks.remove(id);
+        if (self.tracks.fetchRemove(id)) |removed| self.allocator.free(removed.value.committed_url);
         var n = self.entries.items.len;
         while (n > 0) {
             n -= 1;
@@ -113,7 +121,10 @@ pub const Stream = struct {
                     t.serial += 1;
                     t.navigation = t.serial;
                     t.state = .provisional;
-                } else t.state = .gone;
+                } else {
+                    t.clearCommit(self.allocator);
+                    t.state = .gone;
+                }
             },
             .blocked => {
                 // A denied navigation never replaces an in-flight load.
@@ -126,6 +137,9 @@ pub const Stream = struct {
                 if (t.state != .provisional) return;
                 t.state = .committed;
                 t.epoch += 1;
+                // A missing URL for the new document must never expose the old one.
+                t.clearCommit(self.allocator);
+                t.committed_url = self.allocator.dupe(u8, url) catch "";
             },
             .finished, .failed, .cancelled => {
                 if (!t.active() or (phase == .finished and t.state != .committed)) return;
@@ -144,6 +158,29 @@ pub const Stream = struct {
             }
         }
         return null;
+    }
+
+    pub fn snapshot(self: *const Stream, id: u32, live: bool, dst: ?[*]u8, capacity: u32, length: *u32) Status {
+        length.* = 0;
+        if (!live) return .invalid_handle;
+        const t = self.tracks.get(id) orelse return .would_block;
+        if (t.sequence == 0) return .would_block;
+        var buf: [max_json]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
+        std.json.Stringify.value(.{
+            .webviewId = id,
+            .sequence = t.sequence,
+            .navigationId = if (t.active()) t.navigation else 0,
+            .documentEpoch = t.epoch,
+            .loading = t.active(),
+            .rendererGone = t.state == .gone,
+            .committedURL = t.committed_url,
+        }, .{}, &writer) catch unreachable;
+        const data = writer.buffered();
+        length.* = @intCast(data.len);
+        if (dst == null or capacity < data.len) return .buffer_too_small;
+        @memcpy(dst.?[0..data.len], data);
+        return .ok;
     }
 
     pub fn read(self: *Stream, id: u32, live: bool, dst: ?[*]u8, capacity: u32, length: *u32) Status {
@@ -186,6 +223,114 @@ fn expectEvent(stream: *Stream, id: u32, seq: u64, nav: u64, epoch: u64, phase: 
     try t.expectEqual(nav, ev.navigationId);
     try t.expectEqual(epoch, ev.documentEpoch);
     try t.expectEqual(phase, ev.phase);
+}
+
+fn expectState(stream: *const Stream, id: u32, seq: u64, nav: u64, epoch: u64, gone: bool, url: []const u8) !void {
+    const State = struct {
+        webviewId: u32,
+        sequence: u64,
+        navigationId: u64,
+        documentEpoch: u64,
+        loading: bool,
+        rendererGone: bool,
+        committedURL: []const u8,
+    };
+    const t = std.testing;
+    var buf: [max_json]u8 = undefined;
+    var length: u32 = undefined;
+    try t.expectEqual(Status.ok, stream.snapshot(id, true, &buf, buf.len, &length));
+    const parsed = try std.json.parseFromSlice(State, t.allocator, buf[0..length], .{});
+    defer parsed.deinit();
+    try t.expectEqualDeep(State{
+        .webviewId = id,
+        .sequence = seq,
+        .navigationId = nav,
+        .documentEpoch = epoch,
+        .loading = nav != 0,
+        .rendererGone = gone,
+        .committedURL = url,
+    }, parsed.value);
+}
+
+test "WebView lifecycle state keeps the committed document separate from navigation attempts" {
+    var s: Stream = .{ .allocator = std.testing.allocator };
+    defer s.clear();
+    const first = "views://app/first";
+    var raw = first.*;
+    s.record(7, .started, "views://app/start", 0, null);
+    try expectState(&s, 7, 1, 1, 0, false, "");
+    s.record(7, .committed, &raw, 0, null);
+    raw[0] = '!';
+    s.record(7, .committed, "views://app/duplicate", 0, null);
+    try expectState(&s, 7, 2, 1, 1, false, first);
+    s.record(7, .finished, null, 200, null);
+    s.record(7, .blocked, "views://app/denied", 0, "policy");
+    try expectState(&s, 7, 4, 0, 1, false, first);
+    s.record(7, .started, "views://app/new", 0, null);
+    s.record(7, .redirected, "views://app/redirect", 0, null);
+    s.record(7, .blocked, "views://app/denied", 0, "policy");
+    try expectState(&s, 7, 7, 3, 1, false, first);
+    s.record(7, .failed, null, -1, "network");
+    try expectState(&s, 7, 8, 0, 1, false, first);
+    s.record(7, .started, null, 0, null);
+    s.record(7, .cancelled, null, 0, null);
+    try expectState(&s, 7, 10, 0, 1, false, first);
+    s.record(7, .started, null, 0, null);
+    s.record(7, .committed, "views://app/next", 0, null);
+    s.record(7, .failed, null, -1, "network");
+    try expectState(&s, 7, 13, 0, 2, false, "views://app/next");
+    s.record(7, .started, null, 0, null);
+    s.record(7, .@"renderer-gone", null, 0, null);
+    s.record(7, .started, first, 0, null);
+    try expectState(&s, 7, 16, 0, 2, true, "");
+}
+
+test "WebView lifecycle state survives queue overflow and drains without consuming events or wakes" {
+    const t = std.testing;
+    var s: Stream = .{ .allocator = t.allocator };
+    defer s.clear();
+    s.record(1, .started, null, 0, null);
+    s.record(1, .committed, "views://app", 0, null);
+    for (0..max_per_view) |_| s.record(1, .blocked, null, 0, null);
+    try expectState(&s, 1, max_per_view + 2, 1, 1, false, "views://app");
+    for (0..max_per_view) |_| try t.expectEqual(@as(?u32, 1), s.nextWake());
+    try t.expect(s.nextWake() == null);
+    for (0..max_per_view) |i| try expectEvent(&s, 1, i + 3, i + 2, 1, .blocked);
+    try expectState(&s, 1, max_per_view + 2, 1, 1, false, "views://app");
+    try t.expect(s.nextWake() == null);
+    var length: u32 = 1;
+    try t.expectEqual(Status.would_block, s.read(1, true, null, 0, &length));
+    s.discard(1);
+    try t.expectEqual(Status.would_block, s.snapshot(1, true, null, 0, &length));
+}
+
+test "WebView lifecycle state never truncates a commit or reuses stale text on allocation failure" {
+    const t = std.testing;
+    var counter = t.FailingAllocator.init(t.allocator, .{});
+    var s: Stream = .{ .allocator = counter.allocator() };
+    defer s.clear();
+    const escaped: [4096:0]u8 = @splat(1);
+    const huge: [4097:0]u8 = @splat('x');
+    s.record(1, .started, null, 0, null);
+    s.record(1, .committed, &escaped, 0, null);
+    try expectState(&s, 1, 2, 1, 1, false, &escaped);
+    s.record(1, .finished, null, 0, null);
+    s.record(1, .started, null, 0, null);
+    s.record(1, .committed, &huge, 0, null);
+    try expectState(&s, 1, 5, 2, 2, false, "");
+    s.record(2, .started, null, 0, null);
+    s.record(2, .committed, "\xff", 0, null);
+    try expectState(&s, 2, 2, 1, 1, false, "");
+    s.record(3, .started, null, 0, null);
+    s.record(3, .committed, "views://old", 0, null);
+    s.record(3, .finished, null, 0, null);
+    s.record(3, .started, null, 0, null);
+    counter.fail_index = counter.alloc_index;
+    try expectState(&s, 3, 4, 2, 1, false, "views://old");
+    try t.expect(!counter.has_induced_failure);
+    s.record(3, .committed, "views://new", 0, null);
+    try t.expect(counter.has_induced_failure);
+    try expectState(&s, 3, 5, 2, 2, false, "");
 }
 
 test "WebView lifecycle isolates denied decisions from active load and increments epoch only on commit" {

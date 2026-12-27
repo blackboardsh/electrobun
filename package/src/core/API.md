@@ -21,6 +21,8 @@ Core and native wrapper versions for concurrent creation.
 uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t webviewId));
 uint32_t electrobunReadWebviewLifecycleEvent(uint32_t webviewId, uint8_t *dst,
     uint32_t capacity, uint32_t *out_length);
+uint32_t electrobunGetWebviewLifecycleState(uint32_t webviewId, uint8_t *dst,
+    uint32_t capacity, uint32_t *out_length);
 ```
 
 Install one host wake handler **before creating views**. An older Core or native
@@ -33,10 +35,10 @@ Lifecycle notifications are observations and cannot authorize privileged RPC.
 The wake is serialized on a producer thread and may run during creation.
 Schedule a drain by ID on the host loop, also draining once after associating
 a newly created ID with its SDK object. Keep the callback fast and never wait
-on the UI thread. Registering the same function is idempotent. A replacement
-or null clears outstanding events and waits for another thread's in-flight
-wake. Detaching inside a wake does not wait for itself. Unregister before
-unloading callback code or Core and ignore already posted wakes after teardown.
+on the UI thread. Registering the same function is idempotent. Replacing or
+removing it clears queued events and snapshots and waits for another thread's
+in-flight wake. Detaching inside a wake does not wait for itself. Unregister
+before unloading callback code or Core and ignore posted wakes after teardown.
 
 Read into a reusable caller-owned 32,768-byte buffer. Each ok result contains
 one UTF-8 JSON object of *out_length bytes without a NUL terminator. A null
@@ -69,6 +71,43 @@ is incomplete. Do not reconstruct missing transitions.
   success, or zero when unknown. reason is a diagnostic category. URL and
   reason may be empty, including for invalid UTF-8 or input beyond 4096 and
   256 bytes respectively. Never treat these strings as verified origins.
+
+### Current lifecycle state
+
+Resolve `electrobunGetWebviewLifecycleState` independently of the event API.
+It copies a snapshot for a late observer or after a sequence gap. It never
+consumes events, queues a wake or queries the renderer. Only transitions
+accepted during the current wake subscription count. Installing a handler
+cannot recover earlier commits.
+
+```json
+{"webviewId":7,"sequence":5,"navigationId":2,"documentEpoch":1,"loading":true,"rendererGone":false,"committedURL":"views://app/index.html"}
+```
+
+The snapshot uses the event reader's UTF-8 JSON buffer and size conventions,
+including the 32,768-byte maximum. A probe or short buffer reports the size
+at that instant. State can change before a retry. Pass a nonzero ID and a
+valid `out_length`. A null destination requires zero capacity. Invalid
+arguments return invalid_argument. Without a wake handler the call returns
+unavailable. While subscribed, an unknown or removed view returns invalid_handle
+even if destroyed is still queued. A live view with no accepted event returns
+would_block. These errors set the output length to zero when supplied.
+
+- sequence identifies the latest accepted transition, even if its event was
+  drained or evicted. A consumer using the snapshot as its baseline can skip
+  events through that sequence for the same view and subscription.
+- loading is true for an active provisional or committed load. navigationId
+  identifies that load and is zero when idle. A blocked request never takes
+  over the active ID.
+- committedURL holds the URL of the last observed main-document commit. It
+  stays unchanged during starts, redirects, blocked attempts, failures and
+  cancellations. Core stores up to 4096 bytes per view for this field. If
+  the commit URL is unavailable, oversized or invalid UTF-8, the field becomes
+  empty and the epoch still advances. Before the first commit the URL is
+  empty and documentEpoch is zero.
+- rendererGone clears the URL and active load, keeps documentEpoch and
+  stays true until removal or subscription reset. The snapshot cannot
+  reflect same-document history changes or establish a trusted origin.
 
 ## Spark navigation guard
 
