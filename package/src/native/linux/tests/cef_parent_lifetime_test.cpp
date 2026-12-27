@@ -10,13 +10,16 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace electrobun;
 
 // The same GTK bootstrap used by initializeCEF(). The test owns the GLib
 // context, which lets the real wrapper dispatch to this thread inline.
 void initializeGTK();
+void runPendingResizeQueueTests();
 struct AbstractView;
 using Pointer = void (*)(void*, uint32_t, double, double, double, double, uint32_t);
 using Key = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const char*, const char*);
@@ -38,18 +41,36 @@ void restoreWindow(void*);
 bool isWindowMinimized(void*);
 void closeWindow(void*);
 void requestWindowClose(void*);
+void webviewRemove(AbstractView*);
+void resizeWebview(AbstractView*, double, double, double, double, const char*);
 AbstractView* initWGPUView(uint32_t, void*, double, double, double, double, bool, bool, bool);
 void* wgpuViewGetNativeHandle(AbstractView*);
 void* wgpuViewGetNativeDisplay(AbstractView*);
 void wgpuViewSetUIHandlers(AbstractView*, void*, Pointer, Key, Text, void (*)(void*, double));
 void wgpuViewSetUIDestroyHandler(AbstractView*, void*, void (*)(void*));
 void wgpuViewRequestFrame(AbstractView*);
+void wgpuViewSetFrame(AbstractView*, double, double, double, double);
 void wgpuViewRemove(AbstractView*);
 }
 
 namespace {
 constexpr unsigned rounds = 32;
 unsigned closed[rounds + 2]{};
+
+void checkRetiredHandle() {
+    // Model a retired handle with no readable storage. The real FFI must
+    // resolve the owner before even looking up the SDK id or pending frame.
+    const auto size = sysconf(_SC_PAGESIZE);
+    assert(size > 0);
+    auto* inaccessible = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(inaccessible != MAP_FAILED);
+    auto* handle = static_cast<AbstractView*>(inaccessible);
+    webviewRemove(handle);
+    webviewRemove(handle);
+    resizeWebview(handle, 0, 0, 10, 10, "[]");
+    wgpuViewSetFrame(handle, 0, 0, 10, 10);
+    assert(munmap(inaccessible, size) == 0);
+}
 
 void checkOSRInput() {
     X11OSRInput<int> input;
@@ -220,6 +241,7 @@ struct Parent {
 }
 
 int main() {
+    runPendingResizeQueueTests();
     checkOSRInput();
     initializeGTK();
     auto* context = g_main_context_default();
@@ -227,6 +249,7 @@ int main() {
     saveIcon("Resources/appIcon.png", 0x123456ff);
     saveIcon("second.png", 0xabcdefff);
     Parent sibling(1, false);
+    checkRetiredHandle();
     sibling.checkWindow();
     sibling.ping();
     unsigned leaked = 0;
@@ -235,10 +258,12 @@ int main() {
         assert(parent.display != sibling.display);
         auto* child = parent.addView(parent.id * 2 + 1);
         assert(wgpuViewGetNativeDisplay(child) == parent.display);
+        wgpuViewSetFrame(child, 1, 2, 64, 32);
         wgpuViewRemove(child);
         assert(parent.destroyed == 1);
         parent.destroyed = 0;
         parent.ping();
+        wgpuViewSetFrame(parent.view, 2, 1, 64, 32);
         if (!parent.close(i & 1)) ++leaked;
         sibling.ping();
     }

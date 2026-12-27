@@ -156,7 +156,18 @@ static unsigned uiFrames;
 // requires a successful root UI submission as well as two scene frames.
 extern "C" void thunderComponentPresented(unsigned slot, bool software) {
     if (slot >= sceneSlots) return;
-    if (!slot) uiFrames++;
+    if (!slot && ++uiFrames == 1 && !software) {
+        // Identify the presenter only. A GPU API can run on a software adapter
+        // or upload a rasterized frame. Silence from older kits is inconclusive.
+        const char *diagnostics = getenv("ELECTROBUN_SPARK_RENDERER_DIAGNOSTICS");
+        if (diagnostics && !strcmp(diagnostics, "1")) {
+#ifdef _WIN32
+            fprintf(stderr, "[spark-ui] backend=d3d12\n");
+#else
+            fprintf(stderr, "[spark-ui] backend=opengl\n");
+#endif
+        }
+    }
     if (software && !uiSurfaces[slot].reported) {
         fprintf(stderr, "Thunder CPU UI\n");
         uiSurfaces[slot].reported = true;
@@ -171,6 +182,8 @@ struct NativeScene {
     passgpu::Renderer passRenderer;
     uint8_t *overlayUI, *composite;
     unsigned overlayW, overlayH;
+    unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
+    unsigned sceneW, sceneH;
     bool overlayActive, overlayDirty, hasFrame;
 };
 static NativeScene scenes[sceneSlots];
@@ -205,6 +218,18 @@ extern "C" bool thunderUIRender(unsigned slot, unsigned w, unsigned h, float, co
         return false;
     if (slot == 0) uiFrames++;
     return true;
+}
+extern "C" size_t thunderUIBitmapRegions(unsigned slot, unsigned w, unsigned h, const uint8_t *pixels,
+                                          size_t len, const uint32_t (*regions)[4], size_t count) {
+    if (slot >= sceneSlots || !w || !h || w > 16384 || h > 16384 || !pixels || len != size_t(w)*h*4)
+        return 0;
+    SceneScope scope(slot);
+    // A requested pass can fall back to a plain UI when the GPU is unavailable.
+    if (!target().overlayActive)
+        return thunderUIRender(slot, w, h, 1, pixels, len, true) ? len : 0;
+    const auto bytes = overlayUpdateRegions(w, h, pixels, regions, count);
+    if (bytes && !slot) uiFrames++;
+    return bytes;
 }
 extern "C" void thunderUIRelease(unsigned slot) {
     SceneScope scope(slot);

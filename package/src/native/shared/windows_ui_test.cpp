@@ -21,6 +21,7 @@
 #ifdef _WIN32
 
 void runWindowsUIFrameScheduleTests();
+void runPendingResizeQueueTests();
 void runWindowsHotkeysTests();
 void runWindowsUIFrameScheduleDesktopTests();
 
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
         }
     }
     runWindowsUIFrameScheduleTests();
+    runPendingResizeQueueTests();
     runWindowsHotkeysTests();
     if (frameSchedulingDesktop) runWindowsUIFrameScheduleDesktopTests();
     testQueuedViewLifetime();

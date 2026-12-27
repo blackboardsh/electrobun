@@ -1,4 +1,10 @@
-# Spark desktop performance on macOS
+# Spark desktop performance
+
+The CLI selects a host runner for the current platform. See
+[Linux on private Xvfb](linux.md) or [Windows instructions](windows.md)
+for setup and platform-specific measurements.
+
+## macOS
 
 Run from `package/` in a logged-in macOS desktop session. Use Python 3.9+,
 Node 24 and a trusted devkit matching the host architecture. For releaseFast,

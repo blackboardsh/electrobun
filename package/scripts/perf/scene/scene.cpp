@@ -1,0 +1,287 @@
+// Drive Spark's actual Linux/Windows overlay and retain its lifecycle, but
+// substitute mapped scene data and a presentation sink. No graphics API.
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+#include "indexed.h"
+#include "scene_input.h"
+
+static void check(bool ok, const char *message) {
+    if (!ok) { fprintf(stderr, "scene benchmark: %s\n", message); exit(1); }
+}
+static void freeGPUResource(unsigned) { abort(); }
+static uint64_t now() {
+#ifdef _WIN32
+    LARGE_INTEGER stamp;
+    check(QueryPerformanceCounter(&stamp), "clock");
+    return stamp.QuadPart;
+#else
+    timespec stamp;
+    check(clock_gettime(CLOCK_MONOTONIC, &stamp) == 0, "clock");
+    return stamp.tv_sec * 1000000000ull + stamp.tv_nsec;
+#endif
+}
+static uint64_t ns(uint64_t ticks) {
+#ifdef _WIN32
+    LARGE_INTEGER frequency;
+    check(QueryPerformanceFrequency(&frequency), "clock frequency");
+    return uint64_t(ticks * 1e9 / frequency.QuadPart);
+#else
+    return ticks;
+#endif
+}
+
+struct Sink {
+    bool software;
+    int gpu;
+    unsigned w, h, draws;
+    const void *pixels;
+    bool draw(unsigned width, unsigned height, const void *data, unsigned) {
+        w = width; h = height; pixels = data; ++draws;
+        return true;
+    }
+};
+static Sink uiSurfaces[sceneSlots];
+struct Feed {
+    struct { const void *mapped; size_t capacity; } readback;
+    bool presented;
+    unsigned w, h;
+    bool init(int = 0) { return true; }
+    bool encode(int, int, const void *, int, float, float, float, float) { abort(); }
+    void close() {}
+    void frame(unsigned width, unsigned height) { w = width; h = height; presented = false; }
+};
+struct Scene {
+    Feed passRenderer;
+    double lastTime, dx, dy;
+    uint8_t *overlayUI, *composite;
+    unsigned frames, overlayW, overlayH;
+    unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
+    unsigned sceneW, sceneH;
+    bool pressed, overlayActive, hasFrame, overlayDirty;
+};
+static Scene scenes[sceneSlots];
+static Scene &target() { return scenes[currentSlot]; }
+static const uint32_t *fresh;
+static unsigned sceneW, sceneH, mappedFrames;
+static bool thunderFrame(unsigned, float, float, float, float, int32_t) {
+    auto &feed = target().passRenderer;
+    check(feed.w == sceneW && feed.h == sceneH, "scene dimensions");
+    if (fresh) {
+        ++mappedFrames;
+        feed.presented = true;
+        feed.readback = {fresh, size_t(sceneW) * sceneH * 4};
+    }
+    return true;
+}
+
+// Count only allocations made by the production overlay, excluding fixture
+// setup, reference pixels and scene rendering. No per-pixel instrumentation.
+static unsigned allocations, live;
+static size_t allocated;
+static void *trackAlloc(size_t bytes) {
+    void *p = malloc(bytes);
+    check(p, "overlay allocation");
+    ++allocations; ++live; allocated += bytes;
+    return p;
+}
+static void trackFree(void *p) {
+    if (p) { check(live != 0, "unbalanced overlay release"); --live; }
+    free(p);
+}
+#define malloc trackAlloc
+#define free trackFree
+#include "pass_presenter.h"
+#undef free
+#undef malloc
+
+static void frame(const uint32_t *scene, unsigned w, unsigned h, bool expectDraw, double scale = 1) {
+    auto &sink = uiSurfaces[0];
+    sink = {};
+    fresh = scene;
+    mappedFrames = 0;
+    check(thunderOverlayFrame(0, target().lastTime + 1./60, w, h, scale), "frame rejected");
+    check(sink.draws == unsigned(expectDraw), "missing or redundant submission");
+    if (expectDraw) check(sink.pixels && sink.w == w && sink.h == h, "UI dimensions");
+}
+
+// Retiring or resizing cannot reuse stale readback. Also exercise the first
+// frame before any scene has arrived and a second attachment to the same slot.
+static void preflight() {
+    for (int i = 0; i < 2; ++i) {
+        target().overlayActive = true;
+        uint32_t ui[7*5] = {}, pixels[7*5];
+        for (auto &p : pixels) p = 0xff563412;
+        ui[0] = 0xff654321;
+        sceneW = 7; sceneH = 5;
+        check(overlayUpdate(7, 5, ui), "initial UI");
+        frame(nullptr, 7, 5, true);
+        check(!memcmp(uiSurfaces[0].pixels, ui, sizeof(ui)), "UI without scene");
+        frame(pixels, 7, 5, true);
+        check(((const uint32_t *)uiSurfaces[0].pixels)[1] == pixels[1], "scene invalidation");
+        frame(nullptr, 7, 5, false);
+#ifdef THUNDER_OVERLAY_REGIONS
+        // A rejected second rectangle must not mutate even the first pixel.
+        const uint32_t bad[][4] = {{0,0,1,1},{6,4,UINT32_MAX,1}};
+        ui[0] = 0xff012345;
+        check(!overlayUpdateRegions(7,5,ui,bad,2) && !target().overlayDirty, "invalid rectangle");
+        check(((const uint32_t *)target().overlayUI)[0] == 0xff654321, "partial bad write");
+        const uint32_t corners[][4] = {{0,0,1,1},{6,4,1,1}};
+        check(overlayUpdateRegions(7,5,ui,corners,1) == 4, "first corner");
+        ui[34] = 0xff123456;
+        check(overlayUpdateRegions(7,5,ui,corners+1,1) == 4, "second corner");
+        frame(nullptr,7,5,true);
+        const auto *shown = (const uint32_t *)uiSurfaces[0].pixels;
+        check(shown[0] == ui[0] && shown[34] == ui[34] && shown[1] == pixels[1], "pending union");
+        ui[0] = 0;
+        ui[34] = 0;
+        check(overlayUpdateRegions(7,5,ui,corners,2) == 8, "two rectangles");
+        pixels[4] = 0xff667788;
+        frame(pixels,7,5,true);
+        check(!memcmp(uiSurfaces[0].pixels,pixels,sizeof(pixels)), "fresh scene outside damage");
+        sceneW = 4; sceneH = 3;
+        frame(nullptr,7,5,true,.5);
+        check(!memcmp(uiSurfaces[0].pixels,ui,sizeof(ui)), "stale scene after scale change");
+#endif
+        sceneW = 3; sceneH = 4;
+#ifdef THUNDER_OVERLAY_REGIONS
+        ui[11] = 0xff444400;
+        check(overlayUpdateRegions(3,4,ui,corners,1) == 3*4*4, "partial after resize");
+#else
+        check(overlayUpdate(3, 4, ui), "resize");
+#endif
+        frame(nullptr, 3, 4, true);
+        check(!memcmp(uiSurfaces[0].pixels, ui, 3*4*4), "stale resized scene");
+        overlayClose();
+        check(!live, "teardown leak");
+    }
+}
+
+// Fixed 3x5 bitmap numerals. Simulate the UI raster delivered to the overlay,
+// not the cost or quality of font shaping, layout, raster or scrolling.
+static void panel(uint32_t *out, unsigned w, unsigned h, int scroll, bool caret, uint32_t fill) {
+    static const uint16_t digits[] = {075557, 026222, 071747, 071717, 055711,
+                                       074717, 074757, 071111, 075757, 075717};
+    for (unsigned y = 0; y < h; ++y) {
+        unsigned row = (y + scroll) / 20, dy = ((y + scroll) % 20) / 3;
+        for (unsigned x = 0; x < w; ++x) {
+            uint32_t pixel = fill;
+            if (x < 300) {
+                pixel = fill ? fill : 0xb0281810;
+                unsigned dx = (x % 14) / 3;
+                if (dx < 3 && dy < 5 && (digits[(row + x/14) % 10] & (1u << (14 - 3*dy - dx))))
+                    pixel = fill == 0x80402010 ? 0xffddffff : 0xffffffff;
+            }
+            if (caret && x >= 290 && x < 292 && y >= 80 && y < 98) pixel = 0xff1199ff;
+            out[y*w + x] = pixel;
+        }
+    }
+}
+
+// Independent scalar reference for premultiplied UI over the opaque scene.
+// Use rounded floating point channels, not the integer compositor expression.
+static void reference(uint32_t *out, unsigned w, unsigned h, const uint32_t *ui, const uint32_t *scene) {
+    for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) {
+        const unsigned index = y*w + x;
+        const uint32_t back = scene[(y*sceneH/h)*sceneW + x*sceneW/w];
+        const uint32_t front = ui[index];
+        uint32_t result = 0xff000000;
+        const double opacity = 1. - (front >> 24)/255.;
+        for (unsigned shift = 0; shift < 24; shift += 8) {
+            const double src = (front >> shift) & 255, dst = (back >> shift) & 255;
+            result |= uint32_t(src + opacity * dst + .5) << shift;
+        }
+        out[index] = result;
+    }
+}
+
+enum Work { idle, caret, scroll, full, animation, scaled };
+static void run(const char *name, Work work, unsigned samples) {
+    const unsigned w = work == scaled ? 2560 : 1280, h = work == scaled ? 1440 : 720;
+    sceneW = work == scaled ? 2048 : w;
+    sceneH = work == scaled ? 1152 : h;
+    const bool moving = work == animation || work == scaled;
+    const bool changing = work == caret || work == scroll || work == full;
+    const size_t bytes = size_t(w)*h*4;
+    SoftwareScene scenes[2] = {};
+    uint32_t *ui[2], *expected[2];
+    for (int i = 0; i < 2; ++i) {
+        float x = moving && i ? .5f : -.5f;
+        float triangles[] = {-1,-1,.9,1, .1,.1,.2,  3,-1,.9,1, .4,.2,.6, -1,3,.9,1, .1,.7,.8,
+                             -1,-1,.5,1, 1,0,0,      1,-1,.5,1, 0,1,0,     x,1,.5,1,  0,0,1};
+        check(scenes[i].render(sceneW, sceneH, triangles, 6), "software scene");
+        ui[i] = (uint32_t *)malloc(bytes);
+        expected[i] = (uint32_t *)malloc(bytes);
+        check(ui[i] && expected[i], "fixture allocation");
+        panel(ui[i], w, h, i && work == scroll ? 7 : 0, i && work == caret,
+              work == full ? (i ? 0x80402010 : 0x80102040) : 0);
+        reference(expected[i], w, h, ui[i], scenes[i].rgba);
+    }
+    unsigned changed = 0;
+    for (unsigned i = 0; i < w*h; ++i) changed += ui[0][i] != ui[1][i];
+    check(changing == (changed != 0) && (work == idle) == !memcmp(expected[0],expected[1],bytes), "fixture change");
+    target().overlayActive = true;
+    allocated = allocations = 0;
+    check(overlayUpdate(w,h,ui[0]), "seed");
+    frame(scenes[0].rgba,w,h,true);
+    check(!memcmp(uiSurfaces[0].pixels,expected[0],bytes), "seed mismatch");
+    const auto initialBytes = allocated;
+    const auto initialCount = allocations;
+#ifdef THUNDER_OVERLAY_REGIONS
+    // The UI supplies damage from its retained raster. Keep the workload
+    // fixed when running this same fixture against older full-copy headers.
+    uint32_t rect[4] = {0, 0, w, h};
+    if (work == caret) { rect[0]=290; rect[1]=80; rect[2]=2; rect[3]=18; }
+    if (work == scroll) rect[2]=300;
+#endif
+    for (unsigned j = 0; j < samples + 4; ++j) {
+        const unsigned i = 1 - (j & 1);
+        allocated = allocations = 0;
+        const auto start = now();
+        size_t input = 0;
+        if (changing) {
+#ifdef THUNDER_OVERLAY_REGIONS
+            input = overlayUpdateRegions(w,h,ui[i],&rect,1);
+            check(input == size_t(rect[2])*rect[3]*4, "UI region bytes");
+#else
+            check(overlayUpdate(w,h,ui[i]), "UI update");
+            input = bytes;
+#endif
+        }
+        const auto assembled = changing ? now() : start;
+        frame(moving ? scenes[i].rgba : nullptr,w,h,work != idle);
+        const auto end = now();
+        if (work != idle) check(!memcmp(uiSurfaces[0].pixels,expected[i],bytes), "composite mismatch");
+        if (j < 4) continue;
+        printf("%s,%u,%u,%u,%u,%u,%u,%llu,%llu,%u,%zu,%u,%zu,%zu,%zu,%u,%zu\n",
+               name,j-4,w,h,sceneW,sceneH,changed,
+               (unsigned long long)ns(assembled-start),(unsigned long long)ns(end-assembled),
+               initialCount,initialBytes,allocations,allocated,input,
+               bytes*uiSurfaces[0].draws,mappedFrames,size_t(mappedFrames)*sceneW*sceneH*4);
+    }
+    overlayClose();
+    check(!live, "overlay leak");
+    for (int i = 0; i < 2; ++i) { free(expected[i]); free(ui[i]); scenes[i].close(); }
+}
+
+int main(int argc, char **argv) {
+    check(argc == 2, "expected sample count");
+    const int count = atoi(argv[1]);
+    check(count > 0 && count <= 1000, "invalid sample count");
+    preflight();
+    run("idle", idle, count);
+    run("caret", caret, count);
+    run("scroll", scroll, count);
+    run("full", full, count);
+    run("animation", animation, count);
+    run("scaled", scaled, count);
+}

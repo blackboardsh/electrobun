@@ -52,21 +52,30 @@ function sha(value) {
   return value.toLowerCase();
 }
 
-function kit(result) {
+const targets = {
+  darwin: {os: "macos", exe: "", ext: ".dylib", core: "libElectrobunCore.dylib"},
+  linux: {os: "linux", exe: "", ext: ".so", core: "libElectrobunCore.so"},
+  win32: {os: "win", exe: ".exe", ext: ".dll", core: "ElectrobunCore.dll"},
+};
+function kit(result, {exe, ext, core}) {
   assert.ok(result.devkitVersion?.trim(), "Missing devkit version");
   const binarySha256 = sorted(result.binarySha256, files => sorted(files, sha));
   for (const [mode, files] of Object.entries(binarySha256)) {
     assert.ok(mode === "releaseSmall" || mode === "releaseFast", "Unknown Spark mode");
-    assert.ok(files.spark && files.launcher && files["libElectrobunCore.dylib"] &&
-      files["libNativeWrapper.dylib"] && (mode !== "releaseFast" || files["spark-guest.dylib"]),
+    assert.ok(files["spark" + exe] && files["launcher" + exe] && files[core] &&
+      files["libNativeWrapper" + ext] && (mode !== "releaseFast" || files["spark-guest" + ext]),
       "Incomplete Spark fingerprint");
   }
   return {devkitVersion: result.devkitVersion.trim(), binarySha256};
 }
 
 export function pairedRecord(report, {date, revision, platform, arch, kernel, cpu, runner}) {
-  const baseline = kit(report.baseline);
-  const candidate = kit(report);
+  const target = targets[platform];
+  assert.ok(target && target.os === (report.platform ?? "macos"), "Unexpected benchmark platform");
+  const osVersion = platform === "darwin" ? report.macOS : report.osVersion;
+  assert.ok(osVersion?.trim(), "Missing benchmark OS version");
+  const baseline = kit(report.baseline, target);
+  const candidate = kit(report, target);
   const modes = Object.keys(baseline.binarySha256);
   assert.deepEqual(modes, Object.keys(candidate.binarySha256));
   const rounds = report.samples.length / modes.length;
@@ -82,7 +91,7 @@ export function pairedRecord(report, {date, revision, platform, arch, kernel, cp
   const profile = {
     suite: report.suite, schemaVersion: report.schemaVersion,
     machine: {platform, arch, kernel, cpu, runner: runner?.trim() || null,
-      osVersion: report.macOS, appArch: report.arch},
+      osVersion, appArch: report.arch},
     modes, rounds, warmups: report.warmups, order: report.order, seed: report.seed,
     idleSeconds: report.idleSeconds, settleSeconds: report.settleSeconds,
     requestedRenderer: report.requestedRenderer, metalTiming: !!report.metalTiming, workloadSha256,

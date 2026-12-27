@@ -11,7 +11,7 @@ export { compare };
 const dir = fileURLToPath(new URL("../../", import.meta.url));
 function run() {
   const {values: v} = parseArgs({options:{
-    suite:{type:"string",default:"ui"}, history:{type:"string"}, "paired-history":{type:"string"}, runner:{type:"string"},
+    "scene-source":{type:"string"}, suite:{type:"string",default:"ui"}, history:{type:"string"}, "paired-history":{type:"string"}, runner:{type:"string"},
     help:{type:"boolean"}, input:{type:"boolean"}, editor:{type:"boolean"}, "size-breakdown":{type:"boolean"}, devkit:{type:"string"}, cpu:{type:"boolean"}, samples:{type:"string"},
     "baseline-devkit":{type:"string"}, warmups:{type:"string"}, order:{type:"string"}, seed:{type:"string"}, "metal-timing":{type:"boolean"},
     "idle-seconds":{type:"string"}, mode:{type:"string"}, zig:{type:"string"}
@@ -21,18 +21,19 @@ function run() {
     return;
   }
   const definitions = {
+    scene: [process.execPath, "scripts/perf/scene/bench.mjs", ["samples","zig","scene-source"]],
     ui: [process.execPath, "scripts/perf/ui/bench.mjs", ["samples","zig"]],
     app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input","editor","metal-timing","size-breakdown","baseline-devkit","warmups","order","seed"]],
     ipc: [process.execPath, "scripts/perf/ipc/bench.mjs", ["devkit","samples"]]
   };
-  if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, app or ipc");
+  if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, scene, app or ipc");
   const [exe, script, allowed] = definitions[v.suite];
   const flags = [];
   for (const k of Object.keys(v).sort()) {
     if (["suite","history","paired-history","runner"].includes(k)) continue;
     if (!allowed.includes(k)) throw Error("Unsupported flag for "+v.suite+": "+k);
     flags.push("--"+k);
-    if (v[k] !== true) flags.push((k==="devkit" || k==="baseline-devkit") ? resolve(v[k]) : v[k]);
+    if (v[k] !== true) flags.push((k==="devkit" || k==="baseline-devkit" || k==="scene-source") ? resolve(v[k]) : v[k]);
   }
   const paired = v["baseline-devkit"] !== undefined;
   if (v.history !== undefined && paired) throw Error("Keep paired comparisons separate from single-build history");

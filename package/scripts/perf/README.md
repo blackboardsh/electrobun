@@ -5,6 +5,7 @@ the graphical tests. Keep those windows visible and run one suite at a time.
 
 ```sh
 hutch test:perf --suite ui --samples 60
+hutch test:perf --suite scene --samples 60
 hutch test:perf --suite app --devkit dist --samples 5 --idle-seconds 10
 hutch test:perf --suite app --devkit dist --samples 5 --cpu
 hutch test:perf --suite app --devkit dist --baseline-devkit ../baseline --order abba --samples 8
@@ -19,6 +20,8 @@ The equivalent direct entrypoint is `node scripts/perf/run.mjs`. With
 reports submission, GPU execution and available presentation timestamps
 separately from guest acknowledgement.
 
+The [scene suite](scene/README.md) checks the Linux and Windows Spark CPU
+overlay compositor against reference pixels with simulated scene readback.
 The [UI suite](ui/README.md)
 checks pixel parity and times layout, large editor interactions and CPU frame
 preparation. [Studio](app/README.md) measures both guest formats on macOS.
@@ -56,3 +59,24 @@ and uploads the full report as an artifact twice weekly. Cache eviction restarts
 the comparison window. A new CPU model or kernel may also start a fresh series.
 Increment the history key version when changing a workload. Alerts in the run
 summary are advisory and never skip validation.
+
+## Spark RPC timeout scheduler on macOS
+
+From `package`, compare working sources against a trusted local Git revision
+with the polling scheduler. Use Node 24, Xcode command line tools and Zig 0.17.0
+in `vendors/zig/zig` or pass `--zig /path/to/zig`.
+
+```sh
+node scripts/perf/rpc/bench.mjs --baseline v2.0.9-beta.58 --samples 5 > rpc.json
+node --test scripts/perf/rpc/*.test.mjs
+```
+
+Both sides use the current Zig SDK and one harness in private temporary copies.
+It drives Spark command 27 and actual macOS timers with simulated page replies.
+Bursts register and cancel 64,000 requests in groups of 1 or 32 and include
+queued maintenance. Rapid runs request a 1 ms reply across 500 rounds at each
+width. Other cases cover a 1 s reply and two silent views with one removed
+before the 5 s timeout. The default five samples per case alternate run order.
+Compare both sides’ source hashes, raw samples and medians. CPU and wall times
+are nanoseconds. OS interrupt wakeups and timer callbacks are separate counters.
+This isolates scheduler cost. Use the IPC suite for end-to-end WebView latency.

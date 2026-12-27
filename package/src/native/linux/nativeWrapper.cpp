@@ -553,6 +553,7 @@ static std::atomic<bool> g_checkedForCEF{false};
 
 // Browser views and WGPU views have independent ID allocators. Keep their
 // ownership registries separate so equal IDs cannot replace one another.
+static PendingResizeQueue<AbstractView> g_pendingResizeQueue;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_webviewMap;
 static std::mutex g_webviewMapMutex;
 static std::map<uint32_t, std::shared_ptr<AbstractView>> g_wgpuViewMap;
@@ -560,7 +561,13 @@ static std::mutex g_wgpuViewMapMutex;
 static std::map<uint32_t, std::string> g_webviewViewsRoot;
 static std::mutex g_webviewViewsRootMutex;
 static constexpr const char* kWebviewIdDataKey = "electrobun-webview-id";
-struct AllowedProtocols { bool views = true; bool appData = false; };
+struct AllowedProtocols {
+    bool views = true;
+    bool appData = false;
+    // The policy is installed before construction so initial loads can
+    // consult it. A retiring owner must leave a new pending policy alone.
+    const AbstractView* owner = nullptr;
+};
 static std::map<uint32_t, AllowedProtocols> g_allowedProtocols;
 static std::mutex g_allowedProtocolsMutex;
 
@@ -2756,6 +2763,7 @@ public:
     bool pendingStartPassthrough = false;
     bool isReceivingInput = true;
     bool isRemoved = false;  // Flag to prevent operations on removed webviews
+    bool removalRequested = false; // guarded by g_webviewMapMutex until UI removal
     std::string maskJSON;
     GdkRectangle visualBounds = {};
     bool creationFailed = false;
@@ -2850,28 +2858,64 @@ public:
     }
 };
 
+// Publish the matching protocol and path metadata with the browser owner.
+// Release a displaced owner outside the locks, as teardown can run callbacks.
+static void registerBrowserView(const std::shared_ptr<AbstractView>& view, const char* viewsRoot) {
+    const auto id = view->webviewId;
+    if (viewsRoot) view->viewsRoot = viewsRoot;
+    std::shared_ptr<AbstractView> previous;
+    {
+        std::scoped_lock lock(g_webviewMapMutex, g_allowedProtocolsMutex, g_webviewViewsRootMutex);
+        auto& slot = g_webviewMap[id];
+        previous = std::move(slot);
+        webviewHTML.attach(id, view.get());
+        g_pendingResizeQueue.track(view, previous);
+        slot = view;
+        auto policy = g_allowedProtocols.find(id);
+        if (policy != g_allowedProtocols.end()) policy->second.owner = view.get();
+        if (view->viewsRoot.empty()) g_webviewViewsRoot.erase(id);
+        else g_webviewViewsRoot[id] = view->viewsRoot;
+    }
+}
+
+// Both cleanup helpers require g_webviewMapMutex and a retained owner.
+static void retireBrowserMetadataLocked(const AbstractView* view) {
+    std::scoped_lock lock(g_allowedProtocolsMutex, g_webviewViewsRootMutex);
+    auto policy = g_allowedProtocols.find(view->webviewId);
+    if (policy != g_allowedProtocols.end()) {
+        if (policy->second.owner != view) return;
+        g_allowedProtocols.erase(policy);
+    }
+    g_webviewViewsRoot.erase(view->webviewId);
+}
+
+static void unregisterBrowserViewLocked(const AbstractView* view) {
+    auto it = g_webviewMap.find(view->webviewId);
+    if (it == g_webviewMap.end() || it->second.get() != view) return;
+    webviewHTML.retire(view->webviewId, view);
+    retireBrowserMetadataLocked(view);
+    g_webviewMap.erase(it);
+}
+
 // Pending resize queue (cross-thread)
-static PendingResizeQueue g_pendingResizeQueue;
 static std::atomic<bool> g_pendingResizeScheduled{false};
 
 static void drainPendingResizes() {
     g_pendingResizeScheduled.store(false);
-    auto items = g_pendingResizeQueue.drain();
-    for (void* item : items) {
-        AbstractView* view = static_cast<AbstractView*>(item);
-        if (!view) continue;
+    g_pendingResizeQueue.drain([](AbstractView& view) {
+        if (view.isRemoved) return;
         LogicalRect frame = {};
         std::string masks;
-        if (view->consumePendingResize(frame, masks)) {
+        if (view.consumePendingResize(frame, masks)) {
             if (frame.width == -1 && frame.height == -1) {
-                view->maskJSON = masks;
-                if (masks.empty() || masks == "[]") view->removeMasks();
-                else view->applyVisualMask();
+                view.maskJSON = masks;
+                if (masks.empty() || masks == "[]") view.removeMasks();
+                else view.applyVisualMask();
             } else {
-                view->resizeLogical(frame, masks.c_str());
+                view.resizeLogical(frame, masks.c_str());
             }
         }
-    }
+    });
 }
 
 static void schedulePendingResizeDrain() {
@@ -2880,6 +2924,13 @@ static void schedulePendingResizeDrain() {
         drainPendingResizes();
         return G_SOURCE_REMOVE;
     }, nullptr);
+}
+
+static void queueResize(AbstractView* handle, const LogicalRect& frame, const char* masks) {
+    const bool first = g_pendingResizeQueue.enqueue(handle, [&](AbstractView* view) {
+        view->storePendingResize(frame, masks);
+    });
+    if (first) schedulePendingResizeDrain();
 }
 
 // Helper function implementation - calls AbstractView's navigation rules method
@@ -3358,11 +3409,7 @@ public:
         // Remove from global webview map first
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            const auto it = g_webviewMap.find(webviewId);
-            if (it != g_webviewMap.end() && it->second.get() == this) {
-                webviewHTML.retire(webviewId, this);
-                g_webviewMap.erase(it);
-            }
+            unregisterBrowserViewLocked(this);
         }
         
         // Mark as removed to prevent further operations
@@ -5154,15 +5201,13 @@ public:
         // parent XID may not be destroyed until paint/input callbacks detach.
         isRemoved = true;
         osr_input_.reset();
+        // A parent close can bypass webviewRemove on the FFI thread.
+        g_pendingResizeQueue.remove(this);
 
         // Remove from global webview map first
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            const auto it = g_webviewMap.find(webviewId);
-            if (it != g_webviewMap.end() && it->second.get() == this) {
-                webviewHTML.retire(webviewId, this);
-                g_webviewMap.erase(it);
-            }
+            unregisterBrowserViewLocked(this);
         }
 
         CefRefPtr<CefBrowser> browser_to_close;
@@ -8009,16 +8054,6 @@ AbstractView* initCEFWebview(uint32_t webviewId,
                 return nullptr;
             }
             
-            // Store the viewsRoot for views:// protocol resolution
-            if (viewsRoot && strlen(viewsRoot) > 0) {
-                webview->viewsRoot = std::string(viewsRoot);
-                // Also store in the separate map for access by handlers
-                {
-                    std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-                    g_webviewViewsRoot[webviewId] = std::string(viewsRoot);
-                }
-            }
-        
             // For CEF, we need to manually trigger position sync since there's no container       
             CEFWebViewImpl* cefView = dynamic_cast<CEFWebViewImpl*>(webview.get());
             if (cefView) {
@@ -8037,12 +8072,7 @@ AbstractView* initCEFWebview(uint32_t webviewId,
             }
            
             
-            // Store the webview in global map to keep it alive
-            {
-                std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-                webviewHTML.attach(webviewId, webview.get());
-                g_webviewMap[webviewId] = webview;
-            }
+            registerBrowserView(webview, viewsRoot);
 
             // Apply deferred initial transparent/passthrough state now that view is ready
             if (webview->pendingStartTransparent) {
@@ -8107,22 +8137,7 @@ AbstractView* initGTKWebkitWebview(uint32_t webviewId,
             // Set fullSize flag for auto-resize functionality
             webview->fullSize = autoResize;
             
-            // Store the viewsRoot for views:// protocol resolution
-            if (viewsRoot && strlen(viewsRoot) > 0) {
-                webview->viewsRoot = std::string(viewsRoot);
-                // Also store in the separate map for access by handlers
-                {
-                    std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-                    g_webviewViewsRoot[webviewId] = std::string(viewsRoot);
-                }
-            }
-            
-            // Store the webview in global map to keep it alive and for navigation rules
-            {
-                std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-                webviewHTML.attach(webviewId, webview.get());
-                g_webviewMap[webviewId] = webview;
-            }
+            registerBrowserView(webview, viewsRoot);
             
             // Webview created successfully
             
@@ -8384,7 +8399,9 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
 
     {
         std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
-        g_wgpuViewMap[webviewId] = view;
+        auto& slot = g_wgpuViewMap[webviewId];
+        g_pendingResizeQueue.track(view, slot);
+        slot = view;
     }
 
     return view.get();
@@ -8401,10 +8418,7 @@ ELECTROBUN_EXPORT void loadURLInWebView(AbstractView* abstractView, const char* 
 
 ELECTROBUN_EXPORT void wgpuViewSetFrame(AbstractView* abstractView, double x, double y, double width, double height) {
     if (!abstractView) return;
-    LogicalRect frame = {x, y, width, height};
-    abstractView->storePendingResize(frame, "");
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, {x, y, width, height}, "");
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetTransparent(AbstractView* abstractView, bool transparent) {
@@ -10585,27 +10599,17 @@ ELECTROBUN_EXPORT void webviewReload(AbstractView* abstractView) {
 
 ELECTROBUN_EXPORT void webviewRemove(AbstractView* abstractView) {
     if (abstractView) {
-        // Get the webview ID before scheduling async removal
-        uint32_t webviewId = abstractView->webviewId;
-        {
-            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
-            g_allowedProtocols.erase(webviewId);
-        }
-        {
-            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-            g_webviewViewsRoot.erase(webviewId);
-        }
-        
-        // Find the shared_ptr for this view to keep it alive during async removal
+        // A parent close can retire this handle before the FFI reaches us.
+        // Compare addresses only. The raw pointer carries no generation ID.
         std::shared_ptr<AbstractView> viewPtr;
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            auto it = g_webviewMap.find(webviewId);
-            if (it != g_webviewMap.end() && it->second.get() == abstractView) {
-                viewPtr = it->second;
-            } else {
-                return;
-            }
+            auto it = std::find_if(g_webviewMap.begin(), g_webviewMap.end(),
+                [abstractView](const auto& item) { return item.second.get() == abstractView; });
+            if (it == g_webviewMap.end() || it->second->removalRequested) return;
+            viewPtr = it->second;
+            viewPtr->removalRequested = true;
+            retireBrowserMetadataLocked(viewPtr.get());
         }
 
         // Retire focus delivery now, before the asynchronous GTK removal.
@@ -10711,18 +10715,9 @@ void updateActiveWebviewForMousePosition(uint32_t windowId, int mouseX, int mous
 }
 
 ELECTROBUN_EXPORT void resizeWebview(AbstractView* abstractView, double x, double y, double width, double height, const char* masksJson) {
-    if (!abstractView) {
-        return;
-    }
-    
-    if (abstractView->isRemoved) {
-        return;
-    }
-
-    LogicalRect frame = {x, y, width, height};
-    abstractView->storePendingResize(frame, masksJson);
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    if (!abstractView) return;
+    const LogicalRect frame = {x, y, width, height};
+    queueResize(abstractView, frame, masksJson);
 }
 
 ELECTROBUN_EXPORT void evaluateJavaScriptWithNoCompletion(AbstractView* abstractView, const char* js) {
@@ -12224,7 +12219,7 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
             for (auto& webview : container->abstractViews) {
                 if (webview && !dynamic_cast<WGPUViewImpl*>(webview.get())) {
-                    g_webviewMap.erase(webview->webviewId);
+                    unregisterBrowserViewLocked(webview.get());
                 }
             }
         }

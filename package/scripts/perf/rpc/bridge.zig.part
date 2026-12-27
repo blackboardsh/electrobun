@@ -1,0 +1,35 @@
+
+// Appended to a private copy of views.zig for access to host-private state.
+var benchmarkTicks: u64 = 0;
+var benchmarkEvents: u64 = 0;
+
+fn benchmarkCallback(_: []const u8, id: i32) void {
+    if (id != 2 or !std.mem.eql(u8, current_name, "rpc-timeout") or !std.mem.eql(u8, current_detail, "1"))
+        @panic("unexpected RPC event");
+    benchmarkEvents += 1;
+}
+
+export fn nativeTicks() u64 {
+    return benchmarkTicks;
+}
+
+export fn nativeEvents() u64 {
+    return benchmarkEvents;
+}
+
+export fn nativeSetup() void {
+    callback = benchmarkCallback;
+    views[0] = .{ .handle = 1, .parent = 8, .native = 10, .local = true, .handler = a.dupe(u8, "probe") catch unreachable };
+    views[1] = .{ .handle = 2, .parent = 9, .native = 11, .local = true, .handler = a.dupe(u8, "probe") catch unreachable };
+}
+
+export fn nativeRequest(view: i32, id: i32, delay: i32) void {
+    var text: [12]u8 = undefined;
+    const key = std.fmt.bufPrint(&text, "{d}", .{id}) catch unreachable;
+    if (command(27, view, key, delay) != 1) @panic("RPC command rejected");
+}
+
+export fn nativeDelete() void {
+    removeForWindow(8);
+    if (lookup(1) != null or lookup(2) == null) @panic("unexpected view lifetime");
+}
