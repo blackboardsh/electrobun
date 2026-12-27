@@ -66,7 +66,7 @@ function summarizeRun(run, pages, prediction, prior) {
 	const start = time(run.created_at);
 	const end = time(run.updated_at);
 	if (prior && (prior.head !== run.head_sha || prior.workflow !== run.workflow_id ||
-		prior.tag !== run.head_branch || prior.createdAt !== run.created_at ||
+		prior.tag !== run.head_branch || prior.createdAt !== run.created_at || end < time(prior.updatedAt) ||
 		prior.attempts.length > run.run_attempt || (prior.attempts.length === run.run_attempt && prior.conclusion !== run.conclusion))) {
 		throw Error("Stale or mismatched history for " + run.id);
 	}
@@ -103,7 +103,8 @@ function summarizeRun(run, pages, prediction, prior) {
 		if (!failed.length && job.conclusion !== "success") firstFailure = Math.min(firstFailure, begin);
 		for (const step of failed) {
 			const at = time(step.started_at ?? job.started_at);
-			if (at < begin || at > finish) throw Error("Failed step outside job in " + run.id);
+			const done = time(step.completed_at ?? job.completed_at);
+			if (at < begin || at > done || done > finish) throw Error("Failed step outside job in " + run.id);
 			firstFailure = Math.min(firstFailure, at);
 		}
 	}
@@ -116,7 +117,9 @@ function summarizeRun(run, pages, prediction, prior) {
 		run: run.id, workflow: run.workflow_id, tag: run.head_branch, head: run.head_sha,
 		createdAt: run.created_at, updatedAt: run.updated_at, conclusion: run.conclusion,
 		elapsedSeconds: (lastEnd - start) / 1000, runnerSeconds: evidence.runnerSeconds,
-		coverageGaps: prior?.attempts.length === run.run_attempt ? prior.coverageGaps : coverageGaps,
+		// Only a new attempt can clear gaps. A stricter matrix can uncover more.
+		coverageGaps: prior?.attempts.length === run.run_attempt
+			? [...new Set([...prior.coverageGaps, ...coverageGaps])] : coverageGaps,
 		prediction, timing: timingOf(prediction, start, cutoff, lastEnd), cutoff: new Date(cutoff).toISOString(),
 		attempts: attempts.map(({ records, ...summary }, i) => {
 			const hash = digest(records);
@@ -133,6 +136,7 @@ export function history(runs, read, prior) {
 		!Array.isArray(prior.rows))) throw Error("Invalid prior history");
 	const rows = new Map(structuredClone(prior?.rows ?? []).map(row => [row.run, row]));
 	if (rows.size !== (prior?.rows.length ?? 0)) throw Error("Repeated prior release run");
+	if (prior?.excluded?.some(id => rows.has(id))) throw Error("Conflicting exclusion in prior release history");
 	const seen = new Set();
 	const excluded = [];
 	for (const run of runs.workflow_runs) {
@@ -140,6 +144,9 @@ export function history(runs, read, prior) {
 		seen.add(run.id);
 		if (run.path !== ".github/workflows/release.yml" || run.event !== "push" ||
 			!/^v\d/.test(run.head_branch) || run.status !== "completed" || !["success", "failure"].includes(run.conclusion)) {
+			// A cancelled or pending retry supersedes the earlier outcome for
+			// this ID. Never offer that stale outcome to later forecasts.
+			if (rows.has(run.id)) throw Error("Conflicting release snapshot for " + run.id);
 			excluded.push(run.id);
 			continue;
 		}

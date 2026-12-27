@@ -24,21 +24,27 @@ function baseline() {
 	const add = (name, ...steps) => jobs.push(job(base, 100 + jobs.length, name, 1, 10,
 		steps.map(name => step(name, 2, 9))));
 	add("warren / browser", "Test DOM reconciliation", "Test browser selection and interaction state");
-	for (const os of ["windows", "linux", "macos"]) {
-		add("Managed SDK and native core (" + os + "-native)", "Test managed SDKs, native Insights, and lifecycle adapter");
-		add("test-vm / test:vm (" + os + "-native)", os === "linux" ? "Run Linux desktop tests" : "Run VM validation (macOS and Windows desktop)");
+	for (const [os, primary, vm, smoke, bundle] of [
+		["windows", "x64", "windows-2022", "Windows", "Windows bundle on the interactive desktop"],
+		["linux", "x64", "ubuntu-24.04", "Linux", "Linux bundle on X11"],
+		["macos", "arm64", "macos-26", "macOS", "desktop bundle"],
+	]) {
+		add("Managed SDK and native core (" + os + "-" + primary + ")", "Test managed SDKs, native Insights, and lifecycle adapter");
+		add("test-vm / test:vm (" + vm + ")", os === "linux" ? "Run Linux desktop tests" : "Run VM validation (macOS and Windows desktop)");
 		for (const arch of ["x64", "arm64"]) {
 			const target = os + "-" + arch;
-			if (target !== "macos-x64") add("ui-core / " + target, "Test");
-			const steps = ["Test Spark Kitchen with the release devkit"];
-			if (target === "linux-x64") steps.push("Test cross-platform native symbol contracts");
-			if (target === "macos-x64" || (arch === "arm64" && os !== "macos")) {
-				steps.push("Test secondary desktop architecture against release devkit");
+			if (target !== "macos-x64") {
+				const ui = ["Test", "Compare native and Wasm component frames (CPU)"];
+				if (target === "linux-x64") ui.push("Test component input in WebKit and Chromium");
+				add("ui-core / " + target, ...ui);
 			}
+			const steps = [os === "linux" ? "Test Spark Kitchen with the Linux release devkit" : "Test Spark Kitchen with the release devkit"];
+			if (target === "linux-x64") steps.push("Test cross-platform native symbol contracts");
+			if (arch !== primary) steps.push("Test secondary " + (os === "linux" ? "Linux" : "desktop") + " architecture against release devkit");
 			add("build (" + target + ")", ...steps);
-			add("spark-cross-bundle / launch (" + target + ")", "Run downloaded desktop bundle");
-			add("desktop-smoke / smoke (" + target + ")", "Smoke published templates (Windows)");
-			add("template-acceptance (" + target + ")", "Accept published templates on desktop");
+			add("spark-cross-bundle / launch (" + target + ")", "Run downloaded " + bundle);
+			add("desktop-smoke / smoke (" + target + ")", "Smoke published templates (" + smoke + ")");
+			add("template-acceptance (" + target + ")", "Accept published templates on " + (os === "linux" ? "Linux" : "desktop"));
 		}
 	}
 	return page(jobs);
@@ -126,6 +132,53 @@ test("requires the reported base to have completed matching release coverage bef
 	files["1.json"] = page(files["1.json"][0].jobs.slice(1));
 	assert.equal(pull().totals.scoredRuns, 0);
 	assert.deepEqual(pull([{ ...run, event: "workflow_dispatch" }, { ...base, conclusion: "cancelled" }]).excluded, [2, 1]);
+});
+
+test("a cancelled or pending retry cannot leave the previous green run eligible as a baseline", () => {
+	const { pull } = snapshot();
+	const prior = pull([base]);
+	for (const [status, conclusion] of [["completed", "cancelled"], ["in_progress", null], ["queued", null]]) {
+		const retry = { ...base, run_attempt: 2, status, conclusion, updated_at: at(42) };
+		assert.throws(() => pull([retry, run], prior), /Conflicting/);
+		assert.throws(() => pull([run, retry], prior), /Conflicting/);
+	}
+	// Detect stale summaries from a previous collector that retained the
+	// green row while listing the very same run as excluded.
+	assert.throws(() => pull([run], { ...prior, excluded: [base.id] }), /Conflicting/);
+	assert.deepEqual(prior, pull([base]));
+});
+
+test("a stale update timestamp cannot make the baseline eligible retroactively", () => {
+	const { files, pull } = snapshot();
+	files["2.impact-meta.json"].capturedAt = at(60);
+	const original = pull();
+	assert.equal(original.totals.scoredRuns, 1);
+	// Re-evaluate dependent rows even if the refresh only mentions the base.
+	const newer = pull([{ ...base, updated_at: at(62) }], original);
+	assert.equal(newer.rows[1].baseline, null);
+	assert.equal(newer.totals.scoredRuns, 0);
+	assert.equal(newer.totals.unscoredFailures, 2);
+	assert.throws(() => pull([base, run], newer), /Stale/);
+	const precise = pull([{ ...base, updated_at: at(62).replace(".000Z", ".001Z") }], newer);
+	assert.throws(() => pull([{ ...base, updated_at: at(62) }], precise), /Stale/);
+	assert.equal(pull([{ ...base, updated_at: at(62).replace(".000Z", "Z") }], newer).totals.scoredRuns, 0);
+});
+
+test("a refresh cannot reuse a stale green matrix or forget previously observed gaps", () => {
+	const { files, pull } = snapshot();
+	const earlier = pull();
+	earlier.rows[0].coverageGaps = ["previously-missing-check"];
+	assert.equal(pull([base], earlier).totals.scoredRuns, 0);
+	files["1.json"] = page(files["1.json"][0].jobs.slice(1));
+	const stale = pull();
+	stale.rows[0].coverageGaps = [];
+	assert.equal(pull([base], stale).totals.scoredRuns, 0);
+});
+
+test("a failed step finishing before it starts cannot provide a prediction cutoff", () => {
+	const { jobs, pull } = snapshot();
+	jobs[0].steps[0].started_at = at(78);
+	assert.throws(() => pull(), /Failed step outside job/);
 });
 
 test("new pulls extend a failed run without losing its head, forecast, first miss or timing", () => {
