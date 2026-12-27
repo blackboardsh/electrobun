@@ -179,7 +179,9 @@ const View = struct {
     configured: bool = false,
     start: f64 = 0,
     force: bool = true,
+    render_failed: bool = false,
     in_frame: bool = false,
+    zero_sized: bool = false,
     /// Set only while this Dawn attachment owns the caret deadline.
     previous_caret: ?bool = null,
     /// an assistive technology has queried the view
@@ -201,13 +203,12 @@ const View = struct {
         if (self.queue()) |q| if (!q.request()) return;
         n.requestFrame(self.view);
     }
-    fn scheduleNext(self: *View, ui: *ui_mod.Ui, n: Native, animate: bool) void {
-        if (animate or ui.wantsFrames()) return self.request(n);
+    fn scheduleNext(self: *View, ui: *ui_mod.Ui, n: Native, immediate: bool) void {
+        if (immediate or ui.wantsFrames()) return self.request(n);
         if (self.previous_caret == null) return;
         const delay = ui.caretBlinkDelay() orelse return;
-        // Preserve immediate retries for unavailable surfaces. A failed
-        // one-shot falls back to the old refresh-paced blink for this frame.
-        if (self.force or !n.requestFrameAfter.?(self.view, delay)) self.request(n);
+        // A rejected deadline falls back to refresh pacing for this frame.
+        if (!n.requestFrameAfter.?(self.view, delay)) self.request(n);
     }
     fn input(self: *View) void {
         if (self.queue()) |q| if (q.counters) |p| {
@@ -339,7 +340,7 @@ pub export fn ebui_attach_wgpu_view(ui_id: u32, view: ?*anyopaque, dawn_path: ?[
 fn attachOnMain(ui_id: u32, v: *anyopaque, dawn_path: ?[*:0]const u8, n: Native) bool {
     const handles = SurfaceHandles.resolve(n, v) orelse return false;
     capi.lock();
-    const hv = attachLocked(ui_id, v, dawn_path, n, handles);
+    const hv = attachLocked(ui_id, v, dawn_path, n, handles) catch null;
     capi.unlock();
     return publish(n, hv);
 }
@@ -351,15 +352,23 @@ pub fn attachPresenter(ui_id: u32, v: *anyopaque, presenter: Presenter) bool {
         capi.unlock();
         return false;
     };
-    const hv = attachPresenterLocked(ui_id, v, n, presenter);
+    const hv = attachPresenterLocked(ui_id, v, n, presenter) catch null;
     capi.unlock();
     return publish(n, hv);
 }
 
-fn attachPresenterLocked(ui_id: u32, v: *anyopaque, n: Native, presenter: Presenter) ?*View {
-    const ui = capi.engine(ui_id) orelse return null;
-    if (viewFor(ui_id) != null or next_callback_id == std.math.maxInt(usize)) return null;
-    const hv = gpa.create(View) catch return null;
+fn attachableUi(ui_id: u32) !*ui_mod.Ui {
+    const ui = capi.engine(ui_id) orelse return error.MissingUi;
+    if (viewFor(ui_id) != null) return error.AlreadyAttached;
+    if (next_callback_id == std.math.maxInt(usize)) return error.CallbackIdsExhausted;
+    return ui;
+}
+
+fn attachPresenterLocked(ui_id: u32, v: *anyopaque, n: Native, presenter: Presenter) !*View {
+    const ui = try attachableUi(ui_id);
+    const hv = try gpa.create(View);
+    // The caller still owns the presenter if registration fails.
+    errdefer gpa.destroy(hv);
     hv.* = .{ .callback_id = next_callback_id, .ui_id = ui_id, .view = v, .surface = undefined, .renderer = undefined, .presenter = presenter, .start = now() };
     return register(hv, ui, n);
 }
@@ -377,42 +386,47 @@ fn publish(n: Native, hv: ?*View) bool {
     return true;
 }
 
-fn attachLocked(ui_id: u32, v: *anyopaque, dawn_path: ?[*:0]const u8, n: Native, handles: SurfaceHandles) ?*View {
-    const ui = capi.engine(ui_id) orelse return null;
-    if (viewFor(ui_id) != null) return null;
-    if (next_callback_id == std.math.maxInt(usize)) return null;
+fn attachLocked(ui_id: u32, v: *anyopaque, dawn_path: ?[*:0]const u8, n: Native, handles: SurfaceHandles) !*View {
+    const ui = try attachableUi(ui_id);
     if (dawn_api == null) {
-        const api = gpa.create(wgpu.Api) catch return null;
+        const api = try gpa.create(wgpu.Api);
+        errdefer gpa.destroy(api);
         const path = if (dawn_path) |p| std.mem.span(p) else wgpu.defaultLibraryPath();
         api.* = wgpu.Api.load(path) catch |e| {
             std.log.err("ebui: cannot load Dawn from {s}: {}", .{ path, e });
-            gpa.destroy(api);
-            return null;
+            return e;
         };
+        errdefer api.lib.close();
+        // Cache only a usable pair. A failed first attach can be retried.
+        dawn_instance = api.createInstance(null) orelse return error.NoInstance;
         dawn_api = api;
-        dawn_instance = api.createInstance(null);
     }
     const api = dawn_api.?;
-    const instance = dawn_instance orelse return null;
-    const surface = createSurface(api, instance, handles) orelse return null;
+    const instance = dawn_instance.?;
+    // The instance and device are shared. Only the surface, renderer and
+    // view transfer to releaseView when registration succeeds.
+    const surface = createSurface(api, instance, handles) orelse return error.NoSurface;
+    errdefer api.surfaceRelease(surface);
     if (dawn_ctx == null) {
         dawn_ctx = wgpu.Context.createWithInstance(api, instance, surface) catch |e| {
             std.log.err("ebui: no WebGPU device: {}", .{e});
-            return null;
+            return e;
         };
         dawn_ctx.?.logAdapter();
     }
-    const r = gpu.Renderer.init(gpa, api, dawn_ctx.?, ui.fonts, wgpu.TextureFormat.bgra8_unorm) catch return null;
+    const r = try gpu.Renderer.init(gpa, api, dawn_ctx.?, ui.fonts, wgpu.TextureFormat.bgra8_unorm);
+    errdefer r.deinit();
     r.store = &ui.images;
-    const hv = gpa.create(View) catch return null;
+    const hv = try gpa.create(View);
+    errdefer gpa.destroy(hv);
     hv.* = .{ .callback_id = next_callback_id, .ui_id = ui_id, .view = v, .surface = surface, .renderer = r, .start = now(), .alpha_mode = pickAlphaMode(api, surface, dawn_ctx.?.adapter) };
     return register(hv, ui, n);
 }
 
-fn register(hv: *View, ui: *ui_mod.Ui, n: Native) ?*View {
+fn register(hv: *View, ui: *ui_mod.Ui, n: Native) !*View {
     const ui_id = hv.ui_id;
+    try views.append(gpa, hv);
     next_callback_id += 1;
-    views.append(gpa, hv) catch return null;
     // capi.unlock also checks wantsFrames(). Suppress continuous refreshes
     // only for a successfully registered Dawn view with a timer-capable host.
     // Spark and the native component presenter manage their own deadlines.
@@ -549,7 +563,9 @@ extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) c_in
 
 fn requestFrameFromCapi(ctx: ?*anyopaque) void {
     const hv = liveView(ctx) orelse return;
-    if (hv.in_frame) return;
+    // A zero-size frame cannot consume dirty flags or advance animations.
+    // Native resize events and explicit requests can still wake the view.
+    if (hv.in_frame or hv.zero_sized) return;
     if (native) |n| hv.request(n);
 }
 
@@ -872,7 +888,12 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     var h: f64 = 0;
     var scale: f64 = 2;
     n.getMetrics(hv.view, &w, &h, &scale);
-    if (w < 1 or h < 1) return;
+    hv.zero_sized = w < 1 or h < 1;
+    if (hv.zero_sized) {
+        hv.force = true;
+        hv.render_failed = false;
+        return;
+    }
     const pw: u32 = @intFromFloat(@round(w * scale));
     const ph: u32 = @intFromFloat(@round(h * scale));
     if (pw != hv.px_w or ph != hv.px_h or @as(f32, @floatCast(scale)) != hv.scale) {
@@ -880,6 +901,7 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
         hv.px_h = ph;
         hv.scale = @floatCast(scale);
         hv.configured = false;
+        hv.render_failed = false;
         ui.resize(@floatCast(w), @floatCast(h), hv.scale);
         hv.force = true;
     }
@@ -896,10 +918,23 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
         p.update_ms += (now() - update_start) * 1000;
     }
     if (capi.instance(hv.ui_id)) |inst| capi.reportWatchedRects(inst);
+    var retry = false;
     if (changed or hv.force or hv.capture_requested) {
         hv.force = false;
-        render(hv, ui) catch |e| std.log.err("ebui render: {}", .{e});
-        if (hv.capture_requested) {
+        const presented = render(hv, ui) catch |e| failed: {
+            if (!hv.render_failed) std.log.warn("ebui render failed ({}), retrying once", .{e});
+            break :failed false;
+        };
+        // update() may have consumed all dirty flags. Retry once, then
+        // keep the frame and capture pending for the next natural wake.
+        if (presented) {
+            hv.frames += 1;
+        } else {
+            retry = !hv.render_failed;
+            hv.force = true;
+        }
+        hv.render_failed = !presented;
+        if (presented and hv.capture_requested) {
             hv.capture_requested = false;
             if (hv.capture) |c| gpa.free(c);
             hv.capture = if (hv.presenter != null) null else hv.renderer.readPixels(gpa) catch null;
@@ -912,7 +947,7 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     if (hv.presenter) |p| if (p.scene_frame) |frame| {
         animate = frame(now(), w, h, scale);
     };
-    hv.scheduleNext(ui, n, animate);
+    hv.scheduleNext(ui, n, animate or retry);
 }
 
 fn pushA11y(hv: *View, ui: *ui_mod.Ui, requested: bool) void {
@@ -965,49 +1000,49 @@ fn configurePresent(hv: *View, ui: *ui_mod.Ui, n: Native) void {
     dawn_api.?.surfaceConfigure(hv.surface, &.{ .device = device, .format = wgpu.TextureFormat.bgra8_unorm, .width = hv.px_w, .height = hv.px_h, .alpha_mode = hv.alpha_mode });
 }
 
-fn render(hv: *View, ui: *ui_mod.Ui) !void {
+fn render(hv: *View, ui: *ui_mod.Ui) !bool {
     if (hv.presenter) |p| {
         try p.draw(ui, hv.px_w, hv.px_h, hv.scale);
-        hv.frames += 1;
-        return;
+        return true;
     }
     const api = dawn_api.?;
     try hv.renderer.render(&ui.dl, hv.px_w, hv.px_h, hv.scale);
     if (hv.present_path == .composition) return renderComposited(hv);
     var st = wgpu.SurfaceTexture{};
     api.surfaceGetCurrentTexture(hv.surface, &st);
+    defer if (st.texture) |texture| api.textureRelease(texture);
     if (st.status != wgpu.surface_status_optimal and st.status != wgpu.surface_status_suboptimal) {
-        hv.force = true;
-        return;
+        if (st.status != wgpu.surface_status_timeout) hv.configured = false;
+        return false;
     }
-    const tex = st.texture orelse return;
-    defer api.textureRelease(tex);
-    const view = api.textureCreateView(tex, null) orelse return;
+    const tex = st.texture orelse return false;
+    const view = api.textureCreateView(tex, null) orelse return false;
     defer api.textureViewRelease(view);
     try hv.renderer.present(view);
-    _ = hv.renderer.ctx.presentSurface(hv.surface);
-    hv.frames += 1;
+    if (hv.renderer.ctx.presentSurface(hv.surface) != wgpu.status_success) {
+        hv.configured = false;
+        return false;
+    }
+    return true;
 }
 
-fn renderComposited(hv: *View) !void {
+fn renderComposited(hv: *View) !bool {
     const api = dawn_api.?;
     const comp = native.?.composition.?;
     // a failed bridge is retired by the wrapper; configure it again next frame
     const tex = comp.acquire(hv.view) orelse {
         hv.configured = false;
-        hv.force = true;
-        return;
+        return false;
     };
     defer api.textureRelease(tex);
-    const view = api.textureCreateView(tex, null) orelse return;
+    const view = api.textureCreateView(tex, null) orelse return false;
     defer api.textureViewRelease(view);
     try hv.renderer.present(view);
     if (!comp.present(hv.view)) {
         hv.configured = false;
-        hv.force = true;
-        return;
+        return false;
     }
-    hv.frames += 1;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,6 +1156,7 @@ const TestCaretHost = struct {
     immediate: usize = 0,
     delay: ?u32 = null,
     reject: bool = false,
+    extent: f64 = 0,
 
     fn request(ptr: ?*anyopaque) callconv(.c) void {
         const host: *@This() = @ptrCast(@alignCast(ptr.?));
@@ -1132,9 +1168,10 @@ const TestCaretHost = struct {
         host.delay = delay;
         return !host.reject;
     }
-    fn hidden(_: ?*anyopaque, w: *f64, h: *f64, scale: *f64) callconv(.c) void {
-        w.* = 0;
-        h.* = 0;
+    fn metrics(ptr: ?*anyopaque, w: *f64, h: *f64, scale: *f64) callconv(.c) void {
+        const host: *@This() = @ptrCast(@alignCast(ptr.?));
+        w.* = host.extent;
+        h.* = host.extent;
         scale.* = 1;
     }
     fn cursor(_: [*:0]const u8) callconv(.c) void {}
@@ -1145,7 +1182,8 @@ const TestCaretHost = struct {
         n.requestFrameAfter = after;
         n.runOnMainThread = null;
         n.textDrag = null;
-        n.getMetrics = hidden;
+        n.composition = null;
+        n.getMetrics = metrics;
         n.setCursor = cursor;
         n.setImeRect = ignoreIme;
         return n;
@@ -1168,6 +1206,231 @@ const TestCaretHost = struct {
     }
 };
 
+test "Dawn attachments release their own resources on failure, retry and detach" {
+    const Probe = @import("../render/gpu_test_device.zig");
+    const t = std.testing;
+    const first = capi.ebui_create();
+    defer capi.ebui_destroy(first);
+    const second = capi.ebui_create();
+    defer capi.ebui_destroy(second);
+    try t.expect(first != 0 and second != 0);
+
+    const old_api = dawn_api;
+    const old_instance = dawn_instance;
+    const old_ctx = dawn_ctx;
+    defer {
+        dawn_ctx = old_ctx;
+        dawn_instance = old_instance;
+        dawn_api = old_api;
+    }
+    var probe = Probe{};
+    var api = Probe.api();
+    dawn_api = &api;
+    dawn_ctx = probe.context(&api);
+    dawn_instance = dawn_ctx.?.instance;
+    const n = TestCaretHost.callbacks();
+    var a = TestCaretHost{};
+    var b = TestCaretHost{};
+    const handles = SurfaceHandles{ .handle = &probe, .display = &probe };
+    defer if (retireView(first)) |hv| releaseView(hv);
+    defer if (retireView(second)) |hv| releaseView(hv);
+
+    const live = try attachLocked(first, &a, null, n, handles);
+    const count = probe.live;
+    try t.expect(count > 1);
+    try t.expectError(error.AlreadyAttached, attachLocked(first, &a, null, n, handles));
+    const ui = capi.engine(second).?;
+    const token = next_callback_id;
+    probe.fail_at = probe.attempts;
+    try t.expectError(error.NoSurface, attachLocked(second, &b, null, n, handles));
+    // A surface was acquired but renderer creation failed.
+    probe.fail_at = probe.attempts + 1;
+    try t.expectError(error.Shader, attachLocked(second, &b, null, n, handles));
+    try t.expect(!ui.host_ticks_caret and viewFor(second) == null);
+    try t.expect(viewFor(first) == live and capi.engine(first).?.host_ticks_caret);
+    try t.expectEqual(token, next_callback_id);
+    try t.expectEqual(count, probe.live);
+
+    probe.fail_at = null;
+    const attached = try attachLocked(second, &b, null, n, handles);
+    try t.expectEqual(count * 2, probe.live);
+    const stale = callbackContext(attached);
+    releaseView(retireView(second).?);
+    try t.expect(!ui.host_ticks_caret and retireView(second) == null);
+    try t.expectEqual(count, probe.live);
+    _ = try attachLocked(second, &b, null, n, handles);
+    try t.expect(liveView(stale) == null and ui.host_ticks_caret);
+    releaseView(retireView(first).?);
+    try t.expectEqual(count, probe.live);
+    releaseView(retireView(second).?);
+    try t.expectEqual(0, probe.live);
+}
+
+test "Dawn host retries an unchanged frame once and stops on persistent draw failure" {
+    const Driver = struct {
+        var calls: usize = 0;
+        var generation: u64 = 0;
+        var same_frame = false;
+
+        fn draw(document: *ui_mod.Ui, _: u32, _: u32, _: f32) anyerror!void {
+            calls += 1;
+            switch (calls) {
+                1 => {
+                    generation = document.dl.generation;
+                    return error.Buffer;
+                },
+                2 => same_frame = document.dl.generation == generation,
+                3, 4 => return error.BindGroup,
+                else => {},
+            }
+        }
+    };
+    const t = std.testing;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<div style='width:20px;height:20px;background:black'></div>");
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{ .extent = 128 };
+    var hv = h.view(id);
+    hv.presenter = .{ .draw = Driver.draw, .release = undefined };
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+
+    onFrame(ctx, 0);
+    try t.expect(!ui.doc.needs_paint and hv.frames == 0 and h.immediate == 1);
+    h.immediate = 0;
+    onFrame(ctx, 0);
+    try t.expect(Driver.same_frame and hv.frames == 1 and h.immediate == 0);
+    ebui_request_frame(id);
+    h.immediate = 0;
+    onFrame(ctx, 0);
+    try t.expect(h.immediate == 1 and hv.frames == 1);
+    h.immediate = 0;
+    onFrame(ctx, 0);
+    capi.lock();
+    capi.unlock();
+    try t.expect(Driver.calls == 4 and h.immediate == 0 and hv.frames == 1);
+    // A later native exposure can still draw the outstanding frame.
+    onFrame(ctx, 0);
+    try t.expect(hv.frames == 2 and h.immediate == 0);
+}
+
+test "Dawn host keeps captures pending across failed draws, acquisition and presentation" {
+    const Probe = @import("../render/gpu_test_device.zig");
+    const t = std.testing;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<input id='field'>");
+    ui.ix.focus(ui.doc.elementById("field"), true);
+    const saved = native;
+    const old_api = dawn_api;
+    const old_instance = dawn_instance;
+    const old_ctx = dawn_ctx;
+    defer {
+        native = saved;
+        dawn_ctx = old_ctx;
+        dawn_instance = old_instance;
+        dawn_api = old_api;
+    }
+    var probe = Probe{};
+    var api = Probe.api();
+    dawn_api = &api;
+    dawn_ctx = probe.context(&api);
+    dawn_instance = dawn_ctx.?.instance;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{ .extent = 128 };
+    const hv = try attachLocked(id, &h, null, native.?, .{ .handle = &probe, .display = &probe });
+    defer if (retireView(id)) |view| releaseView(view);
+    const ctx = callbackContext(hv);
+    onFrame(ctx, 0);
+    try t.expect(hv.frames == 1 and h.delay != null);
+    const live = probe.live;
+
+    // A previous render target exists. Its pixels must not satisfy the
+    // new capture when the command encoder cannot be created.
+    ebui_request_capture(id);
+    h.delay = null;
+    h.immediate = 0;
+    probe.fail_at = probe.attempts;
+    onFrame(ctx, 0);
+    try t.expect(hv.capture_requested and probe.readbacks == 0 and hv.frames == 1);
+    try t.expect(h.immediate == 1 and h.delay == null);
+    h.immediate = 0;
+    probe.fail_at = null;
+    probe.surface_status = wgpu.surface_status_timeout;
+    onFrame(ctx, 0);
+    try t.expect(hv.capture_requested and probe.live == live and probe.readbacks == 0);
+    try t.expect(h.immediate == 0 and h.delay != null);
+    h.delay = null;
+    probe.surface_status = wgpu.surface_status_optimal;
+    probe.present_status = 0;
+    onFrame(ctx, 0);
+    try t.expect(hv.capture_requested and probe.readbacks == 0 and hv.frames == 1);
+    try t.expect(h.immediate == 0 and h.delay != null);
+    h.delay = null;
+    probe.present_status = wgpu.status_success;
+    onFrame(ctx, 0);
+    try t.expect(!hv.capture_requested and probe.readbacks == 1 and hv.frames == 2);
+    try t.expect(probe.live == live and h.immediate == 0 and h.delay != null);
+}
+
+test "zero-sized UI views retain dirty input without requeuing at every unlock" {
+    const t = std.testing;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<input id='field'>");
+    try ui.addCss("@keyframes pulse { from { opacity: 0 } to { opacity: 1 } } #field { animation: pulse 2s linear infinite }");
+    const field = ui.doc.elementById("field");
+    ui.ix.focus(field, true);
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h = TestCaretHost{ .extent = 320 };
+    var hv = h.view(id);
+    hv.start = now();
+    hv.presenter = .{ .draw = struct {
+        fn draw(_: *ui_mod.Ui, _: u32, _: u32, _: f32) anyerror!void {}
+    }.draw, .release = undefined };
+    _ = try register(&hv, ui, native.?);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    onFrame(ctx, 0);
+    try t.expect(ui.animator.active() and hv.frames == 1 and h.immediate > 0);
+
+    h.extent = 0;
+    h.immediate = 0;
+    ui.doc.needs_paint = true;
+    onFrame(ctx, 0);
+    try t.expect(h.immediate == 0 and ui.doc.needs_paint);
+    onText(ctx, 0, "x", 1);
+    try t.expect(h.immediate > 0);
+    h.immediate = 0;
+    onFrame(ctx, 0);
+    capi.lock();
+    capi.unlock();
+    try t.expect(h.immediate == 0 and h.delay == null and hv.frames == 1);
+    try t.expect(ui.doc.needs_paint and ui.animator.active());
+
+    // Native resize wakes the view even when it returns to its old size.
+    h.extent = 320;
+    onFrame(ctx, 0);
+    try t.expect(hv.frames == 2 and h.immediate > 0);
+    try t.expectEqualStrings("x", ui.ix.value(field));
+    h.immediate = 0;
+    capi.lock();
+    capi.unlock();
+    try t.expect(h.immediate > 0);
+}
+
 test "Dawn caret uses deadlines, yields to input and animation, and survives a rejected timer" {
     const t = std.testing;
     const id = capi.ebui_create();
@@ -1183,7 +1446,7 @@ test "Dawn caret uses deadlines, yields to input and animation, and survives a r
     native = TestCaretHost.callbacks();
     var h: TestCaretHost = .{};
     var hv = h.view(id);
-    try t.expect(register(&hv, ui, native.?) != null);
+    _ = try register(&hv, ui, native.?);
     defer _ = retireView(id);
     const ctx = callbackContext(&hv);
     try h.step(&hv, ui, 0);
@@ -1200,9 +1463,6 @@ test "Dawn caret uses deadlines, yields to input and animation, and survives a r
     h.reject = false;
     try h.step(&hv, ui, 1.5);
     try t.expect(!ui.paint_hooks.caret_visible and h.delay == 500 and h.immediate == 0);
-    h.delay = null;
-    onFrame(ctx, 0); // zero-size view
-    try t.expect(h.delay == null and h.immediate == 0);
     onText(ctx, 1, "x", 1);
     try t.expect(h.immediate > 0);
     h.immediate = 0;
@@ -1217,6 +1477,9 @@ test "Dawn caret uses deadlines, yields to input and animation, and survives a r
     try ui.addCss("@keyframes pulse { from { opacity: 0 } to { opacity: 1 } } #field { animation: pulse 2s linear infinite }");
     try h.step(&hv, ui, 22);
     try t.expect(ui.animator.active() and h.delay == null and h.immediate > 0);
+    h.immediate = 0;
+    onFrame(ctx, 0); // zero-size view
+    try t.expect(h.delay == null and h.immediate == 0);
 }
 
 test "Dawn caret ownership ends on detach and excludes presenters and old wrappers" {
@@ -1238,7 +1501,7 @@ test "Dawn caret ownership ends on detach and excludes presenters and old wrappe
     for ([_]bool{ false, true }) |previous| {
         ui.host_ticks_caret = previous;
         hv = h.view(id);
-        try t.expect(register(&hv, ui, native.?) != null);
+        _ = try register(&hv, ui, native.?);
         try t.expect(ui.host_ticks_caret);
         const stale = callbackContext(&hv);
         try t.expect(retireView(id) == &hv);
@@ -1249,12 +1512,12 @@ test "Dawn caret ownership ends on detach and excludes presenters and old wrappe
     ui.host_ticks_caret = false;
     hv = h.view(id);
     hv.presenter = .{ .draw = undefined, .release = undefined };
-    try t.expect(register(&hv, ui, native.?) != null);
+    _ = try register(&hv, ui, native.?);
     try t.expect(!ui.host_ticks_caret);
     try t.expect(retireView(id) == &hv);
     native.?.requestFrameAfter = null;
     hv = h.view(id);
-    try t.expect(register(&hv, ui, native.?) != null);
+    _ = try register(&hv, ui, native.?);
     try h.step(&hv, ui, 0);
     try t.expect(!ui.host_ticks_caret and h.delay == null and h.immediate > 0);
 }

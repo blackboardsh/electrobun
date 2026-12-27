@@ -111,6 +111,25 @@ input. Typing and animation should wake immediately. Selecting text or
 blurring should stop blinking. Hide and restore the view, then detach and
 reattach it while a blink is pending.
 
+### Checking Dawn resource ownership
+
+The Electrobun host shares one instance and device across views. Each view
+owns its surface and renderer once registered. A failed attachment releases
+its partial resources and leaves other views usable. A presenter supplied by
+the caller remains with that caller until registration succeeds.
+
+Adapter, device and readback waits are bounded. A timeout ends the wait but
+the callback may still run on a later event pump or during
+[Dawn shutdown](https://github.com/google/dawn/blob/75beadd1f3ab1c541ae743ef943480f434983a4e/src/dawn/native/EventManager.cpp#L243-L251).
+Keep the library loaded while the instance is alive. The callback keeps a
+reference to its small result record until delivery, including cancellation.
+It must be able to discard a late handle after the caller returns.
+
+Run `zig build test -Dtest-filter=Dawn` for handle accounting, injected
+creation failures, callback delivery and retry coverage. With the packaged
+runtime, repeatedly attach two views and alternate captures and teardown.
+The surviving view should keep rendering its own image.
+
 ### Reviewing native host changes
 
 Review the OS wrapper and the UI host together. A passing renderer test does
