@@ -58,3 +58,11 @@ execFileSync('cl.exe', [
   '/Fe' + clipboard, 'user32.lib',
 ], { stdio: 'inherit', cwd: work, env })
 execFileSync(clipboard, [], { stdio: 'inherit', cwd: work, timeout: 15000 })
+
+const image = join(work, 'native_image_test.exe')
+execFileSync('cl.exe', [
+  '/EHsc', '/std:c++20', '/utf-8', '/MT',
+  resolve('package/src/native/win/native_image_test.cpp'),
+  '/Fe' + image, 'ole32.lib', 'user32.lib', 'gdi32.lib',
+], { stdio: 'inherit', cwd: work, env })
+execFileSync(image, [], { stdio: 'inherit', cwd: work, timeout: 30000 })
