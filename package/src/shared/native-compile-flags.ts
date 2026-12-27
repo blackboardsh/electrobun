@@ -1,5 +1,9 @@
 export type NativeCompilePlatform = "macos" | "linux" | "win";
 
+export function posixWrapperOptimization(channel: "debug" | "release"): string[] {
+	return channel === "release" ? ["-Os"] : [];
+}
+
 export function macosWrapperCompileFlags(options: {
 	channel: "debug" | "release";
 	targetFlags: readonly string[];
@@ -9,7 +13,7 @@ export function macosWrapperCompileFlags(options: {
 }): string[] {
 	return [
 		...options.targetFlags,
-		...(options.channel === "release" ? ["-Os"] : []),
+		...posixWrapperOptimization(options.channel),
 		"-fobjc-arc",
 		"-fno-objc-msgsend-selector-stubs",
 		`-I${options.cefInclude}`,

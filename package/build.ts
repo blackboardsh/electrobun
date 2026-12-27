@@ -64,6 +64,7 @@ import {
 import {
 	formatWindowsBatchCommand,
 	macosWrapperCompileFlags,
+	posixWrapperOptimization,
 	serializeNativeCompileFlags,
 	type NativeCompilePlatform,
 } from "./src/shared/native-compile-flags";
@@ -2475,6 +2476,7 @@ async function buildNative() {
 
 			// Build the complete g++ command as an array to avoid shell interpolation issues
 			const compileFlags = [
+				...posixWrapperOptimization(CHANNEL),
 				"-std=c++20",
 				"-fPIC",
 				...pkgConfigCflags.split(/\s+/).filter((f) => f),

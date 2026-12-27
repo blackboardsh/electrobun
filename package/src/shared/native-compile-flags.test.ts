@@ -2,10 +2,16 @@ import { describe, expect, test } from "bun:test";
 import {
 	formatWindowsBatchCommand,
 	macosWrapperCompileFlags,
+	posixWrapperOptimization,
 	serializeNativeCompileFlags,
 } from "./native-compile-flags";
 
 describe("native compile flags", () => {
+	test("keeps Linux and macOS wrapper debugging unoptimized", () => {
+		expect(posixWrapperOptimization("debug")).toEqual([]);
+		expect(posixWrapperOptimization("release")).toEqual(["-Os"]);
+	});
+
 	for (const arch of ["arm64", "x86_64"]) {
 		test(`optimizes only release macOS wrappers for ${arch}`, () => {
 			const targetFlags = ["-arch", arch, "-mmacosx-version-min=14.0"];
