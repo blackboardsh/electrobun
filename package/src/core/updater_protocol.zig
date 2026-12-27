@@ -305,7 +305,9 @@ pub fn resolveInstalledChannelRootForPlatform(a: A, io: std.Io, info: LocalInfo,
     var candidates: [3][]const u8 = .{ modern, "", "" };
     var count: usize = 1;
     defer for (candidates[1..count]) |candidate| a.free(candidate);
-    if (validIdentity(info.name, .macos)) {
+    // The bundle name often already includes the channel suffix. Probe
+    // each spelling once, retaining case distinctions on case-sensitive disks.
+    if (validIdentity(info.name, .macos) and !std.mem.eql(u8, info.name, info.channel)) {
         candidates[count] = try resolveFor(a, .macos, &.{ identifier_root, info.name });
         count += 1;
     }
@@ -313,7 +315,9 @@ pub fn resolveInstalledChannelRootForPlatform(a: A, io: std.Io, info: LocalInfo,
         if (validIdentity(display, .macos)) {
             const name = if (std.mem.eql(u8, info.channel, "stable")) try a.dupe(u8, display) else try std.fmt.allocPrint(a, "{s}-{s}", .{ display, info.channel });
             defer a.free(name);
-            if (validIdentity(name, .macos)) {
+            if (validIdentity(name, .macos) and !std.mem.eql(u8, name, info.channel) and
+                !std.mem.eql(u8, name, info.name))
+            {
                 candidates[count] = try resolveFor(a, .macos, &.{ identifier_root, name });
                 count += 1;
             }
@@ -1055,6 +1059,40 @@ test "prepared schemas retain archive and archive-free transactions and reject p
     const plan = Plan{ .schema_version = 2, .transaction_id = "00000000000000000000000000000000", .identifier = fixture.identifier, .channel = fixture.channel, .platform = native_platform, .arch = native_arch, .version = "1.1", .hash = "new123", .channel_root = config.channel_root, .app_bundle_path = config.app_bundle_path, .staging_path = stage, .recipe_path = recipe, .recipe_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .parent_pid = 42, .result_path = try std.fmt.allocPrint(a, "{s}{s}.electrobun-update-{s}.result.json", .{ config.channel_root, std.fs.path.sep_str, "00000000000000000000000000000000" }) };
     defer a.free(plan.result_path);
     try validatePlan(a, plan);
+}
+
+test "macOS updater probes each exact channel root only once per evidence type" {
+    if (native_platform == .win) return error.SkipZigTest;
+    const Probe = struct {
+        fn open(ctx: ?*anyopaque, _: Dir, _: []const u8, options: Dir.OpenOptions) Dir.OpenError!Dir {
+            const calls: *usize = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(!options.follow_symlinks);
+            calls.* += 1;
+            return error.FileNotFound;
+        }
+    };
+    // Fail the first directory open of every managed walk. With no matches,
+    // each distinct candidate needs a recipe, tar and installer marker probe.
+    var vtable = Io.failing.vtable.*;
+    vtable.dirOpenDir = Probe.open;
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, []const u8, []const u8, usize }{
+        .{ "canary", "Editor-canary", "Editor", 6 },
+        .{ "stable", "stable", "stable", 3 },
+        .{ "stable", "Editor", "editor", 9 },
+    }) |case| {
+        const channel, const name, const display_name, const expected = case;
+        var calls: usize = 0;
+        const io = Io{ .userdata = &calls, .vtable = &vtable };
+        var info = fixture;
+        info.channel = channel;
+        info.name = name;
+        info.displayName = display_name;
+        const selected = try resolveInstalledChannelRootForPlatform(a, io, info, .macos, "/Applications/Editor.app/Contents/MacOS/main", "/data");
+        defer a.free(selected);
+        try std.testing.expectEqualStrings(info.channel, std.fs.path.basename(selected));
+        try std.testing.expectEqual(expected, calls);
+    }
 }
 
 test "macOS legacy recipes select the root before modern installer markers" {
