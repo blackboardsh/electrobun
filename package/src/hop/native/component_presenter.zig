@@ -379,10 +379,7 @@ fn draw(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, upload: @FieldType
             s.gpu.?.atlas_upload = upload;
         }
         const gpu = &s.gpu.?;
-        gpu.store = &engine.images;
-        gpu.image_limit = 8192;
-        gpu.allow_backdrop = true;
-        gpu.layer_limit = @intCast(@min(8, 128 * 1024 * 1024 / (@as(u64, w) * h * 4)));
+        gpu.configureNativeFrame(&engine.images, w, h);
         const reuse = if (previous) |target| engine.composite_only and target.w == w and target.h == h and target.scale == scale else false;
         const patched = if (reuse) gpu.recomposeGradients(&engine.dl) else null;
         const bytes = patched orelse gpu.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {

@@ -5,6 +5,16 @@
 //   "$out/test"
 #include "component_metal.h"
 
+// Host just the Spark UI bridge. The scene view is never mounted here.
+@protocol SparkHostView
+@property (readonly) NSView *nsView;
+@end
+static struct { __weak NSView *rootUI; } scenes[33];
+static void *sceneViews[33];
+static void releaseScene(void *) { abort(); }
+static unsigned uiFrames;
+#include "presenter.mm"
+
 @interface TestLayer : CAMetalLayer
 @property(nonatomic,strong) id<MTLTexture> result;
 @end
@@ -31,7 +41,7 @@ static NSData *readback(MetalUI &m, TestLayer *layer) {
 }
 
 static int compareRetained(id<MTLDevice> device) {
-    MetalUI m{}, ref{};
+    MetalUI &m = uiSurfaces[0], ref{};
     MetalUI *presenters[]={&m,&ref};
     for (MetalUI *ui : presenters) {
         auto layer=[TestLayer layer];
@@ -70,8 +80,12 @@ static int compareRetained(id<MTLDevice> device) {
             ref.history={}; // always render a full frame
             for (MetalUI *ui : presenters) {
                 ui->thunderAtlas(2,0,0,256,1,lut);
-                if (!ui->thunderUIRender(p[0][2],128,1,p,sizeof(p),false,images,1,ops,2)) return false;
             }
+            // Compare Spark's primary slot with direct full-frame component rendering.
+            const unsigned before = uiFrames;
+            if (!thunderUIMetalRender(0,p[0][2],128,1,p,sizeof(p),images,1,ops,2) ||
+                uiFrames != before+1 ||
+                !ref.thunderUIRender(p[0][2],128,1,p,sizeof(p),false,images,1,ops,2)) return false;
             auto actual=readback(m,(TestLayer *)m.uiLayer);
             auto expected=readback(ref,(TestLayer *)ref.uiLayer);
             if (!!m.history.texture!=retained || ![actual isEqualToData:expected] ||
@@ -110,7 +124,8 @@ static int compareRetained(id<MTLDevice> device) {
     if (!compare(true)) return 23;
     p[0][15]=.5;
     if (!compare(false)) return 24;
-    m.thunderUIRelease();
+    thunderUIRelease(0);
+    if (uiFrames) return 25;
     ref.thunderUIRelease();
     return 0;
 }

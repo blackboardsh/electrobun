@@ -6,6 +6,7 @@ extern fn thunderUISoftware(u32) bool;
 extern fn thunderUIInit(u32, *anyopaque, bool) bool;
 extern fn thunderAtlas(u32, u32, u32, u32, u32, u32, [*]const u8) void;
 extern fn thunderUIRender(u32, u32, u32, f32, [*]const u8, usize, bool) bool;
+extern fn thunderUIMetalRender(u32, u32, u32, f32, [*]const u8, usize, [*]const [6]usize, usize, [*]const [2]u32, usize) bool;
 extern fn thunderUIRelease(u32) void;
 const Slot = struct {
     live: bool = false,
@@ -104,13 +105,18 @@ fn draw(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
         };
         renderer.*.?.atlas_upload = uploads[slot];
     }
-    const bytes = renderer.*.?.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
+    const gpu = &renderer.*.?;
+    gpu.configureNativeFrame(&engine.images, w, h);
+    const bytes = gpu.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
         error.RequiresCPU => {
             return drawRaster(slot, engine, w, h, scale);
         },
         else => return err,
     };
-    if (!thunderUIRender(slot, w, h, scale, bytes.ptr, bytes.len, false)) return drawRaster(slot, engine, w, h, scale);
+    // All pointers are borrowed for the synchronous submission only.
+    const images = gpu.image_draws.items;
+    const layers = gpu.layer_commands.items;
+    if (!thunderUIMetalRender(slot, w, h, scale, bytes.ptr, bytes.len, images.ptr, images.len, layers.ptr, layers.len)) return drawRaster(slot, engine, w, h, scale);
     if (slots[slot].surface.renderer != null) slots[slot].surface.reset();
 }
 

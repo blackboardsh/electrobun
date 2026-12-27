@@ -18,3 +18,13 @@ extern "C" bool thunderUIRender(unsigned slot,unsigned w,unsigned h,float scale,
     if (!slot) uiFrames = uiSurfaces[0].frames;
     return ok;
 }
+
+extern "C" bool thunderUIMetalRender(unsigned slot, unsigned w, unsigned h, float scale,
+                                     const void *bytes, size_t len,
+                                     const uintptr_t (*images)[6], size_t imageCount,
+                                     const uint32_t (*layers)[2], size_t layerCount) {
+    bool ok = uiSurfaces[slot].thunderUIRender(w, h, scale, bytes, len, false,
+                                              images, imageCount, layers, layerCount);
+    if (!slot) uiFrames = uiSurfaces[0].frames;
+    return ok;
+}
