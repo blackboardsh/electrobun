@@ -246,6 +246,7 @@ try {
 		// before exporting a library to the default-branch cache.
 		if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");
 		await checkDependencies();
+		await Promise.all([vendorAsar(),vendorWGPU()]);
 		await vendorCEF();
 	} else if (args["vendor-rust-only"] || args["vendor-go-only"]) {
 		// Core release archives deliberately omit SDK compilers. Allow native
