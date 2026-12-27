@@ -962,7 +962,7 @@ fn render(hv: *View, ui: *ui_mod.Ui) !void {
     const view = api.textureCreateView(tex, null) orelse return;
     defer api.textureViewRelease(view);
     try hv.renderer.present(view);
-    _ = api.surfacePresent(hv.surface);
+    _ = hv.renderer.ctx.presentSurface(hv.surface);
     hv.frames += 1;
 }
 

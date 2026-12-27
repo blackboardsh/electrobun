@@ -74,6 +74,27 @@ zig build -Doptimize=ReleaseFast    # tools: shot (CPU â†’ PNG), gpushot (Dawn â
 zig-out/bin/devhost page.html --dawn path/to/libwebgpu_dawn.dylib   # live-reloading window
 ```
 
+### Checking Metal presentation on macOS
+
+[abner reported a magenta flash on open and resume](https://github.com/blackboardsh/electrobun/issues/662)
+and [verified that waiting for GPU completion removed it](https://github.com/blackboardsh/electrobun/pull/663).
+The UI host waits only for the last drawable write to be
+[scheduled](https://developer.apple.com/documentation/metal/mtldrawable/present()).
+It uses the [Dawn Metal interop function](https://github.com/google/dawn/blob/75beadd1f3ab1c541ae743ef943480f434983a4e/include/dawn/native/MetalBackend.h#L41-L47)
+when the Metal device and presentation functions come from that same library.
+Other libraries keep the standard WebGPU path.
+
+When updating Dawn, run the export check with the staged library on both Mac
+architectures. Check its signature in `dawn/native/MetalBackend.h` too.
+
+```sh
+ELECTROBUN_UI_TEST_DAWN=/absolute/path/to/libwebgpu_dawn.dylib zig build test -Dtest-filter="Dawn Metal"
+```
+
+For a live check, open the Bun UI template, let it idle, hide and restore it,
+then animate a view. Inspect the first drawable after each transition. A
+screenshot from the renderer's offscreen target cannot verify presentation.
+
 ### Reviewing native host changes
 
 Review the OS wrapper and the UI host together. A passing renderer test does

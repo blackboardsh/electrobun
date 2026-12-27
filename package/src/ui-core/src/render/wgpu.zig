@@ -644,6 +644,45 @@ pub const Api = struct {
     }
 };
 
+// SwapChainMTL in electrobun-dawn 0.2.7 calls [drawable present] directly. Only
+// *scheduled* writes participate in that call, even with asynchronous
+// presentation. See #662. Use the Metal interop hook in dawn/native/MetalBackend.h
+// instead of waiting for GPU completion on the event thread.
+const Metal = struct {
+    const supported = builtin.os.tag == .macos and (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64);
+    const backend = 0x05; // WGPUBackendType_Metal
+
+    // Exported C++ free function void dawn::native::metal::WaitForCommandsToBeScheduled(WGPUDevice).
+    // Both supported Darwin ABIs pass this single opaque pointer as in C.
+    const Wait = *const fn (Device) callconv(.c) void;
+    const symbol = "_ZN4dawn6native5metal28WaitForCommandsToBeScheduledEP14WGPUDeviceImpl";
+
+    fn isMetal(api: *const Api, adapter: Adapter) bool {
+        var info = AdapterInfo{};
+        if (api.adapterGetInfo(adapter, &info) != status_success) return false;
+        defer api.adapterInfoFreeMembers(info);
+        return info.backend_type == backend;
+    }
+
+    fn lookup(api: *const Api) ?Wait {
+        // dlsym can also search dependencies. Never pass a device from a
+        // wrapper or another WebGPU implementation to Dawn's backend cast.
+        const wait = api.lib.lookup(Wait, symbol) orelse return null;
+        var image: std.c.dl_info = undefined;
+        if (std.c.dladdr(@ptrCast(wait), &image) == 0 or
+            !std.mem.eql(u8, std.fs.path.basename(std.mem.span(image.fname)), defaultLibraryPath())) return null;
+        inline for (.{
+            api.createInstance,        api.instanceRequestAdapter,   api.adapterGetInfo,
+            api.adapterRequestDevice,  api.deviceGetQueue,           api.queueSubmit,
+            api.instanceCreateSurface, api.surfaceGetCurrentTexture, api.surfacePresent,
+        }) |entry| {
+            var owner: std.c.dl_info = undefined;
+            if (std.c.dladdr(@ptrCast(entry), &owner) == 0 or owner.fbase != image.fbase) return null;
+        }
+        return wait;
+    }
+};
+
 /// A device + queue, created synchronously.
 pub const Context = struct {
     api: *const Api,
@@ -651,6 +690,16 @@ pub const Context = struct {
     adapter: Adapter,
     device: Device,
     queue: Queue,
+    metal_wait: if (Metal.supported) ?Metal.Wait else void = if (Metal.supported) null else {},
+
+    /// After the last submission writing the drawable, before handing it to
+    /// Core Animation. Never wait on an idle frame or an offscreen render.
+    pub fn presentSurface(ctx: *const Context, surface: Surface) u32 {
+        if (Metal.supported) {
+            if (ctx.metal_wait) |wait| wait(ctx.device);
+        }
+        return ctx.api.surfacePresent(surface);
+    }
 
     const Req = struct {
         adapter: ?Adapter = null,
@@ -723,7 +772,9 @@ pub const Context = struct {
         spins = 0;
         while (!req.done and spins < 100000) : (spins += 1) api.instanceProcessEvents(instance);
         const device = req.device orelse return error.NoDevice;
-        return .{ .api = api, .instance = instance, .adapter = adapter, .device = device, .queue = api.deviceGetQueue(device) };
+        var ctx = Context{ .api = api, .instance = instance, .adapter = adapter, .device = device, .queue = api.deviceGetQueue(device) };
+        if (Metal.supported and surface != null and Metal.isMetal(api, adapter)) ctx.metal_wait = Metal.lookup(api);
+        return ctx;
     }
 };
 
@@ -746,4 +797,79 @@ pub fn defaultLibraryPath() []const u8 {
         .windows => "webgpu_dawn.dll",
         else => "libwebgpu_dawn.so",
     };
+}
+
+test "Dawn Metal schedules each drawable before present and preserves the ordinary surface path" {
+    const Trace = struct {
+        calls: u32 = 0,
+        fn schedule(device: Device) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(device));
+            self.calls = self.calls * 10 + 1;
+        }
+        fn present(surface: Surface) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(surface));
+            self.calls = self.calls * 10 + 2;
+            return 17;
+        }
+    };
+    var trace = Trace{};
+    var api: Api = undefined;
+    api.surfacePresent = Trace.present;
+    var ctx = Context{ .api = &api, .device = @ptrCast(&trace), .adapter = undefined, .instance = undefined, .queue = undefined };
+    try std.testing.expectEqual(17, ctx.presentSurface(@ptrCast(&trace)));
+    try std.testing.expectEqual(2, trace.calls);
+    if (Metal.supported) {
+        trace.calls = 0;
+        ctx.metal_wait = Trace.schedule;
+        for (0..2) |_| try std.testing.expectEqual(17, ctx.presentSurface(@ptrCast(&trace)));
+        try std.testing.expectEqual(1212, trace.calls);
+    }
+}
+
+test "Dawn Metal rejects failed adapter queries and non-Metal backends" {
+    const Probe = struct {
+        backend: u32 = 0,
+        status: u32 = status_success,
+        var freed: u32 = 0;
+        fn info(adapter: Adapter, out: *AdapterInfo) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(adapter));
+            out.backend_type = self.backend;
+            return self.status;
+        }
+        fn free(_: AdapterInfo) callconv(.c) void {
+            freed += 1;
+        }
+    };
+    var api: Api = undefined;
+    api.adapterGetInfo = Probe.info;
+    api.adapterInfoFreeMembers = Probe.free;
+    var probe = Probe{ .backend = 6 }; // Vulkan
+    try std.testing.expect(!Metal.isMetal(&api, @ptrCast(&probe)));
+    probe.backend = 5;
+    try std.testing.expect(Metal.isMetal(&api, @ptrCast(&probe)));
+    probe.status = 2;
+    try std.testing.expect(!Metal.isMetal(&api, @ptrCast(&probe)));
+    try std.testing.expectEqual(2, Probe.freed);
+}
+
+test "Dawn Metal permits libraries without the optional hook" {
+    if (!Metal.supported) return error.SkipZigTest;
+    var missing: Api = undefined;
+    missing.lib = try dynlib.DynLib.open("/usr/lib/libSystem.B.dylib");
+    defer missing.lib.close();
+    try std.testing.expect(Metal.lookup(&missing) == null);
+}
+
+test "Dawn Metal scheduling requires an export from the device's own library" {
+    if (!Metal.supported) return error.SkipZigTest;
+    const path = std.c.getenv("ELECTROBUN_UI_TEST_DAWN") orelse return error.SkipZigTest;
+    var api = try Api.load(std.mem.span(path));
+    defer api.lib.close();
+    try std.testing.expect(Metal.lookup(&api) != null);
+    api.adapterRequestDevice = struct {
+        fn other(_: Adapter, _: ?*const DeviceDescriptor, _: RequestDeviceCallbackInfo) callconv(.c) Future {
+            unreachable;
+        }
+    }.other;
+    try std.testing.expect(Metal.lookup(&api) == null);
 }

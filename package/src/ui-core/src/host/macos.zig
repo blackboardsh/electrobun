@@ -179,7 +179,7 @@ pub const Window = struct {
         const view = w.api.textureCreateView(tex, null) orelse return;
         defer w.api.textureViewRelease(view);
         try w.renderer.present(view);
-        _ = w.api.surfacePresent(w.surface);
+        _ = w.ctx.presentSurface(w.surface);
         w.frames += 1;
     }
 
