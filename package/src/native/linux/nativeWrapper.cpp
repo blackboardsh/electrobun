@@ -100,6 +100,10 @@
 #include "power.h"
 #include "clipboard_formats.h"
 #include "webkit_output.h"
+#include "image_codec.h"
+#ifndef NO_APPINDICATOR
+#include "tray_image.h"
+#endif
 
 using namespace electrobun;
 
@@ -5940,6 +5944,7 @@ public:
     ZigStatusItemHandler clickHandler;
     std::string title;
     std::string imagePath;
+    images::TrayImage nativeImage;
     
     TrayItem(uint32_t id, const char* title, const char* pathToImage, bool isTemplate, ZigStatusItemHandler handler) 
         : trayId(id), indicator(nullptr), menu(nullptr), clickHandler(handler),
@@ -5994,6 +5999,7 @@ public:
         imagePath = newImage ? newImage : "";
         if (indicator && !imagePath.empty()) {
             app_indicator_set_icon_full(indicator, imagePath.c_str(), "Electrobun Tray Icon");
+            nativeImage.clear();
         }
     }
     
@@ -11732,6 +11738,40 @@ ELECTROBUN_EXPORT const char* clipboardAvailableFormats() {
 
         return strdup(result.c_str());
     });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageDecode(
+    const uint8_t* encoded, uint32_t length, uint32_t maxEdge, void* context, images::Emit emit) {
+    return images::decode(encoded, length, maxEdge, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeImageEncode(
+    const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t format, uint32_t quality,
+    void* context, images::Emit emit) {
+    return images::encode(rgba, width, height, format, quality, context, emit);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetTrayImage(
+    void* raw, const uint8_t* rgba, uint32_t width, uint32_t height,
+    uint32_t scale, uint32_t isTemplate) {
+#ifdef NO_APPINDICATOR
+    return 1;
+#else
+    if (!raw) return 6;
+    if (!scale || scale > 16000 || isTemplate > 1) return 5;
+    if (g_eventLoopStopping.load() || g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    images::TrayImage staged;
+    if (auto status = staged.stage(rgba, width, height)) return status;
+    return dispatch_sync_main([&]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 1;
+        for (const auto& [id, tray] : g_trays) {
+            if (tray.get() != raw) continue;
+            if (!tray->indicator) return 1;
+            return tray->nativeImage.replace(tray->indicator, staged) ? 0 : 4;
+        }
+        return 6;
+    });
+#endif
 }
 
 // NOTE: Removed deferred tray creation code - now creating TrayItem synchronously
