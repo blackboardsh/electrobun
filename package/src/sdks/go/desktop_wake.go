@@ -6,7 +6,7 @@ import "sync"
 
 // Each native event source owns one permanent C trampoline. A replacement
 // only changes the Go callback, preserving pending native events.
-type desktopWake[F func() | func(uint32)] struct {
+type desktopWake[F func() | func(uint32) | func(SystemAppearance)] struct {
 	mu       sync.Mutex
 	handler  F
 	changing bool
