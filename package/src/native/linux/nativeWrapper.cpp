@@ -96,6 +96,7 @@
 #include "window_management.h"
 #include "display_observer.h"
 #include "system_appearance.h"
+#include "clipboard_formats.h"
 
 using namespace electrobun;
 
@@ -11452,6 +11453,25 @@ ELECTROBUN_EXPORT int showMessageBox(const char *type,
 // ============================================================================
 // Clipboard API
 // ============================================================================
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeWriteClipboard(
+    const char* text, const char* html, const uint8_t* png, uint32_t length,
+    const char* const* paths, uint32_t count) {
+    if (g_eventLoopStopping.load() || g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 1;
+        return clipboard_formats::write(text, html, png, length, paths, count);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeReadClipboard(
+    uint32_t format, void* context, clipboard_formats::Emit emit) {
+    if (g_eventLoopStopping.load() || g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 1;
+        return clipboard_formats::read(format, context, emit);
+    });
+}
 
 // clipboardReadText - Read text from the system clipboard
 // Returns: UTF-8 string (caller must free) or NULL if no text available
