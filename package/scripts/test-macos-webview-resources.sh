@@ -63,7 +63,20 @@ fetch('/__electrobun_resource/iframe').then(
 );
 </script>
 HTML
-xcrun clang++ -std=c++20 -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgsend-selector-stubs \
+# Opt-in CPU/latency probe. Keep asserts enabled in the optimized fixture.
+# The flat fixture deliberately exercises the missing-ASAR-entry fallback.
+flags=(-std=c++20)
+if [[ "${ELECTROBUN_CEF_ASSET_BENCH:-}" == 1 ]]; then
+  flags+=(-Os)
+  archive="$tmp/archive/views/fixture"
+  mkdir -p "$archive"
+  for size in 4096 1048576; do
+    head -c "$size" /dev/zero | LC_ALL=C tr '\000' F >"$D/flat-$size.bin"
+    head -c "$size" /dev/zero | LC_ALL=C tr '\000' A >"$archive/asar-$size.bin"
+  done
+  "$V/zig-asar/zig-asar" pack "$tmp/archive" "$C/Resources/app.asar"
+fi
+xcrun clang++ "${flags[@]}" -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgsend-selector-stubs \
   -I"$V/cef" -I"$V/wgpu/macos-$(uname -m)/include" "$P/webview_resources_cef.test.mm" "$P/../shared/webview_html.cpp" \
   "$V/zig-asar/libasar.dylib" -framework Cocoa -framework WebKit -framework QuartzCore \
   -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit \

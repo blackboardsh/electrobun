@@ -2,6 +2,8 @@
 // headers and body arrive asynchronously and whose reads are short.
 #include "nativeWrapper.mm"
 #include <cassert>
+#include <algorithm>
+#include <ctime>
 
 static std::atomic<unsigned> opens, closes, offset;
 static EBResourceReady resume;
@@ -94,6 +96,88 @@ static void checkInlineHTML() {
   setWebviewHTMLContent(71, nullptr);
 }
 
+// Optional paired fixture. Include the same request creation, 64 KiB reads,
+// and byte checks in each run. CPU is sampled on the main thread only.
+static CefRefPtr<ElectrobunSchemeHandler> fixtureHandler(uint32_t id) {
+  return new ElectrobunSchemeHandler(id);
+}
+
+static void benchmarkAsset(const char *source, size_t size, char marker) {
+  const auto url = std::string("views://fixture/") + source + "-" + std::to_string(size) + ".bin";
+  const std::string expected(size, marker);
+  char chunk[64 * 1024];
+  auto read = [&] {
+    @autoreleasepool {
+      auto request = CefRequest::Create();
+      request->SetURL(url);
+      auto handler = fixtureHandler(70);
+      bool handled = false;
+      assert(handler->Open(request, handled, nullptr) && handled);
+      size_t offset = 0;
+      int count = 0;
+      while (handler->Read(chunk, sizeof(chunk), count, nullptr)) {
+        assert(count > 0 && offset + count <= size);
+        assert(!memcmp(chunk, expected.data() + offset, count));
+        offset += count;
+      }
+      assert(offset == size && !count);
+    }
+  };
+  for (int i = 0; i < 8; ++i) read();
+  const size_t n = size == 4096 ? 300 : 100;
+  std::vector<uint64_t> samples(n);
+  __block uint64_t last = 0, gap = 0, mainCPU = 0;
+  auto timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+  void (^pulse)(void) = ^{
+    const auto now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    gap = std::max(gap, now - last);
+    last = now;
+  };
+  dispatch_source_set_event_handler(timer, pulse);
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    last = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    mainCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC),
+                              NSEC_PER_MSEC, 0);
+    dispatch_resume(timer);
+  });
+  const auto start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+  for (auto& sample : samples) {
+    const auto t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    read();
+    sample = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+  }
+  const auto wall = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    dispatch_source_cancel(timer);
+    pulse();
+    mainCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - mainCPU;
+  });
+  std::sort(samples.begin(), samples.end());
+  printf("CEF_ASSET {\"source\":\"%s\",\"bytes\":%zu,\"n\":%zu,\"wall_ms\":%.3f,"
+         "\"main_cpu_ms\":%.3f,\"max_main_gap_ms\":%.3f,\"p50_us\":%.3f,\"p95_us\":%.3f}\n",
+         source, size, n, wall / 1e6, mainCPU / 1e6, gap / 1e6,
+         samples[n / 2] / 1e3, samples[n * 95 / 100 - 1] / 1e3);
+  fflush(stdout);
+}
+
+static int runAssetBenchmark() {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    @autoreleasepool {
+      for (int round = 0; round < 3; ++round) {
+        for (size_t size : {4096, 1048576}) {
+          benchmarkAsset("flat", size, 'F');
+          benchmarkAsset("asar", size, 'A');
+        }
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ CefQuitMessageLoop(); });
+  });
+  CefRunMessageLoop();
+  CefShutdown();
+  return 0;
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     [ElectrobunNSApplication sharedApplication];
@@ -111,6 +195,8 @@ int main(int argc, char **argv) {
     CefMainArgs args(argc, argv);
     g_app = new ElectrobunApp();
     if (!CefInitialize(args, settings, g_app, nullptr)) return 2;
+    const char *bench = getenv("ELECTROBUN_CEF_ASSET_BENCH");
+    if (bench && !strcmp(bench, "1")) return runAssetBenchmark();
     setWebviewHTMLContent(6, "ignored before startup");
     assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
