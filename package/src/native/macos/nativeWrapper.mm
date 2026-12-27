@@ -37,6 +37,7 @@ static bool wgpuDebugEnabled() {
 #include "overlay_mask.h"
 #include "spell_check.h"
 #include "notifications.h"
+#include "login_item.h"
 #include "screen_api.h"
 #include "menu_builder.h"
 #include "dock.h"
@@ -9999,6 +10000,24 @@ static ElectrobunNotificationController *getNotificationController() {
     notificationController = [[ElectrobunNotificationController alloc] initWithCenter:center legacyCenter:legacy];
   }
   return notificationController;
+}
+
+static uint32_t accessLoginItem(electrobun::LoginOperation operation, uint32_t *state) {
+  if (!state) return 5;
+  *state = 3;
+  if (g_eventLoopStopping.load()) return 9;
+  @autoreleasepool {
+    return electrobun::loginItem(electrobun::mainLoginService(), operation, state);
+  }
+}
+
+extern "C" uint32_t electrobunNativeGetLoginItem(uint32_t *state) {
+  return accessLoginItem(electrobun::LoginOperation::Query, state);
+}
+
+extern "C" uint32_t electrobunNativeSetLoginItem(bool enabled, uint32_t *state) {
+  return accessLoginItem(enabled ? electrobun::LoginOperation::Enable
+                                 : electrobun::LoginOperation::Disable, state);
 }
 
 typedef void (*NotificationEventHandler)(const char *);

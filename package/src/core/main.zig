@@ -6429,3 +6429,41 @@ test "instance claims forward once and release permits a new primary" {
 comptime {
     if (builtin.is_test) _ = @import("streams.zig");
 }
+
+fn loginItem(request: ?bool, out: ?*u32) api.Status {
+    const state = out orelse return .invalid_argument;
+    state.* = 3;
+    if (builtin.os.tag == .macos) {
+        const Get = *const fn (*u32) callconv(.c) u32;
+        const Set = *const fn (bool, *u32) callconv(.c) u32;
+        const code = if (request) |enable| blk: {
+            const set = lookupNativeSymbol(Set, "electrobunNativeSetLoginItem") orelse return .unavailable;
+            break :blk set(enable, state);
+        } else blk: {
+            const get = lookupNativeSymbol(Get, "electrobunNativeGetLoginItem") orelse return .unavailable;
+            break :blk get(state);
+        };
+        if (state.* > 3) {
+            state.* = 3;
+            return .failed;
+        }
+        return std.enums.fromInt(api.Status, code) orelse .failed;
+    }
+    const login = if (builtin.os.tag == .windows) @import("login_windows.zig") else @import("login_linux.zig");
+    return if (request) |enabled| login.set(coreIo(), enabled, state) else login.get(coreIo(), state);
+}
+
+export fn electrobunGetLoginItem(state: ?*u32) api.Status {
+    return loginItem(null, state);
+}
+
+export fn electrobunSetLoginItem(enabled: bool, state: ?*u32) api.Status {
+    return loginItem(enabled, state);
+}
+
+test "login item ABI requires caller storage even for a change request" {
+    try std.testing.expectEqual(.invalid_argument, electrobunGetLoginItem(null));
+    try std.testing.expectEqual(.invalid_argument, electrobunSetLoginItem(true, null));
+    _ = @import("login_linux.zig");
+    _ = @import("login_windows.zig");
+}

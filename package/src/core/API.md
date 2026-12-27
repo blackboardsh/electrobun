@@ -261,3 +261,19 @@ escapes are preserved, and absolute file paths become escaped file URLs.
 Plain arguments including an ordinary `--` remain second-instance events.
 The marker is a routing convention, never proof of origin or authorization.
 Multi-instance apps continue to receive the raw launch arguments.
+
+### Launch at login
+
+Use electrobunGetLoginItem(uint32_t *state) to query and
+electrobunSetLoginItem(bool enabled, uint32_t *state) after a user choice.
+Both return the standard status. The output values are 0 disabled, 1 enabled,
+2 awaiting approval, and 3 not found. Inspect the status first. A denied
+enable can return state 2. Refresh after the user changes OS settings.
+Missing wrapper symbols or unsupported installations report unavailable.
+No background observer is installed.
+
+The macOS implementation uses the current app's SMAppService. Windows
+targets the installed per-user launcher and respects Startup Apps settings.
+Linux manages only the app's own XDG autostart entry. Uninstall leaves
+externally edited entries untouched. OS or enterprise policy may still
+prevent an enabled app from starting.
