@@ -113,6 +113,35 @@ pub const WindowFocusHandler = *const fn (u32) callconv(.c) void;
 pub const WindowBlurHandler = *const fn (u32) callconv(.c) void;
 pub const WindowKeyHandler = *const fn (u32, u32, u32, u32, u32) callconv(.c) void;
 pub const DecideNavigationHandler = *const fn (u32, [*:0]const u8) callconv(.c) u32;
+pub const WebviewLifecycleWakeHandler = *const fn (webview_id: u32) callconv(.c) void;
+pub const WebviewLifecyclePhase = enum(u32) {
+    started = 1,
+    redirected = 2,
+    committed = 3,
+    finished = 4,
+    failed = 5,
+    blocked = 6,
+    @"renderer-gone" = 7,
+    cancelled = 8,
+    destroyed = 9,
+};
+
+/// Authoritative main-document events from Core, independent of page messages.
+/// Gaps in sequence mean older events were dropped. On renderer-gone, remove
+/// the view and recreate with a fresh ID. A destroyed event ends its queue.
+pub const WebviewLifecycleEvent = struct {
+    webviewId: u32,
+    sequence: u64,
+    navigationId: u64,
+    documentEpoch: u64,
+    phase: WebviewLifecyclePhase,
+    url: []const u8,
+    code: i32,
+    reason: []const u8,
+
+    const max_bytes = 32768;
+};
+
 pub const WebviewEventHandler = *const fn (u32, [*:0]const u8, [*:0]const u8) callconv(.c) void;
 pub const WebviewPostMessageHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
 pub const StatusItemHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
@@ -1445,6 +1474,7 @@ pub const Core = struct {
     updater_configured: bool = false,
     notification_handler_registered: bool = false,
     display_change_registered: bool = false,
+    webview_lifecycle_registered: bool = false,
     launch_wake_registered: bool = false,
     instance_primary: bool = false,
 
@@ -1593,6 +1623,8 @@ pub const Core = struct {
     const SessionClearStorageDataFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
     const ReleaseInstanceFn = *const fn () callconv(.c) u32;
     const ClaimInstanceFn = *const fn ([*]const u8, u32, *u32) callconv(.c) u32;
+    const SetWebviewLifecycleWakeHandlerFn = *const fn (?WebviewLifecycleWakeHandler) callconv(.c) u32;
+    const ReadWebviewLifecycleEventFn = *const fn (u32, [*]u8, u32, *u32) callconv(.c) u32;
     const SetLaunchWakeHandlerFn = *const fn (?LaunchWakeHandler) callconv(.c) u32;
     const ReadLaunchEventFn = *const fn (?[*]u8, u32, *u32) callconv(.c) u32;
     const SetURLOpenHandlerFn = *const fn (?URLOpenHandler) callconv(.c) void;
@@ -1764,6 +1796,8 @@ pub const Core = struct {
         session_clear_storage_data: SessionClearStorageDataFn,
         release_instance: ?ReleaseInstanceFn,
         claim_instance: ?ClaimInstanceFn,
+        set_webview_lifecycle_wake_handler: ?SetWebviewLifecycleWakeHandlerFn,
+        read_webview_lifecycle_event: ?ReadWebviewLifecycleEventFn,
         set_launch_wake_handler: ?SetLaunchWakeHandlerFn,
         read_launch_event: ?ReadLaunchEventFn,
         set_url_open_handler: SetURLOpenHandlerFn,
@@ -1954,6 +1988,8 @@ pub const Core = struct {
                 .session_clear_storage_data = lib.lookup(SessionClearStorageDataFn, "sessionClearStorageData") orelse return error.MissingCoreSymbol,
                 .release_instance = lib.lookup(ReleaseInstanceFn, "electrobunReleaseInstance"),
                 .claim_instance = lib.lookup(ClaimInstanceFn, "electrobunClaimInstance"),
+                .set_webview_lifecycle_wake_handler = lib.lookup(SetWebviewLifecycleWakeHandlerFn, "electrobunSetWebviewLifecycleWakeHandler"),
+                .read_webview_lifecycle_event = lib.lookup(ReadWebviewLifecycleEventFn, "electrobunReadWebviewLifecycleEvent"),
                 .set_launch_wake_handler = lib.lookup(SetLaunchWakeHandlerFn, "electrobunSetLaunchWakeHandler"),
                 .read_launch_event = lib.lookup(ReadLaunchEventFn, "electrobunReadLaunchEvent"),
                 .set_url_open_handler = lib.lookup(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return error.MissingCoreSymbol,
@@ -2005,6 +2041,7 @@ pub const Core = struct {
     pub fn close(self: *Core) void {
         if (self.instance_primary) self.releaseInstance() catch {};
         if (self.display_change_registered) self.setDisplayChangeHandler(null) catch {};
+        if (self.webview_lifecycle_registered) self.setWebviewLifecycleWakeHandler(null) catch {};
         if (self.launch_wake_registered) self.setLaunchWakeHandler(null) catch {};
         if (self.notification_handler_registered) _ = self.setNotificationHandler(null);
         self.shutdownConfiguredUpdater();
@@ -2447,6 +2484,49 @@ pub const Core = struct {
     pub fn reloadWebview(self: *Core, webview_id: u32) !void {
         self.symbols.webview_reload(webview_id);
         try self.ensureLastCallSucceeded();
+    }
+
+    /// Opt in once before creating views. Serialize changes on the owning Core.
+    /// A wake runs on the producer thread. Only schedule a drain there and
+    /// also drain after view creation. Pass null to unsubscribe. Older cores
+    /// return error.Unavailable without falling back to page events.
+    pub fn setWebviewLifecycleWakeHandler(self: *Core, handler: ?WebviewLifecycleWakeHandler) !void {
+        const set = self.symbols.set_webview_lifecycle_wake_handler orelse return error.Unavailable;
+        if (handler != null and self.symbols.read_webview_lifecycle_event == null) return error.Unavailable;
+        const previous = self.webview_lifecycle_registered;
+        self.webview_lifecycle_registered = handler != null;
+        errdefer self.webview_lifecycle_registered = previous;
+        try checkCoreStatus(set(handler));
+    }
+
+    /// Use one reader per view, draining until error.WouldBlock or
+    /// error.InvalidHandle after destruction. Each result owns its strings.
+    /// Call deinit() on the parsed result when done.
+    pub fn readWebviewLifecycleEvent(self: *Core, webview_id: u32) !std.json.Parsed(WebviewLifecycleEvent) {
+        const read = self.symbols.read_webview_lifecycle_event orelse return error.Unavailable;
+        var small: [2048]u8 = undefined;
+        var buffer: []u8 = &small;
+        defer if (buffer.len > small.len) self.allocator.free(buffer);
+        var len: u32 = 0;
+        var status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
+        if (status == 7) {
+            if (len <= small.len or len > WebviewLifecycleEvent.max_bytes) return error.ElectrobunCoreFailure;
+            // Queue overflow can replace the head between reads. Cover the
+            // largest event in one retry, with no allocation on empty reads.
+            buffer = try self.allocator.alloc(u8, WebviewLifecycleEvent.max_bytes);
+            len = 0;
+            status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
+            if (status == 7) return error.ElectrobunCoreFailure;
+        }
+        try checkCoreStatus(status);
+        if (len == 0 or len > buffer.len) return error.ElectrobunCoreFailure;
+        const parsed = try std.json.parseFromSlice(WebviewLifecycleEvent, self.allocator, buffer[0..len], .{
+            .allocate = .alloc_always,
+            .ignore_unknown_fields = true,
+        });
+        errdefer parsed.deinit();
+        if (parsed.value.webviewId != webview_id) return error.ElectrobunCoreFailure;
+        return parsed;
     }
 
     pub fn removeWebview(self: *Core, webview_id: u32) !void {
@@ -4836,6 +4916,104 @@ test "webview navigation targets the requested view and preserves history order"
     try core.webviewGoForward(19);
     try core.reloadWebview(19);
     try std.testing.expectEqual(4, Native.stage);
+}
+
+test "webview lifecycle is opt-in and registration failures preserve the previous handler" {
+    const Native = struct {
+        var status: u32 = 0;
+        var queued: u32 = 0;
+        fn wake(view: u32) callconv(.c) void {
+            queued = view;
+        }
+        fn set(handler: ?WebviewLifecycleWakeHandler) callconv(.c) u32 {
+            if (status == 0) {
+                if (handler) |dispatch| dispatch(42);
+            }
+            return status;
+        }
+        fn read(_: u32, _: [*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            return 8;
+        }
+    };
+    var core: Core = undefined;
+    core.webview_lifecycle_registered = false;
+    core.symbols.set_webview_lifecycle_wake_handler = null;
+    core.symbols.read_webview_lifecycle_event = null;
+    try std.testing.expectError(error.Unavailable, core.setWebviewLifecycleWakeHandler(Native.wake));
+    try std.testing.expectError(error.Unavailable, core.readWebviewLifecycleEvent(42));
+    core.symbols.set_webview_lifecycle_wake_handler = Native.set;
+    try std.testing.expectError(error.Unavailable, core.setWebviewLifecycleWakeHandler(Native.wake));
+    try std.testing.expectEqual(0, Native.queued);
+    core.symbols.read_webview_lifecycle_event = Native.read;
+    Native.status = 1;
+    try std.testing.expectError(error.Unavailable, core.setWebviewLifecycleWakeHandler(Native.wake));
+    try std.testing.expect(!core.webview_lifecycle_registered);
+    Native.status = 0;
+    try core.setWebviewLifecycleWakeHandler(Native.wake);
+    try std.testing.expect(core.webview_lifecycle_registered);
+    try std.testing.expectEqual(42, Native.queued);
+    try std.testing.expectError(error.WouldBlock, core.readWebviewLifecycleEvent(42));
+    Native.status = 9;
+    try std.testing.expectError(error.Closed, core.setWebviewLifecycleWakeHandler(null));
+    try std.testing.expect(core.webview_lifecycle_registered);
+    Native.status = 0;
+    try core.setWebviewLifecycleWakeHandler(null);
+    try std.testing.expect(!core.webview_lifecycle_registered);
+}
+
+test "webview lifecycle retries a changed queue head, owns event strings and validates identity" {
+    const Native = struct {
+        const gone =
+            \\{"webviewId":42,"sequence":12,"navigationId":9007199254740993,"documentEpoch":7,"phase":"renderer-gone","url":"https://example.org/🐇","code":-3,"reason":"crashed","newField":true}
+        ;
+        const destroyed =
+            \\{"webviewId":42,"sequence":13,"navigationId":0,"documentEpoch":7,"phase":"destroyed","url":"","code":0,"reason":""}
+        ;
+        var calls: usize = 0;
+        fn read(view: u32, bytes: [*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            if (view == 43) {
+                len.* = WebviewLifecycleEvent.max_bytes + 1;
+                return 7;
+            }
+            if (view == 44) {
+                len.* = destroyed.len;
+                @memcpy(bytes[0..destroyed.len], destroyed);
+                return 0;
+            }
+            if (view != 42 or calls >= 3) return 6;
+            calls += 1;
+            if (calls == 1) {
+                len.* = 2100;
+                return 7;
+            }
+            const data: []const u8 = if (calls == 2) gone else destroyed;
+            // Simulate replacement with a larger head after overflow.
+            const size = if (calls == 2) WebviewLifecycleEvent.max_bytes else data.len;
+            if (capacity < size) return 7;
+            @memcpy(bytes[0..data.len], data);
+            @memset(bytes[data.len..size], ' ');
+            len.* = @intCast(size);
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.read_webview_lifecycle_event = Native.read;
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.readWebviewLifecycleEvent(43));
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.readWebviewLifecycleEvent(44));
+    const gone = try core.readWebviewLifecycleEvent(42);
+    defer gone.deinit();
+    const destroyed = try core.readWebviewLifecycleEvent(42);
+    defer destroyed.deinit();
+    try std.testing.expectEqual(WebviewLifecyclePhase.destroyed, destroyed.value.phase);
+    try std.testing.expectError(error.InvalidHandle, core.readWebviewLifecycleEvent(42));
+    try std.testing.expectEqual(WebviewLifecyclePhase.@"renderer-gone", gone.value.phase);
+    try std.testing.expectEqual(12, gone.value.sequence);
+    try std.testing.expectEqual(9007199254740993, gone.value.navigationId);
+    try std.testing.expectEqual(7, gone.value.documentEpoch);
+    try std.testing.expectEqual(-3, gone.value.code);
+    try std.testing.expectEqualStrings("crashed", gone.value.reason);
+    try std.testing.expectEqualStrings("https://example.org/🐇", gone.value.url);
 }
 
 test "launch wake can detach immediately and reads do not consume short buffers" {
