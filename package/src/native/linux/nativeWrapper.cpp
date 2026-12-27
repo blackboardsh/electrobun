@@ -668,7 +668,7 @@ bool isCEFAvailable() {
 static bool readViewFile(uint32_t id, const std::string& path, std::string& data) {
     if (path.empty()) return false;
     std::string root;
-    {
+    if (id) {
         std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
         const auto it = g_webviewViewsRoot.find(id);
         if (it != g_webviewViewsRoot.end()) root = it->second;
@@ -6223,11 +6223,13 @@ void applyApplicationMenuToX11Window(X11Window* x11win) {
     fflush(stdout);
 }
 
-static uint32_t webviewIdForSchemeRequest(WebKitURISchemeRequest* request) {
+static uint32_t webviewIdForSchemeRequest(WebKitURISchemeRequest* request, uint32_t* registeredId = nullptr) {
+    if (registeredId) *registeredId = 0;
     WebKitWebView* requestingWebView = webkit_uri_scheme_request_get_web_view(request);
     if (!requestingWebView) return 0;
     const uint32_t storedWebviewId = GPOINTER_TO_UINT(
         g_object_get_data(G_OBJECT(requestingWebView), kWebviewIdDataKey));
+    if (storedWebviewId && !registeredId) return storedWebviewId;
     std::lock_guard<std::mutex> lock(g_webviewMapMutex);
     if (storedWebviewId != 0) {
         // Initial loads can precede registration. Once registered, a numeric
@@ -6235,11 +6237,16 @@ static uint32_t webviewIdForSchemeRequest(WebKitURISchemeRequest* request) {
         const auto it = g_webviewMap.find(storedWebviewId);
         if (it == g_webviewMap.end()) return storedWebviewId;
         auto* owner = dynamic_cast<WebKitWebViewImpl*>(it->second.get());
-        return owner && owner->webview == GTK_WIDGET(requestingWebView) ? storedWebviewId : 0;
+        if (!owner || owner->webview != GTK_WIDGET(requestingWebView)) return 0;
+        *registeredId = storedWebviewId;
+        return storedWebviewId;
     }
     for (auto& [id, view] : g_webviewMap) {
         auto* wkImpl = dynamic_cast<WebKitWebViewImpl*>(view.get());
-        if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) return id;
+        if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) {
+            if (registeredId) *registeredId = id;
+            return id;
+        }
     }
     return 0;
 }
@@ -6286,7 +6293,10 @@ static void handleAppDataURIScheme(WebKitURISchemeRequest* request, gpointer use
 
 // views:// URI scheme handler callback
 static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_data) {
-    const uint32_t requestingWebviewId = webviewIdForSchemeRequest(request);
+    // The stored ID can authorize packaged views before registration.
+    // Only a registered widget can select per-view HTML or a custom root.
+    uint32_t registeredId;
+    const uint32_t requestingWebviewId = webviewIdForSchemeRequest(request, &registeredId);
     if (!protocolAllowed(requestingWebviewId, false)) {
         GError* error = g_error_new(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "views:// is not enabled");
         webkit_uri_scheme_request_finish_error(request, error);
@@ -6297,7 +6307,7 @@ static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_
     
     const auto path = normalizeViewsRelativePath(uri ? uri : "");
     if (path == "internal/index.html") {
-        auto html = webviewHTML.snapshot(requestingWebviewId);
+        auto html = webviewHTML.snapshot(registeredId);
         if (!html) {
             static const auto fallback = std::make_shared<const std::string>(
                 "<html><body>No content set</body></html>");
@@ -6313,7 +6323,7 @@ static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_
     std::string contents;
     // WebKit historically rejected zero-length files (g_memdup2 returned
     // null), while empty inline HTML and CEF files remain valid responses.
-    if (!readViewFile(requestingWebviewId, path, contents) || contents.empty()) {
+    if (!readViewFile(registeredId, path, contents) || contents.empty()) {
         GError* error = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "File not found: %s", path.c_str());
         webkit_uri_scheme_request_finish_error(request, error);
         g_error_free(error);
