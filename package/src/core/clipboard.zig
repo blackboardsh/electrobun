@@ -31,7 +31,7 @@ fn validHeader(b: []const u8) bool {
 
 // Validate the bounded PNG envelope without decompressing untrusted pixels
 // or allocating a second copy of the encoded image.
-fn validPNG(data: []const u8) bool {
+pub fn validPNG(data: []const u8) bool {
     if (data.len > max_png or !std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return false;
     var remaining = data[8..];
     var color: ?u8 = null;

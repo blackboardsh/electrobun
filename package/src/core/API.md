@@ -539,6 +539,67 @@ their respective operations below except that the wake argument has type
 `void (*wake)(void)`. Hosts that use these entry points check their outstanding
 tokens for completion on wake and after registration, since completion can be
 inline. Each operation retains its own callback. Read and release rules are unchanged.
+## WebView print dialogs, PDF and snapshots
+
+```c
+uint32_t electrobunWebviewOutputCapabilities(uint32_t viewId, uint32_t *flags);
+uint32_t electrobunStartWebviewOutput(uint32_t viewId, uint32_t kind,
+    const char *path, const char *optionsJSON, void (*wake)(uint64_t), uint64_t *token);
+uint32_t electrobunStartWebviewOutputWithWake(uint32_t viewId, uint32_t kind,
+    const char *path, const char *optionsJSON, void (*wake)(void), uint64_t *token);
+uint32_t electrobunReadWebviewOutput(uint32_t viewId, uint64_t token);
+uint32_t electrobunCancelWebviewOutput(uint32_t viewId, uint64_t token);
+uint32_t electrobunReleaseWebviewOutput(uint32_t viewId, uint64_t token);
+```
+
+Only the trusted host may supply paths, operation tokens and view IDs. Query
+the actual view and renderer before offering output. Use exactly one kind.
+
+| Capability bit | Meaning |
+| --- | --- |
+| 1 | Print dialog with explicit user interaction |
+| 2 | PDF export |
+| 4 | PNG capture of the WebView viewport independent of screen occlusion |
+| 8 | Print dialog page settings |
+| 16 | PDF page settings |
+| 32 | Launch-only print dialog. Success indicates the platform accepted opening its UI. Job submission and completion are unknown. |
+
+Use a null or empty path for print. No API silently selects a printer.
+Export requires a new absolute UTF-8 path (up to 128 KiB, subject to OS
+limits), an existing parent directory and a .pdf or .png extension as
+appropriate. Core retains the directory handle and leaf name. Native code
+receives no path. Core checks the PDF envelope (up to 64 MiB) or PNG
+structure (same limits as clipboard), stages the data and links it without
+replacing any existing file. A conflicting destination returns denied.
+No browser-script, screen-capture or print-to-default-printer fallback is
+attempted. The renderer must bind output to the original document.
+
+Use null, an empty string or {} for renderer defaults. When supported for
+print or PDF, the following complete JSON object specifies page dimensions
+and margins in points (72 per inch). Swap width and height for landscape.
+Both dimensions must be 36–14400, margins nonnegative with at least one
+point of printable content per axis. Numbers must be finite. Options accept
+up to 2048 UTF-8 bytes. Snapshots accept defaults only.
+
+```json
+{"width":612,"height":792,"marginTop":36,"marginRight":36,"marginBottom":36,"marginLeft":36}
+```
+
+Start accepts up to 16 outstanding jobs across the process, one per view.
+On ok, keep the returned 64-bit token intact. The optional wake runs on a
+producer thread and can arrive before start returns. Queue a status check
+and return promptly. Runtimes unable to marshal a 64-bit callback argument
+should use WithWake and inspect their pending jobs. Check once after start.
+Read returns would_block while pending, otherwise the terminal status
+without consuming it. Release terminal results before reusing the view.
+Keep callback code alive through release or removal.
+
+Cancel is idempotent until release. An accepted cancellation makes status
+terminal immediately. It cannot retract an already accepted dialog, submitted
+job or published file. Navigation and renderer loss cancel pending work.
+Removal and shutdown drop pending jobs without waking a destroyed owner.
+Late completions cannot publish a cancelled or released result.
+
 ## Native Save As
 
 ```c

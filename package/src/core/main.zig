@@ -3224,6 +3224,7 @@ export fn electrobun_core_run_main_thread(
     in_native_event_loop = false;
     shutdownFileDrags();
     shutdownSaveAs();
+    shutdownWebviewOutputs();
     shutdownWebviewEvents();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(500);
@@ -4363,10 +4364,7 @@ fn nativePolicyRequest(id: u32, epoch: u64, origin: ?[*:0]const u8, main: bool, 
 fn releaseWebviewPolicy(p: *policy.Policy) void {
     p.transition(.destroyed, null);
     policy_count -= 1;
-    if (policy_count == 0 and webview_wake == null) {
-        if (webview_event_setter) |detach| detach(null);
-        webview_event_setter = null;
-    }
+    detachUnusedWebviewEvents();
     if (p.waking == std.Thread.getCurrentId()) {
         p.destroy_after_wake = true;
         return;
@@ -4776,10 +4774,23 @@ fn nativeWebviewLifecycle(id: u32, phase: u32, url: ?[*:0]const u8, code: i32, r
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
     const view = webview_registry.getPtr(id) orelse return;
-    if (view.policy) |p| p.transition(@fromBackingInt(@intCast(phase)), url);
+    const event: lifecycle.Phase = @fromBackingInt(@intCast(phase));
+    if (view.policy) |p| p.transition(event, url);
+    var dismiss: ?view_output.Dismiss = null;
+    if (webview_outputs.count != 0) switch (event) {
+        .started, .committed, .failed, .cancelled, .@"renderer-gone" => {
+            if (webview_outputs.byView(id)) |job| dismiss = cancelWebviewOutputLocked(job);
+        },
+        else => {},
+    };
     if (webview_wake != null) {
-        webview_events.record(id, @fromBackingInt(@intCast(phase)), url, code, reason);
+        webview_events.record(id, event, url, code, reason);
         dispatchWebviewWakes();
+    }
+    if (dismiss) |d| {
+        webview_registry_mutex.unlock(coreIo());
+        dismissWebviewOutput(d);
+        webview_registry_mutex.lockUncancelable(coreIo());
     }
 }
 
@@ -4797,7 +4808,7 @@ fn setWebviewLifecycleConsumer(handler: ?lifecycle.Wake, setter: ?lifecycle.Sett
     if (webview_wake != handler) {
         webview_events.clear();
         webview_wake = handler;
-        if (policy_count == 0) {
+        if (policy_count == 0 and webview_outputs.count == 0) {
             if (webview_event_setter) |detach| detach(null);
             webview_event_setter = setter;
             if (setter) |attach| attach(nativeWebviewLifecycle);
@@ -4871,6 +4882,7 @@ export fn webviewRemove(webview_id: u32) void {
     webview_registry_mutex.lockUncancelable(coreIo());
     const removed = webview_registry.fetchRemove(webview_id);
     if (removed) |entry| if (entry.value.downloads) |q| releaseWebviewDownloads(q);
+    const output_cancel = if (webview_outputs.byView(webview_id)) |job| removeWebviewOutputLocked(job.token) else null;
     if (removed) |entry| if (entry.value.policy) |p| releaseWebviewPolicy(p);
     if (removed != null and webview_wake != null) {
         webview_events.record(webview_id, .destroyed, null, 0, null);
@@ -4878,6 +4890,7 @@ export fn webviewRemove(webview_id: u32) void {
     }
     webview_registry_mutex.unlock(coreIo());
 
+    if (output_cancel) |d| d.run();
     const webview = if (removed) |entry| entry.value.ptr else null;
     const socket_handle = if (removed) |entry| entry.value.socket_handle else null;
     if (socket_handle) |handle| {
@@ -6040,6 +6053,361 @@ export fn isDockIconVisible() bool {
     return is_dock_icon_visible();
 }
 
+const view_output = @import("webview_output.zig");
+var webview_outputs: view_output.Registry = .{};
+
+fn detachUnusedWebviewEvents() void {
+    if (webview_outputs.count == 0 and policy_count == 0 and webview_wake == null) {
+        if (webview_event_setter) |detach| detach(null);
+        webview_event_setter = null;
+    }
+}
+
+export fn electrobunWebviewOutputCapabilities(id: u32, out: ?*u32) api.Status {
+    const flags = out orelse return .invalid_argument;
+    flags.* = 0;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    const backend = view_output.Backend.load(lookupOptionalNativeSymbol) orelse return .unavailable;
+    return outputCapabilities(backend, id, flags);
+}
+
+fn outputCapabilities(backend: view_output.Backend, id: u32, flags: *u32) api.Status {
+    var supported: u32 = 0;
+    const status = windowStatus(backend.query(id, &supported));
+    if (status != .ok) return status;
+    flags.* = supported & 63;
+    return .ok;
+}
+
+export fn electrobunStartWebviewOutput(id: u32, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startWebviewOutput(id, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .token = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunStartWebviewOutputWithWake(id: u32, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startWebviewOutput(id, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .plain = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+fn startWebviewOutput(id: u32, raw: u32, path: [*:0]const u8, json: [*:0]const u8, wake: ?view_output.Wake, out: ?*u64, comptime lookup: anytype) api.Status {
+    const handle = out orelse return .invalid_argument;
+    handle.* = 0;
+    const kind = std.enums.fromInt(view_output.Kind, raw) orelse return .invalid_argument;
+    const paths = @import("file_paths.zig");
+    const name = paths.bounded(path, paths.max_path) orelse return .invalid_argument;
+    if (!view_output.validPath(kind, name)) return .invalid_argument;
+    const settings = view_output.Settings.parse(json) catch return .invalid_argument;
+    if (settings != null and kind == .snapshot) return .invalid_argument;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    const backend = view_output.Backend.load(lookup) orelse return .unavailable;
+    var flags: u32 = 0;
+    const status = outputCapabilities(backend, id, &flags);
+    if (status != .ok) return status;
+    if (flags & raw == 0 or (settings != null and flags & (raw << 3) == 0)) return .unavailable;
+
+    const io = coreIo();
+    var target = if (kind != .print) view_output.Target.open(io, name) catch |err| return view_output.fileStatus(err) else null;
+    defer if (target) |dest| dest.close(io);
+    const token = blk: {
+        webview_registry_mutex.lockUncancelable(io);
+        defer webview_registry_mutex.unlock(io);
+        if (webview_outputs.closed) return .closed;
+        if (!webview_registry.contains(id)) return .invalid_handle;
+        const token = webview_outputs.reserve(id, kind, target, backend.cancel, wake) orelse return .would_block;
+        target = null;
+        if (webview_event_setter == null) {
+            webview_event_setter = backend.lifecycle;
+            backend.lifecycle(nativeWebviewLifecycle);
+        }
+        break :blk token;
+    };
+    const accepted = windowStatus(backend.start(id, raw, if (settings) |*page| page else null, token, webviewOutputDone));
+    webview_registry_mutex.lockUncancelable(io);
+    const entry = webview_outputs.find(token) orelse {
+        webview_registry_mutex.unlock(io);
+        if (accepted == .ok) backend.cancel(token);
+        return .invalid_handle;
+    };
+    if (accepted != .ok) {
+        _ = webview_outputs.remove(io, token);
+        detachUnusedWebviewEvents();
+        webview_registry_mutex.unlock(io);
+        return accepted;
+    }
+    handle.* = token;
+    entry.published = true;
+    const result = entry.status;
+    const should_cancel = result == .cancelled and !entry.finishing;
+    webview_registry_mutex.unlock(io);
+    if (should_cancel) backend.cancel(token);
+    if (result != .would_block) notifyWebviewOutput(token);
+    return .ok;
+}
+
+fn notifyWebviewOutput(token: u64) void {
+    const io = coreIo();
+    webview_registry_mutex.lockUncancelable(io);
+    defer webview_registry_mutex.unlock(io);
+    const entry = webview_outputs.find(token) orelse return;
+    if (!entry.published) return;
+    const wake = entry.wake orelse return;
+    entry.wake = null;
+    entry.waking = std.Thread.getCurrentId();
+    webview_registry_mutex.unlock(io);
+    wake.dispatch(token);
+    webview_registry_mutex.lockUncancelable(io);
+    if (webview_outputs.find(token)) |live| live.waking = null;
+    webview_dispatch_complete.broadcast(io);
+}
+
+fn webviewOutputDone(token: u64, code: u32, bytes: ?[*]const u8, len: u32) callconv(.c) void {
+    const io = coreIo();
+    var status = switch (windowStatus(code)) {
+        .ok, .unavailable, .denied, .cancelled, .closed => |result| result,
+        else => api.Status.failed,
+    };
+    const kind, const target = blk: {
+        webview_registry_mutex.lockUncancelable(io);
+        defer webview_registry_mutex.unlock(io);
+        const entry = webview_outputs.find(token) orelse return;
+        if (entry.status != .would_block or entry.finishing) return;
+        entry.finishing = true;
+        const dest = entry.target;
+        entry.target = null;
+        break :blk .{ entry.kind, dest };
+    };
+    defer if (target) |dest| dest.close(io);
+    var file: ?std.Io.File.Atomic = null;
+    defer if (file) |*staged| staged.deinit(io);
+    if (status == .ok) {
+        if (target) |dest| {
+            file = dest.stage(io, kind, bytes, len) catch |err| blk: {
+                status = view_output.fileStatus(err);
+                break :blk null;
+            };
+        } else if (bytes != null or len != 0) status = .failed;
+    }
+    publishWebviewOutput(token, status, if (file) |*staged| staged else null);
+}
+
+fn publishWebviewOutput(token: u64, result: api.Status, file: ?*std.Io.File.Atomic) void {
+    const io = coreIo();
+    {
+        webview_registry_mutex.lockUncancelable(io);
+        defer webview_registry_mutex.unlock(io);
+        const entry = webview_outputs.find(token) orelse return;
+        if (entry.status != .would_block) return;
+        // Only the final no-replace operation races cancellation. Validation
+        // and all payload writes run outside the registry mutex.
+        entry.status = result;
+        if (file) |staged| staged.link(io) catch |err| {
+            entry.status = view_output.fileStatus(err);
+        };
+    }
+    notifyWebviewOutput(token);
+}
+
+export fn electrobunReadWebviewOutput(id: u32, token: u64) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const entry = webview_outputs.owned(id, token) orelse return .invalid_handle;
+    return entry.status;
+}
+
+fn cancelWebviewOutputLocked(entry: *view_output.Entry) ?view_output.Dismiss {
+    if (entry.status != .would_block) return null;
+    entry.status = .cancelled;
+    entry.clear(coreIo());
+    return if (entry.published) entry.dismiss() else null;
+}
+
+fn dismissWebviewOutput(dismiss: view_output.Dismiss) void {
+    dismiss.run();
+    notifyWebviewOutput(dismiss.token);
+}
+
+export fn electrobunCancelWebviewOutput(id: u32, token: u64) api.Status {
+    const dismiss = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const entry = webview_outputs.owned(id, token) orelse return .invalid_handle;
+        break :blk cancelWebviewOutputLocked(entry);
+    };
+    if (dismiss) |d| dismissWebviewOutput(d);
+    return .ok;
+}
+
+fn removeWebviewOutputLocked(token: u64) ?view_output.Dismiss {
+    const io = coreIo();
+    while (webview_outputs.find(token)) |entry| {
+        if (entry.waking == null or entry.waking == std.Thread.getCurrentId()) break;
+        webview_dispatch_complete.waitUncancelable(io, &webview_registry_mutex);
+    }
+    const dismiss = webview_outputs.remove(io, token);
+    detachUnusedWebviewEvents();
+    return dismiss;
+}
+
+export fn electrobunReleaseWebviewOutput(id: u32, token: u64) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const entry = webview_outputs.owned(id, token) orelse return .invalid_handle;
+    if (entry.status == .would_block) return .would_block;
+    _ = removeWebviewOutputLocked(token);
+    return .ok;
+}
+
+fn shutdownWebviewOutputs() void {
+    var pending: [view_output.limit]view_output.Dismiss = undefined;
+    var count: usize = 0;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    webview_outputs.closed = true;
+    for (&webview_outputs.entries) |*slot| {
+        const entry = slot.* orelse continue;
+        if (removeWebviewOutputLocked(entry.token)) |d| {
+            pending[count] = d;
+            count += 1;
+        }
+    }
+    webview_registry_mutex.unlock(coreIo());
+    for (pending[0..count]) |d| d.run();
+}
+
+test "WebView output publishes only live documents into new private files and disarms callbacks" {
+    const t = std.testing;
+    const Mock = struct {
+        const pdf = "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+        var sink: ?lifecycle.Native = null;
+        var flags: u32 = 7;
+        var inline_done = false;
+        var wakes: usize = 0;
+        var cancels: usize = 0;
+        var starts: usize = 0;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeWebviewOutputCapabilities")) return query;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeStartWebviewOutput")) return start;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeCancelWebviewOutput")) return cancel;
+            if (comptime std.mem.eql(u8, name, "setWebviewLifecycleHandler")) return attach;
+            return null;
+        }
+        fn query(id: u32, out: *u32) callconv(.c) u32 {
+            if (lookupWebviewState(id) == null) return 6;
+            out.* = flags;
+            return 0;
+        }
+        fn attach(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn start(id: u32, kind: u32, _: ?*const view_output.Settings, token: u64, done: view_output.Done) callconv(.c) u32 {
+            if (lookupWebviewState(id) == null) return 6;
+            starts += 1;
+            if (inline_done) {
+                if (kind == 1) done(token, 0, null, 0) else done(token, 0, pdf, pdf.len);
+            }
+            return 0;
+        }
+        fn cancel(token: u64) callconv(.c) void {
+            cancels += 1;
+            webviewOutputDone(token, 3, null, 0);
+        }
+        fn wake(token: u64) callconv(.c) void {
+            std.debug.assert(electrobunReadWebviewOutput(63, token) != .would_block);
+            wakes += 1;
+        }
+        fn begin(path: [*:0]const u8, token: *u64) api.Status {
+            return startWebviewOutput(63, 2, path, "", .{ .token = wake }, token, lookup);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const path = try std.fs.path.joinZ(t.allocator, &.{ root, "résumé.pdf" });
+    defer t.allocator.free(path);
+    var token: u64 = 0;
+    try webview_registry.put(63, std.mem.zeroes(WebviewState));
+    defer {
+        webviewRemove(63);
+        shutdownWebviewOutputs();
+        webview_outputs = .{};
+    }
+    const page =
+        \\{"width":612,"height":792,"marginTop":0,"marginRight":0,"marginBottom":0,"marginLeft":0}
+    ;
+    try t.expectEqual(api.Status.unavailable, startWebviewOutput(63, 2, path, page, null, &token, Mock.lookup));
+    try t.expectEqual(api.Status.invalid_argument, startWebviewOutput(63, 1, path, "", null, &token, Mock.lookup));
+    try t.expectEqual(0, Mock.starts);
+    Mock.inline_done = true;
+    try t.expectEqual(api.Status.ok, startWebviewOutput(63, 1, "", "", .{ .token = Mock.wake }, &token, Mock.lookup));
+    try t.expectEqual(1, Mock.wakes);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    Mock.inline_done = false;
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    var other: u64 = 0;
+    try t.expectEqual(api.Status.would_block, Mock.begin(path, &other));
+    try t.expectEqual(api.Status.invalid_handle, electrobunCancelWebviewOutput(64, token));
+    try t.expectEqual(api.Status.would_block, electrobunReleaseWebviewOutput(63, token));
+    Mock.sink.?(63, 6, "https://denied", 0, null);
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewOutput(63, token));
+    Mock.sink.?(63, 1, "https://app.test", 0, null);
+    try t.expectEqual(api.Status.cancelled, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunCancelWebviewOutput(63, token));
+    try t.expectEqual(1, Mock.cancels);
+    try t.expectEqual(2, Mock.wakes);
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    webviewOutputDone(token, 0, "corrupt", 7);
+    try t.expectEqual(api.Status.failed, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    try tmp.dir.writeFile(io, .{ .sub_path = "résumé.pdf", .data = "other process" });
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    try t.expectEqual(api.Status.denied, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    try t.expectEqual(api.Status.denied, Mock.begin(path, &token));
+    const previous = try tmp.dir.readFileAlloc(io, "résumé.pdf", t.allocator, .limited(512));
+    defer t.allocator.free(previous);
+    try t.expectEqualStrings("other process", previous);
+    try tmp.dir.deleteFile(io, "résumé.pdf");
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    webviewOutputDone(token, 3, null, 0);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    const result = try tmp.dir.readFileAlloc(io, "résumé.pdf", t.allocator, .limited(512));
+    defer t.allocator.free(result);
+    try t.expectEqualStrings(Mock.pdf, result);
+    try t.expectEqual(5, Mock.wakes);
+    try tmp.dir.deleteFile(io, "résumé.pdf");
+    // Simulate cancellation while the renderer worker is writing: the file
+    // has been staged but no public destination was created.
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    {
+        const job = webview_outputs.find(token).?;
+        job.finishing = true;
+        const dest = job.target.?;
+        job.target = null;
+        defer dest.close(coreIo());
+        var staged = try dest.stage(coreIo(), .pdf, Mock.pdf, Mock.pdf.len);
+        defer staged.deinit(coreIo());
+        try t.expectEqual(api.Status.ok, electrobunCancelWebviewOutput(63, token));
+        publishWebviewOutput(token, .ok, &staged);
+        try t.expectEqual(api.Status.cancelled, electrobunReadWebviewOutput(63, token));
+        try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
+    }
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+    try t.expectEqual(api.Status.ok, Mock.begin(path, &token));
+    webviewRemove(63);
+    webviewOutputDone(token, 0, Mock.pdf, Mock.pdf.len);
+    try t.expectEqual(api.Status.invalid_handle, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(3, Mock.cancels);
+    try t.expectEqual(6, Mock.wakes);
+    try t.expect(Mock.sink == null);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+}
+
 const save_as = @import("save_as.zig");
 var save_dialogs: save_as.Registry = .{};
 
@@ -7187,6 +7555,7 @@ test "desktop relaunch returns to the event loop with the reserved code and reje
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     shutdownFileDrags();
     shutdownSaveAs();
+    shutdownWebviewOutputs();
     shutdownWebviewEvents();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(@intCast(std.math.clamp(timeout_ms, 0, 500)));
@@ -7241,6 +7610,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 export fn forceExit(code: c_int) void {
     shutdownFileDrags();
     shutdownSaveAs();
+    shutdownWebviewOutputs();
     shutdownWebviewEvents();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(0);
