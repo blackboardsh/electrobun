@@ -377,7 +377,9 @@ const NativeWrapperState = struct {
     force_exit: ForceExitFn,
 };
 
-var last_error: ?[:0]u8 = null;
+// A borrowed FFI error must survive unrelated calls on other OS threads.
+// Inline storage also avoids leaking the final message when a thread exits.
+threadlocal var last_error: [2048]u8 = @splat(0);
 var native_wrapper_loaded = false;
 var native_wrapper_state: NativeWrapperState = undefined;
 var next_tray_id: u32 = 1;
@@ -458,15 +460,14 @@ fn incrementHostTransportDebug(comptime field: []const u8) void {
 }
 
 fn clearLastError() void {
-    if (last_error) |message| {
-        allocator.free(message);
-        last_error = null;
-    }
+    last_error[0] = 0;
 }
 
 fn setLastError(comptime fmt: []const u8, args: anytype) void {
-    clearLastError();
-    last_error = allocPrintZ(allocator, fmt, args) catch null;
+    _ = std.fmt.bufPrintSentinel(&last_error, fmt, args, 0) catch {
+        const fallback = "Electrobun Core error (message too long)";
+        @memcpy(last_error[0 .. fallback.len + 1], fallback[0 .. fallback.len + 1]);
+    };
 }
 
 fn dupeZ(input: [*:0]const u8) ![:0]u8 {
@@ -506,10 +507,7 @@ fn freeTrayState(state: *TrayState) void {
 }
 
 export fn electrobun_core_last_error() [*:0]const u8 {
-    if (last_error) |message| {
-        return message.ptr;
-    }
-    return "";
+    return @ptrCast(&last_error);
 }
 
 fn parseWebviewRenderer(renderer: [*:0]const u8) WebviewRendererKind {
@@ -5501,4 +5499,26 @@ test "contended asynchronous callbacks release their owned payloads" {
     try std.testing.expect(!Callbacks.failed.load(.monotonic));
     try std.testing.expectEqual(40_000, Callbacks.received.load(.monotonic));
     try std.testing.expectEqual(0, pending_runtime_callback_payloads.count());
+}
+
+test "FFI errors are borrowed on the calling thread only" {
+    defer clearLastError();
+    setLastError("caller {d}", .{42});
+    const borrowed = electrobun_core_last_error();
+    const Worker = struct {
+        fn run() void {
+            std.debug.assert(electrobun_core_last_error()[0] == 0);
+            setLastError("worker", .{});
+            clearLastError();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{});
+    thread.join();
+    try std.testing.expectEqualStrings("caller 42", std.mem.span(borrowed));
+    try std.testing.expectEqualStrings("caller 42", std.mem.span(electrobun_core_last_error()));
+    const oversized: [4096]u8 = @splat('x');
+    setLastError("{s}", .{&oversized});
+    try std.testing.expectEqualStrings("Electrobun Core error (message too long)", std.mem.span(electrobun_core_last_error()));
+    clearLastError();
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
 }
