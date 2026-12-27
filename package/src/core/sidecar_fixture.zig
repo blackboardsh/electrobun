@@ -2,9 +2,14 @@
 const std = @import("std");
 const File = std.Io.File;
 
+extern "kernel32" fn ExitProcess(code: u32) callconv(.winapi) noreturn;
+
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (init.environ_map.contains("ELECTROBUN_SIDECAR_FIXTURE")) return 33;
+    if (@import("builtin").os.tag == .windows and args.len == 2 and std.mem.startsWith(u8, args[1], "exit=")) {
+        ExitProcess(try std.fmt.parseInt(u32, args[1][5..], 0));
+    }
     const io = init.io;
     if (args.len == 2 and std.mem.eql(u8, args[1], "nested")) {
         // Descendant inherits stderr. EOF is possible only after both exit.
