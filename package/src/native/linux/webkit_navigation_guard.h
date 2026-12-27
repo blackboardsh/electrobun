@@ -1,5 +1,6 @@
 #pragma once
 
+#include "webkit_downloads.h"
 #include "../shared/callbacks.h"
 #include "../shared/navigation_rules.h"
 #include <webkit2/webkit2.h>
@@ -25,6 +26,7 @@ public:
         if (!page) return 6;
         if (!sandbox || started_ || check_ || !isBootstrapDocument(webkit_web_view_get_uri(page)))
             return 2;
+        WebKitDownloads::block(page);
         check_ = check;
         return 0;
     }
@@ -33,6 +35,14 @@ public:
 
     bool allows(uint32_t id, const char* url, const std::vector<std::string>& rules) const {
         return !check_ || (url && *url && checkNavigationRulesForUrl(rules, url) && check_(id, url));
+    }
+
+    // Only the triggering link carries the intended modifier state. Global
+    // GDK state may have changed, or belong to an unrelated shortcut.
+    static bool controlClick(WebKitNavigationAction* action) {
+        return webkit_navigation_action_get_navigation_type(action) == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED &&
+            !webkit_navigation_action_is_redirect(action) &&
+            (webkit_navigation_action_get_modifiers(action) & GDK_CONTROL_MASK) != 0;
     }
 
     bool reject(uint32_t id, WebKitPolicyDecision* decision, WebKitPolicyDecisionType type,
@@ -45,6 +55,7 @@ public:
             // main-frame flag. Apply the same restriction to child frames.
             auto* action = webkit_navigation_policy_decision_get_navigation_action(
                 WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+            if (controlClick(action)) return true;
             url = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
         } else if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
             auto* response = WEBKIT_RESPONSE_POLICY_DECISION(decision);

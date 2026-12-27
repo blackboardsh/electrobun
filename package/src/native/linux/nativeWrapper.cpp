@@ -3236,11 +3236,7 @@ public:
         // Handle file chooser requests for <input type="file">
         g_signal_connect(webview, "run-file-chooser", G_CALLBACK(onRunFileChooser), this);
 
-        // Handle downloads
-        WebKitWebContext* defaultContext = webkit_web_view_get_context(WEBKIT_WEB_VIEW(webview));
-        if (defaultContext) {
-            g_signal_connect(defaultContext, "download-started", G_CALLBACK(onDownloadStarted), this);
-        }
+        WebKitDownloads::watch(WEBKIT_WEB_VIEW(webview), webviewId, onDownloadStarted);
 
         // Note: Removed visibility override for stability
         
@@ -3272,6 +3268,7 @@ public:
     ~WebKitWebViewImpl() {
         releasePartitionContextIfNeeded();
         if (webview) {
+            WebKitDownloads::block(WEBKIT_WEB_VIEW(webview));
             lifecycle.retire(WEBKIT_WEB_VIEW(webview));
             g_signal_handlers_disconnect_by_data(webview, this);
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
@@ -3382,6 +3379,7 @@ public:
             auto* wrapper = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(webview), "wrapper"));
             GtkWidget* widget_to_destroy = wrapper && wrapper == gtk_widget_get_parent(webview)
                 ? wrapper : webview;
+            WebKitDownloads::block(WEBKIT_WEB_VIEW(webview));
             lifecycle.retire(WEBKIT_WEB_VIEW(webview));
             g_signal_handlers_disconnect_by_data(webview, this);
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
@@ -3646,24 +3644,7 @@ public:
             const char* uri = webkit_uri_request_get_uri(request);
             impl->navigationGuard.noteLoad(uri);
 
-            // Check for Ctrl key using GDK (must use pointer device, not keyboard, for gdk_device_get_state)
-            GdkDisplay* display = gdk_display_get_default();
-            GdkSeat* seat = display ? gdk_display_get_default_seat(display) : nullptr;
-            GdkDevice* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
-            GdkModifierType modifiers = (GdkModifierType)0;
-            bool isCtrlHeld = false;
-
-            if (pointer) {
-                gdk_device_get_state(pointer, gdk_get_default_root_window(), NULL, &modifiers);
-                isCtrlHeld = (modifiers & GDK_CONTROL_MASK) != 0;
-            }
-
-            if (isCtrlHeld && impl->navigationGuard.installed()) {
-                impl->lifecycle.policy(webview, uri, false);
-                webkit_policy_decision_ignore(decision);
-                return TRUE;
-            }
-            if (isCtrlHeld && impl->eventHandler) {
+            if (WebKitNavigationGuard::controlClick(action) && impl->eventHandler) {
                 // Debounce: ignore ctrl+click navigations within 500ms
                 double now = g_get_monotonic_time() / 1000000.0;
 
@@ -3883,17 +3864,17 @@ public:
     }
 
     // Download handling callbacks
-    static gboolean onDecideDestination(WebKitDownload* download, gchar* suggested_filename, gpointer user_data) {
-        WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
+    static gboolean onDecideDestination(WebKitDownload* download, gchar* suggested_filename, gpointer) {
         fprintf(stderr, "WebKit2GTK: Deciding destination for download: %s\n", suggested_filename);
 
         // Get the Downloads directory
         const gchar* downloadsDir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+        g_autofree gchar* fallbackDir = nullptr;
         if (!downloadsDir) {
             // Fallback to home directory + Downloads
             downloadsDir = g_get_home_dir();
             if (downloadsDir) {
-                gchar* fallbackDir = g_build_filename(downloadsDir, "Downloads", nullptr);
+                fallbackDir = g_build_filename(downloadsDir, "Downloads", nullptr);
                 downloadsDir = fallbackDir;
             }
         }
@@ -3946,27 +3927,26 @@ public:
         return TRUE; // We handled the signal
     }
 
-    static void onDownloadFinished(WebKitDownload* download, gpointer user_data) {
+    static void onDownloadFinished(WebKitDownload* download, gpointer) {
         const gchar* destination = webkit_download_get_destination(download);
         fprintf(stderr, "WebKit2GTK: Download finished - %s\n", destination ? destination : "unknown");
     }
 
-    static void onDownloadFailed(WebKitDownload* download, GError* error, gpointer user_data) {
+    static void onDownloadFailed(WebKitDownload* download, GError* error, gpointer) {
         fprintf(stderr, "WebKit2GTK ERROR: Download failed - %s\n", error ? error->message : "unknown error");
     }
 
-    static void onDownloadStarted(WebKitWebContext* context, WebKitDownload* download, gpointer user_data) {
-        WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
+    static void onDownloadStarted(WebKitDownload* download, uint32_t /* webviewId */) {
         WebKitURIRequest* request = webkit_download_get_request(download);
         const gchar* uri = webkit_uri_request_get_uri(request);
         fprintf(stderr, "WebKit2GTK: Download started for %s\n", uri);
 
         // Connect to decide-destination signal
-        g_signal_connect(download, "decide-destination", G_CALLBACK(onDecideDestination), user_data);
+        g_signal_connect(download, "decide-destination", G_CALLBACK(onDecideDestination), nullptr);
 
         // Connect to finished/failed signals for logging
-        g_signal_connect(download, "finished", G_CALLBACK(onDownloadFinished), user_data);
-        g_signal_connect(download, "failed", G_CALLBACK(onDownloadFailed), user_data);
+        g_signal_connect(download, "finished", G_CALLBACK(onDownloadFinished), nullptr);
+        g_signal_connect(download, "failed", G_CALLBACK(onDownloadFailed), nullptr);
     }
 
     void findInPage(const char* searchText, bool forward, bool matchCase) override {

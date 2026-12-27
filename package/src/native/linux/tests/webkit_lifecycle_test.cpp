@@ -63,6 +63,8 @@ void serve(SoupServer* server, SoupServerMessage* message, const char* path, GHa
         return;
     }
     const char* html = "<p>Ready</p>";
+    if (strcmp(path, "/end") == 0)
+        html = "<a href='/ordinary-link' style='position:fixed;inset:0'>link</a>";
     if (strcmp(path, "/frames") == 0)
         html = "<iframe src='/blocked-child'></iframe><iframe src='/child'></iframe>";
     if (strcmp(path, "/guard-frames") == 0)
@@ -89,6 +91,7 @@ struct GuardProbe {
     std::vector<std::string> rules;
     unsigned denials = 0;
     bool finalResponse = false;
+    bool sawControlClick = false;
 
     static uint32_t allowed(uint32_t id, const char* url) {
         assert(id == 43);
@@ -98,6 +101,9 @@ struct GuardProbe {
     static gboolean decide(WebKitWebView*, WebKitPolicyDecision* decision,
                            WebKitPolicyDecisionType type, gpointer data) {
         auto& probe = *static_cast<GuardProbe*>(data);
+        if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
+            WebKitNavigationGuard::controlClick(webkit_navigation_policy_decision_get_navigation_action(
+                WEBKIT_NAVIGATION_POLICY_DECISION(decision)))) probe.sawControlClick = true;
         if (!probe.guard.reject(43, decision, type, probe.rules)) {
             if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) probe.finalResponse = true;
             return FALSE;
@@ -120,6 +126,54 @@ gboolean answerPrompt(gpointer response) {
     }
     g_list_free(windows);
     return answered ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+}
+
+void testDownloads(const std::string& origin) {
+    auto* first = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    auto* second = WEBKIT_WEB_VIEW(webkit_web_view_new());
+    g_object_ref_sink(first);
+    g_object_ref_sink(second);
+    auto* context = webkit_web_view_get_context(first);
+    assert(context == webkit_web_view_get_context(second));
+    static std::vector<uint32_t> starts;
+    static unsigned cancelled = 0;
+    static unsigned finished = 0;
+    auto observe = +[](WebKitWebContext*, WebKitDownload* download, gpointer) {
+        g_signal_connect(download, "failed", G_CALLBACK(+[](WebKitDownload*, GError* error, gpointer) {
+            assert(g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER));
+            ++cancelled;
+        }), nullptr);
+        g_signal_connect(download, "finished", G_CALLBACK(+[](WebKitDownload* item, gpointer) {
+            assert(!webkit_download_get_destination(item));
+            ++finished;
+        }), nullptr);
+    };
+    auto signal = g_signal_connect(context, "download-started", G_CALLBACK(observe), nullptr);
+    auto start = +[](WebKitDownload* download, uint32_t id) {
+        starts.push_back(id);
+        webkit_download_cancel(download); // No filesystem writes for the legacy route either.
+    };
+    WebKitDownloads::watch(first, 43, start);
+    WebKitDownloads::watch(second, 44, start);
+    WebKitNavigationGuard guard;
+    assert(guard.install(first, true, GuardProbe::allowed) == 0);
+    auto download = [&](WebKitWebView* page) {
+        const auto before = finished;
+        auto* item = webkit_web_view_download_uri(page, (origin + "/file").c_str());
+        waitFor([&] { return finished == before + 1; });
+        assert(cancelled == finished);
+        g_object_unref(item);
+    };
+    download(first);
+    assert(starts.empty());
+    download(second);
+    assert(starts == std::vector<uint32_t>{44});
+    WebKitDownloads::block(second);
+    download(second);
+    assert(starts.size() == 1);
+    g_signal_handler_disconnect(context, signal);
+    g_object_unref(first);
+    g_object_unref(second);
 }
 
 void testGuard(const std::string& origin) {
@@ -151,6 +205,27 @@ void testGuard(const std::string& origin) {
         webkit_web_view_load_uri(page, (origin + path).c_str());
         waitFor([&] { return probe.denials > count; });
     };
+    webkit_web_view_load_uri(page, (origin + "/redirect").c_str());
+    waitFor([&] { return probe.finalResponse && !webkit_web_view_is_loading(page); });
+    assert(probe.denials == 0 && webkit_web_view_get_uri(page) == origin + "/end");
+    // Dispatch directly to this widget. The global keyboard state is unrelated.
+    auto* widget = GTK_WIDGET(page);
+    auto* pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gtk_widget_get_display(widget)));
+    for (auto kind : {GDK_BUTTON_PRESS, GDK_BUTTON_RELEASE}) {
+        auto* event = gdk_event_new(kind);
+        event->button.window = GDK_WINDOW(g_object_ref(gtk_widget_get_window(widget)));
+        event->button.button = 1;
+        event->button.state = GDK_CONTROL_MASK;
+        event->button.x = event->button.y = 10;
+        event->button.time = g_get_monotonic_time() / 1000;
+        gdk_event_set_device(event, pointer);
+        gtk_widget_event(widget, event);
+        gdk_event_free(event);
+    }
+    waitFor([&] { return probe.sawControlClick; });
+    assert(probe.denials == 1);
+    probe.denials = 0;
+    probe.finalResponse = false;
     probe.rules = {"^*/rule-only"};
     denied("/rule-only");
     probe.rules.clear();
@@ -250,6 +325,7 @@ int main(int argc, char** argv) {
     assert(events.empty());
     setHandler(nullptr);
     g_object_unref(page);
+    testDownloads(origin);
     testGuard(origin);
     g_object_unref(server);
     g_print("PASS WebKitGTK main-document lifecycle and navigation guard\n");
