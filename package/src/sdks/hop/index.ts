@@ -208,6 +208,48 @@ export function getAllDisplays(): Display[] {
 export function onDisplayChange(handler: string): bool {
   return windowCommand(28, 0, handler, 0, 0) == 1
 }
+@external("hop", "powerCommand")
+declare function powerCommand(op: i32, arg: i32, text: string): i32
+
+export enum PowerFlag { No = 0, Yes = 1, Unknown = 255 }
+export enum PowerEvent { StateChanged, WillSleep, DidWake, Snapshot }
+export enum SleepInhibitorKind { System = 1, Display = 2 }
+
+export class PowerState {
+  private constructor(
+    public readonly externalPower: PowerFlag,
+    public readonly batteryPresent: PowerFlag,
+    public readonly charging: PowerFlag,
+    public readonly batteryPercent: i32, // -1 if unknown
+    public readonly locked: PowerFlag,
+    public readonly sleepNotifications: bool,
+    public readonly event: PowerEvent,
+  ) {}
+  static get(): PowerState | null {
+    const bytes = new Uint8Array(7)
+    if (powerCommand(0, i32(bytes.dataStart), "") != 0) return null
+    return new PowerState(bytes[0], bytes[1], bytes[2], bytes[3] == 255 ? -1 : i32(bytes[3]),
+      bytes[4], bytes[5] != 0, bytes[6])
+  }
+  // Call get() in the exported zero-argument handler for the event snapshot.
+  static onChange(handler: string): bool { return powerCommand(1, 0, handler) == 0 }
+}
+
+// Hold only for the duration of a task. Release on success, error or cancel.
+export class SleepInhibitor {
+  private constructor(private id: i32) {}
+  static acquire(kind: SleepInhibitorKind, reason: string): SleepInhibitor | null {
+    const id = powerCommand(2, kind, reason)
+    return id > 0 ? new SleepInhibitor(id) : null
+  }
+  release(): bool {
+    if (!this.id) return false
+    const id = this.id
+    this.id = 0
+    return powerCommand(3, id, "") == 0
+  }
+}
+
 // System preferences are independent of any theme chosen inside the app.
 // AssemblyScript primitives cannot be nullable. Keep unknown states explicit.
 export enum SystemColorScheme { Unknown, Light, Dark }

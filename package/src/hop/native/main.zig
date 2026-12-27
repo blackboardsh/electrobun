@@ -543,6 +543,7 @@ fn displays(c: *Caller, ptr: i32, capacity: i32, primary: i32) i32 {
 const windows = @import("windows.zig");
 const display_commands = @import("display_commands.zig");
 const display_changes = display_commands.Changes(DesktopHost);
+const power = @import("power.zig").Power(DesktopHost);
 const appearance = @import("appearance.zig").Appearance(DesktopHost);
 const views = @import("views.zig");
 const children_ui = @import("child_ui.zig");
@@ -579,6 +580,25 @@ fn handleDispatch(action: []const u8, handle: i32) void {
     refresh() catch |err| fatal(err);
 }
 
+fn powerCommand(c: *Caller, op: i32, arg: i32, text_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    if (op == 0) return power.snapshot(destination(c, arg, 7) orelse return -5);
+    if (op == 3) return power.release(arg);
+    const payload = string(c, text_ptr) catch return -5;
+    defer a.free(payload);
+    if (op == 2) return power.acquire(arg, payload);
+    if (op != 1) return -5;
+    return power.listen(noArgHandler(payload) catch return -5);
+}
+
+fn noArgHandler(payload: []const u8) !?[]const u8 {
+    if (payload.len == 0) return null;
+    for (handler_names.items) |item| {
+        if (eq(payload, item.*) and DesktopHost.validLaunchHandler(item.*)) return item.*;
+    }
+    return error.InvalidArgument;
+}
+
 fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32) i32 {
     if (op == 33) return appearance.snapshot(destination(c, x, y) orelse return 0);
     if (op == 24) return windows.listWindowIds(destination(c, x, y) orelse return 0);
@@ -589,10 +609,7 @@ fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32
     const payload = string(c, text_ptr) catch return if (op == 0) -1 else 0;
     defer a.free(payload);
     if (op == 28 or op == 34) {
-        const action: ?[]const u8 = if (payload.len == 0) null else for (handler_names.items) |item| {
-            if (eq(payload, item.*)) break item.*;
-        } else return 0;
-        if (action) |name| if (!DesktopHost.validLaunchHandler(name)) return 0;
+        const action = noArgHandler(payload) catch return 0;
         if (op == 34) {
             appearance.listen(action) catch return 0;
         } else display_changes.listen(action) catch return 0;
@@ -1495,6 +1512,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "appDataPath", system_api.appDataPath },
         .{ "hop", "systemPath", system_api.systemPath },
         .{ "hop", "shellPath", system_api.shellPath },
+        .{ "hop", "powerCommand", powerCommand },
         .{ "hop", "trayCommand", system_api.trayCommand },
         .{ "hop", "trayBounds", system_api.trayBounds },
         .{ "hop", "createTray", trays.create },
@@ -1564,6 +1582,7 @@ pub fn main(init: std.process.Init) !void {
     defer views.outputs.shutdown();
     defer drags.shutdown();
     defer display_changes.listen(null) catch {};
+    defer power.shutdown();
     defer appearance.listen(null) catch {};
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);

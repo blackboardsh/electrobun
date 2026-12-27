@@ -118,6 +118,29 @@ currently deliver these events through the native wrapper.
 `"text"` before calling `clipboardReadText()`. Spark OS has a separate,
 text-only clipboard scoped to the desktop tab.
 
+## Watch power and session changes
+
+On native desktop, register `PowerState.onChange("changed")` with an
+exported zero-argument handler. Then call `PowerState.get()` for the
+initial snapshot. Reading alone installs no observer. A missing snapshot
+returns `null`. Compare `externalPower`, `batteryPresent`, `charging` and
+`locked` with `PowerFlag.Yes`, `No` or `Unknown`. A `batteryPercent` of
+`-1` means unknown. Zero means an empty battery.
+
+Call `get()` inside the handler to read that event's snapshot. Its `event`
+is `PowerEvent.StateChanged`, `WillSleep` or `DidWake`. Check
+`sleepNotifications` for sleep support. Delivery is asynchronous and can
+coalesce changes. Never rely on a callback running before suspension.
+`PowerState.onChange("")` detaches the observer.
+
+To keep the machine awake during a specific task, call
+`SleepInhibitor.acquire(SleepInhibitorKind.System, "Exporting video")`.
+Use `Display` only when the display must stay awake too. Supply a reason
+of 1–255 UTF-8 bytes. Acquisition can return `null`. Keep the returned
+inhibitor and call its `release()` when the task finishes, fails or is
+cancelled. This only prevents idle sleep. Users can still lock or sleep
+their machines. Browser preview has no power controls.
+
 ## Read system appearance
 
 Call `SystemAppearance.get()` to read the desktop preferences independently
