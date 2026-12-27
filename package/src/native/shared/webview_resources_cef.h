@@ -4,6 +4,7 @@
 #include "include/cef_resource_request_handler.h"
 #include "include/cef_task.h"
 #include "views_url.h"
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -236,6 +237,7 @@ class CefWebviewResources {
     };
 
     std::shared_ptr<Document> doc = std::make_shared<Document>();
+    std::atomic<bool> installed{false};
 
     void revokeLocked(std::unique_lock<std::mutex>& lock) {
         if (doc->revoked) return;
@@ -290,6 +292,7 @@ public:
         doc->open = open;
         doc->read = read;
         doc->close = close;
+        installed.store(true, std::memory_order_release);
         return 0;
     }
 
@@ -330,8 +333,9 @@ public:
     CefRefPtr<CefResourceRequestHandler> intercept(CefRefPtr<CefBrowser> browser,
             CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool navigation,
             bool download, const CefString& initiator, bool& disableDefault) {
+        // Ordinary CEF requests need neither a mutex nor URL conversion.
+        if (!installed.load(std::memory_order_acquire)) return nullptr;
         std::lock_guard<std::mutex> lock(doc->mutex);
-        if (!doc->open) return nullptr;
         auto url = request->GetURL().ToString();
         if (!reserved(url, doc->origin)) return nullptr;
         disableDefault = true;
