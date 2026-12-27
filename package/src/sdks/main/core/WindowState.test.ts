@@ -42,6 +42,7 @@ test("truncated, oversized and wrong-label records cannot change app defaults", 
 	for (const invalid of [
 		{ schemaVersion: 2 }, { label: "other" }, { maximized: 1 }, { normalBounds: { x: 1, y: 2 } },
 		{ normalBounds: { ...normal, width: "100" } }, { normalBounds: { ...normal, height: 0 } },
+		{ normalBounds: { ...normal, width: true } }, { normalBounds: { ...normal, height: true } },
 		{ padding: "雪".repeat(1400) },
 	]) expect(WindowState.decode(label, JSON.stringify({ ...record, ...invalid }))).toBeNull();
 	expect(WindowState.decode(label, "{")).toBeNull();

@@ -6,6 +6,7 @@ export type WindowPlacement = { frame: Rectangle; maximized: boolean };
 
 function validBounds(rect: Rectangle): boolean {
 	return !!rect && Number.isFinite(rect.x) && Number.isFinite(rect.y) &&
+		Number.isFinite(rect.width) && Number.isFinite(rect.height) &&
 		rect.width >= 1 && rect.height >= 1 &&
 		Number.isFinite(rect.x + rect.width) && Number.isFinite(rect.y + rect.height);
 }
