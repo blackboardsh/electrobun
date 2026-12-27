@@ -102,7 +102,7 @@ export default {
 		"test:views-url-native": "hutch scripts/test-views-url-native.js",
 		"test:core-host-transport": "node --test scripts/core-host-transport.test.mjs",
 		"test:core-synchronization": "node scripts/core-synchronization-stress.mjs",
-		"test:windows-ui-native": "node --test scripts/windows-msvc-environment.test.mjs && hutch scripts/test-windows-ui-native.js",
+		"test:windows-ui-native": "node --test scripts/windows-msvc-environment.test.mjs scripts/windows-ui-wrapper.test.mjs && hutch scripts/test-windows-ui-native.js",
 		"test:windows-profile-paths": "node scripts/test-windows-profile-paths.mjs",
 		"test:windows-webview2-window": "node scripts/test-windows-webview2-window.mjs",
 		"test:windows-sessions": "node scripts/test-windows-sessions.mjs",
