@@ -6,12 +6,6 @@ package electrobun
 #include <stdint.h>
 #include <stdbool.h>
 extern void electrobunGoSystemAppearanceChanged(uint32_t available, uint32_t flags, uint32_t accent);
-typedef struct { uint32_t status, available, flags, accent; } eb_appearance;
-static eb_appearance eb_get_appearance(void* fn) {
-	eb_appearance out = {0};
-	out.status = ((uint32_t (*)(uint32_t*, uint32_t*, uint32_t*))fn)(&out.available, &out.flags, &out.accent);
-	return out;
-}
 static uint32_t eb_set_appearance_handler(void* fn, bool enable) {
 	return ((uint32_t (*)(void (*)(uint32_t, uint32_t, uint32_t)))fn)(enable ? electrobunGoSystemAppearanceChanged : 0);
 }
@@ -58,11 +52,11 @@ func (c *Core) GetSystemAppearance() (SystemAppearance, error) {
 	if fn == nil {
 		return SystemAppearance{}, DesktopUnavailable
 	}
-	out := C.eb_get_appearance(fn)
-	if err := desktopResult(out.status); err != nil {
+	out, err := getDesktopState(fn)
+	if err != nil {
 		return SystemAppearance{}, err
 	}
-	return decodeSystemAppearance(out.available, out.flags, out.accent), nil
+	return decodeSystemAppearance(out.available, out.flags, out.value), nil
 }
 
 var systemAppearanceWake desktopWake[func(SystemAppearance)]

@@ -786,6 +786,8 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
 		"electrobunCopyDisplayJSON", "electrobunBestDisplay", "electrobunLogicalToPhysical",
 		"electrobunPhysicalToLogical", "electrobunSetDisplayChangeHandler",
+		"electrobunGetPowerState", "electrobunSetPowerEventHandler",
+		"electrobunAcquireSleepInhibitor", "electrobunReleaseSleepInhibitor", "electrobunReleaseAllSleepInhibitors",
 		"electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler",
 		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent",
 		"electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload",
@@ -2644,6 +2646,7 @@ func (c *Core) SetExitOnLastWindowClosed(enabled bool) error {
 
 func (c *Core) StopEventLoop() error {
 	// Native registration is UI-owned. Detach before stopping the loop.
+	c.shutdownPower()
 	_ = c.SetSystemAppearanceChangeHandler(nil)
 	_ = c.SetDisplayChangeHandler(nil)
 	_ = c.SetWebviewLifecycleWakeHandler(nil)
@@ -2750,6 +2753,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer invalidateWebviews(0)
 	defer invalidateFileViews(0)
 	defer c.SetDisplayChangeHandler(nil)
+	defer c.shutdownPower()
 	defer c.SetSystemAppearanceChangeHandler(nil)
 	defer c.SetWebviewLifecycleWakeHandler(nil)
 	status := C.eb_call_run_main_thread(c.symbol("electrobun_core_run_main_thread"), identifier, name, channel, 0)
