@@ -60,8 +60,14 @@ def exercise(root, launcher, library, mode):
                             stdout=subprocess.PIPE, timeout=12, text=True)
     assert result.returncode == (128 + signal.SIGKILL if mode in ("crash", "fork") else 0), result
     assert not (program / "attempted").exists()
-    if mode in ("unsupported", "missing", "replaced"):
-        assert not (helper / "one").exists()
+    if mode in ("unsupported", "missing", "replaced", "downgrade"):
+        # This branch asserts a denied Start in the child. No live helper
+        # reaches the readiness path or acquires a lease.
+        assert "ready " not in result.stdout
+        assert not any((helper / name).exists() for name in ("one", "two"))
+        if mode in ("replaced", "downgrade"):
+            assert "generation rejected" in result.stdout
+        print(mode, "denied")
         return
     assert "ready " in result.stdout
     if mode == "restart":

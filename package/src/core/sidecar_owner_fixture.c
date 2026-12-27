@@ -128,6 +128,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode,"replaced") || !strcmp(mode,"downgrade")) {
         if (!strcmp(mode,"replaced")) assert(!rename("../Resources/replacement","../Resources/sidecars/sidecars.json"));
         assert(Start(echo,strlen(echo),&id)==1 && !id);
+        puts("generation rejected");
         return 0;
     }
     if (!strcmp(mode,"replacement")) old_leases_released();
