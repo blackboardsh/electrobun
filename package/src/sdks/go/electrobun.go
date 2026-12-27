@@ -787,6 +787,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunCopyDisplayJSON", "electrobunBestDisplay", "electrobunLogicalToPhysical",
 		"electrobunPhysicalToLogical", "electrobunSetDisplayChangeHandler",
 		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent",
+		"electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest",
 		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
 		"notificationCapabilities", "setNotificationHandler", "showNotificationWithOptions",
@@ -1338,7 +1339,7 @@ func (c *Core) CreateWindow(options WindowOptions) (uint32, error) {
 		C.double(options.TrafficLightOffset.X),
 		C.double(options.TrafficLightOffset.Y),
 		// Native window and view ownership ends on close, even without an app callback.
-		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil || c.hasFileDrag()),
+		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil || c.hasFileDrag() || c.hasWebviewPolicy()),
 		cbool(options.Callbacks.Move != nil),
 		cbool(options.Callbacks.Resize != nil),
 		cbool(options.Callbacks.Focus != nil),
@@ -2652,6 +2653,7 @@ func (c *Core) StopEventLoop() error {
 		return err
 	}
 	invalidateSaveAs(0)
+	invalidatePolicyViews(0)
 	invalidateFileViews(0)
 	return nil
 }
@@ -2739,6 +2741,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer pinCoreCall()()
 	defer c.detachLaunchWake()
 	defer invalidateSaveAs(0)
+	defer invalidatePolicyViews(0)
 	defer invalidateFileViews(0)
 	defer c.SetDisplayChangeHandler(nil)
 	defer c.SetWebviewLifecycleWakeHandler(nil)
