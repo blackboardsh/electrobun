@@ -1,65 +1,115 @@
-name: Runtime smoke checks
-
+name: Exercise packaged WebView document snapshots and recovery
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
+  WEBKIT_DISABLE_DMABUF_RENDERER: '1'
 jobs:
-  native:
+  document:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - {runner: namespace-profile-linux-x64, arch: x64}
+          - {runner: namespace-profile-macos-arm, arch: arm64}
+          - {runner: namespace-profile-win-x64, arch: x64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 43
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.runner == 'namespace-profile-win-x64' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - if: runner.os == 'macOS'
+        uses: ./.github/actions/namespace-macos-keep-awake
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
-        with:
-          channel: canary
+          node-version: 24.22.1
+          package-manager-cache: false
+      - uses: ./.github/actions/setup-windows-tar
+        if: runner.os == 'Windows'
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/namespace-windows/verify-bridge.ps1 -OutputDirectory "$env:RUNNER_TEMP/namespace-windows-bridge"
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
+          arch: x64
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ./.github/actions/managed-compiler
+      - uses: ./.github/actions/vendor-compiler
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2t64 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libpipewire-0.3-dev build-essential cmake pkg-config xvfb xauth libxtst6 openbox dbus-x11 dunst libglib2.0-bin mesa-utils mesa-vulkan-drivers vulkan-tools bubblewrap
+      - name: Stage actual devkit and bundled SDK
         working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
+        shell: bash
+        run: |
+          hutch run install
+          hutch build.ts --core-only
+      - name: Prepare Kitchen and test driver
+        id: stage
+        working-directory: kitchen
+        shell: bash
+        run: |
+          npm install
+          cat > "$GITHUB_WORKSPACE/kitchen/test-state.mjs" <<'JS'
+          import { spawnSync } from 'node:child_process';
+          import { resolve } from 'node:path';
+          import assert from 'node:assert/strict';
+          const backend=process.argv[2];
+          const env={...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT:resolve('../package/dist'), ELECTROBUN_KITCHEN_COVERAGE:'full'};
+          delete env.AUTO_RUN;
+          const variants=['system','cef'].map(x=>backend+':'+x);
+          function run(args,launch=false) {
+            const res=spawnSync('hutch',['scripts/kitchen-matrix.ts',...args],{
+              encoding:'utf8',env:launch?{...env,AUTO_RUN_TEST_NAME:'BrowserView lifecycle snapshots stay independent across navigation and removal'}:env,
+              timeout:launch?120000:480000, maxBuffer:16*1024*1024
+            });
+            const log=res.stdout+'\n'+res.stderr;
+            console.log(log.slice(-7200));
+            assert.ifError(res.error);
+            assert.equal(res.status,0);
+            if(launch) {
+              assert.match(log,/Auto-run test complete\. Exiting with code 0/);
+              assert.match(log,/survivor/);
+            }
+          }
+          run(['--build-only','--with='+variants.join(','),'--jobs=1']);
+          let failed=false;
+          for(const variant of variants){
+            try{run(['--launch-only','--with='+variant,'--timeout=100'],true)}
+            catch(error){console.error(variant,error);failed=true;}
+          }
+          assert(!failed);
+          JS
+      - name: Verify Kitchen type coverage
         working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        if: ${{ steps.stage.outcome == 'success' && runner.os == 'Linux' }}
+        run: hutch typecheck:kitchen
+      - name: Exercise both Bun renderers
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        working-directory: kitchen
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 750
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node test-state.mjs bun
+      - name: Exercise both Cottontail renderers
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        working-directory: kitchen
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 750
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node test-state.mjs cottontail
+      - name: Verify packaged Spark, Bun and Cottontail helpers
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: node scripts/ci-desktop-shell.mjs {0} 680
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/src/hop/native/test-sidecars.mjs package/dist --pinned --cottontail
