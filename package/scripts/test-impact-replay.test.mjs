@@ -194,6 +194,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
 		[linux, "Verify Linux X11 event source", "linux/linux-x11-event-source"],
 		[linux, "Verify Linux CEF parent lifetime", "linux/linux-cef-parent"],
+		[linux, "Verify isolated Linux CEF resources and viewport output", "linux/cef-isolated"],
 		[linux, "Test portable CEF find behavior", "linux/cef-find-session"],
 		[win, "Test portable CEF find behavior", "win/cef-find-session"],
 		[mac, "Test portable CEF find behavior", "macos/cef-find-session"],

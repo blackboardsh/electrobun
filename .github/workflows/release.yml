@@ -508,6 +508,11 @@ jobs:
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_cef_parent_lifetime.sh') != '')
         run: bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
 
+      - name: Verify isolated Linux CEF resources and viewport output
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/verify_cef_isolated.sh') != '')
+        timeout-minutes: 10
+        run: bash package/src/native/linux/tests/verify_cef_isolated.sh package/dist
+
       # A manual dispatch may build an old tag without the shared presenter.
       - name: Verify Spark native UI presenters
         if: runner.os != 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-presenters.mjs') != '')
