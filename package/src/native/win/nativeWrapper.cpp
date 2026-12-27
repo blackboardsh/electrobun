@@ -85,6 +85,7 @@
 #include "appearance_observer.h"
 #include "window_controls.h"
 #include "save_as.h"
+#include "clipboard.h"
 #include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
@@ -15057,6 +15058,22 @@ ELECTROBUN_EXPORT int showMessageBox(const char *type,
 // ============================================================================
 // Clipboard API
 // ============================================================================
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeWriteClipboard(
+    const char* text, const char* html, const uint8_t* png, uint32_t pngLength,
+    const char* const* files, uint32_t fileCount) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return electrobun::clipboard::write(MainThreadDispatcher::message_window(),
+            text, html, png, pngLength, files, fileCount);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeReadClipboard(
+    uint32_t format, void* context, electrobun::clipboard::Emit emit) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return electrobun::clipboard::read(MainThreadDispatcher::message_window(), format, context, emit);
+    });
+}
 
 static bool openClipboardWithRetry(HWND owner = nullptr) {
     for (int attempt = 0; attempt < 50; attempt++) {
