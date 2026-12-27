@@ -109,6 +109,7 @@ constexpr ULONG_PTR paintClickToken = 0xEB150002;
 
 struct FrameProbe {
     electrobun::UIFrameSchedule schedule;
+    electrobun::UIDelayedFrame delayed;
     uint64_t nextToken = 1;
     bool postLegacyFrames = false;
     bool animate = false;
@@ -138,6 +139,7 @@ void requestFrame(HWND window, FrameProbe& probe) {
 void renderFrame(HWND window, FrameProbe& probe, uint64_t token, bool timer) {
     if (token == 0) return;
     KillTimer(window, static_cast<UINT_PTR>(token));
+    probe.delayed.cancel(window);
     ++probe.frames;
     if (timer) ++probe.timerFrames;
     else ++probe.paintFrames;
@@ -177,7 +179,12 @@ LRESULT CALLBACK frameWindowProc(HWND window, UINT message, WPARAM wParam,
             renderFrame(window, *probe, probe->schedule.beginPaint(), false);
             return 0;
         }
+        if (message == WM_NCDESTROY) probe->delayed.cancel(window);
         if (message == WM_TIMER) {
+            if (probe->delayed.take(window, wParam)) {
+                requestFrame(window, *probe);
+                return 0;
+            }
             renderFrame(window, *probe,
                         probe->schedule.beginTimer(static_cast<uint64_t>(wParam)), true);
             return 0;
@@ -357,6 +364,65 @@ MSG takeDueFrameTimer(HWND window, uint64_t flight) {
     return timer;
 }
 
+// Never shown. Exercise actual timer delivery and stale messages without
+// requiring a foreground desktop or injecting input.
+void testDelayedFrame() {
+    WNDCLASSW cls{};
+    cls.lpfnWndProc = frameWindowProc;
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"ElectrobunUIDelayedFrameTest";
+    assert(RegisterClassW(&cls));
+    FrameProbe probe;
+    HWND window = CreateWindowExW(WS_EX_NOACTIVATE, cls.lpszClassName, L"", WS_POPUP,
+                                  0, 0, 8, 8, nullptr, nullptr, cls.hInstance, &probe);
+    assert(window && !IsWindowVisible(window));
+    auto arm = [&](uint32_t delay) {
+        const UINT_PTR ticket = static_cast<UINT_PTR>(probe.nextToken++);
+        assert(probe.delayed.arm(window, ticket, delay));
+        return ticket;
+    };
+    assert(!probe.delayed.arm(nullptr, 1, 10));
+    assert(!probe.delayed.arm(window, 0, 10));
+    assert(!probe.delayed.arm(window, 1, 0));
+    assert(!probe.delayed.arm(window, 1, 501));
+    auto stale = takeDueFrameTimer(window, arm(1));
+    const auto current = arm(20);
+    dispatch(stale);
+    assert(!probe.schedule.activeFlight());
+    auto timer = takeDueFrameTimer(window, current);
+    dispatch(timer);
+    const auto flight = probe.schedule.activeFlight();
+    assert(flight && !probe.frames); // paced wake only
+    acceptPostedWake(window, probe, flight);
+    dispatch(timer); // cannot consume or replace a newer watchdog
+    assert(probe.schedule.activeFlight() == flight);
+    auto watchdog = takeDueFrameTimer(window, flight);
+    dispatch(watchdog);
+    assert(probe.frames == 1 && !probe.schedule.ready());
+    Sleep(40);
+    MSG idle{};
+    assert(!PeekMessageW(&idle, window, WM_TIMER, WM_TIMER, PM_REMOVE));
+
+    // A regular frame supersedes the delayed request, even if a stale
+    // timer was already removed from the queue by a nested message loop.
+    auto superseded = takeDueFrameTimer(window, arm(1));
+    requestFrame(window, probe);
+    const auto immediate = probe.schedule.activeFlight();
+    acceptPostedWake(window, probe, immediate);
+    SendMessageW(window, WM_PAINT, 0, 0);
+    dispatch(superseded);
+    assert(probe.frames == 2 && !probe.schedule.activeFlight());
+    auto detached = takeDueFrameTimer(window, arm(1));
+    probe.delayed.cancel(window);
+    const auto reused = arm(500);
+    dispatch(detached);
+    assert(!probe.schedule.activeFlight());
+    assert(DestroyWindow(window));
+    assert(!probe.delayed.take(nullptr, reused));
+    assert(UnregisterClassW(cls.lpszClassName, cls.hInstance));
+    std::puts("Windows delayed frame replacement, pacing and teardown passed");
+}
+
 void testStaleTimer(HWND window, HWND parent, FrameProbe& probe) {
     ShowWindow(parent, SW_HIDE);
     drainMessages();
@@ -457,6 +523,9 @@ void testRealWindowsFrames() {
 
 void runWindowsUIFrameScheduleTests() {
     testFrameSchedule();
+#ifdef _WIN32
+    testDelayedFrame();
+#endif
 }
 
 void runWindowsUIFrameScheduleDesktopTests() {

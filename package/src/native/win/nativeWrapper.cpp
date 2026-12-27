@@ -5163,6 +5163,7 @@ typedef void (*UIViewA11yActionCallback)(void* ctx, uint32_t nodeId, uint32_t ac
 
 using UIFileDropCallback = bool (*)(void*, double, double, const char*);
 struct UIViewHandlers {
+    uint64_t attachment = 0;
     UIFileDropCallback fileDrop = nullptr;
     void* ctx = nullptr;
     UIViewPointerCallback pointer = nullptr;
@@ -5184,6 +5185,8 @@ struct UIHostState {
     WNDPROC originalProc = nullptr;
     bool pointerInside = false;
     bool inFrame = false;
+    uint64_t frameAttachment = 0;
+    electrobun::UIDelayedFrame delayedFrame;
     bool exposed = false;
     // the view takes keyboard focus with its window, as on macOS, until the
     // user focuses another view of the same window
@@ -9901,7 +9904,14 @@ static std::string uiUtf8(const std::wstring& s) {
 static std::mutex g_uiFrameMutex;
 static std::condition_variable g_uiFrameCv;
 static std::map<uint32_t, electrobun::UIFrameSchedule> g_uiFrames;
-static uint64_t g_uiNextFrameFlight = 1;
+// Protected by g_uiFrameMutex. A child HWND uses this sequence for both
+// the immediate watchdog and delayed frame, never for a callback pointer.
+static UINT_PTR uiNextFrameTicket() {
+    static UINT_PTR next = 1;
+    const UINT_PTR ticket = next++;
+    if (!next) ++next;
+    return ticket;
+}
 
 // Main thread. KillTimer does not remove an already-generated WM_TIMER;
 // unique flight IDs also prevent that stale message from rendering a new UI.
@@ -9942,8 +9952,11 @@ static double uiRefreshInterval() {
 
 static void uiRunFrame(WGPUView* view) {
     if (view->ui.inFrame || !view->ui.installed) return;
+    // Any intervening paint or resize recomputes the next deadline.
+    view->ui.delayedFrame.cancel(view->hwnd);
     UIViewHandlers h = uiHandlersOf(view);
     if (!h.frame) return;
+    view->ui.frameAttachment = h.attachment;
     view->ui.inFrame = true;
     const double start = uiMonotonicSeconds();
     h.frame(h.ctx, start);
@@ -9977,8 +9990,7 @@ static void uiFrameThread() {
             std::lock_guard<std::mutex> lock(g_uiFrameMutex);
             for (auto& [id, state] : g_uiFrames) {
                 if (!state.ready()) continue;
-                const uint64_t flight = g_uiNextFrameFlight++;
-                if (g_uiNextFrameFlight == 0) ++g_uiNextFrameFlight;
+                const uint64_t flight = uiNextFrameTicket();
                 if (state.queue(flight)) frames.emplace_back(id, flight);
             }
         }
@@ -11169,6 +11181,14 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         return 0;
     }
     case WM_TIMER:
+        if (view->ui.delayedFrame.take(hwnd, wParam)) {
+            // Handler changes can be published before their event-thread
+            // uninstall runs. Never forward this wake to another attachment.
+            const auto h = uiHandlersOf(view);
+            if (h.frame && h.attachment == view->ui.frameAttachment)
+                uiScheduleFrame(view->webviewId);
+            return 0;
+        }
         if (wParam != 0 && uiPaintFrame(view, static_cast<uint64_t>(wParam))) return 0;
         break;
     case WM_SIZE:
@@ -11303,6 +11323,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         file_drag::detach(hwnd, view->dropTarget);
         break;
     case WM_NCDESTROY: {
+        view->ui.delayedFrame.cancel(hwnd);
         uiRetireFrameSchedule(view->webviewId, hwnd);
         RemovePropW(hwnd, kUIViewProp);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)original);
@@ -11333,6 +11354,7 @@ static void uiInstallInput(WGPUView* view) {
 }
 
 static void uiUninstallInput(WGPUView* view) {
+    view->ui.delayedFrame.cancel(view->hwnd);
     if (!view->ui.installed) {
         uiRetireFrameSchedule(view->webviewId, view->hwnd);
         return;
@@ -11351,12 +11373,14 @@ static void uiUninstallInput(WGPUView* view) {
     view->ui.highSurrogate = 0;
     // Retire after composition teardown, whose callbacks can request a frame.
     // The WGPU view may stay alive and accept a fresh UI attachment later.
+    view->ui.delayedFrame.cancel(view->hwnd);
     uiRetireFrameSchedule(view->webviewId, view->hwnd);
 }
 
 ELECTROBUN_EXPORT void wgpuViewCompositionRelease(AbstractView* abstractView);
 
 static void uiHostViewRemoved(WGPUView* view) {
+    view->ui.delayedFrame.cancel(view->hwnd);
     file_drag::detach(view->hwnd, view->dropTarget);
     // Retire the UI attachment while its native surface is still valid. Both
     // registration and removal run on the event thread. Clear the hook before
@@ -11401,6 +11425,7 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
+        ++view->ui.handlers.attachment;
         view->ui.handlers.fileDrop = nullptr;
         view->ui.handlers.ctx = ctx;
         view->ui.handlers.pointer = pointer;
@@ -11414,6 +11439,9 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
         WGPUView* view = uiViewById(id);
         if (!view) return;
         if (enable) {
+            // Rebinding a live HWND need not go through uninstall.
+            if (view->ui.frameAttachment != uiHandlersOf(view).attachment)
+                view->ui.delayedFrame.cancel(view->hwnd);
             uiInstallInput(view);
         } else {
             uiUninstallInput(view);
@@ -11497,6 +11525,20 @@ ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
     WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
     if (!view) return;
     uiScheduleFrame(view->webviewId);
+}
+
+// Event thread, from the current frame handler. A delayed timer requests
+// the regular paced frame instead of entering the renderer from WM_TIMER.
+ELECTROBUN_EXPORT bool wgpuViewRequestFrameAfter(AbstractView* abstractView, uint32_t delayMs) {
+    auto* view = dynamic_cast<WGPUView*>(abstractView);
+    if (!view || !view->hwnd || GetWindowThreadProcessId(view->hwnd, nullptr) != GetCurrentThreadId() ||
+        !view->ui.installed || !view->ui.inFrame) return false;
+    UINT_PTR ticket;
+    {
+        std::lock_guard<std::mutex> lock(g_uiFrameMutex);
+        ticket = uiNextFrameTicket();
+    }
+    return view->ui.delayedFrame.arm(view->hwnd, ticket, delayMs);
 }
 
 // Main-thread only. Kept until the next frame even when a nested paint
