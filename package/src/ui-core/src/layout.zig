@@ -217,6 +217,77 @@ const AbsPending = struct {
     sy: f32,
 };
 
+const shape_budget = 32768;
+
+/// A long document can evict the entire general glyph cache several times
+/// per keystroke. For simple editor rows the exact text doubles as a compact
+/// glyph stream. Never infer shaping from individual characters: admit a row
+/// only after the backend shaped that entire row with this font, and only
+/// when every glyph (including positioning) can be reproduced exactly.
+pub const EditorShapes = struct {
+    fid: ?font.FontId = null,
+    alphabet: [128]?font.Glyph = @splat(null),
+    rows: std.StringArrayHashMapUnmanaged(void) = .empty,
+    bytes: usize = 0,
+
+    fn clear(cache: *EditorShapes, gpa: Allocator) void {
+        for (cache.rows.keys()) |key| gpa.free(key);
+        cache.rows.clearRetainingCapacity();
+        cache.bytes = 0;
+        cache.alphabet = @splat(null);
+    }
+
+    fn deinit(cache: *EditorShapes, gpa: Allocator) void {
+        cache.clear(gpa);
+        cache.rows.deinit(gpa);
+    }
+
+    fn remember(cache: *EditorShapes, gpa: Allocator, text: []const u8, glyphs: []const font.Glyph) !void {
+        if (text.len != glyphs.len or text.len > shape_budget) return;
+        for (text, glyphs, 0..) |c, g, i| {
+            if (c >= cache.alphabet.len or g.cluster != i) return;
+            var normalized = g;
+            normalized.cluster = 0;
+            if (cache.alphabet[c]) |known| {
+                if (!std.meta.eql(known, normalized)) return;
+            } else cache.alphabet[c] = normalized;
+        }
+        // Evict individual rows. Flushing the whole table when a large
+        // document overflows it would miss on every subsequent pass.
+        const victim = std.hash.Wyhash.hash(0, text);
+        while (cache.rows.count() >= 4096 or cache.bytes + text.len > 256 * 1024) {
+            const slot = victim % cache.rows.count();
+            const old = cache.rows.keys()[slot];
+            cache.rows.swapRemoveAt(slot);
+            cache.bytes -= old.len;
+            gpa.free(old);
+        }
+        const owned = try gpa.dupe(u8, text);
+        errdefer gpa.free(owned);
+        try cache.rows.putNoClobber(gpa, owned, {});
+        cache.bytes += text.len;
+    }
+
+    pub fn shape(cache: *EditorShapes, L: *Layout, fid: font.FontId, text: []const u8, out: *std.ArrayList(font.Glyph), a: Allocator) !void {
+        if (cache.fid != fid) {
+            cache.clear(L.gpa);
+            cache.fid = fid;
+        }
+        if (cache.rows.contains(text)) {
+            try out.ensureUnusedCapacity(a, text.len);
+            for (text, 0..) |c, i| {
+                var g = cache.alphabet[c].?;
+                g.cluster = @intCast(i);
+                out.appendAssumeCapacity(g);
+            }
+            return;
+        }
+        const start = out.items.len;
+        try L.shapeCached(fid, text, out, a);
+        try cache.remember(L.gpa, text, out.items[start..]);
+    }
+};
+
 pub const Layout = struct {
     gpa: Allocator,
     doc: *Document,
@@ -228,6 +299,7 @@ pub const Layout = struct {
     shape_arena: std.heap.ArenaAllocator,
     shape_count: usize = 0,
     cached_glyphs: usize = 0,
+    editor_shapes: ?*EditorShapes = null,
     viewport_edit: ?struct { id: NodeId, version: u64 } = null,
     pending_abs: std.ArrayList(AbsPending) = .empty,
     scratch: std.heap.ArenaAllocator,
@@ -240,6 +312,10 @@ pub const Layout = struct {
     }
 
     pub fn deinit(L: *Layout) void {
+        if (L.editor_shapes) |cache| {
+            cache.deinit(L.gpa);
+            L.gpa.destroy(cache);
+        }
         L.shape_cache.deinit(L.gpa);
         L.shape_arena.deinit();
         L.pending_abs.deinit(L.gpa);
@@ -259,7 +335,7 @@ pub const Layout = struct {
         const start = out.items.len;
         try L.fonts.shape(fid, text, out, a);
         const glyphs = out.items[start..];
-        const budget = 32768;
+        const budget = shape_budget;
         if (glyphs.len > budget) return;
         if (L.shape_count >= 4096 or L.cached_glyphs + glyphs.len > budget) {
             L.shape_cache.clearRetainingCapacity();
@@ -1141,6 +1217,15 @@ pub const Layout = struct {
                     // Intrinsic textarea dimensions come from rows and
                     // cols. Only the first line contributes its baseline.
                     const first_line = !in.perform and multiline and st.white_space == .pre and st.line_clamp == null;
+                    if (!first_line and multiline and text.len > shape_budget and doc.getAttribute(it.node, "data-code-editor") != null and
+                        !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-private") == null)
+                    {
+                        if (L.editor_shapes == null) {
+                            L.editor_shapes = try L.gpa.create(EditorShapes);
+                            L.editor_shapes.?.* = .{};
+                        }
+                        b.editor_shapes = L.editor_shapes;
+                    }
                     try b.addText(.{ .node = it.node }, st, if (first_line) std.mem.sliceTo(text, '\n') else text);
                 }
                 const fresh = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline and known_content_w != null) known_content_w.? - map_width else null, .perform = in.perform, .clip_x = false });
@@ -2966,6 +3051,90 @@ test "plain viewport isolates an absolute terminal, but not resize or sibling ed
     _ = try ui.update();
     try std.testing.expect(ui.layout.computed > 1);
     try std.testing.expectEqual(126, boxOfNode(ui.doc.node(other)).?.w);
+}
+
+test "editor shape cache preserves glyphs and source offsets across edits to a large document" {
+    const gpa = std.testing.allocator;
+    const ui = try @import("ui.zig").Ui.create(gpa, .{ .fonts = try font.MockBackend.create(gpa) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>textarea {display:block;white-space:pre;width:360px;height:120px}</style>
+        \\<textarea id="cached" data-code-editor></textarea>
+        \\<textarea id="ref" data-code-editor data-private></textarea>
+    );
+    ui.resize(500, 300, 1);
+    const a = ui.doc.elementById("cached");
+    const b = ui.doc.elementById("ref");
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..700) |i| try text.print(gpa, "const row_{d} = 'unique text overflowing the glyph cache';\n", .{i});
+    for ([_][]const u8{ "", "π\n\nnew line\n" }) |prefix| {
+        try text.insertSlice(gpa, 0, prefix);
+        try ui.ix.setValue(a, text.items);
+        try ui.ix.setValue(b, text.items);
+        _ = try ui.update();
+        const cached = boxOfNode(ui.doc.node(a)).?.inline_layout.?;
+        const ref = boxOfNode(ui.doc.node(b)).?.inline_layout.?;
+        try std.testing.expect(ui.layout.editor_shapes.?.rows.count() >= 700);
+        try std.testing.expectEqualSlices(inline_mod.Line, ref.lines, cached.lines);
+        try std.testing.expectEqualSlices(inline_mod.PGlyph, ref.glyphs, cached.glyphs);
+    }
+}
+
+test "editor shape cache replays only exact rows and respects font and cluster changes" {
+    const t = try TestDoc.init("<div></div>", 800, 600);
+    defer t.deinit();
+    const gpa = std.testing.allocator;
+    var cache: EditorShapes = .{};
+    defer cache.deinit(gpa);
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(gpa);
+    var row: [3]u8 = "abc".*;
+    try cache.shape(&t.L, 0, &row, &out, gpa);
+    row[1] = 'z';
+    try cache.shape(&t.L, 0, &row, &out, gpa);
+    try std.testing.expectEqual('z', out.items[4].id);
+    // Force a hit after the general cache has lost the original row.
+    t.L.shape_cache.clearRetainingCapacity();
+    try cache.shape(&t.L, 0, "abc", &out, gpa);
+    try std.testing.expectEqualSlices(font.Glyph, out.items[0..3], out.items[6..9]);
+    try std.testing.expectEqual(0, t.L.shape_cache.count());
+    try cache.shape(&t.L, 0, "π", &out, gpa);
+    try std.testing.expectEqual('π', out.items[9].id);
+    try std.testing.expect(!cache.rows.contains("π"));
+    // Context-sensitive advances and reordered clusters cannot share
+    // templates, even with identical ASCII bytes.
+    var pair = out.items[0..2].*;
+    pair[1].advance += 0.5;
+    try cache.remember(gpa, "ab", &pair);
+    try std.testing.expect(!cache.rows.contains("ab"));
+    pair[1] = out.items[1];
+    pair[1].cluster = 0;
+    try cache.remember(gpa, "ab", &pair);
+    try std.testing.expect(!cache.rows.contains("ab"));
+    try cache.shape(&t.L, 1, "abc", &out, gpa);
+    try std.testing.expectEqual(1, out.items[10].font);
+    try std.testing.expect(!cache.rows.contains("azc"));
+}
+
+test "editor shape cache bounds both row count and bytes across edits" {
+    const t = try TestDoc.init("<div></div>", 800, 600);
+    defer t.deinit();
+    const gpa = std.testing.allocator;
+    var cache: EditorShapes = .{};
+    defer cache.deinit(gpa);
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(gpa);
+    var row: [2048]u8 = @splat('x');
+    for (0..4300) |i| {
+        _ = try std.fmt.bufPrint(row[0..4], "{d:0>4}", .{i});
+        const text = if (i < 4100) row[0..4] else row[0..];
+        out.clearRetainingCapacity();
+        try cache.shape(&t.L, 0, text, &out, gpa);
+        try std.testing.expectEqual(text.len, out.items.len);
+        try std.testing.expect(cache.rows.count() <= 4096 and cache.bytes <= 256 * 1024);
+    }
 }
 
 test "shape cache bounds changing terminal rows and copies only newly appended glyphs" {
