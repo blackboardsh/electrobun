@@ -4166,6 +4166,7 @@ public:
     
     void remove() override {
         removed = true;
+        if (navigation) navigation->output.invalidate();
         navigation.reset();
         isCreationComplete = false;
         nativeWindow.reset();
@@ -7692,6 +7693,47 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestReleaseController(uint32_t webview
     });
 }
 
+template<class Action>
+static uint32_t withOutputDocument(uint32_t viewId, Action action) {
+    // Retain before queuing so ID reuse cannot retarget an approved output.
+    std::shared_ptr<WebView2View> view;
+    {
+        std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
+        auto found = g_retainedAbstractViews.find(viewId);
+        if (found == g_retainedAbstractViews.end()) return 6;
+        view = std::dynamic_pointer_cast<WebView2View>(found->second);
+    }
+    if (!view) return 1; // Other renderers need their own output implementation.
+    return dispatchWindowOperation([=]() -> uint32_t {
+        if (view->isRemoved()) return 6;
+        auto navigation = view->navigation;
+        const auto browser = view->getWebView();
+        if (!navigation || navigation->gone || !navigation->output.observing || !browser) return 1;
+        return action(navigation->output, browser.Get());
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(
+    uint32_t viewId, uint32_t* flags) {
+    if (!flags) return 5;
+    return withOutputDocument(viewId, [=](wvoutput::Document&, ICoreWebView2* browser) -> uint32_t {
+        *flags = wvoutput::capabilities(browser);
+        return 0;
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
+    uint32_t viewId, uint32_t kind, const EBPageSettings* settings, uint64_t token,
+    EBWebviewOutputDone done) {
+    return withOutputDocument(viewId, [=](wvoutput::Document& document, ICoreWebView2* browser) {
+        return document.start(browser, kind, settings, token, done);
+    });
+}
+
+extern "C" ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
+    wvoutput::Operation::cancel(token);
+}
+
 extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char* output, uint32_t capacity) {
     if (!output || capacity == 0) return false;
     output[0] = '\0';
@@ -8309,13 +8351,13 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
                             // ContentLoading identifies the navigation and distinguishes
                             // browser error pages. Keep SourceChanged for legacy events.
-                            webview->add_ContentLoading(
+                            const HRESULT outputContentLoading = webview->add_ContentLoading(
                                 Callback<ICoreWebView2ContentLoadingEventHandler>(
                                     [navigation](ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs* args) -> HRESULT {
                                         if (auto current = navigation.lock()) current->commit(args);
                                         return S_OK;
                                     }).Get(), nullptr);
-                            webview->add_ProcessFailed(
+                            const HRESULT outputProcessFailed = webview->add_ProcessFailed(
                                 Callback<ICoreWebView2ProcessFailedEventHandler>(
                                     [navigation](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
                                         if (auto current = navigation.lock()) current->processFailed(args);
@@ -8352,7 +8394,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 nullptr);
 
                             // Legacy did-navigate still fires only on successful navigations.
-                            webview->add_NavigationCompleted(
+                            const HRESULT outputNavigationCompleted = webview->add_NavigationCompleted(
                                 Callback<ICoreWebView2NavigationCompletedEventHandler>(
                                     [capturedWebviewId, capturedHandler, navigation](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
                                         printf("[WebView2] NavigationCompleted fired for webview %u\n", capturedWebviewId);
@@ -8387,6 +8429,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                         return S_OK;
                                     }).Get(),
                                 nullptr);
+
+                            if (auto current = navigation.lock()) {
+                                current->output.observing = SUCCEEDED(navigationHook) &&
+                                    SUCCEEDED(outputContentLoading) && SUCCEEDED(outputNavigationCompleted) &&
+                                    SUCCEEDED(outputProcessFailed);
+                            }
 
                             if (!combinedScript.empty()) {
                                 std::wstring wScript;
