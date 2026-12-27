@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - if: runner.environment == 'self-hosted'
         uses: ./.github/actions/namespace-macos-keep-awake
       - uses: actions/setup-node@v6
@@ -30,12 +31,20 @@ jobs:
         working-directory: package
       - run: hutch build.ts --release --vendor-cef-only
         working-directory: package
-      - name: Measure reads on the unchanged implementation
+      - name: Alternate baseline and worker reads on the same host
         run: |
-          mkdir -p times
-          ELECTROBUN_CEF_ASSET_BENCH=1 bash package/scripts/test-macos-webview-resources.sh > times/base.log 2> times/base.err || { tail -22 times/base.err; exit 1; }
-          grep 'CEF_ASSET ' times/base.log
-          test "$(grep -c 'CEF_ASSET ' times/base.log)" = 12
+          mkdir -p times baseline
+          git archive 6a6a38585b6a8d75921b1340df378439e3705b87 package/scripts/test-macos-webview-resources.sh package/src/native | tar -xf - -C baseline
+          export ELECTROBUN_CEF_ASSET_BENCH=1
+          export ELECTROBUN_VENDORS="$PWD/package/vendors"
+          export ELECTROBUN_PROCESS_HELPER="$PWD/package/src/native/build/process_helper"
+          for trial in base1 after1 after2 base2; do
+            root=.
+            if [[ "$trial" == base* ]]; then root=baseline; fi
+            bash "$root/package/scripts/test-macos-webview-resources.sh" > "times/$trial.log" 2> "times/$trial.err" || { tail -26 "times/$trial.err"; exit 1; }
+            grep 'CEF_ASSET ' "times/$trial.log"
+            test "$(grep -c 'CEF_ASSET ' "times/$trial.log")" = 12
+          done
       - name: Check real browser navigation
         run: bash package/scripts/test-macos-webview-resources.sh
       - uses: actions/upload-artifact@v7
