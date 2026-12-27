@@ -155,7 +155,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth
+          # Choose ALSA explicitly. With recommendations disabled the ARM64
+          # image otherwise selects the conflicting OSS emulation provider.
+          sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth
           python3 -m venv "$RUNNER_TEMP/studio-python"
           "$RUNNER_TEMP/studio-python/bin/python" -m pip install python-xlib==0.33
           echo "$RUNNER_TEMP/studio-python/bin" >> "$GITHUB_PATH"

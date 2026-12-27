@@ -97,6 +97,7 @@ const uiHost = src + "ui-core/src/host/electrobun.zig";
 const macRunner = "package/scripts/test-macos-native.mjs";
 const winRunner = "package/scripts/test-windows-native-harness.mjs";
 const sparkRunner = src + "browser/hop/test-bindings.mjs";
+const sparkComponentTests = src + "browser/hop/test-component-sdk.mjs";
 const perf = "package/scripts/perf/";
 const perfWorkflow = ".github/workflows/performance.yml";
 const perfRunner = perf + "run.mjs";
@@ -208,6 +209,10 @@ featureEdges.push(
 	[".github/workflows/launcher-stdio.yml", ownerProbe],
 	[".github/workflows/release.yml", ownerProbe],
 	["package/build.ts", ownerProbe],
+	// These AssemblyScript tests are supplied to the Wasm compiler as
+	// virtual project files, so there is no Node import to follow.
+	...["async", "json", "reactive", "reconcile"].map(name =>
+		[src + "sdks/hop/" + name + ".test.ts", sparkComponentTests]),
 	...["launcher/main.zig", "launcher/build.zig", "core/build.zig", "core/sidecar_abi.zig",
 		"core/sidecar_owner_fixture.c", "core/sidecar_owner_transport_test.c", "core/sidecar_owner.c",
 		"core/sidecar_spawn.c"].map(name => [src + name, ownerProbe]),
@@ -685,7 +690,7 @@ export function analyze(base, head, changed) {
 					if (file !== input && /\.[mc]?[jt]sx?$/.test(file)) {
 						// Follow explicit aggregate test commands, never production code.
 						for (const next of consumers ?? []) {
-							if ((next === winRunner || next === sparkRunner || next === macRunner ||
+							if ((next === winRunner || next === sparkRunner || next === sparkComponentTests || next === macRunner ||
 								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||
 								(file === sparkSidecars && next === sparkSidecarContract) ||
 								(file === updaterLifecycle && next === updaterFixture) ||

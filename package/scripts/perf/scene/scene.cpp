@@ -79,6 +79,10 @@ struct Scene {
 static Scene scenes[sceneSlots];
 static Scene &target() { return scenes[currentSlot]; }
 static unsigned sceneW, sceneH, mappedFrames;
+#ifdef THUNDER_SCENE_WAIT
+static bool yieldFrame;
+static unsigned callbacks[sceneSlots];
+#endif
 extern "C" bool thunderPass(int, int, const void *, int, float, float, float, float);
 static bool thunderFrame(unsigned, float, float, float, float, int32_t) {
     auto &feed = target().passRenderer;
@@ -89,6 +93,10 @@ static bool thunderFrame(unsigned, float, float, float, float, int32_t) {
     }
     if ((fresh && !drawOnly) || presentOnly)
         check(thunderPass(5,0,nullptr,0,0,0,0,0), "scene presentation");
+#ifdef THUNDER_SCENE_WAIT
+    ++callbacks[currentSlot];
+    if (yieldFrame) check(thunderWaitForSceneInput(), "wait during frame");
+#endif
     return true;
 }
 
@@ -122,6 +130,63 @@ static void frame(const uint32_t *scene, unsigned w, unsigned h, bool expectDraw
     check(sink.draws == unsigned(expectDraw), "missing or redundant submission");
     if (expectDraw) check(sink.pixels && sink.w == w && sink.h == h, "UI dimensions");
 }
+
+#ifdef THUNDER_SCENE_WAIT
+static void schedulingPreflight() {
+    uint32_t ui[] = {0, 0, 0};
+    const uint32_t pixels[] = {0xff111111, 0xff222222, 0xff333333};
+    sceneW = 3; sceneH = 1;
+    for (unsigned i = 0; i < 2; ++i) {
+        SceneScope scope(i);
+        target().overlayActive = true;
+        check(!thunderOverlayFrame(i, 0, 3, 1, 1), "missing surface spun");
+        check(overlayUpdate(3, 1, ui), "scene scheduling seed");
+    }
+    auto &sink = uiSurfaces[0];
+    fresh = nullptr;
+    // Startup can require multiple silent guest ticks before the first draw.
+    check(thunderOverlayFrame(0, 1, 3, 1, 1), "silent startup stopped");
+    check(thunderOverlayFrame(0, 2, 3, 1, 1), "silent startup stalled");
+    yieldFrame = true;
+    fresh = pixels;
+    sink.reject = true;
+    check(thunderOverlayFrame(0, 3, 3, 1, 1), "yield suppressed retry");
+    check(!thunderOverlayFrame(0, 4, 3, 1, 1), "persistent rejection spun");
+    check(callbacks[0] == 3 && sink.draws == 3, "retry re-entered guest");
+    sink.reject = false;
+    ui[1] = 0xffabcdef;
+    check(overlayUpdate(3, 1, ui), "waiting UI change");
+    check(!thunderOverlayFrame(0, 5, 3, 1, 1), "UI update resumed animation");
+    const uint32_t expected[] = {pixels[0], ui[1], pixels[2]};
+    check(sink.draws == 4 && !memcmp(sink.pixels, expected, sizeof(expected)), "waiting composite");
+    check(!thunderOverlayFrame(0, 6, 3, 1, 1) && sink.draws == 4 && callbacks[0] == 3,
+          "waiting tick replayed present");
+    fresh = nullptr;
+    check(!thunderOverlayFrame(1, 1, 3, 1, 1) && callbacks[1] == 1, "silent child yield");
+    check(thunderOverlayRequestFrame(1), "child request rejected");
+    yieldFrame = false;
+    check(thunderOverlayFrame(1, 2, 3, 1, 1) && callbacks[1] == 2, "child failed to resume");
+    check(!thunderOverlayFrame(0, 7, 3, 1, 1) && callbacks[0] == 3, "child woke sibling");
+    yieldFrame = true;
+    check(thunderOverlayKey(0, 123, 0, 1, "ArrowLeft"), "key press");
+    check(!thunderOverlayFrame(0, 8, 3, 1, 1) && callbacks[0] == 4 && thunderInput(2) == 1, "key wake");
+    check(thunderOverlayKey(0, 123, 0, 0, "ArrowLeft"), "key release");
+    check(!thunderOverlayFrame(0, 9, 3, 1, 1) && callbacks[0] == 5 && !thunderInput(2), "release wake");
+    sceneW = 2;
+    check(!thunderOverlayFrame(0, 10, 2, 1, 1) && callbacks[0] == 6, "logical resize did not wake");
+    overlayClose();
+    check(!thunderOverlayRequestFrame(0) && !thunderOverlayRequestFrame(sceneSlots), "stale wake");
+    target().overlayActive = true;
+    yieldFrame = false;
+    check(overlayUpdate(2, 1, ui) && thunderOverlayFrame(0, 11, 2, 1, 1), "reused slot stayed asleep");
+    overlayClose();
+    {
+        SceneScope scope(1);
+        overlayClose();
+    }
+    check(!live, "scene scheduling leak");
+}
+#endif
 
 #ifdef THUNDER_RETAINED_SUBMISSION
 static void submissionPreflight() {
@@ -374,6 +439,9 @@ int main(int argc, char **argv) {
     check(argc == 2, "expected sample count");
     const int count = atoi(argv[1]);
     check(count > 0 && count <= 1000, "invalid sample count");
+#ifdef THUNDER_SCENE_WAIT
+    schedulingPreflight();
+#endif
 #ifdef THUNDER_RETAINED_SUBMISSION
     submissionPreflight();
 #endif

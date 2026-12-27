@@ -139,6 +139,27 @@ fn sceneKey(slot: u32, engine: *ui.Ui, code: u32, mods: u32, down: u32, raw: [*:
 }
 
 extern fn thunderOverlayFrame(u32, f64, f64, f64, f64) bool;
+extern fn thunderWaitForSceneInput() bool;
+extern fn thunderOverlayRequestFrame(u32) bool;
+
+pub fn waitForSceneInput() bool {
+    return overlay and thunderWaitForSceneInput();
+}
+
+/// Resolve the live guest window again on every request. A presenter slot
+/// can be recycled as soon as its previous window closes.
+pub fn requestSceneFrame(handle: i32) bool {
+    if (!overlay) return false;
+    for (&slots, 0..) |*s, i| {
+        if (!s.live or !s.overlay_scene or s.owner != handle) continue;
+        if (!thunderOverlayRequestFrame(@intCast(i))) return false;
+        // On Metal the scene has a dedicated view. Other platforms share
+        // the UI queue and only need a tick, not a forced UI raster.
+        return os == .macos or host.requestSceneFrame(s.id, &s.queue);
+    }
+    return false;
+}
+
 pub fn owner(slot: u32) ?i32 {
     if (slot >= slots.len or !slots[slot].live) return null;
     return slots[slot].owner;

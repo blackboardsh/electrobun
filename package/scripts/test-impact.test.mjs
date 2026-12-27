@@ -918,6 +918,23 @@ test("desktop Core modules reach their named JS, Go and Odin consumers across op
 	}
 });
 
+test("virtual AssemblyScript inputs reach the component guest and its Linux binding job", () => {
+	const guest = src + "browser/hop/test-component-sdk.mjs";
+	const runner = src + "browser/hop/test-bindings.mjs";
+	const ui = src + "sdks/hop/ui.ts";
+	const tests = ["async", "json", "reactive", "reconcile"].map(name => src + "sdks/hop/" + name + ".test.ts");
+	const files = new Map([[ui, ""], [runner, "await import('./test-component-sdk.mjs')"], [guest, ""],
+		...tests.map(file => [file, file.endsWith("reconcile.test.ts") ? 'import { h } from "./ui"' : ""])]);
+	const tree = { revision: "guest", files };
+	for (const input of [ui, guest, ...tests]) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "spark-bindings"), ["linux"], input);
+		assert.ok(r.testFiles.includes(guest));
+	}
+	files.delete(guest);
+	assert.deepEqual(targets(analyze(tree, tree, [ui]), "spark-bindings"), []);
+});
+
 test("the shared system observer reaches both power and appearance probes through real Spark commands", () => {
 	const observer = "core/system_observer.zig";
 	const files = sources(observer, "core/system_appearance.zig", "core/power.zig", "hop/native/appearance.zig",

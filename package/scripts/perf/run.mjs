@@ -21,12 +21,13 @@ function run() {
     return;
   }
   const definitions = {
+    bindings: [process.execPath, "scripts/perf/bindings/bench.mjs", ["samples","zig"]],
     scene: [process.execPath, "scripts/perf/scene/bench.mjs", ["samples","zig","scene-source"]],
     ui: [process.execPath, "scripts/perf/ui/bench.mjs", ["samples","zig"]],
     app: [process.platform === "win32" ? "python" : "python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input","editor","metal-timing","size-breakdown","baseline-devkit","warmups","order","seed"]],
     ipc: [process.execPath, "scripts/perf/ipc/bench.mjs", ["devkit","samples"]]
   };
-  if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, scene, app or ipc");
+  if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, scene, bindings, app or ipc");
   const [exe, script, allowed] = definitions[v.suite];
   const flags = [];
   for (const k of Object.keys(v).sort()) {

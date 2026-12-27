@@ -28,11 +28,20 @@ for (const name of ['angular','react-tailwind-vite','solid','svelte','tailwind-v
 // the bytes that reach the native ABI before handing them to a graphics driver.
 function checkNativeClouds(module, backend, expectedForm) {
   let guest, frames = 0, form
+  let waiting = false, requests = 0, keys = 0
   const programs = new Set()
   const bits = n => new Int32Array(new Float32Array([n]).buffer)[0]
   const hop = {
     window() {}, size() {}, signal() {}, text() {}, setValue() {}, readValue() { return 0 },
+    uiWindow(op, id) {
+      assert.equal(id, 0)
+      assert.ok(op === 7 || op === 8)
+      waiting = op === 7
+      if (!waiting) requests++
+      return 1
+    },
     input(channel) {
+      if (channel === 2) return keys
       const values = {3: 980, 4: 600, 6: 980, 7: 600, 10: backend}
       return bits(values[channel] ?? 0)
     },
@@ -63,7 +72,10 @@ function checkNativeClouds(module, backend, expectedForm) {
   }
   guest = new WebAssembly.Instance(module, { hop, env: { abort() { assert.fail('Clouds aborted') } } }).exports
   guest.start()
-  const tick = () => guest.frame(.04, 980 / 600, 0, 0, 0)
+  const tick = () => {
+    assert.equal(waiting, false, 'guest requested sleep before finishing its work')
+    guest.frame(.04, 980 / 600, 0, 0, 0)
+  }
   for (let i = 0; i < 32 && !frames; i++) tick()
   assert.equal(frames, 1)
   assert.equal(form, expectedForm)
@@ -71,6 +83,28 @@ function checkNativeClouds(module, backend, expectedForm) {
   tick()
   assert.equal(frames, 2)
   assert.deepEqual(programs, new Set(['0/0', '0/1', '0/2', '0/3', '0/4', '0/5', '6/4']))
+  guest.toggle()
+  for (let i = 0; i < 16; ++i) tick()
+  assert.equal(frames, 18)
+  assert.ok(waiting)
+  waiting = false // Hover wakes the frame without changing the picture.
+  tick()
+  assert.ok(waiting && frames === 18)
+  waiting = false
+  keys = 32 // Hold W. Keep moving without repeated input messages.
+  for (let i = 0; i < 18; ++i) tick()
+  assert.equal(frames, 36)
+  keys = 0
+  for (let i = 0; i < 15; ++i) tick()
+  assert.ok(waiting)
+  guest.composite()
+  assert.equal(requests, 1)
+  for (let i = 0; i < 16; ++i) tick()
+  assert.ok(waiting)
+  guest.toggle()
+  assert.equal(requests, 2)
+  tick()
+  assert.ok(!waiting && frames === 68)
 }
 
 // Exercise the desktop bindings in a harness. The browser sandbox must

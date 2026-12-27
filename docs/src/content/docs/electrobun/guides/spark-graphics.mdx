@@ -61,3 +61,22 @@ cannot execute these shaders. Keep essential actions accessible outside
 the scene. Check [the desktop backends and fallback](/electrobun/guides/hello-world-spark/#what-works-without-a-gpu)
 before shipping. For a more advanced example, see
 [BVH ray queries](/electrobun/guides/thunder-bvh/).
+
+## Let a native scene wait for input
+
+Native overlays drawn with `Pass` normally receive continuous `frame()`
+calls. **Clouds** keeps running while it builds the volume and while a
+paused image accumulates 16 samples. Only then does it call
+`waitForSceneInput()` from `electrobun`. You can call it after
+`Pass.present()` or on a frame that has nothing to draw.
+
+The scene keeps its last image while GPU UI controls repaint. Scene pointer
+or key input and resizing wake it. Each wake resumes continuous frames,
+so call `waitForSceneInput()` again once the scene settles. Keep running
+while held keys or animation need more frames.
+
+When a button, timer or background result changes scene data, call
+`requestSceneFrame()` from `electrobun` for the primary window or pass
+the child window's guest ID to `requestSceneFrame(id)`. Closed windows
+return `false`. Browser builds and older runners with no scheduling support
+return `false` for both calls and keep their usual frame pacing.

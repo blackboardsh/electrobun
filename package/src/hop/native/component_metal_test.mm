@@ -3,7 +3,7 @@
 //   python3 shader.py "$out"
 //   xcrun clang++ -std=c++20 -fobjc-arc -I"$out" -framework Cocoa -framework Metal -framework QuartzCore component_metal_test.mm -o "$out/test"
 //   "$out/test"
-#include "component_metal.h"
+#include "component_presenter.mm"
 
 // Host just the Spark UI bridge. The scene view is never mounted here.
 @protocol SparkHostView
@@ -17,9 +17,13 @@ static unsigned uiFrames;
 
 @interface TestLayer : CAMetalLayer
 @property(nonatomic,strong) id<MTLTexture> result;
+@property(nonatomic) unsigned acquisitions;
+@property(nonatomic) BOOL unavailable;
 @end
 @implementation TestLayer
 -(id<CAMetalDrawable>)nextDrawable {
+    self.acquisitions++;
+    if (self.unavailable) return nil;
     auto d=[super nextDrawable];
     self.result=d.texture;
     return d;
@@ -47,6 +51,93 @@ static NSData *readback(MetalUI &m, TestLayer *layer) {
     [blit endEncoding];
     [cmd commit]; [cmd waitUntilCompleted];
     return cmd.error ? nil : [NSData dataWithBytes:frame.contents length:w*h*4];
+}
+
+// Drive both native bridges through a real layer, withholding selected
+// drawables. A retry must never acquire again during the failed frame.
+static int checkDrawableRecovery(id<MTLDevice> device, bool sdk) {
+    constexpr unsigned slot=1, side=256;
+    MetalUI &m=sdk ? presenters[slot] : uiSurfaces[slot];
+    ComponentBitmap &grid=sdk ? bitmaps[slot] : uiBitmaps[slot];
+    auto layer=[TestLayer layer];
+    layer.frame=CGRectMake(0,0,side,side);
+    layer.device=device;
+    layer.framebufferOnly=NO;
+    m.uiLayer=layer;
+    if (!m.initMetalUI()) return 35;
+    uint8_t pixels[side*side*4]={};
+    const uint32_t dirty[][4]={{0,0,1,1}};
+    float red[56]={};
+    red[2]=red[3]=red[42]=red[43]=side;
+    red[4]=red[5]=-1; red[6]=red[7]=1e6;
+    red[12]=red[15]=red[32]=red[35]=1;
+    auto software=[&] { return sdk ? componentMetalSoftware(&m) : thunderUISoftware(slot); };
+    auto present=[&](bool invalid=false) {
+        const uint32_t bad[][2]={{0,3}};
+        return sdk ? componentMetalRender(&m,side,side,1,red,sizeof red,false,nullptr,0,invalid?bad:nullptr,invalid)
+                   : thunderUIMetalRender(slot,side,side,1,red,sizeof red,nullptr,0,invalid?bad:nullptr,invalid);
+    };
+    auto tile=[&] {
+        return sdk ? componentMetalRasterRegions(&m,side,side,pixels,sizeof pixels,dirty,1)
+                   : thunderUIBitmapRegions(slot,side,side,pixels,sizeof pixels,dirty,1);
+    };
+    auto raster=[&] {
+        return sdk ? componentMetalRender(&m,side,side,1,pixels,sizeof pixels,true,nullptr,0,nullptr,0)
+                   : thunderUIRender(slot,side,side,1,pixels,sizeof pixels,true);
+    };
+    auto close=[&] { if (sdk) componentMetalDestroy(&m); else thunderUIRelease(slot); };
+
+    layer.unavailable=YES;
+    if (software() || present()) return 36;
+    auto bitmap=m.uiBitmap;
+    for (int i=0;i<8;++i) if (!software()) return 37;
+    if (tile()!=sizeof pixels || software() || layer.acquisitions!=1) return 38;
+    if (present() || !tile() || !software() || !tile() || software() || layer.acquisitions!=2) return 39;
+    if (bitmap.superlayer!=layer || bitmap.sublayers.count!=4 || !grid.tiles) return 40;
+
+    // Acquire, then fail during encoding. Keep the old tiles until commit.
+    layer.unavailable=NO;
+    @autoreleasepool {
+        if (present(true) || m.uiBitmap!=bitmap || bitmap.superlayer!=layer || !grid.tiles) return 41;
+    }
+    if (!present() || m.uiBitmap || bitmap.superlayer || grid.tiles || grid.sparse) return 42;
+    const uint8_t bgra[]={0,0,255,255};
+    auto frame=readback(m,layer);
+    if (frame.length!=sizeof pixels || memcmp(frame.bytes,bgra,4)) return 43;
+
+    // A second outage at identical dimensions needs a fresh, complete grid.
+    layer.unavailable=YES;
+    if (present() || tile()!=sizeof pixels || m.uiBitmap==bitmap || software()) return 44;
+    if (sdk ? m.uiBitmap.sublayers.count!=4 : !m.uiBitmap.contents) return 45;
+    const auto before=layer.acquisitions;
+    if (!raster() || layer.acquisitions!=before) return 46;
+    layer.unavailable=NO;
+    if (!present() || m.uiBitmap) return 47;
+
+    // Persistent loss probes at 1,2,4,8,16,32,64,96. No extra polling.
+    layer.unavailable=YES;
+    const auto start=layer.acquisitions;
+    // The initial failure can also occur during an unsupported-frame upload.
+    if (!raster() || !m.uiBitmap || layer.acquisitions!=start+1) return 54;
+    for (int i=1;i<96;++i) @autoreleasepool {
+        if (!software() && present()) return 48;
+        if (!software() || !tile()) return 49;
+    }
+    if (layer.acquisitions!=start+8) return 50;
+    bitmap=m.uiBitmap;
+    close();
+    if (m.uiLayer || m.uiBitmap || bitmap.superlayer || grid.tiles) return 51;
+
+    // Reuse the slot in the same state as forced or unavailable software.
+    m.uiLayer=layer;
+    m.uiBitmap=bitmapLayer(layer);
+    layer.unavailable=NO;
+    for (int i=0;i<34;++i) @autoreleasepool {
+        if (!software() || !tile() || present()) return 52;
+    }
+    if (layer.acquisitions!=start+8) return 53;
+    close();
+    return 0;
 }
 
 static int checkBitmapFailure(MetalUI &m, TestLayer *layer) {
@@ -271,6 +362,8 @@ int main() {
         if (int code=checkBitmapFailure(m,layer)) return code;
         if (int code=compareImageOpacity(m,layer)) return code;
         m.thunderUIRelease();
+        if (int code=checkDrawableRecovery(layer.device,false)) return code;
+        if (int code=checkDrawableRecovery(layer.device,true)) return code;
         return compareRetained(layer.device);
     }
 }
