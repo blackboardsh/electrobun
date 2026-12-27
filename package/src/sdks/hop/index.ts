@@ -176,6 +176,46 @@ export function getAllDisplays(): Display[] {
 export function onDisplayChange(handler: string): bool {
   return windowCommand(28, 0, handler, 0, 0) == 1
 }
+// System preferences are independent of any theme chosen inside the app.
+// AssemblyScript primitives cannot be nullable. Keep unknown states explicit.
+export enum SystemColorScheme { Unknown, Light, Dark }
+export enum AppearancePreference { Unknown, Off, On }
+
+export class SystemAppearance {
+  private constructor(
+    public readonly colorScheme: SystemColorScheme,
+    public readonly hasAccent: bool,
+    public readonly accentRGBA: u32, // straight-alpha sRGB, 0xRRGGBBAA
+    public readonly highContrast: AppearancePreference,
+    public readonly reducedMotion: AppearancePreference,
+  ) {}
+
+  private static preference(available: u32, flags: u32, mask: u32): AppearancePreference {
+    if (!(available & mask)) return AppearancePreference.Unknown
+    return flags & mask ? AppearancePreference.On : AppearancePreference.Off
+  }
+
+  // During delivery this returns the queued sample, without another OS query.
+  static get(): SystemAppearance | null {
+    const data = new Uint32Array(3)
+    if (windowCommand(33, 0, "", i32(data.dataStart), data.byteLength) != 1) return null
+    const available = data[0], flags = data[1]
+    const scheme = !(available & 1) ? SystemColorScheme.Unknown
+      : flags & 1 ? SystemColorScheme.Dark : SystemColorScheme.Light
+    return new SystemAppearance(
+      scheme, (available & 2) != 0, available & 2 ? data[2] : 0,
+      SystemAppearance.preference(available, flags, 4),
+      SystemAppearance.preference(available, flags, 8),
+    )
+  }
+
+  // One zero-argument export per guest. Subscribe before reading the initial
+  // snapshot. An empty name unsubscribes and cancels pending delivery.
+  static onChange(handler: string): bool {
+    return windowCommand(34, 0, handler, 0, 0) == 1
+  }
+}
+
 function geometryRecord(a: Float64Array, i: i32, rect: Rect): void {
   a[i] = rect.x
   a[i+1] = rect.y

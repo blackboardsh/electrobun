@@ -118,6 +118,53 @@ currently deliver these events through the native wrapper.
 `"text"` before calling `clipboardReadText()`. Spark OS has a separate,
 text-only clipboard scoped to the desktop tab.
 
+## Read system appearance
+
+Call `SystemAppearance.get()` to read the desktop preferences independently
+of the theme your app selected. A snapshot alone installs no listener.
+For updates, register one zero-argument export before reading the first
+snapshot. The system sends subsequent changes and Spark delivers the
+latest snapshot on the desktop event loop. There is no polling.
+
+```ts sdk=spark
+import {
+  window, onReady, setTitle, SystemAppearance, SystemColorScheme, AppearancePreference
+} from "electrobun"
+
+export function start(): void {
+  window("Preview")
+  onReady("ready")
+}
+
+export function ready(): void {
+  SystemAppearance.onChange("showPreferences")
+  showPreferences()
+}
+
+export function showPreferences(): void {
+  const prefs = SystemAppearance.get()
+  let title = "Preview"
+  if (prefs) {
+    if (prefs.colorScheme == SystemColorScheme.Dark) title += " · Dark"
+    if (prefs.colorScheme == SystemColorScheme.Light) title += " · Light"
+    if (prefs.highContrast == AppearancePreference.On) title += " · High contrast"
+    if (prefs.reducedMotion == AppearancePreference.On) title += " · Reduced motion"
+  }
+  setTitle(title)
+}
+```
+
+`onChange` returns `false` if registration is unavailable. Pass `""` to
+unsubscribe. A later registration replaces the previous export. During the
+callback, `get()` returns the queued snapshot. Reading it never changes GPU UI
+styles or starts animations.
+
+Spark OS and older hosts return `null` when there is no system source.
+A native snapshot can report only part of the preferences. Check for
+`SystemColorScheme.Unknown` and compare each preference explicitly with
+`AppearancePreference.On`, `Off` or `Unknown`. Check `hasAccent` before using
+`accentRGBA`, an unsigned straight-alpha sRGB color in `0xRRGGBBAA` order.
+
 ## Timers
 
 Use an exported function name for work that should run after the UI is ready.
