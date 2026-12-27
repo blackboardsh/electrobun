@@ -1133,6 +1133,44 @@ test("native RPC follows the instrumented revisions, named Zig SDK import, and b
 	}
 });
 
+test("Windows Zig release scheduling reaches the native comparison without promoting its scratch builds to release tests", () => {
+	const scripts = "package/scripts/";
+	const perf = scripts + "perf/windows/";
+	const schedule = scripts + "windows-zig-projects.mjs";
+	const contract = scripts + "windows-zig-projects.test.mjs";
+	const driver = perf + "zig_build.py";
+	const harness = perf + "zig-build.mjs";
+	const measurement = perf + "test_zig_build.py";
+	const workflow = ".github/workflows/performance.yml";
+	const pins = ".github/actions/vendor-compiler/checksums.json";
+	const build = "package/build.ts";
+	const tree = { revision: "windows", files: new Map([
+		[build, 'import "./scripts/windows-zig-projects.mjs"; await import("./scripts/perf/windows/zig-build.mjs")'],
+		[schedule, ""], [contract, 'import "./windows-zig-projects.mjs"'],
+		[driver, ""], [measurement, "import zig_build"], [harness, 'import "../../windows-zig-projects.mjs"'],
+		[perf + "zig-build.test.mjs", 'import "./zig-build.mjs"; const input = "../../../build.ts";'],
+		["scratch/build.ts", ""], [".github/actions/vendor-compiler/archive.mjs", ""],
+		[src + "ui-core/src/lib.zig", 'const app = @import("ui.zig");'], [src + "ui-core/src/ui.zig", ""],
+	]), inputPaths: new Set([workflow, pins]) };
+	assert.deepEqual(targets(analyze(tree, tree, ["scratch/build.ts"]), "windows-zig"), []);
+	for (const input of [workflow, build, driver, harness, measurement, schedule, pins, src + "ui-core/src/ui.zig"]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "windows-zig"), ["win"], input);
+		assert.equal(result.requiredCoverage, "full");
+	}
+	const helper = analyze(tree, tree, [schedule]);
+	assert.deepEqual(targets(helper, "test:windows-release-contract"), ["win"]);
+	assert.ok(helper.testFiles.includes(contract));
+	assert.deepEqual(targets(helper, "performance-contracts"), ["linux", "win"]);
+	const probe = analyze(tree, tree, [driver]);
+	assert.deepEqual(targets(probe, "performance-contracts"), ["win"]);
+	assert.deepEqual(targets(probe, "test:windows-release-contract"), []);
+	assert.ok(probe.testFiles.includes(measurement));
+	const release = analyze(tree, tree, [contract]);
+	assert.deepEqual(targets(release, "windows-zig"), []);
+	assert.deepEqual(targets(release, "test:windows-release-contract"), ["win"]);
+});
+
 test("advisory limits discard partial results and preserve the compared revisions", () => {
 	const core = src + "core/main.zig";
 	const fixture = src + "shared/native-symbol-contract.test.ts";

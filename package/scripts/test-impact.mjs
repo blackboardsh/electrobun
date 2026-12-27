@@ -56,7 +56,7 @@ const syncRunner = "package/scripts/core-synchronization-stress.mjs";
 const syncBuilder = "package/scripts/build-windows-core-fixtures.mjs";
 const syncComparison = "package/scripts/compare-windows-core-fixtures.mjs";
 const syncContracts = ["package/scripts/core-architecture-coverage.test.mjs", "package/scripts/windows-core-fixtures.test.mjs"];
-const windowsContracts = new Set(["windows-release-validation", "windows-signing-batches", "webview2-runtime",
+const windowsContracts = new Set(["windows-release-validation", "windows-signing-batches", "windows-zig-projects", "webview2-runtime",
 	"windows-msvc-environment", "updater-lifecycle-target"].map(name => "package/scripts/" + name + ".test.mjs"));
 const sparkSockets = src + "hop/native/test-sockets.mjs";
 const kitchenCompile = "kitchen/src/spark/compile.mjs";
@@ -67,6 +67,7 @@ const skipBasenames = new Map([
 	[sparkSidecars, ["main.ts", "echo.ts", "linger.ts", "index.ts", "index.js", "sidecar-rpc.app.ts",
 		"sidecar-rpc-echo.zig", "sidecar_rpc.zig", "electrobun.config.ts", "hutch.config.ts"]],
 	[sparkSidecarContract, ["index.js"]],
+	["package/scripts/perf/windows/zig-build.test.mjs", ["build.ts"]],
 	[sparkKitchen, ["main.ts", "compile.mjs"]],
 	["package/scripts/stage-zig-sdk.test.mjs", ["main.zig", "build.zig"]],
 	["package/scripts/stage-spark-sdk.test.mjs", ["main.ts"]],
@@ -104,6 +105,8 @@ const studio = appBench + "studio.py";
 const rpcBench = perf + "rpc/bench.mjs";
 const sceneBench = perf + "scene/bench.mjs";
 const sceneSource = perf + "scene/scene.cpp";
+const zigBench = perf + "windows/zig_build.py";
+const zigBenchTests = [perf + "windows/test_zig_build.py", perf + "windows/zig-build.test.mjs"];
 // Keep each native driver and shipping presenter scoped to its real hosts.
 // A revision before the desktop port can only measure Studio on macOS.
 const studioPlatforms = new Map([
@@ -136,6 +139,19 @@ const featureEdges = [];
 // Published-kit measurements consume staged binaries from the selected
 // release. A runtime change recommends measuring a kit built from that change.
 featureEdges.push(
+	// The Windows comparison launches the package build with a temporary
+	// install prefix. Each project still uses its actual release inputs.
+	[perfWorkflow, zigBench], ["package/build.ts", zigBench],
+	[zigBench, perf + "windows/test_zig_build.py"],
+	[perfWorkflow, perf + "windows/zig-build.test.mjs"],
+	["package/build.ts", perf + "windows/zig-build.test.mjs"],
+	[".github/actions/vendor-compiler/action.yml", zigBench],
+	[".github/actions/vendor-compiler/checksums.json", ".github/actions/vendor-compiler/archive.mjs"],
+	[".github/actions/vendor-compiler/archive.mjs", zigBench],
+	...["launcher/build.zig", "launcher/main.zig", "core/build.zig", "core/main.zig", "core/sidecar_abi.zig",
+		"ui-core/build.zig", "ui-core/src/lib.zig", "extractor/build.zig", "extractor/main.zig",
+		"extractor/headless_installer.zig", "extractor/windows_update_http.c", "extractor/windows_uninstall_prompt.c"]
+		.map(name => [src + name, zigBench]),
 	[perfWorkflow, appBench + "published.mjs"], [appBench + "published.mjs", studio],
 	[perfRunner, studio], [appBench + "metal.py", studio],
 	[appBench + "windows_driver.cpp", appBench + "windows.py"],
@@ -597,8 +613,16 @@ export function analyze(base, head, changed) {
 					(file === perf + "scene/summary.test.mjs" || file === perf + "run.test.mjs"))) {
 					for (const suite of ["spark-scene", "spark-host"]) probe(suite, ["linux", "win"]);
 				}
-				if (file.startsWith(perf) && (/\.test\.mjs$|\/test_\w+\.py$/.test(file) || file === appBench + "windows_test.py")) {
-					probe("performance-contracts", [file === appBench + "windows_test.py" ? "win" : "linux"]);
+				if (file === zigBench || zigBenchTests.includes(file)) probe("windows-zig", ["win"]);
+				// The Linux report runs all Node contracts and discovers Python tests
+				// under app only. Windows separately exercises its native probes.
+				if ((file.startsWith(perf) && file.endsWith(".test.mjs")) ||
+					(file.startsWith(appBench + "test_") && file.endsWith(".py"))) {
+					probe("performance-contracts", ["linux"]);
+					tests.add(file);
+				}
+				if (file === appBench + "windows_test.py" || zigBenchTests.includes(file)) {
+					probe("performance-contracts", ["win"]);
 					tests.add(file);
 				}
 				if (observationTasks.has(file)) probe(observationTasks.get(file));

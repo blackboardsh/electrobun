@@ -75,6 +75,10 @@ steps. They do not imply that a job already runs in release CI.
   `win/windows-core-comparison` diagnostic runs staged and locally built
   binaries side by side in `windows-native-harness.yml` with
   `core_architecture=true`. Neither new group earns candidate time.
+- `win/windows-zig` covers the separate Windows build comparison in
+  `performance.yml`. Changes to the shared project scheduler also select
+  `test:windows-release-contract`. The diagnostic measures isolated builds
+  of the launcher, Core, UI and extractor.
 - Run `test:rust-webview-observations`, `test:go-webview-observations` and
   `test:zig-webview-observations` from `kitchen`. Each task builds a separate
   fixture with the host compiler. Rust also consumes `kitchen/Cargo.lock`.
