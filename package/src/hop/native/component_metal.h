@@ -328,6 +328,7 @@ struct MetalUI {
         [enc setFragmentSamplerState:uiSampler atIndex:0];
         if (raster) {
             auto texture = atlasTexture(w,h,false);
+            if (!texture) { [enc endEncoding]; return false; }
             [texture replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:bytes bytesPerRow:w*4];
             [enc setRenderPipelineState:blitPipeline];
             [enc setFragmentTexture:texture atIndex:0];
