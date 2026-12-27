@@ -226,6 +226,62 @@ paused snapshots may coalesce. Each view admits 16 concurrent requests
 including unread terminal records. A full queue refuses new requests.
 Removing a view invalidates its IDs and discards unread events.
 
+## Network settings for a named native session
+
+```c
+uint32_t electrobunConfigureSessionNetwork(const char *partition, const char *json);
+uint32_t electrobunReadSessionNetwork(const char *partition, uint8_t *dst,
+                                     uint32_t capacity, uint32_t *out_length);
+```
+
+Configure a fresh partition **before** creating any views or using cookies
+or storage. Use a name of 1–48 lowercase ASCII letters, digits, hyphens or
+underscores beginning with a letter, optionally prefixed with `persist:`.
+The names `default`, `private` and `system` are reserved. Configuration lasts
+until process exit. Core denies reconfiguration, late configuration and
+CEF use of a configured session. Core accepts up to 32 configurations
+and remembers 256 other distinct eligible partition names. After that
+history overflows it refuses new configuration. Legacy sessions keep
+working.
+
+Pass a NUL-terminated UTF-8 JSON object of at most 32,768 bytes. Include
+a proxy, one or more rules, or both. Only create a view after setup
+succeeds. An unsupported combination returns unavailable. Some engines
+can only apply a proxy. Check the view creation result as well.
+
+```json
+{
+  "proxy":"http://proxy.test:8080",
+  "rules":[
+    {"origin":"https://app.test","method":"GET","action":"observe"},
+    {"origin":"https://ads.test","action":"block"},
+    {"origin":"https://api.test","action":"setHeader","name":"X-Electrobun-Client","value":"desktop"}
+  ]
+}
+```
+
+The proxy requires an HTTP endpoint with explicit port 1–65535. Credentials,
+bypass lists and TLS overrides are unsupported. Engine or OS exemptions
+may still apply. Rules apply to requests exposed by the native engine.
+They do not enforce a network perimeter for other application traffic.
+
+The first matching rule wins, in input order, up to 64 rules. Origins
+match exactly, with HTTP or HTTPS, lowercase ASCII DNS or dotted decimal
+IPv4, and an optional nondefault port. Omit the path, query and fragment.
+An omitted method matches all methods. Otherwise use GET, HEAD, POST,
+PUT, PATCH, DELETE or OPTIONS. Header replacement requires HTTPS and
+either X-Electrobun-Client or X-Electrobun-Channel. Use only public
+labels of 1–64 ASCII letters, digits, dots, hyphens or underscores.
+Never place credentials in these labels.
+
+Read a cumulative snapshot in rule order, for example
+`{"matches":[2,0,3]}`. Each count saturates at 2^53−1. A null entry means
+measurement is unavailable. Counts may advance independently during a
+read. No request URLs, headers or bodies are returned. A 2,048-byte
+caller-owned buffer suffices. Short buffers return buffer_too_small and
+the current required length excluding a terminator. Pass null with
+capacity zero to probe. The size may change before a subsequent read.
+
 ## Window enumeration
 
 ```c

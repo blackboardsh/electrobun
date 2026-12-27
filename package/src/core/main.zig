@@ -4108,6 +4108,10 @@ export fn createWebview(
     const set_next_webview_flags = lookupNativeSymbol(SetNextWebviewFlagsFn, "setNextWebviewFlags") orelse return 0;
     const init_webview = lookupNativeSymbol(InitWebviewFn, "initWebview") orelse return 0;
     const parsed_secret_key = parseWebviewSecretKey(secret_key) orelse return 0;
+    if (!network_registry.use(coreIo(), partition_identifier, parseWebviewRenderer(renderer) == .cef)) {
+        setLastError("Profile network configuration is pending or unsupported by this renderer", .{});
+        return 0;
+    }
     var socket_token_bytes: [32]u8 = undefined;
     coreIo().random(&socket_token_bytes);
     const socket_token = std.fmt.bytesToHex(socket_token_bytes, .lower);
@@ -7266,11 +7270,24 @@ export fn isGlobalShortcutRegistered(accelerator: [*:0]const u8) bool {
     return is_global_shortcut_registered(accelerator);
 }
 
+const session_network = @import("session_network.zig");
+var network_registry: session_network.Registry = .{};
+
+export fn electrobunConfigureSessionNetwork(partition: ?[*:0]const u8, config: ?[*:0]const u8) api.Status {
+    const install = lookupOptionalNativeSymbol(session_network.Install, "installSessionNetwork");
+    return network_registry.configure(coreIo(), allocator, partition, config, install);
+}
+
+export fn electrobunReadSessionNetwork(partition: ?[*:0]const u8, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return network_registry.read(coreIo(), partition, dst, capacity, out_length);
+}
+
 export fn sessionGetCookies(
     partition_identifier: [*:0]const u8,
     filter_json: [*:0]const u8,
 ) ?[*:0]const u8 {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return null;
     const SessionGetCookiesFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) ?[*:0]const u8;
     const session_get_cookies = lookupNativeSymbol(SessionGetCookiesFn, "sessionGetCookies") orelse return null;
     return session_get_cookies(partition_identifier, filter_json);
@@ -7281,6 +7298,7 @@ export fn sessionSetCookie(
     cookie_json: [*:0]const u8,
 ) bool {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return false;
     const SessionSetCookieFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) bool;
     const session_set_cookie = lookupNativeSymbol(SessionSetCookieFn, "sessionSetCookie") orelse return false;
     return session_set_cookie(partition_identifier, cookie_json);
@@ -7292,6 +7310,7 @@ export fn sessionRemoveCookie(
     cookie_name: [*:0]const u8,
 ) bool {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return false;
     const SessionRemoveCookieFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8) callconv(.c) bool;
     const session_remove_cookie = lookupNativeSymbol(SessionRemoveCookieFn, "sessionRemoveCookie") orelse return false;
     return session_remove_cookie(partition_identifier, url, cookie_name);
@@ -7299,6 +7318,7 @@ export fn sessionRemoveCookie(
 
 export fn sessionClearCookies(partition_identifier: [*:0]const u8) void {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return;
     const SessionClearCookiesFn = *const fn ([*:0]const u8) callconv(.c) void;
     const session_clear_cookies = lookupNativeSymbol(
         SessionClearCookiesFn,
@@ -7312,6 +7332,7 @@ export fn sessionClearStorageData(
     storage_types_json: [*:0]const u8,
 ) void {
     clearLastError();
+    if (!network_registry.use(coreIo(), partition_identifier, false)) return;
     const SessionClearStorageDataFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
     const session_clear_storage_data = lookupNativeSymbol(
         SessionClearStorageDataFn,
