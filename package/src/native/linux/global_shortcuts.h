@@ -102,9 +102,11 @@ public:
 
     void listen(Callback callback) {
         std::lock_guard lock(mutex_);
-        if (stopped_) return;
+        if (state_ == State::stopped) return;
+        // The first listener enables registration. Clearing it later only
+        // suspends delivery. Existing grabs remain valid until removed.
+        if (callback) state_ = State::initialized;
         callback_ = callback;
-        if (!callback) closeLocked();
     }
 
     bool add(const char* accelerator) {
@@ -115,7 +117,7 @@ public:
         if (sym == NoSymbol) return false;
 
         std::lock_guard lock(mutex_);
-        if (!callback_ || shortcuts_.count(accelerator)) return false;
+        if (state_ != State::initialized || shortcuts_.count(accelerator)) return false;
         if (!display_) display_ = open_(nullptr);
         if (!display_) return false;
         const KeyCode code = XKeysymToKeycode(display_, sym);
@@ -165,7 +167,7 @@ public:
 
     void stop() {
         std::lock_guard lock(mutex_);
-        stopped_ = true;
+        state_ = State::stopped;
         callback_ = nullptr;
         closeLocked();
     }
@@ -178,7 +180,8 @@ private:
     std::mutex mutex_;
     OpenDisplay open_;
     Callback callback_ = nullptr;
-    bool stopped_ = false;
+    enum class State { waiting, initialized, stopped };
+    State state_ = State::waiting;
     Display* display_ = nullptr;
     GSource* source_ = nullptr;
     std::map<std::string, Binding> shortcuts_;

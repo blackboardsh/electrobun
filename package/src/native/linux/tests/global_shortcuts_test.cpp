@@ -29,6 +29,8 @@ static void onShortcut(const char* accelerator) {
 
 int main() {
     assert(XInitThreads());
+    shortcuts.listen(nullptr);
+    assert(!shortcuts.add(first));
     shortcuts.listen(onShortcut);
     assert(!shortcuts.add("Ctrl+Funknown"));
     assert(!shortcuts.add("Ctrl+"));
@@ -80,8 +82,17 @@ int main() {
     assert(!shortcuts.contains(first));
     assert(shortcuts.add(first));
     shortcuts.listen(nullptr);
-    assert(!shortcuts.contains(first) && !shortcuts.add(second));
+    assert(shortcuts.contains(first) && !shortcuts.add(first));
+    key.xkey.state = ControlMask | Mod1Mask | ShiftMask | Mod4Mask;
+    XPutBackEvent(display, &key);
+    XPutBackEvent(display, &key);
+    assert(shortcuts.add(second));
+    assert(g_main_context_iteration(nullptr, FALSE));
+    assert(deliveries == 1 && shortcuts.contains(first));
     shortcuts.listen(onShortcut);
+    assert(g_main_context_iteration(nullptr, FALSE));
+    assert(deliveries == 2 && !shortcuts.contains(first));
+    assert(opens == 4);
     assert(shortcuts.add(first));
     assert(opens == 5);
     shortcuts.stop();
