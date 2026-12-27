@@ -4,10 +4,12 @@ const zstd = std.compress.zstd;
 const archive_recipe = @import("archive_recipe.zig");
 const prepare_update = @import("prepare_update.zig");
 const headless_backend = @import("headless_backend.zig");
+const linux_associations = @import("linux_associations.zig");
 const linux_uninstall_prompt = @import("linux_uninstall_prompt.zig");
 const windows_command = @import("windows_command.zig");
 
 test {
+    _ = linux_associations;
     _ = archive_recipe;
     _ = prepare_update;
     _ = @import("stream_patch.zig");
@@ -645,6 +647,7 @@ const LinuxUninstallManifest = struct {
     desktop_entry: []const u8,
     application_entry_sha256: []const u8,
     desktop_entry_sha256: []const u8,
+    mime_package_sha256: ?[]const u8 = null,
     data_path_versions: ?[]const u32 = null,
     home: ?[]const u8 = null,
     xdg_cache_home: ?[]const u8 = null,
@@ -2531,18 +2534,26 @@ fn rewriteDesktopEntry(
     desktop_content: []const u8,
     launcher_path: []const u8,
     icon_path: ?[]const u8,
+    mime_types: []const u8,
 ) ![]u8 {
     var lines = std.mem.tokenizeScalar(u8, desktop_content, '\n');
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
+    var in_entry = false;
     while (lines.next()) |line| {
+        if (line[0] == '[') in_entry = std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r"), "[Desktop Entry]");
+        if (in_entry and mime_types.len != 0 and std.mem.startsWith(u8, line, "MimeType=")) continue;
         if (std.mem.startsWith(u8, line, "Exec=")) {
             const escaped_launcher_path = try escapeDesktopString(allocator, launcher_path);
             defer allocator.free(escaped_launcher_path);
             try result.appendSlice(allocator, "Exec=\"");
             try result.appendSlice(allocator, escaped_launcher_path);
-            try result.appendSlice(allocator, "\"\n");
+            if (in_entry and mime_types.len != 0) {
+                try result.appendSlice(allocator, "\" %U\nMimeType=");
+                try result.appendSlice(allocator, mime_types);
+                try result.append(allocator, '\n');
+            } else try result.appendSlice(allocator, "\"\n");
         } else if (std.mem.startsWith(u8, line, "Icon=")) {
             if (icon_path) |path| {
                 try result.appendSlice(allocator, "Icon=");
@@ -2574,6 +2585,7 @@ fn createDesktopShortcut(
     preserved_application_entry: ?[]const u8,
     preserved_desktop_entry: ?[]const u8,
     collision_policy: LinuxDesktopCollisionPolicy,
+    mime_types: []const u8,
 ) !LinuxDesktopIntegration {
     var integration: LinuxDesktopIntegration = .{};
     errdefer integration.deinit(allocator);
@@ -2690,6 +2702,7 @@ fn createDesktopShortcut(
                 desktop_content,
                 launcher_path,
                 if (icon_path_allocated) icon_path else null,
+                mime_types,
             );
             defer allocator.free(rewritten_desktop);
             var entry_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
@@ -4130,6 +4143,9 @@ fn validateLinuxUninstallManifest(
     {
         return error.InvalidUninstallManifest;
     }
+    if (manifest.mime_package_sha256) |hash| {
+        if (!isValidSha256Hex(hash) or manifest.application_entry.len == 0) return error.InvalidUninstallManifest;
+    }
     if (!linuxRootMatchesInstallIdentity(
         scope.channel,
         manifest.channel,
@@ -4177,7 +4193,7 @@ fn writeLinuxUninstallManifest(
     const json = try std.json.Stringify.valueAlloc(
         allocator,
         manifest,
-        .{ .whitespace = .indent_2 },
+        .{ .whitespace = .indent_2, .emit_null_optional_fields = false },
     );
     defer allocator.free(json);
 
@@ -4272,7 +4288,9 @@ fn linuxDesktopEntryTargetsLauncher(
     while (lines.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (!std.mem.startsWith(u8, line, "Exec=")) continue;
-        const parsed_path = (try unescapeLinuxDesktopExecPath(allocator, line["Exec=".len..])) orelse return false;
+        const value = line["Exec=".len..];
+        const quoted_path = if (std.mem.endsWith(u8, value, " %U")) value[0 .. value.len - 3] else value;
+        const parsed_path = (try unescapeLinuxDesktopExecPath(allocator, quoted_path)) orelse return false;
         defer allocator.free(parsed_path);
         if (!std.mem.eql(u8, parsed_path, launcher_path)) return false;
         found_exec = true;
@@ -4312,10 +4330,19 @@ fn prepareLinuxDesktopEntry(
 ) !PreparedLinuxDesktopEntry {
     if (path.len == 0) return .{ .already_absent = true };
     try validateLinuxIntegrationPath(path, allowed_parent);
+    return prepareLinuxIntegrationFile(allocator, allowed_parent, std.fs.path.basename(path), expected_hash, launcher_path);
+}
+
+fn prepareLinuxIntegrationFile(
+    allocator: std.mem.Allocator,
+    allowed_parent: []const u8,
+    basename: []const u8,
+    expected_hash: []const u8,
+    launcher_path: ?[]const u8,
+) !PreparedLinuxDesktopEntry {
     var parent = (try openOptionalLinuxAbsoluteDirNoSymlinks(allowed_parent)) orelse
         return .{ .already_absent = true };
     errdefer parent.close(g_io);
-    const basename = std.fs.path.basename(path);
     const stat = parent.statFile(g_io, basename, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{
             .parent = parent,
@@ -4341,7 +4368,7 @@ fn prepareLinuxDesktopEntry(
     std.crypto.hash.sha2.Sha256.hash(contents, &digest, .{});
     const actual_hash = std.fmt.bytesToHex(digest, .lower);
     const owned = std.ascii.eqlIgnoreCase(&actual_hash, expected_hash) and
-        try linuxDesktopEntryTargetsLauncher(allocator, contents, launcher_path);
+        (launcher_path == null or try linuxDesktopEntryTargetsLauncher(allocator, contents, launcher_path.?));
     return .{
         .parent = parent,
         .basename = basename,
@@ -4515,6 +4542,32 @@ fn cleanupNewLinuxIntegrationEntry(
     _ = try prepared.remove();
 }
 
+const LinuxMimePackage = struct {
+    mime_dir: []const u8,
+    packages_dir: []const u8,
+    name: []const u8,
+
+    fn init(arena: std.mem.Allocator, scope: LinuxInstallScope) !LinuxMimePackage {
+        const mime_dir = try std.fs.path.join(arena, &.{ scope.data_home_path, "mime" });
+        return .{
+            .mime_dir = mime_dir,
+            .packages_dir = try std.fs.path.join(arena, &.{ mime_dir, "packages" }),
+            .name = try linux_associations.packageName(arena, scope.identifier, scope.channel),
+        };
+    }
+
+    fn prepare(self: @This(), allocator: std.mem.Allocator, hash: ?[]const u8) !PreparedLinuxDesktopEntry {
+        const expected = hash orelse return .{};
+        return prepareLinuxIntegrationFile(allocator, self.packages_dir, self.name, expected, null);
+    }
+
+    fn cleanup(self: @This(), allocator: std.mem.Allocator, hash: []const u8) !void {
+        var file = try self.prepare(allocator, hash);
+        defer file.deinit();
+        if (try file.remove()) linux_associations.refresh(g_io, self.mime_dir);
+    }
+};
+
 fn installLinuxIntegration(
     allocator: std.mem.Allocator,
     app_dir: []const u8,
@@ -4554,6 +4607,10 @@ fn installLinuxIntegration(
     // Refuse an incomplete bundle before touching any existing desktop
     // integration. Hutch self-extracting packages must carry this thin manager.
     try preflightLinuxManagerResource(allocator, app_dir);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const associations = try linux_associations.load(arena.allocator(), g_io, app_dir);
+    const mime = try LinuxMimePackage.init(arena.allocator(), scope);
 
     var preserved_application_entry: ?[]u8 = null;
     defer if (preserved_application_entry) |path| allocator.free(path);
@@ -4597,6 +4654,9 @@ fn installLinuxIntegration(
             break :blk PreparedLinuxDesktopEntry{};
         };
         defer desktop.deinit();
+        if (old.mime_package_sha256) |hash| {
+            mime.cleanup(allocator, hash) catch |err| std.debug.print("Warning: could not remove MIME package: {}\n", .{err});
+        }
         const application_removed = application.remove() catch false;
         const desktop_removed = desktop.remove() catch false;
         if (old.application_entry.len != 0 and !application_removed) {
@@ -4618,6 +4678,7 @@ fn installLinuxIntegration(
         preserved_application_entry,
         preserved_desktop_entry,
         collision_policy,
+        associations.mime_types,
     );
     defer integration.deinit(allocator);
     // In preserve mode returned entries were created by this invocation. A
@@ -4645,6 +4706,16 @@ fn installLinuxIntegration(
     const version = try readInstalledVersion(allocator, app_dir);
     defer allocator.free(version);
 
+    var package_hash: ?[64]u8 = null;
+    if (integration.application_entry != null and associations.xml.len != 0) {
+        package_hash = linux_associations.installPackage(g_io, scope.data_home_dir, mime.name, associations.xml) catch |err| blk: {
+            std.debug.print("Warning: could not install MIME package: {}\n", .{err});
+            break :blk null;
+        };
+    }
+    errdefer if (package_hash) |*hash| {
+        mime.cleanup(allocator, hash) catch |err| std.debug.print("Warning: could not roll back MIME package: {}\n", .{err});
+    };
     try installLinuxManagerFromResource(allocator, scope, app_dir);
     const data_path_versions = [_]u32{LINUX_DATA_PATH_VERSION};
     try writeLinuxUninstallManifest(allocator, scope.channel_dir, .{
@@ -4657,12 +4728,14 @@ fn installLinuxIntegration(
         .desktop_entry = integration.desktop_entry orelse "",
         .application_entry_sha256 = integration.application_entry_sha256 orelse "",
         .desktop_entry_sha256 = integration.desktop_entry_sha256 orelse "",
+        .mime_package_sha256 = if (package_hash) |*hash| hash else null,
         .data_path_versions = &data_path_versions,
         .home = home,
         .xdg_cache_home = cache_root,
         .xdg_state_home = state_root,
         .install_root_name = scope.channel,
     });
+    if (package_hash != null) linux_associations.refresh(g_io, mime.mime_dir);
     std.debug.print("Installed Linux uninstaller under: {s}\n", .{base_dir});
 }
 
@@ -4720,6 +4793,7 @@ fn refreshLinuxUninstallMetadata(
         .desktop_entry = old.desktop_entry,
         .application_entry_sha256 = old.application_entry_sha256,
         .desktop_entry_sha256 = old.desktop_entry_sha256,
+        .mime_package_sha256 = old.mime_package_sha256,
         .data_path_versions = old.data_path_versions,
         .home = old.home,
         .xdg_cache_home = old.xdg_cache_home,
@@ -4811,6 +4885,11 @@ fn uninstallLinux(
         launcher_path,
     );
     defer desktop_entry.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const mime = try LinuxMimePackage.init(arena.allocator(), scope);
+    var package = try mime.prepare(allocator, manifest.mime_package_sha256);
+    defer package.deinit();
 
     var cache_target: LinuxScopedDeletionTarget = .{};
     defer cache_target.deinit();
@@ -4834,6 +4913,7 @@ fn uninstallLinux(
 
     _ = try application_entry.remove();
     _ = try desktop_entry.remove();
+    if (try package.remove()) linux_associations.refresh(g_io, mime.mime_dir);
     refreshLinuxDesktopDatabase(manifest.application_entry);
 
     if (mode == .app_and_data) {
@@ -9564,6 +9644,7 @@ test "Linux desktop entry launcher paths are escaped" {
         "[Desktop Entry]\nExec=launcher\nIcon=theme-icon\n",
         "/tmp/Quoted \"App\"/bin/launcher",
         null,
+        "",
     );
     defer std.testing.allocator.free(rewritten);
     try std.testing.expectEqualStrings(
@@ -9585,6 +9666,23 @@ test "Linux desktop entry launcher paths are escaped" {
         "[Desktop Entry]\nExec=launcher --unexpected-argument\n",
         "/tmp/Quoted \"App\"/bin/launcher",
     ));
+}
+
+test "Linux uninstall retains a user-edited MIME definition" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    g_io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hash = try linux_associations.installPackage(g_io, tmp.dir, "document.xml", "generated");
+    const packages = try tmp.dir.realPathFileAlloc(g_io, "mime/packages", a);
+    defer a.free(packages);
+    try tmp.dir.writeFile(g_io, .{ .sub_path = "mime/packages/document.xml", .data = "user edit" });
+    var edited = try prepareLinuxIntegrationFile(a, packages, "document.xml", &hash, null);
+    defer edited.deinit();
+    try std.testing.expect(!try edited.remove());
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("user edit", try tmp.dir.readFile(g_io, "mime/packages/document.xml", &buffer));
 }
 
 test "Linux legacy desktop adoption requires exact generated contents and launcher" {
@@ -9772,7 +9870,7 @@ test "Linux desktop entries preserve channel-specific names and omit missing ico
         "Exec=launcher\n" ++
         "Icon=appIcon\n" ++
         "Terminal=false\n";
-    const without_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", null);
+    const without_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", null, "");
     defer std.testing.allocator.free(without_icon);
     try std.testing.expect(std.mem.indexOf(u8, without_icon, "Exec=\"/opt/archive/bin/launcher\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, without_icon, "Icon=") == null);
@@ -9781,11 +9879,11 @@ test "Linux desktop entries preserve channel-specific names and omit missing ico
         "[Desktop Entry]\n" ++
         "Exec=launcher\n" ++
         "Icon=org.example.ArchiveApp\n";
-    const themed_icon = try rewriteDesktopEntry(std.testing.allocator, themed_source, "/opt/archive/bin/launcher", null);
+    const themed_icon = try rewriteDesktopEntry(std.testing.allocator, themed_source, "/opt/archive/bin/launcher", null, "");
     defer std.testing.allocator.free(themed_icon);
     try std.testing.expect(std.mem.indexOf(u8, themed_icon, "Icon=org.example.ArchiveApp") != null);
 
-    const with_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", "/opt/archive/Resources/appIcon.png");
+    const with_icon = try rewriteDesktopEntry(std.testing.allocator, source, "/opt/archive/bin/launcher", "/opt/archive/Resources/appIcon.png", "");
     defer std.testing.allocator.free(with_icon);
     try std.testing.expect(std.mem.indexOf(u8, with_icon, "Icon=/opt/archive/Resources/appIcon.png") != null);
 }

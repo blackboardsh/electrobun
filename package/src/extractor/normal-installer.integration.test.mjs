@@ -6,7 +6,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Exercise the real graphical extractor entrypoint and installed native
 // uninstaller. The tiny application only records its launch; it does not need
@@ -131,7 +131,7 @@ test("graphical installer creates a missing profile and preserves data through n
   const bundle = `${name}-${channel}`;
   const home = join(sandbox, "home");
   const absentProfile = join(sandbox, "missing-profile");
-  const data = join(absentProfile, "local", "share");
+  const data = join(absentProfile, linux ? "User files 絵" : "local", "share");
   const root = join(data, identifier, channel);
   const app = join(root, "app");
   const manager = join(root, `uninstall${extension}`);
@@ -162,7 +162,12 @@ test("graphical installer creates a missing profile and preserves data through n
     env.NORMAL_INSTALLER_REAL_ZENITY = await realpath(realZenity);
   }
 
-  let launcher = Buffer.from('#!/bin/sh\nprintf launched > "$NORMAL_INSTALLER_LAUNCH_SENTINEL"\n');
+  const launchArgs = join(sandbox, "launch-arguments");
+  const scheme = `fixture-${token}`;
+  const mime = `application/x-electrobun-document-${token}`;
+  const document = join(sandbox, `Test 文書.${scheme}`);
+  env.NORMAL_INSTALLER_ARGS = launchArgs;
+  let launcher = Buffer.from('#!/bin/sh\nif [ "$#" -gt 0 ]; then printf "%s\\n" "$@" > "$NORMAL_INSTALLER_ARGS"; fi\nprintf launched > "$NORMAL_INSTALLER_LAUNCH_SENTINEL"\n');
   if (windows) {
     launcher = await readFile(process.execPath);
     const hook = join(sandbox, "launcher-hook.cjs");
@@ -180,6 +185,12 @@ test("graphical installer creates a missing profile and preserves data through n
     { path: `${bundle}/Resources/version.json`, bytes: Buffer.from(JSON.stringify(version)) },
   ];
   if (linux) entries.push({
+    path: `${bundle}/Resources/launch-associations.json`,
+    bytes: Buffer.from(JSON.stringify({
+      schemaVersion: 1, urlSchemes: [scheme],
+      fileAssociations: [{ name: "Drawing & <絵>", ext: [scheme], mimeTypes: [mime] }],
+    })),
+  }, {
     path: `${bundle}/${name}.desktop`, mode: 0o755,
     bytes: Buffer.from(`[Desktop Entry]\nType=Application\nName=${name}\nExec=launcher\nTerminal=false\n`),
   });
@@ -219,6 +230,29 @@ test("graphical installer creates a missing profile and preserves data through n
       assert.equal(manifest.application_entry, join(data, "applications", `${name}.desktop`));
       assert.equal(manifest.desktop_entry, join(home, "Desktop", `${name}.desktop`));
       for (const path of [manifest.application_entry, manifest.desktop_entry]) assert.ok(existsSync(path), `missing registered desktop entry: ${path}`);
+      const desktop = await readFile(manifest.application_entry, "utf8");
+      assert.ok(desktop.includes(`Exec="${join(app, "bin", "launcher")}" %U\n`));
+      assert.ok(desktop.includes(`MimeType=x-scheme-handler/${scheme};${mime};\n`));
+      assert.match(manifest.mime_package_sha256, /^[a-f0-9]{64}$/);
+      for (const type of [`x-scheme-handler/${scheme}`, mime]) {
+        const result = await run("gio", ["mime", type], "query registered handlers");
+        assert.equal(result.code, 0, result.stderr);
+        assert.ok(result.stdout.includes(`${name}.desktop`), result.stdout);
+      }
+      await writeFile(document, "demo");
+      const info = await run("gio", ["info", "-a", "standard::content-type", document], "query registered extension");
+      assert.equal(info.code, 0, info.stderr);
+      assert.ok(info.stdout.includes(mime), info.stdout);
+      // Launch only the isolated fixture, without changing user defaults.
+      const url = `${scheme}://callback/abc?name=a%20b&status=ok`;
+      await rm(launchArgs, { force: true });
+      const launched = await run("gio", ["launch", manifest.application_entry, url, document], "launch desktop entry with arguments");
+      assert.equal(launched.code, 0, launched.stderr);
+      await waitFor("GIO to deliver the URL and document", () => existsSync(launchArgs));
+      const args = (await readFile(launchArgs, "utf8")).trimEnd().split("\n");
+      assert.equal(args.length, 2);
+      assert.equal(args[0], url);
+      assert.ok([document, pathToFileURL(document).href].includes(args[1]), args[1]);
     }
     return manifest;
   }
@@ -243,6 +277,12 @@ test("graphical installer creates a missing profile and preserves data through n
     assert.equal(existsSync(join(root, ".electrobun-uninstall.json")), false);
     for (const path of windows ? [manifest.desktop_shortcut, manifest.start_menu_shortcut] : [manifest.application_entry, manifest.desktop_entry]) {
       assert.equal(existsSync(path), false, `uninstall left registered integration: ${path}`);
+    }
+    if (linux) {
+      const cache = await readFile(join(data, "applications", "mimeinfo.cache"), "utf8");
+      assert.ok(!cache.includes(`${name}.desktop`));
+      const globs = await readFile(join(data, "mime", "globs2"), "utf8");
+      assert.ok(!globs.includes(mime));
     }
     if (windows) {
       const registration = await run(reg, ["query", registryKey, "/reg:64"], "verify removed install registration");
