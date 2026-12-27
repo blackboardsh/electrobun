@@ -83,6 +83,7 @@
 #include "../shared/windows_dpi.h"
 #include "display_observer.h"
 #include "appearance_observer.h"
+#include "windows_secret.h"
 #include "window_controls.h"
 #include "save_as.h"
 #include "clipboard.h"
@@ -419,6 +420,7 @@ extern "C" __declspec(dllexport) void asar_close(void* archive) {
 #pragma pop_macro("GetNextSibling")
 
 // Link required Windows libraries
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "ole32.lib")
@@ -773,7 +775,15 @@ static std::atomic<bool> g_eventLoopStopping{false};
 static std::atomic<bool> g_cefShutdownTimedOut{false};
 static std::atomic<int> g_pendingCefBrowserCreations{0};
 static bool g_cefShutdownStartedOnUI = false;
-static DWORD g_mainThreadId = 0;
+static std::atomic<DWORD> g_mainThreadId{0};
+
+extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
+    uint32_t op, const char* service, const char* account, uint8_t* data,
+    uint32_t length, uint32_t* used) {
+    const windowsSecret::Provider api{CredReadW, CredWriteW, CredDeleteW, CredFree};
+    return windowsSecret::perform(api, g_mainThreadId.load(), op, service, account, data, length, used);
+}
+
 static std::atomic<HWND> g_cefPumpWindow{nullptr};
 static constexpr UINT_PTR CEF_SHUTDOWN_TIMER_ID = 3;
 static constexpr UINT CEF_SHUTDOWN_TIMEOUT_MS = 3000;

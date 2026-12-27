@@ -41,8 +41,8 @@ test("diagnostic uses repository pins and the full suite's exact native harness 
   assert.equal(calls[2].command, process.execPath);
   assert.deepEqual(calls[2].args, ["scripts/run-bun-test.js",
     "src/shared/native-cpp-harness.test.ts", "src/shared/cef-response-filter.test.ts", "src/shared/menu-commands.test.ts",
-    "src/shared/ui-ime.test.ts", "src/shared/windows-save-as.test.ts"]);
-  assert.equal(nativeHarnessTests.length, 5);
+    "src/shared/ui-ime.test.ts", "src/shared/windows-save-as.test.ts", "src/shared/windows-secret.test.ts"]);
+  assert.equal(nativeHarnessTests.length, 6);
   for (const call of calls) {
     assert.equal(call.options.env.HUTCH_RUNTIME, "bun");
     assert.equal(call.options.env.HUTCH_NO_UPDATE_CHECK, "1");
