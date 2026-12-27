@@ -122,6 +122,10 @@ int wmain(int argc, wchar_t** argv) {
         return EXCEPTION_EXECUTE_HANDLER;
     });
     require(argc == 2, "Pass the freshly built native wrapper DLL");
+    // Enable the wrapper's environment/controller and completion HRESULTs in
+    // this process only, including when testing a previously archived DLL.
+    require(SetEnvironmentVariableW(L"ELECTROBUN_DEBUG_SESSIONS", L"1") != FALSE,
+            "Enable WebView2 session diagnostics");
     HMODULE module = LoadLibraryW(argv[1]);
     require(module != nullptr, "LoadLibraryW failed");
     auto loop = symbol<void(*)(const char*, const char*, const char*)>(module, "startEventLoop");
@@ -151,6 +155,8 @@ int wmain(int argc, wchar_t** argv) {
     HWND parent = CreateWindowExW(0, L"STATIC", L"Electrobun session regression",
         WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     require(parent != nullptr, "Create hidden parent");
+    const DWORD uiThread = GetCurrentThreadId();
+    const auto loopStart = GetTickCount64();
     std::atomic<int> status{0};
     std::thread worker([&] {
         try {
@@ -172,9 +178,19 @@ int wmain(int argc, wchar_t** argv) {
                 });
             };
             require(install("persist:session-a") == 0, "Install profile before offline use");
+            // The message HWND can be discovered before the wrapper publishes
+            // its dispatcher. Verify a synchronous round trip on the actual UI
+            // thread before measuring cold WebView2 startup.
+            auto dispatch = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
+            DWORD dispatchedThread = 0;
+            dispatch([](void* id) { *static_cast<DWORD*>(id) = GetCurrentThreadId(); }, &dispatchedThread);
+            std::fprintf(stderr, "[session test] dispatcher: expected=%lu actual=%lu elapsed=%llums\n",
+                         uiThread, dispatchedThread, GetTickCount64() - loopStart);
+            require(dispatchedThread == uiThread, "Session dispatcher did not run on the UI thread");
             const auto cookies = [&](const char* partition) {
                 return JsonArray::Parse(winrt::to_hstring(get(partition, R"({"name":"probe"})")));
             };
+            unsigned writeNumber = 0;
             const auto writeCookie = [&](const char* partition, const wchar_t* value) {
                 JsonObject cookie;
                 cookie.SetNamedValue(L"name", JsonValue::CreateStringValue(L"probe"));
@@ -182,7 +198,16 @@ int wmain(int argc, wchar_t** argv) {
                 cookie.SetNamedValue(L"domain", JsonValue::CreateStringValue(L"example.com"));
                 cookie.SetNamedValue(L"path", JsonValue::CreateStringValue(L"/"));
                 cookie.SetNamedValue(L"expirationDate", JsonValue::CreateNumberValue(4102444800.0));
-                require(set(partition, winrt::to_string(cookie.Stringify()).c_str()), "Set cookie failed");
+                const auto json = winrt::to_string(cookie.Stringify());
+                // Keep these markers on stderr with the DLL traces. Log only
+                // fixture identity and timing, never cookie names or values.
+                ++writeNumber;
+                std::fprintf(stderr, "[session test] set #%u profile=%s begin\n", writeNumber, partition);
+                const auto started = GetTickCount64();
+                const bool ok = set(partition, json.c_str());
+                std::fprintf(stderr, "[session test] set #%u profile=%s success=%d elapsed=%llums\n",
+                             writeNumber, partition, int(ok), GetTickCount64() - started);
+                require(ok, "Set cookie failed");
             };
             const auto expectValue = [&](const char* partition, const wchar_t* value) {
                 auto result = cookies(partition);
