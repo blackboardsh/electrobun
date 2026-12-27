@@ -277,3 +277,53 @@ targets the installed per-user launcher and respects Startup Apps settings.
 Linux manages only the app's own XDG autostart entry. Uninstall leaves
 externally edited entries untouched. OS or enterprise policy may still
 prevent an enabled app from starting.
+
+## Native Save As
+
+```c
+uint32_t electrobunSaveAs(uint32_t window_id, const char *folder,
+    const char *filename, const char *extensions,
+    void (*wake)(uint64_t token), uint64_t *out_token);
+uint32_t electrobunReadSaveAs(uint32_t window_id, uint64_t token,
+    uint8_t *bytes, uint32_t capacity, uint32_t *out_length);
+uint32_t electrobunCancelSaveAs(uint32_t window_id, uint64_t token);
+uint32_t electrobunReleaseSaveAs(uint32_t window_id, uint64_t token);
+```
+
+Start presents an asynchronous, window-owned native save dialog. The OS
+handles overwrite confirmation. The dialog selects a destination only.
+Writing the file and handling changes to it remain the caller's responsibility.
+Hosts exposing paths to untrusted guests should restrict writes to the chosen
+target and revalidate its identity before replacing data. A filter grants no
+authority to write.
+
+Use a live window ID. Pass borrowed NUL-terminated UTF-8 strings or NULL
+or empty strings for defaults. Reject embedded NULs before conversion.
+The optional absolute starting folder may use up to 128 KiB. The suggested
+filename is one component up to 255 bytes, excluding slash, backslash,
+colon, ASCII controls, `.` and `..`. Supply up to 32 comma-separated
+extension hints such as `txt,md,tar.gz`. Each uses up to 63 bytes of ASCII
+letters, digits, plus, hyphen, underscore and dots between nonempty parts.
+Platforms may apply additional file naming and filtering rules.
+
+A successful start writes a nonzero 64-bit token. A rejected start zeros the
+token and sends no wake. Each live window can hold one request including its
+unreleased result. The process limit is 32. Exhaustion returns `would_block`.
+A missing native capability returns `unavailable`.
+
+The optional wake is a process-lifetime dispatcher. It can run on any thread,
+including inline after token publication and before start returns. Queue the
+token on the owning event loop and check ownership again before delivery.
+Pass NULL to poll. Read returns `would_block` until completion, then a
+repeatable terminal status. On success, probe with NULL and zero capacity
+for `buffer_too_small` and the exact byte count. Copy the absolute UTF-8
+path into that many bytes without a trailing NUL. Maximum size is 128 KiB.
+Only a successful read supplies a path.
+
+Cancel makes a pending request terminal synchronously and requests native
+dismissal. The first terminal outcome wins and later cancellations are harmless.
+Release returns `would_block` while pending. To abandon, cancel then release.
+Window destruction or Core shutdown invalidates outstanding tokens, frees
+results and requests dismissal without waiting for the UI. Handle teardown
+independently of wake delivery. An already dispatched wake may refer to a
+stale token, and an invalidated token returns `invalid_handle`.
