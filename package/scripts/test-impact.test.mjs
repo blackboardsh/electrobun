@@ -281,6 +281,19 @@ test("the packaged Spark sidecar probe depends on the supervisor and the teardow
 	}
 });
 
+test("the headless Spark worker runs on every host while the packaged witness requires macOS", () => {
+	const files = sources("hop/native/worker.zig", "hop/native/fixture/sidecar/echo.ts", "hop/native/fixture/sidecar/witness.c",
+		"browser/hop/compiler-cli.mjs", "hop/native/test-sidecars.mjs", "hop/native/test-worker.mjs");
+	for (const file of ["hop/native/worker.zig", "hop/native/fixture/sidecar/echo.ts", "browser/hop/compiler-cli.mjs"]) {
+		const r = check(file, files);
+		assert.deepEqual(targets(r, "spark-worker"), ["linux", "macos", "win"]);
+		assert.ok(r.testFiles.includes(src + "hop/native/test-worker.mjs"));
+	}
+	const witness = check("hop/native/fixture/sidecar/witness.c", files);
+	assert.deepEqual(targets(witness, "spark-sidecars"), ["macos"]);
+	assert.deepEqual(targets(witness, "spark-worker"), []);
+});
+
 test("Core features reach the native bindings, Spark host and guest, and TypeScript contract tests", () => {
 	for (const [feature, binding, host, guestTest, odin] of [
 		["webview_lifecycle", "webviewLifecycle", "view_lifecycle", "test-view-lifecycle", "webview_lifecycle"],

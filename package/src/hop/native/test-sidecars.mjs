@@ -62,9 +62,10 @@ function buildAndRun(optimize) {
     copyFileSync(join(fixture, 'echo.ts'), join(cwd, 'workers/echo.ts'))
     execFileSync('xcrun', ['clang', join(fixture, 'witness.c'), '-o', 'Vendor 名/witness'], { cwd })
     execFileSync(hutch, ['electrobun', 'build', '--env=dev'], {
-      cwd, stdio: 'inherit', env: { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit },
+      cwd, stdio: 'inherit', timeout: 240000, env: { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit },
     })
     const app = join(cwd, 'build', 'dev-' + target.os + '-' + target.arch, 'Sidecar Probe-dev.app')
+    execFileSync('codesign', ['--verify', '--strict', '--deep', app], { stdio: 'inherit' })
     // A successful launch alone can't detect a silent fallback to the interpreter.
     assert.equal(existsSync(join(app, 'Contents/Resources/main.wasm')), optimize === 'releaseSmall')
     assert.equal(existsSync(join(app, 'Contents/MacOS/spark-guest.dylib')), optimize === 'releaseFast')

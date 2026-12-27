@@ -20,6 +20,7 @@ const preload = src + "preload/.generated/compiled.ts";
 const installerTest = src + "extractor/normal-installer.integration.test.mjs";
 const deltaTest = src + "extractor/headless-installer.integration.test.mjs";
 const sparkSidecars = src + "hop/native/test-sidecars.mjs";
+const sparkWorker = src + "hop/native/test-worker.mjs";
 const desktopRelaunch = "package/scripts/desktop-relaunch.test.mjs";
 const sparkRelaunch = src + "hop/native/test-relaunch.mjs";
 // The SDKs load optional Core exports by name. Record feature consumers
@@ -111,6 +112,8 @@ const externalEdges = [
 	[src + "core/sidecar_abi.zig", src + "hop/native/sidecars.zig"],
 	...["fixture/sidecar/main.ts", "fixture/sidecar/witness.c", "fixture/sidecar/echo.ts",
 		"sidecars.zig", "lifecycle.zig", "worker.zig"].map(name => [src + "hop/native/" + name, sparkSidecars]),
+	...["hop/native/fixture/sidecar/echo.ts", "hop/native/worker.zig", "hop/native/build-target.py",
+		"browser/hop/compiler-cli.mjs", "browser/hop/compiler.js"].map(name => [src + name, sparkWorker]),
 	[src + "sdks/main/proc/sidecarNative.ts", src + "sdks/main/__tests__/sidecar-rpc.app.ts"],
 	[src + "sdks/main/__tests__/sidecar-rpc-echo.zig", src + "sdks/main/__tests__/sidecar-rpc.app.ts"],
 	...["electrobun", "window_state", "sidecar_rpc"].map(name =>
@@ -316,6 +319,7 @@ export function analyze(base, head, changed) {
 				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner ||
 					file === src + "browser/hop/test-surface.mjs") probe("spark-bindings", ["linux"]);
 				if (file === sparkSidecars) suggest("spark-sidecars", ["macos"]);
+				if (file === sparkWorker) probe("spark-worker");
 				if (file === deltaTest) suggest("headless-installer");
 				if (file === src + "launcher/relaunch_fixture.zig" || file === src + "launcher/main.zig") suggest("launcher-relaunch");
 				if (file === src + "launcher/arguments.integration.test.mjs") suggest("launcher-arguments");
