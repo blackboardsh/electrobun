@@ -34,6 +34,36 @@ function trial() {
 }
 const controls = deltas => deltas.map((value, i) => pairedRecord(fixture(i, value), host));
 
+for (const [platform, target, ext, core, exe] of [
+  ["linux", "linux", ".so", "libElectrobunCore.so", ""],
+  ["win32", "win", ".dll", "ElectrobunCore.dll", ".exe"],
+]) {
+  test(`paired history validates ${platform} app files and separates OS versions`, () => {
+    const data = fixture(123);
+    delete data.macOS;
+    Object.assign(data, {platform: target, osVersion: "1.2"});
+    const machine = {...host, platform};
+    for (const role of [data, data.baseline]) {
+      const files = {["spark" + exe]: sha("a"), ["launcher" + exe]: sha("d"),
+        [core]: sha("b"), ["libNativeWrapper" + ext]: sha("9")};
+      role.binarySha256 = {releaseSmall: files, releaseFast: {...files, ["spark-guest" + ext]: sha("f")}};
+      role.samples.push(...role.samples.map(s => ({...s, launchIndex: s.launchIndex + 8, mode: "releaseFast"})));
+    }
+    const record = pairedRecord(data, machine);
+    assert.ok(record.control);
+    assert.equal(record.profile.machine.osVersion, "1.2");
+    assert.notEqual(record.key, pairedRecord({...data, osVersion: "1.3"}, machine).key);
+    assert.throws(() => pairedRecord(data, host), /platform/);
+    for (const role of [data, data.baseline]) {
+      for (const [file, hash] of Object.entries(role.binarySha256.releaseFast)) {
+        delete role.binarySha256.releaseFast[file];
+        assert.throws(() => pairedRecord(data, machine), /fingerprint/);
+        role.binarySha256.releaseFast[file] = hash;
+      }
+    }
+  });
+}
+
 test("paired history matches effective settings and a fixed control across paths and candidate versions", () => {
   const original = trial();
   const data = fixture(2);
