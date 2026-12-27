@@ -165,6 +165,10 @@ pub const PortableBackend = struct {
 
     /// Add font data that outlives the backend (e.g. @embedFile).
     pub fn addBorrowed(s: *PortableBackend, data: []const u8) !void {
+        // A new face can satisfy an earlier fallback miss. Even a malformed
+        // collection may already have contributed some usable faces.
+        const before = s.faces.items.len;
+        defer if (s.faces.items.len != before) s.fallback.clearRetainingCapacity();
         const n = @max(1, otf.faceCount(data));
         for (0..n) |i| _ = try s.addFace(data, @intCast(i), .borrowed, null);
     }
@@ -182,6 +186,7 @@ pub const PortableBackend = struct {
             .weight = f.weight(),
             .italic = f.isItalic(),
         };
+        errdefer s.gpa.free(face.family);
         try s.faces.append(s.gpa, face);
         return @intCast(s.faces.items.len - 1);
     }
@@ -1190,6 +1195,34 @@ test "portable font index still compares earlier families and better system styl
     try t.expectEqual(s.sys.items[0].face.?, s.instances.items[regular].face.?);
     try t.expect(regular != generic_id and regular != italic);
     try t.expectEqual(regular, b.resolve(.{ .families = &.{"Roboto"}, .size = 16 }));
+}
+
+test "portable font index discards cached fallback misses after borrowing another font" {
+    const t = std.testing;
+    const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false });
+    defer b.deinit();
+    const s = PortableBackend.me(b.ptr);
+    try s.addBorrowed(testdata.fonts.source_sans);
+    const id = b.resolve(.{ .families = &.{"Source Sans 3"}, .size = 16 });
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(t.allocator);
+    try b.shape(id, "Ω", &out, t.allocator);
+    try t.expectEqual(0, out.items[0].id);
+    try s.addBorrowed(testdata.fonts.roboto);
+    out.clearRetainingCapacity();
+    try b.shape(id, "Ω", &out, t.allocator);
+    try t.expect(out.items[0].id != 0 and out.items[0].font != id);
+}
+
+test "portable font index releases face metadata on failed registration" {
+    const Fixture = struct {
+        fn load(gpa: Allocator) !void {
+            const b = try PortableBackend.create(gpa, .{ .system_fonts = false });
+            defer b.deinit();
+            try PortableBackend.me(b.ptr).addBorrowed(testdata.fonts.roboto);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.load, .{});
 }
 
 test "resolve families, generic fallback and synthetic styles" {
