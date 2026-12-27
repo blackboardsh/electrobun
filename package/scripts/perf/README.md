@@ -7,6 +7,7 @@ the graphical tests. Keep those windows visible and run one suite at a time.
 hutch test:perf --suite ui --samples 60
 hutch test:perf --suite app --devkit dist --samples 5 --idle-seconds 10
 hutch test:perf --suite app --devkit dist --samples 5 --cpu
+hutch test:perf --suite app --devkit dist --input --samples 5
 hutch test:perf --suite ipc --devkit dist --samples 30
 ```
 
@@ -15,8 +16,15 @@ checks pixel parity and times layout, large editor interactions and CPU frame
 preparation. [Studio](app/README.md) measures both guest formats on macOS.
 [IPC](ipc/README.md) exercises a real WebView. The DOM acknowledgment and next
 animation callback are input-response proxies. Measure physical input and scanout
-externally. For Spark host counters enable HOP_UI_PROFILE=1. Submission time
-does not establish GPU execution time.
+externally. For Spark host counters enable HOP_UI_PROFILE=1. The macOS app suite with
+`--input` uses a separate instrumented button app to measure AppKit event
+dispatch through a guest response observed in the window title.
+
+For Metal timing, run a single macOS Spark UI process with
+`HOP_UI_METAL_TIMING=1` and redirect stderr to metal.log. Run
+`python3 scripts/perf/app/metal.py <metal.log` for per-frame GPU execution,
+encoding and available presentation times. Zero presentation timestamps
+are excluded. Submission time alone cannot establish GPU execution time.
 
 Save stdout as JSON. Add `--history /path/to/history.jsonl --runner mac1-2x-ac`
 to append metrics and compare against up to 12 prior invocations with the same

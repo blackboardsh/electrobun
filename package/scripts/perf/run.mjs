@@ -30,12 +30,16 @@ export function compare(report, history) {
 function run() {
   const {values: v} = parseArgs({options:{
     suite:{type:"string",default:"ui"}, history:{type:"string"}, runner:{type:"string"},
-    devkit:{type:"string"}, cpu:{type:"boolean"}, samples:{type:"string"},
+    help:{type:"boolean"}, input:{type:"boolean"}, devkit:{type:"string"}, cpu:{type:"boolean"}, samples:{type:"string"},
     "idle-seconds":{type:"string"}, mode:{type:"string"}, zig:{type:"string"}
   }});
+  if (v.help) {
+    console.log(readFileSync(resolve(dir,"scripts/perf/README.md"),"utf8"));
+    return;
+  }
   const definitions = {
     ui: [process.execPath, "scripts/perf/ui/bench.mjs", ["samples","zig"]],
-    app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu"]],
+    app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input"]],
     ipc: [process.execPath, "scripts/perf/ipc/bench.mjs", ["devkit","samples"]]
   };
   if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, app or ipc");
