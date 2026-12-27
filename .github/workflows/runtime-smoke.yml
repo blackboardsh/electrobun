@@ -1,65 +1,116 @@
-name: Runtime smoke checks
-
+name: Native Spark assets and retained opacity measurements
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
+  actions: read
 jobs:
+  shader:
+    runs-on: namespace-profile-linux-x64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52167032210'
+          name: scene-driver
+          path: shared
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - run: |
+          tar -xzf shared/scene-driver.tgz -C shared naga
+          shared/naga --version
+          PATH="$PWD/shared:$PATH" NAGA="$PWD/shared/naga" node package/scripts/stage-spark-shaders.mjs "$PWD/shaders"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shaders
+          path: shaders
+          if-no-files-found: error
   native:
+    needs: shader
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - {runner: namespace-profile-macos-arm, target: macos-arm64, archive: macos-arm64}
+          - {runner: namespace-profile-linux-x64, target: linux-x64, archive: linux-x64}
+          - {runner: namespace-profile-linux-arm, target: linux-arm64, archive: linux-arm64}
+          - {runner: windows-2025, target: windows-x64, archive: win-x64}
+          - {runner: windows-11-arm, target: windows-arm64, archive: win-arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 32
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        if: runner.os != 'macOS'
         with:
-          channel: canary
+          python-version: '3.12'
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: shaders
+          path: shaders
+      - name: Compare and verify archive indexes on the same host
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          python -B package/scripts/perf/windows/asar.py
+      - name: Verify Windows buffered reads and measure alternating runs
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        working-directory: package/src/native/shared
+        shell: pwsh
+        run: |
+          cl.exe /nologo /O2 /std:c++17 /EHsc /utf-8 webview_html_test.cpp webview_html.cpp /Fe:html.exe
+          if ($LASTEXITCODE) { throw "HTML build failed" }
+          .\html.exe
+          if ($LASTEXITCODE) { throw "HTML failed" }
+          cl.exe /nologo /std:c++17 /EHsc /O2 asset_read_bench.cpp /Fe:bench.exe
+          if ($LASTEXITCODE) { throw "Asset build failed" }
+          .\bench.exe
+          if ($LASTEXITCODE) { throw "Asset verification failed" }
+      - name: Verify Linux assets and measure alternating runs
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        working-directory: package/src/native/shared
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libglib2.0-dev libegl1 libgl1-mesa-dri
+          c++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread webview_html_test.cpp webview_html.cpp -o html
+          ./html
+          c++ -std=c++17 -Wall -Wextra -Werror ../linux/tests/view_asset_test.cpp -o asset-test $(pkg-config --cflags --libs gio-2.0)
+          G_DEBUG=fatal-warnings ./asset-test
+          c++ -std=c++17 -O3 asset_read_bench.cpp -o bench
+          ./bench
+      - name: Test Metal and bitmap pixels including explicit and folded layers
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          HOP_UI_METAL_TIMING=1 sh package/src/hop/native/test-macos-presenters.sh "$PWD/shaders"
+      - name: Check translated retained renderer with software devices
+        if: ${{ !cancelled() && runner.os != 'macOS' }}
+        run: node package/src/hop/native/test-presenters.mjs shaders
+      - name: Validate real pinned dependencies and projected component guest
+        if: ${{ !cancelled() && matrix.target == 'linux-x64' }}
+        run: |
+          git init -q zw
+          git -C zw fetch -q --depth=1 https://github.com/zwasm/zwasm.git 1b638b7b067ae08f6ec25216f51e065cd29cf55b
+          git -C zw checkout -q --detach FETCH_HEAD
+          ZIG="$(which zig)" ZWASM_SRC="$PWD/zw" node --test --test-name-pattern='projected Spark VM' package/scripts/stage-zig-sdk.test.mjs
