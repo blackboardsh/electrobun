@@ -92,6 +92,27 @@ int main() {
     assert(received.size() == 1);
     urls.setHandler(collect);
     assert(received.size() == 2);
+
+    received.clear();
+    urls.setHandler(nullptr);
+    for (size_t i = 0; i < urls.maxCount; ++i)
+      assert(urls.enqueue(@[duplicate]) == 1);
+    assert(urls.enqueue(@[[NSURL URLWithString:@"myapp://overflow"]]) == 0);
+    urls.setHandler(collect);
+    assert(received.size() == urls.maxCount);
+    for (const auto &s : received) assert(s == "myapp://again");
+    assert(urls.enqueue(@[duplicate]) == 1);
+
+    urls.setHandler(nullptr);
+    NSString *longText = [@"myapp://" stringByPaddingToLength:urls.maxURL
+        withString:@"x" startingAtIndex:0];
+    NSURL *longURL = [NSURL URLWithString:longText];
+    assert(longURL);
+    for (size_t i = 0; i < urls.maxBytes / urls.maxURL; ++i)
+      assert(urls.enqueue(@[longURL]) == 1);
+    assert(urls.enqueue(@[duplicate]) == 0);
+    urls.setHandler(collect);
+    assert(urls.enqueue(@[duplicate]) == 1);
   }
   std::puts("macOS URL delivery passed");
 }

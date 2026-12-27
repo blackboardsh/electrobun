@@ -122,3 +122,10 @@ legacy URL copies. Each event accepts up to 256 KiB of input text, 4,096
 arguments and 1 MiB of JSON. Reject malformed UTF-8 and embedded NULs. Failed
 admission leaves previous entries intact. Forwarding code must acknowledge
 only accepted events and handle backpressure. AppKit has no retry channel.
+
+On macOS the pre-registration AppKit backlog has its own 128 URL, 2 MiB
+limit with up to 256 KiB per URL. Overflow cannot evict earlier pending opens.
+To exercise cold and warm delivery on an interactive Mac, run
+`bash package/scripts/test-macos-launch-events.sh <devkit>` from the repo root
+with a staged launcher, Core, native wrapper and libasar. The smoke app is
+ad hoc signed, targeted explicitly and never registers a default handler.
