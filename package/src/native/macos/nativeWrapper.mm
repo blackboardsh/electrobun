@@ -33,7 +33,7 @@ static bool wgpuDebugEnabled() {
 #include "webview_creation.h"
 #include "webview_downloads.h"
 #include "cookie_properties.h"
-#include "partition_data_store.h"
+#include "session_network.h"
 #include "global_shortcuts.h"
 #include "inspector_layout.h"
 #include "mirror_geometry.h"
@@ -8706,6 +8706,8 @@ extern "C" AbstractView *initWebview(
                           ? [CEFWebViewImpl class]
                           : [WKWebViewImpl class];
 
+    if (!electrobun::macOSBeginNetworkPartition(partitionIdentifier, ImplClass == CEFWebViewImpl.class))
+      return (void *)nullptr;
     AbstractView *created =
         [[ImplClass alloc] initWithWebviewId:webviewId
                                       window:window
@@ -11427,6 +11429,12 @@ static NSDictionary *cookieToDictionary(NSHTTPCookie *cookie) {
   }
   dict[@"sameSite"] = electrobunCookieSameSite(cookie);
   return dict;
+}
+
+extern "C" uint32_t installSessionNetwork(const char *partition, const char *proxy,
+    const ElectrobunNetworkRule *, uint32_t count, uint32_t, ElectrobunNetworkHit) {
+  if (g_eventLoopStopping.load()) return 9;
+  return electrobun::macOSInstallSessionNetwork(partition, proxy, count);
 }
 
 // Get cookies for a partition (WKWebView)

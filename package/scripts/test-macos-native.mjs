@@ -17,6 +17,7 @@ const fixtures = [
   "test-macos-inspector-layout.sh",
   "test-macos-spell-check.sh",
   "test-macos-cookies.sh",
+  "test-macos-session-network.sh",
   "test-macos-shortcuts.sh",
   "test-macos-shortcut-delivery.sh",
   "test-macos-screen-startup.sh",
