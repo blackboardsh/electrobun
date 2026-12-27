@@ -175,10 +175,37 @@ static void checkFrameTimers(ContainerView *container) {
 
   require(wgpuViewRequestFrameAfter(owner, 500), "delay before handler replacement");
   prior = view.uiFrameTimer;
+  // Hold the main thread until the worker has enqueued its request, then
+  // replace the attachment before the main queue gets to deliver it.
+  auto queueWorkerFrame = [&] {
+    std::thread([&] { wgpuViewRequestFrame(owner); }).join();
+  };
+  auto checkReplacementDeadline = [&] {
+    require(wgpuViewRequestFrameAfter(owner, 500), "replacement deadline");
+    NSTimer *deadline = view.uiFrameTimer;
+    // Check delivery order independent of how long CI takes to drain.
+    deadline.fireDate = NSDate.distantFuture;
+    drain();
+    require(deadline.valid && !view.uiFrameRequested && !next && old == 4,
+            "retired worker cannot preempt the replacement deadline");
+  };
+  queueWorkerFrame();
   attach(&next);
   require(!prior.valid && !view.uiFrameTimer, "handler replacement clears deadline");
   [prior fire];
   require(!next && old == 4, "stale timer cannot enter replacement");
+  checkReplacementDeadline();
+
+  queueWorkerFrame();
+  attach(nullptr);
+  attach(&next); // Reuse the same context address with a new attachment.
+  checkReplacementDeadline();
+
+  prior = view.uiFrameTimer;
+  queueWorkerFrame();
+  drain();
+  require(!prior.valid, "live worker preempts the deadline");
+  awaitFrame(next, 1);
 
   require(wgpuViewRequestFrameAfter(owner, 500), "delay before reparent");
   prior = view.uiFrameTimer;
@@ -186,7 +213,7 @@ static void checkFrameTimers(ContainerView *container) {
   require(!prior.valid && !view.uiFrameTimer && !view.uiFrameRequested,
           "leaving a window suspends pending redraws");
   [container addSubview:view];
-  awaitFrame(next, 1);
+  awaitFrame(next, 2);
 
   wgpuViewRequestFrame(owner);
   prior = view.uiFrameTimer;
@@ -197,7 +224,7 @@ static void checkFrameTimers(ContainerView *container) {
   prior = view.uiFrameTimer;
   [owner remove];
   require(!prior.valid && !wgpuViewRequestFrameAfter(owner, 1), "remove cancels frame timer");
-  require(next == 1 && old == 4, "no retired callback");
+  require(next == 2 && old == 4, "no retired callback");
 }
 
 int main() {

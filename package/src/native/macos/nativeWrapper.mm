@@ -955,6 +955,9 @@ void releaseObjCObject(id objcObject) {
 @property(nonatomic, copy) NSArray *overlayCutouts;
 @property(nonatomic, strong) NSArray<NSString *> *navigationRules;
 @property(atomic, assign) uint32_t resizeGeneration;
+// Only the main thread writes this. Workers can sample the attachment
+// without accessing nsView or a borrowed callback context.
+@property(atomic, assign) uint64_t uiFrameGeneration;
 
 - (void)loadURL:(const char *)urlString;
 - (void)loadHTML:(const char *)htmlString;
@@ -9054,7 +9057,8 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     WGPUInputView *view = uiInputViewOf(abstractView);
     if (!view)
       return;
-    if (!frame || view.uiCtx != ctx || view.uiFrame != frame)
+    const bool replaceFrames = !frame || view.uiCtx != ctx || view.uiFrame != frame;
+    if (replaceFrames)
       [view uiResetFrames];
     if (view.uiCtx != ctx || !pointer) {
       view.uiImeEdit = nullptr;
@@ -9071,6 +9075,8 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     view.uiKey = key;
     view.uiText = text;
     view.uiFrame = frame;
+    if (replaceFrames)
+      abstractView.uiFrameGeneration += 1;
   });
 }
 
@@ -9166,8 +9172,18 @@ extern "C" uint32_t electrobunNativeDragFiles(void *ptr, uint32_t viewId,
 
 // Request one frame callback at the next display refresh (any thread).
 extern "C" void wgpuViewRequestFrame(AbstractView *abstractView) {
-  runOnMainThreadAsyncVoid(^{
+  if (NSThread.isMainThread) {
     [uiInputViewOf(abstractView) uiRequestFrame];
+    return;
+  }
+  // An old app-thread request must not consume a new attachment's timer,
+  // even if the next attachment reuses the previous context address.
+  const uint64_t generation = abstractView.uiFrameGeneration;
+  __weak AbstractView *weakOwner = abstractView;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    AbstractView *owner = weakOwner;
+    if (owner && owner.uiFrameGeneration == generation)
+      [uiInputViewOf(owner) uiRequestFrame];
   });
 }
 
