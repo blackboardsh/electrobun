@@ -5,7 +5,22 @@ description: Compare Spark with the Zig and Bun desktop APIs and decide what nee
 
 Spark runs an AssemblyScript main process compiled to WebAssembly. Start with Spark for a desktop app that uses GPU UI, a tray, menus, or bundled web pages. One module can run on macOS, Windows and Linux. The host supplies native services for the target OS.
 
-If you're moving an existing app, check how it handles windows, web content and native dependencies first.
+## Try a migration in a separate project
+
+If your goal is hosted updates, you can [keep your current runtime](/electrobun/guides/migrate-to-managed-deploys/).
+To evaluate Spark, keep the existing app intact and port one complete interaction first.
+
+1. Create a [Hello Spark](/electrobun/guides/hello-world-spark/) project.
+   Use a distinct app identifier for testing so the trial build has its own
+   storage and update identity.
+2. List the APIs your main process calls and compare them with the table
+   below. If it depends on subprocesses or a Node server, decide whether
+   those parts can stay in a [different runtime](/electrobun/guides/native-main-process/).
+3. Port a handler to AssemblyScript. Connect a GPU UI control to it or keep
+   a bundled frontend and use the [Spark bridge](/electrobun/guides/spark-views/).
+   Changing the configuration alone won't translate existing source.
+4. Test the interaction in Spark OS and on each native target. Use copies
+   of sample data to check reads, writes and upgrades before migrating user data.
 
 ## Moving from Zig or Bun
 

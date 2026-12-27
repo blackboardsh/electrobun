@@ -1,31 +1,31 @@
 ---
 title: "Main Process Runtimes"
-description: "Choose Cottontail, Bun, Zig, Rust, Go, or Odin for an Electrobun main process."
+description: "Compare Spark, Bun, Cottontail, Zig, Rust, Go and Odin for a desktop app."
 ---
 import { Aside } from "@astrojs/starlight/components";
 
-The main process doesn't have to be JavaScript. Electrobun exposes the same
-native core to six runtimes — so a team that thinks in Rust, or an app whose
-main process is really a simulation loop, can skip the JS layer entirely and
-still get Electrobun's windows, webviews, RPC, and packaging. Hutch is the
-build tool for every option, and switching runtimes is a config change, not a
-different framework.
+The main process owns the app lifecycle and talks to operating system
+services. Pick it based on the code and libraries you need to run there.
+You can use a web frontend even if the main process uses another language.
 
-The practical decision is simpler than six options suggests: start with
-Bun (the default), try experimental Cottontail explicitly, or
-reach for a native language when you want compiled performance or a
-smaller-than-JavaScript footprint. Each runtime has a dedicated walkthrough:
-[Cottontail](/electrobun/guides/cottontail/),
-[Bun](/electrobun/guides/hello-world-bun/),
-[Zig](/electrobun/guides/hello-world-zig/),
-[Rust](/electrobun/guides/hello-world-rust/),
-[Go](/electrobun/guides/hello-world-go/), and
-[Odin](/electrobun/guides/hello-world-odin/) — and the
-[Main Process API](/electrobun/apis/main/) page shows what the SDK looks like
-in every language, including a per-feature coverage matrix.
+- **New desktop app with a browser preview.** Start with
+  [Spark](/electrobun/guides/hello-world-spark/). The main process is
+  AssemblyScript compiled to WebAssembly. Spark is in preview and offers a
+  [specific set of desktop APIs](/electrobun/guides/spark-compatibility/).
+- **Existing JavaScript or TypeScript dependencies.** Start with
+  [Bun](/electrobun/guides/hello-world-bun/), the default. To try
+  [Cottontail](/electrobun/guides/cottontail/), test your dependencies
+  against its experimental compatibility layer.
+- **Existing native code or toolchain.** Choose
+  [Zig](/electrobun/guides/hello-world-zig/),
+  [Rust](/electrobun/guides/hello-world-rust/),
+  [Go](/electrobun/guides/hello-world-go/) or
+  [Odin](/electrobun/guides/hello-world-odin/). Check
+  [API coverage](/electrobun/apis/main/) for the features you use.
 
 | Runtime | `build.mainProcess` | Project build input | Default toolchain |
 | --- | --- | --- | --- |
+| Spark (preview) | `"spark"` | `main.ts` | AssemblyScript compiler in the Spark devkit |
 | Cottontail (experimental) | `"cottontail"` | `src/bun/index.ts` | Downloaded runtime |
 | Bun (default) | `"bun"` | `src/bun/index.ts` | Downloaded runtime |
 | Zig | `"zig"` | `build.zig` | Zig 0.17.0 |
