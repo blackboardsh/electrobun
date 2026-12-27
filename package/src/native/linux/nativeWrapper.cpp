@@ -98,6 +98,7 @@
 #include "display_observer.h"
 #include "system_appearance.h"
 #include "clipboard_formats.h"
+#include "webkit_output.h"
 
 using namespace electrobun;
 
@@ -3046,6 +3047,7 @@ public:
     
     // Navigation state tracking
     WebKitLifecycle lifecycle{webviewId};
+    WebKitOutput output;
     WebKitNavigationGuard navigationGuard;
     bool lastNavigationWasBlocked = false;
     
@@ -3214,6 +3216,7 @@ public:
         
         // Connect navigation decision handler for both navigation callbacks AND navigation rules
         g_signal_connect(webview, "decide-policy", G_CALLBACK(onDecidePolicy), this);
+        output.watch(WEBKIT_WEB_VIEW(webview));
         lifecycle.watch(WEBKIT_WEB_VIEW(webview));
         
         // Page focus is native GTK state, independent of the page's JS bridges.
@@ -3269,6 +3272,7 @@ public:
     ~WebKitWebViewImpl() {
         releasePartitionContextIfNeeded();
         if (webview) {
+            output.detach(WEBKIT_WEB_VIEW(webview));
             WebKitDownloads::block(WEBKIT_WEB_VIEW(webview));
             lifecycle.retire(WEBKIT_WEB_VIEW(webview));
             g_signal_handlers_disconnect_by_data(webview, this);
@@ -3380,6 +3384,7 @@ public:
             auto* wrapper = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(webview), "wrapper"));
             GtkWidget* widget_to_destroy = wrapper && wrapper == gtk_widget_get_parent(webview)
                 ? wrapper : webview;
+            output.detach(WEBKIT_WEB_VIEW(webview));
             WebKitDownloads::block(WEBKIT_WEB_VIEW(webview));
             lifecycle.retire(WEBKIT_WEB_VIEW(webview));
             g_signal_handlers_disconnect_by_data(webview, this);
@@ -10574,7 +10579,10 @@ ELECTROBUN_EXPORT void webviewRemove(AbstractView* abstractView) {
         }
 
         // Retire focus delivery now, before the asynchronous GTK removal.
-        if (auto* page = dynamic_cast<WebKitWebViewImpl*>(viewPtr.get())) page->focusRetired.store(true);
+        if (auto* page = dynamic_cast<WebKitWebViewImpl*>(viewPtr.get())) {
+            page->focusRetired.store(true);
+            page->output.retire();
+        }
         g_pendingResizeQueue.remove(viewPtr.get());
 
         // Use g_idle_add to remove the webview asynchronously on the main thread
@@ -10809,6 +10817,45 @@ ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
         if (status == 0) view->setNavigationRulesFromJSON(rules);
         return status;
     });
+}
+
+static uint32_t outputView(uint32_t id, std::shared_ptr<WebKitWebViewImpl>& view) {
+    std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+    auto it = g_webviewMap.find(id);
+    if (it == g_webviewMap.end() || !it->second || it->second->isRemoved) return 6;
+    view = std::dynamic_pointer_cast<WebKitWebViewImpl>(it->second);
+    if (!view) return 1; // CEF
+    return view->webview && !view->focusRetired.load() ? 0 : 6;
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id, uint32_t* flags) {
+    if (!flags) return 5;
+    *flags = 0;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        std::shared_ptr<WebKitWebViewImpl> view;
+        if (auto status = outputView(id, view)) return status;
+        *flags = WebKitOutput::capabilities;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
+    uint32_t id, uint32_t kind, const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        std::shared_ptr<WebKitWebViewImpl> view;
+        if (auto status = outputView(id, view)) return status;
+        return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done);
+    });
+}
+
+ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
+    WebKitOutput::cancel(token);
 }
 
 ELECTROBUN_EXPORT void setWebviewNavigationRules(AbstractView* abstractView, const char* rulesJson) {
@@ -11881,6 +11928,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         displayWake = nullptr;
         displayObserver.stop();
         appearanceObserver.stop();
+        WebKitOutput::stop();
         saveAsDialogs.stop();
         notificationController.stop();
         wayland_screen_capture::shutdown();
@@ -12031,7 +12079,10 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
         // Clean up all webviews in this container
         for (auto& webview : container->abstractViews) {
             if (webview) {
-                if (auto* page = dynamic_cast<WebKitWebViewImpl*>(webview.get())) page->focusRetired.store(true);
+                if (auto* page = dynamic_cast<WebKitWebViewImpl*>(webview.get())) {
+                    page->focusRetired.store(true);
+                    page->output.retire();
+                }
                 g_pendingResizeQueue.remove(webview.get());
             }
         }
