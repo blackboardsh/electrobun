@@ -678,6 +678,19 @@ test("release test gates and post-publication desktop smoke use the release bein
 		"          ref: main")), { code: "ERR_ASSERTION" }, "managed tests cannot accidentally validate the branch instead of the requested release");
 });
 
+test("Spark relaunch runs both optimization modes with the vendored compiler on every release host", () => {
+	const build = job(workflow, "build");
+	const zig = "${{ github.workspace }}/package/vendors/zig/zig";
+	for (const [target, suffix] of [
+		["", "${{ runner.os == 'Windows' && '.exe' || '' }}"],
+		["Linux ", ""],
+	]) {
+		const step = namedStep(build, `Test Spark Kitchen with the ${target}release devkit`);
+		assert.equal(step.match(/^          ZIG: (.+)$/m)?.[1], zig + suffix);
+		assert.match(step, /test-spark-kitchen\.mjs .*--release-fast\b.*--relaunch-check\b/);
+	}
+});
+
 test("release tests have one automatic entry point and local updater checks retain host contracts", () => {
 	const header = workflow.slice(0, workflow.indexOf("jobs:\n"));
 	assert.match(header, /on:\n  push:\n    tags:\n      - 'v\*'/);
