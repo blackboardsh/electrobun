@@ -2839,6 +2839,15 @@ export const webgpuStatusSymbols = optionalSymbols(`libNativeWrapper.${suffix}`,
 	wgpuQueueWorkDoneStatusCallbackShim: { args: [], returns: FFIType.ptr },
 });
 
+export const webgpuReadbackSymbols = optionalSymbols(`libNativeWrapper.${suffix}`, {
+	wgpuBufferReadbackBeginCopyShim: {
+		args: [FFIType.ptr, FFIType.u64, FFIType.u64], returns: FFIType.ptr,
+	},
+	wgpuBufferReadbackCopyShim: {
+		args: [FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32,
+	},
+});
+
 export const WGPUBridge = {
 	available: !!native?.symbols?.wgpuInstanceCreateSurfaceMainThread,
 	instanceCreateSurface: (instancePtr: Pointer, descriptorPtr: Pointer): Pointer =>

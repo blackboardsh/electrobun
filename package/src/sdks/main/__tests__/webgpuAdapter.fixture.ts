@@ -54,6 +54,26 @@ let mapThrows = false;
 const pipelineEntries: unknown[] = [];
 const sizes: Array<[number, number]> = [];
 const mappedMemory = new Uint8Array(16);
+const jobs: Array<{ offset: number; size: number; status: number; copies: number; frees: number }> = [];
+const readback = {
+	wgpuBufferReadbackBeginCopyShim(_buffer: number, offset: bigint, size: bigint) {
+		expect(arguments.length).toBe(3);
+		return jobs.push({ offset: Number(offset), size: Number(size), status: 0, copies: 0, frees: 0 });
+	},
+	wgpuBufferReadbackCopyShim(handle: number, pointer: number, capacity: bigint) {
+		const job = jobs[handle - 1]!;
+		job.copies++;
+		if (job.frees || Number(capacity) < job.size) return 4;
+		new Uint8Array(ffi.toArrayBuffer(pointer, 0, job.size)).set(
+			mappedMemory.subarray(job.offset, job.offset + job.size),
+		);
+		return 1;
+	},
+};
+const ready = () => {
+	if (legacy) complete(mapCalls.length - 1, true);
+	else jobs.at(-1)!.status = 1;
+};
 const symbols = {
 	wgpuDeviceGetQueue: () => 12,
 	wgpuQueueRelease: () => {},
@@ -61,7 +81,7 @@ const symbols = {
 	wgpuDeviceRelease: () => {},
 	wgpuDeviceCreateBuffer: () => 23,
 	wgpuBufferGetMappedRange: () => ffi.ptr(mappedMemory),
-	wgpuBufferGetConstMappedRange: () => ffi.ptr(mappedMemory),
+	wgpuBufferGetConstMappedRange: (_buffer: number, offset: bigint) => ffi.ptr(mappedMemory, Number(offset)),
 	wgpuBufferGetMapState: () => 2,
 	wgpuDeviceTick: () => {},
 	wgpuBufferUnmap: () => {},
@@ -82,6 +102,9 @@ const symbols = {
 	wgpuTextureRelease: () => {},
 };
 const bridge = {
+	bufferReadbackStatus: (handle: number) => jobs[handle - 1]!.status,
+	bufferReadbackFree: (handle: number) => { jobs[handle - 1]!.frees++; },
+	bufferReadSyncInto: () => 1,
 	queueOnSubmittedWorkDone: (_queue: number, pointer: number) => {
 		workCalls.push(readCallback(pointer, 310));
 		return 1n;
@@ -116,6 +139,7 @@ class FakeWindow {
 mock.module("../webGPU", () => ({ default: { native: { symbols } } }));
 mock.module("../proc/native", () => ({
 	WGPUBridge: bridge,
+	webgpuReadbackSymbols: () => legacy ? undefined : readback,
 	webgpuStatusSymbols: () => legacy ? undefined : {
 		wgpuQueueWorkDoneStatusCallbackShim: () => 310,
 		wgpuBufferMapStatusCallbackShim: () => 311,
@@ -302,6 +326,122 @@ test("destroyed devices cannot complete a pending map successfully", async () =>
 	complete(index, true);
 	expect((await failed).name).toBe("AbortError");
 	expect(buffer.mapState).toBe("unmapped");
+});
+
+test("unsafe map and read ranges fail before allocating or submitting a job", async () => {
+	const buffer = new GPUBuffer(29, 16, 1n, new GPUDevice(11, 40));
+	const dst = new Uint8Array(8);
+	const start = [jobs.length, mapCalls.length];
+	const sync = spyOn(bridge, "bufferReadSyncInto");
+	try {
+		for (const [offset, size] of [[-8, 4], [0, -4], [8, 12], [24, 4], [0.5, 8], [0, NaN],
+			[Infinity, 4], [0, Number.MAX_SAFE_INTEGER + 1]]) {
+			expect(buffer.readSync(offset, size)).toBeNull();
+			expect(await buffer.readbackAsync(dst, offset, size)).toBe(0);
+			await expect(buffer.mapAsync(1, offset, size)).rejects.toMatchObject({ name: "OperationError" });
+		}
+		for (const timeout of [-1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(await buffer.readbackAsync(dst, 0, 4, timeout)).toBe(0);
+			expect(buffer.readSync(0, 4, timeout)).toBeNull();
+		}
+		// A short destination view cannot borrow bytes from its backing store.
+		const sub = dst.subarray(0, 4);
+		Object.defineProperty(sub, "byteLength", { value: 1000 });
+		expect(await buffer.readbackAsync(sub, 0, 8)).toBe(0);
+		expect(sync).not.toHaveBeenCalled();
+		expect([jobs.length, mapCalls.length]).toEqual(start);
+		expect(buffer.readSync(0, 8)?.byteLength).toBe(8);
+	} finally { sync.mockRestore(); }
+});
+
+test("readback borrows its destination only for delivery and excludes overlapping maps", async () => {
+	const buffer = new GPUBuffer(30, 16, 1n, device());
+	const out = new Uint8Array(10).fill(200);
+	mappedMemory.set([2, 3, 5, 7], 8);
+	const result = buffer.readbackAsync(out.subarray(2, 8), 8, 4);
+	expect(buffer.mapState).toBe("pending");
+	expect(await buffer.readbackAsync(out, 0, 4)).toBe(2);
+	await expect(buffer.mapAsync(1)).rejects.toMatchObject({ name: "OperationError" });
+	ready();
+	expect(await result).toBe(1);
+	expect([...out]).toEqual([200, 200, 2, 3, 5, 7, 200, 200, 200, 200]);
+	expect(buffer.mapState).toBe("unmapped");
+	if (!legacy) expect(jobs.at(-1)).toMatchObject({ copies: 1, frees: 1 });
+});
+
+test("transferred and shrunken readback destinations receive no native writes", async () => {
+	const buffer = new GPUBuffer(31, 16, 1n, device());
+	for (const detach of [true, false]) {
+		const bytes = new ArrayBuffer(8, { maxByteLength: 16 });
+		const out = new Uint8Array(bytes).fill(77);
+		const pending = buffer.readbackAsync(out);
+		if (detach) bytes.transfer();
+		else bytes.resize(4);
+		ready();
+		expect(await pending).toBe(2);
+		expect(buffer.mapState).toBe("unmapped");
+		if (!legacy) expect(jobs.at(-1)).toMatchObject({ copies: 0, frees: 1 });
+		if (!detach) expect([...out]).toEqual([77, 77, 77, 77]);
+	}
+});
+
+test("unmap, destruction, device loss and timeout retire pending reads exactly once", async () => {
+	for (const reason of ["unmap", "destroy", "loss", "timeout"]) {
+		const owner = device();
+		const buffer = new GPUBuffer(32, 16, 1n, owner);
+		const out = new Uint8Array(4).fill(111);
+		const pending = buffer.readbackAsync(out, 0, 4, reason === "timeout" ? 0 : 2000);
+		if (reason === "unmap") buffer.unmap();
+		if (reason === "destroy") buffer.destroy();
+		if (reason === "loss") owner.destroy();
+		expect(await pending).toBe(2);
+		ready(); // delivery after retirement
+		expect([...out]).toEqual([111, 111, 111, 111]);
+		expect(buffer.mapState).toBe("unmapped");
+		if (!legacy) expect(jobs.at(-1)).toMatchObject({ copies: 0, frees: 1 });
+	}
+});
+
+test("legacy completion cannot unmap a newer mapping before its continuation runs", async () => {
+	if (!legacy) return;
+	const buffer = new GPUBuffer(32, 16, 1n, device());
+	const out = new Uint8Array(4).fill(99);
+	const stale = buffer.readbackAsync(out);
+	ready();
+	buffer.unmap();
+	const next = buffer.mapAsync(1);
+	ready();
+	expect(await stale).toBe(2);
+	await next;
+	expect(buffer.mapState).toBe("mapped");
+	expect([...out]).toEqual([99, 99, 99, 99]);
+	buffer.unmap();
+});
+
+test("typed readback releases completed, failed, throwing and invalid jobs", async () => {
+	if (legacy) return;
+	const buffer = new GPUBuffer(32, 16, 1n, device());
+	const out = new Uint8Array(4);
+	const status = spyOn(bridge, "bufferReadbackStatus");
+	const copy = spyOn(readback, "wgpuBufferReadbackCopyShim");
+	try {
+		for (const input of [1, 2, 3, 4]) {
+			status.mockReturnValueOnce(1);
+			copy.mockReturnValueOnce(input);
+			expect(await buffer.readbackAsync(out)).toBe(input === 4 ? 2 : input);
+			expect(jobs.at(-1)!.frees).toBe(1);
+		}
+		status.mockImplementationOnce(() => { throw new Error("status failed"); });
+		expect(await buffer.readbackAsync(out)).toBe(2);
+		expect(jobs.at(-1)!.frees).toBe(1);
+		status.mockReturnValueOnce(1);
+		copy.mockImplementationOnce(() => { throw new Error("copy failed"); });
+		expect(await buffer.readbackAsync(out)).toBe(2);
+		expect(jobs.at(-1)!.frees).toBe(1);
+	} finally {
+		status.mockRestore();
+		copy.mockRestore();
+	}
 });
 
 test("omitted shader entry points reach Dawn as null while explicit names and empty strings survive", () => {

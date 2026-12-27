@@ -2,7 +2,7 @@
 import { WGPUView } from "./core/WGPUView";
 import { GpuWindow } from "./core/GpuWindow";
 import WGPU from "./webGPU";
-import { WGPUBridge, webgpuStatusSymbols } from "./proc/native";
+import { WGPUBridge, webgpuReadbackSymbols, webgpuStatusSymbols } from "./proc/native";
 import { ptr, toArrayBuffer, type Pointer, JSCallback } from "bun:ffi";
 import { inflateSync } from "zlib";
 import {
@@ -1754,6 +1754,16 @@ class GPUDevice {
 	}
 }
 
+function validBufferRange(capacity: number, offset: number, size: number) {
+	return Number.isSafeInteger(capacity) && Number.isSafeInteger(offset) &&
+		Number.isSafeInteger(size) && offset >= 0 && size >= 0 && size <= capacity - offset;
+}
+
+// Consult the actual view even when a typed array subclass shadows byteLength.
+const byteLengthOf = Object.getOwnPropertyDescriptor(
+	Object.getPrototypeOf(Uint8Array.prototype), "byteLength",
+)!.get!;
+
 class GPUBuffer {
 	ptr: number;
 	size: number;
@@ -1762,6 +1772,8 @@ class GPUBuffer {
 	private _mapState: "unmapped" | "pending" | "mapped";
 	private _mapMode = Number(WGPUMapMode_Write);
 	private _cancelMap?: () => void;
+	private _lastMapId = 0;
+	private _cancelReadback?: () => void;
 	constructor(ptr: number, size: number, usage: bigint, device: GPUDevice, mapped = false) {
 		this.ptr = ptr;
 		this.size = size;
@@ -1782,7 +1794,8 @@ class GPUBuffer {
 		if (this.mapState !== "mapped") {
 			return new ArrayBuffer(0);
 		}
-		const size = Math.max(0, _size ?? this.size - _offset);
+		const size = _size ?? this.size - _offset;
+		if (!size || !validBufferRange(this.size, _offset, size)) return new ArrayBuffer(0);
 		const getRange = this._mapMode === Number(WGPUMapMode_Read)
 			? WGPUNative.symbols.wgpuBufferGetConstMappedRange
 			: WGPUNative.symbols.wgpuBufferGetMappedRange;
@@ -1797,22 +1810,28 @@ class GPUBuffer {
 		return toArrayBuffer(mapped as any, 0, size);
 	}
 	mapAsync(mode?: number, offset = 0, size?: number) {
+		return this._mapAsync(mode, offset, size ?? this.size - offset, 2000);
+	}
+	private _mapAsync(mode: number | undefined, offset: number, mapSize: number, timeoutMs: number) {
 		if (!this.ptr || !this._device.ptr) {
 			return Promise.reject(bufferMapError("WebGPU buffer has been destroyed"));
 		}
 		if (this.mapState !== "unmapped") {
 			return Promise.reject(bufferMapError("WebGPU buffer is already mapped or has a pending map"));
 		}
+		if (!validBufferRange(this.size, offset, mapSize)) {
+			return Promise.reject(bufferMapError("WebGPU mapping range is outside the buffer"));
+		}
 		const bufferPtr = this.ptr;
 		// A callback from a canceled map must never settle a newer request for
 		// the same native buffer (or a subsequently reused native pointer).
 		const requestId = nextStatusRequestId++;
+		this._lastMapId = requestId;
 		const mapMode =
 			mode ??
 			((this.usage & WGPUBufferUsage_MapRead) !== 0n
 				? Number(WGPUMapMode_Read)
 				: Number(WGPUMapMode_Write));
-		const mapSize = size ?? this.size - offset;
 		const info = makeStatusCallbackInfo("map", requestId);
 		this._mapState = "pending";
 		return new Promise<void>((resolve, reject) => {
@@ -1851,7 +1870,7 @@ class GPUBuffer {
 				return;
 			}
 
-			const start = Date.now();
+			const start = performance.now();
 			const poll = () => {
 				if (done) return;
 				if (this.ptr !== bufferPtr || !this._device.ptr) {
@@ -1881,7 +1900,7 @@ class GPUBuffer {
 					finish(true);
 					return;
 				}
-				if (Date.now() - start > 2000) {
+				if (performance.now() - start >= timeoutMs) {
 					finish(false);
 					try { WGPUNative.symbols.wgpuBufferUnmap(bufferPtr); } catch {}
 					return;
@@ -1893,14 +1912,17 @@ class GPUBuffer {
 	}
 	unmap() {
 		this._assertLive();
+		if (this._cancelReadback) return this._cancelReadback();
 		this._cancelMap?.();
 		this._mapState = "unmapped";
 		WGPUNative.symbols.wgpuBufferUnmap(this.ptr);
 	}
 	readSync(offset = 0, size?: number, timeoutNs = 2_000_000_000) {
 		this._assertLive();
-		if (!this._device.instancePtr) return null;
-		const readSize = Math.max(0, size ?? this.size - offset);
+		if (!this._device.instancePtr || this.mapState !== "unmapped") return null;
+		const readSize = size ?? this.size - offset;
+		if (!readSize || !validBufferRange(this.size, offset, readSize) ||
+			!Number.isSafeInteger(timeoutNs) || timeoutNs < 0) return null;
 		const out = new ArrayBuffer(readSize);
 		const ok = WGPUBridge.bufferReadSyncInto(
 			this._device.instancePtr as any,
@@ -1920,50 +1942,88 @@ class GPUBuffer {
 		timeoutMs = 2000,
 	) {
 		this._assertLive();
-		const readSize = Math.max(0, size ?? dst.byteLength);
-		const jobPtr = WGPUBridge.bufferReadbackBegin(
-			this.ptr as any,
-			BigInt(offset),
-			BigInt(readSize),
-			ptr(dst) as any,
+		if (!ArrayBuffer.isView(dst) || !(dst instanceof Uint8Array)) return Promise.resolve(0);
+		const capacity = byteLengthOf.call(dst);
+		const readSize = size ?? capacity;
+		if (!readSize || !validBufferRange(this.size, offset, readSize) || readSize > capacity ||
+			!Number.isSafeInteger(timeoutMs) || timeoutMs < 0) return Promise.resolve(0);
+		if (this.mapState !== "unmapped") return Promise.resolve(2);
+
+		const native = webgpuReadbackSymbols();
+		if (!native) return this._readbackByMapping(dst, offset, readSize, timeoutMs);
+		// No JS destination pointer crosses an asynchronous boundary. Even a
+		// live Uint8Array can shrink or transfer its backing store while pending.
+		const job = native.wgpuBufferReadbackBeginCopyShim(
+			this.ptr, BigInt(offset), BigInt(readSize),
 		);
-		if (!jobPtr) return Promise.resolve(0);
+		if (!job) return Promise.resolve(0);
+		this._mapState = "pending";
 		return new Promise<number>((resolve) => {
-			const start = Date.now();
-			const poll = () => {
-				if (!this._device.ptr) {
-					WGPUBridge.bufferReadbackFree(jobPtr as any);
-					resolve(2);
-					return;
-				}
-				try {
-					if (this._device.instancePtr) {
-						WGPUNative.symbols.wgpuInstanceProcessEvents(
-							this._device.instancePtr,
-						);
-					}
-					WGPUNative.symbols.wgpuDeviceTick(this._device.ptr);
-				} catch {}
-				const status = WGPUBridge.bufferReadbackStatus(jobPtr as any);
-				if (status === 1) {
-					WGPUBridge.bufferReadbackFree(jobPtr as any);
-					resolve(1);
-					return;
-				}
-				if (status === 2 || status === 3 || Date.now() - start > timeoutMs) {
-					WGPUBridge.bufferReadbackFree(jobPtr as any);
-					resolve(status === 0 ? 2 : status);
-					return;
-				}
-				setTimeout(poll, 5);
+			const deadline = performance.now() + timeoutMs;
+			let done = false;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const finish = (status: number) => {
+				if (done) return;
+				done = true;
+				if (timer !== undefined) clearTimeout(timer);
+				this._cancelReadback = undefined;
+				this._mapState = "unmapped";
+				try { WGPUBridge.bufferReadbackFree(job); }
+				catch { status = 2; }
+				resolve(status === 1 || status === 3 ? status : 2);
 			};
-			setTimeout(poll, 5);
+			this._cancelReadback = () => finish(2);
+			const poll = (pump: boolean) => {
+				if (done) return;
+				if (!this.ptr || !this._device.ptr) return finish(2);
+				try {
+					if (pump) {
+						if (this._device.instancePtr) {
+							WGPUNative.symbols.wgpuInstanceProcessEvents(this._device.instancePtr);
+						}
+						if (!done && this._device.ptr) WGPUNative.symbols.wgpuDeviceTick(this._device.ptr);
+					}
+					if (done) return;
+					if (!this._device.ptr) return finish(2);
+					const status = WGPUBridge.bufferReadbackStatus(job);
+					if (status === 1) {
+						const available = byteLengthOf.call(dst);
+						if (available < readSize) return finish(2);
+						return finish(native.wgpuBufferReadbackCopyShim(job, ptr(dst), BigInt(available)));
+					}
+					if (status !== 0 || performance.now() >= deadline) return finish(status);
+					timer = setTimeout(poll, 5, true);
+				} catch {
+					finish(2);
+				}
+			};
+			// Synchronous completions need neither an event pump nor a timer.
+			poll(false);
 		});
+	}
+	private _readbackByMapping(dst: Uint8Array, offset: number, size: number, timeoutMs: number) {
+		// Legacy readback jobs borrow the destination until a driver callback
+		// and cannot safely be freed on timeout. Use a cancelable map instead.
+		const mapped = this._mapAsync(Number(WGPUMapMode_Read), offset, size, timeoutMs);
+		const id = this._lastMapId;
+		return mapped.then(() => {
+			if (id !== this._lastMapId || this.mapState !== "mapped") return 2;
+			try {
+				if (byteLengthOf.call(dst) < size) return 2;
+				const range = this.getMappedRange(offset, size);
+				if (range.byteLength !== size) return 3;
+				Uint8Array.prototype.set.call(dst, new Uint8Array(range));
+				return 1;
+			} finally {
+				this.unmap();
+			}
+		}).catch(() => 2);
 	}
 	destroy() {
 		if (!this.ptr) return;
 		const bufferPtr = this.ptr;
 		this.ptr = 0;
+		this._cancelReadback?.();
 		this._cancelMap?.();
 		this._mapState = "unmapped";
 		try {
