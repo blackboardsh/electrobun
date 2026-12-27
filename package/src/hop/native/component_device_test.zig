@@ -13,6 +13,7 @@ const Target = struct {
     cpu: bool = true,
     fail_bitmap: bool = false,
     fail_gpu: bool = false,
+    unsupported: bool = false,
     matches: bool = true,
     submissions: usize = 0,
 
@@ -25,7 +26,7 @@ const Target = struct {
             self.cpu = true;
             return false;
         }
-        if (bytes.len == 0) return false;
+        if (self.unsupported or bytes.len == 0) return false;
         @memset(&self.pixels, 0x77);
         return true;
     }
@@ -97,4 +98,37 @@ test "dirty transfers, clean exposures and device recovery preserve the entire f
     target.fail_bitmap = false;
     const retry = (try state.draw(&target, engine, width, height, 1, upload, null, .skip)).?;
     try expect(retry.bytes == size and target.matches);
+}
+
+test "a new software destination receives all pixels after a transient GPU bitmap" {
+    const engine = try ui.Ui.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    try engine.setHtml("<style>body{background:#003366;margin:0}#cell{width:14px;height:8px;background:#00cc00}</style><div id='cell'></div>");
+    engine.resize(width, height, 1);
+    _ = try engine.update();
+    const cell = engine.doc.elementById("cell");
+    try expect(cell != ui.dom.null_id);
+    for ([_]bool{ false, true }) |change| {
+        var state: device.State = .{};
+        defer state.deinit();
+        var target: Target = .{ .cpu = false, .unsupported = true };
+        const first = (try state.draw(&target, engine, width, height, 1, upload, null, .skip)).?;
+        try expect(first.backend == .cpu and !target.cpu and first.bytes == size);
+        if (change) {
+            try engine.doc.setStyleProperty(cell, "background-color", "#ff3300");
+            _ = try engine.update();
+        }
+        // The previous bitmap was uploaded to the GPU. Losing the device
+        // replaces that destination with a blank software surface.
+        @memset(&target.pixels, 0);
+        target.fail_gpu = true;
+        var counters: ui.host_electrobun.frame_profile.Counters = .{};
+        const recovery = (try state.draw(&target, engine, width, height, 1, upload, &counters, .skip)) orelse return error.MissedRecovery;
+        try expect(target.cpu and target.matches and recovery.bytes == size);
+        // Count the full transfer, but only the actual CPU paint work.
+        try expect(counters.dirty_pixels < width * height);
+        try expect((counters.dirty_pixels > 0) == change);
+        try expect(try state.draw(&target, engine, width, height, 1, upload, null, .skip) == null);
+        try expect(target.submissions == 2);
+    }
 }

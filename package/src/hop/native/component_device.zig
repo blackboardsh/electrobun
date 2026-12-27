@@ -84,6 +84,7 @@ pub const State = struct {
     gpu: ?eb.gpu.Renderer = null,
     gpu_target: ?struct { w: u32, h: u32, scale: f32 } = null,
     surface: eb.damage.Surface = .init(alloc),
+    bitmap_software: ?bool = null,
 
     pub fn deinit(self: *State) void {
         if (self.gpu) |*r| r.deinitSinglePass();
@@ -117,18 +118,27 @@ pub const State = struct {
         // The old CPU snapshot no longer describes the displayed pixels, even
         // if the last CPU attempt failed before updating the backend counter.
         if (self.surface.renderer != null) self.surface.reset();
+        self.bitmap_software = null;
         return .{ .backend = hardware, .reason = "native", .bytes = bytes.len };
     }
 
     fn raster(self: *State, target: anytype, engine: *eb.Ui, w: u32, h: u32, scale: f32, reason: []const u8, counters: ?*Counters, clean: Clean) !?Frame {
         const image = try self.surface.draw(engine, w, h, scale);
         const regions = self.surface.damage.rects();
-        if (regions.len == 0 and clean == .skip) return null;
-        const bytes = target.bitmap(w, h, scale, image.px, regions);
+        // A bitmap uploaded for a single unsupported GPU frame does not seed
+        // the software destination created on device loss. Transfer every pixel
+        // once, even on a clean frame, without repainting the retained raster.
+        const software = self.gpu == null or target.software();
+        const switched = if (self.bitmap_software) |old| old != software else false;
+        if (!switched and regions.len == 0 and clean == .skip) return null;
+        const full = [_][4]u32{.{ 0, 0, w, h }};
+        const bytes = target.bitmap(w, h, scale, image.px, if (switched) &full else regions);
         if (bytes == 0) {
             self.surface.invalidate();
             return error.RasterPresent;
         }
+        // A failed upload can itself fall back to software during bitmap().
+        self.bitmap_software = software or target.software();
         if (counters) |p| {
             for (regions) |rect| p.dirty_pixels += @as(u64, rect[2]) * rect[3];
         }
