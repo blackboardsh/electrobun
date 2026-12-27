@@ -642,6 +642,37 @@ fn httpRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
     return @intCast(req.length);
 }
 
+// Only the local desktop guest imports this function. BrowserView messages
+// and component guests have no sidecar binding.
+const sidecars = @import("sidecars.zig");
+var desktop_running = false;
+
+fn sidecar(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, value: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op == 1) {
+        const action = string(c, value) catch return -5;
+        defer a.free(action);
+        if (guest.exportFuncSig(action) == null) return -5;
+        if (!sidecars.init(&core, sidecarEvent)) return -1;
+        return sidecars.start(bytes, action);
+    }
+    return sidecars.command(op, id, value, bytes);
+}
+
+fn sidecarEvent(action: []const u8, id: i32, event: sidecars.Event, status: i32, kind: u32, code: u32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32, i32, i32, i32) void, action).call(.{ id, @backingInt(event), status, @bitCast(kind), @bitCast(code) }) catch |err| {
+        // A trapped handler cannot drain output. Release its helper off-thread.
+        _ = sidecars.command(3, id, 0, &.{});
+        std.log.err("Spark sidecar callback: {s}", .{@errorName(err)});
+        return;
+    };
+    refresh() catch |err| fatal(err);
+}
+
 const sockets = @import("sockets.zig");
 var socket_wake = sockets.Wake{};
 var socket_stopped = std.atomic.Value(bool).init(false);
@@ -1224,6 +1255,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "httpStatus", httpStatus },
         .{ "hop", "httpRead", httpRead },
         .{ "hop", "httpRelease", httpRelease },
+        .{ "hop", "sidecar", sidecar },
         .{ "hop", "socketConnect", socketConnect },
         .{ "hop", "socketRead", socketRead },
         .{ "hop", "socketWrite", socketWrite },
@@ -1348,5 +1380,8 @@ pub fn main(init: std.process.Init) !void {
     }
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);
+    desktop_running = true;
+    defer sidecars.shutdown();
+    defer desktop_running = false;
     try core.runMainThread(app_info);
 }

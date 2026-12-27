@@ -788,6 +788,45 @@ export function getTrayBounds(): Rect | null {
 }
 
 
+// Desktop only. The exported handler takes (id, event, status, kind, code),
+// all i32. Started failure and Released success retire the guest ID. Waited
+// reports a termination kind and the 32-bit code. Ready reports the stream
+// in kind. Readiness is one-shot, so rearm only after draining available data.
+export enum SidecarEvent { Started = 1, Waited, Released, Ready }
+export enum SidecarStream { Stdin, Stdout, Stderr }
+export enum SidecarTermination { Exited = 1, Signal, Stopped, Unknown }
+export enum SidecarStatus {
+  Ok = 0, Unavailable = -1, Denied = -2, Cancelled = -3, Failed = -4,
+  InvalidArgument = -5, InvalidHandle = -6, BufferTooSmall = -7, WouldBlock = -8, Closed = -9
+}
+@external("hop", "sidecar")
+declare function sidecar(op: i32, id: i32, ptr: usize, length: i32, value: i32): i32
+
+// Pass {"name":"declaredName","args":["..."],"env":{"KEY":"..."}}.
+// Returns a positive local ID on acceptance or a negative SidecarStatus.
+// Wait for Started before using the ID. Only declared helpers may launch.
+export function sidecarStart(optionsJson: string, handler: string): i32 {
+  if (!optionsJson.length || optionsJson.length > 65536 || !handler.length) return SidecarStatus.InvalidArgument
+  const bytes = String.UTF8.encode(optionsJson)
+  if (bytes.byteLength > 65536) return SidecarStatus.InvalidArgument
+  return sidecar(1, 0, changetype<usize>(bytes), bytes.byteLength, changetype<i32>(handler))
+}
+// Wait and release complete asynchronously. Drain both streams concurrently
+// with a wait. Release also interrupts pending waits and closes all streams.
+export function sidecarWait(id: i32, timeoutMs: i32): i32 { return sidecar(2, id, 0, 0, timeoutMs) }
+export function sidecarRelease(id: i32): i32 { return sidecar(3, id, 0, 0, 0) }
+export function sidecarReady(id: i32, stream: SidecarStream): i32 { return sidecar(4, id, 0, 0, stream) }
+export function sidecarCloseInput(id: i32): i32 { return sidecar(5, id, 0, 0, 0) }
+export function sidecarCancel(id: i32): i32 { return sidecar(6, id, 0, 0, 0) }
+// Nonblocking partial counts, at most 64 KiB per call, or negative status.
+// Use sidecarReady on WouldBlock instead of retrying inside a tight loop.
+export function sidecarRead(id: i32, stream: SidecarStream, out: Uint8Array): i32 {
+  return sidecar(7, id, out.dataStart, out.length, stream)
+}
+export function sidecarWrite(id: i32, bytes: Uint8Array): i32 {
+  return sidecar(8, id, bytes.dataStart, bytes.length, 0)
+}
+
 // Socket payloads are available during the exported callback (id, event).
 export enum SocketEvent { Open = 1, Text, Binary, Close, Error }
 @external("hop", "socketConnect")
