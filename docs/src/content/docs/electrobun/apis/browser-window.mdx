@@ -376,3 +376,48 @@ center, and button position. Not available natively: `setPageZoom` /
 `setSpellCheck` live on the webview id instead
 (`setWebviewPageZoom`, `setWebviewSpellCheck`), and there is no event
 emitter — events are the C callbacks registered at creation.
+
+## Window constraints and placement
+
+Use logical content dimensions for limits. Omitted or zero values clear a
+limit. Pass all the limits you want to retain on each call.
+
+```ts
+editor.setContentLimits({ minWidth: 480, minHeight: 320 });
+inspector.setResizable(false);
+inspector.setParent(editor, true);
+```
+
+The second parent argument requests a modal child. Closing it restores
+owner interaction. Pass `null` as the parent to detach. Closing the owner
+detaches surviving children. Window managers can restrict focus changes
+and modality. Handle an unavailable operation on unsupported desktops.
+
+For opt-in persistence, store a stable label for each window and save
+the last normal frame separately from maximization.
+
+```ts
+import { Screen, WindowState } from "electrobun/main";
+
+const saved = WindowState.decode("editor", savedJSON);
+const placement = saved?.restore(Screen);
+if (placement) {
+  const { x, y, width, height } = placement.frame;
+  editor.setFrame(x, y, width, height);
+  if (placement.maximized) editor.maximize();
+}
+```
+
+Create a new record with `new WindowState("editor", initialFrame)`.
+Call `observe(mode, frame)` when a change settles. Use `normal`,
+`maximized`, `minimized` or `fullscreen` as the mode. Persist the result of
+`encode()` in your application storage. An unknown version, mismatched
+label or invalid bounds leaves the app free to use its default frame.
+
+`Screen.onDisplaysChanged(callback)` returns an unsubscribe function.
+Refresh the display list after a change. Reuse one snapshot for related
+placement decisions. `Screen.bestDisplay(rect, displays)` chooses a display
+by overlap, then distance. `Screen.logicalToPhysical(display, rect)`
+maps global logical bounds to pixels relative to that display.
+`Screen.physicalToLogical(display, rect)` converts back. A desktop with
+mixed scale factors has no single global multiplier.
