@@ -1,11 +1,12 @@
 //! Runtime-independent updater controller. The worker owns network and helper
 //! work; callers exchange bounded JSON snapshots and never receive callbacks.
 const std = @import("std");
+const is_test = @import("builtin").is_test;
 const protocol = @import("updater_protocol.zig");
 const http = @import("updater_http.zig");
 const handoff = @import("updater_handoff.zig");
 const results = @import("updater_results.zig");
-const Mutex = @import("synchronization.zig").Mutex;
+const sync = @import("synchronization.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const max_operations = 64;
@@ -82,7 +83,11 @@ pub const Engine = struct {
     allocator: A,
     io: Io,
     config: protocol.Config,
-    mutex: Mutex = .init,
+    mutex: sync.Mutex = .init,
+    // Only the supervisor waits. All predicates, including child completion
+    // and shutdown, change under this same mutex so signals cannot be lost.
+    changed: sync.Condition = .init,
+    test_idle_waits: if (is_test) usize else void = if (is_test) 0 else {},
     operations: std.ArrayList(*Operation) = .empty,
     entries: std.ArrayList(OwnedEntry) = .empty,
     current: ?*Operation = null,
@@ -93,7 +98,7 @@ pub const Engine = struct {
     checked: ?http.Resolved = null,
     quit_ready: bool = false,
     observed_transaction: ?[32]u8 = null,
-    stopping: std.atomic.Value(bool) = .init(false),
+    stopping: bool = false,
     future: ?Io.Future(void) = null,
     // Same-file tests exercise the real scheduler with controlled work. This
     // hook is never configurable over the ABI or by application metadata.
@@ -116,10 +121,16 @@ pub const Engine = struct {
     }
 
     pub fn stop(self: *Engine) void {
-        if (self.stopping.swap(true, .acq_rel)) return;
-        // run's defer cancels AND joins its active child before this returns.
-        // HTTP and preparation subprocesses cannot outlive a Core unload.
-        if (self.future) |*future| future.cancel(self.io);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.stopping) return;
+            self.stopping = true;
+            self.changed.signal(self.io);
+        }
+        // Join outside the mutex. The supervisor cancels and joins its
+        // active child before HTTP or helper resources can be unloaded.
+        if (self.future) |*future| future.await(self.io);
         self.future = null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -160,7 +171,7 @@ pub const Engine = struct {
         if (request.schemaVersion != 1) return envelope(self.allocator, false, null, "UnsupportedUpdaterSchema");
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.stopping.load(.acquire)) return envelope(self.allocator, false, null, "UpdaterStopped");
+        if (self.stopping) return envelope(self.allocator, false, null, "UpdaterStopped");
         if (request.action == .approveApply or request.action == .cancel) {
             const id = request.operationId orelse return envelope(self.allocator, false, null, "MissingOperationId");
             const op = self.findLocked(id) orelse return envelope(self.allocator, false, id, "UnknownOperation");
@@ -170,6 +181,7 @@ pub const Engine = struct {
                 op.cancel_requested = true;
                 if (op.state == .queued or op.state == .awaitingApproval) self.finishLocked(op, .cancelled, null);
                 self.revision +%= 1;
+                self.changed.signal(self.io);
                 return envelope(self.allocator, true, id, null);
             }
             if (op.action != .requestApply or op.state != .awaitingApproval or self.approval_operation != op)
@@ -187,6 +199,7 @@ pub const Engine = struct {
                 op.state = .queued;
                 self.revision +%= 1;
             }
+            self.changed.signal(self.io);
             return envelope(self.allocator, true, id, null);
         }
         if (self.quit_ready) return envelope(self.allocator, false, null, "UpdateAlreadyHandedOff");
@@ -279,6 +292,7 @@ pub const Engine = struct {
         try self.operations.append(self.allocator, op);
         if (self.current == null or self.current.?.terminal()) self.current = op;
         self.revision +%= 1;
+        self.changed.signal(self.io);
         return op;
     }
 
@@ -349,12 +363,17 @@ pub const Engine = struct {
     const Task = struct {
         engine: *Engine,
         op: *Operation,
-        done: std.atomic.Value(bool) = .init(false),
+        done: bool = false,
         failure: ?anyerror = null,
 
         fn run(task: *Task) void {
-            defer task.done.store(true, .release);
             const engine = task.engine;
+            defer {
+                engine.mutex.lockUncancelable(engine.io);
+                task.done = true;
+                engine.changed.signal(engine.io);
+                engine.mutex.unlock(engine.io);
+            }
             if (engine.work_override) |override| {
                 override(engine, task.op) catch |err| {
                     task.failure = err;
@@ -365,9 +384,10 @@ pub const Engine = struct {
         }
     };
 
-    fn run(self: *Engine) void {
-        while (!self.stopping.load(.acquire)) {
-            self.mutex.lockUncancelable(self.io);
+    fn nextOperation(self: *Engine) ?*Operation {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.stopping) {
             var selected: ?*Operation = null;
             // The reserved quit decision serializes subsequent operations.
             // Approved apply resumes the same operation and same token.
@@ -383,31 +403,29 @@ pub const Engine = struct {
                 op.state = .running;
                 self.current = op;
                 self.revision +%= 1;
+                return op;
             }
-            self.mutex.unlock(self.io);
-            const op = selected orelse {
-                Io.sleep(self.io, .fromMilliseconds(20), .awake) catch return;
-                continue;
-            };
+            if (is_test) self.test_idle_waits += 1;
+            self.changed.waitUncancelable(self.io, &self.mutex);
+        }
+        return null;
+    }
+
+    fn run(self: *Engine) void {
+        while (self.nextOperation()) |op| {
             var task: Task = .{ .engine = self, .op = op };
             var future = Io.concurrent(self.io, Task.run, .{&task}) catch |err| {
                 self.fail(op, err);
                 continue;
             };
-            // The only owner of the child future is this supervisor. Requests
-            // merely set flags; neither cancellation nor HTTP blocks a getter.
-            defer future.cancel(self.io);
-            while (!task.done.load(.acquire)) {
-                self.mutex.lockUncancelable(self.io);
-                const cancelled = op.cancel_requested;
-                self.mutex.unlock(self.io);
-                if (cancelled) {
-                    future.cancel(self.io);
-                    break;
-                }
-                Io.sleep(self.io, .fromMilliseconds(10), .awake) catch return;
-            }
-            future.await(self.io);
+            // Only this supervisor can join the child. Never hold the mutex
+            // across cancellation or join, since the child signals on exit.
+            self.mutex.lockUncancelable(self.io);
+            while (!task.done and !op.cancel_requested and !self.stopping)
+                self.changed.waitUncancelable(self.io, &self.mutex);
+            const cancel = !task.done;
+            self.mutex.unlock(self.io);
+            if (cancel) future.cancel(self.io) else future.await(self.io);
             if (task.failure) |err| {
                 self.fail(op, err);
             } else {
@@ -784,6 +802,62 @@ test "requestApply validates existing stage then veto preserves it without side 
     try std.testing.expectEqualStrings("next123", staged.value.hash);
     try std.testing.expect(fixture.engine.info.updateReady);
     try std.testing.expect(!fixture.engine.quit_ready);
+}
+
+fn testWaitForIdle(engine: *Engine, previous: usize) !usize {
+    for (0..400) |_| {
+        engine.mutex.lockUncancelable(engine.io);
+        const waits = engine.test_idle_waits;
+        engine.mutex.unlock(engine.io);
+        if (waits > previous) return waits;
+        try Io.sleep(engine.io, .fromMilliseconds(5), .awake);
+    }
+    return error.WorkerDidNotPark;
+}
+
+test "idle supervisor parks after reconciliation and wakes for new requests" {
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const engine = &fixture.engine;
+    try engine.start();
+    const initial = try testWaitForIdle(engine, 0);
+    // One spurious return is allowed by native condition variables. A
+    // worker waking every 20 ms would keep re-entering the wait here.
+    try Io.sleep(engine.io, .fromMilliseconds(150), .awake);
+    engine.mutex.lockUncancelable(engine.io);
+    const settled = engine.test_idle_waits;
+    engine.mutex.unlock(engine.io);
+    try std.testing.expect(settled <= initial + 1);
+    const id = try testRequest(engine, .{ .schemaVersion = 1, .action = "reconcile" });
+    try testState(engine, &id, .completed);
+    _ = try testWaitForIdle(engine, settled);
+    engine.stop();
+}
+
+test "veto and cancellation release work queued behind an approval" {
+    for ([_]bool{ false, true }) |cancel| {
+        var fixture = try TestFixture.init();
+        defer fixture.deinit();
+        try fixture.writePrepared("next123");
+        const engine = &fixture.engine;
+        try engine.start();
+        const apply = try testRequest(engine, .{ .schemaVersion = 1, .action = "requestApply" });
+        const token = try testApproval(engine, &apply);
+        // Prove the worker consumed the enqueue notification while approval
+        // still owns the queue. Neither outcome should need a new request.
+        const before = try testWaitForIdle(engine, 0);
+        const queued = try testRequest(engine, .{ .schemaVersion = 1, .action = "reconcile" });
+        _ = try testWaitForIdle(engine, before);
+        try testState(engine, &queued, .queued);
+        if (cancel) {
+            _ = try testRequest(engine, .{ .schemaVersion = 1, .action = "cancel", .operationId = &apply });
+        } else {
+            _ = try testRequest(engine, .{ .schemaVersion = 1, .action = "approveApply", .operationId = &apply, .approvalId = &token, .approved = false });
+        }
+        try testState(engine, &apply, .cancelled);
+        try testState(engine, &queued, .completed);
+        try fixture.noApplyResources();
+    }
 }
 
 test "stale approvals reject a replaced prepared record before helper or plan creation" {
