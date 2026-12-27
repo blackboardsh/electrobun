@@ -111,16 +111,16 @@ pub fn spawn(allocator: std.mem.Allocator, io: Io, resources: String, name: Stri
     }
     var map = std.process.Environ.Map.init(a);
     for (env) |pair| try map.put(pair.name, pair.value);
+    const cwd = try std.fs.path.join(a, &.{ root, name });
+    if (builtin.os.tag == .windows) return @import("sidecar_windows.zig").spawn(a, argv, &map, cwd);
     return std.process.spawn(io, .{
         .argv = argv,
         .environ_map = &map,
-        .cwd = .{ .path = try std.fs.path.join(a, &.{ root, name }) },
+        .cwd = .{ .path = cwd },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = if (builtin.os.tag == .windows) null else 0,
-        .start_suspended = builtin.os.tag == .windows,
-        .create_no_window = true,
+        .pgid = 0,
     });
 }
 
