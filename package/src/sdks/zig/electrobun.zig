@@ -449,6 +449,30 @@ pub const WebviewOptions = struct {
     spell_check: bool = false,
 };
 
+pub const WebviewDownloadWakeHandler = *const fn (webview_id: u32) callconv(.c) void;
+pub const WebviewDownloadAction = enum(u32) { accept = 1, cancel = 2, pause = 3, @"resume" = 4 };
+pub const WebviewDownloadPhase = enum { requested, started, progress, completed, cancelled, failed, paused };
+
+/// Treat the suggested filename and source URL as untrusted metadata.
+/// Only the trusted host may choose an absolute destination.
+pub const WebviewDownload = struct {
+    webviewId: u32,
+    downloadId: u32,
+    phase: WebviewDownloadPhase,
+    canPause: bool,
+    canResume: bool,
+    receivedBytes: i64,
+    /// -1 when the server has not supplied a total.
+    totalBytes: i64,
+    url: []const u8,
+    filename: []const u8,
+    destinationPath: []const u8,
+    errorMessage: []const u8,
+
+    const max_bytes = 256 << 10;
+    const max_path_bytes = 16 << 10;
+};
+
 pub const WebviewOutputWakeHandler = *const fn (token: u64) callconv(.c) void;
 pub const WebviewOutputKind = enum(u32) { print = 1, pdf = 2, snapshot = 4 };
 pub const WebviewOutputCapabilities = struct {
@@ -1828,6 +1852,8 @@ pub const Core = struct {
     const ReleaseInstanceFn = *const fn () callconv(.c) u32;
     const ClaimInstanceFn = *const fn ([*]const u8, u32, *u32) callconv(.c) u32;
     const SetWebviewLifecycleWakeHandlerFn = *const fn (?WebviewLifecycleWakeHandler) callconv(.c) u32;
+    const ConfigureWebviewDownloadsFn = *const fn (u32, WebviewDownloadWakeHandler) callconv(.c) u32;
+    const ControlWebviewDownloadFn = *const fn (u32, u32, u32, ?[*:0]const u8) callconv(.c) u32;
     const WebviewOutputCapabilitiesFn = *const fn (u32, *u32) callconv(.c) u32;
     const StartWebviewOutputFn = *const fn (u32, u32, ?[*:0]const u8, ?[*:0]const u8, ?WebviewOutputWakeHandler, *u64) callconv(.c) u32;
     const WebviewOutputActionFn = *const fn (u32, u64) callconv(.c) u32;
@@ -2010,6 +2036,9 @@ pub const Core = struct {
         release_instance: ?ReleaseInstanceFn,
         claim_instance: ?ClaimInstanceFn,
         set_webview_lifecycle_wake_handler: ?SetWebviewLifecycleWakeHandlerFn,
+        configure_webview_downloads: ?ConfigureWebviewDownloadsFn,
+        read_webview_download: ?ReadWebviewPayloadFn,
+        control_webview_download: ?ControlWebviewDownloadFn,
         webview_output_capabilities: ?WebviewOutputCapabilitiesFn,
         start_webview_output: ?StartWebviewOutputFn,
         read_webview_output: ?WebviewOutputActionFn,
@@ -2214,6 +2243,9 @@ pub const Core = struct {
                 .release_instance = lib.lookup(ReleaseInstanceFn, "electrobunReleaseInstance"),
                 .claim_instance = lib.lookup(ClaimInstanceFn, "electrobunClaimInstance"),
                 .set_webview_lifecycle_wake_handler = lib.lookup(SetWebviewLifecycleWakeHandlerFn, "electrobunSetWebviewLifecycleWakeHandler"),
+                .configure_webview_downloads = lib.lookup(ConfigureWebviewDownloadsFn, "electrobunConfigureWebviewDownloads"),
+                .read_webview_download = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewDownload"),
+                .control_webview_download = lib.lookup(ControlWebviewDownloadFn, "electrobunControlWebviewDownload"),
                 .webview_output_capabilities = lib.lookup(WebviewOutputCapabilitiesFn, "electrobunWebviewOutputCapabilities"),
                 .start_webview_output = lib.lookup(StartWebviewOutputFn, "electrobunStartWebviewOutput"),
                 .read_webview_output = lib.lookup(WebviewOutputActionFn, "electrobunReadWebviewOutput"),
@@ -2670,6 +2702,44 @@ pub const Core = struct {
         }
 
         return webview_id;
+    }
+
+    /// Opt into deferred downloads before navigating. Keep the callback alive
+    /// until view removal. It may run on another thread and should only schedule
+    /// a drain. If this fails, do not navigate assuming downloads are guarded.
+    pub fn configureWebviewDownloads(self: *Core, webview_id: u32, wake: WebviewDownloadWakeHandler) !void {
+        const configure = self.symbols.configure_webview_downloads orelse return error.Unavailable;
+        if (self.symbols.read_webview_download == null or self.symbols.control_webview_download == null) return error.Unavailable;
+        try checkCoreStatus(configure(webview_id, wake));
+    }
+
+    /// One reader per view. Drain to error.WouldBlock after each wake.
+    /// Intermediate progress may coalesce. Call deinit() on each owned result.
+    pub fn readWebviewDownload(self: *Core, webview_id: u32) !std.json.Parsed(WebviewDownload) {
+        const read = self.symbols.read_webview_download orelse return error.Unavailable;
+        const parsed = try self.readWebviewPayload(WebviewDownload, read, webview_id);
+        errdefer parsed.deinit();
+        const event = parsed.value;
+        if (event.downloadId == 0 or event.receivedBytes < 0 or event.totalBytes < -1) return error.ElectrobunCoreFailure;
+        switch (event.phase) {
+            .requested => if (event.destinationPath.len != 0) return error.ElectrobunCoreFailure,
+            .started, .completed => if (!validAbsolutePath(event.destinationPath)) return error.ElectrobunCoreFailure,
+            else => {},
+        }
+        return parsed;
+    }
+
+    /// Accept a request with an absolute, unused host destination, or pass
+    /// null for cancel, pause and resume. Only request advertised transitions.
+    pub fn controlWebviewDownload(self: *Core, webview_id: u32, download_id: u32, action: WebviewDownloadAction, destination: ?[]const u8) !void {
+        const control = self.symbols.control_webview_download orelse return error.Unavailable;
+        if (download_id == 0 or (action == .accept) != (destination != null)) return error.InvalidArgument;
+        const path = if (destination) |value| blk: {
+            if (value.len > WebviewDownload.max_path_bytes or !validAbsolutePath(value)) return error.InvalidArgument;
+            break :blk try self.dupeZ(value);
+        } else null;
+        defer if (path) |bytes| self.allocator.free(bytes);
+        try checkCoreStatus(control(webview_id, download_id, @backingInt(action), if (path) |bytes| bytes.ptr else null));
     }
 
     /// Renderer-specific capabilities. A print operation opens the system
@@ -6705,4 +6775,110 @@ test "webview output validates destinations and page settings before asynchronou
     try t.expectError(error.Cancelled, core.readWebviewOutput(7, token));
     try core.releaseWebviewOutput(7, token);
     try t.expectError(error.InvalidHandle, core.readWebviewOutput(7, token));
+}
+
+test "webview download opt-in requires the complete API and only accepts explicit host paths" {
+    const Stub = struct {
+        const path = if (builtin.os.tag == .windows) "C:/docs/report.bin" else "/docs/report.bin";
+        var wakes: usize = 0;
+        var calls: usize = 0;
+        fn wake(view: u32) callconv(.c) void {
+            std.debug.assert(view == 17);
+            wakes += 1;
+        }
+        fn configure(view: u32, handler: WebviewDownloadWakeHandler) callconv(.c) u32 {
+            handler(view);
+            return 0;
+        }
+        fn control(view: u32, id: u32, action: u32, destination: ?[*:0]const u8) callconv(.c) u32 {
+            std.debug.assert(view == 17 and id == 25);
+            calls += 1;
+            if (action == 1) {
+                std.debug.assert(std.mem.eql(u8, std.mem.span(destination.?), path));
+                return 2;
+            }
+            std.debug.assert(destination == null);
+            return switch (action) {
+                2 => 0,
+                3 => 1,
+                4 => 9,
+                else => unreachable,
+            };
+        }
+        fn read(_: u32, _: [*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            return 8;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.configure_webview_downloads = null;
+    core.symbols.read_webview_download = Stub.read;
+    core.symbols.control_webview_download = null;
+    try t.expectError(error.Unavailable, core.configureWebviewDownloads(17, Stub.wake));
+    core.symbols.configure_webview_downloads = Stub.configure;
+    try t.expectError(error.Unavailable, core.configureWebviewDownloads(17, Stub.wake));
+    try t.expectEqual(0, Stub.wakes);
+    core.symbols.control_webview_download = Stub.control;
+    try core.configureWebviewDownloads(17, Stub.wake);
+    try t.expectEqual(1, Stub.wakes);
+    try t.expectError(error.WouldBlock, core.readWebviewDownload(17));
+    for ([_]?[]const u8{ null, "", "../path", Stub.path ++ "\x00ignored" }) |invalid|
+        try t.expectError(error.InvalidArgument, core.controlWebviewDownload(17, 25, .accept, invalid));
+    try t.expectError(error.InvalidArgument, core.controlWebviewDownload(17, 0, .cancel, null));
+    try t.expectError(error.InvalidArgument, core.controlWebviewDownload(17, 25, .cancel, Stub.path));
+    try t.expectEqual(0, Stub.calls);
+    try t.expectError(error.Denied, core.controlWebviewDownload(17, 25, .accept, Stub.path));
+    try t.expectError(error.Unavailable, core.controlWebviewDownload(17, 25, .pause, null));
+    try t.expectError(error.Closed, core.controlWebviewDownload(17, 25, .@"resume", null));
+    try core.controlWebviewDownload(17, 25, .cancel, null);
+    try t.expectEqual(4, Stub.calls);
+}
+
+test "webview download events own large payloads and validate view and destination" {
+    const Stub = struct {
+        const path = if (builtin.os.tag == .windows) "C:/docs/report.bin" else "/docs/report.bin";
+        var phase: WebviewDownloadPhase = .requested;
+        var destination: []const u8 = "";
+        fn read(_: u32, dst: [*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            len.* = WebviewDownload.max_bytes;
+            if (capacity < len.*) return 7;
+            var writer = std.Io.Writer.fixed(dst[0..capacity]);
+            std.json.Stringify.value(.{
+                .webviewId = 17,
+                .downloadId = 25,
+                .phase = phase,
+                .canPause = false,
+                .canResume = phase == .paused,
+                .receivedBytes = @as(i64, 9_007_199_254_740_993),
+                .totalBytes = -1,
+                .url = "",
+                .filename = "../unsafe",
+                .destinationPath = destination,
+                .errorMessage = "",
+            }, .{}, &writer) catch unreachable;
+            @memset(dst[writer.end..capacity], ' ');
+            return 0;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.read_webview_download = Stub.read;
+    try t.expectError(error.ElectrobunCoreFailure, core.readWebviewDownload(18));
+    const request = try core.readWebviewDownload(17);
+    defer request.deinit();
+    Stub.phase = .paused;
+    const paused = try core.readWebviewDownload(17);
+    defer paused.deinit();
+    try t.expect(paused.value.canResume);
+    try t.expectEqual(-1, paused.value.totalBytes);
+    try t.expectEqual(9_007_199_254_740_993, paused.value.receivedBytes);
+    Stub.phase = .completed;
+    try t.expectError(error.ElectrobunCoreFailure, core.readWebviewDownload(17));
+    Stub.destination = Stub.path;
+    const completed = try core.readWebviewDownload(17);
+    defer completed.deinit();
+    try t.expectEqualStrings(Stub.path, completed.value.destinationPath);
+    try t.expectEqualStrings("../unsafe", request.value.filename);
 }
