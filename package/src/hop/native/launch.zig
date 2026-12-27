@@ -36,6 +36,9 @@ pub fn Launch(comptime Caller: type, comptime Host: type, comptime Desktop: type
 
         pub fn claim(c: *Caller, p: i32) i32 {
             const app = info orelse return -9;
+            // A primary receives secondary launches on a listener thread.
+            // Timer-only dispatch cannot deliver those wakes to the guest.
+            if (!loop.canPostFromWorker()) return -1;
             const call = Host.backend.lib.lookup(Claim, "electrobunClaimInstance") orelse return -1;
             const drop = Host.backend.lib.lookup(Release, "electrobunReleaseInstance") orelse return -1;
             const profile = Host.read(c, p) catch return -5;
@@ -83,7 +86,10 @@ pub fn Launch(comptime Caller: type, comptime Host: type, comptime Desktop: type
             const action: ?[]const u8 = if (name.len == 0) null else for (Host.handlers.items) |item| {
                 if (std.mem.eql(u8, name, item.*)) break item.*;
             } else return -5;
-            if (action) |item| if (!Host.validLaunchHandler(item)) return -5;
+            if (action) |item| {
+                if (!Host.validLaunchHandler(item)) return -5;
+                if (!loop.canPostFromWorker()) return -1;
+            }
             // Core can wake synchronously. The event loop dispatches later.
             if ((action != null) != (handler != null)) {
                 const result = status(attach(if (action != null) wake else null));
@@ -270,6 +276,13 @@ test "listener drains cold opens once, stops on detach and resumes for warm laun
     try expect(-1, Bridge.claim(c, 0));
     try expect(-1, Bridge.releaseInstance(c));
     Mock.available = true;
+    // Core symbols exist but the platform accepts only owner-thread timers.
+    loop.test_worker_posts = false;
+    try expect(-1, Bridge.claim(Mock.input(""), 0));
+    try expect(-1, Bridge.listen(c, 0));
+    try std.testing.expect(Mock.registered == null and !Bridge.posted.load(.acquire));
+    try expect(0, Bridge.listen(Mock.input(""), 0));
+    loop.test_worker_posts = true;
     try expect(0, Bridge.claim(Mock.input(""), 0));
     try std.testing.expect(Bridge.forwarded and Bridge.release == null);
     try expect(-5, Bridge.listen(Mock.input("missing"), 0));
