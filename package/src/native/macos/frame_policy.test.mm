@@ -14,6 +14,7 @@
 
 #include "frame_policy.h"
 #include "webview_lifecycle.h"
+#include "webview_creation.h"
 #include "../shared/navigation_rules.h"
 
 static int failures = 0;
@@ -210,11 +211,41 @@ static bool waitUntil(const std::function<bool()> &ready)
     return ready();
 }
 
+static void checkCreationInputs(bool retired)
+{
+    std::weak_ptr<const electrobun::WebviewCreationStrings> lifetime;
+    dispatch_block_t create;
+    {
+        std::string url = "views://app/index.html", partition = "persist:fixture";
+        std::string preload(65536, 'x'), custom = "views://app/setup.js";
+        auto inputs = electrobun::WebviewCreationStrings::capture(
+            url.c_str(), partition.c_str(), preload.c_str(), custom.c_str());
+        lifetime = inputs;
+        create = [^{
+            if (retired) return;
+            CHECK(inputs->url == "views://app/index.html" && inputs->partition == "persist:fixture",
+                  "queued creation owns the original URL and partition");
+            CHECK(inputs->preload == std::string(65536, 'x') && inputs->custom == "views://app/setup.js",
+                  "queued creation owns both preloads");
+        } copy];
+        url.clear();
+        partition.clear();
+        preload.clear();
+        custom.clear();
+    }
+    CHECK(!lifetime.expired(), "the pending block retains the creation inputs");
+    create();
+    create = nil;
+    CHECK(lifetime.expired(), "release inputs on both successful and retired creation");
+}
+
 int main()
 {
     @autoreleasepool {
         CHECK(electrobun::shouldApplyMainFrameNavigationRules(nil), "missing frame identity must retain navigation rules");
         CHECK(!electrobun::isMainFrameScriptMessage(nil), "missing message frame must not acquire native authority");
+        checkCreationInputs(false);
+        checkCreationInputs(true);
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         ChildServer server;

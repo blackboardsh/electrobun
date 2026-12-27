@@ -30,6 +30,7 @@ static bool wgpuDebugEnabled() {
 #include "url_open_queue.h"
 #include "frame_policy.h"
 #include "webview_lifecycle.h"
+#include "webview_creation.h"
 #include "cookie_properties.h"
 #include "partition_data_store.h"
 #include "global_shortcuts.h"
@@ -2844,6 +2845,8 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
                                     ? [NSString stringWithUTF8String:viewsRoot]
                                     : nil;
 
+    auto inputs = electrobun::WebviewCreationStrings::capture(
+        url, partitionIdentifier, electrobunPreloadScript, customPreloadScript);
     // TODO: rewrite this so we can return a reference to the AbstractRenderer
     // and then call init from zig after the handle is added to the webviewMap
     // then we don't need this async stuff
@@ -2856,7 +2859,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
           [[WKWebViewConfiguration alloc] init];
 
       configuration.websiteDataStore =
-          createDataStoreForPartition(partitionIdentifier);
+          createDataStoreForPartition(inputs->partition.c_str());
 
       [configuration.preferences setValue:@YES
                                    forKey:@"developerExtrasEnabled"];
@@ -3052,13 +3055,14 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
         [self setPassthrough:YES];
       }
 
-      [self addPreloadScriptToWebView:electrobunPreloadScript];
+      [self addPreloadScriptToWebView:inputs->preload.c_str()];
 
       // Note: For custom preload scripts we support either inline js or a
       // views:// style url to a js file in the bundled views folder.
-      if (strncmp(customPreloadScript, "views://", 8) == 0) {
+      const char *customScript = inputs->custom.c_str();
+      if (strncmp(customScript, "views://", 8) == 0) {
         NSData *scriptData =
-            readViewsFileWithRoot(customPreloadScript, viewsRootString);
+            readViewsFileWithRoot(customScript, viewsRootString);
         if (scriptData) {
           NSString *scriptString =
               [[NSString alloc] initWithData:scriptData
@@ -3067,15 +3071,15 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
           [self updateCustomPreloadScript:scriptCString];
         }
       } else {
-        [self updateCustomPreloadScript:customPreloadScript];
+        [self updateCustomPreloadScript:customScript];
       }
 
       [self attachPolicy];
       // Only load URL if it's provided and no HTML content exists
-      if (url && strlen(url) > 0) {
+      if (!inputs->url.empty()) {
         // Initialization already owns the main queue. Start this navigation
         // before any loadURL/loadHTML calls queued immediately after creation.
-        [self loadURLOnMainThread:[NSString stringWithUTF8String:url]];
+        [self loadURLOnMainThread:[NSString stringWithUTF8String:inputs->url.c_str()]];
       }
 
       // associate
@@ -7700,6 +7704,8 @@ private:
     CefRefPtr<CefRequestContext> requestContext =
         CreateRequestContextForPartition(partitionIdentifier, webviewId);
 
+    auto inputs = electrobun::WebviewCreationStrings::capture(
+        url, partitionIdentifier, electrobunPreloadScript, customPreloadScript);
     void (^createCEFBrowser)(void) = ^{
       // remove() may run while CEF initializes the profile. Never attach a
       // browser to an already removed view or its closed parent window.
@@ -7758,12 +7764,13 @@ private:
       }
 
       // store the script values
-      [self addPreloadScriptToWebView:electrobunPreloadScript];
+      [self addPreloadScriptToWebView:inputs->preload.c_str()];
 
       // Note: For custom preload scripts we support either inline js or a
       // views:// style url to a js file in the bundled views folder.
-      if (strncmp(customPreloadScript, "views://", 8) == 0) {
-        NSData *scriptData = readViewsFile(customPreloadScript);
+      const char *customScript = inputs->custom.c_str();
+      if (strncmp(customScript, "views://", 8) == 0) {
+        NSData *scriptData = readViewsFile(customScript);
         if (scriptData) {
           NSString *scriptString =
               [[NSString alloc] initWithData:scriptData
@@ -7772,7 +7779,7 @@ private:
           [self updateCustomPreloadScript:scriptCString];
         }
       } else {
-        [self updateCustomPreloadScript:customPreloadScript];
+        [self updateCustomPreloadScript:customScript];
       }
 
       // Note: We must create a browser with about:blank first so that
@@ -7845,14 +7852,14 @@ private:
           NSString *pendingUrl = self.pendingURLString;
           self.pendingURLString = nil;
           [self loadURL:[pendingUrl UTF8String]];
-        } else if (url && url[0] != '\0') {
-          self.browser->GetMainFrame()->LoadURL(CefString(url));
+        } else if (!inputs->url.empty()) {
+          self.browser->GetMainFrame()->LoadURL(CefString(inputs->url.c_str()));
         }
       } else if (!self.browser) {
         NSLog(@"ERROR CEF: CreateBrowserSync returned null for webview %u "
               @"(partition: %s) — initial URL not loaded",
               webviewId,
-              partitionIdentifier ? partitionIdentifier : "(default)");
+              inputs->partition.c_str());
       }
     };
 
@@ -8603,18 +8610,18 @@ extern "C" AbstractView *initWebview(
     AbstractView *created =
         [[ImplClass alloc] initWithWebviewId:webviewId
                                       window:window
-                                         url:strdup(url)
+                                         url:url
                                        frame:frame
                                   autoResize:autoResize
-                         partitionIdentifier:strdup(partitionIdentifier)
+                         partitionIdentifier:partitionIdentifier
                           navigationCallback:navigationCallback
                          webviewEventHandler:webviewEventHandler
                           eventBridgeHandler:eventBridgeHandler
                             bunBridgeHandler:bunBridgeHandler
                        internalBridgeHandler:internalBridgeHandler
-                     electrobunPreloadScript:strdup(electrobunPreloadScript)
-                         customPreloadScript:strdup(customPreloadScript)
-                                   viewsRoot:strdup(viewsRoot)
+                     electrobunPreloadScript:electrobunPreloadScript
+                         customPreloadScript:customPreloadScript
+                                   viewsRoot:viewsRoot
                                  transparent:transparent
                                      sandbox:sandbox
                           allowViewsProtocol:allowViewsProtocol
