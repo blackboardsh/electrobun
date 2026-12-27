@@ -153,7 +153,9 @@ EB_CUBE_FAKE_EXPORT void runWindowsCube(HMODULE wrapper) {
         assert(gpu.adapter.callback);
         remove(replacement);
         assert(!IsWindow(drawable));
+        const auto before = releases();
         deliverAdapter();
+        awaitRelease(before + 1);
         gpu.delayAdapter = false;
         checkHandles(true);
     });
@@ -169,7 +171,9 @@ EB_CUBE_FAKE_EXPORT void runWindowsCube(HMODULE wrapper) {
         DispatchMessageW(&timer);
         assert(gpu.device.callback);
         assert(DestroyWindow(drawable));
+        const auto before = releases();
         deliverDevice();
+        awaitRelease(before + 1);
         gpu.delayDevice = false;
         checkHandles(true);
         remove(direct);
