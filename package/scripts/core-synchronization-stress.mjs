@@ -160,7 +160,7 @@ async function main() {
             assert.ok(!result.timedOut, `${label} iteration ${iteration} exceeded its ${timeoutMs}ms whole-process deadline (possible synchronization deadlock): ${result.stderr}`);
             assert.equal(result.code, 0, `${label} iteration ${iteration}: ${result.stderr}`);
             if (fixture === "adapter") assert.ok(result.stderr.includes(success), `${label} did not complete all stress phases: ${result.stderr}`);
-            else if (options.architecture) assertCoreArchitectureResults(result.stderr);
+            else if (options.architecture) assertCoreArchitectureResults(result.stderr, target);
             else assert.ok(coreTestsCompleted(result.stderr), `${label} did not finish the Core tests: ${result.stderr}`);
           }
           console.log(`Passed ${repetitions} Core synchronization runs: ${label}`);
