@@ -9,6 +9,7 @@ const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = [
   "test-macos-window-display-readiness.sh",
   "test-macos-pending-resize.sh",
+  "test-macos-url-open.sh",
   "test-macos-text-drag.sh",
   "test-macos-frame-policy.sh",
   "test-macos-inspector-layout.sh",
