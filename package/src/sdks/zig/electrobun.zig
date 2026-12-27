@@ -415,6 +415,21 @@ pub const TrayOptions = struct {
     handler: ?StatusItemHandler = null,
 };
 
+pub const DisplayChangeHandler = *const fn () callconv(.c) void;
+
+// Wire snapshots are tightly packed doubles, independent of Zig struct layout.
+const DisplayGeometry = [6]f64;
+const DisplayRect = [4]f64;
+
+fn toGeometry(display: Display) DisplayGeometry {
+    const b = display.bounds;
+    return .{ b.x, b.y, b.width, b.height, display.scaleFactor, if (display.isPrimary) 1 else 0 };
+}
+
+fn toDisplayRect(rect: Rect) DisplayRect {
+    return .{ rect.x, rect.y, rect.width, rect.height };
+}
+
 pub const Display = struct {
     id: i64,
     bounds: Rect,
@@ -613,6 +628,21 @@ pub const BrowserWindowRef = struct {
 
     pub fn center(self: BrowserWindowRef) !void {
         try self.registry.core.centerWindow(self.id);
+    }
+
+    pub fn setContentLimits(self: BrowserWindowRef, min_w: f64, min_h: f64, max_w: f64, max_h: f64) !void {
+        try self.registry.core.setWindowContentLimits(self.id, min_w, min_h, max_w, max_h);
+    }
+
+    pub fn setResizable(self: BrowserWindowRef, enabled: bool) !void {
+        try self.registry.core.setWindowResizable(self.id, enabled);
+    }
+
+    pub fn setParent(self: BrowserWindowRef, parent: ?BrowserWindowRef, modal: bool) !void {
+        if (parent) |p| {
+            if (self.registry.core != p.registry.core) return error.InvalidHandle;
+        }
+        try self.registry.core.setWindowParent(self.id, if (parent) |p| p.id else 0, modal);
     }
 
     pub fn setWindowButtonPosition(self: BrowserWindowRef, x: f64, y: f64) !void {
@@ -1337,6 +1367,7 @@ pub const Core = struct {
     // not stop another one. Normal apps use one Core handle per process.
     updater_configured: bool = false,
     notification_handler_registered: bool = false,
+    display_change_registered: bool = false,
     launch_wake_registered: bool = false,
     instance_primary: bool = false,
 
@@ -1434,6 +1465,13 @@ pub const Core = struct {
     const GetTrayBoundsFn = *const fn (u32) callconv(.c) [*:0]const u8;
     const SetDockIconVisibleFn = *const fn (bool) callconv(.c) void;
     const IsDockIconVisibleFn = *const fn () callconv(.c) bool;
+    const SetWindowContentLimitsFn = *const fn (u32, f64, f64, f64, f64) callconv(.c) u32;
+    const SetWindowResizableFn = *const fn (u32, bool) callconv(.c) u32;
+    const SetWindowParentFn = *const fn (u32, u32, bool) callconv(.c) u32;
+    const SetDisplayChangeHandlerFn = *const fn (?DisplayChangeHandler) callconv(.c) u32;
+    const CopyDisplayJsonFn = *const fn (u32, [*]u8, u32, *u32) callconv(.c) u32;
+    const BestDisplayFn = *const fn ([*]const DisplayGeometry, u32, *const DisplayRect, *u32) callconv(.c) u32;
+    const ConvertDisplayFn = *const fn (*const DisplayGeometry, *const DisplayRect, *DisplayRect) callconv(.c) u32;
     const GetPrimaryDisplayFn = *const fn () callconv(.c) ?[*:0]const u8;
     const GetAllDisplaysFn = *const fn () callconv(.c) ?[*:0]const u8;
     const GetCursorScreenPointFn = *const fn () callconv(.c) ?[*:0]const u8;
@@ -1583,6 +1621,14 @@ pub const Core = struct {
         get_tray_bounds: GetTrayBoundsFn,
         set_dock_icon_visible: SetDockIconVisibleFn,
         is_dock_icon_visible: IsDockIconVisibleFn,
+        set_window_content_limits: ?SetWindowContentLimitsFn,
+        set_window_resizable: ?SetWindowResizableFn,
+        set_window_parent: ?SetWindowParentFn,
+        set_display_change_handler: ?SetDisplayChangeHandlerFn,
+        copy_display_json: ?CopyDisplayJsonFn,
+        best_display: ?BestDisplayFn,
+        logical_to_physical: ?ConvertDisplayFn,
+        physical_to_logical: ?ConvertDisplayFn,
         get_primary_display: GetPrimaryDisplayFn,
         get_all_displays: GetAllDisplaysFn,
         get_cursor_screen_point: GetCursorScreenPointFn,
@@ -1753,6 +1799,14 @@ pub const Core = struct {
                 .get_tray_bounds = lib.lookup(GetTrayBoundsFn, "getTrayBounds") orelse return error.MissingCoreSymbol,
                 .set_dock_icon_visible = lib.lookup(SetDockIconVisibleFn, "setDockIconVisible") orelse return error.MissingCoreSymbol,
                 .is_dock_icon_visible = lib.lookup(IsDockIconVisibleFn, "isDockIconVisible") orelse return error.MissingCoreSymbol,
+                .set_window_content_limits = lib.lookup(SetWindowContentLimitsFn, "electrobunSetWindowContentLimits"),
+                .set_window_resizable = lib.lookup(SetWindowResizableFn, "electrobunSetWindowResizable"),
+                .set_window_parent = lib.lookup(SetWindowParentFn, "electrobunSetWindowParent"),
+                .set_display_change_handler = lib.lookup(SetDisplayChangeHandlerFn, "electrobunSetDisplayChangeHandler"),
+                .copy_display_json = lib.lookup(CopyDisplayJsonFn, "electrobunCopyDisplayJSON"),
+                .best_display = lib.lookup(BestDisplayFn, "electrobunBestDisplay"),
+                .logical_to_physical = lib.lookup(ConvertDisplayFn, "electrobunLogicalToPhysical"),
+                .physical_to_logical = lib.lookup(ConvertDisplayFn, "electrobunPhysicalToLogical"),
                 .get_primary_display = lib.lookup(GetPrimaryDisplayFn, "getPrimaryDisplay") orelse return error.MissingCoreSymbol,
                 .get_all_displays = lib.lookup(GetAllDisplaysFn, "getAllDisplays") orelse return error.MissingCoreSymbol,
                 .get_cursor_screen_point = lib.lookup(GetCursorScreenPointFn, "getCursorScreenPoint") orelse return error.MissingCoreSymbol,
@@ -1838,6 +1892,7 @@ pub const Core = struct {
 
     pub fn close(self: *Core) void {
         if (self.instance_primary) self.releaseInstance() catch {};
+        if (self.display_change_registered) self.setDisplayChangeHandler(null) catch {};
         if (self.launch_wake_registered) self.setLaunchWakeHandler(null) catch {};
         if (self.notification_handler_registered) _ = self.setNotificationHandler(null);
         self.shutdownConfiguredUpdater();
@@ -2053,6 +2108,23 @@ pub const Core = struct {
     pub fn setWindowPosition(self: *Core, window_id: u32, x: f64, y: f64) !void {
         self.symbols.set_window_position(window_id, x, y);
         try self.ensureLastCallSucceeded();
+    }
+
+    /// Set content bounds in logical units. A zero clears that constraint.
+    pub fn setWindowContentLimits(self: *Core, id: u32, min_w: f64, min_h: f64, max_w: f64, max_h: f64) !void {
+        const set = self.symbols.set_window_content_limits orelse return error.Unavailable;
+        try checkCoreStatus(set(id, min_w, min_h, max_w, max_h));
+    }
+
+    pub fn setWindowResizable(self: *Core, id: u32, enabled: bool) !void {
+        const set = self.symbols.set_window_resizable orelse return error.Unavailable;
+        try checkCoreStatus(set(id, enabled));
+    }
+
+    /// Detach with parent = 0 and modal = false.
+    pub fn setWindowParent(self: *Core, child: u32, parent: u32, modal: bool) !void {
+        const set = self.symbols.set_window_parent orelse return error.Unavailable;
+        try checkCoreStatus(set(child, parent, modal));
     }
 
     pub fn setWindowSize(self: *Core, window_id: u32, width: f64, height: f64) !void {
@@ -2824,13 +2896,83 @@ pub const Core = struct {
     }
 
     pub fn getPrimaryDisplay(self: *Core) !Display {
-        const json = self.symbols.get_primary_display() orelse return error.ElectrobunCoreFailure;
-        return try parseJsonOwned(self.allocator, Display, std.mem.span(json));
+        return self.displaySnapshot(true);
     }
 
+    /// Caller owns the returned slice and frees it with the Core allocator.
     pub fn getAllDisplays(self: *Core) ![]Display {
-        const json = self.symbols.get_all_displays() orelse return error.ElectrobunCoreFailure;
-        return try parseJsonSliceOwned(self.allocator, Display, std.mem.span(json));
+        return self.displaySnapshot(false);
+    }
+
+    fn displaySnapshot(self: *Core, comptime primary: bool) !(if (primary) Display else []Display) {
+        var local: [4096]u8 = undefined;
+        var buffer: []u8 = &local;
+        var owned: ?[]u8 = null;
+        defer if (owned) |bytes| self.allocator.free(bytes);
+        const json: []const u8 = bytes: {
+            if (self.symbols.copy_display_json) |copy| {
+                for (0..4) |attempt| {
+                    var len: u32 = 0;
+                    const status = copy(@intFromBool(primary), buffer.ptr, @intCast(buffer.len), &len);
+                    if (status == 1) break;
+                    if (status != 7) {
+                        try checkCoreStatus(status);
+                        if (len == 0 or len > buffer.len) return error.ElectrobunCoreFailure;
+                        break :bytes buffer[0..len];
+                    }
+                    if (len <= buffer.len or len > 1 << 20) return error.ElectrobunCoreFailure;
+                    if (attempt == 3) return error.BufferTooSmall;
+                    owned = if (owned) |old| try self.allocator.realloc(old, len) else try self.allocator.alloc(u8, len);
+                    buffer = owned.?;
+                }
+            }
+            // Older Core or wrappers lack an allocator-matched release entry point.
+            const get = if (primary) self.symbols.get_primary_display else self.symbols.get_all_displays;
+            break :bytes std.mem.span(get() orelse return error.ElectrobunCoreFailure);
+        };
+        if (primary) return parseJsonOwned(self.allocator, Display, json);
+        return parseJsonSliceOwned(self.allocator, Display, json);
+    }
+
+    /// Return the index in this snapshot, preserving display IDs and work areas.
+    pub fn bestDisplay(self: *Core, displays: []const Display, logical: Rect) !usize {
+        const best = self.symbols.best_display orelse return error.Unavailable;
+        if (displays.len == 0) return error.Unavailable;
+        if (displays.len > std.math.maxInt(u32)) return error.InvalidArgument;
+        var local: [8]DisplayGeometry = undefined;
+        const items = if (displays.len <= local.len) local[0..displays.len] else try self.allocator.alloc(DisplayGeometry, displays.len);
+        defer if (displays.len > local.len) self.allocator.free(items);
+        for (displays, items) |display, *dst| dst.* = toGeometry(display);
+        var index: u32 = 0;
+        try checkCoreStatus(best(items.ptr, @intCast(items.len), &toDisplayRect(logical), &index));
+        if (index >= items.len) return error.ElectrobunCoreFailure;
+        return index;
+    }
+
+    fn convertDisplay(convert: ?ConvertDisplayFn, display: Display, rect: Rect) !Rect {
+        const run = convert orelse return error.Unavailable;
+        var out: DisplayRect = undefined;
+        try checkCoreStatus(run(&toGeometry(display), &toDisplayRect(rect), &out));
+        return .{ .x = out[0], .y = out[1], .width = out[2], .height = out[3] };
+    }
+
+    /// Convert global logical coordinates to display-local backing pixels.
+    pub fn logicalToPhysical(self: *Core, display: Display, logical: Rect) !Rect {
+        return convertDisplay(self.symbols.logical_to_physical, display, logical);
+    }
+
+    pub fn physicalToLogical(self: *Core, display: Display, pixels: Rect) !Rect {
+        return convertDisplay(self.symbols.physical_to_logical, display, pixels);
+    }
+
+    /// One process-wide callback. Schedule a snapshot refresh on the app loop.
+    /// Serialize registration on the owning Core and pass null to detach.
+    pub fn setDisplayChangeHandler(self: *Core, handler: ?DisplayChangeHandler) !void {
+        const set = self.symbols.set_display_change_handler orelse return error.Unavailable;
+        const previous = self.display_change_registered;
+        self.display_change_registered = handler != null;
+        errdefer self.display_change_registered = previous;
+        try checkCoreStatus(set(handler));
     }
 
     pub fn getCursorScreenPoint(self: *Core) !Point {
@@ -4679,4 +4821,129 @@ test "sidecar handles preserve backpressure, output routing, exit status and rel
     try std.testing.expectError(error.Denied, Sidecar.check(2));
     try std.testing.expectError(error.BufferTooSmall, Sidecar.check(7));
     try std.testing.expectError(error.ElectrobunCoreFailure, Sidecar.check(999));
+}
+
+test "window controls forward logical sizes, detach and modal contention" {
+    const Native = struct {
+        fn limits(id: u32, a: f64, b: f64, c: f64, d: f64) callconv(.c) u32 {
+            return if (id == 5 and a == 140.5 and b == 80 and c == 0 and d == 960) 0 else 5;
+        }
+        fn resizable(id: u32, on: bool) callconv(.c) u32 {
+            return if (id == 5 and !on) 0 else 6;
+        }
+        fn parent(id: u32, owner: u32, modal: bool) callconv(.c) u32 {
+            if (id != 5) return 6;
+            if (owner == 7 and modal) return 8;
+            return if (owner == 0 and !modal) 0 else 5;
+        }
+    };
+    var core: Core = undefined;
+    core.symbols.set_window_resizable = null;
+    try std.testing.expectError(error.Unavailable, core.setWindowResizable(5, false));
+    core.symbols.set_window_resizable = Native.resizable;
+    core.symbols.set_window_content_limits = Native.limits;
+    core.symbols.set_window_parent = Native.parent;
+    var registry = WindowRegistry.init(std.testing.allocator, &core);
+    defer registry.deinit();
+    const child = BrowserWindowRef{ .registry = &registry, .id = 5 };
+    const parent = BrowserWindowRef{ .registry = &registry, .id = 7 };
+    try child.setContentLimits(140.5, 80, 0, 960);
+    try child.setResizable(false);
+    try std.testing.expectError(error.InvalidHandle, parent.setResizable(false));
+    try std.testing.expectError(error.WouldBlock, child.setParent(parent, true));
+    try child.setParent(null, false);
+}
+
+test "display snapshots retry growth, retain legacy compatibility and fail closed on errors" {
+    const Native = struct {
+        const payload =
+            \\{"id":9,"bounds":{"x":-420,"y":0,"width":420,"height":300},"workArea":{"x":-420,"y":10,"width":420,"height":290},"scaleFactor":1.5,"isPrimary":true}
+        ;
+        var status: u32 = 0;
+        var attempts: usize = 0;
+        fn copy(primary: u32, dst: [*]u8, len: u32, used: *u32) callconv(.c) u32 {
+            if (status != 0) return status;
+            if (primary == 0) return 4;
+            attempts += 1;
+            if (attempts < 3) {
+                used.* = len + 1;
+                return 7;
+            }
+            used.* = payload.len;
+            @memcpy(dst[0..payload.len], payload);
+            return 0;
+        }
+        fn legacy() callconv(.c) ?[*:0]const u8 {
+            return "[" ++ payload ++ "]";
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.copy_display_json = Native.copy;
+    core.symbols.get_all_displays = Native.legacy;
+    const primary = try core.getPrimaryDisplay();
+    try std.testing.expectEqual(3, Native.attempts);
+    try std.testing.expectEqual(1.5, primary.scaleFactor);
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getAllDisplays());
+    Native.status = 1;
+    const all = try core.getAllDisplays();
+    defer core.allocator.free(all);
+    try std.testing.expectEqualSlices(Display, &.{primary}, all);
+}
+
+test "display geometry preserves mixed scales, negative origins and snapshot indices" {
+    const Native = struct {
+        fn best(items: [*]const DisplayGeometry, n: u32, rect: *const DisplayRect, index: *u32) callconv(.c) u32 {
+            if (n != 9 or items[8][0] != -420 or items[8][4] != 1.5 or items[8][5] != 1 or rect[0] != -400) return 5;
+            index.* = 8;
+            return 0;
+        }
+        fn pixels(display: *const DisplayGeometry, rect: *const DisplayRect, out: *DisplayRect) callconv(.c) u32 {
+            out.* = .{ (rect[0] - display[0]) * display[4], rect[1], rect[2], rect[3] };
+            return 0;
+        }
+        fn logical(display: *const DisplayGeometry, rect: *const DisplayRect, out: *DisplayRect) callconv(.c) u32 {
+            out.* = .{ rect[0] / display[4] + display[0], rect[1], rect[2], rect[3] };
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.best_display = Native.best;
+    core.symbols.logical_to_physical = Native.pixels;
+    core.symbols.physical_to_logical = Native.logical;
+    const display = Display{ .id = 9, .bounds = .{ .x = -420 }, .workArea = .{}, .scaleFactor = 1.5, .isPrimary = true };
+    const displays: [9]Display = @splat(display);
+    const logical = Rect{ .x = -400, .width = 10.5, .height = 17 };
+    try std.testing.expectEqual(8, try core.bestDisplay(&displays, logical));
+    const pixels = try core.logicalToPhysical(display, logical);
+    try std.testing.expectEqual(30, pixels.x);
+    try std.testing.expectEqual(logical, try core.physicalToLogical(display, pixels));
+}
+
+test "display change handler may detach during a wake and failed registrations roll back" {
+    const Native = struct {
+        var core: *Core = undefined;
+        var attached = false;
+        fn set(handler: ?DisplayChangeHandler) callconv(.c) u32 {
+            attached = handler != null;
+            if (handler) |wake| wake();
+            return 0;
+        }
+        fn reject(_: ?DisplayChangeHandler) callconv(.c) u32 {
+            return 9;
+        }
+        fn detach() callconv(.c) void {
+            core.setDisplayChangeHandler(null) catch unreachable;
+        }
+    };
+    var core: Core = undefined;
+    core.display_change_registered = false;
+    Native.core = &core;
+    core.symbols.set_display_change_handler = Native.reject;
+    try std.testing.expectError(error.Closed, core.setDisplayChangeHandler(Native.detach));
+    try std.testing.expect(!core.display_change_registered);
+    core.symbols.set_display_change_handler = Native.set;
+    try core.setDisplayChangeHandler(Native.detach);
+    try std.testing.expect(!Native.attached and !core.display_change_registered);
 }
