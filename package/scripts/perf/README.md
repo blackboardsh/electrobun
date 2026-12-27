@@ -5,6 +5,7 @@ the graphical tests. Keep those windows visible and run one suite at a time.
 
 ```sh
 hutch test:perf --suite ui --samples 60
+hutch test:perf --suite scene --samples 60
 hutch test:perf --suite app --devkit dist --samples 5 --idle-seconds 10
 hutch test:perf --suite app --devkit dist --samples 5 --cpu
 hutch test:perf --suite app --devkit dist --baseline-devkit ../baseline --order abba --samples 8
@@ -19,6 +20,8 @@ The equivalent direct entrypoint is `node scripts/perf/run.mjs`. With
 reports submission, GPU execution and available presentation timestamps
 separately from guest acknowledgement.
 
+The [scene suite](scene/README.md) checks the Linux and Windows Spark CPU
+overlay compositor against reference pixels with simulated scene readback.
 The [UI suite](ui/README.md)
 checks pixel parity and times layout, large editor interactions and CPU frame
 preparation. [Studio](app/README.md) measures both guest formats on macOS.
