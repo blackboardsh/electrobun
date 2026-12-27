@@ -30,6 +30,82 @@ static void until(const std::function<bool()>& predicate, const char* message) {
     }
 }
 
+static void checkInputReplacement(HMODULE module, void* view, HWND child) {
+    using Pointer = void(*)(void*, uint32_t, double, double, double, double, uint32_t);
+    using Key = uint32_t(*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const char*, const char*);
+    using Text = void(*)(void*, uint32_t, const char*, uint32_t);
+    using Frame = void(*)(void*, double);
+    using Set = void(*)(void*, void*, Pointer, Key, Text, Frame);
+    using After = bool(*)(void*, uint32_t);
+    auto run = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
+    struct Probe {
+        void* view;
+        HWND child;
+        Set set;
+        After after;
+        std::string text;
+        unsigned marked = 0;
+        bool isolated = false;
+        bool held = false, released = false, arm = false, armed = false;
+        std::atomic<bool> woke{false};
+
+        static void insert(void* ctx, uint32_t kind, const char* text, uint32_t) {
+            auto& p = *static_cast<Probe*>(ctx);
+            if (kind) ++p.marked;
+            else p.text += text;
+        }
+        static void draw(void* ctx, double) {
+            auto& p = *static_cast<Probe*>(ctx);
+            if (p.arm) {
+                p.arm = false;
+                p.armed = p.after(p.view, 60);
+            } else if (p.armed) p.woke = true;
+        }
+    };
+    // Keep callback storage alive even if a timeout unwinds the worker.
+    static Probe probe{view, child, symbol<Set>(module, "wgpuViewSetUIHandlers"),
+                       symbol<After>(module, "wgpuViewRequestFrameAfter")};
+    probe.set(view, &probe, nullptr, nullptr, Probe::insert, nullptr);
+    run([](void* ctx) {
+        auto& p = *static_cast<Probe*>(ctx);
+        SendMessageW(p.child, WM_CHAR, L'A', 0);
+        SendMessageW(p.child, WM_IME_STARTCOMPOSITION, 0, 0);
+        SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
+        SetCapture(p.child);
+        p.held = GetCapture() == p.child;
+        // Replace handlers in one turn, deliberately reusing ctx. A pending
+        // low surrogate cannot complete the previous UI's character.
+        p.set(p.view, nullptr, nullptr, nullptr, nullptr, nullptr);
+        p.set(p.view, &p, nullptr, nullptr, Probe::insert, Probe::draw);
+        SendMessageW(p.child, WM_CHAR, 0xde00, 0);
+        SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
+        // A live resize can already arm the new UI's next frame before the
+        // posted detach and install run. Input cleanup must preserve it.
+        p.arm = true;
+        SendMessageW(p.child, WM_SIZE, SIZE_RESTORED, MAKELPARAM(120, 90));
+    }, &probe);
+    run([](void* ctx) {
+        auto& p = *static_cast<Probe*>(ctx);
+        p.released = GetCapture() != p.child;
+        SendMessageW(p.child, WM_IME_ENDCOMPOSITION, 0, 0);
+        SendMessageW(p.child, WM_CHAR, 0xde00, 0);
+        p.isolated = p.text == "A";
+        SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
+        SendMessageW(p.child, WM_CHAR, 0xde00, 0);
+        SendMessageW(p.child, WM_CHAR, L'B', 0);
+    }, &probe);
+    require(probe.armed, "Replacement did not arm a frame during resize");
+    until([&] { return probe.woke.load(); }, "Reattaching input cancelled the replacement frame");
+    probe.set(view, nullptr, nullptr, nullptr, nullptr, nullptr);
+    run([](void*) {}, nullptr);
+    require(probe.held, "Could not seed mouse capture on the WGPU child");
+    require(probe.released, "Replacement inherited mouse capture");
+    require(probe.marked == 0, "Replacement inherited active IME composition");
+    require(probe.isolated, "Text crossed a UI attachment boundary");
+    require(probe.text == "A\xf0\x9f\x98\x80" "B", "Replacement dropped valid Unicode input");
+    std::puts("PASS: WGPU reattachment isolates input and preserves the replacement frame");
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -194,6 +270,7 @@ int wmain(int argc, wchar_t** argv) {
             require((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) == 0, "Sibling creation revealed hidden WGPU child");
             hideGpu(gpu, FALSE);
             require((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0, "Explicit reveal did not show WGPU child");
+            checkInputReplacement(module, gpu, child);
             removeGpu(sibling);
             removeGpu(gpu);
             std::puts("PASS: real hidden WGPU child remains hidden through resize and sibling creation");
