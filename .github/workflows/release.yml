@@ -438,6 +438,10 @@ jobs:
           name: spark-sdk-shaders
           path: ${{ runner.temp }}/spark-sdk-shaders
 
+      - name: Verify Spark bitmap and Metal presenter pixels
+        if: runner.os == 'macOS'
+        run: sh package/src/hop/native/test-macos-presenters.sh "$RUNNER_TEMP/spark-sdk-shaders"
+
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         env:
           ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
@@ -740,11 +744,12 @@ jobs:
         run: |
           dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
             openbox > "$RUNNER_TEMP/architecture-openbox.log" 2>&1 &
+            openbox_pid=$!
             # Kitchen submits real notifications via the session bus.
             dunst > "$RUNNER_TEMP/dunst.log" 2>&1 &
+            dunst_pid=$!
+            trap "kill $openbox_pid $dunst_pid 2>/dev/null || true" EXIT
             gdbus wait --session --timeout 10 org.freedesktop.Notifications
-            openbox_pid=$!
-            trap "kill $openbox_pid 2>/dev/null || true" EXIT
             vulkaninfo --summary
             hutch scripts/test-vm.ts --architecture-only --reuse-devkit
           '
