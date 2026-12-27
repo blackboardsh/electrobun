@@ -74,3 +74,47 @@ are separate from a successful launch followed by a nonzero exit.
   survivors. Joining workers is additional to the grace period. Shutdown
   is idempotent and permanently closes this process's supervisor. A vetoed
   quit must leave it running.
+
+## Optional POSIX crash ownership (prototype)
+
+Enable only for a matched POSIX launcher and supervisor by setting the
+integer `sidecarOwnerVersion` to `1` in `Resources/build.json` within the
+launcher's existing 10 KiB metadata limit. Keep this field absent by
+default, including standalone Spark devkits. No field means legacy launch
+and in-process supervision. Windows retains its Job Object. For paired
+bundles only, launching the runtime directly or through an old launcher
+cannot start helpers. The runtime never invokes a launcher on its own.
+
+Each paired generation loads the signed adjacent supervisor in the existing
+launcher, creates one private socketpair, passes a generation ticket and
+one endpoint to the runtime, and starts one blocking event thread. There is
+no listening socket, public role, background polling or signal policy change.
+An allowed request starts a helper after both parties check the declaration
+and the launcher verifies the library, metadata and sidecar manifest are
+still from the same installation. The signed installation must be immutable
+during a request. The launcher retains ownership of every helper PID. The
+runtime holds the original stdio pipes and a private control socket per
+helper. Only the first request needs to claim the inherited endpoint.
+
+The launcher waits for the exact app PID. When the runtime dies the launcher
+interrupts the endpoint, joins helper cleanup and only then accepts the next
+relaunch generation. This works even if a fork-only descendant still holds
+the host endpoint. The runtime sets close-on-exec on first supervisor
+initialization. Earlier subprocesses can inherit the endpoint, so each
+request socket must also match the runtime PID and UID. Inherited descriptors
+can still interfere with availability. The launcher refuses automatic
+child reaping (SIGCHLD ignored or SA_NOCLDWAIT). Cleanup requires the launcher
+to survive the runtime. It excludes simultaneous group kills such as a
+forced second Ctrl+C and helpers that deliberately leave their groups.
+
+macOS uses kqueue process events. Paired Linux requires kernel 5.3 or newer,
+headers defining `SYS_pidfd_open` and permission to call `pidfd_open` under
+the process's seccomp policy. If unavailable, helper starts fail closed.
+These requirements do not apply to unmarked applications.
+
+Run `python3 test-sidecar-owner.py /path/to/launcher /path/to/libElectrobunSidecars.dylib`
+from this directory with matching binaries (use the `.so` on Linux).
+The fixture builds disposable C hosts and copies the supplied binaries into
+private bundles. It covers legacy and standalone launch, mismatched metadata,
+closed standard streams, descriptor pressure, host crash, cancellation,
+fork-only inheritance and the real launcher's restart barrier.
