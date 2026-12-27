@@ -1021,6 +1021,9 @@ InsightsTrackFn :: proc "c" (cstring, cstring) -> bool
 SessionRemoveCookieFn :: proc "c" (cstring, cstring, cstring) -> bool
 SetLaunchWakeHandlerFn :: proc "c" (LaunchWakeHandler) -> u32
 ReadLaunchEventFn :: proc "c" ([^]u8, u32, ^u32) -> u32
+GetLoginItemFn :: proc "c" (^u32) -> u32
+SetLoginItemFn :: proc "c" (bool, ^u32) -> u32
+RelaunchApprovedFn :: proc "c" ([^]u8, u32) -> u32
 ClaimInstanceFn :: proc "c" ([^]u8, u32, ^u32) -> u32
 ReleaseInstanceFn :: proc "c" () -> u32
 SetURLOpenHandlerFn :: proc "c" (URLOpenHandler)
@@ -1187,6 +1190,9 @@ Symbols :: struct {
 	sessionClearStorageData:                proc "c" (cstring, cstring),
 	electrobunSetLaunchWakeHandler:         SetLaunchWakeHandlerFn,
 	electrobunReadLaunchEvent:              ReadLaunchEventFn,
+	electrobunGetLoginItem:                  GetLoginItemFn,
+	electrobunSetLoginItem:                  SetLoginItemFn,
+	electrobunRelaunchApproved:              RelaunchApprovedFn,
 	electrobunClaimInstance:                ClaimInstanceFn,
 	electrobunReleaseInstance:              ReleaseInstanceFn,
 	setURLOpenHandler:                      SetURLOpenHandlerFn,
@@ -3379,6 +3385,63 @@ valid_launch_text :: proc(value: string, limit: int) -> bool {
 	return len(value) <= limit && !strings.contains(value, "\x00") && utf8.valid_string(value)
 }
 
+LoginItemState :: enum u32 {
+	Disabled,
+	Enabled,
+	RequiresApproval,
+	NotFound,
+}
+
+// The state is meaningful only on Ok, or Denied with RequiresApproval.
+@(private = "file")
+login_item_result :: proc(code, state: u32) -> (LoginItemState, CoreStatus) {
+	status := core_status(code)
+	if status == .Denied && state == u32(LoginItemState.RequiresApproval) {
+		return .RequiresApproval, status
+	}
+	if status != .Ok { return .Disabled, status }
+	if state > u32(LoginItemState.NotFound) { return .Disabled, .Failed }
+	return LoginItemState(state), .Ok
+}
+
+getLoginItem :: proc(self: ^Core) -> (state: LoginItemState, status: CoreStatus) {
+	get := self.symbols.electrobunGetLoginItem
+	if get == nil { return .Disabled, .Unavailable }
+	raw := max(u32)
+	code := get(&raw)
+	return login_item_result(code, raw)
+}
+
+setLoginItem :: proc(self: ^Core, enabled: bool) -> (state: LoginItemState, status: CoreStatus) {
+	set := self.symbols.electrobunSetLoginItem
+	if set == nil { return .Disabled, .Unavailable }
+	raw := max(u32)
+	code := set(enabled, &raw)
+	return login_item_result(code, raw)
+}
+
+// Supply the same application policy as for ordinary quit or updater approval.
+// The void quit-requested trampoline can itself stop the loop, so cannot be
+// used as a veto predicate. Keep Core open throughout the callback. Arguments
+// exclude the executable. Core alone handles shutdown after a successful launch.
+relaunch :: proc(self: ^Core, args: []string, before_quit: proc() -> bool) -> CoreStatus {
+	launch := self.symbols.electrobunRelaunchApproved
+	if launch == nil { return .Unavailable }
+	if before_quit == nil || len(args) > 4096 { return .InvalidArgument }
+	limit :: 64 * 1024
+	remaining := limit
+	for arg in args {
+		if !valid_launch_text(arg, remaining) { return .InvalidArgument }
+		remaining -= len(arg)
+	}
+	data, err := json.marshal(args, {spec = .JSON}, self.allocator)
+	if err != nil { return .Failed }
+	defer delete(data, self.allocator)
+	if len(data) > limit { return .InvalidArgument }
+	if !before_quit() { return .Cancelled }
+	return core_status(launch(raw_data(data), u32(len(data))))
+}
+
 // Claim before creating windows. On Ok only, true means primary and false
 // means a secondary launch was accepted. The caller chooses whether to exit.
 // Core owns the listener until approved shutdown or coreClose.
@@ -3667,6 +3730,8 @@ optional_core_symbol :: proc(name: string) -> bool {
 	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
 		return true
 	case "updaterConfigure", "updaterRequest", "updaterGetState", "updaterGetEvents", "updaterShutdown":
+		return true
+	case "electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved":
 		return true
 	case "electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent",
 	     "electrobunClaimInstance", "electrobunReleaseInstance":
