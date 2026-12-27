@@ -35,7 +35,10 @@ The premultiplied RGBA overlays contain fixed bitmap numerals. The separate
 Each submitted image must match an independent pixel reference, including
 nearest-neighbor scaling and alpha rounding. The untimed preflight also
 checks odd dimensions, the first frame without a scene, pause, resize,
-teardown and reattachment.
+teardown and reattachment. For revisions with retained submission, the sink
+also rejects frames to check that a clean tick retries the same pixels once,
+new content supersedes a pending retry, and repeated present commands reuse
+the composite until output or UI damage changes it.
 
 - `update_ms` covers overlay ingestion. `composite_ms` covers the native frame
   callback through a sink that borrows the output buffer. `cpu_ms` sums both.

@@ -41,13 +41,13 @@ static uint64_t ns(uint64_t ticks) {
 }
 
 struct Sink {
-    bool software;
+    bool software, reject;
     int gpu;
     unsigned w, h, draws;
     const void *pixels;
     bool draw(unsigned width, unsigned height, const void *data, unsigned) {
         w = width; h = height; pixels = data; ++draws;
-        return true;
+        return !reject;
     }
 };
 static Sink uiSurfaces[sceneSlots];
@@ -74,7 +74,7 @@ struct Scene {
     unsigned frames, overlayW, overlayH;
     unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
     unsigned sceneW, sceneH;
-    bool pressed, overlayActive, hasFrame, overlayDirty, readbackChanged;
+    bool pressed, overlayActive, hasFrame, overlayDirty, readbackChanged, retrySubmission;
 };
 static Scene scenes[sceneSlots];
 static Scene &target() { return scenes[currentSlot]; }
@@ -112,15 +112,79 @@ static void trackFree(void *p) {
 #undef free
 #undef malloc
 
-static void frame(const uint32_t *scene, unsigned w, unsigned h, bool expectDraw, double scale = 1) {
+static void frame(const uint32_t *scene, unsigned w, unsigned h, bool expectDraw, double scale = 1, bool reject = false) {
     auto &sink = uiSurfaces[0];
     sink = {};
+    sink.reject = reject;
     fresh = scene;
     mappedFrames = 0;
     check(thunderOverlayFrame(0, target().lastTime + 1./60, w, h, scale), "frame rejected");
     check(sink.draws == unsigned(expectDraw), "missing or redundant submission");
     if (expectDraw) check(sink.pixels && sink.w == w && sink.h == h, "UI dimensions");
 }
+
+#ifdef THUNDER_RETAINED_SUBMISSION
+static void submissionPreflight() {
+    auto &state = target();
+    state.overlayActive = true;
+    sceneW = 3; sceneH = 1;
+    uint32_t ui[3] = {};
+    uint32_t pixels[] = {0xff111111, 0xff222222, 0xff333333};
+    const uint32_t middle[][4] = {{1,0,1,1}};
+    const auto &sink = uiSurfaces[0];
+    const auto before = state.frames;
+    check(overlayUpdate(3,1,ui), "retry seed");
+    frame(nullptr,3,1,true,1,true);
+    frame(nullptr,3,1,true);
+    check(!memcmp(sink.pixels,ui,sizeof(ui)) && state.frames == before, "UI-only retry");
+    frame(nullptr,3,1,false);
+
+    frame(pixels,3,1,true,1,true);
+    check(state.frames == before, "failed frame counted");
+    // A newer unpresented draw changes the mapping during the retry.
+    uint32_t next[] = {0xff444444, 0xff555555, 0xff666666};
+    drawOnly = true;
+    frame(next,3,1,true);
+    drawOnly = false;
+    check(!memcmp(sink.pixels,pixels,sizeof(pixels)) && state.frames == before+1, "retained retry");
+    frame(nullptr,3,1,false);
+    presentOnly = true;
+    frame(nullptr,3,1,true);
+    check(!memcmp(sink.pixels,next,sizeof(next)), "delayed presentation after retry");
+
+    // A sentinel outside the requested patch exposes any redundant blend.
+    const auto saved = next[0];
+    next[0] = 0xffff0000;
+    frame(nullptr,3,1,true);
+    check(((const uint32_t *)sink.pixels)[0] == saved, "unchanged present reused composite");
+    ui[1] = 0xffabcdef;
+    check(overlayUpdateRegions(3,1,ui,middle,1) == 4, "present-only UI patch");
+    frame(nullptr,3,1,true,1,true);
+    presentOnly = false;
+    next[0] = saved;
+    frame(nullptr,3,1,true,1,true);
+    const uint32_t expected[] = {saved, ui[1], next[2]};
+    check(!memcmp(sink.pixels,expected,sizeof(expected)), "patched retained retry");
+    frame(nullptr,3,1,false);
+    frame(nullptr,3,1,false);
+
+    // New content supersedes a pending retry and gets its own retry budget.
+    frame(pixels,3,1,true,1,true);
+    frame(next,3,1,true,1,true);
+    frame(nullptr,3,1,true);
+    check(!memcmp(sink.pixels,expected,sizeof(expected)), "newer frame supersedes retry");
+    frame(nullptr,3,1,false);
+    frame(pixels,3,1,true,1,true);
+    sceneW = 2;
+    check(overlayUpdate(2,1,ui), "resize during retry");
+    frame(nullptr,2,1,true);
+    check(!memcmp(sink.pixels,ui,2*sizeof(*ui)), "resized UI supersedes retry");
+    frame(nullptr,2,1,false);
+    frame(next,2,1,true,1,true);
+    overlayClose();
+    check(!state.retrySubmission && !live, "pending retry survived teardown");
+}
+#endif
 
 // Retiring or resizing cannot reuse stale readback. Also exercise the first
 // frame before any scene has arrived and a second attachment to the same slot.
@@ -310,6 +374,9 @@ int main(int argc, char **argv) {
     check(argc == 2, "expected sample count");
     const int count = atoi(argv[1]);
     check(count > 0 && count <= 1000, "invalid sample count");
+#ifdef THUNDER_RETAINED_SUBMISSION
+    submissionPreflight();
+#endif
     preflight();
     run("idle", idle, count);
     run("caret", caret, count);

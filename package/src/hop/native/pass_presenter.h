@@ -51,7 +51,7 @@ static void overlayClose() {
     state.overlayUI = state.composite = nullptr;
     state.overlayW = state.overlayH = 0;
     state.sceneW = state.sceneH = 0;
-    state.readbackChanged = false;
+    state.readbackChanged = state.retrySubmission = false;
     state.overlayActive = state.hasFrame = state.overlayDirty = false;
 }
 static bool overlayUpdate(unsigned w, unsigned h, const void *data) {
@@ -60,6 +60,7 @@ static bool overlayUpdate(unsigned w, unsigned h, const void *data) {
     const size_t bytes = size_t(w) * h * 4;
     auto &state = target();
     if (w != state.overlayW || h != state.overlayH) {
+        state.retrySubmission = false;
         free(state.overlayUI);
         free(state.composite);
         state.overlayUI = (uint8_t *)malloc(bytes);
@@ -142,6 +143,19 @@ static void compositeOverlayRow(uint8_t *dst, const uint8_t *ui, const uint8_t *
     }
 }
 
+// Submission may fail transiently (for example, an out-of-date swapchain).
+// Give each new image one more attempt on the next otherwise silent tick.
+// Do not recompose on a retry: a draw without a present may already have
+// overwritten the scene mapping but must not change the pending image.
+#define THUNDER_RETAINED_SUBMISSION 1
+static void submitOverlay(bool canRetry) {
+    auto &state = target();
+    const auto *pixels = state.hasFrame ? state.composite : state.overlayUI;
+    const bool ok = uiSurfaces[currentSlot].draw(state.overlayW, state.overlayH, pixels, 0);
+    state.retrySubmission = !ok && canRetry;
+    if (ok && state.hasFrame) state.frames++;
+}
+
 extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, double height, double scale) {
     if (slot >= sceneSlots) return false;
     SceneScope scope(slot);
@@ -169,18 +183,28 @@ extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, do
     state.dx = state.dy = 0;
     sceneInput().wheel = 0;
     state.lastTime = time;
+    if (!state.overlayDirty && !state.passRenderer.presented) {
+        if (state.retrySubmission) submitOverlay(false);
+        return true;
+    }
+    const bool hadComposite = state.hasFrame;
     if (state.passRenderer.presented)
         state.hasFrame = state.sceneW == w && state.sceneH == h;
-    if (!state.overlayDirty && !state.passRenderer.presented)
-        return true;
+    const bool dirty = state.overlayDirty;
     state.overlayDirty = false;
     auto src = (const uint8_t *)state.passRenderer.readback.mapped;
     if (!state.hasFrame || !src || state.passRenderer.readback.capacity < size_t(w) * h * 4) {
         state.hasFrame = false;
-        return uiSurfaces[currentSlot].draw(state.overlayW, state.overlayH, state.overlayUI, 0);
+        submitOverlay(true);
+        return true; // Keep the guest loop active even on a failed UI-only draw.
     }
-    // Any new scene invalidates the entire composite, even under unchanged UI.
-    const bool full = state.passRenderer.presented || state.readbackChanged;
+    // A present may reuse an earlier output draw. Only a changed readback
+    // or an unseeded composite requires blending every pixel again.
+    const bool full = !hadComposite || state.readbackChanged;
+    if (!full && !dirty) {
+        submitOverlay(true);
+        return true;
+    }
     state.readbackChanged = false;
     const unsigned left = full ? 0 : state.dirtyLeft, right = full ? state.overlayW : state.dirtyRight;
     const unsigned top = full ? 0 : state.dirtyTop, bottom = full ? state.overlayH : state.dirtyBottom;
@@ -193,7 +217,6 @@ extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, do
         else
             compositeOverlayRow<true>(dst, ui, row, left, right, state.overlayW, w);
     }
-    if (uiSurfaces[currentSlot].draw(state.overlayW, state.overlayH, state.composite, 0))
-        state.frames++;
+    submitOverlay(true);
     return true;
 }
