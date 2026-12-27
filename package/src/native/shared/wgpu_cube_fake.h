@@ -29,6 +29,8 @@ struct Object {
 };
 
 struct Fake {
+    void (*beforePresent)() = nullptr;
+    void (*beforeSurfaceRelease)() = nullptr;
     std::deque<Object> objects;
     std::string reject, missing;
     int rejectAt = 1;
@@ -101,7 +103,10 @@ WGPUProc lookup(const char* name) {
 #define API(fn, ...) if (!std::strcmp(name, "wgpu" #fn)) return proc<WGPUProc##fn>(__VA_ARGS__)
 #define RELEASE(type) API(type##Release, [](WGPU##type value) { live(value).live = false; })
     RELEASE(Instance);
-    RELEASE(Surface);
+    API(SurfaceRelease, [](WGPUSurface surface) {
+        if (gpu.beforeSurfaceRelease) gpu.beforeSurfaceRelease();
+        live(surface).live = false;
+    });
     RELEASE(Adapter);
     RELEASE(Device);
     RELEASE(Queue);
@@ -258,6 +263,7 @@ WGPUProc lookup(const char* name) {
         ++gpu.submissions;
     });
     API(SurfacePresent, [](WGPUSurface surface) {
+        if (gpu.beforePresent) gpu.beforePresent();
         live(surface);
         assert(gpu.configured && gpu.submissions > gpu.presentations);
         ++gpu.presentations;
