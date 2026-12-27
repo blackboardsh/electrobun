@@ -44,6 +44,7 @@ import { shutdownUpdater } from "./updaterNative";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
 import { createClipboard } from "./clipboard";
+import { createPower } from "./power";
 import { createSystemAppearance } from "./systemAppearance";
 import { listWindowIds, readClipboardImage } from "./desktop";
 import { watchLaunchEvents, claimInstance, releaseInstance, type InstanceOptions } from "./launch";
@@ -1213,6 +1214,18 @@ const displayCopy = optionalSymbols(coreFileName, {
 const displayChange = optionalSymbols(coreFileName, {
 	electrobunSetDisplayChangeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
 });
+const powerSnapshot = optionalSymbols(coreFileName, {
+	electrobunGetPowerState: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+});
+const powerEvents = optionalSymbols(coreFileName, {
+	electrobunSetPowerEventHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+});
+// Never allow acquisition without both per-token release and owner cleanup.
+const sleepInhibitors = optionalSymbols(coreFileName, {
+	electrobunAcquireSleepInhibitor: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReleaseSleepInhibitor: { args: [FFIType.u64], returns: FFIType.u32 },
+	electrobunReleaseAllSleepInhibitors: { args: [], returns: FFIType.u32 },
+});
 const appearanceSymbols = optionalSymbols(coreFileName, {
 	electrobunGetSystemAppearance: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
 	electrobunSetSystemAppearanceChangeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
@@ -2360,6 +2373,7 @@ const _ffiImpl = {
 			webviewOutput.stop();
 			saveDialogs.stop();
 			displayEvents.stop();
+			power.stop();
 			appearance.stop();
 			stopViewLifecycle();
 			stopLaunchEvents();
@@ -2840,6 +2854,7 @@ process.on("uncaughtException", (err) => {
 	webviewOutput.stop();
 	saveDialogs.stop();
 	displayEvents.stop();
+	power.stop();
 	appearance.stop();
 	stopViewLifecycle();
 	stopLaunchEvents();
@@ -3408,6 +3423,45 @@ const displayEvents = displayObserver(wake => {
 	displayWake ??= new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
 	return api.electrobunSetDisplayChangeHandler(displayWake.ptr);
 }, getAllDisplays);
+
+let powerCallback: JSCallback | undefined;
+let powerCleanup = false;
+function installPowerCleanup() {
+	if (powerCleanup) return;
+	powerCleanup = true;
+	process.once("exit", power.stop);
+}
+
+const power = createPower(
+	(available, flags, percent) => trusted ? powerSnapshot()?.electrobunGetPowerState(available, flags, percent) : undefined,
+	handler => {
+		if (!trusted || !powerSnapshot() || !supportsLifecycleWake(process.versions)) return;
+		const api = powerEvents();
+		if (!api) return;
+		if (!handler) return api.electrobunSetPowerEventHandler(null);
+		installPowerCleanup();
+		powerCallback ??= new JSCallback(handler, {
+			args: ["u32", "u32", "u32", "u32"], returns: "void", threadsafe: true,
+		});
+		return api.electrobunSetPowerEventHandler(powerCallback.ptr);
+	},
+	() => {
+		const api = trusted ? sleepInhibitors() : undefined;
+		if (api) installPowerCleanup();
+		return api;
+	},
+);
+
+export const Power = {
+	/** Unknown fields are null. Returns null when the system has no power data. */
+	getState: power.getState,
+	/** Register before reading the initial state. No initial event is emitted.
+	 * Returns unsubscribe or null when unavailable. Bun 1.4.4+ or Cottontail. */
+	onEvent: power.onEvent,
+	/** Prevent idle system sleep, or also display sleep with "display".
+	 * Explicit lock and sleep remain available. Call release() in a finally block. */
+	acquireSleepInhibitor: power.acquireSleepInhibitor,
+};
 
 let appearanceCallback: JSCallback | undefined;
 const appearance = createSystemAppearance(

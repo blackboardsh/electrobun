@@ -1,6 +1,7 @@
 export {
 	GlobalShortcut,
 	Screen,
+	Power,
 	SystemAppearance,
 	Secrets,
 	Session,
@@ -16,6 +17,7 @@ export type {
 	Rectangle,
 	StorageType,
 } from "../proc/native";
+export type { PowerEvent, PowerState, SleepInhibitorKind, SleepInhibitorResult } from "../proc/power";
 export type { SystemAppearanceSnapshot } from "../proc/systemAppearance";
 export { DesktopError, type WindowContentLimits } from "../proc/windowDisplay";
 export { WindowState, type WindowMode, type WindowPlacement } from "../core/WindowState";
