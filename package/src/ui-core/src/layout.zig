@@ -301,7 +301,9 @@ pub const EditorShapes = struct {
         }
         cache.last_used = epoch;
         if (cache.rows.contains(text)) {
-            try out.ensureUnusedCapacity(a, text.len);
+            // The complete run is known. A separate growable buffer for
+            // every row would retain spare capacity until layout finishes.
+            try out.ensureTotalCapacityPrecise(a, out.items.len + text.len);
             for (text, 0..) |c, offset| {
                 var g = cache.alphabet[c].?;
                 g.cluster = @intCast(offset);
@@ -3127,6 +3129,12 @@ test "editor shape cache replays only exact rows and respects font and cluster c
     try cache.shape(&t.L, 0, "abc", &out, gpa);
     try std.testing.expectEqualSlices(font.Glyph, out.items[0..3], out.items[6..9]);
     try std.testing.expectEqual(0, t.L.shape_cache.count());
+    // Replaying the row fits into a scratch buffer of exactly three glyphs.
+    var storage: [3]font.Glyph = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&storage));
+    var replay: std.ArrayList(font.Glyph) = .empty;
+    try cache.shape(&t.L, 0, "abc", &replay, bounded.allocator());
+    try std.testing.expectEqualSlices(font.Glyph, out.items[0..3], replay.items);
     try cache.shape(&t.L, 0, "π", &out, gpa);
     try std.testing.expectEqual('π', out.items[9].id);
     try std.testing.expect(!cache.fonts[0].rows.contains("π"));
