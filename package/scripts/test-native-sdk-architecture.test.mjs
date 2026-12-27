@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
+import { GO_VERSION } from "../src/shared/go-version.ts";
+import { RUST_VERSION } from "../src/shared/rust-version.ts";
 import {
-  findNativeSdkEntry, nativeSdkEnvironment, runNativeSdkCommand, verifyNativeSdkReleaseCore,
+  findNativeSdkEntry, nativeSdkBuildEnvironment, nativeSdkEnvironment, runNativeSdkCommand, verifyNativeSdkReleaseCore,
 } from "./test-native-sdk-architecture.mjs";
 
 function fixture(t) {
@@ -24,6 +26,120 @@ test("selected native child receives only the exact selector, never inherited fu
   assert.equal(result.exitCode, 0);
   assert.deepEqual(JSON.parse(result.output), { selected: { AUTO_RUN_TEST_NAME: "Window setFrame (Zig)" }, devkit: resolve(root), runtime: "bun" });
   assert.ok(!Object.hasOwn(nativeSdkEnvironment(env, root), "AUTO_RUN_TEST_NAME"));
+});
+
+function compilerFixture(t) {
+  const root = realpathSync(fixture(t));
+  const toolchains = { rust: { defaultVersion: RUST_VERSION }, go: { defaultVersion: GO_VERSION } };
+  const devkit = { platform: "win32", arch: "arm64", manifest: { toolchains } };
+  const environment = Object.freeze({
+    GITHUB_ACTIONS: "true", ELECTROBUN_BUILD_ARCH: "arm64", ELECTROBUN_KITCHEN_MAIN_PROCESS: "rust",
+    HUTCH_BINARY: "D:\\tools\\hutch.exe", Path: "D:\\MSVC;C:\\Windows", LIB: "D:\\lib",
+  });
+  const reports = {
+    rustc: `rustc ${RUST_VERSION} (abc)\r\nhost: aarch64-pc-windows-msvc\r\n`,
+    cargo: `cargo ${RUST_VERSION} (abc)\r\nhost: aarch64-pc-windows-msvc\r\n`,
+    go: `go version go${GO_VERSION} windows/arm64\r\n`,
+  };
+  const probes = [];
+  const bin = sdk => join(root, "vendors", sdk, "bin");
+  const executable = name => join(bin(name === "go" ? "go" : "rust"), `${name}.exe`);
+  const pe = Buffer.alloc(70);
+  pe.writeUInt16LE(0x5a4d);
+  pe.writeUInt32LE(64, 0x3c);
+  pe.writeUInt32LE(0x4550, 64);
+  pe.writeUInt16LE(0xaa64, 68);
+  for (const [sdk, { defaultVersion }] of Object.entries(toolchains)) {
+    mkdirSync(bin(sdk), { recursive: true });
+    writeFileSync(join(bin(sdk), "..", `.${sdk}-version`), defaultVersion);
+  }
+  for (const name of Object.keys(reports)) writeFileSync(executable(name), pe);
+  const run = (path, args, options) => {
+    probes.push({ path, args, options });
+    return { status: 0, stdout: reports[basename(path, ".exe")] };
+  };
+  return { root, devkit, environment, reports, probes, bin, executable, run };
+}
+
+test("Windows ARM64 builds offer only the matching callback toolchain to Hutch and keep original launch environments", (t) => {
+  const tools = compilerFixture(t);
+  const { environment, devkit, probes, bin, executable } = tools;
+  for (const renderer of ["native", "cef"]) {
+    const variant = { ...environment, ELECTROBUN_KITCHEN_RENDERER: renderer };
+    const rust = nativeSdkBuildEnvironment(variant, devkit, tools);
+    assert.deepEqual(rust, { ...variant, Path: `${bin("rust")};${variant.Path}` });
+    assert.deepEqual(probes.splice(0).map(({ path, args, options }) => [path, args, options.env]),
+      [[executable("rustc"), ["-vV"], rust], [executable("cargo"), ["-Vv"], rust]]);
+
+    const { Path, ...rest } = variant;
+    const go = { ...rest, PATH: Path, ELECTROBUN_KITCHEN_MAIN_PROCESS: "go" };
+    const inherited = Object.freeze({ ...go, GoRoot: "D:\\stale", goenv: "file", GOTOOLCHAIN: "auto", GOARCH: "amd64",
+      GOFLAGS: "-tags=test", GoWork: "workspace", CGO_ENABLED: "0" });
+    const build = nativeSdkBuildEnvironment(inherited, devkit, tools);
+    assert.deepEqual(build, { ...go, PATH: `${bin("go")};${Path}`, GOENV: "off", GOWORK: "off", GOTOOLCHAIN: "local" });
+    assert.deepEqual(probes.splice(0).map(({ path, args, options }) => [path, args, options.env]),
+      [[executable("go"), ["version"], build]]);
+    const launch = nativeSdkEnvironment(inherited, tools.root, "Window resize event (Go)");
+    assert.equal(launch.PATH, Path);
+    assert.equal(launch.GoRoot, "D:\\stale");
+    assert.equal(launch.GOTOOLCHAIN, "auto");
+  }
+});
+
+test("compiler reuse skips other SDKs, hosts, local invocations, ambiguous paths and explicit compiler overrides without probing", (t) => {
+  const tools = compilerFixture(t);
+  const { environment, devkit, probes } = tools;
+  for (const changes of [
+    { ELECTROBUN_KITCHEN_MAIN_PROCESS: "zig" }, { ELECTROBUN_KITCHEN_MAIN_PROCESS: "odin" },
+    { GITHUB_ACTIONS: undefined }, { ELECTROBUN_BUILD_ARCH: "x64" }, { HUTCH_BINARY: "hutch" },
+    { PATH: "C:\\ambiguous" }, { Path: "" }, { Electrobun_Cargo: "override" }, { RUSTC: "override" },
+    { ELECTROBUN_KITCHEN_MAIN_PROCESS: "go", ELECTROBUN_GO: "override" },
+  ]) {
+    const env = { ...environment, ...changes };
+    assert.equal(nativeSdkBuildEnvironment(env, devkit, tools), env);
+  }
+  for (const changes of [{ platform: "darwin" }, { platform: "linux" }, { arch: "x64" }]) {
+    assert.equal(nativeSdkBuildEnvironment(environment, { ...devkit, ...changes }, tools), environment);
+  }
+  devkit.manifest.toolchains.rust.defaultVersion = "0.0.1";
+  assert.equal(nativeSdkBuildEnvironment(environment, devkit, tools), environment);
+  assert.deepEqual(probes, []);
+});
+
+test("missing stamps or binaries and same-version x64 compilers fall back before running the affected executable", (t) => {
+  const tools = compilerFixture(t);
+  const { environment, devkit, probes, bin, executable } = tools;
+  const go = { ...environment, ELECTROBUN_KITCHEN_MAIN_PROCESS: "go" };
+  const stamp = join(bin("go"), "..", ".go-version");
+  writeFileSync(stamp, "0.0.1");
+  assert.equal(nativeSdkBuildEnvironment(go, devkit, tools), go);
+  rmSync(stamp);
+  assert.equal(nativeSdkBuildEnvironment(go, devkit, tools), go);
+  const x64 = readFileSync(executable("rustc"));
+  x64.writeUInt16LE(0x8664, 68);
+  writeFileSync(executable("rustc"), x64);
+  assert.equal(nativeSdkBuildEnvironment(environment, devkit, tools), environment);
+  rmSync(executable("rustc"));
+  assert.equal(nativeSdkBuildEnvironment(environment, devkit, tools), environment);
+  assert.deepEqual(probes, []);
+});
+
+test("failed probes or mismatched versions and hosts preserve all of Hutch's original inputs", (t) => {
+  const tools = compilerFixture(t);
+  const { devkit, reports } = tools;
+  for (const name of Object.keys(reports)) {
+    const sdk = name === "go" ? "go" : "rust";
+    const env = Object.freeze({ ...tools.environment, ELECTROBUN_KITCHEN_MAIN_PROCESS: sdk, GOROOT: "stale" });
+    const version = devkit.manifest.toolchains[sdk].defaultVersion;
+    for (const result of [
+      { status: 0, stdout: reports[name].replace(version, version + "0") },
+      { status: 0, stdout: reports[name].replace(/aarch64|arm64/, "x86_64") },
+      { status: 1, stdout: reports[name] }, { error: new Error("timeout") },
+    ]) {
+      const run = (path, ...args) => path === tools.executable(name) ? result : tools.run(path, ...args);
+      assert.equal(nativeSdkBuildEnvironment(env, devkit, { root: tools.root, run }), env);
+    }
+  }
 });
 
 function packagedFixture(root, target, bundle = "ElectrobunKitchenSink(zig-native)-dev") {
