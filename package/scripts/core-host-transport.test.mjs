@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createCipheriv, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -130,14 +130,16 @@ function bunRuntimeBinary() {
 
 async function buildFixture(directory, runtimeArch) {
   assert.ok(existsSync(zig), "Install the repository Zig toolchain or set ZIG_BINARY");
-  const source = join(directory, "core.zig");
-  await writeFile(source, await readFile(join(packageRoot, "src", "core", "main.zig"), "utf8") + nativeFixture);
-  for (const dependency of [
-    "api.zig", "synchronization.zig", "navigation_rules.zig", "insights.zig", "insights_spool.zig", "installation_identity.zig",
-    "updater.zig", "updater_protocol.zig", "updater_http.zig", "updater_handoff.zig", "updater_results.zig",
-    "updater_spawn.c", "updater_spawn.h",
-  ]) {
-    await writeFile(join(directory, dependency), await readFile(join(packageRoot, "src", "core", dependency)));
+  const core = join(packageRoot, "src", "core");
+  const source = join(directory, "main.zig");
+  await writeFile(source, await readFile(join(core, "main.zig"), "utf8") + nativeFixture);
+  // Keep the fixture's Zig imports in sync as Core gains new modules.
+  for (const entry of await readdir(core, { withFileTypes: true })) {
+    const name = entry.name;
+    if (!entry.isFile() || name === "main.zig") continue;
+    if (name.endsWith(".zig") || name === "updater_spawn.c" || name === "updater_spawn.h") {
+      await copyFile(join(core, name), join(directory, name));
+    }
   }
   const extension = process.platform === "darwin" ? "dylib" : process.platform === "win32" ? "dll" : "so";
   const library = join(directory, `libCoreTransportTest.${extension}`);
