@@ -218,24 +218,6 @@ fn scheduleCaret(s: *Slot, engine: *eb.Ui) void {
     }
 }
 
-extern "kernel32" fn GetCurrentThread() callconv(.winapi) *anyopaque;
-extern "kernel32" fn GetThreadTimes(*anyopaque, *u64, *u64, *u64, *u64) callconv(.winapi) c_int;
-
-fn threadTime() ?f64 {
-    if (os == .windows) {
-        // FILETIME is a pair of little-endian DWORDs, in 100 ns units.
-        var creation: u64 = undefined;
-        var exit: u64 = undefined;
-        var kernel: u64 = undefined;
-        var user: u64 = undefined;
-        if (GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user) == 0) return null;
-        return @as(f64, @floatFromInt(kernel + user)) * 1e-7;
-    }
-    var ts: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts) != 0) return null;
-    return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
-}
-
 // The event host's presenter ABI has no context pointer. Bind the slot
 // statically, just as for the Spark native application presenter.
 fn Callbacks(comptime index: usize) type {
@@ -249,10 +231,10 @@ fn Callbacks(comptime index: usize) type {
             const s = &slots[index].?;
             const profile = s.queue.counters;
             const start = if (profile != null) host.profileNow() else 0;
-            const cpu = if (profile != null) threadTime() else null;
+            const cpu = if (profile != null) host.frame_profile.threadTime() else null;
             defer if (profile) |p| {
                 const elapsed = host.profileNow() - start;
-                const end = threadTime();
+                const end = host.frame_profile.threadTime();
                 p.draw(elapsed, if (cpu != null and end != null) end.? - cpu.? else null);
             };
             errdefer if (profile) |p| {
