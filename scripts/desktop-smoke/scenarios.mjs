@@ -20,7 +20,8 @@ export const templateScenarios = [
     { move: [0.6, 0.7], expectCursor: true, expectChange: true },
   ] },
   { id: 'go-maze-wgpu', title: 'Go Maze WGPU', gpuRegion: [0.08, 0.25, 0.60, 0.85], readyText: 'Solved', actions: [
-    { click: 'Generate', occurrence: 'last', expectText: 'Solved', expectChange: true },
+    // Exclude the Generate speed label even when OCR misses the button.
+    { click: 'Generate', clickRegion: [0.76, 0.38, 1, 0.70], expectText: 'Solved', expectChange: true },
   ] },
   { id: 'ui-wgpu', title: 'Electrobun UI', readyText: 'Reset', actions: [
     { click: '+ 1', aliases: ['+ i', '+ l'], expectCounter: 'incremented', expectChange: true },

@@ -1975,6 +1975,21 @@ class SurfaceImageTests(unittest.TestCase):
 
 
 class ButtonOCRTests(unittest.TestCase):
+    def test_go_maze_click_targets_generate_button_not_speed_label(self):
+        # Linux ARM64 release run 52065090738. Generate speed is at y=137.
+        from PIL import Image
+        import pytesseract
+        if os.environ.get('SMOKE_TESSERACT'):
+            pytesseract.pytesseract.tesseract_cmd = os.environ['SMOKE_TESSERACT']
+        with Image.open(Path(__file__).parent / 'fixtures' / 'linux-go-maze.png') as frame:
+            region = [0.76, 0.38, 1, 0.70]
+            x, y = desktop.locate_text_pixels('Generate', frame, region)
+            self.assertTrue(880 < x < 984 and 324 < y < 358, (x, y))
+            # If the button vanishes, never fall back to the speed label.
+            frame.paste('black', (880, 324, 985, 359))
+            with self.assertRaisesRegex(AssertionError, 'Could not locate'):
+                desktop.locate_text_pixels('Generate', frame, region)
+
     def test_windows_rust_cursor_label_and_coordinates(self):
         # Real Windows x64 run 38719590710: OCR read the label as ‘CURSOR.
         from PIL import Image

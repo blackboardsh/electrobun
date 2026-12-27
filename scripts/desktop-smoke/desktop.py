@@ -558,10 +558,14 @@ def stop(process):
     process.wait(timeout=20)
 
 
+def region_box(frame, region):
+    return tuple(round(value * (frame.width if i % 2 == 0 else frame.height))
+                 for i, value in enumerate(region))
+
+
 def rendered_surface(frame, region):
     from PIL import ImageStat
-    box = tuple(round(value * (frame.width if i % 2 == 0 else frame.height))
-                for i, value in enumerate(region))
+    box = region_box(frame, region)
     return max(ImageStat.Stat(frame.crop(box).convert('RGB')).stddev) >= 10
 
 
@@ -770,6 +774,32 @@ def ocr_token(value):
     # Small antialiased labels can acquire leading quotation marks in OCR.
     # Preserve letters/digits so label matching remains exact.
     return value.casefold().strip().strip('.,;:!?\'"‘’“”')
+
+
+def locate_text_pixels(label, image, click_region=None):
+    import pytesseract
+    dx = dy = 0
+    if click_region:
+        box = region_box(image, click_region)
+        dx, dy = box[:2]
+        image = image.crop(box)
+    for region, top, config, ocr_scale, left in ocr_regions(image):
+        data = pytesseract.image_to_data(region, config=config, output_type=pytesseract.Output.DICT)
+        words = label.casefold().split()
+        tokens = [ocr_token(word) for word in data['text']]
+        for start in range(len(tokens)):
+            indices = []
+            for i in range(start, len(tokens)):
+                if tokens[i]:
+                    indices.append(i)
+                if len(''.join(tokens[j] for j in indices)) >= len(''.join(words)):
+                    break
+            if ''.join(tokens[i] for i in indices) == ''.join(words):
+                first, last = indices[0], indices[-1]
+                x = left + (data['left'][first] + data['left'][last] + data['width'][last]) / (2 * ocr_scale)
+                y = top + (data['top'][first] + data['height'][first] / 2) / ocr_scale
+                return dx + x, dy + y
+    raise AssertionError(f'Could not locate clickable text {label!r}: {tokens}')
 
 
 def ocr_regions(image):
@@ -1341,34 +1371,13 @@ def inspect_app(plan):
             except Exception as error:
                 diagnostic_error(result, 'text-observation-evidence', error)
 
-    def locate_text(label, image=None, occurrence="first"):
-        candidates = []
+    def locate_text(label, image=None, click_region=None):
         if image is None:
             image = capture('target-' + re.sub(r'\W+', '-', label))
-        for region, top, config, ocr_scale, left in ocr_regions(image):
-            data = pytesseract.image_to_data(region, config=config, output_type=pytesseract.Output.DICT)
-            words = label.casefold().split()
-            tokens = [ocr_token(word) for word in data['text']]
-            for start in range(len(tokens)):
-                indices = []
-                for i in range(start, len(tokens)):
-                    if tokens[i]:
-                        indices.append(i)
-                    if len(''.join(tokens[j] for j in indices)) >= len(''.join(words)):
-                        break
-                if ''.join(tokens[i] for i in indices) == ''.join(words):
-                    first, last = indices[0], indices[-1]
-                    x = left + (data['left'][first] + data['left'][last] + data['width'][last]) / (2 * ocr_scale)
-                    y = top + (data['top'][first] + data['height'][first] / 2) / ocr_scale
-                    guard_counter_foreground('capture:target-scale')
-                    scale = gui.screenshot().width / gui.size().width
-                    point = (rect[0] + x / scale, rect[1] + y / scale)
-                    if occurrence == "first":
-                        return point
-                    candidates.append(point)
-        if candidates:
-            return max(candidates, key=lambda point: point[1])
-        raise AssertionError(f'Could not locate clickable text {label!r}: {tokens}')
+        x, y = locate_text_pixels(label, image, click_region)
+        guard_counter_foreground('capture:target-scale')
+        scale = gui.screenshot().width / gui.size().width
+        return rect[0] + x / scale, rect[1] + y / scale
 
     try:
         with (output / 'dev.log').open('w', encoding='utf-8') as log:
@@ -1476,7 +1485,8 @@ def inspect_app(plan):
                 if 'click' in action:
                     for label in [action['click'], *action.get('aliases', [])]:
                         try:
-                            last_click = locate_text(label, occurrence=action.get('occurrence', 'first'))
+                            last_click = locate_text(label, click_region=action.get('clickRegion'))
+                            result.setdefault('clickTargets', []).append({'label': label, 'point': last_click})
                             break
                         except AssertionError:
                             if label == [action['click'], *action.get('aliases', [])][-1]:
