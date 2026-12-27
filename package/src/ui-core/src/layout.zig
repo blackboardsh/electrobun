@@ -224,25 +224,26 @@ const shape_budget = 32768;
 /// glyph stream. Never infer shaping from individual characters: admit a row
 /// only after the backend shaped that entire row with this font, and only
 /// when every glyph (including positioning) can be reproduced exactly.
-pub const EditorShapes = struct {
+const EditorFont = struct {
     fid: ?font.FontId = null,
+    last_used: u64 = 0,
     alphabet: [128]?font.Glyph = @splat(null),
     rows: std.StringArrayHashMapUnmanaged(void) = .empty,
     bytes: usize = 0,
 
-    fn clear(cache: *EditorShapes, gpa: Allocator) void {
+    fn clear(cache: *EditorFont, gpa: Allocator) void {
         for (cache.rows.keys()) |key| gpa.free(key);
         cache.rows.clearRetainingCapacity();
         cache.bytes = 0;
         cache.alphabet = @splat(null);
     }
 
-    fn deinit(cache: *EditorShapes, gpa: Allocator) void {
+    fn deinit(cache: *EditorFont, gpa: Allocator) void {
         cache.clear(gpa);
         cache.rows.deinit(gpa);
     }
 
-    fn remember(cache: *EditorShapes, gpa: Allocator, text: []const u8, glyphs: []const font.Glyph) !void {
+    fn remember(cache: *EditorFont, other: *EditorFont, gpa: Allocator, text: []const u8, glyphs: []const font.Glyph) !void {
         if (text.len != glyphs.len or text.len > shape_budget) return;
         for (text, glyphs, 0..) |c, g, i| {
             if (c >= cache.alphabet.len or g.cluster != i) return;
@@ -255,11 +256,15 @@ pub const EditorShapes = struct {
         // Evict individual rows. Flushing the whole table when a large
         // document overflows it would miss on every subsequent pass.
         const victim = std.hash.Wyhash.hash(0, text);
-        while (cache.rows.count() >= 4096 or cache.bytes + text.len > 256 * 1024) {
-            const slot = victim % cache.rows.count();
-            const old = cache.rows.keys()[slot];
-            cache.rows.swapRemoveAt(slot);
-            cache.bytes -= old.len;
+        while (cache.rows.count() + other.rows.count() >= 4096 or cache.bytes + other.bytes + text.len > 256 * 1024) {
+            const full = cache.rows.count() + other.rows.count() >= 4096;
+            const use_other = if (full) other.rows.count() > cache.rows.count() else other.bytes > cache.bytes;
+            const idle = other.rows.count() != 0 and cache.last_used -% other.last_used > 1;
+            const bank = if (idle or use_other) other else cache;
+            const slot = victim % bank.rows.count();
+            const old = bank.rows.keys()[slot];
+            bank.rows.swapRemoveAt(slot);
+            bank.bytes -= old.len;
             gpa.free(old);
         }
         const owned = try gpa.dupe(u8, text);
@@ -267,24 +272,46 @@ pub const EditorShapes = struct {
         try cache.rows.putNoClobber(gpa, owned, {});
         cache.bytes += text.len;
     }
+};
 
-    pub fn shape(cache: *EditorShapes, L: *Layout, fid: font.FontId, text: []const u8, out: *std.ArrayList(font.Glyph), a: Allocator) !void {
+/// Two fonts share a single row and byte budget. Replacing either active
+/// font would lose an entire pane of shaped text on every resize.
+pub const EditorShapes = struct {
+    fonts: [2]EditorFont = @splat(.{}),
+
+    fn deinit(self: *EditorShapes, gpa: Allocator) void {
+        for (&self.fonts) |*bank| bank.deinit(gpa);
+    }
+
+    fn select(self: *EditorShapes, fid: font.FontId, epoch: u64) ?usize {
+        for (&self.fonts, 0..) |*bank, i| if (bank.fid == fid) return i;
+        for (&self.fonts, 0..) |*bank, i| if (bank.fid == null) return i;
+        // More active fonts use ordinary shaping until a slot goes idle.
+        for (&self.fonts, 0..) |*bank, i| if (epoch -% bank.last_used > 1) return i;
+        return null;
+    }
+
+    pub fn shape(self: *EditorShapes, L: *Layout, fid: font.FontId, text: []const u8, out: *std.ArrayList(font.Glyph), a: Allocator) !void {
+        const epoch = L.doc.layout_epoch;
+        const i = self.select(fid, epoch) orelse return L.shapeCached(fid, text, out, a);
+        const cache = &self.fonts[i];
         if (cache.fid != fid) {
             cache.clear(L.gpa);
             cache.fid = fid;
         }
+        cache.last_used = epoch;
         if (cache.rows.contains(text)) {
             try out.ensureUnusedCapacity(a, text.len);
-            for (text, 0..) |c, i| {
+            for (text, 0..) |c, offset| {
                 var g = cache.alphabet[c].?;
-                g.cluster = @intCast(i);
+                g.cluster = @intCast(offset);
                 out.appendAssumeCapacity(g);
             }
             return;
         }
         const start = out.items.len;
         try L.shapeCached(fid, text, out, a);
-        try cache.remember(L.gpa, text, out.items[start..]);
+        try cache.remember(&self.fonts[1 - i], L.gpa, text, out.items[start..]);
     }
 };
 
@@ -3076,7 +3103,7 @@ test "editor shape cache preserves glyphs and source offsets across edits to a l
         _ = try ui.update();
         const cached = boxOfNode(ui.doc.node(a)).?.inline_layout.?;
         const ref = boxOfNode(ui.doc.node(b)).?.inline_layout.?;
-        try std.testing.expect(ui.layout.editor_shapes.?.rows.count() >= 700);
+        try std.testing.expect(ui.layout.editor_shapes.?.fonts[0].rows.count() >= 700);
         try std.testing.expectEqualSlices(inline_mod.Line, ref.lines, cached.lines);
         try std.testing.expectEqualSlices(inline_mod.PGlyph, ref.glyphs, cached.glyphs);
     }
@@ -3102,20 +3129,54 @@ test "editor shape cache replays only exact rows and respects font and cluster c
     try std.testing.expectEqual(0, t.L.shape_cache.count());
     try cache.shape(&t.L, 0, "π", &out, gpa);
     try std.testing.expectEqual('π', out.items[9].id);
-    try std.testing.expect(!cache.rows.contains("π"));
+    try std.testing.expect(!cache.fonts[0].rows.contains("π"));
     // Context-sensitive advances and reordered clusters cannot share
     // templates, even with identical ASCII bytes.
     var pair = out.items[0..2].*;
     pair[1].advance += 0.5;
-    try cache.remember(gpa, "ab", &pair);
-    try std.testing.expect(!cache.rows.contains("ab"));
+    try cache.fonts[0].remember(&cache.fonts[1], gpa, "ab", &pair);
+    try std.testing.expect(!cache.fonts[0].rows.contains("ab"));
     pair[1] = out.items[1];
     pair[1].cluster = 0;
-    try cache.remember(gpa, "ab", &pair);
-    try std.testing.expect(!cache.rows.contains("ab"));
+    try cache.fonts[0].remember(&cache.fonts[1], gpa, "ab", &pair);
+    try std.testing.expect(!cache.fonts[0].rows.contains("ab"));
     try cache.shape(&t.L, 1, "abc", &out, gpa);
     try std.testing.expectEqual(1, out.items[10].font);
-    try std.testing.expect(!cache.rows.contains("azc"));
+    try std.testing.expect(cache.fonts[0].rows.contains("azc"));
+}
+
+test "editor shape cache keeps both active split pane fonts and retires an inactive font" {
+    const t = try TestDoc.init("<div></div>", 800, 600);
+    defer t.deinit();
+    const gpa = std.testing.allocator;
+    var cache: EditorShapes = .{};
+    defer cache.deinit(gpa);
+    var out: std.ArrayList(font.Glyph) = .empty;
+    defer out.deinit(gpa);
+    for (0..4) |pass| {
+        t.doc.layout_epoch +%= 1;
+        t.L.shape_cache.clearRetainingCapacity();
+        out.clearRetainingCapacity();
+        for ([_]font.FontId{ 0, 1 }) |fid| {
+            try cache.shape(&t.L, fid, "line", &out, gpa);
+            try std.testing.expectEqual(fid, out.items[out.items.len - 1].font);
+        }
+        // Both panes hit even after the general cache was emptied.
+        if (pass > 0) try std.testing.expectEqual(0, t.L.shape_cache.count());
+        try cache.shape(&t.L, 2, "line", &out, gpa);
+        try std.testing.expectEqual(2, out.items[out.items.len - 1].font);
+        try std.testing.expect(t.L.shape_cache.count() > 0);
+    }
+    // Once the second pane is idle, font 2 can take its place.
+    for (0..2) |_| {
+        t.doc.layout_epoch +%= 1;
+        try cache.shape(&t.L, 0, "line", &out, gpa);
+        try cache.shape(&t.L, 2, "line", &out, gpa);
+    }
+    t.L.shape_cache.clearRetainingCapacity();
+    try cache.shape(&t.L, 2, "line", &out, gpa);
+    try std.testing.expectEqual(2, out.items[out.items.len - 1].font);
+    try std.testing.expectEqual(0, t.L.shape_cache.count());
 }
 
 test "editor shape cache bounds both row count and bytes across edits" {
@@ -3131,9 +3192,10 @@ test "editor shape cache bounds both row count and bytes across edits" {
         _ = try std.fmt.bufPrint(row[0..4], "{d:0>4}", .{i});
         const text = if (i < 4100) row[0..4] else row[0..];
         out.clearRetainingCapacity();
-        try cache.shape(&t.L, 0, text, &out, gpa);
+        try cache.shape(&t.L, @intCast(i % 2), text, &out, gpa);
         try std.testing.expectEqual(text.len, out.items.len);
-        try std.testing.expect(cache.rows.count() <= 4096 and cache.bytes <= 256 * 1024);
+        try std.testing.expect(cache.fonts[0].rows.count() + cache.fonts[1].rows.count() <= 4096);
+        try std.testing.expect(cache.fonts[0].bytes + cache.fonts[1].bytes <= 256 * 1024);
     }
 }
 
