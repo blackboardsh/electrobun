@@ -94,10 +94,10 @@ function getCoreLastError(): string | null {
 	return message.length > 0 ? message : null;
 }
 
-let webviewRuntimeConfigured = false;
+let configuredRpcTransport: ReturnType<typeof readRpcTransport> | undefined;
 
 function ensureWebviewRuntimeConfigured() {
-	if (webviewRuntimeConfigured) {
+	if (configuredRpcTransport !== undefined) {
 		return;
 	}
 
@@ -115,7 +115,7 @@ function ensureWebviewRuntimeConfigured() {
 		throw getCoreLastError() || "Failed to configure webview runtime";
 	}
 
-	webviewRuntimeConfigured = true;
+	configuredRpcTransport = transport;
 }
 
 let coreLoadError: unknown = null;
@@ -2511,8 +2511,8 @@ const _ffiImpl = {
 		//   );
 		// },
 	},
-	// Internal functions for menu data management
 	internal: {
+		getRpcTransport: () => configuredRpcTransport,
 		createMenuActionScope,
 		deserializeMenuAction,
 	},

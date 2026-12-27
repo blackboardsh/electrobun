@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ffi } from "../proc/native";
 import { BrowserView } from "./BrowserView";
 
 type TestPacket = {
@@ -105,4 +106,66 @@ test.skipIf(process.platform !== "win32")("Windows batches contain RPC objects, 
 	const packet = { type: "message", id: "terminalOutput", payload: { data: "line\nwith \"quotes\"" } };
 	await view.queueHostMessageToWebview(packet);
 	expect(received).toEqual([packet]);
+});
+
+async function exerciseHostDelivery(transport: "native" | "websocket", packets: TestPacket[]) {
+	const view = createQueueOnlyBrowserView([]);
+	delete (view as any).sendQueuedHostMessageBatch;
+	view.secretKey = new Uint8Array(32);
+	const received: TestPacket[] = [];
+	const batches: number[] = [];
+	let preEncrypted = 0;
+	let attempted = 0;
+	const previous = ffi.request;
+	const getTransport = ffi.internal.getRpcTransport;
+	try {
+		ffi.internal.getRpcTransport = () => transport;
+		ffi.request = {
+			...previous,
+			sendPreEncryptedHostMessageToWebviewViaTransport() {
+				preEncrypted++;
+				return false;
+			},
+			sendHostMessageToWebviewViaTransport({ messageJson }) {
+				// Model a socket becoming available after the first packet.
+				if (++attempted === 1) return false;
+				received.push(JSON.parse(messageJson));
+				return true;
+			},
+			evaluateJavascriptWithNoCompletion({ js }) {
+				const before = received.length;
+				new Function("window", js)({
+					__electrobun: { receiveMessageFromHost: (msg: TestPacket) => received.push(msg) },
+				});
+				batches.push(received.length - before);
+			},
+		};
+		await Promise.all(packets.map(packet => view.queueHostMessageToWebview(packet)));
+	} finally {
+		ffi.request = previous;
+		ffi.internal.getRpcTransport = getTransport;
+	}
+	return { received, batches, preEncrypted, attempted };
+}
+
+test("native-only delivery skips both socket paths and batches Unicode RPC objects", async () => {
+	const packets = Array.from({ length: 513 }, (_, i) => ({
+		type: "message" as const, id: String(i), payload: '雪 🐇\n"quoted"',
+	}));
+	const result = await exerciseHostDelivery("native", packets);
+	expect(result.received).toEqual(packets);
+	expect(result.batches).toEqual([256, 256, 1]);
+	expect(result.attempted).toBe(0);
+	expect(result.preEncrypted).toBe(0);
+});
+
+test.skipIf(process.platform === "win32")("WebSocket mode retries after an initial execute fallback", async () => {
+	const packets: TestPacket[] = [
+		{ type: "message", id: "first" },
+		{ type: "message", id: "second" },
+	];
+	const result = await exerciseHostDelivery("websocket", packets);
+	expect(result.received).toEqual(packets);
+	expect(result.attempted).toBe(2);
+	expect(result.batches).toEqual([1]);
 });
