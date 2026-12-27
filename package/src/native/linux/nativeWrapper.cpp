@@ -79,6 +79,7 @@
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
 #include "../shared/webview_html.h"
+#include "../shared/cef_asset_access.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -179,9 +180,7 @@ static int g_sigint_count = 0;
 static std::atomic<int> g_activeOperations{0};
 static std::mutex g_cefBrowserMutex;
 
-// Map from CEF browser identifier to electrobun webviewId, used by scheme handlers
-static std::map<int, uint32_t> g_browserIdToWebviewId;
-static std::mutex g_browserIdToWebviewIdMutex;
+static electrobun::CefAssetRegistry browserAssets;
 
 // Use OperationGuard from shared/shutdown_guard.h
 using electrobun::OperationGuard;
@@ -706,43 +705,33 @@ static bool readViewFile(uint32_t id, const std::string& path, std::string& data
 // CEF views:// scheme handler implementation
 class ViewsResourceHandler : public CefResourceHandler {
 public:
-    explicit ViewsResourceHandler(uint32_t webviewId) : webviewId_(webviewId) {}
-    
+    explicit ViewsResourceHandler(electrobun::CefAssetRegistry::Grant grant)
+        : response_(std::move(grant)) {}
+
     bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
-        auto& data = body_.startFile();
-        std::string url = request->GetURL();
-        const bool appData = url.rfind("appdata://", 0) == 0;
-        if (!protocolAllowed(webviewId_, appData)) {
-            handle_request = false;
-            return false;
-        }
-        
-        // Parse the URI to get everything after views://
-        std::string fullPath = normalizeViewsRelativePath(url);
-        if (appData) {
-            if (!readContainedFile(appDataRoot(), fullPath, data)) {
-                handle_request = false;
-                return false;
+        handle_request = true; // false on failure would invoke legacy ProcessRequest
+        const std::string url = request->GetURL();
+        return response_.open(url, [&](uint32_t id, bool appData, electrobun::WebviewResponseBody& body) {
+            const auto path = normalizeViewsRelativePath(url);
+            auto& file = body.startFile();
+            if (!appData && path == "internal/index.html") {
+                body.startHTML(webviewHTML.snapshot(id));
+                mimeType_ = "text/html";
+                return true;
             }
-            mimeType_ = mimeTypeForPath(fullPath);
-            handle_request = true;
+            if (appData ? !readContainedFile(appDataRoot(), path, file)
+                        : !readViewFile(id, path, file)) return false;
+            mimeType_ = mimeTypeForPath(path);
             return true;
-        }
-        
-        // Check if this is the internal HTML request
-        if (fullPath == "internal/index.html") {
-            body_.startHTML(webviewHTML.snapshot(webviewId_));
-            mimeType_ = "text/html";
-            handle_request = true;
-            return true;
-        }
-        
-        handle_request = readViewFile(webviewId_, fullPath, data);
-        if (handle_request) mimeType_ = mimeTypeForPath(fullPath);
-        return handle_request;
+        });
     }
 
     void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& response_length, CefString& redirectUrl) override {
+        if (!response_.ready()) {
+            response->SetStatus(404);
+            response_length = 0;
+            return;
+        }
         response->SetStatus(200);
         response->SetMimeType(mimeType_);
         response->SetStatusText("OK");
@@ -750,22 +739,18 @@ public:
         headers.emplace("Access-Control-Allow-Origin", "*");
         headers.emplace("X-Content-Type-Options", "nosniff");
         response->SetHeaderMap(headers);
-        response_length = body_.size();
-    }
-    
-    bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
-        return body_.read(data_out, bytes_to_read, bytes_read);
+        response_length = static_cast<int64_t>(response_.size());
     }
 
-    void Cancel() override {
-        // Nothing to cancel
+    bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
+        return response_.read(data_out, bytes_to_read, bytes_read);
     }
-    
+
+    void Cancel() override { response_.cancel(); }
+
 private:
-    electrobun::WebviewResponseBody body_;
+    electrobun::CefAssetResponse response_;
     std::string mimeType_;
-    uint32_t webviewId_;
-    
     IMPLEMENT_REFCOUNTING(ViewsResourceHandler);
 };
 
@@ -774,18 +759,10 @@ class ViewsSchemeHandlerFactory : public CefSchemeHandlerFactory {
 public:
     CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, 
                                        const CefString& scheme_name, CefRefPtr<CefRequest> request) override {
-        // Resolve the webviewId for the browser making this request
-        uint32_t webviewId = 0;
-        if (browser) {
-            std::lock_guard<std::mutex> lock(g_browserIdToWebviewIdMutex);
-            auto it = g_browserIdToWebviewId.find(browser->GetIdentifier());
-            if (it != g_browserIdToWebviewId.end()) {
-                webviewId = it->second;
-            }
-        }
-        return new ViewsResourceHandler(webviewId);
+        // A null handler falls back to default handling. Deny unowned requests explicitly.
+        return new ViewsResourceHandler(browser ? browserAssets.find(browser->GetIdentifier()) : nullptr);
     }
-    
+
 private:
     IMPLEMENT_REFCOUNTING(ViewsSchemeHandlerFactory);
 };
@@ -988,6 +965,7 @@ private:
 
 public:
     CefWebviewResources resources;
+    std::shared_ptr<electrobun::CefAssetOwner> assetOwner;
 
     ElectrobunClient(uint32_t webviewId,
                      HandlePostMessage eventBridgeHandler,
@@ -1116,6 +1094,7 @@ public:
     }
 
     void DetachOwnerCallbacks() {
+        if (assetOwner) assetOwner->retire();
         owner_detached_.store(true);
         resources.revoke();
         navigation_.cancel();
@@ -1630,15 +1609,10 @@ public:
             g_liveCefBrowsers[browser->GetIdentifier()] = browser;
         }
         
-        // Register browser ID → webviewId so scheme handlers can look up content
-        {
-            std::lock_guard<std::mutex> lock(g_browserIdToWebviewIdMutex);
-            g_browserIdToWebviewId[browser->GetIdentifier()] = webview_id_;
-        }
-        
-        // A view can disappear while creation is pending. Keep the browser
-        // in the shutdown barrier until a later turn can safely close it.
-        if (g_shuttingDown.load() || owner_detached_.load()) {
+        // Initial navigation follows publication. A closing owner cannot
+        // authorize a late OnAfterCreated, even after numeric ID reuse.
+        if (g_shuttingDown.load() || owner_detached_.load() ||
+            !browserAssets.publish(browser->GetIdentifier(), assetOwner)) {
             electrobun::deferCreatedBrowserClose(browser);
             return;
         }
@@ -1789,6 +1763,7 @@ public:
 
     // Critical: Handle browser cleanup to prevent use-after-free
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        browserAssets.close(browser->GetIdentifier());
         if (observesBrowser(browser)) resources.revoke();
         traceCEFNavigation(webview_id_, "browser-close", "");
         navigation_.cancel();
@@ -1800,12 +1775,6 @@ public:
         {
             std::lock_guard<std::mutex> lock(g_liveCefBrowsersMutex);
             g_liveCefBrowsers.erase(browser->GetIdentifier());
-        }
-        
-        // Remove browser ID → webviewId mapping
-        {
-            std::lock_guard<std::mutex> lock(g_browserIdToWebviewIdMutex);
-            g_browserIdToWebviewId.erase(browser->GetIdentifier());
         }
         
         // Clear browser reference to prevent use-after-free
@@ -2648,6 +2617,7 @@ public:
     std::string maskJSON;
     GdkRectangle visualBounds = {};
     bool creationFailed = false;
+    std::shared_ptr<electrobun::CefAssetOwner> assetOwner;
 
     // Pending resize state (cross-thread)
     std::mutex pendingResizeMutex;
@@ -2749,18 +2719,22 @@ static void registerBrowserView(const std::shared_ptr<AbstractView>& view, const
         std::scoped_lock lock(g_webviewMapMutex, g_allowedProtocolsMutex, g_webviewViewsRootMutex);
         auto& slot = g_webviewMap[id];
         previous = std::move(slot);
+        if (previous && previous->assetOwner) previous->assetOwner->retire();
         webviewHTML.attach(id, view.get());
         g_pendingResizeQueue.track(view, previous);
         slot = view;
         auto policy = g_allowedProtocols.find(id);
-        if (policy != g_allowedProtocols.end()) policy->second.owner = view.get();
+        if (view->assetOwner) g_allowedProtocols.erase(id);
+        else if (policy != g_allowedProtocols.end()) policy->second.owner = view.get();
         if (view->viewsRoot.empty()) g_webviewViewsRoot.erase(id);
         else g_webviewViewsRoot[id] = view->viewsRoot;
+        if (view->assetOwner) view->assetOwner->activate();
     }
 }
 
 // Both cleanup helpers require g_webviewMapMutex and a retained owner.
 static void retireBrowserMetadataLocked(const AbstractView* view) {
+    if (view->assetOwner) view->assetOwner->retire();
     std::scoped_lock lock(g_allowedProtocolsMutex, g_webviewViewsRootMutex);
     auto policy = g_allowedProtocols.find(view->webviewId);
     if (policy != g_allowedProtocols.end()) {
@@ -2773,8 +2747,8 @@ static void retireBrowserMetadataLocked(const AbstractView* view) {
 static void unregisterBrowserViewLocked(const AbstractView* view) {
     auto it = g_webviewMap.find(view->webviewId);
     if (it == g_webviewMap.end() || it->second.get() != view) return;
-    webviewHTML.retire(view->webviewId, view);
     retireBrowserMetadataLocked(view);
+    webviewHTML.retire(view->webviewId, view);
     g_webviewMap.erase(it);
 }
 
@@ -4562,7 +4536,8 @@ public:
                    const char* customPreloadScript,
                    bool sandbox,
                    bool startTransparent,
-                   bool startPassthrough)
+                   bool startPassthrough,
+                   AllowedProtocols policy)
         : AbstractView(webviewId), navigationCallback(navigationCallback),
           eventHandler(webviewEventHandler), eventBridgeHandler(eventBridgeHandler),
           bunBridgeHandler(bunBridgeHandler),
@@ -4571,6 +4546,7 @@ public:
           customPreloadScript(customPreloadScript ? customPreloadScript : ""),
           partition(partitionIdentifier ? partitionIdentifier : "")
     {
+        assetOwner = std::make_shared<electrobun::CefAssetOwner>(webviewId, policy.views, policy.appData);
         // This must be known before SetAsChild computes its initial bounds.
         this->fullSize = autoResize;
 
@@ -4768,6 +4744,8 @@ public:
             isSandboxed
         );
         
+        client->assetOwner = assetOwner;
+
         // Set parent window handle for proper CEF window parenting
         client->SetParentWindowHandle(x11win->window, x11win->connection->display);
         
@@ -7783,7 +7761,8 @@ ELECTROBUN_EXPORT uint32_t getWindowStyle(bool borderless, bool titled, bool clo
 // Webview functions
 
 
-AbstractView* initCEFWebview(uint32_t webviewId,
+static AbstractView* createCEFWebview(AllowedProtocols policy,
+                         uint32_t webviewId,
                          void* window,
                          const char* renderer,
                          const char* url,
@@ -7813,7 +7792,7 @@ AbstractView* initCEFWebview(uint32_t webviewId,
                 partitionIdentifier, navigationCallback, webviewEventHandler,
                 eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
                 electrobunPreloadScript, customPreloadScript, sandbox,
-                startTransparent, startPassthrough
+                startTransparent, startPassthrough, policy
             );
             
             if (webview->creationFailed) {
@@ -7859,6 +7838,34 @@ AbstractView* initCEFWebview(uint32_t webviewId,
     });
 
     return result;
+}
+
+// Preserve the legacy entry point. Only initWebview supplies an explicit
+// protocol policy; direct construction must not inherit another view's grant.
+AbstractView* initCEFWebview(uint32_t webviewId,
+                         void* window,
+                         const char* renderer,
+                         const char* url,
+                         double x, double y,
+                         double width, double height,
+                         bool autoResize,
+                         const char* partitionIdentifier,
+                         DecideNavigationCallback navigationCallback,
+                         WebviewEventHandler webviewEventHandler,
+                         HandlePostMessage eventBridgeHandler,
+                         HandlePostMessage bunBridgeHandler,
+                         HandlePostMessage internalBridgeHandler,
+                         const char* electrobunPreloadScript,
+                         const char* customPreloadScript,
+                         const char* viewsRoot,
+                         bool sandbox,
+                         bool startTransparent,
+                         bool startPassthrough) {
+    return createCEFWebview({false, false}, webviewId, window, renderer, url,
+        x, y, width, height, autoResize, partitionIdentifier, navigationCallback,
+        webviewEventHandler, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
+        electrobunPreloadScript, customPreloadScript, viewsRoot, sandbox,
+        startTransparent, startPassthrough);
 }
 
 // Global flags set by setNextWebviewFlags, consumed by initWebview
@@ -7963,10 +7970,6 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
     g_nextWebviewFlags = {false, false};
     const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
     g_nextAllowedProtocols = {true, false};
-    {
-        std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
-        g_allowedProtocols[webviewId] = allowedProtocols;
-    }
 
     // TODO: Implement transparent handling for Linux
 
@@ -7982,16 +7985,20 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
     AbstractView* view = nullptr;
     if (isCEFAvailable()) {
         if (!sessionNetwork.use(partitionIdentifier ? partitionIdentifier : "", nullptr)) {
-            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
-            g_allowedProtocols.erase(webviewId);
             return nullptr;
         }
-        view = initCEFWebview(webviewId, window, renderer, url, x, y, width, height, autoResize,
+        view = createCEFWebview(allowedProtocols, webviewId, window, renderer, url, x, y, width, height, autoResize,
                               partitionIdentifier, navigationCallback, webviewEventHandler,
                               eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
                               electrobunPreloadScript, customPreloadScript, viewsRoot, sandbox,
                               startTransparent, startPassthrough);
     } else {
+        // GTK can load before registration. CEF instead carries its own
+        // policy through async creation without publishing a pending ID.
+        {
+            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
+            g_allowedProtocols[webviewId] = allowedProtocols;
+        }
         view = initGTKWebkitWebview(webviewId, window, renderer, url, x, y, width, height, autoResize,
                                     partitionIdentifier, navigationCallback, webviewEventHandler,
                                     eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,

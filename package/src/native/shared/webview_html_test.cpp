@@ -1,5 +1,6 @@
 #include "webview_html.h"
 #include "asset_read.h"
+#include "cef_asset_access.h"
 #include <sstream>
 #include <atomic>
 #include <cassert>
@@ -196,7 +197,116 @@ static void assetReads() {
     }
 }
 
+static void assetAccess() {
+    using electrobun::CefAssetOwner;
+    using electrobun::CefAssetResponse;
+    using electrobun::WebviewResponseBody;
+    electrobun::CefAssetRegistry browsers;
+    WebviewHTML documents;
+    int loads = 0;
+    auto load = [&](uint32_t id, bool appData, WebviewResponseBody& body) {
+        ++loads;
+        if (appData) body.startFile() = "user data";
+        else body.startHTML(documents.snapshot(id));
+        return true;
+    };
+    auto denied = [](CefAssetResponse& response) {
+        int count = -1;
+        char byte = '?';
+        assert(!response.ready() && !response.size());
+        assert(!response.read(&byte, 1, count) && count == 0 && byte == '?');
+    };
+    constexpr auto views = "views://internal/index.html";
+    constexpr auto data = "appdata://files/log";
+
+    // Missing browser, creation failure, or a late callback after owner loss
+    // must never route a request through the fallback view ID.
+    CefAssetResponse absent(browsers.find(91));
+    assert(!absent.open(views, load));
+    denied(absent);
+    auto failed = std::make_shared<CefAssetOwner>(7, true, true);
+    assert(!browsers.publish(91, failed));
+    failed->retire();
+    failed->activate();
+    assert(!browsers.publish(91, failed));
+    assert(!browsers.find(91));
+    assert(!browsers.publish(91, nullptr));
+
+    auto first = std::make_shared<CefAssetOwner>(7, true, false);
+    documents.attach(7, first.get());
+    documents.set(7, "first");
+    first->activate();
+    assert(browsers.publish(91, first));
+    assert(browsers.publish(92, first));
+    auto grant = browsers.find(91);
+    CefAssetResponse request(grant), cancelled(grant), stale(grant);
+    assert(!request.open(data, load));
+    assert(!request.open("https://example.com", load));
+    assert(!request.open("views2://files/log", load));
+    assert(!request.open("appdata:/files/log", load));
+    assert(!loads);
+    assert(request.open(views, load));
+    char buf[16] = {};
+    int count = -1;
+    assert(request.read(buf, 2, count) && count == 2 && std::string(buf, 2) == "fi");
+    assert(cancelled.open(views, load));
+    assert(cancelled.read(buf, 2, count));
+    cancelled.cancel();
+    denied(cancelled);
+    assert(!cancelled.open(views, load));
+    assert(request.ready());
+
+    CefAssetResponse popup(browsers.find(92));
+    assert(popup.open(views, load));
+    browsers.close(92);
+    denied(popup);
+    assert(!browsers.find(92) && request.ready());
+    assert(request.read(buf, 1, count) && count == 1 && buf[0] == 'r');
+
+    // A handler created before reuse cannot start a new read, or finish
+    // delivering an old one. Closing its browser leaves the new view alone.
+    first->retire();
+    auto second = std::make_shared<CefAssetOwner>(7, false, true);
+    documents.attach(7, second.get());
+    documents.set(7, "second");
+    second->activate();
+    assert(browsers.publish(93, second));
+    assert(!browsers.publish(93, first));
+    assert(!stale.open(views, load));
+    assert(!browsers.find(91));
+    denied(request);
+    browsers.close(91);
+    CefAssetResponse current(browsers.find(93));
+    assert(!current.open(views, load));
+    assert(loads == 3);
+    assert(current.open(data, load));
+    assert(current.read(buf, 4, count) && count == 4 && std::string(buf, 4) == "user");
+    assert(browsers.publish(93, second));
+    denied(current);
+
+    // Cancellation and retirement can occur while Open is blocked in I/O.
+    // Neither is allowed to turn into a response once that loader returns.
+    for (bool cancel : {true, false}) {
+        CefAssetResponse pending(browsers.find(93));
+        bool called = false;
+        assert(!pending.open(data, [&](uint32_t, bool, WebviewResponseBody& body) {
+            called = true;
+            std::thread teardown([&] {
+                if (cancel) pending.cancel();
+                else second->retire();
+            });
+            body.startFile() = "buffered";
+            teardown.join();
+            return true;
+        }));
+        assert(called);
+        denied(pending);
+    }
+    browsers.close(93);
+}
+
 int main() {
+    assetAccess();
     assetReads();
     responseReads();
     ffiCopiesAndEmptyHTML();

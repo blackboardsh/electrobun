@@ -97,6 +97,7 @@ function resolveNativeWrapper() {
 			"retained_view_callback.h",
 			"webview_html.cpp",
 			"webview_html.h",
+			"cef_asset_access.h",
 			"windows_asar.h",
 			"windows_asset_stream.h",
 			"windows_dialog_options.h",

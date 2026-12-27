@@ -130,7 +130,9 @@ describe("Windows CEF lifecycle", () => {
 		expect(browserCreation).toContain('"about:blank"');
 		expect(browserCreation).toContain("MarkInitialBrowserCreationPending()");
 		expect(browserCreation).toContain("SetBrowserCreatedCallback(");
-		expect(browserCreation.indexOf("browserToWebviewMap[browser->GetIdentifier()]")).toBeLessThan(
+		const publish = browserCreation.indexOf("browserAssets.publish(browser->GetIdentifier(), readyView->assetOwner)");
+		expect(publish).toBeGreaterThanOrEqual(0);
+		expect(publish).toBeLessThan(
 			browserCreation.indexOf("readyView->setBrowser(browser)"),
 		);
 		expect(browserCreation.indexOf("view->pendingStartTransparent = startTransparent")).toBeLessThan(
