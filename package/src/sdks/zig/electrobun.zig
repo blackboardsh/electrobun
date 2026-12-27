@@ -164,6 +164,20 @@ pub const WebviewLifecycleEvent = struct {
     const max_bytes = 32768;
 };
 
+/// Latest observed native main-document state. The committed URL excludes
+/// provisional loads and same-document changes. It can be empty.
+pub const WebviewLifecycleState = struct {
+    webviewId: u32,
+    sequence: u64,
+    navigationId: u64, // Zero when there is no active navigation.
+    documentEpoch: u64,
+    loading: bool,
+    rendererGone: bool,
+    committedURL: []const u8,
+
+    const max_bytes = WebviewLifecycleEvent.max_bytes;
+};
+
 pub const WebviewEventHandler = *const fn (u32, [*:0]const u8, [*:0]const u8) callconv(.c) void;
 pub const WebviewPostMessageHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
 pub const StatusItemHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
@@ -2529,6 +2543,7 @@ pub const Core = struct {
         read_webview_request: ?ReadWebviewPayloadFn,
         reply_webview_request: ?ReplyWebviewRequestFn,
         read_webview_lifecycle_event: ?ReadWebviewPayloadFn,
+        get_webview_lifecycle_state: ?ReadWebviewPayloadFn,
         set_launch_wake_handler: ?SetLaunchWakeHandlerFn,
         read_launch_event: ?ReadLaunchEventFn,
         set_url_open_handler: SetURLOpenHandlerFn,
@@ -2757,6 +2772,7 @@ pub const Core = struct {
                 .read_webview_request = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewRequest"),
                 .reply_webview_request = lib.lookup(ReplyWebviewRequestFn, "electrobunReplyWebviewRequest"),
                 .read_webview_lifecycle_event = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewLifecycleEvent"),
+                .get_webview_lifecycle_state = lib.lookup(ReadWebviewPayloadFn, "electrobunGetWebviewLifecycleState"),
                 .set_launch_wake_handler = lib.lookup(SetLaunchWakeHandlerFn, "electrobunSetLaunchWakeHandler"),
                 .read_launch_event = lib.lookup(ReadLaunchEventFn, "electrobunReadLaunchEvent"),
                 .set_url_open_handler = lib.lookup(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return error.MissingCoreSymbol,
@@ -3570,6 +3586,20 @@ pub const Core = struct {
         return self.readWebviewPayload(WebviewLifecycleEvent, read, webview_id);
     }
 
+    /// Query after draining or a sequence gap without consuming any events.
+    /// Returns error.Unavailable without a lifecycle subscription or on older
+    /// cores, error.WouldBlock before tracking, and error.InvalidHandle after
+    /// removal. Call deinit() on the result to release its owned URL.
+    pub fn getWebviewLifecycleState(self: *Core, webview_id: u32) !std.json.Parsed(WebviewLifecycleState) {
+        const get = self.symbols.get_webview_lifecycle_state orelse return error.Unavailable;
+        const parsed = try self.readWebviewPayload(WebviewLifecycleState, get, webview_id);
+        errdefer parsed.deinit();
+        const state = parsed.value;
+        if (state.sequence == 0 or state.loading != (state.navigationId != 0) or
+            (state.rendererGone and state.loading)) return error.ElectrobunCoreFailure;
+        return parsed;
+    }
+
     fn readWebviewPayload(self: *Core, comptime Payload: type, read: ReadWebviewPayloadFn, webview_id: u32) !std.json.Parsed(Payload) {
         var small: [2048]u8 = undefined;
         var buffer: []u8 = &small;
@@ -3578,8 +3608,8 @@ pub const Core = struct {
         var status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
         if (status == 7) {
             if (len <= small.len or len > Payload.max_bytes) return error.ElectrobunCoreFailure;
-            // Queue overflow can replace the head between reads. Cover the
-            // largest event in one retry, with no allocation on empty reads.
+            // A snapshot or queue head can change between reads. Cover the
+            // largest payload in one retry, with no allocation on empty reads.
             buffer = try self.allocator.alloc(u8, Payload.max_bytes);
             len = 0;
             status = read(webview_id, buffer.ptr, @intCast(buffer.len), &len);
@@ -6495,6 +6525,86 @@ test "webview lifecycle retries a changed queue head, owns event strings and val
     try std.testing.expectEqual(-3, gone.value.code);
     try std.testing.expectEqualStrings("crashed", gone.value.reason);
     try std.testing.expectEqualStrings("https://example.org/🐇", gone.value.url);
+}
+
+test "webview lifecycle state recovers an owned snapshot without draining or subscribing" {
+    const Native = struct {
+        const active =
+            \\{"webviewId":42,"sequence":18446744073709551615,"navigationId":9007199254740993,"documentEpoch":7,"loading":true,"rendererGone":false,"committedURL":"https://example.org/雪","extra":1}
+        ;
+        const gone =
+            \\{"webviewId":42,"sequence":90,"navigationId":0,"documentEpoch":7,"loading":false,"rendererGone":true,"committedURL":""}
+        ;
+        const invalid =
+            \\{"webviewId":42,"sequence":90,"navigationId":0,"documentEpoch":7,"loading":true,"rendererGone":false,"committedURL":""}
+        ;
+        var payload: []const u8 = "";
+        var drains: usize = 0;
+        var observing = false;
+        fn wake(_: u32) callconv(.c) void {}
+        fn set(handler: ?WebviewLifecycleWakeHandler) callconv(.c) u32 {
+            observing = handler != null;
+            return 0;
+        }
+        fn read(_: u32, _: [*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            drains += 1;
+            return 8;
+        }
+        fn get(id: u32, dst: [*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            if (!observing) return 1;
+            if (id == 43) return 6;
+            if (id == 44) {
+                len.* = WebviewLifecycleState.max_bytes + 1;
+                return 7;
+            }
+            if (payload.len == 0) return 8;
+            const size = if (payload.len == active.len) WebviewLifecycleState.max_bytes else payload.len;
+            len.* = @intCast(size);
+            if (capacity < size) return 7;
+            @memcpy(dst[0..payload.len], payload);
+            @memset(dst[payload.len..size], ' ');
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.webview_lifecycle_registered = false;
+    core.symbols.set_webview_lifecycle_wake_handler = Native.set;
+    core.symbols.read_webview_lifecycle_event = Native.read;
+    core.symbols.get_webview_lifecycle_state = null;
+    try core.setWebviewLifecycleWakeHandler(Native.wake);
+    try std.testing.expectError(error.Unavailable, core.getWebviewLifecycleState(42));
+    try core.setWebviewLifecycleWakeHandler(null);
+    core.symbols.get_webview_lifecycle_state = Native.get;
+    try std.testing.expectError(error.Unavailable, core.getWebviewLifecycleState(42));
+    try std.testing.expect(!Native.observing);
+    try core.setWebviewLifecycleWakeHandler(Native.wake);
+    defer core.setWebviewLifecycleWakeHandler(null) catch unreachable;
+    try std.testing.expectError(error.WouldBlock, core.getWebviewLifecycleState(42));
+    try std.testing.expectError(error.InvalidHandle, core.getWebviewLifecycleState(43));
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getWebviewLifecycleState(44));
+    Native.payload = Native.active;
+    const active = try core.getWebviewLifecycleState(42);
+    defer active.deinit();
+    try std.testing.expectEqual(0, Native.drains);
+    try std.testing.expectError(error.WouldBlock, core.readWebviewLifecycleEvent(42));
+    const repeated = try core.getWebviewLifecycleState(42);
+    defer repeated.deinit();
+    try std.testing.expectEqual(1, Native.drains);
+    try std.testing.expectEqual(std.math.maxInt(u64), active.value.sequence);
+    try std.testing.expectEqual(active.value.sequence, repeated.value.sequence);
+    try std.testing.expectEqual(9007199254740993, active.value.navigationId);
+    try std.testing.expectEqual(7, active.value.documentEpoch);
+    try std.testing.expect(active.value.loading and !active.value.rendererGone);
+    Native.payload = Native.gone;
+    const gone = try core.getWebviewLifecycleState(42);
+    defer gone.deinit();
+    try std.testing.expect(gone.value.rendererGone and !gone.value.loading and gone.value.navigationId == 0);
+    try std.testing.expectEqualStrings("", gone.value.committedURL);
+    try std.testing.expectEqualStrings("https://example.org/雪", active.value.committedURL);
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getWebviewLifecycleState(45));
+    Native.payload = Native.invalid;
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.getWebviewLifecycleState(42));
 }
 
 test "launch wake can detach immediately and reads do not consume short buffers" {

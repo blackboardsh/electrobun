@@ -58,6 +58,66 @@ webview_lifecycle_probes_borrows_and_unsubscribes_only_owner :: proc(t: ^testing
 	testing.expect(t, webview_test_handler == nil)
 }
 
+webview_test_snapshot: string
+webview_test_get_state :: proc "c" (view: u32, dst: [^]u8, capacity: u32, size: ^u32) -> u32 {
+	if view == 24 { return 1 }
+	if view == 25 {
+		size^ = WEBVIEW_LIFECYCLE_LIMIT + 1
+		return 7
+	}
+	if view != 23 { return 6 }
+	if webview_test_snapshot == "" { return 8 }
+	size^ = u32(len(webview_test_snapshot))
+	if capacity < size^ { return 7 }
+	copy(dst[:size^], webview_test_snapshot)
+	return 0
+}
+
+@(test)
+webview_lifecycle_state_probes_and_repeats_without_consuming :: proc(t: ^testing.T) {
+	core := Core{allocator = context.allocator}
+	_, _, missing := getWebviewLifecycleState(&core, 23, nil)
+	testing.expect(t, missing == .Unavailable)
+	core.symbols.electrobunGetWebviewLifecycleState = webview_test_get_state
+	webview_test_snapshot = ""
+	defer webview_test_snapshot = ""
+	_, _, disabled := getWebviewLifecycleState(&core, 24, nil)
+	_, _, waiting := getWebviewLifecycleState(&core, 23, nil)
+	_, _, removed := getWebviewLifecycleState(&core, 99, nil)
+	_, _, oversized := getWebviewLifecycleState(&core, 25, nil)
+	testing.expect(t, disabled == .Unavailable && waiting == .WouldBlock && removed == .InvalidHandle && oversized == .Failed)
+	webview_test_snapshot = `{"webviewId":23,"sequence":18446744073709551615,"navigationId":9223372036854775808,"documentEpoch":7,"loading":true,"rendererGone":false,"committedURL":"https://雪.test/\u0077"}`
+	_, size, probe := getWebviewLifecycleState(&core, 23, nil)
+	testing.expect(t, probe == .BufferTooSmall && size == len(webview_test_snapshot))
+	dst: [WEBVIEW_LIFECYCLE_LIMIT]u8
+	n, short := getWebviewLifecycleStateJSON(&core, 23, dst[:8])
+	testing.expect(t, short == .BufferTooSmall && n == size)
+	for _ in 0..<2 {
+		state, count, status := getWebviewLifecycleState(&core, 23, dst[:])
+		testing.expect(t, status == .Ok && count == size && state.webview_id == 23)
+		testing.expect(t, state.sequence == max(u64) && state.navigation_id == 1<<63 && state.document_epoch == 7)
+		testing.expect(t, state.loading && !state.renderer_gone && state.committed_url == "https://雪.test/w")
+	}
+	webview_test_snapshot = `{"webviewId":23,"sequence":3,"navigationId":0,"documentEpoch":0,"loading":false,"rendererGone":true,"committedURL":""}`
+	gone, _, ok := getWebviewLifecycleState(&core, 23, dst[:])
+	testing.expect(t, ok == .Ok && gone.renderer_gone && !gone.loading && gone.navigation_id == 0 && gone.committed_url == "")
+
+	buffer: [512]u8
+	for fields in ([]string{
+		`"webviewId":22,"sequence":1,"loading":false,"navigationId":0`,
+		`"webviewId":23,"sequence":0,"loading":false,"navigationId":0`,
+		`"webviewId":23,"sequence":18446744073709551616,"loading":false,"navigationId":0`,
+		`"webviewId":23,"sequence":1,"loading":1,"navigationId":0`,
+		`"webviewId":23,"sequence":1,"loading":true,"navigationId":0`,
+		`"webviewId":23,"sequence":1,"loading":true,"navigationId":1`,
+		`"webviewId":23,"sequence":1,"loading":false`,
+	}) {
+		webview_test_snapshot = fmt.bprintf(buffer[:], `%s"documentEpoch":0,"rendererGone":true,"committedURL":"",%s}`, "{", fields)
+		_, _, invalid := getWebviewLifecycleState(&core, 23, dst[:])
+		testing.expect(t, invalid == .Failed)
+	}
+}
+
 @(test)
 webview_lifecycle_phase_and_integer_validation :: proc(t: ^testing.T) {
 	buffer: [512]u8

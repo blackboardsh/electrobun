@@ -1350,6 +1350,7 @@ Symbols :: struct {
 	electrobunReadWebviewRequest:           ReadWebviewLifecycleEventFn,
 	electrobunReplyWebviewRequest:          ReplyWebviewRequestFn,
 	electrobunReadWebviewLifecycleEvent:    ReadWebviewLifecycleEventFn,
+	electrobunGetWebviewLifecycleState:     ReadWebviewLifecycleEventFn,
 	electrobunReadLaunchEvent:              ReadLaunchEventFn,
 	electrobunGetLoginItem:                  GetLoginItemFn,
 	electrobunSetLoginItem:                  SetLoginItemFn,
@@ -5361,6 +5362,18 @@ WebviewLifecycleEvent :: struct {
 	reason: string,
 }
 
+// Latest observed native main-document state. The committed URL excludes
+// provisional loads and same-document changes. It can be empty.
+WebviewLifecycleState :: struct {
+	webview_id: u32,
+	sequence: u64,
+	navigation_id: u64, // Zero when there is no active navigation.
+	document_epoch: u64,
+	loading: bool,
+	renderer_gone: bool,
+	committed_url: string,
+}
+
 @(private = "file")
 webview_lifecycle_generation: u64
 
@@ -5388,6 +5401,12 @@ readWebviewLifecycleJSON :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (n:
 	return read_webview_record(self.symbols.electrobunReadWebviewLifecycleEvent, webview_id, dst, WEBVIEW_LIFECYCLE_LIMIT)
 }
 
+// A nil or short dst reports the required size. The snapshot can change
+// between calls, so prefer a reusable WEBVIEW_LIFECYCLE_LIMIT byte buffer.
+getWebviewLifecycleStateJSON :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (n: int, status: CoreStatus) {
+	return read_webview_record(self.symbols.electrobunGetWebviewLifecycleState, webview_id, dst, WEBVIEW_LIFECYCLE_LIMIT)
+}
+
 @(private = "file")
 read_webview_record :: proc(read: ReadWebviewLifecycleEventFn, webview_id: u32, dst: []u8, limit: int) -> (n: int, status: CoreStatus) {
 	if read == nil { return 0, .Unavailable }
@@ -5412,6 +5431,44 @@ readWebviewLifecycleEvent :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (e
 	event, ok = decode_webview_lifecycle(dst[:n], self.allocator)
 	if !ok || event.webview_id != webview_id { return {}, 0, .Failed }
 	return event, n, .Ok
+}
+
+// Query after draining or a sequence gap without consuming any events.
+// Returns Unavailable without a lifecycle subscription or on older cores,
+// WouldBlock before tracking, and InvalidHandle after removal. The committed
+// URL borrows dst until its next use. On BufferTooSmall n is the required size.
+getWebviewLifecycleState :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (state: WebviewLifecycleState, n: int, status: CoreStatus) {
+	n, status = getWebviewLifecycleStateJSON(self, webview_id, dst)
+	if status != .Ok { return {}, n, status }
+	Field :: enum { webviewId, sequence, navigationId, documentEpoch, loading, rendererGone, committedURL }
+	fields: [Field]json.Token
+	if !host_record_fields(string(dst[:n]), &fields) { return {}, 0, .Failed }
+	for token, field in fields {
+		switch field {
+		case .webviewId, .sequence, .navigationId, .documentEpoch:
+			v, valid := host_record_integer(token)
+			if !valid || v < 0 || v > i128(max(u64)) { return {}, 0, .Failed }
+			#partial switch field {
+			case .webviewId:
+				if v != i128(webview_id) { return {}, 0, .Failed }
+				state.webview_id = webview_id
+			case .sequence: state.sequence = u64(v)
+			case .navigationId: state.navigation_id = u64(v)
+			case .documentEpoch: state.document_epoch = u64(v)
+			}
+		case .loading, .rendererGone:
+			if token.kind != .True && token.kind != .False { return {}, 0, .Failed }
+			if field == .loading { state.loading = token.kind == .True } else { state.renderer_gone = token.kind == .True }
+		case .committedURL:
+			url, valid := webview_string(dst[:n], token, self.allocator)
+			if !valid { return {}, 0, .Failed }
+			state.committed_url = url
+		}
+	}
+	if state.sequence == 0 || state.loading != (state.navigation_id != 0) || (state.renderer_gone && state.loading) {
+		return {}, 0, .Failed
+	}
+	return state, n, .Ok
 }
 
 // Borrow ordinary strings directly. Only escaped strings need a temporary
@@ -5767,7 +5824,7 @@ optional_core_symbol :: proc(name: string) -> bool {
 		return true
 	case "electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest":
 		return true
-	case "electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent":
+	case "electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent", "electrobunGetWebviewLifecycleState":
 		return true
 	case "electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent",
 	     "electrobunClaimInstance", "electrobunReleaseInstance":
