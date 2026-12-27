@@ -46,6 +46,7 @@
 #include "webkit_partition_context.h"
 #include "webkit_mask.h"
 #include "webkit_focus.h"
+#include "webkit_lifecycle.h"
 #include <gio/gio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -1028,6 +1029,7 @@ private:
     std::atomic<bool> owner_detached_{false};
     std::atomic<bool> initial_browser_creation_pending_{false};
     electrobun::DeferredNavigation navigation_;
+    lifecycle::CefNavigation lifecycle_;
     guint layout_interval_source_id_ = 0;
     
     // OSR (Off-Screen Rendering) members for transparency
@@ -1374,6 +1376,11 @@ public:
     // Static debounce timestamp for ctrl+click handling
     static double lastCtrlClickTime;
 
+    bool observesBrowser(CefRefPtr<CefBrowser> browser) const {
+        // DevTools can share this CefClient with the application browser.
+        return !owner_detached_.load() && !g_shuttingDown.load() && !browser->IsPopup();
+    }
+
     // Handle navigation requests
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
                        CefRefPtr<CefFrame> frame,
@@ -1414,6 +1421,8 @@ public:
                 std::string eventData = "{\"url\":\"" + escapedUrl +
                                        "\",\"isCmdClick\":true,\"modifierFlags\":0}";
                 // Use strdup to create persistent copies for the FFI callback
+                if (frame->IsMain() && observesBrowser(browser))
+                    lifecycle_.before(webview_id_, url, false, false);
                 webview_event_handler_(webview_id_, strdup("new-window-open"), strdup(eventData.c_str()));
                 traceCEFNavigation(webview_id_, "cancel-modifier-navigation", url);
                 return true;  // Cancel navigation
@@ -1432,6 +1441,8 @@ public:
             }
         }
 
+        if (frame->IsMain() && observesBrowser(browser))
+            lifecycle_.before(webview_id_, url, shouldAllow, is_redirect);
         // Fire will-navigate event with allowed status
         if (webview_event_handler_) {
             // Escape URL for JSON
@@ -1486,10 +1497,12 @@ public:
     void OnLoadStart(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override {
-        if (frame->IsMain() && webview_event_handler_) {
+        if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-start", url);
-            webview_event_handler_(webview_id_, strdup("did-commit-navigation"), strdup(url.c_str()));
+            if (observesBrowser(browser)) lifecycle_.commit(webview_id_, url);
+            if (webview_event_handler_)
+                webview_event_handler_(webview_id_, strdup("did-commit-navigation"), strdup(url.c_str()));
         }
         if (frame->IsMain() && !owner_detached_.load() && load_commit_callback_) {
             load_commit_callback_();
@@ -1499,10 +1512,12 @@ public:
     void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                   CefRefPtr<CefFrame> frame,
                   int httpStatusCode) override {
-        if (frame->IsMain() && webview_event_handler_) {
+        if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-end", url, httpStatusCode);
-            webview_event_handler_(webview_id_, strdup("did-navigate"), strdup(url.c_str()));
+            if (observesBrowser(browser)) lifecycle_.finish(webview_id_, url, httpStatusCode);
+            if (webview_event_handler_)
+                webview_event_handler_(webview_id_, strdup("did-navigate"), strdup(url.c_str()));
         }
         
         // Call load end callback for deferred operations (like transparency)
@@ -1516,8 +1531,11 @@ public:
                      ErrorCode errorCode, const CefString& errorText,
                      const CefString& failedUrl) override {
         if (frame->IsMain()) {
+            const auto url = failedUrl.ToString();
+            if (observesBrowser(browser))
+                lifecycle_.fail(webview_id_, url, static_cast<int>(errorCode), errorCode == ERR_ABORTED);
             traceCEFNavigation(webview_id_, "load-error",
-                               failedUrl.ToString() + " " + errorText.ToString(),
+                               url + " " + errorText.ToString(),
                                static_cast<int>(errorCode));
         }
     }
@@ -1525,6 +1543,12 @@ public:
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                    TerminationStatus status, int errorCode,
                                    const CefString& errorString) override {
+        if (observesBrowser(browser)) {
+            const char* reason = status == TS_PROCESS_OOM ? "memory-limit" :
+                status == TS_PROCESS_WAS_KILLED ? "killed" :
+                status == TS_PROCESS_CRASHED ? "crashed" : "terminated";
+            lifecycle_.rendererGone(webview_id_, errorCode ? errorCode : static_cast<int>(status), reason);
+        }
         traceCEFNavigation(webview_id_, "renderer-terminated",
                            "status=" + std::to_string(static_cast<int>(status)) +
                            " " + errorString.ToString(), errorCode);
@@ -3008,6 +3032,7 @@ public:
     bool isHidden = false;
     
     // Navigation state tracking
+    WebKitLifecycle lifecycle{webviewId};
     bool lastNavigationWasBlocked = false;
     
     WebKitWebViewImpl(uint32_t webviewId,
@@ -3175,6 +3200,7 @@ public:
         
         // Connect navigation decision handler for both navigation callbacks AND navigation rules
         g_signal_connect(webview, "decide-policy", G_CALLBACK(onDecidePolicy), this);
+        lifecycle.watch(WEBKIT_WEB_VIEW(webview));
         
         // Page focus is native GTK state, independent of the page's JS bridges.
         electrobun::WebKitFocus::watch(webview, webviewId,
@@ -3233,6 +3259,7 @@ public:
     ~WebKitWebViewImpl() {
         releasePartitionContextIfNeeded();
         if (webview) {
+            lifecycle.retire(WEBKIT_WEB_VIEW(webview));
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
             webview = nullptr;
         }
@@ -3330,6 +3357,7 @@ public:
             auto* wrapper = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(webview), "wrapper"));
             GtkWidget* widget_to_destroy = wrapper && wrapper == gtk_widget_get_parent(webview)
                 ? wrapper : webview;
+            lifecycle.retire(WEBKIT_WEB_VIEW(webview));
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
             webview = nullptr;  // Clear our reference immediately
             
@@ -3609,6 +3637,7 @@ public:
                     std::string eventData = "{\"url\":\"" + escapedUrl +
                                            "\",\"isCmdClick\":true,\"modifierFlags\":0}";
                     // Use strdup to create persistent copies for the FFI callback
+                    impl->lifecycle.policy(webview, uri, false);
                     impl->eventHandler(impl->webviewId, strdup("new-window-open"), strdup(eventData.c_str()));
 
                     webkit_policy_decision_ignore(decision);
@@ -3627,6 +3656,7 @@ public:
                 }
             }
 
+            impl->lifecycle.policy(webview, uri, shouldAllow);
             // Fire will-navigate event with allowed status
             if (impl->eventHandler) {
                 // Escape URL for JSON
@@ -11886,6 +11916,10 @@ static gboolean linux_signal_pipe_read(GIOChannel* source, GIOCondition conditio
     }
 
     return G_SOURCE_CONTINUE;
+}
+
+ELECTROBUN_EXPORT void setWebviewLifecycleHandler(lifecycle::Handler handler) {
+    lifecycle::setHandler(handler);
 }
 
 ELECTROBUN_EXPORT void setQuitRequestedHandler(QuitRequestedHandler handler) {
