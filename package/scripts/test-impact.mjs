@@ -77,6 +77,17 @@ for (const [name, { js, go = name, odin = name, spark }] of Object.entries(deskt
 	bindings.add(host);
 	featureEdges.push([core, host], [host, probe], [src + "sdks/hop/index.ts", probe], [host, src + "hop/native/test-linux.sh"]);
 }
+// Both tests consume the worker through a staged devkit. Keep these edges
+// revision-specific so a newly introduced probe is attributed to its own tree.
+for (const name of ["hop/native/fixture/sidecar/echo.ts", "hop/native/worker.zig", "hop/native/build-target.py",
+	"browser/hop/compiler-cli.mjs", "browser/hop/compiler.js"]) {
+	featureEdges.push([src + name, sparkWorker], [src + name, sparkSidecars]);
+}
+for (const name of ["hop/native/fixture/sidecar/main.ts", "hop/native/fixture/sidecar/witness.c",
+	"hop/native/sidecars.zig", "hop/native/lifecycle.zig", "sdks/hop/index.ts",
+	"hop/native/aot/compile.mjs", "hop/native/aot/gen-bridge.mjs", "hop/native/aot/bridge.c"]) {
+	featureEdges.push([src + name, sparkSidecars]);
+}
 const externalEdges = [
 	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[src + "core/webview_lifecycle.zig", src + "shared/webview-lifecycle-native.test.ts"],
@@ -110,10 +121,6 @@ const externalEdges = [
 	["@Resources/sidecars/sidecars.json", src + "core/sidecar_manifest.zig"],
 	[src + "core/sidecar_abi.zig", src + "sdks/main/proc/sidecarNative.ts"],
 	[src + "core/sidecar_abi.zig", src + "hop/native/sidecars.zig"],
-	...["fixture/sidecar/main.ts", "fixture/sidecar/witness.c", "fixture/sidecar/echo.ts",
-		"sidecars.zig", "lifecycle.zig", "worker.zig"].map(name => [src + "hop/native/" + name, sparkSidecars]),
-	...["hop/native/fixture/sidecar/echo.ts", "hop/native/worker.zig", "hop/native/build-target.py",
-		"browser/hop/compiler-cli.mjs", "browser/hop/compiler.js"].map(name => [src + name, sparkWorker]),
 	[src + "sdks/main/proc/sidecarNative.ts", src + "sdks/main/__tests__/sidecar-rpc.app.ts"],
 	[src + "sdks/main/__tests__/sidecar-rpc-echo.zig", src + "sdks/main/__tests__/sidecar-rpc.app.ts"],
 	...["electrobun", "window_state", "sidecar_rpc"].map(name =>

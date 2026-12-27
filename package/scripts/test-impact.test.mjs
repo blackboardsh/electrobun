@@ -294,6 +294,22 @@ test("the headless Spark worker runs on every host while the packaged witness re
 	assert.deepEqual(targets(witness, "spark-worker"), []);
 });
 
+test("a compiler change selects sidecar probes only from a revision that can run them", () => {
+	const compiler = src + "browser/hop/compiler-cli.mjs";
+	const base = { revision: "old", files: new Map([[compiler, ""]]) };
+	const head = { revision: "new", files: new Map([...base.files, [src + "hop/native/test-worker.mjs", ""],
+		[src + "hop/native/test-sidecars.mjs", ""], [src + "hop/native/aot/bridge.c", ""]]) };
+	for (const [a, b] of [[base, head], [head, base]]) {
+		const r = analyze(a, b, [compiler]);
+		for (const suite of ["spark-worker", "spark-sidecars"]) {
+			assert.equal(r.recommendations.find(s => s.suite === suite)?.revision, "new");
+		}
+	}
+	const native = analyze(base, head, [src + "hop/native/aot/bridge.c"]);
+	assert.deepEqual(targets(native, "spark-sidecars"), ["macos"]);
+	assert.deepEqual(targets(native, "spark-worker"), []);
+});
+
 test("Core features reach the native bindings, Spark host and guest, and TypeScript contract tests", () => {
 	for (const [feature, binding, host, guestTest, odin] of [
 		["webview_lifecycle", "webviewLifecycle", "view_lifecycle", "test-view-lifecycle", "webview_lifecycle"],
