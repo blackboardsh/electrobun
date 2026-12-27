@@ -1,3 +1,5 @@
+import type { SaveAsOptions, SaveAsResult } from "../proc/saveAs";
+export type { SaveAsOptions, SaveAsResult } from "../proc/saveAs";
 import { loginItem, relaunchArguments, type LifecycleStatus, type LoginItemResult } from "../proc/lifecycle";
 import { statuses } from "../proc/coreStatus";
 export type { LifecycleStatus, LoginItemResult, LoginItemState } from "../proc/lifecycle";
@@ -247,6 +249,12 @@ process.exit = ((code?: number) => {
 		_originalProcessExit(code ?? 0);
 	}
 }) as typeof process.exit;
+
+/**
+ * Ask the user for a destination without writing the file. Only "ok" has a path.
+ * Dismissal and abort return "cancelled". Closing the owner returns "invalid_handle".
+ */
+export const saveAs = (options: SaveAsOptions): Promise<SaveAsResult> => ffi.saveAs(options);
 
 export const openFileDialog = async (
 	opts: {

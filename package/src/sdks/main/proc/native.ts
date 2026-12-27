@@ -1,3 +1,4 @@
+import { createSaveDialogs } from "./saveAs";
 import { dirname, join } from "path";
 import { closeSync } from "node:fs";
 import { Socket } from "node:net";
@@ -2331,6 +2332,7 @@ const _ffiImpl = {
 			core_.symbols.setExitOnLastWindowClosed(params.enabled);
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
+			saveDialogs.stop();
 			displayEvents.stop();
 			stopLaunchEvents();
 			shutdownUpdater();
@@ -2561,7 +2563,25 @@ const _ffiImpl = {
 	},
 };
 
+const saveSymbols = optionalSymbols(coreFileName, {
+	electrobunSaveAs: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunReadSaveAs: {
+		args: [FFIType.u32, FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunCancelSaveAs: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+	electrobunReleaseSaveAs: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+const saveDialogs = createSaveDialogs(
+	() => trusted ? saveSymbols() : undefined,
+	wake => new JSCallback(wake, { args: [FFIType.u64], returns: "void", threadsafe: true }),
+);
+
 export const ffi = {
+	saveAs: saveDialogs.saveAs,
 	// Never route login settings or restart arguments over the worker bridge.
 	lifecycle: {
 		getLoginItem: (state: Uint32Array) =>
@@ -2711,6 +2731,7 @@ export const WGPUBridge = {
 // Worker management. Move to a different file
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
+	saveDialogs.stop();
 	displayEvents.stop();
 	stopLaunchEvents();
 	shutdownUpdater();
@@ -2754,6 +2775,7 @@ process.on("SIGTERM", () => {
 
 const windowCloseCallback = new JSCallback(
 	(id) => {
+		saveDialogs.close(id);
 		const handler = electrobunEventEmitter.events.window.close;
 		const event = handler({
 			id,
