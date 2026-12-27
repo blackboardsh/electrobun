@@ -2260,13 +2260,8 @@ fn lookupWindowState(window_id: u32) ?WindowState {
     return window_registry.get(window_id);
 }
 
-fn lookupWindowPtr(window_id: u32) WindowPtr {
-    const state = lookupWindowState(window_id) orelse return null;
-    return state.ptr;
-}
-
 fn requireWindowPtr(window_id: u32) WindowPtr {
-    const window_ptr = lookupWindowPtr(window_id);
+    const window_ptr = getWindowPointer(window_id);
     if (window_ptr == null) {
         setLastError("Window {d} not found", .{window_id});
     }
@@ -3281,6 +3276,7 @@ export fn getWindowStyle(
     nonactivating_panel: bool,
     hud_window: bool,
 ) u32 {
+    clearLastError();
     const GetWindowStyleFn = *const fn (
         bool,
         bool,
@@ -3536,9 +3532,41 @@ test "window list ABI returns complete ordered snapshots and excludes closed or 
     try std.testing.expectEqualSlices(u32, &.{ 5, 41, 99 }, &ids);
 }
 
+// Both checked window operations and boolean probes start here. Clear the
+// previous call's error even when a probe returns false for a closed window.
 export fn getWindowPointer(window_id: u32) WindowPtr {
     clearLastError();
-    return lookupWindowPtr(window_id);
+    const state = lookupWindowState(window_id) orelse return null;
+    return state.ptr;
+}
+
+test "checked window calls and optional probes do not inherit earlier handle errors" {
+    const previous = window_registry;
+    window_registry = .init(std.testing.allocator);
+    defer {
+        window_registry.deinit();
+        window_registry = previous;
+        clearLastError();
+    }
+    var token: u8 = 0;
+    var state = std.mem.zeroes(WindowState);
+    state.ptr = &token;
+    try window_registry.put(42, state);
+
+    minimizeWindow(9);
+    try std.testing.expectEqualStrings("Window 9 not found", std.mem.span(electrobun_core_last_error()));
+    try std.testing.expectEqual(state.ptr, requireWindowPtr(42));
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+
+    webviewFocus(0);
+    try std.testing.expectEqualStrings("Webview 0 not found", std.mem.span(electrobun_core_last_error()));
+    try std.testing.expect(!isWindowVisible(9));
+    try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+
+    _ = getWGPUViewNativeHandle(0);
+    try std.testing.expectEqualStrings("WGPUView 0 not found", std.mem.span(electrobun_core_last_error()));
+    setWindowTitle(7, "missing");
+    try std.testing.expectEqualStrings("Window 7 not found", std.mem.span(electrobun_core_last_error()));
 }
 
 export fn setWindowTitle(window_id: u32, title: [*:0]const u8) void {
@@ -3564,7 +3592,7 @@ export fn restoreWindow(window_id: u32) void {
 
 export fn isWindowMinimized(window_id: u32) bool {
     const IsWindowMinimizedFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_minimized = lookupNativeSymbol(IsWindowMinimizedFn, "isWindowMinimized") orelse return false;
     return is_window_minimized(window);
 }
@@ -3585,7 +3613,7 @@ export fn unmaximizeWindow(window_id: u32) void {
 
 export fn isWindowMaximized(window_id: u32) bool {
     const IsWindowMaximizedFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_maximized = lookupNativeSymbol(IsWindowMaximizedFn, "isWindowMaximized") orelse return false;
     return is_window_maximized(window);
 }
@@ -3599,7 +3627,7 @@ export fn setWindowFullScreen(window_id: u32, full_screen: bool) void {
 
 export fn isWindowFullScreen(window_id: u32) bool {
     const IsWindowFullScreenFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_full_screen = lookupNativeSymbol(IsWindowFullScreenFn, "isWindowFullScreen") orelse return false;
     return is_window_full_screen(window);
 }
@@ -3613,7 +3641,7 @@ export fn setWindowAlwaysOnTop(window_id: u32, always_on_top: bool) void {
 
 export fn isWindowAlwaysOnTop(window_id: u32) bool {
     const IsWindowAlwaysOnTopFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_always_on_top = lookupNativeSymbol(IsWindowAlwaysOnTopFn, "isWindowAlwaysOnTop") orelse return false;
     return is_window_always_on_top(window);
 }
@@ -3630,7 +3658,7 @@ export fn setWindowVisibleOnAllWorkspaces(window_id: u32, visible_on_all_workspa
 
 export fn isWindowVisibleOnAllWorkspaces(window_id: u32) bool {
     const IsWindowVisibleOnAllWorkspacesFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_visible_on_all_workspaces = lookupNativeSymbol(
         IsWindowVisibleOnAllWorkspacesFn,
         "isWindowVisibleOnAllWorkspaces",
@@ -3683,7 +3711,7 @@ export fn hideWindow(window_id: u32) void {
 
 export fn isWindowVisible(window_id: u32) bool {
     const IsWindowVisibleFn = *const fn (WindowPtr) callconv(.c) bool;
-    const window = lookupWindowPtr(window_id) orelse return false;
+    const window = getWindowPointer(window_id) orelse return false;
     const is_window_visible = lookupNativeSymbol(IsWindowVisibleFn, "isWindowVisible") orelse return false;
     return is_window_visible(window);
 }
@@ -3747,7 +3775,6 @@ export fn getWindowFrame(
 }
 
 export fn getWindowContentSize(window_id: u32, width: *f64, height: *f64) void {
-    clearLastError();
     const GetWindowContentSizeFn = *const fn (WindowPtr, *f64, *f64) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;
     const size = lookupNativeSymbol(GetWindowContentSizeFn, "getWindowContentSize") orelse return;
@@ -3755,7 +3782,6 @@ export fn getWindowContentSize(window_id: u32, width: *f64, height: *f64) void {
 }
 
 export fn getWindowContentOrigin(window_id: u32, x: *f64, y: *f64) void {
-    clearLastError();
     const GetWindowContentOriginFn = *const fn (WindowPtr, *f64, *f64) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;
     const get_window_content_origin = lookupOptionalNativeSymbol(
