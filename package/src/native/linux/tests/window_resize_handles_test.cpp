@@ -46,9 +46,23 @@ static int scaleOffset = 0;
 static int observedScale(GdkMonitor* monitor) {
     return gdk_monitor_get_scale_factor(monitor) + scaleOffset;
 }
+// Exercise real X11 property delivery without changing the desktop root.
+static Window testRoot = None;
+static int selectTestRoot(Display* display, Window root, long mask) {
+    return XSelectInput(display, testRoot ? testRoot : root, mask);
+}
+static int workOffset = 0;
+static void observedArea(GdkMonitor* monitor, GdkRectangle* rect) {
+    gdk_monitor_get_workarea(monitor, rect);
+    rect->height -= workOffset;
+}
+#define XSelectInput selectTestRoot
+#define gdk_monitor_get_workarea observedArea
 #define gdk_monitor_get_scale_factor observedScale
 #include "../display_observer.h"
 #undef gdk_monitor_get_scale_factor
+#undef gdk_monitor_get_workarea
+#undef XSelectInput
 
 static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -384,6 +398,20 @@ static void verifyDisplayChanges() {
     notify();
     pump();
     require(wakes == 2, "Reentrant display detach was not final");
+
+    auto* x = GDK_DISPLAY_XDISPLAY(display);
+    testRoot = XCreateSimpleWindow(x, DefaultRootWindow(x), 0, 0, 10, 10, 0, 0, 0);
+    XSync(x, False);
+    require(observer.set(wake) == 0, "Cannot watch work area");
+    ++workOffset;
+    XChangeProperty(x, testRoot, XInternAtom(x, "_NET_WORKAREA", False),
+                    XA_CARDINAL, 32, PropModeReplace, nullptr, 0);
+    XFlush(x);
+    await([&] { return wakes == 3; }, "X11 panel change did not wake observer");
+    observer.stop();
+    XDestroyWindow(x, testRoot);
+    testRoot = None;
+    workOffset = 0;
 }
 
 int main(int argc, char** argv) {
