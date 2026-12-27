@@ -1121,6 +1121,176 @@ test("Windows navigation fixtures and standalone CEF resource probes remain scop
 	assert.ok(cef.fallback.length);
 });
 
+test("Windows DLL probes follow shared fixtures, compiler inputs and the staged wrapper", () => {
+	const native = src + "native/";
+	const scripts = "package/scripts/";
+	const target = src + "shared/windows-build-target.ts";
+	const msvc = scripts + "windows-msvc-environment.mjs";
+	const arch = scripts + "windows-binary-architecture.mjs";
+	const dll = native + "win/nativeWrapper.cpp";
+	const header = native + "win/ui_reattach.h";
+	const callbacks = native + "shared/callbacks.h";
+	const session = native + "shared/webview2_session.h";
+	const navigation = native + "shared/windows_navigation_test.h";
+	const helper = native + "win/cef_process_helper_win.cpp";
+	const fixtures = {
+		sessions: "windows_session_integration_test.cpp",
+		menus: "windows_menu_integration_test.cpp",
+		"webview-focus": "windows_webview_focus_test.cpp",
+		"cef-lifecycle": "windows_cef_lifecycle_test.cpp",
+		"browser-behavior": "windows_browser_behavior_test.cpp",
+	};
+	const runner = name => scripts + "test-windows-" + name + ".mjs";
+	const harness = trackedFiles(msvc, arch, ...Object.keys(fixtures).map(runner));
+	const files = new Map([...harness.files,
+		[dll, '#include "ui_reattach.h"'], [header, ""], [callbacks, ""], [helper, ""], [target, ""],
+		[session, ""], [native + "shared/webview2_session_test.cpp", '#include "webview2_session.h"'],
+		[navigation, ""], [native + "shared/session_network.h", ""], [native + "shared/webview_output.h", ""],
+		[native + "win/window_controls.h", ""], ["unrelated/windows_session_integration_test.cpp", ""],
+	]);
+	for (const [name, fixture] of Object.entries(fixtures)) {
+		let source = '#include "callbacks.h"';
+		if (name === "sessions") source += '\n#include "session_network.h"\n#include "webview_output.h"';
+		if (name === "menus") source += '\n#include "../win/window_controls.h"';
+		if (["browser-behavior", "cef-lifecycle"].includes(name)) source += '\n#include "windows_navigation_test.h"';
+		files.set(native + "shared/" + fixture, source);
+	}
+	const current = { revision: "current", files };
+	const old = { revision: "old", files: new Map([[dll, ""], [header, ""], [helper, ""]]) };
+	const all = Object.keys(fixtures);
+	for (const [file, expected] of [
+		...[target, msvc, arch, callbacks, dll, header].map(input => [input, all]),
+		[session, ["sessions"]], [native + "shared/session_network.h", ["sessions"]],
+		[native + "shared/webview_output.h", ["sessions"]], [native + "win/window_controls.h", ["menus"]],
+		[helper, ["cef-lifecycle"]], [navigation, ["cef-lifecycle", "browser-behavior"]],
+		["unrelated/windows_session_integration_test.cpp", []],
+		...all.flatMap(name => [[runner(name), [name]], [native + "shared/" + fixtures[name], [name]]]),
+	]) {
+		const result = analyze(old, current, [file]);
+		for (const name of all) {
+			const selected = expected.includes(name);
+			assert.deepEqual(targets(result, "test:windows-" + name), selected ? ["win"] : [], file + " " + name);
+			assert.equal(result.testFiles.includes(runner(name)), selected, file);
+		}
+		assert.deepEqual(targets(result, "macos-cef-resources"), []);
+		assert.equal(result.advisoryOnly, true);
+		assert.equal(result.requiredCoverage, "full");
+	}
+	const removed = analyze(current, old, [header]).recommendations.find(s => s.suite === "test:windows-sessions");
+	assert.equal(removed.revision, "current");
+	assert.deepEqual(removed.chain, [header, dll, runner("sessions")]);
+});
+
+test("packaged resource checks use the platform helper and actual release registration", () => {
+	const native = src + "native/";
+	const workflow = ".github/workflows/release.yml";
+	const mac = "package/scripts/test-macos-webview-resources.sh";
+	const win = "package/scripts/test-windows-sessions.mjs";
+	const cef = "package/scripts/test-windows-cef-lifecycle.mjs";
+	const helper = native + "macos/cef_process_helper_mac.cc";
+	const shell = "scripts/ci-desktop-shell.mjs";
+	const packager = "package/scripts/package-release.js";
+	const pin = src + "shared/cef-version.ts";
+	const html = native + "shared/webview_html.cpp";
+	const wrapper = native + "macos/nativeWrapper.mm";
+	const shared = native + "shared/webview_resources_cef.h";
+	const old = { revision: "old", files: new Map([[workflow, "# no registrations"], [html, ""], [helper, ""]]) };
+	const inactive = { revision: "local", files: new Map([...old.files,
+		...trackedFiles(mac, win, cef).files,
+		[shell, ""], [packager, ""], [pin, ""], [shared, ""], [wrapper, '#include "../shared/webview_resources_cef.h"'],
+		[native + "macos/webview_resources_cef.test.mm", '#include "nativeWrapper.mm"'],
+		[workflow, "# run: bash " + mac + "\nif: hashFiles('" + win + "')"],
+	]) };
+	const shipped = { revision: "release", files: new Map([...inactive.files,
+		[workflow, "- name: Resources\n  run: bash " + mac +
+			"\n- name: Sessions\n  shell: node ../scripts/ci-desktop-shell.mjs {0} 600\n  run: |\n    node scripts/test-windows-sessions.mjs"],
+	]) };
+	const reattach = analyze(inactive, shipped, [shell]);
+	assert.deepEqual(targets(reattach, "test:windows-sessions"), ["win"]);
+	assert.deepEqual(targets(reattach, "test:windows-cef-lifecycle"), []);
+	assert.deepEqual(targets(reattach, "macos-cef-resources"), []);
+	assert.equal(reattach.recommendations.find(s => s.suite === "test:windows-sessions").revision, "release");
+	for (const input of [html, helper, shared, wrapper, pin, mac]) {
+		const r = analyze(old, shipped, [input]);
+		assert.deepEqual(targets(r, "macos-cef-resources"), ["macos"], input);
+		assert.equal(r.recommendations.find(s => s.suite === "macos-cef-resources").revision, "release");
+		assert.deepEqual(targets(r, "test:windows-sessions"), []);
+		assert.deepEqual(targets(r, "test:windows-cef-lifecycle"), input === pin ? ["win"] : []);
+	}
+	for (const suite of ["macos-cef-resources", "test:windows-sessions"]) {
+		assert.equal(analyze(inactive, shipped, [packager]).recommendations.find(s => s.suite === suite).revision, "release");
+		assert.deepEqual(targets(analyze(old, inactive, [workflow]), suite), []);
+		for (const [a, b] of [[inactive, shipped], [shipped, inactive]]) {
+			const r = analyze(a, b, [workflow]);
+			assert.equal(r.recommendations.find(s => s.suite === suite).revision, "release");
+			assert.ok(r.fallback.length);
+			assert.deepEqual(targets(r, "test:windows-cef-lifecycle"), []);
+		}
+	}
+});
+
+test("Linux Spark idle checks follow the packaged guest and both host modes only in their own revision", () => {
+	const hop = src + "hop/native/";
+	const dir = hop + "fixture/scene/";
+	const check = dir + "check.sh";
+	const workflow = ".github/workflows/release.yml";
+	const shared = [
+		hop + "scene_input.h", hop + "pass_vulkan.h", hop + "vulkan_backend.h", hop + "surfaces.zig",
+		hop + "spark-bundle.mjs", hop + "build-target.py", hop + "aot/compile.mjs", hop + "aot/bridge.c",
+		src + "native/linux/nativeWrapper.cpp", src + "launcher/main.zig", src + "sdks/hop/index.ts",
+		src + "sdks/hop/thunder.ts", src + "browser/hop/build-compiler.mjs", src + "browser/hop/compiler-cli.mjs",
+	];
+	const old = { revision: "before", files: new Map([
+		...shared.map(file => [file, ""]), [workflow, ""], [hop + "main.zig", 'const s = @import("surfaces.zig");'],
+		[hop + "platform.cpp", '#include "scene_input.h"\n#include "pass_vulkan.h"\n#include "vulkan_backend.h"'],
+		[hop + "thunder.mm", ""], [src + "native/win/nativeWrapper.cpp", ""],
+	]) };
+	const current = { revision: "after", files: new Map([...old.files,
+		[workflow, '  run: ZIG="$PWD/package/vendors/zig/zig" bash ' + check + " package/dist"],
+		[check, ""], [dir + "drive.sh", ""], [dir + "main.ts", ""],
+	]) };
+	for (const input of [...shared, check, dir + "drive.sh", dir + "main.ts", workflow]) {
+		const report = analyze(old, current, [input]);
+		assert.deepEqual(targets(report, "spark-scene-idle"), ["linux"], input);
+		assert.equal(report.recommendations.find(s => s.suite === "spark-scene-idle").revision, "after");
+		assert.ok(report.testFiles.includes(check));
+		assert.equal(report.requiredCoverage, "full");
+	}
+	assert.deepEqual(targets(analyze(current, old, [hop + "thunder.mm", src + "native/win/nativeWrapper.cpp"]), "spark-scene-idle"), []);
+});
+
+test("the Linux CEF VM command follows Kitchen, owner headers and the runner contract without widening the VM matrix", () => {
+	const harness = "package/scripts/test-linux-cef-lifecycle.mjs";
+	const unit = "package/scripts/test-linux-cef-lifecycle.test.mjs";
+	const releaseTests = "package/scripts/check-release.ts";
+	const vm = "package/scripts/test-vm.ts";
+	const kitchen = "kitchen/src/tests/macos-cef.test.ts";
+	const framework = "kitchen/src/test-framework/types.ts";
+	const linux = src + "native/linux/";
+	const old = { revision: "old", files: new Map([
+		[vm, ""], [framework, ""], [kitchen, 'import "../test-framework/types"'],
+		[linux + "nativeWrapper.cpp", '#include "cef_deferred_close.h"\n#include "x11_parent_connection.h"'],
+		[linux + "cef_deferred_close.h", ""], [linux + "x11_parent_connection.h", ""],
+	]) };
+	const current = { revision: "current", files: new Map([...old.files,
+		[harness, ""], [unit, 'import "./test-linux-cef-lifecycle.mjs"'],
+		[releaseTests, 'args: ["--test", "scripts/test-linux-cef-lifecycle.test.mjs"]'],
+		[vm, 'args: ["scripts/test-linux-cef-lifecycle.mjs"]'],
+	]) };
+	for (const input of [harness, kitchen, framework, linux + "cef_deferred_close.h", linux + "x11_parent_connection.h"]) {
+		const result = analyze(old, current, [input]);
+		assert.deepEqual(targets(result, "linux-cef-lifecycle"), ["linux"], input);
+		assert.equal(result.recommendations.find(s => s.suite === "linux-cef-lifecycle").revision, "current");
+		assert.ok(result.testFiles.includes(harness) && result.testFiles.includes(vm));
+		assert.deepEqual(targets(result, "test:vm"), ["linux"]);
+		assert.equal(result.advisoryOnly, true);
+	}
+	assert.ok(analyze(old, current, [harness]).testFiles.includes(unit));
+	assert.ok(analyze(old, current, [releaseTests]).testFiles.includes(unit));
+	assert.deepEqual(targets(analyze(old, current, [unit]), "dev:test"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(analyze(old, old, [kitchen]), "linux-cef-lifecycle"), []);
+});
+
 test("a shared macOS file URL change reaches both private pasteboard and file drop regressions", () => {
 	const mac = src + "native/macos/";
 	const scripts = "package/scripts/";

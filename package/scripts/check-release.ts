@@ -121,6 +121,7 @@ export function createDevTestCommands({
 				"scripts/dev-output.test.mjs",
 				"scripts/hutch-launcher.test.mjs",
 				"scripts/test-run-diagnostics.test.mjs",
+				"scripts/test-linux-cef-lifecycle.test.mjs",
 				"scripts/core-architecture-coverage.test.mjs",
 				"scripts/windows-core-fixtures.test.mjs",
 				"scripts/native-sdk-architecture-policy.test.mjs",

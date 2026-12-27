@@ -1,5 +1,11 @@
 """Portable tests for records produced by the isolated Windows probe."""
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import windows
 
@@ -7,10 +13,27 @@ import windows
 START = "spawn_ms 5\r\nmount_ms 20\r\nmounted_view_ms 32\r\n"
 CPU = "bitmap_submit_ms 30\nrenderer cpu\n"
 IDLE = "idle_ms 1000.25\ncpu_percent 0.8\nrss_bytes 1048576\nprivate_commit_bytes 900000\n"
-ACKS = "".join(f"ack {i} {99 if i == 1 else i - 1} {i * 200}\n" for i in range(1, 22))
+ACKS = "ack_method wm-gettext-v1\n" + "".join(f"ack {i} {99 if i == 1 else i - 1} {i * 200}\n" for i in range(1, 22))
 
 
 class WindowsTest(unittest.TestCase):
+    def test_driver_failure_preserves_diagnostics_and_aborts(self):
+        error = subprocess.CalledProcessError(1, ["probe"], output=START + "ack 1 0.2 50")
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp, redirect_stderr(stderr), \
+                patch("windows.subprocess.run", side_effect=error) as probe:
+            runner = windows.Runner(Path(temp), windows.studio.INPUT)
+            durations, evidence = [], {}
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                runner.run(Path(temp) / "baseline" / "releaseFast" / "PerfStudio",
+                           True, 0, durations, evidence)
+            probe.assert_called_once()
+        self.assertIs(failure.exception, error)
+        self.assertIn("releaseFast", stderr.getvalue())
+        self.assertIn("ack 1 0.2 50", stderr.getvalue())
+        self.assertEqual(durations, [])
+        self.assertEqual(evidence, {})
+
     def test_studio(self):
         evidence = {}
         values = windows.parse(START + CPU + IDLE, "studio", True, True, None, evidence)
@@ -38,7 +61,14 @@ class WindowsTest(unittest.TestCase):
             self.assertEqual(values["first_interactive_ms"], 200)
             self.assertEqual(values["input_p50_ms"], 10.5)
             self.assertEqual(values["input_p95_ms"], 19)
+            self.assertEqual(evidence["ackMethod"], "wm-gettext-v1")
             self.assertEqual(evidence["ackSinceLaunchMs"][-1], 4200)
+
+    def test_reject_old_or_ambiguous_acknowledgement_method(self):
+        for method in ("", "ack_method cached\n", "ack_method wm-gettext-v1\n" * 2):
+            records = method + ACKS.split("\n", 1)[1]
+            with self.subTest(method=method), self.assertRaises(ValueError):
+                windows.parse(START + CPU + records, "input", True, False, [], {})
 
     def test_reject_invalid_launches(self):
         for records in [START, CPU, START + CPU + CPU, START + "renderer cpu",

@@ -101,6 +101,16 @@ export type VmTestFailure = {
 type VmCommandRunner = (command: VmTestCommand) => Promise<void>;
 type VmFailureReporter = (failure: VmTestFailure) => void;
 
+function linuxCefLifecycle(packageDir: string, kitchenDir: string, requires: string): VmTestCommand {
+	return {
+		label: "Linux CEF child removal and browser shutdown",
+		command: "node",
+		args: ["scripts/test-linux-cef-lifecycle.mjs", kitchenDir],
+		cwd: packageDir,
+		requires,
+	};
+}
+
 // Secondary release targets validate their shipped ABI and known architecture
 // regressions. Reuse the devkit produced by this job: rebuilding a Debug devkit
 // and running whole OS behavioral suites belongs to the primary VM jobs.
@@ -153,7 +163,8 @@ export function createArchitectureTestCommands({
 			AUTO_RUN_CATEGORY: undefined, AUTO_RUN_WGPU: undefined,
 			ELECTROBUN_KITCHEN_COVERAGE: "full",
 		},
-		}];
+		}, ...(platform === "linux" && webview === "cef"
+			? [linuxCefLifecycle(packageDir, kitchenDir, auditLabel)] : [])];
 	}), {
 		label: "Native queue and callback synchronization regressions",
 		command: "node", args: ["scripts/core-synchronization-stress.mjs", "--architecture"],
@@ -417,6 +428,9 @@ export function createVmTestCommands({
 	const lifecycleEnv = { ...kitchenEnv, HUTCH_BINARY: hutchBinary };
 	return [
 		...kitchenCommands,
+		// Check the shutdown barrier in a fresh process while the already-built
+		// Bun + CEF Kitchen fixture is still available.
+		...(platform === "linux" ? [linuxCefLifecycle(packageDir, kitchenDir, buildLabel)] : []),
 		{
 			// Includes the desktop-only native tests (dialogs, DPI, X11 geometry,
 			// Wayland capture, views URLs, WebView2, Windows UI) that need a real

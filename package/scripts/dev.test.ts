@@ -180,6 +180,7 @@ assert(
 );
 
 const vmTestCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "linux", arch: "x64" });
+const linuxCefScript = "scripts/test-linux-cef-lifecycle.mjs";
 assert(!parseVmTestArgs([]).cottontailOnly, "Cottontail-only diagnostics require an explicit local flag");
 for (const flag of ["--release-validation", "--architecture-only", "--macos-window-only", "--macos-intel-graphics-only", "--windows-gpu-only"]) {
 	throws(() => parseVmTestArgs(["--cottontail-only", flag]), /only one/);
@@ -193,6 +194,7 @@ for (const platform of ["darwin", "linux", "win32"] as const) {
 		const target = `${platform}/${arch} Cottontail ${reuse ? "reuse" : "fresh"}`;
 		const selection = parseVmTestArgs(["--cottontail-only", ...(reuse ? ["--reuse-devkit"] : [])]);
 		const commands = createVmTestCommands({ hutchBinary, packageDir, kitchenDir, platform, arch, ...selection });
+		assert(!commands.some(command => command.args[0] === linuxCefScript), `${target} cannot reuse a stale Bun app`);
 		const verify = commands[reuse ? 0 : 1]!;
 		if (!reuse) assertArray(commands[0]!.args, ["build.ts", "--core-only"], `${target} builds the native devkit`);
 		assertArray(verify.args, ["scripts/verify-architecture-devkit.mjs"], `${target} checks the devkit before reuse`);
@@ -452,8 +454,8 @@ const vmVariants = VM_WEBVIEWS.flatMap((webview) =>
 	mainProcesses.map((main) => `${main}:${webview}`),
 );
 assert(
-	vmTestCommands.length === 14 + vmVariants.length,
-	"VM test plan should include updater lifecycles and both hosted-template JavaScript runtimes",
+	vmTestCommands.length === 15 + vmVariants.length,
+	"VM test plan should include Linux CEF shutdown, updater lifecycles and both hosted-template JavaScript runtimes",
 );
 const kitchenBuild = vmTestCommands[0];
 const expectedBuildArgs = [
@@ -494,15 +496,20 @@ assert(
 	vmTestCommands[1]?.label === "Kitchen automated tests (Bun + system webview)",
 	"System-webview launches should be labeled by backend and renderer",
 );
-const unitStage = vmTestCommands[1 + vmVariants.length];
-const kitchenToolingStage = vmTestCommands[2 + vmVariants.length];
-const sharedUpdaterStage = vmTestCommands[3 + vmVariants.length];
-const releaseBuild = vmTestCommands[4 + vmVariants.length]!;
-const releaseVerify = vmTestCommands[5 + vmVariants.length]!;
-const updaterStage = vmTestCommands[6 + vmVariants.length]!;
-const zigUpdaterStage = vmTestCommands[7 + vmVariants.length]!;
-const nativeUpdaterStage = vmTestCommands[8 + vmVariants.length];
-const releaseStage = vmTestCommands[9 + vmVariants.length];
+const afterKitchen = vmTestCommands.slice(1 + vmVariants.length);
+const linuxCef = afterKitchen[0]!;
+assertArray(linuxCef.args, [linuxCefScript, kitchenDir], "Linux CEF uses the current Kitchen working tree");
+assert(linuxCef.command === "node" && linuxCef.cwd === packageDir && linuxCef.requires === kitchenBuild?.label,
+	"Linux CEF lifecycle cannot run against a stale build");
+const unitStage = afterKitchen[1];
+const kitchenToolingStage = afterKitchen[2];
+const sharedUpdaterStage = afterKitchen[3];
+const releaseBuild = afterKitchen[4]!;
+const releaseVerify = afterKitchen[5]!;
+const updaterStage = afterKitchen[6]!;
+const zigUpdaterStage = afterKitchen[7]!;
+const nativeUpdaterStage = afterKitchen[8];
+const releaseStage = afterKitchen[9];
 assertArray(unitStage?.args ?? [], ["test:unit"], "Unit and native test argv");
 assert(unitStage?.cwd === packageDir, "Unit tests should run from package");
 assertArray(kitchenToolingStage?.args ?? [], ["test:tooling"], "Kitchen tooling test argv");
@@ -706,6 +713,8 @@ for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"], ["win32",
 	}
 	assert(commands.some(command => command.args[0] === "scripts/test-macos-webview-focus.mjs") === (platform === "darwin"),
 		`${target} runs the AppKit WebView focus fixture only on macOS`);
+	assert(commands.filter(command => command.args[0] === linuxCefScript).length === (platform === "linux" ? 1 : 0),
+		`${target} runs the CEF browser shutdown fixture once on Linux only`);
 	const lifecycles = commands.filter(command => command.args[0] === "scripts/test-updater-lifecycle.mjs");
 	assertArray(lifecycles.map(command => command.args.slice(1).join(" ")), ["--backend=bun", "--backend=zig"],
 		`${target} runs both full lifecycles against the shared build`);
@@ -753,6 +762,12 @@ for (const [platform, arch] of [["linux", "arm64"], ["darwin", "x64"], ["win32",
 	assert(failures.length === commands.length, `${target} every blocked stage is reported as failure`);
 	const gpuBuild = commands.find(command => command.args.includes("--build-only"))!;
 	assert(gpuBuild.args.includes("--with=bun:system,bun:cef"), `${target} builds only two Bun GPU fixtures against release outputs`);
+	const linuxCefChecks = commands.filter(command => command.args[0] === linuxCefScript);
+	assert(linuxCefChecks.length === (platform === "linux" ? 1 : 0), `${target} schedules the Linux-only CEF fixture`);
+	if (platform === "linux") {
+		assert(linuxCefChecks[0]!.requires === "Verify Bun cef GPU fixture binaries",
+			"Linux ARM64 must verify the staged CEF app before checking browser shutdown");
+	}
 	const launches = commands.filter(command => command.args.includes("--launch-only"));
 	assert(launches.length === 2, `${target} keeps one strict GPU readback per renderer`);
 	for (const launch of launches) {

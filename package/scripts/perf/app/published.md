@@ -35,6 +35,35 @@ gh workflow run performance.yml --ref main \
   Prefer software for their interactive comparisons. A driver API alone
   cannot identify physical hardware.
 
+## Calibrate a comparison on one host
+
+Choose `studio_samples=4+controls` with a `studio_baseline` for five fresh
+four-round A/A invocations followed by the requested four-round comparison.
+Each workload runs its own controls. With two modes and two apps per mode,
+that is 96 measured launches per workload, plus warmups. The 60-second
+`idle` workload would exceed the job timeout and is unavailable in this
+mode. Use individual workloads for quicker feedback.
+
+```sh
+gh workflow run performance.yml --ref main \
+  -f "studio_version=${CANDIDATE:?}" -f studio_baseline=2.0.9-beta.59 \
+  -f studio_platform=primary -f studio_workload=editor \
+  -f studio_cpu=true -f 'studio_samples=4+controls'
+```
+
+The artifact retains each `<workload>-control-N.json` and the comparison in
+`<workload>.json`. Check `pairedComparison.metrics` for eligible controls and
+thresholds using the [paired history rules](README.md#paired-history). Missing
+or partial measurements can leave a metric without a threshold. A matching
+baseline requires identical packaged binaries and a matching profile. The
+job fails if five distinct controls cannot be matched. Alerts are advisory.
+
+Hosted runner identities include the Actions run and attempt. Collect fresh
+controls for each job. When running `published.mjs` directly on a dedicated
+machine, set `STUDIO_RUNNER` to a stable machine, display, refresh rate and
+power profile for comparisons over time. Without that label, local runs
+receive unique identities. Actions ignores this override.
+
 Each job verifies the official index, target, byte count and SHA-256 before
 extracting the Core kit. It checks the manifest and native runtime architecture
 before running any kit code. The `studio-<target>-<attempt>` artifact contains

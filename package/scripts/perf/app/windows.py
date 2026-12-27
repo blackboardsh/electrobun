@@ -11,6 +11,7 @@ import studio
 def parse(output, fixture, cpu, idle, input_ms, evidence):
     """Validate the private probe protocol before adding a sample to comparisons."""
     values, replies, renderer = {}, [], None
+    method = None
     required = {"spawn_ms", "mount_ms", "mounted_view_ms"}
     if cpu:
         required.add("bitmap_submit_ms")
@@ -30,6 +31,8 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
         if key == "ack":
             sequence, duration, timestamp = fields
             replies.append((int(sequence), number(duration), number(timestamp)))
+        elif key == "ack_method" and method is None:
+            method, = fields
         elif key == "renderer" and renderer is None:
             renderer, = fields
         elif key in required | {"bitmap_submit_ms", "d3d12_submit_ms"} and key not in values:
@@ -59,6 +62,8 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
     expected = [] if fixture == "studio" else studio.INPUT_SEQUENCE
     if [n for n, _, _ in replies] != expected:
         raise ValueError("Unexpected Windows input acknowledgement sequence")
+    if method != ("wm-gettext-v1" if replies else None):
+        raise ValueError("Unexpected Windows acknowledgement method")
     if replies:
         previous = values.get("caret_ready_ms", values["mounted_view_ms"])
         if previous < values["mounted_view_ms"]:
@@ -69,6 +74,7 @@ def parse(output, fixture, cpu, idle, input_ms, evidence):
             previous = timestamp
         input_ms[:] = [duration for _, duration, _ in replies[1:]]
         values.update(studio.ack_metrics(replies[0][2], input_ms))
+        evidence["ackMethod"] = method
         evidence["ackSinceLaunchMs"] = [timestamp for _, _, timestamp in replies]
     evidence.update(renderer=renderer, startupMarkers=markers)
     return values
@@ -99,7 +105,14 @@ class Runner:
             folder = self.work / name
             folder.mkdir(exist_ok=True)
             env[name] = str(folder)
-        result = subprocess.run([self.probe, app / "bin", self.fixture, str(idle), str(settle),
-                                 "cpu" if cpu else "auto"], cwd=self.work, env=env, check=True,
-                                timeout=120 + seconds, stdout=subprocess.PIPE, text=True)
+        try:
+            result = subprocess.run([self.probe, app / "bin", self.fixture, str(idle), str(settle),
+                                     "cpu" if cpu else "auto"], cwd=self.work, env=env, check=True,
+                                    timeout=120 + seconds, stdout=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as error:
+            # Only the probe's measurement records reach stdout. Never parse
+            # partial results or rerun a failed sample.
+            print(f"Windows {self.fixture} failed for {app.relative_to(self.work)}. "
+                  f"Probe records before failure:\n{error.stdout or '(none)'}", file=sys.stderr)
+            raise
         return parse(result.stdout, self.fixture, cpu, bool(idle), input_ms, evidence)
