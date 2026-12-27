@@ -366,15 +366,19 @@ pub fn attachPresenter(ui_id: u32, v: *anyopaque, presenter: Presenter) bool {
     return publish(n, hv);
 }
 
-fn attachableUi(ui_id: u32) !*ui_mod.Ui {
+// Each native view has one input and destruction callback slot. Check both
+// owners under the same capi lock that registers the attachment.
+fn attachableUi(ui_id: u32, v: *anyopaque) !*ui_mod.Ui {
     const ui = capi.engine(ui_id) orelse return error.MissingUi;
-    if (viewFor(ui_id) != null) return error.AlreadyAttached;
+    for (views.items) |attached| {
+        if (attached.ui_id == ui_id or attached.view == v) return error.AlreadyAttached;
+    }
     if (next_callback_id == std.math.maxInt(usize)) return error.CallbackIdsExhausted;
     return ui;
 }
 
 fn attachPresenterLocked(ui_id: u32, v: *anyopaque, n: Native, presenter: Presenter) !*View {
-    const ui = try attachableUi(ui_id);
+    const ui = try attachableUi(ui_id, v);
     const hv = try gpa.create(View);
     // The caller still owns the presenter if registration fails.
     errdefer gpa.destroy(hv);
@@ -396,7 +400,7 @@ fn publish(n: Native, hv: ?*View) bool {
 }
 
 fn attachLocked(ui_id: u32, v: *anyopaque, dawn_path: ?[*:0]const u8, n: Native, handles: SurfaceHandles) !*View {
-    const ui = try attachableUi(ui_id);
+    const ui = try attachableUi(ui_id, v);
     if (dawn_api == null) {
         const api = try gpa.create(wgpu.Api);
         errdefer gpa.destroy(api);
@@ -1247,7 +1251,12 @@ test "Dawn attachments release their own resources on failure, retry and detach"
     const live = try attachLocked(first, &a, null, n, handles);
     const count = probe.live;
     try t.expect(count > 1);
+    const attempts = probe.attempts;
     try t.expectError(error.AlreadyAttached, attachLocked(first, &a, null, n, handles));
+    try t.expectError(error.AlreadyAttached, attachLocked(first, &b, null, n, handles));
+    try t.expectError(error.AlreadyAttached, attachLocked(second, &a, null, n, handles));
+    try t.expectError(error.AlreadyAttached, attachPresenterLocked(second, &a, n, .{ .draw = undefined, .release = undefined }));
+    try t.expectEqual(attempts, probe.attempts);
     const ui = capi.engine(second).?;
     const token = next_callback_id;
     probe.fail_at = probe.attempts;
@@ -1781,6 +1790,81 @@ test "host detach retires callbacks before native unregister without holding the
     try std.testing.expect(liveView(h.ctx) == null);
     try std.testing.expect(liveView(callbackContext(&hv)) == &hv);
     onFrame(h.ctx, 0);
+}
+
+test "native view accepts one UI owner until its destroy callback retires it" {
+    const Harness = struct {
+        var input_ctx: ?*anyopaque = null;
+        var destroy_ctx: ?*anyopaque = null;
+        var destroy: ?DestroyCb = null;
+        var writes: usize = 0;
+        var releases: usize = 0;
+
+        fn dispatch(callback_fn: capi.ThreadCallback, ctx: ?*anyopaque) callconv(.c) void {
+            callback_fn(ctx);
+        }
+        fn setHandlers(_: ?*anyopaque, ctx: ?*anyopaque, _: ?PointerCb, _: ?KeyCb, _: ?TextCb, _: ?FrameCb) callconv(.c) void {
+            input_ctx = ctx;
+            writes += 1;
+        }
+        fn setDestroy(_: ?*anyopaque, ctx: ?*anyopaque, handler: ?DestroyCb) callconv(.c) void {
+            destroy_ctx = ctx;
+            destroy = handler;
+            writes += 1;
+        }
+        fn release() void {
+            releases += 1;
+        }
+    };
+    const t = std.testing;
+    const first = capi.ebui_create();
+    defer capi.ebui_destroy(first);
+    const second = capi.ebui_create();
+    defer capi.ebui_destroy(second);
+    try t.expect(first != 0 and second != 0 and first != second);
+
+    const saved = native;
+    defer native = saved;
+    var n = TestCaretHost.callbacks();
+    n.runOnMainThread = Harness.dispatch;
+    n.setUIHandlers = Harness.setHandlers;
+    n.setUIDestroyHandler = Harness.setDestroy;
+    n.fileDrop = null;
+    n.setImeHandlers = null;
+    n.setA11yHandlers = null;
+    native = n;
+    var target = TestCaretHost{};
+    const presenter = Presenter{ .draw = undefined, .release = Harness.release };
+    defer ebui_detach_view(first);
+    defer ebui_detach_view(second);
+
+    try t.expect(attachPresenter(first, &target, presenter));
+    const owner = callbackContext(viewFor(first).?);
+    const close = Harness.destroy.?;
+    try t.expect(!attachPresenter(second, &target, presenter));
+    ebui_detach_view(second);
+    try t.expect(viewFor(second) == null and liveView(owner).?.ui_id == first);
+    try t.expectEqual(2, Harness.writes);
+    try t.expect(Harness.input_ctx == owner and Harness.destroy_ctx == owner and Harness.destroy == close);
+    try t.expectEqual(0, Harness.releases);
+
+    close(owner);
+    try t.expect(viewFor(first) == null and liveView(owner) == null);
+    try t.expect(Harness.input_ctx == null and Harness.destroy == null);
+    try t.expectEqual(4, Harness.writes);
+    try t.expectEqual(1, Harness.releases);
+
+    // A new native view can reuse the address. Late destruction or detach
+    // from the old owner must not clear the replacement's callbacks.
+    try t.expect(attachPresenter(second, &target, presenter));
+    const replacement = callbackContext(viewFor(second).?);
+    close(owner);
+    ebui_detach_view(first);
+    try t.expect(Harness.destroy_ctx == replacement and Harness.input_ctx == replacement);
+    try t.expectEqual(6, Harness.writes);
+    try t.expectEqual(1, Harness.releases);
+    Harness.destroy.?(replacement);
+    try t.expectEqual(2, Harness.releases);
 }
 
 test "native view destruction retires UI before free and makes later detach harmless" {

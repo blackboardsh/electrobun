@@ -133,6 +133,13 @@ if (platform === "darwin") {
 }
 
 if (platform === "linux") {
+	if (process.env.ELECTROBUN_LINUX_SYMBOLS_DIR) {
+		const { stageLinuxSymbols } = await import("./linux-release-symbols.mjs");
+		const files = stageLinuxSymbols(distPath, process.env.ELECTROBUN_LINUX_SYMBOLS_DIR, { arch: archName });
+		for (const { name, originalBytes, bytes } of files) {
+			console.log(`Staged ${name} without ${originalBytes - bytes} bytes of symbol data`);
+		}
+	}
 	const verifier = path.join(__dirname, "verify-linux-elf-abi.js");
 	execFileSync(process.execPath, [verifier, distPath], {
 		stdio: "inherit",

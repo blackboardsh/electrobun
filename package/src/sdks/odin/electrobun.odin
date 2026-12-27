@@ -5015,7 +5015,8 @@ WEBVIEW_RESOURCE_EVENT_LIMIT :: 32768
 WEBVIEW_RESOURCE_CHUNK_LIMIT :: 65536
 
 // Match CefWebviewResources::reserved for the initial navigation only.
-// The browser can resolve dot segments before native request interception.
+// The browser lets ".." pop an empty segment in "a//..". Only leading
+// empties can be ignored because CEF compares the first nonempty segment.
 @(private = "package")
 reserved_resource_route :: proc(path: string) -> bool {
 	route :: "__electrobun_resource"
@@ -5029,7 +5030,7 @@ reserved_resource_route :: proc(path: string) -> bool {
 		if end < 0 { end = len(rest) }
 		part := rest[:end]
 		rest = rest[min(end + 1, len(rest)):]
-		if part == "" { continue }
+		if part == "" && depth == 0 { continue }
 		scratch: []u8
 		defer if scratch != nil { delete(scratch) }
 		if strings.contains(part, "%") {

@@ -5161,6 +5161,7 @@ struct UIHostState {
     UIViewDestroyCallback destroy = nullptr;
     bool installed = false;
     WNDPROC originalProc = nullptr;
+    uint64_t inputAttachment = 0;
     bool pointerInside = false;
     bool inFrame = false;
     uint64_t frameAttachment = 0;
@@ -9831,16 +9832,24 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView *abstractView) {
 static const wchar_t* kUIViewProp = L"ElectrobunUIView";
 
 // The retained WGPU view for an id; main thread (views are removed there).
-static WGPUView* uiViewById(uint32_t webviewId) {
+static WGPUView* uiViewById(uint32_t webviewId, std::shared_ptr<AbstractView>* owner = nullptr) {
     std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
     auto it = g_retainedWGPUViews.find(webviewId);
     if (it == g_retainedWGPUViews.end()) return nullptr;
+    if (owner) *owner = it->second;
     return dynamic_cast<WGPUView*>(it->second.get());
 }
 
 static UIViewHandlers uiHandlersOf(WGPUView* view) {
     std::lock_guard<std::mutex> lock(view->ui.mutex);
     return view->ui.handlers;
+}
+
+// Publication can precede the UI thread's input reset. A resize may already
+// draw the new UI, but messages from the old input session must not reach it.
+static UIViewHandlers uiInputHandlersOf(WGPUView* view) {
+    const auto h = uiHandlersOf(view);
+    return h.attachment && h.attachment == view->ui.inputAttachment ? h : UIViewHandlers{};
 }
 
 static double uiScaleOf(WGPUView* view) {
@@ -10084,7 +10093,7 @@ static std::wstring uiImeString(HIMC imc, DWORD kind) {
 }
 
 static void uiSetMarkedText(WGPUView* view, const std::wstring& text, size_t caret) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.text) return;
     const std::string utf8 = uiUtf8(text);
     const std::string prefix = uiUtf8(text.substr(0, electrobun::ime::cursor(text, caret)));
@@ -10115,7 +10124,7 @@ static void uiImeComposition(WGPUView* view, LPARAM flags) {
         if (!result.empty()) {
             const auto token = view->ui.imeEcho.begin(result);
             if (!PostMessageW(hwnd, kUIImeEndResult, token, 0)) view->ui.imeEcho.reset();
-            UIViewHandlers h = uiHandlersOf(view);
+            UIViewHandlers h = uiInputHandlersOf(view);
             // The optional hint in selLoc distinguishes an IME result from
             // ordinary typing. Older engines ignore it on insertion.
             if (h.text) h.text(h.ctx, 0, uiUtf8(result).c_str(), 1);
@@ -10217,7 +10226,7 @@ static void uiHandleKey(WGPUView* view, UINT msg, WPARAM wParam, LPARAM lParam) 
     // VK_PACKET: text injected without a key (SendInput, on-screen keyboards,
     // some IMEs); it arrives as WM_CHAR, like an input method's insertText.
     if (vk == VK_PROCESSKEY || vk == VK_PACKET || uiIsModifierKey(vk)) return;
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.key) return;
     const UINT scanCode = (lParam >> 16) & 0xff;
     uint32_t mods = uiModifiers();
@@ -10268,14 +10277,14 @@ static void uiHandleChar(WGPUView* view, wchar_t c) {
     }
     view->ui.highSurrogate = 0;
     if (c < 0x20 || c == 0x7f) return;
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (h.text) h.text(h.ctx, 0, uiUtf8(text).c_str(), 0);
 }
 
 // An edit command routed to the focused window (application menu roles):
 // deliver it as its keyboard shortcut.
 static void uiShortcut(WGPUView* view, const char* key, uint32_t mods) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.key) return;
     h.key(h.ctx, 0, mods, 1, 0, "", key);
     h.key(h.ctx, 0, mods, 0, 0, "", key);
@@ -10287,7 +10296,7 @@ static void uiShortcut(WGPUView* view, const char* key, uint32_t mods) {
 static const double kUIWheelStep = 48.0;
 
 static void uiPointer(WGPUView* view, uint32_t kind, LONG x, LONG y, double a, double b) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.pointer) return;
     const double s = uiScaleOf(view);
     h.pointer(h.ctx, kind, x / s, y / s, a, b, uiModifiers());
@@ -11114,7 +11123,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DROPFILES: {
         HDROP files = reinterpret_cast<HDROP>(wParam);
         POINT pt{};
-        const UIViewHandlers h = uiHandlersOf(view);
+        const UIViewHandlers h = uiInputHandlersOf(view);
         const double scale = uiScaleOf(view);
         if (!view->dropTarget && h.fileDrop && DragQueryPoint(files, &pt) &&
             h.fileDrop(h.ctx, pt.x / scale, pt.y / scale, nullptr)) {
@@ -11232,6 +11241,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         view->ui.imeEcho.expire(wParam);
         return 0;
     case WM_IME_CHAR:
+        if (!uiInputHandlersOf(view).attachment) return 0;
         if (view->ui.imeEcho.consume((wchar_t)wParam)) return 0;
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_CHAR:
@@ -11306,6 +11316,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, kUIViewProp);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)original);
         view->ui.installed = false;
+        view->ui.inputAttachment = 0;
         view->ui.originalProc = nullptr;
         return CallWindowProcW(original, hwnd, msg, wParam, lParam);
     }
@@ -11315,12 +11326,45 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return CallWindowProcW(original, hwnd, msg, wParam, lParam);
 }
 
-static void uiInstallInput(WGPUView* view) {
-    if (view->ui.installed || !view->hwnd) return;
+// The subclass can outlive an attachment when a queued detach is superseded.
+// Cancel retired input without uninstalling the replacement's frame machinery.
+static void uiResetAttachmentInput(WGPUView* view) {
+    const HWND hwnd = view->hwnd;
+    view->ui.inputAttachment = 0;
+    if (hwnd && view->ui.composing) {
+        view->ui.composing = false;
+        if (HIMC imc = ImmGetContext(hwnd)) {
+            ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, imc);
+        }
+    }
+    // Both IMM and capture changes can dispatch messages synchronously.
+    if (view->ui.inputAttachment || !view->ui.installed) return;
+    if (hwnd && GetCapture() == hwnd) ReleaseCapture();
+    if (view->ui.inputAttachment || !view->ui.installed) return;
+    view->ui.pointerInside = false;
+    view->ui.suppressChar = false;
+    view->ui.highSurrogate = 0;
+    view->ui.composing = false;
+    view->ui.imeEcho.reset();
+}
+
+static void uiInstallInput(WGPUView* view, const electrobun::UIHandlerChange& change) {
+    if (!view->hwnd) return;
+    if (view->ui.installed) {
+        if (view->ui.inputAttachment == change.attachment) return;
+        uiResetAttachmentInput(view);
+        const auto h = uiHandlersOf(view);
+        if (!change.current(h.attachment) || !view->ui.installed || !view->hwnd) return;
+        view->ui.inputAttachment = change.attachment;
+        DragAcceptFiles(view->hwnd, !view->dropTarget && h.fileDrop != nullptr);
+        return;
+    }
     SetPropW(view->hwnd, kUIViewProp, view);
     view->ui.originalProc =
         (WNDPROC)SetWindowLongPtrW(view->hwnd, GWLP_WNDPROC, (LONG_PTR)uiViewWndProc);
     view->ui.installed = true;
+    view->ui.inputAttachment = change.attachment;
     view->ui.delayedFrame.setHidden(view->hwnd, !(GetWindowLongPtrW(view->hwnd, GWL_STYLE) & WS_VISIBLE));
     view->ui.wantsFocus = true;
     if (!g_uiCursor.load()) g_uiCursor.store(LoadCursor(nullptr, IDC_ARROW));
@@ -11338,20 +11382,16 @@ static void uiUninstallInput(WGPUView* view, const electrobun::UIHandlerChange* 
         uiRetireFrameSchedule(view, view->hwnd, change);
         return;
     }
-    uiCompleteComposition(view);
-    // IMM completion can publish another UI synchronously.
-    if (change && !change->current(uiHandlersOf(view).attachment)) return;
+    uiResetAttachmentInput(view);
+    if (!view->ui.installed || (change && !change->current(uiHandlersOf(view).attachment))) return;
     if (view->hwnd) {
         DragAcceptFiles(view->hwnd, FALSE);
-        if (GetCapture() == view->hwnd) ReleaseCapture();
         SetWindowLongPtrW(view->hwnd, GWLP_WNDPROC, (LONG_PTR)view->ui.originalProc);
         RemovePropW(view->hwnd, kUIViewProp);
     }
     view->ui.installed = false;
     view->ui.originalProc = nullptr;
-    view->ui.pointerInside = false;
     view->ui.exposed = false;
-    view->ui.highSurrogate = 0;
     // Retire after composition teardown, whose callbacks can request a frame.
     // The WGPU view may stay alive and accept a fresh UI attachment later.
     view->ui.delayedFrame.cancel(view->hwnd);
@@ -11420,7 +11460,9 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
         view->ui.handlers.frame = frame;
     }
     MainThreadDispatcher::dispatch_async([id, change, retired]() {
-        WGPUView* view = uiViewById(id);
+        // Input cancellation can reenter removal on this same thread.
+        std::shared_ptr<AbstractView> owner;
+        WGPUView* view = uiViewById(id, &owner);
         if (!view) return;
         // A later registration may already own a new flight. Its ticket
         // cannot match this one, so retire only the old watchdog here.
@@ -11430,7 +11472,7 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
             // A newer frame may already have armed this attachment.
             if (view->ui.frameAttachment != change.attachment)
                 view->ui.delayedFrame.cancel(view->hwnd);
-            uiInstallInput(view);
+            uiInstallInput(view, change);
         } else {
             uiUninstallInput(view, &change);
         }

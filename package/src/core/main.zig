@@ -2430,9 +2430,7 @@ fn loadManagedHTMLForWebview(webview_id: u32, html: [*:0]const u8) void {
     const state = lookupWebviewState(webview_id) orelse return;
 
     if (state.renderer == .cef) {
-        const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
-        const set_webview_html_content = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return;
-        set_webview_html_content(webview_id, html);
+        if (!storeWebviewHTML(webview_id, html)) return;
         loadURLInWebView(webview_id, "views://internal/index.html");
         return;
     }
@@ -5313,11 +5311,61 @@ export fn webviewRemove(webview_id: u32) void {
     webview_remove(webview);
 }
 
+const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
+
+fn storeLiveWebviewHTML(id: u32, html: [*:0]const u8, write: SetWebviewHTMLContentFn) bool {
+    // Raw wrappers support preloading by ID. Serialize this synchronous,
+    // callback-free write with fetchRemove so a late write cannot become a
+    // preload after teardown. Keep symbol lookup and navigation outside.
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id);
+    if (view == null or view.?.ptr == null) {
+        setLastError("Webview {d} not found", .{id});
+        return false;
+    }
+    write(id, html);
+    return true;
+}
+
+fn storeWebviewHTML(id: u32, html: [*:0]const u8) bool {
+    const write = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return false;
+    return storeLiveWebviewHTML(id, html, write);
+}
+
 export fn setWebviewHTMLContent(webview_id: u32, html: [*:0]const u8) void {
     clearLastError();
-    const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
-    const set_webview_html_content = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return;
-    set_webview_html_content(webview_id, html);
+    _ = storeWebviewHTML(webview_id, html);
+}
+
+test "WebView HTML writes require a live view through publication and stop at removal" {
+    const t = std.testing;
+    const Mock = struct {
+        var writes: usize = 0;
+        var serialized = true;
+        fn write(_: u32, _: [*:0]const u8) callconv(.c) void {
+            writes += 1;
+            if (comptime @hasDecl(synchronization.Mutex, "tryLock")) {
+                if (webview_registry_mutex.tryLock()) {
+                    serialized = false;
+                    webview_registry_mutex.unlock(coreIo());
+                }
+            }
+        }
+    };
+    defer clearLastError();
+    try webview_registry.put(46, std.mem.zeroes(WebviewState));
+    defer _ = webview_registry.remove(46);
+    try t.expect(!storeLiveWebviewHTML(46, "pending", Mock.write));
+    var native_view: u8 = 0;
+    webview_registry.getPtr(46).?.ptr = &native_view;
+    try t.expect(storeLiveWebviewHTML(46, "live", Mock.write));
+    try t.expect(Mock.serialized);
+    // Suppress native teardown of the mock pointer.
+    webview_registry.getPtr(46).?.ptr = null;
+    webviewRemove(46);
+    try t.expect(!storeLiveWebviewHTML(46, "late", Mock.write));
+    try t.expectEqual(1, Mock.writes);
 }
 
 export fn webviewSetTransparent(webview_id: u32, transparent: bool) void {
