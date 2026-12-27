@@ -113,15 +113,7 @@ pub fn spawn(allocator: std.mem.Allocator, io: Io, resources: String, name: Stri
     for (env) |pair| try map.put(pair.name, pair.value);
     const cwd = try std.fs.path.join(a, &.{ root, name });
     if (builtin.os.tag == .windows) return @import("sidecar_windows.zig").spawn(a, argv, &map, cwd);
-    return std.process.spawn(io, .{
-        .argv = argv,
-        .environ_map = &map,
-        .cwd = .{ .path = cwd },
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = 0,
-    });
+    return @import("sidecar_posix.zig").spawn(a, argv, &map, cwd);
 }
 
 test "manifest confines native binaries and guest entrypoints to a declared helper" {
