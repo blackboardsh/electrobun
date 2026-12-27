@@ -108,7 +108,17 @@ finish() {
 trap finish EXIT
 wait_title() {
   echo "Waiting for $1" >&2
-  timeout 15 xdotool search --sync --onlyvisible --limit 1 --name "^$1$"
+  local until=$((SECONDS+15)) id
+  while (( SECONDS < until )); do
+    id=$(xwininfo -root -tree | awk -v t="\"$1\"" 'index($0,t) && !id {id=$1} END {print id}')
+    if [[ -n "$id" ]] && xwininfo -id "$id" | grep -q 'Map State: IsViewable'; then
+      printf '%d\n' "$id"
+      return 0
+    fi
+    sleep 0.08
+  done
+  echo "No visible window named $1" >&2
+  return 1
 }
 xmessage -title 'Scene peer' -geometry 130x70+15+15 'Focus peer' >peer.log 2>&1 &
 peer_pid=$!

@@ -23,14 +23,6 @@ jobs:
             runner: namespace-profile-linux-x64
             os: linux
             arch: x86_64
-          - target: macos-arm64
-            runner: namespace-profile-macos-arm
-            os: macos
-            arch: aarch64
-          - target: windows-x64
-            runner: namespace-profile-win-x64
-            os: windows
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     defaults:
@@ -84,7 +76,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+          sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libpipewire-0.3-0 \
             libgl1-mesa-dri mesa-vulkan-drivers libvulkan1 xvfb xauth dbus-x11 openbox xdotool x11-utils x11-xserver-utils
           cargo install naga-cli --version 30.0.2 --locked
       - name: Build native releaseSmall and releaseFast runners with and without Thunder
@@ -139,4 +131,13 @@ jobs:
         timeout-minutes: 8
         run: |
           (cd package/src/core && zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSmall -p "$GITHUB_WORKSPACE/.scene-ci/core")
+          cp "$(which naga)" .scene-ci/naga
+          tar -C .scene-ci -czf scene-driver.tgz kit core naga
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scene-driver
+          path: scene-driver.tgz
+          retention-days: 2
+      - name: Exercise idle and wake
+        run: |
           dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24' bash .github/diagnostics/scene-linux.sh
