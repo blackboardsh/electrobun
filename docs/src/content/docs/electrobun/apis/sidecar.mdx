@@ -50,9 +50,12 @@ Enable only what you need with `launch.allowArgs` and `launch.env`, an
 array of permitted environment variable names.
 
 Hutch can build Bun, Cottontail, Spark, Zig, Rust, Go and Odin helpers.
-JavaScript helpers must bundle to one file. Use inline source maps if
-needed and leave Cottontail bytecode off. Headless Spark helpers ship
-Wasm (`releaseSmall`) without a view.
+The default entrypoints are `src/bun/index.ts` for Bun, `src/main.ts` for
+Cottontail and `main.ts` for Spark. JavaScript helpers must bundle to one
+file. Use inline source maps if needed and leave Cottontail bytecode off.
+Headless Spark helpers ship Wasm (`releaseSmall`) without a view.
+For a Go helper, place `go.mod` in the helper root and set `go.package`
+to `.` or a relative package directory such as `./cmd/indexer`.
 
 For a prebuilt helper, provide one executable path or a map covering
 each target you ship. This example covers two targets. Windows requires

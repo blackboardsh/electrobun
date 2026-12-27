@@ -105,6 +105,16 @@ describe("sidecar plans", () => {
 		expect(planSidecars(windows, target)["tool"]?.files).toEqual(["tool.EXE"]);
 	});
 
+	test("Go helpers select a package inside the worker module", () => {
+		const worker = (pkg: string) => planSidecars({ tool: { mainProcess: "go", go: { package: pkg } } }, target);
+		for (const pkg of [".", "./cmd/tool"]) {
+			expect(worker(pkg)["tool"]).toMatchObject({ options: { package: pkg } });
+		}
+		for (const pkg of ["cmd/tool", "./", "./../tool", "./...", "./cmd//tool"]) {
+			expect(() => worker(pkg)).toThrow("go.package");
+		}
+	});
+
 	test("invalid options, traversal, ambiguous names and unsafe launch policies", () => {
 		const binary = { binary: "vendor/tool" };
 		for (const name of ["", "a/b", "../tool", "_runtimes", "__proto__", "CoN", "COM2"]) {

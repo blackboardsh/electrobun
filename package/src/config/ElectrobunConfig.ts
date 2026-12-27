@@ -299,8 +299,9 @@ export interface ElectrobunConfig {
 		 */
 		cottontail?: {
 			/**
-			 * Entry point for the main Cottontail process
-			 * @default "src/bun/index.ts"
+			 * Entry point for Cottontail. For existing desktop apps, Hutch also
+			 * checks main.entrypoint and bun.entrypoint when this is omitted.
+			 * @default "src/main.ts"
 			 */
 			entrypoint?: string;
 

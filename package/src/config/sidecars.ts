@@ -116,7 +116,11 @@ function sourceOptions(runtime: Source, value: unknown, label: string) {
 				}
 				break;
 			case "package":
-				if (v !== "." && projectPath(v, field).startsWith("-")) throw new Error(`Invalid ${field}`);
+				if (v === ".") break;
+				if (typeof v !== "string" || !v.startsWith("./")) {
+					throw new Error(`${field} must be "." or start with "./"`);
+				}
+				projectPath(v, field);
 				break;
 			case "external":
 			case "capabilities": strings(v, field); break;
