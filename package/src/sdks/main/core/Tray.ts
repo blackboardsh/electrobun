@@ -3,6 +3,7 @@ import { ffi, type MenuItemConfig, type Rectangle } from "../proc/native";
 import electrobunEventEmitter from "../events/eventEmitter";
 import { VIEWS_FOLDER } from "./Paths";
 import { join } from "path";
+import { setTrayNativeImage, type NativeImage } from "./NativeImage";
 
 type NonDividerMenuItem = Exclude<
 	MenuItemConfig,
@@ -88,6 +89,12 @@ export class Tray {
 		this.title = title;
 		if (!this.id) return;
 		ffi.request.setTrayTitle({ id: this.id, title });
+	}
+
+	/** Core retains a successful replacement. The caller can release the image. */
+	setNativeImage(image: NativeImage) {
+		setTrayNativeImage(this.id, image);
+		this.image = "";
 	}
 
 	setImage(imgPath: string) {

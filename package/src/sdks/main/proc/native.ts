@@ -1189,6 +1189,31 @@ function optionalSymbols<T extends Record<string, { args: FFIType[]; returns: FF
 	};
 }
 
+const imageSymbols = optionalSymbols(coreFileName, {
+	electrobunImageCreate: {
+		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunImageInfo: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunImageTransform: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunImageCopy: {
+		args: [FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunImageRelease: { args: [FFIType.u32], returns: FFIType.u32 },
+});
+const imageDecoder = optionalSymbols(coreFileName, {
+	electrobunImageDecode: {
+		args: [FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const nativeTrayImage = optionalSymbols(coreFileName, {
+	electrobunSetTrayNativeImage: { args: [FFIType.u32, FFIType.u32], returns: FFIType.u32 },
+});
+const nativeClipboardImage = optionalSymbols(coreFileName, {
+	electrobunWriteClipboardImage: { args: [FFIType.u32], returns: FFIType.u32 },
+});
 const clipboardSymbols = optionalSymbols(coreFileName, {
 	electrobunWriteClipboard: {
 		args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.u32,
@@ -2723,6 +2748,13 @@ export const ffi = {
 	trayControls,
 	downloads,
 	webviewPolicy,
+	// Native image ownership stays local to the trusted host.
+	images: {
+		core: () => trusted ? imageSymbols() : undefined,
+		decoder: () => trusted ? imageDecoder()?.electrobunImageDecode : undefined,
+		tray: () => trusted ? nativeTrayImage()?.electrobunSetTrayNativeImage : undefined,
+		clipboard: () => trusted ? nativeClipboardImage()?.electrobunWriteClipboardImage : undefined,
+	},
 	// Keep multi-format clipboard access out of the worker request proxy.
 	clipboard: createClipboard(() => trusted ? clipboardSymbols() : undefined),
 	fileDrag,

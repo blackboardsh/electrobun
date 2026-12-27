@@ -23,3 +23,4 @@ export { DesktopError, type WindowContentLimits } from "../proc/windowDisplay";
 export { WindowState, type WindowMode, type WindowPlacement } from "../core/WindowState";
 export type { NetworkRule, SessionNetworkOptions, NetworkStatus, NetworkSnapshotResult } from "../proc/sessionNetwork";
 export type { SecretResult, SecretStatus } from "../proc/secrets";
+export { NativeImage, type NativeImageFormat, type NativeImageInfo, type NativeImageDecodeOptions } from "../core/NativeImage";
