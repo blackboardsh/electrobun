@@ -79,27 +79,53 @@ static bool idleDesktop() {
     return true;
 }
 
-static const char* prepareFixture(bool& clicked) {
+static bool ownsFixture() {
     DWORD owner = 0;
-    POINT cursor{};
-    if (GetWindowThreadProcessId(commandWindow, &owner) != GetCurrentThreadId() ||
-        owner != GetCurrentProcessId() || !idleDesktop() || !GetCursorPos(&cursor))
+    return GetWindowThreadProcessId(commandWindow, &owner) == GetCurrentThreadId() &&
+           owner == GetCurrentProcessId();
+}
+
+static const char* positionFixture(POINT& cursor) {
+    if (!ownsFixture() || !idleDesktop() || !GetCursorPos(&cursor))
         return "Fixture requires an idle interactive console desktop";
 
-    // Move only the blank helper, never the cursor. No WebViews exist yet.
+    // The first ShowWindow can inherit SW_HIDE from Node. Use an undecorated
+    // surface so a cursor at a monitor edge cannot land on a caption or frame.
     ShowWindow(commandWindow, SW_SHOWNOACTIVATE);
     if (!SetWindowPos(commandWindow, HWND_TOPMOST, cursor.x - 200, cursor.y - 150, 400, 300,
                       SWP_SHOWWINDOW | SWP_NOACTIVATE)) return "Position blank fixture";
-    if (SetForegroundWindow(commandWindow) && GetForegroundWindow() == commandWindow) return nullptr;
+    ShowWindow(commandWindow, SW_SHOWNOACTIVATE);
+    UpdateWindow(commandWindow);
+    SetForegroundWindow(commandWindow);
+    return nullptr;
+}
 
+static const char* activateFixtureAt(POINT cursor, bool& clicked) {
+    if (!ownsFixture()) return "Lost blank fixture ownership";
+    if (!IsWindowVisible(commandWindow) || !IsWindowEnabled(commandWindow))
+        return "Blank fixture hidden or disabled";
+    if (GetForegroundWindow() == commandWindow) return nullptr;
     POINT current{}, client = cursor;
     RECT rect{};
-    if (!IsWindowVisible(commandWindow) || !IsWindowEnabled(commandWindow) ||
-        !GetClientRect(commandWindow, &rect) || !ScreenToClient(commandWindow, &client) ||
-        !PtInRect(&rect, client) || GetWindowThreadProcessId(commandWindow, &owner) != GetCurrentThreadId() ||
-        owner != GetCurrentProcessId() || !idleDesktop() || !GetCursorPos(&current) ||
-        current.x != cursor.x || current.y != cursor.y ||
-        WindowFromPoint(current) != commandWindow) return "Unsafe blank fixture click target";
+    if (!GetClientRect(commandWindow, &rect) || !ScreenToClient(commandWindow, &client))
+        return "Cannot inspect blank fixture geometry";
+    if (!PtInRect(&rect, client)) {
+        std::fprintf(stderr, "Fixture client=%ld,%ld size=%ldx%ld\n",
+                     client.x, client.y, rect.right, rect.bottom);
+        return "Pointer outside blank fixture client";
+    }
+    if (!idleDesktop()) return "Desktop no longer idle for fixture";
+    if (!GetCursorPos(&current) || current.x != cursor.x || current.y != cursor.y)
+        return "Pointer moved during fixture preparation";
+    const HWND hit = WindowFromPoint(current);
+    if (hit != commandWindow) {
+        DWORD pid = 0;
+        if (hit) GetWindowThreadProcessId(hit, &pid);
+        std::fprintf(stderr, "Fixture hwnd=%p hit=%p hitPid=%lu client=%ld,%ld size=%ldx%ld topmost=%d\n",
+                     commandWindow, hit, pid, client.x, client.y, rect.right, rect.bottom,
+                     int((GetWindowLongPtrW(commandWindow, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0));
+        return "Pointer does not hit blank fixture";
+    }
 
     INPUT click[2]{};
     click[0].type = click[1].type = INPUT_MOUSE;
@@ -123,8 +149,15 @@ static const char* prepareFixture(bool& clicked) {
 
 static void establishForeground() {
     const char* error = "Fixture dispatcher unavailable";
+    POINT cursor{};
+    onUI([&] { error = positionFixture(cursor); });
+    if (error) throw std::runtime_error(error);
+    // Allow the UI thread to process its first show/paint and activation
+    // before checking the final hit target in a separate dispatcher turn.
+    Sleep(100);
     bool clicked = false;
-    onUI([&] { error = prepareFixture(clicked); });
+    error = "Fixture dispatcher unavailable";
+    onUI([&] { error = activateFixtureAt(cursor, clicked); });
     if (error) throw std::runtime_error(error);
     until([&] {
         return (!clicked || fixtureReleased.load()) && GetForegroundWindow() == commandWindow &&
@@ -132,7 +165,10 @@ static void establishForeground() {
     }, "Blank fixture did not receive activation and release", 3000);
     BOOL restored = FALSE;
     onUI([&] {
-        restored = SetWindowPos(commandWindow, HWND_NOTOPMOST, 510, 60, 300, 200, SWP_NOACTIVATE);
+        const auto style = GetWindowLongPtrW(commandWindow, GWL_STYLE);
+        if (ownsFixture() && SetWindowLongPtrW(commandWindow, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW))
+            restored = SetWindowPos(commandWindow, HWND_NOTOPMOST, 510, 60, 300, 200,
+                                    SWP_FRAMECHANGED | SWP_NOACTIVATE);
     });
     require(restored && GetForegroundWindow() == commandWindow, "Restore activated fixture position");
     std::printf("Hosted ARM64 fixture foreground established (click=%d)\n", int(fixtureReleased.load()));
@@ -266,7 +302,8 @@ int wmain(int argc, wchar_t** argv) {
     controlClass.lpszClassName = L"ElectrobunFocusRegressionControl";
     require(RegisterClassW(&controlClass) != 0, "Register UI command window");
     commandWindow = CreateWindowExW(0, controlClass.lpszClassName, L"Focus regression helper",
-        WS_OVERLAPPEDWINDOW, 510, 60, 300, 200, nullptr, nullptr, controlClass.hInstance, nullptr);
+        activateFixture ? WS_POPUP : WS_OVERLAPPEDWINDOW, 510, 60, 300, 200,
+        nullptr, nullptr, controlClass.hInstance, nullptr);
     require(commandWindow != nullptr, "Create UI command window");
     HWND originalForeground = (localOnly || activateFixture) ? nullptr : GetForegroundWindow();
     if (!localOnly) reportDesktop();
