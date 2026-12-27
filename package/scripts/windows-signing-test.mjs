@@ -76,6 +76,8 @@ export function verifyWindowsSigningGroups(groups, { directory, signtoolPath, th
 	mkdirSync(verificationRoot);
 	try {
 		const targets = [];
+		const budget = 30_000;
+		const baseLength = signtoolPath.length + 32;
 		for (const { files, label } of groups) {
 			for (const path of files) {
 				let target = path;
@@ -83,6 +85,8 @@ export function verifyWindowsSigningGroups(groups, { directory, signtoolPath, th
 					target = join(verificationRoot, `${targets.length}.exe`);
 					copyFileSync(path, target);
 				}
+				assert.ok(baseLength + target.length + 3 <= budget,
+					`${label}: SignTool target exceeds the ${budget}-unit command-line budget: ${path}`);
 				targets.push({ label, path, target });
 			}
 		}
@@ -90,20 +94,20 @@ export function verifyWindowsSigningGroups(groups, { directory, signtoolPath, th
 		// Leave room below CreateProcessW's command-line limit, counting UTF-16
 		// code units, separators and quotes around every path. Never skip a file.
 		for (let start = 0; start < targets.length;) {
-			let length = signtoolPath.length + 32;
+			let length = baseLength;
 			let end = start;
 			while (end < targets.length) {
 				length += targets[end].target.length + 3;
-				if (length > 30000 && end > start) break;
+				if (length > budget) break;
 				end++;
 			}
 			const batch = targets.slice(start, end);
 			const result = spawn(signtoolPath, ["verify", "/pa", "/all", ...batch.map(entry => entry.target)],
 				{ encoding: "utf8", windowsHide: true, timeout: 120_000 });
-			if (result.error || result.status !== 0) {
+			if (result.error || result.signal || result.status !== 0) {
 				const names = batch.map(({ label, path, target }) =>
 					`${label}: ${path}${path === target ? "" : ` (checked as ${target})`}`).join("\n");
-				throw new Error(`Authenticode verification failed:\n${names}\n${result.error?.message ?? ""}\n${result.stdout}\n${result.stderr}`);
+				throw new Error(`Authenticode verification failed (exit ${result.status}, signal ${result.signal ?? "none"}):\n${names}\n${result.error?.message ?? ""}\n${result.stdout}\n${result.stderr}`);
 			}
 			start = end;
 		}
@@ -124,6 +128,23 @@ Write-Output $count`);
 		assert.equal(verified, String(targets.length), "Incomplete Authenticode publisher verification");
 		for (const { files, label } of groups) log(`[windows-signing] verified ${files.length} PE files: ${label}`);
 	} finally { rmSync(verificationRoot, { recursive: true, force: true }); }
+}
+
+export function verifyWindowsTamperRejected(path, { directory, signtoolPath },
+	{ spawn = spawnSync, powerShell = runWindowsSigningPowerShell } = {}) {
+	const modified = join(directory, "tampered.exe");
+	const bytes = readFileSync(path);
+	// DOS header bytes are Authenticode-covered. Avoid the PE checksum and
+	// certificate table fields, which Authenticode deliberately excludes.
+	bytes[3] ^= 1;
+	try {
+		writeFileSync(modified, bytes);
+		const result = spawn(signtoolPath, ["verify", "/pa", modified], { encoding: "utf8", windowsHide: true, timeout: 120_000 });
+		assert.ifError(result.error);
+		assert.ok(!result.signal && result.status === 1,
+			`Expected SignTool rejection (exit 1) for ${path}, got ${result.signal ?? result.status}:\n${result.stdout}\n${result.stderr}`);
+		powerShell(`if ((Get-AuthenticodeSignature -LiteralPath ${quote(modified)}).Status -ne 'HashMismatch') { throw 'Tampering did not produce an Authenticode hash mismatch' }`);
+	} finally { rmSync(modified, { force: true }); }
 }
 
 export function createWindowsTestSigner(root) {
@@ -181,18 +202,7 @@ try {
 			verifyWindowsSigningGroups(groups, { directory, signtoolPath, thumbprint });
 		},
 		verifyTamperRejected(path) {
-			const modified = join(directory, "tampered.exe");
-			const bytes = readFileSync(path);
-			// DOS header bytes are Authenticode-covered. Avoid the PE checksum and
-			// certificate table fields, which Authenticode deliberately excludes.
-			bytes[3] ^= 1;
-			writeFileSync(modified, bytes);
-			try {
-				const result = spawnSync(signtoolPath, ["verify", "/pa", modified], { encoding: "utf8", windowsHide: true, timeout: 120_000 });
-				assert.equal(result.error, undefined);
-				assert.notEqual(result.status, 0, "tampered executable unexpectedly retained a valid signature");
-				runWindowsSigningPowerShell(`if ((Get-AuthenticodeSignature -LiteralPath ${quote(modified)}).Status -ne 'HashMismatch') { throw 'Tampering did not produce an Authenticode hash mismatch' }`);
-			} finally { rmSync(modified, { force: true }); }
+			verifyWindowsTamperRejected(path, { directory, signtoolPath });
 		},
 		dispose() {
 			if (disposed) return;

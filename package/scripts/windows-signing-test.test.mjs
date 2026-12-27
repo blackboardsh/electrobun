@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createWindowsTestSigner, isPortableExecutable, runWindowsSigningPowerShell, verifyWindowsSigningGroups, windowsSigningTargets } from "./windows-signing-test.mjs";
+import { createWindowsTestSigner, isPortableExecutable, runWindowsSigningPowerShell, verifyWindowsSigningGroups, verifyWindowsTamperRejected, windowsSigningTargets } from "./windows-signing-test.mjs";
 import { verifyWindowsCodeSigning } from "./verify-windows-code-signing.mjs";
 
 test("PE detection finds extensionless managers and rejects misleading extensions and truncated headers", t => {
@@ -145,4 +145,56 @@ test("long signing batches split before the Windows command-line limit without l
 	});
 	assert.ok(batches.length > 1);
 	assert.deepEqual(batches.flat(), files);
+});
+
+test("invalid target budgets and later batch failures cannot report partial signing success", t => {
+	const directory = mkdtempSync(join(tmpdir(), "electrobun-signing-errors-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const signer = { directory, signtoolPath: "fixture.exe", thumbprint: "A".repeat(40) };
+	const groups = ["outer", "archive", "installer"].map(label => ({ label, files: [label + "x".repeat(16000) + ".exe"] }));
+	const never = () => assert.fail("verification must stop on first failure");
+	assert.throws(() => verifyWindowsSigningGroups([...groups, { label: "oversized", files: ["x".repeat(30000) + ".exe"] }],
+		signer, { spawn: never, powerShell: never, log: never }), /oversized: SignTool target exceeds/);
+	for (const result of [{ status: 1 }, { status: 2 }, { status: null, signal: "SIGTERM" },
+		{ status: null, error: new Error("spawn failed") }]) {
+		let calls = 0;
+		assert.throws(() => verifyWindowsSigningGroups(groups, signer, {
+			spawn: () => ++calls === 1 ? { status: 0 } : result,
+			powerShell: never, log: never,
+		}), /Authenticode verification failed .*\narchive:/);
+		assert.equal(calls, 2);
+		assert.deepEqual(readdirSync(directory), []);
+	}
+});
+
+test("tamper probe requires SignTool rejection and an independent PowerShell hash mismatch", t => {
+	const directory = mkdtempSync(join(tmpdir(), "electrobun-tamper-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const signer = { directory, signtoolPath: "fixture.exe" };
+	const original = join(directory, "setup.exe");
+	const bytes = Buffer.from([77, 90, 0, 0, 0]);
+	writeFileSync(original, bytes);
+	const probe = (result, powerShell) => verifyWindowsTamperRejected(original, signer, {
+		spawn(tool, args) {
+			assert.equal(tool, signer.signtoolPath);
+			assert.deepEqual(args, ["verify", "/pa", join(directory, "tampered.exe")]);
+			assert.deepEqual(readFileSync(args[2]), Buffer.from([77, 90, 0, 1, 0]));
+			return result;
+		},
+		powerShell,
+	});
+	for (const result of [{ status: 0 }, { status: 2 }, { status: null }, { status: 1, signal: "SIGTERM" },
+		{ status: 1, error: new Error("spawn failed") }]) {
+		assert.throws(() => probe(result, () => assert.fail("unexpected PowerShell call")), /Expected SignTool rejection|spawn failed/);
+		assert.deepEqual(readdirSync(directory), ["setup.exe"]);
+	}
+	assert.throws(() => probe({ status: 1 }, () => { throw new Error("not HashMismatch"); }), /not HashMismatch/);
+	let checked = false;
+	probe({ status: 1, signal: null }, script => {
+		assert.match(script, /Get-AuthenticodeSignature -LiteralPath .*tampered\.exe'\).Status -ne 'HashMismatch'/);
+		checked = true;
+	});
+	assert.ok(checked);
+	assert.deepEqual(readFileSync(original), bytes);
+	assert.deepEqual(readdirSync(directory), ["setup.exe"]);
 });
