@@ -13,8 +13,9 @@ const max_live = 256 << 20;
 const max_scale = 16000;
 const png = 2;
 const jpeg = 3;
-const Emit = *const fn (*anyopaque, ?[*]const u8, u32, u32, u32) callconv(.c) u32;
+pub const Emit = *const fn (*anyopaque, ?[*]const u8, u32, u32, u32) callconv(.c) u32;
 pub const Decode = *const fn ([*]const u8, u32, u32, *anyopaque, Emit) callconv(.c) u32;
+pub const Sink = *const fn (*anyopaque, [*]const u8, u32) callconv(.c) u32;
 pub const Encode = *const fn ([*]const u8, u32, u32, u32, u32, *anyopaque, Emit) callconv(.c) u32;
 pub const Tray = *const fn (*anyopaque, [*]const u8, u32, u32, u32, u32) callconv(.c) u32;
 
@@ -257,31 +258,59 @@ pub const Store = struct {
         const used = result orelse return .invalid_argument;
         used.* = 0;
         if ((dst == null) != (capacity == 0)) return .invalid_argument;
+        var output: Buffer = .{ .dst = dst, .capacity = capacity };
+        const status = self.copyTo(id, format, quality, &output, Buffer.receive, native);
+        if (status != .ok) return status;
+        used.* = output.size;
+        return if (capacity < used.*) .buffer_too_small else .ok;
+    }
+
+    // Pin across the synchronous callback. Even a nested release of the
+    // public ID cannot invalidate these pixels or a codec's borrowed bytes.
+    pub fn copyTo(self: *Store, id: u32, format: u32, quality: u32, context: ?*anyopaque, sink: ?Sink, native: ?Encode) Status {
+        const ctx = context orelse return .invalid_argument;
+        const send = sink orelse return .invalid_argument;
         const image = self.pin(id) orelse return .invalid_handle;
         defer self.drop(image);
         if (format == 1) {
             if (quality != 0) return .invalid_argument;
-            used.* = @intCast(image.rgba.len);
-            if (capacity < used.*) return .buffer_too_small;
-            @memcpy(dst.?[0..used.*], image.rgba);
-            return .ok;
+            return nativeStatus(send(ctx, image.rgba.ptr, @intCast(image.rgba.len)));
         }
         if ((format != png or quality != 0) and (format != jpeg or quality == 0 or quality > 100)) return .invalid_argument;
-        var writer: Encoder = .{ .image = image, .format = format, .dst = dst, .capacity = capacity };
-        const status = writer.run(self, quality, native);
-        if (status != .ok) return status;
-        used.* = writer.size;
-        return if (capacity < used.*) .buffer_too_small else .ok;
+        var writer: Encoder = .{ .image = image, .format = format, .context = ctx, .sink = send };
+        return writer.run(self, quality, native);
     }
 
     pub fn writeClipboard(self: *Store, id: u32, native: ?Encode, comptime lookup: anytype) Status {
-        const image = self.pin(id) orelse return .invalid_handle;
-        defer self.drop(image);
-        var writer: Encoder = .{ .image = image, .format = png, .owned = self.gpa };
-        defer if (writer.dst) |data| self.gpa.free(data[0..writer.size]);
-        const status = writer.run(self, 0, native);
+        var output: Owned = .{ .gpa = self.gpa };
+        defer self.gpa.free(output.bytes);
+        const status = self.copyTo(id, png, 0, &output, Owned.receive, native);
         if (status != .ok) return status;
-        return clipboard.write(null, null, writer.dst, writer.size, null, 0, lookup);
+        return clipboard.write(null, null, output.bytes.ptr, @intCast(output.bytes.len), null, 0, lookup);
+    }
+};
+
+const Buffer = struct {
+    dst: ?[*]u8,
+    capacity: u32,
+    size: u32 = 0,
+
+    fn receive(ctx: *anyopaque, data: [*]const u8, len: u32) callconv(.c) u32 {
+        const self: *Buffer = @ptrCast(@alignCast(ctx));
+        self.size = len;
+        if (self.capacity >= len) @memcpy(self.dst.?[0..len], data[0..len]);
+        return 0;
+    }
+};
+
+const Owned = struct {
+    gpa: A,
+    bytes: []u8 = &.{},
+
+    fn receive(ctx: *anyopaque, data: [*]const u8, len: u32) callconv(.c) u32 {
+        const self: *Owned = @ptrCast(@alignCast(ctx));
+        self.bytes = self.gpa.dupe(u8, data[0..len]) catch return @backingInt(Status.failed);
+        return 0;
     }
 };
 
@@ -309,28 +338,19 @@ const Decoder = struct {
 const Encoder = struct {
     image: *const Image,
     format: u32,
-    dst: ?[*]u8 = null,
-    capacity: u32 = 0,
-    owned: ?A = null,
-    size: u32 = 0,
-    invalid: bool = false,
+    context: *anyopaque,
+    sink: Sink,
+    result: ?Status = null,
 
     fn emit(ctx: *anyopaque, data: ?[*]const u8, len: u32, w: u32, h: u32) callconv(.c) u32 {
         const self: *Encoder = @ptrCast(@alignCast(ctx));
-        const duplicate = self.invalid or self.size != 0;
-        self.invalid = true;
+        const duplicate = self.result != null;
+        self.result = .failed;
         if (duplicate or data == null or len == 0 or len > max_encoded or w != self.image.width or h != self.image.height)
             return @backingInt(Status.failed);
-        const bytes = data.?[0..len];
-        if (!validEncoded(self.format, bytes)) return @backingInt(Status.failed);
-        if (self.owned) |gpa| {
-            self.dst = (gpa.dupe(u8, bytes) catch return @backingInt(Status.failed)).ptr;
-        } else if (self.capacity >= len) {
-            @memcpy(self.dst.?[0..len], bytes);
-        }
-        self.size = len;
-        self.invalid = false;
-        return 0;
+        if (!validEncoded(self.format, data.?[0..len])) return @backingInt(Status.failed);
+        self.result = nativeStatus(self.sink(self.context, data.?, len));
+        return @backingInt(self.result.?);
     }
 
     fn run(self: *Encoder, store: *Store, quality: u32, native: ?Encode) Status {
@@ -360,8 +380,7 @@ const Encoder = struct {
         }
         const status = nativeStatus(call((matte orelse src).ptr, self.image.width, self.image.height, self.format, quality, self, emit));
         if (status != .ok) return status;
-        if (self.invalid or self.size == 0) return .failed;
-        return .ok;
+        return self.result orelse .failed;
     }
 };
 
@@ -567,4 +586,71 @@ test "image conversion handles probes, JPEG matte, clipboard publishing and unav
     try t.expectEqualSlices(u8, Fake.image, &dst);
     try t.expectEqual(Status.ok, store.writeClipboard(id, Fake.encode, Fake.lookup));
     try t.expectEqual(4, store.live);
+}
+
+test "one image encode delivers one borrowed span and a sink can release its own ID" {
+    const t = std.testing;
+    const Observer = struct {
+        store: *Store,
+        id: u32,
+        calls: u32 = 0,
+        mode: enum { normal, decline, retire } = .normal,
+        var encodes: u32 = 0;
+        var duplicate = false;
+
+        fn encode(data: [*]const u8, w: u32, h: u32, format: u32, quality: u32, ctx: *anyopaque, emit: Emit) callconv(.c) u32 {
+            encodes += 1;
+            const status = Fake.encode(data, w, h, format, quality, ctx, emit);
+            if (duplicate) _ = Fake.encode(data, w, h, format, quality, ctx, emit);
+            return status;
+        }
+        fn receive(raw: *anyopaque, data: [*]const u8, length: u32) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.mode == .decline) return @backingInt(Status.denied);
+            var fields: [3]u32 = undefined;
+            if (self.store.info(self.id, &fields) != .ok or fields[0] != 1) return 4;
+            if (self.mode == .retire) {
+                if (self.store.release(self.id) != .ok or self.store.live == 0) return 4;
+            }
+            const bytes = data[0..length];
+            if (!std.mem.eql(u8, bytes, Fake.image) and !std.mem.eql(u8, bytes, Fake.markers) and
+                !std.mem.eql(u8, bytes, &Fake.pixel)) return 4;
+            return 0;
+        }
+    };
+    var store: Store = .{ .gpa = t.allocator, .io = testIo };
+    for ([_]u32{ png, jpeg, 1 }) |format| {
+        const quality: u32 = if (format == jpeg) 80 else 0;
+        var id: u32 = 0;
+        try t.expectEqual(Status.ok, store.create(&Fake.pixel, 4, 1, 1, 1000, &id));
+        var obs: Observer = .{ .store = &store, .id = id };
+        try t.expectEqual(Status.invalid_argument, store.copyTo(id, format, quality, null, Observer.receive, Observer.encode));
+        try t.expectEqual(Status.invalid_argument, store.copyTo(id, format, quality, &obs, null, Observer.encode));
+        try t.expectEqual(Status.invalid_argument, store.copyTo(id, format, 101, &obs, Observer.receive, Observer.encode));
+        if (format != 1) try t.expectEqual(Status.unavailable, store.copyTo(id, format, quality, &obs, Observer.receive, null));
+        try t.expectEqual(0, obs.calls);
+        if (format != 1) {
+            Observer.encodes = 0;
+            var used: u32 = 0;
+            var bytes: [Fake.image.len]u8 = undefined;
+            try t.expectEqual(Status.buffer_too_small, store.copy(id, format, quality, null, 0, &used, Observer.encode));
+            try t.expectEqual(Status.ok, store.copy(id, format, quality, &bytes, used, &used, Observer.encode));
+            try t.expectEqual(2, Observer.encodes);
+            Observer.duplicate = true;
+            try t.expectEqual(Status.failed, store.copyTo(id, format, quality, &obs, Observer.receive, Observer.encode));
+            Observer.duplicate = false;
+            try t.expectEqual(1, obs.calls);
+        }
+        obs.mode = .decline;
+        try t.expectEqual(Status.denied, store.copyTo(id, format, quality, &obs, Observer.receive, Observer.encode));
+        obs.calls = 0;
+        obs.mode = .retire;
+        Observer.encodes = 0;
+        try t.expectEqual(Status.ok, store.copyTo(id, format, quality, &obs, Observer.receive, Observer.encode));
+        try t.expectEqual(@as(u32, @intFromBool(format != 1)), Observer.encodes);
+        try t.expectEqual(0, store.live);
+        try t.expectEqual(Status.invalid_handle, store.copyTo(id, format, quality, &obs, Observer.receive, Observer.encode));
+        try t.expectEqual(1, obs.calls);
+    }
 }

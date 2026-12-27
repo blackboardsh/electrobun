@@ -7173,6 +7173,11 @@ export fn electrobunImageCopy(id: u32, format: u32, quality: u32, dst: ?[*]u8, c
     return images.copy(id, format, quality, dst, capacity, used, encode);
 }
 
+export fn electrobunImageCopyTo(id: u32, format: u32, quality: u32, context: ?*anyopaque, sink: ?native_image.Sink) api.Status {
+    const encode = if (format == 1) null else imageSymbol(native_image.Encode, "electrobunNativeImageEncode");
+    return images.copyTo(id, format, quality, context, sink, encode);
+}
+
 export fn electrobunImageRelease(id: u32) api.Status {
     return images.release(id);
 }

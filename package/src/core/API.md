@@ -152,6 +152,9 @@ uint32_t electrobunImageTransform(uint32_t id, uint32_t op, uint32_t x,
     uint32_t y, uint32_t w, uint32_t h, uint32_t *out);
 uint32_t electrobunImageCopy(uint32_t id, uint32_t format, uint32_t quality,
     uint8_t *dst, uint32_t capacity, uint32_t *used);
+typedef uint32_t (*ImageBytesSink)(void *context, const uint8_t *bytes, uint32_t length);
+uint32_t electrobunImageCopyTo(uint32_t id, uint32_t format, uint32_t quality,
+    void *context, ImageBytesSink sink);
 uint32_t electrobunImageRelease(uint32_t id);
 uint32_t electrobunSetTrayNativeImage(uint32_t trayId, uint32_t id);
 uint32_t electrobunWriteClipboardImage(uint32_t id);
@@ -199,6 +202,15 @@ destination and zero capacity. A short buffer returns buffer_too_small with
 the required length in used. Use a bounded retry if the size changes. Each
 encoded call invokes the platform encoder, so reuse a suitably sized buffer
 when possible. Copy bytes only on success.
+
+**Single-pass copy** uses the optional electrobunImageCopyTo with the
+same formats and quality. Supply both a non-null context and sink. On success,
+the sink runs exactly once on the calling thread with a borrowed immutable
+span. Copy it before returning. The sink may reenter Core and release the
+source ID. Return zero for success or a Core status to propagate failure.
+Discard tentative output on any final error, including a codec reporting an
+error after delivery. No callback or buffer is retained. Resolve this symbol
+independently and use electrobunImageCopy when absent.
 
 **Tray and clipboard** support is optional per operation. A successful tray
 assignment retains its image through hide/show and public release. Replacing
