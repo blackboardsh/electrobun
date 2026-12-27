@@ -1,5 +1,6 @@
 #pragma once
 
+#include "webview2_download_session.h"
 #include <Windows.h>
 #include <WebView2.h>
 #include <wrl.h>
@@ -24,18 +25,8 @@ HRESULT installWebView2DownloadHook(
     auto hook = Callback<ICoreWebView2DownloadStartingEventHandler>(
         [owner, legacy](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
             const auto view = owner.lock();
-            if (!view || view->isRemoved() || view->guarded()) {
-                // Handled alone hides the UI but still writes the file. Deny
-                // before consulting suggested paths or touching Downloads.
-                HRESULT cancelled = args->put_Cancel(TRUE);
-                if (FAILED(cancelled)) {
-                    ComPtr<ICoreWebView2DownloadOperation> op;
-                    if (SUCCEEDED(args->get_DownloadOperation(&op)) && op)
-                        cancelled = op->Cancel();
-                }
-                const HRESULT hidden = args->put_Handled(TRUE);
-                return FAILED(cancelled) ? cancelled : hidden;
-            }
+            if (!view || view->isRemoved() || view->guarded()) return cancelWebView2Download(args);
+            if (auto session = view->downloads) return session->request(args);
             return legacy ? legacy(args) : S_OK;
         });
     return hook ? downloads->add_DownloadStarting(hook.Get(), token) : E_OUTOFMEMORY;

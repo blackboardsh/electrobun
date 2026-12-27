@@ -1,6 +1,9 @@
 // Exercise the offline session lifecycle on real WebView2 without a desktop build.
+#include <winsock2.h>
+#pragma comment(lib, "ws2_32.lib")
 #include "webview2_session.h"
 #include "webview2_download.h"
+#include <vector>
 #include <iostream>
 #include <stdexcept>
 
@@ -72,6 +75,7 @@ static void checkCookies(const Controller& controller, UINT expected) {
 }
 
 struct DownloadOwner {
+    std::shared_ptr<WebView2Downloads> downloads;
     bool guard = false;
     bool removed = false;
     bool guarded() const { return guard; }
@@ -129,7 +133,160 @@ static void checkDownloads(const Controller& controller) {
     std::cout << "WebView2 guarded and legacy download behavior passed\n";
 }
 
-int wmain(int argc, wchar_t** argv) {
+static uint32_t lastId, lastCaps;
+static std::vector<uint32_t> phases;
+static std::string reportedPath;
+static int rejectPhase = -1;
+static bool createDuringTransfer = false;
+
+static uint32_t observe(uint32_t view, uint32_t id, uint32_t phase, uint32_t caps, int64_t received,
+                        int64_t total, const char* uri, const char* name, const char* path, const char* error) {
+    require(view == 23 && uri && *uri && name && *name && received >= 0 && total >= -1, "Download metadata");
+    if (phase == 0) {
+        require(id > lastId && !*path && !caps, "Invalid preflight");
+        lastId = id;
+    }
+    require(id == lastId, "Mismatched request");
+    lastCaps = caps;
+    phases.push_back(phase);
+    reportedPath = path;
+    std::cerr << "download " << id << " phase " << phase << " " << (error ? error : "") << std::endl;
+    if (createDuringTransfer && phase == 1) {
+        std::wstring destination;
+        require(utf8ToWide(path, destination), "Invalid UTF8");
+        HANDLE file = CreateFileW(destination.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        require(file != INVALID_HANDLE_VALUE, "Destination already exists");
+        CloseHandle(file);
+    }
+    return rejectPhase == static_cast<int>(phase) ? 4 : 0;
+}
+
+// A loopback response held halfway through delivery gives pause/resume a
+// deterministic in-progress operation, with no internet or desktop input.
+static void checkFlow(ICoreWebView2* view, WebView2Downloads& session, const std::string& path, bool cancel) {
+    WSADATA data;
+    require(!WSAStartup(MAKEWORD(2, 2), &data), "WSAStartup");
+    SOCKET server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(addr);
+    require(server != INVALID_SOCKET && !bind(server, reinterpret_cast<sockaddr*>(&addr), len) &&
+            !getsockname(server, reinterpret_cast<sockaddr*>(&addr), &len) && !listen(server, 1), "Loopback listener");
+    u_long nonblocking = 1;
+    require(!ioctlsocket(server, FIONBIO, &nonblocking), "Nonblocking socket");
+    phases.clear();
+    auto url = L"http://127.0.0.1:" + std::to_wstring(ntohs(addr.sin_port)) + L"/fixture.txt";
+    winrt::check_hresult(view->Navigate(url.c_str()));
+    SOCKET client = INVALID_SOCKET;
+    pump([&] { client = accept(server, nullptr, nullptr); return client != INVALID_SOCKET; });
+    closesocket(server);
+    char request[4096];
+    pump([&] { return recv(client, request, sizeof(request), 0) > 0; });
+    const std::string half(16384, 'x');
+    const std::string first =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 32768\r\n"
+        "Content-Disposition: attachment; filename=fixture.txt\r\nConnection: close\r\n\r\n" + half;
+    auto respond = [&](const std::string& bytes) {
+        size_t sent = 0;
+        pump([&] {
+            const int n = send(client, bytes.data() + sent, int(bytes.size() - sent), 0);
+            require(n > 0 || WSAGetLastError() == WSAEWOULDBLOCK, "Send response");
+            if (n > 0) sent += n;
+            return sent == bytes.size();
+        });
+    };
+    respond(first);
+    pump([&] { return !phases.empty(); });
+    require(phases.front() == 0 && !session.control(lastId, 1, path.c_str()) && lastCaps == 1, "Pause unavailable");
+    require(!session.control(lastId, 3, nullptr), "Pause");
+    pump([&] { return phases.back() >= 3; });
+    require(phases.back() == 6 && lastCaps == 2, "Missing paused state");
+    if (cancel) {
+        require(!session.control(lastId, 2, nullptr) && phases.back() == 4 && !lastCaps, "Cancel paused transfer");
+        closesocket(client);
+        WSACleanup();
+        return;
+    }
+    require(!session.control(lastId, 4, nullptr), "Resume");
+    pump([&] { return phases.back() != 6; });
+    require(phases.back() == 2 && lastCaps == 1, "Resume progress");
+    respond(half);
+    closesocket(client);
+    WSACleanup();
+    pump([&] { return phases.back() >= 3; });
+    require(phases.back() == 3 && !lastCaps, "Completion after resume");
+}
+
+static void checkPreflight(const Controller& controller, const std::filesystem::path& root) {
+    ComPtr<ICoreWebView2> view;
+    winrt::check_hresult(controller->get_CoreWebView2(&view));
+    ComPtr<ICoreWebView2_4> downloads;
+    winrt::check_hresult(view.As(&downloads));
+    auto owner = std::make_shared<DownloadOwner>();
+    auto session = owner->downloads = std::make_shared<WebView2Downloads>(23, observe, 1500);
+    EventRegistrationToken token{};
+    winrt::check_hresult(installWebView2DownloadHook(view.Get(), std::weak_ptr(owner), legacyDownload, &token));
+    legacyCalls = 0;
+    auto request = [&] {
+        phases.clear();
+        winrt::check_hresult(view->NavigateToString(
+            LR"(<a download="fixture.txt" href="data:text/plain,fixture"></a><script>document.querySelector('a').click()</script>)"));
+        pump([&]{ return !phases.empty(); });
+        require(phases[0] == 0 && !legacyCalls, "Bypassed preflight");
+    };
+    const auto target = root / L"accepted.txt";
+    std::string path;
+    require(wideToUtf8(target.native(), path), "Invalid destination");
+    request();
+    require(!std::filesystem::exists(target) && phases.size() == 1, "Wrote before acceptance");
+    require(session->control(lastId, 1, "relative.txt") == 5, "Accepted relative destination");
+    require(session->control(lastId, 1, path.c_str()) == 0, "Could not approve");
+    pump([&]{ return phases.back() >= 3; });
+    require(phases[1] == 1 && phases.back() == 3 && reportedPath == path, "Missing completion");
+    require(std::filesystem::file_size(target) == 7, "Wrong download");
+    require(session->control(lastId, 2, nullptr) == 6, "Reused terminal ID");
+    request();
+    require(session->control(lastId, 1, path.c_str()) == 2, "Accepted existing destination");
+    require(session->control(lastId, 2, nullptr) == 0 && phases.back() == 4, "Cancel pending");
+    std::filesystem::remove(target);
+    createDuringTransfer = true;
+    request();
+    require(session->control(lastId, 1, path.c_str()) == 0, "Could not start conflicting transfer");
+    pump([&]{ return phases.back() >= 3; });
+    require(phases.back() == 5 && std::filesystem::file_size(target) == 0, "Replaced a concurrent file");
+    createDuringTransfer = false;
+    std::filesystem::remove(target);
+    rejectPhase = 1;
+    request();
+    require(session->control(lastId, 1, path.c_str()) == 0, "Could not start cancelled transfer");
+    require(phases.size() == 3 && phases.back() == 4, "Cancellation after start");
+    rejectPhase = 0;
+    request();
+    require(phases.size() == 2 && phases.back() == 4, "Rejected request not cancelled");
+    rejectPhase = -1;
+    checkFlow(view.Get(), *session, path, false);
+    require(std::filesystem::file_size(target) == 32768, "Lost data after pause");
+    std::filesystem::remove(target);
+    checkFlow(view.Get(), *session, path, true);
+    request();
+    pump([&]{ return phases.size() == 2; });
+    require(phases.back() == 4, "Missing timeout");
+    request();
+    session->shutdown();
+    require(phases.size() == 2 && phases.back() == 4 && !legacyCalls, "Missing teardown cancellation");
+    require(!std::filesystem::exists(target), "Cancelled download was published");
+    for (const auto& file : std::filesystem::directory_iterator(root)) {
+        if (file.path().filename().native().starts_with(L".electrobun-")) {
+            for (const auto& child : std::filesystem::directory_iterator(file.path()))
+                std::wcerr << child.path().filename().native() << std::endl;
+            require(false, "Leaked staging directory");
+        }
+    }
+    winrt::check_hresult(downloads->remove_DownloadStarting(token));
+}
+
+int wmain(int argc, wchar_t** argv) try {
     if (argc != 2) return 2;
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     auto& pool = OfflineWebView2Sessions::current();
@@ -138,6 +295,7 @@ int wmain(int argc, wchar_t** argv) {
     auto second = openProfile(b);
     auto first = openProfile(a);
     checkDownloads(second);
+    checkPreflight(first, argv[1]);
     for (int attempt = 0; attempt < 5; ++attempt) {
         auto completion = std::make_shared<WebView2SessionCompletion>();
         completion->offlineDirectory = a;
@@ -170,4 +328,7 @@ int wmain(int argc, wchar_t** argv) {
     pool.shutdown();
     require(!pool.take(b), "Shutdown retained a controller");
     std::cout << "WebView2 offline cookie ordering, isolation and expiry passed\n";
+} catch (const std::exception& ex) {
+    std::cerr << ex.what() << std::endl;
+    return 1;
 }
