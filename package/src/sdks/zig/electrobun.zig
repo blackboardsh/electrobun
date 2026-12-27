@@ -1178,6 +1178,156 @@ fn parseUpdaterJson(comptime T: type, allocator: std.mem.Allocator, json: []cons
     return parsed;
 }
 
+/// Inputs are borrowed until startSidecar returns. Only manifest-approved
+/// arguments and environment keys are permitted. Never pass a command path.
+pub const SidecarOptions = struct {
+    name: []const u8,
+    args: []const []const u8 = &.{},
+    env: std.json.ArrayHashMap([]const u8) = .{},
+
+    fn validate(text: []const u8) !void {
+        if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.InvalidArgument;
+    }
+
+    fn encode(options: SidecarOptions, buffer: []u8) ![]const u8 {
+        if (options.name.len == 0 or options.args.len > 1024 or options.env.map.count() > 256) return error.InvalidArgument;
+        try validate(options.name);
+        for (options.args) |arg| try validate(arg);
+        for (options.env.map.keys(), options.env.map.values()) |key, value| {
+            try validate(key);
+            try validate(value);
+        }
+        var writer = std.Io.Writer.fixed(buffer);
+        std.json.Stringify.value(options, .{}, &writer) catch return error.InvalidArgument;
+        return writer.buffered();
+    }
+};
+
+/// An opaque instance borrowed from the owning Core. Copies refer to the
+/// same helper. Release exactly once on a worker before unloading Core.
+pub const Sidecar = struct {
+    id: u64,
+    api: Api,
+
+    pub const Stream = enum(u32) { stdin = 0, stdout = 1, stderr = 2 };
+    pub const Output = enum(u32) { stdout = 1, stderr = 2 };
+    pub const Termination = union(enum) {
+        exited: u32,
+        signal: u32,
+        stopped: u32,
+        unknown: u32,
+    };
+
+    // Resolve only when requested and never launch without the cleanup path.
+    const Api = struct {
+        start: *const fn ([*]const u8, u32, *u64) callconv(.c) u32,
+        ready: *const fn (u64, u32) callconv(.c) u32,
+        read: *const fn (u64, u32, [*]u8, u32, *u32) callconv(.c) u32,
+        write: *const fn (u64, [*]const u8, u32, *u32) callconv(.c) u32,
+        close_input: *const fn (u64) callconv(.c) u32,
+        wait: *const fn (u64, u32, *u32, *u32) callconv(.c) u32,
+        cancel: *const fn (u64) callconv(.c) u32,
+        release: *const fn (u64) callconv(.c) u32,
+
+        fn load(lib: *DynamicLibrary) !Api {
+            return .{
+                .start = lib.lookup(@FieldType(Api, "start"), "electrobunSidecarStart") orelse return error.Unavailable,
+                .ready = lib.lookup(@FieldType(Api, "ready"), "electrobunSidecarReady") orelse return error.Unavailable,
+                .read = lib.lookup(@FieldType(Api, "read"), "electrobunSidecarRead") orelse return error.Unavailable,
+                .write = lib.lookup(@FieldType(Api, "write"), "electrobunSidecarWrite") orelse return error.Unavailable,
+                .close_input = lib.lookup(@FieldType(Api, "close_input"), "electrobunSidecarCloseInput") orelse return error.Unavailable,
+                .wait = lib.lookup(@FieldType(Api, "wait"), "electrobunSidecarWait") orelse return error.Unavailable,
+                .cancel = lib.lookup(@FieldType(Api, "cancel"), "electrobunSidecarCancel") orelse return error.Unavailable,
+                .release = lib.lookup(@FieldType(Api, "release"), "electrobunSidecarRelease") orelse return error.Unavailable,
+            };
+        }
+    };
+
+    fn check(status: u32) !void {
+        return switch (status) {
+            0 => {},
+            1 => error.Unavailable,
+            2 => error.Denied,
+            3 => error.Cancelled,
+            5 => error.InvalidArgument,
+            6 => error.InvalidHandle,
+            7 => error.BufferTooSmall,
+            8 => error.WouldBlock,
+            9 => error.Closed,
+            else => error.ElectrobunCoreFailure,
+        };
+    }
+
+    fn start(api: Api, allocator: std.mem.Allocator, options: SidecarOptions) !Sidecar {
+        const buffer = try allocator.alloc(u8, 64 * 1024);
+        defer allocator.free(buffer);
+        const request = try options.encode(buffer);
+        var id: u64 = 0;
+        try check(api.start(request.ptr, @intCast(request.len), &id));
+        if (id == 0) return error.ElectrobunCoreFailure;
+        return .{ .id = id, .api = api };
+    }
+
+    fn transferLength(len: usize) !u32 {
+        if (len == 0 or len > std.math.maxInt(u32)) return error.InvalidArgument;
+        return @intCast(len);
+    }
+
+    /// Worker only. Wait for writable stdin or readable stdout/stderr.
+    /// Readiness does not reserve space. Retry the operation after waking.
+    pub fn ready(self: Sidecar, stream: Stream) !void {
+        try check(self.api.ready(self.id, @backingInt(stream)));
+    }
+
+    /// Nonblocking. Drain both outputs until error.Closed, even after exit.
+    /// On error.WouldBlock, wait with ready on a worker before retrying.
+    pub fn read(self: Sidecar, output: Output, dst: []u8) !usize {
+        var used: u32 = 0;
+        try check(self.api.read(self.id, @backingInt(output), dst.ptr, try transferLength(dst.len), &used));
+        if (used == 0 or used > dst.len) return error.ElectrobunCoreFailure;
+        return used;
+    }
+
+    /// Nonblocking. Retain any unwritten suffix on a short write and the
+    /// entire input on error.WouldBlock. No input pointer is retained.
+    pub fn write(self: Sidecar, bytes: []const u8) !usize {
+        var used: u32 = 0;
+        try check(self.api.write(self.id, bytes.ptr, try transferLength(bytes.len), &used));
+        if (used == 0 or used > bytes.len) return error.ElectrobunCoreFailure;
+        return used;
+    }
+
+    /// Signal end of input after already accepted bytes have drained.
+    pub fn closeInput(self: Sidecar) !void {
+        try check(self.api.close_input(self.id));
+    }
+
+    /// Zero checks immediately. Positive waits belong on a worker. A timeout
+    /// returns error.WouldBlock. Keep draining output during long operations.
+    pub fn wait(self: Sidecar, timeout_ms: u32) !Termination {
+        var kind: u32 = 0;
+        var code: u32 = 0;
+        try check(self.api.wait(self.id, timeout_ms, &kind, &code));
+        return switch (kind) {
+            1 => .{ .exited = code },
+            2 => .{ .signal = code },
+            3 => .{ .stopped = code },
+            4 => .{ .unknown = code },
+            else => error.ElectrobunCoreFailure,
+        };
+    }
+
+    /// Force termination and discard buffered data. Still call release.
+    pub fn cancel(self: Sidecar) !void {
+        try check(self.api.cancel(self.id));
+    }
+
+    /// Worker only. Stops any remaining child and invalidates all copies.
+    pub fn release(self: Sidecar) !void {
+        try check(self.api.release(self.id));
+    }
+};
+
 pub const Core = struct {
     allocator: std.mem.Allocator,
     lib: DynamicLibrary,
@@ -1678,6 +1828,12 @@ pub const Core = struct {
         core.updaterConfigure(.{ .exeDir = bundle_paths.exe_dir, .resourcesDir = bundle_paths.resources_dir }) catch {};
 
         return core;
+    }
+
+    /// Worker only. Launch a declared helper by name without a shell.
+    /// Older libraries report error.Unavailable before any launch occurs.
+    pub fn startSidecar(self: *Core, options: SidecarOptions) !Sidecar {
+        return Sidecar.start(try Sidecar.Api.load(&self.lib), self.allocator, options);
     }
 
     pub fn close(self: *Core) void {
@@ -4401,4 +4557,126 @@ test "single-instance forwarding preserves argv, distinguishes errors and releas
     @memset(control, 1);
     options.argv = &.{control};
     try std.testing.expectError(error.InvalidArgument, core.claimInstance(options));
+}
+
+test "sidecar requests preserve Unicode and reject malformed or oversized payloads" {
+    var options: SidecarOptions = .{ .name = "reader", .args = &.{ "a b", "雪", "$USER", "\"quote\"" } };
+    defer options.env.deinit(std.testing.allocator);
+    try options.env.map.put(std.testing.allocator, "LANG", "fr_CA");
+    var buf: [256]u8 = undefined;
+    const encoded = try options.encode(&buf);
+    const json = try std.json.parseFromSlice(SidecarOptions, std.testing.allocator, encoded, .{});
+    defer json.deinit();
+    try std.testing.expectEqualStrings("reader", json.value.name);
+    try std.testing.expectEqualStrings("fr_CA", json.value.env.map.get("LANG").?);
+    for (options.args, json.value.args) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectError(error.InvalidArgument, options.encode(buf[0..32]));
+    options.args = &.{"\xff"};
+    try std.testing.expectError(error.InvalidArgument, options.encode(&buf));
+    options.args = &.{"nul\x00suffix"};
+    try std.testing.expectError(error.InvalidArgument, options.encode(&buf));
+}
+
+test "sidecar handles preserve backpressure, output routing, exit status and release" {
+    const Native = struct {
+        const handle: u64 = 0x8000_0000_0000_0001;
+        var input_open = true;
+        var cancelled = false;
+        var released = false;
+        var read_calls: usize = 0;
+        var write_calls: usize = 0;
+        var wait_kind: u32 = 1;
+        fn start(_: [*]const u8, _: u32, id: *u64) callconv(.c) u32 {
+            id.* = handle;
+            return 0;
+        }
+        fn ready(id: u64, stream: u32) callconv(.c) u32 {
+            if (id != handle or released) return 6;
+            if (cancelled) return 3;
+            if (stream == 0 and !input_open) return 9;
+            return 0;
+        }
+        fn read(id: u64, output: u32, dst: [*]u8, _: u32, used: *u32) callconv(.c) u32 {
+            if (id != handle or released) return 6;
+            read_calls += 1;
+            if (read_calls == 1) return 8;
+            dst[0] = @intCast(output);
+            used.* = 1;
+            return 0;
+        }
+        fn write(id: u64, src: [*]const u8, len: u32, used: *u32) callconv(.c) u32 {
+            if (id != handle or released) return 6;
+            write_calls += 1;
+            if (!input_open) return 9;
+            if (write_calls == 1) return 8;
+            if (len != 3 or src[0] != 0 or src[1] != 255) return 5;
+            used.* = 2;
+            return 0;
+        }
+        fn closeInput(id: u64) callconv(.c) u32 {
+            if (id != handle or released) return 6;
+            input_open = false;
+            return 0;
+        }
+        fn wait(id: u64, timeout: u32, kind: *u32, code: *u32) callconv(.c) u32 {
+            if (id != handle or released) return 6;
+            if (timeout != 1234) return 8;
+            kind.* = wait_kind;
+            code.* = 17;
+            return 0;
+        }
+        fn cancel(id: u64) callconv(.c) u32 {
+            if (id != handle or released) return 6;
+            cancelled = true;
+            return 0;
+        }
+        fn release(id: u64) callconv(.c) u32 {
+            if (id != handle or released) return 6;
+            released = true;
+            return 0;
+        }
+    };
+    const sidecar = try Sidecar.start(.{
+        .start = Native.start,
+        .ready = Native.ready,
+        .read = Native.read,
+        .write = Native.write,
+        .close_input = Native.closeInput,
+        .wait = Native.wait,
+        .cancel = Native.cancel,
+        .release = Native.release,
+    }, std.testing.allocator, .{ .name = "worker" });
+    try std.testing.expectEqual(Native.handle, sidecar.id);
+    try std.testing.expectError(error.InvalidArgument, sidecar.write(""));
+    try std.testing.expectError(error.WouldBlock, sidecar.write("\x00\xffx"));
+    try std.testing.expectEqual(1, Native.write_calls);
+    try sidecar.ready(.stdin);
+    try std.testing.expectEqual(2, try sidecar.write("\x00\xffx"));
+    try sidecar.closeInput();
+    try std.testing.expectError(error.Closed, sidecar.ready(.stdin));
+    var buf: [2]u8 = undefined;
+    try std.testing.expectError(error.WouldBlock, sidecar.read(.stdout, &buf));
+    try std.testing.expectEqual(1, Native.read_calls);
+    try sidecar.ready(.stdout);
+    try std.testing.expectEqual(1, try sidecar.read(.stdout, &buf));
+    try std.testing.expectEqual(1, buf[0]);
+    try std.testing.expectEqual(1, try sidecar.read(.stderr, &buf));
+    try std.testing.expectEqual(2, buf[0]);
+    try std.testing.expectError(error.WouldBlock, sidecar.wait(0));
+    try std.testing.expectEqual(17, (try sidecar.wait(1234)).exited);
+    Native.wait_kind = 2;
+    try std.testing.expectEqual(17, (try sidecar.wait(1234)).signal);
+    Native.wait_kind = 3;
+    try std.testing.expectEqual(17, (try sidecar.wait(1234)).stopped);
+    Native.wait_kind = 4;
+    try std.testing.expectEqual(17, (try sidecar.wait(1234)).unknown);
+    try sidecar.cancel();
+    try std.testing.expectError(error.Cancelled, sidecar.ready(.stderr));
+    try sidecar.release();
+    try std.testing.expectError(error.InvalidHandle, sidecar.wait(0));
+    try std.testing.expectError(error.InvalidHandle, sidecar.release());
+    try std.testing.expectError(error.Unavailable, Sidecar.check(1));
+    try std.testing.expectError(error.Denied, Sidecar.check(2));
+    try std.testing.expectError(error.BufferTooSmall, Sidecar.check(7));
+    try std.testing.expectError(error.ElectrobunCoreFailure, Sidecar.check(999));
 }

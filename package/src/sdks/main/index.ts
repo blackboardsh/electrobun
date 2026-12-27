@@ -19,6 +19,8 @@ import {
 	type UpdateStatusDetails,
 } from "./core/Updater";
 import * as Utils from "./core/Utils";
+import { Sidecar, SidecarError } from "./core/Sidecar";
+export type { SidecarOptions, SidecarExit, SidecarStatus } from "./core/Sidecar";
 import type {
 	MessageBoxOptions,
 	MessageBoxResponse,
@@ -282,6 +284,8 @@ export {
 	Updater,
 	Insights,
 	Utils,
+	Sidecar,
+	SidecarError,
 	ApplicationMenu,
 	ContextMenu,
 	Dock,
@@ -308,6 +312,8 @@ const Electrobun = {
 	Updater,
 	Insights,
 	Utils,
+	Sidecar,
+	SidecarError,
 	ApplicationMenu,
 	ContextMenu,
 	Dock,

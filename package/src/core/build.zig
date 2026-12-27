@@ -30,6 +30,20 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(lib);
 
+    // Distribute alongside Core in the devkit. Only an app declaring
+    // sidecars stages the supervisor into its executable directory.
+    const helpers = b.addLibrary(.{
+        .name = "ElectrobunSidecars",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("sidecar_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    b.installArtifact(helpers);
+
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
@@ -45,6 +59,33 @@ pub fn build(b: *std.Build) void {
     run_unit_tests.has_side_effects = true;
     const test_step = b.step("test", "Run Electrobun core tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    // The fixture is test-only. Do not install a helper or link supervision
+    // into applications that do not use it.
+    const sidecar_fixture = b.addExecutable(.{
+        .name = "sidecar-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("sidecar_fixture.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .link_libc = true,
+        }),
+    });
+    const sidecar_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("sidecar_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const run_sidecars = b.addRunArtifact(sidecar_tests);
+    run_sidecars.setCwd(sidecar_fixture.getEmittedBin().dirname());
+    run_sidecars.setEnvironmentVariable("ELECTROBUN_SIDECAR_FIXTURE", b.fmt("sidecar-fixture{s}", .{target.result.exeFileExt()}));
+    run_sidecars.has_side_effects = true;
+    const sidecar_step = b.step("test-sidecars", "Exercise bounded sidecar I/O and cleanup with a real process");
+    sidecar_step.dependOn(&run_sidecars.step);
+    test_step.dependOn(sidecar_step);
 
     // Exercise the native queue, consent, delivery controls, encrypted spool,
     // and shared installation identity without building the framework or UI.

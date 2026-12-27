@@ -1,0 +1,73 @@
+---
+title: "Sidecar"
+description: "Start declared helpers and exchange bounded binary data from Bun or Cottontail."
+---
+
+Use `Sidecar` from the trusted Bun or Cottontail main process of an app
+packaged with the sidecar supervisor and a sidecar manifest. The manifest
+selects the executable and allowed launch options. Pass a declared name.
+Arguments are passed individually without a shell. Keep process control
+out of remote webviews and their RPC handlers.
+
+## Run a helper
+
+This example assumes a declared helper named `indexer` that accepts a
+`--summary` argument and writes output without needing input. Each call
+to `start` owns a separate instance. The launch request, including
+the name, arguments and optional environment, must fit in 64 KiB of UTF-8 JSON.
+
+```ts
+import { Sidecar } from "electrobun/main";
+
+async function summarize(onChunk: (stream: "stdout" | "stderr", chunk: Uint8Array) => void) {
+  const helper = Sidecar.start("indexer", { args: ["--summary"] });
+  try {
+    helper.closeInput();
+    const buffer = new Uint8Array(16 * 1024);
+    const open = new Set(["stdout", "stderr"] as const);
+    const deadline = Date.now() + 30_000;
+    let exit = helper.wait();
+    while (open.size || !exit) {
+      if (Date.now() >= deadline) {
+        helper.cancel();
+        throw new Error("Indexer timed out");
+      }
+      for (const stream of open) {
+        const n = helper.read(stream, buffer);
+        if (n === 0) open.delete(stream);
+        else if (n !== null) onChunk(stream, buffer.slice(0, n));
+      }
+      exit ??= helper.wait();
+      if (open.size || !exit) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return exit;
+  } finally {
+    helper.release();
+  }
+}
+```
+
+## I/O and lifetime
+
+- `write(bytes)` accepts a nonempty `Uint8Array` and returns the number
+  accepted or `null` when stdin is full. Keep the unwritten suffix
+  (`bytes.subarray(n)`) and retry later while draining both output streams.
+  Call `closeInput()` once all input is accepted.
+- `read("stdout" | "stderr", buffer)` fills a nonempty `Uint8Array` and
+  returns the byte count, `null` for no data yet, or `0` for end of stream.
+  Only the returned prefix is valid. Copy it if retaining it across reads.
+- `wait()` returns `null` while running or a result containing `kind`
+  (`exited`, `signal`, `stopped`, or `unknown`) and numeric `code`.
+  Drain both streams through EOF even after exit. A full output pipe can
+  stall a helper that needs to finish writing before it exits.
+- `start`, `release`, and `wait(timeoutMs)` with a positive timeout run
+  synchronously on the application worker. Positive waits block that worker
+  and are appropriate only when output is drained concurrently or bounded.
+  The default timeout is zero.
+- `cancel()` requests forced termination and discards pending bytes.
+  Always call `release()` in a `finally` block. It terminates any live
+  instance and reclaims its resources. Repeating `release()` is safe.
+- Failures throw `SidecarError`. Its `status` distinguishes `unavailable`
+  (including older Core builds), `denied` (launch policy), `cancelled`,
+  `closed`, `invalid_argument`, `invalid_handle`, and other Core failures.
+  A normal nonzero child exit is reported by `wait()`.

@@ -1282,6 +1282,13 @@ class PostMessageBridge {
 }
 
 const isCarrotWorker = !!(globalThis as any).__bunnyCarrotBootstrap;
+
+// Optional privileged APIs must use the exact Core already loaded by this
+// process. Never route process control through ffi.request or the host bridge.
+export function trustedCorePath(): string | undefined {
+	return hasFFI && !isCarrotWorker ? loadedLibraryPaths.get(coreFileName) : undefined;
+}
+
 export const bridge: PostMessageBridge | null = isCarrotWorker ? new PostMessageBridge() : null;
 
 // Proxy wrapper: routes ffi.request calls through FFI when available,

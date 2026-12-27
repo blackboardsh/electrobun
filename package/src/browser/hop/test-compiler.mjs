@@ -28,9 +28,9 @@ try {
   assert.deepEqual(wasm, Buffer.from(await compile({ 'main.ts': source, 'util/foo.ts': helper }, {}, undefined, { optimize: true })))
   assert.equal((await WebAssembly.instantiate(wasm)).instance.exports.test(), 42)
 
-  function rejects(code, pattern) {
+  function rejects(code, pattern, ...flags) {
     writeFileSync(entry, code)
-    const fail = run(compiler, entry, output)
+    const fail = run(compiler, entry, output, ...flags)
     assert.equal(fail.status, 1)
     assert.match(fail.stderr, pattern)
     assert.deepEqual(readFileSync(output), wasm)
@@ -45,6 +45,14 @@ try {
     symlinkSync(join(work, 'outside.ts'), join(work, 'src/link.ts'))
     rejects(source.replace('./util/foo', './link'), /not found/i)
   }
+  rejects(source, /export function run/, '--worker')
+  rejects('import { window } from "electrobun"; export function run(): i32 { window("no"); return 0 }',
+    /Unsupported Spark worker import hop.window/, '--worker')
+  rejects(source, /Usage/, '--unrecognized')
+  writeFileSync(entry, 'export function run(): i32 { return 19 }')
+  const worker = run(compiler, entry, output, '--worker')
+  assert.equal(worker.status, 0, worker.stderr)
+  assert.equal((await WebAssembly.instantiate(readFileSync(output))).instance.exports.run(), 19)
   console.log('Hop devkit compiler and source resolution passed')
 } finally {
   rmSync(work, { recursive: true, force: true })

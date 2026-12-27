@@ -820,6 +820,8 @@ async function copyToDist() {
 				: "libElectrobunCore.so";
 	const coreLibSourceDir = OS === "win" ? "bin" : "lib";
 	cpSync(join("src", "core", "zig-out", coreLibSourceDir, coreLibName), join("dist", coreLibName), { force: true });
+	const supervisorLibName = coreLibName.replace("ElectrobunCore", "ElectrobunSidecars");
+	cpSync(join("src", "core", "zig-out", coreLibSourceDir, supervisorLibName), join("dist", supervisorLibName), { force: true });
 	const uiLibName =
 		OS === "win" ? "ElectrobunUI.dll" : OS === "macos" ? "libElectrobunUI.dylib" : "libElectrobunUI.so";
 	// like the core, Zig installs the Windows DLL in bin (lib holds the import library)
