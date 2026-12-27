@@ -164,6 +164,10 @@ pub fn start(request: String, name: String) i32 {
     if (!initialized.load(.acquire)) return unavailable;
     if (stopped.load(.acquire)) return closed;
     if (request.len == 0 or request.len > 65536 or name.len == 0 or name.len > 256) return invalid_argument;
+    // On Windows the bootstrap may have fallen back to owner-only timers.
+    // Reject before assigning a handle or launching a child whose worker
+    // would never be able to deliver a completion.
+    if (!loop.canPostFromWorker()) return unavailable;
     if (serial == std.math.maxInt(i32)) return failed;
     const slot = for (&slots) |*s| {
         if (s.id == 0) break s;
@@ -269,6 +273,11 @@ test "only opaque IDs cross the bridge, and release follows all outstanding wake
     initialized.store(true, .release);
     defer shutdown();
     const request = "{\"name\":\"reader\"}";
+    loop.test_worker_posts = false;
+    try expect(unavailable, start(request, "notify"));
+    try expect(0, serial);
+    try std.testing.expect(slots[0].id == 0 and slots[0].tasks[0].worker == null);
+    loop.test_worker_posts = true;
     const denied = start("{}", "notify");
     const tasks = &slots[0].tasks;
     try expect(would_block, command(6, denied, 0, &.{}));
