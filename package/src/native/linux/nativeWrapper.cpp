@@ -7,7 +7,7 @@
 #include "notifications.h"
 #include "global_shortcuts.h"
 #ifndef NO_APPINDICATOR
-#include <libayatana-appindicator/app-indicator.h>
+#include "tray_menu.h"
 #endif
 #include <gdk/gdkx.h>
 #include <X11/Xlib.h>
@@ -11741,6 +11741,26 @@ ELECTROBUN_EXPORT void setTrayImage(void* statusItem, const char* image) {
                 break;
             }
         }
+    });
+}
+
+// AppIndicator exposes a mutable menu, but the desktop panel owns the
+// activation gesture, tooltip, popup placement and icon geometry. Omit
+// those optional exports rather than reporting unobservable state.
+ELECTROBUN_EXPORT uint32_t electrobunUpdateTrayMenu(void* statusItem, const char* json) {
+    if (!statusItem) return 6;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        for (auto& entry : g_trays) {
+            if (entry.second.get() != statusItem) continue;
+            auto owner = entry.second;
+            return tray::replaceMenu(owner->indicator, owner->menu, json, [&](const auto& items) {
+                return createMenuFromParsedItems(items, owner->clickHandler, owner->trayId);
+            });
+        }
+        return 6;
     });
 }
 
