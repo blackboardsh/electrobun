@@ -37,8 +37,21 @@ and stateful test order. `test:*` names identify Hutch tasks from `package`.
 `test:vm` means full primary VM coverage. `architecture-checks` means the
 secondary job against its verified devkit, including native SDK architecture
 tests (`sdk-architecture`). `spark-kitchen` covers release Spark Kitchen
-checks. Remaining names identify workflow groups, including the prototype
-mobile probes. This is a test-family inventory, not an executable matrix.
+checks. Additional recommendations include manual probes and native build
+steps. They do not imply that a job already runs in release CI.
+
+- `core-sidecars` covers the Core Zig build step `test-sidecars`. `sidecar-rpc`
+  covers the packaged Bun and Cottontail apps using the Zig echo reader.
+  `spark-sidecars` covers the macOS packaged Spark probe and teardown witness.
+- `launcher-relaunch` covers the launcher Zig build step `test:relaunch`.
+  `launcher-arguments` covers the launcher's argument forwarding integration test.
+- `native-installer-lifecycle` covers installed Windows and Linux launches.
+  `headless-installer` covers unattended installation and delta updates.
+
+The two JSON fixtures for sidecars and RPC are tracked through imports
+and Zig embeds. They still trigger full fallback, as do installer, config
+and launcher sources. The planner models the association metadata contract
+even when the external packager that writes it lives outside this tree.
 
 ## Comparing with an actual failure
 

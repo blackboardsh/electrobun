@@ -169,3 +169,99 @@ test("launcher imports and dynamically bundled fixtures reach their actual comma
 		]);
 	}
 });
+
+function sources(...paths) {
+	return Object.fromEntries(paths.map(file => [file, readFileSync(new URL("../src/" + file, import.meta.url), "utf8")]));
+}
+
+test("C supervisor linkage and generated manifest reach both supervisor bindings and delta installation", () => {
+	const files = sources("core/sidecar_spawn.c", "core/sidecar_abi.zig", "core/sidecar_manifest.zig",
+		"config/sidecars.ts", "config/stage-sidecars.ts", "extractor/headless-installer.integration.test.mjs");
+	const spawn = check("core/sidecar_spawn.c", files);
+	assert.deepEqual(targets(spawn, "core-sidecars"), ["linux", "macos", "win"]);
+	assert.deepEqual(spawn.recommendations.find(r => r.suite === "test:unit").chain, [
+		src + "core/sidecar_spawn.c", src + "core/sidecar_abi.zig", src + "sdks/main/proc/sidecarNative.ts",
+	]);
+	const manifest = check("config/sidecars.ts", files);
+	assert.deepEqual(manifest.recommendations.find(r => r.suite === "core-sidecars").chain, [
+		src + "config/sidecars.ts", src + "config/stage-sidecars.ts", "@Resources/sidecars/sidecars.json",
+		src + "core/sidecar_manifest.zig", src + "core/sidecar_abi.zig",
+	]);
+	assert.deepEqual(targets(manifest, "headless-installer"), ["linux", "macos", "win"]);
+	assert.ok(manifest.testFiles.includes(src + "extractor/headless-installer.integration.test.mjs"));
+	assert.ok(manifest.fallback.length);
+	assert.ok(check("core/sidecar_abi.zig", files).fallback.length);
+});
+
+test("shared RPC vectors reach both protocol tests and the packaged Zig echo app through -Mrpc", () => {
+	const vectors = "sdks/zig/sidecar-protocol-v1.json";
+	const files = sources(vectors, "sdks/zig/sidecar_rpc.zig", "sdks/main/core/SidecarProtocol.test.ts",
+		"sdks/main/__tests__/sidecar-rpc-echo.zig", "sdks/main/__tests__/sidecar-rpc.app.ts");
+	const r = check(vectors, files);
+	assert.ok(r.fallback.length);
+	assert.ok(r.testFiles.includes(src + "sdks/main/core/SidecarProtocol.test.ts"));
+	assert.deepEqual(r.recommendations.find(s => s.suite === "sidecar-rpc").chain, [
+		src + vectors, src + "sdks/zig/sidecar_rpc.zig", src + "sdks/main/__tests__/sidecar-rpc-echo.zig",
+		src + "sdks/main/__tests__/sidecar-rpc.app.ts",
+	]);
+	assert.deepEqual(targets(r, "test:updater-unit"), ["linux", "macos", "win"]);
+});
+
+test("optional Zig SDK helpers trigger staging verification and native binding tests independently", () => {
+	for (const name of ["window_state", "sidecar_rpc"]) {
+		const file = src + "sdks/zig/" + name + ".zig";
+		const tree = { revision: "fixture", files: new Map([[file, ""],
+			["package/scripts/stage-zig-sdk.mjs", ""],
+			["package/scripts/stage-zig-sdk.test.mjs", 'import { stageZigSdk } from "./stage-zig-sdk.mjs"']]) };
+		const r = analyze(tree, tree, [file]);
+		assert.ok(r.testFiles.includes("package/scripts/stage-zig-sdk.test.mjs"));
+		assert.deepEqual(targets(r, "test:updater-unit"), ["linux", "macos", "win"]);
+	}
+});
+
+test("both login modules and association metadata reach installed launches through the extractor", () => {
+	const files = sources("config/ElectrobunConfig.ts", "core/login_windows.zig", "core/login_linux.zig",
+		"extractor/main.zig", "extractor/launch_associations.zig", "extractor/linux_associations.zig",
+		"extractor/windows_associations.zig", "extractor/normal-installer.integration.test.mjs");
+	for (const file of ["core/login_windows.zig", "core/login_linux.zig", "config/ElectrobunConfig.ts",
+		"extractor/linux_associations.zig", "extractor/windows_associations.zig"]) {
+		const r = check(file, files);
+		assert.deepEqual(targets(r, "native-installer-lifecycle"), ["linux", "win"]);
+		assert.ok(r.recommendations.find(s => s.suite === "native-installer-lifecycle").chain.includes(src + "extractor/main.zig"));
+		assert.ok(r.testFiles.includes(src + "extractor/normal-installer.integration.test.mjs"));
+	}
+});
+
+test("a shared relaunch change reaches the named launcher module, fixture and installed flow", () => {
+	const r = check("core/relaunch.zig", sources("core/relaunch.zig", "launcher/main.zig",
+		"launcher/relaunch_fixture.zig", "launcher/arguments.integration.test.mjs"));
+	for (const suite of ["launcher-relaunch", "launcher-arguments", "test:updater-lifecycle"]) {
+		assert.deepEqual(targets(r, suite), ["linux", "macos", "win"]);
+	}
+	assert.deepEqual(targets(r, "native-installer-lifecycle"), ["linux", "win"]);
+});
+
+test("lifecycle and Save As changes reach SDKs and native platform checks", () => {
+	const life = check("sdks/main/proc/lifecycle.ts", sources("sdks/main/proc/lifecycle.ts", "sdks/main/core/Lifecycle.test.ts"));
+	assert.ok(life.testFiles.includes(src + "sdks/main/core/Lifecycle.test.ts"));
+	assert.deepEqual(targets(life, "spark-kitchen"), ["linux", "macos", "win"]);
+	const save = check("core/save_as.zig", { "core/save_as.zig": "", "sdks/main/proc/saveAs.ts": "",
+		"sdks/main/proc/saveAs.test.ts": 'import "./saveAs"' });
+	assert.ok(save.testFiles.includes(src + "sdks/main/proc/saveAs.test.ts"));
+	assert.deepEqual(targets(save, "sdk-architecture"), ["linux", "macos", "win"]);
+	const native = check("native/macos/save_as.h", { "native/macos/save_as.h": "",
+		"native/macos/nativeWrapper.mm": '#include "save_as.h"', "native/macos/save_as.test.mm": '#include "save_as.h"' });
+	assert.ok(native.testFiles.includes(src + "native/macos/save_as.test.mm"));
+	assert.deepEqual(targets(native, "test:vm"), ["macos"]);
+	assert.ok(native.fallback.length);
+});
+
+test("the packaged Spark sidecar probe depends on the supervisor and the teardown witness", () => {
+	const files = sources("core/sidecar_spawn.c", "core/sidecar_abi.zig", "hop/native/sidecars.zig",
+		"hop/native/fixture/sidecar/witness.c", "hop/native/test-sidecars.mjs");
+	for (const file of ["core/sidecar_spawn.c", "hop/native/fixture/sidecar/witness.c"]) {
+		const r = check(file, files);
+		assert.deepEqual(targets(r, "spark-sidecars"), ["macos"]);
+		assert.ok(r.testFiles.includes(src + "hop/native/test-sidecars.mjs"));
+	}
+});

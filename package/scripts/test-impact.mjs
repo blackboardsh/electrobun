@@ -8,13 +8,18 @@ const src = "package/src/";
 const native = src + "native/";
 const platforms = ["linux", "macos", "win"];
 const source = /\.(?:[mc]|mm|cc|cpp|h|hpp|inc|zig|wgsl|[mc]?[jt]sx?|rs|go|odin|py|sh)$/;
+// Load only shared fixture JSON, without exempting it from policy fallback.
+const dataFixtures = new Set([src + "sdks/zig/sidecar-protocol-v1.json", src + "config/fixtures/sidecars.json"]);
 const fixture = /(?:[._]test\.|\/test[-.])/;
 const nativeRoot = /^(linux|macos|win)\/(?:nativeWrapper|global_shortcuts|cef_loader|cef_process_helper_\w+|wayland_(?:pipewire|screen)_capture)\.(?:cpp|mm|cc)$/;
-const abi = /^(?:core\/main\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
+const abi = /^(?:core\/(?:main|api|sidecar_abi)\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
 
 // These components are assembled or discovered at runtime, without a direct import.
 // Track logical artifacts separately from paths that exist in the Git tree.
 const preload = src + "preload/.generated/compiled.ts";
+const installerTest = src + "extractor/normal-installer.integration.test.mjs";
+const deltaTest = src + "extractor/headless-installer.integration.test.mjs";
+const sparkSidecars = src + "hop/native/test-sidecars.mjs";
 const externalEdges = [
 	[src + "preload/index.ts", preload],
 	[src + "preload/index-sandboxed.ts", preload],
@@ -28,6 +33,30 @@ const externalEdges = [
 	[src + "core/main.zig", "@Core-ABI"],
 	["@Core-ABI", src + "shared/native-symbol-contract.test.ts"],
 	[src + "core/updater_spawn.c", src + "core/main.zig"],
+	[src + "core/sidecar_spawn.c", src + "core/sidecar_abi.zig"],
+	[src + "core/sidecar_fixture.zig", src + "core/sidecar_abi.zig"],
+	[src + "config/stage-sidecars.ts", "@Resources/sidecars/sidecars.json"],
+	["@Resources/sidecars/sidecars.json", src + "core/sidecar_manifest.zig"],
+	[src + "core/sidecar_abi.zig", src + "sdks/main/proc/sidecarNative.ts"],
+	[src + "core/sidecar_abi.zig", src + "hop/native/sidecars.zig"],
+	...["fixture/sidecar/main.ts", "fixture/sidecar/witness.c", "fixture/sidecar/echo.ts",
+		"sidecars.zig", "lifecycle.zig", "worker.zig"].map(name => [src + "hop/native/" + name, sparkSidecars]),
+	[src + "sdks/main/proc/sidecarNative.ts", src + "sdks/main/__tests__/sidecar-rpc.app.ts"],
+	[src + "sdks/main/__tests__/sidecar-rpc-echo.zig", src + "sdks/main/__tests__/sidecar-rpc.app.ts"],
+	...["electrobun", "window_state", "sidecar_rpc"].map(name =>
+		[src + "sdks/zig/" + name + ".zig", "package/scripts/stage-zig-sdk.mjs"]),
+	[src + "config/ElectrobunConfig.ts", "@Resources/launch-associations.json"],
+	["@Resources/launch-associations.json", src + "extractor/launch_associations.zig"],
+	...["extractor/main.zig", "extractor/installed-launch.zig", "extractor/installed-shell-open.c",
+		"launcher/main.zig", "core/launch.zig"].map(name =>
+		[src + name, installerTest]),
+	["@Resources/sidecars/sidecars.json", deltaTest],
+	[src + "core/sidecar_manifest.zig", deltaTest],
+	[src + "extractor/main.zig", deltaTest],
+	[src + "extractor/prepare_update.zig", deltaTest],
+	[src + "launcher/main.zig", src + "launcher/arguments.integration.test.mjs"],
+	[src + "core/save_as.zig", src + "sdks/main/proc/saveAs.ts"],
+	[src + "core/save_as.zig", src + "hop/native/save_as.zig"],
 ];
 // Test launches are runtime edges. In particular, the package pin selects
 // the compiler used by fixtures even when the script text is unchanged.
@@ -37,6 +66,7 @@ const taskConsumers = new Map([
 	["package/hutch.config.ts", [...bunHarness, "test:warren:browser", "test:vm", "test:core-synchronization"]],
 	["package/scripts/run-bun-test.js", bunHarness],
 	["package/scripts/test-vm.ts", ["test:vm"]],
+	["package/scripts/test-updater-bindings.mjs", ["test:updater-unit"]],
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
 	["package/scripts/core-synchronization-stress.mjs", ["test:core-synchronization", "test:vm"]],
@@ -44,9 +74,14 @@ const taskConsumers = new Map([
 	["package/scripts/warren-dom.browser.test.mjs", ["test:warren:browser"]],
 	["scripts/test-spark-kitchen.mjs", ["spark-kitchen"]],
 ]);
+// login_item is selected per target in extractor/build.zig. Retain both
+// candidates here because a Git comparison spans all build targets.
 const zigModules = {
-	electrobun: src + "sdks/zig/electrobun.zig",
-	electrobun_ui: src + "ui-core/src/root.zig",
+	login_item: [src + "core/login_linux.zig", src + "core/login_windows.zig"],
+	relaunch: [src + "core/relaunch.zig"],
+	rpc: [src + "sdks/zig/sidecar_rpc.zig"],
+	electrobun: [src + "sdks/zig/electrobun.zig"],
+	electrobun_ui: [src + "ui-core/src/root.zig"],
 };
 
 function snapshot(cwd, commit) {
@@ -57,7 +92,7 @@ function snapshot(cwd, commit) {
 		const i = record.indexOf("\t");
 		const [mode, , oid] = record.slice(0, i).split(" ");
 		return { file: record.slice(i + 1), mode, oid };
-	}).filter(({ file, mode }) => source.test(file) && mode.startsWith("100"));
+	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file)) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -101,8 +136,9 @@ function reverseGraph(files) {
 		}
 		if (file.endsWith(".zig")) {
 			for (const [, dep] of body.matchAll(/@(?:import|embedFile)\s*\(\s*"([^"]+)"/g)) {
-				if (Object.hasOwn(zigModules, dep)) edge(zigModules[dep], file);
-				else local(dep);
+				if (Object.hasOwn(zigModules, dep)) {
+					for (const module of zigModules[dep]) edge(module, file);
+				} else local(dep);
 			}
 		}
 		if (/\.[mc]?[jt]sx?$/.test(file)) {
@@ -166,6 +202,16 @@ export function analyze(base, head, changed) {
 				for (const suite of taskConsumers.get(file) ?? []) {
 					suggest(suite, suite === "test:warren:browser" ? ["linux"] : platforms);
 				}
+				if (file === sparkSidecars) suggest("spark-sidecars", ["macos"]);
+				if (file === deltaTest) suggest("headless-installer");
+				if (file === src + "launcher/relaunch_fixture.zig" || file === src + "launcher/main.zig") suggest("launcher-relaunch");
+				if (file === src + "launcher/arguments.integration.test.mjs") suggest("launcher-arguments");
+				if (file === installerTest) suggest("native-installer-lifecycle", ["linux", "win"]);
+				if (file === src + "sdks/main/__tests__/sidecar-rpc.app.ts") suggest("sidecar-rpc");
+				if (file === src + "core/sidecar_abi.zig") {
+					suggest("core-sidecars");
+					suggest("sdk-architecture");
+				}
 				if (fixture.test(file)) {
 					if (tree.files.has(file)) tests.add(file);
 					// A source-read test can run on another OS without requiring
@@ -180,7 +226,24 @@ export function analyze(base, head, changed) {
 					for (const suite of ["test:vm", "test:unit", "spark-kitchen", "desktop-smoke"]) suggest(suite, [unit[1]]);
 					suggest("test:native-symbol-contract", ["linux"]);
 				}
-				if (/^sdks\/(?:rust|zig|go|odin)\//.test(relative)) suggest("sdk-architecture");
+				if (/^sdks\/(?:rust|zig|go|odin)\//.test(relative)) {
+					suggest("sdk-architecture");
+					suggest("test:updater-unit");
+				}
+				if (relative.startsWith("config/")) suggest("test:unit");
+				if (/^(?:launcher|extractor)\//.test(relative)) {
+					suggest("test:updater-lifecycle");
+					suggest("test:vm");
+					suggest("desktop-smoke");
+				}
+				if (/^(?:sdks\/(?:main\/(?:proc|core)|hop)|hop\/native)\/(?:lifecycle|save[-_]?as)\./i.test(relative)) {
+					suggest("sdk-architecture");
+					suggest("spark-kitchen");
+					suggest("test:native-symbol-contract");
+				}
+				if (/^native\/(?:linux|macos|win)\/(?:save_as|login_item)\./.test(relative)) {
+					suggest("sdk-architecture");
+				}
 				if (file === input && abi.test(relative)) fallback.add("Public ABI input: " + file);
 				if (relative.startsWith("core/")) {
 					for (const suite of ["test:vm", "test:managed-services", "test:core-synchronization",
@@ -220,7 +283,9 @@ export function analyze(base, head, changed) {
 		}
 	}
 	for (const file of changed) {
-		if ((!file.startsWith(src) && !file.startsWith("templates/")) ||
+		if (dataFixtures.has(file) || /^package\/src\/native\/\w+\/(?:save_as|login_item)\./.test(file) ||
+			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
+			(!file.startsWith(src) && !file.startsWith("templates/")) ||
 			(!base.files.has(file) && !head.files.has(file)) ||
 			/(?:^|\/)(?:build(?:[-.]|$)|hutch\.config\.|electrobun\.config\.|[^/]*-version\.|build-dependencies\.)/.test(file)) {
 			fallback.add("Unknown, build or policy input: " + file);
