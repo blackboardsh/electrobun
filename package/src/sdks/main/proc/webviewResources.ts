@@ -178,10 +178,13 @@ export function createWebviewResources(
 			const unsubscribe = observe(event => {
 				if (event.webviewId !== view || sessions.get(view) !== session) return;
 				if (event.phase === "destroyed" || event.phase === "renderer-gone") return remove(view);
-				if (!committed && event.url === "about:blank") return;
+				// Core synthesizes this cancellation only for lifecycle observers
+				// when a new start supersedes an unfinished bootstrap navigation.
+				if (!committed && event.phase === "cancelled" && event.reason === "superseded" &&
+					event.url === "" && event.code === 0) return;
 				if (event.phase === "failed" || event.phase === "cancelled" ||
 					(committed && event.phase === "started")) return remove(view);
-				if (event.phase === "committed") committed = true;
+				if (event.phase === "committed" && event.url !== "about:blank") committed = true;
 			});
 			if (!unsubscribe) throw new DesktopError("unavailable");
 			session.unsubscribe = unsubscribe;

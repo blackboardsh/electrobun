@@ -54,8 +54,8 @@ function fixture(handle: WebviewResources["handle"] = () => defaults) {
 			queue.push(JSON.stringify({ kind, path, range: "bytes=3-", requestId: token }));
 			wake(7);
 		},
-		event(phase: WebviewLifecycleEvent["phase"], target = url) {
-			observer?.({ webviewId: 7, phase, url: target } as WebviewLifecycleEvent);
+		event(phase: WebviewLifecycleEvent["phase"], target = url, reason = "") {
+			observer?.({ webviewId: 7, phase, url: target, reason, code: 0 } as WebviewLifecycleEvent);
 		},
 	};
 }
@@ -115,6 +115,44 @@ test("zero-length ranges finish at headers without reading a body", async () => 
 	expect(f.calls).toHaveLength(2);
 	f.remove(7);
 	expect(f.calls).toHaveLength(2);
+});
+
+test("CEF bootstrap supersession preserves the first bundled document only", async () => {
+	const f = fixture();
+	f.configure();
+	f.event("started", "about:blank");
+	f.event("committed", "about:blank");
+	f.event("cancelled", "", "superseded");
+	f.event("started");
+	// A late blank commit can also overlap the first local navigation.
+	f.event("redirected", "about:blank");
+	f.event("committed", "about:blank");
+	f.event("cancelled", "", "superseded");
+	f.event("started");
+	f.event("committed");
+	f.emit();
+	await Bun.sleep(0);
+	expect(f.writes).toHaveLength(1);
+	f.event("cancelled", "", "superseded");
+	f.event("started");
+	f.event("committed");
+	f.emit();
+	await Bun.sleep(0);
+	expect(f.writes).toHaveLength(1);
+});
+
+test("real cancellations and failures revoke even before the document commits", async () => {
+	for (const phase of ["cancelled", "failed"] as const) {
+		for (const target of ["about:blank", "", url]) {
+			const f = fixture();
+			f.configure();
+			f.event("started", target);
+			f.event(phase, target);
+			f.emit();
+			await Bun.sleep(0);
+			expect(f.calls).toEqual([origin + "\0"]);
+		}
+	}
 });
 
 test("native cancellation, load failure, navigation and teardown abort pending readers and ignore late completion", async () => {
