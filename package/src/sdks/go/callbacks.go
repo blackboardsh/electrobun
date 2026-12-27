@@ -17,6 +17,7 @@ var windowCallbackRegistry = map[uint32]WindowCallbacks{}
 // Keep host-side registrations together so removal, parent close and loop
 // shutdown invalidate the same state, even without a user close handler.
 type webviewState struct {
+	downloads *WebviewDownloads
 	WebviewCallbacks
 	window uint32
 	policy *policyView
@@ -48,6 +49,10 @@ func registerWindowCallbacks(windowID uint32, callbacks WindowCallbacks) {
 	callbackMu.Unlock()
 }
 
+func (c *Core) trackWebviews() bool {
+	return c.hasWebviewPolicy() || c.symbol("electrobunStartWebviewOutput") != nil || c.symbol("electrobunConfigureWebviewDownloads") != nil
+}
+
 func registerWebviewCallbacks(webviewID, windowID uint32, track bool, callbacks WebviewCallbacks) {
 	if !track && callbacks.DecideNavigation == nil &&
 		callbacks.Event == nil &&
@@ -68,7 +73,11 @@ func forgetWebviewCallbacks(webviewID uint32) {
 }
 
 func forgetWebviewLocked(id uint32) {
-	if r := webviewCallbackRegistry[id].output; r != nil {
+	state := webviewCallbackRegistry[id]
+	if state.downloads != nil {
+		close(state.downloads.wake)
+	}
+	if r := state.output; r != nil {
 		signalDoneLocked(r.done)
 	}
 	delete(webviewCallbackRegistry, id)

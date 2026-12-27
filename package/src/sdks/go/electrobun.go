@@ -788,6 +788,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunPhysicalToLogical", "electrobunSetDisplayChangeHandler",
 		"electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler",
 		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent",
+		"electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload",
 		"electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
 		"electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput",
 		"electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest",

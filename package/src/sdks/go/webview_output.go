@@ -58,10 +58,6 @@ func (s PageSettings) valid() bool {
 		s.Width-s.MarginLeft-s.MarginRight >= 1 && s.Height-s.MarginTop-s.MarginBottom >= 1
 }
 
-func (c *Core) trackWebviews() bool {
-	return c.hasWebviewPolicy() || c.symbol("electrobunStartWebviewOutput") != nil
-}
-
 // WebviewOutputCapabilities queries the actual renderer without printing
 // or capturing anything.
 func (c *Core) WebviewOutputCapabilities(id uint32) (WebviewOutput, error) {
