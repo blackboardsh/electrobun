@@ -15,6 +15,10 @@ sh test-applications.sh
 )
 "$ZIG" test guest_string.zig
 "$ZIG" test -lc --dep electrobun_ui -Mroot=component_device_test.zig -Melectrobun_ui=../../ui-core/src/root.zig
-for module in timers launch lifecycle windows display_commands appearance power clipboard images save_as file_drag sessions storage updates insights sidecars views notifications trays; do
-  "$ZIG" test --dep electrobun -Mroot="$module.zig" -Melectrobun=../../sdks/zig/electrobun.zig -lc
+# Name each input explicitly so the impact planner can follow these tests.
+for module in timers.zig launch.zig lifecycle.zig windows.zig display_commands.zig \
+  appearance.zig power.zig clipboard.zig images.zig save_as.zig file_drag.zig \
+  sessions.zig storage.zig system.zig updates.zig insights.zig sidecars.zig \
+  views.zig notifications.zig trays.zig; do
+  "$ZIG" test --dep electrobun -Mroot="$module" -Melectrobun=../../sdks/zig/electrobun.zig -lc
 done

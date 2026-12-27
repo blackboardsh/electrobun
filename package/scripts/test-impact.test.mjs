@@ -211,6 +211,21 @@ test("native pixel checks distinguish platform includes and retain both consumer
 	}
 });
 
+test("the Linux host follows the registered picker, its storage grants, and every listed Zig module", () => {
+	const native = src + "hop/native/";
+	const runner = native + "test-linux.sh";
+	const modules = ["timers", "launch", "lifecycle", "windows", "display_commands",
+		"appearance", "power", "clipboard", "images", "save_as", "file_drag",
+		"sessions", "storage", "system", "updates", "insights", "sidecars",
+		"views", "notifications", "trays"].map(name => native + name + ".zig");
+	const tree = trackedFiles(runner, ...modules);
+	for (const file of modules) {
+		const selection = analyze(tree, tree, [file]);
+		const host = selection.recommendations.find(r => r.suite === "spark-host");
+		assert.deepEqual(host?.chain, [file, runner], file);
+	}
+});
+
 test("the Linux host runs retained frame recovery and the SDK suite checks build-target arguments", () => {
 	const native = src + "hop/native/";
 	const device = native + "component_device.zig";
