@@ -43,6 +43,7 @@
 #include "../shared/deferred_navigation.h"
 #include "ui_focus.h"
 #include "ui_frame.h"
+#include "x11_event_source.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
 #include "webkit_session_network.h"
@@ -349,6 +350,7 @@ void initializeGTK();
 
 // X11 Window structure to replace GTK windows
 struct X11Window {
+    X11EventSource events;
     Display* display;
     Window window;
     uint32_t windowId;
@@ -1347,6 +1349,7 @@ public:
                 break;
         }
 
+        WakeBufferedX11Input wake{display};
         Cursor nextCursor = XCreateFontCursor(display, cursorShape);
         if (!nextCursor) {
             return false;
@@ -2431,6 +2434,7 @@ public:
             converted_buffer[i] = (a << 24) | (r << 16) | (g << 8) | b;
         }
         
+        WakeBufferedX11Input wake{display_};
         // Get window attributes to ensure we have the right visual
         XWindowAttributes win_attrs = {};
         if (!XGetWindowAttributes(display_, x11_window_, &win_attrs)) {
@@ -7108,30 +7112,28 @@ void syncCEFViewsForParentGeometry(
     }
 }
 
-// X11 event processing function
-gboolean process_x11_events(gpointer data) {
-    OperationGuard guard;
-    if (!guard.isValid()) {
-        return G_SOURCE_REMOVE;
-    }
-    
-    // Collect windows to process with proper synchronization
-    std::vector<std::pair<uint32_t, std::shared_ptr<X11Window>>> windows_to_process;
-    
+// Run only on the UI thread. Stop watches even when a quiet display
+// would never dispatch again. The Display is still borrowed by CEF and WGPU.
+static void stopX11EventSources() {
+    std::vector<std::shared_ptr<X11Window>> windows;
     {
         std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-        for (auto& [windowId, x11win] : g_x11_windows) {
-            if (x11win && x11win->display) {
-                windows_to_process.push_back({windowId, x11win});
-            }
-        }
+        for (const auto& entry : g_x11_windows) windows.push_back(entry.second);
     }
-    
-    // Process events for all X11 windows safely
+    for (const auto& window : windows) window->events.stop();
+}
+
+gboolean process_x11_events(gpointer data) {
+    OperationGuard guard;
+    if (!guard.isValid() || g_shuttingDown.load()) return G_SOURCE_REMOVE;
+
+    // Keep the window alive through reentrant callbacks without creating a
+    // cycle between the registry, source and callback.
+    auto x11win = static_cast<std::weak_ptr<X11Window>*>(data)->lock();
+    if (!x11win || !x11win->events.current()) return G_SOURCE_REMOVE;
+    const uint32_t windowId = x11win->windowId;
     std::vector<uint32_t> windows_to_close;
-    
-    for (auto& [windowId, x11win] : windows_to_process) {
-        if (!x11win || !x11win->display) continue;
+    {
         LinuxX11GeometryReducer geometryReducer({
             x11win->x,
             x11win->y,
@@ -7139,12 +7141,9 @@ gboolean process_x11_events(gpointer data) {
             x11win->height,
         });
         
-        // Check if we're still valid during processing
-        if (g_shuttingDown.load()) {
-            break;
-        }
-        
-        while (XPending(x11win->display)) {
+        for (unsigned i = 0; i < X11EventSource::batchLimit; ++i) {
+            if (g_shuttingDown.load() || !x11win->events.current()) return G_SOURCE_REMOVE;
+            if (!XPending(x11win->display)) break;
             XEvent event;
             XNextEvent(x11win->display, &event);
 
@@ -7161,7 +7160,7 @@ gboolean process_x11_events(gpointer data) {
                 auto childIt = g_x11_child_window_to_parent_id.find(event.xany.window);
                 if (childIt != g_x11_child_window_to_parent_id.end()) {
                     auto parentIt = g_x11_windows.find(childIt->second);
-                    if (parentIt != g_x11_windows.end()) {
+                    if (parentIt != g_x11_windows.end() && parentIt->second == x11win) {
                         childParentWindow = parentIt->second;
                     }
                 }
@@ -7181,7 +7180,7 @@ gboolean process_x11_events(gpointer data) {
                         childParentWindow->focusCallback(childParentWindow->windowId);
                     }
                 }
-                if (uiInput) {
+                if (uiInput && x11win->events.current()) {
                     uiHostHandleXEvent(&event);
                 }
                 continue;
@@ -7299,7 +7298,7 @@ gboolean process_x11_events(gpointer data) {
                 x11win->moveCallback(
                     x11win->windowId, x11win->x, x11win->y);
             }
-            if (!windowIsStillRegistered()) continue;
+            if (!windowIsStillRegistered()) return G_SOURCE_REMOVE;
             if (resized && x11win->resizeCallback) {
                 x11win->resizeCallback(
                     x11win->windowId,
@@ -7308,7 +7307,7 @@ gboolean process_x11_events(gpointer data) {
                     x11win->width,
                     x11win->height);
             }
-            if (!windowIsStillRegistered()) continue;
+            if (!windowIsStillRegistered()) return G_SOURCE_REMOVE;
 
             if (moved || resized) {
                 // This is intentionally separate from public resize delivery:
@@ -7335,7 +7334,7 @@ gboolean process_x11_events(gpointer data) {
         {
             std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
             auto winIt = g_x11_windows.find(windowId);
-            if (winIt != g_x11_windows.end()) {
+            if (winIt != g_x11_windows.end() && winIt->second == x11win) {
                 closingWindow = winIt->second;
                 if (closingWindow) {
                     for (auto childIt = g_x11_child_window_to_parent_id.begin();
@@ -7353,6 +7352,7 @@ gboolean process_x11_events(gpointer data) {
         }
 
         if (closingWindow && closingWindow->display && closingWindow->window) {
+            closingWindow->events.stop();
             closingX11Window(*closingWindow);
             // Disable/detach paint callbacks before invalidating their XID.
             // This function takes registry locks internally, so it must remain
@@ -7386,10 +7386,8 @@ void runCEFEventLoop() {
         return;
     }
     
-    // Set up X11 event processing
-    g_timeout_add(10, process_x11_events, nullptr); // Process X11 events every 10ms
-
     CefRunMessageLoop();
+    stopX11EventSources();
     
     // Cleanup CEF on shutdown
 
@@ -7584,8 +7582,11 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
                 g_x11_window_to_id[x11_window] = windowId;
             }
             
-            // X11/CEF mode doesn't need GTK containers - CEF manages its own windows
-            // CEF webviews will be direct children of the X11 window
+            // Never register a GDK-owned display here. All CEF parent and
+            // child XIDs on this connection share the same event consumer.
+            x11win->events.attach(display, process_x11_events,
+                new std::weak_ptr<X11Window>(x11win),
+                [](gpointer data) { delete static_cast<std::weak_ptr<X11Window>*>(data); });
             
             // Apply application menu if one has been set
             applyApplicationMenuToX11Window(x11win.get());
@@ -12047,6 +12048,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         notificationController.stop();
         wayland_screen_capture::shutdown();
         if (g_cefInitialized.load()) {
+            stopX11EventSources();
             beginCEFShutdownOnMainThread();
         } else {
             gtk_main_quit();
@@ -12299,20 +12301,21 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
             X11Window* x11win = static_cast<X11Window*>(window);
             
             // Validate the X11 window pointer and check if it's still in our maps
-            bool window_valid = false;
+            std::shared_ptr<X11Window> retained;
             uint32_t windowId = 0;
             {
                 std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
                 for (auto& [id, win] : g_x11_windows) {
                     if (win.get() == x11win && x11win->display && x11win->window) {
-                        window_valid = true;
+                        retained = win;
                         windowId = id;
                         break;
                     }
                 }
             }
             
-            if (window_valid) {
+            if (retained) {
+                retained->events.stop();
                 closingX11Window(*x11win);
                 // Store callback and window info before any cleanup
                 auto callback = x11win->closeCallback;
@@ -12333,15 +12336,19 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 // Remove the X11 window from global maps.
                 {
                     std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
-                    for (auto it = g_x11_child_window_to_parent_id.begin(); it != g_x11_child_window_to_parent_id.end();) {
-                        if (it->second == windowId) {
-                            it = g_x11_child_window_to_parent_id.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
                     g_x11_window_to_id.erase(x11_window);
-                    g_x11_windows.erase(windowId);
+                    // The callback may already have reused the SDK id.
+                    auto current = g_x11_windows.find(windowId);
+                    if (current != g_x11_windows.end() && current->second == retained) {
+                        for (auto it = g_x11_child_window_to_parent_id.begin(); it != g_x11_child_window_to_parent_id.end();) {
+                            if (it->second == windowId) {
+                                it = g_x11_child_window_to_parent_id.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        g_x11_windows.erase(current);
+                    }
                 }
                 
                 XDestroyWindow(display, x11_window);
