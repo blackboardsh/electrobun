@@ -86,6 +86,7 @@
 #include "../shared/console_forwarding.h"
 #include "native_file_dialog.h"
 #include "save_as.h"
+#include "secret_service.h"
 #include "native_file_drag.h"
 #include "../shared/dialog_paths.h"
 #include "../shared/cef_find_session.h"
@@ -11910,6 +11911,12 @@ static gboolean linux_signal_pipe_read(GIOChannel* source, GIOCondition conditio
     }
 
     return G_SOURCE_CONTINUE;
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
+    uint32_t operation, const char* service, const char* account,
+    uint8_t* data, uint32_t length, uint32_t* used) {
+    return secrets::run(isEventLoopThread(), operation, service, account, data, length, used);
 }
 
 ELECTROBUN_EXPORT void setWebviewLifecycleHandler(lifecycle::Handler handler) {
