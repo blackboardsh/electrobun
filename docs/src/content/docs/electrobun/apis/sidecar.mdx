@@ -9,6 +9,24 @@ selects the executable and allowed launch options. Pass a declared name.
 Arguments are passed individually without a shell. Keep process control
 out of remote webviews and their RPC handlers.
 
+## Check the packaged app
+
+**Preview.** Automatic packaging requires a sidecar-aware build of Hutch.
+The published Hutch versions pinned by this branch do not stage helpers.
+Adding an entry to an app config alone will not make the helper available.
+
+For an integration build, check the staged app before signing it. The
+optional supervisor library belongs beside the executable. Look for
+`libElectrobunSidecars.dylib` on macOS, `ElectrobunSidecars.dll` on Windows
+or `libElectrobunSidecars.so` on Linux. The executable directory must have
+a sibling `Resources` directory containing `sidecars/sidecars.json` and the
+declared helpers. Verify the helper architecture and any required runtime
+on each target. Keep this directory outside the app's JavaScript archive.
+
+Test the installed app by launching a declared name and checking its exit
+status. If the supervisor or manifest is missing, handle `unavailable`.
+Do not fall back to launching an executable found on the user's PATH.
+
 ## Run a helper
 
 This example assumes a declared helper named `indexer` that accepts a
