@@ -5143,6 +5143,176 @@ export fn clipboardAvailableFormats() ?[*:0]const u8 {
     return clipboard_available_formats();
 }
 
+const display_geometry = @import("display_geometry.zig");
+const DisplayWake = *const fn () callconv(.c) void;
+const DisplaySetter = *const fn (?DisplayWake) callconv(.c) u32;
+const DisplayGetter = *const fn () callconv(.c) ?[*:0]const u8;
+const DisplayRelease = *const fn ([*:0]const u8) callconv(.c) void;
+
+// The native UI thread serializes replacement, dispatch and detach. Don't
+// hold a Core lock across synchronous UI dispatch or callback re-entry.
+var display_setter: std.atomic.Value(?DisplaySetter) = .init(null);
+
+export fn electrobunSetDisplayChangeHandler(handler: ?DisplayWake) api.Status {
+    const set = display_setter.load(.acquire) orelse blk: {
+        if (handler == null) return .ok;
+        const setter = lookupOptionalNativeSymbol(DisplaySetter, "setDisplayChangeHandler") orelse return .unavailable;
+        display_setter.store(setter, .release);
+        break :blk setter;
+    };
+    return switch (set(handler)) {
+        0 => .ok,
+        1 => .unavailable,
+        9 => .closed,
+        else => .failed,
+    };
+}
+
+fn copyDisplayJSON(get: DisplayGetter, release: DisplayRelease, dst: []u8, length: *u32) api.Status {
+    const text = get() orelse return .failed;
+    defer release(text);
+    const bytes = std.mem.span(text);
+    if (bytes.len == 0 or bytes.len > 1 << 20) return .failed;
+    length.* = @intCast(bytes.len);
+    if (dst.len < bytes.len) return .buffer_too_small;
+    @memcpy(dst[0..bytes.len], bytes);
+    return .ok;
+}
+
+/// Each call takes its own snapshot. A display change can increase the length
+/// between a probe and a retry. Release via the allocating library on all paths.
+export fn electrobunCopyDisplayJSON(primary_only: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (primary_only > 1 or (dst == null and capacity != 0)) return .invalid_argument;
+    const release = lookupOptionalNativeSymbol(DisplayRelease, "freeDisplayJSON") orelse return .unavailable;
+    const get = (if (primary_only == 1)
+        lookupOptionalNativeSymbol(DisplayGetter, "getPrimaryDisplay")
+    else
+        lookupOptionalNativeSymbol(DisplayGetter, "getAllDisplays")) orelse return .unavailable;
+    return copyDisplayJSON(get, release, if (dst) |buf| buf[0..capacity] else &.{}, length);
+}
+
+export fn electrobunBestDisplay(
+    displays: ?[*]const display_geometry.Display,
+    count: u32,
+    logical: ?*const display_geometry.Rect,
+    out_index: ?*u32,
+) api.Status {
+    const index = out_index orelse return .invalid_argument;
+    const rect = logical orelse return .invalid_argument;
+    if (!rect.valid()) return .invalid_argument;
+    if (count == 0) return .unavailable;
+    const items = displays orelse return .invalid_argument;
+    const best = display_geometry.bestDisplay(items[0..count], rect.*) orelse return .invalid_argument;
+    index.* = @intCast(best);
+    return .ok;
+}
+
+export fn electrobunLogicalToPhysical(
+    display: ?*const display_geometry.Display,
+    logical: ?*const display_geometry.Rect,
+    pixels: ?*display_geometry.Rect,
+) api.Status {
+    const output = pixels orelse return .invalid_argument;
+    if (display == null or logical == null) return .invalid_argument;
+    output.* = display_geometry.logicalToPhysical(display.?.*, logical.?.*) orelse return .invalid_argument;
+    return .ok;
+}
+
+export fn electrobunPhysicalToLogical(
+    display: ?*const display_geometry.Display,
+    pixels: ?*const display_geometry.Rect,
+    logical: ?*display_geometry.Rect,
+) api.Status {
+    const output = logical orelse return .invalid_argument;
+    if (display == null or pixels == null) return .invalid_argument;
+    output.* = display_geometry.physicalToLogical(display.?.*, pixels.?.*) orelse return .invalid_argument;
+    return .ok;
+}
+
+test "display callback detach is reentrant, optional and maps unknown statuses to failure" {
+    const Native = struct {
+        var callback: ?DisplayWake = null;
+        var status: u32 = 0;
+        fn set(handler: ?DisplayWake) callconv(.c) u32 {
+            if (status == 0) callback = handler;
+            return status;
+        }
+        fn detach() callconv(.c) void {
+            _ = electrobunSetDisplayChangeHandler(null);
+        }
+    };
+    const old = display_setter.swap(null, .acq_rel);
+    defer display_setter.store(old, .release);
+    try std.testing.expectEqual(.ok, electrobunSetDisplayChangeHandler(null));
+    display_setter.store(Native.set, .release);
+    try std.testing.expectEqual(.ok, electrobunSetDisplayChangeHandler(Native.detach));
+    Native.callback.?();
+    try std.testing.expect(Native.callback == null);
+    Native.status = 1;
+    try std.testing.expectEqual(.unavailable, electrobunSetDisplayChangeHandler(Native.detach));
+    Native.status = 9;
+    try std.testing.expectEqual(.closed, electrobunSetDisplayChangeHandler(Native.detach));
+    Native.status = 42;
+    try std.testing.expectEqual(.failed, electrobunSetDisplayChangeHandler(Native.detach));
+}
+
+test "display snapshots release native memory on probe, short buffer, copy and failure" {
+    const Native = struct {
+        var value: ?[*:0]const u8 = "[]";
+        var releases: u32 = 0;
+        fn get() callconv(.c) ?[*:0]const u8 {
+            return value;
+        }
+        fn release(ptr: [*:0]const u8) callconv(.c) void {
+            std.debug.assert(ptr == value.?);
+            releases += 1;
+        }
+    };
+    var dst: [16]u8 = @splat(0xff);
+    var len: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunCopyDisplayJSON(0, null, 1, &len));
+    try std.testing.expectEqual(.invalid_argument, electrobunCopyDisplayJSON(2, null, 0, &len));
+    try std.testing.expectEqual(.invalid_argument, electrobunCopyDisplayJSON(1, null, 0, null));
+    try std.testing.expectEqual(.buffer_too_small, copyDisplayJSON(Native.get, Native.release, &.{}, &len));
+    try std.testing.expectEqual(2, len);
+    Native.value = "[{\"id\":0}]";
+    try std.testing.expectEqual(.buffer_too_small, copyDisplayJSON(Native.get, Native.release, dst[0..len], &len));
+    try std.testing.expectEqual(0xff, dst[0]);
+    try std.testing.expectEqual(.ok, copyDisplayJSON(Native.get, Native.release, &dst, &len));
+    try std.testing.expectEqualStrings("[{\"id\":0}]", dst[0..len]);
+    try std.testing.expectEqual(0xff, dst[len]);
+    Native.value = "";
+    try std.testing.expectEqual(.failed, copyDisplayJSON(Native.get, Native.release, &dst, &len));
+    Native.value = null;
+    try std.testing.expectEqual(.failed, copyDisplayJSON(Native.get, Native.release, &dst, &len));
+    try std.testing.expectEqual(4, Native.releases);
+}
+
+test "display geometry ABI accepts packed doubles and preserves input on error" {
+    const t = std.testing;
+    const Rect = display_geometry.Rect;
+    const monitors = [_]f64{ 0, 0, 1280, 800, 1, 1, -1920, -500, 1920, 1080, 1.5, 0 };
+    const bounds = [_]f64{ -1900, -480, 20, 30 };
+    const input: *const Rect = @ptrCast(&bounds);
+    const display: *const display_geometry.Display = @ptrCast(&monitors[6]);
+    var index: u32 = 99;
+    try t.expectEqual(.unavailable, electrobunBestDisplay(null, 0, input, &index));
+    try t.expectEqual(.invalid_argument, electrobunBestDisplay(null, 1, input, &index));
+    try t.expectEqual(99, index);
+    try t.expectEqual(.ok, electrobunBestDisplay(@ptrCast(&monitors), 2, input, &index));
+    try t.expectEqual(1, index);
+    var output: Rect = undefined;
+    try t.expectEqual(.ok, electrobunLogicalToPhysical(display, input, &output));
+    try t.expectEqual(Rect{ .x = 30, .y = 30, .width = 30, .height = 45 }, output);
+    try t.expectEqual(.ok, electrobunPhysicalToLogical(display, &output, &output));
+    try t.expectEqual(input.*, output);
+    try t.expectEqual(.invalid_argument, electrobunLogicalToPhysical(null, input, &output));
+    try t.expectEqual(.invalid_argument, electrobunPhysicalToLogical(display, null, &output));
+    try t.expectEqual(input.*, output);
+}
+
 export fn getPrimaryDisplay() ?[*:0]const u8 {
     clearLastError();
     const GetPrimaryDisplayFn = *const fn () callconv(.c) ?[*:0]const u8;
@@ -5539,6 +5709,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     pending_graceful_exit_code.store(code, .release);
     // Detach while the UI loop is still running; native registration is UI-owned.
     _ = setNotificationHandler(null);
+    _ = electrobunSetDisplayChangeHandler(null);
 
     const StopEventLoopFn = *const fn () callconv(.c) void;
     const WaitForShutdownCompleteFn = *const fn (c_int) callconv(.c) void;
@@ -5559,6 +5730,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
 }
 
 export fn stopEventLoop() void {
+    _ = electrobunSetDisplayChangeHandler(null);
     clearLastError();
     const StopEventLoopFn = *const fn () callconv(.c) void;
     const stop_event_loop = lookupNativeSymbol(StopEventLoopFn, "stopEventLoop") orelse return;

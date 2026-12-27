@@ -109,6 +109,66 @@ rules when adding an asynchronous API.
   handles, cancel pending work, reclaim outstanding payloads and suppress
   callbacks into the destroyed owner. A vetoed quit keeps the owner alive.
 
+## Display snapshots, change events and geometry
+
+```c
+uint32_t electrobunCopyDisplayJSON(uint32_t primary_only, uint8_t *bytes,
+    uint32_t capacity, uint32_t *out_length);
+uint32_t electrobunSetDisplayChangeHandler(void (*wake)(void));
+uint32_t electrobunBestDisplay(const double *displays, uint32_t count,
+    const double *rect, uint32_t *out_index);
+uint32_t electrobunLogicalToPhysical(const double *display,
+    const double *logical, double *pixels);
+uint32_t electrobunPhysicalToLogical(const double *display,
+    const double *pixels, double *logical);
+```
+
+Set `primary_only` to 0 for the existing display array or 1 for the primary
+display object. On success the caller owns exactly `*out_length` UTF-8 JSON
+bytes without a terminator. Try a 4 KiB buffer first. A null buffer with zero
+capacity probes the size. Short buffers return `buffer_too_small` and the
+required length, leaving the buffer untouched. Every retry reads a new
+snapshot. Limit retries and reject sizes above 1 MiB. Core releases the
+wrapper string through the same wrapper's `freeDisplayJSON`, even on size
+probes and errors. Older wrappers lacking this release function return
+`unavailable` before allocation. Legacy getter ownership is unchanged.
+
+Register one process-wide wake handler once the native UI loop is running.
+Registration itself sends no initial event. Register first, then take a
+snapshot. A wake on the UI thread means the display list, scale, geometry
+or work area may have changed. Schedule a fresh snapshot on the host loop.
+A single wake may cover multiple changes. Do not block in the callback.
+Keep callback code alive until replacement or synchronous detach with NULL,
+and through any already executing call. Detach before unloading the host.
+Native implementations remove their observers on detach. Without a handler
+there is no display polling. The wrapper ABI uses the same signature under
+`setDisplayChangeHandler` and provides `void freeDisplayJSON(const char *)`.
+
+Each rectangle is four consecutive doubles in x, y, width, height order.
+A display record is its full bounds followed by two doubles, scale factor
+and primary flag (0 or 1). Use finite values and positive width, height and
+scale. Use naturally aligned caller-owned buffers. Conversions support the
+same input and output rectangle. No function retains these pointers.
+
+- Use global logical coordinates with x increasing right and y down.
+  On macOS the wrapper converts Cocoa points to a top-left origin using the
+  primary screen height. Windows uses the monitor layout in logical pixels
+  anchored at the primary screen. Linux uses the GDK virtual desktop layout
+  and its reported scale. The compositor may limit global positions or expose
+  only integer backing scales. Negative positions are valid.
+- `electrobunBestDisplay` returns the zero-based index with the largest area
+  of overlap. Outside the desktop, it chooses the shortest edge or corner
+  distance. Ties favor primary, then input order. Invalid records are skipped.
+  An empty list returns `unavailable`. A list with no valid records returns
+  `invalid_argument`. Use the selected work area to position window controls.
+  Indices and OS IDs may change when a monitor disconnects.
+- Physical coordinates are backing pixels relative to that display's top-left.
+  Subtract its global logical origin before multiplying by its own scale.
+  The inverse divides by that scale and adds the logical origin. Fractions
+  and overhangs survive both conversions. Split a spanning rectangle before
+  rasterizing separately on each display. The snapshot lacks an absolute
+  physical desktop origin, so these conversions cannot infer one.
+
 ## Legacy error text and clipboard ownership
 
 Read and copy `electrobun_core_last_error()` on the OS thread that made the
