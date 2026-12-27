@@ -559,6 +559,35 @@ pub const WGPUViewOptions = struct {
     start_passthrough: bool = false,
 };
 
+pub const TrayMenuTrigger = enum(u32) { platform_default = 0, left = 1, right = 2, either = 3, manual = 4 };
+pub const TrayMenuPosition = union(enum) { tray, cursor, point: Point };
+pub const TrayClickHandler = *const fn (tray_id: u32, json: [*:0]const u8) callconv(.c) void;
+
+pub const TrayClick = struct {
+    pub const Button = enum(u32) { unknown = 0, left = 1, right = 2, middle = 3 };
+
+    button: Button,
+    shift: bool,
+    control: bool,
+    alt: bool,
+    meta: bool,
+
+    /// Decode the borrowed callback payload into an independent value.
+    pub fn parse(json: []const u8) !TrayClick {
+        var storage: [1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&storage);
+        const Wire = struct { button: u32, modifiers: u32 };
+        const raw = std.json.parseFromSliceLeaky(Wire, fixed.allocator(), json, .{ .ignore_unknown_fields = true }) catch return error.InvalidArgument;
+        return .{
+            .button = std.enums.fromInt(Button, raw.button) orelse .unknown,
+            .shift = raw.modifiers & 1 != 0,
+            .control = raw.modifiers & 2 != 0,
+            .alt = raw.modifiers & 4 != 0,
+            .meta = raw.modifiers & 8 != 0,
+        };
+    }
+};
+
 pub const TrayOptions = struct {
     title: []const u8 = "",
     image: []const u8,
@@ -1832,6 +1861,12 @@ pub const Core = struct {
     const CreateTrayFn = *const fn ([*:0]const u8, [*:0]const u8, bool, u32, u32, ?*const fn (u32, [*:0]const u8) callconv(.c) void) callconv(.c) u32;
     const ShowTrayFn = *const fn (u32) callconv(.c) bool;
     const HideTrayFn = *const fn (u32) callconv(.c) void;
+    const TrayTextFn = *const fn (u32, [*:0]const u8) callconv(.c) u32;
+    const SetTrayClickHandlerFn = *const fn (u32, ?TrayClickHandler) callconv(.c) u32;
+    const SetTrayMenuTriggerFn = *const fn (u32, u32) callconv(.c) u32;
+    const PopupTrayMenuFn = *const fn (u32, u32, f64, f64) callconv(.c) u32;
+    const GetTrayBoundsLogicalFn = *const fn (u32, *DisplayRect) callconv(.c) u32;
+    const GetTrayPopupBoundsFn = *const fn (u32, f64, f64, f64, *DisplayRect) callconv(.c) u32;
     const SetTrayTitleFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
     const RemoveTrayFn = *const fn (u32) callconv(.c) void;
     const GetTrayBoundsFn = *const fn (u32) callconv(.c) [*:0]const u8;
@@ -2016,6 +2051,13 @@ pub const Core = struct {
         create_tray: CreateTrayFn,
         show_tray: ShowTrayFn,
         hide_tray: HideTrayFn,
+        set_tray_tooltip: ?TrayTextFn,
+        set_tray_click_handler: ?SetTrayClickHandlerFn,
+        set_tray_menu_trigger: ?SetTrayMenuTriggerFn,
+        popup_tray_menu: ?PopupTrayMenuFn,
+        update_tray_menu: ?TrayTextFn,
+        get_tray_bounds_logical: ?GetTrayBoundsLogicalFn,
+        get_tray_popup_bounds: ?GetTrayPopupBoundsFn,
         set_tray_title: SetTrayTitleFn,
         remove_tray: RemoveTrayFn,
         get_tray_bounds: GetTrayBoundsFn,
@@ -2228,6 +2270,13 @@ pub const Core = struct {
                 .create_tray = lib.lookup(CreateTrayFn, "createTray") orelse return error.MissingCoreSymbol,
                 .show_tray = lib.lookup(ShowTrayFn, "showTray") orelse return error.MissingCoreSymbol,
                 .hide_tray = lib.lookup(HideTrayFn, "hideTray") orelse return error.MissingCoreSymbol,
+                .set_tray_tooltip = lib.lookup(TrayTextFn, "electrobunSetTrayTooltip"),
+                .set_tray_click_handler = lib.lookup(SetTrayClickHandlerFn, "electrobunSetTrayClickHandler"),
+                .set_tray_menu_trigger = lib.lookup(SetTrayMenuTriggerFn, "electrobunSetTrayMenuTrigger"),
+                .popup_tray_menu = lib.lookup(PopupTrayMenuFn, "electrobunPopupTrayMenu"),
+                .update_tray_menu = lib.lookup(TrayTextFn, "electrobunUpdateTrayMenu"),
+                .get_tray_bounds_logical = lib.lookup(GetTrayBoundsLogicalFn, "electrobunGetTrayBounds"),
+                .get_tray_popup_bounds = lib.lookup(GetTrayPopupBoundsFn, "electrobunGetTrayPopupBounds"),
                 .set_tray_title = lib.lookup(SetTrayTitleFn, "setTrayTitle") orelse return error.MissingCoreSymbol,
                 .remove_tray = lib.lookup(RemoveTrayFn, "removeTray") orelse return error.MissingCoreSymbol,
                 .get_tray_bounds = lib.lookup(GetTrayBoundsFn, "getTrayBounds") orelse return error.MissingCoreSymbol,
@@ -3588,6 +3637,76 @@ pub const Core = struct {
         defer self.allocator.free(menu_z);
         set(tray_id, menu_z.ptr);
         try self.ensureLastCallSucceeded();
+    }
+
+    /// Serialize tray changes on the owner thread. An empty tooltip clears it.
+    pub fn setTrayTooltip(self: *Core, tray_id: u32, text: []const u8) !void {
+        const set = self.symbols.set_tray_tooltip orelse return error.Unavailable;
+        if (text.len > 4096 or !validText(text)) return error.InvalidArgument;
+        const value = try self.dupeZ(text);
+        defer self.allocator.free(value);
+        try checkCoreStatus(set(tray_id, value.ptr));
+    }
+
+    /// Additional activation details, independent of the existing action
+    /// handler. JSON is borrowed only for the callback. Use TrayClick.parse
+    /// before queuing the event. Pass null to detach or remove the tray.
+    pub fn setTrayClickHandler(self: *Core, tray_id: u32, handler: ?TrayClickHandler) !void {
+        const set = self.symbols.set_tray_click_handler orelse return error.Unavailable;
+        try checkCoreStatus(set(tray_id, handler));
+    }
+
+    pub fn setTrayMenuTrigger(self: *Core, tray_id: u32, trigger: TrayMenuTrigger) !void {
+        const set = self.symbols.set_tray_menu_trigger orelse return error.Unavailable;
+        try checkCoreStatus(set(tray_id, @backingInt(trigger)));
+    }
+
+    /// Open the cached menu. Explicit points use global logical coordinates
+    /// from the top left, including displays with negative origins.
+    pub fn popupTrayMenu(self: *Core, tray_id: u32, position: TrayMenuPosition) !void {
+        const popup = self.symbols.popup_tray_menu orelse return error.Unavailable;
+        const code = switch (position) {
+            .tray => popup(tray_id, 0, 0, 0),
+            .cursor => popup(tray_id, 1, 0, 0),
+            .point => |p| blk: {
+                if (!std.math.isFinite(p.x) or !std.math.isFinite(p.y)) return error.InvalidArgument;
+                break :blk popup(tray_id, 2, p.x, p.y);
+            },
+        };
+        try checkCoreStatus(code);
+    }
+
+    /// Replace a live menu. A rejected update preserves the existing menu.
+    pub fn updateTrayMenuJson(self: *Core, tray_id: u32, menu_json: []const u8) !void {
+        const update = self.symbols.update_tray_menu orelse return error.Unavailable;
+        if (menu_json.len > 1 << 20 or !validText(menu_json)) return error.InvalidArgument;
+        const value = try self.dupeZ(menu_json);
+        defer self.allocator.free(value);
+        try checkCoreStatus(update(tray_id, value.ptr));
+    }
+
+    /// Fresh visible icon bounds in top-left logical display coordinates.
+    pub fn getTrayBoundsLogical(self: *Core, tray_id: u32) !Rect {
+        const get = self.symbols.get_tray_bounds_logical orelse return error.Unavailable;
+        var bounds: DisplayRect = @splat(0);
+        try checkCoreStatus(get(tray_id, &bounds));
+        return trayRect(bounds);
+    }
+
+    /// Anchor a separate popup window to the tray, clamped to the work area.
+    pub fn getTrayPopupBounds(self: *Core, tray_id: u32, width: f64, height: f64, gap: f64) !Rect {
+        const get = self.symbols.get_tray_popup_bounds orelse return error.Unavailable;
+        if (!std.math.isFinite(width) or !std.math.isFinite(height) or !std.math.isFinite(gap) or
+            width <= 0 or height <= 0 or gap < 0) return error.InvalidArgument;
+        var bounds: DisplayRect = @splat(0);
+        try checkCoreStatus(get(tray_id, width, height, gap, &bounds));
+        return trayRect(bounds);
+    }
+
+    fn trayRect(bounds: DisplayRect) !Rect {
+        for (bounds) |value| if (!std.math.isFinite(value)) return error.ElectrobunCoreFailure;
+        if (bounds[2] <= 0 or bounds[3] <= 0) return error.ElectrobunCoreFailure;
+        return .{ .x = bounds[0], .y = bounds[1], .width = bounds[2], .height = bounds[3] };
     }
 
     pub fn getTrayBounds(self: *Core, tray_id: u32) !Rect {
@@ -7100,4 +7219,104 @@ test "idle sleep tokens require cleanup support and preserve 64 bits" {
     core.closePower();
     try t.expect(!Stub.acquired);
     try t.expectEqual(1, Stub.cleanups);
+}
+
+test "optional tray controls preserve legacy behavior and decode borrowed clicks" {
+    const Stub = struct {
+        var listener: ?TrayClickHandler = null;
+        var click: ?TrayClick = null;
+        var cleared = false;
+        var trigger: u32 = 0;
+        fn tooltip(id: u32, text: [*:0]const u8) callconv(.c) u32 {
+            if (id != 8) return 6;
+            cleared = text[0] == 0;
+            return 0;
+        }
+        fn update(id: u32, json: [*:0]const u8) callconv(.c) u32 {
+            std.debug.assert(id == 8 and std.mem.eql(u8, std.mem.span(json), "[]"));
+            return 8;
+        }
+        fn install(id: u32, handler: ?TrayClickHandler) callconv(.c) u32 {
+            std.debug.assert(id == 8);
+            listener = handler;
+            return 0;
+        }
+        fn receive(id: u32, json: [*:0]const u8) callconv(.c) void {
+            std.debug.assert(id == 8);
+            click = TrayClick.parse(std.mem.span(json)) catch unreachable;
+        }
+        fn setTrigger(id: u32, mode: u32) callconv(.c) u32 {
+            std.debug.assert(id == 8);
+            trigger = mode;
+            return 0;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.set_tray_tooltip = Stub.tooltip;
+    core.symbols.update_tray_menu = null;
+    core.symbols.set_tray_click_handler = Stub.install;
+    core.symbols.set_tray_menu_trigger = Stub.setTrigger;
+    try t.expectError(error.Unavailable, core.updateTrayMenuJson(8, "[]"));
+    core.symbols.update_tray_menu = Stub.update;
+    try t.expectError(error.WouldBlock, core.updateTrayMenuJson(8, "[]"));
+    try t.expectError(error.InvalidArgument, core.updateTrayMenuJson(8, "[]\x00ignored"));
+    try t.expectError(error.InvalidHandle, core.setTrayTooltip(10, "status"));
+    try t.expectError(error.InvalidArgument, core.setTrayTooltip(8, &@as([4097]u8, @splat('t'))));
+    try t.expectError(error.InvalidArgument, core.setTrayTooltip(8, "bad\x00tip"));
+    try core.setTrayTooltip(8, "");
+    try t.expect(Stub.cleared);
+    try core.setTrayMenuTrigger(8, .manual);
+    try t.expectEqual(4, Stub.trigger);
+    try core.setTrayClickHandler(8, Stub.receive);
+    var payload = "{\"button\":2,\"modifiers\":13}".*;
+    Stub.listener.?(8, &payload);
+    @memset(&payload, 'x');
+    const click = Stub.click.?;
+    try t.expect(click.button == .right and click.shift and !click.control and click.alt and click.meta);
+    try core.setTrayClickHandler(8, null);
+    try t.expect(Stub.listener == null);
+    try t.expectError(error.InvalidArgument, TrayClick.parse("not JSON"));
+}
+
+test "tray popup modes preserve negative logical coordinates and unavailable bounds" {
+    const Stub = struct {
+        var mode: u32 = 99;
+        fn popup(_: u32, position: u32, x: f64, y: f64) callconv(.c) u32 {
+            if (position == 2) {
+                std.debug.assert(x == -15.5 and y == -30.25);
+            } else std.debug.assert(x == 0 and y == 0);
+            mode = position;
+            return 0;
+        }
+        fn bounds(id: u32, out: *DisplayRect) callconv(.c) u32 {
+            if (id != 8) return 1;
+            out.* = .{ -500, 35, 18, 18 };
+            return 0;
+        }
+        fn anchor(id: u32, w: f64, h: f64, gap: f64, out: *DisplayRect) callconv(.c) u32 {
+            std.debug.assert(id == 8 and w == 800 and h == 300 and gap == 2.5);
+            out.* = .{ -640, 55.5, 640, 300 };
+            return 0;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.symbols.popup_tray_menu = Stub.popup;
+    core.symbols.get_tray_bounds_logical = Stub.bounds;
+    core.symbols.get_tray_popup_bounds = Stub.anchor;
+    try core.popupTrayMenu(8, .tray);
+    try t.expectEqual(0, Stub.mode);
+    try core.popupTrayMenu(8, .cursor);
+    try t.expectEqual(1, Stub.mode);
+    try core.popupTrayMenu(8, .{ .point = .{ .x = -15.5, .y = -30.25 } });
+    try t.expectEqual(2, Stub.mode);
+    try t.expectError(error.InvalidArgument, core.popupTrayMenu(8, .{ .point = .{ .x = std.math.nan(f64), .y = 0 } }));
+    try t.expectError(error.Unavailable, core.getTrayBoundsLogical(9));
+    try t.expectEqual(-500, (try core.getTrayBoundsLogical(8)).x);
+    try t.expectError(error.InvalidArgument, core.getTrayPopupBounds(8, 800, 300, -1));
+    try t.expectError(error.InvalidArgument, core.getTrayPopupBounds(8, 0, 300, 2));
+    const rect = try core.getTrayPopupBounds(8, 800, 300, 2.5);
+    try t.expect(rect.x == -640 and rect.y == 55.5 and rect.width == 640 and rect.height == 300);
 }
