@@ -261,7 +261,7 @@ const EditorFont = struct {
             const use_other = if (full) other.rows.count() > cache.rows.count() else other.bytes > cache.bytes;
             const idle = other.rows.count() != 0 and cache.last_used -% other.last_used > 1;
             const bank = if (idle or use_other) other else cache;
-            const slot = victim % bank.rows.count();
+            const slot: usize = @intCast(victim % bank.rows.count());
             const old = bank.rows.keys()[slot];
             bank.rows.swapRemoveAt(slot);
             bank.bytes -= old.len;
