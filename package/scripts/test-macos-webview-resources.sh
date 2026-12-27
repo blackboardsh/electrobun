@@ -29,6 +29,7 @@ PLIST
 done
 
 # Both files must be unreachable even when the host rejects a request.
+: >"$D/empty.bin"
 echo FALLBACK >"$D/__electrobun_resource/file"
 echo FALLBACK >"$D/__electrobun_resource/iframe"
 cat >"$D/index.html" <<'HTML'

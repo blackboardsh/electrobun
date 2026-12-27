@@ -90,6 +90,7 @@ static bool wgpuDebugEnabled() {
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -134,11 +135,6 @@ extern "C" void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dis
  * 2. CONSTANTS, GLOBAL VARIABLES, FORWARD DECLARATIONS & TYPE DEFINITIONS
  * =============================================================================
  */
-
-// Global ASAR archive handle (lazy-loaded) with thread-safe initialization
-// ASAR C FFI declarations are in shared/asar.h
-static AsarArchive *g_asarArchive = nullptr;
-static std::once_flag g_asarArchiveInitFlag;
 
 BOOL useCEF = false;
 std::string g_electrobunChannel = "";
@@ -804,14 +800,14 @@ static NSString *canonicalContainedPath(NSString *root,
   return candidate;
 }
 
-static NSString *appDataRootPath(void) {
+static NSString *appDataRootPath(const std::string& identifier, const std::string& channel) {
   NSString *appSupportPath = [NSSearchPathForDirectoriesInDomains(
       NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
   if (!appSupportPath)
     return nil;
 
   std::string root = electrobun::buildAppDataPath(
-      [appSupportPath UTF8String], g_electrobunIdentifier, g_electrobunChannel);
+      [appSupportPath UTF8String], identifier, channel);
   NSString *rootPath = [NSString stringWithUTF8String:root.c_str()];
   [[NSFileManager defaultManager] createDirectoryAtPath:rootPath
                             withIntermediateDirectories:YES
@@ -820,12 +816,10 @@ static NSString *appDataRootPath(void) {
   return rootPath;
 }
 
-static NSData *readAppDataFile(const char *appDataUrl) {
-  if (!appDataUrl)
-    return nil;
-  NSString *urlString = [NSString stringWithUTF8String:appDataUrl];
-  NSString *relativePath = normalizeAppDataRelativePath(urlString);
-  NSString *candidate = canonicalContainedPath(appDataRootPath(), relativePath);
+static NSData *readAppDataPath(NSString *relativePath, const std::string& identifier,
+                               const std::string& channel) {
+  if (!relativePath) return nil;
+  NSString *candidate = canonicalContainedPath(appDataRootPath(identifier, channel), relativePath);
   if (!candidate)
     return nil;
 
@@ -838,63 +832,125 @@ static NSData *readAppDataFile(const char *appDataUrl) {
   return [NSData dataWithContentsOfFile:candidate];
 }
 
-NSData *readViewsFile(const char *viewsUrl) {
-  if (!viewsUrl)
-    return nil;
+static NSData *readAppDataFile(const char *appDataUrl) {
+  if (!appDataUrl) return nil;
+  return readAppDataPath(normalizeAppDataRelativePath([NSString stringWithUTF8String:appDataUrl]),
+                         g_electrobunIdentifier, g_electrobunChannel);
+}
 
-  NSString *urlString = [NSString stringWithUTF8String:viewsUrl];
-  NSString *relativePath = normalizeViewsRelativePath(urlString);
-  if (!relativePath) {
-    return nil;
+// libasar allocates each result for the caller, but the archive carries
+// mutable read state. Give CEF workers their own lazily opened handle so
+// WebKit and preload work on the UI thread never wait for a CEF read.
+class __attribute__((visibility("hidden"))) MacViewsArchive {
+public:
+  ~MacViewsArchive() {
+    if (archive_) asar_close(archive_);
   }
 
-  // Get the current working directory and Resources path
-  NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];
-  NSString *resourcesDir = [cwd stringByAppendingPathComponent:@"../Resources"];
-  NSString *asarPath =
-      [resourcesDir stringByAppendingPathComponent:@"app.asar"];
+  template <typename Copy>
+  bool read(NSString *resources, NSString *relative, Copy copy) {
+    NSString *path = [resources stringByAppendingPathComponent:@"app.asar"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return false;
+    NSString *entry = [@"views/" stringByAppendingString:relative];
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (![path_ isEqualToString:path]) {
+      if (archive_) asar_close(archive_);
+      archive_ = asar_open(path.UTF8String);
+      path_ = path;
+    }
+    if (!archive_) return false;
+    size_t size = 0;
+    const uint8_t *bytes = asar_read_file(archive_, entry.UTF8String, &size);
+    if (!bytes) return false;
+    auto release = [size](const uint8_t *p) { asar_free_buffer(p, size); };
+    std::unique_ptr<const uint8_t, decltype(release)> buffer(bytes, release);
+    // Empty archive entries historically fall back to the loose file.
+    if (size) copy(buffer.get(), size);
+    return size != 0;
+  }
 
-  // Check if ASAR archive exists
-  if ([[NSFileManager defaultManager] fileExistsAtPath:asarPath]) {
-    // Thread-safe lazy-load ASAR archive on first use
-    std::call_once(g_asarArchiveInitFlag, [asarPath]() {
-      const char *asarPathCStr = [asarPath UTF8String];
-      g_asarArchive = asar_open(asarPathCStr);
-      if (!g_asarArchive) {
-        NSLog(@"ERROR readViewsFile: Failed to open ASAR archive at %@",
-              asarPath);
-      }
-    });
+private:
+  std::mutex mutex_;
+  AsarArchive *archive_ = nullptr;
+  NSString *path_ = nil;
+};
 
-    // If ASAR archive is loaded, try to read from it
-    if (g_asarArchive) {
-      // The ASAR contains the entire app directory, so prepend "views/" to the
-      // relativePath
-      NSString *asarFilePath =
-          [NSString stringWithFormat:@"views/%@", relativePath];
-      const char *asarFilePathCStr = [asarFilePath UTF8String];
+static MacViewsArchive uiViewsArchive;
+static MacViewsArchive cefViewsArchive;
 
-      size_t fileSize = 0;
-      const uint8_t *fileData =
-          asar_read_file(g_asarArchive, asarFilePathCStr, &fileSize);
+static NSString *packagedResources() {
+  return [NSFileManager.defaultManager.currentDirectoryPath
+      stringByAppendingPathComponent:@"../Resources"];
+}
 
-      if (fileData && fileSize > 0) {
-        // Create NSData that copies the buffer (we'll free it after)
-        NSData *data = [NSData dataWithBytes:fileData length:fileSize];
-        // Free the ASAR buffer
-        asar_free_buffer(fileData, fileSize);
-        return data;
-      }
+static NSData *readLooseView(NSString *resources, NSString *relative) {
+  NSString *viewsDir = [resources stringByAppendingPathComponent:@"app/views"];
+  return [NSData dataWithContentsOfFile:[viewsDir stringByAppendingPathComponent:relative]];
+}
+
+NSData *readViewsFile(const char *viewsUrl) {
+  if (!viewsUrl) return nil;
+  NSString *relative = normalizeViewsRelativePath([NSString stringWithUTF8String:viewsUrl]);
+  if (!relative) return nil;
+  NSString *resources = packagedResources();
+  NSData *data = nil;
+  if (uiViewsArchive.read(resources, relative, [&](const uint8_t *bytes, size_t size) {
+        data = [NSData dataWithBytes:bytes length:size];
+      })) return data;
+  return readLooseView(resources, relative);
+}
+
+// A browser owns one immutable grant. A handler keeps that generation, not
+// just the numeric WebView ID which another view may later claim.
+struct __attribute__((visibility("hidden"))) MacCEFAssets {
+  const uint32_t view;
+  const bool views, appData;
+  const void *const owner;
+  const std::string identifier, channel;
+  NSString *const resources;
+  std::atomic<bool> live{true};
+
+  MacCEFAssets(uint32_t id, bool allowViews, bool allowAppData, const void *identity)
+      : view(id), views(allowViews), appData(allowAppData), owner(identity),
+        identifier(g_electrobunIdentifier), channel(g_electrobunChannel),
+        resources(packagedResources()) {}
+};
+
+using MacCEFGrant = std::shared_ptr<MacCEFAssets>;
+static std::map<int, MacCEFGrant> browserAssets;
+static std::mutex browserAssetsMutex;
+
+static void publishBrowserAssets(int browser, const MacCEFGrant& grant) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto& entry = browserAssets[browser];
+  if (entry) entry->live.store(false);
+  entry = grant;
+}
+
+static MacCEFGrant assetsForBrowser(int browser) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto it = browserAssets.find(browser);
+  return it == browserAssets.end() ? nullptr : it->second;
+}
+
+static void revokeBrowserAssets(int browser) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto it = browserAssets.find(browser);
+  if (it == browserAssets.end()) return;
+  it->second->live.store(false);
+  browserAssets.erase(it);
+}
+
+static void revokeViewAssets(uint32_t id, const void *owner = nullptr) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  for (auto it = browserAssets.begin(); it != browserAssets.end();) {
+    if (it->second->view == id && (!owner || it->second->owner == owner)) {
+      it->second->live.store(false);
+      it = browserAssets.erase(it);
+    } else {
+      ++it;
     }
   }
-
-  // Fallback: Read from flat file system (for non-ASAR builds or missing files)
-  NSString *viewsDir =
-      [resourcesDir stringByAppendingPathComponent:@"app/views"];
-  NSString *filePath = [viewsDir stringByAppendingPathComponent:relativePath];
-
-  // Read the file
-  return [NSData dataWithContentsOfFile:filePath];
 }
 
 NSData *readViewsFileWithRoot(const char *viewsUrl, NSString *viewsRoot) {
@@ -3140,6 +3196,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 
   // Add to global tracking map
   if (globalAbstractViews) {
+    if (globalAbstractViews[@(self.webviewId)]) revokeViewAssets(self.webviewId);
     webviewHTML.attach(self.webviewId, (__bridge const void *)self);
     globalAbstractViews[@(self.webviewId)] = self;
   }
@@ -6853,6 +6910,7 @@ public:
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    revokeBrowserAssets(browser->GetIdentifier());
     if (!browser->IsPopup()) resources.revoke();
     NSLog(@"[CEF] OnBeforeClose: browser %d, webview %u",
           browser->GetIdentifier(), webview_id_);
@@ -7550,103 +7608,53 @@ bool initializeCEF() {
   return true;
 }
 
-struct WebviewAllowedProtocols {
-  bool views;
-  bool appData;
-};
-static std::map<uint32_t, WebviewAllowedProtocols> webviewAllowedProtocols;
-static std::mutex webviewAllowedProtocolsMutex;
-
-static WebviewAllowedProtocols getWebviewAllowedProtocols(uint32_t webviewId) {
-  std::lock_guard<std::mutex> lock(webviewAllowedProtocolsMutex);
-  auto it = webviewAllowedProtocols.find(webviewId);
-  return it == webviewAllowedProtocols.end()
-             ? WebviewAllowedProtocols{true, false}
-             : it->second;
-}
-
-// The main scheme handler class
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
-  ElectrobunSchemeHandler(uint32_t webviewId)
-      : webviewId_(webviewId), hasResponse_(false) {}
+  explicit ElectrobunSchemeHandler(MacCEFGrant grant) : grant_(std::move(grant)) {}
 
   bool Open(CefRefPtr<CefRequest> request, bool &handle_request,
             CefRefPtr<CefCallback> callback) override {
-
-    std::string urlStr = request->GetURL().ToString();
-
-    // CEF calls Open from a worker thread, so we need to handle this on the
-    // main thread to avoid threading issues with Bun's JS runtime
-    __block std::string mimeTypeBlock;
-    __block bool hasResponseBlock = false;
-
-    dispatch_sync(dispatch_get_main_queue(), ^{
-      auto& responseData = body_.startFile();
-      hasResponse_ = false;
-
-      WebviewAllowedProtocols allowed = getWebviewAllowedProtocols(webviewId_);
-      if (urlStr.find("views://") == 0 && allowed.views) {
-        NSLog(@"DEBUG CEF: Processing views:// URL: %s", urlStr.c_str());
-        NSString *normalizedPath = normalizeViewsRelativePath(
-            [NSString stringWithUTF8String:urlStr.c_str()]);
-        std::string relativePath =
-            normalizedPath ? std::string([normalizedPath UTF8String])
-                           : std::string();
-        NSLog(@"DEBUG CEF FIXED: relativePath = '%s'", relativePath.c_str());
-
-        // Check if this is the internal HTML request.
-        NSLog(@"DEBUG CEF: Comparing relativePath '%s' with "
-              @"'internal/index.html'",
-              relativePath.c_str());
-        if (relativePath == "internal/index.html") {
-          NSLog(
-              @"DEBUG CEF: Handling views://internal/index.html for webview %u",
-              webviewId_);
-          body_.startHTML(webviewHTML.snapshot(webviewId_));
-          mimeTypeBlock = "text/html";
-          hasResponseBlock = true;
-        } else {
-          NSLog(@"DEBUG CEF: Attempting to read views file: %s",
-                urlStr.c_str());
-          NSData *data = readViewsFile(urlStr.c_str());
-          if (data) {
-            NSLog(@"DEBUG CEF: Successfully read views file, length: %lu",
-                  (unsigned long)data.length);
-            mimeTypeBlock = electrobun::mimeTypeForPath(relativePath);
-            if (data.length) responseData.assign((const char *)data.bytes, data.length);
-            hasResponseBlock = true;
-          } else {
-            NSLog(@"DEBUG CEF: Failed to read views file: %s", urlStr.c_str());
-          }
-        }
-      } else if (urlStr.find("appdata://") == 0 && allowed.appData) {
-        NSString *normalizedPath = normalizeAppDataRelativePath(
-            [NSString stringWithUTF8String:urlStr.c_str()]);
-        NSData *data = normalizedPath ? readAppDataFile(urlStr.c_str()) : nil;
-        if (data) {
-          mimeTypeBlock =
-              electrobun::mimeTypeForPath(normalizedPath.UTF8String);
-          if (data.length) responseData.assign((const char *)data.bytes, data.length);
-          hasResponseBlock = true;
-        }
-      } else {
-        NSLog(@"Unknown URL format: %s", urlStr.c_str());
-      }
-    });
-
-    // Copy the results back to the member variables
-    mimeType_ = mimeTypeBlock;
-    hasResponse_ = hasResponseBlock;
+    // CEF calls Open on a worker. The immutable grant is captured on the UI
+    // thread; no AppKit objects, JS callbacks or dispatch to main are needed.
     handle_request = true;
-
+    hasResponse_ = false;
+    auto& file = body_.startFile();
+    if (!allowed()) return false;
+    @autoreleasepool {
+      const auto url = request->GetURL().ToString();
+      const bool appData = url.starts_with("appdata://");
+      if (appData && !grant_->appData) return false;
+      if (!appData && (!grant_->views || !url.starts_with("views://"))) return false;
+      NSString *urlString = [NSString stringWithUTF8String:url.c_str()];
+      NSString *path = appData ? normalizeAppDataRelativePath(urlString)
+                               : normalizeViewsRelativePath(urlString);
+      if (!path) return false;
+      if (!appData && [path isEqualToString:@"internal/index.html"]) {
+        body_.startHTML(webviewHTML.snapshot(grant_->view));
+        mimeType_ = "text/html";
+      } else {
+        // Only WebKit uses custom viewsRoot on macOS. CEF serves the
+        // packaged root, with loose files as the fallback for ASAR misses.
+        if (appData || !cefViewsArchive.read(grant_->resources, path,
+              [&](const uint8_t *bytes, size_t size) {
+                file.assign(reinterpret_cast<const char *>(bytes), size);
+              })) {
+          NSData *data = appData ? readAppDataPath(path, grant_->identifier, grant_->channel)
+                                 : readLooseView(grant_->resources, path);
+          if (!data) return false;
+          if (data.length) file.assign((const char *)data.bytes, data.length);
+        }
+        mimeType_ = electrobun::mimeTypeForPath(path.UTF8String);
+      }
+    }
+    hasResponse_ = allowed();
     return hasResponse_;
   }
 
   void GetResponseHeaders(CefRefPtr<CefResponse> response,
                           int64_t &response_length,
                           CefString &redirectUrl) override {
-    if (!hasResponse_) {
+    if (!hasResponse_ || !allowed()) {
       response->SetStatus(404);
       response_length = 0;
       return;
@@ -7663,76 +7671,40 @@ public:
 
   bool Read(void *data_out, int bytes_to_read, int &bytes_read,
             CefRefPtr<CefResourceReadCallback> callback) override {
-    if (!hasResponse_) {
+    if (!hasResponse_ || !allowed()) {
       bytes_read = 0;
       return false;
     }
     return body_.read(data_out, bytes_to_read, bytes_read);
   }
 
-  void Cancel() override {
-    // Optionally log cancellation.
-  }
+  void Cancel() override { cancelled_.store(true); }
 
 private:
-  uint32_t webviewId_;
+  bool allowed() const { return !cancelled_.load() && grant_ && grant_->live.load(); }
+
+  const MacCEFGrant grant_;
+  std::atomic<bool> cancelled_{false};
   std::string mimeType_;
   electrobun::WebviewResponseBody body_;
-  bool hasResponse_;
+  bool hasResponse_ = false;
 
   IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
   DISALLOW_COPY_AND_ASSIGN(ElectrobunSchemeHandler);
 };
 
-// Global map to track browser to webview ID mapping
-static std::map<int, uint32_t> browserToWebviewMap;
-static std::mutex browserMapMutex;
-
-static void removeBrowserMappingsForWebview(uint32_t webviewId) {
-  std::lock_guard<std::mutex> lock(browserMapMutex);
-  for (auto it = browserToWebviewMap.begin();
-       it != browserToWebviewMap.end();) {
-    if (it->second == webviewId) {
-      it = browserToWebviewMap.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  {
-    std::lock_guard<std::mutex> permissionsLock(webviewAllowedProtocolsMutex);
-    webviewAllowedProtocols.erase(webviewId);
-  }
-}
-
-// The factory class that creates scheme handlers
 class ElectrobunSchemeHandlerFactory : public CefSchemeHandlerFactory {
 public:
-  ElectrobunSchemeHandlerFactory() {}
+  ElectrobunSchemeHandlerFactory() = default;
 
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser> browser,
                                        CefRefPtr<CefFrame> frame,
                                        const CefString &scheme_name,
                                        CefRefPtr<CefRequest> request) override {
-
-    NSLog(@"DEBUG CEF Factory: Create called for URL: %s",
-          request->GetURL().ToString().c_str());
-
-    // Get webview ID from browser ID
-    std::lock_guard<std::mutex> lock(browserMapMutex);
-    int browserId = browser->GetIdentifier();
-    auto it = browserToWebviewMap.find(browserId);
-    uint32_t webviewId = (it != browserToWebviewMap.end()) ? it->second : 0;
-
-    NSLog(@"DEBUG CEF Factory: Creating handler for browser %d -> webview %u",
-          browserId, webviewId);
-
-    // Debug: print all current mappings
-    NSLog(@"DEBUG CEF Factory: Current browser-to-webview mappings:");
-    for (const auto &pair : browserToWebviewMap) {
-      NSLog(@"  Browser %d -> Webview %u", pair.first, pair.second);
-    }
-
-    return new ElectrobunSchemeHandler(webviewId);
+    // An empty handler means default handling. Explicitly deny requests
+    // without a registered browser instead of granting access as view 0.
+    auto grant = browser ? assetsForBrowser(browser->GetIdentifier()) : nullptr;
+    return new ElectrobunSchemeHandler(std::move(grant));
   }
 
   IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandlerFactory);
@@ -7826,11 +7798,8 @@ private:
   if (self) {
     self.webviewId = webviewId;
     self.isSandboxed = sandbox;
-    {
-      std::lock_guard<std::mutex> lock(webviewAllowedProtocolsMutex);
-      webviewAllowedProtocols[webviewId] = {allowViewsProtocol,
-                                            allowAppDataProtocol};
-    }
+    auto assets = std::make_shared<MacCEFAssets>(webviewId, allowViewsProtocol,
+                                                allowAppDataProtocol, (__bridge const void *)self);
     BOOL windowWasVisible = [window isVisible];
 
     if (autoResize) {
@@ -7946,14 +7915,8 @@ private:
         if (self.requestedPageZoom > 0) {
           self.client->SetPageZoom(self.browser, self.requestedPageZoom);
         }
-        // Register browser-to-webview mapping for global scheme handler
-        int browserId = self.browser->GetIdentifier();
-        {
-          std::lock_guard<std::mutex> lock(browserMapMutex);
-          browserToWebviewMap[browserId] = self.webviewId;
-        }
-        NSLog(@"DEBUG CEF Mapping: Registered browser %d -> webview %u",
-              browserId, self.webviewId);
+        if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
+        publishBrowserAssets(self.browser->GetIdentifier(), assets);
 
         if (self.isOSRMode) {
           // In OSR mode, pass browser reference to the OSR view for event
@@ -8015,6 +7978,7 @@ private:
 
   // Add to global tracking map
   if (globalAbstractViews) {
+    if (globalAbstractViews[@(self.webviewId)]) revokeViewAssets(self.webviewId);
     webviewHTML.attach(self.webviewId, (__bridge const void *)self);
     globalAbstractViews[@(self.webviewId)] = self;
   } else {
@@ -8088,12 +8052,12 @@ private:
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  revokeViewAssets(self.webviewId, (__bridge const void *)self);
   webviewHTML.retire(self.webviewId, (__bridge const void *)self);
   [self cancelPendingResize];
   // Deferred CEF creation may not have attached a child to ContainerView yet.
   // Always cancel here rather than relying on removal from that container.
   g_pendingResizeQueue.remove(self);
-  removeBrowserMappingsForWebview(self.webviewId);
 
   NSView *child = self.nsView;
   if ([child.superview isKindOfClass:[ContainerView class]]) {
