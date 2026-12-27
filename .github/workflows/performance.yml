@@ -1,0 +1,47 @@
+name: Spark performance and test impact
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Last full green commit SHA for comparable coverage
+        required: true
+        type: string
+  schedule:
+    - cron: '35 8 * * 2'
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Test report tools
+        run: node --test package/scripts/test-impact.test.mjs package/scripts/perf/*.test.mjs package/scripts/perf/*/*.test.mjs
+      - name: Report only, always preserve full coverage
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BASE: ${{ inputs.baseline }}
+        run: |
+          [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || exit 1
+          node package/scripts/test-impact.mjs "$BASE" HEAD > impact.json
+      - name: Headless GPU UI workloads
+        env:
+          ZIG_BINARY: zig
+        run: node package/scripts/perf/run.mjs --suite ui > ui.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: performance-and-impact
+          path: |
+            impact.json
+            ui.json
+          if-no-files-found: error

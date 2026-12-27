@@ -1,0 +1,10 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { compare } from "./run.mjs";
+test("alerts require matched history and account for noise and direction", () => {
+  const current = {key:"mac", metrics:{time_ms:15,requests_per_second:70,noisy:15,better:1}};
+  const samples = [5,8,10,12,15].map(noisy => ({key:"mac",metrics:{time_ms:10,requests_per_second:100,noisy,better:10}}));
+  assert.deepEqual(compare(current,samples.slice(1)).alerts,[]);
+  assert.equal(compare({...current,key:"win"},samples).priorRuns,0);
+  assert.deepEqual(compare(current,samples).alerts.map(a=>a.name),["time_ms","requests_per_second"]);
+});

@@ -65,6 +65,7 @@ export default {
 		"dev:matrix": ["hutch", "scripts/dev-matrix.ts"],
 		"dev:test": ["hutch", "scripts/check-release.ts", "dev"],
 		"test:vm": ["hutch", "scripts/test-vm.ts"],
+		"test:perf": ["node", "scripts/perf/run.mjs"],
 		"clean:templates": ["node", "scripts/clean-template-artifacts.mjs"],
 		"preview:installer-ui": "node scripts/preview-installer-ui.mjs",
 		"preview:installer-ui:error":
