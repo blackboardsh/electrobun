@@ -1543,6 +1543,52 @@ impl WindowState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemColorScheme {
+    Light,
+    Dark,
+}
+
+/// System preferences, independent of the application's theme override.
+/// None means the platform cannot report that preference.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SystemAppearance {
+    pub color_scheme: Option<SystemColorScheme>,
+    /// Straight-alpha sRGB in 0xRRGGBBAA order.
+    pub accent_rgba: Option<u32>,
+    pub high_contrast: Option<bool>,
+    pub reduced_motion: Option<bool>,
+}
+
+impl SystemAppearance {
+    /// Decode the three words delivered by [SystemAppearanceChangeHandler].
+    pub fn from_raw(available: u32, flags: u32, accent_rgba: u32) -> Self {
+        const SCHEME: u32 = 1;
+        const ACCENT: u32 = 2;
+        const CONTRAST: u32 = 4;
+        const MOTION: u32 = 8;
+        let preference = |bit| (available & bit != 0).then_some(flags & bit != 0);
+        Self {
+            color_scheme: preference(SCHEME).map(|dark| {
+                if dark {
+                    SystemColorScheme::Dark
+                } else {
+                    SystemColorScheme::Light
+                }
+            }),
+            accent_rgba: (available & ACCENT != 0).then_some(accent_rgba),
+            high_contrast: preference(CONTRAST),
+            reduced_motion: preference(MOTION),
+        }
+    }
+}
+
+/// Permanent callback receiving (available, flags, accent_rgba). May run on
+/// the UI thread. Only enqueue [SystemAppearance::from_raw] or the three
+/// words. Never block, unwind, or drop the final Core reference here.
+pub type SystemAppearanceChangeHandler = extern "C" fn(u32, u32, u32);
+type SetAppearanceFn = unsafe extern "C" fn(Option<SystemAppearanceChangeHandler>) -> u32;
+
 /// Called on the UI thread. Schedule a fresh snapshot on the application
 /// loop, without blocking, unwinding or dropping the last Core reference.
 pub type DisplayChangeHandler = extern "C" fn();
@@ -3633,6 +3679,7 @@ pub struct Core {
     lifecycle_unregister: Mutex<Option<SetLifecycleWakeFn>>,
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
+    appearance_unregister: Mutex<Option<SetAppearanceFn>>,
     display_unregister: Mutex<Option<SetDisplayChangeFn>>,
     drop_targets: Mutex<std::collections::HashMap<u32, Option<SetFileDropFn>>>,
     tray_owner: usize,
@@ -3806,6 +3853,7 @@ impl Core {
             lifecycle_unregister: Mutex::new(None),
             launch: Mutex::new(LaunchState::default()),
             notification_unregister: Mutex::new(None),
+            appearance_unregister: Mutex::new(None),
             display_unregister: Mutex::new(None),
             drop_targets: Mutex::default(),
             tray_owner: NEXT_TRAY_OWNER.fetch_add(1, Ordering::Relaxed),
@@ -4964,6 +5012,35 @@ impl Core {
             .map_err(|_| DesktopError::Unavailable)
     }
 
+    /// Snapshot without subscribing. Older cores and platforms without a
+    /// system source return [DesktopError::Unavailable].
+    pub fn get_system_appearance(&self) -> Result<SystemAppearance, DesktopError> {
+        let get: unsafe extern "C" fn(*mut u32, *mut u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunGetSystemAppearance")?;
+        let (mut available, mut flags, mut accent) = (0, 0, 0);
+        desktop_status(unsafe { get(&mut available, &mut flags, &mut accent) }, 0)?;
+        Ok(SystemAppearance::from_raw(available, flags, accent))
+    }
+
+    /// Register on the owner thread, then call [Core::get_system_appearance]
+    /// for the initial state. Only subsequent changes trigger a callback.
+    /// Pass None to detach before stopping the event loop. Failed changes
+    /// preserve the previous subscription.
+    pub fn set_system_appearance_change_handler(
+        &self,
+        handler: Option<SystemAppearanceChangeHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetAppearanceFn =
+            self.desktop_symbol("electrobunSetSystemAppearanceChangeHandler")?;
+        let mut unregister = self
+            .appearance_unregister
+            .try_lock()
+            .map_err(|_| DesktopError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
     // The allocating wrapper must release its own JSON. Only use legacy
     // pointers when the copy ABI or its wrapper-side release is unavailable.
     fn display_json(&self, primary: bool) -> Result<String, String> {
@@ -5734,6 +5811,14 @@ impl Drop for Core {
             unsafe { release() };
         }
         if let Some(unregister) = launch.unregister.take() {
+            unsafe { unregister(None) };
+        }
+        if let Some(unregister) = self
+            .appearance_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             unsafe { unregister(None) };
         }
         if let Some(unregister) = self
@@ -7629,6 +7714,93 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
     }
 
     #[test]
+    fn appearance_preserves_unknown_fields_and_transparent_black() {
+        assert_eq!(
+            SystemAppearance::from_raw(0x80, 0xff, 0xffffffff),
+            SystemAppearance::default()
+        );
+        assert_eq!(
+            SystemAppearance::from_raw(0xf, 0, 0),
+            SystemAppearance {
+                color_scheme: Some(SystemColorScheme::Light),
+                accent_rgba: Some(0),
+                high_contrast: Some(false),
+                reduced_motion: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn appearance_observer_delivers_changes_only_and_unregisters_before_unload() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    typedef void (*Appearance)(uint32_t,uint32_t,uint32_t);
+    static Appearance appearance;
+    EB_EXPORT uint32_t electrobunGetSystemAppearance(uint32_t *available,uint32_t *flags,uint32_t *accent) {
+        static int sample;
+        if (!available || !flags || !accent) return 5;
+        *available=11; *flags=9; *accent=0x8248f27a;
+        return sample++ ? 1 : 0;
+    }
+    EB_EXPORT uint32_t electrobunSetSystemAppearanceChangeHandler(Appearance handler) {
+        if (handler && appearance && appearance != handler) return 4;
+        appearance=handler;
+        record(handler ? "watch\n" : "detach\n");
+        return 0;
+    }
+    EB_EXPORT void emitAppearance(void) { if (appearance) appearance(5,4,0); }
+    "#,
+        );
+        static CHANGE: Mutex<Option<SystemAppearance>> = Mutex::new(None);
+        extern "C" fn wake(available: u32, flags: u32, accent: u32) {
+            if let Ok(mut change) = CHANGE.try_lock() {
+                *change = Some(SystemAppearance::from_raw(available, flags, accent));
+            }
+        }
+        extern "C" fn other(_: u32, _: u32, _: u32) {}
+        let emit: unsafe extern "C" fn() = core._lib.symbol("emitAppearance").unwrap();
+        core.set_system_appearance_change_handler(Some(wake))
+            .unwrap();
+        assert_eq!(
+            core.get_system_appearance().unwrap(),
+            SystemAppearance {
+                color_scheme: Some(SystemColorScheme::Dark),
+                accent_rgba: Some(0x8248f27a),
+                high_contrast: None,
+                reduced_motion: Some(true),
+            }
+        );
+        assert_eq!(core.get_system_appearance(), Err(DesktopError::Unavailable));
+        assert_eq!(CHANGE.lock().unwrap().take(), None);
+        unsafe { emit() };
+        assert_eq!(
+            CHANGE.lock().unwrap().take(),
+            Some(SystemAppearance {
+                color_scheme: Some(SystemColorScheme::Light),
+                high_contrast: Some(true),
+                ..Default::default()
+            })
+        );
+        core.set_system_appearance_change_handler(None).unwrap();
+        unsafe { emit() };
+        assert_eq!(CHANGE.lock().unwrap().take(), None);
+        core.set_system_appearance_change_handler(Some(wake))
+            .unwrap();
+        assert_eq!(
+            core.set_system_appearance_change_handler(Some(other)),
+            Err(DesktopError::Failed)
+        );
+        unsafe { emit() };
+        assert!(CHANGE.lock().unwrap().take().is_some());
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "watch\ndetach\nwatch\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
     fn display_subscription_survives_failed_replacement_and_detaches_on_drop() {
         let _lock = TEST_LOCK.lock().unwrap();
         let (_dir, log, core) = load_fixture(
@@ -7670,6 +7842,11 @@ EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
     fn older_desktop_core_uses_legacy_getters_without_new_symbols() {
         let _lock = TEST_LOCK.lock().unwrap();
         let (_dir, log, core) = load_fixture("");
+        assert_eq!(core.get_system_appearance(), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.set_system_appearance_change_handler(None),
+            Err(DesktopError::Unavailable)
+        );
         assert_eq!(core.get_primary_display().unwrap().id, 7);
         assert_eq!(core.get_all_displays().unwrap()[0].id, 7);
         assert_eq!(
