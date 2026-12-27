@@ -1,0 +1,116 @@
+name: Windows Core synchronization fixtures
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      compare:
+        description: Also run staged and locally compiled tests on Windows ARM
+        type: boolean
+        default: false
+    outputs:
+      manifest:
+        value: ${{ jobs.build-core-tests.outputs.manifest }}
+      artifact:
+        value: ${{ jobs.build-core-tests.outputs.artifact }}
+
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
+permissions:
+  contents: read
+
+jobs:
+  build-core-tests:
+    runs-on: namespace-profile-linux-x64
+    timeout-minutes: 20
+    outputs:
+      manifest: ${{ steps.compile.outputs.manifest }}
+      artifact: ${{ steps.compile.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Select the compiler path for the checked-out tag
+        id: mode
+        env:
+          ALLOW_LEGACY: ${{ github.event_name == 'workflow_dispatch' && !inputs.compare }}
+        run: |
+          # Manual publication can target a tag predating fixture staging.
+          # Its original harness still compiles all fixtures on Windows.
+          if [[ "$ALLOW_LEGACY" == true && ! -f package/scripts/build-windows-core-fixtures.mjs ]]; then
+            echo 'Legacy release tag, using the native Windows compiler'
+          else
+            echo 'stage=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v6
+        if: steps.mode.outputs.stage == 'true'
+        with:
+          node-version: '24.22.1'
+      - uses: mlugg/setup-zig@v2
+        if: steps.mode.outputs.stage == 'true'
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Test synchronization package contracts
+        if: steps.mode.outputs.stage == 'true'
+        run: node --test package/scripts/core-architecture-coverage.test.mjs package/scripts/windows-core-fixtures.test.mjs
+      - name: Cross-compile all Windows synchronization fixtures
+        if: steps.mode.outputs.stage == 'true'
+        id: compile
+        run: |
+          git diff --exit-code HEAD
+          node package/scripts/build-windows-core-fixtures.mjs "$RUNNER_TEMP/windows-core"
+      - uses: actions/upload-artifact@v6
+        if: steps.mode.outputs.stage == 'true'
+        with:
+          name: ${{ steps.compile.outputs.artifact }}
+          path: ${{ runner.temp }}/windows-core/
+          retention-days: 30
+          if-no-files-found: error
+
+  compare-core-tests:
+    if: inputs.compare
+    needs: build-core-tests
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          architecture: arm64
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.build-core-tests.outputs.artifact }}
+          path: ${{ runner.temp }}/windows-core
+      - name: Run staged binaries on Windows ARM and x64 emulation
+        shell: pwsh
+        env:
+          ELECTROBUN_WINDOWS_CORE_FIXTURES: ${{ runner.temp }}/windows-core
+          ELECTROBUN_WINDOWS_CORE_FIXTURES_SHA256: ${{ needs.build-core-tests.outputs.manifest }}
+        run: |
+          node package/scripts/core-synchronization-stress.mjs --architecture --zig (Get-Command zig.exe).Source --output-dir "$env:RUNNER_TEMP/core-trial/staged"
+      - name: Build and run identically on Windows ARM for comparison
+        shell: pwsh
+        run: |
+          node package/scripts/core-synchronization-stress.mjs --architecture --zig (Get-Command zig.exe).Source --output-dir "$env:RUNNER_TEMP/core-trial/local"
+      - name: Compare every native and emulated run
+        run: node package/scripts/compare-windows-core-fixtures.mjs "${{ runner.temp }}/core-trial"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: windows-core-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/core-trial/*/results.json
+          if-no-files-found: warn

@@ -628,6 +628,7 @@ test("contract rejects mutable Kitchen publication before the npm gate", () => {
 function validateReleaseTestGates(source) {
 	const release = job(source, "release");
 	const managed = job(source, "managed-services");
+	const windowsCore = job(source, "windows-core");
 	const build = job(source, "build");
 	const vm = job(source, "test-vm");
 	const uiCore = job(source, "ui-core");
@@ -641,6 +642,9 @@ function validateReleaseTestGates(source) {
 	assert.ok(dependencies(release).includes("build"));
 	assert.ok(dependencies(release).includes("managed-services"), "publication must wait for managed client contracts");
 	assert.ok(dependencies(build).includes("managed-services"), "SDK builds must wait for the early managed gate");
+	assert.ok(dependencies(build).includes("windows-core"), "Windows ARM must receive the matching Core fixtures");
+	assert.match(windowsCore, /uses: \.\/\.github\/workflows\/windows-core-sync\.yml/);
+	assert.doesNotMatch(windowsCore, /^    (?:if|continue-on-error):/m);
 	assert.ok(dependencies(vm).includes("managed-services"), "VM tests must wait for the early managed gate");
 	assert.ok(dependencies(release).includes("test-vm"), "publication must wait for VM tests");
 	assert.ok(dependencies(release).includes("ui-core"), "publication must wait for UI engine tests");
@@ -665,6 +669,7 @@ function validateReleaseTestGates(source) {
 		assert.ok(managed.includes(`platform: ${platform}`), `managed contracts retain ${platform} coverage`);
 	}
 	assert.equal(vm.match(/^      ref: (.+)$/m)?.[1], buildRef, "VM tests must build the same release ref");
+	assert.equal(windowsCore.match(/^      ref: (.+)$/m)?.[1], buildRef, "Core fixtures must build the same release ref");
 	assert.equal(uiCore.match(/^      ref: (.+)$/m)?.[1], buildRef, "UI engine tests must test the same release ref");
 	assert.equal(warren.match(/^      ref: (.+)$/m)?.[1], buildRef, "Warren tests must test the same release ref");
 	assert.match(smoke, /version: \$\{\{ github\.event\.inputs\.tag \|\| github\.ref_name \}\}/);
@@ -749,7 +754,9 @@ test("test gate contract rejects early publication or premature desktop smoke", 
 		["needs: [managed-services, build, test-vm, ui-core, warren]", "needs: [managed-services, build, ui-core, warren]"],
 		["needs: [managed-services, build, test-vm, ui-core, warren]", "needs: [managed-services, build, test-vm, warren]"],
 		["needs: [managed-services, build, test-vm, ui-core, warren]", "needs: [managed-services, build, test-vm, ui-core]"],
-		["  build:\n    needs: [managed-services]", "  build:"],
+		["  build:\n    needs: [managed-services, windows-core]", "  build:\n    needs: [windows-core]"],
+		["  build:\n    needs: [managed-services, windows-core]", "  build:\n    needs: [managed-services]"],
+		["  windows-core:\n", "  windows-core:\n    if: false\n"],
 		["  test-vm:\n    needs: [managed-services]", "  test-vm:"],
 		["run: hutch run test:managed-services", "run: hutch --version"],
 		["  managed-services:\n", "  managed-services:\n    continue-on-error: true\n"],
@@ -1163,6 +1170,7 @@ const namespaceRoutes = {
 	"windows-2022": "namespace-profile-win-x64",
 };
 const releaseWorkflowNames = new Set([
+	"windows-core-sync.yml",
 	"release.yml", "ui-core.yml", "test-vm.yml", "desktop-smoke.yml", "spark-cross-bundle.yml", "warren.yml",
 ]);
 

@@ -117,8 +117,15 @@ jobs:
     with:
       ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
+  # Zig compiles these in parallel with the early managed gate. The secondary
+  # Windows job remains the only place they are executed and counted.
+  windows-core:
+    uses: ./.github/workflows/windows-core-sync.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+
   build:
-    needs: [managed-services]
+    needs: [managed-services, windows-core]
     environment: release
     permissions:
       contents: read
@@ -837,6 +844,14 @@ jobs:
             hutch scripts/test-vm.ts --architecture-only --reuse-devkit
           '
 
+      - name: Stage the same-run Windows Core fixtures
+        id: core-fixtures
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64' && (github.event_name == 'push' || needs.windows-core.outputs.artifact != '')
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.windows-core.outputs.artifact || 'missing-windows-core-artifact' }}
+          path: ${{ runner.temp }}/windows-core
+
       - name: Test secondary desktop architecture against release devkit
         if: (matrix.platform == 'darwin' && matrix.arch == 'x64') || (matrix.platform == 'win32' && matrix.arch == 'arm64')
         timeout-minutes: 60
@@ -848,6 +863,8 @@ jobs:
           # Only read-only signature queries opt in. Provisioning and cleanup
           # retain the Windows PowerShell certificate provider.
           ELECTROBUN_WINDOWS_SIGNING_PWSH: ${{ matrix.platform == 'win32' && matrix.arch == 'arm64' && '1' || '0' }}
+          ELECTROBUN_WINDOWS_CORE_FIXTURES: ${{ steps.core-fixtures.outputs.download-path }}
+          ELECTROBUN_WINDOWS_CORE_FIXTURES_SHA256: ${{ matrix.platform == 'win32' && needs.windows-core.outputs.manifest || '' }}
         run: hutch scripts/test-vm.ts --architecture-only --reuse-devkit
 
       - name: Upload secondary architecture diagnostics
