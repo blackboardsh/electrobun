@@ -34,9 +34,11 @@ export function bundlePaths(root, { os, arch }) {
   }
 }
 
-export function verifyBundle(paths, target, optimize) {
+export function verifyBundle(paths, target, optimize, ownerVersion) {
   const { resources, supervisor, guest, launcher, sidecars, exe } = paths
   for (const file of [launcher, supervisor]) assert.ok(existsSync(file), 'Missing ' + file)
+  const metadata = json(join(resources, 'build.json'))
+  assert.equal(metadata.sidecarOwnerVersion, ownerVersion, 'Packaged supervisor protocol differs from devkit')
   const manifest = json(join(sidecars, 'sidecars.json'))
   assert.equal(manifest.schemaVersion, 1)
   assert.equal(manifest.target, target.os + '-' + target.arch)
@@ -135,7 +137,7 @@ function verifySparkResults(storage, optimize) {
 }
 
 async function buildAndRun(root, devkit, hutch, runtime, optimize) {
-  const { product, target } = json(join(devkit, 'native-devkit.json'))
+  const { product, target, sidecarOwnerVersion } = json(join(devkit, 'native-devkit.json'))
   const cwd = mkdtempSync(join(root, 'app '))
   const identifier = 'org.electrobun.sidecars.' + randomUUID()
   const storage = storagePath(identifier)
@@ -153,7 +155,7 @@ async function buildAndRun(root, devkit, hutch, runtime, optimize) {
     await checkCommand(cwd, hutch, ['electrobun', 'build', '--env=dev'], 240000,
       { ...process.env, HUTCH_ELECTROBUN_DEVKIT_ROOT: devkit })
     const paths = bundlePaths(cwd, target)
-    verifyBundle(paths, target, optimize)
+    verifyBundle(paths, target, optimize, sidecarOwnerVersion)
     if (host === 'macos' && optimize) {
       execFileSync('codesign', ['--verify', '--strict', '--deep', paths.app], { stdio: 'inherit' })
       // The app seal treats this helper as data. Verify the actual executable
@@ -170,11 +172,18 @@ async function buildAndRun(root, devkit, hutch, runtime, optimize) {
 }
 
 if (import.meta.main) {
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: { cottontail: { type: 'boolean' } } })
+  const { values, positionals } = parseArgs({ allowPositionals: true,
+    options: { cottontail: { type: 'boolean' }, pinned: { type: 'boolean' } } })
   if (!positionals[0] || positionals.length > 2)
     throw Error('Usage: node test-sidecars.mjs <native devkit> [hutch executable] [--cottontail]')
   const devkit = resolve(positionals[0])
-  const hutch = positionals[1] ? resolve(positionals[1]) : 'hutch'
+  let hutch = positionals[1] ? resolve(positionals[1]) : 'hutch'
+  if (values.pinned) {
+    const version = process.env.EXPECTED_HUTCH_VERSION
+    assert.ok(version, 'Missing EXPECTED_HUTCH_VERSION')
+    hutch = execFileSync(hutch, ['self', 'path', version], { encoding: 'utf8' }).trim()
+    assert.equal(execFileSync(hutch, ['--version'], { encoding: 'utf8' }).trim(), version)
+  }
   const { product, target } = json(join(devkit, 'native-devkit.json'))
   assert.equal(product.name, 'electrobun')
   assert.equal(target.os, host, 'Expected a native devkit')

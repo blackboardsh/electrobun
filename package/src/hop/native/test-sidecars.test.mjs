@@ -38,8 +38,16 @@ for (const [os, bin, ext, supervisor, exe] of [
     const manifest = (helpers, platform = os + '-arm64') => write(join(sidecars, 'sidecars.json'),
       JSON.stringify({ schemaVersion: 1, target: platform, sidecars: helpers }))
     manifest(entries)
+    write(join(resources, 'build.json'), '{}')
     write(join(resources, 'main.wasm'))
     verifyBundle(paths, target, 'releaseSmall')
+    if (os !== 'win') {
+      assert.throws(() => verifyBundle(paths, target, 'releaseSmall', 1), /supervisor protocol/)
+      write(join(resources, 'build.json'), '{"sidecarOwnerVersion":1}')
+      verifyBundle(paths, target, 'releaseSmall', 1)
+      assert.throws(() => verifyBundle(paths, target, 'releaseSmall'), /supervisor protocol/)
+      write(join(resources, 'build.json'), '{}')
+    }
     assert.throws(() => verifyBundle(paths, target, 'releaseFast'))
     write(join(base, bin, 'spark-guest.' + ext))
     assert.throws(() => verifyBundle(paths, target, 'releaseSmall'))

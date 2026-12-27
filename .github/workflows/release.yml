@@ -562,14 +562,12 @@ jobs:
       # build-target.py tests the worker itself on each native host. Exercise
       # the packaged supervisor, guest handles, signing and app teardown here.
       - name: Test packaged Spark sidecars in both optimization modes
-        if: runner.os == 'macOS'
-        timeout-minutes: 10
+        timeout-minutes: 15
+        shell: node scripts/ci-desktop-shell.mjs {0} 850
         env:
           HUTCH_NO_UPDATE_CHECK: '1'
-        run: |
-          engine="$(hutch self path "$EXPECTED_HUTCH_VERSION")"
-          test "$("$engine" --version)" = "$EXPECTED_HUTCH_VERSION"
-          node package/src/hop/native/test-sidecars.mjs package/dist "$engine"
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: ${{ runner.os == 'Linux' && 'dbus-run-session -- xvfb-run -a ' || '' }}node package/src/hop/native/test-sidecars.mjs package/dist --pinned
 
       # Kitchen's releaseFast relaunch fixture compiles its own guest in a
       # separate process. The vendored compiler is not on the runner's PATH.
