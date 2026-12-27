@@ -908,6 +908,17 @@ deviceGetQueue :: proc(self: ^WgpuNative, device: rawptr) -> rawptr {
 	return self.symbols.wgpuDeviceGetQueue(device)
 }
 
+// Drop one reference per successful getQueue or deviceGetQueue, even
+// when repeated calls return the same pointer.
+releaseQueue :: proc(self: ^WgpuNative, queue: rawptr) {
+	if queue == nil || self.symbols.__handle == nil { return }
+	address, found := dynlib.symbol_address(self.symbols.__handle, "wgpuQueueRelease", context.allocator)
+	if found {
+		release := cast(proc "c" (rawptr))address
+		release(queue)
+	}
+}
+
 WgpuContext :: struct {
 	view_ptr:     rawptr,
 	instance_ptr: rawptr,
@@ -997,7 +1008,7 @@ wgpuContextRelease :: proc(self: ^WgpuContext, core: ^Core, native: ^WgpuNative)
 	release_wgpu_owned(self, load_wgpu_releases(core, native))
 }
 
-// Returns an owned reference. Balance each call with wgpuQueueRelease.
+// Returns an owned reference. Balance each call with releaseQueue.
 getQueue :: proc(self: WgpuContext, native: ^WgpuNative) -> rawptr {
 	if self.device_ptr == nil { return nil }
 	return deviceGetQueue(native, self.device_ptr)

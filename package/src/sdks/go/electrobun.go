@@ -723,6 +723,12 @@ func (n *WgpuNative) DeviceGetQueue(device unsafe.Pointer) (unsafe.Pointer, erro
 	return queue, nil
 }
 
+// ReleaseQueue drops one owned queue reference. Call once per successful
+// GetQueue or DeviceGetQueue, even when repeated calls return the same pointer.
+func (n *WgpuNative) ReleaseQueue(queue unsafe.Pointer) {
+	n.release("wgpuQueueRelease", queue)
+}
+
 func (n *WgpuNative) release(name string, ptr unsafe.Pointer) {
 	if ptr != nil {
 		if fn, ok := n.Symbol(name); ok {
@@ -785,7 +791,7 @@ func CreateWgpuContextForWGPUView(core *Core, native *WgpuNative, viewID uint32)
 	return CreateWgpuContextForView(core, native, view)
 }
 
-// GetQueue returns an owned reference. Balance each call with wgpuQueueRelease.
+// GetQueue returns an owned reference. Balance each call with native.ReleaseQueue.
 func (ctx WgpuContext) GetQueue(native *WgpuNative) (unsafe.Pointer, error) {
 	if ctx.Device == nil {
 		return nil, errors.New("WGPU context has no live device")

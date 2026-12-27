@@ -1426,6 +1426,14 @@ pub const WgpuNative = struct {
     pub fn deviceGetQueue(self: *WgpuNative, device: ?*anyopaque) ?*anyopaque {
         return self.symbols.device_get_queue(device);
     }
+
+    /// Drop one reference per successful getQueue or deviceGetQueue, even
+    /// when repeated calls return the same pointer.
+    pub fn releaseQueue(self: *WgpuNative, queue: ?*anyopaque) void {
+        if (queue == null) return;
+        const Release = *const fn (?*anyopaque) callconv(.c) void;
+        if (self.lookup(Release, "wgpuQueueRelease")) |call| call(queue);
+    }
 };
 
 pub const WgpuContext = struct {
@@ -1522,7 +1530,7 @@ pub const WgpuContext = struct {
         if (self.instance_ptr != null) Releases.load(core, native).run(self);
     }
 
-    /// Returns an owned reference. Balance each call with wgpuQueueRelease.
+    /// Returns an owned reference. Balance each call with native.releaseQueue.
     pub fn getQueue(self: WgpuContext, native: *WgpuNative) ?*anyopaque {
         if (self.device_ptr == null) return null;
         return native.deviceGetQueue(self.device_ptr);

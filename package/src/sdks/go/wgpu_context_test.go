@@ -12,7 +12,7 @@ import (
 // function, a double release or use of a borrowed view changes the trace.
 const wgpuContextFixture = `
 #include <string.h>
-static int mode, instance, surface, adapter, device;
+static int mode, instance, surface, adapter, device, queue;
 static char trace[24];
 static void note(char c, void *actual, void *expected) {
 	size_t n = strlen(trace);
@@ -44,7 +44,8 @@ FIXTURE_EXPORT void wgpuSurfaceRelease(void *s) { note('S', s, &surface); }
 FIXTURE_EXPORT void wgpuDeviceRelease(void *d) { note('D', d, &device); }
 FIXTURE_EXPORT void wgpuAdapterRelease(void *a) { note('A', a, &adapter); }
 FIXTURE_EXPORT void wgpuInstanceRelease(void *i) { note('I', i, &instance); }
-FIXTURE_EXPORT void* wgpuDeviceGetQueue(void *unused) { return trace; }
+FIXTURE_EXPORT void* wgpuDeviceGetQueue(void *d) { return d ? (void *)&queue : (void *)trace; }
+FIXTURE_EXPORT void wgpuQueueRelease(void *q) { note('Q', q, &queue); }
 `
 
 func TestWgpuContextFailureReleasesOnlyOwnedHandles(t *testing.T) {
@@ -75,9 +76,16 @@ func TestWgpuContextFailureReleasesOnlyOwnedHandles(t *testing.T) {
 	if err != nil || ctx.View != core.lib || ctx.Device == nil || released() != "" {
 		t.Fatalf("success must transfer ownership: %+v, %v, %q", ctx, err, released())
 	}
+	for range 2 {
+		queue, err := ctx.GetQueue(native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		native.ReleaseQueue(queue)
+	}
 	ctx.Release(core, native)
 	ctx.Release(core, native)
-	if ctx != (WgpuContext{}) || released() != "UWDAI" {
+	if ctx != (WgpuContext{}) || released() != "QQUWDAI" {
 		t.Fatalf("release must clear once: %+v, %q", ctx, released())
 	}
 	if _, err := ctx.GetQueue(native); err == nil {

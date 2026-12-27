@@ -3854,6 +3854,15 @@ impl WgpuNative {
         }
     }
 
+    /// Drops one owned queue reference.
+    ///
+    /// # Safety
+    /// Pass a live queue obtained from this library. Call once per successful
+    /// get_queue or device_get_queue, even for repeated identical pointers.
+    pub unsafe fn release_queue(&self, queue: *mut c_void) {
+        self.release("wgpuQueueRelease", queue);
+    }
+
     fn release(&self, name: &str, ptr: *mut c_void) {
         if !ptr.is_null() {
             if let Ok(release) = self.symbol::<unsafe extern "C" fn(*mut c_void)>(name) {
@@ -3948,7 +3957,7 @@ impl WgpuContext {
         Self::create_for_view(core, native, view_ptr)
     }
 
-    /// Returns an owned reference. Balance each call with wgpuQueueRelease.
+    /// Returns an owned reference. Balance each call with WgpuNative::release_queue.
     pub fn get_queue(&self, native: &WgpuNative) -> Result<*mut c_void, String> {
         if self.device_ptr.is_null() {
             return Err("WGPU context has no live device".to_string());
@@ -9342,7 +9351,7 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
     fn wgpu_context_failure_releases_only_owned_handles() {
         let (directory, log, core) = load_fixture_with_overrides(
             r#"
-static int mode, instance, surface, adapter, device;
+static int mode, instance, surface, adapter, device, queue;
 EB_EXPORT void* wgpuCreateInstance(const void *unused) {
     fixture_error = "";
     return ++mode == 1 ? NULL : &instance;
@@ -9368,7 +9377,8 @@ EB_EXPORT void wgpuSurfaceRelease(void *s) { record(s == &surface ? "S" : "!"); 
 EB_EXPORT void wgpuDeviceRelease(void *d) { record(d == &device ? "D" : "!"); }
 EB_EXPORT void wgpuAdapterRelease(void *a) { record(a == &adapter ? "A" : "!"); }
 EB_EXPORT void wgpuInstanceRelease(void *i) { record(i == &instance ? "I" : "!"); }
-EB_EXPORT void* wgpuDeviceGetQueue(void *unused) { return NULL; }
+EB_EXPORT void* wgpuDeviceGetQueue(void *d) { return d == &device ? &queue : NULL; }
+EB_EXPORT void wgpuQueueRelease(void *q) { record(q == &queue ? "Q" : "!"); }
 "#,
             &[
                 "wgpuCreateSurfaceForView",
@@ -9398,6 +9408,10 @@ EB_EXPORT void* wgpuDeviceGetQueue(void *unused) { return NULL; }
         assert_eq!(ctx.view_ptr, ptr);
         assert!(!ctx.device_ptr.is_null());
         assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        for _ in 0..2 {
+            let queue = ctx.get_queue(&native).unwrap();
+            unsafe { native.release_queue(queue) };
+        }
         unsafe {
             ctx.release(&core, &native);
             ctx.release(&core, &native);
@@ -9405,7 +9419,7 @@ EB_EXPORT void* wgpuDeviceGetQueue(void *unused) { return NULL; }
         assert!(ctx.view_ptr.is_null() && ctx.instance_ptr.is_null());
         assert!(ctx.surface_ptr.is_null() && ctx.adapter_ptr.is_null() && ctx.device_ptr.is_null());
         assert!(ctx.get_queue(&native).is_err());
-        assert_eq!(fs::read_to_string(&log).unwrap(), "UWDAI");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "QQUWDAI");
     }
 
     #[test]
