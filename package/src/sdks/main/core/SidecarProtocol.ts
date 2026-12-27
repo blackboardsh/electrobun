@@ -165,7 +165,7 @@ type Pending = {
 	detach: () => void;
 };
 
-type Packet = { bytes: Uint8Array; offset: number; id: number; deadline: number };
+type Packet = { bytes: Uint8Array; offset: number; id: number; deadline: number | null; cancellation?: true };
 type Streams = { onStderr?: (bytes: Uint8Array) => void; onBytes?: (bytes: Uint8Array) => void };
 
 /**
@@ -236,11 +236,14 @@ export class SidecarRPC<Methods extends { [K in keyof Methods]: { params: unknow
 			this.#queuedBytes -= this.#queue.splice(i, 1)[0]!.bytes.length;
 			return;
 		}
-		// Complete a partially written frame before sending advisory cancellation.
-		const deadline = Date.now() + 1000;
-		if (i >= 0) this.#queue[i]!.deadline = deadline;
+		// Finish any partial frame, then send cancellations in arrival order
+		// before starting another request. Bound completion of our own partial write.
+		if (i >= 0) this.#queue[i]!.deadline = Date.now() + 1000;
 		const bytes = encodeSidecarFrame({ kind: 4, id });
-		this.#queue.push({ bytes, id, offset: 0, deadline });
+		const next = this.#queue.findIndex(p => !p.cancellation && p.offset === 0);
+		this.#queue.splice(next < 0 ? this.#queue.length : next, 0, {
+			bytes, id, offset: 0, deadline: null, cancellation: true,
+		});
 		this.#queuedBytes += bytes.length;
 	}
 
@@ -279,6 +282,8 @@ export class SidecarRPC<Methods extends { [K in keyof Methods]: { params: unknow
 			let progress = false;
 			const packet = this.#queue[0];
 			if (packet) {
+				// Time spent behind another frame cannot stall this cancellation.
+				packet.deadline ??= now + 1000;
 				if (packet.deadline <= now) throw new SidecarRPCError("timeout", "Sidecar write stalled");
 				const n = this.child.write(packet.bytes.subarray(packet.offset));
 				if (n !== null) {

@@ -146,3 +146,84 @@ test("RPC enforces byte and pending limits, releases rejected calls and reports 
 	await expect(rpc.request("log", "closed")).rejects.toMatchObject({ code: "closed" });
 	rpc.close();
 });
+
+test("cancellation gets the next frame boundary and its own write budget", async () => {
+	const abort = new AbortController();
+	const decoder = new SidecarFrameDecoder();
+	const seen: [number, number][] = [];
+	const replies: Uint8Array[] = [];
+	const now = Date.now;
+	let clock = now();
+	let partial = false, blocked = false;
+	const rpc = new SidecarRPC<Methods>({
+		write(chunk) {
+			if (blocked) return null;
+			// Start B but leave A's request in flight.
+			const n = seen.length === 1 && !partial ? 3 : chunk.length;
+			if (n === 3) partial = blocked = true;
+			decoder.push(chunk.subarray(0, n), frame => {
+				seen.push([frame.kind, frame.id]);
+				if (frame.kind === 1 && frame.id !== 1) {
+					replies.push(encodeSidecarFrame({ kind: 2, id: frame.id, result: frame.id }));
+				}
+			});
+			return n;
+		},
+		read(stream, output) {
+			if (stream === "stderr") return 0;
+			if (blocked) abort.abort();
+			// Delay both replies until the helper receives C.
+			if (!seen.some(([, id]) => id === 3)) return null;
+			const reply = replies.shift();
+			if (!reply) return null;
+			output.set(reply);
+			return reply.length;
+		},
+	});
+	try {
+		Date.now = () => clock;
+		const first = rpc.request("log", "A", { signal: abort.signal });
+		const rest = Promise.allSettled([rpc.request("log", "B"), rpc.request("log", "C")]);
+		await expect(first).rejects.toMatchObject({ code: "cancelled" });
+		clock += 1100;
+		blocked = false;
+		expect(await rest).toEqual([
+			{ status: "fulfilled", value: 2 }, { status: "fulfilled", value: 3 },
+		]);
+		expect(seen).toEqual([[1, 1], [1, 2], [4, 1], [1, 3]]);
+		decoder.finish();
+	} finally {
+		Date.now = now;
+		rpc.close();
+	}
+});
+
+test("a cancellation stalled at the head still times out", async () => {
+	const abort = new AbortController();
+	const now = Date.now;
+	let clock = now(), sent = false;
+	const rpc = new SidecarRPC<Methods>({
+		write(chunk) {
+			if (sent) {
+				clock += 1100;
+				return null;
+			}
+			sent = true;
+			return chunk.length;
+		},
+		read() {
+			if (sent) abort.abort();
+			return null;
+		},
+	});
+	try {
+		Date.now = () => clock;
+		const first = rpc.request("log", "A", { signal: abort.signal });
+		const next = rpc.request("log", "B");
+		await expect(first).rejects.toMatchObject({ code: "cancelled" });
+		await expect(next).rejects.toMatchObject({ code: "timeout", message: "Sidecar write stalled" });
+	} finally {
+		Date.now = now;
+		rpc.close();
+	}
+});
