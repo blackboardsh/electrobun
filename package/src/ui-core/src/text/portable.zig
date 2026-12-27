@@ -37,7 +37,6 @@ const Backing = union(enum) {
 const Face = struct {
     font: otf.Font,
     backing: Backing,
-    file: ?std.Io.File = null,
     family: []u8,
     weight: u16,
     italic: bool,
@@ -153,7 +152,6 @@ pub const PortableBackend = struct {
                 mm.destroy(s.io());
             },
         }
-        if (f.file) |file| file.close(s.io());
         if (f.kern) |k| s.gpa.free(k);
         s.gpa.free(f.family);
         s.gpa.destroy(f);
@@ -418,29 +416,22 @@ pub const PortableBackend = struct {
         e.failed = true; // until it loads
         const i = s.io();
         const file = std.Io.Dir.cwd().openFile(i, e.path, .{}) catch return null;
-        const len = file.length(i) catch {
-            file.close(i);
-            return null;
-        };
-        if (len == 0 or len > 1 << 31) {
-            file.close(i);
-            return null;
-        }
-        var mm = std.Io.File.MemoryMap.create(i, file, .{ .len = @intCast(len), .protection = .{ .read = true, .write = false }, .populate = false }) catch {
-            file.close(i);
-            return null;
-        };
-        mm.read(i) catch {
-            mm.destroy(i);
-            file.close(i);
-            return null;
-        };
+        defer file.close(i);
+        const len = file.length(i) catch return null;
+        if (len == 0 or len > 1 << 31) return null;
+        // Threaded creates either a read-only mapping or an initialized
+        // heap copy. We only access memory and destroy it; neither requires
+        // a live file. A second read would copy the entire fallback again.
+        var mm = std.Io.File.MemoryMap.create(i, file, .{
+            .len = @intCast(len),
+            .protection = .{ .read = true, .write = false },
+            .populate = false,
+            .undefined_contents = false,
+        }) catch return null;
         const fi = s.addFace(mm.memory, e.index, .{ .mapped = mm }, e.family) catch {
             mm.destroy(i);
-            file.close(i);
             return null;
         };
-        s.faces.items[fi].file = file;
         s.faces.items[fi].weight = e.weight;
         s.faces.items[fi].italic = e.italic;
         e.face = fi;
@@ -1223,6 +1214,42 @@ test "portable font index releases face metadata on failed registration" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.load, .{});
+}
+
+test "portable font index retains usable glyphs after releasing each source file" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "regular.ttf", .data = testdata.fonts.roboto });
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    for ([_]bool{ false, true }) |copy| {
+        var witness: ?std.Io.File = null;
+        defer if (witness) |file| file.close(t.io);
+        {
+            const b = try PortableBackend.create(t.allocator, .{ .system_fonts = false, .extra_dirs = &.{path} });
+            defer b.deinit();
+            const s = PortableBackend.me(b.ptr);
+            s.threaded = .init(t.allocator, .{ .disable_memory_mapping = copy });
+            const id = b.resolve(.{ .families = &.{"Roboto"}, .size = 16 });
+            const face = s.faces.items[s.instances.items[id].face.?];
+            if (copy) try t.expect(face.backing.mapped.section == null);
+            if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+                const source = face.backing.mapped.file.handle;
+                try t.expect(std.c.fcntl(source, std.c.F.GETFD, @as(c_int, 0)) == -1);
+            }
+            // The OS can reuse the source descriptor immediately. The
+            // font and its destructor must not depend on that descriptor.
+            witness = try tmp.dir.openFile(t.io, "regular.ttf", .{});
+            var out: std.ArrayList(font.Glyph) = .empty;
+            defer out.deinit(t.allocator);
+            try b.shape(id, "AΩ", &out, t.allocator);
+            try t.expectEqual(2, out.items.len);
+            const bm = b.rasterize(id, out.items[1].id, 1, 0).?;
+            try t.expect(bm.width > 0 and bm.height > 0);
+        }
+        try t.expectEqual(testdata.fonts.roboto.len, try witness.?.length(t.io));
+    }
 }
 
 test "resolve families, generic fallback and synthetic styles" {
