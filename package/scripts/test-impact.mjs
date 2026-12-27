@@ -686,7 +686,7 @@ function wrapperEdges(files, edge) {
 // Limit candidate edges before de-duplication. Reading a fixture by basename
 // can fan out to many files, even when very few unique edges would survive.
 const denseGraph = new Error("Too many dependency edges. No advisory evidence. Retain full coverage.");
-function reverseGraph(files, inputPaths) {
+function reverseGraph(files, inputPaths, includes) {
 	let remainingEdges = 100_000;
 	const consumers = new Map();
 	function edge(input, output) {
@@ -771,7 +771,10 @@ function reverseGraph(files, inputPaths) {
 		function local(relative) {
 			const candidate = path.join(path.dirname(file), relative);
 			if (files.has(candidate) || candidate === preload ||
-				((candidate === vmGuest || candidate.startsWith(uiData)) && inputPaths?.has(candidate))) edge(candidate, file);
+				((candidate === vmGuest || candidate.startsWith(uiData)) && inputPaths?.has(candidate))) {
+				edge(candidate, file);
+				return candidate;
+			}
 		}
 		if ((file.startsWith(uiComponents) && file.endsWith(".test.mjs")) || browserProbes.has(file)) {
 			if (body.includes("ui.wasm") || body.includes("SPARK_BROWSER_OUT")) edge("@ui.wasm", file);
@@ -805,7 +808,12 @@ function reverseGraph(files, inputPaths) {
 		}
 		if (/\.(c|m|cc|mm|cpp|h|hpp|inc)$/.test(file)) {
 			for (const [, relative] of body.matchAll(/^\s*#\s*(?:include|import)\s*"([^"]+)"/gm)) {
-				local(relative);
+				const header = local(relative);
+				if (header && includes) {
+					// A link edge between two translation units is not a compiler include.
+					if (!includes.has(file)) includes.set(file, new Set());
+					includes.get(file).add(header);
+				}
 				// The scene fixture is compiled with -I package/src/hop/native.
 				if (file === sceneSource) {
 					const input = path.join(src + "hop/native", relative);
@@ -890,8 +898,25 @@ function reasonChain(parents, file) {
 	return chain.reverse();
 }
 
-// Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
 export function analyze(base, head, changed) {
+	return analyzeTrees(base, head, changed);
+}
+
+// One independent prediction per input, all against the same immutable tree.
+// Grouping changes would let one correctly mapped header hide every miss.
+export function analyzeInputs(cwd, commit, inputs) {
+	const tree = snapshot(cwd, commit);
+	const includes = new Map();
+	const graph = reverseGraph(tree.files, tree.inputPaths, includes);
+	const reports = new Map();
+	for (const input of new Set(inputs)) {
+		reports.set(input, analyzeTrees(tree, tree, [input], graph));
+	}
+	return { revision: tree.revision, reports, includes, knownWrappers: graph.knownWrappers };
+}
+
+// Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
+function analyzeTrees(base, head, changed, singleGraph) {
 	const result = { ...report(), base: base.revision, head: head.revision, changed };
 	// Policy and analysis limits serve different purposes. A large release
 	// still needs every test even when its dependency evidence fits the budget.
@@ -909,11 +934,11 @@ export function analyze(base, head, changed) {
 	// Count visited nodes and outgoing edges across both trees, including
 	// repeated walks. Discard partial evidence if either tree exceeds a cap.
 	let remainingWork = 1_000_000;
-	for (const tree of [base, head]) {
+	for (const tree of singleGraph ? [head] : [base, head]) {
 		const studioHosts = platforms.filter(os => os === "macos" || tree.files.has(appBench + (os === "win" ? "windows" : os) + ".py"));
 		let graph;
 		try {
-			graph = reverseGraph(tree.files, tree.inputPaths);
+			graph = singleGraph ?? reverseGraph(tree.files, tree.inputPaths);
 		} catch (error) {
 			if (error !== denseGraph) throw error;
 			result.fallback.push(error.message);

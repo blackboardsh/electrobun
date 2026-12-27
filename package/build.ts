@@ -38,7 +38,7 @@ import { RUST_VERSION } from "./src/shared/rust-version";
 import { GO_VERSION } from "./src/shared/go-version";
 import { ODIN_VERSION } from "./src/shared/odin-version";
 import { ELECTROBUN_VERSION } from "./src/shared/electrobun-version";
-import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper } from "./scripts/native-wrapper-build.mjs";
+import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper, wrapperTraceFlags } from "./scripts/native-wrapper-build.mjs";
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
@@ -2245,6 +2245,7 @@ function writeNativeCompileFlags(
 }
 
 async function buildNative() {
+	const traceDir = process.env.ELECTROBUN_NATIVE_TRACE_DIR;
 	if (OS === "macos") {
 		// Ensure CEF wrapper library is built first
 		const wrapperPath = join(
@@ -2288,7 +2289,7 @@ async function buildNative() {
 		);
 		await compileWrapper(macosWrapper, availableParallelism(), async ({ source, object }) => {
 			const flags = source.endsWith(".mm") ? compileFlags : cppFlags;
-			await $`xcrun --sdk macosx clang++ -c ${source} -o ${object} ${flags}`;
+			await $`xcrun --sdk macosx clang++ -c ${source} -o ${object} ${flags} ${wrapperTraceFlags(traceDir, object)}`;
 		});
 		await $`mkdir -p src/native/build && xcrun --sdk macosx clang++ ${macosClangTargetFlags} -o src/native/build/libNativeWrapper.dylib ${macosWrapper.objects} ./vendors/zig-asar/libasar.dylib -framework CoreFoundation -framework CoreText -framework CoreGraphics -framework Cocoa -framework WebKit -framework QuartzCore -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit -F./vendors/cef/Release -weak_framework 'Chromium Embedded Framework' -L./vendors/cef/build/libcef_dll_wrapper -lcef_dll_wrapper -stdlib=libc++ -shared -install_name @executable_path/libNativeWrapper.dylib -Wl,-rpath,@executable_path`;
 	} else if (OS === "win") {
@@ -2346,6 +2347,7 @@ async function buildNative() {
 				"cl",
 				"/c",
 				...compileFlags,
+				...wrapperTraceFlags(traceDir),
 				"/Fosrc\\native\\win\\build\\",
 				...windowsWrapper.units.map(({ source }) => source),
 			]),
@@ -2489,7 +2491,7 @@ async function buildNative() {
 			];
 			writeNativeCompileFlags("linux", compileFlags);
 			await compileWrapper(linuxWrapper, availableParallelism(), async ({ source, object }) => {
-				await $`g++ -c ${compileFlags} -o ${object} ${source}`;
+				await $`g++ -c ${compileFlags} ${wrapperTraceFlags(traceDir, object)} -o ${object} ${source}`;
 			});
 
 			// Link with WebKitGTK, AppIndicator, and optionally CEF libraries using weak linking

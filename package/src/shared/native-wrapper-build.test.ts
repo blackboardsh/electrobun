@@ -1,7 +1,25 @@
 import { expect, test } from "bun:test";
-import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper } from "../../scripts/native-wrapper-build.mjs";
+import { join } from "node:path";
+import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper, wrapperTraceFlags } from "../../scripts/native-wrapper-build.mjs";
 
 const linuxWrapperObjects = linuxWrapper.objects;
+
+test("compiler traces are opt-in and use one dependency file per object", () => {
+	const directory = "trace directory";
+	expect(wrapperTraceFlags(undefined, "native.o")).toEqual([]);
+	expect(wrapperTraceFlags("")).toEqual([]);
+	expect(wrapperTraceFlags(directory)).toEqual(["/sourceDependencies", directory]);
+	for (const { objects } of [linuxWrapper, macosWrapper]) {
+		const paths = new Set<string>();
+		for (const object of objects) {
+			const base = object.split("/").at(-1)!;
+			const file = join(directory, base.replace(/\.o$/, ".d"));
+			expect(wrapperTraceFlags(directory, object)).toEqual(["-MMD", "-MF", file, "-MT", base]);
+			paths.add(file);
+		}
+		expect(paths.size).toBe(objects.length);
+	}
+});
 
 const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture", "webview_html", "wgpu_cube", "wgpu_request"];
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
