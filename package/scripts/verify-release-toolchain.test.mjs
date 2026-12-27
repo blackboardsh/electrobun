@@ -511,7 +511,7 @@ test("release CI verifies provenance before all six Kitchen builds", () => {
 	const pins = parseHutchPragma(
 		readFileSync(new URL("../hutch.config.ts", import.meta.url), "utf8"),
 	);
-	for (const project of ["kitchen", "docs"]) {
+	for (const project of ["kitchen", "docs", ".github/actions/managed-compiler"]) {
 		assert.deepEqual(
 			parseHutchPragma(
 				readFileSync(new URL(`../../${project}/hutch.config.ts`, import.meta.url), "utf8"),
