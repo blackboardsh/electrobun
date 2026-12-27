@@ -1142,6 +1142,14 @@ fn sidecar_status(status: u32) -> Result<(), SidecarError> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SidecarStream {
+    Stdin = 0,
+    Stdout = 1,
+    Stderr = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidecarExit {
     Exited(u32),
     Signaled(u32),
@@ -1212,6 +1220,7 @@ type SidecarActionFn = unsafe extern "C" fn(u64) -> u32;
 pub struct Sidecar<'core> {
     _core: &'core Core,
     id: u64,
+    ready: unsafe extern "C" fn(u64, u32) -> u32,
     read: unsafe extern "C" fn(u64, u32, *mut u8, u32, *mut u32) -> u32,
     write: unsafe extern "C" fn(u64, *const u8, u32, *mut u32) -> u32,
     close_input: SidecarActionFn,
@@ -1240,6 +1249,7 @@ impl Core {
         let mut child = Sidecar {
             _core: self,
             id: 0,
+            ready: lib.symbol("electrobunSidecarReady").map_err(missing)?,
             read: lib.symbol("electrobunSidecarRead").map_err(missing)?,
             write: lib.symbol("electrobunSidecarWrite").map_err(missing)?,
             close_input: lib.symbol("electrobunSidecarCloseInput").map_err(missing)?,
@@ -1258,6 +1268,14 @@ impl Core {
 }
 
 impl Sidecar<'_> {
+    /// Worker threads only. After [SidecarError::WouldBlock], wait for space
+    /// on stdin or data on stdout/stderr. Readiness does not reserve bytes.
+    /// Drain the outputs on separate workers so one quiet stream cannot stall
+    /// the other. Cancellation and shutdown also wake blocked workers.
+    pub fn wait_ready(&self, stream: SidecarStream) -> Result<(), SidecarError> {
+        sidecar_status(unsafe { (self.ready)(self.id, stream as u32) })
+    }
+
     fn read_output(&self, output: u32, buf: &mut [u8]) -> Result<usize, SidecarError> {
         let len = sidecar_length(buf.len())?;
         let mut used = 0;
@@ -1266,11 +1284,11 @@ impl Sidecar<'_> {
     }
 
     pub fn read_stdout(&self, buf: &mut [u8]) -> Result<usize, SidecarError> {
-        self.read_output(1, buf)
+        self.read_output(SidecarStream::Stdout as u32, buf)
     }
 
     pub fn read_stderr(&self, buf: &mut [u8]) -> Result<usize, SidecarError> {
-        self.read_output(2, buf)
+        self.read_output(SidecarStream::Stderr as u32, buf)
     }
 
     /// Queue a prefix of `bytes` for stdin. Retry only the unconsumed suffix.
@@ -5540,6 +5558,13 @@ EB_EXPORT uint32_t electrobunSidecarStart(const uint8_t *req, uint32_t len, uint
     *out = CHILD + launches++;
     return 0;
 }
+EB_EXPORT uint32_t electrobunSidecarReady(uint64_t id, uint32_t stream) {
+    if (id == CHILD + 1 && cancelled) return 3;
+    if (id != CHILD) return 6;
+    if (stream == 0) return closed ? 9 : 0;
+    if (stream == 1 && closed) return 0;
+    return 5;
+}
 EB_EXPORT uint32_t electrobunSidecarRead(uint64_t id, uint32_t output, uint8_t *dst,
                                          uint32_t len, uint32_t *used) {
     if (id == CHILD + 1 && cancelled) return 3;
@@ -5594,8 +5619,11 @@ EB_EXPORT uint32_t electrobunSidecarRelease(uint64_t id) {
         let used = first.write(&input).unwrap();
         assert_eq!(used, 2);
         assert_eq!(first.write(&input[used..]), Err(WouldBlock));
+        first.wait_ready(SidecarStream::Stdin).unwrap();
         first.close_input().unwrap();
+        assert_eq!(first.wait_ready(SidecarStream::Stdin), Err(Closed));
         assert_eq!(first.write(&input), Err(Closed));
+        first.wait_ready(SidecarStream::Stdout).unwrap();
         assert_eq!(first.wait(125), Ok(SidecarExit::Exited(42)));
         assert_eq!(first.read_stdout(&mut buf), Ok(2));
         assert_eq!(buf, [0, 255, 42, 42]);
@@ -5604,6 +5632,7 @@ EB_EXPORT uint32_t electrobunSidecarRelease(uint64_t id) {
         assert_eq!(buf[0], b'E');
         first.release().unwrap();
         second.cancel().unwrap();
+        assert_eq!(second.wait_ready(SidecarStream::Stderr), Err(Cancelled));
         assert_eq!(second.read_stderr(&mut buf), Err(Cancelled));
         assert_eq!(second.wait(0), Ok(SidecarExit::Signaled(15)));
         drop(second);
