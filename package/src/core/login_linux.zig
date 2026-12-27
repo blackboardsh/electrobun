@@ -222,6 +222,7 @@ fn apply(a: Allocator, io: Io, config: String, app: String, action: Action, stat
 }
 
 test "XDG resolution and Exec escaping are independent of the host environment" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -234,6 +235,7 @@ test "XDG resolution and Exec escaping are independent of the host environment" 
 }
 
 test "owned autostart item under an isolated configuration root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -278,6 +280,7 @@ test "owned autostart item under an isolated configuration root" {
 }
 
 test "login targets only an installed launcher with matching identity" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
