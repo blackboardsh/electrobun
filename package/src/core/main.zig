@@ -155,6 +155,7 @@ const TrayState = struct {
 
 const WindowState = struct {
     ptr: WindowPtr,
+    rolling_back: bool = false,
     links: ownership.Links = .{},
     transparent: bool,
     close_handler: ?WindowCloseHandler,
@@ -171,15 +172,7 @@ const WebviewRendererKind = enum {
     cef,
 };
 
-const PendingHostMessage = struct {
-    webview_id: u32,
-    message: [:0]u8,
-};
-
-const PendingHostMessageBatchEntry = struct {
-    webviewId: u32,
-    message: []const u8,
-};
+const PendingHostMessage = @import("host_message.zig");
 
 const PendingHostTransportSend = struct {
     webview_id: u32,
@@ -550,6 +543,8 @@ fn rememberDefaultWebviewCallbacks(
     webview_event_handler: ?WebviewEventHandler,
     event_bridge_handler: ?WebviewPostMessageHandler,
 ) void {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
     if (navigation_callback) |handler| {
         default_webview_callbacks.navigation_callback = handler;
     }
@@ -635,17 +630,12 @@ fn signalHostMessageWakeup() void {
     host_message_wakeup_state.signaled = true;
 }
 
-fn enqueuePendingHostMessage(webview_id: u32, message: [*:0]const u8) void {
-    const owned_message = dupeZ(message) catch return;
-
+fn enqueuePendingHostMessage(entry: PendingHostMessage) void {
     pending_host_messages_mutex.lockUncancelable(coreIo());
     defer pending_host_messages_mutex.unlock(coreIo());
 
-    pending_host_messages.append(allocator, .{
-        .webview_id = webview_id,
-        .message = owned_message,
-    }) catch {
-        allocator.free(owned_message);
+    pending_host_messages.append(allocator, entry) catch {
+        allocator.free(entry.message);
         return;
     };
     incrementHostTransportDebug("enqueued");
@@ -654,7 +644,7 @@ fn enqueuePendingHostMessage(webview_id: u32, message: [*:0]const u8) void {
 }
 
 fn hostBridgeQueueTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.c) void {
-    enqueuePendingHostMessage(webview_id, message);
+    enqueuePendingHostMessage(PendingHostMessage.copy(allocator, webview_id, std.mem.span(message)) catch return);
 }
 
 fn compactPendingHostMessagesLocked() void {
@@ -759,7 +749,7 @@ export fn popNextQueuedHostMessage(out_webview_id: *u32) ?[*:0]u8 {
         host_message_wakeup_mutex.unlock(coreIo());
     }
     compactPendingHostMessagesLocked();
-    out_webview_id.* = entry.webview_id;
+    out_webview_id.* = entry.webviewId;
     return entry.message.ptr;
 }
 
@@ -796,38 +786,20 @@ export fn popQueuedHostMessageBatch(max_count: u32, out_length: *u32) ?[*:0]u8 {
         raw_bytes += message_len;
     }
 
-    const entries = allocator.alloc(PendingHostMessageBatchEntry, count) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to allocate queued host message batch: {s}", .{@errorName(err)});
-        return null;
-    };
-    defer allocator.free(entries);
-    for (entries, 0..) |*batch_entry, index| {
-        const queued_entry = pending_host_messages.items[pending_host_messages_head + index];
-        batch_entry.* = .{
-            .webviewId = queued_entry.webview_id,
-            .message = queued_entry.message,
-        };
-    }
-
-    const batch_json = std.json.Stringify.valueAlloc(allocator, entries, .{}) catch |err| {
+    const entries = pending_host_messages.items[pending_host_messages_head..][0..count];
+    const batch_json = PendingHostMessage.encodeBatch(allocator, entries, raw_bytes) catch |err| {
         out_length.* = host_message_batch_error_length;
         setLastError("Failed to serialize queued host message batch: {s}", .{@errorName(err)});
         return null;
     };
-    defer allocator.free(batch_json);
     if (batch_json.len >= host_message_batch_error_length) {
+        allocator.free(batch_json);
         out_length.* = host_message_batch_error_length;
         setLastError("Queued host message batch exceeds the ABI length limit", .{});
         return null;
     }
-    const owned_batch_json = allocator.dupeSentinel(u8, batch_json, 0) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to own queued host message batch: {s}", .{@errorName(err)});
-        return null;
-    };
 
-    for (pending_host_messages.items[pending_host_messages_head..][0..count]) |entry| {
+    for (entries) |entry| {
         allocator.free(entry.message);
     }
     pending_host_messages_head += count;
@@ -840,7 +812,49 @@ export fn popQueuedHostMessageBatch(max_count: u32, out_length: *u32) ?[*:0]u8 {
     compactPendingHostMessagesLocked();
 
     out_length.* = @intCast(batch_json.len);
-    return owned_batch_json.ptr;
+    return batch_json.ptr;
+}
+
+test "host queue keeps ownership and FIFO across cancelled, batch and single FFI reads" {
+    const t = std.testing;
+    try t.expectEqual(0, pending_host_messages.items.len);
+    const previous_wakeup = host_message_wakeup_state;
+    const previous_debug = host_transport_debug_state;
+    host_message_wakeup_state = .{ .initialized = true }; // No OS pipe in this test.
+    defer {
+        host_message_wakeup_state = previous_wakeup;
+        host_transport_debug_state = previous_debug;
+        for (pending_host_messages.items[pending_host_messages_head..]) |entry| allocator.free(entry.message);
+        pending_host_messages.clearAndFree(allocator);
+        pending_host_messages_head = 0;
+    }
+    const context: WebviewTransportContext = .{
+        .secret_key = @splat(0),
+        .socket_handle = null,
+        .transport_ready = false,
+        .plaintext_transport = true,
+    };
+    var frame = "first\x00tail".*;
+    enqueueHostTransportPlaintext(7, context, .{ .borrowed = &frame });
+    @memset(&frame, '?');
+    enqueueHostTransportPlaintext(9, context, .{ .owned = try allocator.dupeSentinel(u8, "second", 0) });
+    hostBridgeQueueTrampoline(8, "final");
+    var len: u32 = 1;
+    try t.expect(popQueuedHostMessageBatch(0, &len) == null);
+    try t.expectEqual(0, len);
+    const batch = popQueuedHostMessageBatch(2, &len) orelse return error.EmptyBatch;
+    defer freeCoreString(batch);
+    try t.expectEqualStrings(
+        \\[{"webviewId":7,"message":"first"},{"webviewId":9,"message":"second"}]
+    , batch[0..len]);
+    try t.expectEqual(0, batch[len]);
+    var id: u32 = 0;
+    const last = popNextQueuedHostMessage(&id) orelse return error.EmptyQueue;
+    defer freeCoreString(last);
+    try t.expectEqual(8, id);
+    try t.expectEqualStrings("final", std.mem.span(last));
+    try t.expect(popQueuedHostMessageBatch(1, &len) == null);
+    try t.expectEqual(0, len);
 }
 
 export fn freeCoreString(value: ?[*:0]u8) void {
@@ -1794,7 +1808,7 @@ fn encryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecre
     }, .{});
 }
 
-fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecretKey) ![]u8 {
+fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecretKey) ![:0]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, message_json, .{});
     defer parsed.deinit();
 
@@ -1827,7 +1841,7 @@ fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecre
     var tag: [Aes256Gcm.tag_length]u8 = undefined;
     @memcpy(tag[0..], tag_bytes);
 
-    const plaintext = try allocator.alloc(u8, encrypted_data.len);
+    const plaintext = try allocator.allocSentinel(u8, encrypted_data.len, 0);
     errdefer allocator.free(plaintext);
     try Aes256Gcm.decrypt(plaintext, encrypted_data, tag, "", nonce, secret_key);
     return plaintext;
@@ -1846,15 +1860,13 @@ fn isPlaintextHostTransportPacket(message_json: []const u8) bool {
         std.mem.eql(u8, type_value.string, "response");
 }
 
-fn enqueueHostTransportPlaintext(webview_id: u32, context: WebviewTransportContext, plaintext: []const u8) void {
+fn enqueueHostTransportPlaintext(webview_id: u32, context: WebviewTransportContext, plaintext: PendingHostMessage.Plaintext) void {
     if (context.socket_handle) |socket_handle| {
         markWebviewTransportReady(webview_id, socket_handle);
     }
 
-    const message_z = allocator.dupeSentinel(u8, plaintext, 0) catch return;
-    defer allocator.free(message_z);
-
-    enqueuePendingHostMessage(webview_id, message_z.ptr);
+    const entry = PendingHostMessage.init(allocator, webview_id, plaintext) catch return;
+    enqueuePendingHostMessage(entry);
 }
 
 fn dispatchHostTransportMessage(webview_id: u32, encrypted_packet: []const u8) void {
@@ -1863,15 +1875,14 @@ fn dispatchHostTransportMessage(webview_id: u32, encrypted_packet: []const u8) v
 
     const plaintext = decryptHostTransportPacket(encrypted_packet, context.secret_key) catch {
         if (context.plaintext_transport and isPlaintextHostTransportPacket(encrypted_packet)) {
-            enqueueHostTransportPlaintext(webview_id, context, encrypted_packet);
+            enqueueHostTransportPlaintext(webview_id, context, .{ .borrowed = encrypted_packet });
             return;
         }
         incrementHostTransportDebug("decrypt_errors");
         return;
     };
     incrementHostTransportDebug("decrypt_ok");
-    defer allocator.free(plaintext);
-    enqueueHostTransportPlaintext(webview_id, context, plaintext);
+    enqueueHostTransportPlaintext(webview_id, context, .{ .owned = plaintext });
 }
 
 fn handleHostTransportConnection(stream: std.Io.net.Stream) void {
@@ -2328,7 +2339,8 @@ fn hideNativeTray(state: *TrayState) void {
 fn lookupWindowState(window_id: u32) ?WindowState {
     window_registry_mutex.lockUncancelable(coreIo());
     defer window_registry_mutex.unlock(coreIo());
-    return window_registry.get(window_id);
+    const state = window_registry.get(window_id) orelse return null;
+    return if (state.rolling_back) null else state;
 }
 
 fn requireWindowPtr(window_id: u32) WindowPtr {
@@ -2385,7 +2397,11 @@ fn requireWgpuViewPtr(wgpu_view_id: u32) WgpuViewPtr {
 fn hasOpenWindows() bool {
     window_registry_mutex.lockUncancelable(coreIo());
     defer window_registry_mutex.unlock(coreIo());
-    return window_registry.count() > 0;
+    // A reserved ID still counts during creation. A rejected constructor
+    // awaiting an asynchronous native close must not keep other windows alive.
+    var windows = window_registry.valueIterator();
+    while (windows.next()) |window| if (!window.rolling_back) return true;
+    return false;
 }
 
 fn collectWebviewIdsForWindow(window_id: u32, list: *std.ArrayList(u32)) void {
@@ -2416,9 +2432,7 @@ fn loadManagedHTMLForWebview(webview_id: u32, html: [*:0]const u8) void {
     const state = lookupWebviewState(webview_id) orelse return;
 
     if (state.renderer == .cef) {
-        const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
-        const set_webview_html_content = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return;
-        set_webview_html_content(webview_id, html);
+        if (!storeWebviewHTML(webview_id, html)) return;
         loadURLInWebView(webview_id, "views://internal/index.html");
         return;
     }
@@ -2628,7 +2642,9 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
         return null;
     }
 
+    webview_registry_mutex.lockUncancelable(coreIo());
     const callbacks = default_webview_callbacks;
+    webview_registry_mutex.unlock(coreIo());
     if (callbacks.webview_event_handler == null or callbacks.event_bridge_handler == null) {
         return null;
     }
@@ -2681,6 +2697,9 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
     const url_z = duplicateSentinelString(if (has_html or rules_json != null) "" else url) orelse return null;
     defer allocator.free(url_z);
 
+    // Managed children do not inherit an interrupted SDK caller's next grant.
+    const pending = WebviewProtocols.take();
+    defer next_webview_protocols = pending;
     const webview_id = createWebview(
         window_id,
         host_webview_id,
@@ -3121,17 +3140,17 @@ fn eventBridgeCoreTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.
 }
 
 fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
-    var close_handler: ?WindowCloseHandler = null;
     var child_webview_ids: std.ArrayList(u32) = .empty;
     defer child_webview_ids.deinit(allocator);
     var child_wgpu_view_ids: std.ArrayList(u32) = .empty;
     defer child_wgpu_view_ids.deinit(allocator);
 
     window_registry_mutex.lockUncancelable(coreIo());
-    if (window_registry.fetchRemove(window_id)) |removed| {
-        ownership.closed(&window_registry, window_id, removed.value.links);
-        close_handler = removed.value.close_handler;
-    }
+    const removed = window_registry.fetchRemove(window_id) orelse {
+        window_registry_mutex.unlock(coreIo());
+        return; // A duplicate close cannot trigger an additional quit.
+    };
+    ownership.closed(&window_registry, window_id, removed.value.links);
     const dismiss_save_dialog = save_dialogs.remove(window_id);
     window_registry_mutex.unlock(coreIo());
     if (dismiss_save_dialog) |dismiss| dismiss.run();
@@ -3140,8 +3159,8 @@ fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
     // Threadsafe runtime callbacks may deliver it asynchronously: native UI
     // attachments retire in the wrapper's view-removal hook, independently of
     // when the app processes its close event.
-    if (close_handler) |handler| {
-        handler(window_id);
+    if (!removed.value.rolling_back) {
+        if (removed.value.close_handler) |handler| handler(window_id);
     }
 
     collectWebviewIdsForWindow(window_id, &child_webview_ids);
@@ -3154,7 +3173,7 @@ fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
         removeWGPUView(wgpu_view_id);
     }
 
-    if (exit_on_last_window_closed and !hasOpenWindows()) {
+    if (!removed.value.rolling_back and exit_on_last_window_closed and !hasOpenWindows()) {
         if (managed_quit_requested_handler) |handler| {
             handler();
         }
@@ -3953,8 +3972,124 @@ export fn isWindowVisible(window_id: u32) bool {
     return is_window_visible(window);
 }
 
+const CloseWindowFn = *const fn (WindowPtr) callconv(.c) void;
+
+// Internal host cleanup for a BrowserWindow whose initial view failed.
+// Windows posts WM_CLOSE, so keep the disposition on the reserved ID until
+// its close callback runs. Never change the process-wide last-window policy.
+export fn electrobunRollbackWindow(window_id: u32) void {
+    const close_window = lookupNativeSymbol(CloseWindowFn, "closeWindow") orelse return;
+    rollbackWindow(window_id, close_window);
+}
+
+fn rollbackWindow(window_id: u32, close_window: CloseWindowFn) void {
+    const window = blk: {
+        window_registry_mutex.lockUncancelable(coreIo());
+        defer window_registry_mutex.unlock(coreIo());
+        const state = window_registry.getPtr(window_id) orelse return;
+        const ptr = state.ptr orelse return;
+        state.rolling_back = true;
+        state.ptr = null; // Hide from list and handle operations immediately.
+        break :blk ptr;
+    };
+    close_window(window);
+}
+
+test "failed window rollback cleans up without closing or quitting a replacement" {
+    const t = std.testing;
+    const Mock = struct {
+        var forced: u32 = 0;
+        var should_close: u32 = 0;
+        var closes: u32 = 0;
+        var quits: u32 = 0;
+
+        fn force(ptr: WindowPtr) callconv(.c) void {
+            forced += 1;
+            // One synchronous close, then model Windows posting WM_CLOSE.
+            if (@intFromPtr(ptr) == 1) windowCloseTrampoline(1);
+        }
+
+        fn ask(_: u32) callconv(.c) void {
+            should_close += 1;
+        }
+
+        fn closed(_: u32) callconv(.c) void {
+            closes += 1;
+        }
+
+        fn quit() callconv(.c) void {
+            quits += 1;
+        }
+    };
+    const windows = window_registry;
+    const views = webview_registry;
+    const exit = exit_on_last_window_closed;
+    const quit = managed_quit_requested_handler;
+    window_registry = .init(t.allocator);
+    webview_registry = .init(t.allocator);
+    managed_quit_requested_handler = Mock.quit;
+    setExitOnLastWindowClosed(true);
+    defer {
+        window_registry.deinit();
+        webview_registry.deinit();
+        window_registry = windows;
+        webview_registry = views;
+        exit_on_last_window_closed = exit;
+        managed_quit_requested_handler = quit;
+    }
+
+    var state = std.mem.zeroes(WindowState);
+    state.close_handler = Mock.closed;
+    state.should_close_handler = Mock.ask;
+    state.ptr = @ptrFromInt(1);
+    try window_registry.put(1, state);
+    var child = std.mem.zeroes(WebviewState);
+    child.window_id = 1;
+    try webview_registry.put(10, child);
+    rollbackWindow(1, Mock.force);
+    windowCloseTrampoline(1);
+    try t.expect(!window_registry.contains(1) and !webview_registry.contains(10));
+    try t.expectEqual(0, Mock.closes);
+    try t.expectEqual(0, Mock.quits);
+
+    state.ptr = @ptrFromInt(2);
+    try window_registry.put(2, state);
+    rollbackWindow(2, Mock.force);
+    rollbackWindow(2, Mock.force);
+    try t.expectEqual(2, Mock.forced);
+    windowShouldCloseTrampoline(2);
+    try t.expectEqual(0, Mock.should_close);
+    try t.expect(getWindowPointer(2) == null);
+    var count: u32 = 99;
+    try t.expectEqual(.ok, electrobunListWindowIds(null, 0, &count));
+    try t.expectEqual(0, count);
+
+    // A replacement may already exist when the deferred callback arrives.
+    try window_registry.put(3, state);
+    windowCloseTrampoline(2);
+    try t.expect(getWindowPointer(3) != null);
+    try t.expectEqual(0, Mock.closes);
+    try t.expectEqual(0, Mock.quits);
+    windowShouldCloseTrampoline(3);
+    try t.expectEqual(1, Mock.should_close);
+    try t.expectEqual(0, Mock.closes);
+
+    // A different pending rollback must not hide the real last close.
+    try window_registry.put(4, state);
+    rollbackWindow(4, Mock.force);
+    windowCloseTrampoline(3);
+    windowCloseTrampoline(4);
+    windowCloseTrampoline(2);
+    try t.expectEqual(1, Mock.closes);
+    try t.expectEqual(1, Mock.quits);
+    setExitOnLastWindowClosed(false);
+    try window_registry.put(5, state);
+    windowCloseTrampoline(5);
+    try t.expectEqual(2, Mock.closes);
+    try t.expectEqual(1, Mock.quits);
+}
+
 export fn closeWindow(window_id: u32) void {
-    const CloseWindowFn = *const fn (WindowPtr) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;
     const close_window = lookupNativeSymbol(CloseWindowFn, "closeWindow") orelse return;
     close_window(window);
@@ -4078,6 +4213,8 @@ export fn createWebview(
     spell_check: bool,
 ) u32 {
     clearLastError();
+    // Consume even if validation fails before the wrapper is reached.
+    const protocols = WebviewProtocols.take();
     _ = _host_bridge_handler;
     rememberDefaultWebviewCallbacks(
         navigation_callback,
@@ -4119,6 +4256,7 @@ export fn createWebview(
     };
     const set_next_webview_flags = lookupNativeSymbol(SetNextWebviewFlagsFn, "setNextWebviewFlags") orelse return 0;
     const init_webview = lookupNativeSymbol(InitWebviewFn, "initWebview") orelse return 0;
+    const set_protocols = protocols.resolve(lookupOptionalNativeSymbol) orelse return 0;
     const parsed_secret_key = parseWebviewSecretKey(secret_key) orelse return 0;
     if (!network_registry.use(coreIo(), partition_identifier, parseWebviewRenderer(renderer) == .cef)) {
         setLastError("Profile network configuration is pending or unsupported by this renderer", .{});
@@ -4186,9 +4324,9 @@ export fn createWebview(
     };
     defer allocator.free(electrobun_preload_script);
 
-    set_next_webview_flags(start_transparent, start_passthrough);
-
     const callbacks = NativeWebviewCallbacks.init(builtin.os.tag, navigation_callback, webview_event_handler);
+    set_next_webview_flags(start_transparent, start_passthrough);
+    set_protocols(protocols.views, protocols.app_data);
     const webview_ptr = init_webview(
         webview_id,
         window,
@@ -4239,14 +4377,77 @@ export fn createWebview(
     return webview_id;
 }
 
+const WebviewProtocols = struct {
+    views: bool = true,
+    app_data: bool = false,
+
+    const Setter = *const fn (bool, bool) callconv(.c) void;
+
+    fn take() WebviewProtocols {
+        const protocols = next_webview_protocols;
+        next_webview_protocols = .{};
+        return protocols;
+    }
+
+    fn legacyDefaults(_: bool, _: bool) callconv(.c) void {}
+
+    fn resolve(self: WebviewProtocols, comptime lookup: anytype) ?Setter {
+        if (lookup(Setter, "setNextWebviewAllowedProtocols")) |setter| return setter;
+        if (self.views and !self.app_data) return legacyDefaults;
+        setLastError("Native wrapper cannot apply WebView protocol permissions", .{});
+        return null;
+    }
+};
+
+threadlocal var next_webview_protocols: WebviewProtocols = .{};
+
 export fn setNextWebviewAllowedProtocols(allow_views: bool, allow_app_data: bool) void {
     clearLastError();
-    const SetNextWebviewAllowedProtocolsFn = *const fn (bool, bool) callconv(.c) void;
-    const set_allowed_protocols = lookupNativeSymbol(
-        SetNextWebviewAllowedProtocolsFn,
-        "setNextWebviewAllowedProtocols",
-    ) orelse return;
-    set_allowed_protocols(allow_views, allow_app_data);
+    next_webview_protocols = .{ .views = allow_views, .app_data = allow_app_data };
+}
+
+test "WebView protocol grants are thread-local, consumed on failure and fail closed on old wrappers" {
+    const Probe = struct {
+        var received: WebviewProtocols = .{};
+
+        fn set(views: bool, app_data: bool) callconv(.c) void {
+            received = .{ .views = views, .app_data = app_data };
+        }
+
+        fn available(comptime T: type, comptime _: [:0]const u8) ?T {
+            return set;
+        }
+
+        fn absent(comptime T: type, comptime _: [:0]const u8) ?T {
+            return null;
+        }
+
+        fn worker() void {
+            setNextWebviewAllowedProtocols(true, true);
+            const trusted = WebviewProtocols.take();
+            const apply = trusted.resolve(available).?;
+            apply(trusted.views, trusted.app_data);
+        }
+    };
+    defer clearLastError();
+    defer next_webview_protocols = .{};
+    const defaults = WebviewProtocols{};
+    setNextWebviewAllowedProtocols(false, false);
+    const thread = try std.Thread.spawn(.{}, Probe.worker, .{});
+    thread.join();
+    try std.testing.expectEqual(WebviewProtocols{ .app_data = true }, Probe.received);
+    const restricted = WebviewProtocols.take();
+    try std.testing.expectEqual(WebviewProtocols{ .views = false }, restricted);
+    try std.testing.expect(restricted.resolve(Probe.absent) == null);
+    try std.testing.expect(Probe.received.resolve(Probe.absent) == null);
+    try std.testing.expect(defaults.resolve(Probe.absent) != null);
+
+    setNextWebviewAllowedProtocols(true, true);
+    try std.testing.expectEqual(0, createWebview(
+        0, 0, "cef", "", 0, 0, 100, 100, false, "persist:fixture",
+        null, null, null, null, null, "", "", "", true, false, false, false,
+    ));
+    try std.testing.expectEqual(defaults, WebviewProtocols.take());
 }
 
 export fn getWebviewPointer(webview_id: u32) WebviewPtr {
@@ -5183,11 +5384,61 @@ export fn webviewRemove(webview_id: u32) void {
     webview_remove(webview);
 }
 
+const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
+
+fn storeLiveWebviewHTML(id: u32, html: [*:0]const u8, write: SetWebviewHTMLContentFn) bool {
+    // Raw wrappers support preloading by ID. Serialize this synchronous,
+    // callback-free write with fetchRemove so a late write cannot become a
+    // preload after teardown. Keep symbol lookup and navigation outside.
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id);
+    if (view == null or view.?.ptr == null) {
+        setLastError("Webview {d} not found", .{id});
+        return false;
+    }
+    write(id, html);
+    return true;
+}
+
+fn storeWebviewHTML(id: u32, html: [*:0]const u8) bool {
+    const write = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return false;
+    return storeLiveWebviewHTML(id, html, write);
+}
+
 export fn setWebviewHTMLContent(webview_id: u32, html: [*:0]const u8) void {
     clearLastError();
-    const SetWebviewHTMLContentFn = *const fn (u32, [*:0]const u8) callconv(.c) void;
-    const set_webview_html_content = lookupNativeSymbol(SetWebviewHTMLContentFn, "setWebviewHTMLContent") orelse return;
-    set_webview_html_content(webview_id, html);
+    _ = storeWebviewHTML(webview_id, html);
+}
+
+test "WebView HTML writes require a live view through publication and stop at removal" {
+    const t = std.testing;
+    const Mock = struct {
+        var writes: usize = 0;
+        var serialized = true;
+        fn write(_: u32, _: [*:0]const u8) callconv(.c) void {
+            writes += 1;
+            if (comptime @hasDecl(synchronization.Mutex, "tryLock")) {
+                if (webview_registry_mutex.tryLock()) {
+                    serialized = false;
+                    webview_registry_mutex.unlock(coreIo());
+                }
+            }
+        }
+    };
+    defer clearLastError();
+    try webview_registry.put(46, std.mem.zeroes(WebviewState));
+    defer _ = webview_registry.remove(46);
+    try t.expect(!storeLiveWebviewHTML(46, "pending", Mock.write));
+    var native_view: u8 = 0;
+    webview_registry.getPtr(46).?.ptr = &native_view;
+    try t.expect(storeLiveWebviewHTML(46, "live", Mock.write));
+    try t.expect(Mock.serialized);
+    // Suppress native teardown of the mock pointer.
+    webview_registry.getPtr(46).?.ptr = null;
+    webviewRemove(46);
+    try t.expect(!storeLiveWebviewHTML(46, "late", Mock.write));
+    try t.expectEqual(1, Mock.writes);
 }
 
 export fn webviewSetTransparent(webview_id: u32, transparent: bool) void {

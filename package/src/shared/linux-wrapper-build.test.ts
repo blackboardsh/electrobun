@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { compileLinuxWrapper, linuxWrapperObjects } from "./linux-wrapper-build";
 
-const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture"];
+const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture", "webview_html"];
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 test("one CPU builds each shared GTK and CEF object serially", async () => {
@@ -11,7 +11,9 @@ test("one CPU builds each shared GTK and CEF object serially", async () => {
 		expect(busy).toBe(false);
 		busy = true;
 		await nextTurn();
-		expect(source).toBe(`src/native/linux/${sources[built.length]}.cpp`);
+		const name = sources[built.length];
+		const folder = name === "webview_html" ? "shared" : "linux";
+		expect(source).toBe(`src/native/${folder}/${name}.cpp`);
 		built.push(object);
 		busy = false;
 	});

@@ -50,7 +50,7 @@ pub const DynLib = struct {
         }
     }
 
-    pub fn lookup(lib: *DynLib, comptime T: type, name: [:0]const u8) ?T {
+    pub fn lookup(lib: *const DynLib, comptime T: type, name: [:0]const u8) ?T {
         const p = rawLookup(lib.handle, name) orelse return null;
         return @ptrCast(@alignCast(p));
     }

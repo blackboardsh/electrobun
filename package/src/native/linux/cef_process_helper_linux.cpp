@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -142,24 +143,20 @@ private:
     IMPLEMENT_REFCOUNTING(HelperApp);
 };
 
-// Entry point function for all processes.
 int main(int argc, char* argv[]) {
-    // CEF helper process starting
-    
-    // Provide CEF with command-line arguments.
-    CefMainArgs main_args(argc, argv);
-
-    // CEF applications have multiple sub-processes (render, plugin, GPU, etc)
-    // that share the same executable. This function checks the command-line and,
-    // if this is a sub-process, executes the appropriate logic.
-    int exit_code = CefExecuteProcess(main_args, new HelperApp(), nullptr);
+    int exit_code;
+    {
+        CefMainArgs main_args(argc, argv);
+        exit_code = CefExecuteProcess(main_args, new HelperApp(), nullptr);
+    }
     if (exit_code >= 0) {
-        // The sub-process has completed so return here.
         printf("CEF Helper: Helper process exiting with code %d\n", exit_code);
-        return exit_code;
+    } else {
+        std::cerr << "CEF helper process failed to initialize properly" << std::endl;
     }
 
-    // Should not reach here for helper processes
-    std::cerr << "CEF helper process failed to initialize properly" << std::endl;
-    return -1;
+    // Chromium can renew the stack canary after forking a zygote child.
+    // Finish local cleanup above and exit normally without returning through
+    // the pre-fork main frame. See Chromium's base/stack_canary_linux.h.
+    std::exit(exit_code >= 0 ? exit_code : -1);
 }

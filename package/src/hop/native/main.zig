@@ -93,20 +93,10 @@ fn eq(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
 }
 
-// AssemblyScript references point past a little-endian byte length.
-// Copy strings before returning to Wasm, which may grow or reuse memory.
+const guest_string = @import("guest_string.zig");
+
 fn string(c: *Caller, offset: i32) ![]u8 {
-    const mem = c.bytes orelse return error.NoMemory;
-    const p: usize = @as(u32, @bitCast(offset));
-    if (p < 4 or p > mem.len or p % 2 != 0) return error.InvalidPointer;
-    const len = std.mem.readInt(u32, mem[p - 4 ..][0..4], .little);
-    if (len > mem.len - p or len % 2 != 0 or len > 8192) return error.InvalidString;
-    const str = try std.unicode.utf16LeToUtf8Alloc(a, @alignCast(std.mem.bytesAsSlice(u16, mem[p..][0..len])));
-    if (std.mem.indexOfScalar(u8, str, 0) != null) {
-        a.free(str);
-        return error.InvalidString;
-    }
-    return str;
+    return guest_string.owned(a, c.bytes, offset);
 }
 
 fn fail() void {
@@ -1153,19 +1143,22 @@ fn reload(_: *Caller) void {
 var mounted = false;
 fn setValue(c: *Caller, p: i32, v: i32) void {
     if (!mounted or accepting_frame) return;
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
     const id = mount.ui.doc.elementById(name);
     if (id == ui.dom.null_id) return;
-    const value = string(c, v) catch return fail();
-    defer a.free(value);
+    var input: guest_string.Temporary = .{};
+    defer input.deinit(a);
+    const value = input.decode(a, c.bytes, v) catch return fail();
     mount.ui.ix.setValue(id, value) catch fail();
 }
 
 fn readValue(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
     if (!mounted or accepting_frame or dest < 0 or capacity < 0) return 0;
-    const name = string(c, p) catch return 0;
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return 0;
     const id = mount.ui.doc.elementById(name);
     if (id == ui.dom.null_id) return 0;
     const bytes = mount.ui.ix.value(id);
@@ -1178,18 +1171,21 @@ fn readValue(c: *Caller, p: i32, dest: i32, capacity: i32) i32 {
 // Frame exports can change reactive values outside the GPU UI event loop.
 // The outermost unlock schedules a repaint when the document changed.
 fn text(c: *Caller, p: i32, v: i32) void {
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
-    const value = string(c, v) catch return fail();
-    defer a.free(value);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
+    var input: guest_string.Temporary = .{};
+    defer input.deinit(a);
+    const value = input.decode(a, c.bytes, v) catch return fail();
     ui.capi.lock();
     defer ui.capi.unlock();
     _ = rt.defineValue(scope, name, .{ .string = value }) catch return fail();
 }
 
 fn signal(c: *Caller, p: i32, v: f64) void {
-    const name = string(c, p) catch return fail();
-    defer a.free(name);
+    var key: guest_string.Temporary = .{};
+    defer key.deinit(a);
+    const name = key.decode(a, c.bytes, p) catch return fail();
     ui.capi.lock();
     defer ui.capi.unlock();
     _ = rt.defineValue(scope, name, .{ .number = v }) catch return fail();
@@ -1276,7 +1272,7 @@ fn installTray() !void {
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
     surfaces.init(&core);
-    windows.init(&core, windowEvent, windowCleanup);
+    windows.init(&core, windowEvent, windowCleanup, if (@import("hop_options").thunder) presenter.blurSceneInput else null);
     views.init(&core, handleDispatch);
     try invoke("start");
     if (quit_posted and launches.forwarded) return; // Secondary callers can exit before creating a primary window.
@@ -1305,23 +1301,31 @@ fn attach(view: ?*anyopaque) callconv(.c) void {
 }
 
 const presenter = @import("presenter.zig");
+const view_sources = @import("view_sources.zig");
 export fn thunderOverlayEnabled() bool {
     return presenter.overlay;
 }
 fn mountView(view: *anyopaque) !void {
-    const id = ui.capi.ebui_create();
-    if (id == 0 or !presenter.attach(id, view)) return error.AttachFailed;
-    if (translucent or presenter.overlay) ui.capi.ebui_set_transparent(id, true);
     {
+        // Compilation uses a private document. Do both reads and compile
+        // before taking the shared UI lock or installing frame callbacks.
+        const tpl = try view_sources.compileOwned(a, try read("view.html"));
+        errdefer tpl.destroy(); // Live reactive bindings retain this template.
+        const css = try read("style.css");
+        const id = ui.capi.ebui_create();
+        if (id == 0 or !presenter.attach(id, view)) {
+            a.free(css);
+            return error.AttachFailed;
+        }
+        if (translucent or presenter.overlay) ui.capi.ebui_set_transparent(id, true);
         ui.capi.lock();
         defer ui.capi.unlock();
-        const engine = ui.capi.engine(id) orelse return error.NoUI;
-        _ = try engine.doc.addStylesheet(try read("style.css"));
-        const tpl = try ui.template.compile(a, try read("view.html"), null);
+        const engine = try view_sources.styleOwned(a, css, ui.capi.engine(id));
         mount = .{ .gpa = a, .ui = engine, .rt = &rt };
-        _ = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
-        mounted = true;
+        const instance = try mount.mount(tpl, scope, try ui.html.ensureBody(engine.doc), ui.dom.null_id);
+        errdefer instance.destroy();
         try surfaces.watch(&core, window_id, view_id, id, smoke);
+        mounted = true;
     }
     try installTray();
     desktop.didMount();
@@ -1602,6 +1606,9 @@ pub fn main(init: std.process.Init) !void {
     defer power.shutdown();
     defer appearance.listen(null) catch {};
     storage.configure(app_info);
+    defer storage.shutdown();
+    defer desktop.shutdownPicker();
+    defer system_api.shutdownPicker();
     defer socket_stopped.store(true, .release);
     desktop_running = true;
     defer sidecars.shutdown();

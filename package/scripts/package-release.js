@@ -87,6 +87,12 @@ const manifest = validateNativeDevkitManifest({
 });
 console.log("Validation passed: native devkit manifest matches release contents");
 
+// Verify the shared translation before compiling it into the Metal runners.
+// Use the staged SDK copy, never the unverified download.
+const zig = manifest.layout.sdks.zig.root;
+const sdk = path.join(distPath, zig);
+const shaders = stageSparkShaders(sdk, process.env.ELECTROBUN_SPARK_SHADERS);
+
 // Keep the host-side AssemblyScript compiler in the devkit. Hutch selects
 // one runner at package time and leaves the compiler out of applications.
 const packageRoot = path.join(__dirname, "..");
@@ -94,6 +100,7 @@ execFileSync(platform === "win32" ? "python" : "python3", [
 	"src/hop/native/build-target.py",
 	"--arch", archName === "arm64" ? "aarch64" : "x86_64",
 	"--stage-devkit", distPath,
+	"--ui-shaders", path.join(sdk, "spark-native/shaders"),
 ], {
 	cwd: packageRoot,
 	stdio: "inherit",
@@ -126,6 +133,13 @@ if (platform === "darwin") {
 }
 
 if (platform === "linux") {
+	if (process.env.ELECTROBUN_LINUX_SYMBOLS_DIR) {
+		const { stageLinuxSymbols } = await import("./linux-release-symbols.mjs");
+		const files = stageLinuxSymbols(distPath, process.env.ELECTROBUN_LINUX_SYMBOLS_DIR, { arch: archName });
+		for (const { name, originalBytes, bytes } of files) {
+			console.log(`Staged ${name} without ${originalBytes - bytes} bytes of symbol data`);
+		}
+	}
 	const verifier = path.join(__dirname, "verify-linux-elf-abi.js");
 	execFileSync(process.execPath, [verifier, distPath], {
 		stdio: "inherit",
@@ -182,8 +196,6 @@ async function createTarballs() {
 		.readdirSync(distPath)
 		.filter((file) => file !== "cef");
 
-	const zig = manifest.layout.sdks.zig.root;
-	const shaders = stageSparkShaders(path.join(distPath, zig), process.env.ELECTROBUN_SPARK_SHADERS);
 	validateCoreEntries(distPath, coreFiles);
 	verifySparkExports(distPath, manifest);
 	const sparkFiles = verifySparkFiles(distPath, manifest);

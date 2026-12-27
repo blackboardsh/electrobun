@@ -12,10 +12,38 @@ test("alerts require matched history and account for noise and direction", () =>
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 test("paired comparisons cannot contaminate single-build histories", () => {
-  const result = spawnSync(process.execPath, [
-    fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", "app",
-    "--baseline-devkit", "control", "--runner", "local", "--history", "unused",
-  ], {encoding:"utf8"});
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Keep paired comparisons separate/);
+  for (const flags of [[], ["--editor"], ["--input", "--metal-timing"]]) {
+    const result = spawnSync(process.execPath, [
+      fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", "app", ...flags,
+      "--baseline-devkit", "control", "--runner", "local", "--history", "unused",
+    ], {encoding:"utf8"});
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Keep paired comparisons separate/);
+  }
+});
+
+test("paired history requires app comparisons and a runner label before launch", () => {
+  for (const [flags, error] of [
+    [[], /requires --baseline-devkit/],
+    [["--baseline-devkit", "control"], /Specify --runner/],
+    [["--baseline-devkit", "control", "--runner", " "], /Specify --runner/],
+    [["--baseline-devkit", "control", "--history", "other"], /Keep paired comparisons separate/],
+  ]) {
+    const result = spawnSync(process.execPath, [
+      fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", "app",
+      "--paired-history", "unused", ...flags,
+    ], {encoding:"utf8"});
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, error);
+  }
+});
+
+test("Metal timing is specific to the app suite", () => {
+  for (const suite of ["ui", "ipc"]) {
+    const result = spawnSync(process.execPath, [
+      fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", suite, "--metal-timing",
+    ], {encoding:"utf8"});
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Unsupported flag .*metal-timing/);
+  }
 });

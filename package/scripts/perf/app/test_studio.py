@@ -17,6 +17,28 @@ import studio
 
 @unittest.skipUnless(os.name == "posix", "uses POSIX process groups and selectable pipes")
 class TestStudio(unittest.TestCase):
+    def test_editor_excludes_button_probe(self):
+        with patch("studio.sys.argv", ["studio", "--input", "--editor"]), \
+                patch("studio.sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            studio.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--editor", stderr.getvalue().splitlines()[-1])
+
+    def test_editor_workload(self):
+        document = studio.editor_document()
+        self.assertTrue(document.isascii())
+        self.assertEqual(len(document.splitlines()), 2000)
+        self.assertEqual(len(document), 122890)
+        self.assertEqual(document.index("const entry_1000 = "), 60890)
+
+    @unittest.skipUnless(os.environ.get("HUTCH_ELECTROBUN_DEVKIT_ROOT"), "requires a trusted Hop compiler")
+    def test_editor_guest_acknowledges_only_valid_edits(self):
+        kit = Path(os.environ["HUTCH_ELECTROBUN_DEVKIT_ROOT"]).resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            resources = studio.compile_fixture(kit, Path(folder), studio.EDITOR, os.environ.copy())
+            subprocess.run(["node", studio.EDITOR / "check.mjs", resources / "main.wasm"],
+                           input=studio.editor_document(), text=True, timeout=30, check=True)
+
     def test_order_is_balanced_for_each_mode(self):
         roles = ("baseline", "candidate")
         initial = [(role, mode) for mode in studio.MODES for role in roles]
@@ -78,7 +100,8 @@ class TestStudio(unittest.TestCase):
                 (root / "MacOS/libElectrobunCore.dylib").write_bytes(kit.name.encode())
                 shutil.copytree(resources, root / "Resources")
 
-        def launch(app, sampler, cpu, seconds, durations):
+        def launch(app, sampler, cpu, seconds, durations, input_frames):
+            self.assertIsNone(input_frames)
             role = app.parent.parent.name
             launches.append((role, seconds))
             return {"mount_ms": len(launches) if role == "baseline" else 100}
@@ -109,6 +132,10 @@ class TestStudio(unittest.TestCase):
         self.assertEqual(baseline["metrics"]["releaseSmall.auto.mount_ms"], 6.5)
         self.assertEqual([r["launchIndex"] for r in result["samples"]], [1, 2])
         self.assertEqual([r["launchIndex"] for r in baseline["samples"]], [0, 3])
+        change = result["balancedDeltas"]["releaseSmall.auto.mount_ms"]
+        self.assertEqual(change["blocks"], 1)
+        self.assertEqual(change["median"], 93.5)
+        self.assertEqual(change["reference"], 6.5)
 
     def test_invalid_baseline_stops_before_compilation(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -167,6 +194,39 @@ class TestStudio(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.input_report(sequence)
 
+    def test_metal_timing_collects_late_callbacks_after_final_input(self):
+        reader, writer = os.pipe()
+        os.close(writer)
+        chunks = [b"Child process spawned with PID 98\nHop ready\n"]
+        for i in range(1, 22):
+            chunks.append(f"Studio dispatch {i} {i}.0\nStudio input {i} 1000000\n".encode())
+        chunks.extend([b"Studio dispatch en", b"d 22.0\n",
+                       b"[hop-metal] stream=1 frame=5 presented_s=21.02\n",
+                       b"[hop-metal] stream=1 frame=5 acquire_s=21.001 acquired_s=21.002 "
+                       b"submit_s=21.005 completed=1\n[hop-metal] strea", b""])
+        nearby, acks = [], []
+        with os.fdopen(reader, "rb") as stream, patch("studio.os.read", side_effect=chunks):
+            pid, values = studio.await_mount(stream, time.monotonic(), False, input_ms=acks, input_frames=nearby)
+        self.assertEqual(pid, 98)
+        self.assertEqual(acks, [1] * 20)
+        self.assertEqual(values["input_p50_ms"], 1)
+        self.assertEqual(len(nearby), 21)
+        self.assertEqual(nearby[-1]["dispatch_to_present_ms"], 20)
+
+    def test_metal_timing_rejects_fallback_and_incomplete_driver_output(self):
+        with self.assertRaisesRegex(RuntimeError, "software fallback"):
+            studio.parse_input_frames(b"Thunder CPU UI\n")
+        with self.assertRaisesRegex(RuntimeError, "dispatch sequence"):
+            studio.parse_input_frames(b"Studio dispatch 2 1.0\nStudio dispatch end 2.0\n")
+
+    def test_metal_timing_requires_an_instrumented_automatic_renderer(self):
+        for flags in ([], ["--input", "--cpu"], ["--editor", "--cpu"]):
+            with patch("studio.sys.argv", ["studio", "--metal-timing", *flags]), \
+                    patch("studio.sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                studio.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("--metal-timing requires", stderr.getvalue())
+
     def test_input_rejects_excessive_output_before_replies(self):
         reader, writer = os.pipe()
         os.close(writer)  # EOF keeps the descriptor selectable during mocked reads.
@@ -211,6 +271,51 @@ class TestStudio(unittest.TestCase):
                          {"pairs": 3, "median": -2, "mad": 8, "lower": 2, "higher": 1})
         with self.assertRaises(ValueError):
             studio.paired_deltas(after[::-1], before, "auto")
+        before[1]["values"] = after[1]["values"] = {}
+        with self.assertRaises(ValueError):
+            studio.paired_deltas(after, before, "auto", balanced={})
+
+    def test_blocks_cancel_linear_drift_and_exclude_a_trailing_round(self):
+        for order in ("abba", "shuffle"):
+            roles = {"candidate": [], "baseline": []}
+            for i, (role, mode) in enumerate(studio.schedule(studio.MODES, roles, 5, order, 42)):
+                # Steep common drift plus a real effect. The final unbalanced
+                # round has an artificial outlier and must stay out of blocks.
+                diff = 900 if i >= 16 else 4 if mode == "releaseFast" else -2
+                value = 100 + i * 10 + (diff if role == "candidate" else 0)
+                roles[role].append({"mode": mode, "launchIndex": i, "values": {"mount_ms": value}})
+            blocks = {}
+            adjacent = studio.paired_deltas(**roles, backend="auto", balanced=blocks)
+            for mode, expected in zip(studio.MODES, [-2, 4]):
+                key = mode + ".auto.mount_ms"
+                self.assertEqual(adjacent[key]["pairs"], 5)
+                self.assertEqual(blocks[key]["blocks"], 2)
+                self.assertEqual(blocks[key]["unmatchedPairs"], 1)
+                self.assertEqual(blocks[key]["median"], expected)
+                self.assertEqual(blocks[key]["mad"], 0)
+
+    def test_blocks_require_reversal_and_never_close_gaps_in_metal_coverage(self):
+        def launch(i, duration, missing=False):
+            frames = [{"status": "observed", "presentation": "missing",
+                       "gpu_ms": duration, "dispatch_to_submit_ms": 12} for _ in range(21)]
+            if missing:
+                del frames[4]["gpu_ms"]
+            return {"mode": "releaseFast", "launchIndex": i, "values": {}, "inputFrames": frames}
+        control = [launch(i, 1) for i in (0, 3, 4, 7)]
+        trial = [launch(1, 2, True), launch(2, 100), launch(5, 2), launch(6, 4)]
+        blocks = {}
+        adjacent = studio.paired_deltas(trial, control, "auto", balanced=blocks)
+        gpu = "releaseFast.auto.metal_gpu_p50_ms"
+        self.assertEqual(adjacent[gpu]["pairs"], 3)
+        self.assertEqual(blocks[gpu], {"blocks": 1, "missingPairs": 1, "unmatchedPairs": 1,
+                                      "lower": 0, "higher": 1, "median": 2, "mad": 0, "reference": 1})
+        self.assertEqual(blocks["releaseFast.auto.metal_dispatch_to_submit_p95_ms"]["blocks"], 2)
+        absent = "releaseFast.auto.metal_dispatch_to_present_p50_ms"
+        self.assertNotIn(absent, adjacent)
+        self.assertEqual(blocks[absent], {"blocks": 0, "missingPairs": 4, "unmatchedPairs": 0})
+        trial[1]["launchIndex"], control[1]["launchIndex"] = 3, 2
+        with self.assertRaisesRegex(ValueError, "reversed"):
+            studio.paired_deltas(trial, control, "auto", balanced={})
 
     def test_metrics_are_independent(self):
         rows = [{"mode": mode, "values": {"mount_ms": value}} for mode, value in

@@ -40,6 +40,24 @@ pub fn grant(path: []const u8, is_directory: bool) !void {
     }
 }
 
+// A failed multi-selection must never grant a subset of the paths. Preserve
+// earlier grants, including duplicates that appear in the same selection.
+pub fn grantSelection(paths: []const []const u8, folders: bool) !void {
+    var added: [256]u8 = undefined;
+    if (paths.len > added.len) return error.TooManyFiles;
+    var count: usize = 0;
+    errdefer for (added[0..count]) |index| {
+        const entry = grants.fetchRemove(paths[index]).?;
+        a.free(entry.key);
+    };
+    for (paths, 0..) |path, i| {
+        if (grants.contains(path)) continue;
+        try grant(path, folders);
+        added[count] = @intCast(i);
+        count += 1;
+    }
+}
+
 pub fn systemPath(alloc: std.mem.Allocator, name: []const u8) ![]const u8 {
     const paths = try eb.Paths.resolve(alloc, identity orelse return error.UnknownApp);
     inline for (@typeInfo(eb.Paths).@"struct".field_names) |field| {
@@ -218,6 +236,11 @@ pub fn access(op: i32, path: []const u8, bytes: []u8) !i32 {
 
 pub fn resetTestGrants() void {
     if (!@import("builtin").is_test) @compileError("test only");
+    shutdown();
+}
+
+pub fn shutdown() void {
+    identity = null;
     discardListing();
     var iter = grants.keyIterator();
     while (iter.next()) |key| a.free(key.*);
@@ -242,6 +265,9 @@ test "picker grants cover only selected files or descendants of an explicitly se
     try tmp.dir.writeFile(t.io, .{ .sub_path = "selected.txt", .data = "text" });
     try t.expectError(error.Denied, access(0, leaf, &.{}));
     try grant(leaf, false);
+    // Roll back only new grants, even when a failing selection has duplicates.
+    try t.expectError(error.InvalidFile, grantSelection(&.{ leaf, sibling, sibling, "relative" }, false));
+    try t.expect(!grants.contains(sibling));
     try t.expectEqual(4, try access(0, leaf, &.{}));
     try t.expectError(error.Denied, access(3, leaf, &.{}));
     try t.expectError(error.Denied, resolveShellFile(alloc, leaf, true));

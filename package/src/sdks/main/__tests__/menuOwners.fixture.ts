@@ -3,6 +3,10 @@ import { mock } from "bun:test";
 import { createMenuActionScope, deserializeMenuAction, retainedMenuDataCount } from "../proc/menuActions";
 
 let nextTray = 0;
+let removedTray = 0;
+let rejectCreation = false;
+let rejectShow = false;
+let menuWrites = 0;
 let rejectReplacement = false;
 const menus = new Map<string, any[]>();
 mock.module("../proc/native", () => ({ ffi: {
@@ -15,9 +19,15 @@ mock.module("../proc/native", () => ({ ffi: {
 		},
 	},
 	request: {
-		createTray: () => ++nextTray,
-		removeTray: ({ id }: { id: number }) => menus.delete(`tray:${id}`),
+		createTray: () => rejectCreation ? 0 : ++nextTray,
+		hideTray: () => {},
+		showTray: () => !rejectShow,
+		removeTray: ({ id }: { id: number }) => {
+			removedTray = id;
+			menus.delete(`tray:${id}`);
+		},
 		setTrayMenu: ({ id, menuConfig }: { id: number; menuConfig: string }) => {
+			menuWrites++;
 			if (rejectReplacement) throw new Error("Rejected tray menu");
 			menus.set(`tray:${id}`, JSON.parse(menuConfig));
 		},
@@ -69,6 +79,55 @@ try {
 		assert.equal(deserializeMenuAction(menus.get(`tray:${b.id}`)![0].action).data, "other data");
 		b.remove();
 		assert.equal(retainedMenuDataCount(), 0);
+	} else if (scenario === "tray-retry") {
+		const { default: events } = await import("../events/eventEmitter");
+		rejectCreation = true;
+		const tray = new Tray();
+		tray.setMenu([{ type: "normal", label: "Old", action: "old", data: "old" }]);
+		let clicks = 0;
+		tray.on("tray-clicked", () => { clicks++; });
+		tray.setVisible(true);
+		assert.equal(tray.visible, false);
+		assert.equal(menuWrites, 0);
+		assert.equal(retainedMenuDataCount(), 0);
+		tray.setMenu([{ type: "normal", label: "Open", action: "open", data: "new" }]);
+		rejectCreation = false;
+		rejectReplacement = true;
+		tray.setVisible(true);
+		assert.equal(tray.visible, false);
+		assert.equal(tray.id, 0);
+		assert.equal(Tray.getAll().length, 0);
+		assert.equal(removedTray, 1);
+		assert.equal(events.listenerCount("tray-clicked-0"), 0);
+		assert.equal(retainedMenuDataCount(), 0);
+		rejectReplacement = false;
+		tray.setVisible(true);
+		const id = tray.id;
+		assert.equal(Tray.getById(id), tray);
+		assert.equal(menuWrites, 2);
+		const saved = menus.get(`tray:${id}`)![0].action;
+		assert.deepEqual(deserializeMenuAction(saved), { action: "open", data: "new" });
+		assert.equal(retainedMenuDataCount(), 1);
+		events.emit(`tray-clicked-${id}`, {});
+		assert.equal(clicks, 1);
+
+		// Core owns the menu when hidden, even if a show attempt fails.
+		tray.setVisible(false);
+		rejectShow = true;
+		tray.setVisible(true);
+		assert.equal(tray.visible, false);
+		rejectShow = false;
+		tray.setVisible(true);
+		assert.equal(tray.visible, true);
+		assert.equal(tray.id, id);
+		assert.equal(menuWrites, 2);
+		assert.equal(deserializeMenuAction(saved).data, "new");
+		events.emit(`tray-clicked-${id}`, {});
+		assert.equal(clicks, 2);
+		tray.remove();
+		assert.equal(retainedMenuDataCount(), 0);
+		events.emit(`tray-clicked-${id}`, {});
+		assert.equal(clicks, 2);
 	} else if (scenario === "application-context") {
 		for (let generation = 0; generation < 4100; generation++) {
 			const menu = Array.from({ length: 16 }, (_, index) => ({ label: `Item ${index}`, action: "select", data: { generation, index } }));

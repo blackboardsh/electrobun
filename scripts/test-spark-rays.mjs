@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import assert from 'node:assert/strict'
+import { compileRayFixture, readRayFixture } from '../package/scripts/stage-spark-shaders.mjs'
 
 export async function testSparkRays({ temp, kit, resources, bin, suffix }) {
   const source = join(temp, 'ray-check.ts')
@@ -17,9 +18,10 @@ export async function testSparkRays({ temp, kit, resources, bin, suffix }) {
   let expected = false
   let shader = 'export const shader = ""'
   if (process.platform === 'darwin') {
-    const translated = join(temp, 'translated.ts')
-    execFileSync('python3', [join(ray, 'compile.py'), join(ray, 'query.wgsl'), '--spark', translated], { timeout: 30000 })
-    shader = readFileSync(translated, 'utf8')
+    const fixture = process.env.ELECTROBUN_SPARK_RAY_FIXTURE
+    const translated = fixture || join(temp, 'translated.ts')
+    if (!fixture) compileRayFixture(ray, translated)
+    shader = readRayFixture(ray, translated)
     // Check the machine independently so a stubbed full runner can't pass
     // unnoticed on a ray-capable Mac. CI VMs can lack Metal entirely.
     const probe = join(temp, 'probe')

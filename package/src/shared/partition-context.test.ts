@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { compileNativeCppHarness } from "../../scripts/native-cpp-harness.mjs";
 
 const nativeRoot = join(import.meta.dirname, "../native");
 const sharedHeader = readFileSync(
@@ -9,6 +12,21 @@ const sharedHeader = readFileSync(
 );
 
 describe("CEF partition request contexts", () => {
+	test("isolates profiles, retries failures and registers both resource schemes", () => {
+		const root = join(import.meta.dirname, "../..");
+		const scratch = mkdtempSync(join(tmpdir(), "electrobun-partition-"));
+		try {
+			const source = join(nativeRoot, "shared/partition_context_test.cpp");
+			const executable = join(scratch, process.platform === "win32" ? "partition.exe" : "partition");
+			compileNativeCppHarness({ root, source, executable });
+			const run = spawnSync(executable, { encoding: "utf8", windowsHide: true, timeout: 10_000 });
+			expect(run.status, run.error?.message ?? run.stderr).toBe(0);
+			expect(run.stdout).toContain("partition_context_test: passed");
+		} finally {
+			rmSync(scratch, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+		}
+	}, process.platform === "win32" ? 300_000 : 150_000);
+
 	test("selects the global profile only for persist:default", () => {
 		const defaultSelection = sharedHeader.indexOf(
 			'if (identifier == "persist:default")',

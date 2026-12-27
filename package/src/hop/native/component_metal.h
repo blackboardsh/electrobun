@@ -186,6 +186,7 @@ static NSString *const uiShader =
 struct MetalUI {
     CAMetalLayer *uiLayer;
     CALayer *uiBitmap;
+    unsigned retryInterval = 0, bitmapFramesLeft = 0;
     unsigned frames;
     unsigned timingID;
     MetalUIHistory history;
@@ -196,6 +197,29 @@ struct MetalUI {
     id<MTLTexture> maps[4];
     id<MTLTexture> layers[8];
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *images;
+
+    // A zero interval on a bitmap means forced software or unavailable Metal.
+    // Only count submissions. The host queries this several times per frame.
+    bool software() const {
+        return uiBitmap && (!retryInterval || bitmapFramesLeft);
+    }
+
+    void bitmapSubmitted() {
+        if (bitmapFramesLeft) --bitmapFramesLeft;
+    }
+
+    bool submitBitmap(unsigned w, unsigned h, const void *bytes, size_t len) {
+        if (!uiBitmap || len != size_t(w)*h*4 || !presentBitmap(uiBitmap,w,h,bytes)) return false;
+        bitmapSubmitted();
+        if (!frames++) fprintf(stderr, "Thunder CPU UI\n");
+        return true;
+    }
+
+    void clearBitmap() {
+        [uiBitmap removeFromSuperlayer];
+        uiBitmap = nil;
+        retryInterval = bitmapFramesLeft = 0;
+    }
 
     id<MTLTexture> atlasTexture(unsigned w, unsigned h, bool mono) {
         auto d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
@@ -209,8 +233,7 @@ struct MetalUI {
         for (auto &tex : maps) tex = nil;
         for (auto &tex : layers) tex = nil;
         images = nil;
-        [uiBitmap removeFromSuperlayer];
-        uiBitmap = nil;
+        clearBitmap();
         history = {};
         lastGradient = nil;
         frames = 0;
@@ -299,19 +322,20 @@ struct MetalUI {
     bool thunderUIRender(unsigned w,unsigned h,float scale,const void *bytes,size_t len,bool raster,
                          const uintptr_t (*records)[6] = nullptr, size_t imageCount = 0,
                          const uint32_t (*ops)[2] = nullptr, size_t opCount = 0) {
-        if (uiBitmap) {
-            if (!raster || len != size_t(w)*h*4 || !presentBitmap(uiBitmap,w,h,bytes)) return false;
-            if (!frames++) fprintf(stderr, "Thunder CPU UI\n");
-            return true;
-        }
+        if (raster && uiBitmap) return submitBitmap(w,h,bytes,len);
+        if (software()) return false;
         if (!CGSizeEqualToSize(uiLayer.drawableSize,CGSizeMake(w,h))) uiLayer.drawableSize=CGSizeMake(w,h);
         const double acquire = timingID ? CACurrentMediaTime() : 0;
         auto surface = [uiLayer nextDrawable];
         const double acquired = timingID ? CACurrentMediaTime() : 0;
         if (!surface) {
             history = {};
-            uiBitmap = bitmapLayer(uiLayer);
-            return raster && thunderUIRender(w,h,scale,bytes,len,true);
+            // Retry on the next real frame, backing off if drawables stay
+            // unavailable. The fallback for this frame never probes again.
+            if (!uiBitmap) uiBitmap = bitmapLayer(uiLayer);
+            retryInterval = retryInterval ? MIN(32u, retryInterval*2) : 1;
+            bitmapFramesLeft = retryInterval;
+            return raster && submitBitmap(w,h,bytes,len);
         }
         MetalUIDamage damage{};
         bool eligible = !raster && history.prepare(damage,surface.texture,w,h,scale,bytes,len,records,imageCount,ops,opCount);
@@ -328,6 +352,7 @@ struct MetalUI {
         [enc setFragmentSamplerState:uiSampler atIndex:0];
         if (raster) {
             auto texture = atlasTexture(w,h,false);
+            if (!texture) { [enc endEncoding]; return false; }
             [texture replaceRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0 withBytes:bytes bytesPerRow:w*4];
             [enc setRenderPipelineState:blitPipeline];
             [enc setFragmentTexture:texture atIndex:0];
@@ -484,6 +509,8 @@ struct MetalUI {
         }
         [cmd presentDrawable:surface];
         [cmd commit];
+        // Leave the previous bitmap visible through acquisition and encoding.
+        if (uiBitmap) clearBitmap();
         frames++;
         return true;
     }

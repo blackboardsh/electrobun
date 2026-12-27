@@ -38,7 +38,7 @@ function source(...events: LaunchEvent[]) {
 		registrations: () => registrations,
 		push(event: LaunchEvent) {
 			queued.push(new TextEncoder().encode(JSON.stringify(event)));
-			wake?.();
+			if (queued.length === 1) wake?.(); // Core coalesces until the FIFO empties.
 		},
 	};
 }
@@ -92,6 +92,58 @@ test("reentrant subscription drains older pending events before newly eligible o
 	expect(instances).toEqual([{ argv: second.argv, cwd: second.cwd }]);
 	expect(urls).toEqual([cold.url, file.url]);
 	s.watcher.stop();
+});
+
+test("specific listeners added during launch start with the next event", async () => {
+	const s = source(cold, file);
+	const urls: string[] = [];
+	const cancelled = () => urls.push("cancelled");
+	s.emitter.on("open-url", cancelled);
+	s.emitter.once("open-url", function (this: EventEmitter, event) {
+		expect(this).toBe(s.emitter);
+		urls.push(event.data.url);
+	});
+	s.emitter.once("launch", () => {
+		s.emitter.off("open-url", cancelled);
+		s.emitter.on("open-url", event => urls.push("late " + event.data.url));
+	});
+	await tick();
+	expect(urls).toEqual([cold.url, "late " + file.url]);
+	s.watcher.stop();
+});
+
+test("a failed launch handler cannot strand a coalesced FIFO or suppress other listeners", () => {
+	// Run the queued microtasks explicitly, catching the exception as a process
+	// uncaughtException handler would. No further Core wake until the last read.
+	const original = globalThis.queueMicrotask;
+	const tasks: Array<() => void> = [];
+	const failures: unknown[] = [];
+	const failure = new Error("failed handler");
+	const seen: string[] = [];
+	const s = source();
+	try {
+		globalThis.queueMicrotask = callback => { tasks.push(callback); };
+		s.emitter.once("launch", () => { throw failure; });
+		s.emitter.on("launch", event => seen.push(event.data.kind));
+		s.emitter.on("open-url", event => seen.push(event.data.url));
+		const flush = () => {
+			while (tasks.length) {
+				try { tasks.shift()!(); } catch (error) { failures.push(error); }
+			}
+		};
+		flush();
+		s.push(cold);
+		s.push(second);
+		flush();
+		s.push(file);
+		flush();
+	} finally {
+		globalThis.queueMicrotask = original;
+		s.watcher.stop();
+	}
+	expect(failures).toEqual([failure]);
+	expect(seen).toEqual(["url", cold.url, "second-instance", "file", file.url]);
+	expect(s.queued).toHaveLength(0);
 });
 
 test("bounded backlog resumes on subscription without consuming overflow", async () => {

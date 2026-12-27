@@ -6,6 +6,15 @@ an unavailable capability if the symbol is missing. Privileged entry points are
 for the trusted host. Never forward native pointers, process-wide registries or
 arbitrary command names to web content.
 
+## WebView creation permissions
+
+Call `setNextWebviewAllowedProtocols(views, appData)` immediately before
+`createWebview` on the same OS thread, after preparing all arguments.
+Each create attempt consumes that thread's settings even on failure. Without
+a setter call, the defaults allow `views://` and deny `appdata://`. A wrapper
+without the setter can only create views with those defaults. Use matching
+Core and native wrapper versions for concurrent creation.
+
 ## Native WebView lifecycle
 
 ```c

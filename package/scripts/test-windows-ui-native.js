@@ -93,7 +93,10 @@ function resolveNativeWrapper() {
 	const nativeInputs = [
 		join(packageRoot, "src", "native", "win", "nativeWrapper.cpp"),
 		...[
+			"pending_resize_queue.h",
 			"retained_view_callback.h",
+			"webview_html.cpp",
+			"webview_html.h",
 			"windows_dialog_options.h",
 			"windows_notifications.h",
 			"windows_dpi.h",
@@ -168,6 +171,7 @@ try {
 			"/UNDEBUG",
 			source,
 			frameScheduleSource,
+			join(packageRoot, "src", "native", "shared", "pending_resize_queue_test.cpp"),
 			join(packageRoot, "src", "native", "shared", "windows_hotkeys_test.cpp"),
 			`/Fo${temporaryDirectory}${sep}`,
 			`/Fe${binary}`,

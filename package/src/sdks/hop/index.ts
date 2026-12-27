@@ -105,12 +105,20 @@ export declare function resize(width: i32, height: i32): void
 export declare function setTitle(title: string): void
 @external("hop", "notify")
 export declare function notify(title: string, body: string): void
+const clipboardTextLimit: i32 = 1 << 20
 @external("hop", "clipboardReadText")
 declare function readClipboard(dest: usize, capacity: i32): i32
+// Preserve the zero-argument callback type and the original 64 KiB limit.
 export function clipboardReadText(): string {
-  const buffer = new Uint8Array(65536)
+  return clipboardReadTextBounded(65536)
+}
+// Read once into a caller-sized buffer. A second read could paste unrelated
+// text if another app changed the clipboard between a probe and a copy.
+export function clipboardReadTextBounded(maxBytes: i32): string {
+  if (maxBytes <= 0 || maxBytes > clipboardTextLimit) return ""
+  const buffer = new Uint8Array(maxBytes)
   const n = readClipboard(buffer.dataStart, buffer.length)
-  return n > 0 ? String.UTF8.decodeUnsafe(buffer.dataStart, n) : ""
+  return n > 0 && n <= buffer.length ? String.UTF8.decodeUnsafe(buffer.dataStart, n) : ""
 }
 @external("hop", "clipboardImage")
 declare function clipboardImage(write: i32, ptr: usize, capacity: i32): i32
@@ -174,7 +182,6 @@ export class NativeImage {
 }
 
 // Native desktop only. No file, generic format or browser-page capability.
-const clipboardTextLimit: i32 = 1 << 20
 @external("hop", "clipboardWriteHTML")
 declare function writeHTML(html: usize, htmlLen: i32, text: usize, textLen: i32, png: usize, pngLen: i32): i32
 @external("hop", "clipboardReadHTML")
@@ -758,6 +765,21 @@ declare function uiWindow(op: i32, handle: i32, name: string, aux: usize, capaci
 // Additional window ID during its UI handler or Thunder frame, zero otherwise.
 export function currentUIWindowId(): i32 { return uiWindow(6, 0, "", 0, 0) }
 
+// Yield the current native programmable overlay after this frame. The next
+// scene input, resize or requestSceneFrame() resumes normal pacing. Keep
+// drawing continuously when the host doesn't support the hint.
+export function waitForSceneInput(): bool {
+  if (isDefined(SPARK_NATIVE)) return uiWindow(7, 0, "", 0, 0) == 1
+  return false
+}
+
+// Use a guest window ID, with zero for the primary. Return false for a
+// closed window, a missing overlay or an unsupported host.
+export function requestSceneFrame(id: i32 = 0): bool {
+  if (isDefined(SPARK_NATIVE)) return id >= 0 && uiWindow(8, id, "", 0, 0) == 1
+  return false
+}
+
 // Snapshot of live BrowserWindow IDs in ascending order, including hidden
 // windows. Zero identifies an attached primary. Older hosts return null.
 export function listWindowIds(): Int32Array | null {
@@ -846,7 +868,9 @@ export class BrowserWindow {
   focus(): void { this.send(4) }
   move(x: i32, y: i32): void { this.send(5, "", x, y) }
   resize(width: i32, height: i32): void { this.send(6, "", width, height) }
-  maximize(): void { this.send(7) }
+  // Reports queue admission only. The window may close before dispatch.
+  tryMaximize(): bool { return this.send(7) == 1 }
+  maximize(): void { this.tryMaximize() }
   minimize(): void { this.send(8) }
   restore(): void { this.send(9) }
   fullscreen(enabled: bool): void { this.send(10, "", i32(enabled)) }

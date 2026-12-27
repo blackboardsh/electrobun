@@ -29,6 +29,46 @@ pub const Options = struct {
     ctx: ?*anyopaque = null,
 };
 
+// Standalone windows own their Dawn instance. Finish GPU initialization
+// before creating any AppKit object that can call back into a Window.
+const Startup = struct {
+    api: *wgpu.Api,
+    ctx: wgpu.Context,
+    surface: wgpu.Surface,
+    renderer: *gpu.Renderer,
+
+    fn init(gpa: std.mem.Allocator, fonts: @import("../text/font.zig").Backend, layer: *anyopaque, path: []const u8, comptime load: anytype) !Startup {
+        const api = try gpa.create(wgpu.Api);
+        errdefer gpa.destroy(api);
+        api.* = try load(path);
+        errdefer api.lib.close();
+        const instance = api.createInstance(null) orelse return error.NoInstance;
+        // Cancel pending AllowProcessEvents requests while the instance's
+        // library (including the late handle release functions) is loaded.
+        errdefer api.instanceRelease(instance);
+        var src = wgpu.SurfaceSourceMetalLayer{ .layer = layer };
+        const surface = api.instanceCreateSurface(instance, &.{ .next = &src.chain }) orelse return error.NoSurface;
+        errdefer api.surfaceRelease(surface);
+        const ctx = try wgpu.Context.createWithInstance(api, instance, surface);
+        errdefer api.adapterRelease(ctx.adapter);
+        errdefer api.deviceRelease(ctx.device);
+        errdefer api.queueRelease(ctx.queue);
+        const renderer = try gpu.Renderer.init(gpa, api, ctx, fonts, wgpu.TextureFormat.bgra8_unorm);
+        return .{ .api = api, .ctx = ctx, .surface = surface, .renderer = renderer };
+    }
+
+    fn discard(s: Startup, gpa: std.mem.Allocator) void {
+        s.renderer.deinit();
+        s.api.queueRelease(s.ctx.queue);
+        s.api.deviceRelease(s.ctx.device);
+        s.api.adapterRelease(s.ctx.adapter);
+        s.api.surfaceRelease(s.surface);
+        s.api.instanceRelease(s.ctx.instance);
+        s.api.lib.close();
+        gpa.destroy(s.api);
+    }
+};
+
 pub const Window = struct {
     gpa: std.mem.Allocator,
     ui: *ui_mod.Ui,
@@ -56,53 +96,44 @@ pub const Window = struct {
         const w = try gpa.create(Window);
         errdefer gpa.destroy(w);
         const app = msg(id, objc.class("NSApplication"), "sharedApplication", .{});
-        _ = msg(bool, app, "setActivationPolicy:", .{@as(isize, 0)});
+        const layer = msg(id, msg(id, objc.class("CAMetalLayer"), "alloc", .{}), "init", .{}) orelse return error.NoLayer;
+        defer _ = msg(void, layer, "release", .{});
+        _ = msg(void, layer, "setOpaque:", .{true});
+        const startup = try Startup.init(gpa, ui.fonts, layer, opts.dawn_path, wgpu.Api.load);
+        errdefer startup.discard(gpa);
 
+        _ = msg(bool, app, "setActivationPolicy:", .{@as(isize, 0)});
+        const cls = try viewClass();
         const style: usize = 1 | 2 | 4 | 8; // titled, closable, miniaturizable, resizable
         const rect = CGRect{ .origin = .{ .x = 200, .y = 200 }, .size = .{ .width = opts.width, .height = opts.height } };
-        const window = msg(id, msg(id, objc.class("NSWindow"), "alloc", .{}), "initWithContentRect:styleMask:backing:defer:", .{ rect, style, @as(usize, 2), false });
+        const window = msg(id, msg(id, objc.class("NSWindow"), "alloc", .{}), "initWithContentRect:styleMask:backing:defer:", .{ rect, style, @as(usize, 2), false }) orelse return error.NoWindow;
+        errdefer {
+            _ = msg(void, window, "close", .{});
+            _ = msg(void, window, "release", .{});
+        }
         _ = msg(void, window, "setTitle:", .{objc.nsString(opts.title)});
         _ = msg(void, window, "setReleasedWhenClosed:", .{false});
 
-        const cls = try viewClass();
-        const view = msg(id, msg(id, cls, "alloc", .{}), "initWithFrame:", .{CGRect{ .origin = .{ .x = 0, .y = 0 }, .size = rect.size }});
-        _ = objc.object_setInstanceVariable(view, "zigwin", w);
-        _ = msg(void, view, "setWantsLayer:", .{true});
-        const layer = msg(id, objc.class("CAMetalLayer"), "layer", .{});
-        _ = msg(void, view, "setLayer:", .{layer});
-        _ = msg(void, layer, "setOpaque:", .{true});
-        _ = msg(void, window, "setContentView:", .{view});
-        _ = msg(void, window, "setDelegate:", .{view});
-        _ = msg(bool, window, "makeFirstResponder:", .{view});
+        const view = msg(id, msg(id, cls, "alloc", .{}), "initWithFrame:", .{CGRect{ .origin = .{ .x = 0, .y = 0 }, .size = rect.size }}) orelse return error.NoView;
+        defer _ = msg(void, view, "release", .{});
         // mouse tracking
         const tracking_opts: usize = 0x01 | 0x02 | 0x80 | 0x200; // entered/exited, moved, active always, in visible rect
-        const area = msg(id, msg(id, objc.class("NSTrackingArea"), "alloc", .{}), "initWithRect:options:owner:userInfo:", .{ CGRect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = 0, .height = 0 } }, tracking_opts, view, @as(id, null) });
-        _ = msg(void, view, "addTrackingArea:", .{area});
-        _ = msg(void, window, "setAcceptsMouseMovedEvents:", .{true});
-
-        // WebGPU
-        const api = try gpa.create(wgpu.Api);
-        api.* = try wgpu.Api.load(opts.dawn_path);
-        const instance = api.createInstance(null) orelse return error.NoInstance;
-        var src = wgpu.SurfaceSourceMetalLayer{ .layer = layer.? };
-        const sd = wgpu.SurfaceDescriptor{ .next = &src.chain };
-        const surface = api.instanceCreateSurface(instance, &sd) orelse return error.NoSurface;
-        const ctx = try wgpu.Context.createWithInstance(api, instance, surface);
+        const area = msg(id, msg(id, objc.class("NSTrackingArea"), "alloc", .{}), "initWithRect:options:owner:userInfo:", .{ CGRect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = 0, .height = 0 } }, tracking_opts, view, @as(id, null) }) orelse return error.NoTrackingArea;
+        defer _ = msg(void, area, "release", .{});
 
         w.* = .{
             .gpa = gpa,
             .ui = ui,
             .opts = opts,
-            .api = api,
-            .ctx = ctx,
-            .renderer = undefined,
-            .surface = surface,
+            .api = startup.api,
+            .ctx = startup.ctx,
+            .renderer = startup.renderer,
+            .surface = startup.surface,
             .window = window,
             .view = view,
             .layer = layer,
             .io = io,
         };
-        w.renderer = try gpu.Renderer.init(gpa, api, ctx, ui.fonts, w.format);
         w.renderer.store = &ui.images;
         ui.images.io = io;
         w.start = w.clock();
@@ -115,6 +146,16 @@ pub const Window = struct {
             .begin_window_drag = beginDrag,
             .request_frame = requestFrame,
         };
+        // All fallible setup is complete. No error path can leave an
+        // observer, delegate or text-input callback pointing to freed state.
+        _ = objc.object_setInstanceVariable(view, "zigwin", w);
+        _ = msg(void, view, "setWantsLayer:", .{true});
+        _ = msg(void, view, "setLayer:", .{layer});
+        _ = msg(void, window, "setContentView:", .{view});
+        _ = msg(void, window, "setDelegate:", .{view});
+        _ = msg(bool, window, "makeFirstResponder:", .{view});
+        _ = msg(void, view, "addTrackingArea:", .{area});
+        _ = msg(void, window, "setAcceptsMouseMovedEvents:", .{true});
         // render loop timer (frames are only drawn when something changed)
         _ = msg(id, objc.class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", .{ @as(f64, 1.0 / 120.0), view, objc.sel("tick:"), @as(id, null), true });
         _ = msg(void, window, "center", .{});
@@ -179,7 +220,7 @@ pub const Window = struct {
         const view = w.api.textureCreateView(tex, null) orelse return;
         defer w.api.textureViewRelease(view);
         try w.renderer.present(view);
-        _ = w.api.surfacePresent(w.surface);
+        _ = w.ctx.presentSurface(w.surface);
         w.frames += 1;
     }
 
@@ -506,5 +547,100 @@ fn doCommand(self: id, _: SEL, selector: SEL) callconv(.c) void {
     if (selector == objc.sel("cancelOperation:")) {
         const w = win(self);
         w.composition_input.deliver(&w.ui.ix, null, 1, "", .{ .bytes = 0 }, .{});
+    }
+}
+
+test "standalone Dawn startup unwinds missing libraries, device refusals and late callbacks" {
+    const Probe = @import("../render/gpu_test_device.zig");
+    const Fake = struct {
+        var device: Probe = .{};
+        var mode: enum { refused, delayed, ready } = .refused;
+        var pending: ?wgpu.RequestDeviceCallbackInfo = null;
+        var instances: usize = 0;
+        var adapters: usize = 0;
+        var devices: usize = 0;
+        var queues: usize = 0;
+
+        fn load(_: []const u8) !wgpu.Api {
+            var api = Probe.api();
+            api.lib = try @import("../platform/dynlib.zig").DynLib.open("/usr/lib/libSystem.B.dylib");
+            api.createInstance = instance;
+            api.instanceRequestAdapter = requestAdapter;
+            api.adapterRequestDevice = requestDevice;
+            api.instanceProcessEvents = poll;
+            api.instanceRelease = shutdown;
+            api.adapterRelease = releaseAdapter;
+            api.deviceRelease = releaseDevice;
+            api.deviceGetQueue = queue;
+            api.queueRelease = releaseQueue;
+            api.adapterGetInfo = info;
+            return api;
+        }
+        fn instance(_: ?*const wgpu.InstanceDescriptor) callconv(.c) ?wgpu.Instance {
+            instances += 1;
+            return @ptrCast(&device);
+        }
+        fn poll(_: wgpu.Instance) callconv(.c) void {}
+        fn requestAdapter(_: wgpu.Instance, _: ?*const wgpu.RequestAdapterOptions, callback: wgpu.RequestAdapterCallbackInfo) callconv(.c) wgpu.Future {
+            adapters += 1;
+            callback.callback.?(1, @ptrCast(&device), .{}, callback.userdata1, null);
+            return .{ .id = 1 };
+        }
+        fn info(_: wgpu.Adapter, _: *wgpu.AdapterInfo) callconv(.c) u32 {
+            return 0;
+        }
+        fn requestDevice(_: wgpu.Adapter, _: ?*const wgpu.DeviceDescriptor, callback: wgpu.RequestDeviceCallbackInfo) callconv(.c) wgpu.Future {
+            switch (mode) {
+                .refused => callback.callback.?(2, null, .{}, callback.userdata1, null),
+                .delayed => pending = callback,
+                .ready => complete(callback),
+            }
+            return .{ .id = 2 };
+        }
+        fn complete(callback: wgpu.RequestDeviceCallbackInfo) void {
+            devices += 1;
+            callback.callback.?(1, @ptrCast(&device), .{}, callback.userdata1, null);
+        }
+        fn queue(_: wgpu.Device) callconv(.c) wgpu.Queue {
+            queues += 1;
+            return @ptrCast(&device);
+        }
+        fn releaseQueue(_: wgpu.Queue) callconv(.c) void {
+            queues -= 1;
+        }
+        fn releaseDevice(_: wgpu.Device) callconv(.c) void {
+            devices -= 1;
+        }
+        fn releaseAdapter(_: wgpu.Adapter) callconv(.c) void {
+            adapters -= 1;
+        }
+        fn shutdown(_: wgpu.Instance) callconv(.c) void {
+            std.debug.assert(device.live == 0 and adapters == 0 and queues == 0);
+            if (pending) |request| {
+                pending = null;
+                complete(request);
+            }
+            std.debug.assert(devices == 0);
+            instances -= 1;
+        }
+    };
+    const t = std.testing;
+    const fonts = try @import("../text/font.zig").MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const layer: *anyopaque = @ptrCast(&Fake.device);
+    for (0..5) |_| {
+        try t.expectError(error.NotFound, Startup.init(t.allocator, fonts, layer, "/dev/null/no-dawn.dylib", wgpu.Api.load));
+        for ([_]@TypeOf(Fake.mode){ .refused, .delayed, .ready }) |mode| {
+            Fake.device = .{};
+            Fake.mode = mode;
+            if (mode == .ready) {
+                Fake.device.fail_at = 1;
+                try t.expectError(error.Shader, Startup.init(t.allocator, fonts, layer, "", Fake.load));
+                Fake.device.fail_at = null;
+                const ready = try Startup.init(t.allocator, fonts, layer, "", Fake.load);
+                ready.discard(t.allocator);
+            } else try t.expectError(error.NoDevice, Startup.init(t.allocator, fonts, layer, "", Fake.load));
+            try t.expect(Fake.pending == null and Fake.instances == 0 and Fake.adapters == 0 and Fake.devices == 0 and Fake.queues == 0 and Fake.device.live == 0);
+        }
     }
 }

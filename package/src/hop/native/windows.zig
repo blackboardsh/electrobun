@@ -25,15 +25,17 @@ const Callback = *const fn ([]const u8, i32, i32) void;
 var core: *eb.Core = undefined;
 var callback: Callback = undefined;
 var detached: *const fn (u32) void = undefined;
+var scene_blur: ?*const fn (i32) void = null;
 var primary = Window{ .id = 0 };
 var children: [32]Window = @splat(.{});
 var serial: i32 = 0;
 var queue: std.ArrayList(Message) = .empty;
 
-pub fn init(host: *eb.Core, notify: Callback, cleanup: *const fn (u32) void) void {
+pub fn init(host: *eb.Core, notify: Callback, cleanup: *const fn (u32) void, reset_input: ?*const fn (i32) void) void {
     core = host;
     callback = notify;
     detached = cleanup;
+    scene_blur = reset_input;
 }
 pub fn attachPrimary(native: u32) void {
     primary.native = native;
@@ -155,8 +157,38 @@ fn focus(native: u32) callconv(.c) void {
     if (byNative(native)) |w| emit(w, 3);
 }
 fn blur(native: u32) callconv(.c) void {
-    if (byNative(native)) |w| emit(w, 4);
+    const w = byNative(native) orelse return;
+    // Clear held controls before a later key-down can arrive. The guest's
+    // blur handler remains queued and is optional even for a live scene.
+    if (scene_blur) |reset| reset(w.id);
+    emit(w, 4);
 }
+test "blur resets the live guest window even without a subscribed event handler" {
+    const Mock = struct {
+        var id: i32 = -1;
+        fn reset(handle: i32) void {
+            id = handle;
+        }
+    };
+    const old = scene_blur;
+    scene_blur = Mock.reset;
+    defer {
+        scene_blur = old;
+        primary = .{ .id = 0 };
+        children = @splat(.{});
+    }
+    primary.native = 100;
+    children[0] = .{ .id = 8, .native = 102 };
+    blur(100);
+    try std.testing.expectEqual(0, Mock.id);
+    blur(102);
+    try std.testing.expectEqual(8, Mock.id);
+    children[0] = .{ .id = 9, .native = 103 };
+    blur(102);
+    try std.testing.expectEqual(8, Mock.id);
+    try std.testing.expectEqual(0, queue.items.len);
+}
+
 fn move(native: u32, _: f64, _: f64) callconv(.c) void {
     if (byNative(native)) |w| emit(w, 5);
 }
@@ -387,4 +419,19 @@ test "parent changes resolve only guest IDs and reject closed owners before disp
     try std.testing.expectError(error.InvalidHandle, configure(&host, attach));
     try std.testing.expectEqual(0, try configure(&host, .{ .op = 27, .id = 5, .x = -1 }));
     try std.testing.expectEqual(0, host.owner);
+}
+
+test "window restore can queue its frame but run out of room for maximize" {
+    // Seed a nonempty queue so the first post does not need a platform loop.
+    try std.testing.expectEqual(0, queue.items.len);
+    defer {
+        queue.deinit(a);
+        queue = .empty;
+    }
+    try queue.append(a, .{ .id = 0, .op = 7 });
+    for (1..1023) |_| try std.testing.expectEqual(1, command(7, 0, "", 0, 0, null));
+    try std.testing.expectEqual(1, command(18, 0, "800,500", 0, 32, null));
+    try std.testing.expectEqual(0, command(7, 0, "", 0, 0, null));
+    try std.testing.expectEqual(1024, queue.items.len);
+    try std.testing.expectEqual(18, queue.items[1023].op);
 }

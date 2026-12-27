@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { compile } from './compiler.js'
 import { launch } from './guest.js'
+import { desktopImports } from './desktop.js'
 
 const sdk = readFileSync(new URL('../../sdks/hop/index.ts', import.meta.url), 'utf8')
 const module = await WebAssembly.compile(await compile(`
@@ -71,19 +72,29 @@ assert.equal(reads.length, 0)
 
 // A guest using the original helpers must still link without any new imports.
 const legacy = await WebAssembly.compile(await compile(`
-import { clipboardReadImage, clipboardWriteImage, clipboardReadText, clipboardWriteText } from "electrobun"
+import { clipboardReadImage, clipboardWriteImage, clipboardReadText, clipboardReadTextBounded, clipboardWriteText } from "electrobun"
+export function defaultText(): string {
+  const callback: () => string = clipboardReadText
+  return callback()
+}
+export function boundedText(limit: i32): string { return clipboardReadTextBounded(limit) }
 export function check(): bool {
   clipboardWriteText("copy")
   const image = clipboardReadImage()
   return clipboardReadText() == "text" && image !== null && clipboardWriteImage(image)
 }
 `, sdk, undefined, { native: true }))
+const capacities = []
+let clipboard = 'text'
 const legacyInstance = await WebAssembly.instantiate(legacy, {
   env: { abort() { throw Error('unexpected legacy guest abort') } },
   hop: {
     clipboardWriteText() {},
-    clipboardReadText(p) {
-      const data = Buffer.from('text')
+    clipboardReadText(p, capacity) {
+      capacities.push(capacity)
+      if (typeof clipboard === 'number') return clipboard
+      const data = Buffer.from(clipboard)
+      if (data.length > capacity) return 0
       data.copy(Buffer.from(legacyInstance.exports.memory.buffer, p, data.length))
       return data.length
     },
@@ -98,4 +109,33 @@ const legacyInstance = await WebAssembly.instantiate(legacy, {
   },
 })
 assert.ok(legacyInstance.exports.check())
-console.log('Native Spark HTML and legacy clipboard guest checks passed')
+function text(instance, ptr) {
+  const memory = instance.exports.memory.buffer
+  const length = new DataView(memory).getUint32(ptr - 4, true)
+  return Buffer.from(memory, ptr, length).toString('utf16le')
+}
+const large = 'x'.repeat(65534) + '雪' // 65,537 UTF-8 bytes
+clipboard = large
+assert.equal(text(legacyInstance, legacyInstance.exports.defaultText()), '')
+assert.equal(text(legacyInstance, legacyInstance.exports.boundedText(65537)), large)
+clipboard = 'changed'
+assert.equal(text(legacyInstance, legacyInstance.exports.boundedText(7)), clipboard)
+clipboard = 'x'.repeat((1 << 20) + 1)
+assert.equal(text(legacyInstance, legacyInstance.exports.boundedText(1 << 20)), '')
+for (const limit of [-1, 0, (1 << 20) + 1])
+  assert.equal(text(legacyInstance, legacyInstance.exports.boundedText(limit)), '')
+assert.deepEqual(capacities, [65536, 65536, 65537, 7, 1 << 20])
+for (const invalid of [-1, 9]) {
+  clipboard = invalid
+  assert.equal(text(legacyInstance, legacyInstance.exports.boundedText(8)), '')
+}
+
+// Spark OS uses only its virtual clipboard, with the same original import.
+const virtual = desktopImports(() => tab.exports.memory.buffer, assert.fail, assert.fail, {})
+const tab = await WebAssembly.instantiate(legacy, {
+  env: { abort: assert.fail }, hop: virtual.methods,
+})
+virtual.sync({ clipboard: large })
+assert.equal(text(tab, tab.exports.defaultText()), '')
+assert.equal(text(tab, tab.exports.boundedText(65537)), large)
+console.log('Native Spark HTML, virtual and legacy clipboard guest checks passed')

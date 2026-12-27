@@ -5,6 +5,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <webkit2/webkit2.h>
 
 namespace electrobun {
@@ -117,6 +118,11 @@ class WebKitDownloadSession {
             if (action == 1) {
                 if (!timer) return 2;
                 if (!path || !g_path_is_absolute(path) || !g_utf8_validate(path, -1, nullptr)) return 5;
+                // A nonexistent parent can make directory-only paths pass
+                // both file tests. Keep the host's decision open for retry.
+                const std::string_view candidate(path);
+                const auto leaf = candidate.substr(candidate.rfind('/') + 1);
+                if (leaf.empty() || leaf == "." || leaf == "..") return 5;
                 if (g_file_test(path, G_FILE_TEST_EXISTS) || g_file_test(path, G_FILE_TEST_IS_SYMLINK))
                     return 2;
                 g_autofree gchar* uri = g_filename_to_uri(path, nullptr, nullptr);

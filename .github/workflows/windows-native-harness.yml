@@ -11,6 +11,14 @@ on:
           - both
           - windows-x64
           - windows-arm64
+      signing:
+        description: Also test certificate isolation and cleanup on signing-enabled runners
+        type: boolean
+        default: false
+      core_architecture:
+        description: Compare staged and locally compiled Core tests on native Windows ARM
+        type: boolean
+        default: false
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
@@ -21,6 +29,13 @@ permissions:
   contents: read
 
 jobs:
+  core-architecture:
+    if: inputs.core_architecture
+    uses: ./.github/workflows/windows-core-sync.yml
+    with:
+      ref: ${{ github.sha }}
+      compare: true
+
   native-harness:
     strategy:
       fail-fast: false
@@ -48,12 +63,20 @@ jobs:
           channel: canary
       - name: Test diagnostic and MSVC environment contracts
         run: node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs
+      - name: Test Windows signing certificate lifecycle
+        if: inputs.signing && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
+        env:
+          ELECTROBUN_WINDOWS_SIGNING_PWSH: ${{ matrix.arch == 'arm64' && '1' || '0' }}
+        run: node --test package/scripts/windows-signing-batches.test.mjs package/scripts/windows-signing-test.test.mjs
       - name: Compile and run native C++ harnesses
         working-directory: package
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
           ELECTROBUN_NATIVE_HARNESS_LOG_DIR: ${{ runner.temp }}/electrobun-native-harness
         run: node scripts/test-windows-native-harness.mjs
+      - name: Exercise Windows UI handlers and timer replacement
+        working-directory: package
+        run: node scripts/test-windows-ui-native.js
       - name: Retain native harness diagnostics
         if: always()
         uses: actions/upload-artifact@v6

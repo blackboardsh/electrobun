@@ -9,6 +9,7 @@ export const zigSdkFiles = ["electrobun.zig", "window_state.zig", "sidecar_rpc.z
 export const componentFiles = [
 	"component_build.zig",
 	"component_presenter.zig",
+	"component_device.zig",
 	"component_vm.zig",
 	"aot/component_vm.zig",
 	"aot/guest.zig",

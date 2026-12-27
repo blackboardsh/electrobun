@@ -17,6 +17,9 @@ const LINUX_INPUTS = [
 ];
 const MACOS_RELEASE_INPUT = "package/scripts/macos-release.js";
 const WINDOWS_ENVIRONMENT_INPUT = "package/scripts/windows-msvc-environment.mjs";
+const WINDOWS_TARGET_INPUT = "package/src/shared/windows-build-target.ts";
+const CEF_RECIPE_INPUT = "package/scripts/cef-wrapper-recipe.ts";
+const DESKTOP_INPUTS = [...LINUX_INPUTS, CEF_RECIPE_INPUT, MACOS_RELEASE_INPUT, WINDOWS_ENVIRONMENT_INPUT, WINDOWS_TARGET_INPUT];
 const MACOS_IDENTITY_KEYS = [
 	"arch", "osVersion", "osBuild", "developerDir", "xcode", "clang", "clangPath",
 	"sdkPath", "sdkVersion", "sdkBuild", "cmake",
@@ -63,7 +66,7 @@ function temporaryRoot(t) {
 function fixture(t, platform = "darwin") {
 	const root = temporaryRoot(t);
 	const repositoryRoot = join(root, "repository");
-	writeInputs(repositoryRoot, [...LINUX_INPUTS, MACOS_RELEASE_INPUT, WINDOWS_ENVIRONMENT_INPUT]);
+	writeInputs(repositoryRoot, DESKTOP_INPUTS);
 	const cacheRoot = join(root, "cache-volume");
 	const cacheAlias = join(root, "cache-alias");
 	mkdirSync(cacheRoot);
@@ -115,15 +118,16 @@ function fixture(t, platform = "darwin") {
 
 test("desktop support preserves the exact Linux schema-1 fingerprint and input list", (t) => {
 	const root = temporaryRoot(t);
-	writeInputs(root, [...LINUX_INPUTS, MACOS_RELEASE_INPUT, WINDOWS_ENVIRONMENT_INPUT]);
+	writeInputs(root, DESKTOP_INPUTS);
 	assert.deepEqual(VENDOR_INPUTS, LINUX_INPUTS);
-	assert.deepEqual(MACOS_VENDOR_INPUTS, [...LINUX_INPUTS, MACOS_RELEASE_INPUT]);
-	assert.deepEqual(WINDOWS_VENDOR_INPUTS, [...LINUX_INPUTS, WINDOWS_ENVIRONMENT_INPUT]);
+	assert.deepEqual(MACOS_VENDOR_INPUTS, [...LINUX_INPUTS, CEF_RECIPE_INPUT, MACOS_RELEASE_INPUT]);
+	assert.deepEqual(WINDOWS_VENDOR_INPUTS, [...LINUX_INPUTS, CEF_RECIPE_INPUT, WINDOWS_ENVIRONMENT_INPUT, WINDOWS_TARGET_INPUT]);
 	const identity = { arch: "x64", osRelease: "Ubuntu 24.04", gcc: "gcc 13", gxx: "g++ 13", cmake: "cmake 3.28" };
 	const expected = "f1f0038575abff4cadd7bd4fe12c990f931b27d0376be37bda3f2066b3469736";
 	assert.equal(vendorFingerprint(root, identity), expected);
 	writeFileSync(join(root, MACOS_RELEASE_INPUT), "changed macOS deployment policy\n");
 	writeFileSync(join(root, WINDOWS_ENVIRONMENT_INPUT), "changed Windows compiler environment\n");
+	writeFileSync(join(root, CEF_RECIPE_INPUT), "changed desktop CEF flags\n");
 	assert.equal(vendorFingerprint(root, identity), expected);
 });
 
@@ -182,20 +186,34 @@ for (const platform of ["darwin", "win32"]) {
 		for (const { path } of mounts.slice(1)) assert.equal(readFileSync(join(path, "compiler-data"), "utf8"), "reusable compiler output");
 	});
 
+	test(`${platform} invalidates the vendor volume when static CEF flags change`, (t) => {
+		const { repositoryRoot, vendors, run } = fixture(t, platform);
+		const first = run("prepare");
+		writeFileSync(join(vendors, "stale"), "old CEF wrapper");
+		run("record");
+		writeFileSync(join(repositoryRoot, CEF_RECIPE_INPUT), "changed CEF wrapper flags\n");
+		const next = run("prepare");
+		assert.equal(next.reason, "fingerprint-changed");
+		assert.notEqual(next.fingerprint, first.fingerprint);
+		assert.equal(existsSync(join(vendors, "stale")), false);
+	});
+
 	test(`${platform} rejects successful vendor metadata from the former whole-directory compiler cache layout`, (t) => {
 		const { repositoryRoot, vendors, identity, run } = fixture(t, platform);
 		const hash = (value) => createHash("sha256").update(value).digest("hex");
 		// This is the previous desktop fingerprint format, before a layout
 		// discriminator separated dedicated compiler storage from whole
 		// project .zig-cache mounts that also held runtime fixtures.
-		const oldFingerprint = hash(JSON.stringify({
+		const withoutLayout = (inputs) => hash(JSON.stringify({
 			schema: 1, platform,
 			identity: Object.fromEntries((platform === "darwin" ? MACOS_IDENTITY_KEYS : WINDOWS_IDENTITY_KEYS).map((key) => [key, identity[key]])),
-			inputs: [...LINUX_INPUTS, platform === "darwin" ? MACOS_RELEASE_INPUT : WINDOWS_ENVIRONMENT_INPUT]
-				.map((path) => [path, hash(readFileSync(join(repositoryRoot, path)))]),
+			inputs: inputs.map((path) => [path, hash(readFileSync(join(repositoryRoot, path)))]),
 		}));
+		const oldFingerprint = withoutLayout([...LINUX_INPUTS, platform === "darwin" ? MACOS_RELEASE_INPUT : WINDOWS_ENVIRONMENT_INPUT]);
 		const first = run("prepare");
 		assert.notEqual(first.fingerprint, oldFingerprint);
+		// A change in the input list must not mask loss of the layout discriminator.
+		assert.notEqual(first.fingerprint, withoutLayout(platform === "darwin" ? MACOS_VENDOR_INPUTS : WINDOWS_VENDOR_INPUTS));
 		run("record");
 		const metadataPath = join(vendors, METADATA_FILENAME);
 		const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));

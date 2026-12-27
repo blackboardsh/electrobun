@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Measure the packaged Component Studio Spark child on macOS. See README.md."""
+"""Measure the packaged Component Studio Spark child on desktop. See README.md."""
 import argparse
+from contextlib import ExitStack
 import ctypes
 import gzip
 import hashlib
@@ -20,12 +21,22 @@ import sys
 import tempfile
 import time
 
+import metal
+
 
 PACKAGE = Path(__file__).resolve().parents[3]
 TEMPLATE = PACKAGE.parent / "templates/spark-ui-kitchen-sink"
 MODES = ("releaseSmall", "releaseFast")
 SETTLE_SECONDS = 1.5
 INPUT = Path(__file__).resolve().parent / "input"
+EDITOR = INPUT.parent / "editor"
+INPUT_SEQUENCE = list(range(1, 22))  # Initial acknowledgement plus 20 steady inputs.
+
+
+def editor_document():
+    # Keep the document and insertion point aligned with ui/bench.zig.
+    return "".join("const entry_%d = { name: 'Electrobun', status: 'pending' };\n" % line
+                   for line in range(2000))
 
 
 class Usage(ctypes.Structure):
@@ -68,17 +79,23 @@ class Sampler:
         }
 
 
-def install_input_driver(app):
+def install_input_driver(app, editor=False, metal_timing=False):
     # Link a test-only shim in the scratch bundle. Re-export the real wrapper
     # with a distinct install name so dyld resolves the original implementation.
     folder = app / "Contents/MacOS"
     wrapper = folder / "libNativeWrapper.dylib"
     original = wrapper.rename(folder / "PerfOriginal.dylib")
+    flags = []
+    if metal_timing:
+        flags.extend(["-DINPUT_METAL_TIMING", "-framework", "QuartzCore"])
+    if editor:
+        caret = editor_document().index("const entry_1000 = ")
+        flags.append(f"-DEDITOR_CARET={caret}")
     for command in (
         ["xcrun", "install_name_tool", "-id", "@loader_path/PerfOriginal.dylib", original],
         ["codesign", "--force", "--sign", "-", original],
         ["xcrun", "clang", "-O2", "-dynamiclib", "-fobjc-arc", "-framework", "AppKit",
-         INPUT / "driver.m", "-install_name", "@executable_path/libNativeWrapper.dylib",
+         *flags, INPUT / "driver.m", "-install_name", "@executable_path/libNativeWrapper.dylib",
          "-Xlinker", "-reexport_library", "-Xlinker", original, "-o", wrapper],
     ):
         subprocess.run(command, check=True, stdout=sys.stderr, timeout=60)
@@ -89,6 +106,12 @@ def compile_fixture(kit, work, template, env):
     resources.mkdir()
     for name in ("view.html", "style.css"):
         shutil.copyfile(template / name, resources / name)
+    if template == EDITOR:
+        # Opening braces introduce template expressions. Let Spark insert
+        # the literal character at mount, before the first text edit.
+        view = resources / "view.html"
+        html = view.read_text().replace("DOCUMENT", editor_document().replace("{", "{openBrace}"))
+        view.write_bytes(html.encode("utf-8"))  # Keep the caret byte offset independent of host newlines.
     subprocess.run(["node", kit / "hop-compiler.mjs", template / "main.ts", resources / "main.wasm"],
                    check=True, stdout=sys.stderr, env=env, timeout=120)
     return resources
@@ -124,7 +147,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build(kit, work, modes, resources, workload, env, instrument):
+def build(kit, work, modes, resources, workload, env, instrument, metal_timing=False, target="macos"):
     work.mkdir()
     apps = {}
     for mode in modes:
@@ -135,25 +158,49 @@ def build(kit, work, modes, resources, workload, env, instrument):
         }))
         subprocess.run(["node", kit / "spark-bundle.mjs", kit, resources, work / mode, config],
                        check=True, stdout=sys.stderr, env=env, timeout=300)
-        apps[mode] = work / mode / "PerfStudio.app"
+        apps[mode] = work / mode / ("PerfStudio.app" if target == "macos" else "PerfStudio")
+        root = apps[mode] / "Contents" if target == "macos" else apps[mode]
         for name, expected in workload.items():
             if mode == "releaseFast" and name == "main.wasm":
                 continue  # Compiled into the native guest by this devkit.
-            if digest(apps[mode] / "Contents/Resources" / name) != expected:
+            if digest(root / "Resources" / name) != expected:
                 raise RuntimeError(f"Bundler changed {name} for {mode} in {work}")
-        if instrument:
-            install_input_driver(apps[mode])
+        if instrument and target == "macos":
+            install_input_driver(apps[mode], instrument == EDITOR, metal_timing)
     return apps
 
 
-def await_mount(stream, start, cpu, timeout=20, input_ms=None):
+def ack_metrics(first_ms, input_ms):
+    if len(input_ms) != len(INPUT_SEQUENCE) - 1:
+        raise RuntimeError("Unexpected input sample count")
+    return {
+        "first_interactive_ms": first_ms,
+        "input_p50_ms": statistics.median(input_ms),
+        "input_p95_ms": sorted(input_ms)[math.ceil(0.95 * len(input_ms)) - 1],
+    }
+
+
+def parse_input_frames(log):
+    if b"Thunder CPU UI" in log:
+        raise RuntimeError("Metal timing unavailable after a software fallback")
+    events = re.findall(rb"Studio dispatch (\d+|end) (\S+)\n", log)
+    if [n for n, _ in events] != [str(i).encode() for i in INPUT_SEQUENCE] + [b"end"]:
+        raise RuntimeError("Unexpected Metal dispatch sequence")
+    # Exclude a partial line at the drain deadline.
+    lines = log.rpartition(b"\n")[0].decode("utf-8", "replace").splitlines()
+    return list(metal.input_frames(lines, [float(stamp) for _, stamp in events]))
+
+
+def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None):
     # Pipe reads can split the PID or combine multiple markers in a single read.
     log = bytearray()
     times = {}
+    deadline = start + timeout
+    draining = False
     with selectors.DefaultSelector() as selector:
         selector.register(stream, selectors.EVENT_READ)
         while True:
-            remaining = start + timeout - time.monotonic()
+            remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
                 break
             data = os.read(stream.fileno(), 65536)
@@ -163,6 +210,8 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None):
             if len(log) + len(data) > 1024 * 1024:
                 raise RuntimeError("Spark launch output exceeded 1 MiB before all markers arrived")
             log.extend(data)
+            if draining:
+                continue
             pid = re.search(rb"Child process spawned with PID (\d+)\r?\n", log)
             if pid:
                 times.setdefault("spawn_ms", stamp)
@@ -176,15 +225,23 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None):
                 replies = re.findall(rb"Studio input (\d+) (\d+)\n", log)
                 if replies:
                     times.setdefault("first_interactive_ms", stamp)
-                if len(replies) < 21:
+                if len(replies) < len(INPUT_SEQUENCE):
                     continue
-                if [int(n) for n, ns in replies] != list(range(1, 22)):
+                if [int(n) for n, _ in replies] != INPUT_SEQUENCE:
                     raise RuntimeError("Unexpected input response sequence")
                 input_ms[:] = [int(ns) / 1e6 for n, ns in replies[1:]]
-                times["input_p50_ms"] = statistics.median(input_ms)
-                times["input_p95_ms"] = sorted(input_ms)[math.ceil(0.95 * len(input_ms)) - 1]
+                times.update(ack_metrics(times["first_interactive_ms"], input_ms))
             if pid and "mount_ms" in times and (not cpu or "bitmap_submit_ms" in times):
-                return int(pid[1]), times
+                if input_frames is None:
+                    return int(pid[1]), times
+                if re.search(rb"Studio dispatch end \S+\n", log):
+                    # Completion and presentation callbacks can lag the input
+                    # stream. Keep reading without waiting on missing callbacks.
+                    draining = True
+                    deadline = min(deadline, time.monotonic() + 0.25)
+    if draining:
+        input_frames.extend(parse_input_frames(log))
+        return int(pid[1]), times
     raise RuntimeError(f"Missing Spark launch markers. Last output {log[-1024:]!r}")
 
 
@@ -202,14 +259,16 @@ def stop_group(process):
         raise RuntimeError("Spark failed to stop on SIGTERM")
 
 
-def run(app, sampler, cpu, seconds, input_ms=None):
+def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None):
     env = dict(os.environ, HOP_FORCE_CPU="1" if cpu else "0")
+    if input_frames is not None:
+        env["HOP_UI_METAL_TIMING"] = "1"
     binary = app / "Contents/MacOS/launcher"
     start = time.monotonic()
     process = subprocess.Popen([binary], cwd=binary.parent, start_new_session=True,
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        pid, values = await_mount(process.stdout, start, cpu, input_ms=input_ms)
+        pid, values = await_mount(process.stdout, start, cpu, input_ms=input_ms, input_frames=input_frames)
         if pid <= 0 or os.getpgid(pid) != process.pid or pid == process.pid:
             raise RuntimeError("Unexpected Spark child process")
         if input_ms is None:
@@ -232,26 +291,70 @@ def summarize(rows, backend):
     return metrics
 
 
-def paired_deltas(candidate, baseline, backend):
-    """Compare adjacent launches, keeping the guest modes separate."""
+def launch_metrics(row):
+    """Omit sparse timing estimates from comparisons without dropping the launch."""
+    if "inputFrames" not in row:
+        return row["values"]
+    values = dict(row["values"])
+    timing = metal.summarize_inputs([row["inputFrames"]])
+    for key in ("dispatch_to_submit_ms", "gpu_ms", "dispatch_to_present_ms"):
+        complete = timing[key]["samples"] == len(INPUT_SEQUENCE) - 1
+        for percentile in ("p50", "p95"):
+            name = f"metal_{key[:-3]}_{percentile}_ms"
+            values[name] = timing[key][percentile] if complete else None
+    return values
+
+
+def change_stats(values):
+    if not values:
+        return {}
+    center = statistics.median(values)
+    return {
+        "median": center, "mad": statistics.median(abs(x - center) for x in values),
+        "lower": sum(x < 0 for x in values), "higher": sum(x > 0 for x in values),
+    }
+
+
+def paired_deltas(candidate, baseline, backend, *, balanced=None):
+    """Compare adjacent launches and, optionally, complete opposite-order blocks."""
     if len(candidate) != len(baseline):
         raise ValueError("Different launch counts")
     differences = {}
-    for after, before in zip(candidate, baseline):
-        if (after["mode"] != before["mode"] or abs(after["launchIndex"] - before["launchIndex"]) != 1
-                or after["values"].keys() != before["values"].keys()):
+    names_by_mode = {}
+    for index, (after, before) in enumerate(zip(candidate, baseline)):
+        a, b = launch_metrics(after), launch_metrics(before)
+        expected = names_by_mode.setdefault(after["mode"], a.keys())
+        if (after["mode"] != before["mode"] or a.keys() != b.keys() or a.keys() != expected
+                or {after["launchIndex"], before["launchIndex"]} != {2 * index, 2 * index + 1}):
             raise ValueError("Mismatched launch pair")
-        for name, value in after["values"].items():
+        first = before["launchIndex"] < after["launchIndex"]
+        for name, value in a.items():
             key = f'{after["mode"]}.{backend}.{name}'
-            differences.setdefault(key, []).append(value - before["values"][name])
+            delta = value - b[name] if value is not None and b[name] is not None else None
+            differences.setdefault(key, []).append((first, delta, b[name]))
     result = {}
-    for name, values in differences.items():
-        center = statistics.median(values)
-        result[name] = {
-            "pairs": len(values), "median": center,
-            "mad": statistics.median(abs(x - center) for x in values),
-            "lower": sum(x < 0 for x in values), "higher": sum(x > 0 for x in values),
+    for name, pairs in differences.items():
+        values = [d for _, d, _ in pairs if d is not None]
+        if values:
+            result[name] = {"pairs": len(values), **change_stats(values)}
+        if balanced is None:
+            continue
+        # Keep the original block boundaries. Compressing missing samples first
+        # could join unrelated rounds or give one launch order more weight.
+        blocks, controls = [], []
+        for left, right in zip(pairs[::2], pairs[1::2]):
+            if left[0] == right[0]:
+                raise ValueError("Expected reversed launch order within a block")
+            if left[1] is None or right[1] is None:
+                continue
+            blocks.append((left[1] + right[1]) / 2)
+            controls.append((left[2] + right[2]) / 2)
+        balanced[name] = {
+            "blocks": len(blocks), "missingPairs": len(pairs) - len(values),
+            "unmatchedPairs": len(values) - 2 * len(blocks), **change_stats(blocks),
         }
+        if controls:
+            balanced[name]["reference"] = statistics.median(controls)
     return result
 
 
@@ -286,8 +389,10 @@ def main():
     parser.add_argument("--mode", choices=(*MODES, "both"), default="both")
     parser.add_argument("--size-breakdown", action="store_true", help="Report per-file raw, stripped and gzip sizes")
     parser.add_argument("--cpu", action="store_true")
-    parser.add_argument("--input", action="store_true",
-                        help="Use an instrumented button app instead of idle Component Studio")
+    parser.add_argument("--metal-timing", action="store_true", help="Observe Metal frames between input dispatches")
+    fixtures = parser.add_mutually_exclusive_group()
+    fixtures.add_argument("--input", action="store_true", help="Use an instrumented button app")
+    fixtures.add_argument("--editor", action="store_true", help="Type into a 2,000-line code editor")
     args = parser.parse_args()
     if args.warmups < 1:
         parser.error("Require at least one warmup")
@@ -295,72 +400,123 @@ def main():
         parser.error("--seed requires --order shuffle")
     if args.order == "shuffle" and args.seed is None:
         args.seed = 0
-    if args.input:
+    instrument, suite = None, "spark-studio"
+    if args.editor:
+        instrument, suite = EDITOR, "spark-editor"
+    elif args.input:
+        instrument, suite = INPUT, "spark-input"
+    if args.metal_timing and (not instrument or args.cpu):
+        parser.error("--metal-timing requires --input or --editor and cannot be combined with --cpu")
+    if instrument:
         args.idle_seconds = 0
     if args.samples < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds < 0:
         parser.error("Require positive samples and a nonnegative finite idle duration")
-    if sys.platform != "darwin":
-        parser.error("Component Studio process sampling requires a macOS desktop")
+    target_os = {"darwin": "macos", "linux": "linux", "win32": "win"}.get(sys.platform)
+    if not target_os:
+        parser.error("Expected macOS, Linux or Windows")
+    if target_os != "macos" and (args.metal_timing or args.size_breakdown):
+        parser.error("--metal-timing and --size-breakdown require macOS")
     kits = {}
     if args.baseline_devkit:
         kits["baseline"] = args.baseline_devkit.expanduser().resolve()
     kits["candidate"] = args.devkit.expanduser().resolve()
-    arch = {"arm64": "arm64", "x86_64": "x64"}.get(platform.machine())
+    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
     results = {}
     for role, kit in kits.items():
         manifest = json.loads((kit / "native-devkit.json").read_text())
         target = manifest["target"]
-        if target["os"] != "macos" or not arch or target["arch"] != arch:
-            parser.error(f"Expected macos-{arch} {role} devkit")
+        if target["os"] != target_os or not arch or target["arch"] != arch:
+            parser.error(f"Expected {target_os}-{arch} {role} devkit")
         results[role] = {"devkitVersion": manifest["product"]["version"], "samples": []}
 
     modes = MODES if args.mode == "both" else (args.mode,)
-    sampler = Sampler()
+    sampler = Sampler() if target_os == "macos" else None
+    bin_dir, core = {
+        "macos": ("Contents/MacOS", "libElectrobunCore.dylib"),
+        "linux": ("bin", "libElectrobunCore.so"),
+        "win": ("bin", "ElectrobunCore.dll"),
+    }[target_os]
     backend = "cpu" if args.cpu else "auto"
     env = os.environ.copy()
-    if "ZIG" not in env and (PACKAGE / "vendors/zig/zig").is_file():
-        env["ZIG"] = str(PACKAGE / "vendors/zig/zig")
-    with tempfile.TemporaryDirectory(prefix="spark-studio-") as folder:
+    zig = PACKAGE / "vendors/zig" / ("zig.exe" if target_os == "win" else "zig")
+    if "ZIG" not in env and zig.is_file():
+        env["ZIG"] = str(zig)
+    with tempfile.TemporaryDirectory(prefix="spark-studio-") as folder, ExitStack() as stack:
         work = Path(folder).resolve()
         # Compile once to keep compiler changes out of runtime comparisons.
         compiler = kits.get("baseline", kits["candidate"])
-        resources = compile_fixture(compiler, work, INPUT if args.input else TEMPLATE, env)
+        resources = compile_fixture(compiler, work, instrument or TEMPLATE, env)
         workload = {name: digest(resources / name) for name in ("main.wasm", "style.css", "view.html")}
-        apps = {role: build(kit, work / role, modes, resources, workload, env, args.input)
+        apps = {role: build(kit, work / role, modes, resources, workload, env, instrument, args.metal_timing, target_os)
                 for role, kit in kits.items()}
         sizes = {(role, mode): sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
                  for role in kits for mode, app in apps[role].items()}
+        runner = None
+        if target_os == "linux":
+            from linux import Runner
+            runner = stack.enter_context(Runner(work, instrument))
+        elif target_os == "win":
+            from windows import Runner
+            runner = stack.enter_context(Runner(work, instrument))
+
+        def launch(app, seconds, durations, nearby, evidence):
+            if runner is not None:
+                return runner.run(app, args.cpu, seconds, durations, evidence)
+            return run(app, sampler, args.cpu, seconds, durations, nearby)
+
         for role, mode in schedule(modes, kits, args.warmups, args.order, args.seed):
-            run(apps[role][mode], sampler, args.cpu, 0, [] if args.input else None)
+            launch(apps[role][mode], 0, [] if instrument else None, [] if args.metal_timing else None, {})
         launches = schedule(modes, kits, args.samples, args.order, args.seed)
         for index, (role, mode) in enumerate(launches):
-            durations = [] if args.input else None
-            values = run(apps[role][mode], sampler, args.cpu, args.idle_seconds, durations)
+            durations = [] if instrument else None
+            nearby = [] if args.metal_timing else None
+            evidence = {}
+            values = launch(apps[role][mode], args.idle_seconds, durations, nearby, evidence)
             row = {"launchIndex": index, "mode": mode, "values": values}
-            if args.input:
+            if evidence:
+                row["evidence"] = evidence
+            if nearby is not None:
+                row["inputFrames"] = nearby
+            if args.editor:
+                row["editAckMs"] = durations
+                values["first_edit_ack_ms"] = values.pop("first_interactive_ms")
+                for percentile in ("p50", "p95"):
+                    values[f"edit_ack_{percentile}_ms"] = values.pop(f"input_{percentile}_ms")
+            elif args.input:
                 row["inputMs"] = durations
             else:
                 values["bundle_bytes"] = sizes[role, mode]
             results[role]["samples"].append(row)
         for role, result in results.items():
+            if args.metal_timing:
+                result["metalTiming"] = {
+                    mode: metal.summarize_inputs(r["inputFrames"] for r in result["samples"] if r["mode"] == mode)
+                    for mode in modes
+                }
             if args.size_breakdown:
                 result["bundleSizes"] = {mode: bundle_sizes(app) for mode, app in apps[role].items()}
             binaries = {
-                mode: {f.name: digest(f) for f in sorted((app / "Contents/MacOS").iterdir()) if f.is_file()}
+                mode: {f.name: digest(f) for f in sorted((app / bin_dir).iterdir()) if f.is_file()}
                 for mode, app in apps[role].items()
             }
-            result.update(binarySha256=binaries, coreSha256=binaries[modes[0]]["libElectrobunCore.dylib"],
+            result.update(binarySha256=binaries, coreSha256=binaries[modes[0]][core],
                           metrics=summarize(result["samples"], backend))
     report = {
-        "schemaVersion": 1, "suite": "spark-input" if args.input else "spark-studio",
-        "macOS": platform.mac_ver()[0], "arch": arch, "workloadSha256": workload,
+        "schemaVersion": 1, "suite": suite,
+        "arch": arch, "workloadSha256": workload,
         "order": args.order, "seed": args.seed, "warmups": args.warmups,
         "requestedRenderer": backend, "idleSeconds": args.idle_seconds,
-        "settleSeconds": 0 if args.input else SETTLE_SECONDS, **results["candidate"],
+        "settleSeconds": 0 if instrument else SETTLE_SECONDS, **results["candidate"],
     }
+    if target_os == "macos":
+        report["macOS"] = platform.mac_ver()[0]
+    else:
+        report.update(platform=target_os, osVersion=platform.release())
     if "baseline" in results:
         report["baseline"] = results["baseline"]
-        report["pairedDeltas"] = paired_deltas(report["samples"], results["baseline"]["samples"], backend)
+        report["balancedDeltas"] = {}
+        report["pairedDeltas"] = paired_deltas(report["samples"], results["baseline"]["samples"], backend,
+                                               balanced=report["balancedDeltas"])
     print(json.dumps(report, allow_nan=False))
 
 

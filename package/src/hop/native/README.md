@@ -102,6 +102,20 @@ timestamps at a fixed drawable size. Keep the app visible and motion
 enabled. Submission intervals measure pacing on the CPU. They do not measure
 GPU execution time or guarantee display timing.
 
+### Linux scene wake regression
+
+After building the Linux devkit, run
+`bash package/src/hop/native/fixture/scene/check.sh package/dist` from the
+repository root. The check uses the release build's Naga and Zig toolchains,
+Mesa lavapipe, D-Bus, Xvfb, Xauth, Openbox, xdotool, x11-utils and
+x11-xserver-utils. Set `ZIG` to an absolute path if using a different compiler.
+
+The fixture bundles one guest as both releaseSmall and releaseFast and
+launches each on a private display. It checks silent startup frames, an idle
+interval with no guest callbacks, explicit wake, key press and release,
+loss of focus with a held key, and normal exit. The software Vulkan driver
+covers scheduling and guest behavior without requiring a physical GPU.
+
 ## Spark launch delivery on macOS
 
 On an interactive Mac, run `node test-launch.mjs <native-devkit>` from this

@@ -424,6 +424,12 @@ the buffer on either side of the viewport in logical pixels. Omit
 count and buffered rows. Reading the entire list in the same view would
 subscribe it to offscreen changes too.
 
+Offsets and spacer heights use signed 32-bit logical pixels. The range uses
+64-bit sums for estimated and measured heights, so a long list still returns
+the correct rows at any representable offset. The trailing spacer is capped
+at 2,147,483,647 pixels. Page the data when users need to scroll beyond that
+coordinate.
+
 For expensive custom rows, use `range.render(state, "results", resultRow, true)`
 to reuse rows shared by consecutive windows. The cache only retains rows in the
 current window, including its buffer. Reuse requires the same record, index,

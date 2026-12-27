@@ -12,7 +12,24 @@ static void freeGPUResource(unsigned slot) {
 int main() {
     (void)forceSoftware();
     assert(thunderInput(0) == 0 && thunderInput(1) == 0);
-    sceneInput() = {true, 75, 25, 100, 100, 0, 0, 0, 0, false, false};
+    sceneInput() = {true, 75, 25, 100, 100, 0, 0, 0, 0, false, false, false};
+    assert(!thunderWaitForSceneInput());
+    {
+        OverlayTick frame(true);
+        {
+            SceneScope child(1);
+            assert(!thunderWaitForSceneInput());
+            OverlayTick regular(false);
+            assert(!thunderWaitForSceneInput());
+        }
+        assert(thunderWaitForSceneInput());
+        assert(sceneInput().waiting && !inputs[1].waiting);
+    }
+    assert(!thunderWaitForSceneInput());
+    {
+        OverlayTick next(true);
+        assert(!sceneInput().waiting);
+    }
     assert(thunderInput(0) == .5f && thunderInput(1) == .5f);
     assert(sceneKey(nullptr, 123, 0, 1, 0, "", ""));
     assert(sceneKey(nullptr, 0, 0, 1, 0, " ", " "));
@@ -20,6 +37,20 @@ int main() {
     assert(sceneKey(nullptr, 0, 0, 0, 0, "", "ArrowLeft"));
     assert(sceneKey(nullptr, 49, 0, 0, 0, "", ""));
     assert(!thunderInput(2));
+    assert(!sceneKey(nullptr, 49, 0, 0, 0, "", " "));
+    assert(!sceneKey(nullptr, 13, 0, 0, 0, "", "w"));
+    assert(sceneKey(nullptr, 13, 0, 1, 0, "", "w"));
+    // Modifiers or editor focus may have changed after the owned press.
+    assert(sceneKey(nullptr, 13, 8, 0, 0, "", "W"));
+    assert(!thunderInput(2));
+    // A held control on a running scene is cleared without another wake.
+    bool pressed = true;
+    double dx = 1, dy = -2;
+    sceneInput().secondary = true;
+    sceneInput().wheel = 4;
+    assert(!releaseSceneControls(pressed, dx, dy));
+    assert(!pressed && !dx && !dy && !thunderInput(8) && !thunderInput(9));
+    assert(thunderInput(0) == .5f && thunderInput(1) == .5f);
     const float vertices[] = {
         -1, -1, .5, 1, 1, 1, 0, 0, 1, 0, 1, 1,  -1, .5, 1, 1, 1, 0, 0, 1, 1, 1,
         1,  1,  .5, 1, 1, 1, 0, 0, 1, 1, 0, -1, 1,  .5, 1, 1, 1, 0, 0, 1, 0, 0,

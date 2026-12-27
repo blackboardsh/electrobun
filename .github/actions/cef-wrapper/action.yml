@@ -20,9 +20,6 @@ runs:
       shell: bash
       env:
         CEF_IMAGE: ${{ inputs.image }}
-        # Include all build flags and generator selection. Release metadata lives
-        # outside these files, so version-only bumps reuse the same library.
-        CEF_RECIPE: ${{ hashFiles('package/build.ts', 'package/src/shared/cef-version.ts', 'package/src/shared/windows-build-target.ts', 'package/scripts/macos-release.js', 'package/scripts/cef-wrapper-cache.mjs') }}
       run: node "$GITHUB_ACTION_PATH/key.mjs"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       id: archive

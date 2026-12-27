@@ -91,6 +91,8 @@ export const ELECTROBUN_JAVASCRIPT_SDK_EXPORTS = {
 
 export interface NativeDevkitManifest {
 	schemaVersion: typeof NATIVE_DEVKIT_SCHEMA_VERSION;
+	/** The POSIX launcher and optional supervisor implement this ownership protocol. */
+	sidecarOwnerVersion?: 1;
 	product: {
 		name: "electrobun";
 		version: string;
@@ -224,7 +226,12 @@ function targetRuntimeLayout(
 export function createNativeDevkitManifest(options: {
 	productVersion: string;
 	target: NativeDevkitManifest["target"];
+	sidecarOwnerVersion?: 1;
 }): NativeDevkitManifest {
+	if (options.sidecarOwnerVersion !== undefined &&
+		(options.target.os === "win" || options.sidecarOwnerVersion !== 1)) {
+		throw new Error("Unsupported POSIX sidecar owner protocol");
+	}
 	const productVersion = assertStrictSemVer(
 		options.productVersion,
 		"Electrobun product version",
@@ -244,6 +251,7 @@ export function createNativeDevkitManifest(options: {
 
 	return {
 		schemaVersion: NATIVE_DEVKIT_SCHEMA_VERSION,
+		...(options.sidecarOwnerVersion && { sidecarOwnerVersion: options.sidecarOwnerVersion }),
 		product: {
 			name: "electrobun",
 			version: productVersion,

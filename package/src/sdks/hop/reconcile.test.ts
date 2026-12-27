@@ -55,6 +55,26 @@ function testVirtualRows(): void {
   assert(!again.current())
   const empty = viewport.virtualList(0,800,100,20,10)
   assert(empty.start == 0 && empty.end == 0 && empty.before == 0 && empty.after == 0)
+  const far = viewport.virtualList(67108863, i32.MAX_VALUE, 128, 32)
+  assert(far.start == 67108851 && far.end == 67108863 && far.after == 0)
+  const all = viewport.virtualList(3, 0, 80, 20, i32.MAX_VALUE)
+  assert(all.start == 0 && all.end == 3 && all.after == 0)
+  const tall = viewport.virtualList(4, 0, i32.MAX_VALUE, 24)
+  assert(tall.start == 0 && tall.end == 4 && tall.after == 0)
+  const emptyTall = viewport.virtualList(0, 0, i32.MAX_VALUE, 10)
+  assert(emptyTall.start == 0 && emptyTall.end == 0 && emptyTall.after == 0)
+  // The viewport fits even when the sum of row heights does not.
+  const big = viewport.virtualList(67108864, i32.MAX_VALUE, 128, 32, 0)
+  assert(big.start == 67108860 && big.end == 67108864 && big.before == 2147483520 && big.after == 0)
+  const huge = viewport.virtualList(i32.MAX_VALUE, 0, 32, 32, 0)
+  assert(huge.start == 0 && huge.end == 1 && huge.before == 0 && huge.after == i32.MAX_VALUE)
+  const sizes = viewport.virtualList(4, 0, 32, 20, 0)
+  assert(sizes.measure(0, i32.MAX_VALUE) && sizes.measure(1, i32.MAX_VALUE))
+  sizes.update(4, i32.MAX_VALUE, 32, 20, 0)
+  assert(sizes.start == 1 && sizes.end == 2 && sizes.before == i32.MAX_VALUE && sizes.after == 40)
+  assert(sizes.measure(0, 20) && sizes.measure(1, 20))
+  sizes.update(4, 21, 32, 20, 0)
+  assert(sizes.start == 1 && sizes.end == 3 && sizes.before == 20 && sizes.after == 20)
 }
 
 function retainedItem(owner: State, item: State, index: i32): View {

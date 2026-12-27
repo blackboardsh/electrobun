@@ -1,0 +1,5 @@
+body {margin:0; background:#203040;}
+.one,.two {position:absolute; background:#ff3300;}
+.one {left:24px;top:30px;width:18px;height:14px;}
+.two {left:412px;top:221px;width:13px;height:11px;}
+.one.hot,.two.hot {background:#00cc88;}

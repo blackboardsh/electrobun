@@ -50,7 +50,9 @@ func registerWindowCallbacks(windowID uint32, callbacks WindowCallbacks) {
 }
 
 func (c *Core) trackWebviews() bool {
-	return c.hasWebviewPolicy() || c.symbol("electrobunInstallWebviewResources") != nil || c.symbol("electrobunStartWebviewOutput") != nil || c.symbol("electrobunConfigureWebviewDownloads") != nil
+	return c.hasWebviewPolicy() || c.symbol("electrobunInstallWebviewResources") != nil ||
+		c.symbol("electrobunStartWebviewOutput") != nil || c.canGuardWebviewOutput() ||
+		c.symbol("electrobunConfigureWebviewDownloads") != nil
 }
 
 func registerWebviewCallbacks(webviewID, windowID uint32, track bool, callbacks WebviewCallbacks) {

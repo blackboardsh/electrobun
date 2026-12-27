@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sync = @import("synchronization.zig");
 const manifest = @import("sidecar_manifest.zig");
+const Owner = @import("sidecar_owner.zig");
 const Tree = @import("sidecar_process.zig").Tree;
 const Registry = @import("streams.zig").Registry;
 const Status = @import("api.zig").Status;
@@ -60,6 +61,7 @@ pub const Supervisor = struct {
     streams: Registry,
     lifecycle: sync.Mutex = .init,
     stopped: bool = false,
+    paired: if (builtin.os.tag == .windows) void else ?Owner.Client = if (builtin.os.tag == .windows) {} else null,
     mutex: sync.Mutex = .init,
     children: [max_children]?*Instance = @splat(null),
 
@@ -76,6 +78,7 @@ pub const Supervisor = struct {
 
     pub fn deinit(self: *Supervisor) void {
         self.shutdown(0);
+        if (builtin.os.tag != .windows) if (self.paired) |*client| client.deinit();
         self.streams.deinit();
         self.allocator.free(self.resources);
         self.* = undefined;
@@ -83,6 +86,10 @@ pub const Supervisor = struct {
 
     /// Starts are serialized with shutdown, never with reads and writes.
     pub fn start(self: *Supervisor, name: String, args: []const String, env: []const Environment) !u64 {
+        return self.startJson(name, args, env, "");
+    }
+
+    pub fn startJson(self: *Supervisor, name: String, args: []const String, env: []const Environment, request: String) !u64 {
         self.lifecycle.lockUncancelable(self.io);
         defer self.lifecycle.unlock(self.io);
         if (self.stopped) return error.Closed;
@@ -98,19 +105,29 @@ pub const Supervisor = struct {
             if (self.streams.create(self.owner, capacity, channel) != .ok) return error.StreamUnavailable;
         }
 
-        var child = try manifest.spawn(self.allocator, self.io, self.resources, name, args, env);
-        instance.tree = Tree.init(child) catch |err| {
+        var child = spawn: {
+            if (builtin.os.tag != .windows) if (self.paired) |*client| {
+                try manifest.resolve(true, self.allocator, self.io, self.resources, name, args, env);
+                break :spawn try client.start(request, &instance.control);
+            };
+            break :spawn try manifest.spawn(self.allocator, self.io, self.resources, name, args, env);
+        };
+        if (instance.control == null) instance.tree = Tree.init(child) catch |err| {
             // Windows starts suspended; never resume outside a job.
             child.kill(self.io);
             return err;
         };
         errdefer {
-            instance.tree.terminate();
+            instance.terminate();
             instance.abortStreams();
             instance.pumps.cancel(self.io);
             if (builtin.os.tag == .windows) {
                 instance.tree.deinit();
                 _ = child.wait(self.io) catch {};
+            } else if (instance.control) |fd| {
+                inline for (.{ child.stdin, child.stdout, child.stderr }) |pipe| if (pipe) |file| file.close(self.io);
+                _ = Owner.wait(fd);
+                Owner.close(fd);
             } else _ = instance.tree.finish(&child, self.io);
         }
         inline for (.{ &child.stdin, &child.stdout, &child.stderr }, 0..) |pipe, i| {
@@ -260,6 +277,7 @@ const Instance = struct {
     pumps: Io.Group = .init,
     reaper: std.Thread = undefined,
     tree: Tree = undefined,
+    control: ?c_int = null,
     tree_mutex: sync.Mutex = .init,
     done: Io.Event = .unset,
     term: ?Term = null,
@@ -282,7 +300,9 @@ const Instance = struct {
         const io = self.supervisor.io;
         self.tree_mutex.lockUncancelable(io);
         defer self.tree_mutex.unlock(io);
-        if (!self.done.isSet()) self.tree.terminate();
+        if (self.done.isSet()) return;
+        if (builtin.os.tag != .windows) if (self.control) |fd| return Owner.cancel(fd);
+        self.tree.terminate();
     }
 
     fn reap(self: *Instance, spawned: Child) void {
@@ -291,6 +311,8 @@ const Instance = struct {
         var owned = true;
         if (builtin.os.tag == .windows) {
             self.term = waitWindows(child);
+        } else if (self.control) |fd| {
+            self.term = Owner.wait(fd);
         } else {
             self.tree.observe(.wait) catch |err| {
                 owned = err != error.NotOwned;
@@ -300,6 +322,8 @@ const Instance = struct {
         defer self.tree_mutex.unlock(s.io);
         if (builtin.os.tag == .windows) {
             self.tree.deinit();
+        } else if (self.control) |fd| {
+            Owner.close(fd);
         } else if (owned) {
             self.tree.terminate();
             self.term = self.tree.finish(&child, s.io);
@@ -372,7 +396,7 @@ fn collect(s: *Supervisor, id: u64, output: Output, expected: String) !void {
 }
 
 // zig build-exe sidecar_fixture.zig -lc -O ReleaseSmall
-// ELECTROBUN_SIDECAR_FIXTURE="$PWD/sidecar_fixture" zig test sidecar.zig sidecar_spawn.c -lc
+// ELECTROBUN_SIDECAR_FIXTURE="$PWD/sidecar_fixture" zig test sidecar.zig sidecar_spawn.c sidecar_owner.c -lc
 // Omit the C source on Windows.
 test "supervised process policy, binary stdio, independent instances and forced cleanup" {
     const t = std.testing;

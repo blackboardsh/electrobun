@@ -67,7 +67,8 @@
 #include "../shared/mime_types.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
+#include "../shared/webview_init.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -93,6 +94,7 @@
 #include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
+#include "../shared/windows_cef_pump.h"
 #include "../shared/windows_ui_frame_schedule.h"
 #include "../shared/ui_ime.h"
 #include "../shared/accelerator_parser.h"
@@ -519,7 +521,19 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     return TRUE;
 }
 
+static electrobun::WebviewHTML webviewHTML;
+
+// Both Windows engines use the placeholder for empty as well as missing HTML.
+static electrobun::WebviewHTML::Snapshot inlineHTMLForWebview(uint32_t id) {
+    const auto html = webviewHTML.snapshot(id);
+    if (html && !html->empty()) return html;
+    static const auto placeholder = std::make_shared<const std::string>(
+        "<html><body><h1>No content set</h1></body></html>");
+    return placeholder;
+}
+
 // Global map to store container views by window handle
+static PendingResizeQueue<AbstractView> g_pendingResizeQueue;
 static std::map<HWND, std::unique_ptr<ContainerView>> g_containerViews;
 static GetMimeType g_getMimeType = nullptr;
 static GetHTMLForWebviewSync g_getHTMLForWebviewSync = nullptr;
@@ -528,10 +542,6 @@ static GetHTMLForWebviewSync g_getHTMLForWebviewSync = nullptr;
 static std::string g_electrobunChannel = "";
 static std::string g_electrobunIdentifier = "";
 static std::string g_electrobunName = "";
-
-// Webview content storage (replaces JSCallback approach)
-static std::map<uint32_t, std::string> webviewHTMLContent;
-static std::mutex webviewHTMLMutex;
 
 // Forward declaration for AbstractView
 class AbstractView;
@@ -791,7 +801,11 @@ extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
     return windowsSecret::perform(api, g_mainThreadId.load(), op, service, account, data, length, used);
 }
 
-static std::atomic<HWND> g_cefPumpWindow{nullptr};
+static electrobun::WindowsCefPump g_cefPump;
+static void runCEFMessagePump() {
+    g_cefPump.run(CefDoMessageLoopWork);
+}
+
 static constexpr UINT_PTR CEF_SHUTDOWN_TIMER_ID = 3;
 static constexpr UINT CEF_SHUTDOWN_TIMEOUT_MS = 3000;
 static constexpr int CEF_GRACEFUL_SHUTDOWN_WAIT_MS = 15000;
@@ -821,7 +835,7 @@ static void quitCEFMessageLoopWhenDrained() {
     if (g_eventLoopStopping.load() &&
         g_cefBrowsers.empty() &&
         g_pendingCefBrowserCreations.load() == 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
         }
@@ -848,10 +862,6 @@ static void untrackCEFBrowser(CefRefPtr<CefBrowser> browser) {
     }
 }
 
-// Simple CEF App class for minimal implementation
-// Hidden window message for CEF external message pump scheduling
-#define WM_CEF_SCHEDULE_WORK (WM_USER + 100)
-
 class ElectrobunCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
@@ -859,20 +869,7 @@ public:
     }
 
     void OnScheduleMessagePumpWork(int64_t delay_ms) override {
-        // Called by CEF when it needs CefDoMessageLoopWork to be called.
-        // With external_message_pump=true, CEF does NOT internally pump Windows messages,
-        // preventing it from stealing WebView2 messages.
-        if (!g_eventLoopStopping.load()) {
-            const HWND pumpWindow = g_cefPumpWindow.load();
-            if (!pumpWindow) return;
-            if (delay_ms <= 0) {
-                // Immediate work needed
-                ::PostMessage(pumpWindow, WM_CEF_SCHEDULE_WORK, 0, 0);
-            } else {
-                // Schedule work after delay
-                SetTimer(pumpWindow, 1, (UINT)delay_ms, nullptr);
-            }
-        }
+        if (!g_eventLoopStopping.load()) g_cefPump.schedule(delay_ms);
     }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
@@ -1244,9 +1241,10 @@ static std::string loadAppDataFile(const std::string& url) {
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
     ElectrobunSchemeHandler(uint32_t webviewId)
-        : webviewId_(webviewId), offset_(0), hasResponse_(false) {}
+        : webviewId_(webviewId), hasResponse_(false) {}
 
     bool Open(CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override {
+        hasResponse_ = false;
         handle_request = true;
 
         std::string url = request->GetURL();
@@ -1254,30 +1252,13 @@ public:
         if (!protocolAllowed(webviewId_, appData)) return false;
         std::string path = normalizeViewsRelativePath(url);
 
-        std::string content;
-        // Check for internal/index.html (inline HTML content)
-        if (appData) {
-            content = loadAppDataFile(url);
-        } else if (path == "internal/index.html") {
-            const char* htmlContent = getWebviewHTMLContent(webviewId_);
-            if (htmlContent && strlen(htmlContent) > 0) {
-                content = std::string(htmlContent);
-                free((void*)htmlContent);
-            } else {
-                content = "<html><body><h1>No content set</h1></body></html>";
-            }
+        if (!appData && path == "internal/index.html") {
+            body_.startHTML(inlineHTMLForWebview(webviewId_));
         } else {
-            content = loadViewsFile(path);
+            body_.startFile() = appData ? loadAppDataFile(url) : loadViewsFile(path);
         }
         mimeType_ = electrobun::mimeTypeForPath(path);
-
-        if (!content.empty()) {
-            responseData_.assign(content.begin(), content.end());
-            hasResponse_ = true;
-        } else {
-            hasResponse_ = false;
-        }
-
+        hasResponse_ = body_.size() != 0;
         return hasResponse_;
     }
 
@@ -1288,20 +1269,15 @@ public:
         headers.emplace("Access-Control-Allow-Origin", "*");
         headers.emplace("X-Content-Type-Options", "nosniff");
         response->SetHeaderMap(headers);
-        response_length = static_cast<int64_t>(responseData_.size());
+        response_length = static_cast<int64_t>(body_.size());
     }
 
     bool Read(void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override {
-        bytes_read = 0;
-        if (!hasResponse_ || offset_ >= responseData_.size()) {
+        if (!hasResponse_) {
+            bytes_read = 0;
             return false;
         }
-        size_t remaining = responseData_.size() - offset_;
-        bytes_read = (bytes_to_read < static_cast<int>(remaining)) ? 
-                     bytes_to_read : static_cast<int>(remaining);
-        memcpy(data_out, responseData_.data() + offset_, bytes_read);
-        offset_ += bytes_read;
-        return true;
+        return body_.read(data_out, bytes_to_read, bytes_read);
     }
 
     void Cancel() override {}
@@ -1309,9 +1285,8 @@ public:
 private:
     uint32_t webviewId_;
     std::string mimeType_;
-    std::vector<char> responseData_;
+    electrobun::WebviewResponseBody body_;
     bool hasResponse_;
-    size_t offset_;
     IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
 };
 
@@ -3713,7 +3688,10 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     if (!view) return;
 
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
-    g_retainedAbstractViews[view->webviewId] = view;
+    webviewHTML.attach(view->webviewId, view.get());
+    auto& slot = g_retainedAbstractViews[view->webviewId];
+    g_pendingResizeQueue.track(view, slot);
+    slot = view;
 }
 
 static std::shared_ptr<AbstractView> retainedWebviewById(uint32_t id) {
@@ -3759,6 +3737,7 @@ static void releaseRetainedAbstractView(AbstractView* view) {
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
     auto it = g_retainedAbstractViews.find(view->webviewId);
     if (it != g_retainedAbstractViews.end() && it->second.get() == view) {
+        webviewHTML.retire(view->webviewId, view);
         g_retainedAbstractViews.erase(it);
     }
 }
@@ -3767,7 +3746,9 @@ static void retainWGPUView(std::shared_ptr<AbstractView> view) {
     if (!view) return;
 
     std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
-    g_retainedWGPUViews[view->webviewId] = view;
+    auto& slot = g_retainedWGPUViews[view->webviewId];
+    g_pendingResizeQueue.track(view, slot);
+    slot = view;
 }
 
 static std::shared_ptr<AbstractView> takeRetainedWGPUView(AbstractView* view) {
@@ -3799,21 +3780,17 @@ static void releaseRetainedWGPUView(AbstractView* view) {
 }
 
 // Pending resize queue (cross-thread)
-static PendingResizeQueue g_pendingResizeQueue;
 static std::atomic<bool> g_pendingResizeScheduled{false};
 
 static void drainPendingResizes() {
     g_pendingResizeScheduled.store(false);
-    auto items = g_pendingResizeQueue.drain();
-    for (void* item : items) {
-        AbstractView* view = static_cast<AbstractView*>(item);
-        if (!view) continue;
+    g_pendingResizeQueue.drain([](AbstractView& view) {
         RECT frame = {};
         std::string masks;
-        if (view->consumePendingResize(frame, masks)) {
-            view->resize(frame, masks.c_str());
+        if (view.consumePendingResize(frame, masks)) {
+            view.resize(frame, masks.c_str());
         }
-    }
+    });
 }
 
 static void schedulePendingResizeDrain() {
@@ -4225,6 +4202,8 @@ public:
     }
     
     void remove() override {
+        // Creation failure and event-loop shutdown can bypass container removal.
+        webviewHTML.retire(webviewId, this);
         removed = true;
         if (navigation) navigation->output.invalidate();
         if (downloads) downloads->shutdown();
@@ -5163,6 +5142,7 @@ typedef void (*UIViewA11yActionCallback)(void* ctx, uint32_t nodeId, uint32_t ac
 
 using UIFileDropCallback = bool (*)(void*, double, double, const char*);
 struct UIViewHandlers {
+    uint64_t attachment = 0;
     UIFileDropCallback fileDrop = nullptr;
     void* ctx = nullptr;
     UIViewPointerCallback pointer = nullptr;
@@ -5182,8 +5162,11 @@ struct UIHostState {
     UIViewDestroyCallback destroy = nullptr;
     bool installed = false;
     WNDPROC originalProc = nullptr;
+    uint64_t inputAttachment = 0;
     bool pointerInside = false;
     bool inFrame = false;
+    uint64_t frameAttachment = 0;
+    electrobun::UIDelayedFrame delayedFrame;
     bool exposed = false;
     // the view takes keyboard focus with its window, as on macOS, until the
     // user focuses another view of the same window
@@ -8302,13 +8285,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             if (isAppData) {
                                                 content = loadAppDataFile(uriStr);
                                             } else if (filePath == "internal/index.html") {
-                                                const char* htmlContent = getWebviewHTMLContent(capturedWebviewId);
-                                                if (htmlContent && strlen(htmlContent) > 0) {
-                                                    content = std::string(htmlContent);
-                                                    free((void*)htmlContent);
-                                                } else {
-                                                    content = "<html><body><h1>No content set</h1></body></html>";
-                                                }
+                                                content = *inlineHTMLForWebview(capturedWebviewId);
                                             } else {
                                                 content = loadViewsFile(filePath);
                                             }
@@ -8959,7 +8936,7 @@ static void beginCEFShutdownOnMainThread() {
     }
 
     if (!browsers.empty() || g_pendingCefBrowserCreations.load() != 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             SetTimer(
                 pumpWindow,
@@ -8994,7 +8971,7 @@ static bool drainCEFForShutdownOnMainThread(int timeoutMs) {
     while ((!g_cefBrowsers.empty() ||
             g_pendingCefBrowserCreations.load() != 0) &&
            std::chrono::steady_clock::now() < deadline) {
-        CefDoMessageLoopWork();
+        runCEFMessagePump();
 
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -9411,9 +9388,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             // internally pump Windows messages. This prevents CEF from stealing
             // WebView2 messages while still processing CEF work on a timer.
             //
-            // OnScheduleMessagePumpWork posts WM_CEF_SCHEDULE_WORK for immediate
-            // work and uses SetTimer for delayed work. We also keep a baseline
-            // timer to ensure CEF always gets serviced.
+            // Immediate work is posted. Explicit delays are one-shot and
+            // separate from the baseline, which also services browser teardown.
             WNDCLASSW cefPumpWc = {0};
             cefPumpWc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
                 if (msg == WM_TIMER && wParam == CEF_SHUTDOWN_TIMER_ID) {
@@ -9429,8 +9405,10 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                     }
                     return 0;
                 }
-                if (msg == WM_CEF_SCHEDULE_WORK || msg == WM_TIMER) {
-                    CefDoMessageLoopWork();
+                if (msg == WM_NCDESTROY) g_cefPump.detach(hwnd);
+                if (msg == electrobun::WindowsCefPump::message || msg == WM_TIMER) {
+                    if ((msg == WM_TIMER && wParam == 2) || g_cefPump.take(hwnd, msg, wParam))
+                        runCEFMessagePump();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -9441,14 +9419,15 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const HWND cefPumpWindow = CreateWindowW(
                 L"CefPumpWindowClass", L"", 0, 0, 0, 0, 0,
                 HWND_MESSAGE, NULL, g_hInstanceDll, NULL);
-            g_cefPumpWindow.store(cefPumpWindow);
+            g_cefPump.attach(cefPumpWindow);
 
             // Baseline timer ensures CEF always gets serviced even if
-            // OnScheduleMessagePumpWork misses a beat
-            SetTimer(cefPumpWindow, 2, 16, nullptr);
+            // OnScheduleMessagePumpWork misses a beat. A null HWND would
+            // create a thread timer with no pump window to dispatch it.
+            if (cefPumpWindow) SetTimer(cefPumpWindow, 2, 16, nullptr);
 
             // Kick off initial CEF work
-            CefDoMessageLoopWork();
+            runCEFMessagePump();
 
             // Standard Windows message loop
             MSG msg;
@@ -9465,9 +9444,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const bool browsersDrained =
                 drainCEFForShutdownOnMainThread(CEF_SHUTDOWN_TIMEOUT_MS);
 
-            const HWND pumpWindow = g_cefPumpWindow.exchange(nullptr);
-            if (pumpWindow) {
-                KillTimer(pumpWindow, 1);
+            if (const HWND pumpWindow = g_cefPump.window()) {
+                g_cefPump.detach(pumpWindow);
                 KillTimer(pumpWindow, 2);
                 KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
                 DestroyWindow(pumpWindow);
@@ -9596,20 +9574,14 @@ ELECTROBUN_EXPORT void shutdownApplication() {
     stopEventLoop();
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-    bool startTransparent;
-    bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-static AllowedProtocols g_nextAllowedProtocols = {true, false};
-
 ELECTROBUN_EXPORT void setNextWebviewFlags(bool startTransparent, bool startPassthrough) {
-    g_nextWebviewFlags.startTransparent = startTransparent;
-    g_nextWebviewFlags.startPassthrough = startPassthrough;
+    electrobun::nextWebviewInit.startTransparent = startTransparent;
+    electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 ELECTROBUN_EXPORT void setNextWebviewAllowedProtocols(bool allowViews, bool allowAppData) {
-    g_nextAllowedProtocols = {allowViews, allowAppData};
+    electrobun::nextWebviewInit.views = allowViews;
+    electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 // Clean, elegant initWebview function - Windows version matching Mac pattern
@@ -9632,12 +9604,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                          bool transparent,
                          bool sandbox) {
 
-    // Read and clear pre-set flags
-    bool startTransparent = g_nextWebviewFlags.startTransparent;
-    bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-    g_nextWebviewFlags = {false, false};
-    const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
-    g_nextAllowedProtocols = {true, false};
+    const auto options = electrobun::takeWebviewInit();
+    const bool startTransparent = options.startTransparent;
+    const bool startPassthrough = options.startPassthrough;
+    const AllowedProtocols allowedProtocols{options.views, options.appData};
     if (renderer && strcmp(renderer, "cef") == 0 && partitionIdentifier &&
         networkProfiles.begin(partitionIdentifier)) return nullptr;
     {
@@ -9676,6 +9646,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
     // Note: Object lifetime is managed by the ContainerView which holds shared_ptr references
     // The factories add the views to containers, so they remain alive after this function returns
 
+    if (!view) {
+        std::lock_guard<std::mutex> protocolsLock(g_allowedProtocolsMutex);
+        g_allowedProtocols.erase(webviewId);
+    }
     return view;
 
 }
@@ -9798,14 +9772,11 @@ ELECTROBUN_EXPORT void loadURLInWebView(AbstractView *abstractView, const char *
     });
 }
 
+static void queueResize(AbstractView*, double, double, double, double, const char*);
+
 ELECTROBUN_EXPORT void wgpuViewSetFrame(AbstractView *abstractView, double x, double y, double width, double height) {
     if (!abstractView) return;
-    abstractView->setLogicalFrame(x, y, width, height);
-    const RECT bounds = electrobun::logicalToPhysicalRect(
-        x, y, width, height, abstractView->parentDpi());
-    abstractView->storePendingResize(bounds, "");
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, x, y, width, height, "");
 }
 
 ELECTROBUN_EXPORT void wgpuViewSetTransparent(AbstractView *abstractView, BOOL transparent) {
@@ -9858,16 +9829,24 @@ ELECTROBUN_EXPORT void* wgpuViewGetNativeHandle(AbstractView *abstractView) {
 static const wchar_t* kUIViewProp = L"ElectrobunUIView";
 
 // The retained WGPU view for an id; main thread (views are removed there).
-static WGPUView* uiViewById(uint32_t webviewId) {
+static WGPUView* uiViewById(uint32_t webviewId, std::shared_ptr<AbstractView>* owner = nullptr) {
     std::lock_guard<std::mutex> lock(g_retainedWGPUViewsMutex);
     auto it = g_retainedWGPUViews.find(webviewId);
     if (it == g_retainedWGPUViews.end()) return nullptr;
+    if (owner) *owner = it->second;
     return dynamic_cast<WGPUView*>(it->second.get());
 }
 
 static UIViewHandlers uiHandlersOf(WGPUView* view) {
     std::lock_guard<std::mutex> lock(view->ui.mutex);
     return view->ui.handlers;
+}
+
+// Publication can precede the UI thread's input reset. A resize may already
+// draw the new UI, but messages from the old input session must not reach it.
+static UIViewHandlers uiInputHandlersOf(WGPUView* view) {
+    const auto h = uiHandlersOf(view);
+    return h.attachment && h.attachment == view->ui.inputAttachment ? h : UIViewHandlers{};
 }
 
 static double uiScaleOf(WGPUView* view) {
@@ -9901,15 +9880,24 @@ static std::string uiUtf8(const std::wstring& s) {
 static std::mutex g_uiFrameMutex;
 static std::condition_variable g_uiFrameCv;
 static std::map<uint32_t, electrobun::UIFrameSchedule> g_uiFrames;
-static uint64_t g_uiNextFrameFlight = 1;
+// Protected by g_uiFrameMutex. A child HWND uses this sequence for both
+// the immediate watchdog and delayed frame, never for a callback pointer.
+static UINT_PTR uiNextFrameTicket() {
+    static UINT_PTR next = 1;
+    const UINT_PTR ticket = next++;
+    if (!next) ++next;
+    return ticket;
+}
 
 // Main thread. KillTimer does not remove an already-generated WM_TIMER;
 // unique flight IDs also prevent that stale message from rendering a new UI.
-static void uiRetireFrameSchedule(uint32_t id, HWND window) {
+static void uiRetireFrameSchedule(WGPUView* view, HWND window,
+                                  const electrobun::UIHandlerChange* change = nullptr) {
     uint64_t flight = 0;
     {
-        std::lock_guard<std::mutex> lock(g_uiFrameMutex);
-        auto it = g_uiFrames.find(id);
+        std::scoped_lock lock(view->ui.mutex, g_uiFrameMutex);
+        if (change && !change->current(view->ui.handlers.attachment)) return;
+        auto it = g_uiFrames.find(view->webviewId);
         if (it != g_uiFrames.end()) {
             flight = it->second.activeFlight();
             g_uiFrames.erase(it);
@@ -9942,8 +9930,11 @@ static double uiRefreshInterval() {
 
 static void uiRunFrame(WGPUView* view) {
     if (view->ui.inFrame || !view->ui.installed) return;
+    // Any intervening paint or resize recomputes the next deadline.
+    view->ui.delayedFrame.cancel(view->hwnd);
     UIViewHandlers h = uiHandlersOf(view);
     if (!h.frame) return;
+    view->ui.frameAttachment = h.attachment;
     view->ui.inFrame = true;
     const double start = uiMonotonicSeconds();
     h.frame(h.ctx, start);
@@ -9977,8 +9968,7 @@ static void uiFrameThread() {
             std::lock_guard<std::mutex> lock(g_uiFrameMutex);
             for (auto& [id, state] : g_uiFrames) {
                 if (!state.ready()) continue;
-                const uint64_t flight = g_uiNextFrameFlight++;
-                if (g_uiNextFrameFlight == 0) ++g_uiNextFrameFlight;
+                const uint64_t flight = uiNextFrameTicket();
                 if (state.queue(flight)) frames.emplace_back(id, flight);
             }
         }
@@ -10100,7 +10090,7 @@ static std::wstring uiImeString(HIMC imc, DWORD kind) {
 }
 
 static void uiSetMarkedText(WGPUView* view, const std::wstring& text, size_t caret) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.text) return;
     const std::string utf8 = uiUtf8(text);
     const std::string prefix = uiUtf8(text.substr(0, electrobun::ime::cursor(text, caret)));
@@ -10131,7 +10121,7 @@ static void uiImeComposition(WGPUView* view, LPARAM flags) {
         if (!result.empty()) {
             const auto token = view->ui.imeEcho.begin(result);
             if (!PostMessageW(hwnd, kUIImeEndResult, token, 0)) view->ui.imeEcho.reset();
-            UIViewHandlers h = uiHandlersOf(view);
+            UIViewHandlers h = uiInputHandlersOf(view);
             // The optional hint in selLoc distinguishes an IME result from
             // ordinary typing. Older engines ignore it on insertion.
             if (h.text) h.text(h.ctx, 0, uiUtf8(result).c_str(), 1);
@@ -10233,7 +10223,7 @@ static void uiHandleKey(WGPUView* view, UINT msg, WPARAM wParam, LPARAM lParam) 
     // VK_PACKET: text injected without a key (SendInput, on-screen keyboards,
     // some IMEs); it arrives as WM_CHAR, like an input method's insertText.
     if (vk == VK_PROCESSKEY || vk == VK_PACKET || uiIsModifierKey(vk)) return;
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.key) return;
     const UINT scanCode = (lParam >> 16) & 0xff;
     uint32_t mods = uiModifiers();
@@ -10284,14 +10274,14 @@ static void uiHandleChar(WGPUView* view, wchar_t c) {
     }
     view->ui.highSurrogate = 0;
     if (c < 0x20 || c == 0x7f) return;
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (h.text) h.text(h.ctx, 0, uiUtf8(text).c_str(), 0);
 }
 
 // An edit command routed to the focused window (application menu roles):
 // deliver it as its keyboard shortcut.
 static void uiShortcut(WGPUView* view, const char* key, uint32_t mods) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.key) return;
     h.key(h.ctx, 0, mods, 1, 0, "", key);
     h.key(h.ctx, 0, mods, 0, 0, "", key);
@@ -10303,7 +10293,7 @@ static void uiShortcut(WGPUView* view, const char* key, uint32_t mods) {
 static const double kUIWheelStep = 48.0;
 
 static void uiPointer(WGPUView* view, uint32_t kind, LONG x, LONG y, double a, double b) {
-    UIViewHandlers h = uiHandlersOf(view);
+    UIViewHandlers h = uiInputHandlersOf(view);
     if (!h.pointer) return;
     const double s = uiScaleOf(view);
     h.pointer(h.ctx, kind, x / s, y / s, a, b, uiModifiers());
@@ -11130,7 +11120,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DROPFILES: {
         HDROP files = reinterpret_cast<HDROP>(wParam);
         POINT pt{};
-        const UIViewHandlers h = uiHandlersOf(view);
+        const UIViewHandlers h = uiInputHandlersOf(view);
         const double scale = uiScaleOf(view);
         if (!view->dropTarget && h.fileDrop && DragQueryPoint(files, &pt) &&
             h.fileDrop(h.ctx, pt.x / scale, pt.y / scale, nullptr)) {
@@ -11168,7 +11158,21 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         uiPaintFrame(view);
         return 0;
     }
+    case WM_SHOWWINDOW:
+        // SW_PARENTCLOSING and SW_PARENTOPENING describe the ancestor.
+        if (!lParam && view->ui.delayedFrame.setHidden(hwnd, !wParam) && uiHandlersOf(view).frame)
+            uiScheduleFrame(view->webviewId);
+        break;
     case WM_TIMER:
+        if (view->ui.delayedFrame.take(hwnd, wParam)) {
+            // Handler changes can be published before their event-thread
+            // uninstall runs. Never forward this wake to another attachment.
+            std::lock_guard<std::mutex> lock(view->ui.mutex);
+            const auto& h = view->ui.handlers;
+            if (h.frame && h.attachment == view->ui.frameAttachment)
+                uiScheduleFrame(view->webviewId);
+            return 0;
+        }
         if (wParam != 0 && uiPaintFrame(view, static_cast<uint64_t>(wParam))) return 0;
         break;
     case WM_SIZE:
@@ -11234,6 +11238,7 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         view->ui.imeEcho.expire(wParam);
         return 0;
     case WM_IME_CHAR:
+        if (!uiInputHandlersOf(view).attachment) return 0;
         if (view->ui.imeEcho.consume((wchar_t)wParam)) return 0;
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     case WM_CHAR:
@@ -11303,10 +11308,12 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         file_drag::detach(hwnd, view->dropTarget);
         break;
     case WM_NCDESTROY: {
-        uiRetireFrameSchedule(view->webviewId, hwnd);
+        view->ui.delayedFrame.cancel(hwnd);
+        uiRetireFrameSchedule(view, hwnd);
         RemovePropW(hwnd, kUIViewProp);
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)original);
         view->ui.installed = false;
+        view->ui.inputAttachment = 0;
         view->ui.originalProc = nullptr;
         return CallWindowProcW(original, hwnd, msg, wParam, lParam);
     }
@@ -11316,12 +11323,46 @@ static LRESULT CALLBACK uiViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return CallWindowProcW(original, hwnd, msg, wParam, lParam);
 }
 
-static void uiInstallInput(WGPUView* view) {
-    if (view->ui.installed || !view->hwnd) return;
+// The subclass can outlive an attachment when a queued detach is superseded.
+// Cancel retired input without uninstalling the replacement's frame machinery.
+static void uiResetAttachmentInput(WGPUView* view) {
+    const HWND hwnd = view->hwnd;
+    view->ui.inputAttachment = 0;
+    if (hwnd && view->ui.composing) {
+        view->ui.composing = false;
+        if (HIMC imc = ImmGetContext(hwnd)) {
+            ImmNotifyIME(imc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, imc);
+        }
+    }
+    // Both IMM and capture changes can dispatch messages synchronously.
+    if (view->ui.inputAttachment || !view->ui.installed) return;
+    if (hwnd && GetCapture() == hwnd) ReleaseCapture();
+    if (view->ui.inputAttachment || !view->ui.installed) return;
+    view->ui.pointerInside = false;
+    view->ui.suppressChar = false;
+    view->ui.highSurrogate = 0;
+    view->ui.composing = false;
+    view->ui.imeEcho.reset();
+}
+
+static void uiInstallInput(WGPUView* view, const electrobun::UIHandlerChange& change) {
+    if (!view->hwnd) return;
+    if (view->ui.installed) {
+        if (view->ui.inputAttachment == change.attachment) return;
+        uiResetAttachmentInput(view);
+        const auto h = uiHandlersOf(view);
+        if (!change.current(h.attachment) || !view->ui.installed || !view->hwnd) return;
+        view->ui.inputAttachment = change.attachment;
+        DragAcceptFiles(view->hwnd, !view->dropTarget && h.fileDrop != nullptr);
+        return;
+    }
     SetPropW(view->hwnd, kUIViewProp, view);
     view->ui.originalProc =
         (WNDPROC)SetWindowLongPtrW(view->hwnd, GWLP_WNDPROC, (LONG_PTR)uiViewWndProc);
     view->ui.installed = true;
+    view->ui.inputAttachment = change.attachment;
+    view->ui.delayedFrame.setHidden(view->hwnd, !(GetWindowLongPtrW(view->hwnd, GWL_STYLE) & WS_VISIBLE));
     view->ui.wantsFocus = true;
     if (!g_uiCursor.load()) g_uiCursor.store(LoadCursor(nullptr, IDC_ARROW));
     // the window may already be active
@@ -11332,31 +11373,32 @@ static void uiInstallInput(WGPUView* view) {
     }
 }
 
-static void uiUninstallInput(WGPUView* view) {
+static void uiUninstallInput(WGPUView* view, const electrobun::UIHandlerChange* change = nullptr) {
+    view->ui.delayedFrame.cancel(view->hwnd);
     if (!view->ui.installed) {
-        uiRetireFrameSchedule(view->webviewId, view->hwnd);
+        uiRetireFrameSchedule(view, view->hwnd, change);
         return;
     }
-    uiCompleteComposition(view);
+    uiResetAttachmentInput(view);
+    if (!view->ui.installed || (change && !change->current(uiHandlersOf(view).attachment))) return;
     if (view->hwnd) {
         DragAcceptFiles(view->hwnd, FALSE);
-        if (GetCapture() == view->hwnd) ReleaseCapture();
         SetWindowLongPtrW(view->hwnd, GWLP_WNDPROC, (LONG_PTR)view->ui.originalProc);
         RemovePropW(view->hwnd, kUIViewProp);
     }
     view->ui.installed = false;
     view->ui.originalProc = nullptr;
-    view->ui.pointerInside = false;
     view->ui.exposed = false;
-    view->ui.highSurrogate = 0;
     // Retire after composition teardown, whose callbacks can request a frame.
     // The WGPU view may stay alive and accept a fresh UI attachment later.
-    uiRetireFrameSchedule(view->webviewId, view->hwnd);
+    view->ui.delayedFrame.cancel(view->hwnd);
+    uiRetireFrameSchedule(view, view->hwnd, change);
 }
 
 ELECTROBUN_EXPORT void wgpuViewCompositionRelease(AbstractView* abstractView);
 
 static void uiHostViewRemoved(WGPUView* view) {
+    view->ui.delayedFrame.cancel(view->hwnd);
     file_drag::detach(view->hwnd, view->dropTarget);
     // Retire the UI attachment while its native surface is still valid. Both
     // registration and removal run on the event thread. Clear the hook before
@@ -11399,8 +11441,14 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
                                              UIViewTextCallback text, UIViewFrameCallback frame) {
     WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
     if (!view) return;
+    const uint32_t id = view->webviewId;
+    const electrobun::UIHandlerChange change(pointer || key || text || frame);
+    uint64_t retired = 0;
     {
-        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        std::scoped_lock lock(view->ui.mutex, g_uiFrameMutex);
+        auto it = g_uiFrames.find(id);
+        if (it != g_uiFrames.end()) retired = it->second.retire();
+        view->ui.handlers.attachment = change.attachment;
         view->ui.handlers.fileDrop = nullptr;
         view->ui.handlers.ctx = ctx;
         view->ui.handlers.pointer = pointer;
@@ -11408,15 +11456,22 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
         view->ui.handlers.text = text;
         view->ui.handlers.frame = frame;
     }
-    const uint32_t id = view->webviewId;
-    const bool enable = pointer || key || text || frame;
-    MainThreadDispatcher::dispatch_async([id, enable]() {
-        WGPUView* view = uiViewById(id);
+    MainThreadDispatcher::dispatch_async([id, change, retired]() {
+        // Input cancellation can reenter removal on this same thread.
+        std::shared_ptr<AbstractView> owner;
+        WGPUView* view = uiViewById(id, &owner);
         if (!view) return;
-        if (enable) {
-            uiInstallInput(view);
+        // A later registration may already own a new flight. Its ticket
+        // cannot match this one, so retire only the old watchdog here.
+        if (retired && view->hwnd) KillTimer(view->hwnd, static_cast<UINT_PTR>(retired));
+        if (!change.current(uiHandlersOf(view).attachment)) return;
+        if (change.enable) {
+            // A newer frame may already have armed this attachment.
+            if (view->ui.frameAttachment != change.attachment)
+                view->ui.delayedFrame.cancel(view->hwnd);
+            uiInstallInput(view, change);
         } else {
-            uiUninstallInput(view);
+            uiUninstallInput(view, &change);
         }
     });
 }
@@ -11497,6 +11552,20 @@ ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
     WGPUView* view = dynamic_cast<WGPUView*>(abstractView);
     if (!view) return;
     uiScheduleFrame(view->webviewId);
+}
+
+// Event thread, from the current frame handler. A delayed timer requests
+// the regular paced frame instead of entering the renderer from WM_TIMER.
+ELECTROBUN_EXPORT bool wgpuViewRequestFrameAfter(AbstractView* abstractView, uint32_t delayMs) {
+    auto* view = dynamic_cast<WGPUView*>(abstractView);
+    if (!view || !view->hwnd || GetWindowThreadProcessId(view->hwnd, nullptr) != GetCurrentThreadId() ||
+        !view->ui.installed || !view->ui.inFrame) return false;
+    UINT_PTR ticket;
+    {
+        std::lock_guard<std::mutex> lock(g_uiFrameMutex);
+        ticket = uiNextFrameTicket();
+    }
+    return view->ui.delayedFrame.arm(view->hwnd, ticket, delayMs);
 }
 
 // Main-thread only. Kept until the next frame even when a nested paint
@@ -14682,18 +14751,20 @@ ELECTROBUN_EXPORT void resizeWebview(AbstractView *abstractView, double x, doubl
         ::log("ERROR: Invalid AbstractView in resizeWebview");
         return;
     }
-    if (width == -1 && height == -1 && masksJson && *masksJson) {
-        abstractView->storePendingMask(masksJson);
-        g_pendingResizeQueue.enqueue(abstractView);
-        schedulePendingResizeDrain();
-        return;
-    }
-    abstractView->setLogicalFrame(x, y, width, height);
-    const RECT bounds = electrobun::logicalToPhysicalRect(
-        x, y, width, height, abstractView->parentDpi());
-    abstractView->storePendingResize(bounds, masksJson);
-    g_pendingResizeQueue.enqueue(abstractView);
-    schedulePendingResizeDrain();
+    queueResize(abstractView, x, y, width, height, masksJson);
+}
+
+static void queueResize(AbstractView* handle, double x, double y, double width, double height, const char* masks) {
+    const bool first = g_pendingResizeQueue.enqueue(handle, [&](AbstractView* abstractView) {
+        if (width == -1 && height == -1 && masks && *masks) {
+            abstractView->storePendingMask(masks);
+            return;
+        }
+        abstractView->setLogicalFrame(x, y, width, height);
+        const RECT bounds = electrobun::logicalToPhysicalRect(x, y, width, height, abstractView->parentDpi());
+        abstractView->storePendingResize(bounds, masks);
+    });
+    if (first) schedulePendingResizeDrain();
 }
 
 // Internal function to stop window movement (without export linkage)
@@ -16113,38 +16184,12 @@ ELECTROBUN_EXPORT void setJSUtils(GetMimeType getMimeType, GetHTMLForWebviewSync
     ::log("setJSUtils called but using map-based approach instead of callbacks");
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" ELECTROBUN_EXPORT void setWebviewHTMLContent(uint32_t webviewId, const char* htmlContent) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    if (htmlContent) {
-        webviewHTMLContent[webviewId] = std::string(htmlContent);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Set HTML for webview %u", webviewId);
-        ::log(logMsg);
-    } else {
-        webviewHTMLContent.erase(webviewId);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Cleared HTML for webview %u", webviewId);
-        ::log(logMsg);
-    }
+    webviewHTML.set(webviewId, htmlContent);
 }
 
 extern "C" ELECTROBUN_EXPORT const char* getWebviewHTMLContent(uint32_t webviewId) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    auto it = webviewHTMLContent.find(webviewId);
-    if (it != webviewHTMLContent.end()) {
-        char* result = _strdup(it->second.c_str());
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: Retrieved HTML for webview %u", webviewId);
-        ::log(logMsg);
-        return result;
-    } else {
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: No HTML found for webview %u", webviewId);
-        ::log(logMsg);
-        return nullptr;
-    }
+    return webviewHTML.copyForFFI(webviewId);
 }
 
 // Adding a few Windows-specific functions for interop if needed
@@ -16244,15 +16289,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     if (path == "internal/index.html") {
         // Handle internal HTML content using stored content
         ::log("DEBUG Windows: Handling views://internal/index.html");
-        const char* htmlContent = getWebviewHTMLContent(webviewId);
-        if (htmlContent && strlen(htmlContent) > 0) {
-            responseData = std::string(htmlContent);
-            free((void*)htmlContent); // Free the strdup'd memory
-            ::log("DEBUG Windows: Retrieved HTML content from storage");
-        } else {
-            responseData = "<html><body><h1>No content set</h1></body></html>";
-            ::log("DEBUG Windows: No HTML content found, using fallback");
-        }
+        responseData = *inlineHTMLForWebview(webviewId);
         mimeType = "text/html";
     } else {
         // Handle other file requests

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import type { Pointer } from "bun:ffi";
 import type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./webviewLifecycle";
 import { createWebviewResources, prepareResources, type WebviewResources } from "./webviewResources";
@@ -54,11 +55,24 @@ function fixture(handle: WebviewResources["handle"] = () => defaults) {
 			queue.push(JSON.stringify({ kind, path, range: "bytes=3-", requestId: token }));
 			wake(7);
 		},
-		event(phase: WebviewLifecycleEvent["phase"], target = url) {
-			observer?.({ webviewId: 7, phase, url: target } as WebviewLifecycleEvent);
+		event(phase: WebviewLifecycleEvent["phase"], target = url, reason = "") {
+			observer?.({ webviewId: 7, phase, url: target, reason, code: 0 } as WebviewLifecycleEvent);
 		},
 	};
 }
+
+const vectors = import.meta.dir + "/../../zig";
+test.skipIf(!existsSync(vectors))("resource entry routes match CEF reservation rules", async () => {
+	const resources = { origin, handle: () => defaults };
+	const cases = await Bun.file(vectors + "/resource-routes.txt").text();
+	for (const row of cases.trim().split(/\r?\n/)) {
+		const [mode, path] = row.split(" ");
+		const blocked = mode === "block" || (mode === "fold" && ["darwin", "win32"].includes(process.platform));
+		const prepare = () => prepareResources(resources, { url: origin + path });
+		if (blocked) expect(prepare).toThrow("invalid_argument");
+		else expect(prepare().url).toBe(origin + path);
+	}
+});
 
 test("resources require one sandboxed bundled document and never accept remote URLs or generic privileges", () => {
 	const resources = { origin, handle: () => defaults };
@@ -115,6 +129,44 @@ test("zero-length ranges finish at headers without reading a body", async () => 
 	expect(f.calls).toHaveLength(2);
 	f.remove(7);
 	expect(f.calls).toHaveLength(2);
+});
+
+test("CEF bootstrap supersession preserves the first bundled document only", async () => {
+	const f = fixture();
+	f.configure();
+	f.event("started", "about:blank");
+	f.event("committed", "about:blank");
+	f.event("cancelled", "", "superseded");
+	f.event("started");
+	// A late blank commit can also overlap the first local navigation.
+	f.event("redirected", "about:blank");
+	f.event("committed", "about:blank");
+	f.event("cancelled", "", "superseded");
+	f.event("started");
+	f.event("committed");
+	f.emit();
+	await Bun.sleep(0);
+	expect(f.writes).toHaveLength(1);
+	f.event("cancelled", "", "superseded");
+	f.event("started");
+	f.event("committed");
+	f.emit();
+	await Bun.sleep(0);
+	expect(f.writes).toHaveLength(1);
+});
+
+test("real cancellations and failures revoke even before the document commits", async () => {
+	for (const phase of ["cancelled", "failed"] as const) {
+		for (const target of ["about:blank", "", url]) {
+			const f = fixture();
+			f.configure();
+			f.event("started", target);
+			f.event(phase, target);
+			f.emit();
+			await Bun.sleep(0);
+			expect(f.calls).toEqual([origin + "\0"]);
+		}
+	}
 });
 
 test("native cancellation, load failure, navigation and teardown abort pending readers and ignore late completion", async () => {

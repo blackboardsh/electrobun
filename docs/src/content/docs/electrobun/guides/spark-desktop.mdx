@@ -106,7 +106,16 @@ release the app's registrations. In Spark OS the desktop must have focus.
 Read `isVisible()`, `isMinimized()`, `isMaximized()`, `isFullscreen()`
 and `isAlwaysOnTop()` after the window opens. These report a snapshot.
 Window commands run on the event loop, so a query immediately after
-`maximize()` can still report the previous state.
+`maximize()` can still report the previous state. Use
+`BrowserWindow.tryMaximize()` when you need to know whether the host
+queued the request. Even on success, the window can close before the
+command runs.
+
+When restoring a new normal window with `electrobun/window-state`,
+`WindowPlacement.apply(window)` queues the frame first and then requests
+maximization if saved. A `false` result can mean the frame was accepted
+but maximization was rejected. The frame stays queued. Check the settled
+window state before retrying or saving a new placement.
 
 On macOS, `onReopen("reopen")` receives application reopen requests and
 `onOpenURL("receive")` handles URLs delivered to the app. Read
@@ -115,8 +124,13 @@ and validate incoming URLs before using them. Windows and Linux do not
 currently deliver these events through the native wrapper.
 
 `clipboardFormats()` returns an array of available formats. Check for
-`"text"` before calling `clipboardReadText()`. Spark OS has a separate,
-text-only clipboard scoped to the desktop tab.
+`"text"` before calling `clipboardReadText()`, which reads up to 64 KiB.
+For a larger paste, call `clipboardReadTextBounded(maxBytes)` with a UTF-8
+byte limit from 1 to 1,048,576. Choose the limit before reading. Each call
+allocates a buffer of that size and reads the current clipboard once.
+Both functions return an empty string for missing, empty or oversized text.
+An invalid limit returns an empty string without reading the clipboard.
+Spark OS has a separate clipboard scoped to the desktop tab.
 
 ## Use an icon in a tray or on the clipboard
 
@@ -161,9 +175,11 @@ webview pages.
 The native desktop methods below extend a `Tray` instance. Check the
 `TrayStatus` returned by each action. Zero means accepted. An unsupported
 operation returns `TrayStatus.Unavailable`. Browser preview supports
-the original tray operations only.
+the original tray operations only. On Linux, AppIndicator supports
+`updateMenu` and leaves the other controls below to the desktop panel.
 
-- `setTooltip(text)` accepts up to 4096 UTF-8 bytes. Pass `""` to clear it.
+- `setTooltip(text)` accepts up to 4096 UTF-8 bytes. Windows also limits
+  text to 127 UTF-16 code units. Pass `""` to clear it.
 - `onClick("clicked")` registers a separate exported
   `clicked(id: i32, flags: i32): void` callback. Use `new TrayClick(flags)`
   for `button` (`TrayButton.Left`, `Right`, `Middle` or `Unknown`), `shift`,
@@ -201,8 +217,12 @@ To keep the machine awake during a specific task, call
 Use `Display` only when the display must stay awake too. Supply a reason
 of 1–255 UTF-8 bytes. Acquisition can return `null`. Keep the returned
 inhibitor and call its `release()` when the task finishes, fails or is
-cancelled. This only prevents idle sleep. Users can still lock or sleep
-their machines. Browser preview has no power controls.
+cancelled. Users can still lock or sleep their machines manually.
+Browser preview has no power controls.
+
+On Linux, `System` only inhibits logind's idle action. Desktop power
+managers may still suspend the machine. `Display` requires GNOME
+SessionManager support and can also delay automatic screen locking.
 
 ## Read system appearance
 

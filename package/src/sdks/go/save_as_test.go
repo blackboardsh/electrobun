@@ -17,10 +17,12 @@ typedef void (*Wake)(uint64_t);
 typedef struct { uint64_t token; uint32_t status; Wake wake; } Dialog;
 static Dialog dialogs[16];
 static uint64_t serial = UINT64_C(0x5341000000000001);
+#ifndef DEST
 #ifdef _WIN32
 #define DEST "C:\\Documents\\résumé 文書.txt"
 #else
 #define DEST "/Documents/résumé 文書.txt"
+#endif
 #endif
 FIXTURE_EXPORT uint32_t electrobunSaveAs(uint32_t id,const char *folder,const char *name,const char *ext,Wake wake,uint64_t *token) {
     if(!id || id>=16) return 6;

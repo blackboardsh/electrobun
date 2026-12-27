@@ -91,6 +91,21 @@ test("consume only native events for this view, including resized records and co
 	expect(f.controls).toEqual([[7, 3, 1, path + "\0"], [7, 3, 3, null], [7, 3, 4, null]]);
 });
 
+test("download destinations are limited to 16 KiB of UTF-8 before native control", async () => {
+	const f = fixture();
+	f.configure();
+	f.emit();
+	await Promise.resolve();
+	const limit = 16 * 1024;
+	const exact = path + "x".repeat(limit - new TextEncoder().encode(path).length);
+	// The multibyte prefix keeps both JS strings shorter than the byte limit.
+	expect(exact.length + 1).toBeLessThan(limit);
+	expect(f.control(7, 3, "accept", exact + "x")).toBe("invalid_argument");
+	expect(f.controls).toEqual([]);
+	expect(f.control(7, 3, "accept", exact)).toBe("ok");
+	expect(f.controls).toEqual([[7, 3, 1, exact + "\0"]]);
+});
+
 test("Save As uses the owner window and only accepts an explicitly chosen path", async () => {
 	const f = fixture();
 	f.configure();

@@ -18,7 +18,7 @@ const core = [
 ];
 const wrapper = [
 	"initWGPUView", "initWebview", "uiRunOnMainThread", "wgpuViewSetUIDestroyHandler",
-	"wgpuViewSetUIHandlers", "wgpuViewRequestFrame", "wgpuViewSetImeRect", "wgpuViewGetMetrics",
+	"wgpuViewSetUIHandlers", "wgpuViewRequestFrame", "wgpuViewRequestFrameAfter", "wgpuViewSetImeRect", "wgpuViewGetMetrics",
 	"wgpuViewGetNativeHandle", "wgpuViewBeginWindowDrag", "uiSetCursor",
 ];
 const extras = {
@@ -28,7 +28,7 @@ const extras = {
 };
 const options = { encoding: "utf8", maxBuffer: 8 * 1024 * 1024, windowsHide: true };
 
-export function verifySparkExports(root, { target: { os, arch }, layout: { runtime } },
+export function verifySparkExports(root, { target: { os, arch }, layout: { runtime }, sidecarOwnerVersion },
 	inspect = execFileSync, windowsEnvironment = msvcEnvironment) {
 	const dll = os === "win" && { ...options, env: windowsEnvironment({ arch }) };
 	function check(file, required) {
@@ -50,7 +50,8 @@ export function verifySparkExports(root, { target: { os, arch }, layout: { runti
 		if (missing.length) throw Error(file + " missing Spark exports: " + missing.join(", "));
 	}
 	check(runtime.coreLibrary, core);
-	check(supervisor[os], sidecarExports);
+	check(supervisor[os], sidecarOwnerVersion === 1 ? [...sidecarExports,
+		"electrobunSidecarOwnerPrepareV1", "electrobunSidecarOwnerRunV1", "electrobunSidecarOwnerStopV1"] : sidecarExports);
 	for (const file of new Set([runtime.nativeWrapper, runtime.nativeWrapperCef])) {
 		check(file, [...wrapper, ...extras[os]]);
 	}

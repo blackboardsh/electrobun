@@ -219,17 +219,27 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		}
 		this.id = this.init() as number;
 		BrowserViewMap[this.id] = this;
-		if (target || onDownload !== undefined) {
-			try {
-				if (prepared) ffi.webviewPolicy.configure(this.id, prepared);
-				if (stream) ffi.webviewResources.install(this.id, stream);
-				if (onDownload !== undefined) ffi.downloads.configure(this.id, this.windowId, onDownload);
+		let rpcBound = false;
+		try {
+			if (prepared) ffi.webviewPolicy.configure(this.id, prepared);
+			if (stream) ffi.webviewResources.install(this.id, stream);
+			if (onDownload !== undefined) ffi.downloads.configure(this.id, this.windowId, onDownload);
+			// Core can reject creation or profile setup. Leave the caller's
+			// transport alone until the view exists, then bind synchronously
+			// before deferred navigation or queued native messages can run.
+			if (!target) {
+				this.initializeRpcTransport();
+				rpcBound = true;
+			}
+			if (target || onDownload !== undefined) {
 				const url = target?.url ?? this.url;
 				if (url && !this.html) this.loadURL(url);
-			} catch (error) {
-				this.remove();
-				throw error;
 			}
+		} catch (error) {
+			// remove() only owns the transport after a successful bind.
+			if (!rpcBound) this.rpc = undefined;
+			this.remove();
+			throw error;
 		}
 
 		// If HTML content was provided, load it after webview creation.
@@ -241,8 +251,6 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 	}
 
 	init() {
-		if (!this.strictMode) this.initializeRpcTransport();
-
 		return ffi.request.createWebview({
 			windowId: this.windowId,
 			hostWebviewId: this.hostWebviewId ?? null,
@@ -334,6 +342,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 
 	loadHTML(html: string) {
 		if (this.strictMode) throw new DesktopError("denied");
+		if (this.isRemoved) return;
 		this.html = html;
 
 		if (this.renderer === "cef") {

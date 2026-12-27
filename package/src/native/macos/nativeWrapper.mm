@@ -90,6 +90,7 @@ static bool wgpuDebugEnabled() {
 #include <limits>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -118,7 +119,8 @@ static bool wgpuDebugEnabled() {
 #include "../shared/shutdown_guard.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/views_url.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
+#include "../shared/webview_init.h"
 #include "../shared/webview_resources_cef.h"
 
 using namespace electrobun;
@@ -134,11 +136,6 @@ extern "C" void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dis
  * 2. CONSTANTS, GLOBAL VARIABLES, FORWARD DECLARATIONS & TYPE DEFINITIONS
  * =============================================================================
  */
-
-// Global ASAR archive handle (lazy-loaded) with thread-safe initialization
-// ASAR C FFI declarations are in shared/asar.h
-static AsarArchive *g_asarArchive = nullptr;
-static std::once_flag g_asarArchiveInitFlag;
 
 BOOL useCEF = false;
 std::string g_electrobunChannel = "";
@@ -422,9 +419,8 @@ typedef void (*callAsyncJavascriptCompletionHandler)(const char *messageId,
 
 static dispatch_queue_t jsWorkerQueue = NULL;
 
-// Webview content storage (replaces JSCallback approach)
-static NSMutableDictionary<NSNumber *, NSString *> *webviewHTMLContent = nil;
-static NSLock *webviewHTMLLock = nil;
+static electrobun::WebviewHTML webviewHTML;
+static std::atomic<bool> webviewHTMLReady{false};
 
 // Forward declarations for HTML content management
 extern "C" const char *getWebviewHTMLContent(uint32_t webviewId);
@@ -439,7 +435,7 @@ static NSMutableArray *queuedCallbacks = nil;
 
 // this lets you call non-threadsafe JSCallbacks on the bun worker thread, from
 // the main thread and wait for the response. use it like: REMOVED:
-// jsUtils.getHTMLForWebviewSync callback (now using webviewHTMLContent map)
+// jsUtils.getHTMLForWebviewSync callback (now using webviewHTML)
 // });
 //
 // DEADLOCK PREVENTION: If called recursively (e.g., during URL scheme
@@ -805,14 +801,14 @@ static NSString *canonicalContainedPath(NSString *root,
   return candidate;
 }
 
-static NSString *appDataRootPath(void) {
+static NSString *appDataRootPath(const std::string& identifier, const std::string& channel) {
   NSString *appSupportPath = [NSSearchPathForDirectoriesInDomains(
       NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
   if (!appSupportPath)
     return nil;
 
   std::string root = electrobun::buildAppDataPath(
-      [appSupportPath UTF8String], g_electrobunIdentifier, g_electrobunChannel);
+      [appSupportPath UTF8String], identifier, channel);
   NSString *rootPath = [NSString stringWithUTF8String:root.c_str()];
   [[NSFileManager defaultManager] createDirectoryAtPath:rootPath
                             withIntermediateDirectories:YES
@@ -821,12 +817,10 @@ static NSString *appDataRootPath(void) {
   return rootPath;
 }
 
-static NSData *readAppDataFile(const char *appDataUrl) {
-  if (!appDataUrl)
-    return nil;
-  NSString *urlString = [NSString stringWithUTF8String:appDataUrl];
-  NSString *relativePath = normalizeAppDataRelativePath(urlString);
-  NSString *candidate = canonicalContainedPath(appDataRootPath(), relativePath);
+static NSData *readAppDataPath(NSString *relativePath, const std::string& identifier,
+                               const std::string& channel) {
+  if (!relativePath) return nil;
+  NSString *candidate = canonicalContainedPath(appDataRootPath(identifier, channel), relativePath);
   if (!candidate)
     return nil;
 
@@ -839,63 +833,128 @@ static NSData *readAppDataFile(const char *appDataUrl) {
   return [NSData dataWithContentsOfFile:candidate];
 }
 
-NSData *readViewsFile(const char *viewsUrl) {
-  if (!viewsUrl)
-    return nil;
+static NSData *readAppDataFile(const char *appDataUrl) {
+  if (!appDataUrl) return nil;
+  return readAppDataPath(normalizeAppDataRelativePath([NSString stringWithUTF8String:appDataUrl]),
+                         g_electrobunIdentifier, g_electrobunChannel);
+}
 
-  NSString *urlString = [NSString stringWithUTF8String:viewsUrl];
-  NSString *relativePath = normalizeViewsRelativePath(urlString);
-  if (!relativePath) {
-    return nil;
+// libasar allocates each result for the caller, but the archive carries
+// mutable read state. Give CEF workers their own lazily opened handle so
+// WebKit and preload work on the UI thread never wait for a CEF read.
+class __attribute__((visibility("hidden"))) MacViewsArchive {
+public:
+  ~MacViewsArchive() {
+    if (archive_) asar_close(archive_);
   }
 
-  // Get the current working directory and Resources path
-  NSString *cwd = [[NSFileManager defaultManager] currentDirectoryPath];
-  NSString *resourcesDir = [cwd stringByAppendingPathComponent:@"../Resources"];
-  NSString *asarPath =
-      [resourcesDir stringByAppendingPathComponent:@"app.asar"];
+  template <typename Copy>
+  bool read(NSString *resources, NSString *relative, Copy copy) {
+    NSString *path = [resources stringByAppendingPathComponent:@"app.asar"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return false;
+    NSString *entry = [@"views/" stringByAppendingString:relative];
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (![path_ isEqualToString:path]) {
+      if (archive_) asar_close(archive_);
+      archive_ = asar_open(path.UTF8String);
+      path_ = path;
+    }
+    if (!archive_) return false;
+    size_t size = 0;
+    const uint8_t *bytes = asar_read_file(archive_, entry.UTF8String, &size);
+    if (!bytes) return false;
+    auto release = [size](const uint8_t *p) { asar_free_buffer(p, size); };
+    std::unique_ptr<const uint8_t, decltype(release)> buffer(bytes, release);
+    // Empty archive entries historically fall back to the loose file.
+    if (size) copy(buffer.get(), size);
+    return size != 0;
+  }
 
-  // Check if ASAR archive exists
-  if ([[NSFileManager defaultManager] fileExistsAtPath:asarPath]) {
-    // Thread-safe lazy-load ASAR archive on first use
-    std::call_once(g_asarArchiveInitFlag, [asarPath]() {
-      const char *asarPathCStr = [asarPath UTF8String];
-      g_asarArchive = asar_open(asarPathCStr);
-      if (!g_asarArchive) {
-        NSLog(@"ERROR readViewsFile: Failed to open ASAR archive at %@",
-              asarPath);
-      }
-    });
+private:
+  std::mutex mutex_;
+  AsarArchive *archive_ = nullptr;
+  NSString *path_ = nil;
+};
 
-    // If ASAR archive is loaded, try to read from it
-    if (g_asarArchive) {
-      // The ASAR contains the entire app directory, so prepend "views/" to the
-      // relativePath
-      NSString *asarFilePath =
-          [NSString stringWithFormat:@"views/%@", relativePath];
-      const char *asarFilePathCStr = [asarFilePath UTF8String];
+static MacViewsArchive uiViewsArchive;
+static MacViewsArchive cefViewsArchive;
 
-      size_t fileSize = 0;
-      const uint8_t *fileData =
-          asar_read_file(g_asarArchive, asarFilePathCStr, &fileSize);
+static NSString *packagedResources() {
+  return [NSFileManager.defaultManager.currentDirectoryPath
+      stringByAppendingPathComponent:@"../Resources"];
+}
 
-      if (fileData && fileSize > 0) {
-        // Create NSData that copies the buffer (we'll free it after)
-        NSData *data = [NSData dataWithBytes:fileData length:fileSize];
-        // Free the ASAR buffer
-        asar_free_buffer(fileData, fileSize);
-        return data;
-      }
+static NSData *readLooseView(NSString *resources, NSString *relative) {
+  NSString *viewsDir = [resources stringByAppendingPathComponent:@"app/views"];
+  return [NSData dataWithContentsOfFile:[viewsDir stringByAppendingPathComponent:relative]];
+}
+
+static NSData *readPackagedView(const char *viewsUrl, NSString *resources) {
+  if (!viewsUrl) return nil;
+  NSString *relative = normalizeViewsRelativePath([NSString stringWithUTF8String:viewsUrl]);
+  if (!relative) return nil;
+  NSData *data = nil;
+  if (uiViewsArchive.read(resources, relative, [&](const uint8_t *bytes, size_t size) {
+        data = [NSData dataWithBytes:bytes length:size];
+      })) return data;
+  return readLooseView(resources, relative);
+}
+
+NSData *readViewsFile(const char *viewsUrl) {
+  return readPackagedView(viewsUrl, packagedResources());
+}
+
+// A browser owns one immutable grant. A handler keeps that generation, not
+// just the numeric WebView ID which another view may later claim.
+struct __attribute__((visibility("hidden"))) MacCEFAssets {
+  const uint32_t view;
+  const bool views, appData;
+  const void *const owner;
+  const std::string identifier, channel;
+  NSString *const resources;
+  std::atomic<bool> live{true};
+
+  MacCEFAssets(uint32_t id, bool allowViews, bool allowAppData, const void *identity)
+      : view(id), views(allowViews), appData(allowAppData), owner(identity),
+        identifier(g_electrobunIdentifier), channel(g_electrobunChannel),
+        resources(packagedResources()) {}
+};
+
+using MacCEFGrant = std::shared_ptr<MacCEFAssets>;
+static std::map<int, MacCEFGrant> browserAssets;
+static std::mutex browserAssetsMutex;
+
+static void publishBrowserAssets(int browser, const MacCEFGrant& grant) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto& entry = browserAssets[browser];
+  if (entry) entry->live.store(false);
+  entry = grant;
+}
+
+static MacCEFGrant assetsForBrowser(int browser) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto it = browserAssets.find(browser);
+  return it == browserAssets.end() ? nullptr : it->second;
+}
+
+static void revokeBrowserAssets(int browser) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  auto it = browserAssets.find(browser);
+  if (it == browserAssets.end()) return;
+  it->second->live.store(false);
+  browserAssets.erase(it);
+}
+
+static void revokeViewAssets(uint32_t id, const void *owner = nullptr) {
+  std::lock_guard<std::mutex> lock(browserAssetsMutex);
+  for (auto it = browserAssets.begin(); it != browserAssets.end();) {
+    if (it->second->view == id && (!owner || it->second->owner == owner)) {
+      it->second->live.store(false);
+      it = browserAssets.erase(it);
+    } else {
+      ++it;
     }
   }
-
-  // Fallback: Read from flat file system (for non-ASAR builds or missing files)
-  NSString *viewsDir =
-      [resourcesDir stringByAppendingPathComponent:@"app/views"];
-  NSString *filePath = [viewsDir stringByAppendingPathComponent:relativePath];
-
-  // Read the file
-  return [NSData dataWithContentsOfFile:filePath];
 }
 
 NSData *readViewsFileWithRoot(const char *viewsUrl, NSString *viewsRoot) {
@@ -955,6 +1014,9 @@ void releaseObjCObject(id objcObject) {
 @property(nonatomic, copy) NSArray *overlayCutouts;
 @property(nonatomic, strong) NSArray<NSString *> *navigationRules;
 @property(atomic, assign) uint32_t resizeGeneration;
+// Only the main thread writes this. Workers can sample the attachment
+// without accessing nsView or a borrowed callback context.
+@property(atomic, assign) uint64_t uiFrameGeneration;
 
 - (void)loadURL:(const char *)urlString;
 - (void)loadHTML:(const char *)htmlString;
@@ -1018,7 +1080,8 @@ void releaseObjCObject(id objcObject) {
 - (void)applyPendingResizeIfNeeded;
 @end
 
-// Global map to track all AbstractView instances by their webviewId
+// Core allocates browser and WGPU IDs independently, even within one window.
+// Keep this registry exclusive to WebKit and CEF.
 static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
     nil;
 
@@ -1045,7 +1108,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 /// An reverse ordered array of abstractViews (newest first)
 @property(nonatomic, strong) NSMutableArray<AbstractView *> *abstractViews;
 - (void)addAbstractView:(AbstractView *)webview;
-- (void)removeAbstractViewWithId:(uint32_t)webviewId;
+- (void)removeAbstractView:(AbstractView *)view;
 - (void)updateActiveWebviewForMousePosition:(NSPoint)mouseLocation;
 @end
 
@@ -1151,6 +1214,9 @@ typedef void (*UIViewDestroyCallback)(void *);
                             frame:(NSRect)frame
                        autoResize:(bool)autoResize;
 @end
+
+// Main-thread ownership also covers the deferred interval before attachment.
+static NSMutableDictionary<NSNumber *, WGPUViewImpl *> *globalWGPUViews = nil;
 
 // ----------------------- Application & Window Delegates
 // -----------------------
@@ -1695,16 +1761,12 @@ static void schedulePendingResizeDrain() {
   [self.abstractViews insertObject:abstractView atIndex:0];
 }
 
-- (void)removeAbstractViewWithId:(uint32_t)webviewId {
-  for (NSInteger i = 0; i < self.abstractViews.count; i++) {
-    AbstractView *candidate = self.abstractViews[i];
-    if (candidate.webviewId == webviewId) {
-      [candidate cancelPendingResize];
-      g_pendingResizeQueue.remove(candidate);
-      [self.abstractViews removeObjectAtIndex:i];
-      break;
-    }
-  }
+- (void)removeAbstractView:(AbstractView *)view {
+  NSUInteger index = [self.abstractViews indexOfObjectIdenticalTo:view];
+  if (index == NSNotFound) return;
+  [view cancelPendingResize];
+  g_pendingResizeQueue.remove(view);
+  [self.abstractViews removeObjectAtIndex:index];
 }
 
 - (void)dealloc {
@@ -2153,6 +2215,15 @@ static void schedulePendingResizeDrain() {
 // ----------------------- URL Scheme & Navigation Delegates
 // -----------------------
 
+static NSData *inlineHTMLData(uint32_t webviewId) {
+  const auto html = webviewHTML.snapshot(webviewId);
+  if (!html) return [@"<html><body>No content set</body></html>" dataUsingEncoding:NSUTF8StringEncoding];
+  // WebKit may retain the response after replacement or removal. Capture the
+  // immutable document in NSData's deallocator to keep its bytes alive.
+  return [[NSData alloc] initWithBytesNoCopy:(void *)html->data() length:html->size()
+      deallocator:^(void *, NSUInteger) { (void)html; }];
+}
+
 @implementation MyURLSchemeHandler
 - (void)webView:(WKWebView *)webView
     startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
@@ -2164,13 +2235,7 @@ static void schedulePendingResizeDrain() {
   if ([urlString hasPrefix:@"views://"] && self.allowViews) {
     relativePath = normalizeViewsRelativePath(urlString);
     if ([relativePath isEqualToString:@"internal/index.html"]) {
-      const char *html = getWebviewHTMLContent(self.webviewId);
-      if (html) {
-        data = [NSData dataWithBytes:html length:strlen(html)];
-        free((void *)html);
-      } else {
-        data = [@"<html><body>No content set</body></html>" dataUsingEncoding:NSUTF8StringEncoding];
-      }
+      data = inlineHTMLData(self.webviewId);
     } else {
       data = readViewsFileWithRoot(urlString.UTF8String, self.viewsRoot);
     }
@@ -3135,6 +3200,8 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 
   // Add to global tracking map
   if (globalAbstractViews) {
+    if (globalAbstractViews[@(self.webviewId)]) revokeViewAssets(self.webviewId);
+    webviewHTML.attach(self.webviewId, (__bridge const void *)self);
     globalAbstractViews[@(self.webviewId)] = self;
   }
 
@@ -3245,24 +3312,22 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  webviewHTML.retire(self.webviewId, (__bridge const void *)self);
   [self closeDownloads];
   [self.strictPolicy detach];
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
+  // Direct removal may precede deferred creation or follow ID reuse.
+  if (globalAbstractViews[@(self.webviewId)] == self) {
+    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
+  }
   if (!self.webView) {
     return;
   }
 
-  uint32_t webviewIdForLogging = self.webviewId;
   WKWebView *webViewToClean = self.webView;
   if ([webViewToClean.navigationDelegate isKindOfClass:EBOutputNavigation.class])
     [(EBOutputNavigation *)webViewToClean.navigationDelegate invalidateOutput];
-
-  // Keep native tracking consistent even if this remove path is called
-  // directly instead of going through webviewRemove().
-  if (globalAbstractViews) {
-    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
-  }
 
   // Dispatch all cleanup to main queue since WKWebView operations require it
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -3306,7 +3371,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
     if (webViewToClean.superview &&
         [webViewToClean.superview isKindOfClass:[ContainerView class]]) {
       ContainerView *containerView = (ContainerView *)webViewToClean.superview;
-      [containerView removeAbstractViewWithId:webviewIdForLogging];
+      [containerView removeAbstractView:self];
     }
 
     // Remove from view hierarchy immediately
@@ -3758,6 +3823,8 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, assign) UIViewTextCallback uiText;
 @property(nonatomic, assign) UIViewFrameCallback uiFrame;
 @property(nonatomic, strong) id uiDisplayLink;
+@property(nonatomic, strong) NSTimer *uiFrameTimer;
+@property(nonatomic, assign) BOOL uiFrameDeferred;
 @property(nonatomic, assign) NSRect uiImeRect;
 @property(nonatomic, assign) BOOL uiComposing;
 @property(nonatomic, assign) UIViewImeEdit uiImeEdit;
@@ -3772,6 +3839,9 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, strong) NSMutableDictionary *uiA11yElements;
 @property(nonatomic, assign) BOOL uiA11yBuilt;
 - (void)uiRequestFrame;
+- (BOOL)uiRequestFrameAfter:(uint32_t)milliseconds;
+- (void)uiResetFrames;
+- (void)uiRetireFrames;
 @end
 
 @implementation EBAXElement
@@ -4059,9 +4129,64 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 
 // ---- UI core: frames ----
 
+- (void)uiCancelFrameTimer {
+  if (!_uiFrameTimer && !_uiFrameDeferred) return;
+  [self.uiFrameTimer invalidate];
+  self.uiFrameTimer = nil;
+  self.uiFrameDeferred = NO;
+}
+
+- (void)uiResetFrames {
+  [self uiCancelFrameTimer];
+  [(CADisplayLink *)self.uiDisplayLink invalidate];
+  self.uiDisplayLink = nil;
+  self.uiFrameRequested = NO;
+}
+
+// Closure may race a queued frame request from the app thread.
+- (void)uiRetireFrames {
+  self.uiFrame = nullptr;
+  [self uiResetFrames];
+}
+
+// At most one one-shot belongs to a view. An immediate request takes
+// precedence over a blink deadline. Neither timer holds the attachment.
+- (BOOL)uiArmFrameTimer:(NSTimeInterval)delay {
+  [self uiCancelFrameTimer];
+  __weak WGPUInputView *weakView = self;
+  NSTimer *timer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *fired) {
+    WGPUInputView *view = weakView;
+    if (view.uiFrameTimer != fired) return;
+    view.uiFrameTimer = nil;
+    if (view.uiFrameRequested) {
+      // The ordinary 8 ms fallback when no display link is available.
+      [view uiOnDisplayLink:nil];
+    } else {
+      // A delayed request still goes through the normal frame pacer.
+      [view uiRequestFrame];
+    }
+  }];
+  if (!timer) return NO;
+  self.uiFrameTimer = timer;
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+  return YES;
+}
+
+- (BOOL)uiRequestFrameAfter:(uint32_t)milliseconds {
+  if (!self.uiFrame) return NO;
+  if (self.uiFrameRequested) return YES;
+  if (!self.window || self.isHiddenOrHasHiddenAncestor) {
+    [self uiCancelFrameTimer];
+    self.uiFrameDeferred = YES;
+    return YES;
+  }
+  return [self uiArmFrameTimer:milliseconds / 1000.0];
+}
+
 - (void)uiRequestFrame {
   if (!self.uiFrame || self.uiFrameRequested)
     return;
+  [self uiCancelFrameTimer];
   self.uiFrameRequested = YES;
   if (!self.uiDisplayLink && [self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
     CADisplayLink *link = [self displayLinkWithTarget:self selector:@selector(uiOnDisplayLink:)];
@@ -4072,21 +4197,23 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
     // If drawing takes longer than a refresh interval, immediately rearming
     // from the display callback can starve the main queue indefinitely.
     // Give pending window commands, timers and webview events a turn.
+    __weak WGPUInputView *weakView = self;
+    __weak CADisplayLink *weakLink = self.uiDisplayLink;
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (self.uiFrameRequested && self.uiFrame)
-        ((CADisplayLink *)self.uiDisplayLink).paused = NO;
+      WGPUInputView *view = weakView;
+      CADisplayLink *link = weakLink;
+      if (view.uiFrameRequested && view.uiDisplayLink == link)
+        link.paused = NO;
     });
-  } else {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-                     [self uiOnDisplayLink:nil];
-                   });
+  } else if (![self uiArmFrameTimer:0.008]) {
+    self.uiFrameRequested = NO;
   }
 }
 
 - (void)uiOnDisplayLink:(id)link {
-  if (self.uiDisplayLink)
-    ((CADisplayLink *)self.uiDisplayLink).paused = YES;
+  if (link != self.uiDisplayLink) return;
+  ((CADisplayLink *)link).paused = YES;
+  if (!self.uiFrameRequested) return;
   self.uiFrameRequested = NO;
   if (self.uiFrame)
     self.uiFrame(self.uiCtx, CACurrentMediaTime());
@@ -4096,8 +4223,37 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [super setFrameSize:newSize];
   if (self.uiFrame) {
     // render synchronously so live resize never shows stale content
+    if (!self.uiFrameRequested) [self uiCancelFrameTimer];
     self.uiFrame(self.uiCtx, CACurrentMediaTime());
   }
+}
+
+- (void)viewDidHide {
+  [super viewDidHide];
+  if (self.uiFrameTimer && !self.uiFrameRequested) {
+    [self uiCancelFrameTimer];
+    self.uiFrameDeferred = YES;
+  }
+}
+
+- (void)viewDidUnhide {
+  [super viewDidUnhide];
+  if (self.uiFrameDeferred && self.window) [self uiRequestFrame];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+  if (self.window && self.window != window) {
+    const BOOL resume = self.uiFrameRequested || self.uiFrameTimer || self.uiFrameDeferred;
+    [self uiResetFrames];
+    self.uiFrameDeferred = resume;
+  }
+  [super viewWillMoveToWindow:window];
+}
+
+- (void)viewDidMoveToWindow {
+  [super viewDidMoveToWindow];
+  if (self.window && self.uiFrameDeferred && !self.isHiddenOrHasHiddenAncestor)
+    [self uiRequestFrame];
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -4218,9 +4374,11 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   self = [super init];
   if (self) {
     self.webviewId = webviewId;
+    if (!globalWGPUViews) globalWGPUViews = [NSMutableDictionary new];
+    globalWGPUViews[@(webviewId)] = self;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (self.isRemoved || (globalAbstractViews && globalAbstractViews[@(webviewId)] != self)) return;
+      if (self.isRemoved || globalWGPUViews[@(webviewId)] != self) return;
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       WGPUInputView *view = [[WGPUInputView alloc] initWithFrame:frame];
       view.wgpuViewId = webviewId;
@@ -4287,10 +4445,6 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
         [self setPassthrough:YES];
       }
     });
-  }
-
-  if (globalAbstractViews) {
-    globalAbstractViews[@(self.webviewId)] = self;
   }
 
   return self;
@@ -4361,6 +4515,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   self.pendingFileReceiver = nil;
   // Native window closure does not wait for a threadsafe JS close callback.
   // Retire the UI attachment while its view and Metal layer are still alive.
+  [(WGPUInputView *)self.nsView uiRetireFrames];
   UIViewDestroyCallback destroy = self.uiDestroy;
   void *destroyCtx = self.uiDestroyCtx;
   self.uiDestroy = nullptr;
@@ -4368,18 +4523,17 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   if (destroy)
     destroy(destroyCtx);
 
-  uint32_t webviewIdForLogging = self.webviewId;
   NSView *viewToRemove = self.nsView;
   self.nsView = nil;
   if (viewToRemove.superview &&
       [viewToRemove.superview isKindOfClass:[ContainerView class]]) {
     ContainerView *containerView = (ContainerView *)viewToRemove.superview;
-    [containerView removeAbstractViewWithId:webviewIdForLogging];
+    [containerView removeAbstractView:self];
   }
   [viewToRemove removeFromSuperview];
 
-  if (globalAbstractViews) {
-    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
+  if (globalWGPUViews[@(self.webviewId)] == self) {
+    [globalWGPUViews removeObjectForKey:@(self.webviewId)];
   }
 }
 @end
@@ -6754,6 +6908,7 @@ public:
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    revokeBrowserAssets(browser->GetIdentifier());
     if (!browser->IsPopup()) resources.revoke();
     NSLog(@"[CEF] OnBeforeClose: browser %d, webview %u",
           browser->GetIdentifier(), webview_id_);
@@ -7451,130 +7606,53 @@ bool initializeCEF() {
   return true;
 }
 
-struct WebviewAllowedProtocols {
-  bool views;
-  bool appData;
-};
-static std::map<uint32_t, WebviewAllowedProtocols> webviewAllowedProtocols;
-static std::mutex webviewAllowedProtocolsMutex;
-
-static WebviewAllowedProtocols getWebviewAllowedProtocols(uint32_t webviewId) {
-  std::lock_guard<std::mutex> lock(webviewAllowedProtocolsMutex);
-  auto it = webviewAllowedProtocols.find(webviewId);
-  return it == webviewAllowedProtocols.end()
-             ? WebviewAllowedProtocols{true, false}
-             : it->second;
-}
-
-// The main scheme handler class
 class ElectrobunSchemeHandler : public CefResourceHandler {
 public:
-  ElectrobunSchemeHandler(uint32_t webviewId)
-      : webviewId_(webviewId), hasResponse_(false), offset_(0) {}
+  explicit ElectrobunSchemeHandler(MacCEFGrant grant) : grant_(std::move(grant)) {}
 
   bool Open(CefRefPtr<CefRequest> request, bool &handle_request,
             CefRefPtr<CefCallback> callback) override {
-
-    std::string urlStr = request->GetURL().ToString();
-
-    // CEF calls Open from a worker thread, so we need to handle this on the
-    // main thread to avoid threading issues with Bun's JS runtime
-    __block std::string responseDataBlock;
-    __block std::string mimeTypeBlock;
-    __block bool hasResponseBlock = false;
-
-    dispatch_sync(dispatch_get_main_queue(), ^{
-      responseData_.clear();
-      hasResponse_ = false;
-      offset_ = 0;
-
-      WebviewAllowedProtocols allowed = getWebviewAllowedProtocols(webviewId_);
-      if (urlStr.find("views://") == 0 && allowed.views) {
-        NSLog(@"DEBUG CEF: Processing views:// URL: %s", urlStr.c_str());
-        NSString *normalizedPath = normalizeViewsRelativePath(
-            [NSString stringWithUTF8String:urlStr.c_str()]);
-        std::string relativePath =
-            normalizedPath ? std::string([normalizedPath UTF8String])
-                           : std::string();
-        NSLog(@"DEBUG CEF FIXED: relativePath = '%s'", relativePath.c_str());
-
-        // Check if this is the internal HTML request.
-        NSLog(@"DEBUG CEF: Comparing relativePath '%s' with "
-              @"'internal/index.html'",
-              relativePath.c_str());
-        if (relativePath == "internal/index.html") {
-          NSLog(
-              @"DEBUG CEF: Handling views://internal/index.html for webview %u",
-              webviewId_);
-          // Use stored HTML content instead of JSCallback
-          const char *htmlContent = getWebviewHTMLContent(webviewId_);
-          if (!htmlContent) {
-            // Fallback to default if no content set
-            NSLog(@"DEBUG CEF: No HTML content found for webview %u, using "
-                  @"fallback",
-                  webviewId_);
-            htmlContent = strdup("<html><body>No content set</body></html>");
-          } else {
-            NSLog(@"DEBUG CEF: Retrieved HTML content for webview %u",
-                  webviewId_);
-          }
-
-          if (htmlContent) {
-            size_t len = strlen(htmlContent);
-            NSLog(
-                @"DEBUG CEF: HTML content length: %zu, content preview: %.100s",
-                len, htmlContent);
-            mimeTypeBlock = "text/html";
-            responseDataBlock.assign(htmlContent, htmlContent + len);
-            hasResponseBlock = true;
-            free((void *)htmlContent); // Free the strdup'd memory
-          } else {
-            NSLog(@"DEBUG CEF: No HTML content to load");
-          }
-        } else {
-          NSLog(@"DEBUG CEF: Attempting to read views file: %s",
-                urlStr.c_str());
-          NSData *data = readViewsFile(urlStr.c_str());
-          if (data) {
-            NSLog(@"DEBUG CEF: Successfully read views file, length: %lu",
-                  (unsigned long)data.length);
-            mimeTypeBlock = electrobun::mimeTypeForPath(relativePath);
-            responseDataBlock.assign((const char *)data.bytes,
-                                     (const char *)data.bytes + data.length);
-            hasResponseBlock = true;
-          } else {
-            NSLog(@"DEBUG CEF: Failed to read views file: %s", urlStr.c_str());
-          }
-        }
-      } else if (urlStr.find("appdata://") == 0 && allowed.appData) {
-        NSString *normalizedPath = normalizeAppDataRelativePath(
-            [NSString stringWithUTF8String:urlStr.c_str()]);
-        NSData *data = normalizedPath ? readAppDataFile(urlStr.c_str()) : nil;
-        if (data) {
-          mimeTypeBlock =
-              electrobun::mimeTypeForPath(normalizedPath.UTF8String);
-          responseDataBlock.assign((const char *)data.bytes,
-                                   (const char *)data.bytes + data.length);
-          hasResponseBlock = true;
-        }
-      } else {
-        NSLog(@"Unknown URL format: %s", urlStr.c_str());
-      }
-    });
-
-    // Copy the results back to the member variables
-    mimeType_ = mimeTypeBlock;
-    responseData_.assign(responseDataBlock.begin(), responseDataBlock.end());
-    hasResponse_ = hasResponseBlock;
+    // CEF calls Open on a worker. The immutable grant is captured on the UI
+    // thread; no AppKit objects, JS callbacks or dispatch to main are needed.
     handle_request = true;
-
+    hasResponse_ = false;
+    auto& file = body_.startFile();
+    if (!allowed()) return false;
+    @autoreleasepool {
+      const auto url = request->GetURL().ToString();
+      const bool appData = url.starts_with("appdata://");
+      if (appData && !grant_->appData) return false;
+      if (!appData && (!grant_->views || !url.starts_with("views://"))) return false;
+      NSString *urlString = [NSString stringWithUTF8String:url.c_str()];
+      NSString *path = appData ? normalizeAppDataRelativePath(urlString)
+                               : normalizeViewsRelativePath(urlString);
+      if (!path) return false;
+      if (!appData && [path isEqualToString:@"internal/index.html"]) {
+        body_.startHTML(webviewHTML.snapshot(grant_->view));
+        mimeType_ = "text/html";
+      } else {
+        // Only WebKit uses custom viewsRoot on macOS. CEF serves the
+        // packaged root, with loose files as the fallback for ASAR misses.
+        if (appData || !cefViewsArchive.read(grant_->resources, path,
+              [&](const uint8_t *bytes, size_t size) {
+                file.assign(reinterpret_cast<const char *>(bytes), size);
+              })) {
+          NSData *data = appData ? readAppDataPath(path, grant_->identifier, grant_->channel)
+                                 : readLooseView(grant_->resources, path);
+          if (!data) return false;
+          if (data.length) file.assign((const char *)data.bytes, data.length);
+        }
+        mimeType_ = electrobun::mimeTypeForPath(path.UTF8String);
+      }
+    }
+    hasResponse_ = allowed();
     return hasResponse_;
   }
 
   void GetResponseHeaders(CefRefPtr<CefResponse> response,
                           int64_t &response_length,
                           CefString &redirectUrl) override {
-    if (!hasResponse_) {
+    if (!hasResponse_ || !allowed()) {
       response->SetStatus(404);
       response_length = 0;
       return;
@@ -7582,7 +7660,7 @@ public:
 
     response->SetMimeType(mimeType_);
     response->SetStatus(200);
-    response_length = responseData_.size();
+    response_length = body_.size();
 
     CefResponse::HeaderMap headers;
     headers.insert(std::make_pair("Access-Control-Allow-Origin", "*"));
@@ -7591,81 +7669,40 @@ public:
 
   bool Read(void *data_out, int bytes_to_read, int &bytes_read,
             CefRefPtr<CefResourceReadCallback> callback) override {
-    bytes_read = 0;
-    if (!hasResponse_ || offset_ >= responseData_.size()) {
+    if (!hasResponse_ || !allowed()) {
+      bytes_read = 0;
       return false;
     }
-    size_t remaining = responseData_.size() - offset_;
-    bytes_read = std::min(bytes_to_read, static_cast<int>(remaining));
-    memcpy(data_out, responseData_.data() + offset_, bytes_read);
-    offset_ += bytes_read;
-    return true;
+    return body_.read(data_out, bytes_to_read, bytes_read);
   }
 
-  void Cancel() override {
-    // Optionally log cancellation.
-  }
+  void Cancel() override { cancelled_.store(true); }
 
 private:
-  uint32_t webviewId_;
+  bool allowed() const { return !cancelled_.load() && grant_ && grant_->live.load(); }
+
+  const MacCEFGrant grant_;
+  std::atomic<bool> cancelled_{false};
   std::string mimeType_;
-  std::vector<char> responseData_;
-  bool hasResponse_;
-  size_t offset_;
+  electrobun::WebviewResponseBody body_;
+  bool hasResponse_ = false;
 
   IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandler);
   DISALLOW_COPY_AND_ASSIGN(ElectrobunSchemeHandler);
 };
 
-// Global map to track browser to webview ID mapping
-static std::map<int, uint32_t> browserToWebviewMap;
-static std::mutex browserMapMutex;
-
-static void removeBrowserMappingsForWebview(uint32_t webviewId) {
-  std::lock_guard<std::mutex> lock(browserMapMutex);
-  for (auto it = browserToWebviewMap.begin();
-       it != browserToWebviewMap.end();) {
-    if (it->second == webviewId) {
-      it = browserToWebviewMap.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  {
-    std::lock_guard<std::mutex> permissionsLock(webviewAllowedProtocolsMutex);
-    webviewAllowedProtocols.erase(webviewId);
-  }
-}
-
-// The factory class that creates scheme handlers
 class ElectrobunSchemeHandlerFactory : public CefSchemeHandlerFactory {
 public:
-  ElectrobunSchemeHandlerFactory() {}
+  ElectrobunSchemeHandlerFactory() = default;
 
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser> browser,
                                        CefRefPtr<CefFrame> frame,
                                        const CefString &scheme_name,
                                        CefRefPtr<CefRequest> request) override {
-
-    NSLog(@"DEBUG CEF Factory: Create called for URL: %s",
-          request->GetURL().ToString().c_str());
-
-    // Get webview ID from browser ID
-    std::lock_guard<std::mutex> lock(browserMapMutex);
-    int browserId = browser->GetIdentifier();
-    auto it = browserToWebviewMap.find(browserId);
-    uint32_t webviewId = (it != browserToWebviewMap.end()) ? it->second : 0;
-
-    NSLog(@"DEBUG CEF Factory: Creating handler for browser %d -> webview %u",
-          browserId, webviewId);
-
-    // Debug: print all current mappings
-    NSLog(@"DEBUG CEF Factory: Current browser-to-webview mappings:");
-    for (const auto &pair : browserToWebviewMap) {
-      NSLog(@"  Browser %d -> Webview %u", pair.first, pair.second);
-    }
-
-    return new ElectrobunSchemeHandler(webviewId);
+    // An empty handler means default handling. Explicitly deny requests
+    // without a registered browser instead of granting access as view 0.
+    auto grant = browser ? assetsForBrowser(browser->GetIdentifier()) : nullptr;
+    return new ElectrobunSchemeHandler(std::move(grant));
   }
 
   IMPLEMENT_REFCOUNTING(ElectrobunSchemeHandlerFactory);
@@ -7734,6 +7771,16 @@ private:
   IMPLEMENT_REFCOUNTING(MacCEFContextReady);
 };
 
+// Defer until creation/removal callbacks unwind. DoClose owns the final
+// native detach; retain the child through the forced close request.
+static void closeDetachedBrowser(CefRefPtr<CefBrowser> browser, NSView *child) {
+  if (!browser) return;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    (void)child;
+    if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
+  });
+}
+
 @implementation CEFWebViewImpl {
 }
 
@@ -7759,11 +7806,8 @@ private:
   if (self) {
     self.webviewId = webviewId;
     self.isSandboxed = sandbox;
-    {
-      std::lock_guard<std::mutex> lock(webviewAllowedProtocolsMutex);
-      webviewAllowedProtocols[webviewId] = {allowViewsProtocol,
-                                            allowAppDataProtocol};
-    }
+    auto assets = std::make_shared<MacCEFAssets>(webviewId, allowViewsProtocol,
+                                                allowAppDataProtocol, (__bridge const void *)self);
     BOOL windowWasVisible = [window isVisible];
 
     if (autoResize) {
@@ -7844,7 +7888,9 @@ private:
       // views:// style url to a js file in the bundled views folder.
       const char *customScript = inputs->custom.c_str();
       if (strncmp(customScript, "views://", 8) == 0) {
-        NSData *scriptData = readViewsFile(customScript);
+        // Profile initialization is asynchronous. Resolve the preload against
+        // the same packaged tree as the browser's subsequent scheme requests.
+        NSData *scriptData = readPackagedView(customScript, assets->resources);
         if (scriptData) {
           NSString *scriptString =
               [[NSString alloc] initWithData:scriptData
@@ -7870,23 +7916,35 @@ private:
       CefRefPtr<CefDictionaryValue> extra_info = CefDictionaryValue::Create();
       extra_info->SetBool("sandbox", sandbox);
 
-      self.browser = CefBrowserHost::CreateBrowserSync(
-          window_info, self.client, CefString("about:blank"), browserSettings,
+      // CreateBrowserSync can reenter removal via OnAfterCreated. Keep both
+      // references local until we know this view still owns the result.
+      CefRefPtr<ElectrobunClient> client = self.client;
+      if (!client || self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
+      auto browser = CefBrowserHost::CreateBrowserSync(
+          window_info, client, CefString("about:blank"), browserSettings,
           extra_info, requestContext);
-      NSLog(@"DEBUG CEF: Browser created successfully");
+      if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) {
+        client->PrepareForBrowserClose();
+        NSView *child = nil;
+        if (self.isOSRMode) {
+          [self.osrView removeFromSuperview];
+          self.osrView = nil;
+          self.nsView = nil;
+        } else if (browser && browser->IsValid()) {
+          child = (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+          [child setHidden:YES];
+        }
+        closeDetachedBrowser(browser, child);
+        return;
+      }
 
-      if (self.browser) {
+      self.browser = browser;
+      if (browser) {
         if (self.requestedPageZoom > 0) {
-          self.client->SetPageZoom(self.browser, self.requestedPageZoom);
+          client->SetPageZoom(browser, self.requestedPageZoom);
+          if (self.isRemoved || globalAbstractViews[@(webviewId)] != self) return;
         }
-        // Register browser-to-webview mapping for global scheme handler
-        int browserId = self.browser->GetIdentifier();
-        {
-          std::lock_guard<std::mutex> lock(browserMapMutex);
-          browserToWebviewMap[browserId] = self.webviewId;
-        }
-        NSLog(@"DEBUG CEF Mapping: Registered browser %d -> webview %u",
-              browserId, self.webviewId);
+        publishBrowserAssets(browser->GetIdentifier(), assets);
 
         if (self.isOSRMode) {
           // In OSR mode, pass browser reference to the OSR view for event
@@ -7948,6 +8006,8 @@ private:
 
   // Add to global tracking map
   if (globalAbstractViews) {
+    if (globalAbstractViews[@(self.webviewId)]) revokeViewAssets(self.webviewId);
+    webviewHTML.attach(self.webviewId, (__bridge const void *)self);
     globalAbstractViews[@(self.webviewId)] = self;
   } else {
     NSLog(@"CEFWebViewImpl: ERROR - globalAbstractViews is nil when trying to "
@@ -7996,6 +8056,7 @@ private:
       self.pendingHTMLString = html;
       return;
     }
+    if (globalAbstractViews[@(self.webviewId)] != self) return;
     setWebviewHTMLContent(self.webviewId, [html UTF8String]);
     self.browser->GetMainFrame()->LoadURL(CefString("views://internal/index.html"));
   });
@@ -8019,15 +8080,16 @@ private:
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  revokeViewAssets(self.webviewId, (__bridge const void *)self);
+  webviewHTML.retire(self.webviewId, (__bridge const void *)self);
   [self cancelPendingResize];
   // Deferred CEF creation may not have attached a child to ContainerView yet.
   // Always cancel here rather than relying on removal from that container.
   g_pendingResizeQueue.remove(self);
-  removeBrowserMappingsForWebview(self.webviewId);
 
   NSView *child = self.nsView;
   if ([child.superview isKindOfClass:[ContainerView class]]) {
-    [(ContainerView *)child.superview removeAbstractViewWithId:self.webviewId];
+    [(ContainerView *)child.superview removeAbstractView:self];
   }
   [child setHidden:YES];
   self.nsView = nil;
@@ -8042,14 +8104,7 @@ private:
   CefRefPtr<CefBrowser> browser = self.browser;
   self.browser = nullptr;
   self.client = nullptr;
-  if (browser) {
-    // Explicit removal cannot be cancelled by beforeunload. Keep the native
-    // child alive through the request, then DoClose owns its final detach.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      (void)child;
-      if (browser->IsValid()) browser->GetHost()->CloseBrowser(true);
-    });
-  }
+  closeDetachedBrowser(browser, child);
 }
 
 - (BOOL)canGoBack {
@@ -8198,11 +8253,13 @@ static void closeWebviewDownloads(NSWindow *owner) {
   }
 }
 
-static void closeFileDrags(NSWindow *owner) {
+static void closeGPUInteractions(NSWindow *owner) {
   for (NSWindow *window in owner ? @[owner] : NSApp.windows) {
     for (NSView *view in [window.contentView.subviews copy])
-      if ([view isKindOfClass:WGPUInputView.class])
+      if ([view isKindOfClass:WGPUInputView.class]) {
+        [(WGPUInputView *)view uiRetireFrames];
         [(WGPUInputView *)view ebCloseFileDrags];
+      }
   }
 }
 
@@ -8217,7 +8274,7 @@ static void closeFileDrags(NSWindow *owner) {
   (void)notification;
   g_eventLoopStopping.store(true);
   closeWebviewDownloads(nil);
-  closeFileDrags(nil);
+  closeGPUInteractions(nil);
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
   g_appearanceChanges.set(nullptr);
@@ -8331,7 +8388,7 @@ static void closeFileDrags(NSWindow *owner) {
     host.webFocusClosing = YES;
     host.reportedWebFocus = nil;
     closeWebviewDownloads(window);
-    closeFileDrags(window);
+    closeGPUInteractions(window);
     electrobun::closeSavePanels(window);
     electrobun::windowClosing(window);
   }
@@ -8461,16 +8518,12 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
 
   useCEF = isCEFAvailable();
 
-  // Initialize the global AbstractView tracking map
+  // Initialize browser tracking. WGPU tracking starts with its first view.
   if (!globalAbstractViews) {
     globalAbstractViews = [[NSMutableDictionary alloc] init];
   }
 
-  // Initialize webview HTML content storage
-  if (!webviewHTMLContent) {
-    webviewHTMLContent = [[NSMutableDictionary alloc] init];
-    webviewHTMLLock = [[NSLock alloc] init];
-  }
+  webviewHTMLReady.store(true);
 
   // Set up dispatch sources for SIGINT and SIGTERM so they work regardless of
   // which event loop is running (CefRunMessageLoop or [NSApp run]).
@@ -8564,7 +8617,7 @@ extern "C" void stopEventLoop() {
       electrobun::closeWebviewOutputs();
       closeWebviewDownloads(nil);
       g_powerChanges.set(nullptr);
-      closeFileDrags(nil);
+      closeGPUInteractions(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
@@ -8579,7 +8632,7 @@ extern "C" void stopEventLoop() {
       electrobun::closeWebviewOutputs();
       closeWebviewDownloads(nil);
       g_powerChanges.set(nullptr);
-      closeFileDrags(nil);
+      closeGPUInteractions(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
@@ -8631,27 +8684,16 @@ extern "C" void shutdownApplication() {
   stopEventLoop();
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-  bool startTransparent;
-  bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-
-static struct {
-  bool views;
-  bool appData;
-} g_nextWebviewAllowedProtocols = {true, false};
-
 extern "C" void setNextWebviewFlags(bool startTransparent,
                                     bool startPassthrough) {
-  g_nextWebviewFlags.startTransparent = startTransparent;
-  g_nextWebviewFlags.startPassthrough = startPassthrough;
+  electrobun::nextWebviewInit.startTransparent = startTransparent;
+  electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 extern "C" void setNextWebviewAllowedProtocols(bool allowViews,
                                                bool allowAppData) {
-  g_nextWebviewAllowedProtocols.views = allowViews;
-  g_nextWebviewAllowedProtocols.appData = allowAppData;
+  electrobun::nextWebviewInit.views = allowViews;
+  electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 extern "C" AbstractView *initWebview(
@@ -8665,13 +8707,11 @@ extern "C" AbstractView *initWebview(
     const char *electrobunPreloadScript, const char *customPreloadScript,
     const char *viewsRoot, bool transparent, bool sandbox) {
 
-  // Read and clear pre-set flags
-  bool startTransparent = g_nextWebviewFlags.startTransparent;
-  bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-  g_nextWebviewFlags = {false, false};
-  bool allowViewsProtocol = g_nextWebviewAllowedProtocols.views;
-  bool allowAppDataProtocol = g_nextWebviewAllowedProtocols.appData;
-  g_nextWebviewAllowedProtocols = {true, false};
+  const auto options = electrobun::takeWebviewInit();
+  const bool startTransparent = options.startTransparent;
+  const bool startPassthrough = options.startPassthrough;
+  const bool allowViewsProtocol = options.views;
+  const bool allowAppDataProtocol = options.appData;
 
   // Validate frame values - use defaults if NaN or invalid
   if (isnan(x) || isinf(x)) {
@@ -8960,6 +9000,9 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     WGPUInputView *view = uiInputViewOf(abstractView);
     if (!view)
       return;
+    const bool replaceFrames = !frame || view.uiCtx != ctx || view.uiFrame != frame;
+    if (replaceFrames)
+      [view uiResetFrames];
     if (view.uiCtx != ctx || !pointer) {
       view.uiImeEdit = nullptr;
       view.uiImeRanges = nullptr;
@@ -8975,11 +9018,8 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     view.uiKey = key;
     view.uiText = text;
     view.uiFrame = frame;
-    if (!frame && view.uiDisplayLink) {
-      [(CADisplayLink *)view.uiDisplayLink invalidate];
-      view.uiDisplayLink = nil;
-      view.uiFrameRequested = NO;
-    }
+    if (replaceFrames)
+      abstractView.uiFrameGeneration += 1;
   });
 }
 
@@ -8998,10 +9038,9 @@ extern "C" void wgpuViewSetUIFileDropHandler(AbstractView *abstractView, void *c
 // messaging it. A WebView sharing this window is never a file destination.
 static uint32_t identifyWindow(NSWindow *window);
 static WGPUViewImpl *liveFileView(void *ptr, uint32_t viewId) {
-  AbstractView *tracked = globalAbstractViews[@(viewId)];
-  if (!ptr || (__bridge void *)tracked != ptr || tracked.isRemoved ||
-      ![tracked isKindOfClass:WGPUViewImpl.class]) return nil;
-  return (WGPUViewImpl *)tracked;
+  WGPUViewImpl *tracked = globalWGPUViews[@(viewId)];
+  if (!ptr || (__bridge void *)tracked != ptr || tracked.isRemoved) return nil;
+  return tracked;
 }
 
 extern "C" uint32_t electrobunNativeSetFileDrop(void *ptr, uint32_t viewId,
@@ -9075,9 +9114,27 @@ extern "C" uint32_t electrobunNativeDragFiles(void *ptr, uint32_t viewId,
 
 // Request one frame callback at the next display refresh (any thread).
 extern "C" void wgpuViewRequestFrame(AbstractView *abstractView) {
-  runOnMainThreadAsyncVoid(^{
+  if (NSThread.isMainThread) {
     [uiInputViewOf(abstractView) uiRequestFrame];
+    return;
+  }
+  // An old app-thread request must not consume a new attachment's timer,
+  // even if the next attachment reuses the previous context address.
+  const uint64_t generation = abstractView.uiFrameGeneration;
+  __weak AbstractView *weakOwner = abstractView;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    AbstractView *owner = weakOwner;
+    if (owner && owner.uiFrameGeneration == generation)
+      [uiInputViewOf(owner) uiRequestFrame];
   });
+}
+
+// Called synchronously at the end of a native UI frame, with the UI lock
+// held. Never dispatch to another thread or keep the borrowed AbstractView.
+extern "C" bool wgpuViewRequestFrameAfter(AbstractView *abstractView, uint32_t delayMs) {
+  if (!NSThread.isMainThread || !delayMs || delayMs > 500 || abstractView.isRemoved)
+    return false;
+  return [uiInputViewOf(abstractView) uiRequestFrameAfter:delayMs];
 }
 
 // Install only on the attachment that registered the original callbacks.
@@ -9407,14 +9464,8 @@ extern "C" void webviewRemove(AbstractView *abstractView) {
       return;
     }
 
-    if (trackedView != abstractView) {
-      NSLog(@"webviewRemove: WARNING - tracked view %p != passed view %p for "
-            @"webviewId %u",
-            trackedView, abstractView, abstractView.webviewId);
-    }
-
-    // Remove from global tracking immediately to prevent re-entry
-    [globalAbstractViews removeObjectForKey:webviewKey];
+    // Remove before callbacks, without untracking a replacement owner.
+    if (trackedView == abstractView) [globalAbstractViews removeObjectForKey:webviewKey];
     [abstractView remove];
   });
 }
@@ -11186,45 +11237,16 @@ extern "C" void setJSUtils(GetMimeType getMimeType,
   jsWorkerQueue = dispatch_queue_create("com.electrobun.jsworker", attr);
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" void setWebviewHTMLContent(uint32_t webviewId,
                                       const char *htmlContent) {
-  if (!webviewHTMLContent) {
-    NSLog(@"ERROR: setWebviewHTMLContent called before initialization");
-    return;
-  }
-
-  [webviewHTMLLock lock];
-  NSNumber *key = @(webviewId);
-  if (htmlContent) {
-    webviewHTMLContent[key] = [NSString stringWithUTF8String:htmlContent];
-    NSLog(@"setWebviewHTMLContent: Set HTML for webview %u", webviewId);
-  } else {
-    [webviewHTMLContent removeObjectForKey:key];
-    NSLog(@"setWebviewHTMLContent: Cleared HTML for webview %u", webviewId);
-  }
-  [webviewHTMLLock unlock];
+  if (!webviewHTMLReady.load()) return;
+  // Match Foundation's handling of a leading BOM and malformed UTF-8.
+  NSString *html = htmlContent ? [[NSString alloc] initWithUTF8String:htmlContent] : nil;
+  webviewHTML.set(webviewId, html.UTF8String);
 }
 
-const char *getWebviewHTMLContent(uint32_t webviewId) {
-  if (!webviewHTMLContent) {
-    NSLog(@"ERROR: getWebviewHTMLContent called before initialization");
-    return NULL;
-  }
-
-  [webviewHTMLLock lock];
-  NSString *htmlContent = webviewHTMLContent[@(webviewId)];
-  const char *result = NULL;
-  if (htmlContent) {
-    result = strdup([htmlContent UTF8String]);
-    NSLog(@"getWebviewHTMLContent: Retrieved HTML for webview %u", webviewId);
-  } else {
-    NSLog(@"getWebviewHTMLContent: No HTML found for webview %u", webviewId);
-  }
-  [webviewHTMLLock unlock];
-
-  return result;
+extern "C" const char *getWebviewHTMLContent(uint32_t webviewId) {
+  return webviewHTMLReady.load() ? webviewHTML.copyForFFI(webviewId) : nullptr;
 }
 
 /*

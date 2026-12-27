@@ -96,6 +96,21 @@ void expect(bool condition, const std::string& message) {
     if (!condition) fail(message);
 }
 
+void expectSchemes(const CefRequestContext* context, const CefSchemeHandlerFactory* factory,
+                   const std::string& partition) {
+    expect(context != nullptr, partition + " must create a request context");
+    const auto& registrations = context->registeredSchemes;
+    expect(registrations.size() == 2, partition + " must register exactly two schemes");
+    bool views = false, appdata = false;
+    for (const auto& entry : registrations) {
+        expect(entry.domain.empty(), partition + " must register " + entry.scheme + " for all domains");
+        expect(entry.factory == factory, partition + " must use the supplied factory for " + entry.scheme);
+        if (entry.scheme == "views") views = true;
+        if (entry.scheme == "appdata") appdata = true;
+    }
+    expect(views && appdata, partition + " must register both views and appdata");
+}
+
 void resetState() {
     CefRequestContext::createdContexts().clear();
     CefRequestContext::failNextCreate() = false;
@@ -127,12 +142,12 @@ int main() {
            "persist:default must not create a custom request context");
     expect(builtPartitionPaths.empty(),
            "persist:default must not create a named partition profile");
-    expect(persistentDefault->registeredSchemes.size() == 1,
-           "persist:default must register the views scheme on the global context");
+    expectSchemes(persistentDefault, &schemeFactory, "persist:default");
 
     resetState();
     auto* namedPersistentFirst = electrobun::getOrCreateRequestContextForPartition(
         "persist:account-a", 2, &schemeFactory);
+    expectSchemes(namedPersistentFirst, &schemeFactory, "persist:account-a");
     auto* namedPersistentSecond = electrobun::getOrCreateRequestContextForPartition(
         "persist:account-a", 3, &schemeFactory);
     expect(namedPersistentFirst != CefRequestContext::GetGlobalContext(),
@@ -162,6 +177,7 @@ int main() {
         "persist:retryable", 5, &schemeFactory);
     expect(retriedPersistent != nullptr,
            "a named context creation failure must be retryable");
+    expectSchemes(retriedPersistent, &schemeFactory, "persist:retryable");
     expect(builtPartitionPaths ==
                std::vector<std::string>{"retryable", "retryable"},
            "a retry must rebuild the named profile path");
@@ -171,6 +187,8 @@ int main() {
         "temporary", 6, &schemeFactory);
     auto* ephemeralSecond = electrobun::getOrCreateRequestContextForPartition(
         "temporary", 7, &schemeFactory);
+    expectSchemes(ephemeralFirst, &schemeFactory, "first temporary partition");
+    expectSchemes(ephemeralSecond, &schemeFactory, "second temporary partition");
     expect(ephemeralFirst != ephemeralSecond,
            "a named ephemeral partition must create a fresh context per webview");
     expect(!ephemeralFirst->global && !ephemeralSecond->global,
@@ -186,6 +204,8 @@ int main() {
         nullptr, 8, &schemeFactory);
     auto* unnamedSecond = electrobun::getOrCreateRequestContextForPartition(
         "", 9, &schemeFactory);
+    expectSchemes(unnamedFirst, &schemeFactory, "omitted partition");
+    expectSchemes(unnamedSecond, &schemeFactory, "empty partition");
     expect(unnamedFirst != unnamedSecond,
            "an omitted partition must retain fresh ephemeral context semantics");
     expect(!unnamedFirst->global && !unnamedSecond->global,

@@ -73,6 +73,11 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             url_action = if (name.len != 0) name else null;
             if (name.len == 0) a.free(name);
         }
+        pub fn shutdownPicker() void {
+            a.free(last_path);
+            last_path = "";
+        }
+
         pub fn shutdownURL() void {
             if (url_action) |name| {
                 core.setURLOpenHandler(null) catch {};
@@ -193,8 +198,12 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
                 const paths = try core.openFileDialogPaths(.{ .allowed_file_types = types, .can_choose_directory = false, .allows_multiple_selection = false });
                 defer core.freeDialogPaths(paths);
                 if (paths.len != 1 or paths[0].len == 0) return "";
-                try storage.grant(paths[0], false);
-                return a.dupe(u8, paths[0]);
+                if (paths[0].len > 65536 or std.mem.indexOfScalar(u8, paths[0], 0) != null) return error.InvalidPath;
+                // Do not grant a path that cannot be returned to the guest.
+                const path = try a.dupe(u8, paths[0]);
+                errdefer a.free(path);
+                try storage.grant(path, false);
+                return path;
             }
         };
         pub fn setApplicationMenu(c: *Caller, ptr: i32) void {

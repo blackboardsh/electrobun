@@ -1,4 +1,4 @@
-// @hutch cli=0.32.0-canary.9 cottontail=0.7.3
+// @hutch cli=0.32.0-canary.10 cottontail=0.7.3
 
 // Kitchen tooling uses Hutch's Bun runner, except for the node:test suites.
 const tooling = [
@@ -14,7 +14,7 @@ const tooling = [
 	"hutch test src/tests/rpc-harness-readiness.test.ts",
 	"hutch test src/test-runner/test-summary.test.ts",
 	"node --experimental-strip-types --test src/test-runner/interactive-contract.test.ts src/test-runner/test-order.test.ts",
-	"node --test scripts/package-boundary.test.mjs",
+	"node --test scripts/package-boundary.test.mjs scripts/zig-observations.test.mjs",
 	"hutch check:zig-mirrors",
 	"hutch check:odin-mirrors",
 ].join(" && ");

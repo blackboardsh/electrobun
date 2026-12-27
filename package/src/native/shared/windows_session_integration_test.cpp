@@ -30,6 +30,82 @@ static void until(const std::function<bool()>& predicate, const char* message) {
     }
 }
 
+static void checkInputReplacement(HMODULE module, void* view, HWND child) {
+    using Pointer = void(*)(void*, uint32_t, double, double, double, double, uint32_t);
+    using Key = uint32_t(*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const char*, const char*);
+    using Text = void(*)(void*, uint32_t, const char*, uint32_t);
+    using Frame = void(*)(void*, double);
+    using Set = void(*)(void*, void*, Pointer, Key, Text, Frame);
+    using After = bool(*)(void*, uint32_t);
+    auto run = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
+    struct Probe {
+        void* view;
+        HWND child;
+        Set set;
+        After after;
+        std::string text;
+        unsigned marked = 0;
+        bool isolated = false;
+        bool held = false, released = false, arm = false, armed = false;
+        std::atomic<bool> woke{false};
+
+        static void insert(void* ctx, uint32_t kind, const char* text, uint32_t) {
+            auto& p = *static_cast<Probe*>(ctx);
+            if (kind) ++p.marked;
+            else p.text += text;
+        }
+        static void draw(void* ctx, double) {
+            auto& p = *static_cast<Probe*>(ctx);
+            if (p.arm) {
+                p.arm = false;
+                p.armed = p.after(p.view, 60);
+            } else if (p.armed) p.woke = true;
+        }
+    };
+    // Keep callback storage alive even if a timeout unwinds the worker.
+    static Probe probe{view, child, symbol<Set>(module, "wgpuViewSetUIHandlers"),
+                       symbol<After>(module, "wgpuViewRequestFrameAfter")};
+    probe.set(view, &probe, nullptr, nullptr, Probe::insert, nullptr);
+    run([](void* ctx) {
+        auto& p = *static_cast<Probe*>(ctx);
+        SendMessageW(p.child, WM_CHAR, L'A', 0);
+        SendMessageW(p.child, WM_IME_STARTCOMPOSITION, 0, 0);
+        SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
+        SetCapture(p.child);
+        p.held = GetCapture() == p.child;
+        // Replace handlers in one turn, deliberately reusing ctx. A pending
+        // low surrogate cannot complete the previous UI's character.
+        p.set(p.view, nullptr, nullptr, nullptr, nullptr, nullptr);
+        p.set(p.view, &p, nullptr, nullptr, Probe::insert, Probe::draw);
+        SendMessageW(p.child, WM_CHAR, 0xde00, 0);
+        SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
+        // A live resize can already arm the new UI's next frame before the
+        // posted detach and install run. Input cleanup must preserve it.
+        p.arm = true;
+        SendMessageW(p.child, WM_SIZE, SIZE_RESTORED, MAKELPARAM(120, 90));
+    }, &probe);
+    run([](void* ctx) {
+        auto& p = *static_cast<Probe*>(ctx);
+        p.released = GetCapture() != p.child;
+        SendMessageW(p.child, WM_IME_ENDCOMPOSITION, 0, 0);
+        SendMessageW(p.child, WM_CHAR, 0xde00, 0);
+        p.isolated = p.text == "A";
+        SendMessageW(p.child, WM_CHAR, 0xd83d, 0);
+        SendMessageW(p.child, WM_CHAR, 0xde00, 0);
+        SendMessageW(p.child, WM_CHAR, L'B', 0);
+    }, &probe);
+    require(probe.armed, "Replacement did not arm a frame during resize");
+    until([&] { return probe.woke.load(); }, "Reattaching input cancelled the replacement frame");
+    probe.set(view, nullptr, nullptr, nullptr, nullptr, nullptr);
+    run([](void*) {}, nullptr);
+    require(probe.held, "Could not seed mouse capture on the WGPU child");
+    require(probe.released, "Replacement inherited mouse capture");
+    require(probe.marked == 0, "Replacement inherited active IME composition");
+    require(probe.isolated, "Text crossed a UI attachment boundary");
+    require(probe.text == "A\xf0\x9f\x98\x80" "B", "Replacement dropped valid Unicode input");
+    std::puts("PASS: WGPU reattachment isolates input and preserves the replacement frame");
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -46,6 +122,10 @@ int wmain(int argc, wchar_t** argv) {
         return EXCEPTION_EXECUTE_HANDLER;
     });
     require(argc == 2, "Pass the freshly built native wrapper DLL");
+    // Enable the wrapper's environment/controller and completion HRESULTs in
+    // this process only, including when testing a previously archived DLL.
+    require(SetEnvironmentVariableW(L"ELECTROBUN_DEBUG_SESSIONS", L"1") != FALSE,
+            "Enable WebView2 session diagnostics");
     HMODULE module = LoadLibraryW(argv[1]);
     require(module != nullptr, "LoadLibraryW failed");
     auto loop = symbol<void(*)(const char*, const char*, const char*)>(module, "startEventLoop");
@@ -75,6 +155,8 @@ int wmain(int argc, wchar_t** argv) {
     HWND parent = CreateWindowExW(0, L"STATIC", L"Electrobun session regression",
         WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     require(parent != nullptr, "Create hidden parent");
+    const DWORD uiThread = GetCurrentThreadId();
+    const auto loopStart = GetTickCount64();
     std::atomic<int> status{0};
     std::thread worker([&] {
         try {
@@ -96,9 +178,19 @@ int wmain(int argc, wchar_t** argv) {
                 });
             };
             require(install("persist:session-a") == 0, "Install profile before offline use");
+            // The message HWND can be discovered before the wrapper publishes
+            // its dispatcher. Verify a synchronous round trip on the actual UI
+            // thread before measuring cold WebView2 startup.
+            auto dispatch = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
+            DWORD dispatchedThread = 0;
+            dispatch([](void* id) { *static_cast<DWORD*>(id) = GetCurrentThreadId(); }, &dispatchedThread);
+            std::fprintf(stderr, "[session test] dispatcher: expected=%lu actual=%lu elapsed=%llums\n",
+                         uiThread, dispatchedThread, GetTickCount64() - loopStart);
+            require(dispatchedThread == uiThread, "Session dispatcher did not run on the UI thread");
             const auto cookies = [&](const char* partition) {
                 return JsonArray::Parse(winrt::to_hstring(get(partition, R"({"name":"probe"})")));
             };
+            unsigned writeNumber = 0;
             const auto writeCookie = [&](const char* partition, const wchar_t* value) {
                 JsonObject cookie;
                 cookie.SetNamedValue(L"name", JsonValue::CreateStringValue(L"probe"));
@@ -106,7 +198,16 @@ int wmain(int argc, wchar_t** argv) {
                 cookie.SetNamedValue(L"domain", JsonValue::CreateStringValue(L"example.com"));
                 cookie.SetNamedValue(L"path", JsonValue::CreateStringValue(L"/"));
                 cookie.SetNamedValue(L"expirationDate", JsonValue::CreateNumberValue(4102444800.0));
-                require(set(partition, winrt::to_string(cookie.Stringify()).c_str()), "Set cookie failed");
+                const auto json = winrt::to_string(cookie.Stringify());
+                // Keep these markers on stderr with the DLL traces. Log only
+                // fixture identity and timing, never cookie names or values.
+                ++writeNumber;
+                std::fprintf(stderr, "[session test] set #%u profile=%s begin\n", writeNumber, partition);
+                const auto started = GetTickCount64();
+                const bool ok = set(partition, json.c_str());
+                std::fprintf(stderr, "[session test] set #%u profile=%s success=%d elapsed=%llums\n",
+                             writeNumber, partition, int(ok), GetTickCount64() - started);
+                require(ok, "Set cookie failed");
             };
             const auto expectValue = [&](const char* partition, const wchar_t* value) {
                 auto result = cookies(partition);
@@ -194,6 +295,7 @@ int wmain(int argc, wchar_t** argv) {
             require((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) == 0, "Sibling creation revealed hidden WGPU child");
             hideGpu(gpu, FALSE);
             require((GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0, "Explicit reveal did not show WGPU child");
+            checkInputReplacement(module, gpu, child);
             removeGpu(sibling);
             removeGpu(gpu);
             std::puts("PASS: real hidden WGPU child remains hidden through resize and sibling creation");

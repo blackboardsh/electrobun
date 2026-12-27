@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 // Bun's module mocks affect subsequent test files. Keep both native and Paths
 // replacements in a child so real SDK imports retain their complete exports.
 for (const [scenario, label] of [
+	["tray-retry", "tray creation retries restore deferred menus and listeners once per native tray"],
 	["tray", "tray replacement/removal frees only its own data; submenu containers do not serialize actions"],
 	["application-context", "application and context owners stay bounded while preserving repeat clicks"],
 ] as const) {

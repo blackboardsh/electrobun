@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { collect, groupFor, replay, score } from "./test-impact-replay.mjs";
+import { analyze } from "./test-impact.mjs";
 
 const run = { id: 10, run_attempt: 1, head_sha: "a".repeat(40), conclusion: "success" };
 const timing = { started_at: "2026-11-01T00:00:00Z", completed_at: "2026-11-01T00:00:10Z" };
@@ -17,23 +18,35 @@ function job(id, name, step, extra = {}) {
 
 function matrix() {
 	const list = [];
-	const add = (name, step) => list.push(job(list.length + 1, name, step));
+	const add = (name, ...steps) => list.push(job(list.length + 1, name, steps[0], {
+		steps: steps.map(name => ({ ...timing, name, conclusion: "success" })),
+	}));
 	add("warren / browser", "Test DOM reconciliation");
 	list[0].steps.push({ ...timing, name: "Test browser selection and interaction state", conclusion: "success" });
-	for (const os of ["windows", "linux", "macos"]) {
-		add("Managed SDK and native core (" + os + "-native)", "Test managed SDKs, native Insights, and lifecycle adapter");
-		add("test-vm / test:vm (" + os + "-native)", os === "linux" ? "Run Linux desktop tests" : "Run VM validation (macOS and Windows desktop)");
+	for (const [os, label, primary, secondary] of [
+		["windows", "Windows", "windows-2022", "windows-11-arm"],
+		["linux", "Linux", "ubuntu-24.04", "ubuntu-24.04-arm"],
+		["macos", "macOS", "macos-26", "macos-15-intel"],
+	]) {
+		const linux = os === "linux";
+		const primaryArch = os === "macos" ? "arm64" : "x64";
+		add(`Managed SDK and native core (${os}-${primaryArch})`, "Test managed SDKs, native Insights, and lifecycle adapter");
+		add(`test-vm / test:vm (${primary})`, linux ? "Run Linux desktop tests" : "Run VM validation (macOS and Windows desktop)");
 		for (const arch of ["x64", "arm64"]) {
 			const target = os + "-" + arch;
-			if (target !== "macos-x64") add("ui-core / " + target, "Test");
-			add("build (" + target + ")", "Test Spark Kitchen with the release devkit");
+			const runner = arch === primaryArch ? primary : secondary;
+			if (target !== "macos-x64") add("ui-core / " + target, "Test", "Compare native and Wasm component frames (CPU)",
+				...(target === "linux-x64" ? ["Test component input in WebKit and Chromium"] : []));
+			add("build (" + target + ")", linux ? "Test Spark Kitchen with the Linux release devkit" : "Test Spark Kitchen with the release devkit");
 			if (target === "linux-x64") list.at(-1).steps.push({ ...timing, name: "Test cross-platform native symbol contracts", conclusion: "success" });
-			if (target === "macos-x64" || (arch === "arm64" && os !== "macos")) {
-				list.at(-1).steps.push({ ...timing, name: "Test secondary desktop architecture against release devkit", conclusion: "success" });
+			if (arch !== primaryArch) {
+				list.at(-1).steps.push({ ...timing, name: linux ? "Test secondary Linux architecture against release devkit" :
+					"Test secondary desktop architecture against release devkit", conclusion: "success" });
 			}
-			add("spark-cross-bundle / launch (" + target + ")", "Run downloaded desktop bundle");
-			add("desktop-smoke / smoke (" + target + ")", "Smoke published templates (Windows)");
-			add("template-acceptance (" + target + ")", "Accept published templates on desktop");
+			add(`spark-cross-bundle / launch (${runner}, ${target}, ${arch})`, linux ? "Run downloaded Linux bundle on X11" :
+				os === "windows" ? "Run downloaded Windows bundle on the interactive desktop" : "Run downloaded desktop bundle");
+			add(`desktop-smoke / smoke (${runner}, ${target}, ${os === "windows" ? "x64" : arch})`, `Smoke published templates (${label})`);
+			add(`template-acceptance (${runner}, ${target})`, linux ? "Accept published templates on Linux" : "Accept published templates on desktop");
 		}
 	}
 	return list;
@@ -47,6 +60,18 @@ test("maps by job and step together and leaves infrastructure failures unmapped"
 	assert.equal(groupFor("desktop-smoke / smoke (macos-x64)", "Upload screenshots and logs"), null);
 	assert.equal(groupFor("build (ubuntu-24.04-arm)", "Test"), null);
 	assert.equal(groupFor("ui-core / other", "Test"), null);
+});
+
+test("only the Linux Windows fixture contract can be scored in the release producer", () => {
+	const producer = "windows-core / build-core-tests";
+	const contract = "Test synchronization package contracts";
+	assert.equal(groupFor(producer, contract), "linux/windows-core-fixtures");
+	for (const step of ["Cross-compile all Windows synchronization fixtures", "Run actions/upload-artifact@v6", contract + " logs"]) {
+		assert.equal(groupFor(producer, step), null);
+	}
+	assert.equal(groupFor(producer + " diagnostic", contract), null);
+	assert.equal(groupFor("core-architecture / build-core-tests", contract), null);
+	assert.equal(groupFor("build (windows-11-arm)", "Stage the same-run Windows Core fixtures"), null);
 });
 
 test("all pages preserve the first failure after retry and deduplicate carried-forward jobs", () => {
@@ -67,6 +92,106 @@ test("all pages preserve the first failure after retry and deduplicate carried-f
 	assert.equal(r.estimatedManualCandidateSeconds, 0);
 });
 
+test("Windows release wrapper failures match only the exact registered command on both architectures", () => {
+	const steps = [
+		["menus", "Verify Windows menu command routing"],
+		["browser-behavior", "Verify Windows browser behavior"],
+		["webview-focus", "Verify Windows WebView focus"],
+		["cef-lifecycle", "Verify Windows CEF teardown and resources"],
+	];
+	const workflow = ".github/workflows/release.yml";
+	const script = name => "scripts/test-windows-" + name + ".mjs";
+	const old = { revision: "local", files: new Map(steps.map(([name]) => ["package/" + script(name), ""])) };
+	for (const [name, step] of steps) {
+		const registered = { revision: "release", files: new Map([...old.files,
+			[workflow, "- name: " + step + "\n  working-directory: package\n  run: |\n    node " + script(name)],
+		]) };
+		const prediction = analyze(old, registered, [workflow]);
+		assert.equal(prediction.requiredCoverage, "full");
+		assert.deepEqual(prediction.testFiles, ["package/" + script(name)]);
+		for (const job of ["build (windows-2022, win32, x64, win, win)", "build (windows-11-arm, win32, arm64, win, win)"]) {
+			const failures = steps.map(([, label]) => ({ group: groupFor(job, label) }));
+			const scored = score(prediction, { failures, successfulSteps: [], runnerSeconds: 0 }, false);
+			assert.equal(groupFor(job, step), "win/test:windows-" + name);
+			assert.deepEqual(scored.misses, failures.filter(f => f.group !== "win/test:windows-" + name));
+			assert.equal(scored.misses.length, steps.length - 1);
+			assert.equal(groupFor(job, step + " diagnostics"), null);
+		}
+		for (const job of ["build (linux-x64)", "build (macos-arm64)", "test-vm / test:vm (windows-2022)"]) {
+			assert.equal(groupFor(job, step), null);
+		}
+	}
+});
+
+test("standalone release fixtures are attributed only to their own steps and platforms", () => {
+	const mac = "build (macos-15-intel, darwin, x64, darwin, macos)";
+	const win = "build (windows-11-arm, win32, arm64, win, win)";
+	const linux = "build (ubuntu-24.04, linux, x64, linux, linux)";
+	for (const [name, step, group] of [
+		[mac, "Test Rust Kitchen callback isolation", "macos/test:rust-webview-observations"],
+		[win, "Test Go Kitchen callback isolation", "win/test:go-webview-observations"],
+		[linux, "Test Zig Kitchen callback isolation", "linux/test:zig-webview-observations"],
+		[mac, "Test packaged Spark sidecars in both optimization modes", "macos/spark-sidecars"],
+		[mac, "Test packaged Spark sidecars on legacy macOS tags", "macos/spark-sidecars"],
+		[mac, "Test POSIX sidecar ownership with the release devkit", "macos/posix-sidecar-owner"],
+		[linux, "Test POSIX sidecar ownership with the release devkit", "linux/posix-sidecar-owner"],
+		[linux, "Test packaged Spark sidecars in both optimization modes", "linux/spark-sidecars"],
+		[win, "Test packaged Spark sidecars in both optimization modes", "win/spark-sidecars"],
+		[mac, "Verify Spark bitmap and Metal presenter pixels", "macos/spark-metal-presenters"],
+		[linux, "Verify Spark native UI presenters", "linux/spark-native-presenters"],
+		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
+		[linux, "Verify Spark X11 exposure recovery", "linux/spark-x11-exposure"],
+		[linux, "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
+		["build (linux-x64)", "Verify Linux Spark scene idle and input", "linux/spark-scene-idle"],
+		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
+		[linux, "Verify Linux X11 event source", "linux/linux-x11-event-source"],
+		[linux, "Verify Linux CEF parent lifetime", "linux/linux-cef-parent"],
+		[mac, "Verify macOS CEF resource ownership", "macos/macos-cef-resources"],
+		[win, "Verify Windows sessions and UI reattachment", "win/test:windows-sessions"],
+		["build (windows-2025, win32, x64, win, win)", "Verify Windows sessions and UI reattachment", "win/test:windows-sessions"],
+		[linux, "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
+		["build (ubuntu-24.04-arm, linux, arm64, linux, linux)", "Test Linux runtime symbol staging", "linux/linux-release-symbols"],
+		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
+		[linux, "Verify portable Spark SDK and projected Zig host", "linux/spark-sdk"],
+		[win, "Test launcher application argument forwarding", "win/launcher-arguments"],
+		[win, "Test Windows release launcher identity and full exit status", "win/test:windows-launcher-identity"],
+		[win, "Test Windows release validation contract", "win/test:windows-release-contract"],
+		[win, "Test Windows signing certificate lifecycle", "win/windows-signing-certificates"],
+		[linux, "Test normal installer lifecycle on Linux", "linux/native-installer-lifecycle"],
+		[win, "Test normal installer lifecycle on Windows", "win/native-installer-lifecycle"],
+		[mac, "Test unattended installation with native release artifacts", "macos/headless-installer"],
+	]) {
+		assert.equal(groupFor(name, step), group);
+		assert.equal(groupFor("test-vm / test:vm (macos-26)", step), null);
+		assert.equal(groupFor(name, step + " diagnostics"), null);
+	}
+	assert.equal(groupFor("build (unknown)", "Test packaged Spark sidecars in both optimization modes"), null);
+	assert.equal(groupFor(mac, "Verify Spark native UI presenters"), null);
+	assert.equal(groupFor(win, "Verify Spark bitmap and Metal presenter pixels"), null);
+	assert.equal(groupFor(linux, "Test Windows release validation contract"), null);
+	assert.equal(groupFor(win, "Test POSIX sidecar ownership with the release devkit"), null);
+	assert.equal(groupFor(win, "Test packaged Spark sidecars on legacy macOS tags"), null);
+	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
+	assert.equal(groupFor(win, "Verify Spark X11 exposure recovery"), null);
+	for (const job of [mac, win, "build (linux-arm64)", "build (ubuntu-24.04-arm, linux, arm64, linux, linux)"]) {
+		assert.equal(groupFor(job, "Verify Linux Spark scene idle and input"), null);
+	}
+	assert.equal(groupFor(win, "Verify Linux UI frame scheduling"), null);
+	assert.equal(groupFor(linux, "Verify macOS CEF resource ownership"), null);
+	assert.equal(groupFor(win, "Verify macOS CEF resource ownership"), null);
+	assert.equal(groupFor(mac, "Verify Windows sessions and UI reattachment"), null);
+	assert.equal(groupFor(linux, "Verify Windows sessions and UI reattachment"), null);
+	assert.equal(groupFor(mac, "Test Linux runtime symbol staging"), null);
+	assert.equal(groupFor(win, "Test Linux runtime symbol staging"), null);
+	assert.equal(groupFor(linux, "Archive original Linux runtime symbols"), null);
+	assert.equal(groupFor(mac, "Archive original macOS runtime symbols"), null);
+	assert.equal(groupFor(linux, "Build for linux-x64"), null);
+	assert.equal(groupFor(win, "Verify Windows Kitchen signatures"), null);
+	assert.equal(groupFor(mac, "Test normal installer lifecycle on Windows"), null);
+	assert.equal(groupFor(mac, "Build for darwin-x64"), null);
+	assert.equal(groupFor(win, "Prepare pinned compilers for callback isolation tests"), null);
+});
+
 test("incomplete pages, missing attempts, invalid timestamps or mismatched jobs cannot qualify", () => {
 	const j = job(1, "ui-core / macos-arm64", "Test");
 	const page = { total_count: 1, jobs: [j] };
@@ -84,8 +209,15 @@ test("only a complete green run without fallback or retry failures contributes c
 	const result = score(predictions, observed, true);
 	assert.deepEqual(result.coverageGaps, []);
 	assert.equal(result.qualifying, true);
-	// 3 non-Linux UI + 2 Warren steps + 3 VM + 3 architecture + 6 Kitchen.
-	assert.equal(result.estimatedManualCandidateSeconds, 170);
+	// 6 non-Linux UI + 2 Warren steps + 3 VM + 3 architecture + 6 Kitchen.
+	assert.equal(result.estimatedManualCandidateSeconds, 200);
+	const callback = jobs.find(j => j.name === "build (windows-x64)");
+	callback.steps.push({ ...timing, name: "Test Zig Kitchen callback isolation", conclusion: "success" });
+	const evaluate = () => score(predictions, collect(run, [{ total_count: jobs.length, jobs }]), true);
+	assert.equal(evaluate().estimatedManualCandidateSeconds, 200);
+	callback.conclusion = callback.steps.at(-1).conclusion = "failure";
+	assert.deepEqual(evaluate().misses.map(f => f.group), ["win/test:zig-webview-observations"]);
+	assert.equal(evaluate().estimatedManualCandidateSeconds, 0);
 	for (const blocked of [
 		score({ ...predictions, fallback: ["unknown"] }, observed, true),
 		score(predictions, { ...observed, failures: [{ group: "linux/ui-core" }] }, true),
@@ -120,4 +252,48 @@ test("replay uses an already-green ancestor, excludes dispatch and cancelled run
 	assert.equal(report.totals.fallbackRuns, 2);
 	assert.equal(report.excluded.length, 2);
 	assert.equal(report.requiredCoverage, "full");
+});
+
+test("an equally sized replacement matrix cannot certify a baseline or manual time", () => {
+	for (const [expected, before, replacement] of [
+		["test:vm", "test-vm / test:vm (windows-2022)", "test-vm / test:vm (ubuntu-24.04-arm)"],
+		["test:vm", "test-vm / test:vm (macos-26)", "test-vm / test:vm (macos-15-intel)"],
+		["test:managed-services", "Managed SDK and native core (linux-x64)", "Managed SDK and native core (linux-native)"],
+		["ui-core", "ui-core / linux-arm64", "ui-core / linux-unknown"],
+		["architecture-checks", "build (windows-arm64)", "build (windows-2022, win32, x64, win, win)"],
+		["spark-kitchen", "build (linux-x64)", "build (ubuntu-24.04, linux, arm64, linux, linux)"],
+		["desktop-smoke", "desktop-smoke / smoke (windows-11-arm, windows-arm64, x64)",
+			"desktop-smoke / smoke (windows-11-arm, windows-x64, x64)"],
+		["spark-cross-bundle", "spark-cross-bundle / launch (macos-26, macos-arm64, arm64)",
+			"spark-cross-bundle / launch (macos-26, macos-x64, arm64)"],
+		["template-acceptance", "template-acceptance (ubuntu-24.04-arm, linux-arm64)",
+			"template-acceptance (ubuntu-24.04-arm, linux-x64)"],
+	]) {
+		const jobs = matrix();
+		jobs.find(j => j.name === before).name = replacement;
+		const result = score({ recommendations: [{ platform: "linux", suite: "ui-core" }], fallback: [] },
+			collect(run, [{ jobs, total_count: jobs.length }]), true);
+		assert.ok(result.coverageGaps.includes(expected), replacement);
+		assert.equal(result.qualifying, false);
+		assert.equal(result.estimatedManualCandidateSeconds, 0);
+	}
+});
+
+test("a successful UI substep cannot stand in for another step on the same architecture", () => {
+	const jobs = matrix();
+	const ui = jobs.find(j => j.name === "ui-core / linux-x64");
+	ui.steps[0].name = ui.steps[1].name;
+	const result = score({ recommendations: [], fallback: [] }, collect(run, [{ jobs, total_count: jobs.length }]), true);
+	assert.deepEqual(result.coverageGaps, ["ui-core"]);
+});
+
+test("carried release jobs preserve exact target membership and reject conflicting step evidence", () => {
+	const jobs = matrix();
+	const carried = jobs.map(j => ({ ...j, id: j.id + 100, run_attempt: 2 }));
+	const pages = [{ jobs: [...jobs, ...carried], total_count: jobs.length * 2 }];
+	const evidence = collect({ ...run, run_attempt: 2 }, pages);
+	assert.deepEqual(score({ recommendations: [], fallback: [] }, evidence, true).coverageGaps, []);
+	assert.equal(evidence.runnerSeconds, 10 * jobs.length);
+	carried[0].steps = [{ ...jobs[0].steps[0], conclusion: "failure" }];
+	assert.throws(() => collect({ ...run, run_attempt: 2 }, pages), /Ambiguous/);
 });

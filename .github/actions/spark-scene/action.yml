@@ -1,0 +1,46 @@
+name: Spark overlay composition
+description: Validate every frame and retain host CPU samples on the existing native runner.
+inputs:
+  baseline:
+    description: Optional full commit SHA for an alternating comparison
+    default: ''
+runs:
+  using: composite
+  steps:
+    - if: inputs.baseline != ''
+      shell: bash
+      env:
+        BASE: ${{ inputs.baseline }}
+      run: |
+        [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || exit 1
+    - if: inputs.baseline != ''
+      uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.baseline }}
+        path: scene-baseline
+        sparse-checkout: package/src/hop/native
+        persist-credentials: false
+    - name: Validate scene summaries and render the shared presenter
+      shell: bash
+      working-directory: package
+      env:
+        BASE: ${{ inputs.baseline }}
+      run: |
+        node --test scripts/perf/scene/summary.test.mjs scripts/perf/run.test.mjs
+        measure_scene() {
+          node scripts/perf/run.mjs --suite scene --zig zig --samples 24 --runner "actions-${RUNNER_OS}-${RUNNER_ARCH}" "$@"
+        }
+        if [[ -n "$BASE" ]]; then
+          measure_scene --scene-source ../scene-baseline > scene-base-1.json
+          measure_scene > scene-1.json
+          measure_scene > scene-2.json
+          measure_scene --scene-source ../scene-baseline > scene-base-2.json
+        else
+          measure_scene > scene.json
+        fi
+    - uses: actions/upload-artifact@v6
+      with:
+        name: spark-scene-${{ runner.os }}-${{ runner.arch }}-${{ github.run_attempt }}
+        path: package/scene*.json
+        if-no-files-found: error
+        retention-days: 30

@@ -220,17 +220,19 @@ export class VirtualList {
   after: i32 = 0
   private estimate: i32 = 0
   private count: i32 = 0
-  private deltas: Map<i32,i32> | null = null
-  private offset(index: i32): i32 {
-    let value = index * this.estimate
+  // A prefix can be taller than the largest public scroll coordinate.
+  // Keep it exact through the binary search and all measurement corrections.
+  private deltas: Map<i32,i64> | null = null
+  private offset(index: i32): i64 {
+    let value = i64(index) * this.estimate
     const tree = this.deltas
     if (tree != null) for (let i=index; i>0; i-=i & -i) {
       if (tree.has(i)) value += tree.get(i)
     }
     return value
   }
-  private indexAt(pixel: i32): i32 {
-    if (this.deltas == null) return min(this.count, pixel / this.estimate)
+  private indexAt(pixel: i64): i32 {
+    if (this.deltas == null) return i32(min<i64>(this.count, pixel / this.estimate))
     let lo = 0, hi = this.count
     while (lo < hi) {
       const mid = lo + ((hi-lo) >> 1)
@@ -242,9 +244,9 @@ export class VirtualList {
   // Sparse prefix sums allow appending pages without rebuilding row offsets.
   measure(index: i32, height: i32): bool {
     if (index < 0 || index >= this.count || height < 1) return false
-    const delta = height - (this.offset(index+1)-this.offset(index))
+    const delta = i64(height) - (this.offset(index+1)-this.offset(index))
     if (!delta) return false
-    if (this.deltas == null) this.deltas = new Map<i32,i32>()
+    if (this.deltas == null) this.deltas = new Map<i32,i64>()
     const tree = this.deltas!
     for (let i=index+1; i>0; i+=i & -i)
       tree.set(i, (tree.has(i) ? tree.get(i) : 0) + delta)
@@ -304,12 +306,14 @@ export class VirtualList {
     this.count = max(0,count)
     const total = this.offset(this.count)
     height = max(1,height)
-    top = max(0,min(top,total-height))
+    top = i32(max<i64>(0,min<i64>(top,total-height)))
     overscan = max(0,overscan)
     this.start = this.indexAt(max(0,top-overscan))
-    this.end = min(this.count,this.indexAt(top+height+overscan-1)+1)
-    this.before = this.offset(this.start)
-    this.after = total-this.offset(this.end)
+    // Overscan can run past the signed pixel limit even if every offset fits.
+    const last = min<i64>(total, i64(top)+height+overscan)-1
+    this.end = last < 0 ? 0 : this.indexAt(last)+1
+    this.before = i32(this.offset(this.start)) // always <= top
+    this.after = i32(min<i64>(i32.MAX_VALUE, total-this.offset(this.end)))
     // Retain only the overlap. Never keep a per-record cache for the full list.
     const saved = this.saved
     if (saved != null && (this.start != oldStart || this.end != oldEnd)) {

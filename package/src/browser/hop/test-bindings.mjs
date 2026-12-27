@@ -103,13 +103,38 @@ assert.equal(trayClick()[0].value.op, 4)
 assert.deepEqual(trayClick(), [], 'Removed tray must ignore stale clicks')
 for (const native of [false, true]) {
   const wasm = await compile(
-    'export function platform(): bool { return isDefined(SPARK_NATIVE) }',
-    {},
+    `import { waitForSceneInput, requestSceneFrame } from "electrobun"
+     export function platform(): bool { return isDefined(SPARK_NATIVE) }
+     export function wait(): bool { return waitForSceneInput() }
+     export function resume(id: i32): bool { return requestSceneFrame(id) }`,
+    files,
     undefined,
     { native },
   )
-  const { instance } = await WebAssembly.instantiate(wasm)
+  const calls = []
+  let enabled = false
+  const { instance, module } = await WebAssembly.instantiate(wasm, {
+    env: { abort() { assert.fail('scene request aborted') } },
+    hop: {
+      uiWindow(op, id, p, a, b) {
+        calls.push([op, id, a, b])
+        return Number(enabled && (id === 0 || id === 17))
+      },
+    },
+  })
   assert.equal(instance.exports.platform(), Number(native))
+  assert.equal(WebAssembly.Module.imports(module).some(i => i.name === 'uiWindow'), native)
+  // An older native host accepts the import but returns zero for unknown ops.
+  assert.equal(instance.exports.wait(), 0)
+  assert.equal(instance.exports.resume(0), 0)
+  enabled = true
+  assert.equal(instance.exports.wait(), Number(native))
+  assert.equal(instance.exports.resume(17), Number(native))
+  assert.equal(instance.exports.resume(-1), 0)
+  assert.equal(instance.exports.resume(16), 0)
+  assert.deepEqual(calls, native ? [
+    [7, 0, 0, 0], [8, 0, 0, 0], [7, 0, 0, 0], [8, 17, 0, 0], [8, 16, 0, 0],
+  ] : [])
 }
 console.log(
   names.size,
@@ -280,3 +305,4 @@ await import('./test-power.mjs')
 await import('./test-tray-control.mjs')
 await import('./test-images.mjs')
 await import('./test-clipboard.mjs')
+await import('./test-component-sdk.mjs')

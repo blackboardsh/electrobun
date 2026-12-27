@@ -9,6 +9,10 @@ const linuxWrapperUnits = [
 	source: `src/native/linux/${name}.cpp`,
 	object: `src/native/linux/build/${name}.o`,
 }));
+linuxWrapperUnits.push({
+	source: "src/native/shared/webview_html.cpp",
+	object: "src/native/linux/build/webview_html.o",
+});
 export const linuxWrapperObjects = linuxWrapperUnits.map(({ object }) => object);
 
 // The WebKit/CEF translation unit dominates compile time and memory. Overlap

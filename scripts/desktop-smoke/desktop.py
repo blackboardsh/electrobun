@@ -1263,6 +1263,65 @@ def observe_bunny_rotation(before, reference, capture, *, require_running=lambda
         observation['elapsedSeconds'] = clock() - started
 
 
+def mac_retry_image(timeout):
+    """Same full display as Pillow ImageGrab, with a bounded native retry."""
+    from PIL import Image
+    with tempfile.TemporaryDirectory(prefix='smoke-capture-') as directory:
+        path = Path(directory) / 'desktop.png'
+        subprocess.run(['/usr/sbin/screencapture', '-x', str(path)], check=True, timeout=timeout)
+        with Image.open(path) as image:
+            return image.copy()
+
+
+def mac_desktop_image(first, prepare, record_error, *, deadline=None, retry=None,
+                      clock=None, sleep=None):
+    """Retry only failed captures. Never repeat user input or count a lost display as absence."""
+    clock, sleep = clock or time.monotonic, sleep or time.sleep
+    retry = retry or mac_retry_image
+    if deadline is None:
+        deadline = clock() + 10
+    for attempt in range(3):
+        if attempt:
+            if clock() >= deadline:
+                raise TimeoutError('No capture budget left after desktop capture failure')
+            prepare()  # Recheck window bounds and process outside the error handler.
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise TimeoutError('No capture budget left after desktop capture failure')
+        try:
+            image = first() if not attempt else retry(min(5, remaining))
+            # Check the entire display, not the app. A black app window is
+            # still real evidence for the existing readiness and OCR checks.
+            pixels = image if image.mode in ('RGB', 'RGBA') else image.convert('RGB')
+            if all(high == 0 for _, high in pixels.getextrema()[:3]):
+                raise OSError('Entire macOS desktop capture is black')
+            if attempt and clock() > deadline:
+                raise TimeoutError('Retried desktop capture completed after the deadline')
+            return image
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            record_error(error)
+            delay = 0.25 * (attempt + 1)
+            if attempt == 2 or clock() + delay >= deadline:
+                raise
+            sleep(delay)
+
+
+def window_crop(image, rect, desktop_width):
+    """Retain the transform of this screenshot, including rounded crop edges."""
+    scale = image.width / desktop_width
+    x, y, w, h = rect
+    box = tuple(round(n * scale) for n in (x, y, x + w, y + h))
+    crop = image.crop(box)
+    # Pillow preserves info when copying a frame to mask the cursor sidebar.
+    crop.info['desktopTransform'] = (*box[:2], scale)
+    return crop
+
+
+def desktop_point(image, x, y):
+    left, top, scale = image.info['desktopTransform']
+    return (left + x) / scale, (top + y) / scale
+
+
 def inspect_app(plan):
     import pyautogui as gui
     import pytesseract
@@ -1318,24 +1377,31 @@ def inspect_app(plan):
             raise AssertionError('App window is no longer visible')
         rect = current
 
-    def capture(label):
-        refresh_bounds()
-        record_pointer('capture:' + label)
-        guard_counter_foreground('capture:' + label)
-        image = gui.screenshot()
+    def capture(label, deadline=None):
+        def prepare():
+            refresh_bounds()
+            record_pointer('capture:' + label)
+            guard_counter_foreground('capture:' + label)
+
+        def prepare_retry():
+            require_running()
+            prepare()
+
+        prepare()
+        if sys.platform == 'darwin':
+            image = mac_desktop_image(gui.screenshot, prepare_retry,
+                lambda error: diagnostic_error(result, 'capture:' + label, error), deadline=deadline)
+        else:
+            image = gui.screenshot()
         label = f'{len(shots) + 1:02d}-{label}'
         image.save(output / f'{label}.png')
         shots.append(f'{label}.png')
-        # Convert logical desktop coordinates to screenshot pixels (Retina).
-        scale = image.width / gui.size().width
-        x, y, w, h = rect
-        box = tuple(round(n * scale) for n in (x, y, x + w, y + h))
-        crop = image.crop(box)
+        crop = window_crop(image, rect, gui.size().width)
         crop.save(output / f'{label}-window.png')
         return crop
 
-    def capture_bunny(label, sample):
-        image = capture(label)
+    def capture_bunny(label, sample, deadline):
+        image = capture(label, deadline)
         sample.update(screenshot=shots[-1],
                       windowScreenshot=shots[-1].replace('.png', '-window.png'),
                       pointer=list(gui.position()), windowBounds=list(rect))
@@ -1345,8 +1411,10 @@ def inspect_app(plan):
         observation = {'startedAtEpochSeconds': time.time()}
         result.setdefault('textObservations', []).append(observation)
 
+        deadline = time.monotonic() + limit
+
         def capture_text(sample):
-            image = capture('presence-check' if present else 'absence-check')
+            image = capture('presence-check' if present else 'absence-check', deadline)
             sample['screenshot'] = shots[-1]
             sample['windowScreenshot'] = shots[-1].replace('.png', '-window.png')
             return image
@@ -1375,9 +1443,7 @@ def inspect_app(plan):
         if image is None:
             image = capture('target-' + re.sub(r'\W+', '-', label))
         x, y = locate_text_pixels(label, image, click_region)
-        guard_counter_foreground('capture:target-scale')
-        scale = gui.screenshot().width / gui.size().width
-        return rect[0] + x / scale, rect[1] + y / scale
+        return desktop_point(image, x, y)
 
     try:
         with (output / 'dev.log').open('w', encoding='utf-8') as log:
@@ -1422,8 +1488,9 @@ def inspect_app(plan):
                 # The right-hand host margin stays outside the 600px OOPIF.
                 input_action('host-focus', click_control, gui, (rect[0] + rect[2] * 0.9, rect[1] + rect[3] * 0.4))
                 result['hostViewportPreparation'] = {}
+                preparation_deadline = time.monotonic() + 45
                 def capture_preparation(sample):
-                    image = capture('host-viewport-preparation')
+                    image = capture('host-viewport-preparation', preparation_deadline)
                     sample['screenshot'] = shots[-1]
                     sample['windowScreenshot'] = shots[-1].replace('.png', '-window.png')
                     return image
@@ -1446,7 +1513,7 @@ def inspect_app(plan):
             render_deadline = time.monotonic() + 30
             while True:
                 require_running()
-                before = capture('rendered')
+                before = capture('rendered', render_deadline)
                 visible = max(ImageStat.Stat(before.convert('RGB')).stddev) >= 5
                 if plan.get('gpuRegion'):
                     visible = visible and rendered_surface(before, plan['gpuRegion'])
@@ -1465,8 +1532,9 @@ def inspect_app(plan):
                 if plan.get('initialPointer'):
                     observation = {'startedAtEpochSeconds': time.time()}
                     result['bunnyStartupObservation'] = observation
+                    startup_deadline = time.monotonic() + 15
                     before = observe_bunny_rotation(before, reference,
-                        lambda sample: capture_bunny('bunny-startup', sample),
+                        lambda sample: capture_bunny('bunny-startup', sample, startup_deadline),
                         require_running=require_running, observation=observation,
                         require_rotation=False)
                     checks.append('settled-bunny-startup')
@@ -1497,8 +1565,8 @@ def inspect_app(plan):
                         raise AssertionError('No previous control to click again')
                     input_action('click-again', click_control, gui, last_click)
                 if 'doubleClick' in action:
-                    point = locate_text(action['doubleClick'])
                     frame = capture('mask-before-selection')
+                    point = locate_text(action['doubleClick'], frame)
                     scale = frame.width / rect[2]
                     x, y = (point[0] - rect[0]) * scale, (point[1] - rect[1]) * scale
                     box = tuple(round(v) for v in (x - 40 * scale, y - 14 * scale,
@@ -1553,7 +1621,7 @@ def inspect_app(plan):
                     observed = None
                     previous_observed = None
                     while time.monotonic() < deadline:
-                        frame = capture('cursor-check')
+                        frame = capture('cursor-check', deadline)
                         sidebar = frame.copy()
                         sidebar.paste((0, 0, 0), (0, 0, round(frame.width * 0.75), frame.height))
                         try:
@@ -1592,7 +1660,7 @@ def inspect_app(plan):
                         raise AssertionError('Cannot verify reset before a visible counter increment')
                     deadline = time.monotonic() + 15
                     while time.monotonic() < deadline:
-                        frame = capture('counter-' + expected)
+                        frame = capture('counter-' + expected, deadline)
                         difference = counter_difference(initial_counter, counter_region(frame))
                         if (expected == 'incremented' and difference > 2) or (expected == 'reset' and difference < 0.5):
                             counter_changed = counter_changed or expected == 'incremented'
@@ -1610,7 +1678,7 @@ def inspect_app(plan):
                     result.setdefault('bunnyRotationObservations', []).append(observation)
 
                     after = observe_bunny_rotation(before, reference,
-                        lambda sample: capture_bunny(f'{index + 2:02d}-bunny-rotation', sample),
+                        lambda sample: capture_bunny(f'{index + 2:02d}-bunny-rotation', sample, action_started + 15),
                         require_running=require_running, observation=observation, started=action_started)
                     checks.extend(['visible-bunny-rotation', 'visible-response-to-input'])
                 else:

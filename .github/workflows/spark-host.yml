@@ -1,6 +1,11 @@
 name: Spark host checks
 on:
   workflow_dispatch:
+    inputs:
+      scene_baseline:
+        description: Optional full SHA to compare CPU composition in ABBA order
+        type: string
+        default: ''
 
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
@@ -25,6 +30,10 @@ jobs:
           version: 0.17.0
       - name: Check Spark host without a desktop
         run: sh package/src/hop/native/test-linux.sh
+      - name: Measure Spark overlay composition
+        uses: ./.github/actions/spark-scene
+        with:
+          baseline: ${{ inputs.scene_baseline }}
 
   webkitgtk:
     runs-on: ubuntu-24.04
@@ -48,6 +57,8 @@ jobs:
           dbus-run-session -- bash package/src/native/linux/tests/run_native_file_drag.sh
           bash package/src/native/linux/tests/run_system_appearance.sh
           bash package/src/native/linux/tests/run_power.sh
+          bash package/src/native/linux/tests/run_ui_frame.sh
+          bash package/src/native/linux/tests/run_x11_event_source.sh
           bash package/src/native/linux/tests/run_tray_menu.sh
           bash package/src/native/linux/tests/run_image_codec.sh
           dbus-run-session -- bash package/src/native/linux/tests/run_clipboard_formats.sh
@@ -85,3 +96,7 @@ jobs:
           nuget install Microsoft.Web.WebView2 -ExcludeVersion -OutputDirectory "$env:RUNNER_TEMP" -NonInteractive
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/test-spark-webview2.mjs
+      - name: Measure Spark overlay composition
+        uses: ./.github/actions/spark-scene
+        with:
+          baseline: ${{ inputs.scene_baseline }}

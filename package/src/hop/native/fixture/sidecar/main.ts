@@ -9,6 +9,7 @@ import {
 let missing = 0
 let denied = 0
 let echo = 0
+let linger = 0
 let witness = 0
 const input = new Uint8Array(65537)
 const output = new Uint8Array(16381)
@@ -107,6 +108,35 @@ function readWitness(): void {
   quit()
 }
 
+// Exercise cancellation independently of closing stdin or approving quit.
+// Require startup evidence first so a missing runtime cannot pass as a kill.
+function cancelling(event: i32, kind: i32, code: i32): void {
+  if (event == Event.Started) return arm(linger, Stream.Stdout)
+  if (event == Event.Ready && kind == Stream.Stdout) {
+    const n = sidecarRead(linger, Stream.Stdout, reply.subarray(used))
+    if (n <= 0) return fail("Bun startup")
+    used += n
+    if (used < reply.length) return arm(linger, Stream.Stdout)
+    if (reply[0] != 0x42) return fail("Bun marker")
+    writeTextFile("cancelled", load<u32>(reply.dataStart + 1).toString())
+    if (sidecarWait(linger, 5000) != Status.Ok || sidecarCancel(linger) != Status.Ok)
+      fail("cancel")
+    return
+  }
+  if (event == Event.Waited) {
+    if ((kind != SidecarTermination.Signal && kind != SidecarTermination.Exited) || code == 0)
+      return fail("cancel termination")
+    if (sidecarRelease(linger) != Status.Ok) fail("cancel release")
+    return
+  }
+  if (event != Event.Released || sidecarCancel(linger) != Status.InvalidHandle)
+    return fail("cancelled handle")
+  used = 0
+  witness = sidecarStart('{"name":"witness"}', "changed")
+  if (witness <= 0 || witness == linger || sidecarCancel(linger) != Status.InvalidHandle)
+    fail("reused cancelled ID")
+}
+
 export function changed(id: i32, event: i32, status: i32, kind: i32, code: i32): void {
   if (id == missing || id == denied) {
     if (event != Event.Started || status != Status.Denied ||
@@ -123,6 +153,7 @@ export function changed(id: i32, event: i32, status: i32, kind: i32, code: i32):
   }
   if (status != Status.Ok && !(event == Event.Ready && status == Status.Closed))
     return fail("event " + event.toString() + " status " + status.toString())
+  if (id == linger) return cancelling(event, kind, code)
   if (id == witness) {
     if (event == Event.Started) return arm(witness, Stream.Stdout)
     if (event == Event.Ready && kind == Stream.Stdout) return readWitness()
@@ -144,8 +175,8 @@ export function changed(id: i32, event: i32, status: i32, kind: i32, code: i32):
     exited = true
   } else if (event == Event.Released) {
     if (sidecarCancel(id) != Status.InvalidHandle) return fail("released handle")
-    witness = sidecarStart('{"name":"witness"}', "changed")
-    if (witness <= 0 || witness == echo || sidecarCancel(echo) != Status.InvalidHandle)
+    linger = sidecarStart('{"name":"linger"}', "changed")
+    if (linger <= 0 || linger == echo || sidecarCancel(echo) != Status.InvalidHandle)
       fail("reused released ID")
     return
   } else return fail("unknown event")

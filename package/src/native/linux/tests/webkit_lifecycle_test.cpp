@@ -279,6 +279,10 @@ void testDownloadApproval(const std::string& origin) {
     request();
     assert(!g_file_test(path.c_str(), G_FILE_TEST_EXISTS));
     assert(control(1, "relative") == 5);
+    for (const char* suffix : {"/", "/.", "/.."}) {
+        assert(control(1, (path + suffix).c_str()) == 5);
+    }
+    assert((phases == std::vector<uint32_t>{0}));
     assert(control(3) == 1 && control(4) == 1);
     assert(control(1, path.c_str()) == 0);
     waitFor([] { return phases.back() >= 3; });

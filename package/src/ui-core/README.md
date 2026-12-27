@@ -74,6 +74,62 @@ zig build -Doptimize=ReleaseFast    # tools: shot (CPU → PNG), gpushot (Dawn �
 zig-out/bin/devhost page.html --dawn path/to/libwebgpu_dawn.dylib   # live-reloading window
 ```
 
+### Checking Metal presentation on macOS
+
+[abner reported a magenta flash on open and resume](https://github.com/blackboardsh/electrobun/issues/662)
+and [verified that waiting for GPU completion removed it](https://github.com/blackboardsh/electrobun/pull/663).
+The UI host waits only for the last drawable write to be
+[scheduled](https://developer.apple.com/documentation/metal/mtldrawable/present()).
+It uses the [Dawn Metal interop function](https://github.com/google/dawn/blob/75beadd1f3ab1c541ae743ef943480f434983a4e/include/dawn/native/MetalBackend.h#L41-L47)
+when the Metal device and presentation functions come from that same library.
+Other libraries keep the standard WebGPU path.
+
+When updating Dawn, run the export check with the staged library on both Mac
+architectures. Check its signature in `dawn/native/MetalBackend.h` too.
+
+```sh
+ELECTROBUN_UI_TEST_DAWN=/absolute/path/to/libwebgpu_dawn.dylib zig build test -Dtest-filter="Dawn Metal"
+```
+
+For a live check, open the Bun UI template, let it idle, hide and restore it,
+then animate a view. Inspect the first drawable after each transition. A
+screenshot from the renderer's offscreen target cannot verify presentation.
+
+### Checking idle Dawn views
+
+An idle, focused insertion point needs one frame per blink. At the end of
+the frame, the Dawn host can call the optional native function
+`bool wgpuViewRequestFrameAfter(AbstractView *, uint32_t delayMs)` on the
+event thread. A delay of 1–500 ms arms a single wakeup through the normal
+frame pacer. A new deadline replaces the previous one. An ordinary frame
+request takes priority, and detachment must cancel pending work. The timer
+belongs to the native view and must never retain a Zig callback context.
+Older wrappers and rejected deadlines use refresh-paced requests.
+
+Run `zig build test -Dtest-filter="Dawn caret"` and check a native text
+input. Typing and animation should wake immediately. Selecting text or
+blurring should stop blinking. Hide and restore the view, then detach and
+reattach it while a blink is pending.
+
+### Checking Dawn resource ownership
+
+The Electrobun host shares one instance and device across views. Each view
+owns its surface and renderer once registered. A failed attachment releases
+its partial resources and leaves other views usable. A presenter supplied by
+the caller remains with that caller until registration succeeds.
+
+Adapter, device and readback waits are bounded. A timeout ends the wait but
+the callback may still run on a later event pump or during
+[Dawn shutdown](https://github.com/google/dawn/blob/75beadd1f3ab1c541ae743ef943480f434983a4e/src/dawn/native/EventManager.cpp#L243-L251).
+Keep the library loaded while the instance is alive. The callback keeps a
+reference to its small result record until delivery, including cancellation.
+It must be able to discard a late handle after the caller returns.
+
+Run `zig build test -Dtest-filter=Dawn` for handle accounting, injected
+creation failures, callback delivery and retry coverage. With the packaged
+runtime, repeatedly attach two views and alternate captures and teardown.
+The surviving view should keep rendering its own image.
+
 ### Reviewing native host changes
 
 Review the OS wrapper and the UI host together. A passing renderer test does

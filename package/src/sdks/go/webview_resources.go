@@ -25,6 +25,8 @@ static uint32_t eb_resource_cancel(void* fn,uint32_t id,uint64_t request) {
 import "C"
 
 import (
+	"net/url"
+	"runtime"
 	"strings"
 	"unsafe"
 )
@@ -59,6 +61,46 @@ func electrobunGoResourceWake(id C.uint32_t) {
 	}
 }
 
+// Match CefWebviewResources::reserved for the initial navigation only.
+// The browser lets ".." pop an empty segment in "a//..". Only leading
+// empties can be ignored because CEF compares the first nonempty segment.
+func reservedResourceRoute(path string) bool {
+	const route = "__electrobun_resource"
+	if strings.HasPrefix(path, "/"+route+"/") {
+		return true
+	}
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	depth, reserved := 0, false
+	for raw := range strings.SplitSeq(strings.ReplaceAll(path, "\\", "/"), "/") {
+		if raw == "" && depth == 0 {
+			continue
+		}
+		part, err := url.PathUnescape(raw)
+		if err != nil {
+			return false // Invalid paths remain subject to native URL validation.
+		}
+		switch part {
+		case ".":
+			continue
+		case "..":
+			depth = max(0, depth-1)
+		default:
+			if depth == 0 {
+				if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+					part = strings.TrimRight(part, " .")
+					reserved = len(part) == len(route) && strings.EqualFold(part, route)
+				} else {
+					reserved = part == route
+				}
+			}
+			depth++
+		}
+	}
+	return depth > 0 && reserved
+}
+
 // CreateResourceWebview installs a host stream provider for the reserved
 // /__electrobun_resource/ route on one views:// origin. Wake must schedule a
 // drain on the host loop without blocking and may fire before this returns.
@@ -71,7 +113,7 @@ func (c *Core) CreateResourceWebview(options WebviewOptions, origin string, wake
 	}
 	host, ok := strings.CutPrefix(origin, "views://")
 	if !ok || len(host) == 0 || len(host) > 253 || wake == nil || !options.AllowedProtocols.Views ||
-		!strings.HasPrefix(options.URL, origin+"/") || strings.HasPrefix(options.URL, origin+"/__electrobun_resource/") {
+		!strings.HasPrefix(options.URL, origin+"/") || reservedResourceRoute(options.URL[len(origin):]) {
 		return 0, DesktopInvalidArgument
 	}
 	for _, ch := range host {

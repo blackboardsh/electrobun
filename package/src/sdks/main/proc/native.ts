@@ -2116,6 +2116,14 @@ const _ffiImpl = {
 			} = params;
 			const navigationRules = normalizeNavigationRules(params.navigationRules);
 			ensureWebviewRuntimeConfigured();
+			// Finish fallible conversions before setting one-shot permissions.
+			const rendererBytes = toCString(renderer);
+			// Install initial restrictions before starting the first navigation.
+			const initialURLBytes = toCString(navigationRules === null ? url || "" : "");
+			const partitionBytes = toCString(partition || "persist:default");
+			const secretKeyBytes = toCString(secretKey);
+			const preloadBytes = toCString(preload || "");
+			const viewsRootBytes = toCString(viewsRoot || "");
 			core_.symbols.setNextWebviewAllowedProtocols(
 				allowedProtocols.views,
 				allowedProtocols.appData,
@@ -2124,23 +2132,22 @@ const _ffiImpl = {
 			const webviewId = core_.symbols.createWebview(
 				windowId,
 				hostWebviewId || 0,
-				toCString(renderer),
-				// Install initial restrictions before starting the first navigation.
-				toCString(navigationRules === null ? url || "" : ""),
+				rendererBytes,
+				initialURLBytes,
 				x,
 				y,
 				width,
 				height,
 				autoResize,
-				toCString(partition || "persist:default"),
+				partitionBytes,
 				webviewDecideNavigation,
 				webviewEventJSCallback,
 				eventBridgeHandler,
 				hostBridgePostmessageHandler,
 				internalBridgeHandler,
-				toCString(secretKey),
-				toCString(preload || ""),
-				toCString(viewsRoot || ""),
+				secretKeyBytes,
+				preloadBytes,
+				viewsRootBytes,
 				sandbox, // When true, hostBridge and internalBridge are not set up in native code
 				startTransparent,
 				startPassthrough,
@@ -2781,7 +2788,18 @@ const webviewPolicy = createWebviewPolicies(
 	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
 );
 
+const windowRollback = optionalSymbols(coreFileName, {
+	electrobunRollbackWindow: { args: [FFIType.u32], returns: FFIType.void },
+});
+
 export const ffi = {
+	// Constructor rollback may suppress app quit. Keep it off the request proxy.
+	rollbackWindow(id: number): boolean {
+		const api = trusted ? windowRollback() : undefined;
+		if (!api) return false;
+		api.electrobunRollbackWindow(id);
+		return true;
+	},
 	webviewResources,
 	trayControls,
 	downloads,

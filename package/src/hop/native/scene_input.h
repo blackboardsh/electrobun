@@ -10,11 +10,44 @@ struct SceneInput {
     double x, y, width, height;
     uint32_t keys;
     float pixelWidth, pixelHeight, wheel;
-    bool secondary, reducedMotion;
+    bool secondary, reducedMotion, waiting;
 };
 #include "scene_slot.h"
 static SceneInput inputs[sceneSlots];
 static SceneInput &sceneInput() { return inputs[currentSlot]; }
+
+// A release may go to another window. Clear only transient controls, keeping
+// the cursor, dimensions and retained scene intact. A sleeping guest needs
+// one ordinary input wake to notice a release, not a wake for every blur.
+static bool releaseSceneControls(bool &pressed, double &dx, double &dy) {
+    auto &input = sceneInput();
+    const bool held = input.keys || pressed || input.secondary;
+    input.keys = 0;
+    input.secondary = pressed = false;
+    input.wheel = 0;
+    dx = dy = 0;
+    return held && input.waiting;
+}
+
+// Only the synchronous programmable frame may yield its own next tick.
+// A guest cannot select a slot, and present() may close the pass encoder
+// before the guest decides to wait. A missing hint preserves animation.
+#define THUNDER_SCENE_WAIT 1
+static unsigned activeOverlay = sceneSlots;
+struct OverlayTick {
+    unsigned previous = activeOverlay;
+    explicit OverlayTick(bool overlay) {
+        activeOverlay = overlay ? currentSlot : sceneSlots;
+        if (activeOverlay < sceneSlots) sceneInput().waiting = false;
+    }
+    ~OverlayTick() { activeOverlay = previous; }
+    OverlayTick(const OverlayTick&) = delete;
+};
+extern "C" bool thunderWaitForSceneInput() {
+    if (currentSlot >= sceneSlots || activeOverlay != currentSlot) return false;
+    sceneInput().waiting = true;
+    return true;
+}
 
 extern "C" float thunderInput(int32_t channel) {
 #ifdef _WIN32
@@ -64,7 +97,12 @@ static uint32_t sceneKey(void *view, uint32_t code, uint32_t, uint32_t down, uin
             bit=32U<<i;
         }
     }
+    // A focused editor or modified shortcut may have owned the press.
+    // Only consume and wake for releases of keys held by this scene.
     if (down) sceneInput().keys |= bit;
-    else sceneInput().keys &= ~bit;
+    else {
+        if (!(sceneInput().keys & bit)) return 0;
+        sceneInput().keys &= ~bit;
+    }
     return 1;
 }
