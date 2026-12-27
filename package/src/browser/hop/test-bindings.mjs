@@ -8,7 +8,7 @@ import { desktopImports } from './desktop.js'
 import { networkImports } from './network.js'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
-const sdk = ['index.ts', 'thunder.ts', 'thumper.ts']
+const sdk = ['index.ts', 'thunder.ts', 'thumper.ts', 'lifecycle.ts']
   .map((file) => read('../../sdks/hop/' + file))
   .join('\n')
 const names = new Set(
@@ -49,7 +49,16 @@ async function probe(imports) {
   )
   return module
 }
-launch(await probe([...names]), { assets: new Map() })
+// A simulated desktop cannot claim ownership, run sidecars or receive
+// real native launches. It can report unsupported lifecycle operations.
+const nativeOnly = new Set(['claimInstance', 'releaseInstance', 'onLaunch', 'launchEventJSON', 'sidecar'])
+for (const name of nativeOnly) {
+  assert.ok(names.has(name))
+  const module = await probe([name])
+  assert.throws(() => launch(module), /Unsupported import/)
+  assert.throws(() => launch(module, { assets: new Map() }), /Unsupported import/)
+}
+launch(await probe([...names].filter(name => !nativeOnly.has(name))), { assets: new Map() })
 // Every capability supplied by the desktop adapter must fail to link
 // without a desktop snapshot, even when the SDK grows new host functions.
 const desktop = desktopImports(
@@ -218,3 +227,4 @@ simulated.exports.clicked()
   assert.equal(browserView(6, id, '', 0), 1)
   assert.equal(browserView(28, id, '[]', 0), 0)
 }
+await import('./test-lifecycle.mjs')
