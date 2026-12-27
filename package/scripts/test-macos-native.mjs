@@ -26,6 +26,7 @@ const fixtures = [
   "test-macos-notifications.sh",
   "test-macos-login-item.sh",
   "test-macos-system-appearance.sh",
+  "test-macos-power.sh",
   "test-macos-clipboard.sh",
   "test-macos-secret.sh",
   "test-macos-webview-output.sh",

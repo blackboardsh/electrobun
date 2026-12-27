@@ -44,6 +44,7 @@ static bool wgpuDebugEnabled() {
 #include "secret.h"
 #include "screen_api.h"
 #include "system_appearance.h"
+#include "power.h"
 #include "clipboard.h"
 #include "menu_builder.h"
 #include "dock.h"
@@ -684,6 +685,8 @@ extern "C" void setWebviewLifecycleHandler(electrobun::lifecycle::Handler handle
 static std::atomic<bool> g_eventLoopStopping{false};
 static electrobun::MacDisplayChanges g_displayChanges(g_eventLoopStopping);
 static electrobun::MacAppearanceChanges g_appearanceChanges(g_eventLoopStopping);
+static electrobun::MacPowerChanges g_powerChanges(g_eventLoopStopping);
+static const electrobun::MacSleepAssertions g_sleepAssertions;
 
 typedef struct {
 } MenuItemConfig;
@@ -8188,6 +8191,7 @@ static void closeFileDrags(NSWindow *owner) {
   g_displayChanges.set(nullptr);
   g_appearanceChanges.set(nullptr);
   electrobun::closeWebviewOutputs();
+  g_powerChanges.set(nullptr);
   electrobunResetDock(NSApp);
 }
 
@@ -8490,6 +8494,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
       electrobun::closeWebviewOutputs();
+      g_powerChanges.set(nullptr);
       CefShutdown();
       electrobun::clearMacOSPartitionDataStoreRegistry();
       g_shutdownComplete.store(true);
@@ -8503,6 +8508,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     g_displayChanges.set(nullptr);
     g_appearanceChanges.set(nullptr);
     electrobun::closeWebviewOutputs();
+    g_powerChanges.set(nullptr);
     electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
   }
@@ -8526,6 +8532,7 @@ extern "C" void stopEventLoop() {
       g_appearanceChanges.set(nullptr);
       electrobun::closeWebviewOutputs();
       closeWebviewDownloads(nil);
+      g_powerChanges.set(nullptr);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -8540,6 +8547,7 @@ extern "C" void stopEventLoop() {
       g_appearanceChanges.set(nullptr);
       electrobun::closeWebviewOutputs();
       closeWebviewDownloads(nil);
+      g_powerChanges.set(nullptr);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -11195,6 +11203,23 @@ extern "C" const char *getPrimaryDisplay(void) {
 
 extern "C" void freeDisplayJSON(const char *json) {
   electrobun::freeMacOSDisplayJSON(json);
+}
+
+extern "C" uint32_t getPowerState(uint32_t *available, uint32_t *flags, uint32_t *percent) {
+  return g_powerChanges.get(available, flags, percent);
+}
+
+extern "C" uint32_t setPowerEventHandler(electrobun::MacPowerChanges::Handler handler) {
+  return g_powerChanges.set(handler);
+}
+
+extern "C" uint32_t acquireSleepInhibitor(uint32_t kind, const char *reason, uint64_t *token) {
+  if (g_eventLoopStopping.load()) return 9;
+  return g_sleepAssertions.acquire(kind, reason, token);
+}
+
+extern "C" uint32_t releaseSleepInhibitor(uint64_t token) {
+  return g_sleepAssertions.drop(token);
 }
 
 extern "C" uint32_t getSystemAppearance(uint32_t *available, uint32_t *flags, uint32_t *accentRGBA) {
