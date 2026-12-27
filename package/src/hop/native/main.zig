@@ -501,6 +501,75 @@ fn displayRecord(d: eb.Display) [11]f64 {
 }
 
 const updates = @import("updates.zig");
+const managed_updates = @import("managed_updates.zig");
+var managed_controls = false;
+var managed_tray = false;
+var tray_command_visible = std.atomic.Value(bool).init(false);
+const update_menu_supported = switch (@import("builtin").os.tag) {
+    .macos, .windows, .linux => true,
+    else => false,
+};
+extern fn hopInstallUpdates(*anyopaque, *const fn () callconv(.c) void) bool;
+extern fn hopUpdateLabel([*:0]const u8) void;
+var update_controller: managed_updates.Controller = .{};
+var update_action_posted = std.atomic.Value(bool).init(false);
+var update_poll_posted = false;
+
+const UpdateHost = struct {
+    core: *eb.Core,
+
+    pub fn arm(_: @This()) bool {
+        if (!update_poll_posted) update_poll_posted = loop.tryPost(500, null, pollUpdate);
+        return update_poll_posted;
+    }
+    pub fn canRestart(_: @This()) bool {
+        // A secondary window may have its own close guard. Let the app
+        // close those windows itself before authorizing a restart.
+        return !quit_posted and !lifecycle.active() and quit_handler == null and !windows.hasChildren();
+    }
+    pub fn quit(_: @This()) void {
+        // The poll is already on the event thread, outside the guest.
+        deliverQuit(null);
+    }
+};
+
+fn driveUpdate(click: bool) void {
+    if (quit_posted) return;
+    const previous = update_controller.label();
+    update_controller.run(UpdateHost{ .core = &core }, click);
+    const next = update_controller.label();
+    if (update_menu_supported and !eq(previous, next)) {
+        hopUpdateLabel(next.ptr);
+        if (managed_tray) {
+            dirty = true;
+            refresh() catch std.log.warn("Could not refresh the Updates command", .{});
+        }
+    }
+}
+
+fn pollUpdate(_: ?*anyopaque) callconv(.c) void {
+    update_poll_posted = false;
+    driveUpdate(false);
+}
+
+fn openUpdates(_: ?*anyopaque) callconv(.c) void {
+    defer update_action_posted.store(false, .release);
+    driveUpdate(true);
+}
+
+// Defer modal dialogs until the native menu has returned.
+fn queueUpdates() callconv(.c) void {
+    if (update_action_posted.swap(true, .acq_rel)) return;
+    if (!loop.tryPost(0, null, openUpdates)) update_action_posted.store(false, .release);
+}
+
+fn wantsUpdates() bool {
+    if (!updates_ready) return false;
+    const bytes = read("build.json") catch return false;
+    defer a.free(bytes);
+    return managed_updates.enabled(a, bytes, &core);
+}
+
 var updates_ready = false;
 
 fn updater(c: *Caller, action: i32, operation_ptr: i32, approval_ptr: i32, ptr: i32, capacity: i32) i32 {
@@ -1199,10 +1268,17 @@ fn abortGuest(_: *Caller, _: i32, _: i32, _: i32, _: i32) void {
 fn refresh() !void {
     if (tray_id == 0 or !dirty) return;
     const set = core.lib.lookup(*const fn (u32, [*:0]const u8) callconv(.c) void, "setTrayMenu") orelse return error.NoTrayMenu;
-    const json = try std.json.Stringify.valueAlloc(a, items.items, .{});
+    const command = if (managed_tray) try managed_updates.insertTrayCommand(a, &items, update_controller.label()) else null;
+    const json = blk: {
+        defer if (command) |index| {
+            _ = items.orderedRemove(index);
+        };
+        break :blk try std.json.Stringify.valueAlloc(a, items.items, .{});
+    };
     defer a.free(json);
     const z = try std.fmt.allocPrintSentinel(a, "{s}", .{json}, 0);
     defer a.free(z);
+    tray_command_visible.store(command != null, .release);
     set(tray_id, z.ptr);
     dirty = false;
     if (smoke) std.debug.print("menu {s}\n", .{json});
@@ -1222,6 +1298,7 @@ fn handler(ctx: ?*anyopaque, _: *Runtime, _: u32, _: ?*anyopaque) void {
 
 fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
     const name = std.mem.span(action);
+    if (eq(name, managed_updates.tray_action) and tray_command_visible.load(.acquire)) return queueUpdates();
     if (eq(name, "@quit")) {
         if (quit_handler != null) return requestExit();
         // The native loop schedules shutdown on this same main queue.
@@ -1264,6 +1341,7 @@ fn installTray() !void {
         const icon = if (@import("builtin").os.tag == .windows) "icon.ico" else "icon.png";
         tray_id = core.symbols.create_tray("", (try resource(icon)).ptr, false, 22, 22, onTray);
         if (tray_id == 0 and (title.len == 0 or @import("builtin").os.tag == .macos)) return error.NoTray;
+        managed_tray = managed_controls and tray_id != 0 and (title.len == 0 or translucent);
         dirty = true;
         try refresh();
     }
@@ -1306,6 +1384,7 @@ export fn thunderOverlayEnabled() bool {
     return presenter.overlay;
 }
 fn mountView(view: *anyopaque) !void {
+    if (@import("builtin").os.tag == .linux) presenter.linux_update_menu = managed_controls;
     {
         // Compilation uses a private document. Do both reads and compile
         // before taking the shared UI lock or installing frame callbacks.
@@ -1329,6 +1408,12 @@ fn mountView(view: *anyopaque) !void {
     }
     try installTray();
     desktop.didMount();
+    // On macOS the default Quit action must exist before adding Updates.
+    // A transparent app with a tray uses that command. Keep Linux F10
+    // available even if this desktop does not display its tray indicator.
+    if (update_menu_supported and managed_controls and (!managed_tray or @import("builtin").os.tag == .linux)) {
+        if (!hopInstallUpdates(view, queueUpdates)) std.log.warn("Managed update menu unavailable", .{});
+    }
     std.debug.print("Hop ready\n", .{});
     if (smoke) loop.post(1000, null, testWindow);
 }
@@ -1432,7 +1517,9 @@ pub fn main(init: std.process.Init) !void {
     var imports = try mod.imports(a);
     defer imports.deinit();
 
+    var app_owns_updates = false;
     for (imports.items) |item| {
+        if (managed_updates.conflicts(item.module, item.name)) app_owns_updates = true;
         if (eq(item.module, "hop") and eq(item.name, "pass")) {
             if (!@import("hop_options").thunder) return error.ProgrammablePassesUnavailable;
             presenter.overlay = true;
@@ -1576,6 +1663,7 @@ pub fn main(init: std.process.Init) !void {
         try handler_names.append(a, &item.name);
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
+    managed_controls = update_menu_supported and !app_owns_updates and wantsUpdates();
     loop.post(0, null, begin);
     // Keep decoded identity and version from one bounded read alive through
     // the event loop. In particular, escaped strings belong to the parser.

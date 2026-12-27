@@ -182,3 +182,46 @@ to 65,536 entries and execution to the pinned interpreter's default fuel.
 Use the supervisor's cancellation API to stop a blocked worker. The worker
 does not expose filesystem, network, environment or process creation APIs
 to the guest. The parent controls which arguments reach each named helper.
+
+## Optional managed desktop updates
+
+A packager can set `"managedUpdateControls": true` in the installed
+`Resources/build.json` before signing. The host default is off. A launched
+app needs direct update authority and matching managed app ID, API URL and
+Canary or Stable channel in the local Core configuration. These checks
+select the UI. Package authenticity remains the responsibility of the
+packager, installer and Core updater.
+
+Open **Updates…** from the following locations.
+
+- On macOS use the application menu, above **Quit**.
+- On Windows use the primary window's system menu via Alt+Space or a
+  right-click on the title bar.
+- On Linux focus the main Spark surface and press F10. Embedded web views
+  may handle the key themselves. Wayland desktops currently use XWayland.
+- A tray-only app or a transparent app using the built-in `tray()` gets
+  the action above **Quit** in its tray instead. Linux also keeps F10 for
+  transparent windows because some desktops hide tray indicators.
+
+The host leaves independent low-level tray handles and guest callbacks
+alone. Guests importing `hop.updater` or `hop.onQuitRequested` own their
+own flow. On macOS and Linux the same applies to `hop.setApplicationMenu`.
+Close secondary windows through the app before approving a restart so
+their close guards can run. Apps relying solely on child windows or a
+custom tray, or a borderless Windows window without a system menu or
+built-in tray, should supply their own update UI.
+
+Copying the installation ID requires separate confirmation. Share it only
+with the developer and clear the clipboard afterwards. **Check for Updates**
+uses the current channel. Downloading and restarting each require a separate
+choice. The menu command changes to a cancellation action while working.
+A previously verified download can go directly to restart confirmation after
+a fresh check. Declining keeps the current app running. The host uses Core's
+existing installation and updater APIs and leaves Insights settings alone.
+
+The fake Core tests in `managed_updates_test.zig` run in `test-linux.sh`.
+The Linux popup test exercises the real menu parser in
+`test-managed-updates-linux.sh`. The AppKit menu test runs in `test-macos-presenters.sh`. Before shipping,
+exercise installed upgrades, modal dialogs and cancellation on each supported
+OS and architecture. Include closing the dialog, going offline, retrying
+and verifying that the next installed build still offers the action.

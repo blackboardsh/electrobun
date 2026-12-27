@@ -9,6 +9,7 @@ node test-sockets.mjs
 # Both the compiler checks and simulated sidecar bundles run offline.
 DASH_RELEASE_OFFLINE=1 SPARK_AOT_CROSS=0 node --test aot/compile.test.mjs test-sidecars.test.mjs
 sh test-applications.sh
+sh test-managed-updates-linux.sh
 (
   work=$(mktemp -d)
   trap 'rm -f "$work/indexed" "$work/software" "$work/ray-batch"; rmdir "$work"' EXIT
@@ -28,7 +29,7 @@ sh test-applications.sh
 # Name each input explicitly so the impact planner can follow these tests.
 for module in timers.zig launch.zig lifecycle.zig windows.zig display_commands.zig \
   appearance.zig power.zig clipboard.zig images.zig save_as.zig file_drag.zig \
-  sessions.zig storage.zig system.zig updates.zig insights.zig sidecars.zig \
+  sessions.zig storage.zig system.zig updates.zig managed_updates_test.zig insights.zig sidecars.zig \
   views.zig notifications.zig trays.zig; do
   "$ZIG" test --dep electrobun -Mroot="$module" -Melectrobun=../../sdks/zig/electrobun.zig -lc
 done

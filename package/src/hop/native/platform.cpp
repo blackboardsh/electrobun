@@ -76,6 +76,11 @@ extern "C" bool hopRepaintAfterResize(uint32_t id) {
 using Pointer = void (*)(void *, uint32_t, double, double, double, double, uint32_t);
 using SetHandlers = void (*)(void *, void *, Pointer, SceneKey, void *, void (*)(void *, double));
 using Handle = void *(*)(void *);
+#ifdef _WIN32
+#include "managed_updates_windows.h"
+#else
+#include "managed_updates_linux.h"
+#endif
 static void (*requestFrame)(void *);
 static void (*metrics)(void *, double *, double *, double *);
 #include "software.h"

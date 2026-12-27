@@ -5,6 +5,7 @@
 #include "indexed.h"
 #include "scene_input.h"
 #include "applications.mm"
+#include "managed_updates_macos.h"
 #include "ray/metal.mm"
 
 // Cookie and website-data APIs pump the main run loop while awaiting
