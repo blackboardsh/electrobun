@@ -2,6 +2,41 @@
 // headers and body arrive asynchronously and whose reads are short.
 #include "nativeWrapper.mm"
 #include <cassert>
+#include <algorithm>
+#include <ctime>
+
+// Both Core registries start at ID 1. Removing the older view from one
+// container must leave its newer sibling attached and able to resize.
+static void checkMixedContainerIDs() {
+  for (bool gpuFirst : {false, true}) {
+    ContainerView *container = [[ContainerView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
+    AbstractView *page = [WKWebViewImpl new];
+    AbstractView *gpu = [WGPUViewImpl new];
+    page.webviewId = 1;
+    gpu.webviewId = 1;
+    AbstractView *first = gpuFirst ? gpu : page;
+    AbstractView *last = gpuFirst ? page : gpu;
+    [container addAbstractView:first];
+    [container addAbstractView:last];
+    [container removeAbstractView:first];
+    assert(container.abstractViews.count == 1 && container.abstractViews.firstObject == last);
+    assert(![first storePendingResize:container.bounds parsedMasks:nil]);
+    assert([last storePendingResize:container.bounds parsedMasks:nil]);
+    [container removeAbstractView:last];
+    assert(!container.abstractViews.count);
+  }
+
+  // A late cleanup must not unregister a newer browser under that same ID.
+  WKWebViewImpl *old = [WKWebViewImpl new];
+  WKWebViewImpl *current = [WKWebViewImpl new];
+  old.webviewId = 1;
+  current.webviewId = 1;
+  globalAbstractViews[@1] = current;
+  webviewRemove(old);
+  assert(old.isRemoved && globalAbstractViews[@1] == current);
+  [current remove];
+  assert(!globalAbstractViews[@1]);
+}
 
 static std::atomic<unsigned> opens, closes, offset;
 static EBResourceReady resume;
@@ -56,15 +91,141 @@ static void listener(uint32_t id, const char *text) {
   else abort();
 }
 
-// Open runs on a CEF worker and dispatches to the UI thread. Exercise the
-// same handler directly without interrupting the resource page's navigation.
+static std::atomic<bool> checkedRoot;
+static void rootListener(uint32_t id, const char *text) {
+  assert(id == 74 && !strcmp(text, "original/original"));
+  checkedRoot.store(true);
+}
+
+static MacCEFGrant fixtureAssets;
+
+static CefRefPtr<ElectrobunSchemeHandler> fixtureHandler(uint32_t id) {
+  assert(id == fixtureAssets->view);
+  return new ElectrobunSchemeHandler(fixtureAssets);
+}
+
+// Use a disposable app identifier captured before any CEF threads start.
+// The loader must use this grant even after the process defaults are reset.
+static void checkAppData(const MacCEFGrant& grant) {
+  NSFileManager *files = NSFileManager.defaultManager;
+  NSString *base = NSSearchPathForDirectoriesInDomains(
+      NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+  NSString *app = [base stringByAppendingPathComponent:
+      [NSString stringWithUTF8String:grant->identifier.c_str()]];
+  assert([app.lastPathComponent hasPrefix:@"dev.electrobun.asset-probe."]);
+  assert(![files fileExistsAtPath:app]);
+  NSString *fixture = [app stringByAppendingPathComponent:@"test/fixture"];
+  assert([files createDirectoryAtPath:fixture withIntermediateDirectories:YES attributes:nil error:nil]);
+  NSString *file = [fixture stringByAppendingPathComponent:@"allowed.txt"];
+  NSString *outside = [app stringByAppendingPathComponent:@"outside.txt"];
+  assert([@"inside" writeToFile:file atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+  assert([@"outside" writeToFile:outside atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+  assert([files createSymbolicLinkAtPath:[fixture stringByAppendingPathComponent:@"escape.txt"]
+                     withDestinationPath:outside error:nil]);
+
+  CefRefPtr<ElectrobunSchemeHandler> handler = new ElectrobunSchemeHandler(grant);
+  auto request = CefRequest::Create();
+  request->SetURL("appdata://fixture/allowed.txt?query");
+  bool handled = false;
+  char bytes[16];
+  int count = 0;
+  const bool positive = handler->Open(request, handled, nullptr) && handled &&
+      handler->Read(bytes, sizeof(bytes), count, nullptr) && count == 6 && !memcmp(bytes, "inside", 6);
+  request->SetURL("appdata://fixture/escape.txt");
+  const bool escaped = handler->Open(request, handled, nullptr);
+  request->SetURL("appdata://fixture/%2e%2e%2Foutside.txt");
+  const bool traversed = handler->Open(request, handled, nullptr);
+  request->SetURL("views://fixture/index.html");
+  const bool views = handler->Open(request, handled, nullptr);
+  assert([files removeItemAtPath:app error:nil]);
+  assert(positive && !escaped && !traversed && !views);
+}
+
+// Keep the main queue unavailable until the worker finishes a packaged read.
+// A synchronous dispatch to main would time out instead of hanging the suite.
+static void checkWorkerAssets(bool benchmark, MacCEFGrant appData) {
+  NSString *customRoot = [packagedResources() stringByAppendingPathComponent:
+      @"app/views/fixture/__electrobun_resource"];
+  assert(readViewsFileWithRoot("views://file", customRoot).length > 0);
+  assert(!readViewsFileWithRoot("views://fixture/index.html", customRoot));
+  const int browser = -70;
+  int first, second;
+  auto live = std::make_shared<MacCEFAssets>(70, true, false, &first);
+  auto denied = std::make_shared<MacCEFAssets>(70, false, false, &second);
+  publishBrowserAssets(browser, live);
+  dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    @autoreleasepool {
+      if (!benchmark) checkAppData(appData);
+      auto request = CefRequest::Create();
+      request->SetURL("views://fixture/index.html");
+      CefRefPtr<ElectrobunSchemeHandler> handler =
+          new ElectrobunSchemeHandler(assetsForBrowser(browser));
+      bool handled = false;
+      CefRefPtr<ElectrobunSchemeHandlerFactory> factory = new ElectrobunSchemeHandlerFactory();
+      auto detached = factory->Create(nullptr, nullptr, "views", request);
+      assert(detached && !detached->Open(request, handled, nullptr));
+      assert(handler->Open(request, handled, nullptr) && handled);
+      char bytes[8];
+      int count = 0;
+      assert(handler->Read(bytes, sizeof(bytes), count, nullptr) && count == sizeof(bytes));
+      publishBrowserAssets(browser, denied);
+      // Completion of the previous request cannot serve even one more chunk.
+      assert(!handler->Read(bytes, sizeof(bytes), count, nullptr) && !count);
+      assert(!handler->Open(request, handled, nullptr));
+      revokeViewAssets(live->view, live->owner);
+      assert(assetsForBrowser(browser) == denied);
+      handler = new ElectrobunSchemeHandler(assetsForBrowser(browser));
+      assert(!handler->Open(request, handled, nullptr));
+      revokeBrowserAssets(browser);
+      assert(!assetsForBrowser(browser));
+      handler = new ElectrobunSchemeHandler(assetsForBrowser(browser));
+      assert(!handler->Open(request, handled, nullptr));
+      handler = fixtureHandler(70);
+      assert(handler->Open(request, handled, nullptr));
+      handler->Cancel();
+      assert(!handler->Read(bytes, sizeof(bytes), count, nullptr) && !count);
+      assert(!handler->Open(request, handled, nullptr));
+
+      handler = fixtureHandler(70);
+      request->SetURL("views://fixture/empty.bin");
+      assert(handler->Open(request, handled, nullptr));
+      assert(!handler->Read(bytes, sizeof(bytes), count, nullptr) && !count);
+      if (benchmark) {
+        request->SetURL("views://fixture/asar-1048576.bin");
+        for (int i = 0; i < 12; ++i) {
+          assert(handler->Open(request, handled, nullptr));
+          auto response = CefResponse::Create();
+          int64_t length = -1;
+          CefString redirect;
+          handler->GetResponseHeaders(response, length, redirect);
+          assert(length == 1048576);
+          assert(handler->Read(bytes, sizeof(bytes), count, nullptr));
+          assert(count == sizeof(bytes) && !memcmp(bytes, "AAAAAAAA", sizeof(bytes)));
+        }
+      }
+    }
+    dispatch_semaphore_signal(finished);
+  });
+  if (benchmark) {
+    for (int i = 0; i < 12; ++i) {
+      @autoreleasepool {
+        NSData *data = readViewsFile("views://fixture/asar-4096.bin");
+        assert(data.length == 4096 && !memcmp(data.bytes, "AAAAAAAA", 8));
+      }
+    }
+  }
+  assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+}
+
+// Exercise the same handler without interrupting the resource page's navigation.
 static std::atomic<bool> checkedHTML;
 static void checkInlineHTML() {
   auto request = CefRequest::Create();
   request->SetURL("views://internal/index.html");
   setWebviewHTMLContent(70, "original");
   setWebviewHTMLContent(71, "independent");
-  CefRefPtr<ElectrobunSchemeHandler> handler = new ElectrobunSchemeHandler(70);
+  CefRefPtr<ElectrobunSchemeHandler> handler = fixtureHandler(70);
   bool handled = false;
   assert(handler->Open(request, handled, nullptr) && handled);
   auto response = CefResponse::Create();
@@ -94,8 +255,117 @@ static void checkInlineHTML() {
   setWebviewHTMLContent(71, nullptr);
 }
 
+// Optional paired fixture. Include the same request creation, 64 KiB reads,
+// and byte checks in each run. CPU is sampled on the main thread only.
+static void benchmarkAsset(const char *source, size_t size, char marker) {
+  const auto url = std::string("views://fixture/") + source + "-" + std::to_string(size) + ".bin";
+  const std::string expected(size, marker);
+  char chunk[64 * 1024];
+  auto read = [&] {
+    @autoreleasepool {
+      auto request = CefRequest::Create();
+      request->SetURL(url);
+      auto handler = fixtureHandler(70);
+      bool handled = false;
+      assert(handler->Open(request, handled, nullptr) && handled);
+      size_t offset = 0;
+      int count = 0;
+      while (handler->Read(chunk, sizeof(chunk), count, nullptr)) {
+        assert(count > 0 && offset + count <= size);
+        assert(!memcmp(chunk, expected.data() + offset, count));
+        offset += count;
+      }
+      assert(offset == size && !count);
+    }
+  };
+  for (int i = 0; i < 8; ++i) read();
+  const size_t n = size == 4096 ? 300 : 100;
+  std::vector<uint64_t> samples(n);
+  __block uint64_t last = 0, gap = 0, mainCPU = 0;
+  auto timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+  void (^pulse)(void) = ^{
+    const auto now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    gap = std::max(gap, now - last);
+    last = now;
+  };
+  dispatch_source_set_event_handler(timer, pulse);
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    last = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    mainCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC),
+                              NSEC_PER_MSEC, 0);
+    dispatch_resume(timer);
+  });
+  const auto start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+  for (auto& sample : samples) {
+    const auto t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    read();
+    sample = clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+  }
+  const auto wall = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    dispatch_source_cancel(timer);
+    pulse();
+    mainCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - mainCPU;
+  });
+  std::sort(samples.begin(), samples.end());
+  printf("CEF_ASSET {\"source\":\"%s\",\"bytes\":%zu,\"n\":%zu,\"wall_ms\":%.3f,"
+         "\"main_cpu_ms\":%.3f,\"max_main_gap_ms\":%.3f,\"p50_us\":%.3f,\"p95_us\":%.3f}\n",
+         source, size, n, wall / 1e6, mainCPU / 1e6, gap / 1e6,
+         samples[n / 2] / 1e3, samples[n * 95 / 100 - 1] / 1e3);
+  fflush(stdout);
+}
+
+static int runAssetBenchmark() {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    @autoreleasepool {
+      for (int round = 0; round < 3; ++round) {
+        for (size_t size : {4096, 1048576}) {
+          benchmarkAsset("flat", size, 'F');
+          benchmarkAsset("asar", size, 'A');
+        }
+      }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{ CefQuitMessageLoop(); });
+  });
+  CefRunMessageLoop();
+  CefShutdown();
+  return 0;
+}
+
+// Remove from inside CreateBrowserSync, before it returns a browser to the
+// owner. A queued zoom makes an accidental dereference of self.client visible.
+class RemoveDuringCreation final : public ElectrobunClient {
+public:
+  RemoveDuringCreation()
+      : ElectrobunClient(72, nullptr, nullptr, nullptr, nullptr, nullptr, true) {}
+
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    ElectrobunClient::OnAfterCreated(browser);
+    CEFWebViewImpl *view = (CEFWebViewImpl *)globalAbstractViews[@72];
+    assert(view && !view.browser && view.requestedPageZoom == 1.5);
+    browserId = browser->GetIdentifier();
+    webviewRemove(view);
+    assert(!view.client && !view.browser && view.isRemoved);
+  }
+
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    assert(browser->GetIdentifier() == browserId && !assetsForBrowser(browserId));
+    ElectrobunClient::OnBeforeClose(browser);
+    closed = true;
+  }
+
+  int browserId = 0;
+  bool closed = false;
+};
+
 int main(int argc, char **argv) {
   @autoreleasepool {
+    g_electrobunIdentifier = std::string("dev.electrobun.asset-probe.") + NSUUID.UUID.UUIDString.UTF8String;
+    g_electrobunChannel = "test";
+    auto appData = std::make_shared<MacCEFAssets>(75, false, true, nullptr);
+    g_electrobunIdentifier.clear();
+    g_electrobunChannel.clear();
     [ElectrobunNSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     CefSettings settings;
@@ -111,9 +381,22 @@ int main(int argc, char **argv) {
     CefMainArgs args(argc, argv);
     g_app = new ElectrobunApp();
     if (!CefInitialize(args, settings, g_app, nullptr)) return 2;
+    const char *bench = getenv("ELECTROBUN_CEF_ASSET_BENCH");
+    const bool benchmark = bench && !strcmp(bench, "1");
+    fixtureAssets = std::make_shared<MacCEFAssets>(70, true, false, nullptr);
+    checkWorkerAssets(benchmark, appData);
+    if (benchmark) return runAssetBenchmark();
     setWebviewHTMLContent(6, "ignored before startup");
     assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
+    checkMixedContainerIDs();
+    // Use two windows with the same numeric view ID. Exercise the real
+    // registries before deferred attachment, without requiring a Metal device.
+    NSRect gpuBounds = NSMakeRect(0, 0, 64, 64);
+    NSWindow *gpuWindow = [[NSWindow alloc] initWithContentRect:gpuBounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    gpuWindow.contentView = [[ContainerView alloc] initWithFrame:gpuBounds];
+    auto gpu = initWGPUView(6, gpuWindow, 0, 0, 64, 64, false, false, false);
     webviewHTMLReady.store(true); // This fixture initializes without startEventLoop.
     setWebviewHTMLContent(6, "preloaded");
     useCEF = true;
@@ -121,9 +404,30 @@ int main(int argc, char **argv) {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:bounds
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     window.contentView = [[ContainerView alloc] initWithFrame:bounds];
+    NSWindow *closingWindow = [[NSWindow alloc] initWithContentRect:bounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    ContainerView *closingContainer = [[ContainerView alloc] initWithFrame:bounds];
+    closingWindow.contentView = closingContainer;
+    CEFWebViewImpl *closing = (CEFWebViewImpl *)initWebview(
+        72, closingWindow, "cef", "", 0, 0, 320, 200, false, "", nullptr, nullptr,
+        nullptr, nullptr, nullptr, "", "", "", false, true);
+    CefRefPtr<RemoveDuringCreation> probe = new RemoveDuringCreation();
+    closing.client = probe;
+    webviewSetPageZoom(closing, 1.5);
+
     auto view = initWebview(6, window, "cef", "", 0, 0, 320, 200, false, "", nullptr,
                             nullptr, listener, nullptr, nullptr, "", "", "", true, true);
     const char *preloaded = getWebviewHTMLContent(6);
+    assert(electrobunNativeSetFileDrop((__bridge void *)gpu, 6, 0, nullptr) == 0);
+    assert(electrobunNativeSetFileDrop((__bridge void *)view, 6, 0, nullptr) == 6);
+    // A pending GPU removal may finish after its ID has been reassigned.
+    auto replacement = initWGPUView(6, gpuWindow, 0, 0, 64, 64, false, false, false);
+    wgpuViewRemove(gpu);
+    assert(electrobunNativeSetFileDrop((__bridge void *)gpu, 6, 0, nullptr) == 6);
+    assert(electrobunNativeSetFileDrop((__bridge void *)replacement, 6, 0, nullptr) == 0);
+    wgpuViewRemove(replacement);
+    assert(electrobunNativeSetFileDrop((__bridge void *)replacement, 6, 0, nullptr) == 6);
+    assert(globalAbstractViews[@6] == view);
     setWebviewHTMLContent(6, "");
     const char *empty = getWebviewHTMLContent(6);
     assert(empty && !*empty);
@@ -150,7 +454,23 @@ int main(int argc, char **argv) {
         6, "views://fixture", openMock, readMock, closeMock);
     assert(result == 0);
     [view loadURL:"views://fixture/index.html"];
+
+    NSWindow *rootWindow = [[NSWindow alloc] initWithContentRect:bounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    rootWindow.contentView = [[ContainerView alloc] initWithFrame:bounds];
+    auto rootView = initWebview(74, rootWindow, "cef", "views://fixture/marker.html",
+        0, 0, 320, 200, false, "", nullptr, nullptr, rootListener, nullptr, nullptr,
+        "", "views://fixture/marker.js", "", true, true);
+    NSString *original = NSFileManager.defaultManager.currentDirectoryPath;
+    NSString *alternate = [container stringByAppendingPathComponent:@"alternate/MacOS"];
+    assert([NSFileManager.defaultManager changeCurrentDirectoryPath:alternate]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      assert([NSFileManager.defaultManager changeCurrentDirectoryPath:original]);
+      assert(checkedRoot.load() && rootWindow.contentView);
+      webviewRemove(rootView);
+      assert(probe->closed && !assetsForBrowser(probe->browserId));
+      assert(!closing.client && !closing.browser && !closing.nsView && !globalAbstractViews[@72]);
+      assert(!closingContainer.abstractViews.count && !closingWindow.contentView.subviews.count);
       assert(checkedHTML.load() && webviewHTML.snapshot(6));
       webviewRemove(view);
       assert(!getWebviewHTMLContent(6));

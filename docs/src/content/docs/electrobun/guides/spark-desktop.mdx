@@ -170,9 +170,11 @@ webview pages.
 The native desktop methods below extend a `Tray` instance. Check the
 `TrayStatus` returned by each action. Zero means accepted. An unsupported
 operation returns `TrayStatus.Unavailable`. Browser preview supports
-the original tray operations only.
+the original tray operations only. On Linux, AppIndicator supports
+`updateMenu` and leaves the other controls below to the desktop panel.
 
-- `setTooltip(text)` accepts up to 4096 UTF-8 bytes. Pass `""` to clear it.
+- `setTooltip(text)` accepts up to 4096 UTF-8 bytes. Windows also limits
+  text to 127 UTF-16 code units. Pass `""` to clear it.
 - `onClick("clicked")` registers a separate exported
   `clicked(id: i32, flags: i32): void` callback. Use `new TrayClick(flags)`
   for `button` (`TrayButton.Left`, `Right`, `Middle` or `Unknown`), `shift`,
@@ -210,8 +212,12 @@ To keep the machine awake during a specific task, call
 Use `Display` only when the display must stay awake too. Supply a reason
 of 1–255 UTF-8 bytes. Acquisition can return `null`. Keep the returned
 inhibitor and call its `release()` when the task finishes, fails or is
-cancelled. This only prevents idle sleep. Users can still lock or sleep
-their machines. Browser preview has no power controls.
+cancelled. Users can still lock or sleep their machines manually.
+Browser preview has no power controls.
+
+On Linux, `System` only inhibits logind's idle action. Desktop power
+managers may still suspend the machine. `Display` requires GNOME
+SessionManager support and can also delay automatic screen locking.
 
 ## Read system appearance
 

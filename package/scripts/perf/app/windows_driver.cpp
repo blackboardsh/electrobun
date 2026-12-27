@@ -52,8 +52,10 @@ struct Surface {
     }
     std::wstring title() const {
         wchar_t value[128]{};
-        check(owns(root) && GetWindowTextW(root, value, 128), "Read Spark title");
-        return value;
+        check(owns(root), "Lost private Spark title target");
+        const auto length = GetWindowTextW(root, value, 128);
+        // Empty (including a read failure) also fails the sequence check.
+        return std::wstring(value, length);
     }
 };
 
@@ -66,8 +68,46 @@ static void pauseProbe(HANDLE timer) {
           WaitForSingleObject(timer, 2000) == WAIT_OBJECT_0, "Probe timer");
 }
 
+// Failure-only comparison: GetWindowTextW reads another process's cached
+// caption, whereas WM_GETTEXT runs on its UI thread. Never accept the latter
+// as a replacement sample. Escape control characters in diagnostic output.
+static std::string caption(const std::wstring& text) {
+    std::string result;
+    for (wchar_t c : text) {
+        if (c >= 32 && c < 127 && c != '\\' && c != '"') {
+            result += static_cast<char>(c);
+        } else {
+            char escaped[7];
+            std::snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned>(c));
+            result += escaped;
+        }
+    }
+    return result;
+}
+
+[[noreturn]] static void failReply(const Surface& target, bool editor, int sequence,
+                                   const std::wstring& previous, const std::wstring& expected,
+                                   const std::wstring& observed, double elapsed) {
+    std::fprintf(stderr, "Spark %s pid=%lu sequence=%d elapsed_ms=%.6f previous=\"%s\" "
+                         "expected=\"%s\" observed=\"%s\"\n",
+                 editor ? "editor" : "button", target.pid, sequence, elapsed,
+                 caption(previous).c_str(), caption(expected).c_str(), caption(observed).c_str());
+    wchar_t reply[128]{};
+    DWORD_PTR copied = 0;
+    if (target.owns(target.root) && target.valid(target.view) && IsChild(target.root, target.view) &&
+        SendMessageTimeoutW(target.root, WM_GETTEXT, 128, reinterpret_cast<LPARAM>(reply),
+                            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 500, &copied) && copied < 128) {
+        std::fprintf(stderr, "Spark subsequent WM_GETTEXT=\"%s\"\n",
+                     caption(std::wstring(reply, copied)).c_str());
+    } else {
+        std::fprintf(stderr, "Spark subsequent WM_GETTEXT unavailable\n");
+    }
+    throw observed == previous ? "Missing guest acknowledgement" : "Unexpected guest acknowledgement";
+}
+
 static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_point start) {
-    check(target.title() == L"Spark probe 0", "Unexpected input fixture");
+    const auto initial = target.title();
+    if (initial != L"Spark probe 0") failReply(target, editor, 0, L"", L"Spark probe 0", initial, ms(start));
     const LPARAM point = MAKELPARAM(80, 80); // interior of the 410x290 button
     if (editor) {
         // Saturate at the top irrespective of trailing empty-line layout.
@@ -95,8 +135,8 @@ static void input(const Surface& target, bool editor, HANDLE timer, Clock::time_
         for (;;) {
             const auto title = target.title();
             if (title == expected) break;
-            check(title == previous, "Guest rejected edit or unexpected reply sequence");
-            check(ms(sent) < 3000, "Missing guest acknowledgement");
+            if (title != previous || ms(sent) >= 3000)
+                failReply(target, editor, n, previous, expected, title, ms(sent));
             pauseProbe(timer);
         }
         const double elapsed = ms(sent);
@@ -152,6 +192,40 @@ struct Log {
     }
 };
 
+// KILL_ON_JOB_CLOSE alone is asynchronous. On exceptions the Python parent
+// can otherwise start deleting the bundle before Windows unmaps its DLLs.
+struct Trial {
+    HANDLE job, launcher;
+    HANDLE spark = nullptr;
+
+    bool stop() {
+        bool ok = TerminateJobObject(job, 1) != FALSE;
+        if (ok) {
+            // A launch failure may precede the PID log. Also account for
+            // descendants for which the driver never obtained a handle.
+            const auto deadline = GetTickCount64() + 5000;
+            while (ok) {
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+                ok = QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                               &info, sizeof(info), nullptr) != FALSE;
+                if (!ok || !info.ActiveProcesses) break;
+                if (GetTickCount64() >= deadline) ok = false;
+                else Sleep(10);
+            }
+        }
+        CloseHandle(job); // also enforces kill-on-close if termination failed
+        job = nullptr;
+        HANDLE processes[] = {launcher, spark};
+        return WaitForMultipleObjects(spark ? 2 : 1, processes, TRUE, 5000) == WAIT_OBJECT_0 && ok;
+    }
+
+    ~Trial() {
+        const DWORD error = GetLastError();
+        if (job && !stop()) std::fprintf(stderr, "Spark cleanup failed while unwinding trial\n");
+        SetLastError(error);
+    }
+};
+
 static void run(const std::wstring& bin, const std::wstring& fixture, DWORD idle, DWORD settle, bool forceCpu) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     std::wstring name = L"ElectrobunPerf-" + std::to_wstring(GetCurrentProcessId()) +
@@ -187,10 +261,13 @@ static void run(const std::wstring& bin, const std::wstring& fixture, DWORD idle
     check(CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE,
                          CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, bin.c_str(), &si, &launcher),
           "Create launcher");
-    if (!AssignProcessToJobObject(job, launcher.hProcess) || ResumeThread(launcher.hThread) == DWORD(-1)) {
-        TerminateProcess(launcher.hProcess, 1);
+    if (!AssignProcessToJobObject(job, launcher.hProcess)) {
+        check(TerminateProcess(launcher.hProcess, 1) &&
+              WaitForSingleObject(launcher.hProcess, 5000) == WAIT_OBJECT_0, "Stop suspended launcher");
         throw "Isolate launcher";
     }
+    Trial trial{job, launcher.hProcess};
+    check(ResumeThread(launcher.hThread) != DWORD(-1), "Resume launcher");
     CloseHandle(writer);
     CloseHandle(si.hStdInput);
     CloseHandle(launcher.hThread);
@@ -209,6 +286,7 @@ static void run(const std::wstring& bin, const std::wstring& fixture, DWORD idle
             check(child && IsProcessInJob(child, job, &member) && member &&
                   QueryFullProcessImageNameW(child, 0, exe, &count) &&
                   !_wcsicmp(exe, (bin + L"\\spark.exe").c_str()), "Unverified Spark child");
+            trial.spark = child;
             target.pid = log.pid;
         }
         // Older auto-mode devkits may lack the positive D3D12 diagnostic.
@@ -239,11 +317,7 @@ static void run(const std::wstring& bin, const std::wstring& fixture, DWORD idle
                                   (log.d3d ? "d3d12" : "unknown"));
     check(WaitForSingleObject(child, 0) == WAIT_TIMEOUT &&
           WaitForSingleObject(launcher.hProcess, 0) == WAIT_TIMEOUT, "Unexpected Spark exit");
-    CloseHandle(job);
-    HANDLE processes[] = {child, launcher.hProcess};
-    check(WaitForMultipleObjects(2, processes, TRUE, 5000) == WAIT_OBJECT_0, "Spark cleanup timeout");
-    // The dedicated probe exits here. On all errors process teardown also
-    // closes the job, desktop, pipe, timer and process handles.
+    check(trial.stop(), "Spark cleanup failed");
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -253,6 +327,9 @@ int wmain(int argc, wchar_t** argv) {
             std::wstring(argv[5]) == L"cpu");
     } catch (const char* error) {
         std::fprintf(stderr, "Windows Spark probe: %s (last error %lu)\n", error, GetLastError());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "Windows Spark probe: unexpected exception\n");
         return 1;
     }
     return 0;
