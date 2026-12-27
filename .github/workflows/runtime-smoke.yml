@@ -1,4 +1,4 @@
-name: Test new desktop gates in the release environments
+name: Verify app-owned Linux CEF capture under the staged release wrapper
 on:
   workflow_dispatch:
 permissions:
@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 43
     steps:
       - uses: actions/checkout@v6
         with:
@@ -35,42 +35,32 @@ jobs:
           RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
             xvfb xauth libgtk-3-0t64 libasound2t64 libxtst6 libgbm1 libxss1 libnss3 libnspr4 libxshmfence1 libgl1 libdrm2 \
             libatspi2.0-0t64 libatk-bridge2.0-0t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libcups2t64 \
-            libdbus-1-3 libcairo2 fonts-dejavu-core procps x11-utils
+            libdbus-1-3 libcairo2 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libgl1-mesa-dri libvulkan1 fonts-dejavu-core procps x11-utils
           EOF
           docker run --rm --user "$(id -u):$(id -g)" --network none --cap-drop ALL --read-only private-cef-probe sh -ec 'test -d /sys/class/net/lo && test ! -e /sys/class/net/eth0'
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
-      - run: hutch run install
+      - uses: ./.github/actions/managed-compiler
+      - uses: ./.github/actions/vendor-compiler
+      - name: Stage the complete Linux release kit
         working-directory: package
-      - uses: ./.github/actions/cef-wrapper
-        id: wrapper
-        if: runner.os == 'macOS'
-        with:
-          image: macos-15-intel
-      - name: Stage only native wrapper dependencies
-        working-directory: package
-        env:
-          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.wrapper.outputs.hit == 'true' && steps.wrapper.outputs.key || '' }}
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('build.ts')
-          s=p.read_text().replace('if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");','if (OS === "macos") await Promise.all([vendorAsar(),vendorWGPU()]);')
-          p.write_text(s)
-          PY
-          hutch build.ts --release --vendor-cef-only
-      - name: Exercise private, navigation-bound output with a CEF-owned command counter
+          hutch run install
+          hutch build.ts --core-only --release
+          ls -lh dist/ |head -55
+          LD_LIBRARY_PATH="$PWD/dist:$PWD/dist/cef" ldd dist/libNativeWrapper_cef.so
+      - name: Verify the real wrapper resolves tagged, mapped, occluded app views
         run: |
           set -euo pipefail
           tests="$PWD/package/src/native/linux/tests"
-          root="$PWD/package/vendors/cef"
+          root="$PWD/package/dist"
           scratch=$(mktemp -d)
-          bash "$tests/build_cef_output.sh" standalone "$scratch" "$root"
+          bash "$tests/build_cef_output.sh" wrapper "$scratch" "$root"
           name=cef-output-$GITHUB_RUN_ID
           trap 'docker logs --tail 30 "$name" 2>&1 || true; docker rm -f "$name" > /dev/null 2>&1 || true' EXIT
           timeout -k 5 85s docker run --init --name "$name" --network none --cap-drop ALL --security-opt no-new-privileges --read-only \
             --tmpfs /tmp:exec,size=256m --shm-size 256m --user "$(id -u):$(id -g)" \
             -v "$scratch:$scratch:ro" -v "$root:$root:ro" -v "$tests:$tests:ro" \
-            private-cef-probe bash "$tests/run_cef_output.sh" standalone "$scratch" "$root" 2>&1 |tee "$RUNNER_TEMP/output.log"
+            private-cef-probe bash "$tests/run_cef_output.sh" wrapper "$scratch" "$root" 2>&1 |tee "$RUNNER_TEMP/output.log"
           if grep -qE 'stack smashing detected|core dumped' "$RUNNER_TEMP/output.log";then exit 1;fi
