@@ -3150,9 +3150,15 @@ fn managedQuitRequestedTrampoline() callconv(.c) void {
 const no_pending_exit_code: i64 = std.math.minInt(i64);
 var pending_graceful_exit_code = std.atomic.Value(i64).init(no_pending_exit_code);
 
+threadlocal var in_native_event_loop = false;
+
+fn preserveRelaunchCode(code: c_int) c_int {
+    return if (relaunch_phase.load(.acquire) == .committed) relaunch.exit_code else code;
+}
+
 fn mainThreadExitCode(default_code: c_int) c_int {
     const pending = pending_graceful_exit_code.load(.acquire);
-    return if (pending == no_pending_exit_code) default_code else @intCast(pending);
+    return preserveRelaunchCode(if (pending == no_pending_exit_code) default_code else @intCast(pending));
 }
 
 export fn electrobun_core_run_main_thread(
@@ -3169,11 +3175,13 @@ export fn electrobun_core_run_main_thread(
 
     const install_root_name = installRootNameOverride();
     defer if (install_root_name) |value| allocator.free(value);
+    in_native_event_loop = true;
     native_wrapper_state.start_event_loop(
         identifier,
         name,
         if (install_root_name) |value| value.ptr else channel,
     );
+    in_native_event_loop = false;
     shutdownSaveAs();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(500);
@@ -6069,14 +6077,16 @@ test "sidecar shutdown is terminal and never loads a helper library" {
     try std.testing.expect(loader.get() == null);
 }
 
-var relaunch_pending: std.atomic.Value(bool) = .init(false);
+const RelaunchPhase = enum(u8) { idle, publishing, committed };
+var relaunch_phase: std.atomic.Value(RelaunchPhase) = .init(.idle);
+const RelaunchStop = *const fn () callconv(.c) void;
 
 /// Only the trusted main process may call this, after its normal quit veto
 /// checks. Failure does not begin teardown. Success takes the ordinary exit path.
 export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
     if (json == null or len == 0 or len > relaunch.max_bytes) return .invalid_argument;
-    if (relaunch_pending.swap(true, .acq_rel)) return .would_block;
-    defer relaunch_pending.store(false, .release);
+    if (relaunch_phase.cmpxchgStrong(.idle, .publishing, .acq_rel, .acquire) != null) return .would_block;
+    defer _ = relaunch_phase.cmpxchgStrong(.publishing, .idle, .release, .monotonic);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -6085,13 +6095,51 @@ export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
     else
         std.mem.span(std.c.getenv(relaunch.key) orelse return .unavailable);
     if (!ensureNativeWrapperLoaded()) return .unavailable;
+    const stop = if (in_native_event_loop)
+        lookupNativeSymbol(RelaunchStop, "stopEventLoop") orelse return .unavailable
+    else
+        null;
     relaunch.publish(a, coreIo(), ticket, json.?[0..len]) catch |err| return switch (err) {
         error.InvalidTicket, error.NoMailbox => .unavailable,
         error.OutOfMemory => .failed,
         else => .invalid_argument,
     };
+    if (stop != null) {
+        _ = setNotificationHandler(null);
+        _ = electrobunSetDisplayChangeHandler(null);
+    }
+    return commitRelaunch(stop);
+}
+
+fn commitRelaunch(stop: ?RelaunchStop) api.Status {
+    relaunch_phase.store(.committed, .release);
+    if (stop) |stop_loop| {
+        // A desktop callback (notably Spark) must unwind so the loop can
+        // execute its queued stop. run_main_thread owns teardown and exit.
+        stop_loop();
+        return .ok;
+    }
     quitGracefully(relaunch.exit_code, 5000);
     return .failed;
+}
+
+test "desktop relaunch returns to the event loop with the reserved code and rejects reentry" {
+    const Loop = struct {
+        var code: c_int = 0;
+        var nested: api.Status = .ok;
+        fn stop() callconv(.c) void {
+            code = mainThreadExitCode(0);
+            nested = electrobunRelaunchApproved("[]", 2);
+        }
+    };
+    defer relaunch_phase.store(.idle, .release);
+    defer pending_graceful_exit_code.store(no_pending_exit_code, .release);
+    try std.testing.expectEqual(api.Status.ok, commitRelaunch(Loop.stop));
+    try std.testing.expectEqual(@as(c_int, relaunch.exit_code), Loop.code);
+    try std.testing.expectEqual(api.Status.would_block, Loop.nested);
+    pending_graceful_exit_code.store(1, .release);
+    try std.testing.expectEqual(@as(c_int, relaunch.exit_code), mainThreadExitCode(0));
+    try std.testing.expectEqual(@as(c_int, relaunch.exit_code), preserveRelaunchCode(3));
 }
 
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
@@ -6120,7 +6168,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     clearPendingRuntimeCallbackPayloads();
 
     if (ensureNativeWrapperLoaded()) {
-        native_wrapper_state.force_exit(code);
+        native_wrapper_state.force_exit(preserveRelaunchCode(code));
     }
 }
 
@@ -6153,7 +6201,7 @@ export fn forceExit(code: c_int) void {
     if (!ensureNativeWrapperLoaded()) {
         return;
     }
-    native_wrapper_state.force_exit(code);
+    native_wrapper_state.force_exit(preserveRelaunchCode(code));
 }
 
 export fn wgpuCreateSurfaceForView(instance: ?*anyopaque, view_ptr: ?*anyopaque) ?*anyopaque {
