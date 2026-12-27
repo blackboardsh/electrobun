@@ -73,7 +73,11 @@ int main(int argc, char **argv) {
     CefMainArgs args(argc, argv);
     g_app = new ElectrobunApp();
     if (!CefInitialize(args, settings, g_app, nullptr)) return 2;
+    setWebviewHTMLContent(6, "ignored before startup");
+    assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
+    webviewHTMLReady.store(true); // This fixture initializes without startEventLoop.
+    setWebviewHTMLContent(6, "preloaded");
     useCEF = true;
     NSRect bounds = NSMakeRect(0, 0, 320, 200);
     NSWindow *window = [[NSWindow alloc] initWithContentRect:bounds
@@ -81,13 +85,38 @@ int main(int argc, char **argv) {
     window.contentView = [[ContainerView alloc] initWithFrame:bounds];
     auto view = initWebview(6, window, "cef", "", 0, 0, 320, 200, false, "", nullptr,
                             nullptr, listener, nullptr, nullptr, "", "", "", true, true);
+    const char *preloaded = getWebviewHTMLContent(6);
+    setWebviewHTMLContent(6, "");
+    const char *empty = getWebviewHTMLContent(6);
+    assert(empty && !*empty);
+    free((void *)empty);
+    const char *malformed = "\x01\xa9";
+    setWebviewHTMLContent(6, malformed);
+    NSString *expected = [NSString stringWithUTF8String:malformed];
+    const char *actual = getWebviewHTMLContent(6);
+    assert(expected ? actual && !strcmp(actual, expected.UTF8String) : !actual);
+    free((void *)actual);
+    assert(preloaded && !strcmp(preloaded, "preloaded"));
+    free((void *)preloaded);
+    const char *utf8 = "\xef\xbb\xbf" "你好";
+    setWebviewHTMLContent(6, utf8);
+    const char *normalized = getWebviewHTMLContent(6);
+    assert(normalized && !strcmp(normalized, [NSString stringWithUTF8String:utf8].UTF8String));
+    free((void *)normalized);
+    setWebviewHTMLContent(6, nullptr);
+    assert(!getWebviewHTMLContent(6));
+    setWebviewHTMLContent(6, "retire with view");
+    NSData *response = inlineHTMLData(6);
     setWebviewLifecycleHandler(lifecycleEvent);
     uint32_t result = electrobunNativeInstallWebviewResources(
         6, "views://fixture", openMock, readMock, closeMock);
     assert(result == 0);
     [view loadURL:"views://fixture/index.html"];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      assert(webviewHTML.snapshot(6));
       webviewRemove(view);
+      assert(!getWebviewHTMLContent(6));
+      assert([response isEqualToData:[@"retire with view" dataUsingEncoding:NSUTF8StringEncoding]]);
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         CefQuitMessageLoop();
       });

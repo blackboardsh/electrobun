@@ -118,7 +118,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/shutdown_guard.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/views_url.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
 #include "../shared/webview_resources_cef.h"
 
 using namespace electrobun;
@@ -422,9 +422,8 @@ typedef void (*callAsyncJavascriptCompletionHandler)(const char *messageId,
 
 static dispatch_queue_t jsWorkerQueue = NULL;
 
-// Webview content storage (replaces JSCallback approach)
-static NSMutableDictionary<NSNumber *, NSString *> *webviewHTMLContent = nil;
-static NSLock *webviewHTMLLock = nil;
+static electrobun::WebviewHTML webviewHTML;
+static std::atomic<bool> webviewHTMLReady{false};
 
 // Forward declarations for HTML content management
 extern "C" const char *getWebviewHTMLContent(uint32_t webviewId);
@@ -439,7 +438,7 @@ static NSMutableArray *queuedCallbacks = nil;
 
 // this lets you call non-threadsafe JSCallbacks on the bun worker thread, from
 // the main thread and wait for the response. use it like: REMOVED:
-// jsUtils.getHTMLForWebviewSync callback (now using webviewHTMLContent map)
+// jsUtils.getHTMLForWebviewSync callback (now using webviewHTML)
 // });
 //
 // DEADLOCK PREVENTION: If called recursively (e.g., during URL scheme
@@ -2153,6 +2152,15 @@ static void schedulePendingResizeDrain() {
 // ----------------------- URL Scheme & Navigation Delegates
 // -----------------------
 
+static NSData *inlineHTMLData(uint32_t webviewId) {
+  const auto html = webviewHTML.snapshot(webviewId);
+  if (!html) return [@"<html><body>No content set</body></html>" dataUsingEncoding:NSUTF8StringEncoding];
+  // WebKit may retain the response after replacement or removal. Capture the
+  // immutable document in NSData's deallocator to keep its bytes alive.
+  return [[NSData alloc] initWithBytesNoCopy:(void *)html->data() length:html->size()
+      deallocator:^(void *, NSUInteger) { (void)html; }];
+}
+
 @implementation MyURLSchemeHandler
 - (void)webView:(WKWebView *)webView
     startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
@@ -2164,13 +2172,7 @@ static void schedulePendingResizeDrain() {
   if ([urlString hasPrefix:@"views://"] && self.allowViews) {
     relativePath = normalizeViewsRelativePath(urlString);
     if ([relativePath isEqualToString:@"internal/index.html"]) {
-      const char *html = getWebviewHTMLContent(self.webviewId);
-      if (html) {
-        data = [NSData dataWithBytes:html length:strlen(html)];
-        free((void *)html);
-      } else {
-        data = [@"<html><body>No content set</body></html>" dataUsingEncoding:NSUTF8StringEncoding];
-      }
+      data = inlineHTMLData(self.webviewId);
     } else {
       data = readViewsFileWithRoot(urlString.UTF8String, self.viewsRoot);
     }
@@ -3135,6 +3137,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 
   // Add to global tracking map
   if (globalAbstractViews) {
+    webviewHTML.attach(self.webviewId, (__bridge const void *)self);
     globalAbstractViews[@(self.webviewId)] = self;
   }
 
@@ -3245,6 +3248,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  webviewHTML.retire(self.webviewId, (__bridge const void *)self);
   [self closeDownloads];
   [self.strictPolicy detach];
   [self cancelPendingResize];
@@ -7506,31 +7510,10 @@ public:
           NSLog(
               @"DEBUG CEF: Handling views://internal/index.html for webview %u",
               webviewId_);
-          // Use stored HTML content instead of JSCallback
-          const char *htmlContent = getWebviewHTMLContent(webviewId_);
-          if (!htmlContent) {
-            // Fallback to default if no content set
-            NSLog(@"DEBUG CEF: No HTML content found for webview %u, using "
-                  @"fallback",
-                  webviewId_);
-            htmlContent = strdup("<html><body>No content set</body></html>");
-          } else {
-            NSLog(@"DEBUG CEF: Retrieved HTML content for webview %u",
-                  webviewId_);
-          }
-
-          if (htmlContent) {
-            size_t len = strlen(htmlContent);
-            NSLog(
-                @"DEBUG CEF: HTML content length: %zu, content preview: %.100s",
-                len, htmlContent);
-            mimeTypeBlock = "text/html";
-            responseDataBlock.assign(htmlContent, htmlContent + len);
-            hasResponseBlock = true;
-            free((void *)htmlContent); // Free the strdup'd memory
-          } else {
-            NSLog(@"DEBUG CEF: No HTML content to load");
-          }
+          const auto html = webviewHTML.snapshot(webviewId_);
+          mimeTypeBlock = "text/html";
+          responseDataBlock = html ? *html : "<html><body>No content set</body></html>";
+          hasResponseBlock = true;
         } else {
           NSLog(@"DEBUG CEF: Attempting to read views file: %s",
                 urlStr.c_str());
@@ -7948,6 +7931,7 @@ private:
 
   // Add to global tracking map
   if (globalAbstractViews) {
+    webviewHTML.attach(self.webviewId, (__bridge const void *)self);
     globalAbstractViews[@(self.webviewId)] = self;
   } else {
     NSLog(@"CEFWebViewImpl: ERROR - globalAbstractViews is nil when trying to "
@@ -7996,6 +7980,7 @@ private:
       self.pendingHTMLString = html;
       return;
     }
+    if (globalAbstractViews[@(self.webviewId)] != self) return;
     setWebviewHTMLContent(self.webviewId, [html UTF8String]);
     self.browser->GetMainFrame()->LoadURL(CefString("views://internal/index.html"));
   });
@@ -8019,6 +8004,7 @@ private:
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  webviewHTML.retire(self.webviewId, (__bridge const void *)self);
   [self cancelPendingResize];
   // Deferred CEF creation may not have attached a child to ContainerView yet.
   // Always cancel here rather than relying on removal from that container.
@@ -8466,11 +8452,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     globalAbstractViews = [[NSMutableDictionary alloc] init];
   }
 
-  // Initialize webview HTML content storage
-  if (!webviewHTMLContent) {
-    webviewHTMLContent = [[NSMutableDictionary alloc] init];
-    webviewHTMLLock = [[NSLock alloc] init];
-  }
+  webviewHTMLReady.store(true);
 
   // Set up dispatch sources for SIGINT and SIGTERM so they work regardless of
   // which event loop is running (CefRunMessageLoop or [NSApp run]).
@@ -11186,45 +11168,16 @@ extern "C" void setJSUtils(GetMimeType getMimeType,
   jsWorkerQueue = dispatch_queue_create("com.electrobun.jsworker", attr);
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" void setWebviewHTMLContent(uint32_t webviewId,
                                       const char *htmlContent) {
-  if (!webviewHTMLContent) {
-    NSLog(@"ERROR: setWebviewHTMLContent called before initialization");
-    return;
-  }
-
-  [webviewHTMLLock lock];
-  NSNumber *key = @(webviewId);
-  if (htmlContent) {
-    webviewHTMLContent[key] = [NSString stringWithUTF8String:htmlContent];
-    NSLog(@"setWebviewHTMLContent: Set HTML for webview %u", webviewId);
-  } else {
-    [webviewHTMLContent removeObjectForKey:key];
-    NSLog(@"setWebviewHTMLContent: Cleared HTML for webview %u", webviewId);
-  }
-  [webviewHTMLLock unlock];
+  if (!webviewHTMLReady.load()) return;
+  // Match Foundation's handling of a leading BOM and malformed UTF-8.
+  NSString *html = htmlContent ? [[NSString alloc] initWithUTF8String:htmlContent] : nil;
+  webviewHTML.set(webviewId, html.UTF8String);
 }
 
-const char *getWebviewHTMLContent(uint32_t webviewId) {
-  if (!webviewHTMLContent) {
-    NSLog(@"ERROR: getWebviewHTMLContent called before initialization");
-    return NULL;
-  }
-
-  [webviewHTMLLock lock];
-  NSString *htmlContent = webviewHTMLContent[@(webviewId)];
-  const char *result = NULL;
-  if (htmlContent) {
-    result = strdup([htmlContent UTF8String]);
-    NSLog(@"getWebviewHTMLContent: Retrieved HTML for webview %u", webviewId);
-  } else {
-    NSLog(@"getWebviewHTMLContent: No HTML found for webview %u", webviewId);
-  }
-  [webviewHTMLLock unlock];
-
-  return result;
+extern "C" const char *getWebviewHTMLContent(uint32_t webviewId) {
+  return webviewHTMLReady.load() ? webviewHTML.copyForFFI(webviewId) : nullptr;
 }
 
 /*

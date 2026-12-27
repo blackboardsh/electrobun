@@ -94,6 +94,8 @@ function resolveNativeWrapper() {
 		join(packageRoot, "src", "native", "win", "nativeWrapper.cpp"),
 		...[
 			"retained_view_callback.h",
+			"webview_html.cpp",
+			"webview_html.h",
 			"windows_dialog_options.h",
 			"windows_notifications.h",
 			"windows_dpi.h",

@@ -72,7 +72,7 @@
 #include "../shared/asar.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -280,9 +280,7 @@ static std::mutex g_menuItemsMutex;
 static std::string g_applicationMenuConfig;
 static ZigStatusItemHandler g_applicationMenuHandler = nullptr;
 
-// Webview content storage (replaces JSCallback approach)
-static std::map<uint32_t, std::string> webviewHTMLContent;
-static std::mutex webviewHTMLMutex;
+static electrobun::WebviewHTML webviewHTML;
 
 // Global variables for CEF cache path isolation
 static std::string g_electrobunChannel = "";
@@ -712,20 +710,11 @@ public:
         
         // Check if this is the internal HTML request
         if (fullPath == "internal/index.html") {
-            // Use stored HTML content for this specific webview
-            const char* htmlContent = getWebviewHTMLContent(webviewId_);
-            if (htmlContent) {
-                data_ = std::string(htmlContent);
-                mimeType_ = "text/html";
-                free((void*)htmlContent); // Free the strdup'd memory
-                handle_request = true;
-                return true;
-            } else {
-                data_ = "<html><body>No content set</body></html>";
-                mimeType_ = "text/html";
-                handle_request = true;
-                return true;
-            }
+            const auto html = webviewHTML.snapshot(webviewId_);
+            data_ = html ? *html : "<html><body>No content set</body></html>";
+            mimeType_ = "text/html";
+            handle_request = true;
+            return true;
         }
         
         // Check if this webview has a custom viewsRoot
@@ -3395,7 +3384,11 @@ public:
         // Remove from global webview map first
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            g_webviewMap.erase(webviewId);
+            const auto it = g_webviewMap.find(webviewId);
+            if (it != g_webviewMap.end() && it->second.get() == this) {
+                webviewHTML.retire(webviewId, this);
+                g_webviewMap.erase(it);
+            }
         }
         
         // Mark as removed to prevent further operations
@@ -5187,7 +5180,11 @@ public:
         // Remove from global webview map first
         {
             std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            g_webviewMap.erase(webviewId);
+            const auto it = g_webviewMap.find(webviewId);
+            if (it != g_webviewMap.end() && it->second.get() == this) {
+                webviewHTML.retire(webviewId, this);
+                g_webviewMap.erase(it);
+            }
         }
 
         CefRefPtr<CefBrowser> browser_to_close;
@@ -6390,25 +6387,13 @@ static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_
             }
         }
         
-        // Use stored HTML content for this specific webview
-        const char* htmlContent = getWebviewHTMLContent(webviewId);
-        if (htmlContent) {
-            gsize contentLength = strlen(htmlContent);
-            GInputStream* stream = g_memory_input_stream_new_from_data(g_strdup(htmlContent), contentLength, g_free);
-            webkit_uri_scheme_request_finish(request, stream, contentLength, "text/html");
-            g_object_unref(stream);
-            free((void*)htmlContent); // Free the strdup'd memory
-            fflush(stdout);
-            return;
-        } else {
-            fflush(stdout);
-            const char* fallbackHTML = "<html><body>No content set</body></html>";
-            gsize contentLength = strlen(fallbackHTML);
-            GInputStream* stream = g_memory_input_stream_new_from_data(g_strdup(fallbackHTML), contentLength, g_free);
-            webkit_uri_scheme_request_finish(request, stream, contentLength, "text/html");
-            g_object_unref(stream);
-            return;
-        }
+        const auto html = webviewHTML.snapshot(webviewId);
+        const char* bytes = html ? html->c_str() : "<html><body>No content set</body></html>";
+        const gsize length = html ? html->size() : strlen(bytes);
+        GInputStream* stream = g_memory_input_stream_new_from_data(g_strdup(bytes), length, g_free);
+        webkit_uri_scheme_request_finish(request, stream, length, "text/html");
+        g_object_unref(stream);
+        return;
     }
     
     // Check if this webview has a custom viewsRoot
@@ -8062,6 +8047,7 @@ AbstractView* initCEFWebview(uint32_t webviewId,
             // Store the webview in global map to keep it alive
             {
                 std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+                webviewHTML.attach(webviewId, webview.get());
                 g_webviewMap[webviewId] = webview;
             }
 
@@ -8141,6 +8127,7 @@ AbstractView* initGTKWebkitWebview(uint32_t webviewId,
             // Store the webview in global map to keep it alive and for navigation rules
             {
                 std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+                webviewHTML.attach(webviewId, webview.get());
                 g_webviewMap[webviewId] = webview;
             }
             
@@ -12012,33 +11999,12 @@ void setJSUtils(void* getMimeType, void* getHTMLForWebviewSync) {
     fflush(stdout);
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" void setWebviewHTMLContent(uint32_t webviewId, const char* htmlContent) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    if (htmlContent) {
-        webviewHTMLContent[webviewId] = std::string(htmlContent);
-        printf("setWebviewHTMLContent: Set HTML for webview %u\n", webviewId);
-    } else {
-        webviewHTMLContent.erase(webviewId);
-        printf("setWebviewHTMLContent: Cleared HTML for webview %u\n", webviewId);
-    }
-    fflush(stdout);
+    webviewHTML.set(webviewId, htmlContent);
 }
 
-const char* getWebviewHTMLContent(uint32_t webviewId) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    auto it = webviewHTMLContent.find(webviewId);
-    if (it != webviewHTMLContent.end()) {
-        char* result = strdup(it->second.c_str());
-        printf("getWebviewHTMLContent: Retrieved HTML for webview %u\n", webviewId);
-        fflush(stdout);
-        return result;
-    } else {
-        printf("getWebviewHTMLContent: No HTML found for webview %u\n", webviewId);
-        fflush(stdout);
-        return nullptr;
-    }
+extern "C" const char* getWebviewHTMLContent(uint32_t webviewId) {
+    return webviewHTML.copyForFFI(webviewId);
 }
 
 // Forward declaration - stopEventLoop is defined after startEventLoop

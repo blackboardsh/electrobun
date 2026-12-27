@@ -67,7 +67,7 @@
 #include "../shared/mime_types.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
-#include "../shared/webview_storage.h"
+#include "../shared/webview_html.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -519,6 +519,15 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     return TRUE;
 }
 
+static electrobun::WebviewHTML webviewHTML;
+
+// Both Windows engines use the placeholder for empty as well as missing HTML.
+static std::string inlineHTMLForWebview(uint32_t id) {
+    const auto html = webviewHTML.snapshot(id);
+    if (html && !html->empty()) return *html;
+    return "<html><body><h1>No content set</h1></body></html>";
+}
+
 // Global map to store container views by window handle
 static std::map<HWND, std::unique_ptr<ContainerView>> g_containerViews;
 static GetMimeType g_getMimeType = nullptr;
@@ -528,10 +537,6 @@ static GetHTMLForWebviewSync g_getHTMLForWebviewSync = nullptr;
 static std::string g_electrobunChannel = "";
 static std::string g_electrobunIdentifier = "";
 static std::string g_electrobunName = "";
-
-// Webview content storage (replaces JSCallback approach)
-static std::map<uint32_t, std::string> webviewHTMLContent;
-static std::mutex webviewHTMLMutex;
 
 // Forward declaration for AbstractView
 class AbstractView;
@@ -1259,13 +1264,7 @@ public:
         if (appData) {
             content = loadAppDataFile(url);
         } else if (path == "internal/index.html") {
-            const char* htmlContent = getWebviewHTMLContent(webviewId_);
-            if (htmlContent && strlen(htmlContent) > 0) {
-                content = std::string(htmlContent);
-                free((void*)htmlContent);
-            } else {
-                content = "<html><body><h1>No content set</h1></body></html>";
-            }
+            content = inlineHTMLForWebview(webviewId_);
         } else {
             content = loadViewsFile(path);
         }
@@ -3713,6 +3712,7 @@ static void retainAbstractView(std::shared_ptr<AbstractView> view) {
     if (!view) return;
 
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
+    webviewHTML.attach(view->webviewId, view.get());
     g_retainedAbstractViews[view->webviewId] = view;
 }
 
@@ -3759,6 +3759,7 @@ static void releaseRetainedAbstractView(AbstractView* view) {
     std::lock_guard<std::mutex> lock(g_retainedAbstractViewsMutex);
     auto it = g_retainedAbstractViews.find(view->webviewId);
     if (it != g_retainedAbstractViews.end() && it->second.get() == view) {
+        webviewHTML.retire(view->webviewId, view);
         g_retainedAbstractViews.erase(it);
     }
 }
@@ -4225,6 +4226,8 @@ public:
     }
     
     void remove() override {
+        // Creation failure and event-loop shutdown can bypass container removal.
+        webviewHTML.retire(webviewId, this);
         removed = true;
         if (navigation) navigation->output.invalidate();
         if (downloads) downloads->shutdown();
@@ -8302,13 +8305,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                             if (isAppData) {
                                                 content = loadAppDataFile(uriStr);
                                             } else if (filePath == "internal/index.html") {
-                                                const char* htmlContent = getWebviewHTMLContent(capturedWebviewId);
-                                                if (htmlContent && strlen(htmlContent) > 0) {
-                                                    content = std::string(htmlContent);
-                                                    free((void*)htmlContent);
-                                                } else {
-                                                    content = "<html><body><h1>No content set</h1></body></html>";
-                                                }
+                                                content = inlineHTMLForWebview(capturedWebviewId);
                                             } else {
                                                 content = loadViewsFile(filePath);
                                             }
@@ -16113,38 +16110,12 @@ ELECTROBUN_EXPORT void setJSUtils(GetMimeType getMimeType, GetHTMLForWebviewSync
     ::log("setJSUtils called but using map-based approach instead of callbacks");
 }
 
-// MARK: - Webview HTML Content Management (replaces JSCallback approach)
-
 extern "C" ELECTROBUN_EXPORT void setWebviewHTMLContent(uint32_t webviewId, const char* htmlContent) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    if (htmlContent) {
-        webviewHTMLContent[webviewId] = std::string(htmlContent);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Set HTML for webview %u", webviewId);
-        ::log(logMsg);
-    } else {
-        webviewHTMLContent.erase(webviewId);
-        char logMsg[256];
-        sprintf_s(logMsg, "setWebviewHTMLContent: Cleared HTML for webview %u", webviewId);
-        ::log(logMsg);
-    }
+    webviewHTML.set(webviewId, htmlContent);
 }
 
 extern "C" ELECTROBUN_EXPORT const char* getWebviewHTMLContent(uint32_t webviewId) {
-    std::lock_guard<std::mutex> lock(webviewHTMLMutex);
-    auto it = webviewHTMLContent.find(webviewId);
-    if (it != webviewHTMLContent.end()) {
-        char* result = _strdup(it->second.c_str());
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: Retrieved HTML for webview %u", webviewId);
-        ::log(logMsg);
-        return result;
-    } else {
-        char logMsg[256];
-        sprintf_s(logMsg, "getWebviewHTMLContent: No HTML found for webview %u", webviewId);
-        ::log(logMsg);
-        return nullptr;
-    }
+    return webviewHTML.copyForFFI(webviewId);
 }
 
 // Adding a few Windows-specific functions for interop if needed
@@ -16244,15 +16215,7 @@ void handleViewsSchemeRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
     if (path == "internal/index.html") {
         // Handle internal HTML content using stored content
         ::log("DEBUG Windows: Handling views://internal/index.html");
-        const char* htmlContent = getWebviewHTMLContent(webviewId);
-        if (htmlContent && strlen(htmlContent) > 0) {
-            responseData = std::string(htmlContent);
-            free((void*)htmlContent); // Free the strdup'd memory
-            ::log("DEBUG Windows: Retrieved HTML content from storage");
-        } else {
-            responseData = "<html><body><h1>No content set</h1></body></html>";
-            ::log("DEBUG Windows: No HTML content found, using fallback");
-        }
+        responseData = inlineHTMLForWebview(webviewId);
         mimeType = "text/html";
     } else {
         // Handle other file requests
