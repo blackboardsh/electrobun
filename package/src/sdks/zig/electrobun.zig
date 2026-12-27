@@ -118,6 +118,7 @@ pub const WebviewPostMessageHandler = *const fn (u32, [*:0]const u8) callconv(.c
 pub const StatusItemHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
 pub const GlobalShortcutHandler = *const fn ([*:0]const u8) callconv(.c) void;
 pub const QuitRequestedHandler = *const fn () callconv(.c) void;
+pub const LaunchWakeHandler = *const fn () callconv(.c) void;
 pub const URLOpenHandler = *const fn ([*:0]const u8) callconv(.c) void;
 pub const AppReopenHandler = *const fn () callconv(.c) void;
 
@@ -148,6 +149,50 @@ pub const Renderer = enum {
     native,
     cef,
 };
+
+pub const InstanceOptions = struct {
+    identifier: []const u8,
+    channel: []const u8,
+    profile: ?[]const u8 = null,
+    /// Application arguments only. Keep empty strings, duplicates and "--".
+    argv: []const []const u8,
+    /// Omit to use the original launcher working directory.
+    cwd: ?[]const u8 = null,
+
+    fn validText(text: []const u8) bool {
+        return std.mem.indexOfScalar(u8, text, 0) == null and std.unicode.utf8ValidateSlice(text);
+    }
+
+    fn validate(options: InstanceOptions) !void {
+        if (options.identifier.len == 0 or options.argv.len > 4096) return error.InvalidArgument;
+        for ([_][]const u8{ options.identifier, options.channel, options.profile orelse "" }) |text| {
+            if (text.len > 4096 or !validText(text)) return error.InvalidArgument;
+        }
+        const cwd = options.cwd orelse "";
+        const limit = 256 * 1024;
+        if (cwd.len > limit or !validText(cwd)) return error.InvalidArgument;
+        var remaining = limit - cwd.len;
+        for (options.argv) |arg| {
+            if (arg.len > remaining or !validText(arg)) return error.InvalidArgument;
+            remaining -= arg.len;
+        }
+    }
+};
+
+fn checkCoreStatus(status: u32) !void {
+    return switch (status) {
+        0 => {},
+        1 => error.Unavailable,
+        2 => error.Denied,
+        3 => error.Cancelled,
+        5 => error.InvalidArgument,
+        6 => error.InvalidHandle,
+        7 => error.BufferTooSmall,
+        8 => error.WouldBlock,
+        9 => error.Closed,
+        else => error.ElectrobunCoreFailure,
+    };
+}
 
 pub const AppInfo = struct {
     identifier: []const u8,
@@ -1142,6 +1187,8 @@ pub const Core = struct {
     // not stop another one. Normal apps use one Core handle per process.
     updater_configured: bool = false,
     notification_handler_registered: bool = false,
+    launch_wake_registered: bool = false,
+    instance_primary: bool = false,
 
     const LastErrorFn = *const fn () callconv(.c) [*:0]const u8;
     const RunMainThreadFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, c_int) callconv(.c) c_int;
@@ -1271,6 +1318,10 @@ pub const Core = struct {
     const SessionRemoveCookieFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8) callconv(.c) bool;
     const SessionClearCookiesFn = *const fn ([*:0]const u8) callconv(.c) void;
     const SessionClearStorageDataFn = *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) void;
+    const ReleaseInstanceFn = *const fn () callconv(.c) u32;
+    const ClaimInstanceFn = *const fn ([*]const u8, u32, *u32) callconv(.c) u32;
+    const SetLaunchWakeHandlerFn = *const fn (?LaunchWakeHandler) callconv(.c) u32;
+    const ReadLaunchEventFn = *const fn (?[*]u8, u32, *u32) callconv(.c) u32;
     const SetURLOpenHandlerFn = *const fn (?URLOpenHandler) callconv(.c) void;
     const SetAppReopenHandlerFn = *const fn (?AppReopenHandler) callconv(.c) void;
     const SetQuitRequestedHandlerFn = *const fn (?QuitRequestedHandler) callconv(.c) void;
@@ -1418,6 +1469,10 @@ pub const Core = struct {
         session_remove_cookie: SessionRemoveCookieFn,
         session_clear_cookies: SessionClearCookiesFn,
         session_clear_storage_data: SessionClearStorageDataFn,
+        release_instance: ?ReleaseInstanceFn,
+        claim_instance: ?ClaimInstanceFn,
+        set_launch_wake_handler: ?SetLaunchWakeHandlerFn,
+        read_launch_event: ?ReadLaunchEventFn,
         set_url_open_handler: SetURLOpenHandlerFn,
         set_app_reopen_handler: SetAppReopenHandlerFn,
         set_quit_requested_handler: SetQuitRequestedHandlerFn,
@@ -1584,6 +1639,10 @@ pub const Core = struct {
                 .session_remove_cookie = lib.lookup(SessionRemoveCookieFn, "sessionRemoveCookie") orelse return error.MissingCoreSymbol,
                 .session_clear_cookies = lib.lookup(SessionClearCookiesFn, "sessionClearCookies") orelse return error.MissingCoreSymbol,
                 .session_clear_storage_data = lib.lookup(SessionClearStorageDataFn, "sessionClearStorageData") orelse return error.MissingCoreSymbol,
+                .release_instance = lib.lookup(ReleaseInstanceFn, "electrobunReleaseInstance"),
+                .claim_instance = lib.lookup(ClaimInstanceFn, "electrobunClaimInstance"),
+                .set_launch_wake_handler = lib.lookup(SetLaunchWakeHandlerFn, "electrobunSetLaunchWakeHandler"),
+                .read_launch_event = lib.lookup(ReadLaunchEventFn, "electrobunReadLaunchEvent"),
                 .set_url_open_handler = lib.lookup(SetURLOpenHandlerFn, "setURLOpenHandler") orelse return error.MissingCoreSymbol,
                 .set_app_reopen_handler = lib.lookup(SetAppReopenHandlerFn, "setAppReopenHandler") orelse return error.MissingCoreSymbol,
                 .set_quit_requested_handler = lib.lookup(SetQuitRequestedHandlerFn, "setQuitRequestedHandler") orelse return error.MissingCoreSymbol,
@@ -1622,6 +1681,8 @@ pub const Core = struct {
     }
 
     pub fn close(self: *Core) void {
+        if (self.instance_primary) self.releaseInstance() catch {};
+        if (self.launch_wake_registered) self.setLaunchWakeHandler(null) catch {};
         if (self.notification_handler_registered) _ = self.setNotificationHandler(null);
         self.shutdownConfiguredUpdater();
         self.insightsShutdown();
@@ -2876,6 +2937,63 @@ pub const Core = struct {
         defer self.allocator.free(storage_types_json_z);
         self.symbols.session_clear_storage_data(partition_z.ptr, storage_types_json_z.ptr);
         try self.ensureLastCallSucceeded();
+    }
+
+    /// Opt into a single instance per identifier, channel and profile.
+    /// Returns true for the primary or false after successful forwarding.
+    /// The application decides whether to exit. No launch data is logged.
+    pub fn claimInstance(self: *Core, options: InstanceOptions) !bool {
+        const claim = self.symbols.claim_instance orelse return error.Unavailable;
+        if (self.symbols.release_instance == null or self.symbols.set_launch_wake_handler == null or self.symbols.read_launch_event == null) return error.Unavailable;
+        try options.validate();
+        var json: std.Io.Writer.Allocating = .init(self.allocator);
+        defer json.deinit();
+        std.json.Stringify.value(options, .{ .emit_null_optional_fields = false }, &json.writer) catch return error.OutOfMemory;
+        if (json.written().len > 1 << 20) return error.InvalidArgument;
+        var primary: u32 = 0;
+        try checkCoreStatus(claim(json.written().ptr, @intCast(json.written().len), &primary));
+        if (primary > 1) return error.ElectrobunCoreFailure;
+        if (primary == 1) self.instance_primary = true;
+        return primary == 1;
+    }
+
+    /// Releases only this handle's claim. Never call from a wake callback.
+    /// Core.close performs this step automatically for the primary instance.
+    pub fn releaseInstance(self: *Core) !void {
+        if (!self.instance_primary) return;
+        const release = self.symbols.release_instance orelse return error.Unavailable;
+        try checkCoreStatus(release());
+        self.instance_primary = false;
+    }
+
+    /// Register before reading. The callback may run immediately or on a
+    /// producer thread. Only schedule an application-loop drain in it.
+    /// While registered the queue takes precedence over setURLOpenHandler.
+    /// Pass null to detach. Serialize registrations on the owning Core.
+    pub fn setLaunchWakeHandler(self: *Core, handler: ?LaunchWakeHandler) !void {
+        const set = self.symbols.set_launch_wake_handler orelse return error.Unavailable;
+        if (handler != null and self.symbols.read_launch_event == null) return error.Unavailable;
+        const previous = self.launch_wake_registered;
+        // An immediate callback can detach itself before registration returns.
+        self.launch_wake_registered = handler != null;
+        errdefer self.launch_wake_registered = previous;
+        try checkCoreStatus(set(handler));
+    }
+
+    /// Read one UTF-8 JSON event into caller storage without a terminator.
+    /// A short (including empty) buffer returns error.BufferTooSmall with
+    /// out_length set to the required size, leaving the event queued.
+    /// Use one reader and drain every wake until error.WouldBlock.
+    pub fn readLaunchEvent(self: *Core, buffer: []u8, out_length: *u32) !void {
+        out_length.* = 0;
+        const read = self.symbols.read_launch_event orelse return error.Unavailable;
+        const capacity: u32 = @intCast(@min(buffer.len, std.math.maxInt(u32)));
+        var len: u32 = 0;
+        const status = read(if (capacity == 0) null else buffer.ptr, capacity, &len);
+        if (status == 7) out_length.* = len;
+        try checkCoreStatus(status);
+        if (len == 0 or len > capacity) return error.ElectrobunCoreFailure;
+        out_length.* = len;
     }
 
     pub fn setURLOpenHandler(self: *Core, handler: ?URLOpenHandler) !void {
@@ -4149,4 +4267,138 @@ test "webview navigation targets the requested view and preserves history order"
     try core.webviewGoForward(19);
     try core.reloadWebview(19);
     try std.testing.expectEqual(4, Native.stage);
+}
+
+test "launch wake can detach immediately and reads do not consume short buffers" {
+    const Native = struct {
+        const event = "{\"kind\":\"url\",\"url\":\"app://site/a%20b\"}";
+        var core: *Core = undefined;
+        var calls: usize = 0;
+        var left: usize = 2;
+        var attached = false;
+        var fail = false;
+        fn set(handler: ?LaunchWakeHandler) callconv(.c) u32 {
+            if (fail) return 9;
+            attached = handler != null;
+            if (handler) |wake| wake();
+            return 0;
+        }
+        fn detach() callconv(.c) void {
+            calls += 1;
+            core.setLaunchWakeHandler(null) catch unreachable;
+        }
+        fn read(dst: ?[*]u8, cap: u32, len: *u32) callconv(.c) u32 {
+            if (left == 0) return 8;
+            if (cap == 0 and dst != null) return 5;
+            len.* = event.len;
+            if (cap < event.len) return 7;
+            @memcpy(dst.?[0..event.len], event);
+            left -= 1;
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    Native.core = &core;
+    core.launch_wake_registered = false;
+    core.symbols.set_launch_wake_handler = Native.set;
+    core.symbols.read_launch_event = null;
+    var len: u32 = 42;
+    try std.testing.expectError(error.Unavailable, core.setLaunchWakeHandler(Native.detach));
+    try std.testing.expectError(error.Unavailable, core.readLaunchEvent(&.{}, &len));
+    try std.testing.expectEqual(0, len);
+    core.symbols.read_launch_event = Native.read;
+    try core.setLaunchWakeHandler(Native.detach);
+    try std.testing.expectEqual(1, Native.calls);
+    try std.testing.expect(!Native.attached and !core.launch_wake_registered);
+    Native.fail = true;
+    try std.testing.expectError(error.Closed, core.setLaunchWakeHandler(Native.detach));
+    try std.testing.expect(!core.launch_wake_registered);
+
+    var dst: [Native.event.len + 1]u8 = @splat(0x7f);
+    try std.testing.expectError(error.BufferTooSmall, core.readLaunchEvent(&.{}, &len));
+    try std.testing.expectEqual(Native.event.len, len);
+    try std.testing.expectError(error.BufferTooSmall, core.readLaunchEvent(dst[0..2], &len));
+    try std.testing.expectEqual(Native.event.len, len);
+    for (0..2) |_| {
+        try core.readLaunchEvent(&dst, &len);
+        try std.testing.expectEqualStrings(Native.event, dst[0..len]);
+        try std.testing.expectEqual(0x7f, dst[len]);
+    }
+    try std.testing.expectError(error.WouldBlock, core.readLaunchEvent(&dst, &len));
+    try std.testing.expectEqual(0, len);
+}
+
+test "single-instance forwarding preserves argv, distinguishes errors and releases only the primary" {
+    const Native = struct {
+        var request: [2048]u8 = undefined;
+        var request_len: u32 = 0;
+        var result: u32 = 8;
+        var primary: u32 = 1;
+        var releases: usize = 0;
+        fn claim(bytes: [*]const u8, len: u32, out: *u32) callconv(.c) u32 {
+            if (len > request.len) return 4;
+            @memcpy(request[0..len], bytes[0..len]);
+            request_len = len;
+            out.* = primary;
+            return result;
+        }
+        fn release() callconv(.c) u32 {
+            releases += 1;
+            return 0;
+        }
+        fn wake(_: ?LaunchWakeHandler) callconv(.c) u32 {
+            return 0;
+        }
+        fn read(_: ?[*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            return 8;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.instance_primary = false;
+    core.symbols.set_launch_wake_handler = Native.wake;
+    core.symbols.read_launch_event = Native.read;
+    core.symbols.claim_instance = Native.claim;
+    core.symbols.release_instance = null;
+    var options: InstanceOptions = .{
+        .identifier = "dev.example.reader",
+        .channel = "stable",
+        .argv = &.{ "--", "雪 a", "", "雪 a" },
+    };
+    try std.testing.expectError(error.Unavailable, core.claimInstance(options));
+    try std.testing.expectEqual(0, Native.request_len);
+    core.symbols.release_instance = Native.release;
+    try std.testing.expectError(error.WouldBlock, core.claimInstance(options));
+    try core.releaseInstance();
+    try std.testing.expectEqual(0, Native.releases);
+    Native.result = 0;
+    Native.primary = 0;
+    try std.testing.expect(!try core.claimInstance(options));
+    try core.releaseInstance();
+    try std.testing.expectEqual(0, Native.releases);
+    const parsed = try std.json.parseFromSlice(std.json.Value, core.allocator, Native.request[0..Native.request_len], .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try std.testing.expect(!object.contains("cwd") and !object.contains("profile"));
+    for (options.argv, object.get("argv").?.array.items) |arg, value| try std.testing.expectEqualStrings(arg, value.string);
+    Native.primary = 1;
+    options.profile = "work";
+    options.cwd = "/tmp/文件";
+    try std.testing.expect(try core.claimInstance(options));
+    const explicit = try std.json.parseFromSlice(InstanceOptions, core.allocator, Native.request[0..Native.request_len], .{});
+    defer explicit.deinit();
+    try std.testing.expectEqualStrings(options.profile.?, explicit.value.profile.?);
+    try std.testing.expectEqualStrings(options.cwd.?, explicit.value.cwd.?);
+    try core.releaseInstance();
+    try core.releaseInstance();
+    try std.testing.expectEqual(1, Native.releases);
+    options.argv = &.{"a\x00b"};
+    try std.testing.expectError(error.InvalidArgument, core.claimInstance(options));
+    options.argv = &.{"\xff"};
+    try std.testing.expectError(error.InvalidArgument, core.claimInstance(options));
+    const control = try core.allocator.alloc(u8, 200 * 1024);
+    defer core.allocator.free(control);
+    @memset(control, 1);
+    options.argv = &.{control};
+    try std.testing.expectError(error.InvalidArgument, core.claimInstance(options));
 }
