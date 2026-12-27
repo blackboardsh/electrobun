@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { compileLinuxWrapper, linuxWrapperObjects } from "./linux-wrapper-build";
+import { compileWrapper, linuxWrapper, macosWrapper, windowsWrapper } from "../../scripts/native-wrapper-build.mjs";
+
+const linuxWrapperObjects = linuxWrapper.objects;
 
 const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture", "webview_html"];
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -7,7 +9,7 @@ const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 test("one CPU builds each shared GTK and CEF object serially", async () => {
 	const built: string[] = [];
 	let busy = false;
-	await compileLinuxWrapper(1, async ({ source, object }) => {
+	await compileWrapper(linuxWrapper, 1, async ({ source, object }) => {
 		expect(busy).toBe(false);
 		busy = true;
 		await nextTurn();
@@ -21,13 +23,38 @@ test("one CPU builds each shared GTK and CEF object serially", async () => {
 	expect(built).toEqual(linuxWrapperObjects);
 });
 
+test("macOS compiles Objective-C++ and C++ sources into separate link inputs", async () => {
+	const built = new Map<string, string>();
+	await compileWrapper(macosWrapper, 2, async ({ source, object }) => {
+		built.set(source, object);
+	});
+	expect(built).toEqual(new Map([
+		["src/native/macos/nativeWrapper.mm", "src/native/macos/build/nativeWrapper.o"],
+		["src/native/macos/ui_text.cpp", "src/native/macos/build/ui_text.o"],
+		["src/native/shared/webview_html.cpp", "src/native/macos/build/webview_html.o"],
+	]));
+	expect(macosWrapper.objects).toEqual([...built.values()]);
+});
+
+test("every wrapper object has one source and one platform build directory", () => {
+	const objects = new Set<string>();
+	for (const plan of [linuxWrapper, macosWrapper, windowsWrapper]) {
+		for (const unit of plan.units) {
+			expect(objects.has(unit.object)).toBe(false);
+			objects.add(unit.object);
+		}
+		expect(plan.objects).toEqual(plan.units.map(unit => unit.object));
+	}
+	expect(windowsWrapper.objects.every(name => name.endsWith(".obj"))).toBe(true);
+});
+
 test("large hosts overlap the wrapper with one small compilation at a time", async () => {
 	const wrapper = Promise.withResolvers<void>();
 	const started: string[] = [];
 	const finished: string[] = [];
 	let active = 0;
 	let peak = 0;
-	const build = compileLinuxWrapper(64, async ({ object }) => {
+	const build = compileWrapper(linuxWrapper, 64, async ({ object }) => {
 		started.push(object);
 		peak = Math.max(peak, ++active);
 		if (object === linuxWrapperObjects[0]) await wrapper.promise;
@@ -50,7 +77,7 @@ for (const failed of linuxWrapperObjects.slice(0, 2)) {
 		const failure = new Error(failed);
 		const started: string[] = [];
 		let settled = false;
-		const build = compileLinuxWrapper(2, async ({ object }) => {
+		const build = compileWrapper(linuxWrapper, 2, async ({ object }) => {
 			started.push(object);
 			if (object === failed) throw failure;
 			await hold.promise;
@@ -67,7 +94,7 @@ for (const failed of linuxWrapperObjects.slice(0, 2)) {
 }
 
 test("retains diagnostics from simultaneous compiler failures", async () => {
-	const error = await compileLinuxWrapper(2, async ({ object }) => {
+	const error = await compileWrapper(linuxWrapper, 2, async ({ object }) => {
 		throw new Error(object);
 	}).catch((failure) => failure);
 	expect(error).toBeInstanceOf(AggregateError);

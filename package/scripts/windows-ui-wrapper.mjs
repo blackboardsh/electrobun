@@ -1,14 +1,13 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-// Both translation units in build.ts contribute to libNativeWrapper.dll.
+import { windowsWrapper } from "./native-wrapper-build.mjs";
+
+// All translation units in build.ts contribute to libNativeWrapper.dll.
 // Follow local quoted includes even inside conditional blocks. The SDK and
 // vendor include directories come from MSVC and the /I flags, respectively.
 export function windowsWrapperInputs(nativeRoot) {
-	const inputs = new Set([
-		join(nativeRoot, "win", "nativeWrapper.cpp"),
-		join(nativeRoot, "shared", "webview_html.cpp"),
-	]);
+	const inputs = new Set(windowsWrapper.units.map(({ file }) => join(nativeRoot, file)));
 	for (const file of inputs) {
 		const source = readFileSync(file, "utf8").replace(/\\\r?\n/g, "");
 		for (const [, name] of source.matchAll(/^\s*#\s*(?:include|import)\s*"([^"\r\n]+)"/gm)) {
