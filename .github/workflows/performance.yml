@@ -38,6 +38,16 @@ on:
         type: choice
         default: '4'
         options: ['2', '4', '8']
+      windows_zig:
+        description: Run only the isolated Windows Zig project concurrency experiment
+        type: choice
+        default: 'off'
+        options: ['off', arm64, x64]
+      zig_pairs:
+        description: Windows Zig comparison pairs (two reverses the order)
+        type: choice
+        default: '2'
+        options: ['1', '2']
   schedule:
     - cron: '35 8 * * 2,5'
 env:
@@ -47,6 +57,58 @@ permissions:
   contents: read
   actions: read
 jobs:
+  windows-zig:
+    if: github.event_name == 'workflow_dispatch' && (inputs.windows_zig == 'arm64' || inputs.windows_zig == 'x64')
+    runs-on: ${{ inputs.windows_zig == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      ELECTROBUN_BUILD_ARCH: ${{ inputs.windows_zig }}
+      ZIG_PAIRS: ${{ inputs.zig_pairs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Test scheduling and Windows process monitoring
+        shell: pwsh
+        run: |
+          node --test package/scripts/windows-zig-projects.test.mjs package/scripts/perf/windows/zig-build.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Scheduler tests failed' }
+          python -B -m unittest discover -s package/scripts/perf/windows
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ inputs.windows_zig }}
+      - uses: ./.github/actions/vendor-compiler
+      - name: Provision the pinned native compiler on a cache miss
+        shell: pwsh
+        run: |
+          if (!(Test-Path -LiteralPath 'package/vendors/zig/zig.exe')) {
+            node .github/actions/vendor-compiler/archive.mjs seed
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned Zig download failed' }
+            node .github/actions/vendor-compiler/archive.mjs restore
+            if ($LASTEXITCODE -ne 0) { throw 'Pinned Zig extraction failed' }
+          }
+      - name: Compare serial and two-slot builds
+        shell: pwsh
+        run: python -B package/scripts/perf/windows/zig_build.py --pairs "$env:ZIG_PAIRS" --output zig-build.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: windows-zig-${{ inputs.windows_zig }}-${{ github.run_attempt }}
+          path: zig-build.json
+          if-no-files-found: warn
   studio:
     if: github.event_name == 'workflow_dispatch' && (inputs.studio_version != '' || inputs.studio_baseline != '')
     permissions:
@@ -147,7 +209,7 @@ jobs:
           if-no-files-found: error
   report:
     # A Studio-only comparison needs neither an impact forecast nor a UI build.
-    if: github.event_name != 'workflow_dispatch' || inputs.native_rpc || (inputs.studio_version == '' && inputs.studio_baseline == '')
+    if: github.event_name != 'workflow_dispatch' || inputs.native_rpc || (inputs.windows_zig == 'off' && inputs.studio_version == '' && inputs.studio_baseline == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

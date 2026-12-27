@@ -44,6 +44,7 @@ import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } f
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
 import { findVisualStudioInstallation } from "./scripts/windows-msvc-environment.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
+import { buildWindowsProjects, releaseProjects } from "./scripts/windows-zig-projects.mjs";
 import { hasWrapperOverrides, restoreWrapper, stageWrapper, wrapperIdentity } from "./scripts/cef-wrapper-cache.mjs";
 import { macosCefRecipe, windowsCefRecipe } from "./scripts/cef-wrapper-recipe";
 import { systemTarBinary } from "./scripts/windows-tar.mjs";
@@ -81,6 +82,7 @@ const { values: args } = parseArgs({
 		"core-only": {
 			type: "boolean",
 		},
+		"windows-zig-sample": { type: "boolean" },
 		"vendor-cef-only": { type: "boolean" },
 		"vendor-rust-only": {
 			type: "boolean",
@@ -229,9 +231,17 @@ function outputMissingOrOlder(outputPath: string, inputPaths: string[]): boolean
 	});
 }
 
-// TODO: setup file watchers
 try {
-	if (args["vendor-cef-only"]) {
+	if (args["windows-zig-sample"]) {
+		if (OS !== "win" || ARCH !== ZIG_HOST_ARCH || !args.release ||
+			Object.keys(args).some((key) => !["release", "windows-zig-sample"].includes(key))) {
+			throw new Error("Use the Windows Zig benchmark driver with a native release target");
+		}
+		verifyVendoredZig();
+		const commands = releaseProjects(await Promise.all(zigProjects()), process.cwd(), WINDOWS_TARGET.zig);
+		const { measureZigSample } = await import("./scripts/perf/windows/zig-build.mjs");
+		await measureZigSample(commands, PATH.zig.BIN, runInherited, ARCH, ZIG_VERSION);
+	} else if (args["vendor-cef-only"]) {
 		// Compile and link process_helper with the same recipe as the release
 		// before exporting a library to the default-branch cache.
 		if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");
@@ -385,12 +395,10 @@ async function runZigBuild(
 	const optimizeArgs =
 		CHANNEL === "release" ? [`-Doptimize=${releaseOptimize}`] : [];
 	if (OS === "win") {
-		runInherited(
-			PATH.zig.BIN,
-			["build", ...optimizeArgs, ...zigArgs],
-			join(process.cwd(), "src", projectDir),
-		);
-		return;
+		return {
+			args: ["build", ...optimizeArgs, ...zigArgs],
+			cwd: join(process.cwd(), "src", projectDir),
+		};
 	}
 
 	const projectPath = join("src", projectDir);
@@ -684,13 +692,22 @@ async function build() {
 	console.log("Building preload script...");
 	await buildPreload();
 
-	await Promise.all([
-		buildSelfExtractor(),
-		buildCore(),
-		buildUI(),
-		buildLauncher(),
-		buildMainJs(),
-	]);
+	if (OS === "win") {
+		// The benchmark and release use the same command plan. Keep JS bundling
+		// after both Windows compiler slots drain, as in the serial build.
+		await buildWindowsProjects(await Promise.all(zigProjects()), {
+			root: process.cwd(), target: WINDOWS_TARGET.zig, native: ARCH === ZIG_HOST_ARCH,
+			release: CHANNEL === "release", actions: process.env["GITHUB_ACTIONS"],
+			zig: PATH.zig.BIN, runSync: runInherited,
+		});
+		await buildMainJs();
+	} else {
+		await Promise.all([...zigProjects(), buildMainJs()]);
+	}
+}
+
+function zigProjects() {
+	return [buildSelfExtractor(), buildCore(), buildUI(), buildLauncher()];
 }
 
 async function buildForNpm() {
@@ -2551,7 +2568,7 @@ async function buildLauncher() {
 		zigArgs = [`-Dtarget=${macosZigTarget(ARCH)}`];
 	}
 
-	await runZigBuild("launcher", zigArgs);
+	return runZigBuild("launcher", zigArgs);
 }
 
 // The native UI core (src/ui-core) ships as its own library so webview-only
@@ -2572,8 +2589,10 @@ async function buildUI() {
 	// with a stack trace at the faulty line instead of corrupting memory
 	const optimize = CHANNEL === "release" ? "ReleaseSmall" : "ReleaseSafe";
 	if (OS === "win") {
-		runInherited(PATH.zig.BIN, ["build", `-Doptimize=${optimize}`, ...zigArgs], join(process.cwd(), "src", "ui-core"));
-		return;
+		return {
+			args: ["build", `-Doptimize=${optimize}`, ...zigArgs],
+			cwd: join(process.cwd(), "src", "ui-core"),
+		};
 	}
 	await $`cd src/ui-core && ../../vendors/zig/zig build -Doptimize=${optimize} ${zigArgs}`;
 }
@@ -2595,7 +2614,7 @@ async function buildCore() {
 		zigArgs = [`-Dtarget=${macosZigTarget(ARCH)}`];
 	}
 
-	await runZigBuild("core", zigArgs);
+	return runZigBuild("core", zigArgs);
 }
 
 async function buildMainJs() {
@@ -2634,7 +2653,7 @@ async function buildSelfExtractor() {
 				? ["-Dcpu=baseline"]
 				: [];
 
-	await runZigBuild("extractor", zigArgs, "ReleaseFast");
+	return runZigBuild("extractor", zigArgs, "ReleaseFast");
 }
 
 async function buildPreload() {
