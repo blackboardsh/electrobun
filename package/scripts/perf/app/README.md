@@ -177,6 +177,11 @@ in an app may be a renamed hop or hop-ui. The optimizer leaves both fast
 runners unchanged. Original files retain local symbols that the compiler
 emitted. They do not add source line information absent from the build.
 
+The release step removes local symbols from first-party linker-signed
+binaries with matching identifiers and from unsigned, single-architecture
+Intel binaries. It checks the UUID, signing state and exported addresses
+before replacing a file. App signing still happens during packaging.
+
 ## Large code editor
 
 ```sh

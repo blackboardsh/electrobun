@@ -26,6 +26,13 @@ for (const arch of ["arm64", "x86_64"]) {
     for (const name of ["hop", "hop-ui", "libElectrobunCore.dylib"]) copyFileSync(wrapper, join(kit, name));
     execFileSync("codesign", ["-fs", "-", "-i", "org.example.keep", signed]);
     const custom = readFileSync(signed);
+    // Intel release builds can arrive unsigned. The packager must leave
+    // signing to the app bundler and retain the exact original for atos.
+    const unsigned = join(kit, "hop-ui");
+    execFileSync("codesign", ["--remove-signature", unsigned]);
+    const unsignedFull = readFileSync(unsigned);
+    const uuid = file => execFileSync("xcrun", ["dwarfdump", "--uuid", file], { encoding: "utf8" }).split(" ")[1];
+    const unsignedId = uuid(unsigned);
     const nm = (file, ...flags) => execFileSync("xcrun", ["nm", ...flags, file], { encoding: "utf8" });
     const exports = nm(wrapper, "-gU");
     assert.match(exports, /_exported/);
@@ -37,6 +44,16 @@ for (const arch of ["arm64", "x86_64"]) {
     assert.equal(nm(wrapper, "-gU"), exports);
     assert.ok(readFileSync(wrapper).length < full.length);
     assert.deepEqual(readFileSync(signed), custom);
+    assert.deepEqual(readFileSync(join(originals, "hop-ui")), unsignedFull);
+    assert.equal(uuid(unsigned), unsignedId);
+    assert.equal(nm(unsigned, "-gU"), exports);
+    assert.doesNotMatch(execFileSync("xcrun", ["otool", "-l", unsigned], { encoding: "utf8" }), /LC_CODE_SIGNATURE/);
+    if (arch === "x86_64") {
+      assert.ok(readFileSync(unsigned).length < unsignedFull.length);
+      assert.doesNotMatch(nm(unsigned), /hidden_runtime_function/);
+    } else {
+      assert.deepEqual(readFileSync(unsigned), unsignedFull);
+    }
     // A renamed, linker-signed file also keeps its original identity.
     assert.deepEqual(readFileSync(join(kit, "libElectrobunCore.dylib")), full);
     assert.equal(readdirSync(kit).length, 4);
