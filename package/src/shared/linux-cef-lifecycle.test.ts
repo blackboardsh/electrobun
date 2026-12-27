@@ -61,16 +61,15 @@ describe("Linux CEF view lifecycle", () => {
 		expect(remove).toContain("removeForParentDestruction()");
 	});
 
-	test("closes a browser created after its owner was removed", () => {
+	test("defers close if shutdown, owner removal or a retired asset grant wins creation", () => {
 		const afterCreated = source.slice(
 			source.indexOf("void OnAfterCreated"),
 			source.indexOf("void OnBeforeClose"),
 		);
 
-		expect(afterCreated).toContain(
-			"if (g_shuttingDown.load() || owner_detached_.load())",
+		expect(afterCreated).toMatch(
+			/if\s*\(g_shuttingDown\.load\(\)\s*\|\|\s*owner_detached_\.load\(\)\s*\|\|\s*!browserAssets\.publish\(browser->GetIdentifier\(\), assetOwner\)\)\s*\{\s*electrobun::deferCreatedBrowserClose\(browser\);\s*return;\s*\}/,
 		);
-		expect(afterCreated).toContain("electrobun::deferCreatedBrowserClose(browser);");
 		expect(afterCreated).not.toContain("->CloseBrowser(");
 	});
 
