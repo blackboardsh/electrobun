@@ -26,6 +26,9 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
     webviewStopFind openWebviewDevTools closeWebviewDevTools toggleWebviewDevTools setWebviewPageZoom
     getWebviewPageZoom evaluateJavaScriptWithNoCompletion sendMessageToWebview
     setWebviewLifecycleWakeHandler readWebviewLifecycleEvent`,
+  hostResources: `beginWebviewResourceResponse cancelWebviewResource createResourceWebview readWebviewResourceEvent writeWebviewResource`,
+  hostNetwork: `configureSessionNetwork readSessionNetwork`,
+  nativeImages: `createImage decodeImage setTrayNativeImage writeClipboardImage`,
   scopedOutput: `cancelWebviewOutput readWebviewOutput releaseWebviewOutput startWebviewOutput webviewOutputCapabilities`,
   trustedDownloads: `configureWebviewDownloads controlWebviewDownload readWebviewDownload`,
   bundledMarkupOnly: 'loadHTMLInWebview setWebviewHTMLContent',
@@ -76,6 +79,7 @@ async function runtimeExports(file) {
 }
 
 review('Bun named runtime exports', await runtimeExports('main/index.ts'), {
+  imageHandles: "NativeImage",
   hostOwned: "Secrets",
   counterparts: 'BrowserWindow WindowState BrowserView Tray Updater Insights ApplicationMenu ContextMenu GlobalShortcut Screen Power SystemAppearance Session',
   partial: 'GpuWindow Utils Dock PATHS BuildConfig app',
