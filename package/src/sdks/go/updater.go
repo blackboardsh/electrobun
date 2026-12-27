@@ -222,6 +222,7 @@ func (c *Core) updaterConfigureLocked(bundlePaths BundlePaths) error {
 	}
 	value := C.CString(string(payload))
 	defer C.free(unsafe.Pointer(value))
+	defer pinCoreCall()()
 	if !bool(C.eb_updater_configure(c.symbol("updaterConfigure"), value)) {
 		return c.updaterFailure("configuration rejected")
 	}
@@ -247,7 +248,7 @@ func (c *Core) updaterEnsureConfiguredLocked() error {
 
 func (c *Core) updaterFailure(fallback string) error {
 	if c.symbol("electrobun_core_last_error") != nil {
-		if message := c.LastError(); message != "" {
+		if message := c.lastErrorPinned(); message != "" {
 			return fmt.Errorf("Electrobun updater: %s", message)
 		}
 	}
@@ -286,6 +287,7 @@ func (c *Core) UpdaterGetState() (UpdaterState, error) {
 	if err := c.updaterEnsureConfiguredLocked(); err != nil {
 		return state, err
 	}
+	defer pinCoreCall()()
 	err := c.updaterDecode(C.eb_updater_state(c.symbol("updaterGetState")), &state)
 	return state, err
 }
@@ -307,6 +309,7 @@ func (c *Core) UpdaterGetEvents(after uint64, limit uint32) (UpdaterEventBatch, 
 	if err := c.updaterEnsureConfiguredLocked(); err != nil {
 		return batch, err
 	}
+	defer pinCoreCall()()
 	err := c.updaterDecode(C.eb_updater_events(c.symbol("updaterGetEvents"), C.uint64_t(after), C.uint32_t(limit)), &batch)
 	return batch, err
 }
@@ -336,6 +339,7 @@ func (c *Core) updaterSend(request updaterRequest) (UpdaterRequestResult, error)
 	}
 	value := C.CString(string(payload))
 	defer C.free(unsafe.Pointer(value))
+	defer pinCoreCall()()
 	if err := c.updaterDecode(C.eb_updater_request(c.symbol("updaterRequest"), value), &result); err != nil {
 		return result, err
 	}

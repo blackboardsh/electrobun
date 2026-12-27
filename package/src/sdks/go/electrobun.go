@@ -1234,8 +1234,9 @@ func (c *Core) symbol(name string) unsafe.Pointer {
 
 // SetWebviewHostTransportEnabled sets the app-wide socket policy before WebViews start.
 func (c *Core) SetWebviewHostTransportEnabled(enabled bool) error {
+	defer pinCoreCall()()
 	if !bool(C.eb_call_set_webview_host_transport_enabled(c.symbol("setWebviewHostTransportEnabled"), cbool(enabled))) {
-		return errors.New(c.LastError())
+		return errors.New(c.lastErrorPinned())
 	}
 	return nil
 }
@@ -1266,6 +1267,7 @@ func (c *Core) ConfigureWebviewRuntimeFromExecutableDir(bundlePaths BundlePaths,
 		return err
 	}
 	defer freeSandboxed()
+	defer pinCoreCall()()
 	ok := C.eb_call_configure_webview_runtime(
 		c.symbol("configureWebviewRuntime"),
 		C.uint32_t(rpcPort),
@@ -1273,7 +1275,7 @@ func (c *Core) ConfigureWebviewRuntimeFromExecutableDir(bundlePaths BundlePaths,
 		sandboxedCString,
 	)
 	if !bool(ok) {
-		return errors.New(c.LastError())
+		return errors.New(c.lastErrorPinned())
 	}
 	return nil
 }
@@ -1291,6 +1293,7 @@ func (c *Core) CreateWindow(options WindowOptions) (uint32, error) {
 	defer freeTitleBarStyle()
 
 	style := options.Style
+	defer pinCoreCall()()
 	styleMask := C.eb_call_get_window_style(
 		c.symbol("getWindowStyle"),
 		cbool(style.Borderless),
@@ -1331,7 +1334,7 @@ func (c *Core) CreateWindow(options WindowOptions) (uint32, error) {
 		cbool(options.Callbacks.ShouldClose != nil),
 	)
 	if windowID == 0 {
-		return 0, errors.New(c.LastError())
+		return 0, errors.New(c.lastErrorPinned())
 	}
 	registerWindowCallbacks(uint32(windowID), options.Callbacks)
 	return uint32(windowID), nil
@@ -1343,16 +1346,19 @@ func (c *Core) SetWindowTitle(windowID uint32, title string) error {
 		return err
 	}
 	defer freeTitle()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(c.symbol("setWindowTitle"), C.uint32_t(windowID), titleCString)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) MinimizeWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("minimizeWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) RestoreWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("restoreWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
@@ -1362,11 +1368,13 @@ func (c *Core) IsWindowMinimized(windowID uint32) bool {
 }
 
 func (c *Core) MaximizeWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("maximizeWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) UnmaximizeWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("unmaximizeWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
@@ -1376,6 +1384,7 @@ func (c *Core) IsWindowMaximized(windowID uint32) bool {
 }
 
 func (c *Core) SetWindowFullScreen(windowID uint32, fullScreen bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("setWindowFullScreen"), C.uint32_t(windowID), cbool(fullScreen))
 	return c.ensureLastCallSucceeded()
 }
@@ -1385,6 +1394,7 @@ func (c *Core) IsWindowFullScreen(windowID uint32) bool {
 }
 
 func (c *Core) SetWindowAlwaysOnTop(windowID uint32, alwaysOnTop bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("setWindowAlwaysOnTop"), C.uint32_t(windowID), cbool(alwaysOnTop))
 	return c.ensureLastCallSucceeded()
 }
@@ -1394,6 +1404,7 @@ func (c *Core) IsWindowAlwaysOnTop(windowID uint32) bool {
 }
 
 func (c *Core) SetWindowVisibleOnAllWorkspaces(windowID uint32, visible bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("setWindowVisibleOnAllWorkspaces"), C.uint32_t(windowID), cbool(visible))
 	return c.ensureLastCallSucceeded()
 }
@@ -1403,16 +1414,19 @@ func (c *Core) IsWindowVisibleOnAllWorkspaces(windowID uint32) bool {
 }
 
 func (c *Core) ShowWindow(windowID uint32, activate bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("showWindow"), C.uint32_t(windowID), cbool(activate))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) ActivateWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("activateWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) HideWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("hideWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
@@ -1422,12 +1436,14 @@ func (c *Core) IsWindowVisible(windowID uint32) bool {
 }
 
 func (c *Core) SetWindowButtonPosition(windowID uint32, x, y float64) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_f64_f64(c.symbol("setWindowButtonPosition"), C.uint32_t(windowID), C.double(x), C.double(y))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) GetWindowButtonPosition(windowID uint32) (Point, error) {
 	var x, y C.double
+	defer pinCoreCall()()
 	C.eb_call_get_window_point(c.symbol("getWindowButtonPosition"), C.uint32_t(windowID), &x, &y)
 	if err := c.ensureLastCallSucceeded(); err != nil {
 		return Point{}, err
@@ -1436,27 +1452,32 @@ func (c *Core) GetWindowButtonPosition(windowID uint32) (Point, error) {
 }
 
 func (c *Core) SetWindowPosition(windowID uint32, x, y float64) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_f64_f64(c.symbol("setWindowPosition"), C.uint32_t(windowID), C.double(x), C.double(y))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) CenterWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("centerWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWindowSize(windowID uint32, width, height float64) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_f64_f64(c.symbol("setWindowSize"), C.uint32_t(windowID), C.double(width), C.double(height))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWindowFrame(windowID uint32, frame Rect) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_f64_f64_f64_f64(c.symbol("setWindowFrame"), C.uint32_t(windowID), C.double(frame.X), C.double(frame.Y), C.double(frame.Width), C.double(frame.Height))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) GetWindowFrame(windowID uint32) (Rect, error) {
 	var x, y, width, height C.double
+	defer pinCoreCall()()
 	C.eb_call_get_window_frame(c.symbol("getWindowFrame"), C.uint32_t(windowID), &x, &y, &width, &height)
 	if err := c.ensureLastCallSucceeded(); err != nil {
 		return Rect{}, err
@@ -1505,11 +1526,13 @@ func (c *Core) ListWindowIDs() ([]uint32, error) {
 }
 
 func (c *Core) CloseWindow(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("closeWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) RequestWindowClose(windowID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("requestWindowClose"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
 }
@@ -1550,6 +1573,7 @@ func (c *Core) CreateWebview(options WebviewOptions) (uint32, error) {
 	if hostBridge == nil {
 		hostBridge = options.Callbacks.BunBridge
 	}
+	defer pinCoreCall()()
 	C.eb_call_bool_bool(
 		c.symbol("setNextWebviewAllowedProtocols"),
 		cbool(options.AllowedProtocols.Views),
@@ -1581,7 +1605,7 @@ func (c *Core) CreateWebview(options WebviewOptions) (uint32, error) {
 		cbool(options.SpellCheck),
 	)
 	if webviewID == 0 {
-		return 0, errors.New(c.LastError())
+		return 0, errors.New(c.lastErrorPinned())
 	}
 	callbacks := options.Callbacks
 	callbacks.HostBridge = hostBridge
@@ -1595,6 +1619,7 @@ func (c *Core) ResizeWebview(webviewID uint32, frame Rect, masksJSON string) err
 		return err
 	}
 	defer freeMasks()
+	defer pinCoreCall()()
 	C.eb_call_resize_webview(c.symbol("resizeWebview"), C.uint32_t(webviewID), C.double(frame.X), C.double(frame.Y), C.double(frame.Width), C.double(frame.Height), masks)
 	return c.ensureLastCallSucceeded()
 }
@@ -1605,6 +1630,7 @@ func (c *Core) LoadURLInWebview(webviewID uint32, url string) error {
 		return err
 	}
 	defer freeURL()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(c.symbol("loadURLInWebView"), C.uint32_t(webviewID), urlCString)
 	return c.ensureLastCallSucceeded()
 }
@@ -1615,6 +1641,7 @@ func (c *Core) LoadHTMLInWebview(webviewID uint32, html string) error {
 		return err
 	}
 	defer freeHTML()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(c.symbol("loadHTMLInWebView"), C.uint32_t(webviewID), htmlCString)
 	return c.ensureLastCallSucceeded()
 }
@@ -1624,6 +1651,7 @@ func (c *Core) FocusWebview(webviewID uint32) error {
 	if fn == nil {
 		return errors.ErrUnsupported
 	}
+	defer pinCoreCall()()
 	C.eb_call_u32(fn, C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
@@ -1637,21 +1665,25 @@ func (c *Core) CanWebviewGoForward(webviewID uint32) bool {
 }
 
 func (c *Core) WebviewGoBack(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewGoBack"), C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) WebviewGoForward(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewGoForward"), C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) ReloadWebview(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewReload"), C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) RemoveWebview(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewRemove"), C.uint32_t(webviewID))
 	forgetWebviewCallbacks(webviewID)
 	return c.ensureLastCallSucceeded()
@@ -1663,26 +1695,31 @@ func (c *Core) SetWebviewHTMLContent(webviewID uint32, html string) error {
 		return err
 	}
 	defer freeHTML()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(c.symbol("setWebviewHTMLContent"), C.uint32_t(webviewID), htmlCString)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWebviewTransparent(webviewID uint32, transparent bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("webviewSetTransparent"), C.uint32_t(webviewID), cbool(transparent))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWebviewPassthrough(webviewID uint32, passthrough bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("webviewSetPassthrough"), C.uint32_t(webviewID), cbool(passthrough))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWebviewHidden(webviewID uint32, hidden bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("webviewSetHidden"), C.uint32_t(webviewID), cbool(hidden))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWebviewSpellCheck(webviewID uint32, enabled bool) (bool, error) {
+	defer pinCoreCall()()
 	supported := bool(C.eb_call_u32_bool_bool_ret(c.symbol("webviewSetSpellCheck"), C.uint32_t(webviewID), cbool(enabled)))
 	if err := c.ensureLastCallSucceeded(); err != nil {
 		return false, err
@@ -1696,6 +1733,7 @@ func (c *Core) SetWebviewNavigationRules(webviewID uint32, rulesJSON string) err
 		return err
 	}
 	defer freeRules()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(c.symbol("setWebviewNavigationRules"), C.uint32_t(webviewID), rules)
 	return c.ensureLastCallSucceeded()
 }
@@ -1706,31 +1744,37 @@ func (c *Core) WebviewFindInPage(webviewID uint32, text string, forward, matchCa
 		return err
 	}
 	defer freeText()
+	defer pinCoreCall()()
 	C.eb_call_u32_string_bool_bool(c.symbol("webviewFindInPage"), C.uint32_t(webviewID), textCString, cbool(forward), cbool(matchCase))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) WebviewStopFind(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewStopFind"), C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) OpenWebviewDevtools(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewOpenDevTools"), C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) CloseWebviewDevtools(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewCloseDevTools"), C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) ToggleWebviewDevtools(webviewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("webviewToggleDevTools"), C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWebviewPageZoom(webviewID uint32, zoomLevel float64) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_f64(c.symbol("webviewSetPageZoom"), C.uint32_t(webviewID), C.double(zoomLevel))
 	return c.ensureLastCallSucceeded()
 }
@@ -1745,14 +1789,16 @@ func (c *Core) SendInternalMessageToWebviewJSON(webviewID uint32, messageJSON st
 		return err
 	}
 	defer freeMessage()
+	defer pinCoreCall()()
 	ok := C.eb_call_send_host_message(c.symbol("sendInternalMessageToWebview"), C.uint32_t(webviewID), message)
 	if !bool(ok) {
-		return errors.New(c.LastError())
+		return errors.New(c.lastErrorPinned())
 	}
 	return nil
 }
 
 func (c *Core) CreateWGPUView(options WGPUViewOptions) (uint32, error) {
+	defer pinCoreCall()()
 	viewID := C.eb_call_create_wgpu_view(
 		c.symbol("createWGPUView"),
 		C.uint32_t(options.WindowID),
@@ -1765,12 +1811,13 @@ func (c *Core) CreateWGPUView(options WGPUViewOptions) (uint32, error) {
 		cbool(options.Hidden),
 	)
 	if viewID == 0 {
-		return 0, errors.New(c.LastError())
+		return 0, errors.New(c.lastErrorPinned())
 	}
 	return uint32(viewID), nil
 }
 
 func (c *Core) SetWGPUViewFrame(viewID uint32, frame Rect) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_f64_f64_f64_f64(c.symbol("setWGPUViewFrame"), C.uint32_t(viewID), C.double(frame.X), C.double(frame.Y), C.double(frame.Width), C.double(frame.Height))
 	return c.ensureLastCallSucceeded()
 }
@@ -1781,52 +1828,61 @@ func (c *Core) ResizeWGPUView(viewID uint32, frame Rect, masksJSON string) error
 		return err
 	}
 	defer freeMasks()
+	defer pinCoreCall()()
 	C.eb_call_resize_webview(c.symbol("resizeWGPUView"), C.uint32_t(viewID), C.double(frame.X), C.double(frame.Y), C.double(frame.Width), C.double(frame.Height), masks)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWGPUViewTransparent(viewID uint32, transparent bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("setWGPUViewTransparent"), C.uint32_t(viewID), cbool(transparent))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWGPUViewPassthrough(viewID uint32, passthrough bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("setWGPUViewPassthrough"), C.uint32_t(viewID), cbool(passthrough))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetWGPUViewHidden(viewID uint32, hidden bool) error {
+	defer pinCoreCall()()
 	C.eb_call_u32_bool(c.symbol("setWGPUViewHidden"), C.uint32_t(viewID), cbool(hidden))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) RemoveWGPUView(viewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("removeWGPUView"), C.uint32_t(viewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) GetWGPUViewPointer(viewID uint32) (unsafe.Pointer, error) {
+	defer pinCoreCall()()
 	ptr := C.eb_call_u32_ptr_ret(c.symbol("getWGPUViewPointer"), C.uint32_t(viewID))
 	if ptr == nil {
-		return nil, errors.New(c.LastError())
+		return nil, errors.New(c.lastErrorPinned())
 	}
 	return ptr, nil
 }
 
 func (c *Core) GetWGPUViewNativeHandle(viewID uint32) (unsafe.Pointer, error) {
+	defer pinCoreCall()()
 	ptr := C.eb_call_u32_ptr_ret(c.symbol("getWGPUViewNativeHandle"), C.uint32_t(viewID))
 	if ptr == nil {
-		return nil, errors.New(c.LastError())
+		return nil, errors.New(c.lastErrorPinned())
 	}
 	return ptr, nil
 }
 
 func (c *Core) RunWGPUViewTest(viewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("runWGPUViewTest"), C.uint32_t(viewID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) ToggleWGPUViewTestShader(viewID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("toggleWGPUViewTestShader"), C.uint32_t(viewID))
 	return c.ensureLastCallSucceeded()
 }
@@ -1837,6 +1893,7 @@ func (c *Core) EvaluateJavaScriptWithNoCompletion(webviewID uint32, script strin
 		return err
 	}
 	defer freeScript()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(c.symbol("evaluateJavaScriptWithNoCompletion"), C.uint32_t(webviewID), scriptCString)
 	return c.ensureLastCallSucceeded()
 }
@@ -1880,21 +1937,24 @@ func (c *Core) CreateTray(options TrayOptions) (uint32, error) {
 	}
 	defer freeImage()
 	setStatusItemHandler(options.Handler)
+	defer pinCoreCall()()
 	trayID := C.eb_call_create_tray(c.symbol("createTray"), title, image, cbool(options.IsTemplate), C.uint32_t(options.Width), C.uint32_t(options.Height), cbool(options.Handler != nil))
 	if trayID == 0 {
-		return 0, errors.New(c.LastError())
+		return 0, errors.New(c.lastErrorPinned())
 	}
 	return uint32(trayID), nil
 }
 
 func (c *Core) ShowTray(trayID uint32) error {
+	defer pinCoreCall()()
 	if !bool(C.eb_call_show_tray(c.symbol("showTray"), C.uint32_t(trayID))) {
-		return errors.New(c.LastError())
+		return errors.New(c.lastErrorPinned())
 	}
 	return nil
 }
 
 func (c *Core) HideTray(trayID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("hideTray"), C.uint32_t(trayID))
 	return c.ensureLastCallSucceeded()
 }
@@ -1905,6 +1965,7 @@ func (c *Core) SetTrayTitle(trayID uint32, title string) error {
 		return err
 	}
 	defer freeTitle()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(c.symbol("setTrayTitle"), C.uint32_t(trayID), titleCString)
 	return c.ensureLastCallSucceeded()
 }
@@ -1960,24 +2021,28 @@ func (c *Core) replaceTrayValue(name string, trayID uint32, value string) error 
 		return err
 	}
 	defer free()
+	defer pinCoreCall()()
 	C.eb_call_u32_string(fn, C.uint32_t(trayID), text)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) RemoveTray(trayID uint32) error {
+	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("removeTray"), C.uint32_t(trayID))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) GetTrayBounds(trayID uint32) (Rect, error) {
+	defer pinCoreCall()()
 	ptr := C.eb_call_u32_const_string_ret(c.symbol("getTrayBounds"), C.uint32_t(trayID))
 	if ptr == nil {
-		return Rect{}, errors.New(c.LastError())
+		return Rect{}, errors.New(c.lastErrorPinned())
 	}
 	return ParseRectJSON(C.GoString(ptr)), nil
 }
 
 func (c *Core) SetDockIconVisible(visible bool) error {
+	defer pinCoreCall()()
 	C.eb_call_bool(c.symbol("setDockIconVisible"), cbool(visible))
 	return c.ensureLastCallSucceeded()
 }
@@ -1987,18 +2052,20 @@ func (c *Core) IsDockIconVisible() bool {
 }
 
 func (c *Core) GetPrimaryDisplay() (Display, error) {
+	defer pinCoreCall()()
 	ptr := C.eb_call_string_ret(c.symbol("getPrimaryDisplay"))
 	if ptr == nil {
-		return Display{}, errors.New(c.LastError())
+		return Display{}, errors.New(c.lastErrorPinned())
 	}
 	jsonValue := C.GoString(ptr)
 	return ParseDisplayJSON(jsonValue), nil
 }
 
 func (c *Core) GetAllDisplays() ([]Display, error) {
+	defer pinCoreCall()()
 	ptr := C.eb_call_string_ret(c.symbol("getAllDisplays"))
 	if ptr == nil {
-		return nil, errors.New(c.LastError())
+		return nil, errors.New(c.lastErrorPinned())
 	}
 	jsonValue := C.GoString(ptr)
 	var displays []Display
@@ -2009,9 +2076,10 @@ func (c *Core) GetAllDisplays() ([]Display, error) {
 }
 
 func (c *Core) GetCursorScreenPoint() (Point, error) {
+	defer pinCoreCall()()
 	ptr := C.eb_call_string_ret(c.symbol("getCursorScreenPoint"))
 	if ptr == nil {
-		return Point{}, errors.New(c.LastError())
+		return Point{}, errors.New(c.lastErrorPinned())
 	}
 	jsonValue := C.GoString(ptr)
 	var point Point
@@ -2116,6 +2184,7 @@ func (c *Core) ShowItemInFolder(path string) error {
 		return err
 	}
 	defer freePath()
+	defer pinCoreCall()()
 	C.eb_call_string(c.symbol("showItemInFolder"), pathCString)
 	return c.ensureLastCallSucceeded()
 }
@@ -2154,6 +2223,7 @@ func (c *Core) ShowNotification(options NotificationOptions) error {
 		return err
 	}
 	defer freeSubtitle()
+	defer pinCoreCall()()
 	C.eb_call_notification(c.symbol("showNotification"), title, body, subtitle, cbool(options.Silent))
 	return c.ensureLastCallSucceeded()
 }
@@ -2276,11 +2346,13 @@ func (c *Core) ClipboardWriteText(text string) error {
 		return err
 	}
 	defer freeText()
+	defer pinCoreCall()()
 	C.eb_call_string(c.symbol("clipboardWriteText"), textCString)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) ClipboardClear() error {
+	defer pinCoreCall()()
 	C.eb_call_void(c.symbol("clipboardClear"))
 	return c.ensureLastCallSucceeded()
 }
@@ -2301,6 +2373,7 @@ func (c *Core) SetApplicationMenuJSON(menuJSON string, handler StatusItemHandler
 	}
 	defer freeMenu()
 	setStatusItemHandler(handler)
+	defer pinCoreCall()()
 	C.eb_call_menu(c.symbol("setApplicationMenu"), menu, cbool(handler != nil))
 	return c.ensureLastCallSucceeded()
 }
@@ -2312,6 +2385,7 @@ func (c *Core) ShowContextMenuJSON(menuJSON string, handler StatusItemHandler) e
 	}
 	defer freeMenu()
 	setStatusItemHandler(handler)
+	defer pinCoreCall()()
 	C.eb_call_menu(c.symbol("showContextMenu"), menu, cbool(handler != nil))
 	return c.ensureLastCallSucceeded()
 }
@@ -2369,6 +2443,7 @@ func (c *Core) ShowMessageBox(options MessageBoxOptions) (int, error) {
 		return 0, err
 	}
 	defer freeButtons()
+	defer pinCoreCall()()
 	response := C.eb_call_show_message_box(c.symbol("showMessageBox"), boxType, title, message, detail, buttons, C.int(options.DefaultID), C.int(options.CancelID))
 	if err := c.ensureLastCallSucceeded(); err != nil {
 		return 0, err
@@ -2378,6 +2453,7 @@ func (c *Core) ShowMessageBox(options MessageBoxOptions) (int, error) {
 
 func (c *Core) SetGlobalShortcutCallback(handler func(string)) error {
 	setGlobalShortcutHandler(handler)
+	defer pinCoreCall()()
 	C.eb_call_set_global_shortcut_callback(c.symbol("setGlobalShortcutCallback"), cbool(handler != nil))
 	return c.ensureLastCallSucceeded()
 }
@@ -2401,6 +2477,7 @@ func (c *Core) UnregisterGlobalShortcut(accelerator string) (bool, error) {
 }
 
 func (c *Core) UnregisterAllGlobalShortcuts() error {
+	defer pinCoreCall()()
 	C.eb_call_void(c.symbol("unregisterAllGlobalShortcuts"))
 	return c.ensureLastCallSucceeded()
 }
@@ -2472,6 +2549,7 @@ func (c *Core) SessionClearCookies(partition string) error {
 		return err
 	}
 	defer freePartition()
+	defer pinCoreCall()()
 	C.eb_call_string(c.symbol("sessionClearCookies"), partitionCString)
 	return c.ensureLastCallSucceeded()
 }
@@ -2487,18 +2565,21 @@ func (c *Core) SessionClearStorageData(partition, storageTypesJSON string) error
 		return err
 	}
 	defer freeStorage()
+	defer pinCoreCall()()
 	C.eb_call_string_string(c.symbol("sessionClearStorageData"), partitionCString, storageCString)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetURLOpenHandler(handler func(string)) error {
 	setURLOpenHandler(handler)
+	defer pinCoreCall()()
 	C.eb_call_set_url_open_handler(c.symbol("setURLOpenHandler"), cbool(handler != nil))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) SetAppReopenHandler(handler func()) error {
 	setAppReopenHandler(handler)
+	defer pinCoreCall()()
 	C.eb_call_set_app_reopen_handler(c.symbol("setAppReopenHandler"), cbool(handler != nil))
 	return c.ensureLastCallSucceeded()
 }
@@ -2513,6 +2594,7 @@ func (c *Core) SetQuitRequestedHandler(handler func()) error {
 		handler = func() { _ = c.StopEventLoop() }
 	}
 	setQuitRequestedHandler(handler)
+	defer pinCoreCall()()
 	C.eb_call_set_quit_requested_handler(c.symbol("setQuitRequestedHandler"), cbool(true))
 	return c.ensureLastCallSucceeded()
 }
@@ -2520,6 +2602,7 @@ func (c *Core) SetQuitRequestedHandler(handler func()) error {
 // SetExitOnLastWindowClosed controls whether closing the last window quits the
 // app. Enabled by default.
 func (c *Core) SetExitOnLastWindowClosed(enabled bool) error {
+	defer pinCoreCall()()
 	C.eb_call_bool(c.symbol("setExitOnLastWindowClosed"), cbool(enabled))
 	return c.ensureLastCallSucceeded()
 }
@@ -2532,11 +2615,13 @@ func (c *Core) StopEventLoop() error {
 	if hasListener {
 		_ = c.SetNotificationHandler(nil)
 	}
+	defer pinCoreCall()()
 	C.eb_call_void(c.symbol("stopEventLoop"))
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) WaitForShutdownComplete(timeoutMS int) error {
+	defer pinCoreCall()()
 	C.eb_call_int(c.symbol("waitForShutdownComplete"), C.int(timeoutMS))
 	return c.ensureLastCallSucceeded()
 }
@@ -2547,9 +2632,10 @@ func (c *Core) ForceExit(code int) {
 }
 
 func (c *Core) WgpuCreateSurfaceForView(instance, viewPtr unsafe.Pointer) (unsafe.Pointer, error) {
+	defer pinCoreCall()()
 	ptr := C.eb_call_ptr_ptr_ptr_ret(c.symbol("wgpuCreateSurfaceForView"), instance, viewPtr)
 	if ptr == nil {
-		return nil, errors.New(c.LastError())
+		return nil, errors.New(c.lastErrorPinned())
 	}
 	return ptr, nil
 }
@@ -2560,6 +2646,7 @@ func (c *Core) WgpuCreateAdapterDeviceMainThread(instance, surface unsafe.Pointe
 		return WgpuAdapterDevice{}, errors.New("failed to allocate WGPU adapter/device buffer")
 	}
 	defer C.free(buffer)
+	defer pinCoreCall()()
 	C.eb_call_ptr_ptr_ptr(c.symbol("wgpuCreateAdapterDeviceMainThread"), instance, surface, buffer)
 	if err := c.ensureLastCallSucceeded(); err != nil {
 		return WgpuAdapterDevice{}, err
@@ -2573,16 +2660,19 @@ func (c *Core) WgpuCreateAdapterDeviceMainThread(instance, surface unsafe.Pointe
 }
 
 func (c *Core) WgpuSurfaceConfigureMainThread(surface, config unsafe.Pointer) error {
+	defer pinCoreCall()()
 	C.eb_call_ptr_ptr(c.symbol("wgpuSurfaceConfigureMainThread"), surface, config)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) WgpuSurfaceGetCurrentTextureMainThread(surface, surfaceTexture unsafe.Pointer) error {
+	defer pinCoreCall()()
 	C.eb_call_ptr_ptr(c.symbol("wgpuSurfaceGetCurrentTextureMainThread"), surface, surfaceTexture)
 	return c.ensureLastCallSucceeded()
 }
 
 func (c *Core) WgpuSurfacePresentMainThread(surface unsafe.Pointer) (int, error) {
+	defer pinCoreCall()()
 	status := C.eb_call_ptr_int_ret(c.symbol("wgpuSurfacePresentMainThread"), surface)
 	if err := c.ensureLastCallSucceeded(); err != nil {
 		return 0, err
@@ -2610,20 +2700,37 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 		return err
 	}
 	defer freeChannel()
+	defer pinCoreCall()()
 	status := C.eb_call_run_main_thread(c.symbol("electrobun_core_run_main_thread"), identifier, name, channel, 0)
 	if status != 0 {
-		return errors.New(c.LastError())
+		return errors.New(c.lastErrorPinned())
 	}
 	return nil
 }
 
+// Core's last error belongs to the calling OS thread. Keep the native call,
+// error query and copy together even if cgo yields to another goroutine.
+// Use defer pinCoreCall()() immediately before the checked native call.
+// Nested locks preserve the initial main-thread pin.
+func pinCoreCall() func() {
+	runtime.LockOSThread()
+	return runtime.UnlockOSThread
+}
+
+// LastError snapshots the current OS thread's error. Use the error returned
+// by each SDK operation instead of querying from another goroutine.
 func (c *Core) LastError() string {
+	defer pinCoreCall()()
+	return c.lastErrorPinned()
+}
+
+func (c *Core) lastErrorPinned() string {
 	ptr := C.eb_call_last_error(c.symbol("electrobun_core_last_error"))
 	return cConstString(ptr)
 }
 
 func (c *Core) ensureLastCallSucceeded() error {
-	message := c.LastError()
+	message := c.lastErrorPinned()
 	if message == "" {
 		return nil
 	}
