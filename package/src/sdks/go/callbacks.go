@@ -13,7 +13,17 @@ import (
 var callbackMu sync.RWMutex
 
 var windowCallbackRegistry = map[uint32]WindowCallbacks{}
-var webviewCallbackRegistry = map[uint32]WebviewCallbacks{}
+
+// Keep host-side registrations together so removal, parent close and loop
+// shutdown invalidate the same state, even without a user close handler.
+type webviewState struct {
+	WebviewCallbacks
+	window uint32
+	policy *policyView
+	output *WebviewOutputRequest
+}
+
+var webviewCallbackRegistry = map[uint32]webviewState{}
 
 var statusItemHandler StatusItemHandler
 var notificationRegistration sync.Mutex
@@ -38,8 +48,8 @@ func registerWindowCallbacks(windowID uint32, callbacks WindowCallbacks) {
 	callbackMu.Unlock()
 }
 
-func registerWebviewCallbacks(webviewID uint32, callbacks WebviewCallbacks) {
-	if callbacks.DecideNavigation == nil &&
+func registerWebviewCallbacks(webviewID, windowID uint32, track bool, callbacks WebviewCallbacks) {
+	if !track && callbacks.DecideNavigation == nil &&
 		callbacks.Event == nil &&
 		callbacks.EventBridge == nil &&
 		callbacks.HostBridge == nil &&
@@ -47,14 +57,30 @@ func registerWebviewCallbacks(webviewID uint32, callbacks WebviewCallbacks) {
 		return
 	}
 	callbackMu.Lock()
-	webviewCallbackRegistry[webviewID] = callbacks
+	webviewCallbackRegistry[webviewID] = webviewState{WebviewCallbacks: callbacks, window: windowID}
 	callbackMu.Unlock()
 }
 
 func forgetWebviewCallbacks(webviewID uint32) {
 	callbackMu.Lock()
-	delete(webviewCallbackRegistry, webviewID)
-	delete(policyViews, webviewID)
+	forgetWebviewLocked(webviewID)
+	callbackMu.Unlock()
+}
+
+func forgetWebviewLocked(id uint32) {
+	if r := webviewCallbackRegistry[id].output; r != nil {
+		signalDoneLocked(r.done)
+	}
+	delete(webviewCallbackRegistry, id)
+}
+
+func invalidateWebviews(window uint32) {
+	callbackMu.Lock()
+	for id, view := range webviewCallbackRegistry {
+		if window == 0 || window == view.window {
+			forgetWebviewLocked(id)
+		}
+	}
 	callbackMu.Unlock()
 }
 
@@ -93,7 +119,7 @@ func electrobunWindowCloseHandler(windowID C.uint32_t) {
 	id := uint32(windowID)
 	invalidateSaveAs(id)
 	invalidateFileViews(id)
-	invalidatePolicyViews(id)
+	invalidateWebviews(id)
 	callbackMu.Lock()
 	handler := windowCallbackRegistry[id].Close
 	delete(windowCallbackRegistry, id)

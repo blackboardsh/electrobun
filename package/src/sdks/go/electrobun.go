@@ -788,6 +788,8 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunPhysicalToLogical", "electrobunSetDisplayChangeHandler",
 		"electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler",
 		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent",
+		"electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
+		"electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput",
 		"electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest",
 		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
@@ -1341,7 +1343,7 @@ func (c *Core) CreateWindow(options WindowOptions) (uint32, error) {
 		C.double(options.TrafficLightOffset.X),
 		C.double(options.TrafficLightOffset.Y),
 		// Native window and view ownership ends on close, even without an app callback.
-		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil || c.hasFileDrag() || c.hasWebviewPolicy()),
+		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil || c.hasFileDrag() || c.trackWebviews()),
 		cbool(options.Callbacks.Move != nil),
 		cbool(options.Callbacks.Resize != nil),
 		cbool(options.Callbacks.Focus != nil),
@@ -1625,7 +1627,7 @@ func (c *Core) CreateWebview(options WebviewOptions) (uint32, error) {
 	}
 	callbacks := options.Callbacks
 	callbacks.HostBridge = hostBridge
-	registerWebviewCallbacks(uint32(webviewID), callbacks)
+	registerWebviewCallbacks(uint32(webviewID), options.WindowID, c.trackWebviews(), callbacks)
 	return uint32(webviewID), nil
 }
 
@@ -2656,7 +2658,7 @@ func (c *Core) StopEventLoop() error {
 		return err
 	}
 	invalidateSaveAs(0)
-	invalidatePolicyViews(0)
+	invalidateWebviews(0)
 	invalidateFileViews(0)
 	return nil
 }
@@ -2744,7 +2746,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer pinCoreCall()()
 	defer c.detachLaunchWake()
 	defer invalidateSaveAs(0)
-	defer invalidatePolicyViews(0)
+	defer invalidateWebviews(0)
 	defer invalidateFileViews(0)
 	defer c.SetDisplayChangeHandler(nil)
 	defer c.SetSystemAppearanceChangeHandler(nil)

@@ -57,33 +57,18 @@ type WebviewRequest struct {
 }
 
 type policyView struct {
-	window  uint32
 	origin  string
 	methods []string
 	wake    func(uint32)
 }
 
-// Protected by callbackMu alongside webviewCallbackRegistry.
-var policyViews = make(map[uint32]policyView)
-
-func invalidatePolicyViews(window uint32) {
-	callbackMu.Lock()
-	for id, view := range policyViews {
-		if window == 0 || view.window == window {
-			delete(policyViews, id)
-			delete(webviewCallbackRegistry, id)
-		}
-	}
-	callbackMu.Unlock()
-}
-
 //export electrobunGoWebviewRequestWake
 func electrobunGoWebviewRequestWake(id C.uint32_t) {
 	callbackMu.RLock()
-	wake := policyViews[uint32(id)].wake
+	policy := webviewCallbackRegistry[uint32(id)].policy
 	callbackMu.RUnlock()
-	if wake != nil {
-		wake(uint32(id))
+	if policy != nil && policy.wake != nil {
+		policy.wake(uint32(id))
 	}
 }
 
@@ -142,7 +127,13 @@ func (c *Core) CreatePolicyWebview(options WebviewOptions, policy WebviewPolicy,
 		return 0, err
 	}
 	callbackMu.Lock()
-	policyViews[id] = policyView{options.WindowID, policy.Origin, slices.Clone(policy.Methods), wake}
+	state, ok := webviewCallbackRegistry[id]
+	if !ok {
+		callbackMu.Unlock()
+		return 0, DesktopInvalidHandle
+	}
+	state.policy = &policyView{policy.Origin, slices.Clone(policy.Methods), wake}
+	webviewCallbackRegistry[id] = state
 	callbackMu.Unlock()
 	body := C.CString(string(data))
 	defer C.free(unsafe.Pointer(body))
@@ -174,9 +165,9 @@ func (c *Core) ReadWebviewRequest(id uint32) (WebviewRequest, error) {
 		return empty, DesktopInvalidArgument
 	}
 	callbackMu.RLock()
-	view, ok := policyViews[id]
+	view := webviewCallbackRegistry[id].policy
 	callbackMu.RUnlock()
-	if !ok {
+	if view == nil {
 		return empty, DesktopInvalidHandle
 	}
 	buf := webviewRequestBuffers.Get().(*webviewRequestBuffer)

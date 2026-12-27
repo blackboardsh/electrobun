@@ -105,7 +105,7 @@ func fileDragCore(t *testing.T) (*Core, []string) {
 	return c, []string{"/文書 One", "/b.txt"}
 }
 
-func dragReady(ch <-chan struct{}) bool {
+func channelReady(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
 		return true
@@ -123,7 +123,7 @@ func TestFileDropRegistration(t *testing.T) {
 		t.Fatal("move allowed")
 	}
 	s, err := c.SetFileDrop(101, FileCopy|FileLink)
-	if err != nil || !dragReady(s.Wake()) || dragReady(s.Wake()) {
+	if err != nil || !channelReady(s.Wake()) || channelReady(s.Wake()) {
 		t.Fatalf("inline wake coalescing: %v", err)
 	}
 	for i, path := range paths {
@@ -136,7 +136,7 @@ func TestFileDropRegistration(t *testing.T) {
 		t.Fatalf("empty: %v", err)
 	}
 	replacement, err := c.SetFileDrop(101, FileLink)
-	if err != nil || !dragReady(replacement.Wake()) {
+	if err != nil || !channelReady(replacement.Wake()) {
 		t.Fatal(err)
 	}
 	select {
@@ -186,7 +186,7 @@ func TestFileDropRegistration(t *testing.T) {
 func TestFileDragDelivery(t *testing.T) {
 	c, paths := fileDragCore(t)
 	r, err := c.DragFiles(101, paths, FileCopy|FileLink)
-	if err != nil || !dragReady(r.Done()) {
+	if err != nil || !channelReady(r.Done()) {
 		t.Fatalf("early wake: %v", err)
 	}
 	for range 2 {
@@ -201,7 +201,7 @@ func TestFileDragDelivery(t *testing.T) {
 		t.Fatal("released request read")
 	}
 	pending, err := c.DragFiles(102, paths, FileLink)
-	if err != nil || dragReady(pending.Done()) {
+	if err != nil || channelReady(pending.Done()) {
 		t.Fatal(err)
 	}
 	if _, err := pending.Read(); err != DesktopWouldBlock {
@@ -210,19 +210,19 @@ func TestFileDragDelivery(t *testing.T) {
 	if _, err := c.DragFiles(102, paths, FileLink); err != DesktopWouldBlock {
 		t.Fatal("second concurrent drag")
 	}
-	if err := pending.Release(); err != nil || !dragReady(pending.Done()) {
+	if err := pending.Release(); err != nil || !channelReady(pending.Done()) {
 		t.Fatal(err)
 	}
 	next, err := c.DragFiles(102, paths, FileLink)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.SetWindowResizable(102, true); err != nil || dragReady(next.Done()) {
+	if err := c.SetWindowResizable(102, true); err != nil || channelReady(next.Done()) {
 		t.Fatal("stale token woke new request")
 	}
 	completed := make(chan error, 1)
 	go func() { completed <- c.SetWindowResizable(102, true) }()
-	if err := <-completed; err != nil || !dragReady(next.Done()) {
+	if err := <-completed; err != nil || !channelReady(next.Done()) {
 		t.Fatal(err)
 	}
 	if a, err := next.Read(); err != nil || a != FileLink {
@@ -250,7 +250,7 @@ func TestFileDragInvalidation(t *testing.T) {
 	c, paths := fileDragCore(t)
 	for _, id := range []uint32{102, 106, 107} {
 		in, err := c.SetFileDrop(id, FileCopy)
-		if err != nil || !dragReady(in.Wake()) {
+		if err != nil || !channelReady(in.Wake()) {
 			t.Fatal(err)
 		}
 		out, err := c.DragFiles(id, paths, FileCopy)
@@ -265,7 +265,7 @@ func TestFileDragInvalidation(t *testing.T) {
 		case 107:
 			err = c.StopEventLoop()
 		}
-		if err != nil || !dragReady(in.Wake()) || !dragReady(out.Done()) {
+		if err != nil || !channelReady(in.Wake()) || !channelReady(out.Done()) {
 			t.Fatalf("teardown %d: %v", id, err)
 		}
 		if _, err := in.Read(); err != DesktopInvalidHandle {
