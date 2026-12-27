@@ -1062,6 +1062,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 
 @interface MyWebViewUIDelegate : NSObject <WKUIDelegate>
 @property(nonatomic) BOOL restricted;
+@property(nonatomic) BOOL guarded;
 @property(nonatomic, assign) WebviewEventHandler zigEventHandler;
 @property(nonatomic, assign) uint32_t webviewId;
 @end
@@ -1084,6 +1085,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
 @property(nonatomic) BOOL policyEligible;
+@property(nonatomic, copy) BOOL (^navigationGuard)(NSString *url);
 @property(nonatomic, strong) EBWebviewPolicy *strictPolicy;
 - (void)attachPolicy;
 @property(nonatomic, strong) WKWebView *webView;
@@ -2211,6 +2213,11 @@ static void schedulePendingResizeDrain() {
                     decisionHandler:
                         (void (^)(WKNavigationActionPolicy))decisionHandler {
   self.focusOwner.policyEligible = NO;
+  if (![self guardAllowsAction:navigationAction]) {
+    [self blockedNavigation:navigationAction];
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
   NSURL *newURL = navigationAction.request.URL;
 
   // Check if cmd key is held - if so, fire event and block navigation
@@ -2293,6 +2300,7 @@ static void schedulePendingResizeDrain() {
 - (void)webView:(WKWebView *)webView
      navigationAction:(WKNavigationAction *)navigationAction
     didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+  if (self.navigationGuard) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation action became download");
   download.delegate = self;
 }
@@ -2301,6 +2309,7 @@ static void schedulePendingResizeDrain() {
 - (void)webView:(WKWebView *)webView
     navigationResponse:(WKNavigationResponse *)navigationResponse
      didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+  if (self.navigationGuard) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation response became download");
   download.delegate = self;
 }
@@ -2478,6 +2487,7 @@ static void schedulePendingResizeDrain() {
                forNavigationAction:(WKNavigationAction *)navigationAction
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
 
+  if (self.guarded) return nil;
   // Check if this is a cmd+click or a traditional popup window request
   BOOL isCmdClick =
       (navigationAction.modifierFlags & NSEventModifierFlagCommand) != 0;
@@ -2511,6 +2521,10 @@ static void schedulePendingResizeDrain() {
              completionHandler:
                  (void (^)(NSArray<NSURL *> *_Nullable URLs))completionHandler {
 
+  if (self.guarded) {
+    completionHandler(nil);
+    return;
+  }
   NSOpenPanel *openPanel = [NSOpenPanel openPanel];
 
   // Configure the panel based on parameters
@@ -2756,13 +2770,37 @@ static void schedulePendingResizeDrain() {
 
 // ----------------------- WKWebViewImpl -----------------------
 
+static NSArray<NSString *> *ebGuardRules(const char *json) {
+  if (!json || strnlen(json, 16385) > 16384) return nil;
+  NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+  NSArray *rules = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+  if (![rules isKindOfClass:NSArray.class] || rules.count > 128) return nil;
+  for (NSString *rule in rules) {
+    if (![rule isKindOfClass:NSString.class] || !rule.UTF8String ||
+        strlen(rule.UTF8String) != [rule lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return nil;
+  }
+  return rules;
+}
+
 @implementation WKWebViewImpl
 
+- (void)setNavigationRulesFromJSON:(const char *)json {
+  if (!self.navigationGuard) return [super setNavigationRulesFromJSON:json];
+  NSArray *rules = ebGuardRules(json);
+  if (rules) self.navigationRules = rules;
+}
+
 - (void)attachPolicy {
-  if (!self.webView || !self.strictPolicy) return;
+  if (!self.webView || (!self.strictPolicy && !self.navigationGuard)) return;
   MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+  MyWebViewUIDelegate *ui = (MyWebViewUIDelegate *)self.webView.UIDelegate;
+  ui.restricted = YES;
+  if (self.navigationGuard) {
+    ui.guarded = YES;
+    navigation.navigationGuard = self.navigationGuard;
+    return;
+  }
   navigation.policy = self.strictPolicy;
-  ((MyWebViewUIDelegate *)self.webView.UIDelegate).restricted = YES;
   [self.strictPolicy attach:self.webView];
   // WebKit caches optional callbacks at delegate assignment. The lifecycle
   // observer may be installed after an empty sandbox view was created.
@@ -3091,6 +3129,7 @@ static void schedulePendingResizeDrain() {
 
 - (void)loadURLOnMainThread:(NSString *)urlString {
   self.policyEligible = NO;
+  if (self.navigationGuard && !self.navigationGuard(urlString)) return;
   if (!self.webView) {
     NSLog(@"ERROR: WKWebView loadURL called but webview is nil for webview "
           @"ID: %u",
@@ -3130,6 +3169,7 @@ static void schedulePendingResizeDrain() {
       return;
     }
 
+    if (self.navigationGuard) return;
     NSLog(@"DEBUG WKWebView: Loading HTML content for webview %u: %.50s...",
           self.webviewId, htmlNSString.UTF8String);
     self.policyEligible = NO;
@@ -9404,6 +9444,40 @@ extern "C" bool webviewSetSpellCheck(AbstractView *abstractView, bool enabled) {
   return runOnMainThreadSyncBool(^bool {
     return [abstractView setSpellCheck:enabled ? YES : NO] == YES;
   });
+}
+
+// The immutable guard is installed on a new, empty sandbox. Updates through
+// setWebviewNavigationRules can change rule matches but cannot replace it.
+extern "C" uint32_t installWebviewNavigationGuard(void *ptr, const char *rulesJSON,
+                                                   DecideNavigationCallback guard) {
+  if (!ptr || !guard || !rulesJSON) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    for (AbstractView *tracked in globalAbstractViews.allValues) {
+      if ((__bridge void *)tracked != ptr || tracked.isRemoved) continue;
+      if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+      WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+      if (!owner.isSandboxed || !owner.policyEligible || owner.webView.URL ||
+          owner.webView.loading) { status = 2; return; }
+      NSArray *rules = ebGuardRules(rulesJSON);
+      if (!rules) { status = 5; return; }
+      owner.navigationRules = rules;
+      __weak WKWebViewImpl *weakOwner = owner;
+      owner.navigationGuard = ^BOOL(NSString *url) {
+        WKWebViewImpl *live = weakOwner;
+        return live && !live.isRemoved && !g_eventLoopStopping.load() &&
+               globalAbstractViews[@(live.webviewId)] == live && url.length &&
+               url.UTF8String && guard(live.webviewId, url.UTF8String) &&
+               [live shouldAllowNavigationToURL:url];
+      };
+      owner.policyEligible = NO;
+      [owner attachPolicy];
+      status = 0;
+      return;
+    }
+  });
+  return status;
 }
 
 // Only WKWebView exposes document-scoped replies here. Permission delegates

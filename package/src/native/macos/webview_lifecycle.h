@@ -14,6 +14,8 @@
 }
 @property(nonatomic) uint32_t webviewId;
 @property(nonatomic, strong) EBWebviewPolicy *policy;
+@property(nonatomic, copy) BOOL (^navigationGuard)(NSString *url);
+- (BOOL)guardAllowsAction:(WKNavigationAction *)action;
 - (BOOL)isLiveLifecycleSource;
 - (void)blockedNavigation:(WKNavigationAction *)action;
 @end
@@ -28,6 +30,14 @@
       selector == @selector(webView:didStartProvisionalNavigation:))
     return _policy || electrobun::lifecycle::hasHandler();
   return [super respondsToSelector:selector];
+}
+
+- (BOOL)guardAllowsAction:(WKNavigationAction *)action {
+  if (!_navigationGuard) return YES;
+  if (!action.targetFrame || action.shouldPerformDownload ||
+      ((action.modifierFlags & NSEventModifierFlagCommand) &&
+       action.navigationType == WKNavigationTypeLinkActivated)) return NO;
+  return _navigationGuard(action.request.URL.absoluteString);
 }
 
 - (void)blockedNavigation:(WKNavigationAction *)action {
@@ -58,6 +68,10 @@
 
 - (void)webView:(WKWebView *)view
     didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation {
+  if (_navigationGuard && !_navigationGuard(view.URL.absoluteString)) {
+    [view stopLoading];
+    return;
+  }
   if ([self acceptNavigation:navigation terminal:NO])
     electrobun::lifecycle::emit(_webviewId, electrobun::lifecycle::redirected,
                                 view.URL.absoluteString.UTF8String);
@@ -65,6 +79,13 @@
 
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)response
     decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
+  // Redirects need not pass through the action delegate again. Check the
+  // response before committing the new document or starting any download.
+  if (_navigationGuard && (!response.canShowMIMEType ||
+      !_navigationGuard(response.response.URL.absoluteString))) {
+    decide(WKNavigationResponsePolicyCancel);
+    return;
+  }
   if (response.isForMainFrame && _loading && self.isLiveLifecycleSource) {
     if (!response.canShowMIMEType) {
       [_policy revoke];
