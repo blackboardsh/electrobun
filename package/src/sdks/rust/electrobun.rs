@@ -485,6 +485,93 @@ impl<'a> WindowOptions<'a> {
     }
 }
 
+/// Permanent dispatcher on the event producer's thread. Only enqueue the
+/// webview ID. Never block, unwind, or drop the final Core reference here.
+pub type WebviewLifecycleWakeHandler = extern "C" fn(u32);
+type SetLifecycleWakeFn = unsafe extern "C" fn(Option<WebviewLifecycleWakeHandler>) -> u32;
+type ReadLifecycleFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewLifecyclePhase {
+    Started,
+    Redirected,
+    Committed,
+    Finished,
+    Failed,
+    Blocked,
+    /// Remove the view and recreate it with a fresh ID.
+    RendererGone,
+    Cancelled,
+    Destroyed,
+}
+
+/// Authoritative native main-document event, independent of page messages.
+/// A gap in a view's sequence means older events were dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebviewLifecycleEvent {
+    pub webview_id: u32,
+    pub sequence: u64,
+    pub navigation_id: u64,
+    pub document_epoch: u64,
+    pub phase: WebviewLifecyclePhase,
+    pub url: String,
+    /// HTTP status on finish or native failure code when available, otherwise zero.
+    pub code: i32,
+    pub reason: String,
+}
+
+impl WebviewLifecycleEvent {
+    fn decode(view_id: u32, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        use WebviewLifecyclePhase::*;
+        let json = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(json).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, value)| (name == key).then_some(*value))
+                .ok_or(InvalidResponse)
+        };
+        let string = |key| insights_decode_string(get(key)?).ok_or(InvalidResponse);
+        let webview_id = get("webviewId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let sequence = get("sequence")?
+            .parse::<u64>()
+            .map_err(|_| InvalidResponse)?;
+        let phase = match string("phase")?.as_str() {
+            "started" => Started,
+            "redirected" => Redirected,
+            "committed" => Committed,
+            "finished" => Finished,
+            "failed" => Failed,
+            "blocked" => Blocked,
+            "renderer-gone" => RendererGone,
+            "cancelled" => Cancelled,
+            "destroyed" => Destroyed,
+            _ => return Err(InvalidResponse),
+        };
+        let navigation_id = get("navigationId")?.parse().map_err(|_| InvalidResponse)?;
+        if webview_id == 0
+            || webview_id != view_id
+            || sequence == 0
+            || (navigation_id == 0) != matches!(phase, RendererGone | Destroyed)
+        {
+            return Err(InvalidResponse);
+        }
+        Ok(Self {
+            webview_id,
+            sequence,
+            navigation_id,
+            document_epoch: get("documentEpoch")?.parse().map_err(|_| InvalidResponse)?,
+            phase,
+            url: string("url")?,
+            code: get("code")?.parse().map_err(|_| InvalidResponse)?,
+            reason: string("reason")?,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct WebviewCallbacks {
     pub decide_navigation: Option<DecideNavigationHandler>,
@@ -3284,6 +3371,8 @@ pub struct Core {
     installation: InstallationSymbols,
     insights: InsightsSymbols,
     insights_configured: AtomicBool,
+    lifecycle_read: std::sync::OnceLock<Result<ReadLifecycleFn, DesktopError>>,
+    lifecycle_unregister: Mutex<Option<SetLifecycleWakeFn>>,
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
     display_unregister: Mutex<Option<SetDisplayChangeFn>>,
@@ -3455,6 +3544,8 @@ impl Core {
             symbols,
             installation,
             insights,
+            lifecycle_read: std::sync::OnceLock::new(),
+            lifecycle_unregister: Mutex::new(None),
             launch: Mutex::new(LaunchState::default()),
             notification_unregister: Mutex::new(None),
             display_unregister: Mutex::new(None),
@@ -4002,6 +4093,64 @@ impl Core {
             }
         }
         Err("window list changed repeatedly during enumeration".into())
+    }
+
+    fn lifecycle_reader(&self) -> Result<ReadLifecycleFn, DesktopError> {
+        *self
+            .lifecycle_read
+            .get_or_init(|| self.desktop_symbol("electrobunReadWebviewLifecycleEvent"))
+    }
+
+    /// Subscribe once before creating views. Changing the handler or passing
+    /// None to detach clears the backlog. A wake may arrive before creation
+    /// returns. Older cores return Unavailable without using page events.
+    pub fn set_webview_lifecycle_wake_handler(
+        &self,
+        handler: Option<WebviewLifecycleWakeHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetLifecycleWakeFn =
+            self.desktop_symbol("electrobunSetWebviewLifecycleWakeHandler")?;
+        if handler.is_some() {
+            self.lifecycle_reader()?;
+        }
+        let mut unregister = self
+            .lifecycle_unregister
+            .try_lock()
+            .map_err(|_| DesktopError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// Use one reader per view. Drain after creation and on each wake until
+    /// WouldBlock, or InvalidHandle after draining the destroyed event.
+    pub fn read_webview_lifecycle_event(
+        &self,
+        webview_id: u32,
+    ) -> Result<WebviewLifecycleEvent, DesktopError> {
+        use DesktopError::*;
+        const LIMIT: usize = 32768;
+        let read = self.lifecycle_reader()?;
+        // No heap allocation for an empty drain. If the queue overflows,
+        // the next entry can grow between calls, so retry once at the cap.
+        let mut small = [0u8; 2048];
+        let mut large;
+        let mut buf: &mut [u8] = &mut small;
+        loop {
+            let mut len = 0;
+            let status = unsafe { read(webview_id, buf.as_mut_ptr(), buf.len() as u32, &mut len) };
+            match desktop_status(status, len) {
+                Err(BufferTooSmall(n)) if n > buf.len() && n <= LIMIT => {
+                    large = vec![0; LIMIT];
+                    buf = &mut large;
+                }
+                Ok(()) if len > 0 && len as usize <= buf.len() => {
+                    return WebviewLifecycleEvent::decode(webview_id, &buf[..len as usize]);
+                }
+                Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub fn create_webview(&self, options: WebviewOptions<'_>) -> Result<u32, String> {
@@ -5334,6 +5483,14 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if let Some(unregister) = self
+            .lifecycle_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe { unregister(None) };
+        }
         let launch = self.launch.get_mut().unwrap_or_else(|e| e.into_inner());
         if let Some(release) = launch.release.take() {
             unsafe { release() };
@@ -6893,6 +7050,153 @@ EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p,
         assert_eq!(rect_values(pixel), [6., -1.5, 150.75, 30.]);
         let inverse = core.physical_to_logical(&displays[1], pixel).unwrap();
         assert_eq!(rect_values(inverse), rect_values(rect));
+    }
+
+    #[test]
+    fn webview_lifecycle_preserves_exact_values_and_rejects_corrupt_events() {
+        use WebviewLifecyclePhase::*;
+        let sample = r#"{"webviewId":42,"sequence":18446744073709551615,"navigationId":9007199254740993,"documentEpoch":0,"phase":"failed","url":"views://a/\u96ea","code":-2147483648,"reason":"network","future":true}"#;
+        for (tag, phase) in [
+            ("started", Started),
+            ("redirected", Redirected),
+            ("committed", Committed),
+            ("finished", Finished),
+            ("failed", Failed),
+            ("blocked", Blocked),
+            ("cancelled", Cancelled),
+            ("renderer-gone", RendererGone),
+            ("destroyed", Destroyed),
+        ] {
+            let mut json = sample.replace("failed", tag);
+            if matches!(phase, RendererGone | Destroyed) {
+                json = json.replace("9007199254740993", "0");
+            }
+            let event = WebviewLifecycleEvent::decode(42, json.as_bytes()).unwrap();
+            assert_eq!(event.phase, phase);
+            assert_eq!(event.code, i32::MIN);
+            assert_eq!(event.url, "views://a/雪");
+            assert_eq!(event.sequence, u64::MAX);
+            assert_eq!(event.document_epoch, 0);
+            assert_eq!(
+                event.navigation_id,
+                if matches!(phase, RendererGone | Destroyed) {
+                    0
+                } else {
+                    9007199254740993
+                }
+            );
+        }
+        for invalid in [
+            sample.replace("42", "43"),
+            sample.replace("failed", "dom-ready"),
+            sample.replace("9007199254740993", "0"),
+            sample.replace("18446744073709551615", "0"),
+            sample.replace("18446744073709551615", "18446744073709551616"),
+            sample.replace("-2147483648", "-2147483649"),
+            sample.replace("\"network\"", "null"),
+            sample.replace("\"code\":", "\"code\":0,\"code\":"),
+            sample.replace("\"url\"", "\"other\""),
+        ] {
+            assert_eq!(
+                WebviewLifecycleEvent::decode(42, invalid.as_bytes()),
+                Err(DesktopError::InvalidResponse)
+            );
+        }
+    }
+
+    #[test]
+    fn webview_lifecycle_drains_growth_and_detaches_before_unloading() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static void (*observer)(uint32_t);
+    EB_EXPORT uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t)) {
+        if (wake && observer && wake != observer) return 8;
+        observer = wake;
+        record(wake ? "subscribe\n" : "detach\n");
+        if (wake) wake(42);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewLifecycleEvent(uint32_t id, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        static int done;
+        if (!observer) return 1;
+        if (id == 9) return 8;
+        if (id == 10) { *len = 32769; return 7; }
+        if (id == 11) { *len = cap+1; return 0; }
+        if (id != 42 || done) return 6;
+        if (cap < 4096) { *len = 3000; return 7; }
+        const char json[] = "{\"webviewId\":42,\"sequence\":33,\"navigationId\":0,\"documentEpoch\":4,\"phase\":\"destroyed\",\"url\":\"\",\"code\":0,\"reason\":\"\"}";
+        memset(dst, ' ', 4096);
+        memcpy(dst,json,sizeof(json)-1);
+        *len = 4096;
+        done = 1;
+        return 0;
+    }
+    "#,
+        );
+        static VIEW: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(view: u32) {
+            VIEW.store(view as usize, Ordering::Release);
+        }
+        extern "C" fn replacement(_: u32) {}
+        assert_eq!(
+            core.read_webview_lifecycle_event(42),
+            Err(DesktopError::Unavailable)
+        );
+        core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
+        assert_eq!(VIEW.load(Ordering::Acquire), 42);
+        let event = core.read_webview_lifecycle_event(42).unwrap();
+        assert_eq!(event.phase, WebviewLifecyclePhase::Destroyed);
+        assert_eq!(event.sequence, 33);
+        assert_eq!(
+            core.read_webview_lifecycle_event(42),
+            Err(DesktopError::InvalidHandle)
+        );
+        assert_eq!(
+            core.read_webview_lifecycle_event(9),
+            Err(DesktopError::WouldBlock)
+        );
+        for view in [10, 11] {
+            assert_eq!(
+                core.read_webview_lifecycle_event(view),
+                Err(DesktopError::InvalidResponse)
+            );
+        }
+        core.set_webview_lifecycle_wake_handler(None).unwrap();
+        core.set_webview_lifecycle_wake_handler(Some(wake)).unwrap();
+        assert_eq!(
+            core.set_webview_lifecycle_wake_handler(Some(replacement)),
+            Err(DesktopError::WouldBlock)
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "subscribe\ndetach\nsubscribe\ndetach\nunload\n"
+        );
+    }
+
+    #[test]
+    fn webview_lifecycle_requires_native_reader_before_subscribing() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t)) {
+        record("unexpected subscription\n");
+        return 0;
+    }
+    "#,
+        );
+        extern "C" fn wake(_: u32) {}
+        assert_eq!(
+            core.set_webview_lifecycle_wake_handler(Some(wake)),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.read_webview_lifecycle_event(1),
+            Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
     }
 
     #[test]
