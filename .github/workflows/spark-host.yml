@@ -25,6 +25,8 @@ jobs:
           version: 0.17.0
       - name: Check Spark host without a desktop
         run: sh package/src/hop/native/test-linux.sh
+      - name: Measure Spark overlay composition
+        uses: ./.github/actions/spark-scene
 
   webkitgtk:
     runs-on: ubuntu-24.04
@@ -87,3 +89,5 @@ jobs:
           nuget install Microsoft.Web.WebView2 -ExcludeVersion -OutputDirectory "$env:RUNNER_TEMP" -NonInteractive
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node scripts/test-spark-webview2.mjs
+      - name: Measure Spark overlay composition
+        uses: ./.github/actions/spark-scene
