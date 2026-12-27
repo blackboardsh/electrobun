@@ -1,65 +1,164 @@
-name: Runtime smoke checks
-
+name: Compare native UI with and without software Direct3D on the primary adapter
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
+  actions: read
 jobs:
   native:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - {runner: windows-2025, target: windows-x64, archive: win-x64}
+          - {runner: windows-11-arm, target: windows-arm64, archive: win-arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 32
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        if: runner.os != 'macOS'
         with:
-          channel: canary
+          python-version: '3.12'
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - name: Prepare secondary Windows desktop shell
+        if: matrix.target == 'windows-arm64'
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
+        run: |
+          # Windows ARM images can leave first-sign-in privacy setup covering
+          # all app windows and blocking Shell_NotifyIcon, even with Explorer
+          # running. Suppress that experience on this disposable CI machine.
+          # https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience
+          foreach ($root in @('HKLM:', 'HKCU:')) {
+            $policy = "$root\SOFTWARE\Policies\Microsoft\Windows\OOBE"
+            New-Item -Path $policy -Force | Out-Null
+            New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
+          }
+          $runnerSession = (Get-Process -Id $PID).SessionId
+          $setupProcesses = Get-Process -Name UserOOBEBroker,CloudExperienceHostBroker,WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $runnerSession
+          if ($setupProcesses) {
+            $setupProcesses | Stop-Process -Force
+            Start-Sleep -Seconds 3
+          }
+          # First-login setup can leave a Start menu flyout covering the apps.
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Seconds 1
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DesktopShell {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            public static extern IntPtr FindWindow(string className, string title);
+          }
+          '@
+          Write-Host "Runner session: $((Get-Process -Id $PID).SessionId)"
+          if ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
+            Write-Host 'Starting Explorer for notification-area tests.'
+            Start-Process "$env:WINDIR\explorer.exe"
+          }
+          $deadline = (Get-Date).AddSeconds(30)
+          while ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
+            if ((Get-Date) -gt $deadline) {
+              throw 'Windows shell notification area is unavailable in the runner session.'
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          Write-Host 'Windows shell notification area is ready.'
+
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52154198817'
+          name: electrobun-core-${{ matrix.archive }}
+          path: archive
+      - name: Prepare the same kit with two matched sets of UI runners
+        shell: bash
+        run: |
+          mkdir -p kit old results
+          tar -xzf "archive/electrobun-core-${{ matrix.archive }}.tar.gz" -C kit
+          git archive 8f1d6148 package/src/hop/native |tar xf - -C old
+          git diff --name-only 8f1d6148 HEAD -- package/src
+          git diff --exit-code 8f1d6148 HEAD -- package/src/ui-core
+          unset ZIG
+          python -u - <<'PY'
+          from pathlib import Path
+          import json, os, shutil, subprocess, platform, sys
+          repo=Path.cwd()
+          kit=repo/'kit'
+          base=repo/'baseline'
+          candidate=repo/'candidate'
+          layers=repo/'package/src/hop/native'
+          tree=repo/'package/src/ui-core'
+          source=layers/'build-target.py'
+          sdk=kit/json.loads((kit/'native-devkit.json').read_text())['layout']['sdks']['zig']['root']
+          shaders=sdk/'spark-native/shaders'
+          assert shaders.is_dir(), shaders
+          print('Verified kit, using staged shaders', list(shaders.iterdir()))
+          for stage in (base,candidate): shutil.copytree(kit, stage)
+          # Keep the release build preparation and the exact two UI Zig build commands.
+          # Only the Windows UI adapter policy changes. Both runners have the same guest, shaders, Zig cache, fonts and zwasm.
+          setup=source.read_text()
+          setup=setup[:setup.index('    run(ZIG, "build", *scene_flags, *sdk_flags, cwd=dest)')]
+          setup=setup.replace('run(sys.executable, "spirv.py", dest)', 'shutil.copyfile(Path.cwd() / "shared/shader.inc", dest / "shader.inc")')
+          setup+="""
+              import hashlib
+              ext = ".exe" if win else ""
+              for stage, ui in [(Path.cwd()/"baseline", SRC/"ui-core"),
+                                (Path.cwd()/"candidate", SRC/"ui-core")]:
+                  native = Path.cwd()/"old/package/src/hop/native" if stage.name == "baseline" else HERE
+                  run(*cxx, "-DHOP_SPARK_RUNNER", "-I", args.ui_shaders.resolve(), "-c", native / "component_windows.cpp", "-o", dest / "component.o")
+                  sdk_args=[("-Dui="+str(ui / "src/root.zig") if flag.startswith("-Dui=") else flag) for flag in sdk_flags]
+                  for mode, name, options in [("ReleaseSmall", "hop-ui", ["-Dwith-worker=true"]), ("ReleaseFast", "hop-ui-fast", ["-Daot=true"])]:
+                      run(ZIG, "build", "-Dtarget=" + zig_target, "-Doptimize=" + mode, "-Dbundle-thunder=false", *options, *sdk_args, cwd=dest)
+                      binary = stage / (name+ext)
+                      shutil.copy2(dest / "zig-out/bin" / (name+ext), binary)
+                      print(stage.name,name,binary.stat().st_size, hashlib.sha256(binary.read_bytes()).hexdigest(),flush=True)
+          main()
+          """
+          sys.argv=[str(source),'--stage-devkit',str(candidate),'--ui-shaders',str(shaders),'--out',str(repo/'build')]
+          exec(compile(setup,str(source),'exec'),{'__file__':str(source),'__name__':'ui_perf'})
+          PY
+      - name: Exercise adapter policy and real WARP pixels
+        shell: pwsh
+        run: |
+          $sdk = (Get-Content kit/native-devkit.json -Raw | ConvertFrom-Json).layout.sdks.zig.root
+          node package/src/hop/native/test-presenters.mjs "kit/$sdk/spark-native/shaders"
+      - name: Alternate packaged Studio and 2000-line editor launches
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ZIG
+          for path in auto cpu; do
+            flag=""
+            if [ "$path" == "cpu" ];then flag=--cpu;fi
+            for scene in editor studio;do
+              workload=""
+              if [ "$scene" == "editor" ];then workload=--editor;fi
+              python -B package/scripts/perf/app/studio.py --devkit candidate --baseline-devkit baseline --samples 8 --idle-seconds 1 --order abba --mode both $flag $workload > "results/$path-$scene.json"
+              node -p "JSON.stringify(require('./results/$path-$scene.json').balancedDeltas)"
+            done
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: studio-basic-${{ matrix.target }}
+          path: results/*.json
+          if-no-files-found: warn
