@@ -231,7 +231,7 @@ test("graphical installer creates a missing profile and preserves data through n
       assert.equal(manifest.desktop_entry, join(home, "Desktop", `${name}.desktop`));
       for (const path of [manifest.application_entry, manifest.desktop_entry]) assert.ok(existsSync(path), `missing registered desktop entry: ${path}`);
       const desktop = await readFile(manifest.application_entry, "utf8");
-      assert.ok(desktop.includes(`Exec="${join(app, "bin", "launcher")}" %U\n`));
+      assert.ok(desktop.includes(`Exec="${join(app, "bin", "launcher")}" --electrobun-open -- %U\n`));
       assert.ok(desktop.includes(`MimeType=x-scheme-handler/${scheme};${mime};\n`));
       assert.match(manifest.mime_package_sha256, /^[a-f0-9]{64}$/);
       for (const type of [`x-scheme-handler/${scheme}`, mime]) {
@@ -244,15 +244,22 @@ test("graphical installer creates a missing profile and preserves data through n
       assert.equal(info.code, 0, info.stderr);
       assert.ok(info.stdout.includes(mime), info.stdout);
       // Launch only the isolated fixture, without changing user defaults.
+      async function launchWithGio(...items) {
+        await rm(launchArgs, { force: true });
+        await rm(sentinel, { force: true });
+        const launched = await run("gio", ["launch", manifest.application_entry, ...items], "launch desktop entry");
+        assert.equal(launched.code, 0, launched.stderr);
+        // The launcher writes its sentinel only after the argv file is closed.
+        await waitFor("GIO to deliver the launch", () => existsSync(sentinel));
+        return (await readFile(launchArgs, "utf8")).trimEnd().split("\n");
+      }
       const url = `${scheme}://callback/abc?name=a%20b&status=ok`;
-      await rm(launchArgs, { force: true });
-      const launched = await run("gio", ["launch", manifest.application_entry, url, document], "launch desktop entry with arguments");
-      assert.equal(launched.code, 0, launched.stderr);
-      await waitFor("GIO to deliver the URL and document", () => existsSync(launchArgs));
-      const args = (await readFile(launchArgs, "utf8")).trimEnd().split("\n");
-      assert.equal(args.length, 2);
-      assert.equal(args[0], url);
-      assert.ok([document, pathToFileURL(document).href].includes(args[1]), args[1]);
+      const args = await launchWithGio(url, document);
+      assert.equal(args.length, 4);
+      assert.deepEqual(args.slice(0, 3), ["--electrobun-open", "--", url]);
+      assert.ok([document, pathToFileURL(document).href].includes(args[3]), args[3]);
+      // A menu launch expands %U to zero arguments, never a literal field code.
+      assert.deepEqual(await launchWithGio(), ["--electrobun-open", "--"]);
     }
     return manifest;
   }

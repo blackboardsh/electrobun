@@ -2529,6 +2529,8 @@ fn desktopEntryInstallName(source_name: []const u8) ?[]const u8 {
     return source_name;
 }
 
+const linuxOpenArguments = " --electrobun-open -- %U";
+
 fn rewriteDesktopEntry(
     allocator: std.mem.Allocator,
     desktop_content: []const u8,
@@ -2550,7 +2552,7 @@ fn rewriteDesktopEntry(
             try result.appendSlice(allocator, "Exec=\"");
             try result.appendSlice(allocator, escaped_launcher_path);
             if (in_entry and mime_types.len != 0) {
-                try result.appendSlice(allocator, "\" %U\nMimeType=");
+                try result.appendSlice(allocator, "\"" ++ linuxOpenArguments ++ "\nMimeType=");
                 try result.appendSlice(allocator, mime_types);
                 try result.append(allocator, '\n');
             } else try result.appendSlice(allocator, "\"\n");
@@ -4289,7 +4291,10 @@ fn linuxDesktopEntryTargetsLauncher(
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         if (!std.mem.startsWith(u8, line, "Exec=")) continue;
         const value = line["Exec=".len..];
-        const quoted_path = if (std.mem.endsWith(u8, value, " %U")) value[0 .. value.len - 3] else value;
+        // Both generations are ours, but arbitrary extra flags are not.
+        const quoted_path = for ([_][]const u8{ linuxOpenArguments, " %U" }) |suffix| {
+            if (std.mem.endsWith(u8, value, suffix)) break value[0 .. value.len - suffix.len];
+        } else value;
         const parsed_path = (try unescapeLinuxDesktopExecPath(allocator, quoted_path)) orelse return false;
         defer allocator.free(parsed_path);
         if (!std.mem.eql(u8, parsed_path, launcher_path)) return false;
@@ -9636,6 +9641,19 @@ test "Linux pinned roots reject a symlinked XDG intermediate" {
         error.InvalidUninstallLocation,
         openLinuxAbsoluteDirNoSymlinks(linked_root),
     );
+}
+
+test "Linux association launch arguments separate opens from CLI flags and retain old ownership" {
+    const a = std.testing.allocator;
+    const launcher = "/home/文 書/bin/launcher";
+    const prefix = "[Desktop Entry]\nExec=\"" ++ launcher ++ "\"";
+    const rewritten = try rewriteDesktopEntry(a, "[Desktop Entry]\nExec=launcher\n", launcher, null, "text/plain;");
+    defer a.free(rewritten);
+    try std.testing.expectEqualStrings(prefix ++ " --electrobun-open -- %U\nMimeType=text/plain;\n", rewritten);
+    try std.testing.expect(try linuxDesktopEntryTargetsLauncher(a, rewritten, launcher));
+    try std.testing.expect(try linuxDesktopEntryTargetsLauncher(a, prefix ++ " %U\n", launcher));
+    try std.testing.expect(!try linuxDesktopEntryTargetsLauncher(a, prefix ++ " --automation --electrobun-open -- %U\n", launcher));
+    try std.testing.expect(!try linuxDesktopEntryTargetsLauncher(a, prefix ++ " --electrobun-open -- %U --uninstall\n", launcher));
 }
 
 test "Linux desktop entry launcher paths are escaped" {

@@ -13,6 +13,13 @@ const Value = struct {
     key: []const u8,
     name: []const u8,
     data: []const u8,
+
+    // Only a matching prior installation may migrate the exact old command.
+    // Never adopt a different executable, argument list, or registry value.
+    fn matchesLegacyCommand(self: Value, actual: []const u8, legacy: []const u8) bool {
+        return self.name.len == 0 and std.mem.endsWith(u8, self.key, "\\shell\\open\\command") and
+            std.mem.eql(u8, actual, legacy);
+    }
 };
 
 const Plan = struct {
@@ -29,7 +36,7 @@ const Plan = struct {
         if (protocol) try self.add(root, "URL Protocol", "");
         try self.add(try fmt(self.a, "{s}\\DefaultIcon", .{root}), "", try fmt(self.a, "\"{s}\",0", .{launcher}));
         const command = try fmt(self.a, "{s}\\shell\\open\\command", .{root});
-        try self.add(command, "", try fmt(self.a, "\"{s}\" -- \"%1\"", .{launcher}));
+        try self.add(command, "", try fmt(self.a, "\"{s}\" --electrobun-open -- \"%1\"", .{launcher}));
     }
 };
 
@@ -94,6 +101,7 @@ fn reconcile(a: Allocator, registry: anytype, app: App, config: associations.Con
         old_app.display = stored.display;
     }
     const next = try app.plan(a, config);
+    const legacy = try fmt(a, "\"{s}\" -- \"%1\"", .{app.launcher});
     // An identical refresh should only repair missing values. Avoid taking
     // working handlers offline or broadcasting redundant shell notifications.
     const unchanged = prior != null and next.values.items.len != 0 and
@@ -111,7 +119,7 @@ fn reconcile(a: Allocator, registry: anytype, app: App, config: associations.Con
             else => return err,
         }) orelse continue;
         // Preserve values changed by a different application or by the user.
-        if (!std.mem.eql(u8, actual, value.data)) continue;
+        if (!std.mem.eql(u8, actual, value.data) and !value.matchesLegacyCommand(actual, legacy)) continue;
         try registry.put(value.key, value.name, null);
         undo.appendAssumeCapacity(.{ .value = value, .old = actual });
     }
@@ -119,10 +127,10 @@ fn reconcile(a: Allocator, registry: anytype, app: App, config: associations.Con
         const previous = try registry.get(value.key, value.name);
         if (previous) |data| {
             if (std.mem.eql(u8, data, value.data)) continue;
-            return error.LaunchAssociationConflict;
+            if (!unchanged or !value.matchesLegacyCommand(data, legacy)) return error.LaunchAssociationConflict;
         }
         try registry.put(value.key, value.name, value.data);
-        undo.appendAssumeCapacity(.{ .value = value, .old = null });
+        undo.appendAssumeCapacity(.{ .value = value, .old = previous });
     }
     if (undo.items.len != 0) registry.changed();
 }
@@ -262,7 +270,7 @@ test "Windows handlers quote Unicode paths, isolate channels and preserve existi
     for ([_][]const u8{ url_id, file_id }) |id| {
         try std.testing.expect(id.len <= 39);
         const command = (try registry.get(try fmt(a, classes ++ "{s}\\shell\\open\\command", .{id}), "")).?;
-        try std.testing.expectEqualStrings("\"C:\\アプリ Space\\bin\\launcher.exe\" -- \"%1\"", command);
+        try std.testing.expectEqualStrings("\"C:\\アプリ Space\\bin\\launcher.exe\" --electrobun-open -- \"%1\"", command);
     }
     try std.testing.expectEqualStrings("", (try registry.get(classes ++ ".abc\\OpenWithProgids", file_id)).?);
     try std.testing.expectEqualStrings("Other.Application", (try registry.get(classes ++ ".abc", "")).?);
@@ -311,4 +319,45 @@ test "Windows registry strings use returned bytes and ignore unused probe capaci
     for ([_]u32{ 0, 2, 3, 6, 8 }) |invalid| {
         try std.testing.expectError(error.InvalidLaunchAssociation, Registry.decodeString(a, &buffer, invalid));
     }
+}
+
+test "Windows marker upgrade, conflict rollback and uninstall accept only owned commands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var registry: MemoryRegistry = .{ .a = a };
+    const app = try App.init(a, "example.test", "stable", "C:\\App Space\\launcher.exe", "Example");
+    const config = try associations.parse(a,
+        \\{"schemaVersion":1,"fileAssociations":[{"name":"Doc","ext":["abc"]}],"urlSchemes":["example"]}
+    );
+    const file = try fmt(a, classes ++ "{s}.File\\shell\\open\\command", .{app.id});
+    const url = try fmt(a, classes ++ "{s}.URL\\shell\\open\\command", .{app.id});
+    const legacy = "\"C:\\App Space\\launcher.exe\" -- \"%1\"";
+    const current = "\"C:\\App Space\\launcher.exe\" --electrobun-open -- \"%1\"";
+    const foreign = "\"C:\\App Space\\launcher.exe\" --extra -- \"%1\"";
+
+    // A matching executable alone is not proof of a previous installation.
+    try registry.put(file, "", legacy);
+    try std.testing.expectError(error.LaunchAssociationConflict, reconcile(a, &registry, app, config));
+    try std.testing.expectEqual(1, registry.values.count());
+    try registry.put(file, "", null);
+    try reconcile(a, &registry, app, config);
+    try registry.put(file, "", legacy);
+    try registry.put(url, "", foreign);
+    try std.testing.expectError(error.LaunchAssociationConflict, reconcile(a, &registry, app, config));
+    try std.testing.expectEqualStrings(legacy, (try registry.get(file, "")).?);
+    try std.testing.expectEqualStrings(foreign, (try registry.get(url, "")).?);
+
+    try registry.put(url, "", legacy);
+    try reconcile(a, &registry, app, config);
+    try std.testing.expectEqualStrings(current, (try registry.get(file, "")).?);
+    try std.testing.expectEqualStrings(current, (try registry.get(url, "")).?);
+    try std.testing.expectEqual(2, registry.notifications);
+
+    try registry.put(file, "", legacy);
+    try registry.put(url, "", foreign);
+    try reconcile(a, &registry, app, .{});
+    try std.testing.expect(try registry.get(file, "") == null);
+    try std.testing.expectEqualStrings(foreign, (try registry.get(url, "")).?);
+    try std.testing.expectEqual(1, registry.values.count());
 }

@@ -1616,7 +1616,7 @@ function assertLaunchRegistration(paths, installed) {
 		[classes + launchSuffix + "\\OpenWithProgids", fileId, ""],
 		[classes + urlId, "URL Protocol", ""],
 		...[fileId, urlId].map((id) => [
-			classes + id + "\\shell\\open\\command", "", '"' + paths.launcher + '" -- "%1"',
+			classes + id + "\\shell\\open\\command", "", '"' + paths.launcher + '" --electrobun-open -- "%1"',
 		]),
 	];
 	const script = checks.map(([key, field, expected]) => {
