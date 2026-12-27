@@ -138,7 +138,9 @@ const host_message_batch_raw_byte_limit: usize = 1024 * 1024;
 // every idle tick.
 const host_message_batch_error_length: u32 = std.math.maxInt(u32);
 
+const tray_ops = @import("tray.zig");
 const TrayState = struct {
+    options: tray_ops.Options = .{},
     title: [:0]u8,
     image: [:0]u8,
     menu_config: ?[:0]u8,
@@ -522,6 +524,7 @@ fn replaceOptionalOwnedZ(target: *?[:0]u8, input: [*:0]const u8) bool {
 
 fn freeTrayState(state: *TrayState) void {
     allocator.free(state.title);
+    if (state.options.tooltip) |text| allocator.free(text);
     allocator.free(state.image);
     if (state.menu_config) |menu_config| {
         allocator.free(menu_config);
@@ -2275,9 +2278,20 @@ fn createNativeTrayForState(tray_id: u32, state: *TrayState) bool {
     state.ptr = tray_ptr;
     state.visible = true;
 
-    if (state.menu_config) |menu_config| {
-        const set_native_tray_menu = lookupNativeSymbol(SetNativeTrayMenuFn, "setTrayMenu") orelse return false;
-        set_native_tray_menu(tray_ptr, menu_config.ptr);
+    const restored = state.options.restore(tray_ptr, state.menu_config, lookupOptionalNativeSymbol);
+    if (restored != .ok) {
+        hideNativeTray(state);
+        setLastError("Failed to restore tray options: {s}", .{@tagName(restored)});
+        return false;
+    }
+    if (!state.options.live_menu) {
+        if (state.menu_config) |menu_config| {
+            const set_native_tray_menu = lookupNativeSymbol(SetNativeTrayMenuFn, "setTrayMenu") orelse {
+                hideNativeTray(state);
+                return false;
+            };
+            set_native_tray_menu(tray_ptr, menu_config.ptr);
+        }
     }
 
     return true;
@@ -5743,13 +5757,12 @@ export fn createTray(
         setLastError("Failed to allocate tray title: {s}", .{@errorName(err)});
         return 0;
     };
-    errdefer allocator.free(owned_title);
 
     const owned_image = dupeZ(image) catch |err| {
+        allocator.free(owned_title);
         setLastError("Failed to allocate tray image: {s}", .{@errorName(err)});
         return 0;
     };
-    errdefer allocator.free(owned_image);
 
     const tray_id = next_tray_id;
     next_tray_id += 1;
@@ -5765,6 +5778,8 @@ export fn createTray(
         .ptr = null,
         .visible = false,
     }) catch |err| {
+        allocator.free(owned_title);
+        allocator.free(owned_image);
         setLastError("Failed to store tray state: {s}", .{@errorName(err)});
         return 0;
     };
@@ -5876,11 +5891,91 @@ export fn setTrayMenu(tray_id: u32, menu_config: [*:0]const u8) void {
     if (!replaceOptionalOwnedZ(&state.menu_config, menu_config)) {
         return;
     }
+    state.options.live_menu = false;
 
     if (state.ptr) |tray_ptr| {
         const set_native_tray_menu = lookupNativeSymbol(SetNativeTrayMenuFn, "setTrayMenu") orelse return;
         set_native_tray_menu(tray_ptr, state.menu_config.?.ptr);
     }
+}
+
+export fn electrobunSetTrayTooltip(id: u32, text: ?[*:0]const u8) api.Status {
+    const bytes = std.mem.span(text orelse return .invalid_argument);
+    if (bytes.len > 4096 or !std.unicode.utf8ValidateSlice(bytes)) return .invalid_argument;
+    if (builtin.os.tag == .windows and (std.unicode.calcUtf16LeLen(bytes) catch return .invalid_argument) > 127) return .invalid_argument;
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(tray_ops.TextSetter, "electrobunSetTrayTooltip") orelse return .unavailable;
+    return tray_ops.replace(allocator, &state.options.tooltip, state.ptr, set, bytes);
+}
+
+export fn electrobunSetTrayClickHandler(id: u32, handler: ?StatusItemHandler) api.Status {
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(tray_ops.ClickSetter, "electrobunSetTrayClickHandler") orelse return .unavailable;
+    if (state.ptr) |ptr| {
+        const result = tray_ops.status(set(ptr, handler));
+        if (result != .ok) return result;
+    }
+    state.options.click = handler;
+    return .ok;
+}
+
+export fn electrobunSetTrayMenuTrigger(id: u32, trigger: u32) api.Status {
+    if (trigger > 4) return .invalid_argument;
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const set = lookupOptionalNativeSymbol(tray_ops.TriggerSetter, "electrobunSetTrayMenuTrigger") orelse return .unavailable;
+    if (state.ptr) |ptr| {
+        const result = tray_ops.status(set(ptr, trigger));
+        if (result != .ok) return result;
+    }
+    state.options.trigger = trigger;
+    return .ok;
+}
+
+export fn electrobunUpdateTrayMenu(id: u32, json: ?[*:0]const u8) api.Status {
+    const state = tray_registry.getPtr(id) orelse return .invalid_handle;
+    const bytes = std.mem.span(json orelse return .invalid_argument);
+    if (bytes.len > 1 << 20) return .invalid_argument;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch |err|
+        return if (err == error.OutOfMemory) .failed else .invalid_argument;
+    defer parsed.deinit();
+    if (!validTrayItems(parsed.value, 0)) return .invalid_argument;
+    const set = lookupOptionalNativeSymbol(tray_ops.TextSetter, "electrobunUpdateTrayMenu") orelse return .unavailable;
+    const result = tray_ops.replace(allocator, &state.menu_config, state.ptr, set, bytes);
+    if (result == .ok) state.options.live_menu = true;
+    return result;
+}
+
+export fn electrobunPopupTrayMenu(id: u32, position: u32, x: f64, y: f64) api.Status {
+    if (position > 2) return .invalid_argument;
+    if (position == 2 and (!std.math.isFinite(x) or !std.math.isFinite(y) or
+        @abs(x) > std.math.maxInt(i32) or @abs(y) > std.math.maxInt(i32))) return .invalid_argument;
+    const state = tray_registry.get(id) orelse return .invalid_handle;
+    if (state.menu_config == null or state.ptr == null) return .unavailable;
+    const popup = lookupOptionalNativeSymbol(tray_ops.Popup, "electrobunPopupTrayMenu") orelse return .unavailable;
+    // Menu actions can remove or replace this tray before the call returns.
+    return tray_ops.status(popup(state.ptr, position, if (position == 2) x else 0, if (position == 2) y else 0));
+}
+
+export fn electrobunGetTrayBounds(id: u32, out: ?*display_geometry.Rect) api.Status {
+    const rect = out orelse return .invalid_argument;
+    const state = tray_registry.get(id) orelse return .invalid_handle;
+    const ptr = state.ptr orelse return .unavailable;
+    const get = lookupOptionalNativeSymbol(tray_ops.Bounds, "electrobunGetTrayBounds") orelse return .unavailable;
+    return tray_ops.readBounds(get, ptr, rect);
+}
+
+export fn electrobunGetTrayPopupBounds(id: u32, width: f64, height: f64, gap: f64, out: ?*display_geometry.Rect) api.Status {
+    const rect = out orelse return .invalid_argument;
+    if (!(width > 0 and height > 0 and gap >= 0) or
+        !std.math.isFinite(width) or !std.math.isFinite(height) or !std.math.isFinite(gap)) return .invalid_argument;
+    var icon: display_geometry.Rect = undefined;
+    const result = electrobunGetTrayBounds(id, &icon);
+    if (result != .ok) return result;
+    const release = lookupOptionalNativeSymbol(DisplayRelease, "freeDisplayJSON") orelse return .unavailable;
+    const get = lookupOptionalNativeSymbol(DisplayGetter, "getAllDisplays") orelse return .unavailable;
+    const json = get() orelse return .failed;
+    defer release(json);
+    return tray_ops.anchor(allocator, std.mem.span(json), icon, width, height, gap, rect);
 }
 
 export fn removeTray(tray_id: u32) void {
@@ -8189,6 +8284,52 @@ test "tray replacement rejects stale IDs and preserves a valid menu after bad in
         try std.testing.expect(electrobun_core_last_error()[0] != 0);
         try std.testing.expectEqualStrings(good, tray_registry.get(1).?.menu_config.?);
     }
+}
+
+test "tray extensions reject stale handles and invalid input without changing hidden menus" {
+    const t = std.testing;
+    const id = 197;
+    const before = display_geometry.Rect{ .x = 2, .y = 3, .width = 4, .height = 5 };
+    var bounds = before;
+    try t.expectEqual(.invalid_handle, electrobunSetTrayClickHandler(id, null));
+    try t.expectEqual(.invalid_handle, electrobunSetTrayMenuTrigger(id, 3));
+    try t.expectEqual(.invalid_handle, electrobunSetTrayTooltip(id, ""));
+    try t.expectEqual(.invalid_handle, electrobunGetTrayBounds(id, &bounds));
+    try t.expectEqual(.invalid_handle, electrobunGetTrayPopupBounds(id, 1, 2, 0, &bounds));
+    const previous = tray_registry;
+    tray_registry = .init(t.allocator);
+    defer {
+        tray_registry.deinit();
+        tray_registry = previous;
+    }
+    try tray_registry.put(id, .{
+        .title = try dupeZ("T"),
+        .image = try dupeZ(""),
+        .menu_config = try dupeZ("[]"),
+        .is_template = false,
+        .width = 16,
+        .height = 16,
+        .visible = false,
+        .ptr = null,
+        .handler = null,
+    });
+    defer removeTray(id);
+    try t.expectEqual(.invalid_argument, electrobunSetTrayMenuTrigger(id, 5));
+    try t.expectEqual(.invalid_argument, electrobunSetTrayTooltip(id, null));
+    try t.expectEqual(.invalid_argument, electrobunSetTrayTooltip(id, "\xff"));
+    const oversized: [4097:0]u8 = @splat(97);
+    try t.expectEqual(.invalid_argument, electrobunSetTrayTooltip(id, &oversized));
+    try t.expectEqual(.invalid_argument, electrobunPopupTrayMenu(id, 3, 0, 0));
+    try t.expectEqual(.invalid_argument, electrobunPopupTrayMenu(id, 2, std.math.nan(f64), 0));
+    try t.expectEqual(.unavailable, electrobunPopupTrayMenu(id, 2, -500, -100));
+    try t.expectEqual(.invalid_argument, electrobunGetTrayBounds(id, null));
+    try t.expectEqual(.unavailable, electrobunGetTrayBounds(id, &bounds));
+    try t.expectEqual(.invalid_argument, electrobunGetTrayPopupBounds(id, 0, 2, 1, &bounds));
+    try t.expectEqual(.invalid_argument, electrobunGetTrayPopupBounds(id, 1, 2, std.math.inf(f64), &bounds));
+    try t.expectEqual(.unavailable, electrobunGetTrayPopupBounds(id, 1, 2, 3, &bounds));
+    try t.expectEqual(before, bounds);
+    try t.expectEqual(.invalid_argument, electrobunUpdateTrayMenu(id, "[{\"submenu\":[{\"label\":1}]}]"));
+    try t.expectEqualStrings("[]", tray_registry.get(id).?.menu_config.?);
 }
 
 test "launch ABI validates storage and consumes exactly one complete payload" {

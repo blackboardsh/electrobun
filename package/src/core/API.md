@@ -476,6 +476,54 @@ same input and output rectangle. No function retains these pointers.
   rasterizing separately on each display. The snapshot lacks an absolute
   physical desktop origin, so these conversions cannot infer one.
 
+## Tray controls and placement
+
+```c
+uint32_t electrobunSetTrayTooltip(uint32_t id, const char *text);
+uint32_t electrobunSetTrayClickHandler(uint32_t id, void (*handler)(uint32_t id, const char *json));
+uint32_t electrobunSetTrayMenuTrigger(uint32_t id, uint32_t trigger);
+uint32_t electrobunUpdateTrayMenu(uint32_t id, const char *menuJson);
+uint32_t electrobunPopupTrayMenu(uint32_t id, uint32_t position, double x, double y);
+uint32_t electrobunGetTrayBounds(uint32_t id, double out4[4]);
+uint32_t electrobunGetTrayPopupBounds(uint32_t id, double width, double height, double gap, double out4[4]);
+```
+
+Use the existing tray ID and serialize calls on the owning host thread. Each
+operation returns a Core status. Support varies by desktop and wrapper version.
+Treat unavailable as a missing capability. An unknown or removed tray returns
+invalid_handle. Core caches successful settings on hide and reapplies them on
+show. Setting a hidden tray stages its value if the wrapper exports the setter.
+If a native setter rejects it on show, the tray stays hidden. A failed update
+leaves the previous setting intact. Removal frees cached strings.
+
+- Tooltip input is NUL-terminated UTF-8 up to 4096 bytes. Windows allows at
+  most 127 UTF-16 code units. An empty string clears the tooltip.
+- The optional click handler receives borrowed UTF-8 JSON such as
+  `{"button":2,"modifiers":5}`. Buttons are 0 unknown, 1 left, 2 right and
+  3 middle. Modifier bits are 1 Shift, 2 Control, 4 Alt/Option and 8 Meta/Command.
+  This supplements the existing tray action callback. Pass NULL to detach.
+  Keep the handler alive through delivery of any already queued callbacks.
+- Triggers are 0 platform default, 1 left, 2 right, 3 either and 4 manual.
+  Popup position 0 anchors to the tray, 1 uses the cursor and 2 uses explicit
+  global logical x and y, which may be negative. A hidden tray or missing menu
+  returns unavailable. A successful call can queue the popup. It does not imply
+  the user selected an item.
+- Update takes a complete UTF-8 JSON menu array in the existing `setTrayMenu`
+  format, up to 1 MiB. Pass `[]` to clear. When a native menu is tracking,
+  the wrapper may defer application until close or return would_block.
+- Both bounds calls write x, y, width and height as four consecutive doubles
+  only on success. Coordinates match top-left logical display snapshots.
+  Missing or hidden icons return unavailable. Popup bounds use the display
+  with the largest overlap, position the window inward from the nearest
+  work-area edge, then clamp position and size to that work area. Supply finite
+  positive dimensions and a finite nonnegative gap. No strings change ownership.
+  The legacy `getTrayBounds` keeps its original coordinates and ownership.
+
+Native wrappers export the same names with a tray pointer replacing the ID
+except for popup bounds, which Core computes. Wrappers consume setter inputs
+synchronously, route detailed clicks through the existing menu dispatcher
+with the numeric ID, and avoid synchronous callbacks while replacing settings.
+
 ## Legacy error text and clipboard ownership
 
 Read and copy `electrobun_core_last_error()` on the OS thread that made the
