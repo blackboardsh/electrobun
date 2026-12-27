@@ -34,6 +34,17 @@ conflicting snapshots and cannot authenticate their origin.
 
 ## Updating history
 
+On a version tag the separate performance workflow selects the most recent
+successful release push on the same Git ancestry. A manual dispatch accepts
+`auto` or an explicit baseline SHA. The job archives `impact-forecast-1`
+before compiling benchmarks. Use this artifact's creation time, and match the
+release and performance runs by repository, tag and full commit. Keep the
+first immutable artifact across retries. When an ancestor is unavailable
+there is no forecast and release coverage stays full. The history scorer
+also checks the actual baseline job matrix and timing before giving credit.
+The later `performance-and-impact` artifact retains the headless UI sample
+and its input history even after the runner cache is evicted.
+
 ```sh
 node package/scripts/test-impact-history.mjs "$FIRST" > history-1.json
 node package/scripts/test-impact-history.mjs "$NEXT" history-1.json > history-2.json
