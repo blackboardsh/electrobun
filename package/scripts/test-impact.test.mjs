@@ -265,3 +265,74 @@ test("the packaged Spark sidecar probe depends on the supervisor and the teardow
 		assert.ok(r.testFiles.includes(src + "hop/native/test-sidecars.mjs"));
 	}
 });
+
+test("Core features reach the native bindings, Spark host and guest, and TypeScript contract tests", () => {
+	for (const [feature, binding, host, guestTest, odin] of [
+		["webview_lifecycle", "webviewLifecycle", "view_lifecycle", "test-view-lifecycle", "webview_lifecycle"],
+		["file_drag", "fileDrag", "file_drag", "test-bindings", "drag_files"],
+	]) {
+		const core = "core/" + feature + ".zig";
+		const ts = "sdks/main/proc/" + binding;
+		const go = "sdks/go/" + feature;
+		const tests = [ts + ".test.ts", go + "_test.go", "sdks/odin/" + odin + "_test.odin",
+			"browser/hop/" + guestTest + ".mjs", "browser/hop/test-surface.mjs"];
+		const r = check(core, sources(core, ts + ".ts", go + ".go", "sdks/zig/electrobun.zig",
+			"hop/native/" + host + ".zig", ...tests));
+		for (const file of tests) assert.ok(r.testFiles.includes(src + file), file);
+		assert.deepEqual(targets(r, "spark-bindings"), ["linux"]);
+		assert.ok(r.fallback.length);
+		for (const suite of ["sdk-architecture", "test:updater-unit", "spark-kitchen", "test:unit"]) {
+			assert.deepEqual(targets(r, suite), ["linux", "macos", "win"]);
+		}
+	}
+});
+
+test("shared browser callback ABI fans out to all engines while GTK drag changes stay Linux-specific", () => {
+	const header = "native/shared/webview_lifecycle.h";
+	const drag = "native/linux/native_file_drag.h";
+	const files = sources(header, drag, "native/linux/webkit_lifecycle.h", "native/win/webview2_navigation.h",
+		"native/macos/webview_lifecycle.h", "native/linux/nativeWrapper.cpp", "native/win/nativeWrapper.cpp",
+		"native/macos/nativeWrapper.mm", "native/shared/webview_lifecycle_test.cpp",
+		"shared/webview-lifecycle-native.test.ts", "native/linux/tests/native_file_drag_test.cpp",
+		"native/linux/tests/run_native_file_drag.sh");
+	const shared = check(header, files);
+	assert.deepEqual(targets(shared, "test:vm"), ["linux", "macos", "win"]);
+	assert.ok(shared.testFiles.includes(src + "shared/webview-lifecycle-native.test.ts"));
+	const linux = check(drag, files);
+	assert.deepEqual(targets(linux, "test:vm"), ["linux"]);
+	assert.deepEqual(targets(linux, "spark-host"), ["linux"]);
+	assert.ok(linux.testFiles.includes(src + "native/linux/tests/native_file_drag_test.cpp"));
+	for (const r of [linux, shared]) {
+		assert.ok(r.fallback.length);
+		assert.deepEqual(targets(r, "sdk-architecture"), ["linux", "macos", "win"]);
+	}
+});
+
+test("desktop relaunch uses the shipped Core and launcher while Kitchen runs the packaged Spark probe", () => {
+	const desktop = "package/scripts/desktop-relaunch.test.mjs";
+	const fixture = "package/scripts/fixtures/desktop-relaunch.zig";
+	const spark = src + "hop/native/test-relaunch.mjs";
+	const app = src + "hop/native/fixture/relaunch/main.ts";
+	const tree = { revision: "fixture", files: new Map([desktop, fixture, spark, app, src + "launcher/main.zig",
+		src + "core/main.zig", src + "core/relaunch.zig", src + "hop/native/spark-bundle.mjs",
+		src + "sdks/hop/lifecycle.ts"].map(file => [file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
+	const all = ["linux", "macos", "win"];
+	for (const file of [desktop, fixture, src + "core/main.zig", src + "launcher/main.zig", src + "core/relaunch.zig"]) {
+		const r = analyze(tree, tree, [file]);
+		assert.ok(r.testFiles.includes(desktop), file);
+		for (const suite of ["launcher-arguments", "launcher-relaunch"]) assert.deepEqual(targets(r, suite), all);
+		if (file === desktop || file === fixture) assert.ok(r.fallback.length);
+		else assert.ok(r.testFiles.includes(spark), file);
+	}
+	for (const file of [app, spark, src + "sdks/hop/lifecycle.ts", src + "hop/native/spark-bundle.mjs"]) {
+		const r = analyze(tree, tree, [file]);
+		assert.ok(r.testFiles.includes(spark), file);
+		assert.deepEqual(targets(r, "spark-kitchen"), all);
+		assert.equal(r.requiredCoverage, "full");
+	}
+	const other = src + "unknown/main.ts";
+	tree.files.set(other, "");
+	const unrelated = analyze(tree, tree, [other]);
+	assert.ok(!unrelated.testFiles.includes(spark));
+	assert.ok(unrelated.fallback.length);
+});

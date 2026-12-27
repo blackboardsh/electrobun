@@ -12,7 +12,7 @@ const source = /\.(?:[mc]|mm|cc|cpp|h|hpp|inc|zig|wgsl|[mc]?[jt]sx?|rs|go|odin|p
 const dataFixtures = new Set([src + "sdks/zig/sidecar-protocol-v1.json", src + "config/fixtures/sidecars.json"]);
 const fixture = /(?:[._]test\.|\/test[-.])/;
 const nativeRoot = /^(linux|macos|win)\/(?:nativeWrapper|global_shortcuts|cef_loader|cef_process_helper_\w+|wayland_(?:pipewire|screen)_capture)\.(?:cpp|mm|cc)$/;
-const abi = /^(?:core\/(?:main|api|sidecar_abi)\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
+const abi = /^(?:core\/(?:main|api|sidecar_abi|webview_lifecycle|file_drag|operation_wake)\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
 
 // These components are assembled or discovered at runtime, without a direct import.
 // Track logical artifacts separately from paths that exist in the Git tree.
@@ -20,7 +20,37 @@ const preload = src + "preload/.generated/compiled.ts";
 const installerTest = src + "extractor/normal-installer.integration.test.mjs";
 const deltaTest = src + "extractor/headless-installer.integration.test.mjs";
 const sparkSidecars = src + "hop/native/test-sidecars.mjs";
+const desktopRelaunch = "package/scripts/desktop-relaunch.test.mjs";
+const sparkRelaunch = src + "hop/native/test-relaunch.mjs";
+// The SDKs load optional Core exports by name. Record feature consumers
+// explicitly so a shared ABI change also reaches tests outside Zig.
+const desktopBridge = /^package\/src\/native\/\w+\/(?:(?:native_)?file_drag|webview_lifecycle|webkit_lifecycle|webview2_navigation|save_as|login_item)\./;
+const dragHarness = src + "native/linux/tests/run_native_file_drag.sh";
+const desktopFeatures = [
+	["webview_lifecycle", ["sdks/main/proc/webviewLifecycle.ts", "hop/native/view_lifecycle.zig",
+		"sdks/go/webview_lifecycle.go", "sdks/odin/webview_lifecycle_test.odin",
+		"browser/hop/test-view-lifecycle.mjs", "shared/webview-lifecycle-native.test.ts"]],
+	["file_drag", ["sdks/main/proc/fileDrag.ts", "hop/native/file_drag.zig",
+		"sdks/go/file_drag.go", "sdks/odin/drag_files_test.odin", "sdks/hop/file-drag.ts"]],
+];
 const externalEdges = [
+	...desktopFeatures.flatMap(([feature, consumers]) =>
+		[...consumers, "sdks/zig/electrobun.zig", "sdks/rust/electrobun.rs", "sdks/odin/electrobun.odin"].map(name =>
+			[src + "core/" + feature + ".zig", src + name])),
+	...desktopFeatures.map(([name]) =>
+		[src + "sdks/go/" + name + ".go", src + "sdks/go/" + name + "_test.go"]),
+	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-bindings.mjs"],
+	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-surface.mjs"],
+	[src + "sdks/hop/index.ts", src + "browser/hop/test-view-lifecycle.mjs"],
+	[src + "hop/native/view_lifecycle.zig", src + "browser/hop/test-view-lifecycle.mjs"],
+	[src + "hop/native/file_drag.zig", src + "browser/hop/test-bindings.mjs"],
+	[src + "hop/native/file_drag.zig", src + "hop/native/test-linux.sh"],
+	[src + "native/linux/tests/native_file_drag_test.cpp", dragHarness],
+	...["launcher/main.zig", "core/main.zig"].flatMap(name =>
+		[[src + name, desktopRelaunch], [src + name, sparkRelaunch]]),
+	["package/scripts/fixtures/desktop-relaunch.zig", desktopRelaunch],
+	...["hop/native/main.zig", "hop/native/fixture/relaunch/main.ts", "browser/hop/compiler-cli.mjs",
+		"sdks/hop/lifecycle.ts", "sdks/hop/index.ts"].map(name => [src + name, sparkRelaunch]),
 	[src + "preload/index.ts", preload],
 	[src + "preload/index-sandboxed.ts", preload],
 	[src + "preload/build.ts", preload],
@@ -73,6 +103,9 @@ const taskConsumers = new Map([
 	["package/scripts/test-native-sdk-architecture.mjs", ["sdk-architecture", "architecture-checks"]],
 	["package/scripts/warren-dom.browser.test.mjs", ["test:warren:browser"]],
 	["scripts/test-spark-kitchen.mjs", ["spark-kitchen"]],
+	[desktopRelaunch, ["launcher-arguments", "launcher-relaunch"]],
+	// The release Kitchen commands invoke this subprocess via --relaunch-check.
+	[sparkRelaunch, ["spark-kitchen"]],
 ]);
 // login_item is selected per target in extractor/build.zig. Retain both
 // candidates here because a Git comparison spans all build targets.
@@ -150,7 +183,9 @@ function reverseGraph(files) {
 					local(stem + "/index" + ext);
 				}
 			}
-			if (fixture.test(file)) {
+			// The Spark relaunch probe reads fixture/relaunch/main.ts. Matching
+			// every main.ts in the tree would attribute unrelated apps to Kitchen.
+			if (fixture.test(file) && file !== sparkRelaunch) {
 				for (const [name] of body.matchAll(/[\w.-]+\.(?:ts|js|mjs|zig|cpp|mm|h|go|rs|odin|wgsl)\b/g)) {
 					for (const input of byName.get(name) ?? []) edge(input, file);
 				}
@@ -202,6 +237,11 @@ export function analyze(base, head, changed) {
 				for (const suite of taskConsumers.get(file) ?? []) {
 					suggest(suite, suite === "test:warren:browser" ? ["linux"] : platforms);
 				}
+				if (file === dragHarness || file === src + "hop/native/test-linux.sh") {
+					suggest("spark-host", ["linux"]);
+				}
+				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === src + "browser/hop/test-bindings.mjs" ||
+					file === src + "browser/hop/test-surface.mjs") suggest("spark-bindings", ["linux"]);
 				if (file === sparkSidecars) suggest("spark-sidecars", ["macos"]);
 				if (file === deltaTest) suggest("headless-installer");
 				if (file === src + "launcher/relaunch_fixture.zig" || file === src + "launcher/main.zig") suggest("launcher-relaunch");
@@ -236,14 +276,12 @@ export function analyze(base, head, changed) {
 					suggest("test:vm");
 					suggest("desktop-smoke");
 				}
-				if (/^(?:sdks\/(?:main\/(?:proc|core)|hop)|hop\/native)\/(?:lifecycle|save[-_]?as)\./i.test(relative)) {
+				if (/^(?:sdks\/(?:main\/(?:proc|core)|hop)|hop\/native)\/(?:lifecycle|save[-_]?as|webviewLifecycle|view_lifecycle|file[-_]?drag)\./i.test(relative)) {
 					suggest("sdk-architecture");
 					suggest("spark-kitchen");
 					suggest("test:native-symbol-contract");
 				}
-				if (/^native\/(?:linux|macos|win)\/(?:save_as|login_item)\./.test(relative)) {
-					suggest("sdk-architecture");
-				}
+				if (desktopBridge.test(file)) suggest("sdk-architecture");
 				if (file === input && abi.test(relative)) fallback.add("Public ABI input: " + file);
 				if (relative.startsWith("core/")) {
 					for (const suite of ["test:vm", "test:managed-services", "test:core-synchronization",
@@ -283,7 +321,7 @@ export function analyze(base, head, changed) {
 		}
 	}
 	for (const file of changed) {
-		if (dataFixtures.has(file) || /^package\/src\/native\/\w+\/(?:save_as|login_item)\./.test(file) ||
+		if (dataFixtures.has(file) || desktopBridge.test(file) || file === dragHarness ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
 			(!file.startsWith(src) && !file.startsWith("templates/")) ||
 			(!base.files.has(file) && !head.files.has(file)) ||
