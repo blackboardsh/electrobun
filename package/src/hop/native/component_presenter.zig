@@ -41,6 +41,16 @@ const Slot = struct {
     interval: ?f64 = null,
 
     state: submission.State = .{},
+
+    // Multiple frames can arrive before the native one-shot timer fires.
+    // Only the engine knows which carets it paints, including secondary ones.
+    fn armCaret(self: *Slot, engine: *const eb.Ui) ?u32 {
+        if (self.caret_pending) return null;
+        const delay = engine.caretBlinkDelay() orelse return null;
+        self.caret_pending = true;
+        return delay;
+    }
+
     // One sample per active second and one idle sample, then sleep. The
     // timer never requests a frame and stale tickets die with their slot.
     fn startInterval(self: *Slot, time: f64) void {
@@ -181,12 +191,7 @@ fn blink(ticket: u64) callconv(.c) void {
 }
 
 fn scheduleCaret(s: *Slot, engine: *eb.Ui) void {
-    if (!s.caret_pending and engine.ix.edits.contains(engine.doc.focused)) {
-        const elapsed = @max(0, engine.ix.now - engine.ix.caret_time);
-        const remaining = 0.5 - @mod(elapsed, 0.5);
-        s.caret_pending = true;
-        componentWakeAfter(@intFromFloat(@ceil(remaining * 1000)), s.ticket, blink);
-    }
+    if (s.armCaret(engine)) |delay| componentWakeAfter(delay, s.ticket, blink);
 }
 
 // The event host's presenter ABI has no context pointer. Bind the slot
@@ -320,6 +325,38 @@ fn mountOnMain(view: *anyopaque, existing: ?u32) MountError!Mounted {
     }
     if (!host.attachPresenter(id, view, presenter)) return error.AttachFailed;
     return .{ .id = id, .ticket = ticket, .slot = index };
+}
+
+test "a component arms at most one timer and sleeps when there is no blinking insertion point" {
+    const t = std.testing;
+    var s: Slot = .{ .id = 1, .ticket = 1, .device = undefined };
+    const engine = try eb.Ui.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    try engine.setHtml("<textarea readonly id='term'></textarea><textarea id='edit'></textarea>");
+    engine.resize(320, 240, 1);
+    const term = engine.doc.elementById("term");
+    const edit = engine.doc.elementById("edit");
+    engine.ix.focus(term, true);
+    try engine.ix.setViewportWithCursor(term, "ready", &.{}, 5);
+    _ = try engine.update();
+    try t.expect(s.armCaret(engine) == null);
+
+    engine.ix.focus(edit, true);
+    engine.ix.textInput("abc");
+    engine.tick(1);
+    _ = try engine.update();
+    try t.expectEqual(500, s.armCaret(engine).?);
+    try t.expect(s.armCaret(engine) == null);
+    try t.expect(engine.ix.setSelectionRange(edit, 0, 2));
+    // The previously armed timer may fire once, but must not rearm itself.
+    s.caret_pending = false;
+    engine.tick(1.5);
+    _ = try engine.update();
+    try t.expect(s.armCaret(engine) == null);
+    try t.expect(!s.caret_pending);
+    const state = try engine.ix.editState(edit);
+    try state.secondary.append(engine.ix.gpa, .{ .anchor = 3, .caret = 3 });
+    try t.expectEqual(engine.caretBlinkDelay().?, s.armCaret(engine).?);
 }
 
 test "presented frames belong to one live component mount" {

@@ -1,6 +1,9 @@
 const std = @import("std");
 const ui = @import("electrobun_ui");
 const device = @import("component_device.zig");
+test {
+    _ = @import("component_presenter.zig");
+}
 const expect = std.testing.expect;
 const width = 240;
 const height = 120;
