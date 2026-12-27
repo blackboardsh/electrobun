@@ -41,3 +41,4 @@ settings.local.json
 
 **/.zig-cache
 **/zig-out
+/.ci-cef-wrapper/

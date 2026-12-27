@@ -394,14 +394,12 @@ jobs:
           CEF_VER=$(grep "const CEF_VERSION " package/src/shared/cef-version.ts | head -1 | sed "s/.*\`\(.*\)\`.*/\1/" | tr '+' '-')
           echo "version=$CEF_VER" >> $GITHUB_OUTPUT
 
-      - name: Cache CEF vendor directory
+      - name: Restore static CEF wrapper
+        id: cef-wrapper
         if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
-        uses: actions/cache@v5
+        uses: ./.github/actions/cef-wrapper
         with:
-          path: package/vendors/cef
-          # Intel desktop validation moved images; its compiled CEF wrapper must
-          # be rebuilt with that image's SDK without invalidating other targets.
-          key: cef-${{ runner.environment }}-${{ matrix.platform_name }}-${{ matrix.arch }}-${{ steps.cef-version.outputs.version }}${{ matrix.platform == 'darwin' && matrix.arch == 'x64' && format('-{0}', matrix.os) || '' }}
+          image: ${{ matrix.os }}
 
       - name: Cache core build dependencies
         if: matrix.platform != 'linux' && env.ELECTROBUN_NAMESPACE_BUILD_CACHE != '1'
@@ -441,6 +439,7 @@ jobs:
 
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         env:
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
           ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
         run: node scripts/package-release.js
         working-directory: package
