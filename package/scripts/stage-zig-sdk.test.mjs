@@ -34,7 +34,7 @@ test("the projected Zig SDK contains the component host and all platform include
 	assert.ok(!existsSync(join(sdk, "sidecar-protocol-v1.json")));
 	assert.match(readFileSync(wgsl, "utf8"), /fn vs_main/);
 	const files = readdirSync(native);
-	for (const file of ["component_build.zig", "component_presenter.zig", "component_vm.zig",
+	for (const file of ["component_build.zig", "component_presenter.zig", "component_device.zig", "component_vm.zig",
 		"component_presenter.mm", "component_linux.cpp", "component_windows.cpp", "component_backdrop.h",
 		...shaders.map(([script]) => script)]) assert.ok(files.includes(file), file);
 	assert.ok(!files.some(file => /_test\.|\.inc$|\.wgsl$/.test(file)));

@@ -12,7 +12,6 @@
 const std = @import("std");
 const eb = @import("electrobun_ui");
 const host = eb.host_electrobun;
-const alloc = std.heap.c_allocator;
 const os = @import("builtin").os.tag;
 const native_wrapper_names: []const [:0]const u8 = switch (os) {
     .windows => &.{"libNativeWrapper.dll"},
@@ -21,25 +20,9 @@ const native_wrapper_names: []const [:0]const u8 = switch (os) {
     else => @compileError("unsupported native UI target"),
 };
 
-const Device = opaque {};
-const prefix = if (os == .macos) "componentMetal" else "componentNative";
-const deviceCreate = @extern(*const fn (u32, *anyopaque) callconv(.c) ?*Device, .{ .name = prefix ++ "Create" });
-const deviceDestroy = @extern(*const fn (*Device) callconv(.c) void, .{ .name = prefix ++ "Destroy" });
-const deviceSoftware = @extern(*const fn (*Device) callconv(.c) bool, .{ .name = prefix ++ "Software" });
-const deviceAtlas = @extern(*const fn (*Device, u32, u32, u32, u32, u32, [*]const u8) callconv(.c) void, .{ .name = prefix ++ "Atlas" });
-const deviceRender = @extern(*const fn (*Device, u32, u32, f32, [*]const u8, usize, bool, ?[*]const [6]usize, usize, ?[*]const [2]u32, usize) callconv(.c) bool, .{ .name = prefix ++ "Render" });
-
-// Report how primitives were drawn, even if a software frame is ultimately
-// uploaded to a native GPU surface for presentation.
-pub const Backend = enum { pending, metal, cpu, d3d12, opengl };
-const hardware: Backend = switch (os) {
-    .macos => .metal,
-    .windows => .d3d12,
-    .linux => .opengl,
-    else => @compileError("unsupported native UI target"),
-};
-const deviceRasterRegions = @extern(*const fn (*Device, u32, u32, [*]const u8, usize, [*]const [4]u32, usize) callconv(.c) usize, .{ .name = prefix ++ "RasterRegions" });
-extern fn componentNativeRepaint(*Device, u32, u32, [*]const u8, usize) void;
+const submission = @import("component_device.zig");
+const Device = submission.Device;
+pub const Backend = submission.Backend;
 extern fn componentWakeAfter(u32, u64, *const fn (u64) callconv(.c) void) void;
 
 pub const FrameCallback = *const fn (?*anyopaque, f64, f64, f64, f64) bool;
@@ -57,9 +40,7 @@ const Slot = struct {
     counters: host.frame_profile.Counters = .{},
     interval: ?f64 = null,
 
-    gpu: ?eb.gpu.Renderer = null,
-    gpu_target: ?struct { w: u32, h: u32, scale: f32 } = null,
-    surface: eb.damage.Surface = .init(alloc),
+    state: submission.State = .{},
     // One sample per active second and one idle sample, then sleep. The
     // timer never requests a frame and stale tickets die with their slot.
     fn startInterval(self: *Slot, time: f64) void {
@@ -68,22 +49,12 @@ const Slot = struct {
         componentWakeAfter(1000, self.ticket, report);
     }
 
-    fn presented(self: *Slot, backend: Backend, reason: []const u8, frame_bytes: usize) void {
-        if (self.queue.counters) |p| {
-            p.frame_bytes += frame_bytes;
-            if (backend == .cpu) {
-                p.cpu += 1;
-            } else {
-                p.gpu += 1;
-                if (backend == .metal) p.metal += 1;
-            }
-        }
+    fn presented(self: *Slot, frame: submission.Frame) void {
+        frame.record(self.queue.counters);
         self.frames += 1;
-        // Release even after a failed CPU submission left backend unchanged.
-        if (backend != .cpu and self.surface.renderer != null) self.surface.reset();
-        if (self.backend != backend) {
-            self.backend = backend;
-            std.log.info("Thunder UI {d}: {s} ({s}), frame {d}", .{ self.id, @tagName(backend), reason, self.frames });
+        if (self.backend != frame.backend) {
+            self.backend = frame.backend;
+            std.log.info("Thunder UI {d}: {s} ({s}), frame {d}", .{ self.id, @tagName(frame.backend), frame.reason, self.frames });
         }
     }
 };
@@ -126,7 +97,7 @@ pub const Mounted = struct {
         self.lock();
         defer self.unlock();
         if (slots[self.slot]) |*s| if (s.ticket == self.ticket) {
-            s.surface.invalidate();
+            s.state.surface.invalidate();
             self.ui().doc.needs_paint = true;
         };
     }
@@ -225,7 +196,7 @@ fn Callbacks(comptime index: usize) type {
         fn upload(kind: u32, x: u32, y: u32, w: u32, h: u32, bytes: [*]const u8) callconv(.c) void {
             const s = &slots[index].?;
             if (s.queue.counters) |p| p.atlas_bytes += @as(u64, w) * h * (if (kind == 0) @as(u64, 1) else 4);
-            deviceAtlas(s.device, kind, x, y, w, h, bytes);
+            s.device.atlas(kind, x, y, w, h, bytes);
         }
         fn paint(engine: *eb.Ui, w: u32, h: u32, scale: f32) !void {
             const s = &slots[index].?;
@@ -240,7 +211,7 @@ fn Callbacks(comptime index: usize) type {
             errdefer if (profile) |p| {
                 p.failed += 1;
             };
-            try draw(s, engine, w, h, scale, upload);
+            if (try s.state.draw(s.device, engine, w, h, scale, upload, profile, .skip)) |result| s.presented(result);
         }
         fn frame(time: f64, w: f64, h: f64, scale: f64) bool {
             const s = &slots[index].?;
@@ -250,16 +221,15 @@ fn Callbacks(comptime index: usize) type {
             // WM_PAINT can expose a GDI surface even when the document
             // has not changed. Borrow the retained pixels for this callback.
             if (os == .windows and s.backend == .cpu) {
-                if (s.surface.image) |img| componentNativeRepaint(s.device, img.w, img.h, img.px.ptr, img.px.len);
+                s.device.repaint(&s.state);
             }
             return if (s.frame) |f| f(s.context, time, w, h, scale) else false;
         }
         fn release() void {
             const s = &slots[index].?;
             if (eb.capi.engine(s.id)) |ui| ui.host_ticks_caret = s.previous_caret;
-            if (s.gpu) |*r| r.deinitSinglePass();
-            s.surface.reset();
-            deviceDestroy(s.device);
+            s.state.deinit();
+            s.device.destroy();
             slots[index] = null;
         }
     };
@@ -322,13 +292,13 @@ fn mountOnMain(view: *anyopaque, existing: ?u32) MountError!Mounted {
     const index = for (slots, 0..) |entry, i| {
         if (entry == null) break i;
     } else return error.TooManyWindows;
-    const device = deviceCreate(@intCast(index), view) orelse return error.NoNativeLayer;
+    const device = Device.create(@intCast(index), view) orelse return error.NoNativeLayer;
     const ticket = next_ticket;
     next_ticket += 1;
     eb.capi.lock();
     const engine = eb.capi.engine(id) orelse {
         eb.capi.unlock();
-        deviceDestroy(device);
+        device.destroy();
         return error.AttachFailed;
     };
     slots[index] = .{ .id = id, .ticket = ticket, .device = device, .previous_caret = engine.host_ticks_caret };
@@ -352,52 +322,6 @@ fn mountOnMain(view: *anyopaque, existing: ?u32) MountError!Mounted {
     return .{ .id = id, .ticket = ticket, .slot = index };
 }
 
-fn draw(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, upload: @FieldType(eb.gpu.Renderer, "atlas_upload")) !void {
-    const previous = s.gpu_target;
-    s.gpu_target = null;
-    if (!deviceSoftware(s.device)) {
-        if (s.gpu == null) {
-            s.gpu = eb.gpu.Renderer.initBrowser(alloc, engine.fonts);
-            s.gpu.?.atlas_upload = upload;
-        }
-        const gpu = &s.gpu.?;
-        gpu.configureNativeFrame(&engine.images, w, h);
-        const reuse = if (previous) |target| engine.composite_only and target.w == w and target.h == h and target.scale == scale else false;
-        const patched = if (reuse) gpu.recomposeGradients(&engine.dl) else null;
-        const bytes = patched orelse gpu.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
-            error.RequiresCPU => return raster(s, engine, w, h, scale, "unsupported frame"),
-            else => return err,
-        };
-        if (deviceRender(s.device, w, h, scale, bytes.ptr, bytes.len, false, gpu.image_draws.items.ptr, gpu.image_draws.items.len, gpu.layer_commands.items.ptr, gpu.layer_commands.items.len)) {
-            s.gpu_target = .{ .w = w, .h = h, .scale = scale };
-            s.presented(hardware, "native", bytes.len);
-            return;
-        }
-        return raster(s, engine, w, h, scale, "GPU presentation failed");
-    }
-    try raster(s, engine, w, h, scale, "forced or unavailable");
-}
-
-fn raster(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, reason: []const u8) !void {
-    const image = try s.surface.draw(engine, w, h, scale);
-    const regions = s.surface.damage.rects();
-    if (regions.len == 0) return;
-    const bytes = if (deviceSoftware(s.device))
-        deviceRasterRegions(s.device, w, h, image.px.ptr, image.px.len, regions.ptr, regions.len)
-    else if (deviceRender(s.device, w, h, scale, image.px.ptr, image.px.len, true, null, 0, null, 0))
-        image.px.len
-    else
-        0;
-    if (bytes == 0) {
-        s.surface.invalidate();
-        return error.RasterPresent;
-    }
-    if (s.queue.counters) |p| {
-        for (regions) |rect| p.dirty_pixels += @as(u64, rect[2]) * rect[3];
-    }
-    s.presented(.cpu, reason, bytes);
-}
-
 test "presented frames belong to one live component mount" {
     const m: Mounted = .{ .slot = 0, .id = 17, .ticket = 2 };
     try std.testing.expectEqual(null, m.presentedFramesLocked());
@@ -405,7 +329,7 @@ test "presented frames belong to one live component mount" {
     defer slots[0] = null;
     try std.testing.expectEqual(@as(u64, 0), m.presentedFramesLocked().?);
     slots[0].?.backend = .cpu;
-    slots[0].?.presented(.cpu, "test", 4);
+    slots[0].?.presented(.{ .backend = .cpu, .reason = "test", .bytes = 4 });
     try std.testing.expectEqual(@as(u64, 1), m.presentedFramesLocked().?);
     slots[0].?.ticket += 1;
     try std.testing.expectEqual(null, m.presentedFramesLocked());
