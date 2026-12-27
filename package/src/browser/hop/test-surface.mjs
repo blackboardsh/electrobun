@@ -35,6 +35,8 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
     setFileDrop readFileDrop dragFiles readDragFiles releaseDragFiles`,
   launch: `claimInstance releaseInstance setLaunchWakeHandler readLaunchEvent getLoginItem setLoginItem relaunch`,
   appearance: `getSystemAppearance setSystemAppearanceChangeHandler`,
+  power: `acquireSleepInhibitor getPowerState releaseSleepInhibitor setPowerEventHandler`,
+  tray: `getTrayBoundsLogical getTrayPopupBounds popupTrayMenu setTrayClickHandler setTrayMenuTrigger setTrayTooltip updateTrayMenuJson`,
   displays: `bestDisplay logicalToPhysical physicalToLogical setDisplayChangeHandler`,
   notifications: `notificationCapabilities setNotificationHandler showNotificationWithOptions`,
   desktop: `createTray setTrayImage setTrayMenuJson clipboardReadPNG clipboardWritePNG
@@ -75,7 +77,7 @@ async function runtimeExports(file) {
 
 review('Bun named runtime exports', await runtimeExports('main/index.ts'), {
   hostOwned: "Secrets",
-  counterparts: 'BrowserWindow WindowState BrowserView Tray Updater Insights ApplicationMenu ContextMenu GlobalShortcut Screen SystemAppearance Session',
+  counterparts: 'BrowserWindow WindowState BrowserView Tray Updater Insights ApplicationMenu ContextMenu GlobalShortcut Screen Power SystemAppearance Session',
   partial: 'GpuWindow Utils Dock PATHS BuildConfig app',
   // Spark exposes status codes and byte streams via sidecarStart/read/write.
   sidecarStreams: 'Sidecar',
