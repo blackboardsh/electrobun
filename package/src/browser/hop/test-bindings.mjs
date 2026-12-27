@@ -3,14 +3,14 @@ import { socketImports } from './sockets.js'
 import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
 import { compile } from './compiler.js'
+import { fullSDK } from './sdk-files.js'
 import { launch } from './guest.js'
 import { desktopImports } from './desktop.js'
 import { networkImports } from './network.js'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
-const sdk = ['index.ts', 'thunder.ts', 'thumper.ts', 'lifecycle.ts', 'save-as.ts', 'file-drag.ts']
-  .map((file) => read('../../sdks/hop/' + file))
-  .join('\n')
+const files = Object.fromEntries(fullSDK.map(file => [file, read('../../sdks/hop/' + file)]))
+const sdk = Object.values(files).join('\n')
 const names = new Set(
   Array.from(sdk.matchAll(/@external\(\s*"hop",\s*"(\w+)"\)/g), (m) => m[1]),
 )
@@ -19,9 +19,13 @@ const bindings = new Set(
   Array.from(native.matchAll(/"hop",\s*"(\w+)"/g), (m) => m[1]),
 )
 assert.ok(names.has('pass') && names.has('openWindow'))
+// These imports are supplied by browser Intl. Check their browser linkage
+// alongside the other imports below, and flag new gaps in either direction.
+const browserOnly = ['intlCompare', 'intlParseDate', 'intlFormat']
+for (const name of browserOnly) assert.ok(names.has(name), 'Missing browser binding ' + name)
 assert.deepEqual(
   bindings,
-  names,
+  new Set([...names].filter(name => !browserOnly.includes(name))),
   'Check native binding registrations and platform guards',
 )
 
@@ -106,7 +110,7 @@ for (const native of [false, true]) {
 }
 console.log(
   names.size,
-  'Spark SDK import names checked against native registrations and browser linker',
+  'Spark SDK import names reviewed, including', browserOnly.length, 'browser-only imports',
 )
 await import('./test-storage.mjs')
 
@@ -229,3 +233,41 @@ simulated.exports.clicked()
 }
 await import('./test-lifecycle.mjs')
 await import('./test-view-lifecycle.mjs')
+
+// Exercise the same submodule projection used by the native compiler. Check
+// that the guest passes its window handle through to each scoped operation.
+const desktopGuest = await compile(`
+import { BrowserWindow, Rect } from "electrobun"
+import { WindowState } from "electrobun/window-state"
+import { SaveAsOptions, saveAs } from "electrobun/save-as"
+import { FileDragActions, setFileDrop } from "electrobun/file-drag"
+import { getLoginItem, LifecycleStatus } from "electrobun/lifecycle"
+
+export function check(): bool {
+  const win = new BrowserWindow("Example")
+  const state = WindowState.create("main", new Rect(0, 0, 800, 600))
+  return state !== null && WindowState.decode("main", state.encode()) !== null
+    && win.setResizable(true) && win.setContentLimits(100, 100)
+    && setFileDrop(win, FileDragActions.Copy, "drop") == 0
+    && saveAs(win, new SaveAsOptions("example.txt"), "save") == 42
+    && getLoginItem().status == LifecycleStatus.Unavailable
+}
+`, files, undefined, { native: true })
+const requests = []
+const { instance: projected } = await WebAssembly.instantiate(desktopGuest, {
+  env: { abort() { throw Error('unexpected guest abort') } },
+  hop: {
+    windowCommand(op, id) {
+      if (op === 0) return 17
+      requests.push(['window', op, id])
+      return 1
+    },
+    fileDrag(op, id) { requests.push(['drop', op, id]); return 0 },
+    saveAs(op, id) { requests.push(['save', op, id]); return 42 },
+    appLifecycle(op) { requests.push(['login', op]); return -1 },
+  },
+})
+assert.ok(projected.exports.check())
+assert.deepEqual(requests, [
+  ['window', 26, 17], ['window', 25, 17], ['drop', 1, 17], ['save', 0, 17], ['login', 0],
+])
