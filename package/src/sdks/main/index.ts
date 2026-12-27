@@ -52,7 +52,9 @@ import type {
 import { BuildConfig, type BuildConfigType } from "./core/BuildConfig";
 import { Insights, type InsightsConfig, type InsightsProperties } from "./core/Insights";
 import { Installation } from "./core/Installation";
-import { bridge, hasFFI } from "./proc/native";
+import { bridge, hasFFI, launchAPI } from "./proc/native";
+import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
+export { InstanceError, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 
 // Carrot boot state — populated from __bunnyCarrotBootstrap injected by Bunny Ears
 let _carrotManifest: Record<string, unknown> | null = null;
@@ -139,6 +141,17 @@ export const Carrots = {
 	},
 };
 
+function onAppEvent(name: "launch", handler: (payload: LaunchEvent) => void): () => void;
+function onAppEvent(name: "second-instance", handler: (payload: SecondInstance) => void): () => void;
+function onAppEvent(name: "open-url", handler: (payload: { url: string }) => void): () => void;
+function onAppEvent(name: string, handler: (payload: unknown) => void): () => void;
+function onAppEvent(name: string, handler: (payload: any) => void) {
+	if (bridge) return isLaunchEvent(name) ? () => {} : bridge.on(name, handler);
+	const listener = (event: { data: unknown }) => handler(event.data);
+	electobunEventEmmitter.on(name, listener);
+	return () => { electobunEventEmmitter.off(name, listener); };
+}
+
 export const app = {
 	/** Read this app profile's persisted install ID without enabling Insights or making a request.
 	 * Suitable for a copy action in About, Help, or app settings. Returns null when
@@ -147,13 +160,11 @@ export const app = {
 	getInstallationId(): string | null {
 		return Installation.getId();
 	},
-	on(name: string, handler: (payload: unknown) => void) {
-		if (bridge) {
-			return bridge.on(name, handler);
-		}
-		electobunEventEmmitter.on(name, (e: { data: unknown }) => handler(e.data));
-		return () => {};
-	},
+	on: onAppEvent,
+	get launchEventsAvailable() { return launchAPI.available; },
+	/** True for the primary, false after forwarding. Never exits automatically. */
+	claimInstance(options: InstanceOptions): boolean { return launchAPI.claim(options); },
+	releaseInstance(): void { launchAPI.release(); },
 	quit() {
 		Utils.quit();
 	},

@@ -201,7 +201,7 @@ the callback.
 ## Application events
 
 Current application event names are `application-menu-clicked`,
-`context-menu-clicked`, `open-url`, `reopen`, and `before-quit`.
+`context-menu-clicked`, `launch`, `second-instance`, `open-url`, `reopen`, and `before-quit`.
 
 ```ts
 import Electrobun from "electrobun/main";
@@ -270,3 +270,42 @@ Do not put awaited cleanup after an `await` inside `before-quit` and assume it
 will delay shutdown. Complete required asynchronous persistence before allowing
 the quit, or cancel and explicitly retry the quit after cleanup finishes.
 </Aside>
+
+## Launch events
+
+In a trusted Bun or Cottontail main process, `app.on("launch", handler)`
+delivers a discriminated payload. `Electrobun.events.on("launch", handler)`
+exposes the same value as `event.data`.
+
+```ts
+import { app } from "electrobun/main";
+
+const unsubscribe = app.on("launch", (event) => {
+  switch (event.kind) {
+    case "url":
+    case "file":
+      // event.url retains percent encoding. Validate it before use.
+      break;
+    case "second-instance":
+      // event.argv contains the application arguments.
+      // event.cwd is the secondary's original working directory.
+      break;
+  }
+});
+```
+
+The existing `open-url` event still receives `{ url }` for both URL and
+file opens. The `second-instance` event receives `{ argv, cwd }` after
+[opting in to instance ownership](/electrobun/apis/app/#opt-in-to-one-instance-per-profile).
+Choose the combined event or the specific events. If both are subscribed,
+both listeners run. Each open is consumed once, even when two identical
+URLs arrive in succession. The SDK retains unmatched events for late
+listeners within a bounded queue. It does not replay previously handled
+events to newly added listeners. Call the function returned by `app.on`
+to unsubscribe.
+
+Keep launch payloads out of logs and untrusted web content. URLs can carry
+credentials. Check `app.launchEventsAvailable` for Core support. Older Core
+builds still load, but their borrowed URL strings expire before asynchronous
+JavaScript callbacks can safely use them. Rebuild with a matching Core and
+SDK for launch event delivery.

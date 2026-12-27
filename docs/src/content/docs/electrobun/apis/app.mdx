@@ -112,3 +112,47 @@ and `--quiet` outside the uninstall command, pass through unchanged.
 This also applies when invoking the macOS application's packaged launcher
 directly. Finder file/URL events and the macOS first-launch self-extractor use
 separate paths; argument forwarding does not change those behaviors.
+
+## Opt in to one instance per profile
+
+In the trusted Bun or Cottontail main process, call `app.claimInstance`
+before creating windows. Use the app's actual identifier and release
+channel. A profile distinguishes independent primary instances of the same
+app, for example two workspaces. Omit the call to keep multi-instance
+behavior.
+
+```ts
+import { app, BrowserWindow, Utils } from "electrobun/main";
+
+const primary = app.claimInstance({
+  identifier: "com.example.editor",
+  channel: "stable",
+  profile: "personal",
+});
+
+if (primary) {
+  const window = new BrowserWindow({ title: "Editor" });
+  app.on("second-instance", ({ argv, cwd }) => {
+    // Validate arguments and resolve relative paths against cwd.
+    window.activate();
+  });
+} else {
+  Utils.quit();
+}
+```
+
+A successful claim returns `true` for the primary or `false` once the
+primary accepts the forwarded launch. The SDK never exits the secondary
+automatically. Failed forwarding, an unavailable Core or an invalid claim
+throws `InstanceError` with a `status` field. A full queue can return
+`would_block`. An error does not confirm delivery.
+
+The optional `argv` defaults to `process.argv.slice(2)` and excludes the
+runtime and script. The optional absolute `cwd` defaults to the launcher's
+original working directory. Forwarding does not replay the primary's own
+initial arguments. Handle those at startup. Call `app.releaseInstance()`
+only to give up ownership while still running. Approved app shutdown
+releases it automatically.
+
+See [launch events](/electrobun/apis/events/#launch-events) for opening
+URLs and files and handling forwarded launches together.

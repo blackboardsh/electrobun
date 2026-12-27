@@ -36,6 +36,7 @@ import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { listWindowIds, readClipboardImage } from "./desktop";
+import { watchLaunchEvents, claimInstance, releaseInstance, type InstanceOptions } from "./launch";
 import { normalizeNavigationRules } from "./navigationRules";
 
 function getElectrobunLibraryPathCandidates(fileName: string) {
@@ -1095,11 +1096,6 @@ export const native = (() => {
 				returns: FFIType.void,
 			},
 
-			// URL scheme handler (macOS only)
-			setURLOpenHandler: {
-				args: [FFIType.function], // handler callback
-				returns: FFIType.void,
-			},
 			setAppReopenHandler: {
 				args: [FFIType.function],
 				returns: FFIType.void,
@@ -2311,6 +2307,7 @@ const _ffiImpl = {
 			core_.symbols.setExitOnLastWindowClosed(params.enabled);
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
+			stopLaunchEvents();
 			shutdownUpdater();
 			core_.symbols.quitGracefully(params.code, params.timeoutMs);
 		},
@@ -2678,6 +2675,7 @@ export const WGPUBridge = {
 // Worker management. Move to a different file
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
+	stopLaunchEvents();
 	shutdownUpdater();
 	if (native) {
 		native_.symbols.stopEventLoop();
@@ -3060,21 +3058,47 @@ const getHTMLForWebviewSync = new JSCallback(
 
 if (native) native_.symbols.setJSUtils(getMimeType, getHTMLForWebviewSync);
 
-// Native-only init: URL scheme handlers and quit handler.
-if (native) {
-	const urlOpenCallback = new JSCallback(
-		(urlPtr) => {
-			const url = ffiCStringToString(urlPtr);
-			const handler = electrobunEventEmitter.events.app.openUrl;
-			const event = handler({ url });
-			electrobunEventEmitter.emitEvent(event);
-		},
-		{ args: [FFIType.cstring], returns: "void", threadsafe: true },
-	);
-	if (process.platform === "darwin") {
-		native_.symbols.setURLOpenHandler(urlOpenCallback);
-	}
+const launchSymbols = optionalSymbols(coreFileName, {
+	electrobunSetLaunchWakeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadLaunchEvent: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+});
+const instanceSymbols = optionalSymbols(coreFileName, {
+	electrobunClaimInstance: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReleaseInstance: { args: [], returns: FFIType.u32 },
+});
 
+// No proxy fallback. Neither launch payloads nor instance ownership belong in a
+// carrot or remote view. The old URL callback borrows a pointer only until it
+// returns, which is too early for a threadsafe JSCallback to read it.
+const trusted = hasFFI && !isCarrotWorker;
+export const launchAPI = {
+	get available() { return !!launchWatcher?.attach(); },
+	claim: (options: InstanceOptions) =>
+		claimInstance(launchWatcher?.attach() ? instanceSymbols() : undefined, options),
+	release: () => releaseInstance(trusted ? instanceSymbols() : undefined),
+};
+
+let launchWake: JSCallback | undefined;
+const launchWatcher = trusted ? watchLaunchEvents(electrobunEventEmitter, wake => {
+	const api = launchSymbols();
+	if (!api) return;
+	launchWake = new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	if (api.electrobunSetLaunchWakeHandler(launchWake.ptr) !== 0) {
+		launchWake.close();
+		launchWake = undefined;
+		return;
+	}
+	return api.electrobunReadLaunchEvent;
+}) : undefined;
+
+function stopLaunchEvents() {
+	launchWatcher?.stop();
+	// A wake may already be queued on this worker. Keep the callback rooted
+	// through worker teardown and make queued notifications harmless.
+	if (launchWake) launchSymbols()?.electrobunSetLaunchWakeHandler(null);
+}
+
+if (native) {
 	const appReopenCallback = new JSCallback(
 		() => {
 			if (process.platform === "darwin") {
