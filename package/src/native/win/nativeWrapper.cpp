@@ -83,6 +83,7 @@
 #include "../shared/windows_dpi.h"
 #include "display_observer.h"
 #include "power.h"
+#include "tray.h"
 #include "appearance_observer.h"
 #include "windows_secret.h"
 #include "window_controls.h"
@@ -593,6 +594,7 @@ struct NativeMenuResources {
     HMENU menu = nullptr;
     std::vector<HMENU> handles;
     electrobun::MenuCommands commands;
+    bool valid = true;
     ZigStatusItemHandler handler = nullptr;
     uint32_t ownerId = 0;
     ~NativeMenuResources() {
@@ -6651,42 +6653,42 @@ LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
 class NSStatusItem {
 public:
-    NOTIFYICONDATAW nid;
-    HWND hwnd;
-    uint32_t trayId;
-    ZigStatusItemHandler handler;
-    HMENU contextMenu;
+    NOTIFYICONDATAW nid{};
+    HWND hwnd = nullptr;
+    uint32_t trayId = 0;
+    ZigStatusItemHandler handler = nullptr;
+    uint32_t iconWidth = 0, iconHeight = 0;
+    WindowsTray controls;
     std::shared_ptr<NativeMenuResources> menuResources;
     std::string title;
     std::string imagePath;
-    
-    NSStatusItem() {
-        memset(&nid, 0, sizeof(NOTIFYICONDATAW));
-        hwnd = NULL;
-        trayId = 0;
-        handler = nullptr;
-        contextMenu = NULL;
-    }
-    
+
     ~NSStatusItem() {
-        menuResources.reset();
-        // Remove from system tray
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+        if (nid.hWnd) Shell_NotifyIconW(NIM_DELETE, &nid);
+        if (nid.hIcon && nid.hIcon != LoadIcon(NULL, IDI_APPLICATION)) DestroyIcon(nid.hIcon);
+        if (hwnd) DestroyWindow(hwnd);
     }
 };
 
-// Global map to store tray items by their window handle
-static std::map<HWND, NSStatusItem*> g_trayItems;
-static UINT g_trayMessageId = WM_USER + 100;
+// UI thread only. Retain across callbacks and nested popup message loops.
+static std::map<HWND, std::shared_ptr<NSStatusItem>> g_trayItems;
+static constexpr UINT g_trayMessageId = WM_USER + 100;
+static WindowsTrayParser trayParser;
+static constexpr UINT trayPopupMessage = WM_APP + 100;
+static constexpr UINT trayLegacyClickMessage = WM_APP + 101;
 
-struct SimpleJsonValue {
-    enum Type { STRING, BOOL, ARRAY, OBJECT, UNKNOWN };
-    Type type = UNKNOWN;
-    std::string stringValue;
-    bool boolValue = false;
-    std::vector<SimpleJsonValue> arrayValue;
-    std::map<std::string, SimpleJsonValue> objectValue;
-};
+template<class Action>
+static uint32_t dispatchTray(void* handle, Action action) {
+    return dispatchWindowOperation([=]() -> uint32_t {
+        for (const auto& [hwnd, item] : g_trayItems) {
+            if (item.get() == handle) {
+                auto retained = item;
+                return action(*retained);
+            }
+        }
+        return 6;
+    });
+}
 
 // Simple JSON parsing functions
 std::string trimWhitespace(const std::string& str) {
@@ -6950,6 +6952,7 @@ static std::string buildAcceleratorDisplayString(const std::string& accelerator)
 HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_ptr<NativeMenuResources>& resources) {
     HMENU menu = CreatePopupMenu();
     if (!menu) {
+        resources->valid = false;
         ::log("ERROR: Failed to create popup menu");
         return NULL;
     }
@@ -6997,13 +7000,13 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_
         if (hidden) {
             continue;
         } else if (type == "divider") {
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            if (!AppendMenuW(menu, MF_SEPARATOR, 0, NULL)) resources->valid = false;
         } else {
             UINT flags = MF_STRING;
             if (!enabled) flags |= MF_GRAYED;
 
             UINT menuId = resources->commands.allocate();
-            if (!menuId) { ::log("Menu exceeds the 16-bit command limit; skipping item"); continue; }
+            if (!menuId) { resources->valid = false; ::log("Menu exceeds the 16-bit command limit; skipping item"); continue; }
 
             // Store the action for this menu ID
             if (!action.empty()) {
@@ -7058,10 +7061,10 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_
             }
 
             // Append the menu item
-            electrobun::appendMenuUtf8(menu, flags, menuId, displayLabel);
+            if (!electrobun::appendMenuUtf8(menu, flags, menuId, displayLabel)) resources->valid = false;
 
             if (checked) {
-                CheckMenuItem(menu, menuId, MF_BYCOMMAND | MF_CHECKED);
+                if (CheckMenuItem(menu, menuId, MF_BYCOMMAND | MF_CHECKED) == DWORD(-1)) resources->valid = false;
             }
 
             // Handle submenus
@@ -7069,12 +7072,15 @@ HMENU createMenuFromConfig(const SimpleJsonValue& menuConfig, const std::shared_
             if (submenuIt != itemData.end() && submenuIt->second.type == SimpleJsonValue::ARRAY) {
                 HMENU submenu = createMenuFromConfig(submenuIt->second, resources);
                 if (submenu) {
-                    electrobun::modifyMenuUtf8(
+                    if (!electrobun::modifyMenuUtf8(
                         menu,
                         menuId,
                         MF_BYCOMMAND | MF_POPUP,
                         (UINT_PTR)submenu,
-                        displayLabel);
+                        displayLabel)) {
+                        resources->valid = false;
+                        DestroyMenu(submenu); // not attached to the root
+                    }
                 }
             }
         }
@@ -9398,6 +9404,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
     appearanceObserver.set(g_hInstanceDll, nullptr);
     powerObserver.set(g_hInstanceDll, nullptr);
     displayObserver.set(g_hInstanceDll, nullptr);
+    trayParser.shutdown();
     g_hotkeys.join();
     g_shutdownComplete.store(true);
 }
@@ -15431,86 +15438,54 @@ ELECTROBUN_EXPORT const char* clipboardAvailableFormats() {
     });
 }
 
-// Window procedure for handling tray messages
-LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_CLOSE:
-        case WM_DESTROY:
-            // Don't allow the tray window to be closed/destroyed by default handlers
-            ::log("Preventing tray window close/destroy");
-            return 0;
-            
-        case WM_COMMAND:
-            // Popup selections are returned synchronously with their menu
-            // generation. Never reinterpret a queued ID against a replacement.
-            return 0;
-            
-        default:
-            // Check if this is our tray message
-            if (msg == g_trayMessageId) {
-                // Find the tray item
-                auto it = g_trayItems.find(hwnd);
-                if (it != g_trayItems.end()) {
-                    NSStatusItem* trayItem = it->second;
-                    
-                    switch (LOWORD(lParam)) {
-                        case WM_LBUTTONUP:
-                           
-                            
-                        case WM_RBUTTONUP:
-                            // Right click - show context menu if it exists, otherwise call handler
-                            if (trayItem->contextMenu) {
-                                const auto resources = trayItem->menuResources;
-                                
-                                POINT pt;
-                                GetCursorPos(&pt);
-                                
-                                // This is required for the menu to work properly
-                                SetForegroundWindow(hwnd);
-                                
-                                // Show the menu
-                                UINT menuResult = TrackPopupMenu(
-                                    resources->menu,
-                                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-                                    pt.x, pt.y, 
-                                    0, 
-                                    hwnd, 
-                                    NULL
-                                );
-                                
-                                // This message helps ensure the menu closes properly
-                                PostMessage(hwnd, WM_NULL, 0, 0);
-                                
-                                if (menuResult) handleMenuItemSelection(menuResult, resources);
-                            } else {
-                                // No menu exists yet, call handler (this will trigger menu creation)
-                                
-                                
-                                if (trayItem->handler) {
-                                    // Use a separate thread or async call to prevent blocking
-                                    const auto handler = trayItem->handler;
-                                    const auto trayId = trayItem->trayId;
-                                    std::thread([handler, trayId]() {
-                                        try {
-                                            dispatchMenuCallback(handler, trayId, "");
-                                        } catch (...) {
-                                            ::log("Exception in tray handler");
-                                        }
-                                    }).detach();
-                                }
-                            }
-                            return 0;
-                            
-                        default:
-                            break;
-                    }
-                }
-                return 0;
-            }
-            break;
+static void trackTrayMenu(const std::shared_ptr<NSStatusItem>& item, POINT point, UINT alignment) {
+    auto& state = item->controls;
+    const auto resources = item->menuResources;
+    if (state.busy() || !resources || !resources->menu) return;
+    state.tracking = true;
+    SetForegroundWindow(item->hwnd);
+    UINT selected = 0;
+    if (g_trayItems.count(item->hwnd)) {
+        selected = TrackPopupMenu(resources->menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | alignment,
+            point.x, point.y, 0, item->hwnd, nullptr);
     }
-    
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    state.tracking = false;
+    if (!g_trayItems.count(item->hwnd)) return;
+    PostMessageW(item->hwnd, WM_NULL, 0, 0);
+    if (selected) handleMenuItemSelection(selected, resources);
+}
+
+LRESULT CALLBACK TrayWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_CLOSE || msg == WM_COMMAND) return 0;
+    if (msg != g_trayMessageId && msg != trayPopupMessage && msg != trayLegacyClickMessage)
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const auto it = g_trayItems.find(hwnd);
+    if (it == g_trayItems.end()) return 0;
+    const auto item = it->second;
+    auto& state = item->controls;
+    if (msg == trayPopupMessage) {
+        if (state.queued) {
+            state.queued = false;
+            trackTrayMenu(item, state.point, state.alignment);
+        }
+    } else if (msg == trayLegacyClickMessage) {
+        dispatchMenuCallback(item->handler, item->trayId, "");
+    } else {
+        const auto button = WindowsTray::button(LOWORD(lParam));
+        if (!button) return 0;
+        state.report(item->trayId, button, GetKeyState);
+        // The detailed handler may have synchronously removed its own tray.
+        if (!g_trayItems.count(hwnd)) return 0;
+        if (!item->menuResources && button != 3 && item->handler) {
+            // Keep the legacy empty-action callback asynchronous. Sending to
+            // this window also cancels delivery when the tray is destroyed.
+            PostMessageW(hwnd, trayLegacyClickMessage, 0, 0);
+        } else if (state.automatic(button)) {
+            POINT point{};
+            if (GetCursorPos(&point)) trackTrayMenu(item, point, TPM_BOTTOMALIGN);
+        }
+    }
+    return 0;
 }
 
 ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, const char *pathToImage, bool isTemplate,
@@ -15519,8 +15494,10 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
     return MainThreadDispatcher::dispatch_sync([=]() -> NSStatusItem* {
         // ::log("Creating system tray icon");
         
-        NSStatusItem* statusItem = new NSStatusItem();
+        auto statusItem = std::make_shared<NSStatusItem>();
         statusItem->trayId = trayId;
+        statusItem->iconWidth = width;
+        statusItem->iconHeight = height;
         statusItem->handler = zigTrayItemHandler;
         
         if (title) {
@@ -15547,7 +15524,6 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
                     char errorMsg[256];
                     sprintf_s(errorMsg, "Failed to register TrayWindowClass: %lu", error);
                     ::log(errorMsg);
-                    delete statusItem;
                     return nullptr;
                 }
             }
@@ -15571,11 +15547,8 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
             char errorMsg[256];
             sprintf_s(errorMsg, "ERROR: Failed to create tray window: %lu", error);
             ::log(errorMsg);
-            delete statusItem;
             return nullptr;
         }
-        
-        
         
         // Store in global map before setting up the tray icon
         g_trayItems[statusItem->hwnd] = statusItem;
@@ -15627,13 +15600,11 @@ ELECTROBUN_EXPORT NSStatusItem* createTray(uint32_t trayId, const char *title, c
             sprintf_s(errorMsg, "ERROR: Failed to add icon to system tray: %lu", error);
             ::log(errorMsg);
             
-            DestroyWindow(statusItem->hwnd);
             g_trayItems.erase(statusItem->hwnd);
-            delete statusItem;
             return nullptr;
         }
         
-        return statusItem;
+        return statusItem.get();
     });
 }
 
@@ -15642,6 +15613,7 @@ ELECTROBUN_EXPORT void setTrayTitle(NSStatusItem *statusItem, const char *title)
     
     MainThreadDispatcher::dispatch_sync([=]() {
         
+        if (statusItem->controls.explicitTip) return;
         if (title) {
             statusItem->title = std::string(title);
             if (!electrobun::copyUtf8ToWideBuffer(
@@ -15665,6 +15637,7 @@ ELECTROBUN_EXPORT void setTrayImage(NSStatusItem *statusItem, const char *image)
         
         HICON oldIcon = statusItem->nid.hIcon;
         
+        statusItem->nid.hIcon = nullptr;
         if (image && strlen(image) > 0) {
             statusItem->imagePath = std::string(image);
             
@@ -15688,117 +15661,119 @@ ELECTROBUN_EXPORT void setTrayImage(NSStatusItem *statusItem, const char *image)
             }
         } else {
             ::log("ERROR: Failed to update tray image");
+            if (statusItem->nid.hIcon && statusItem->nid.hIcon != LoadIcon(NULL, IDI_APPLICATION))
+                DestroyIcon(statusItem->nid.hIcon);
             // Restore old icon on failure
             statusItem->nid.hIcon = oldIcon;
         }
     });
 }
 
-// Updated setTrayMenuFromJSON function
-ELECTROBUN_EXPORT void setTrayMenuFromJSON(NSStatusItem *statusItem, const char *jsonString) {
-    if (!statusItem || !jsonString) return;
-        
+static uint32_t replaceTrayMenu(NSStatusItem& item, const char* json, bool strict) {
+    if (!json) return 5;
+    if (strict && item.controls.busy()) return 8;
+    try {
+        SimpleJsonValue config;
+        if (strict) {
+            if (!trayParser.parse(json, config)) return 5;
+        } else {
+            config = parseJson(json);
+            if (config.type != SimpleJsonValue::ARRAY) return 5;
+        }
+        auto resources = std::make_shared<NativeMenuResources>();
+        resources->handler = item.handler;
+        resources->ownerId = item.trayId;
+        const auto menu = createMenuFromConfig(config, resources);
+        if (!menu || !resources->valid) return 4;
+        if (strict && GetMenuItemCount(menu) == 0) resources.reset();
+        item.menuResources = std::move(resources);
+        return 0;
+    } catch (...) { return 4; }
+}
+
+ELECTROBUN_EXPORT void setTrayMenuFromJSON(NSStatusItem* item, const char* json) {
+    if (!item || !json) return;
     MainThreadDispatcher::dispatch_sync([=]() {
-        
-        if (!statusItem->handler) {
-            ::log("ERROR: No handler found for status item");
-            return;
-        }
-        
-        try {
-            // Parse JSON using our simple parser
-            SimpleJsonValue menuConfig = parseJson(std::string(jsonString));
-            
-            if (menuConfig.type != SimpleJsonValue::ARRAY) {
-                ::log("ERROR: JSON menu configuration is not an array");
-                return;
-            }
-            
-            auto resources = std::make_shared<NativeMenuResources>();
-            resources->handler = statusItem->handler;
-            resources->ownerId = statusItem->trayId;
-            HMENU replacement = createMenuFromConfig(menuConfig, resources);
-            if (replacement) {
-                statusItem->contextMenu = replacement;
-                statusItem->menuResources = std::move(resources);
-            }
-            
-            if (statusItem->contextMenu) {
-            } else {
-                ::log("ERROR: Failed to create context menu from JSON configuration");
-            }
-            
-        } catch (const std::exception& e) {
-            char errorMsg[256];
-            sprintf_s(errorMsg, "ERROR: Exception parsing JSON: %s", e.what());
-            ::log(errorMsg);
-        } catch (...) {
-            ::log("ERROR: Unknown exception parsing JSON");
-        }
+        if (item->handler) replaceTrayMenu(*item, json, false);
     });
 }
 
-// You'll also need to update your tray click handler to process menu selections
-// This should be called from your window procedure when handling tray icon messages
-void handleTrayIconMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
-    NSStatusItem* statusItem = nullptr;
-    
-    // Find the status item from the global map
-    auto it = g_trayItems.find(hwnd);
-    if (it != g_trayItems.end()) {
-        statusItem = it->second;
-    }
-    
-    switch (lParam) {
-        case WM_RBUTTONUP:
-        case WM_CONTEXTMENU:
-            if (statusItem && statusItem->contextMenu) {
-                const auto resources = statusItem->menuResources;
-                POINT pt;
-                GetCursorPos(&pt);
-                
-                // Required for popup menus to work correctly
-                SetForegroundWindow(hwnd);
-                
-                UINT cmd = TrackPopupMenu(
-                    resources->menu,
-                    TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                    pt.x, pt.y,
-                    0, hwnd, NULL
-                );
-                
-                if (cmd != 0) {
-                    handleMenuItemSelection(cmd, resources);
-                }
-                
-                // Required cleanup
-                PostMessage(hwnd, WM_NULL, 0, 0);
-            }
-            break;
-            
-        case WM_LBUTTONUP:
-            // Handle left click on tray icon
-            if (statusItem && statusItem->handler) {
-                dispatchMenuCallback(statusItem->handler, statusItem->trayId, "");
-            }
-            break;
-    }
+ELECTROBUN_EXPORT void setTrayMenu(NSStatusItem* item, const char* json) {
+    setTrayMenuFromJSON(item, json);
 }
 
-ELECTROBUN_EXPORT void setTrayMenu(NSStatusItem *statusItem, const char *menuConfig) {
-    // Delegate to JSON version for now
-    setTrayMenuFromJSON(statusItem, menuConfig);
+ELECTROBUN_EXPORT uint32_t electrobunUpdateTrayMenu(void* tray, const char* json) {
+    return dispatchTray(tray, [=](NSStatusItem& item) { return replaceTrayMenu(item, json, true); });
 }
 
-ELECTROBUN_EXPORT void removeTray(NSStatusItem *statusItem) {
-    if (!statusItem) return;
-    
+ELECTROBUN_EXPORT uint32_t electrobunSetTrayTooltip(void* tray, const char* text) {
+    return dispatchTray(tray, [=](NSStatusItem& item) {
+        return item.controls.tooltip(item.nid, text, Shell_NotifyIconW);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunSetTrayClickHandler(void* tray, ZigStatusItemHandler handler) {
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        item.controls.click = handler;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunSetTrayMenuTrigger(void* tray, uint32_t trigger) {
+    if (trigger > 4) return 5;
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        item.controls.trigger = trigger;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunGetTrayBounds(void* tray, double* out) {
+    if (!out) return 5;
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        RECT rect{};
+        if (!WindowsTray::bounds(item.nid, rect, Shell_NotifyIconGetRect)) return 1;
+        const auto monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+        if (!monitor) return 1;
+        WindowsTray::logicalBounds(rect, windowsMonitorForHandle(monitor), out);
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunPopupTrayMenu(void* tray, uint32_t position, double x, double y) {
+    if (position > 2 || (position == 2 && (!std::isfinite(x) || !std::isfinite(y) ||
+        std::abs(x) > 10000000 || std::abs(y) > 10000000))) return 5;
+    return dispatchTray(tray, [=](NSStatusItem& item) -> uint32_t {
+        auto& state = item.controls;
+        if (state.busy()) return 8;
+        if (!item.menuResources || GetMenuItemCount(item.menuResources->menu) <= 0) return 1;
+        RECT rect{};
+        if (!WindowsTray::bounds(item.nid, rect, Shell_NotifyIconGetRect)) return 1;
+        if (position == 0) {
+            state.point = {rect.left + (rect.right - rect.left) / 2, rect.top};
+            state.alignment = TPM_BOTTOMALIGN | TPM_CENTERALIGN;
+        } else if (position == 1) {
+            if (!GetCursorPos(&state.point)) return 1;
+            state.alignment = TPM_BOTTOMALIGN;
+        } else {
+            state.point = logicalScreenPointToPhysical(x, y, windowsMonitorForLogicalPoint(x, y));
+            state.alignment = TPM_TOPALIGN;
+        }
+        // Run the tracking loop after Core returns to its caller.
+        state.queued = PostMessageW(item.hwnd, trayPopupMessage, 0, 0) != FALSE;
+        return state.queued ? 0 : 4;
+    });
+}
+
+ELECTROBUN_EXPORT void removeTray(NSStatusItem* item) {
+    if (!item) return;
     MainThreadDispatcher::dispatch_sync([=]() {
-        // Remove from global map first
-        g_trayItems.erase(statusItem->hwnd);
-        
-        // Clean up the tray item
-        delete statusItem;
+        for (auto it = g_trayItems.begin(); it != g_trayItems.end(); ++it) {
+            if (it->second.get() != item) continue;
+            auto retained = it->second;
+            g_trayItems.erase(it);
+            if (retained->controls.tracking) EndMenu();
+            return;
+        }
     });
 }
 
