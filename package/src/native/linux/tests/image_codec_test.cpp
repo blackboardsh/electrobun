@@ -122,6 +122,31 @@ static void tray() {
         }
         assert(first != second && !g_file_test(first.c_str(), G_FILE_TEST_EXISTS));
         assert(g_file_test(second.c_str(), G_FILE_TEST_IS_REGULAR));
+        // A direct process exit skips all destructors. Cleanup must work
+        // without GTK dispatch and include in-flight, not yet installed PNGs.
+        img::TrayImage pending;
+        assert(pending.stage(pixel, 1, 1) == 0);
+        auto* unrelated = g_dir_make_tmp("electrobun-tray-XXXXXX", nullptr);
+        assert(unrelated);
+        auto* other = g_build_filename(unrelated, "icon.png", nullptr);
+        assert(g_file_set_contents(other, "other", -1, nullptr));
+        std::thread exitWorker(img::TrayImage::shutdown);
+        exitWorker.join();
+        img::TrayImage::shutdown();
+        assert(!g_file_test(second.c_str(), G_FILE_TEST_EXISTS));
+        auto* parent = g_path_get_dirname(second.c_str());
+        assert(!g_file_test(parent, G_FILE_TEST_EXISTS));
+        g_free(parent);
+        assert(g_file_test(other, G_FILE_TEST_IS_REGULAR));
+        assert(!g_unlink(other) && !g_rmdir(unrelated));
+        g_free(other);
+        g_free(unrelated);
+        img::TrayImage late;
+        assert(late.stage(pixel, 1, 1) != 0);
+        auto* temp = g_dir_open(g_get_tmp_dir(), 0, nullptr);
+        assert(temp);
+        while (const auto* name = g_dir_read_name(temp)) assert(!g_str_has_prefix(name, "electrobun-tray-"));
+        g_dir_close(temp);
         g_object_unref(indicator);
     }
     assert(!g_file_test(second.c_str(), G_FILE_TEST_EXISTS));

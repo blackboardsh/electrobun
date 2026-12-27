@@ -12043,6 +12043,9 @@ ELECTROBUN_EXPORT void stopEventLoop() {
         return;
     }
     g_shuttingDown.store(true);
+#ifndef NO_APPINDICATOR
+    images::TrayImage::shutdown();
+#endif
     shortcutController.stop();
     notificationController.listen(nullptr);
     printf("[stopEventLoop] Initiating clean event loop exit\n");
@@ -12078,6 +12081,9 @@ ELECTROBUN_EXPORT void waitForShutdownComplete(int timeoutMs) {
 }
 
 ELECTROBUN_EXPORT void forceExit(int code) {
+#ifndef NO_APPINDICATOR
+    images::TrayImage::shutdown();
+#endif
     _exit(code);
 }
 
