@@ -8,8 +8,9 @@ const src = "package/src/";
 const native = src + "native/";
 const platforms = ["linux", "macos", "win"];
 const source = /\.(?:[mc]|mm|cc|cpp|h|hpp|inc|zig|wgsl|[mc]?[jt]sx?|rs|go|odin|py|sh)$/;
-// Load only shared fixture JSON, without exempting it from policy fallback.
-const dataFixtures = new Set([src + "sdks/zig/sidecar-protocol-v1.json", src + "config/fixtures/sidecars.json"]);
+// Load only known shared fixtures, without exempting them from policy fallback.
+const resourceRoutes = src + "sdks/zig/resource-routes.txt";
+const dataFixtures = new Set([src + "sdks/zig/sidecar-protocol-v1.json", src + "config/fixtures/sidecars.json", resourceRoutes]);
 const fixture = /(?:[._]test\.|\/test[-.])/;
 const nativeRoot = /^(linux|macos|win)\/(?:nativeWrapper|global_shortcuts|cef_loader|cef_process_helper_\w+|wayland_(?:pipewire|screen)_capture)\.(?:cpp|mm|cc)$/;
 const abi = /^(?:core\/(?:main|api|sidecar_abi|webview_lifecycle|file_drag|operation_wake)\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
@@ -199,6 +200,12 @@ for (const name of ["hop/native/fixture/sidecar/main.ts", "hop/native/fixture/si
 	"hop/native/sidecars.zig", "hop/native/lifecycle.zig", "sdks/hop/index.ts",
 	"hop/native/aot/compile.mjs", "hop/native/aot/gen-bridge.mjs", "hop/native/aot/bridge.c"]) {
 	featureEdges.push([src + name, sparkSidecars]);
+}
+// The native SDK tests read these vectors by sibling path. Only Zig uses
+// an embed that is directly visible in the source dependency graph.
+for (const fixture of ["go/webview_resources_test.go", "odin/webview_resources_test.odin",
+	"rust/electrobun.rs", "main/proc/webviewResources.test.ts"]) {
+	featureEdges.push([resourceRoutes, src + "sdks/" + fixture]);
 }
 const externalEdges = [
 	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
