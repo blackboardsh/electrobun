@@ -10,6 +10,7 @@ if XAUTHORITY=/dev/null xset q >/dev/null 2>&1; then
   echo "Refusing to inject input on a display accepting anonymous clients" >&2
   exit 1
 fi
+echo "Private Xvfb $DISPLAY accepted its cookie and rejected an anonymous client"
 cd .scene-ci
 mkdir -p published/files app/bin app/Resources
 tar -xzf published/electrobun-core-linux-x64.tar.gz -C published/files
@@ -105,7 +106,12 @@ finish() {
   if [[ "${held:-0}" == 1 ]]; then xdotool keyup w; fi
   if [[ "${repeat:-}" == on ]]; then xset r on; fi
   if [[ -n "${original_focus:-}" ]]; then
-    xdotool windowfocus "$original_focus"
+    if xdotool windowfocus "$original_focus" && [[ "$(xdotool getwindowfocus -f)" == "$original_focus" ]]; then
+      echo "Restored keyboard focus to $original_focus"
+    else
+      echo "Could not restore keyboard focus to $original_focus" >&2
+      status=1
+    fi
   fi
   if ((status)); then
     xprop -root _NET_CLIENT_LIST _NET_ACTIVE_WINDOW
@@ -122,7 +128,8 @@ trap finish EXIT
 # Let Openbox claim the screen before mapping clients. During its initial
 # scan a newly created xmessage could exist in the X tree yet remain unmapped.
 timeout 10 bash -c 'until xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id # 0x"; do sleep .1; done'
-original_focus=$(xdotool getwindowfocus -f 2>/dev/null || true)
+original_focus=$(xdotool getwindowfocus -f)
+echo "Initial keyboard focus $original_focus"
 repeat=$(xset q | awk '/auto repeat:/{print $3;exit}')
 xset r off
 xdotool mousemove 2 2
@@ -173,6 +180,7 @@ for host in hop hop-fast; do
   wait_title 'Scene blur armed' "$view"
   # Keep W physically held. The application must clear it on deactivation.
   activate "$peer"
+  test "$(xdotool getwindowfocus -f)" = "$peer"
   wait_title 'Scene blur cleared' "$view"
   xdotool keyup w
   held=0
