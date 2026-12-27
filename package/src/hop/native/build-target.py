@@ -93,8 +93,7 @@ def main():
                "-fno-rtti", "-fno-threadsafe-statics", "-nostdinc++"]
         run(*cxx, *includes, "-I", dest, "-c", "platform.cpp", "-o", dest / "thunder.o")
         if args.ui_shaders:
-            # The component uses the UI-only D3D12 backend. Keep it in its own
-            # translation unit, separate from scene resources and scheduling.
+            # The GL and D3D12 UI backends are independent of scene resources.
             run(*cxx, "-DHOP_SPARK_RUNNER", "-I", args.ui_shaders.resolve(),
                 "-c", "component_" + args.os + ".cpp", "-o", dest / "component.o")
     # Match the Electrobun launcher and native core deployment floor.

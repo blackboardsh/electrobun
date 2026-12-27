@@ -597,6 +597,7 @@ jobs:
           export ZWASM_SRC="$PWD/package/src/hop/native/build/targets/x86_64-linux-gnu/zwasm"
           NAGA="$(command -v naga)"
           export NAGA
+          python3 -B package/src/hop/native/test-build-target.py
           node --test package/scripts/stage-spark-sdk.test.mjs package/scripts/stage-zig-sdk.test.mjs package/scripts/verify-spark-devkit.test.mjs package/scripts/spark-bundle.test.mjs
           node --test package/src/browser/gpu-ui/components/*.test.mjs
 
