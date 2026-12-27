@@ -93,6 +93,7 @@
 #include "file_drag.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
+#include "../shared/windows_cef_pump.h"
 #include "../shared/windows_ui_frame_schedule.h"
 #include "../shared/ui_ime.h"
 #include "../shared/accelerator_parser.h"
@@ -798,7 +799,7 @@ extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
     return windowsSecret::perform(api, g_mainThreadId.load(), op, service, account, data, length, used);
 }
 
-static std::atomic<HWND> g_cefPumpWindow{nullptr};
+static electrobun::WindowsCefPump g_cefPump;
 static constexpr UINT_PTR CEF_SHUTDOWN_TIMER_ID = 3;
 static constexpr UINT CEF_SHUTDOWN_TIMEOUT_MS = 3000;
 static constexpr int CEF_GRACEFUL_SHUTDOWN_WAIT_MS = 15000;
@@ -828,7 +829,7 @@ static void quitCEFMessageLoopWhenDrained() {
     if (g_eventLoopStopping.load() &&
         g_cefBrowsers.empty() &&
         g_pendingCefBrowserCreations.load() == 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
         }
@@ -855,10 +856,6 @@ static void untrackCEFBrowser(CefRefPtr<CefBrowser> browser) {
     }
 }
 
-// Simple CEF App class for minimal implementation
-// Hidden window message for CEF external message pump scheduling
-#define WM_CEF_SCHEDULE_WORK (WM_USER + 100)
-
 class ElectrobunCefApp : public CefApp, public CefBrowserProcessHandler {
 public:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
@@ -866,20 +863,7 @@ public:
     }
 
     void OnScheduleMessagePumpWork(int64_t delay_ms) override {
-        // Called by CEF when it needs CefDoMessageLoopWork to be called.
-        // With external_message_pump=true, CEF does NOT internally pump Windows messages,
-        // preventing it from stealing WebView2 messages.
-        if (!g_eventLoopStopping.load()) {
-            const HWND pumpWindow = g_cefPumpWindow.load();
-            if (!pumpWindow) return;
-            if (delay_ms <= 0) {
-                // Immediate work needed
-                ::PostMessage(pumpWindow, WM_CEF_SCHEDULE_WORK, 0, 0);
-            } else {
-                // Schedule work after delay
-                SetTimer(pumpWindow, 1, (UINT)delay_ms, nullptr);
-            }
-        }
+        if (!g_eventLoopStopping.load()) g_cefPump.schedule(delay_ms);
     }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
@@ -8945,7 +8929,7 @@ static void beginCEFShutdownOnMainThread() {
     }
 
     if (!browsers.empty() || g_pendingCefBrowserCreations.load() != 0) {
-        const HWND pumpWindow = g_cefPumpWindow.load();
+        const HWND pumpWindow = g_cefPump.window();
         if (pumpWindow) {
             SetTimer(
                 pumpWindow,
@@ -9397,9 +9381,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             // internally pump Windows messages. This prevents CEF from stealing
             // WebView2 messages while still processing CEF work on a timer.
             //
-            // OnScheduleMessagePumpWork posts WM_CEF_SCHEDULE_WORK for immediate
-            // work and uses SetTimer for delayed work. We also keep a baseline
-            // timer to ensure CEF always gets serviced.
+            // Immediate work is posted. Explicit delays are one-shot and
+            // separate from the baseline, which also services browser teardown.
             WNDCLASSW cefPumpWc = {0};
             cefPumpWc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
                 if (msg == WM_TIMER && wParam == CEF_SHUTDOWN_TIMER_ID) {
@@ -9415,8 +9398,10 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                     }
                     return 0;
                 }
-                if (msg == WM_CEF_SCHEDULE_WORK || msg == WM_TIMER) {
-                    CefDoMessageLoopWork();
+                if (msg == WM_NCDESTROY) g_cefPump.detach(hwnd);
+                if (msg == electrobun::WindowsCefPump::message || msg == WM_TIMER) {
+                    if ((msg == WM_TIMER && wParam == 2) || g_cefPump.take(hwnd, msg, wParam))
+                        CefDoMessageLoopWork();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -9427,11 +9412,12 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const HWND cefPumpWindow = CreateWindowW(
                 L"CefPumpWindowClass", L"", 0, 0, 0, 0, 0,
                 HWND_MESSAGE, NULL, g_hInstanceDll, NULL);
-            g_cefPumpWindow.store(cefPumpWindow);
+            g_cefPump.attach(cefPumpWindow);
 
             // Baseline timer ensures CEF always gets serviced even if
-            // OnScheduleMessagePumpWork misses a beat
-            SetTimer(cefPumpWindow, 2, 16, nullptr);
+            // OnScheduleMessagePumpWork misses a beat. A null HWND would
+            // create a thread timer with no pump window to dispatch it.
+            if (cefPumpWindow) SetTimer(cefPumpWindow, 2, 16, nullptr);
 
             // Kick off initial CEF work
             CefDoMessageLoopWork();
@@ -9451,9 +9437,8 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             const bool browsersDrained =
                 drainCEFForShutdownOnMainThread(CEF_SHUTDOWN_TIMEOUT_MS);
 
-            const HWND pumpWindow = g_cefPumpWindow.exchange(nullptr);
-            if (pumpWindow) {
-                KillTimer(pumpWindow, 1);
+            if (const HWND pumpWindow = g_cefPump.window()) {
+                g_cefPump.detach(pumpWindow);
                 KillTimer(pumpWindow, 2);
                 KillTimer(pumpWindow, CEF_SHUTDOWN_TIMER_ID);
                 DestroyWindow(pumpWindow);

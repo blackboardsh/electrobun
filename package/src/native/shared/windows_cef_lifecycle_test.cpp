@@ -9,6 +9,7 @@
 #include <thread>
 #include "callbacks.h"
 #include "windows_osr_bitmap.h"
+#include "windows_cef_pump_test.h"
 #include <vector>
 #pragma comment(lib, "windowsapp.lib")
 
@@ -114,6 +115,7 @@ int wmain(int argc, wchar_t** argv) {
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner)));
         return EXCEPTION_EXECUTE_HANDLER;
     });
+    testWindowsCefPump();
     testOSRBitmapResize();
     require(argc == 2, "Pass the freshly built native wrapper DLL");
     HMODULE module = LoadLibraryW(argv[1]);
