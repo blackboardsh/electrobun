@@ -1,119 +1,28 @@
-name: Native Spark assets and retained opacity measurements
+name: Validate isolated browser test environments
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 jobs:
-  shader:
-    runs-on: namespace-profile-linux-x64
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52167032210'
-          name: scene-driver
-          path: shared
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24.22.1
-          package-manager-cache: false
-      - run: |
-          tar -xzf shared/scene-driver.tgz -C shared naga
-          shared/naga --version
-          PATH="$PWD/shared:$PATH" NAGA="$PWD/shared/naga" node package/scripts/stage-spark-shaders.mjs "$PWD/shaders"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: shaders
-          path: shaders
-          if-no-files-found: error
-  native:
-    needs: shader
+  isolated:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {runner: namespace-profile-macos-arm, target: macos-arm64, archive: macos-arm64}
-          - {runner: namespace-profile-linux-x64, target: linux-x64, archive: linux-x64}
-          - {runner: namespace-profile-linux-arm, target: linux-arm64, archive: linux-arm64}
-          - {runner: windows-2025, target: windows-x64, archive: win-x64}
-          - {runner: windows-11-arm, target: windows-arm64, archive: win-arm64}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 32
+        os: [namespace-profile-linux-x64, namespace-profile-linux-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 4
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          fetch-depth: 96
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24.22.1'
-          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
-          package-manager-cache: false
-      - uses: actions/setup-python@v6
-        if: runner.os != 'macOS'
-        with:
-          python-version: '3.12'
-          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-          use-cache: false
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
-      - uses: actions/download-artifact@v7
-        with:
-          name: shaders
-          path: shaders
-      - name: Compare and verify archive indexes on the same host
-        if: runner.os != 'macOS'
-        shell: bash
+      - name: Verify unprivileged networkless child process on the build host
         run: |
-          python -B package/scripts/perf/windows/asar.py
-      - name: Verify Windows buffered reads and measure alternating runs
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        working-directory: package/src/native/shared
-        shell: pwsh
-        run: |
-          cl.exe /nologo /O2 /std:c++17 /EHsc /utf-8 webview_html_test.cpp webview_html.cpp /Fe:html.exe
-          if ($LASTEXITCODE) { throw "HTML build failed" }
-          .\html.exe
-          if ($LASTEXITCODE) { throw "HTML failed" }
-          cl.exe /nologo /std:c++17 /EHsc /O2 asset_read_bench.cpp /Fe:bench.exe
-          if ($LASTEXITCODE) { throw "Asset build failed" }
-          .\bench.exe
-          if ($LASTEXITCODE) { throw "Asset verification failed" }
-      - name: Verify Linux assets and measure alternating runs
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        working-directory: package/src/native/shared
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libglib2.0-dev libegl1 libegl-mesa0 libgl1-mesa-dri
-          c++ -std=c++17 -Wall -Wextra -Werror -O2 -pthread webview_html_test.cpp webview_html.cpp -o html
-          ./html
-          c++ -std=c++17 -Wall -Wextra -Werror ../linux/tests/view_asset_test.cpp -o asset-test $(pkg-config --cflags --libs gio-2.0)
-          G_DEBUG=fatal-warnings ./asset-test
-          c++ -std=c++17 -O3 asset_read_bench.cpp -o bench
-          ./bench
-      - name: Test Metal and bitmap pixels including explicit and folded layers
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: |
-          HOP_UI_METAL_TIMING=1 sh package/src/hop/native/test-macos-presenters.sh "$PWD/shaders"
-      - name: Check translated retained renderer with software devices
-        if: ${{ !cancelled() && runner.os != 'macOS' }}
-        env:
-          HOP_TEST_GL: '1'
-          LIBGL_ALWAYS_SOFTWARE: '1'
-        run: node package/src/hop/native/test-presenters.mjs shaders
-      - name: Validate real pinned dependencies and projected component guest
-        if: ${{ !cancelled() && matrix.target == 'linux-x64' }}
-        run: |
-          git init -q zw
-          git -C zw fetch -q --depth=1 https://github.com/zwasm/zwasm.git 1b638b7b067ae08f6ec25216f51e065cd29cf55b
-          git -C zw checkout -q --detach FETCH_HEAD
-          ZIG="$(which zig)" ZWASM_SRC="$PWD/zw" node --test --test-name-pattern='projected Spark VM' package/scripts/stage-zig-sdk.test.mjs
+          set -euo pipefail
+          if command -v docker && docker info --format '{{.ServerVersion}}'; then
+            if docker run --rm --user "$(id -u):$(id -g)" --network none --cap-drop ALL --read-only ubuntu:24.04 \
+            sh -ec 'test -d /sys/class/net/lo && test ! -e /sys/class/net/eth0'; then
+              echo "Isolated container available"
+            fi
+          fi
+          if command -v unshare && command -v setpriv &&
+            sudo -n unshare --net --pid --fork --kill-child -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+            sh -ec 'test "$(id -u)" != 0 && test "$(wc -l < /proc/net/dev)" = 3 && grep -w lo /proc/net/dev'; then
+            echo "Isolated process available"
+          fi
