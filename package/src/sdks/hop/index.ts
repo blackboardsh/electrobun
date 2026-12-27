@@ -940,6 +940,20 @@ export class BrowserViewLifecycle {
   ) {}
 }
 
+// Latest observed main document. webviewId is the Spark handle. The URL
+// excludes provisional and same-document changes and can be empty.
+export class BrowserViewLifecycleState {
+  constructor(
+    public webviewId: i32,
+    public sequence: u64,
+    public navigationId: u64, // Zero when idle.
+    public documentEpoch: u64,
+    public loading: bool,
+    public rendererGone: bool,
+    public committedURL: string,
+  ) {}
+}
+
 // Desktop views are always sandboxed. A bundled views:// page may use
 // Spark messaging. Remote https:// pages get no Spark bridge or grants.
 // WebView2 can reuse permissions previously stored in a profile. Use a
@@ -1032,6 +1046,22 @@ export class BrowserView {
   // Pass "" to unsubscribe. Browser previews and older hosts return false
   // when subscribing. This never replaces the page message or RPC handler.
   onLifecycle(handler: string): bool { return this.call(31, handler) }
+  // Read after a sequence gap without consuming events. Subscribe at creation.
+  // Returns null before tracking, after removal, on older hosts or in previews.
+  getLifecycleState(): BrowserViewLifecycleState | null {
+    if (!this.id) return null
+    // Field 7 returns three little-endian counters, two flags and up to
+    // 4096 bytes of UTF-8 URL in one read, including outside a callback.
+    const header = 26
+    const bytes = new Uint8Array(header + 4096)
+    const n = browserViewEvent(this.id, 7, bytes.dataStart, bytes.length)
+    if (n < header || n > bytes.length) return null
+    return new BrowserViewLifecycleState(
+      this.id, load<u64>(bytes.dataStart), load<u64>(bytes.dataStart + 8),
+      load<u64>(bytes.dataStart + 16), bytes[24] != 0, bytes[25] != 0,
+      String.UTF8.decodeUnsafe(bytes.dataStart + header, n - header),
+    )
+  }
   setPreload(script: string): bool { return this.call(22, script) }
   // Set immediately after construction to include the first load. Rules
   // can further restrict the original views:// or https:// boundary only.

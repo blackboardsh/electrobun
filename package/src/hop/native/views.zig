@@ -35,6 +35,10 @@ const View = struct {
     invalid_rules: bool = false,
     masks: []const u8 = "[]",
 
+    fn allowsUrl(self: *const View, url: []const u8) bool {
+        return validUrl(url) and self.local == std.mem.startsWith(u8, url, "views://");
+    }
+
     fn cancelDeadlines(self: *View) void {
         if (self.handle == 0) return;
         var rearm = false;
@@ -230,7 +234,7 @@ fn deliverLifecycle(v: *View, record: eb.WebviewLifecycleEvent) void {
         v.last_sequence = record.sequence;
         switch (record.phase) {
             .finished => {
-                if (validUrl(record.url) and std.mem.startsWith(u8, record.url, "views://")) {
+                if (v.allowsUrl(record.url)) {
                     v.ready_epoch = record.documentEpoch;
                 } else v.invalidateOutput();
             },
@@ -385,7 +389,29 @@ fn emit(v: *View, name: []const u8, detail: []const u8) void {
     defer current_id = 0;
     callback(handler, v.handle);
 }
+
+// Read once so the counters, flags and URL describe the same native state.
+// Keep the native ID private and leave the callback and event queue untouched.
+fn lifecycleState(id: i32, out: []u8) i32 {
+    const header = 26;
+    const v = lookup(id) orelse return 0;
+    if (out.len < header or !v.observed or v.native == 0 or windows.resolve(v.owner) != v.parent) return 0;
+    const parsed = core.getWebviewLifecycleState(v.native) catch return 0;
+    defer parsed.deinit();
+    const state = parsed.value;
+    const url = if (v.allowsUrl(state.committedURL)) state.committedURL else "";
+    if (url.len > out.len - header) return 0;
+    std.mem.writeInt(u64, out[0..8], state.sequence, .little);
+    std.mem.writeInt(u64, out[8..16], state.navigationId, .little);
+    std.mem.writeInt(u64, out[16..24], state.documentEpoch, .little);
+    out[24] = @intFromBool(state.loading);
+    out[25] = @intFromBool(state.rendererGone);
+    @memcpy(out[header..][0..url.len], url);
+    return @intCast(header + url.len);
+}
+
 pub fn event(id: i32, field: i32, out: []u8) i32 {
+    if (field == 7) return lifecycleState(id, out);
     if (id <= 0 or current_id != id) return 0;
     if (current_lifecycle) |record| return lifecycle.field(record, field, out);
     const text = switch (field) {
@@ -540,7 +566,7 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         1 => {
             _ = frame(arg) catch return 0;
         },
-        2 => if (!validUrl(arg) or v.local != std.mem.startsWith(u8, arg, "views://")) return 0,
+        2 => if (!v.allowsUrl(arg)) return 0,
         10 => if (param < 250 or param > 5000) return 0,
         15 => return @intFromBool(v.native != 0 and core.canWebviewGoBack(v.native)),
         16 => return @intFromBool(v.native != 0 and core.canWebviewGoForward(v.native)),
@@ -765,6 +791,114 @@ test "bundled chrome must specify a valid slot and cutouts together" {
         try std.testing.expectError(error.InvalidLayout, layout(bad));
 }
 
+test "lifecycle snapshot is non-consuming, bound to a live guest view and filtered by its original scheme" {
+    const t = std.testing;
+    const Probe = struct {
+        var reads: usize = 0;
+        var status: u32 = 0;
+        var state = eb.WebviewLifecycleState{
+            .webviewId = 4321,
+            .sequence = 9007199254740995,
+            .navigationId = 9007199254740993,
+            .documentEpoch = 9007199254740991,
+            .loading = true,
+            .rendererGone = false,
+            .committedURL = "https://example.org/café",
+        };
+        fn get(id: u32, out: [*]u8, capacity: u32, length: *u32) callconv(.c) u32 {
+            std.debug.assert(id == 4321);
+            reads += 1;
+            if (status != 0) return status;
+            var writer = std.Io.Writer.fixed(out[0..capacity]);
+            std.json.Stringify.value(state, .{}, &writer) catch unreachable;
+            length.* = @intCast(writer.buffered().len);
+            return 0;
+        }
+        fn read(_: u32, _: [*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            unreachable; // The snapshot must never poll the event queue.
+        }
+        fn receive(_: []const u8, id: i32) void {
+            var buf: [64]u8 = undefined;
+            t.expectEqual(26, event(id, 7, &buf)) catch unreachable;
+            t.expectEqual(0, std.mem.readInt(u64, buf[8..16], .little)) catch unreachable;
+            t.expectEqualSlices(u8, &.{ 0, 1 }, buf[24..26]) catch unreachable;
+            const n = event(id, 0, &buf);
+            t.expectEqualStrings("renderer-gone", buf[0..@intCast(n)]) catch unreachable;
+        }
+    };
+    var host: eb.Core = undefined;
+    host.allocator = t.allocator;
+    host.webview_lifecycle_registered = true;
+    host.symbols.read_webview_lifecycle_event = Probe.read;
+    host.symbols.get_webview_lifecycle_state = null;
+    init(&host, Probe.receive);
+    windows.attachPrimary(55);
+    defer windows.attachPrimary(0);
+    const handle = 19;
+    const view = &views[0];
+    view.* = .{ .handle = handle, .parent = 55, .native = 4321, .observed = true };
+    defer view.release();
+    var buf: [64]u8 = @splat(0xab);
+    try t.expectEqual(0, event(handle, 7, &buf)); // Older Core.
+    host.symbols.get_webview_lifecycle_state = Probe.get;
+    try t.expectEqual(0, event(4321, 7, &buf)); // Never accept a native ID.
+    view.native = 0;
+    try t.expectEqual(0, event(handle, 7, &buf)); // Queued creation.
+    view.native = 4321;
+    view.observed = false;
+    try t.expectEqual(0, event(handle, 7, &buf));
+    view.observed = true;
+    windows.attachPrimary(56);
+    try t.expectEqual(0, event(handle, 7, &buf));
+    windows.attachPrimary(55);
+    try t.expectEqual(0, Probe.reads);
+    for ([_]u32{ 8, 6 }) |status| { // Not tracked yet, already removed.
+        Probe.status = status;
+        try t.expectEqual(0, event(handle, 7, &buf));
+    }
+    Probe.status = 0;
+    try t.expectEqual(0, event(handle, 7, buf[0..26]));
+    try t.expectEqual(0xab, buf[0]); // No partial writes.
+    const n = event(handle, 7, &buf);
+    try t.expect(n > 26);
+    try t.expectEqual(Probe.state.sequence, std.mem.readInt(u64, buf[0..8], .little));
+    try t.expectEqual(Probe.state.navigationId, std.mem.readInt(u64, buf[8..16], .little));
+    try t.expectEqual(Probe.state.documentEpoch, std.mem.readInt(u64, buf[16..24], .little));
+    try t.expectEqualSlices(u8, &.{ 1, 0 }, buf[24..26]);
+    try t.expectEqualStrings(Probe.state.committedURL, buf[26..@intCast(n)]);
+    try t.expectEqual(n, event(handle, 7, &buf));
+    try t.expectEqual(0, view.last_sequence);
+    try t.expectEqual(0, view.ready_epoch);
+    for ([_][]const u8{ "https://user@example.org/", "file:///tmp/file", "views://app/index.html" }) |url| {
+        Probe.state.committedURL = url;
+        try t.expectEqual(26, event(handle, 7, &buf));
+    }
+    view.local = true;
+    Probe.state.committedURL = "views://app/report.html";
+    const local_len = event(handle, 7, &buf);
+    try t.expect(local_len > 26);
+    try t.expectEqualStrings(Probe.state.committedURL, buf[26..@intCast(local_len)]);
+    Probe.state.committedURL = "https://example.org/";
+    try t.expectEqual(26, event(handle, 7, &buf));
+    Probe.state.committedURL = "";
+    Probe.state.rendererGone = true;
+    Probe.state.loading = false;
+    Probe.state.navigationId = 0;
+    view.lifecycle_handler = try a.dupe(u8, "lifecycle");
+    var record = eb.WebviewLifecycleEvent{ .webviewId = 4321, .sequence = 1, .navigationId = 0, .documentEpoch = 0, .phase = .@"renderer-gone", .url = "", .code = 0, .reason = "" };
+    const before = Probe.reads;
+    deliverLifecycle(view, record);
+    try t.expect(view.gone);
+    try t.expectEqual(before + 1, Probe.reads);
+    try t.expectEqual(1, command(31, handle, "", 0));
+    record.phase = .destroyed;
+    record.sequence += 1;
+    deliverLifecycle(view, record);
+    try t.expectEqual(0, event(handle, 7, &buf));
+    view.* = .{ .handle = handle + 1, .parent = 55, .native = 4322, .observed = true };
+    try t.expectEqual(0, event(handle, 7, &buf)); // Slot reused with a different handle.
+}
+
 test "authoritative view events expose only the matching guest handle and retire before recreation" {
     const Probe = struct {
         var subscribed: usize = 0;
@@ -795,7 +929,7 @@ test "authoritative view events expose only the matching guest handle and retire
                 t.expectEqualStrings(value, buf[0..@intCast(n)]) catch unreachable;
             }
             t.expectEqual(0, event(4321, 0, &buf)) catch unreachable;
-            t.expectEqual(0, event(id, 7, &buf)) catch unreachable;
+            t.expectEqual(0, event(id, 8, &buf)) catch unreachable;
             t.expectEqual(0, event(id, 1, buf[0..1])) catch unreachable;
             if (count == 1) {
                 t.expectEqual(0, command(5, id, "", 0)) catch unreachable;
