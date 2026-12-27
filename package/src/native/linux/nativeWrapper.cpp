@@ -4106,7 +4106,7 @@ struct UIViewHost {
 class WGPUViewImpl;
 // defined with the exports, inside their extern "C" block
 extern "C" {
-static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0);
+static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0, guint64 queuedFor = 0);
 static void uiHostViewRemoved(WGPUViewImpl* view);
 static bool uiHostIsInputWindow(Window window);
 static bool uiHostHandleXEvent(XEvent* event);
@@ -8665,14 +8665,14 @@ static gboolean uiFrameTick(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs) {
+static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs, guint64 queuedFor) {
     if (view->isRemoved) return false;
     const double wait = view->ui.lastFrameStart + uiRefreshInterval() - uiMonotonicSeconds();
     // An overdue frame must still yield to GTK. A continuously ready default
     // priority timeout starves resize and layout on slower renderers.
     const guint ms = wait > 0 ? (guint)std::ceil(wait * 1000.0) : 1;
     std::lock_guard<std::mutex> lock(view->ui.mutex);
-    return view->ui.handlers.frame && view->ui.frames.request(view->webviewId, ms, delayMs, uiFrameTick);
+    return view->ui.handlers.frame && view->ui.frames.request(view->webviewId, ms, delayMs, uiFrameTick, queuedFor);
 }
 
 // ---- input method (XIM, on-the-spot preedit) ----
@@ -9209,7 +9209,7 @@ static void uiUninstallInput(WGPUViewImpl* view) {
 static void uiHostViewRemoved(WGPUViewImpl* view) {
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
-        view->ui.frames.cancel();
+        view->ui.frames.bind(false);
         view->ui.handlers = {};
     }
     view->fileDrop = {};
@@ -9251,7 +9251,7 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
-        view->ui.frames.cancel();
+        view->ui.frames.bind(frame != nullptr);
         view->ui.handlers = {ctx, pointer, key, text, frame};
     }
     const uint32_t id = view->webviewId;
@@ -9287,8 +9287,10 @@ ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
     WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>(abstractView);
     if (!view) return;
     const uint32_t id = view->webviewId;
-    dispatch_async_main_void([id]() {
-        if (WGPUViewImpl* view = uiViewById(id)) uiScheduleFrame(view);
+    const auto token = view->ui.frames.token();
+    if (!token) return;
+    dispatch_async_main_void([id, token]() {
+        if (WGPUViewImpl* view = uiViewById(id)) uiScheduleFrame(view, 0, token);
     });
 }
 

@@ -1,5 +1,6 @@
 #include "../ui_frame.h"
 #include <cassert>
+#include <initializer_list>
 #include <thread>
 
 using electrobun::UIFrameTimer;
@@ -111,4 +112,30 @@ int main() {
     assert(!timer.request(42, 1, 501, tick));
     drain(30);
     assert(calls == 7 && frames == 6);
+
+    // A worker queues an immediate redraw. Rebinding before the idle runs
+    // must not turn the replacement's delayed blink into an input frame.
+    timer.bind(true);
+    for (UIFrameTimer* target : {&timer, &old}) {
+        guint64 queued = 0;
+        std::thread([&] {
+            queued = timer.token();
+            assert(queued);
+            g_idle_add([](gpointer data) -> gboolean {
+                auto& token = *static_cast<guint64*>(data);
+                assert(!active->request(42, 1, 0, tick, token));
+                token = 0;
+                return G_SOURCE_REMOVE;
+            }, &queued);
+        }).join();
+        active = target;
+        active->bind(true);
+        assert(active->request(42, 1, 500, tick));
+        const auto blink = deadline();
+        while (queued) g_main_context_iteration(nullptr, true);
+        assert(deadline() == blink && calls == 7);
+        assert(active->request(42, 1, 0, tick, active->token()));
+        assert(deadline() != blink);
+        active->cancel();
+    }
 }
