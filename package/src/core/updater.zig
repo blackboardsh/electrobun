@@ -87,6 +87,7 @@ pub const Engine = struct {
     // Only the supervisor waits. All predicates, including child completion
     // and shutdown, change under this same mutex so signals cannot be lost.
     changed: sync.Condition = .init,
+    test_handoff_pid: if (is_test) ?i32 else void = if (is_test) null else {},
     test_idle_waits: if (is_test) usize else void = if (is_test) 0 else {},
     operations: std.ArrayList(*Operation) = .empty,
     entries: std.ArrayList(OwnedEntry) = .empty,
@@ -594,6 +595,7 @@ pub const Engine = struct {
         // The helper now owns its files/process. Shutdown must not revoke a
         // successful handoff, nor may Core force the runtime to exit.
         self.mutex.lockUncancelable(self.io);
+        if (is_test) self.test_handoff_pid = staged_handoff.child_pid;
         self.quit_ready = true;
         self.revision +%= 1;
         self.emitLocked(op, "launching-new-version", "Update prepared; restarting application...", null);
@@ -1163,6 +1165,47 @@ test "real checks compare hashes at identical versions and do not prepare downlo
     }
 }
 
+// A successful spawn does not prove that the detached shell could read the
+// plan. Reap this fixture's own child and distinguish an exit from a stall.
+fn waitForTestHandoff(pid: i32) !void {
+    const io = std.testing.io;
+    const start = Io.Clock.awake.now(io).nanoseconds;
+    var timed_out = false;
+    while (true) {
+        var status: c_int = 0;
+        const result = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (result == pid) {
+            if (timed_out) return error.DetachedHelperTimedOut;
+            if (status == 0) return;
+            const raw: u32 = @bitCast(status);
+            if (std.c.W.IFEXITED(raw)) {
+                const code = std.c.W.EXITSTATUS(raw);
+                std.debug.print("detached fixture exited with code {d}\n", .{code});
+                return switch (code) {
+                    71 => error.InvalidHandoffArguments,
+                    72 => error.UnreadableHandoffPlan,
+                    73 => error.HandoffMarkerWriteFailed,
+                    else => error.DetachedHelperFailed,
+                };
+            }
+            std.debug.print("detached fixture wait status 0x{x}\n", .{raw});
+            return error.DetachedHelperTerminated;
+        }
+        if (result < 0 and std.posix.errno(result) != .INTR) {
+            std.debug.print("detached fixture waitpid failed: {t}\n", .{std.posix.errno(result)});
+            return error.DetachedHelperWaitFailed;
+        }
+        const elapsed = Io.Clock.awake.now(io).nanoseconds - start;
+        if (elapsed >= 6 * std.time.ns_per_s) return error.DetachedHelperTimedOut;
+        if (result == 0 and !timed_out and elapsed >= 5 * std.time.ns_per_s) {
+            // Bound cleanup too. Never target another test's helper.
+            timed_out = true;
+            _ = std.c.kill(pid, .KILL);
+        }
+        try Io.sleep(io, .fromMilliseconds(5), .awake);
+    }
+}
+
 test "self-hosted download reaches native preparation and approved handoff preserves owned resources" {
     if (protocol.native_platform == .win) return error.SkipZigTest;
     // Match the dynamic Core's independent pool, whose default inherited
@@ -1205,13 +1248,19 @@ test "self-hosted download reaches native preparation and approved handoff prese
     const helper_path = try std.fs.path.join(a, &.{ engine.config.resources_dir, "uninstall" });
     defer a.free(helper_path);
     const helper_script =
-        "#!/bin/sh\nset -eu\nroot=$(dirname \"$2\")\n" ++
+        "#!/bin/sh\nset -eu\nroot=${2%/*}\n" ++
         "if [ \"$1\" = --prepare-update ]; then\n" ++
         "cp \"$2\" \"$root/last-request.json\"\n" ++
         "mkdir -p \"$root/Fixture.app.prepared-next123\"\n" ++
         "printf recipe > \"$root/self-extraction/next123.recipe.json\"\n" ++
         "cp \"$root/prepared-fixture.json\" \"$root/self-extraction/.electrobun-prepared-update.json\"\n" ++
-        "else\n: > \"$root/handoff-ran\"\nrm -f \"$0\"\nfi\n";
+        "else\n" ++
+        "[ \"$#\" = 3 ] && [ \"$1\" = --apply-update ] && [ \"$3\" = --quiet ] || exit 71\n" ++
+        // Plans are compact JSON without a trailing newline. read sets the
+        // variable but returns nonzero at EOF. Keep the probe shell-only.
+        "plan=''\nIFS= read -r plan < \"$2\" || [ -n \"$plan\" ] || exit 72\n" ++
+        "printf '%s' \"$plan\" > \"$root/handoff-ran\" || exit 73\n" ++
+        "exec /bin/rm -f \"$0\"\nfi\n";
     const helper = try Io.Dir.cwd().createFile(std.testing.io, helper_path, .{ .permissions = .fromMode(0o700) });
     try helper.writeStreamingAll(std.testing.io, helper_script);
     helper.close(std.testing.io);
@@ -1232,20 +1281,21 @@ test "self-hosted download reaches native preparation and approved handoff prese
     try std.testing.expect(engine.quit_ready);
     // Reaching this assertion proves Core did not exit the calling runtime.
     engine.stop();
-    var found_plan = false;
-    var iterator = fixture.temporary.dir.iterate();
-    while (try iterator.next(std.testing.io)) |entry| if (std.mem.startsWith(u8, entry.name, ".electrobun-update-")) {
-        found_plan = true;
-    };
-    try std.testing.expect(found_plan);
-    for (0..100) |_| {
-        fixture.temporary.dir.access(std.testing.io, "handoff-ran", .{}) catch {
-            try Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
-            continue;
-        };
-        return;
-    }
-    return error.DetachedHelperDidNotRun;
+    try waitForTestHandoff(engine.test_handoff_pid orelse return error.MissingHandoffPid);
+    const marker = try std.fs.path.join(a, &.{ root, "handoff-ran" });
+    defer a.free(marker);
+    const observed = try protocol.readBounded(a, std.testing.io, root, marker, 64 * 1024);
+    defer a.free(observed);
+    const plan = try std.json.parseFromSlice(protocol.Plan, a, observed, .{});
+    defer plan.deinit();
+    try protocol.validatePlan(a, plan.value);
+    try std.testing.expectEqualStrings(root, plan.value.channel_root);
+    try std.testing.expectEqualStrings(record.hash, plan.value.hash);
+    const path = try std.fmt.allocPrint(a, "{s}/.electrobun-update-{s}.json", .{ root, plan.value.transaction_id });
+    defer a.free(path);
+    const retained = try protocol.readBounded(a, std.testing.io, root, path, 64 * 1024);
+    defer a.free(retained);
+    try std.testing.expectEqualStrings(observed, retained);
 }
 
 test "request JSON rejects enum and numeric coercion while ignoring extension fields" {
