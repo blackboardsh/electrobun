@@ -446,8 +446,19 @@ jobs:
         env:
           ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
           ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
+          ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
         run: node scripts/package-release.js
         working-directory: package
+
+      # Keep the matching original Mach-O files for atos and crash reports.
+      # Separate from the electrobun-* release publication pattern.
+      - name: Archive original macOS runtime symbols
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-runtime-symbols-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-runtime-symbols
+          if-no-files-found: error
 
       - name: Prepare secondary Windows desktop shell
         if: matrix.platform == 'win32' && matrix.arch == 'arm64'

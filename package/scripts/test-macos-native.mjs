@@ -33,6 +33,7 @@ const fixtures = [
   "test-macos-secret.sh",
   "test-macos-webview-output.sh",
   "test-macos-native-image.sh",
+  "macos-release-symbols.test.mjs",
   "test-macos-save-as.sh",
   "test-macos-overlay-clipping.mjs",
 ];

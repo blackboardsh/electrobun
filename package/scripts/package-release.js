@@ -101,6 +101,10 @@ execFileSync(platform === "win32" ? "python" : "python3", [
 });
 
 if (platform === "darwin") {
+	if (process.env.ELECTROBUN_MACOS_SYMBOLS_DIR) {
+		const { stageMacSymbols } = await import("./macos-release-symbols.mjs");
+		stageMacSymbols(distPath, process.env.ELECTROBUN_MACOS_SYMBOLS_DIR);
+	}
 	const deploymentVerifier = path.join(
 		__dirname,
 		"verify-macho-deployment-target.js",
