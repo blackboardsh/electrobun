@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 const hasXvfb = process.platform === "linux" && spawnSync("which", ["xvfb-run"]).status === 0;
 
-test.skipIf(!hasXvfb)("WebKitGTK reports main document lifecycle independently of the legacy bridge", () => {
+test.skipIf(!hasXvfb)("WebKitGTK reports document lifecycle and enforces the sandbox navigation guard", () => {
 	const scratch = mkdtempSync(join(tmpdir(), "electrobun-webkit-lifecycle-"));
 	try {
 		const binary = join(scratch, "lifecycle-test");
@@ -31,7 +31,7 @@ test.skipIf(!hasXvfb)("WebKitGTK reports main document lifecycle independently o
 			encoding: "utf8", timeout: 45_000,
 		});
 		expect(run.status, run.error?.message ?? run.stderr).toBe(0);
-		expect(run.stdout).toContain("PASS WebKitGTK main-document lifecycle");
+		expect(run.stdout).toContain("PASS WebKitGTK main-document lifecycle and navigation guard");
 	} finally {
 		rmSync(scratch, { recursive: true, force: true });
 	}
