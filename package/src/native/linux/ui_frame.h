@@ -10,6 +10,7 @@ namespace electrobun {
 class UIFrameTimer {
     GSource* source = nullptr;
     bool immediate = false;
+    bool hidden = false;
 
 public:
     UIFrameTimer() = default;
@@ -24,7 +25,16 @@ public:
         source = nullptr;
     }
 
+    void setHidden(bool value) {
+        hidden = value;
+        if (hidden && !immediate) cancel();
+    }
+
     bool request(guint viewId, guint paceMs, guint delayMs, GSourceFunc tick) {
+        if (delayMs > 500) return false;
+        // Suppress blinks without triggering the caller's immediate fallback.
+        // Showing the view requests a fresh paced frame.
+        if (delayMs && hidden) return true;
         // An input or animation frame supersedes a caret deadline, never the
         // other way around. Let that frame compute the next blink deadline.
         if (source && immediate) return true;

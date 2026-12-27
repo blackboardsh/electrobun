@@ -85,4 +85,30 @@ int main() {
     assert(timer.request(42, 1, 15, tick));
     drain(40);
     assert(calls == 5 && frames == 4);
+
+    // Explicit hiding retires blinks, including a pending source that has
+    // already become ready. Handler replacement must not reset visibility.
+    assert(timer.request(42, 1, 5, tick));
+    g_usleep(10000);
+    timer.setHidden(true);
+    assert(deadline() == -1);
+    timer.cancel();
+    assert(timer.request(42, 1, 1, tick));
+    assert(!timer.request(42, 1, 501, tick));
+    assert(deadline() == -1);
+
+    // An immediate animation frame survives hide/show. Its next blink
+    // remains suppressed until the host explicitly shows the view.
+    assert(timer.request(42, 1, 0, tick));
+    const auto pending = deadline();
+    timer.setHidden(true);
+    assert(timer.request(42, 1, 30, tick));
+    assert(pending >= 0 && pending == deadline());
+    drain(20);
+    assert(calls == 6 && frames == 5);
+    timer.setHidden(false);
+    assert(timer.request(42, 1, 10, tick));
+    assert(!timer.request(42, 1, 501, tick));
+    drain(30);
+    assert(calls == 7 && frames == 6);
 }

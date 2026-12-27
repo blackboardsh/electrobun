@@ -4106,7 +4106,7 @@ struct UIViewHost {
 class WGPUViewImpl;
 // defined with the exports, inside their extern "C" block
 extern "C" {
-static void uiHostRequestFrame(WGPUViewImpl* view);
+static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0);
 static void uiHostViewRemoved(WGPUViewImpl* view);
 static bool uiHostIsInputWindow(Window window);
 static bool uiHostHandleXEvent(XEvent* event);
@@ -4354,7 +4354,7 @@ public:
             }
             XFlush(xDisplay);
             visualBounds = frame;
-            uiHostRequestFrame(this);
+            if (ui.installed) uiScheduleFrame(this);
         } else if (viewWidget) {
             if (fullSize) {
                 gtk_widget_set_size_request(viewWidget, -1, -1);
@@ -4463,6 +4463,10 @@ public:
     }
 
     void setHidden(bool hidden) override {
+        {
+            std::lock_guard<std::mutex> lock(ui.mutex);
+            ui.frames.setHidden(hidden);
+        }
         if (xDisplay && xWindow) {
             if (hidden) {
                 if (inputXWindow) {
@@ -4479,8 +4483,9 @@ public:
         } else if (viewWidget) {
             hidden ? gtk_widget_hide(viewWidget) : gtk_widget_show(viewWidget);
         }
-        // Mapping the X child must not leave it waiting for the next blink.
-        if (!hidden) uiHostRequestFrame(this);
+        // Resume even if input installation is still queued. The current
+        // handler, not the X11 input mask, determines frame readiness.
+        if (!hidden) uiScheduleFrame(this);
     }
 
     void setTransparent(bool transparent) override {
@@ -8660,7 +8665,7 @@ static gboolean uiFrameTick(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0) {
+static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs) {
     if (view->isRemoved) return false;
     const double wait = view->ui.lastFrameStart + uiRefreshInterval() - uiMonotonicSeconds();
     // An overdue frame must still yield to GTK. A continuously ready default
@@ -8668,10 +8673,6 @@ static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0) {
     const guint ms = wait > 0 ? (guint)std::ceil(wait * 1000.0) : 1;
     std::lock_guard<std::mutex> lock(view->ui.mutex);
     return view->ui.handlers.frame && view->ui.frames.request(view->webviewId, ms, delayMs, uiFrameTick);
-}
-
-static void uiHostRequestFrame(WGPUViewImpl* view) {
-    if (view->ui.installed) uiScheduleFrame(view);
 }
 
 // ---- input method (XIM, on-the-spot preedit) ----
