@@ -140,6 +140,47 @@ are limited to 32,768 bytes and 64 nested containers. Per-view backpressure
 returns would_block at 32 unanswered requests or 256 KiB of unread data.
 A renderer exit closes the queue. Remove and recreate the view to recover.
 
+## Multi-format clipboard
+
+```c
+uint32_t electrobunWriteClipboard(const char *text, const char *html,
+    const uint8_t *png, uint32_t pngLength,
+    const char *const *files, uint32_t fileCount);
+uint32_t electrobunReadClipboard(uint32_t format, uint8_t *dst,
+    uint32_t capacity, uint32_t *outLength);
+```
+
+These synchronous operations are for the trusted host. Never automatically
+expose the clipboard, particularly file paths, through a page or guest RPC.
+Treat returned markup and paths as untrusted data. Reading a list does not
+grant access to files. No clipboard operation opens or resolves the files.
+
+Write at least one format. Supply a null pointer for each omitted format and
+zero for the corresponding count or byte length. Empty text is distinct from
+omitting text. Pointers are borrowed only until return. Core validates all
+inputs before calling the native publisher once. Missing support for the
+combination returns unavailable. Avoid sequential fallback writes, which
+replace each other. Native failures during publication can still leave the
+clipboard changed. The existing text and PNG entry points remain available.
+
+Read exactly one format per call. Format and size limits are as follows.
+
+| Format | Input | Output |
+| --- | --- | --- |
+| 1 | UTF-8 text up to 4 MiB, NUL-terminated | UTF-8 bytes |
+| 2 | UTF-8 HTML fragment up to 4 MiB, NUL-terminated, plus plain text fallback | UTF-8 fragment |
+| 4 | Encoded PNG up to 32 MiB, dimensions up to 16,384 and at most 67,108,864 pixels | Encoded PNG |
+| 8 | 1–64 absolute UTF-8 file paths, NUL-terminated, at most 128 KiB each and 1 MiB total | UTF-8 JSON array of paths, at most 6 MiB |
+
+Core validates PNG chunk framing, dimensions, checksums and required headers
+without decoding pixel data. Return unavailable for absent formats or a
+missing optional wrapper API. A null destination with zero capacity probes
+the current size. On buffer_too_small, *outLength gives the required byte
+count and the buffer stays untouched. On ok, exactly *outLength bytes are
+valid in caller storage with no trailing NUL. Empty text can return ok and
+zero. Discard outputs on other errors. Each call reads the current clipboard,
+which can change between calls. Bound retries for growing data.
+
 ## Window enumeration
 
 ```c

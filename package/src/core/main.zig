@@ -6127,6 +6127,16 @@ export fn showMessageBox(
     return show_message_box(box_type, title, message, detail, buttons, default_id, cancel_id);
 }
 
+const clipboard = @import("clipboard.zig");
+
+export fn electrobunWriteClipboard(text: ?[*:0]const u8, html: ?[*:0]const u8, png: ?[*]const u8, png_length: u32, files: ?file_drag.PathList, file_count: u32) api.Status {
+    return clipboard.write(text, html, png, png_length, files, file_count, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunReadClipboard(format: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    return clipboard.read(allocator, format, dst, capacity, out_length, lookupOptionalNativeSymbol);
+}
+
 export fn clipboardReadText() ?[*:0]const u8 {
     clearLastError();
     const ClipboardReadTextFn = *const fn () callconv(.c) ?[*:0]const u8;

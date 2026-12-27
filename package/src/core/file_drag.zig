@@ -12,8 +12,8 @@ pub const Install = *const fn (?*anyopaque, u32, u64, ?Deliver) callconv(.c) u32
 pub const Done = *const fn (u64, u32, u32) callconv(.c) void;
 pub const PathList = [*]const ?[*:0]const u8;
 pub const Start = *const fn (?*anyopaque, u32, PathList, u32, u32, u64, Done) callconv(.c) u32;
-const limit = 64;
-const byte_limit = 1024 * 1024;
+pub const limit = 64;
+pub const byte_limit = 1024 * 1024;
 
 pub fn valid(files: PathList, count: u32) bool {
     if (count == 0 or count > limit) return false;
