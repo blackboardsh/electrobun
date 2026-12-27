@@ -524,14 +524,20 @@ jobs:
           test "$("$engine" --version)" = "$EXPECTED_HUTCH_VERSION"
           node package/src/hop/native/test-sidecars.mjs package/dist "$engine"
 
+      # Kitchen's releaseFast relaunch fixture compiles its own guest in a
+      # separate process. The vendored compiler is not on the runner's PATH.
       - name: Test Spark Kitchen with the release devkit
         if: runner.os != 'Linux'
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
         shell: node scripts/ci-desktop-shell.mjs {0} 780
         timeout-minutes: 14
         run: node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views --window-check --session-check --rpc-check --multi-ui-check --tray-check --web-chrome-check --tabs-check --scenes-check --relaunch-check
 
       - name: Test Spark Kitchen with the Linux release devkit
         if: runner.os == 'Linux'
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig
         timeout-minutes: 14
         run: |
           dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
