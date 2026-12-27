@@ -82,8 +82,16 @@ export function prepare(runtime, compiled, files, onFault) {
   const animate = WebAssembly.Module.exports(compiled).some(e => e.name === 'frame' && e.kind === 'function')
   function ticker(id) {
     if (!animate) return null
+    let nextTick = 0
     return (...args) => {
       if (dead || frames.has(id)) return false
+      // A passive companion needs no high-refresh worker loop. Declining
+      // the tick lets Thunder accumulate elapsed time for the next frame.
+      if (!id && run.pointerPassthrough) {
+        const now = performance.now()
+        if (now < nextTick) return false
+        nextTick = now + 1000 / 30 - 1
+      }
       frames.add(id)
       send('frame', undefined, args, false, id)
       return true
@@ -202,6 +210,9 @@ export function prepare(runtime, compiled, files, onFault) {
     const firstTray = commands.find(c => c.kind === 'sparkTray' && c.value.op === 0)
     run.trayOnly = !!(run.tray || firstTray || firstChild) && !commands.some(c => c.kind === 'window')
     if (run.trayOnly) run.title = run.tray || firstTray?.value.title || firstChild?.value.text || 'Spark'
+    // Launch option only. Later events cannot change window hit testing.
+    for (const command of commands)
+      if (command.kind === 'pointerPassthrough') run.pointerPassthrough = command.value
     if (run.transparent || passes) ui.setTransparent(true)
     if (!ui.mount(...copy(files['view.html']), ...copy(files['style.css'])))
       throw Error('Check view.html and style.css')
@@ -263,7 +274,7 @@ export function prepare(runtime, compiled, files, onFault) {
     layers.attach()
     observer = new ResizeObserver(repaint)
     observer.observe(root)
-    attachInput(root, ui, copy, passes, repaint, fail, runtime.mobileInput)
+    if (!run.pointerPassthrough) attachInput(root, ui, copy, passes, repaint, fail, runtime.mobileInput)
     repaint()
   }
   worker.onerror = (e) => fail(Error(e.message || 'Guest Worker failed'))
@@ -292,7 +303,7 @@ export function prepare(runtime, compiled, files, onFault) {
       } else {
         update(data.commands, data.child)
         if (capture && !data.child && data.commands.some(c => c.kind === 'frame')) flushCapture()
-        if (data.commands.some(c => c.kind !== 'frame')) repaint()
+        if (data.commands.some(c => c.kind !== 'frame' && !(run.pointerPassthrough && c.kind === 'move'))) repaint()
       }
     } catch (e) {
       fail(e)

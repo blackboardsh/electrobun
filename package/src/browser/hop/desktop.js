@@ -39,6 +39,10 @@ export function desktopImports(memory, string, enqueue, snapshot) {
   const handles = windowImports(string, enqueue, record, readText, snapshot, memory)
   const methods = {
     ...handles.methods,
+    // Only an opted-in virtual desktop can make its own main window inert.
+    ...(snapshot.supportsPointerPassthrough === true && {
+      pointerPassthrough: enabled => enqueue({ kind: 'pointerPassthrough', value: !!enabled }),
+    }),
     scheduleTimer(p, delay, repeat) {
       if (timers.size >= 64 || delay < 0) return 0
       const handler = string(p)

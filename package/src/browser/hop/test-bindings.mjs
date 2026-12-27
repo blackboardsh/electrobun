@@ -65,14 +65,30 @@ for (const name of nativeOnly) {
   assert.throws(() => launch(module), /Unsupported import/)
   assert.throws(() => launch(module, { assets: new Map() }), /Unsupported import/)
 }
-launch(await probe([...names].filter(name => !nativeOnly.has(name))), { assets: new Map() })
+const sparkDesktop = { assets: new Map(), files: new Map(), supportsPointerPassthrough: true }
+launch(await probe([...names].filter(name => !nativeOnly.has(name))), sparkDesktop)
+// The desktop shell opts in explicitly. A plain snapshot (including a
+// reader or device preview) must never grant window hit testing.
+const pointerGuest = await WebAssembly.compile(await compile(`
+  import { pointerPassthrough } from "electrobun"
+  export function start(): void {
+    pointerPassthrough(false)
+    pointerPassthrough(true)
+  }
+`, files))
+for (const snapshot of [undefined, { assets: new Map() }, { reader: true }, { supportsPointerPassthrough: 'true' }])
+  assert.throws(() => launch(pointerGuest, snapshot), /Unsupported import: hop\.pointerPassthrough/)
+assert.deepEqual(launch(pointerGuest, sparkDesktop)('start'), [
+  { kind: 'pointerPassthrough', value: false },
+  { kind: 'pointerPassthrough', value: true },
+])
 // Every capability supplied by the desktop adapter must fail to link
 // without a desktop snapshot, even when the SDK grows new host functions.
 const desktop = desktopImports(
   () => {},
   () => {},
   () => {},
-  { assets: new Map(), files: new Map() },
+  sparkDesktop,
 )
 const network = networkImports(null, () => {}, () => {})
 for (const name of Object.keys({ ...desktop.methods, ...socketImports, ...network })) {
