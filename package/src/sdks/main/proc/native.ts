@@ -19,6 +19,7 @@ import {
 	preloadScriptSandboxed,
 } from "../../../preload/.generated/compiled";
 
+import { createTrayControls } from "./trayControls";
 import { createMenuActionScope, deserializeMenuAction } from "./menuActions";
 import { createWebviewOutput } from "./webviewOutput";
 import { createGlobalShortcuts } from "./globalShortcuts";
@@ -2375,6 +2376,7 @@ const _ffiImpl = {
 			displayEvents.stop();
 			power.stop();
 			appearance.stop();
+			trayControls.stop();
 			stopViewLifecycle();
 			stopLaunchEvents();
 			shutdownUpdater();
@@ -2433,6 +2435,7 @@ const _ffiImpl = {
 		},
 
 		removeTray: (params: { id: number }): void => {
+			trayControls.remove(params.id);
 			core_.symbols.removeTray(params.id);
 		},
 		getTrayBounds: (params: { id: number }): Rectangle => {
@@ -2625,6 +2628,25 @@ const webviewOutput = createWebviewOutput(
 		return new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
 	},
 );
+// Resolve each tray extension separately. Partial native support must not
+// disable unrelated methods or make them available through ffi.request.
+function trayOperation(name: string, ...args: FFIType[]) {
+	const open = optionalSymbols(coreFileName, { [name]: { args, returns: FFIType.u32 } });
+	return (...values: (number | Pointer | Uint8Array | Float64Array | null)[]) =>
+		trusted ? open()?.[name]?.(...values) : undefined;
+}
+
+const trayControls = createTrayControls({
+	tooltip: trayOperation("electrobunSetTrayTooltip", FFIType.u32, FFIType.ptr),
+	click: trayOperation("electrobunSetTrayClickHandler", FFIType.u32, FFIType.ptr),
+	trigger: trayOperation("electrobunSetTrayMenuTrigger", FFIType.u32, FFIType.u32),
+	popup: trayOperation("electrobunPopupTrayMenu", FFIType.u32, FFIType.u32, FFIType.f64, FFIType.f64),
+	update: trayOperation("electrobunUpdateTrayMenu", FFIType.u32, FFIType.ptr),
+	bounds: trayOperation("electrobunGetTrayBounds", FFIType.u32, FFIType.ptr),
+	popupBounds: trayOperation("electrobunGetTrayPopupBounds", FFIType.u32, FFIType.f64, FFIType.f64, FFIType.f64, FFIType.ptr),
+}, dispatch => trusted && supportsLifecycleWake(process.versions)
+	? new JSCallback(dispatch, { args: [FFIType.u32, FFIType.ptr], returns: "void", threadsafe: true })
+	: undefined, readOwnedRuntimeCallbackPayload);
 
 const dragSymbols = optionalSymbols(coreFileName, {
 	electrobunSetFileDrop: { args: [FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
@@ -2694,6 +2716,7 @@ const webviewPolicy = createWebviewPolicies(
 );
 
 export const ffi = {
+	trayControls,
 	downloads,
 	webviewPolicy,
 	// Keep multi-format clipboard access out of the worker request proxy.
@@ -2856,6 +2879,7 @@ process.on("uncaughtException", (err) => {
 	displayEvents.stop();
 	power.stop();
 	appearance.stop();
+	trayControls.stop();
 	stopViewLifecycle();
 	stopLaunchEvents();
 	shutdownUpdater();

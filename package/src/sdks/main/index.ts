@@ -9,6 +9,7 @@ import {
 } from "./core/BrowserView";
 import { GpuWindow, type GpuWindowOptionsType } from "./core/GpuWindow";
 import { WGPUView, type WGPUViewOptions } from "./core/WGPUView";
+export type { TrayBoundsResult, TrayClick, TrayClickHandler, TrayMenuPosition, TrayMenuTrigger, TrayStatus } from "./proc/trayControls";
 import { Tray, type TrayOptions } from "./core/Tray";
 import * as ApplicationMenu from "./core/ApplicationMenu";
 import * as ContextMenu from "./core/ContextMenu";
