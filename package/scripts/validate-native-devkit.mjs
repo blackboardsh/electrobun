@@ -239,6 +239,12 @@ export function validateNativeDevkitManifest(options) {
 	const declaredPaths = runtimePathKeys.map((key) =>
 		relativePath(runtime[key], `layout.runtime.${key}`),
 	);
+	if (manifest.sidecarOwnerVersion !== undefined) {
+		if (manifest.sidecarOwnerVersion !== 1 || !["linux", "macos"].includes(target.os)) {
+			fail("unsupported sidecarOwnerVersion for this target");
+		}
+		declaredPaths.push(target.os === "linux" ? "libElectrobunSidecars.so" : "libElectrobunSidecars.dylib");
+	}
 	// Added within schema v1: old devkits still build ordinary installers.
 	// Once declared, the unattended installer must ship with the devkit.
 	if (runtime.headlessInstaller !== undefined) {

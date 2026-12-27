@@ -70,7 +70,7 @@ for (const os of ["linux", "macos", "win"]) test(os + " verifies exports from ea
 		records["cef-wrapper"] = records.wrapper;
 	}
 	const calls = [];
-	const verify = omitted => verifySparkExports(".", manifest(os), (tool, args) => {
+	const verify = (omitted, kit = manifest(os)) => verifySparkExports(".", kit, (tool, args) => {
 		const file = args.at(-1);
 		calls.push(file);
 		return records[file].split(" ").filter(name => file + "/" + name !== omitted).map(name => {
@@ -81,6 +81,14 @@ for (const os of ["linux", "macos", "win"]) test(os + " verifies exports from ea
 	}, () => ({}));
 	verify();
 	assert.deepEqual(calls, Object.keys(records));
+	if (os !== "win") {
+		const kit = { ...manifest(os), sidecarOwnerVersion: 1 };
+		const owner = ["Prepare", "Run", "Stop"].map(op => "electrobunSidecarOwner" + op + "V1");
+		assert.throws(() => verify(null, kit), /missing.*electrobunSidecarOwnerPrepareV1/);
+		records[supervisor[os]] += " " + owner.join(" ");
+		verify(null, kit);
+		for (const name of owner) assert.throws(() => verify(supervisor[os] + "/" + name, kit), new RegExp(name));
+	}
 	for (const file of ["core", supervisor[os]]) {
 		assert.throws(() => verify(file + "/electrobunSidecarReady"), /missing.*electrobunSidecarReady/);
 	}
