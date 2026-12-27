@@ -4,7 +4,9 @@ const std = @import("std");
 const Status = @import("api.zig").Status;
 
 pub const Handler = *const fn (u32, u32, u32) callconv(.c) void;
-pub const Setter = *const fn (?Handler) callconv(.c) u32;
+const system = @import("system_observer.zig");
+const Observer = system.Observer(Handler, struct { previous: ?Snapshot = null });
+pub const Setter = Observer.Setter;
 pub const Getter = *const fn (*u32, *u32, *u32) callconv(.c) u32;
 
 const Snapshot = struct {
@@ -21,23 +23,13 @@ const Snapshot = struct {
     }
 };
 
-fn status(raw: u32) Status {
-    return switch (raw) {
-        0 => .ok,
-        1 => .unavailable,
-        5 => .invalid_argument,
-        9 => .closed,
-        else => .failed,
-    };
-}
-
 pub fn get(native: ?Getter, available: *u32, flags: *u32, accent: *u32) Status {
     available.* = 0;
     flags.* = 0;
     accent.* = 0;
     const read = native orelse return .unavailable;
     var sample: Snapshot = .{};
-    const result = status(read(&sample.available, &sample.flags, &sample.accent));
+    const result = system.status(read(&sample.available, &sample.flags, &sample.accent));
     if (result != .ok) return result;
     const value = sample.normalized();
     if (value.available == 0) return .unavailable;
@@ -47,15 +39,13 @@ pub fn get(native: ?Getter, available: *u32, flags: *u32, accent: *u32) Status {
     return .ok;
 }
 
-var observer: std.atomic.Value(?Handler) = .init(null);
-// Owned by the native UI thread until synchronous detach has returned.
-var previous: ?Snapshot = null;
+var observer: Observer = .{};
 
 fn receive(available: u32, flags: u32, accent: u32) callconv(.c) void {
-    const callback = observer.load(.acquire) orelse return;
+    const callback = observer.callback.load(.acquire) orelse return;
     const value = (Snapshot{ .available = available, .flags = flags, .accent = accent }).normalized();
-    const old = previous;
-    previous = value;
+    const old = observer.state.previous;
+    observer.state.previous = value;
     // Installation always sends the baseline before returning. Subsequent
     // notifications may repeat a sample or change only unavailable fields.
     if (old == null or std.meta.eql(old.?, value)) return;
@@ -63,26 +53,11 @@ fn receive(available: u32, flags: u32, accent: u32) callconv(.c) void {
 }
 
 pub fn active() bool {
-    return observer.load(.acquire) != null;
+    return observer.active();
 }
 
-/// Callers serialize registrations. Never hold a lock across synchronous UI
-/// dispatch, since a handler may unsubscribe itself.
 pub fn set(native: Setter, handler: ?Handler) Status {
-    if (handler == null) {
-        if (!active()) return .ok;
-        const result = status(native(null));
-        if (result == .ok) {
-            observer.store(null, .release);
-            previous = null;
-        }
-        return result;
-    }
-    // Replacement keeps the native registration and its current baseline.
-    if (observer.swap(handler, .acq_rel) != null) return .ok;
-    const result = status(native(receive));
-    if (result != .ok) observer.store(null, .release);
-    return result;
+    return observer.set(native, handler, receive);
 }
 
 test "system appearance flags never assert unsupported settings or leak failed snapshots" {
