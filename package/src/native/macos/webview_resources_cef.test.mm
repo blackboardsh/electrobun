@@ -253,6 +253,32 @@ static int runAssetBenchmark() {
   return 0;
 }
 
+// Remove from inside CreateBrowserSync, before it returns a browser to the
+// owner. A queued zoom makes an accidental dereference of self.client visible.
+class RemoveDuringCreation final : public ElectrobunClient {
+public:
+  RemoveDuringCreation()
+      : ElectrobunClient(72, nullptr, nullptr, nullptr, nullptr, nullptr, true) {}
+
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    ElectrobunClient::OnAfterCreated(browser);
+    CEFWebViewImpl *view = (CEFWebViewImpl *)globalAbstractViews[@72];
+    assert(view && !view.browser && view.requestedPageZoom == 1.5);
+    browserId = browser->GetIdentifier();
+    webviewRemove(view);
+    assert(!view.client && !view.browser && view.isRemoved);
+  }
+
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    assert(browser->GetIdentifier() == browserId && !assetsForBrowser(browserId));
+    ElectrobunClient::OnBeforeClose(browser);
+    closed = true;
+  }
+
+  int browserId = 0;
+  bool closed = false;
+};
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     [ElectrobunNSApplication sharedApplication];
@@ -285,6 +311,17 @@ int main(int argc, char **argv) {
     NSWindow *window = [[NSWindow alloc] initWithContentRect:bounds
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     window.contentView = [[ContainerView alloc] initWithFrame:bounds];
+    NSWindow *closingWindow = [[NSWindow alloc] initWithContentRect:bounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    ContainerView *closingContainer = [[ContainerView alloc] initWithFrame:bounds];
+    closingWindow.contentView = closingContainer;
+    CEFWebViewImpl *closing = (CEFWebViewImpl *)initWebview(
+        72, closingWindow, "cef", "", 0, 0, 320, 200, false, "", nullptr, nullptr,
+        nullptr, nullptr, nullptr, "", "", "", false, true);
+    CefRefPtr<RemoveDuringCreation> probe = new RemoveDuringCreation();
+    closing.client = probe;
+    webviewSetPageZoom(closing, 1.5);
+
     auto view = initWebview(6, window, "cef", "", 0, 0, 320, 200, false, "", nullptr,
                             nullptr, listener, nullptr, nullptr, "", "", "", true, true);
     const char *preloaded = getWebviewHTMLContent(6);
@@ -315,6 +352,9 @@ int main(int argc, char **argv) {
     assert(result == 0);
     [view loadURL:"views://fixture/index.html"];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      assert(probe->closed && !assetsForBrowser(probe->browserId));
+      assert(!closing.client && !closing.browser && !closing.nsView && !globalAbstractViews[@72]);
+      assert(!closingContainer.abstractViews.count && !closingWindow.contentView.subviews.count);
       assert(checkedHTML.load() && webviewHTML.snapshot(6));
       webviewRemove(view);
       assert(!getWebviewHTMLContent(6));
