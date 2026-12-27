@@ -113,7 +113,7 @@ func (c *Core) ReadClipboard(format ClipboardFormat) (ClipboardContent, error) {
 	if fn == nil {
 		return ClipboardContent{}, DesktopUnavailable
 	}
-	var limit int
+	var limit uint32
 	switch format {
 	case ClipboardText, ClipboardHTML:
 		limit = maxClipboardText
@@ -124,28 +124,14 @@ func (c *Core) ReadClipboard(format ClipboardFormat) (ClipboardContent, error) {
 	default:
 		return ClipboardContent{}, DesktopInvalidArgument
 	}
-	var buf []byte
-	for attempt := 0; attempt < 3; attempt++ {
+	buf, err := readDesktopBytes(limit, DesktopWouldBlock, func(buf []byte) (uint32, DesktopError) {
 		r := C.eb_clipboard_read(fn, C.uint32_t(format), (*C.uint8_t)(unsafe.SliceData(buf)), C.uint32_t(len(buf)))
-		if DesktopError(r.status) == DesktopBufferTooSmall {
-			if r.length <= C.uint32_t(len(buf)) || r.length > C.uint32_t(limit) {
-				return ClipboardContent{}, DesktopFailed
-			}
-			if attempt == 2 {
-				break
-			}
-			buf = make([]byte, int(r.length))
-			continue
-		}
-		if err := desktopResult(r.status); err != nil {
-			return ClipboardContent{}, err
-		}
-		if r.length > C.uint32_t(len(buf)) {
-			return ClipboardContent{}, DesktopFailed
-		}
-		return decodeClipboard(format, buf[:r.length])
+		return uint32(r.length), DesktopError(r.status)
+	})
+	if err != nil {
+		return ClipboardContent{}, err
 	}
-	return ClipboardContent{}, DesktopWouldBlock
+	return decodeClipboard(format, buf)
 }
 
 func decodeClipboard(format ClipboardFormat, buf []byte) (ClipboardContent, error) {

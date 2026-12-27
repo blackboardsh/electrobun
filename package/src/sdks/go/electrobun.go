@@ -659,6 +659,7 @@ type Core struct {
 	lib     unsafe.Pointer
 	symbols map[string]unsafe.Pointer
 	updater updaterClient
+	images imageAPI
 }
 
 func LoadWgpuNative() (*WgpuNative, error) {
