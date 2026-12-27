@@ -4246,6 +4246,8 @@ deleteSecret :: proc(self: ^Core, key: string) -> SecretStatus {
 	return status
 }
 
+ImageBytesSink :: proc "c" (user: rawptr, bytes: [^]u8, size: u32) -> u32
+
 // Trusted host only. Resolve once on first use. The table borrows Core and
 // must not outlive it. Serialize calls with tray mutations. Perform expensive
 // image operations off the UI thread. All handles are immutable and owned
@@ -4255,6 +4257,7 @@ ImageAPI :: struct {
 	electrobunImageDecode: proc "c" ([^]u8, u32, u32, u32, ^u32) -> u32,
 	electrobunImageInfo: proc "c" (u32, [^]u32) -> u32,
 	electrobunImageTransform: proc "c" (u32, u32, u32, u32, u32, u32, ^u32) -> u32,
+	electrobunImageCopyTo: proc "c" (u32, u32, u32, rawptr, ImageBytesSink) -> u32,
 	electrobunImageCopy: proc "c" (u32, u32, u32, [^]u8, u32, ^u32) -> u32,
 	electrobunImageRelease: proc "c" (u32) -> u32,
 	electrobunSetTrayNativeImage: proc "c" (u32, u32) -> u32,
@@ -4359,10 +4362,8 @@ imageCopy :: proc(api: ^ImageAPI, image: ImageHandle, format: ImageFormat, dst: 
 	read := api.electrobunImageCopy
 	if read == nil { return 0, .Unavailable }
 	if image == 0 { return 0, .InvalidHandle }
-	if format == .JPEG {
-		if quality == 0 || quality > 100 { return 0, .InvalidArgument }
-	} else if (format != .RGBA && format != .PNG) || quality != 0 { return 0, .InvalidArgument }
-	limit := 64 << 20 if format == .RGBA else 32 << 20
+	limit := image_copy_limit(format, quality)
+	if limit == 0 { return 0, .InvalidArgument }
 	capacity := min(len(dst), limit)
 	size: u32
 	status = core_status(read(u32(image), u32(format), quality, raw_data(dst), u32(capacity), &size))
@@ -4370,6 +4371,81 @@ imageCopy :: proc(api: ^ImageAPI, image: ImageHandle, format: ImageFormat, dst: 
 	if size == 0 || int(size) > limit || (format == .RGBA && size % 4 != 0) ||
 	   (status == .Ok) != (int(size) <= capacity) { return 0, .Failed }
 	return int(size), status
+}
+
+@(private = "file")
+image_copy_limit :: proc(format: ImageFormat, quality: u32) -> int {
+	switch format {
+	case .RGBA: if quality == 0 { return 64 << 20 }
+	case .PNG: if quality == 0 { return 32 << 20 }
+	case .JPEG: if quality >= 1 && quality <= 100 { return 32 << 20 }
+	}
+	return 0
+}
+
+@(private = "file")
+ImageCopyState :: struct {
+	caller: runtime.Context,
+	allocator: runtime.Allocator,
+	limit: int,
+	data: []u8,
+	called, valid: bool,
+}
+
+// Core lends the bytes only for this synchronous call. Each invocation has
+// its own state, so nested calls cannot replace another operation's buffer.
+@(private = "file")
+image_bytes_sink :: proc "c" (user: rawptr, bytes: [^]u8, size: u32) -> u32 {
+	state := (^ImageCopyState)(user)
+	if state == nil { return u32(CoreStatus.Failed) }
+	state.valid = false
+	if state.called { return u32(CoreStatus.Failed) }
+	state.called = true
+	if bytes == nil || size == 0 || size > u32(state.limit) { return u32(CoreStatus.Failed) }
+	context = state.caller
+	buffer, err := mem.alloc_bytes_non_zeroed(int(size), allocator=state.allocator)
+	if err != nil || buffer == nil { return u32(CoreStatus.Failed) }
+	copy(buffer, bytes[:size])
+	state.data = buffer
+	state.valid = true
+	return u32(CoreStatus.Ok)
+}
+
+// Caller owns the returned bytes. Use delete(data, allocator). PNG and
+// JPEG encode only once when Core supplies the synchronous sink. Raw RGBA
+// and older libraries keep the caller-buffer path. No retries after a codec
+// or sink error. Only a legacy short buffer can retry with a larger size.
+imageCopyAlloc :: proc(api: ^ImageAPI, image: ImageHandle, format: ImageFormat, quality: u32 = 0, allocator := context.allocator) -> ([]u8, CoreStatus) {
+	limit := image_copy_limit(format, quality)
+	if limit == 0 { return nil, .InvalidArgument }
+	if image == 0 { return nil, .InvalidHandle }
+	if emit := api.electrobunImageCopyTo; emit != nil && format != .RGBA {
+		state := ImageCopyState{caller=context, allocator=allocator, limit=limit}
+		status := core_status(emit(u32(image), u32(format), quality, &state, image_bytes_sink))
+		if status != .Ok || !state.valid {
+			if state.data != nil { delete(state.data, allocator) }
+			return nil, .Failed if status == .Ok else status
+		}
+		return state.data, .Ok
+	}
+
+	size, probe := imageCopy(api, image, format, nil, quality)
+	if probe != .BufferTooSmall { return nil, probe }
+	for _ in 0..<3 {
+		buffer, err := mem.alloc_bytes_non_zeroed(size, allocator=allocator)
+		if err != nil || buffer == nil { return nil, .Failed }
+		n, read := imageCopy(api, image, format, buffer, quality)
+		if read == .Ok && n == size { return buffer, .Ok }
+		defer delete(buffer, allocator)
+		if read == .BufferTooSmall { size = n; continue }
+		if read != .Ok { return nil, read }
+		// Preserve the correct allocation size for delete on a shorter encode.
+		exact, alloc_err := mem.alloc_bytes_non_zeroed(n, allocator=allocator)
+		if alloc_err != nil || exact == nil { return nil, .Failed }
+		copy(exact, buffer[:n])
+		return exact, .Ok
+	}
+	return nil, .WouldBlock
 }
 
 imageRelease :: proc(api: ^ImageAPI, image: ImageHandle) -> CoreStatus {
