@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-const policyFixture = `
+const sandboxFixture = `
 #include <stdint.h>
 #include <string.h>
 static uint32_t state;
@@ -26,6 +26,13 @@ FIXTURE_EXPORT uint32_t createWebview(uint32_t window, uint32_t host, const char
 	state = 1;
 	return 42;
 }
+FIXTURE_EXPORT void webviewReload(uint32_t id) { if (notify) notify(id); }
+FIXTURE_EXPORT void webviewRemove(uint32_t id) {
+	if (id == 42 && state != 99) { state = 0; notify = 0; fixture_error[0] = 0; }
+}
+`
+
+const policyFixture = sandboxFixture + `
 FIXTURE_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char* policy, void (*wake)(uint32_t)) {
 	if (state != 1 || id != 42) return 6;
 	if (strstr(policy,"unsupported")) return 1;
@@ -44,10 +51,6 @@ FIXTURE_EXPORT void loadURLInWebView(uint32_t id, const char* url) {
 	if (strcmp(url, "https://example.org/start") != 0) {strcpy(fixture_error,"load failed");return;}
 	state = 3;
 	if (notify) notify(id);
-}
-FIXTURE_EXPORT void webviewReload(uint32_t id) { if (notify) notify(id); }
-FIXTURE_EXPORT void webviewRemove(uint32_t id) {
-	if (id == 42 && state != 99) { state = 0; notify = 0; fixture_error[0] = 0; }
 }
 FIXTURE_EXPORT uint32_t electrobunReadWebviewRequest(uint32_t id,uint8_t* dst,uint32_t capacity,uint32_t* length) {
 	if (id != 42) return 6;

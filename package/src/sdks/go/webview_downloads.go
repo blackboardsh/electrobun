@@ -83,7 +83,7 @@ func (c *Core) ConfigureWebviewDownloads(id uint32) (*WebviewDownloads, error) {
 		callbackMu.Unlock()
 		return nil, DesktopInvalidHandle
 	}
-	if view.downloads != nil || view.policy != nil {
+	if view.downloads != nil || view.policy != nil || view.resourceWake != nil {
 		callbackMu.Unlock()
 		return nil, DesktopDenied
 	}

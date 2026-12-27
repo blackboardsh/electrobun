@@ -22,7 +22,6 @@ import (
 	"errors"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"unicode/utf8"
 	"unsafe"
@@ -86,11 +85,7 @@ func (c *Core) CreatePolicyWebview(options WebviewOptions, policy WebviewPolicy,
 	if !c.hasWebviewPolicy() {
 		return 0, DesktopUnavailable
 	}
-	cb := options.Callbacks
-	if options.HostWebviewID != 0 || options.Preload != "" || options.AllowedProtocols.AppData ||
-		cb.HostBridge != nil || cb.BunBridge != nil || cb.InternalBridge != nil || cb.EventBridge != nil ||
-		!utf8.ValidString(options.URL) || strings.ContainsRune(options.URL, 0) ||
-		len(policy.Origin) > 280 || len(policy.Grants) > 3 || len(policy.Methods) > 64 ||
+	if len(policy.Origin) > 280 || len(policy.Grants) > 3 || len(policy.Methods) > 64 ||
 		(len(policy.Methods) == 0 && len(policy.Grants) == 0) || (len(policy.Methods) > 0 && wake == nil) {
 		return 0, DesktopInvalidArgument
 	}
@@ -108,6 +103,28 @@ func (c *Core) CreatePolicyWebview(options WebviewOptions, policy WebviewPolicy,
 	}
 	data, err := json.Marshal(policy)
 	if err != nil || len(data) > 8192 {
+		return 0, DesktopInvalidArgument
+	}
+	guard := webviewGuard{policy: &policyView{policy.Origin, slices.Clone(policy.Methods), wake}}
+	return c.createSandboxWebview(options, guard, func(id uint32) error {
+		body := C.CString(string(data))
+		defer C.free(unsafe.Pointer(body))
+		return desktopResult(C.eb_webview_policy(c.symbol("electrobunConfigureWebviewPolicy"), C.uint32_t(id), body, cbool(wake != nil)))
+	})
+}
+
+type webviewGuard struct {
+	policy       *policyView
+	resourceWake func(uint32)
+}
+
+// Both privileged host services require installing native protection before
+// the first navigation. Failure always retires the empty view.
+func (c *Core) createSandboxWebview(options WebviewOptions, guard webviewGuard, install func(uint32) error) (uint32, error) {
+	cb := options.Callbacks
+	if options.HostWebviewID != 0 || options.Preload != "" || options.AllowedProtocols.AppData ||
+		cb.HostBridge != nil || cb.BunBridge != nil || cb.InternalBridge != nil || cb.EventBridge != nil ||
+		!validLaunchText(options.URL) {
 		return 0, DesktopInvalidArgument
 	}
 	target := options.URL
@@ -132,12 +149,10 @@ func (c *Core) CreatePolicyWebview(options WebviewOptions, policy WebviewPolicy,
 		callbackMu.Unlock()
 		return 0, DesktopInvalidHandle
 	}
-	state.policy = &policyView{policy.Origin, slices.Clone(policy.Methods), wake}
+	state.webviewGuard = guard
 	webviewCallbackRegistry[id] = state
 	callbackMu.Unlock()
-	body := C.CString(string(data))
-	defer C.free(unsafe.Pointer(body))
-	err = desktopResult(C.eb_webview_policy(c.symbol("electrobunConfigureWebviewPolicy"), C.uint32_t(id), body, cbool(wake != nil)))
+	err = install(id)
 	if err == nil && target != "" {
 		err = c.LoadURLInWebview(id, target)
 	}
