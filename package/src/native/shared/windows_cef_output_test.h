@@ -11,9 +11,12 @@ namespace outputTest {
 using Microsoft::WRL::ComPtr;
 constexpr uint32_t id = 73;
 constexpr char url[] = "views://resource/output.html";
-static std::atomic<unsigned> loads{0}, calls{0};
+constexpr unsigned expectedCalls = 6;
+static std::atomic<unsigned> starts{0}, loads{0}, calls{0};
 static void navigation(uint32_t view, uint32_t phase, const char* page, int32_t, const char*) {
-    if (view == id && phase == 4 && page && !std::strcmp(page, url)) ++loads;
+    if (view != id || !page || std::strcmp(page, url)) return;
+    if (phase == 1) ++starts;
+    if (phase == 4) ++loads;
 }
 
 struct Reply {
@@ -21,15 +24,18 @@ struct Reply {
     uint64_t token = 0;
     uint32_t status = 0, length = 0;
     DWORD thread = 0;
+    unsigned startsAtCompletion = 0;
     bool hasPayload = false;
     std::unique_ptr<uint8_t[]> data;
 };
-static Reply replies[4];
+static Reply replies[expectedCalls];
 
 static void done(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t length) {
+    const auto started = starts.load();
     const unsigned index = calls.fetch_add(1);
-    if (index >= 4) return;
+    if (index >= expectedCalls) return;
     auto& result = replies[index];
+    result.startsAtCompletion = started;
     result.token = token;
     result.status = status;
     result.thread = GetCurrentThreadId();
@@ -94,20 +100,21 @@ static void unavailable(HMODULE module, uint32_t view) {
     require(start(view, 4, nullptr, 9, done) == 1 && !calls, "Hidden or OSR view accepted a capture");
 }
 
-static void check(HMODULE module, void* view, HWND child) {
+using Document = uint32_t(*)(uint32_t, uint64_t*);
+using Guarded = uint32_t(*)(uint32_t, uint64_t, uint32_t, const EBPageSettings*, uint64_t, EBWebviewOutputDone);
+static void onUI(HMODULE module, std::function<void()> fn) {
+    auto run = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
+    run([](void* p) { (*static_cast<std::function<void()>*>(p))(); }, &fn);
+}
+
+static uint64_t check(HMODULE module, void* view, HWND child) {
     auto caps = symbol<Capabilities>(module, "electrobunNativeWebviewOutputCapabilities");
-    auto document = symbol<uint32_t(*)(uint32_t, uint64_t*)>(module, "electrobunNativeGetWebviewOutputDocument");
+    auto document = symbol<Document>(module, "electrobunNativeGetWebviewOutputDocument");
     auto start = symbol<Start>(module, "electrobunNativeStartWebviewOutput");
-    auto guarded = symbol<uint32_t(*)(uint32_t, uint64_t, uint32_t, const EBPageSettings*, uint64_t, EBWebviewOutputDone)>(
-        module, "electrobunNativeStartWebviewOutputForDocument");
+    auto guarded = symbol<Guarded>(module, "electrobunNativeStartWebviewOutputForDocument");
     auto cancel = symbol<void(*)(uint64_t)>(module, "electrobunNativeCancelWebviewOutput");
     auto reload = symbol<void(*)(void*)>(module, "webviewReload");
     auto remove = symbol<void(*)(void*)>(module, "webviewRemove");
-    auto run = symbol<void(*)(void(*)(void*), void*)>(module, "uiRunOnMainThread");
-    auto onUI = [&](std::function<void()> fn) {
-        run([](void* p) { (*static_cast<std::function<void()>*>(p))(); }, &fn);
-    };
-
     uint32_t flags = 0;
     uint64_t first = 0, second = 0;
     until([&] { return loads >= 1 && !document(id, &first) && first; }, "No stable CEF document");
@@ -120,7 +127,7 @@ static void check(HMODULE module, void* view, HWND child) {
     HWND cover = nullptr;
     DWORD ui = 0;
     RECT bounds{};
-    onUI([&] {
+    onUI(module, [&] {
         ui = GetCurrentThreadId();
         if (!GetClientRect(child, &bounds)) return;
         cover = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_BLACKRECT,
@@ -132,7 +139,7 @@ static void check(HMODULE module, void* view, HWND child) {
     });
     require(cover && IsWindowVisible(cover) && GetTopWindow(GetParent(child)) == cover, "Cover CEF with a real sibling");
     uint32_t firstStart = 9, busy = 9;
-    onUI([&] {
+    onUI(module, [&] {
         firstStart = guarded(id, first, 4, nullptr, 1, done);
         busy = start(id, 4, nullptr, 9, done);
     });
@@ -140,7 +147,7 @@ static void check(HMODULE module, void* view, HWND child) {
     verify(1, false, bounds, ui);
 
     uint32_t cancelStart = 9;
-    onUI([&] {
+    onUI(module, [&] {
         cancelStart = start(id, 4, nullptr, 2, done);
         std::thread caller([&] { cancel(2); });
         caller.join();
@@ -154,15 +161,86 @@ static void check(HMODULE module, void* view, HWND child) {
     require(guarded(id, first, 4, nullptr, 9, done) == 3 && calls == 2, "Stale CEF ticket accepted");
     require(!guarded(id, second, 4, nullptr, 3, done), "Capture replacement document");
     verify(3, false, bounds, ui);
+    // Keep start and reload in one UI turn. CEF may defer OnBeforeBrowse,
+    // so record the actual navigation boundary instead of assuming reload()
+    // is synchronous. A result delivered before navigation is not evidence
+    // of cancellation. A PNG delivered after navigation is always a failure.
+    const auto before = starts.load();
+    uint32_t navigationStart = 9;
+    bool pending = false, synchronous = false;
+    onUI(module, [&] {
+        navigationStart = guarded(id, second, 4, nullptr, 4, done);
+        pending = calls.load() == 3;
+        reload(view);
+        synchronous = starts.load() != before;
+    });
+    require(!navigationStart && pending, "Expected pending capture at same-URL navigation request");
+    uint64_t third = 0;
+    until([&] { return starts > before && loads >= 3 && !document(id, &third) && third && third != second; },
+          "Navigation failed to replace CEF output ticket");
+    until([] { return replies[3].ready.load(); }, "Navigation left output pending");
+    const auto& reply = replies[3];
+    std::fprintf(stderr, "CEF output reload synchronous=%d starts=%u atDelivery=%u status=%u\n",
+                 int(synchronous), before, reply.startsAtCompletion, reply.status);
+    if (reply.status == 3) {
+        // The UI handler invalidates the old document before emitting started.
+        require(reply.thread == ui && reply.startsAtCompletion == before,
+                "CEF cancelled too late to protect the navigation boundary");
+        verify(4, true, bounds, ui);
+        std::puts("PASS: CEF navigation cancelled in-flight viewport capture");
+    } else {
+        require(reply.startsAtCompletion == before, "Old PNG published after navigation");
+        verify(4, false, bounds, ui);
+        std::puts("DIAGNOSTIC: CEF completed capture before navigation started");
+    }
+    require(guarded(id, second, 4, nullptr, 9, done) == 3 && calls == 4, "Reload reused CEF document");
     uint32_t removeStart = 9;
-    onUI([&] {
+    onUI(module, [&] {
         DestroyWindow(cover);
-        removeStart = guarded(id, second, 4, nullptr, 4, done);
+        removeStart = guarded(id, third, 4, nullptr, 5, done);
         remove(view);
     });
     require(!removeStart, "Start capture before view removal");
-    verify(4, true, bounds, ui);
-    require(document(id, &second) == 6 && !second && guarded(id, first, 4, nullptr, 9, done) == 6,
+    verify(5, true, bounds, ui);
+    require(document(id, &second) == 6 && !second && guarded(id, third, 4, nullptr, 9, done) == 6,
             "Removed CEF view still accepts output");
+    return third;
+}
+
+template<class Init>
+static void checkParentClose(HMODULE module, Init init, uint64_t retired) {
+    // A STATIC test parent does not run the wrapper's WM_DESTROY cleanup.
+    // Use a real Electrobun owner and reuse the retired view id.
+    using Create = HWND(*)(uint32_t, double, double, double, double, uint32_t, const char*, bool,
+        double, double, WindowCloseHandler, WindowMoveHandler, WindowResizeHandler,
+        WindowFocusHandler, WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler);
+    auto create = symbol<Create>(module, "createWindowWithFrameAndStyleFromWorker");
+    auto document = symbol<Document>(module, "electrobunNativeGetWebviewOutputDocument");
+    auto guarded = symbol<Guarded>(module, "electrobunNativeStartWebviewOutputForDocument");
+    const HWND parent = create(74, 0, 0, 320, 240, 0, "default", false, 0, 0,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    require(parent && SetWindowPos(parent, nullptr, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOACTIVATE |
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER), "Show real CEF output owner");
+    const auto previousLoads = loads.load();
+    require(init(id, parent, "cef", url, 0, 0, 128, 96, false, "", nullptr, nullptr, nullptr, nullptr,
+                 nullptr, "", "", "", false, true) != nullptr, "Create replacement CEF output view");
+    uint64_t ticket = 0;
+    until([&] { return loads > previousLoads && !document(id, &ticket) && ticket; },
+          "No stable CEF document in replacement owner");
+    require(ticket != retired && guarded(id, retired, 4, nullptr, 9, done) == 3 && calls == 5,
+            "Reused view id accepted old output ticket");
+    uint32_t status = 9;
+    bool closed = false;
+    onUI(module, [&] {
+        status = guarded(id, ticket, 4, nullptr, 6, done);
+        const bool pending = calls.load() == 5;
+        SendMessageW(parent, WM_CLOSE, 0, 0);
+        closed = pending && !IsWindow(parent) && replies[5].ready.load();
+    });
+    require(!status && closed, "Parent teardown did not settle pending CEF output synchronously");
+    verify(6, true, {}, 0);
+    require(guarded(id, ticket, 4, nullptr, 9, done) == 6 && document(id, &ticket) == 6 && !ticket,
+            "Closed parent retained CEF output handle");
+    std::puts("PASS: CEF parent close cancelled pending viewport capture");
 }
 } // namespace outputTest

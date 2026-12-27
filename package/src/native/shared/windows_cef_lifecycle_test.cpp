@@ -334,11 +334,13 @@ int wmain(int argc, wchar_t** argv) {
             void* outputView = init(outputTest::id, parent, "cef", outputTest::url, 0, 0, 128, 96,
                 false, "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
             require(outputView != nullptr, "Create isolated CEF output view");
-            outputTest::check(module, outputView, child(outputTest::id));
+            const auto retiredTicket = outputTest::check(module, outputView, child(outputTest::id));
             until(drained, "Output fixture browser did not close");
             ShowWindow(parent, SW_HIDE);
+            outputTest::checkParentClose(module, init, retiredTicket);
+            until(drained, "Closing the output parent leaked a CEF browser");
             subscribe(nullptr);
-            require(outputTest::calls == 4, "Duplicate completion after CEF view removal");
+            require(outputTest::calls == outputTest::expectedCalls, "Duplicate completion after CEF view removal");
             std::puts("PASS: covered CEF viewport PNG, same-URL tickets and cancellation");
             // Removing an async view before OnAfterCreated must close the
             // eventually-created browser too, without reattaching it.
@@ -357,7 +359,7 @@ int wmain(int argc, wchar_t** argv) {
     });
     loop("dev.electrobun.cef-lifecycle-regression", "CEF lifecycle regression", "dev");
     worker.join();
-    if (!status) require(outputTest::calls == 4, "Late CEF completion during shutdown");
+    if (!status) require(outputTest::calls == outputTest::expectedCalls, "Late CEF completion during shutdown");
     DestroyWindow(parent);
     return status;
 }
