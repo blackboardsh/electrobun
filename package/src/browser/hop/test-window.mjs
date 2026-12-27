@@ -279,10 +279,16 @@ for (const engine of ['chromium','webkit']) {
     assert.equal(await focused(),'later-tab')
     const box = await first.boundingBox()
     assert.equal(await first.evaluate(el=>getComputedStyle(el).pointerEvents),'none')
-    await page.mouse.click(box.x+box.width/2,box.y+box.height/2)
-    await list.getByRole('tab',{name:'First',selected:true}).waitFor()
-    assert.equal(await focused(),'first-tab')
-    assert.deepEqual(await page.evaluate(()=>window.calls),['add','Later','First','Later','First','Later','Later','First'])
+    // A second click hands focus to the surface again without changing
+    // the semantic snapshot. Both clicks must return focus to the tab.
+    for (let i=0; i<2; i++) {
+      await page.mouse.click(box.x+box.width/2,box.y+box.height/2)
+      await list.getByRole('tab',{name:'First',selected:true}).and(page.locator(':focus')).waitFor()
+      assert.equal(await focused(),'first-tab')
+    }
+    assert.deepEqual(await page.evaluate(()=>window.calls),['add','Later','First','Later','First','Later','Later','First','First'])
+    await page.keyboard.press('Tab')
+    assert.equal(await focused(),'first-panel')
     console.log(engine,'shared UI heap, isolated fields, actions, disposal and independent region paints passed')
   } finally {await browser.close()}
 }
