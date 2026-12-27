@@ -99,6 +99,7 @@
 #include "../shared/chromium_flags.h"
 #include "../shared/webview2_permissions.h"
 #include "../shared/webview2_download.h"
+#include "../shared/webview2_network.h"
 #include "../shared/webview2_window.h"
 #include "../shared/webview2_clip.h"
 #include "../shared/webview2_session.h"
@@ -3991,6 +3992,8 @@ public:
 
     std::shared_ptr<WebView2Navigation> navigation;
     std::string partitionIdentifier;
+    const WebView2Network* network = nullptr;
+    std::wstring networkFolder;
     std::string pendingUrl;
     std::string pendingHtml;  // Stored inline HTML for loading after async creation
     std::string electrobunScript;
@@ -7930,9 +7933,16 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
     });
 }
 
-static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions() {
+static WebView2NetworkProfiles networkProfiles;
+
+static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions(const WebView2Network* network) {
             auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-            options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
+            if (network) {
+                if (WebView2NetworkProfiles::overridden() ||
+                    FAILED(options->put_AdditionalBrowserArguments(network->arguments.c_str()))) return {};
+            } else {
+                options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
+            }
 
             // Get the interface that supports custom scheme registration
             Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions4> options4;
@@ -8017,6 +8027,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
     auto view = std::make_shared<WebView2View>(webviewId, eventBridgeHandler, bunBridgeHandler, internalBridgeHandler, sandbox);
     view->partitionIdentifier = partitionStr;
+    view->network = networkProfiles.begin(partitionStr);
     view->hwnd = hwnd;
     view->parentWindow = hwnd;
     view->fullSize = autoResize;
@@ -8116,7 +8127,7 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
 
                 auto controllerCompletedHandler =
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [view, container, x, y, width, height, env, transparent](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        [view, container, x, y, width, height, env = ComPtr<ICoreWebView2Environment>(env), transparent](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
                             if (!isCurrentWebView2Container(view.get(), container)) {
                                 if (controller) controller->Close();
                                 return S_OK;
@@ -8136,7 +8147,12 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                             // bounds, input state, and visibility are reconciled.
                             ctrl->put_IsVisible(FALSE);
                             ComPtr<ICoreWebView2> webview;
-                            ctrl->get_CoreWebView2(&webview);
+                            if (FAILED(ctrl->get_CoreWebView2(&webview)) || !webview ||
+                                (view->network && !view->network->attach(webview.Get(), env.Get(), view->networkFolder))) {
+                                ctrl->Close();
+                                view->setCreationFailed(true);
+                                return E_FAIL;
+                            }
                             
                             view->setController(ctrl);
                             view->setWebView(webview);
@@ -8237,10 +8253,16 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                     [env, capturedWebviewId, capturedHandler, owner](ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
                                         // ::log("[WebView2] WebResourceRequested event triggered");
                                         ComPtr<ICoreWebView2WebResourceRequest> request;
-                                        args->get_Request(&request);
-                                        
-                                        LPWSTR uri;
-                                        request->get_Uri(&uri);
+                                        if (FAILED(args->get_Request(&request)) || !request) return E_FAIL;
+                                        LPWSTR uri = nullptr;
+                                        if (FAILED(request->get_Uri(&uri)) || !uri) return E_FAIL;
+                                        // An opted-in network rule has its own handler. Do not copy
+                                        // HTTP requests through the bundled file path.
+                                        if (std::wstring_view(uri).starts_with(L"http:") ||
+                                            std::wstring_view(uri).starts_with(L"https:")) {
+                                            CoTaskMemFree(uri);
+                                            return S_OK;
+                                        }
                                         
                                         std::string uriStr;
                                         if (uri && !electrobun::wideToUtf8(uri, uriStr)) {
@@ -8671,6 +8693,11 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                                 view->remove();
                                 return E_FAIL;
                             }
+                            if (view->network && FAILED(popupHook)) {
+                                view->setCreationFailed(true);
+                                view->remove();
+                                return E_FAIL;
+                            }
                             if (!view->guardHooksReady(SUCCEEDED(popupHook) && SUCCEEDED(navigationHook) &&
                                     SUCCEEDED(permissionHook) && SUCCEEDED(downloadHook))) return E_FAIL;
 
@@ -8743,7 +8770,11 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
         
         // Create WebView2 environment with custom scheme support
         try {
-            auto options = createWebView2EnvironmentOptions();
+            auto options = createWebView2EnvironmentOptions(view->network);
+            if (!options) {
+                view->setCreationFailed(true);
+                return;
+            }
 
             // Create user data folder path based on partition
             // Build path with identifier/channel structure (consistent with CLI and updater)
@@ -8763,6 +8794,10 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                         channel,
                         partition,
                         view->webviewId);
+                    // Legacy ephemeral directories use a numeric view ID alone.
+                    // Never share one with a configured profile of another name.
+                    if (view->network && !partition.starts_with(L"persist:"))
+                        userDataFolder += L"-network-" + partition;
                     if (!electrobun::canPersistWebView2UserDataPath(userDataFolder)) {
                         ::log("ERROR: WebView2 profile path leaves insufficient room for Chromium's atomic preference writes");
                         view->setCreationFailed(true);
@@ -8775,6 +8810,13 @@ static std::shared_ptr<WebView2View> createWebView2View(uint32_t webviewId,
                 }
             }
 
+            if (view->network) {
+                if (userDataFolder.empty()) {
+                    view->setCreationFailed(true);
+                    return;
+                }
+                view->networkFolder = userDataFolder;
+            }
             // Use partition-specific user data folder (nullptr if empty for default behavior)
             LPCWSTR userDataFolderPtr = userDataFolder.empty() ? nullptr : userDataFolder.c_str();
 
@@ -9571,6 +9613,8 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
     g_nextWebviewFlags = {false, false};
     const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
     g_nextAllowedProtocols = {true, false};
+    if (renderer && strcmp(renderer, "cef") == 0 && partitionIdentifier &&
+        networkProfiles.begin(partitionIdentifier)) return nullptr;
     {
         std::lock_guard<std::mutex> protocolsLock(g_allowedProtocolsMutex);
         g_allowedProtocols[webviewId] = allowedProtocols;
@@ -13670,6 +13714,19 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeInstallWebviewResources(
     });
 }
 
+ELECTROBUN_EXPORT uint32_t installSessionNetwork(const char* partition, const char* proxy,
+    const ElectrobunNetworkRule* rules, uint32_t count, uint32_t token, ElectrobunNetworkHit hit) {
+    // Older runtimes cannot include worker requests in the interception filter.
+    LPWSTR version = nullptr;
+    int comparison = 0;
+    const bool supported = SUCCEEDED(GetAvailableCoreWebView2BrowserVersionString(nullptr, &version)) &&
+        version && SUCCEEDED(CompareBrowserVersions(version, L"130.0.0.0", &comparison)) && comparison >= 0;
+    CoTaskMemFree(version);
+    if (!supported) return 1;
+    try { return networkProfiles.install(partition, proxy, rules, count, token, hit); }
+    catch (...) { return 4; }
+}
+
 ELECTROBUN_EXPORT uint32_t installWebviewDownloads(uint32_t id, DownloadObserver observer) {
     if (!observer) return 5;
     return dispatchWindowOperation([=]() -> uint32_t {
@@ -16691,6 +16748,7 @@ static void startWebView2SessionOperation(const std::string& partition,
         completion->finish(E_ABORT);
         return;
     }
+    const auto* network = networkProfiles.begin(partition);
     // Session APIs also work before the application's first webview exists.
     static thread_local electrobun::WebView2SessionApartment apartment;
     if (FAILED(apartment.result)) { completion->finish(apartment.result); return; }
@@ -16746,10 +16804,11 @@ static void startWebView2SessionOperation(const std::string& partition,
         return;
     }
     electrobun::traceWebView2Session("creating offline environment");
-    auto options = createWebView2EnvironmentOptions();
+    auto options = createWebView2EnvironmentOptions(network);
+    if (!options) { completion->finish(E_FAIL); return; }
     const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [completion, operation](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
+            [completion, operation, network](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
                 electrobun::traceWebView2Session("offline environment created", result);
                 if (FAILED(result) || !environment || completion->cancelled) {
                     completion->finish(FAILED(result) ? result : E_ABORT);
@@ -16759,18 +16818,24 @@ static void startWebView2SessionOperation(const std::string& partition,
                 // controller; no application window is needed or activated.
                 const HRESULT hr = environment->CreateCoreWebView2Controller(HWND_MESSAGE,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [completion, operation](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                        [completion, operation, network, env = ComPtr<ICoreWebView2Environment>(environment)]
+                        (HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
                             electrobun::traceWebView2Session("offline controller created", result);
                             if (FAILED(result) || !controller) {
                                 completion->finish(FAILED(result) ? result : E_FAIL);
                                 return S_OK;
                             }
-                            completion->temporaryController = controller;
                             controller->put_IsVisible(FALSE);
                             ComPtr<ICoreWebView2> view;
                             const HRESULT hr = controller->get_CoreWebView2(&view);
-                            if (FAILED(hr) || !view) completion->finish(FAILED(hr) ? hr : E_FAIL);
-                            else invokeWebView2SessionOperation(view.Get(), completion, operation);
+                            if (FAILED(hr) || !view ||
+                                (network && !network->attach(view.Get(), env.Get(), completion->offlineDirectory))) {
+                                controller->Close();
+                                completion->finish(FAILED(hr) ? hr : E_FAIL);
+                                return S_OK;
+                            }
+                            completion->temporaryController = controller;
+                            invokeWebView2SessionOperation(view.Get(), completion, operation);
                             return S_OK;
                         }).Get());
                 if (FAILED(hr)) completion->finish(hr);
