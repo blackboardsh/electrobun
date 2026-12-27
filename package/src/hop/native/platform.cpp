@@ -21,6 +21,9 @@ static void *symbol(const char *name) {
     return (void *)GetProcAddress(GetModuleHandleW(L"libNativeWrapper.dll"), name);
 }
 #include "windows_dispatch.h"
+extern "C" bool hopScheduleApproval(Task fn) {
+    return spark_dispatch::schedule(0, nullptr, fn, true);
+}
 extern "C" bool hopCanPostFromWorker() {
     return spark_dispatch::canPostFromWorker();
 }

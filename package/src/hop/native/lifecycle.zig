@@ -63,9 +63,19 @@ pub fn Lifecycle(comptime Host: type) type {
             return 0;
         }
 
+        const Work = *const fn (?*anyopaque) callconv(.c) void;
+        extern fn hopScheduleApproval(work: Work) bool;
+
         fn schedule() bool {
-            if (@import("builtin").is_test) return true;
+            if (@import("builtin").is_test) return Host.schedule(false, run);
             return loop.tryPost(0, null, run);
+        }
+
+        fn scheduleApproval() bool {
+            if (schedule()) return true;
+            if (@import("builtin").is_test) return Host.schedule(true, run);
+            if (@import("builtin").os.tag == .windows) return hopScheduleApproval(run);
+            return loop.tryPost(1, null, run);
         }
         pub fn deferApproval() i32 {
             if (phase != .requesting) return -6;
@@ -84,7 +94,12 @@ pub fn Lifecycle(comptime Host: type) type {
             switch (phase) {
                 .requesting => phase = .approved,
                 .deferred => {
-                    if (!asking and !schedule()) return true;
+                    if (!asking and !scheduleApproval()) {
+                        // Even the reserved post failed at the OS level. Keep
+                        // the decision cancellable and allow another quit().
+                        std.log.err("Spark could not schedule relaunch approval", .{});
+                        return true;
+                    }
                     phase = .approved;
                 },
                 .approved => {},
@@ -134,6 +149,14 @@ test "relaunch owns arguments, respects approval and keeps failures and vetoes r
         var backend = @This(){};
         var choice: enum { deny, allow, later, trapped } = .deny;
         var launches: u32 = 0;
+        var full = false;
+        var continuation: ?Bridge.Work = null;
+        fn schedule(reserved: bool, work: Bridge.Work) bool {
+            if (!reserved) return !full;
+            std.debug.assert(continuation == null);
+            continuation = work;
+            return true;
+        }
         var last: i32 = 0;
         fn getLoginItem(_: @This()) !State {
             return .disabled;
@@ -200,8 +223,15 @@ test "relaunch owns arguments, respects approval and keeps failures and vetoes r
     try t.expectEqual(0, B.request(&json, "error"));
     @memset(&json, 0);
     B.run(null);
+    // A deferred quit has no return channel for backpressure. Enqueue
+    // exactly one continuation without reentering the guest or asking again.
+    Fake.full = true;
     try t.expect(B.approveQuit());
-    B.run(null);
+    try t.expect(B.approveQuit());
+    try t.expect(Fake.continuation != null);
+    try t.expectEqual(0, Fake.launches);
+    Fake.full = false;
+    Fake.continuation.?(null);
     try t.expectEqual(1, Fake.launches);
     try t.expectEqual(-2, Fake.last);
     Fake.choice = .allow;
