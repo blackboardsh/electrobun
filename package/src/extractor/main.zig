@@ -228,6 +228,7 @@ const APPLY_UPDATE_RESULT_SUFFIX = ".result.json";
 const APPLY_UPDATE_HELPER_PREFIX = "electrobun-update-";
 const APPLY_UPDATE_PREPARED_FILE = ".electrobun-prepared-update.json";
 const APPLY_UPDATE_PARENT_WAIT_MILLISECONDS: u64 = 120_000;
+const APPLY_UPDATE_LOCK_TIMEOUT_MILLISECONDS: u64 = 5_000;
 const APPLY_UPDATE_WINDOWS_RENAME_TIMEOUT_MILLISECONDS: u64 = 30_000;
 const APPLY_UPDATE_WINDOWS_RENAME_RETRY_MILLISECONDS: u64 = 500;
 
@@ -8388,6 +8389,29 @@ fn inspectApplyUpdateValidationRecovery(allocator: std.mem.Allocator, plan: Appl
     return .recover;
 }
 
+// Core allows the running app to quit once this helper starts. A short
+// overlap with prepare or install must not strand a valid handoff. Reopen
+// the channel on each attempt and let the caller revalidate the complete
+// transaction under the lock. Invalid plans still use the nonblocking path.
+fn acquireApplyUpdateLifecycleLock(cleanup: *ApplyUpdateManagerCleanup, clock: anytype) !void {
+    const deadline = clock.now() + APPLY_UPDATE_LOCK_TIMEOUT_MILLISECONDS;
+    while (true) {
+        const dir = try std.Io.Dir.openDirAbsolute(g_io, cleanup.plan.channel_root, .{ .follow_symlinks = false });
+        const lock = headless_backend.acquireLifecycleLock(g_io, dir) catch |err| {
+            dir.close(g_io);
+            if (err != error.InstallationBusy) return err;
+            const remaining = deadline - clock.now();
+            if (remaining <= 0) return err;
+            clock.sleep(@intCast(@min(remaining, 50)));
+            if (clock.now() >= deadline) return err;
+            continue;
+        };
+        cleanup.channel_dir = dir;
+        cleanup.lifecycle_lock = lock;
+        return;
+    }
+}
+
 fn runApplyUpdateManager(
     allocator: std.mem.Allocator,
     plan_path: []const u8,
@@ -8463,13 +8487,12 @@ fn runApplyUpdateManager(
     // cleanup as well as the swap. Releasing at the end of the swap would let
     // cleanup delete a concurrently installed app's new recipe/rollback copy.
     if (builtin.os.tag == .windows) cleanup.windows_lock = try acquireWindowsUninstallLock(allocator, plan.channel_root);
-    cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, plan.channel_root, .{ .follow_symlinks = false });
-    cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
+    try acquireApplyUpdateLifecycleLock(&cleanup, ApplyUpdateRetryClock{});
     cleanup.cleanup_transport = true;
     cleanup.cleanup_plan = true;
 
-    // Another helper or installer may have completed while we waited for the
-    // Windows mutex. Revalidate under both locks before owning any stage or
+    // Another helper or installer may have completed while we waited for a
+    // lock. Revalidate under both locks before owning any stage or
     // failure cleanup. Same-hash preparation can replace the pointer with
     // identical JSON, so also compare the retained file identity.
     var locked_progress: ApplyUpdateValidationProgress = .{};
@@ -11391,8 +11414,33 @@ test "apply-update recovery starts after transport cleanup and lifecycle lock re
             try tmp.dir.writeFile(g_io, .{ .sub_path = "fixture-helper", .data = "" });
             cleanup.helper_path = try std.fs.path.joinZ(allocator, &.{ root, "fixture-helper" });
         }
-        cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, root, .{});
-        cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
+        // Exercise the same advisory contention as an overlapping prepare.
+        // The clock releases a real lock without a timing-sensitive sleep.
+        const Clock = struct {
+            elapsed: i128 = 0,
+            held: ?std.Io.File,
+            release: bool = false,
+
+            fn now(self: *@This()) i128 {
+                return self.elapsed;
+            }
+            fn sleep(self: *@This(), milliseconds: u64) void {
+                self.elapsed += milliseconds;
+                if (self.release) {
+                    self.held.?.close(g_io);
+                    self.held = null;
+                }
+            }
+        };
+        var clock = Clock{ .held = try headless_backend.acquireLifecycleLock(g_io, tmp.dir) };
+        defer if (clock.held) |held| held.close(g_io);
+        try std.testing.expectError(error.InstallationBusy, acquireApplyUpdateLifecycleLock(&cleanup, &clock));
+        try std.testing.expectEqual(@as(i128, APPLY_UPDATE_LOCK_TIMEOUT_MILLISECONDS), clock.elapsed);
+        try std.testing.expect(cleanup.channel_dir == null and cleanup.lifecycle_lock == null);
+
+        clock.release = true;
+        try acquireApplyUpdateLifecycleLock(&cleanup, &clock);
+        try std.testing.expect(clock.held == null);
         try std.testing.expectError(error.InstallationBusy, headless_backend.acquireLifecycleLock(g_io, tmp.dir));
         try tmp.dir.writeFile(g_io, .{ .sub_path = plan_name, .data = "failed transaction" });
         cleanup.cleanup_transport = true;
