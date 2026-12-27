@@ -1012,6 +1012,13 @@ SetNotificationHandlerFn :: proc "c" (NotificationHandler) -> bool
 ShowNotificationFn :: proc "c" (cstring, cstring, cstring, bool)
 VoidFn :: proc "c" ()
 SetMenuFn :: proc "c" (cstring, StatusItemHandler)
+FileDropWakeHandler :: proc "c" (view_id: u32)
+DragFilesWakeHandler :: proc "c" (token: u64)
+SetFileDropFn :: proc "c" (u32, u32, FileDropWakeHandler) -> u32
+ReadFileDropFn :: proc "c" (u32, [^]u8, u32, ^u32, ^f64, ^f64, ^u32) -> u32
+DragFilesFn :: proc "c" (u32, [^]cstring, u32, u32, DragFilesWakeHandler, ^u64) -> u32
+ReadDragFilesFn :: proc "c" (u32, u64, ^u32) -> u32
+ReleaseDragFilesFn :: proc "c" (u32, u64) -> u32
 SaveAsWakeHandler :: proc "c" (token: u64)
 SaveAsFn :: proc "c" (u32, cstring, cstring, cstring, SaveAsWakeHandler, ^u64) -> u32
 ReadSaveAsFn :: proc "c" (u32, u64, [^]u8, u32, ^u32) -> u32
@@ -1180,6 +1187,11 @@ Symbols :: struct {
 	clipboardAvailableFormats:              GetCstringFn,
 	setApplicationMenu:                     SetMenuFn,
 	showContextMenu:                        SetMenuFn,
+	electrobunSetFileDrop:                  SetFileDropFn,
+	electrobunReadFileDrop:                 ReadFileDropFn,
+	electrobunDragFiles:                    DragFilesFn,
+	electrobunReadDragFiles:                ReadDragFilesFn,
+	electrobunReleaseDragFiles:             ReleaseDragFilesFn,
 	electrobunSaveAs:                       SaveAsFn,
 	electrobunReadSaveAs:                   ReadSaveAsFn,
 	electrobunCancelSaveAs:                 SaveAsCommandFn,
@@ -3200,6 +3212,148 @@ openPath :: proc(self: ^Core, path: string) -> bool {
 	return self.symbols.openPath(path_z)
 }
 
+FILE_PATH_LIMIT :: 131072
+
+@(private = "file")
+valid_file_path :: proc(path: string) -> bool {
+	return valid_launch_text(path, FILE_PATH_LIMIT) && filepath.is_abs(path)
+}
+
+@(private = "file")
+file_path_result :: proc(status: CoreStatus, dst: []u8, size: u32) -> (int, CoreStatus) {
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > FILE_PATH_LIMIT || (status == .Ok) != (int(size) <= len(dst)) {
+		return 0, .Failed
+	}
+	if status == .Ok {
+		path := string(dst[:size])
+		if !valid_file_path(path) { return 0, .Failed }
+	}
+	return int(size), status
+}
+
+// CopyOrLink is an input mask only. A successful transfer reports Copy or Link.
+FileDragAction :: enum u32 {
+	None = 0,
+	Copy = 1,
+	Link = 2,
+	CopyOrLink = 3,
+}
+
+FileDrop :: struct {
+	position: Point, // Logical units from the view's top left.
+	action: FileDragAction,
+}
+
+DragFilesHandle :: struct {
+	view_id: u32,
+	token: u64,
+}
+
+@(private = "file")
+valid_file_action :: proc(action: u32) -> bool {
+	return action == u32(FileDragAction.Copy) || action == u32(FileDragAction.Link)
+}
+
+// Use live WGPU view IDs, never window IDs. Explicit registration replaces
+// GPU UI's drop handling. Pass .None and nil to detach. Replacing, detaching
+// or destroying the view invalidates its unread drops and guest grants.
+// Both wake callbacks must be permanent thread-safe dispatchers. Enqueue
+// only, then revalidate on the owner thread. Wakes can run inline, arrive
+// late, or be skipped at teardown. Never hold UI locks across either start.
+setFileDrop :: proc(self: ^Core, view_id: u32, actions: FileDragAction, wake: FileDropWakeHandler = nil) -> CoreStatus {
+	set := self.symbols.electrobunSetFileDrop
+	if set == nil || (actions != .None && self.symbols.electrobunReadFileDrop == nil) { return .Unavailable }
+	if view_id == 0 { return .InvalidHandle }
+	if actions > .CopyOrLink || (actions == .None && wake != nil) { return .InvalidArgument }
+	return core_status(set(view_id, u32(actions), wake))
+}
+
+// One reader per view. Drain until WouldBlock. On Ok, dst[:n] holds one
+// consumed UTF-8 path. A nil or undersized buffer probes the required length
+// without consuming the drop. Keep guest access local to this registration.
+readFileDrop :: proc(self: ^Core, view_id: u32, dst: []u8) -> (n: int, drop: FileDrop, status: CoreStatus) {
+	read := self.symbols.electrobunReadFileDrop
+	if read == nil { return 0, {}, .Unavailable }
+	if view_id == 0 { return 0, {}, .InvalidHandle }
+	size, action: u32
+	p: Point
+	capacity := min(len(dst), FILE_PATH_LIMIT)
+	code := read(view_id, raw_data(dst), u32(capacity), &size, &p.x, &p.y, &action)
+	n, status = file_path_result(core_status(code), dst, size)
+	if status != .Ok { return n, {}, status }
+	if !valid_file_action(action) || !(abs(p.x) <= max(f64) && abs(p.y) <= max(f64)) {
+		return 0, {}, .Failed
+	}
+	return n, {p, FileDragAction(action)}, .Ok
+}
+
+// Call during an active primary pointer gesture on the source WGPU view.
+// Authorize guest-supplied paths independently. Core only borrows paths
+// during start. The wake may precede the return of this function.
+dragFiles :: proc(self: ^Core, view_id: u32, paths: []string, actions: FileDragAction = .Copy, wake: DragFilesWakeHandler = nil) -> (handle: DragFilesHandle, status: CoreStatus) {
+	s := &self.symbols
+	if s.electrobunDragFiles == nil || s.electrobunReadDragFiles == nil || s.electrobunReleaseDragFiles == nil {
+		return {}, .Unavailable
+	}
+	if view_id == 0 { return {}, .InvalidHandle }
+	if actions == .None || actions > .CopyOrLink || len(paths) == 0 || len(paths) > 64 {
+		return {}, .InvalidArgument
+	}
+	total := 0
+	for path in paths {
+		if !valid_file_path(path) { return {}, .InvalidArgument }
+		total += len(path)
+		if total > 1024 * 1024 { return {}, .InvalidArgument }
+	}
+
+	// Pack all NUL-terminated paths into one allocation, avoiding a separate
+	// heap allocation per path and keeping small gestures entirely on stack.
+	local: [1024]u8
+	storage := local[:]
+	required := total + len(paths)
+	if required > len(local) {
+		owned, err := make([]u8, required, self.allocator)
+		if err != nil { return {}, .Failed }
+		storage = owned
+	}
+	defer if required > len(local) { delete(storage, self.allocator) }
+	ptrs: [64]cstring
+	offset := 0
+	for path, i in paths {
+		ptrs[i] = cstring(&storage[offset])
+		offset += copy(storage[offset:], path)
+		storage[offset] = 0
+		offset += 1
+	}
+	token: u64
+	status = core_status(s.electrobunDragFiles(view_id, raw_data(ptrs[:]), u32(len(paths)), u32(actions), wake, &token))
+	if status != .Ok { return {}, status }
+	if token == 0 { return {}, .Failed }
+	return {view_id, token}, .Ok
+}
+
+// Nonblocking and repeatable. WouldBlock means pending. Only Ok returns
+// an accepted action. Release after every terminal outcome.
+readDragFiles :: proc(self: ^Core, handle: DragFilesHandle) -> (accepted: FileDragAction, status: CoreStatus) {
+	read := self.symbols.electrobunReadDragFiles
+	if read == nil { return .None, .Unavailable }
+	if handle.view_id == 0 || handle.token == 0 { return .None, .InvalidHandle }
+	action: u32
+	status = core_status(read(handle.view_id, handle.token, &action))
+	if status != .Ok { return .None, status }
+	if !valid_file_action(action) { return .None, .Failed }
+	return FileDragAction(action), .Ok
+}
+
+// Early release abandons observation. The system drag may still complete.
+releaseDragFiles :: proc(self: ^Core, handle: DragFilesHandle) -> CoreStatus {
+	release := self.symbols.electrobunReleaseDragFiles
+	if release == nil { return .Unavailable }
+	if handle.view_id == 0 || handle.token == 0 { return .InvalidHandle }
+	return core_status(release(handle.view_id, handle.token))
+}
+
 SaveAsOptions :: struct {
 	folder: string, // Absolute starting folder or empty for the platform default.
 	filename: string,
@@ -3211,7 +3365,7 @@ SaveAsHandle :: struct {
 	token: u64,
 }
 
-SAVE_AS_PATH_LIMIT :: 131072
+SAVE_AS_PATH_LIMIT :: FILE_PATH_LIMIT
 
 hasSaveAsBindings :: proc(self: ^Core) -> bool {
 	s := &self.symbols
@@ -3279,15 +3433,7 @@ readSaveAs :: proc(self: ^Core, handle: SaveAsHandle, dst: []u8) -> (n: int, sta
 	size: u32
 	capacity := min(len(dst), SAVE_AS_PATH_LIMIT)
 	status = core_status(read(handle.window_id, handle.token, raw_data(dst), u32(capacity), &size))
-	if status != .Ok && status != .BufferTooSmall { return 0, status }
-	if size == 0 || size > SAVE_AS_PATH_LIMIT || (status == .Ok) != (int(size) <= capacity) {
-		return 0, .Failed
-	}
-	if status == .Ok {
-		path := string(dst[:size])
-		if !valid_launch_text(path, SAVE_AS_PATH_LIMIT) || !filepath.is_abs(path) { return 0, .Failed }
-	}
-	return int(size), status
+	return file_path_result(status, dst, size)
 }
 
 // Cancellation is idempotent. A previously selected result wins the race.
@@ -3960,6 +4106,9 @@ optional_core_symbol :: proc(name: string) -> bool {
 	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
 		return true
 	case "updaterConfigure", "updaterRequest", "updaterGetState", "updaterGetEvents", "updaterShutdown":
+		return true
+	case "electrobunSetFileDrop", "electrobunReadFileDrop", "electrobunDragFiles",
+	     "electrobunReadDragFiles", "electrobunReleaseDragFiles":
 		return true
 	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
 		return true

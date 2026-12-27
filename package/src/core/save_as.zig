@@ -3,31 +3,15 @@
 const std = @import("std");
 const Status = @import("api.zig").Status;
 
-pub const Wake = *const fn (u64) callconv(.c) void;
+pub const Wake = @import("operation_wake.zig").Wake;
 pub const Done = *const fn (u64, u32, ?[*:0]const u8) callconv(.c) void;
 pub const Cancel = *const fn (u64) callconv(.c) void;
 pub const Start = *const fn (?*anyopaque, u32, [*:0]const u8, [*:0]const u8, [*:0]const u8, u64, Done) callconv(.c) u32;
 pub const limit = 32;
-const max_path = 128 * 1024;
-
-fn bounded(text: [*:0]const u8, max: usize) ?[]const u8 {
-    var len: usize = 0;
-    while (len <= max) : (len += 1) {
-        if (text[len] == 0) return text[0..len];
-    }
-    return null;
-}
-
-fn validPath(path: []const u8) bool {
-    if (!std.fs.path.isAbsolute(path) or !std.unicode.utf8ValidateSlice(path)) return false;
-    if (@import("builtin").os.tag == .windows) {
-        // A lone leading slash is relative to the current drive.
-        if (path.len < 3) return false;
-        if (path[1] == ':') return std.ascii.isAlphabetic(path[0]);
-        return path[1] == '/' or path[1] == '\\';
-    }
-    return true;
-}
+const paths = @import("file_paths.zig");
+const max_path = paths.max_path;
+const bounded = paths.bounded;
+const validPath = paths.validPath;
 
 pub fn valid(folder: [*:0]const u8, filename: [*:0]const u8, extensions: [*:0]const u8) bool {
     const dir = bounded(folder, max_path) orelse return false;

@@ -524,6 +524,47 @@ pub const StorageType = enum {
     all,
 };
 
+const max_file_path_bytes = 131072;
+
+fn validAbsolutePath(path: []const u8) bool {
+    return path.len > 0 and path.len <= max_file_path_bytes and validText(path) and std.fs.path.isAbsolute(path);
+}
+
+fn finishPathRead(status: u32, buffer: []u8, len: u32, out_length: *u32) !void {
+    if (status == 7) {
+        if (len <= buffer.len or len > max_file_path_bytes) return error.ElectrobunCoreFailure;
+        out_length.* = len;
+    }
+    try checkCoreStatus(status);
+    if (len > buffer.len or !validAbsolutePath(buffer[0..len])) return error.ElectrobunCoreFailure;
+    out_length.* = len;
+}
+
+pub const FileDropWakeHandler = *const fn (view_id: u32) callconv(.c) void;
+pub const DragFilesWakeHandler = *const fn (token: u64) callconv(.c) void;
+pub const FileDragActions = enum(u32) { none = 0, copy = 1, link = 2, copy_or_link = 3 };
+pub const FileDragAction = enum(u32) {
+    copy = 1,
+    link = 2,
+
+    fn decode(raw: u32) !FileDragAction {
+        return switch (raw) {
+            1 => .copy,
+            2 => .link,
+            else => error.ElectrobunCoreFailure,
+        };
+    }
+};
+
+/// Logical coordinates relative to the receiving WGPU view's top left.
+pub const FileDrop = struct {
+    x: f64,
+    y: f64,
+    action: FileDragAction,
+
+    pub const max_path_bytes = max_file_path_bytes;
+};
+
 pub const SaveAsWakeHandler = *const fn (token: u64) callconv(.c) void;
 
 pub const SaveAsOptions = struct {
@@ -534,7 +575,7 @@ pub const SaveAsOptions = struct {
     /// Comma-separated hints such as "txt,md,tar.gz".
     extensions: []const u8 = "",
 
-    pub const max_path_bytes = 131072;
+    pub const max_path_bytes = max_file_path_bytes;
 };
 
 pub const OpenFileDialogOptions = struct {
@@ -1530,6 +1571,11 @@ pub const Core = struct {
     const ClipboardAvailableFormatsFn = *const fn () callconv(.c) ?[*:0]const u8;
     const SetApplicationMenuFn = *const fn ([*:0]const u8, ?StatusItemHandler) callconv(.c) void;
     const ShowContextMenuFn = *const fn ([*:0]const u8, ?StatusItemHandler) callconv(.c) void;
+    const SetFileDropFn = *const fn (u32, u32, ?FileDropWakeHandler) callconv(.c) u32;
+    const ReadFileDropFn = *const fn (u32, ?[*]u8, u32, *u32, *f64, *f64, *u32) callconv(.c) u32;
+    const DragFilesFn = *const fn (u32, [*]const [*:0]const u8, u32, u32, ?DragFilesWakeHandler, *u64) callconv(.c) u32;
+    const ReadDragFilesFn = *const fn (u32, u64, *u32) callconv(.c) u32;
+    const ReleaseDragFilesFn = *const fn (u32, u64) callconv(.c) u32;
     const SaveAsFn = *const fn (u32, [*:0]const u8, [*:0]const u8, [*:0]const u8, ?SaveAsWakeHandler, *u64) callconv(.c) u32;
     const ReadSaveAsFn = *const fn (u32, u64, ?[*]u8, u32, *u32) callconv(.c) u32;
     const SaveAsActionFn = *const fn (u32, u64) callconv(.c) u32;
@@ -1695,6 +1741,11 @@ pub const Core = struct {
         clipboard_available_formats: ClipboardAvailableFormatsFn,
         set_application_menu: SetApplicationMenuFn,
         show_context_menu: ShowContextMenuFn,
+        set_file_drop: ?SetFileDropFn,
+        read_file_drop: ?ReadFileDropFn,
+        drag_files: ?DragFilesFn,
+        read_drag_files: ?ReadDragFilesFn,
+        release_drag_files: ?ReleaseDragFilesFn,
         save_as: ?SaveAsFn,
         read_save_as: ?ReadSaveAsFn,
         cancel_save_as: ?SaveAsActionFn,
@@ -1880,6 +1931,11 @@ pub const Core = struct {
                 .clipboard_available_formats = lib.lookup(ClipboardAvailableFormatsFn, "clipboardAvailableFormats") orelse return error.MissingCoreSymbol,
                 .set_application_menu = lib.lookup(SetApplicationMenuFn, "setApplicationMenu") orelse return error.MissingCoreSymbol,
                 .show_context_menu = lib.lookup(ShowContextMenuFn, "showContextMenu") orelse return error.MissingCoreSymbol,
+                .set_file_drop = lib.lookup(SetFileDropFn, "electrobunSetFileDrop"),
+                .read_file_drop = lib.lookup(ReadFileDropFn, "electrobunReadFileDrop"),
+                .drag_files = lib.lookup(DragFilesFn, "electrobunDragFiles"),
+                .read_drag_files = lib.lookup(ReadDragFilesFn, "electrobunReadDragFiles"),
+                .release_drag_files = lib.lookup(ReleaseDragFilesFn, "electrobunReleaseDragFiles"),
                 .save_as = lib.lookup(SaveAsFn, "electrobunSaveAs"),
                 .read_save_as = lib.lookup(ReadSaveAsFn, "electrobunReadSaveAs"),
                 .cancel_save_as = lib.lookup(SaveAsActionFn, "electrobunCancelSaveAs"),
@@ -3082,6 +3138,82 @@ pub const Core = struct {
         return self.symbols.open_path(path_z.ptr);
     }
 
+    /// Register a live WGPU view (not a window). Pass .none and null to detach.
+    /// Replacing, detaching or destroying the view clears unread drops. Revoke
+    /// guest access to these files at the same time. Never hold UI locks here.
+    /// Wakes may run inline or on any thread. Use a permanent dispatcher that
+    /// just queues the ID and revalidate the registration before draining.
+    pub fn setFileDrop(self: *Core, view_id: u32, actions: FileDragActions, wake: ?FileDropWakeHandler) !void {
+        const set = self.symbols.set_file_drop orelse return error.Unavailable;
+        if (self.symbols.read_file_drop == null) return error.Unavailable;
+        if (actions == .none and wake != null) return error.InvalidArgument;
+        try checkCoreStatus(set(view_id, @backingInt(actions), wake));
+    }
+
+    /// One reader per view. Drain until error.WouldBlock. Only a successful
+    /// read consumes the next absolute UTF-8 path (no NUL). Empty and short
+    /// buffers return error.BufferTooSmall with the required byte count.
+    pub fn readFileDrop(self: *Core, view_id: u32, buffer: []u8, out_length: *u32) !FileDrop {
+        out_length.* = 0;
+        const read = self.symbols.read_file_drop orelse return error.Unavailable;
+        const capacity: u32 = @intCast(@min(buffer.len, max_file_path_bytes));
+        var len: u32 = 0;
+        var x: f64 = 0;
+        var y: f64 = 0;
+        var action: u32 = 0;
+        const status = read(view_id, if (capacity == 0) null else buffer.ptr, capacity, &len, &x, &y, &action);
+        try finishPathRead(status, buffer, len, out_length);
+        errdefer out_length.* = 0;
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.ElectrobunCoreFailure;
+        return .{ .x = x, .y = y, .action = try FileDragAction.decode(action) };
+    }
+
+    /// Start during a primary pointer gesture on this WGPU view. Authorize
+    /// guest paths independently before calling. Never hold UI locks here.
+    /// A permanent wake dispatcher may run before return on any thread. Queue
+    /// only the token and revalidate on the owner thread before reading.
+    pub fn dragFiles(self: *Core, view_id: u32, paths: []const []const u8, actions: FileDragActions, wake: ?DragFilesWakeHandler) !u64 {
+        const start = self.symbols.drag_files orelse return error.Unavailable;
+        if (self.symbols.read_drag_files == null or self.symbols.release_drag_files == null) return error.Unavailable;
+        if (actions == .none or paths.len == 0 or paths.len > 64) return error.InvalidArgument;
+        var total: usize = 0;
+        for (paths) |path| {
+            if (path.len > (1 << 20) - total or !validAbsolutePath(path)) return error.InvalidArgument;
+            total += path.len;
+        }
+        // A single allocation backs all NUL-terminated strings for the call.
+        const storage = try self.allocator.alloc(u8, total + paths.len);
+        defer self.allocator.free(storage);
+        var pointers: [64][*:0]const u8 = undefined;
+        var offset: usize = 0;
+        for (paths, 0..) |path, i| {
+            const end = offset + path.len;
+            @memcpy(storage[offset..end], path);
+            storage[end] = 0;
+            pointers[i] = storage[offset..end :0].ptr;
+            offset = end + 1;
+        }
+        var token: u64 = 0;
+        try checkCoreStatus(start(view_id, &pointers, @intCast(paths.len), @backingInt(actions), wake, &token));
+        if (token == 0) return error.ElectrobunCoreFailure;
+        return token;
+    }
+
+    /// Repeatable. Pending returns error.WouldBlock. Teardown may invalidate
+    /// the token without a wake. Release once after the terminal result.
+    pub fn readDragFiles(self: *Core, view_id: u32, token: u64) !FileDragAction {
+        const read = self.symbols.read_drag_files orelse return error.Unavailable;
+        var action: u32 = 0;
+        try checkCoreStatus(read(view_id, token, &action));
+        return FileDragAction.decode(action);
+    }
+
+    /// Releasing early abandons observation but may not cancel the OS drag.
+    pub fn releaseDragFiles(self: *Core, view_id: u32, token: u64) !void {
+        const release = self.symbols.release_drag_files orelse return error.Unavailable;
+        try checkCoreStatus(release(view_id, token));
+    }
+
     /// Start one asynchronous dialog per live window. Options are copied.
     /// A non-null wake must be a permanent dispatcher that only queues tokens.
     /// It may run on any thread before saveAs returns. Window teardown can
@@ -3113,13 +3245,7 @@ pub const Core = struct {
         const capacity: u32 = @intCast(@min(buffer.len, SaveAsOptions.max_path_bytes));
         var len: u32 = 0;
         const status = read(window_id, token, if (capacity == 0) null else buffer.ptr, capacity, &len);
-        if (status == 7) {
-            if (len <= capacity or len > SaveAsOptions.max_path_bytes) return error.ElectrobunCoreFailure;
-            out_length.* = len;
-        }
-        try checkCoreStatus(status);
-        if (len == 0 or len > capacity or !validText(buffer[0..len]) or !std.fs.path.isAbsolute(buffer[0..len])) return error.ElectrobunCoreFailure;
-        out_length.* = len;
+        try finishPathRead(status, buffer, len, out_length);
     }
 
     /// The first terminal outcome wins, including a prior selection.
@@ -5276,4 +5402,145 @@ test "Save As refuses malformed or oversized Core results" {
         try std.testing.expectError(error.ElectrobunCoreFailure, core.readSaveAs(1, token, &buf, &len));
         try std.testing.expectEqual(0, len);
     }
+}
+
+test "file drops use view-scoped wakes, consume on success and reject malformed metadata" {
+    const Native = struct {
+        const path = if (builtin.os.tag == .windows) "C:\\docs\\🐇.md" else "/docs/🐇.md";
+        var registered = false;
+        var queued: u32 = 0;
+        var pending = true;
+        var action: u32 = 2;
+        var x: f64 = 12.5;
+
+        fn wake(view: u32) callconv(.c) void {
+            queued = view;
+        }
+        fn set(view: u32, mask: u32, callback: ?FileDropWakeHandler) callconv(.c) u32 {
+            if (view != 17 or (mask != 3 and mask != 0)) return 5;
+            registered = mask != 0;
+            if (callback) |dispatch| dispatch(view);
+            return 0;
+        }
+        fn read(view: u32, bytes: ?[*]u8, cap: u32, len: *u32, out_x: *f64, out_y: *f64, out_action: *u32) callconv(.c) u32 {
+            if (!registered or view != 17) return 6;
+            if (!pending) return 8;
+            if ((cap == 0) != (bytes == null)) return 5;
+            len.* = path.len;
+            if (cap < path.len) return 7;
+            @memcpy(bytes.?[0..path.len], path);
+            out_x.* = x;
+            out_y.* = -2.25;
+            out_action.* = action;
+            pending = false;
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.symbols.set_file_drop = Native.set;
+    core.symbols.read_file_drop = null;
+    try std.testing.expectError(error.Unavailable, core.setFileDrop(17, .copy_or_link, Native.wake));
+    core.symbols.read_file_drop = Native.read;
+    try std.testing.expectError(error.InvalidArgument, core.setFileDrop(17, .none, Native.wake));
+    try core.setFileDrop(17, .copy_or_link, Native.wake);
+    try std.testing.expectEqual(17, Native.queued);
+    var len: u32 = 0;
+    var buf: [Native.path.len]u8 = undefined;
+    try std.testing.expectError(error.InvalidHandle, core.readFileDrop(18, &buf, &len));
+    try std.testing.expectError(error.BufferTooSmall, core.readFileDrop(17, &.{}, &len));
+    try std.testing.expectEqual(buf.len, len);
+    try std.testing.expectError(error.BufferTooSmall, core.readFileDrop(17, buf[0..1], &len));
+    const event = try core.readFileDrop(17, &buf, &len);
+    try std.testing.expectEqualStrings(Native.path, buf[0..len]);
+    try std.testing.expect(event.action == .link and event.x == 12.5 and event.y == -2.25);
+    try std.testing.expectError(error.WouldBlock, core.readFileDrop(17, &buf, &len));
+    Native.pending = true;
+    Native.action = 3;
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.readFileDrop(17, &buf, &len));
+    try std.testing.expectEqual(0, len);
+    Native.pending = true;
+    Native.action = 1;
+    Native.x = std.math.nan(f64);
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.readFileDrop(17, &buf, &len));
+    try std.testing.expectEqual(0, len);
+    try core.setFileDrop(17, .none, null);
+    try std.testing.expectError(error.InvalidHandle, core.readFileDrop(17, &buf, &len));
+}
+
+test "outgoing drag validates the batch before dispatch and supports release while pending" {
+    const Native = struct {
+        const paths = if (builtin.os.tag == .windows) [_][]const u8{ "C:\\first file", "C:\\🐇" } else [_][]const u8{ "/first file", "/🐇" };
+        const id: u64 = 0x100000005;
+        var queued: u64 = 0;
+        var status: u32 = 6;
+        var starts: usize = 0;
+        var action: u32 = 1;
+        fn wake(token: u64) callconv(.c) void {
+            queued = token;
+        }
+        fn start(view: u32, files: [*]const [*:0]const u8, count: u32, mask: u32, callback: ?DragFilesWakeHandler, token: *u64) callconv(.c) u32 {
+            starts += 1;
+            if (view != 27 or count != paths.len or mask != 1) return 5;
+            for (paths, 0..) |path, i| {
+                if (!std.mem.eql(u8, std.mem.span(files[i]), path)) return 5;
+            }
+            if (status == 2) return 2;
+            token.* = id;
+            status = if (callback == null) 8 else 0;
+            if (callback) |dispatch| dispatch(id);
+            return 0;
+        }
+        fn read(view: u32, token: u64, out: *u32) callconv(.c) u32 {
+            if (view != 27 or token != id) return 6;
+            if (status == 0) out.* = action;
+            return status;
+        }
+        fn release(view: u32, token: u64) callconv(.c) u32 {
+            if (view != 27 or token != id or status == 6) return 6;
+            status = 6;
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.drag_files = Native.start;
+    core.symbols.read_drag_files = Native.read;
+    core.symbols.release_drag_files = null;
+    try std.testing.expectError(error.Unavailable, core.dragFiles(27, &Native.paths, .copy, null));
+    core.symbols.release_drag_files = Native.release;
+    try std.testing.expectError(error.InvalidArgument, core.dragFiles(27, &Native.paths, .none, null));
+    try std.testing.expectError(error.InvalidArgument, core.dragFiles(27, &.{}, .copy, null));
+    try std.testing.expectError(error.InvalidArgument, core.dragFiles(27, &.{"relative"}, .copy, null));
+    try std.testing.expectError(error.InvalidArgument, core.dragFiles(27, &.{"/a\x00b"}, .copy, null));
+    const many: [65][]const u8 = @splat(Native.paths[0]);
+    try std.testing.expectError(error.InvalidArgument, core.dragFiles(27, &many, .copy, null));
+    const large = try std.testing.allocator.alloc(u8, FileDrop.max_path_bytes + 1);
+    defer std.testing.allocator.free(large);
+    @memset(large, 'a');
+    @memcpy(large[0..Native.paths[0].len], Native.paths[0]);
+    try std.testing.expectError(error.InvalidArgument, core.dragFiles(27, &.{large}, .copy, null));
+    const batch: [9][]const u8 = @splat(large[0..FileDrop.max_path_bytes]);
+    try std.testing.expectError(error.InvalidArgument, core.dragFiles(27, &batch, .copy, null));
+    try std.testing.expectEqual(0, Native.starts);
+    Native.status = 2;
+    try std.testing.expectError(error.Denied, core.dragFiles(27, &Native.paths, .copy, Native.wake));
+    try std.testing.expectEqual(0, Native.queued);
+    Native.status = 6;
+    const token = try core.dragFiles(27, &Native.paths, .copy, Native.wake);
+    try std.testing.expectEqual(Native.id, token);
+    try std.testing.expectEqual(token, Native.queued);
+    try std.testing.expectError(error.InvalidHandle, core.readDragFiles(28, token));
+    for (0..2) |_| try std.testing.expectEqual(FileDragAction.copy, try core.readDragFiles(27, token));
+    Native.action = 3;
+    try std.testing.expectError(error.ElectrobunCoreFailure, core.readDragFiles(27, token));
+    try core.releaseDragFiles(27, token);
+    try std.testing.expectError(error.InvalidHandle, core.readDragFiles(27, token));
+    const pending = try core.dragFiles(27, &Native.paths, .copy, null);
+    try std.testing.expectError(error.WouldBlock, core.readDragFiles(27, pending));
+    try core.releaseDragFiles(27, pending);
+    try std.testing.expectError(error.InvalidHandle, core.releaseDragFiles(27, pending));
+    const cancelled = try core.dragFiles(27, &Native.paths, .copy, null);
+    Native.status = 3;
+    try std.testing.expectError(error.Cancelled, core.readDragFiles(27, cancelled));
+    try core.releaseDragFiles(27, cancelled);
 }

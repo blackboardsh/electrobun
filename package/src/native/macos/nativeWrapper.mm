@@ -1115,6 +1115,7 @@ static void syncWKWebFocus(NSWindow *window) {
 typedef void (*UIViewDestroyCallback)(void *);
 
 @interface WGPUViewImpl : AbstractView
+@property(nonatomic, strong) EBFileReceiver *pendingFileReceiver;
 @property(nonatomic, assign) void *uiDestroyCtx;
 @property(nonatomic, assign) UIViewDestroyCallback uiDestroy;
 - (instancetype)initWithWebviewId:(uint32_t)webviewId
@@ -3878,6 +3879,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [self emitPointer:0 event:event dx:0 dy:0];
 }
 - (void)mouseDown:(NSEvent *)event {
+  self.ebFileMouseDown = event;
   [self emitPointer:1 event:event dx:0 dy:0];
 }
 - (void)rightMouseDown:(NSEvent *)event {
@@ -3887,6 +3889,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [self emitPointer:1 event:event dx:2 dy:0];
 }
 - (void)mouseUp:(NSEvent *)event {
+  self.ebFileMouseDown = nil;
   [self emitPointer:2 event:event dx:0 dy:0];
 }
 - (void)rightMouseUp:(NSEvent *)event {
@@ -4094,6 +4097,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
     self.webviewId = webviewId;
 
     dispatch_async(dispatch_get_main_queue(), ^{
+      if (self.isRemoved || (globalAbstractViews && globalAbstractViews[@(webviewId)] != self)) return;
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       WGPUInputView *view = [[WGPUInputView alloc] initWithFrame:frame];
       view.wgpuViewId = webviewId;
@@ -4150,6 +4154,8 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
       [containerView addAbstractView:self];
 
       self.nsView = view;
+      view.ebReceiver = self.pendingFileReceiver;
+      self.pendingFileReceiver = nil;
 
       if (self.pendingStartTransparent) {
         [self setTransparent:YES];
@@ -4229,6 +4235,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
 
+  self.pendingFileReceiver = nil;
   // Native window closure does not wait for a threadsafe JS close callback.
   // Retire the UI attachment while its view and Metal layer are still alive.
   UIViewDestroyCallback destroy = self.uiDestroy;
@@ -8002,6 +8009,14 @@ private:
 
 @end
 
+static void closeFileDrags(NSWindow *owner) {
+  for (NSWindow *window in owner ? @[owner] : NSApp.windows) {
+    for (NSView *view in [window.contentView.subviews copy])
+      if ([view isKindOfClass:WGPUInputView.class])
+        [(WGPUInputView *)view ebCloseFileDrags];
+  }
+}
+
 // ----------------------- AppDelegate & WindowDelegate -----------------------
 
 @implementation AppDelegate
@@ -8012,6 +8027,7 @@ private:
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
   g_eventLoopStopping.store(true);
+  closeFileDrags(nil);
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
   electrobunResetDock(NSApp);
@@ -8121,6 +8137,7 @@ private:
     ElectrobunWindow *host = (ElectrobunWindow *)window;
     host.webFocusClosing = YES;
     host.reportedWebFocus = nil;
+    closeFileDrags(window);
     electrobun::closeSavePanels(window);
     electrobun::windowClosing(window);
   }
@@ -8343,6 +8360,7 @@ extern "C" void stopEventLoop() {
     // dispatch_async to the main queue is processed by CefRunMessageLoop().
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
@@ -8353,6 +8371,7 @@ extern "C" void stopEventLoop() {
     // Post a dummy event to ensure the run loop wakes up and processes the stop
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
@@ -8763,6 +8782,85 @@ extern "C" void wgpuViewSetUIFileDropHandler(AbstractView *abstractView, void *c
     view.ebFileDrop = callback;
     [view ebUpdateDragTypes];
   });
+}
+
+// Resolve the borrowed pointer through the UI-thread registry before
+// messaging it. A WebView sharing this window is never a file destination.
+static uint32_t identifyWindow(NSWindow *window);
+static WGPUViewImpl *liveFileView(void *ptr, uint32_t viewId) {
+  AbstractView *tracked = globalAbstractViews[@(viewId)];
+  if (!ptr || (__bridge void *)tracked != ptr || tracked.isRemoved ||
+      ![tracked isKindOfClass:WGPUViewImpl.class]) return nil;
+  return (WGPUViewImpl *)tracked;
+}
+
+extern "C" uint32_t electrobunNativeSetFileDrop(void *ptr, uint32_t viewId,
+    uint64_t generation, EBDeliverFile deliver) {
+  if (g_eventLoopStopping.load()) return deliver ? 9 : 0;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    WGPUViewImpl *impl = liveFileView(ptr, viewId);
+    if (!impl) return;
+    WGPUInputView *view = uiInputViewOf(impl);
+    if (deliver && (g_eventLoopStopping.load() ||
+        (view && !identifyWindow(view.window)))) { status = 9; return; }
+    EBFileReceiver *receiver = nil;
+    if (deliver) {
+      receiver = [EBFileReceiver new];
+      receiver.viewId = viewId;
+      receiver.generation = generation;
+      receiver.deliver = deliver;
+    }
+    // The WGPU view attaches asynchronously after its handle is returned.
+    if (view) view.ebReceiver = receiver;
+    else impl.pendingFileReceiver = receiver;
+    status = 0;
+  });
+  return status;
+}
+
+extern "C" uint32_t electrobunNativeDragFiles(void *ptr, uint32_t viewId,
+    const char *const *paths, uint32_t count, uint32_t actions, uint64_t token,
+    EBFileDragDone done) {
+  if (!done || !actions || (actions & ~3u)) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    WGPUInputView *view = uiInputViewOf(liveFileView(ptr, viewId));
+    if (!view) return;
+    ElectrobunWindow *window = (ElectrobunWindow *)view.window;
+    if (g_eventLoopStopping.load() || !identifyWindow(window)) { status = 9; return; }
+    if (view.ebFileDrag.done || view.ebTextDrag) { status = 8; return; }
+    NSEvent *event = view.ebFileMouseDown;
+    if (!event || event != window.electrobunMouseDown || window.electrobunMouseReleased ||
+        ![window electrobunHasPressedMouseButton] || view.isHiddenOrHasHiddenAncestor) {
+      status = 2;
+      return;
+    }
+    NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+    EBFileDrag *source = [EBFileDrag new];
+    @try {
+      NSArray *items = ebFileDragItems(paths, count, point);
+      if (!items) { status = 5; return; }
+      source.actions = actions;
+      source.token = token;
+      source.done = done;
+      view.ebFileMouseDown = nil;
+      view.ebFileDrag = source;
+      if ([view beginDraggingSessionWithItems:items event:event source:source] || !source.done) {
+        status = 0;
+        return;
+      }
+    } @catch (NSException *exception) {
+      // If AppKit had already completed reentrantly, Core owns the result.
+      if (view.ebFileDrag == source && !source.done) { status = 0; return; }
+      NSLog(@"File drag failed: %@", exception.name);
+    }
+    source.done = nullptr;
+    if (view.ebFileDrag == source) view.ebFileDrag = nil;
+    status = 4;
+  });
+  return status;
 }
 
 // Request one frame callback at the next display refresh (any thread).

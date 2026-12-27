@@ -278,6 +278,13 @@ Linux manages only the app's own XDG autostart entry. Uninstall leaves
 externally edited entries untouched. OS or enterprise policy may still
 prevent an enabled app from starting.
 
+## Operation notifications
+
+`electrobunSaveAsWithWake` and `electrobunDragFilesWithWake` use the same ABI as
+their respective operations below except that the wake argument has type
+`void (*wake)(void)`. Hosts that use these entry points check their outstanding
+tokens for completion on wake and after registration, since completion can be
+inline. Each operation retains its own callback. Read and release rules are unchanged.
 ## Native Save As
 
 ```c
@@ -327,3 +334,61 @@ Window destruction or Core shutdown invalidates outstanding tokens, frees
 results and requests dismissal without waiting for the UI. Handle teardown
 independently of wake delivery. An already dispatched wake may refer to a
 stale token, and an invalidated token returns `invalid_handle`.
+
+## Native file drags on WGPU views
+
+```c
+uint32_t electrobunSetFileDrop(uint32_t view_id, uint32_t actions,
+    void (*wake)(uint32_t view_id));
+uint32_t electrobunReadFileDrop(uint32_t view_id, uint8_t *bytes,
+    uint32_t capacity, uint32_t *out_length, double *out_x, double *out_y,
+    uint32_t *out_action);
+uint32_t electrobunDragFiles(uint32_t view_id, const char *const *paths,
+    uint32_t count, uint32_t actions, void (*wake)(uint64_t token),
+    uint64_t *out_token);
+uint32_t electrobunReadDragFiles(uint32_t view_id, uint64_t token,
+    uint32_t *out_action);
+uint32_t electrobunReleaseDragFiles(uint32_t view_id, uint64_t token);
+```
+
+Use the receiving or originating Core WGPU view ID. The action mask allows
+copy (1), link (2), or both (3). The negotiated result is a single action.
+An incoming offer matching both prefers copy. Move and deletion are excluded.
+These optional symbols leave existing WebView drag handling unchanged.
+
+Drop registration applies to the whole view and takes precedence over legacy
+GPU UI file drops while installed. Detach with zero actions and NULL wake.
+Successful replacement, detach and view destruction discard the old queue.
+A failed replacement keeps the previous registration. A native drop adds
+one entry per accepted file. Each entry carries the absolute UTF-8 path,
+action and view-local logical coordinates measured from the top left.
+The FIFO rejects excess files at 64 unread entries or 1 MiB of path bytes.
+A wake signals a transition from empty to nonempty. Use one consumer per
+view and drain until `would_block`. Supply all output pointers even for a
+NULL, zero-capacity probe. A short buffer returns `buffer_too_small` and
+the required byte count, preserving the entry. Only `ok` consumes it. The
+returned path omits a NUL terminator.
+
+Start an outbound drag during an active primary pointer gesture on the
+source view. Pass 1–64 borrowed absolute NUL-terminated UTF-8 paths with up
+to 1 MiB combined, excluding terminators. Each path in either direction is
+limited to 128 KiB. Bindings must reject embedded NULs. A rejected start
+returns zero in the token output and emits no wake. An accepted start
+publishes a nonzero 64-bit token. Only one outgoing request may be tracked
+per view. Read returns `would_block` until completion, then a repeatable
+terminal result. Only `ok` returns a nonzero action. Release after completion
+including cancellation. Releasing earlier abandons observation of the
+operation. Data already handed to the OS cannot be recalled.
+
+Both optional wakes are permanent, thread-safe dispatchers. Use NULL to poll.
+A wake may arrive inline or from another thread. Queue the ID or token only,
+then revalidate ownership on the receiving event loop. Hold no UI locks
+across registration or start. View destruction invalidates registrations
+and tokens without a terminal wake. Already queued wakes may be stale.
+Destroy views and finish native event-loop shutdown before unloading Core.
+
+The trusted host must restrict guest reads to the exact files dropped on
+that receiving view for the current registration lifetime. Revoke grants
+on replacement, detach or teardown. Validate outgoing guest access before
+passing paths to the OS. Core supplies paths to trusted hosts and does not
+authorize a guest to read siblings or export arbitrary files.

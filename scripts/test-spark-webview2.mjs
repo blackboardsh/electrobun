@@ -25,3 +25,13 @@ execFileSync('cl.exe', [
   '/Fe' + dispatch, 'user32.lib',
 ], { stdio: 'inherit', cwd: work, env })
 execFileSync(dispatch, [], { stdio: 'inherit', cwd: work, timeout: 10000 })
+
+// Exercise the WGPU-only drop target with Explorer's real IDataObject without
+// injecting mouse input into a desktop or opening a drag loop on CI.
+const drag = join(work, 'file_drag_test.exe')
+execFileSync('cl.exe', [
+  '/EHsc', '/std:c++20', '/utf-8', '/MT', '/DNOMINMAX', '/UNDEBUG',
+  resolve('package/src/native/win/file_drag_test.cpp'),
+  '/Fe' + drag, 'user32.lib', 'shell32.lib', 'ole32.lib',
+], { stdio: 'inherit', cwd: work, env })
+execFileSync(drag, [], { stdio: 'inherit', cwd: work, timeout: 15000 })

@@ -91,6 +91,7 @@ func setQuitRequestedHandler(handler func()) {
 func electrobunWindowCloseHandler(windowID C.uint32_t) {
 	id := uint32(windowID)
 	invalidateSaveAs(id)
+	invalidateFileViews(id)
 	callbackMu.Lock()
 	handler := windowCallbackRegistry[id].Close
 	delete(windowCallbackRegistry, id)

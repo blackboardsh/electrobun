@@ -1,3 +1,4 @@
+import { createFileDrag } from "./fileDrag";
 import { createSaveDialogs } from "./saveAs";
 import { dirname, join } from "path";
 import { closeSync } from "node:fs";
@@ -2272,6 +2273,7 @@ const _ffiImpl = {
 		},
 
 		wgpuViewRemove: (params: { id: number }) => {
+			fileDrag.close(params.id);
 			core_.symbols.removeWGPUView(params.id);
 		},
 		wgpuViewGetNativeHandle: (params: { id: number }): Pointer | null => {
@@ -2332,6 +2334,7 @@ const _ffiImpl = {
 			core_.symbols.setExitOnLastWindowClosed(params.enabled);
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
+			fileDrag.stop();
 			saveDialogs.stop();
 			displayEvents.stop();
 			stopLaunchEvents();
@@ -2563,8 +2566,27 @@ const _ffiImpl = {
 	},
 };
 
+const dragSymbols = optionalSymbols(coreFileName, {
+	electrobunSetFileDrop: { args: [FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadFileDrop: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunDragFilesWithWake: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunReadDragFiles: { args: [FFIType.u32, FFIType.u64, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReleaseDragFiles: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+const fileDrag = createFileDrag(
+	() => trusted ? dragSymbols() : undefined,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
+);
+
 const saveSymbols = optionalSymbols(coreFileName, {
-	electrobunSaveAs: {
+	electrobunSaveAsWithWake: {
 		args: [FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
 		returns: FFIType.u32,
 	},
@@ -2577,10 +2599,11 @@ const saveSymbols = optionalSymbols(coreFileName, {
 });
 const saveDialogs = createSaveDialogs(
 	() => trusted ? saveSymbols() : undefined,
-	wake => new JSCallback(wake, { args: [FFIType.u64], returns: "void", threadsafe: true }),
+	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
 );
 
 export const ffi = {
+	fileDrag,
 	saveAs: saveDialogs.saveAs,
 	// Never route login settings or restart arguments over the worker bridge.
 	lifecycle: {
@@ -2731,6 +2754,7 @@ export const WGPUBridge = {
 // Worker management. Move to a different file
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
+	fileDrag.stop();
 	saveDialogs.stop();
 	displayEvents.stop();
 	stopLaunchEvents();

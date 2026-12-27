@@ -26,7 +26,11 @@ import (
 	"unsafe"
 )
 
-const maxSavePath = 128 << 10
+const maxDesktopPath = 128 << 10
+
+func validDesktopPath(path string) bool {
+	return len(path) <= maxDesktopPath && validLaunchText(path) && filepath.IsAbs(path)
+}
 
 // SaveAsOptions supplies hints to the system dialog. Leave fields empty for
 // defaults. Folder must be absolute. Extensions omit the leading dot.
@@ -37,7 +41,7 @@ type SaveAsOptions struct {
 }
 
 func (o SaveAsOptions) valid() bool {
-	if len(o.Folder) > maxSavePath || !validLaunchText(o.Folder) || (o.Folder != "" && !filepath.IsAbs(o.Folder)) {
+	if o.Folder != "" && !validDesktopPath(o.Folder) {
 		return false
 	}
 	if len(o.Filename) > 255 || !validLaunchText(o.Filename) || len(o.Extensions) > 32 {
@@ -69,11 +73,11 @@ var saveDialogs struct {
 	active map[uint32]*SaveAsRequest
 }
 
-func (r *SaveAsRequest) signalLocked() {
+func signalDoneLocked(done chan struct{}) {
 	select {
-	case <-r.done:
+	case <-done:
 	default:
-		close(r.done)
+		close(done)
 	}
 }
 
@@ -85,7 +89,7 @@ func electrobunGoSaveAsWake(token C.uint64_t) {
 	saveDialogs.Lock()
 	for _, r := range saveDialogs.active {
 		if r.token == token {
-			r.signalLocked()
+			signalDoneLocked(r.done)
 			break
 		}
 	}
@@ -97,7 +101,7 @@ func invalidateSaveAs(owner uint32) {
 	for id, r := range saveDialogs.active {
 		if owner == 0 || owner == id {
 			delete(saveDialogs.active, id)
-			r.signalLocked()
+			signalDoneLocked(r.done)
 		}
 	}
 	saveDialogs.Unlock()
@@ -107,7 +111,7 @@ func (r *SaveAsRequest) retire() {
 	saveDialogs.Lock()
 	if saveDialogs.active[r.owner] == r {
 		delete(saveDialogs.active, r.owner)
-		r.signalLocked()
+		signalDoneLocked(r.done)
 	}
 	saveDialogs.Unlock()
 }
@@ -170,7 +174,7 @@ func (c *Core) SaveAs(windowID uint32, options SaveAsOptions) (*SaveAsRequest, e
 	// cover this race without keeping a second queue of unclaimed tokens.
 	if _, status := r.probe(); status != DesktopWouldBlock {
 		saveDialogs.Lock()
-		r.signalLocked()
+		signalDoneLocked(r.done)
 		saveDialogs.Unlock()
 	}
 	return r, nil
@@ -196,7 +200,7 @@ func (r *SaveAsRequest) Read() (string, error) {
 	if status != 0 && status != DesktopBufferTooSmall {
 		return "", status
 	}
-	if status != DesktopBufferTooSmall || size == 0 || size > maxSavePath {
+	if status != DesktopBufferTooSmall || size == 0 || size > maxDesktopPath {
 		return "", DesktopFailed
 	}
 	buf := make([]byte, size)
@@ -209,7 +213,7 @@ func (r *SaveAsRequest) Read() (string, error) {
 		return "", DesktopFailed
 	}
 	path := string(buf)
-	if !validLaunchText(path) || !filepath.IsAbs(path) {
+	if !validDesktopPath(path) {
 		return "", DesktopFailed
 	}
 	return path, nil

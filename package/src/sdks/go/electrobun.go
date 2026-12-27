@@ -779,6 +779,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 	}
 	// Older Cores still load. Optional desktop operations report ErrUnsupported.
 	for _, name := range []string{
+		"electrobunSetFileDrop", "electrobunReadFileDrop", "electrobunDragFiles", "electrobunReadDragFiles", "electrobunReleaseDragFiles",
 		"electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs",
 		"electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved",
 		"electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent", "electrobunClaimInstance", "electrobunReleaseInstance",
@@ -1335,8 +1336,8 @@ func (c *Core) CreateWindow(options WindowOptions) (uint32, error) {
 		cbool(options.Centered),
 		C.double(options.TrafficLightOffset.X),
 		C.double(options.TrafficLightOffset.Y),
-		// Save As ownership ends on close, even without an application callback.
-		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil),
+		// Native window and view ownership ends on close, even without an app callback.
+		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil || c.hasFileDrag()),
 		cbool(options.Callbacks.Move != nil),
 		cbool(options.Callbacks.Resize != nil),
 		cbool(options.Callbacks.Focus != nil),
@@ -1824,6 +1825,9 @@ func (c *Core) CreateWGPUView(options WGPUViewOptions) (uint32, error) {
 	if viewID == 0 {
 		return 0, errors.New(c.lastErrorPinned())
 	}
+	if c.hasFileDrag() {
+		trackFileView(uint32(viewID), options.WindowID)
+	}
 	return uint32(viewID), nil
 }
 
@@ -1865,7 +1869,11 @@ func (c *Core) SetWGPUViewHidden(viewID uint32, hidden bool) error {
 func (c *Core) RemoveWGPUView(viewID uint32) error {
 	defer pinCoreCall()()
 	C.eb_call_u32(c.symbol("removeWGPUView"), C.uint32_t(viewID))
-	return c.ensureLastCallSucceeded()
+	if err := c.ensureLastCallSucceeded(); err != nil {
+		return err
+	}
+	removeFileView(viewID)
+	return nil
 }
 
 func (c *Core) GetWGPUViewPointer(viewID uint32) (unsafe.Pointer, error) {
@@ -2642,6 +2650,7 @@ func (c *Core) StopEventLoop() error {
 		return err
 	}
 	invalidateSaveAs(0)
+	invalidateFileViews(0)
 	return nil
 }
 
@@ -2728,6 +2737,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer pinCoreCall()()
 	defer c.detachLaunchWake()
 	defer invalidateSaveAs(0)
+	defer invalidateFileViews(0)
 	defer c.SetDisplayChangeHandler(nil)
 	status := C.eb_call_run_main_thread(c.symbol("electrobun_core_run_main_thread"), identifier, name, channel, 0)
 	if status != 0 {
