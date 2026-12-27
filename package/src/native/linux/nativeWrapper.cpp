@@ -89,6 +89,7 @@
 #include "../shared/linux_x11_geometry.h"
 #include "wayland_screen_capture.h"
 #include "window_resize_handles.h"
+#include "window_management.h"
 #include "display_observer.h"
 
 using namespace electrobun;
@@ -352,6 +353,7 @@ struct X11Window {
     WindowKeyHandler keyCallback;
     std::vector<Window> childWindows;  // For managing webviews
     ContainerView* containerView = nullptr;  // Associated container for webview management
+    windows::X11Policy policy;
     bool transparent = false;  // Track if window is transparent
 
     // The WM applies move/resize requests asynchronously, so an immediate
@@ -5912,6 +5914,7 @@ static gboolean onWindowDeleteEvent(GtkWidget* widget, GdkEvent* event, gpointer
             container->shouldCloseCallback(container->windowId);
             return TRUE;
         }
+        windows::closing(GTK_WINDOW(widget));
         if (container->closeCallback) {
             container->closeCallback(container->windowId);
         }
@@ -6930,6 +6933,62 @@ static void releaseContextForPartition(const std::string& partition) {
     }
 }
 
+// Lookup on the UI thread: SDK pointers may have gone stale while dispatching.
+// Never ask GTK to inspect a raw X11Window or hold a registry lock across GTK.
+struct ManagedLinuxWindow {
+    GtkWindow* gtk = nullptr;
+    std::shared_ptr<X11Window> x11;
+
+    static ManagedLinuxWindow lookup(void* raw, uint32_t id) {
+        if (!raw || !id) return {};
+        {
+            std::lock_guard<std::mutex> lock(g_containersMutex);
+            auto it = g_containers.find(id);
+            if (it != g_containers.end() && it->second && it->second->window == raw)
+                return {static_cast<GtkWindow*>(raw), nullptr};
+        }
+        std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+        auto it = g_x11_windows.find(id);
+        if (it != g_x11_windows.end() && it->second.get() == raw && it->second->window)
+            return {nullptr, it->second};
+        return {};
+    }
+};
+
+static void closingX11Window(X11Window& closing) {
+    // X11 transient hints do not own the parent. Explicitly clear them before
+    // destroying its XID, which the server can eventually reuse.
+    std::vector<std::shared_ptr<X11Window>> children;
+    {
+        std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+        for (auto& entry : g_x11_windows) {
+            if (entry.second && entry.second->policy.parent == closing.window)
+                children.push_back(entry.second);
+        }
+    }
+    for (const auto& child : children)
+        child->policy.setParent(child->display, child->window, None, false);
+
+    const Window parent = closing.policy.parent;
+    if (!parent) return;
+    auto* display = closing.display;
+    Window focus = None;
+    int revert = 0;
+    XGetInputFocus(display, &focus, &revert);
+    // CEF and GPU views can hold focus on an embedded child XID.
+    while (focus != None && focus != PointerRoot && focus != closing.window) {
+        Window root, ancestor, *childrenList = nullptr;
+        unsigned count;
+        if (!XQueryTree(display, focus, &root, &ancestor, &childrenList, &count)) return;
+        if (childrenList) XFree(childrenList);
+        focus = ancestor;
+    }
+    if (focus != closing.window) return;
+    XWindowAttributes attrs{};
+    if (XGetWindowAttributes(display, parent, &attrs) && attrs.map_state == IsViewable)
+        focusX11Window(display, parent);
+}
+
 extern "C" {
 
 // Constructor to run when library is loaded
@@ -7310,6 +7369,7 @@ gboolean process_x11_events(gpointer data) {
         }
 
         if (closingWindow && closingWindow->display && closingWindow->window) {
+            closingX11Window(*closingWindow);
             // Disable/detach paint callbacks before invalidating their XID.
             // This function takes registry locks internally, so it must remain
             // outside g_x11WindowsMutex.
@@ -11966,7 +12026,7 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
     
     dispatch_sync_main_void([&]() {
         // Check if it's a GTK window first
-        if (GTK_IS_WIDGET(window)) {
+        if (!isCEFAvailable()) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             
             // Find the container for this window to get the windowId and callback.
@@ -11987,6 +12047,7 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 }
             }
             
+            windows::closing(GTK_WINDOW(gtkWindow));
             // Call the close callback before destroying the widget.
             if (closeCallback && windowId > 0) {
                 closeCallback(windowId);
@@ -12015,6 +12076,7 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
             }
             
             if (window_valid) {
+                closingX11Window(*x11win);
                 // Store callback and window info before any cleanup
                 auto callback = x11win->closeCallback;
                 auto display = x11win->display;
@@ -12600,11 +12662,78 @@ ELECTROBUN_EXPORT void getWindowButtonPosition(void* window, double* x, double* 
     if (y) *y = 0;
 }
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowContentLimits(
+        void* raw, uint32_t id, double minW, double minH, double maxW, double maxH) {
+    for (double n : {minW, minH, maxW, maxH})
+        if (!std::isfinite(n) || n < 0 || n > 1000000) return 5;
+    if ((maxW && minW > maxW) || (maxH && minH > maxH)) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    using windows::Limits;
+    const Limits limits{Limits::pixels(minW), Limits::pixels(minH),
+                        Limits::pixels(maxW), Limits::pixels(maxH)};
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        if (window.gtk) {
+            limits.apply(window.gtk);
+            return 0;
+        }
+        auto& x = window.x11;
+        if (!x) return 6;
+        if (limits.minWidth > 65535 || limits.minHeight > 65535) return 1;
+        auto policy = x->policy;
+        policy.limits = limits;
+        if (!policy.apply(x->display, x->window)) return 4;
+        x->policy = policy;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowResizable(void* raw, uint32_t id, bool enabled) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto window = ManagedLinuxWindow::lookup(raw, id);
+        if (window.gtk) {
+            gtk_window_set_resizable(window.gtk, enabled);
+            return 0;
+        }
+        auto& x = window.x11;
+        if (!x) return 6;
+        auto policy = x->policy;
+        policy.resizable = enabled;
+        if (!policy.apply(x->display, x->window)) return 4;
+        x->policy = policy;
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowParent(
+        void* childPtr, uint32_t childId, void* parentPtr, uint32_t parentId, bool modal) {
+    if ((!parentPtr && (parentId || modal)) || (parentPtr && (!parentId || parentId == childId)))
+        return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        auto child = ManagedLinuxWindow::lookup(childPtr, childId);
+        auto parent = ManagedLinuxWindow::lookup(parentPtr, parentId);
+        if (child.gtk && (!parentPtr || parent.gtk)) {
+            windows::setParent(child.gtk, parent.gtk, modal);
+            return 0;
+        }
+        if (child.x11 && (!parentPtr || parent.x11)) {
+            return child.x11->policy.setParent(child.x11->display, child.x11->window,
+                                                parent.x11 ? parent.x11->window : None, modal);
+        }
+        return 6;
+    });
+}
+
 ELECTROBUN_EXPORT void setWindowSize(void* window, double width, double height) {
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (!isCEFAvailable()) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_resize(GTK_WINDOW(gtkWindow), (int)width, (int)height);
@@ -12612,8 +12741,10 @@ ELECTROBUN_EXPORT void setWindowSize(void* window, double width, double height) 
         } else {
             X11Window* x11win = static_cast<X11Window*>(window);
             if (x11win && x11win->display && x11win->window) {
-                XResizeWindow(x11win->display, x11win->window, (unsigned int)width, (unsigned int)height);
-                x11win->requestSize(width, height);
+                int w = static_cast<int>(width), h = static_cast<int>(height);
+                x11win->policy.constrain(x11win->display, x11win->window, w, h);
+                XResizeWindow(x11win->display, x11win->window, w, h);
+                x11win->requestSize(w, h);
                 XFlush(x11win->display);
             }
         }
@@ -12624,7 +12755,7 @@ ELECTROBUN_EXPORT void setWindowFrame(void* window, double x, double y, double w
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (!isCEFAvailable()) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_move(GTK_WINDOW(gtkWindow), (int)x, (int)y);
@@ -12633,9 +12764,11 @@ ELECTROBUN_EXPORT void setWindowFrame(void* window, double x, double y, double w
         } else {
             X11Window* x11win = static_cast<X11Window*>(window);
             if (x11win && x11win->display && x11win->window) {
-                XMoveResizeWindow(x11win->display, x11win->window, (int)x, (int)y, (unsigned int)width, (unsigned int)height);
+                int w = static_cast<int>(width), h = static_cast<int>(height);
+                x11win->policy.constrain(x11win->display, x11win->window, w, h);
+                XMoveResizeWindow(x11win->display, x11win->window, (int)x, (int)y, w, h);
                 x11win->requestPosition(x, y);
-                x11win->requestSize(width, height);
+                x11win->requestSize(w, h);
                 XFlush(x11win->display);
             }
         }

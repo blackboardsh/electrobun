@@ -1,4 +1,5 @@
 #include <gtk/gtk.h>
+#include "../window_management.h"
 #include <gdk/gdkx.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/shape.h>
@@ -142,12 +143,16 @@ static void verifyPerimeter(GtkWidget* window, GtkWidget* content) {
     require(regions.size() == 8, "Expected eight native resize input windows");
     GtkAllocation allocation{};
     gtk_widget_get_allocation(content, &allocation);
-    const int width = gtk_widget_get_allocated_width(window);
-    const int height = gtk_widget_get_allocated_height(window);
     require(allocation.x == 0 && allocation.y == 0 &&
-            allocation.width == width && allocation.height == height,
+            allocation.width == gtk_widget_get_allocated_width(window) &&
+            allocation.height == gtk_widget_get_allocated_height(window),
             "Resize handles must preserve full-size content at (0, 0)");
 
+    // X11 shapes are measured in device pixels, GTK allocations in logical units.
+    const int scale = gtk_widget_get_scale_factor(window);
+    const int width = allocation.width * scale;
+    const int height = allocation.height * scale;
+    const int inset = 6 * scale;
     // Query both server shapes: an input shape is ineffective when GDK clips its
     // bounding shape behind a GTK child. Include corner cutouts so interior
     // controls remain clickable and every perimeter pixel has just one owner.
@@ -158,7 +163,7 @@ static void verifyPerimeter(GtkWidget* window, GtkWidget* content) {
             require(hits <= 1, "Resize input shapes overlap");
             if (x == 0 || y == 0 || x == width - 1 || y == height - 1)
                 require(hits == 1, "Resize input shapes leave a perimeter gap");
-            if (x >= 6 && y >= 6 && x < width - 6 && y < height - 6)
+            if (x >= inset && y >= inset && x < width - inset && y < height - inset)
                 require(hits == 0, "Resize handles intercept interior content");
         }
     }
@@ -255,6 +260,97 @@ static void setWindowState(GtkWidget* window, std::initializer_list<const char*>
     }, "GTK did not observe the test window's native state change");
 }
 
+static void verifyWindowManagement() {
+    using namespace electrobun::windows;
+    require(Limits::pixels(.1) == 1 && Limits::pixels(0) == 0 &&
+            Limits::pixels(3.5) == 4, "logical limit rounding");
+    auto* parent = GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));
+    auto* child = GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));
+    auto* unrelated = GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));
+    gtk_window_set_decorated(child, FALSE);
+    gtk_window_set_default_size(child, 300, 120);
+    setParent(child, parent, true);
+    require(!gtk_widget_get_visible(GTK_WIDGET(child)) && !gtk_widget_get_visible(GTK_WIDGET(parent)),
+            "parenting revealed hidden windows");
+    require(gtk_window_get_transient_for(child) == parent && gtk_window_get_modal(child) &&
+            gtk_window_get_group(child) == gtk_window_get_group(parent) &&
+            gtk_window_get_group(child) != gtk_window_get_group(unrelated), "wrong GTK modal scope");
+    gtk_widget_show(GTK_WIDGET(parent));
+    gtk_widget_show(GTK_WIDGET(child));
+    await([&] { return gtk_widget_has_grab(GTK_WIDGET(child)); }, "visible modal lacks grab");
+    auto sizeIs = [&](int w, int h) {
+        int width, height;
+        gtk_window_get_size(child, &width, &height);
+        return width == w && height == h;
+    };
+    Limits{200, 140, 280, 160}.apply(child);
+    await([&] { return sizeIs(280, 140); }, "GTK did not clamp current size");
+    gtk_window_resize(child, 100, 210);
+    await([&] { return sizeIs(200, 160); }, "GTK failed to constrain a new size");
+    Limits{}.apply(child);
+    gtk_window_resize(child, 300, 120);
+    await([&] { return sizeIs(300, 120); }, "GTK failed to clear limits");
+    gtk_widget_hide(GTK_WIDGET(child));
+    require(!gtk_widget_has_grab(GTK_WIDGET(child)), "hidden modal kept grab");
+    gtk_widget_show(GTK_WIDGET(child));
+    require(gtk_widget_has_grab(GTK_WIDGET(child)), "modal did not resume on show");
+    closing(child);
+    require(!gtk_window_get_transient_for(child) && !gtk_window_get_modal(child) &&
+            !gtk_widget_has_grab(GTK_WIDGET(child)), "closing did not release parent");
+    setParent(child, unrelated, false);
+    setParent(child, parent, true);
+    gtk_widget_destroy(GTK_WIDGET(unrelated));
+    require(gtk_window_get_modal(child), "previous parent removed current modality");
+    gtk_widget_destroy(GTK_WIDGET(parent));
+    require(gtk_widget_get_visible(GTK_WIDGET(child)) && !gtk_window_get_modal(child) &&
+            !gtk_window_get_transient_for(child) && !gtk_widget_has_grab(GTK_WIDGET(child)),
+            "orphaned child destroyed or still modal");
+    gtk_widget_destroy(GTK_WIDGET(child));
+
+    auto* display = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
+    Window root = DefaultRootWindow(display);
+    Window owner = XCreateSimpleWindow(display, root, 0, 0, 200, 200, 0, 0, 0);
+    Window window = XCreateSimpleWindow(display, root, 0, 0, 300, 120, 0, 0, 0);
+    XSizeHints hints{};
+    long supplied = 0;
+    hints.flags = PWinGravity;
+    hints.win_gravity = SouthEastGravity;
+    XSetWMNormalHints(display, window, &hints);
+    X11Policy policy;
+    policy.limits = {200, 140, 280, 160};
+    require(policy.apply(display, window), "X11 limits failed");
+    XWindowAttributes attrs{};
+    require(XGetWindowAttributes(display, window, &attrs) && attrs.width == 280 &&
+            attrs.height == 140, "X11 did not clamp current size");
+    policy.resizable = false;
+    require(policy.apply(display, window), "X11 resize lock failed");
+    int w = 170, h = 300;
+    policy.constrain(display, window, w, h);
+    require(w == 200 && h == 160 && XGetWMNormalHints(display, window, &hints, &supplied) &&
+            hints.min_width == w && hints.max_width == w && hints.min_height == h &&
+            hints.max_height == h, "X11 programmatic resize broke lock");
+    policy.resizable = true;
+    require(policy.apply(display, window) && XGetWMNormalHints(display, window, &hints, &supplied) &&
+            hints.max_width == 280 && hints.min_height == 140, "X11 lost limits on unlock");
+    policy.limits = {};
+    require(policy.apply(display, window) && XGetWMNormalHints(display, window, &hints, &supplied) &&
+            !(hints.flags & (PMinSize | PMaxSize)) && hints.win_gravity == SouthEastGravity,
+            "X11 reset altered other hints");
+    Window actual = None;
+    require(policy.setParent(display, window, owner, false) == 0 &&
+            XGetTransientForHint(display, window, &actual) && actual == owner &&
+            XGetWindowAttributes(display, window, &attrs) && attrs.map_state == IsUnmapped,
+            "X11 transient parent or visibility changed");
+    if (!gdk_x11_screen_supports_net_wm_hint(gdk_screen_get_default(),
+                                              gdk_atom_intern_static_string("_NET_WM_STATE_MODAL")))
+        require(policy.setParent(display, window, owner, true) == 1 && !policy.modal,
+                "X11 silently accepted unsupported modality");
+    require(policy.setParent(display, window, None, false) == 0 &&
+            !XGetTransientForHint(display, window, &actual), "X11 transient parent retained");
+    XDestroyWindow(display, window);
+    XDestroyWindow(display, owner);
+}
+
 static void verifyDisplayChanges() {
     using namespace electrobun::screens;
     auto* display = gdk_display_get_default();
@@ -304,6 +400,7 @@ int main(int argc, char** argv) {
     gtk_container_add(GTK_CONTAINER(window), content);
     try {
         verifyDisplayChanges();
+        verifyWindowManagement();
         electrobun::attachGtkWindowResizeHandles(window);
         electrobun::attachGtkWindowResizeHandles(window); // Installation is idempotent.
         gtk_widget_show_all(window);
