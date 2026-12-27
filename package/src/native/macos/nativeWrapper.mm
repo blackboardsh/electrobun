@@ -1079,7 +1079,8 @@ void releaseObjCObject(id objcObject) {
 - (void)applyPendingResizeIfNeeded;
 @end
 
-// Global map to track all AbstractView instances by their webviewId
+// Core allocates browser and WGPU IDs independently, even within one window.
+// Keep this registry exclusive to WebKit and CEF.
 static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
     nil;
 
@@ -1106,7 +1107,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 /// An reverse ordered array of abstractViews (newest first)
 @property(nonatomic, strong) NSMutableArray<AbstractView *> *abstractViews;
 - (void)addAbstractView:(AbstractView *)webview;
-- (void)removeAbstractViewWithId:(uint32_t)webviewId;
+- (void)removeAbstractView:(AbstractView *)view;
 - (void)updateActiveWebviewForMousePosition:(NSPoint)mouseLocation;
 @end
 
@@ -1212,6 +1213,9 @@ typedef void (*UIViewDestroyCallback)(void *);
                             frame:(NSRect)frame
                        autoResize:(bool)autoResize;
 @end
+
+// Main-thread ownership also covers the deferred interval before attachment.
+static NSMutableDictionary<NSNumber *, WGPUViewImpl *> *globalWGPUViews = nil;
 
 // ----------------------- Application & Window Delegates
 // -----------------------
@@ -1756,16 +1760,12 @@ static void schedulePendingResizeDrain() {
   [self.abstractViews insertObject:abstractView atIndex:0];
 }
 
-- (void)removeAbstractViewWithId:(uint32_t)webviewId {
-  for (NSInteger i = 0; i < self.abstractViews.count; i++) {
-    AbstractView *candidate = self.abstractViews[i];
-    if (candidate.webviewId == webviewId) {
-      [candidate cancelPendingResize];
-      g_pendingResizeQueue.remove(candidate);
-      [self.abstractViews removeObjectAtIndex:i];
-      break;
-    }
-  }
+- (void)removeAbstractView:(AbstractView *)view {
+  NSUInteger index = [self.abstractViews indexOfObjectIdenticalTo:view];
+  if (index == NSNotFound) return;
+  [view cancelPendingResize];
+  g_pendingResizeQueue.remove(view);
+  [self.abstractViews removeObjectAtIndex:index];
 }
 
 - (void)dealloc {
@@ -3316,20 +3316,17 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
   [self.strictPolicy detach];
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
+  // Direct removal may precede deferred creation or follow ID reuse.
+  if (globalAbstractViews[@(self.webviewId)] == self) {
+    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
+  }
   if (!self.webView) {
     return;
   }
 
-  uint32_t webviewIdForLogging = self.webviewId;
   WKWebView *webViewToClean = self.webView;
   if ([webViewToClean.navigationDelegate isKindOfClass:EBOutputNavigation.class])
     [(EBOutputNavigation *)webViewToClean.navigationDelegate invalidateOutput];
-
-  // Keep native tracking consistent even if this remove path is called
-  // directly instead of going through webviewRemove().
-  if (globalAbstractViews) {
-    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
-  }
 
   // Dispatch all cleanup to main queue since WKWebView operations require it
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -3373,7 +3370,7 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
     if (webViewToClean.superview &&
         [webViewToClean.superview isKindOfClass:[ContainerView class]]) {
       ContainerView *containerView = (ContainerView *)webViewToClean.superview;
-      [containerView removeAbstractViewWithId:webviewIdForLogging];
+      [containerView removeAbstractView:self];
     }
 
     // Remove from view hierarchy immediately
@@ -4376,9 +4373,11 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   self = [super init];
   if (self) {
     self.webviewId = webviewId;
+    if (!globalWGPUViews) globalWGPUViews = [NSMutableDictionary new];
+    globalWGPUViews[@(webviewId)] = self;
 
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (self.isRemoved || (globalAbstractViews && globalAbstractViews[@(webviewId)] != self)) return;
+      if (self.isRemoved || globalWGPUViews[@(webviewId)] != self) return;
       id<MTLDevice> device = MTLCreateSystemDefaultDevice();
       WGPUInputView *view = [[WGPUInputView alloc] initWithFrame:frame];
       view.wgpuViewId = webviewId;
@@ -4445,10 +4444,6 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
         [self setPassthrough:YES];
       }
     });
-  }
-
-  if (globalAbstractViews) {
-    globalAbstractViews[@(self.webviewId)] = self;
   }
 
   return self;
@@ -4527,18 +4522,17 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   if (destroy)
     destroy(destroyCtx);
 
-  uint32_t webviewIdForLogging = self.webviewId;
   NSView *viewToRemove = self.nsView;
   self.nsView = nil;
   if (viewToRemove.superview &&
       [viewToRemove.superview isKindOfClass:[ContainerView class]]) {
     ContainerView *containerView = (ContainerView *)viewToRemove.superview;
-    [containerView removeAbstractViewWithId:webviewIdForLogging];
+    [containerView removeAbstractView:self];
   }
   [viewToRemove removeFromSuperview];
 
-  if (globalAbstractViews) {
-    [globalAbstractViews removeObjectForKey:@(self.webviewId)];
+  if (globalWGPUViews[@(self.webviewId)] == self) {
+    [globalWGPUViews removeObjectForKey:@(self.webviewId)];
   }
 }
 @end
@@ -8094,7 +8088,7 @@ static void closeDetachedBrowser(CefRefPtr<CefBrowser> browser, NSView *child) {
 
   NSView *child = self.nsView;
   if ([child.superview isKindOfClass:[ContainerView class]]) {
-    [(ContainerView *)child.superview removeAbstractViewWithId:self.webviewId];
+    [(ContainerView *)child.superview removeAbstractView:self];
   }
   [child setHidden:YES];
   self.nsView = nil;
@@ -8523,7 +8517,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
 
   useCEF = isCEFAvailable();
 
-  // Initialize the global AbstractView tracking map
+  // Initialize browser tracking. WGPU tracking starts with its first view.
   if (!globalAbstractViews) {
     globalAbstractViews = [[NSMutableDictionary alloc] init];
   }
@@ -9056,10 +9050,9 @@ extern "C" void wgpuViewSetUIFileDropHandler(AbstractView *abstractView, void *c
 // messaging it. A WebView sharing this window is never a file destination.
 static uint32_t identifyWindow(NSWindow *window);
 static WGPUViewImpl *liveFileView(void *ptr, uint32_t viewId) {
-  AbstractView *tracked = globalAbstractViews[@(viewId)];
-  if (!ptr || (__bridge void *)tracked != ptr || tracked.isRemoved ||
-      ![tracked isKindOfClass:WGPUViewImpl.class]) return nil;
-  return (WGPUViewImpl *)tracked;
+  WGPUViewImpl *tracked = globalWGPUViews[@(viewId)];
+  if (!ptr || (__bridge void *)tracked != ptr || tracked.isRemoved) return nil;
+  return tracked;
 }
 
 extern "C" uint32_t electrobunNativeSetFileDrop(void *ptr, uint32_t viewId,
@@ -9483,14 +9476,8 @@ extern "C" void webviewRemove(AbstractView *abstractView) {
       return;
     }
 
-    if (trackedView != abstractView) {
-      NSLog(@"webviewRemove: WARNING - tracked view %p != passed view %p for "
-            @"webviewId %u",
-            trackedView, abstractView, abstractView.webviewId);
-    }
-
-    // Remove from global tracking immediately to prevent re-entry
-    [globalAbstractViews removeObjectForKey:webviewKey];
+    // Remove before callbacks, without untracking a replacement owner.
+    if (trackedView == abstractView) [globalAbstractViews removeObjectForKey:webviewKey];
     [abstractView remove];
   });
 }

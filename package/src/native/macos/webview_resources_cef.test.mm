@@ -5,6 +5,39 @@
 #include <algorithm>
 #include <ctime>
 
+// Both Core registries start at ID 1. Removing the older view from one
+// container must leave its newer sibling attached and able to resize.
+static void checkMixedContainerIDs() {
+  for (bool gpuFirst : {false, true}) {
+    ContainerView *container = [[ContainerView alloc] initWithFrame:NSMakeRect(0, 0, 64, 64)];
+    AbstractView *page = [WKWebViewImpl new];
+    AbstractView *gpu = [WGPUViewImpl new];
+    page.webviewId = 1;
+    gpu.webviewId = 1;
+    AbstractView *first = gpuFirst ? gpu : page;
+    AbstractView *last = gpuFirst ? page : gpu;
+    [container addAbstractView:first];
+    [container addAbstractView:last];
+    [container removeAbstractView:first];
+    assert(container.abstractViews.count == 1 && container.abstractViews.firstObject == last);
+    assert(![first storePendingResize:container.bounds parsedMasks:nil]);
+    assert([last storePendingResize:container.bounds parsedMasks:nil]);
+    [container removeAbstractView:last];
+    assert(!container.abstractViews.count);
+  }
+
+  // A late cleanup must not unregister a newer browser under that same ID.
+  WKWebViewImpl *old = [WKWebViewImpl new];
+  WKWebViewImpl *current = [WKWebViewImpl new];
+  old.webviewId = 1;
+  current.webviewId = 1;
+  globalAbstractViews[@1] = current;
+  webviewRemove(old);
+  assert(old.isRemoved && globalAbstractViews[@1] == current);
+  [current remove];
+  assert(!globalAbstractViews[@1]);
+}
+
 static std::atomic<unsigned> opens, closes, offset;
 static EBResourceReady resume;
 static unsigned commits, responses;
@@ -356,6 +389,14 @@ int main(int argc, char **argv) {
     setWebviewHTMLContent(6, "ignored before startup");
     assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
+    checkMixedContainerIDs();
+    // Use two windows with the same numeric view ID. Exercise the real
+    // registries before deferred attachment, without requiring a Metal device.
+    NSRect gpuBounds = NSMakeRect(0, 0, 64, 64);
+    NSWindow *gpuWindow = [[NSWindow alloc] initWithContentRect:gpuBounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    gpuWindow.contentView = [[ContainerView alloc] initWithFrame:gpuBounds];
+    auto gpu = initWGPUView(6, gpuWindow, 0, 0, 64, 64, false, false, false);
     webviewHTMLReady.store(true); // This fixture initializes without startEventLoop.
     setWebviewHTMLContent(6, "preloaded");
     useCEF = true;
@@ -377,6 +418,16 @@ int main(int argc, char **argv) {
     auto view = initWebview(6, window, "cef", "", 0, 0, 320, 200, false, "", nullptr,
                             nullptr, listener, nullptr, nullptr, "", "", "", true, true);
     const char *preloaded = getWebviewHTMLContent(6);
+    assert(electrobunNativeSetFileDrop((__bridge void *)gpu, 6, 0, nullptr) == 0);
+    assert(electrobunNativeSetFileDrop((__bridge void *)view, 6, 0, nullptr) == 6);
+    // A pending GPU removal may finish after its ID has been reassigned.
+    auto replacement = initWGPUView(6, gpuWindow, 0, 0, 64, 64, false, false, false);
+    wgpuViewRemove(gpu);
+    assert(electrobunNativeSetFileDrop((__bridge void *)gpu, 6, 0, nullptr) == 6);
+    assert(electrobunNativeSetFileDrop((__bridge void *)replacement, 6, 0, nullptr) == 0);
+    wgpuViewRemove(replacement);
+    assert(electrobunNativeSetFileDrop((__bridge void *)replacement, 6, 0, nullptr) == 6);
+    assert(globalAbstractViews[@6] == view);
     setWebviewHTMLContent(6, "");
     const char *empty = getWebviewHTMLContent(6);
     assert(empty && !*empty);
