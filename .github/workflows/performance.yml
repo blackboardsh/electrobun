@@ -44,7 +44,16 @@ jobs:
             [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || exit 1
             node package/scripts/test-impact.mjs "$BASE" HEAD > impact.json
           fi
-          if [[ ! -s impact.json ]]; then rm -f impact.json; fi
+          if [[ ! -s impact.json ]]; then
+            rm -f impact.json
+          else
+            node -e '
+              const { changed, recommendations } = require("./impact.json");
+              if (!recommendations.length) {
+                console.log("::warning::The forecast recommended zero test groups for " + changed.length +
+                  " changed paths. Review the fallback reasons in impact.json. Full validation remains required.");
+              }'
+          fi
       - uses: actions/upload-artifact@v6
         if: github.event_name != 'schedule' && hashFiles('impact.json') != ''
         with:

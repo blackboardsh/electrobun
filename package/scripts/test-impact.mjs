@@ -216,6 +216,8 @@ const externalEdges = [
 		.map(consumer => [native + "shared/webview_html.cpp", consumer]),
 	[native + "shared/webview_html_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[native + "linux/nativeWrapper.cpp", linuxCefParent],
+	// Spawned by path, outside the JS and Zig import graphs.
+	["package/scripts/core-synchronization-stress.zig", "package/scripts/core-synchronization-stress.mjs"],
 	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[src + "core/webview_lifecycle.zig", src + "shared/webview-lifecycle-native.test.ts"],
 	[src + "core/file_drag.zig", src + "sdks/hop/file-drag.ts"],
@@ -275,7 +277,7 @@ const taskConsumers = new Map([
 	["package/scripts/test-updater-bindings.mjs", ["test:updater-unit"]],
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
-	["package/scripts/core-synchronization-stress.mjs", ["test:core-synchronization", "test:vm"]],
+	["package/scripts/core-synchronization-stress.mjs", ["test:core-synchronization", "test:vm", "architecture-checks"]],
 	[sdkArchitecture, ["sdk-architecture", "architecture-checks"]],
 	["package/scripts/warren-dom.browser.test.mjs", ["test:warren:browser"]],
 	[desktopRelaunch, ["launcher-arguments", "launcher-relaunch"]],
@@ -285,6 +287,7 @@ const taskConsumers = new Map([
 // A fixture can read a production source as text, so preserve fallback for
 // sources whose only evidence is one of these test commands.
 const fixtureTasks = new Map([
+	["package/scripts/core-architecture-coverage.test.mjs", ["dev:test", "test:vm"]],
 	[updaterLifecycle, ["test:updater-lifecycle", "test:vm"]],
 	...[updaterFixture, "package/scripts/updater-lifecycle-host.test.mjs", "package/scripts/updater-lifecycle-target.test.mjs"]
 		.map(file => [file, ["test:updater-unit", "test:managed-services", "test:vm"]]),

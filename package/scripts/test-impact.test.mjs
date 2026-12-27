@@ -316,6 +316,22 @@ test("Windows signing helpers reach the signed updater and keep the opt-in certi
 	}
 });
 
+test("Core stress executable and inventory verifier reach the actual secondary architecture stage", () => {
+	const executable = "package/scripts/core-synchronization-stress.zig";
+	const runner = "package/scripts/core-synchronization-stress.mjs";
+	const inventory = "package/scripts/core-architecture-coverage.mjs";
+	const fixture = "package/scripts/core-architecture-coverage.test.mjs";
+	const tree = trackedFiles(executable, runner, inventory, fixture);
+	for (const input of [executable, runner, inventory]) {
+		const result = analyze(tree, tree, [input]);
+		for (const suite of ["test:core-synchronization", "architecture-checks", "test:vm", "dev:test"]) {
+			assert.deepEqual(targets(result, suite), ["linux", "macos", "win"], input + " " + suite);
+		}
+		assert.ok(result.testFiles.includes(fixture));
+		assert.ok(result.fallback.length);
+	}
+});
+
 test("callback compiler pins and host validation select both SDK architecture and dev:test", () => {
 	const runner = "package/scripts/test-native-sdk-architecture.mjs";
 	const fixture = "package/scripts/test-native-sdk-architecture.test.mjs";

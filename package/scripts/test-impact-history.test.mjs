@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { history } from "./test-impact-history.mjs";
+import { analyze } from "./test-impact.mjs";
 
 const at = n => new Date(Date.UTC(2026, 11, 27, 0, 0, n)).toISOString();
 const base = {
@@ -77,6 +78,7 @@ test("scores the original prediction even on fallback and counts physical work o
 	assert.equal(result.requiredCoverage, "full");
 	assert.equal(result.advisoryOnly, true);
 	assert.equal(row.baseline, base.id);
+	assert.equal(row.prediction.firstFallback, "unknown-or-policy");
 	assert.equal(row.timing, "during");
 	assert.equal(row.cutoff, at(75));
 	assert.equal(row.elapsedSeconds, 60);
@@ -85,10 +87,69 @@ test("scores the original prediction even on fallback and counts physical work o
 	assert.deepEqual(row.attempts[0].failures.map(f => [f.group, f.predicted]), [["linux/ui-core", true], [null, false]]);
 	assert.deepEqual(result.totals, {
 		runs: 2, attempts: 3, runnerSeconds: result.rows[0].runnerSeconds + 45, retryRunnerSeconds: 10,
-		timing: { missing: 1, during: 1 }, fallbackRuns: 1, unmappedInputs: 1, fixtureOnlyInputs: 1,
+		timing: { missing: 1, during: 1 }, fallbackRuns: 1, zeroGroupForecasts: 0, zeroGroupMisses: 0,
+		unmappedInputs: 1, fixtureOnlyInputs: 1,
 		unknownOrPolicyInputs: 1, failures: 2, unmappedFailures: 1, scoredRuns: 1,
 		scoredFailures: 2, unscoredFailures: 0, predictedFailures: 1, misses: 1,
 	});
+});
+
+test("a beta.58-sized release forecasts Core checks without erasing the original Windows ARM miss", () => {
+	const { files, pull } = snapshot();
+	const login = "package/src/core/login_windows.zig";
+	const common = Array.from({ length: 518 }, (_, i) => "templates/fixture/module-" + i + ".ts");
+	const changed = [...common, login];
+	const fallback = ["Empty or large diff. Retain full coverage."];
+	const failed = { ...run, run_attempt: 1, conclusion: "failure" };
+	const check = job(failed, 1, "build (windows-11-arm, win32, arm64, win, win)", 70, 80,
+		[step("Test secondary desktop architecture against release devkit", 75, 79, "failure")]);
+	files["2.json"] = page([{ ...check, conclusion: "failure" }]);
+	files["2.impact.json"] = { ...files["2.impact.json"], changed, fallback, recommendations: [] };
+	const original = pull([base, failed]);
+	const row = original.rows[1];
+	assert.equal(row.prediction.changedPaths, 519);
+	assert.equal(row.prediction.firstFallback, "large-diff");
+	assert.equal(original.totals.zeroGroupForecasts, 1);
+	assert.equal(original.totals.zeroGroupMisses, 1);
+	assert.equal(original.totals.misses, 1);
+	assert.equal(row.attempts[0].failures[0].group, "win/architecture-checks");
+	assert.equal(row.attempts[0].failures[0].predicted, false);
+
+	// Only the last input should reach Core, beyond the old 500-path cutoff.
+	const before = { revision: base.head_sha, files: new Map(common.map(f => [f, ""])) };
+	const after = { revision: run.head_sha, files: new Map(before.files).set(login, "test { }") };
+	const revised = analyze(before, after, changed);
+	assert.equal(revised.advisoryOnly, true);
+	assert.equal(revised.requiredCoverage, "full");
+	assert.deepEqual(revised.fallback, fallback);
+	for (const suite of ["architecture-checks", "test:core-synchronization"]) {
+		const groups = revised.recommendations.filter(r => r.suite === suite);
+		assert.deepEqual(groups.map(r => r.platform), ["linux", "macos", "win"]);
+		for (const group of groups) assert.deepEqual(group.chain, [login]);
+	}
+	files["2.impact.json"] = revised;
+	assert.throws(() => pull([failed], original), /Conflicting frozen prediction/);
+});
+
+test("version 1 summaries distinguish missing forecasts from reports with zero groups", () => {
+	const { files, pull } = snapshot();
+	files["2.impact.json"].recommendations = [];
+	const original = pull();
+	const prior = structuredClone(original);
+	delete prior.rows[1].prediction.changedPaths;
+	delete prior.rows[1].prediction.firstFallback;
+	delete prior.totals.zeroGroupForecasts;
+	delete prior.totals.zeroGroupMisses;
+	const retained = pull([], prior);
+	assert.equal(retained.rows[1].prediction.changedPaths, null);
+	assert.equal(retained.rows[1].prediction.firstFallback, null);
+	assert.equal(retained.totals.zeroGroupForecasts, 1);
+	assert.equal(retained.totals.zeroGroupMisses, 2);
+	assert.deepEqual(pull([run], retained), original);
+	files["2.impact-meta.json"].capturedAt = at(122);
+	const late = pull();
+	assert.equal(late.totals.zeroGroupForecasts, 1);
+	assert.equal(late.totals.zeroGroupMisses, 0);
 });
 
 test("only predictions preceding the first failing step and original completion get credit", () => {

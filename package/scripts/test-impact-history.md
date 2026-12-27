@@ -73,6 +73,15 @@ changed prior attempts, stale snapshots and incomplete pages fail closed.
   counts as a miss. Unscored failures have `predicted: null`. The input
   counters group fallback reasons, so a path can contribute to more than
   one category. `unknownOrPolicyInputs` includes build and policy inputs.
+- `zeroGroupForecasts` counts saved forecasts with no recommended groups.
+  Missing forecasts are excluded. `zeroGroupMisses` counts the scored
+  failures among these forecasts and is included in `misses`.
+  `prediction.changedPaths` and `prediction.firstFallback` give the size
+  of the change and the first fallback category. Older version 1 summaries
+  show `null` for missing details until the original report is reloaded.
+  In [beta.58](https://github.com/blackboardsh/electrobun/actions/runs/52145339299/job/161244685383),
+  the 519-path change triggered the old large-diff cutoff. The missed
+  Windows ARM64 architecture check stays in history after planner fixes.
 - `runnerSeconds` includes the seed run and physical retries. Carried jobs
   count once on their first attempt. `elapsedSeconds` spans release creation
   through the last job end, including queues and waits between retries.

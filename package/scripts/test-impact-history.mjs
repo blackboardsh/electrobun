@@ -17,6 +17,22 @@ function time(value) {
 	return Date.parse(value);
 }
 
+// Preserve the explanation without copying filenames or raw errors into history.
+function fallbackKind(reason, paths) {
+	if (!reason) return null;
+	if (reason.startsWith("Empty or large diff.")) {
+		if (paths === null) return "empty-or-large-diff";
+		return paths ? "large-diff" : "empty-diff";
+	}
+	if (reason.startsWith("Unknown, build or policy input: ")) return "unknown-or-policy";
+	if (reason.startsWith("No mapped suite: ")) return "unmapped";
+	if (reason.startsWith("Fixture-only coverage: ")) return "fixture-only";
+	if (reason.startsWith("Public ABI input: ")) return "abi";
+	if (reason.startsWith("Native entry point or exports: ")) return "native-entry";
+	if (reason.includes("No advisory evidence.")) return "analysis-limit";
+	return "other";
+}
+
 function frozen(run, read, prior) {
 	const report = read(run.id + ".impact.json");
 	const meta = read(run.id + ".impact-meta.json");
@@ -42,10 +58,12 @@ function frozen(run, read, prior) {
 		throw Error("Conflicting frozen prediction for " + run.id);
 	}
 	const count = prefix => report.fallback.filter(reason => reason.startsWith(prefix)).length;
+	const changedPaths = Array.isArray(report.changed) ? report.changed.length : null;
 	return {
 		hash, base: report.base, capturedAt: meta?.capturedAt ?? prior?.capturedAt ?? null,
 		attempt: meta?.attempt ?? prior?.attempt ?? null,
 		groups: [...new Set(report.recommendations.map(r => r.platform + "/" + r.suite))].sort(),
+		changedPaths, firstFallback: fallbackKind(report.fallback[0], changedPaths),
 		fallbackReasons: report.fallback.length, unmappedInputs: count("No mapped suite: "),
 		fixtureOnlyInputs: count("Fixture-only coverage: "), unknownOrPolicyInputs: count("Unknown, build or policy input: "),
 	};
@@ -158,7 +176,8 @@ export function history(runs, read, prior) {
 	const ordered = [...rows.values()].sort((a, b) => time(a.createdAt) - time(b.createdAt) || a.run - b.run);
 	const totals = {
 		runs: rows.size, attempts: 0, runnerSeconds: 0, retryRunnerSeconds: 0, timing: {},
-		fallbackRuns: 0, unmappedInputs: 0, fixtureOnlyInputs: 0, unknownOrPolicyInputs: 0,
+		fallbackRuns: 0, zeroGroupForecasts: 0, zeroGroupMisses: 0,
+		unmappedInputs: 0, fixtureOnlyInputs: 0, unknownOrPolicyInputs: 0,
 		failures: 0, unmappedFailures: 0, scoredRuns: 0, scoredFailures: 0, unscoredFailures: 0, predictedFailures: 0, misses: 0,
 	};
 	const green = new Map();
@@ -168,7 +187,13 @@ export function history(runs, read, prior) {
 		totals.runnerSeconds += row.runnerSeconds;
 		totals.retryRunnerSeconds += row.runnerSeconds - row.attempts[0].runnerSeconds;
 		totals.timing[row.timing] = (totals.timing[row.timing] ?? 0) + 1;
-		if (p?.fallbackReasons) totals.fallbackRuns++;
+		if (p) {
+			// Older v1 rows contain the group list but omit the path diagnostics.
+			p.changedPaths ??= null;
+			p.firstFallback ??= null;
+			if (p.fallbackReasons) totals.fallbackRuns++;
+			if (!p.groups.length) totals.zeroGroupForecasts++;
+		}
 		for (const key of ["unmappedInputs", "fixtureOnlyInputs", "unknownOrPolicyInputs"]) totals[key] += p?.[key] ?? 0;
 		const base = p && green.get(row.workflow + "/" + p.base);
 		row.baseline = base && time(base.updatedAt) <= Math.min(time(row.createdAt), p.capturedAt ? time(p.capturedAt) : Infinity)
@@ -185,7 +210,10 @@ export function history(runs, read, prior) {
 			if (row.scored) {
 				totals.scoredFailures++;
 				if (failure.predicted) totals.predictedFailures++;
-				else totals.misses++;
+				else {
+					totals.misses++;
+					if (!p.groups.length) totals.zeroGroupMisses++;
+				}
 			} else totals.unscoredFailures++;
 		}
 		const key = row.workflow + "/" + row.head;
