@@ -53,10 +53,15 @@ steps. They do not imply that a job already runs in release CI.
 - Run `test:rust-webview-observations`, `test:go-webview-observations` and
   `test:zig-webview-observations` from `kitchen`. Each task builds a separate
   fixture with the host compiler. Rust also consumes `kitchen/Cargo.lock`.
-- `spark-sdk` covers the portable SDK and projected Zig host checks in the
-  Linux x64 build. `spark-metal-presenters` covers the two macOS presenter
-  pixel tests. `spark-native-build` records native build inputs. The replay
-  leaves generic build failures unattributed.
+- `spark-sdk` covers the portable SDK, projected Zig host and native runner
+  build arguments in the Linux x64 build. `spark-native-build` also records
+  the runner build manifest and conditional zwasm patches. Patches retain
+  full fallback. The replay leaves generic build failures unattributed.
+- `spark-metal-presenters` covers the two macOS pixel tests.
+  `spark-native-presenters` follows the Linux and Windows fixtures separately
+  through their shared launcher. A shared bitmap header or staged shader
+  change reaches both. The Linux `spark-host` suite also tests retained
+  frame recovery after a lost submission.
 - `spark-sockets` runs through the Linux host script and a separate step
   on Windows and macOS. `spark-kitchen` includes its launched relaunch
   fixture and its ray checks, which translate a query shader on macOS.

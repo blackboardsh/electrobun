@@ -77,6 +77,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Test Zig Kitchen callback isolation", "linux/test:zig-webview-observations"],
 		[mac, "Test packaged Spark sidecars in both optimization modes", "macos/spark-sidecars"],
 		[mac, "Verify Spark bitmap and Metal presenter pixels", "macos/spark-metal-presenters"],
+		[linux, "Verify Spark native UI presenters", "linux/spark-native-presenters"],
+		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
 		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
 		[linux, "Verify portable Spark SDK and projected Zig host", "linux/spark-sdk"],
 		[win, "Test launcher application argument forwarding", "win/launcher-arguments"],
@@ -90,6 +92,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		assert.equal(groupFor(name, step + " diagnostics"), null);
 	}
 	assert.equal(groupFor(linux, "Test packaged Spark sidecars in both optimization modes"), null);
+	assert.equal(groupFor(mac, "Verify Spark native UI presenters"), null);
+	assert.equal(groupFor(win, "Verify Spark bitmap and Metal presenter pixels"), null);
 	assert.equal(groupFor(mac, "Test normal installer lifecycle on Windows"), null);
 	assert.equal(groupFor(mac, "Build for darwin-x64"), null);
 	assert.equal(groupFor(win, "Prepare pinned compilers for callback isolation tests"), null);

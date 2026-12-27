@@ -78,6 +78,63 @@ test("SDK projection, shader generators and their consuming native checks stay l
 	assert.deepEqual(chain, [header, stage, sdkTest]);
 });
 
+test("native pixel checks distinguish platform includes and retain both consumers of a shared header", () => {
+	const native = src + "hop/native/";
+	const runner = native + "test-presenters.mjs";
+	const shaders = "package/scripts/stage-spark-shaders.mjs";
+	const wgsl = src + "ui-core/src/render/ui.wgsl";
+	const files = ["component_linux_test.cpp", "component_windows_test.cpp", "component_linux_gl.h",
+		"component_linux.cpp", "component_windows.cpp", "component_windows_frame.h", "bitmap.h"];
+	const tree = trackedFiles(shaders, wgsl, runner, ...files.map(name => native + name));
+	const suite = "spark-native-presenters";
+	for (const name of files) {
+		const r = analyze(tree, tree, [native + name]);
+		const hosts = name === "bitmap.h" ? ["linux", "win"] : [name.startsWith("component_linux") ? "linux" : "win"];
+		assert.deepEqual(targets(r, suite), hosts, name);
+		for (const platform of hosts) {
+			const fixture = native + (platform === "win" ? "component_windows_test.cpp" : "component_linux_test.cpp");
+			const reason = r.recommendations.find(s => s.suite === suite && s.platform === platform);
+			assert.deepEqual(reason.chain.slice(-2), [fixture, runner]);
+			assert.ok(r.testFiles.includes(fixture) && r.testFiles.includes(runner));
+		}
+	}
+	const absent = { ...tree, files: new Map(tree.files), revision: "older" };
+	absent.files.delete(runner);
+	for (const input of [wgsl, shaders, native + "bitmap.h", runner]) {
+		assert.deepEqual(targets(analyze(absent, absent, [input]), suite), []);
+		const r = analyze(absent, tree, [input]);
+		assert.deepEqual(targets(r, suite), ["linux", "win"]);
+		assert.ok(r.recommendations.filter(s => s.suite === suite).every(s => s.revision === tree.revision));
+	}
+});
+
+test("the Linux host runs retained frame recovery and the SDK suite checks build-target arguments", () => {
+	const native = src + "hop/native/";
+	const device = native + "component_device.zig";
+	const test = native + "component_device_test.zig";
+	const host = native + "test-linux.sh";
+	const build = native + "build-target.py";
+	const args = native + "test-build-target.py";
+	const tree = trackedFiles(device, test, host, build, native + "build.zig");
+	for (const input of [device, test]) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "spark-host"), ["linux"]);
+		assert.deepEqual(r.recommendations.find(s => s.suite === "spark-host").chain.slice(-2), [test, host]);
+	}
+	tree.inputPaths = new Set([native + "build.zig.zon", native + "zwasm-hop-jit.patch", src + "hop/probe/windows-arm64.patch"]);
+	const added = { ...tree, files: new Map(tree.files).set(args, ""), revision: "with-python-probe" };
+	for (const input of [native + "build.zig", build, args, ...tree.inputPaths]) {
+		const r = analyze(tree, added, [input]);
+		assert.deepEqual(targets(r, "spark-sdk"), ["linux"]);
+		const sdk = r.recommendations.find(s => s.suite === "spark-sdk");
+		assert.equal(sdk.revision, added.revision);
+		assert.equal(sdk.chain.at(-1), args);
+		if (input === args) continue;
+		assert.deepEqual(targets(r, "spark-native-build"), ["linux", "macos", "win"]);
+		assert.ok(r.fallback.includes("Unknown, build or policy input: " + input));
+	}
+});
+
 test("ray inputs reach the shared native build only after the Linux producer translates them", () => {
 	const stage = "package/scripts/stage-spark-shaders.mjs";
 	const inputs = ["compile.py", "query.wgsl"].map(name => src + "hop/native/ray/" + name);

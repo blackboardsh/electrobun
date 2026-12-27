@@ -26,9 +26,17 @@ const sparkRelaunch = src + "hop/native/test-relaunch.mjs";
 const sparkKitchen = "scripts/test-spark-kitchen.mjs";
 const sparkRays = "scripts/test-spark-rays.mjs";
 const metalPresenters = src + "hop/native/test-macos-presenters.sh";
+const nativePresenters = src + "hop/native/test-presenters.mjs";
+const presenterPlatforms = new Map([
+	[src + "hop/native/component_linux_test.cpp", "linux"],
+	[src + "hop/native/component_windows_test.cpp", "win"],
+]);
 const stageSdk = "package/scripts/stage-zig-sdk.mjs";
 const stageShaders = "package/scripts/stage-spark-shaders.mjs";
 const nativeBuild = src + "hop/native/build-target.py";
+const nativeBuildTest = src + "hop/native/test-build-target.py";
+const nativeBuildInputs = new Set(["hop/native/build.zig.zon", "hop/native/zwasm-hop-jit.patch",
+	"hop/probe/windows-arm64.patch"].map(name => src + name));
 const windowsLauncher = src + "launcher/windows_process_identity.integration.test.mjs";
 const sparkSockets = src + "hop/native/test-sockets.mjs";
 const kitchenCompile = "kitchen/src/spark/compile.mjs";
@@ -119,13 +127,19 @@ featureEdges.push(
 	...["main.ts", "style.css", "view.html"].map(name => ["templates/spark-multitab-browser/" + name, sparkKitchen]),
 	[src + "hop/native/sockets.zig", sparkSockets],
 	[sparkSockets, src + "hop/native/test-linux.sh"],
+	[src + "hop/native/component_device_test.zig", src + "hop/native/test-linux.sh"],
 	[src + "native/macos/spark_mask_hit_test.mm", sparkKitchen],
 	[src + "sdks/hop/starter/icon.png", sparkSidecars],
+	...[...nativeBuildInputs, src + "hop/native/build.zig", src + "hop/native/rpc.js",
+		src + "sdks/zig/thunder.zig"].map(name => [name, nativeBuild]),
+	[nativeBuild, nativeBuildTest],
 	[nativeBuild, "package/scripts/stage-zig-sdk.test.mjs"],
 	[src + "browser/hop/build.mjs", "package/scripts/stage-spark-sdk.test.mjs"],
 	...["aot/compile.mjs", "aot/gen-bridge.mjs", "aot/bridge.c", "spark-bundle.mjs"]
 		.map(name => [src + "hop/native/" + name, "package/scripts/verify-spark-devkit.test.mjs"]),
 	[stageShaders, metalPresenters],
+	[stageShaders, nativePresenters],
+	...Array.from(presenterPlatforms.keys(), name => [name, nativePresenters]),
 	...["component_metal_test.mm", "component_bitmap_test.mm"].map(name => [src + "hop/native/" + name, metalPresenters]),
 	...["shader.py", "component_windows_shader.py", "component_linux_shader.py"].map(name => [src + "hop/native/" + name, stageShaders]),
 );
@@ -244,7 +258,7 @@ function snapshot(cwd, commit) {
 		const i = record.indexOf("\t");
 		const [mode, , oid] = record.slice(0, i).split(" ");
 		const file = record.slice(i + 1);
-		if (file.startsWith("templates/") || file === "kitchen/Cargo.lock" ||
+		if (file.startsWith("templates/") || file === "kitchen/Cargo.lock" || nativeBuildInputs.has(file) ||
 			file === src + "sdks/hop/starter/icon.png" || file.startsWith("kitchen/src/spark/")) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file)) && mode.startsWith("100"));
@@ -369,7 +383,7 @@ export function analyze(base, head, changed) {
 			let classified = false;
 			let fixtureMatch = false;
 			for (const [file, chain] of paths) {
-				function suggest(suite, targets = platforms, fixtureOnly = false) {
+				function suggest(suite, targets = platforms, fixtureOnly = false, reason = chain) {
 					// Primary and secondary jobs are distinct in release.yml. Keep
 					// every architecture and the existing ordered Kitchen categories.
 					if (suite === "test:vm") suggest("architecture-checks", targets, fixtureOnly);
@@ -379,7 +393,7 @@ export function analyze(base, head, changed) {
 						const key = platform + "/" + suite;
 						const previous = suites.get(key);
 						if (!previous || (fixture.test(previous.chain[0]) && !fixture.test(input))) {
-							suites.set(key, { suite, platform, revision: tree.revision, chain });
+							suites.set(key, { suite, platform, revision: tree.revision, chain: reason });
 						}
 					}
 				}
@@ -392,9 +406,10 @@ export function analyze(base, head, changed) {
 				if (observationTasks.has(file)) probe(observationTasks.get(file));
 				if (file === windowsLauncher) probe("test:windows-launcher-identity", ["win"]);
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
+				if (file === nativePresenters) probe("spark-native-presenters", ["linux", "win"]);
 				if (file === sparkKitchen) probe("spark-kitchen");
 				if (file === sparkSockets) probe("spark-sockets");
-				if (/^package\/scripts\/(?:stage-spark-sdk|stage-zig-sdk|verify-spark-devkit|spark-bundle)\.test\.mjs$/.test(file) ||
+				if (file === nativeBuildTest || /^package\/scripts\/(?:stage-spark-sdk|stage-zig-sdk|verify-spark-devkit|spark-bundle)\.test\.mjs$/.test(file) ||
 					/^package\/src\/browser\/gpu-ui\/components\/[^/]+\.test\.mjs$/.test(file)) probe("spark-sdk", ["linux"]);
 				if (file === nativeBuild || file === stageShaders || file === stageSdk) probe("spark-native-build");
 				// Local template validation and acceptance of a published archive
@@ -499,6 +514,13 @@ export function analyze(base, head, changed) {
 					suggest("desktop-smoke");
 				}
 				for (const next of graph.get(file) ?? []) {
+					// A shared header can reach *both* platform fixtures. Attribute
+					// each before the walk de-duplicates their common Node launcher.
+					if (next === nativePresenters && presenterPlatforms.has(file)) {
+						suggest("spark-native-presenters", [presenterPlatforms.get(file)], true, [...chain, next]);
+						tests.add(next);
+						continue;
+					}
 					if (!paths.has(next)) paths.set(next, [...chain, next]);
 				}
 			}
