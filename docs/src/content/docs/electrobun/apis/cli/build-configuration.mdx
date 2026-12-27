@@ -14,7 +14,8 @@ description.
 
 Bun is the default `build.mainProcess`. Use `build.bun` for its entrypoint and
 bundler options. Cottontail is experimental and requires an explicit
-`mainProcess: "cottontail"` selection with a `build.cottontail.entrypoint`.
+`mainProcess: "cottontail"` selection. Set `build.cottontail.entrypoint`
+if your app uses a different entrypoint from the default below.
 Cottontail-only capability and bytecode options do not apply to Bun. See the
 [migration guide](/electrobun/guides/migrating-to-v2/) for existing configurations.
 The same Bun default applies to `hutch.config.ts`, scripts, tests, hooks, and
@@ -237,7 +238,7 @@ window, [claim a single instance](/electrobun/apis/app/#opt-in-to-one-instance-p
 | Value | Configuration | Project build input |
 | --- | --- | --- |
 | [`spark`](/electrobun/guides/hello-world-spark/) | `build.spark` | `main.ts` or configured `.ts` or `.wasm` entrypoint |
-| `cottontail` | `build.cottontail` | `src/bun/index.ts` |
+| `cottontail` | `build.cottontail` | `src/main.ts` |
 | `bun` | `build.bun` | `src/bun/index.ts` |
 | `zig` | `build.zig` | project `build.zig` |
 | `rust` | `build.rust` | `Cargo.toml`, binary target `main` |
@@ -291,11 +292,23 @@ and propagate its target to every compiled module and native dependency.
 Rust, Go, and Odin still require builds on their target architecture. See
 [Cross-Platform Development](/electrobun/guides/cross-platform-development/#build-both-architectures-on-one-os).
 
+## `build.sidecars`
+
+Declare named helpers in a desktop app with Electrobun `2.0.9-beta.57`
+and Hutch `0.32.0-canary.8` or later. Each helper can use its own
+`mainProcess`, source directory and build options, or a prebuilt binary.
+For example, a Spark app can run a Rust indexer. Each helper has its own
+argument and environment permissions. Apps without helpers omit the
+supervisor library.
+
+See [Sidecar](/electrobun/apis/sidecar/) for configuration examples, launch
+permissions and how to read output from a running helper.
+
 ## `build.cottontail`
 
 | Field | Type | Default | Purpose |
 | --- | --- | --- | --- |
-| `entrypoint` | `string` | `"src/bun/index.ts"` | Main-process source entrypoint. |
+| `entrypoint` | `string` | `"src/main.ts"` | Main-process source entrypoint. Existing apps can also inherit `build.main.entrypoint` or `build.bun.entrypoint` when omitted. |
 | `capabilities` | `string[]` | `[]` | Additional capability modules to package when dynamic usage cannot be found by the bundle scan. |
 | `bytecode` | `false \| true \| "obfuscate"` | `false` | Precompile the main process; this option is declared but not yet wired. |
 

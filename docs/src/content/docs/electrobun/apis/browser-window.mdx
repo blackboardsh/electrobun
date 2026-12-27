@@ -383,9 +383,13 @@ Use logical content dimensions for limits. Omitted or zero values clear a
 limit. Pass all the limits you want to retain on each call.
 
 ```ts
-editor.setContentLimits({ minWidth: 480, minHeight: 320 });
-inspector.setResizable(false);
-inspector.setParent(editor, true);
+import type { BrowserWindow } from "electrobun/main";
+
+function attachInspector(editor: BrowserWindow, inspector: BrowserWindow) {
+  editor.setContentLimits({ minWidth: 480, minHeight: 320 });
+  inspector.setResizable(false);
+  inspector.setParent(editor, true);
+}
 ```
 
 The second parent argument requests a modal child. Closing it restores
@@ -397,11 +401,12 @@ For opt-in persistence, store a stable label for each window and save
 the last normal frame separately from maximization.
 
 ```ts
-import { Screen, WindowState } from "electrobun/main";
+import { type BrowserWindow, Screen, WindowState } from "electrobun/main";
 
-const saved = WindowState.decode("editor", savedJSON);
-const placement = saved?.restore(Screen);
-if (placement) {
+function restoreEditor(editor: BrowserWindow, savedJSON: string) {
+  const saved = WindowState.decode("editor", savedJSON);
+  const placement = saved?.restore(Screen);
+  if (!placement) return;
   const { x, y, width, height } = placement.frame;
   editor.setFrame(x, y, width, height);
   if (placement.maximized) editor.maximize();

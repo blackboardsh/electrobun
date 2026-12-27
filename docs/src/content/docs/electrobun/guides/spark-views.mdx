@@ -339,9 +339,14 @@ Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPrel
 
 Call `setNavigationRules` in the same synchronous turn as the constructor to restrict the first load. This example allows only pages under the specified HTTPS host. The last matching rule wins.
 
-```ts
-const page = new BrowserView(0, "https://docs.example.org/", "onPageEvent", "persist:docs-v1")
-const accepted = page.setNavigationRules('["^*", "https://docs.example.org/*"]')
+```ts sdk=spark
+import { BrowserView } from "electrobun"
+
+export function openDocs(windowId: i32): bool {
+  const page = new BrowserView(windowId, "https://docs.example.org/", "", "persist:docs-v1")
+  if (!page.id) return false
+  return page.setNavigationRules('["^*", "https://docs.example.org/*"]')
+}
 ```
 
 Check the returned boolean. Malformed initial rules prevent loading. A later call with `"[]"` clears the optional rules while keeping the original scheme restriction. Neither rules nor redirects can grant a remote page Spark messaging, a preload or native APIs.

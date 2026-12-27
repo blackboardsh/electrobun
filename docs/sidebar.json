@@ -218,6 +218,10 @@
             "link": "/electrobun/apis/desktop/"
           },
           {
+            "label": "Sidecar",
+            "link": "/electrobun/apis/sidecar/"
+          },
+          {
             "label": "BrowserWindow",
             "link": "/electrobun/apis/browser-window/"
           },
