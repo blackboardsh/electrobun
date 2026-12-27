@@ -12,15 +12,33 @@ const prefix = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const PollFd = extern struct { fd: usize, events: i16, revents: i16 = 0 };
 extern "ws2_32" fn WSAPoll(fds: *PollFd, count: u32, timeout: i32) callconv(.winapi) i32;
 
-fn readable(conn: *Connection) !bool {
+const mailbox_size = 4;
+
+// Give a waiting read priority after each write. When the peer is silent,
+// a burst can drain one mailbox without sleeping between its messages.
+// A continuously refilled mailbox must still yield to the normal wait.
+const WriteBurst = struct {
+    sent: usize = 0,
+
+    fn readTimeout(burst: *WriteBurst, wrote: bool) i32 {
+        if (wrote) {
+            burst.sent += 1;
+            if (burst.sent < mailbox_size) return 0;
+        }
+        burst.sent = 0;
+        return 16;
+    }
+};
+
+fn readable(conn: *Connection, timeout_ms: i32) !bool {
     if (conn.reader().bufferedLen() > 0 or conn.stream_reader.interface.bufferedLen() > 0) return true;
     const fd = conn.stream_reader.stream.socket.handle;
     const ready = if (@import("builtin").os.tag == .windows) blk: {
         var f = PollFd{ .fd = @intFromPtr(fd), .events = 0x0100 };
-        break :blk WSAPoll(&f, 1, 16);
+        break :blk WSAPoll(&f, 1, timeout_ms);
     } else blk: {
         var f = [1]std.c.pollfd{.{ .fd = fd, .events = 1, .revents = 0 }};
-        break :blk std.c.poll(&f, 1, 16);
+        break :blk std.c.poll(&f, 1, timeout_ms);
     };
     if (ready < 0) return error.PollFailed;
     return ready > 0;
@@ -106,7 +124,7 @@ const Socket = struct {
     incoming: Queue = undefined,
     outgoing: Queue = undefined,
     inbox: [4]Message = undefined,
-    outbox: [4]Message = undefined,
+    outbox: [mailbox_size]Message = undefined,
 
     fn session(s: *Socket) !void {
         var client = std.http.Client{ .allocator = a, .io = s.io };
@@ -138,20 +156,23 @@ const Socket = struct {
         defer data.deinit(a);
         var opcode: u8 = 0;
         var sent_close = false;
+        var burst = WriteBurst{};
         while (true) {
             try s.io.checkCancel();
+            var wrote = false;
             if (!sent_close) {
                 s.progress.store(now(s.io), .release);
                 if (take(&s.outgoing, s.io)) |msg| {
                     defer a.free(msg.bytes);
                     try send(s.io, conn, if (msg.event == .text) 1 else 2, @constCast(msg.bytes));
+                    wrote = true;
                 } else if (s.closing.load(.acquire)) {
                     var normal = [_]u8{ 3, 232 };
                     try send(s.io, conn, 8, &normal);
                     sent_close = true;
                 }
             }
-            if (!try readable(conn)) continue;
+            if (!try readable(conn, burst.readTimeout(wrote))) continue;
             const first = try r.takeByte();
             const second = try r.takeByte();
             if (first & 0x70 != 0 or second & 0x80 != 0) return error.BadFrame;
@@ -339,6 +360,18 @@ pub fn pump(callback: *const fn ([]const u8, i32, i32) void) bool {
     return active;
 }
 
+test "a silent peer cannot pace each write and a busy producer still yields" {
+    var burst = WriteBurst{};
+    for (0..2) |_| {
+        for (1..mailbox_size) |_| try std.testing.expectEqual(0, burst.readTimeout(true));
+        try std.testing.expectEqual(16, burst.readTimeout(true));
+    }
+    try std.testing.expectEqual(0, burst.readTimeout(true));
+    try std.testing.expectEqual(16, burst.readTimeout(false));
+    try std.testing.expectEqual(16, burst.readTimeout(false));
+    try std.testing.expectEqual(0, burst.readTimeout(true));
+}
+
 test "loopback client" {
     const io = std.testing.io;
     try std.testing.expect(connect(io, "ws://example.com/ws", "go") == 0);
@@ -358,7 +391,12 @@ test "loopback client" {
             }
             std.debug.assert(kind == event + 1);
             event = kind;
-            if (kind == 1) std.debug.assert(write(handle, "spark", false));
+            if (kind == 1) {
+                // The peer waits for the whole outbound burst before replying.
+                for ([_][]const u8{ "one", "two", "three", "spark" }) |part| {
+                    if (!write(handle, part, false)) @panic("burst write failed");
+                }
+            }
             if (kind == 2) {
                 std.debug.assert(std.mem.eql(u8, read(handle), "東京"));
                 std.debug.assert(write(handle, &.{ 0, 255 }, true));
