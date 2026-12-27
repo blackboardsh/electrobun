@@ -139,7 +139,17 @@ fn guardedLoad(host: anytype, install: ?Install, v: *View, options: eb.WebviewOp
     if (!v.local) sandbox.preload = "";
     const id = try host.createWebview(sandbox);
     if (id == 0) return error.NoWebview;
-    errdefer host.removeWebview(id) catch {};
+    errdefer {
+        host.removeWebview(id) catch {};
+        // Core enqueues destroyed during removal. The failed view never
+        // publishes its native ID, so the normal wake cannot drain it.
+        // Discard only this ID and let the caller emit the creation error.
+        if (v.observed) {
+            while (host.readWebviewLifecycleEvent(id)) |record| {
+                record.deinit();
+            } else |_| {}
+        }
+    }
     const rules: [:0]const u8 = v.initial_rules orelse "[]";
     switch (bind(id, rules.ptr, check)) {
         0 => {},
@@ -750,6 +760,9 @@ test "guard installation precedes any target URL and cannot widen the original s
         created: usize = 0,
         loaded: usize = 0,
         removed: usize = 0,
+        fail_load: bool = false,
+        queued: usize = 0,
+        drained: usize = 0,
         local: bool = false,
         var result: u32 = 0;
         var installed: bool = false;
@@ -775,11 +788,25 @@ test "guard installation precedes any target URL and cannot widen the original s
         fn loadURLInWebview(self: *@This(), id: u32, url: []const u8) !void {
             try t.expect(id == 123 and installed);
             try t.expectEqualStrings(if (self.local) "views://main/index.html" else "https://example.org/", url);
+            if (self.fail_load) return error.TestLoadFailed;
             self.loaded += 1;
+        }
+        const Record = struct {
+            drained: *usize,
+            fn deinit(self: @This()) void {
+                self.drained.* += 1;
+            }
+        };
+        fn readWebviewLifecycleEvent(self: *@This(), id: u32) !Record {
+            try t.expectEqual(123, id);
+            if (self.queued == 0) return error.InvalidHandle;
+            self.queued -= 1;
+            return .{ .drained = &self.drained };
         }
         fn removeWebview(self: *@This(), id: u32) !void {
             try t.expectEqual(123, id);
             self.removed += 1;
+            self.queued += 1; // destroyed
         }
     };
     var host = Mock{};
@@ -796,11 +823,20 @@ test "guard installation precedes any target URL and cannot widen the original s
     , 0));
     try t.expectError(error.NavigationGuardUnavailable, guardedLoad(&host, null, view, opts, url));
     try t.expectEqual(0, host.created);
+    view.observed = true;
     Mock.result = 1;
     try t.expectError(error.NavigationGuardUnavailable, guardedLoad(&host, Mock.install, view, opts, url));
     try t.expectEqual(1, host.removed);
     try t.expectEqual(0, host.loaded);
+    try t.expectEqual(1, host.drained);
     Mock.result = 0;
+    host.fail_load = true;
+    host.queued = 1; // A synchronous native record before load failed.
+    try t.expectError(error.TestLoadFailed, guardedLoad(&host, Mock.install, view, opts, url));
+    try t.expectEqual(2, host.removed);
+    try t.expectEqual(3, host.drained);
+    try t.expectEqual(0, host.queued);
+    host.fail_load = false;
     try t.expectEqual(123, try guardedLoad(&host, Mock.install, view, opts, url));
     for ([_]i32{ 19, 20, 22, 25, 26, 27 }) |op| try t.expectEqual(0, command(op, 9, "test", 0));
     try t.expectEqual(0, command(2, 9, "views://main/index.html", 0));
