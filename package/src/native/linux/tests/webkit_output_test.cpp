@@ -71,6 +71,8 @@ int main(int argc, char** argv) {
     g_signal_connect(page, "load-changed", G_CALLBACK(loaded), nullptr);
     static_assert(Output::capabilities == 4);
     EBPageSettings settings{};
+    uint64_t first = 42;
+    assert(output.document(page, &first) == 8 && first == 0);
     assert(output.start(page, 4, nullptr, 1, done) == 8);
     assert(output.start(page, 4, &settings, 1, done) == 1);
     assert(output.start(page, 2, nullptr, 1, done) == 1);
@@ -86,7 +88,8 @@ int main(int argc, char** argv) {
     gtk_window_move(GTK_WINDOW(cover), 0, 0);
     gtk_widget_show_all(cover);
     gdk_display_sync(gdk_display_get_default());
-    assert(output.start(page, 4, nullptr, 1, done) == 0);
+    assert(output.document(page, &first) == 0 && first);
+    assert(output.start(page, 4, nullptr, 1, done, first) == 0);
     assert(output.start(page, 4, nullptr, 9, done) == 8);
     expect(1, 0);
     assert(output.start(page, 4, nullptr, 2, done) == 0);
@@ -99,7 +102,12 @@ int main(int argc, char** argv) {
     expect(3, 3);
     until([]() { return loads == 2; });
 
-    assert(output.start(page, 4, nullptr, 4, done) == 0);
+    // Same URL, different main document while a Save As panel was open.
+    uint64_t replacement = 0;
+    assert(output.document(page, &replacement) == 0 && replacement && replacement != first);
+    assert(output.start(page, 4, nullptr, 4, done, first) == 3);
+    assert(deliveries == 3);
+    assert(output.start(page, 4, nullptr, 4, done, replacement) == 0);
     gtk_widget_destroy(top);
     expect(4, 3);
     gtk_widget_destroy(cover);
@@ -119,16 +127,25 @@ int main(int argc, char** argv) {
                      }), nullptr);
     webkit_web_view_load_html(other, "<p>second</p>", nullptr);
     until([]() { return loads == 3; });
+    uint64_t beforeCrash = 0;
+    assert(second.document(other, &beforeCrash) == 0 && beforeCrash);
+    assert(second.start(other, 4, nullptr, 5, done, first) == 3);
     webkit_web_view_terminate_web_process(other);
     until([]() { return rendererGone; });
     assert(second.start(other, 4, nullptr, 5, done) == 8);
+    uint64_t restored = beforeCrash;
+    assert(second.document(other, &restored) == 8 && restored == 0);
+    assert(second.start(other, 4, nullptr, 5, done, beforeCrash) == 3);
     webkit_web_view_load_html(other, "<p>restored</p>", nullptr);
     until([]() { return loads == 4; });
-    assert(second.start(other, 4, nullptr, 5, done) == 0);
+    assert(second.start(other, 4, nullptr, 5, done, beforeCrash) == 3);
+    assert(second.document(other, &restored) == 0 && restored && restored != beforeCrash);
+    assert(second.start(other, 4, nullptr, 5, done, restored) == 0);
     std::thread retire([&]() { second.retire(); });
     retire.join();
     expect(5, 3);
     assert(second.start(other, 4, nullptr, 6, done) == 6);
+    assert(second.document(other, &restored) == 6 && restored == 0);
     second.detach(other);
     gtk_widget_destroy(next);
     Output::stop();

@@ -62,12 +62,27 @@ public:
         }
     }
 
+    uint32_t document(WebKitWebView* page, uint64_t* out) const {
+        if (!out) return 5;
+        *out = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (retired_) return 6;
+        }
+        if (!document_ || !webkit_web_view_get_main_resource(page) ||
+            webkit_web_view_is_loading(page)) return 8;
+        *out = document_;
+        return 0;
+    }
+
     uint32_t start(WebKitWebView* page, uint32_t kind, const EBPageSettings* settings,
-                   uint64_t token, EBWebviewOutputDone done) {
+                   uint64_t token, EBWebviewOutputDone done, uint64_t expected = 0) {
         if (!token || !done) return 5;
         if (kind != capabilities || settings) return 1;
         auto* resource = webkit_web_view_get_main_resource(page);
-        if (!committed_ || !resource || webkit_web_view_is_loading(page)) return 8;
+        const auto current = document_;
+        if (!current || !resource || webkit_web_view_is_loading(page)) return expected ? 3 : 8;
+        if (expected && expected != current) return 3;
         auto* widget = GTK_WIDGET(page);
         if (!gtk_widget_get_mapped(widget)) return 1;
         const auto scale = gtk_widget_get_scale_factor(widget);
@@ -77,6 +92,9 @@ public:
         std::unique_ptr<Request> request;
         try {
             job = std::make_shared<Job>(token, done);
+            // Recheck after preparation in the same GTK dispatch as submission.
+            if (webkit_web_view_is_loading(page) || webkit_web_view_get_main_resource(page) != resource ||
+                document_ != current) return expected ? 3 : 8;
             request.reset(new Request{job, WEBKIT_WEB_RESOURCE(g_object_ref(resource))});
             std::lock_guard<std::mutex> lock(mutex_);
             if (retired_) return 6;
@@ -110,7 +128,10 @@ private:
         ~Encode() { cairo_surface_destroy(image); }
     };
 
-    bool committed_ = false; // GTK thread only
+    // One sequence across every view on the GTK thread. Stop issuing
+    // tickets on overflow instead of retargeting a stale document.
+    inline static uint64_t nextDocument_ = 1;
+    uint64_t document_ = 0;
     bool retired_ = false;
     uint64_t token_ = 0;
     inline static std::mutex mutex_;
@@ -129,14 +150,14 @@ private:
     }
 
     void invalidate() {
-        committed_ = false;
+        document_ = 0;
         cancel(token_);
     }
 
     static void changed(WebKitWebView*, WebKitLoadEvent event, gpointer data) {
         auto& self = *static_cast<WebKitOutput*>(data);
         if (event == WEBKIT_LOAD_STARTED || event == WEBKIT_LOAD_COMMITTED) {
-            self.committed_ = event == WEBKIT_LOAD_COMMITTED;
+            self.document_ = event == WEBKIT_LOAD_COMMITTED && nextDocument_ ? nextDocument_++ : 0;
             cancel(self.token_);
         }
     }

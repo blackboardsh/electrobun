@@ -10911,16 +10911,41 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id
     });
 }
 
-ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
-    uint32_t id, uint32_t kind, const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t id, uint64_t* document) {
+    if (!document) return 5;
+    *document = 0;
     if (g_eventLoopStopping.load()) return 9;
     if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
     return dispatch_sync_main([=]() -> uint32_t {
         if (g_eventLoopStopping.load()) return 9;
         std::shared_ptr<WebKitWebViewImpl> view;
         if (auto status = outputView(id, view)) return status;
-        return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done);
+        return view->output.document(WEBKIT_WEB_VIEW(view->webview), document);
     });
+}
+
+static uint32_t startWebKitOutput(uint32_t id, uint64_t document, uint32_t kind,
+    const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        std::shared_ptr<WebKitWebViewImpl> view;
+        if (auto status = outputView(id, view)) return status;
+        return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done, document);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutput(
+    uint32_t id, uint32_t kind, const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
+    return startWebKitOutput(id, 0, kind, settings, token, done);
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeStartWebviewOutputForDocument(
+    uint32_t id, uint64_t document, uint32_t kind, const EBPageSettings* settings,
+    uint64_t token, EBWebviewOutputDone done) {
+    if (!document) return 5;
+    return startWebKitOutput(id, document, kind, settings, token, done);
 }
 
 ELECTROBUN_EXPORT void electrobunNativeCancelWebviewOutput(uint64_t token) {
