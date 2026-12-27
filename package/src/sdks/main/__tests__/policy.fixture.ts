@@ -4,6 +4,7 @@ import { createDownloads } from "../proc/webviewDownloads";
 import { createWebviewResources } from "../proc/webviewResources";
 import { createWebviewPolicies } from "../proc/webviewPolicy";
 import type { Pointer } from "bun:ffi";
+import type { RPCTransport } from "../../../shared/rpc";
 
 const calls: string[] = [];
 let code = 0;
@@ -63,6 +64,10 @@ mock.module("../proc/native", () => ({
 					calls.push("reject-profile");
 					throw profileError;
 				}
+				if (options["partition"] === networkPartition) {
+					calls.push("ordinary");
+					return 8;
+				}
 				assert.equal(options["sandbox"], true);
 				assert.equal(options["preload"], null);
 				assert.equal(options["hostWebviewId"], null);
@@ -72,6 +77,12 @@ mock.module("../proc/native", () => ({
 				return 7;
 			},
 			loadURLInWebView(options: { id: number; url: string }) {
+				if (options.id === 8) {
+					assert.equal(options.url, url);
+					calls.push("load");
+					BrowserView.getById(8)!.rpcHandler!("first message");
+					return;
+				}
 				assert.deepEqual(options, { id: 7, url: isResource ? "views://app/page.html" : url });
 				calls.push("load");
 			},
@@ -86,7 +97,7 @@ mock.module("../proc/native", () => ({
 mock.module("../core/BuildConfig", () => ({ BuildConfig: { getSync: () => ({ defaultRenderer: "native" }) } }));
 mock.module("../core/Socket", () => ({
 	sendMessageToWebviewViaSocket() { assert.fail("legacy send"); },
-	removeSocketForWebview() { assert.fail("legacy socket"); },
+	removeSocketForWebview(id: number) { assert.equal(id, 8); },
 }));
 mock.module("../events/eventEmitter", () => ({ default: { on() {} } }));
 mock.module("../core/WGPUView", () => ({ WGPUView: class {} }));
@@ -125,11 +136,43 @@ grantsOnly.remove();
 assert.deepEqual(calls.splice(0), ["empty", "configure", "load", "remove"]);
 // A normal BrowserWindow can also fail before a view ID is assigned.
 expectedPartition = networkPartition;
-assert.throws(() => new BrowserWindow({ frame: options.frame, renderer: "cef", partition: networkPartition }),
+let active: RPCTransport = { send(message) { calls.push(String(message)); } };
+const rpc = {
+	setTransport(transport: RPCTransport) {
+		calls.push("bind");
+		active = transport;
+		transport.registerHandler?.(message => calls.push(String(message)));
+	},
+};
+assert.throws(() => new BrowserWindow({ frame: options.frame, renderer: "cef", partition: networkPartition, rpc }),
 	(error: unknown) => error === profileError);
 assert.deepEqual(calls.splice(0), ["window", "reject-profile", "close"]);
 assert.equal(BrowserWindow.getById(5), undefined);
 assert.equal(BrowserView.getById(7), undefined);
+
+// The rejected view must not steal a caller-owned transport. Control setup
+// can also fail after an ID was assigned but before navigation begins.
+await active.send!("previous");
+assert.deepEqual(calls.splice(0), ["previous"]);
+const ordinary = { windowId: 5, renderer: "native" as const, partition: networkPartition, url, rpc, onDownload() {} };
+downloadCode = 1;
+assert.throws(() => new BrowserView(ordinary), /unavailable/);
+await active.send!("previous");
+assert.deepEqual(calls.splice(0), ["ordinary", "downloads", "remove", "previous"]);
+assert.equal(BrowserView.getById(8), undefined);
+downloadCode = 0;
+const connected = new BrowserView(ordinary);
+assert.deepEqual(calls.splice(0), ["ordinary", "downloads", "bind", "load", "first message"]);
+connected.remove();
+assert.deepEqual(calls.splice(0), ["bind", "remove"]);
+
+assert.throws(() => new BrowserWindow({
+	frame: options.frame, renderer: "native", partition: networkPartition,
+	rpc: { setTransport() { calls.push("reject-bind"); throw new Error("bind failed"); } },
+}), /bind failed/);
+assert.deepEqual(calls.splice(0), ["window", "ordinary", "reject-bind", "remove", "close"]);
+assert.equal(BrowserWindow.getById(5), undefined);
+assert.equal(BrowserView.getById(8), undefined);
 
 expectedPartition = "persist:fixture";
 const downloadOptions = { ...options, partition: expectedPartition, onDownload() {} };
