@@ -61,8 +61,40 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             core.setAppReopenHandler(reopen) catch Host.invalid();
         }
         pub fn onOpenURL(c: *Caller, ptr: i32) void {
-            replace(&url_action, c, ptr);
-            core.setURLOpenHandler(receiveURL) catch Host.invalid();
+            const name = Host.read(c, ptr) catch return Host.invalid();
+            core.setURLOpenHandler(if (name.len == 0) null else receiveURL) catch {
+                a.free(name);
+                return Host.invalid();
+            };
+            if (url_action) |old| a.free(old);
+            url_action = if (name.len != 0) name else null;
+            if (name.len == 0) a.free(name);
+        }
+        pub fn shutdownURL() void {
+            if (url_action) |name| {
+                core.setURLOpenHandler(null) catch {};
+                a.free(name);
+                url_action = null;
+            }
+            a.free(last_url);
+            last_url = "";
+        }
+        // A Core wake handler takes precedence over the legacy URL callback.
+        // Fan out URL and file events once to existing desktop listeners.
+        pub fn launchURL(json: []const u8) void {
+            const action = url_action orelse return;
+            const payload = std.json.parseFromSlice(struct {
+                kind: []const u8,
+                url: []const u8 = "",
+            }, a, json, .{ .ignore_unknown_fields = true }) catch return;
+            defer payload.deinit();
+            if (!std.mem.eql(u8, payload.value.kind, "url") and !std.mem.eql(u8, payload.value.kind, "file")) return;
+            const url = a.dupe(u8, payload.value.url) catch return;
+            a.free(last_url);
+            last_url = url;
+            const name = a.dupe(u8, action) catch return;
+            defer a.free(name);
+            Host.dispatch(name, null);
         }
         fn reopen() callconv(.c) void {
             loop.post(0, null, deliverReopen);
@@ -71,7 +103,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             if (reopen_action) |name| Host.dispatch(name, null);
         }
         fn receiveURL(url: [*:0]const u8) callconv(.c) void {
-            postString(url, deliverURL);
+            postString(url, 256 * 1024, deliverURL);
         }
         fn deliverURL(ctx: ?*anyopaque) callconv(.c) void {
             const value: *[]u8 = @ptrCast(@alignCast(ctx.?));
@@ -80,9 +112,9 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             last_url = value.*;
             if (url_action) |name| Host.dispatch(name, null);
         }
-        fn postString(ptr: [*:0]const u8, handler: *const fn (?*anyopaque) callconv(.c) void) void {
+        fn postString(ptr: [*:0]const u8, max_bytes: usize, handler: *const fn (?*anyopaque) callconv(.c) void) void {
             const data = std.mem.span(ptr);
-            if (data.len == 0 or data.len > 65536) return;
+            if (data.len == 0 or data.len > max_bytes) return;
             const value = a.create([]u8) catch return;
             value.* = a.dupe(u8, data) catch {
                 a.destroy(value);
@@ -91,7 +123,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             loop.post(0, @ptrCast(value), handler);
         }
         fn menuAction(_: u32, action: [*:0]const u8) callconv(.c) void {
-            postString(action, deliverAction);
+            postString(action, 65536, deliverAction);
         }
         fn deliverAction(ctx: ?*anyopaque) callconv(.c) void {
             const value: *[]u8 = @ptrCast(@alignCast(ctx.?));
@@ -185,6 +217,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             return write(c, ptr, cap, last_path);
         }
         pub fn openedURL(c: *Caller, ptr: i32, cap: i32) i32 {
+            if (cap == 0) return @intCast(last_url.len);
             return write(c, ptr, cap, last_url);
         }
         pub fn clipboardFormats(c: *Caller, ptr: i32, cap: i32) i32 {
@@ -239,7 +272,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             bindings.appendAssumeCapacity(binding);
         }
         fn onShortcut(keys: [*:0]const u8) callconv(.c) void {
-            postString(keys, deliverShortcut);
+            postString(keys, 65536, deliverShortcut);
         }
         fn deliverShortcut(ctx: ?*anyopaque) callconv(.c) void {
             const value: *[]u8 = @ptrCast(@alignCast(ctx.?));

@@ -262,9 +262,35 @@ export declare function onOpenURL(handler: string): void
 @external("hop", "openedURL")
 declare function readOpenedURL(ptr: usize, capacity: i32): i32
 export function openedURL(): string {
-  const out = new Uint8Array(65536)
+  const size = readOpenedURL(0, 0)
+  if (size > 262144) return ""
+  const out = new Uint8Array(size > 0 ? size : 65536)
   const n = readOpenedURL(out.dataStart, out.length)
   return n > 0 ? String.UTF8.decodeUnsafe(out.dataStart, n) : ""
+}
+
+// Trusted desktop only. Claim during start before creating any windows.
+// 1 = primary, 0 = forwarded to the primary, negative = Core status.
+// The caller decides whether to quit after forwarding.
+@external("hop", "claimInstance")
+declare function claimProfile(profile: string): i32
+export function claimInstance(profile: string = ""): i32 { return claimProfile(profile) }
+@external("hop", "releaseInstance")
+export declare function releaseInstance(): i32
+
+// Register a zero-argument export or pass "" to detach. Returns zero on
+// success or a negative Core status. Events stay queued until registration.
+@external("hop", "onLaunch")
+export declare function onLaunch(handler: string): i32
+@external("hop", "launchEventJSON")
+declare function readLaunchEvent(ptr: usize, capacity: i32): i32
+// Available during the handler only. URL/file opens carry url and a
+// second-instance event carries the original application argv and cwd.
+export function launchEventJSON(): string {
+  const n = readLaunchEvent(0, 0)
+  if (n <= 0 || n > 1048576) return ""
+  const out = new Uint8Array(n)
+  return readLaunchEvent(out.dataStart, n) == n ? String.UTF8.decodeUnsafe(out.dataStart, n) : ""
 }
 
 // Resolve modal dialogs after returning to the native event loop.

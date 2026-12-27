@@ -798,7 +798,9 @@ fn dockIcon(_: *Caller, command: i32) i32 {
     return 1;
 }
 
+var quit_posted = false;
 fn quit(_: *Caller) void {
+    quit_posted = true;
     loop.post(0, null, quitApp);
 }
 fn quitApp(_: ?*anyopaque) callconv(.c) void {
@@ -853,6 +855,12 @@ const DesktopHost = struct {
     pub const output = destination;
     pub const invalid = fail;
 
+    pub fn validLaunchHandler(name: []const u8) bool {
+        const sig = guest.exportFuncSig(name) orelse return false;
+        if (aot) return eq(sig, "v");
+        return sig.params.len == 0 and sig.results.len == 0;
+    }
+
     pub fn dispatch(name: []const u8, value: ?i32) void {
         ui.capi.lock();
         defer ui.capi.unlock();
@@ -872,6 +880,7 @@ const DesktopHost = struct {
 };
 const desktop = @import("desktop.zig").Desktop(Caller, DesktopHost);
 const sessions = @import("sessions.zig").Sessions(Caller, DesktopHost);
+const launches = @import("launch.zig").Launch(Caller, DesktopHost, desktop);
 
 extern fn hopSampleColor(callback: *const fn (i32) callconv(.c) void) void;
 var sample_action: ?[]u8 = null;
@@ -1049,6 +1058,7 @@ fn launch() !void {
     windows.init(&core, windowEvent, windowCleanup);
     views.init(&core, handleDispatch);
     try invoke("start");
+    if (quit_posted and launches.forwarded) return; // Secondary callers can exit before creating a primary window.
     const tray_app = show.len != 0 or trays.hasTrays();
     if (title.len == 0 and (tray_app or windows.hasChildren())) {
         if (tray_app and last_window_override == null) try core.setExitOnLastWindowClosed(false);
@@ -1257,6 +1267,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "scheduleTimer", desktop.scheduleTimer },
         .{ "hop", "cancelTimer", desktop.cancelTimer },
         .{ "hop", "onOpenURL", desktop.onOpenURL },
+        .{ "hop", "claimInstance", launches.claim },
+        .{ "hop", "releaseInstance", launches.releaseInstance },
+        .{ "hop", "onLaunch", launches.listen },
+        .{ "hop", "launchEventJSON", launches.payload },
         .{ "hop", "onReopen", desktop.onReopen },
         .{ "hop", "openedURL", desktop.openedURL },
         .{ "hop", "windowState", desktop.windowState },
@@ -1346,6 +1360,8 @@ pub fn main(init: std.process.Init) !void {
         app_info = .{ .identifier = info.identifier, .name = info.name, .channel = info.channel };
         app_version = info.version;
     }
+    launches.configure(app_info, args[first..]);
+    defer launches.shutdown();
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);
     try core.runMainThread(app_info);
