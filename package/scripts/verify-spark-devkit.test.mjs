@@ -33,7 +33,7 @@ for (const os of ["linux", "macos", "win"]) test(os + " release includes the pro
 	const contents = [...required].filter(name => !name.startsWith("zig-sdk/"));
 	execFileSync("tar", ["-czf", archive, "zig-sdk", ...contents], { cwd: dir });
 	verifySparkArchive(archive, required);
-	for (const name of ["ui/root.zig", "ui/render/ui.wgsl", "spark-native/component_vm.zig", "spark-native/component_presenter.zig"]) {
+	for (const name of ["window_state.zig", "ui/root.zig", "ui/render/ui.wgsl", "spark-native/component_vm.zig", "spark-native/component_presenter.zig"]) {
 		assert.ok(required.has("zig-sdk/" + name));
 	}
 	execFileSync("tar", ["-czf", archive, ...contents], { cwd: dir });
