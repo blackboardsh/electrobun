@@ -31,7 +31,9 @@ try {
   }
   const digest = await sealWindowsFixtures(output, origin);
   console.log("Windows Core manifest", digest);
-  await appendFile(process.env.GITHUB_OUTPUT, `manifest=${digest}\n`);
+  const attempt = process.env.GITHUB_RUN_ATTEMPT;
+  assert.match(attempt ?? "", /^[1-9]\d*$/);
+  await appendFile(process.env.GITHUB_OUTPUT, `manifest=${digest}\nartifact=windows-core-${attempt}\n`);
 } finally {
   await rm(scratch, { recursive: true, force: true });
 }
