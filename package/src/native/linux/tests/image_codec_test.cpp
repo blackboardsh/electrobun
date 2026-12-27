@@ -60,6 +60,11 @@ static void codecs() {
     assert(img::decode(png.bytes.data(), png.bytes.size(), 0, &refused, Result::accept) == 7);
     assert(refused.calls == 2);
 
+    Bytes limited;
+    GError* error = nullptr;
+    assert(!img::append("x", img::maxEncoded + 1, &error, &limited));
+    assert(error && limited.empty());
+    g_error_free(error);
     Result bad;
     assert(img::encode(pixels.data(), 8193, 1, 2, 0, &bad, Result::accept) == 4);
     assert(img::encode(pixels.data(), 8192, 2049, 3, 90, &bad, Result::accept) == 4);
