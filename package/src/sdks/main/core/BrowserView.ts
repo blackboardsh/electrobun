@@ -357,13 +357,14 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 		return ffi.webviewOutput.run(this, 1, options);
 	}
 
-	/** Export the document current at start to a new absolute .pdf path.
-	 * Use saveAs instead of path to select the destination before rendering. */
+	/** Export to a new absolute .pdf path. With saveAs, navigation during
+	 * destination selection cancels the export, even on a same-URL reload. */
 	exportPDF(options: WebviewPDFOptions): Promise<WebviewExportResult> {
 		return ffi.webviewOutput.run(this, 2, options);
 	}
 
-	/** Capture the visible WebView viewport to a new .png file. */
+	/** Capture the visible WebView viewport to a new .png file.
+	 * Save As requires native document tracking and cancels on navigation. */
 	capturePNG(options: WebviewPNGOptions): Promise<WebviewExportResult> {
 		return ffi.webviewOutput.run(this, 4, options);
 	}

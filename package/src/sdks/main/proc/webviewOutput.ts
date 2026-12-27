@@ -44,6 +44,11 @@ interface OutputAPI {
 	electrobunCancelWebviewOutput(id: number, token: bigint): number;
 	electrobunReleaseWebviewOutput(id: number, token: bigint): number;
 }
+interface DocumentAPI {
+	electrobunGetWebviewOutputDocument(id: number, document: BigUint64Array): number;
+	electrobunStartWebviewOutputForDocumentWithWake(id: number, document: bigint, kind: number,
+		path: Uint8Array | null, page: Uint8Array | null, wake: Pointer, token: BigUint64Array): number;
+}
 type View = { id: number; windowId: number; isRemoved: boolean };
 type Pending = { finish: (reason?: "invalid_handle" | "closed" | "cancelled") => void };
 
@@ -63,6 +68,7 @@ export function createWebviewOutput(
 	symbols: () => OutputAPI | undefined,
 	saveAs: (options: SaveAsOptions) => Promise<SaveAsResult>,
 	makeWake: (wake: () => void) => { ptr: Pointer | null },
+	documentSymbols: () => DocumentAPI | undefined,
 ) {
 	const pending = new Map<number, Pending>();
 	let stopped = false;
@@ -97,9 +103,9 @@ export function createWebviewOutput(
 		if (signal?.aborted) return { status: "cancelled" };
 		const config = settings(page);
 		if (config === undefined || (kind === 4 && config)) return { status: "invalid_argument" };
-		const file = options as WebviewPDFOptions;
-		if (kind === 1 ? (file.path !== undefined || file.saveAs !== undefined)
-			: (file.path === undefined) === (file.saveAs === undefined)) return { status: "invalid_argument" };
+		const { path: requestedPath, saveAs: dialog } = options as WebviewPDFOptions;
+		if (kind === 1 ? (requestedPath !== undefined || dialog !== undefined)
+			: (requestedPath === undefined) === (dialog === undefined)) return { status: "invalid_argument" };
 
 		const api = symbols();
 		if (!api) return { status: "unavailable" };
@@ -107,10 +113,10 @@ export function createWebviewOutput(
 		if (!callback.ptr) return { status: "unavailable" };
 		const pointer = callback.ptr;
 
-		let path = file.path;
+		let path = requestedPath;
+		let guard: { api: DocumentAPI; document: bigint } | undefined;
 		const extension = kind === 2 ? "pdf" : "png";
-		if (file.saveAs !== undefined) {
-			const dialog = file.saveAs;
+		if (dialog !== undefined) {
 			if (!dialog || typeof dialog !== "object" || Array.isArray(dialog)) return { status: "invalid_argument" };
 			// Core checks support at start. Only preflight when we would otherwise
 			// prompt the user for a destination we cannot use.
@@ -118,6 +124,17 @@ export function createWebviewOutput(
 			const code = api.electrobunWebviewOutputCapabilities(id, out);
 			if (code !== 0) return { status: statuses[code] ?? "failed" };
 			if (!(out[0]! & kind) || (config && !(out[0]! & 16))) return { status: "unavailable" };
+			// Navigation can replace a document without changing its URL. Capture
+			// an opaque identity before yielding; the renderer checks it atomically
+			// at start. A stale ticket must never retry as unguarded output.
+			const docs = documentSymbols();
+			if (!docs) return { status: "unavailable" };
+			const ticket = new BigUint64Array(1);
+			const captured = docs.electrobunGetWebviewOutputDocument(id, ticket);
+			if (captured !== 0) return { status: statuses[captured] ?? "failed" };
+			if (!ticket[0]) return { status: "failed" };
+			guard = { api: docs, document: ticket[0] };
+
 			const controller = new AbortController();
 			let interrupted: Status | undefined;
 			const abort = () => controller.abort();
@@ -152,7 +169,11 @@ export function createWebviewOutput(
 		if (view.isRemoved) return { status: "invalid_handle" };
 		if (signal?.aborted) return { status: "cancelled" };
 		const tokenOut = new BigUint64Array(1);
-		const start = api.electrobunStartWebviewOutputWithWake(id, kind, destination, config, pointer, tokenOut);
+		const start = guard
+			? guard.api.electrobunStartWebviewOutputForDocumentWithWake(
+				id, guard.document, kind, destination, config, pointer, tokenOut,
+			)
+			: api.electrobunStartWebviewOutputWithWake(id, kind, destination, config, pointer, tokenOut);
 		if (start !== 0) return { status: statuses[start] ?? "failed" };
 		const token = tokenOut[0]!;
 		if (!token) return { status: "failed" };

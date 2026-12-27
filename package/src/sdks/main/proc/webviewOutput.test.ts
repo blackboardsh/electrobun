@@ -11,11 +11,22 @@ const png = resolve("screen 絵.png");
 const token = 0xf00000000000001bn;
 
 function fixture() {
-	const state = { flags: 31, start: 0, result: 0, inline: false, waitForAbort: false, available: true };
+	const state = {
+		flags: 31, start: 0, result: 0, inline: false, waitForAbort: false, available: true,
+		documents: true, capture: 0, document: 0xf000000000000021n, selection: png,
+	};
 	const calls: string[] = [];
 	const starts: unknown[] = [];
 	const dialogs: SaveAsOptions[] = [];
 	let notify!: () => void;
+	const guarded: bigint[] = [];
+	const start = (id: number, kind: number, path: Uint8Array | null, config: Uint8Array | null, out: BigUint64Array) => {
+		const decode = (bytes: Uint8Array | null) => bytes ? new TextDecoder().decode(bytes) : null;
+		starts.push({ id, kind, path: decode(path), config: config ? JSON.parse(decode(config)!.slice(0, -1)) : null });
+		if (state.inline) notify();
+		if (!state.start) out[0] = token;
+		return state.start;
+	};
 	const output = createWebviewOutput(() => state.available ? {
 		electrobunWebviewOutputCapabilities(id, flags) {
 			expect(id).toBe(view.id);
@@ -23,11 +34,7 @@ function fixture() {
 			return 0;
 		},
 		electrobunStartWebviewOutputWithWake(id, kind, path, config, _cb, out) {
-			const decode = (bytes: Uint8Array | null) => bytes ? new TextDecoder().decode(bytes) : null;
-			starts.push({ id, kind, path: decode(path), config: config ? JSON.parse(decode(config)!.slice(0, -1)) : null });
-			if (state.inline) notify();
-			if (!state.start) out[0] = token;
-			return state.start;
+			return start(id, kind, path, config, out);
 		},
 		electrobunReadWebviewOutput(id, t) {
 			expect([id, t]).toEqual([view.id, token]);
@@ -50,9 +57,20 @@ function fixture() {
 		if (state.waitForAbort) return new Promise<SaveAsResult>(resolve => {
 			options.signal?.addEventListener("abort", () => resolve({ status: "cancelled" }));
 		});
-		return { status: "ok", path: png };
-	}, wake => { notify = wake; return { ptr: 1 as Pointer }; });
-	return { output, state, starts, calls, dialogs, wake: () => notify() };
+		return { status: "ok", path: state.selection };
+	}, wake => { notify = wake; return { ptr: 1 as Pointer }; }, () => state.documents ? {
+		electrobunGetWebviewOutputDocument(id, ticket) {
+			expect(id).toBe(view.id);
+			ticket[0] = state.document;
+			return state.capture;
+		},
+		electrobunStartWebviewOutputForDocumentWithWake(id, document, kind, path, config, _cb, out) {
+			guarded.push(document);
+			if (document !== state.document) return 3;
+			return start(id, kind, path, config, out);
+		},
+	} : undefined);
+	return { output, state, starts, calls, dialogs, guarded, wake: () => notify() };
 }
 
 test("inline completion and late wakes preserve opaque tokens and release once", async () => {
@@ -150,4 +168,43 @@ test("start failures never cancel or release an unowned token", async () => {
 	controller.abort();
 	expect(await task).toEqual({ status: "cancelled" });
 	expect(f.calls).toEqual(["read", "cancel", "read", "release"]);
+});
+
+test("a same-URL reload while choosing a PDF or PNG never exports the replacement document", async () => {
+	for (const kind of [2, 4] as const) {
+		const f = fixture();
+		const current = { ...view, url: "views://app/statement" };
+		const original = f.state.document;
+		f.state.selection = kind === 2 ? pdf : png;
+		const task = f.output.run(current, kind, { saveAs: {} });
+		expect(f.dialogs).toHaveLength(1);
+		// Same view and URL, different committed document. These two ticket
+		// values even compare equal if converted to a JS Number.
+		f.state.document++;
+		expect(await task).toEqual({ status: "cancelled" });
+		expect(f.guarded).toEqual([original]);
+		expect(f.starts).toEqual([]);
+		expect(f.calls).toEqual([]);
+		expect(await f.output.run(current, kind, { saveAs: {} })).toEqual({ status: "ok", path: f.state.selection });
+		expect(f.guarded).toEqual([original, original + 1n]);
+		expect(f.starts).toHaveLength(1);
+		expect(f.calls).toEqual(["read", "release"]);
+	}
+});
+
+test("Save As fails closed before the dialog if document identity is unavailable or unstable", async () => {
+	const f = fixture();
+	f.state.documents = false;
+	expect(await f.output.run(view, 2, { saveAs: {} })).toEqual({ status: "unavailable" });
+	f.state.documents = true;
+	f.state.capture = 8;
+	expect(await f.output.run(view, 4, { saveAs: {} })).toEqual({ status: "would_block" });
+	f.state.capture = 0;
+	f.state.document = 0n;
+	expect(await f.output.run(view, 4, { saveAs: {} })).toEqual({ status: "failed" });
+	expect(f.dialogs).toEqual([]);
+	expect(f.starts).toEqual([]);
+	f.state.documents = false;
+	expect(await f.output.run(view, 2, { path: pdf })).toEqual({ status: "ok", path: pdf });
+	expect(await f.output.run(view, 1, {})).toEqual({ status: "ok" });
 });

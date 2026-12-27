@@ -2648,6 +2648,15 @@ const outputSymbols = optionalSymbols(coreFileName, {
 	electrobunCancelWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
 	electrobunReleaseWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
 });
+// Resolve the capture/start pair atomically. An older Core can still print
+// or export directly, but cannot safely wait for a destination dialog.
+const outputDocumentSymbols = optionalSymbols(coreFileName, {
+	electrobunGetWebviewOutputDocument: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunStartWebviewOutputForDocumentWithWake: {
+		args: [FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+});
 // Never proxy output paths or print requests to a guest. Keep the zero-arg
 // callback rooted through shutdown, including any already queued wakes.
 const webviewOutput = createWebviewOutput(
@@ -2657,6 +2666,7 @@ const webviewOutput = createWebviewOutput(
 		process.once("exit", webviewOutput.stop);
 		return new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
 	},
+	() => trusted && supportsLifecycleWake(process.versions) ? outputDocumentSymbols() : undefined,
 );
 // Resolve each tray extension separately. Partial native support must not
 // disable unrelated methods or make them available through ffi.request.
