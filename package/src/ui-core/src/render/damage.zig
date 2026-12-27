@@ -104,6 +104,7 @@ pub const Surface = struct {
     renderer: ?@import("cpu.zig").Renderer = null,
     image: ?Raster = null,
     damage: Cache,
+    image_generation: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Surface {
         return .{ .damage = .{ .arena = .init(allocator) } };
@@ -139,7 +140,11 @@ pub const Surface = struct {
         }
         // An invalid cache always repaints the complete target.
         if (self.image == null) self.image = try Raster.initUninitialized(allocator, w, h);
+        // An image slot can keep its ID and bounds while its pixels change.
+        // Capture after render, which itself may populate mip levels.
+        if (self.image_generation != engine.images.generation) self.invalidate();
         _ = try self.damage.render(&self.renderer.?, &engine.dl, &self.image.?, scale);
+        self.image_generation = engine.images.generation;
         return &self.image.?;
     }
 };
@@ -935,4 +940,26 @@ test "presenter surface retains sparse updates and recovers after failure, resiz
             else => try t.expectEqualSlices(Tile, &.{.{ 0, 0, w, 60 }}, regions),
         }
     }
+}
+
+test "presenter surface notices in-place image updates without a display list change" {
+    const t = std.testing;
+    const a = t.allocator;
+    const engine = try @import("../ui.zig").Ui.create(a, .{ .fonts = try @import("../text/font.zig").MockBackend.create(a) });
+    engine.owns_fonts = true;
+    defer engine.destroy();
+    var surface = Surface.init(a);
+    defer surface.reset();
+    try engine.images.setPixels("slot:preview", 1, 1, &.{ 255, 0, 0, 255 });
+    try engine.dl.push(.{ .image = .{
+        .rect = .{ .w = 20, .h = 20 },
+        .radii = .{},
+        .image = engine.images.by_url.get("slot:preview").?,
+        .src = .{ .w = 1, .h = 1 },
+    } });
+    const before = try surface.draw(engine, 30, 30, 1);
+    try t.expectEqual([4]u8{ 255, 0, 0, 255 }, before.get(10, 10));
+    try engine.images.setPixels("slot:preview", 1, 1, &.{ 0, 0, 255, 255 });
+    const after = try surface.draw(engine, 30, 30, 1);
+    try t.expectEqual([4]u8{ 0, 0, 255, 255 }, after.get(10, 10));
 }
