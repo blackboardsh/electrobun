@@ -2274,6 +2274,171 @@ impl WindowState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSource {
+    External,
+    Battery,
+}
+
+/// Unknown preferences are None, independent of values carried in the flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerState {
+    pub source: Option<PowerSource>,
+    pub battery_present: Option<bool>,
+    pub charging: Option<bool>,
+    pub battery_percent: Option<u8>,
+    pub session_locked: Option<bool>,
+    pub supports_sleep_wake_events: bool,
+}
+
+impl PowerState {
+    pub fn from_raw(available: u32, flags: u32, percent: u32) -> Result<Self, DesktopError> {
+        let known = |bit| (available & bit != 0).then_some(flags & bit != 0);
+        if available & 8 != 0 && percent > 100 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(Self {
+            source: known(1).map(|external| {
+                if external {
+                    PowerSource::External
+                } else {
+                    PowerSource::Battery
+                }
+            }),
+            battery_present: known(2),
+            charging: known(4),
+            battery_percent: (available & 8 != 0).then_some(percent as u8),
+            session_locked: known(16),
+            supports_sleep_wake_events: available & 32 != 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerEvent {
+    StateChanged(PowerState),
+    WillSleep(PowerState),
+    DidWake(PowerState),
+}
+
+impl PowerEvent {
+    pub fn from_raw(
+        event: u32,
+        available: u32,
+        flags: u32,
+        percent: u32,
+    ) -> Result<Self, DesktopError> {
+        let state = PowerState::from_raw(available, flags, percent)?;
+        match event {
+            0 => Ok(Self::StateChanged(state)),
+            1 => Ok(Self::WillSleep(state)),
+            2 => Ok(Self::DidWake(state)),
+            _ => Err(DesktopError::InvalidResponse),
+        }
+    }
+}
+
+/// Permanent dispatcher receiving (event, available, flags, percent) on the
+/// native UI thread. Only enqueue [PowerEvent::from_raw] or the four words.
+/// Never block, unwind, initiate shutdown or drop the final Core reference.
+pub type PowerEventHandler = extern "C" fn(u32, u32, u32, u32);
+type SetPowerEventFn = unsafe extern "C" fn(Option<PowerEventHandler>) -> u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SleepInhibitorKind {
+    IdleSystem = 1,
+    IdleSystemAndDisplay = 2,
+}
+
+struct InhibitorFns {
+    acquire: unsafe extern "C" fn(u32, *const c_char, *mut u64) -> u32,
+    release: unsafe extern "C" fn(u64) -> u32,
+    release_all: unsafe extern "C" fn() -> u32,
+}
+
+/// Prevents idle sleep only. Does not override user sleep or screen lock.
+/// Scope to the work that requires it and release before UI shutdown.
+#[must_use = "dropping the guard releases the sleep inhibitor"]
+pub struct SleepInhibitor<'core> {
+    functions: &'core InhibitorFns,
+    token: u64,
+}
+
+impl SleepInhibitor<'_> {
+    /// Consume the handle even when the platform reports a release error.
+    pub fn release(mut self) -> Result<(), DesktopError> {
+        let token = mem::take(&mut self.token);
+        desktop_status(unsafe { (self.functions.release)(token) }, 0)
+    }
+}
+
+impl Drop for SleepInhibitor<'_> {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            unsafe { (self.functions.release)(self.token) };
+        }
+    }
+}
+
+impl Core {
+    pub fn get_power_state(&self) -> Result<PowerState, DesktopError> {
+        let get: unsafe extern "C" fn(*mut u32, *mut u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunGetPowerState")?;
+        let (mut available, mut flags, mut percent) = (0, 0, 0);
+        desktop_status(unsafe { get(&mut available, &mut flags, &mut percent) }, 0)?;
+        PowerState::from_raw(available, flags, percent)
+    }
+
+    /// Register once on the owner thread and read [Core::get_power_state]
+    /// for the initial snapshot. Pass None to detach before stopping the UI.
+    pub fn set_power_event_handler(
+        &self,
+        handler: Option<PowerEventHandler>,
+    ) -> Result<(), DesktopError> {
+        let set: SetPowerEventFn = self.desktop_symbol("electrobunSetPowerEventHandler")?;
+        let mut unregister = self
+            .power_unregister
+            .try_lock()
+            .map_err(|_| DesktopError::WouldBlock)?;
+        desktop_status(unsafe { set(handler) }, 0)?;
+        *unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// Acquire a scoped inhibitor using a short human-readable UTF-8 reason.
+    pub fn acquire_sleep_inhibitor(
+        &self,
+        kind: SleepInhibitorKind,
+        reason: &str,
+    ) -> Result<SleepInhibitor<'_>, DesktopError> {
+        if !(1..=255).contains(&reason.len()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let reason = CString::new(reason).map_err(|_| DesktopError::InvalidArgument)?;
+        let functions = self
+            .inhibitors
+            .get_or_init(|| {
+                Ok(InhibitorFns {
+                    acquire: self.desktop_symbol("electrobunAcquireSleepInhibitor")?,
+                    release: self.desktop_symbol("electrobunReleaseSleepInhibitor")?,
+                    release_all: self.desktop_symbol("electrobunReleaseAllSleepInhibitors")?,
+                })
+            })
+            .as_ref()
+            .map_err(|error| *error)?;
+        let mut token = 0;
+        desktop_status(
+            unsafe { (functions.acquire)(kind as u32, reason.as_ptr(), &mut token) },
+            0,
+        )?;
+        if token == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(SleepInhibitor { functions, token })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemColorScheme {
     Light,
     Dark,
@@ -4390,6 +4555,8 @@ pub struct Core {
     lifecycle_unregister: Mutex<Option<SetLifecycleWakeFn>>,
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
+    power_unregister: Mutex<Option<SetPowerEventFn>>,
+    inhibitors: std::sync::OnceLock<Result<InhibitorFns, DesktopError>>,
     appearance_unregister: Mutex<Option<SetAppearanceFn>>,
     display_unregister: Mutex<Option<SetDisplayChangeFn>>,
     drop_targets: Mutex<std::collections::HashMap<u32, Option<SetFileDropFn>>>,
@@ -4564,6 +4731,8 @@ impl Core {
             lifecycle_unregister: Mutex::new(None),
             launch: Mutex::new(LaunchState::default()),
             notification_unregister: Mutex::new(None),
+            power_unregister: Mutex::new(None),
+            inhibitors: std::sync::OnceLock::new(),
             appearance_unregister: Mutex::new(None),
             display_unregister: Mutex::new(None),
             drop_targets: Mutex::default(),
@@ -6525,6 +6694,17 @@ impl Drop for Core {
             unsafe { unregister(None) };
         }
         if let Some(unregister) = self
+            .power_unregister
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            unsafe { unregister(None) };
+        }
+        if let Some(Ok(functions)) = self.inhibitors.get() {
+            unsafe { (functions.release_all)() };
+        }
+        if let Some(unregister) = self
             .appearance_unregister
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -8419,6 +8599,118 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
         assert_eq!(
             core.read_webview_lifecycle_event(1),
             Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn power_mock_preserves_unknown_values_and_detaches_before_inhibitor_cleanup() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    typedef void (*PowerWake)(uint32_t,uint32_t,uint32_t,uint32_t);
+    static PowerWake observer;
+    EB_EXPORT uint32_t electrobunSetPowerEventHandler(PowerWake wake) {
+        if (observer && wake) return 4;
+        observer=wake;record(wake?"attach\n":"detach\n");return 0;
+    }
+    EB_EXPORT void emitPower(void) {if (observer) observer(1,32|16|8|4|2|1,16|2,0);}
+    EB_EXPORT uint32_t electrobunGetPowerState(uint32_t *available,uint32_t *flags,uint32_t *percent){
+        *available=1;*flags=1;*percent=0;return 0;
+    }
+    EB_EXPORT uint32_t electrobunAcquireSleepInhibitor(uint32_t kind,const char *reason,uint64_t *token) {
+        if (strcmp(reason,"test")) return 5;
+        *token=UINT64_C(8589934592)+kind;
+        record("acquire\n");return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSleepInhibitor(uint64_t token) {
+        record("release\n");
+        return token==UINT64_C(8589934593)?4:0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseAllSleepInhibitors(void) {record("release-all\n");return 0;}
+    "#,
+        );
+        static EVENT: Mutex<Option<PowerEvent>> = Mutex::new(None);
+        extern "C" fn wake(event: u32, available: u32, flags: u32, percent: u32) {
+            if let Ok(mut value) = EVENT.try_lock() {
+                *value = PowerEvent::from_raw(event, available, flags, percent).ok();
+            }
+        }
+        core.set_power_event_handler(Some(wake)).unwrap();
+        assert_eq!(
+            core.get_power_state().unwrap(),
+            PowerState {
+                source: Some(PowerSource::External),
+                ..Default::default()
+            }
+        );
+        assert_eq!(EVENT.lock().unwrap().take(), None);
+        assert_eq!(
+            core.set_power_event_handler(Some(wake)),
+            Err(DesktopError::Failed)
+        );
+        let emit: unsafe extern "C" fn() = core._lib.symbol("emitPower").unwrap();
+        unsafe { emit() };
+        assert_eq!(
+            EVENT.lock().unwrap().take(),
+            Some(PowerEvent::WillSleep(PowerState {
+                source: Some(PowerSource::Battery),
+                battery_present: Some(true),
+                charging: Some(false),
+                battery_percent: Some(0),
+                session_locked: Some(true),
+                supports_sleep_wake_events: true,
+            }))
+        );
+        use SleepInhibitorKind::*;
+        let first = core.acquire_sleep_inhibitor(IdleSystem, "test").unwrap();
+        assert_eq!(first.release(), Err(DesktopError::Failed));
+        drop(
+            core.acquire_sleep_inhibitor(IdleSystemAndDisplay, "test")
+                .unwrap(),
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\nacquire\nrelease\nacquire\nrelease\ndetach\nrelease-all\nunload\n"
+        );
+    }
+
+    #[test]
+    fn power_requires_complete_inhibitor_abi_and_valid_reason() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunAcquireSleepInhibitor(uint32_t kind,const char *reason,uint64_t *token){
+        record("unexpected acquisition\n");return 4;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSleepInhibitor(uint64_t token){return 0;}
+    "#,
+        );
+        use SleepInhibitorKind::*;
+        for reason in ["", "a\0b", &"é".repeat(128)] {
+            assert!(matches!(
+                core.acquire_sleep_inhibitor(IdleSystem, reason),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        assert!(matches!(
+            core.acquire_sleep_inhibitor(IdleSystem, "reason"),
+            Err(DesktopError::Unavailable)
+        ));
+        assert_eq!(core.get_power_state(), Err(DesktopError::Unavailable));
+        assert_eq!(
+            core.set_power_event_handler(None),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            PowerEvent::from_raw(2, 0, 0, 0),
+            Ok(PowerEvent::DidWake(PowerState::default()))
+        );
+        assert_eq!(
+            PowerEvent::from_raw(0, 8, 0, 101),
+            Err(DesktopError::InvalidResponse)
         );
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
