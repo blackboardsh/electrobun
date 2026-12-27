@@ -43,6 +43,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth dbus weston xwayland xcompmgr libxtst-dev
           dbus-run-session -- xvfb-run -a node package/scripts/test-linux-webkit-partitions.mjs
+          dbus-run-session -- bash package/src/native/linux/tests/run_native_file_drag.sh
 
       - name: Test composited WebKit menus under X11, Wayland and XWayland
         env:
