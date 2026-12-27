@@ -971,10 +971,12 @@ pub const Builder = struct {
         il.last_baseline = il.lines[n - 1].baseline;
         il.frags = frags.items;
         il.glyphs = glyphs.items;
-        // Most rows have one glyph per codepoint. If shaping joined,
-        // dropped or expanded glyphs, discard any unused capacity and
-        // intermediate buffers before retaining the editor layout.
-        if (b.editor_shapes != null and (glyphs.items.len != estimate or frags.items.len != nonempty)) {
+        // Expansion can leave a previous buffer in the arena. Otherwise
+        // bound repacking to 64 copied bytes per byte saved so one
+        // ligature cannot trigger a second document-sized allocation.
+        const unused = (estimate -| il.glyphs.len) * @sizeOf(PGlyph) + (nonempty - il.frags.len) * @sizeOf(Frag);
+        const used = il.lines.len * @sizeOf(Line) + il.frags.len * @sizeOf(Frag) + il.glyphs.len * @sizeOf(PGlyph);
+        if (b.editor_shapes != null and (il.glyphs.len > estimate or unused > used / 64)) {
             var scratch = il.arena;
             defer scratch.deinit();
             il.arena = .init(b.gpa);

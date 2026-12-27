@@ -3197,7 +3197,7 @@ test "large unwrapped editor keeps shaped rows, hit targets and syntax through e
     }
 }
 
-test "large editor retains only populated fragments and final shaped glyphs" {
+test "large editor retains compact shaped rows without copying for one joined cluster" {
     const t = std.testing;
     const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try font.MockBackend.create(t.allocator) });
     ui.owns_fonts = true;
@@ -3249,6 +3249,26 @@ test "large editor retains only populated fragments and final shaped glyphs" {
         }), a.glyphs.len);
         try t.expect(a.arena.queryCapacity() <= b.arena.queryCapacity());
     }
+    // A single joined cluster should not copy the entire document.
+    // Track output allocations separately from shaping scratch.
+    text.clearRetainingCapacity();
+    try text.appendNTimes(t.allocator, 'a', 40000);
+    try text.appendSlice(t.allocator, "\njj");
+    var output = std.testing.FailingAllocator.init(t.allocator, .{});
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    var builder = inline_mod.Builder{
+        .L = &ui.layout,
+        .editor_shapes = ui.layout.editor_shapes.?,
+        .gpa = output.allocator(),
+        .arena = scratch.allocator(),
+    };
+    const item = Item{ .node = id };
+    const mixed = (try builder.plainViewport(item, ui.layout.styleOf(item), text.items)).?;
+    defer mixed.destroy(output.allocator());
+    try t.expectEqual(@as(usize, 40001), mixed.glyphs.len);
+    try t.expectEqual(@as(u32, 40001), mixed.glyphs[40000].src);
+    try t.expect(output.freed_bytes < std.mem.sliceAsBytes(mixed.glyphs).len);
 }
 
 test "editor shape cache replays only exact rows and respects font and cluster changes" {
