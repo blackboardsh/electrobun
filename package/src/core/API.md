@@ -6,6 +6,61 @@ an unavailable capability if the symbol is missing. Privileged entry points are
 for the trusted host. Never forward native pointers, process-wide registries or
 arbitrary command names to web content.
 
+## Native WebView lifecycle
+
+```c
+uint32_t electrobunSetWebviewLifecycleWakeHandler(void (*wake)(uint32_t webviewId));
+uint32_t electrobunReadWebviewLifecycleEvent(uint32_t webviewId, uint8_t *dst,
+    uint32_t capacity, uint32_t *out_length);
+```
+
+Install one host wake handler **before creating views**. An older Core or native
+wrapper may lack this capability. Return unavailable in that case. Late
+registration can miss events, including all signals from an existing view.
+Only native main-document callbacks enter this stream. Page messages, legacy
+events, same-document history and SDK callbacks cannot drive its transitions.
+Lifecycle notifications are observations and cannot authorize privileged RPC.
+
+The wake is serialized on a producer thread and may run during creation.
+Schedule a drain by ID on the host loop, also draining once after associating
+a newly created ID with its SDK object. Keep the callback fast and never wait
+on the UI thread. Registering the same function is idempotent. A replacement
+or null clears outstanding events and waits for another thread's in-flight
+wake. Detaching inside a wake does not wait for itself. Unregister before
+unloading callback code or Core and ignore already posted wakes after teardown.
+
+Read into a reusable caller-owned 32,768-byte buffer. Each ok result contains
+one UTF-8 JSON object of *out_length bytes without a NUL terminator. A null
+destination with zero capacity probes the size. A short read returns
+buffer_too_small with the required size, leaving the event queued. Drain until
+would_block for a live view or invalid_handle for an unknown or removed view.
+Reading without a handler returns unavailable. History holds up to 32 events
+per view and 256 overall, including removed views. Overflow evicts oldest
+events, even between a probe and a read. A sequence gap means the history
+is incomplete. Do not reconstruct missing transitions.
+
+```json
+{"webviewId":7,"sequence":2,"navigationId":1,"documentEpoch":1,"phase":"committed","url":"views://app/index.html","code":0,"reason":""}
+```
+
+- sequence is a positive per-view counter. navigationId identifies an attempt.
+  A started navigation can emit redirected events, commit once (committed),
+  then finish (finished). failed or cancelled can also end a provisional load.
+  A new start cancels an active load with reason superseded. A blocked request
+  receives a separate ID and leaves the active load intact.
+- documentEpoch starts at zero and advances on each observed main-document
+  commit, including a reload of the same URL. Counters are 64-bit and scoped
+  to one subscription.
+- renderer-gone and destroyed have navigationId zero. Both cancel an active
+  attempt first. After renderer-gone the stream accepts only destruction.
+  Remove the view, create a replacement with a fresh ID, and reapply trusted
+  host settings. Core never silently replays requests or privileged state.
+  Removal queues destroyed before releasing the native handle.
+- code is a signed 32-bit native status, an HTTP status when supplied on
+  success, or zero when unknown. reason is a diagnostic category. URL and
+  reason may be empty, including for invalid UTF-8 or input beyond 4096 and
+  256 bytes respectively. Never treat these strings as verified origins.
+
 ## Window enumeration
 
 ```c

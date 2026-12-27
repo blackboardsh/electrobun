@@ -3194,6 +3194,7 @@ export fn electrobun_core_run_main_thread(
     in_native_event_loop = false;
     shutdownFileDrags();
     shutdownSaveAs();
+    _ = electrobunSetWebviewLifecycleWakeHandler(null);
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(500);
     updaterShutdown();
@@ -4114,6 +4115,7 @@ export fn createWebview(
     ) orelse {
         webview_registry_mutex.lockUncancelable(coreIo());
         _ = webview_registry.remove(webview_id);
+        if (webview_wake != null) webview_events.discard(webview_id);
         webview_registry_mutex.unlock(coreIo());
         return 0;
     };
@@ -4148,6 +4150,7 @@ export fn createWebview(
     if (webview_ptr == null) {
         webview_registry_mutex.lockUncancelable(coreIo());
         _ = webview_registry.remove(webview_id);
+        if (webview_wake != null) webview_events.discard(webview_id);
         webview_registry_mutex.unlock(coreIo());
         setLastError("Failed to create webview", .{});
         return 0;
@@ -4281,12 +4284,131 @@ export fn webviewReload(webview_id: u32) void {
     webview_reload(webview);
 }
 
+const lifecycle = @import("webview_lifecycle.zig");
+
+// Protected by webview_registry_mutex. Native registration is an atomic
+// pointer store, never a callback. SDK wake handlers run outside the lock.
+var webview_events: lifecycle.Stream = .{ .allocator = allocator };
+var webview_event_setter: ?lifecycle.Setter = null;
+var webview_wake: ?lifecycle.Wake = null;
+var webview_dispatch_thread: ?std.Thread.Id = null;
+var webview_dispatch_complete: synchronization.Condition = .init;
+
+fn dispatchWebviewWakes() void {
+    if (webview_dispatch_thread != null) return;
+    webview_dispatch_thread = std.Thread.getCurrentId();
+    defer {
+        webview_dispatch_thread = null;
+        webview_dispatch_complete.broadcast(coreIo());
+    }
+    while (webview_wake) |wake| {
+        const id = webview_events.nextWake() orelse break;
+        webview_registry_mutex.unlock(coreIo());
+        wake(id);
+        webview_registry_mutex.lockUncancelable(coreIo());
+    }
+}
+
+fn nativeWebviewLifecycle(id: u32, phase: u32, url: ?[*:0]const u8, code: i32, reason: ?[*:0]const u8) callconv(.c) void {
+    if (phase < 1 or phase > 8) return;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (!webview_registry.contains(id)) return;
+    if (webview_wake != null) {
+        webview_events.record(id, @fromBackingInt(@intCast(phase)), url, code, reason);
+        dispatchWebviewWakes();
+    }
+}
+
+export fn electrobunSetWebviewLifecycleWakeHandler(handler: ?lifecycle.Wake) api.Status {
+    const setter = if (handler != null)
+        lookupOptionalNativeSymbol(lifecycle.Setter, "setWebviewLifecycleHandler") orelse return .unavailable
+    else
+        null;
+    return setWebviewLifecycleConsumer(handler, setter);
+}
+
+fn setWebviewLifecycleConsumer(handler: ?lifecycle.Wake, setter: ?lifecycle.Setter) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (webview_wake != handler) {
+        if (webview_event_setter) |detach| detach(null);
+        webview_events.clear();
+        webview_wake = handler;
+        webview_event_setter = setter;
+        if (setter) |attach| attach(nativeWebviewLifecycle);
+    }
+    // Never return from detach with an SDK callback still executing on
+    // another thread. Detach from inside a wake is safe and non-blocking.
+    while (webview_dispatch_thread != null and webview_dispatch_thread != std.Thread.getCurrentId())
+        webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+    return .ok;
+}
+
+export fn electrobunReadWebviewLifecycleEvent(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (id == 0 or (capacity != 0 and dst == null)) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (webview_wake == null) return .unavailable;
+    return webview_events.read(id, webview_registry.contains(id), dst, capacity, length);
+}
+
+test "WebView lifecycle native ingress supports nested delivery, removal and callback detach" {
+    const t = std.testing;
+    const Mock = struct {
+        var sink: ?lifecycle.Native = null;
+        var depth: usize = 0;
+        var wakes: usize = 0;
+        var ok = true;
+        fn bind(next: ?lifecycle.Native) callconv(.c) void {
+            sink = next;
+        }
+        fn wake(id: u32) callconv(.c) void {
+            depth += 1;
+            defer depth -= 1;
+            wakes += 1;
+            if (depth != 1 or id != 45) ok = false;
+            if (wakes == 1) sink.?(id, 3, "views://test", 0, null);
+            if (wakes == 4 and electrobunSetWebviewLifecycleWakeHandler(null) != .ok) ok = false;
+        }
+    };
+    try webview_registry.put(45, std.mem.zeroes(WebviewState));
+    defer _ = webview_registry.remove(45);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    defer _ = electrobunSetWebviewLifecycleWakeHandler(null);
+    const sink = Mock.sink.?;
+    sink(46, 1, null, 0, null);
+    sink(45, 9, null, 0, null);
+    try t.expectEqual(0, Mock.wakes);
+    sink(45, 1, "views://test", 0, null);
+    try t.expectEqual(2, Mock.wakes);
+    var bytes: [lifecycle.max_json]u8 = undefined;
+    var len: u32 = 0;
+    for (0..2) |_| try t.expectEqual(api.Status.ok, electrobunReadWebviewLifecycleEvent(45, &bytes, bytes.len, &len));
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewLifecycleEvent(45, null, 0, &len));
+    sink(45, 4, "views://test", 200, null);
+    webviewRemove(45);
+    try t.expectEqual(4, Mock.wakes);
+    try t.expect(Mock.ok and Mock.sink == null);
+    try t.expectEqual(api.Status.unavailable, electrobunReadWebviewLifecycleEvent(45, &bytes, bytes.len, &len));
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Mock.wake, Mock.bind));
+    sink(45, 1, "views://stale", 0, null);
+    try t.expectEqual(4, Mock.wakes);
+    try t.expectEqual(api.Status.invalid_handle, electrobunReadWebviewLifecycleEvent(45, &bytes, bytes.len, &len));
+}
+
 export fn webviewRemove(webview_id: u32) void {
     clearLastError();
     const WebviewRemoveFn = *const fn (WebviewPtr) callconv(.c) void;
 
     webview_registry_mutex.lockUncancelable(coreIo());
     const removed = webview_registry.fetchRemove(webview_id);
+    if (removed != null and webview_wake != null) {
+        webview_events.record(webview_id, .destroyed, null, 0, null);
+        dispatchWebviewWakes();
+    }
     webview_registry_mutex.unlock(coreIo());
 
     const webview = if (removed) |entry| entry.value.ptr else null;
@@ -6491,6 +6613,7 @@ test "desktop relaunch returns to the event loop with the reserved code and reje
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     shutdownFileDrags();
     shutdownSaveAs();
+    _ = electrobunSetWebviewLifecycleWakeHandler(null);
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(@intCast(std.math.clamp(timeout_ms, 0, 500)));
     updaterShutdown();
@@ -6542,6 +6665,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 export fn forceExit(code: c_int) void {
     shutdownFileDrags();
     shutdownSaveAs();
+    _ = electrobunSetWebviewLifecycleWakeHandler(null);
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(0);
     updaterShutdown();
