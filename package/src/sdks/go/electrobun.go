@@ -786,7 +786,9 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
 		"electrobunCopyDisplayJSON", "electrobunBestDisplay", "electrobunLogicalToPhysical",
 		"electrobunPhysicalToLogical", "electrobunSetDisplayChangeHandler",
+		"electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler",
 		"electrobunSetWebviewLifecycleWakeHandler", "electrobunReadWebviewLifecycleEvent",
+		"electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest",
 		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
 		"notificationCapabilities", "setNotificationHandler", "showNotificationWithOptions",
@@ -1338,7 +1340,7 @@ func (c *Core) CreateWindow(options WindowOptions) (uint32, error) {
 		C.double(options.TrafficLightOffset.X),
 		C.double(options.TrafficLightOffset.Y),
 		// Native window and view ownership ends on close, even without an app callback.
-		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil || c.hasFileDrag()),
+		cbool(options.Callbacks.Close != nil || c.symbol("electrobunSaveAs") != nil || c.hasFileDrag() || c.hasWebviewPolicy()),
 		cbool(options.Callbacks.Move != nil),
 		cbool(options.Callbacks.Resize != nil),
 		cbool(options.Callbacks.Focus != nil),
@@ -2638,6 +2640,7 @@ func (c *Core) SetExitOnLastWindowClosed(enabled bool) error {
 
 func (c *Core) StopEventLoop() error {
 	// Native registration is UI-owned. Detach before stopping the loop.
+	_ = c.SetSystemAppearanceChangeHandler(nil)
 	_ = c.SetDisplayChangeHandler(nil)
 	_ = c.SetWebviewLifecycleWakeHandler(nil)
 	callbackMu.RLock()
@@ -2652,6 +2655,7 @@ func (c *Core) StopEventLoop() error {
 		return err
 	}
 	invalidateSaveAs(0)
+	invalidatePolicyViews(0)
 	invalidateFileViews(0)
 	return nil
 }
@@ -2739,8 +2743,10 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	defer pinCoreCall()()
 	defer c.detachLaunchWake()
 	defer invalidateSaveAs(0)
+	defer invalidatePolicyViews(0)
 	defer invalidateFileViews(0)
 	defer c.SetDisplayChangeHandler(nil)
+	defer c.SetSystemAppearanceChangeHandler(nil)
 	defer c.SetWebviewLifecycleWakeHandler(nil)
 	status := C.eb_call_run_main_thread(c.symbol("electrobun_core_run_main_thread"), identifier, name, channel, 0)
 	if status != 0 {

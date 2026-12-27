@@ -40,6 +40,7 @@ static bool wgpuDebugEnabled() {
 #include "notifications.h"
 #include "login_item.h"
 #include "screen_api.h"
+#include "system_appearance.h"
 #include "menu_builder.h"
 #include "dock.h"
 #include "window_geometry.h"
@@ -677,6 +678,7 @@ extern "C" void setWebviewLifecycleHandler(electrobun::lifecycle::Handler handle
 
 static std::atomic<bool> g_eventLoopStopping{false};
 static electrobun::MacDisplayChanges g_displayChanges(g_eventLoopStopping);
+static electrobun::MacAppearanceChanges g_appearanceChanges(g_eventLoopStopping);
 
 typedef struct {
 } MenuItemConfig;
@@ -1059,6 +1061,8 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 @end
 
 @interface MyWebViewUIDelegate : NSObject <WKUIDelegate>
+@property(nonatomic) BOOL restricted;
+@property(nonatomic) BOOL guarded;
 @property(nonatomic, assign) WebviewEventHandler zigEventHandler;
 @property(nonatomic, assign) uint32_t webviewId;
 @end
@@ -1080,6 +1084,10 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 
 // ----------------------- Webview Implementations -----------------------
 @interface WKWebViewImpl : AbstractView
+@property(nonatomic) BOOL policyEligible;
+@property(nonatomic, copy) BOOL (^navigationGuard)(NSString *url);
+@property(nonatomic, strong) EBWebviewPolicy *strictPolicy;
+- (void)attachPolicy;
 @property(nonatomic, strong) WKWebView *webView;
 
 - (void)loadURLOnMainThread:(NSString *)urlString;
@@ -2204,6 +2212,12 @@ static void schedulePendingResizeDrain() {
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:
                         (void (^)(WKNavigationActionPolicy))decisionHandler {
+  self.focusOwner.policyEligible = NO;
+  if (![self guardAllowsAction:navigationAction]) {
+    [self blockedNavigation:navigationAction];
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
   NSURL *newURL = navigationAction.request.URL;
 
   // Check if cmd key is held - if so, fire event and block navigation
@@ -2286,6 +2300,7 @@ static void schedulePendingResizeDrain() {
 - (void)webView:(WKWebView *)webView
      navigationAction:(WKNavigationAction *)navigationAction
     didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+  if (self.navigationGuard) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation action became download");
   download.delegate = self;
 }
@@ -2294,6 +2309,7 @@ static void schedulePendingResizeDrain() {
 - (void)webView:(WKWebView *)webView
     navigationResponse:(WKNavigationResponse *)navigationResponse
      didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3)) {
+  if (self.navigationGuard) return [download cancel:nil];
   NSLog(@"DEBUG WKWebView Download: Navigation response became download");
   download.delegate = self;
 }
@@ -2471,6 +2487,7 @@ static void schedulePendingResizeDrain() {
                forNavigationAction:(WKNavigationAction *)navigationAction
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
 
+  if (self.guarded) return nil;
   // Check if this is a cmd+click or a traditional popup window request
   BOOL isCmdClick =
       (navigationAction.modifierFlags & NSEventModifierFlagCommand) != 0;
@@ -2504,6 +2521,10 @@ static void schedulePendingResizeDrain() {
              completionHandler:
                  (void (^)(NSArray<NSURL *> *_Nullable URLs))completionHandler {
 
+  if (self.guarded) {
+    completionHandler(nil);
+    return;
+  }
   NSOpenPanel *openPanel = [NSOpenPanel openPanel];
 
   // Configure the panel based on parameters
@@ -2533,6 +2554,10 @@ static void schedulePendingResizeDrain() {
                                (void (^)(WKPermissionDecision decision))
                                    decisionHandler {
 
+  if (self.restricted) {
+    decisionHandler(WKPermissionDecisionDeny);
+    return;
+  }
   NSString *originString =
       [NSString stringWithFormat:@"%@://%@", origin.protocol, origin.host];
   std::string originStd = [originString UTF8String];
@@ -2628,6 +2653,10 @@ static void schedulePendingResizeDrain() {
                               (void (^)(WKPermissionDecision decision))
                                   decisionHandler {
 
+  if (self.restricted) {
+    decisionHandler(WKPermissionDecisionDeny);
+    return;
+  }
   NSString *originString =
       [NSString stringWithFormat:@"%@://%@", origin.protocol, origin.host];
   std::string originStd = [originString UTF8String];
@@ -2741,7 +2770,43 @@ static void schedulePendingResizeDrain() {
 
 // ----------------------- WKWebViewImpl -----------------------
 
+static NSArray<NSString *> *ebGuardRules(const char *json) {
+  if (!json || strnlen(json, 16385) > 16384) return nil;
+  NSData *data = [NSData dataWithBytes:json length:strlen(json)];
+  NSArray *rules = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+  if (![rules isKindOfClass:NSArray.class] || rules.count > 128) return nil;
+  for (NSString *rule in rules) {
+    if (![rule isKindOfClass:NSString.class] || !rule.UTF8String ||
+        strlen(rule.UTF8String) != [rule lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) return nil;
+  }
+  return rules;
+}
+
 @implementation WKWebViewImpl
+
+- (void)setNavigationRulesFromJSON:(const char *)json {
+  if (!self.navigationGuard) return [super setNavigationRulesFromJSON:json];
+  NSArray *rules = ebGuardRules(json);
+  if (rules) self.navigationRules = rules;
+}
+
+- (void)attachPolicy {
+  if (!self.webView || (!self.strictPolicy && !self.navigationGuard)) return;
+  MyNavigationDelegate *navigation = (MyNavigationDelegate *)self.webView.navigationDelegate;
+  MyWebViewUIDelegate *ui = (MyWebViewUIDelegate *)self.webView.UIDelegate;
+  ui.restricted = YES;
+  if (self.navigationGuard) {
+    ui.guarded = YES;
+    navigation.navigationGuard = self.navigationGuard;
+    return;
+  }
+  navigation.policy = self.strictPolicy;
+  [self.strictPolicy attach:self.webView];
+  // WebKit caches optional callbacks at delegate assignment. The lifecycle
+  // observer may be installed after an empty sandbox view was created.
+  self.webView.navigationDelegate = nil;
+  self.webView.navigationDelegate = navigation;
+}
 - (void)setHidden:(BOOL)hidden {
   [super setHidden:hidden];
   syncWKWebFocus(self.webView.window);
@@ -2773,6 +2838,7 @@ static void schedulePendingResizeDrain() {
   if (self) {
     self.webviewId = webviewId;
     self.isSandboxed = sandbox;
+    self.policyEligible = sandbox && (!url || !*url);
     NSString *viewsRootString = (viewsRoot && strlen(viewsRoot) > 0)
                                     ? [NSString stringWithUTF8String:viewsRoot]
                                     : nil;
@@ -3003,6 +3069,7 @@ static void schedulePendingResizeDrain() {
         [self updateCustomPreloadScript:customPreloadScript];
       }
 
+      [self attachPolicy];
       // Only load URL if it's provided and no HTML content exists
       if (url && strlen(url) > 0) {
         // Initialization already owns the main queue. Start this navigation
@@ -3061,6 +3128,8 @@ static void schedulePendingResizeDrain() {
 }
 
 - (void)loadURLOnMainThread:(NSString *)urlString {
+  self.policyEligible = NO;
+  if (self.navigationGuard && !self.navigationGuard(urlString)) return;
   if (!self.webView) {
     NSLog(@"ERROR: WKWebView loadURL called but webview is nil for webview "
           @"ID: %u",
@@ -3100,8 +3169,10 @@ static void schedulePendingResizeDrain() {
       return;
     }
 
+    if (self.navigationGuard) return;
     NSLog(@"DEBUG WKWebView: Loading HTML content for webview %u: %.50s...",
           self.webviewId, htmlNSString.UTF8String);
+    self.policyEligible = NO;
     [self.webView loadHTMLString:htmlNSString baseURL:nil];
     NSLog(@"DEBUG WKWebView: loadHTMLString completed for webview ID: %u",
           self.webviewId);
@@ -3121,6 +3192,7 @@ static void schedulePendingResizeDrain() {
 - (void)remove {
   if (self.isRemoved) return;
   self.isRemoved = YES;
+  [self.strictPolicy detach];
   [self cancelPendingResize];
   g_pendingResizeQueue.remove(self);
   if (!self.webView) {
@@ -8051,6 +8123,7 @@ static void closeFileDrags(NSWindow *owner) {
   closeFileDrags(nil);
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
+  g_appearanceChanges.set(nullptr);
   electrobunResetDock(NSApp);
 }
 
@@ -8350,6 +8423,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       [NSApp finishLaunching];
       CefRunMessageLoop();
       g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
       CefShutdown();
       electrobun::clearMacOSPartitionDataStoreRegistry();
       g_shutdownComplete.store(true);
@@ -8361,6 +8435,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     retainObjCObject(delegate);
     [app run];
     g_displayChanges.set(nullptr);
+    g_appearanceChanges.set(nullptr);
     electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
   }
@@ -8381,6 +8456,7 @@ extern "C" void stopEventLoop() {
     // dispatch_async to the main queue is processed by CefRunMessageLoop().
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -8392,6 +8468,7 @@ extern "C" void stopEventLoop() {
     // Post a dummy event to ensure the run loop wakes up and processes the stop
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      g_appearanceChanges.set(nullptr);
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -9367,6 +9444,92 @@ extern "C" bool webviewSetSpellCheck(AbstractView *abstractView, bool enabled) {
   return runOnMainThreadSyncBool(^bool {
     return [abstractView setSpellCheck:enabled ? YES : NO] == YES;
   });
+}
+
+// The immutable guard is installed on a new, empty sandbox. Updates through
+// setWebviewNavigationRules can change rule matches but cannot replace it.
+extern "C" uint32_t installWebviewNavigationGuard(void *ptr, const char *rulesJSON,
+                                                   DecideNavigationCallback guard) {
+  if (!ptr || !guard || !rulesJSON) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    for (AbstractView *tracked in globalAbstractViews.allValues) {
+      if ((__bridge void *)tracked != ptr || tracked.isRemoved) continue;
+      if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+      WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+      if (!owner.isSandboxed || !owner.policyEligible || owner.webView.URL ||
+          owner.webView.loading) { status = 2; return; }
+      NSArray *rules = ebGuardRules(rulesJSON);
+      if (!rules) { status = 5; return; }
+      owner.navigationRules = rules;
+      __weak WKWebViewImpl *weakOwner = owner;
+      owner.navigationGuard = ^BOOL(NSString *url) {
+        WKWebViewImpl *live = weakOwner;
+        return live && !live.isRemoved && !g_eventLoopStopping.load() &&
+               globalAbstractViews[@(live.webviewId)] == live && url.length &&
+               url.UTF8String && guard(live.webviewId, url.UTF8String) &&
+               [live shouldAllowNavigationToURL:url];
+      };
+      owner.policyEligible = NO;
+      [owner attachPolicy];
+      status = 0;
+      return;
+    }
+  });
+  return status;
+}
+
+// Only WKWebView exposes document-scoped replies here. Permission delegates
+// lack a durable document identity, so refuse installs requesting any grants
+// and deny all device permissions on RPC-only views before legacy cache lookup.
+extern "C" uint32_t installWebviewPolicy(uint32_t id, const char *origin, uint32_t flags,
+    EBCurrentDocument current, EBGrant grant, EBRequest request) {
+  if (flags != 1) return 1;
+  if (!id || !origin || !*origin || !current || !request) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(id)];
+    if (!tracked || tracked.isRemoved) return;
+    if (![tracked isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+    WKWebViewImpl *owner = (WKWebViewImpl *)tracked;
+    if (!owner.isSandboxed || !owner.policyEligible || owner.strictPolicy ||
+        owner.webView.URL || owner.webView.loading) { status = 2; return; }
+    EBWebviewPolicy *policy = [EBWebviewPolicy new];
+    policy.origin = [NSString stringWithUTF8String:origin];
+    if (!policy.origin) { status = 5; return; }
+    policy.viewId = id;
+    policy.current = current;
+    policy.request = request;
+    __weak WKWebViewImpl *weakOwner = owner;
+    policy.live = ^BOOL{
+      WKWebViewImpl *live = weakOwner;
+      return live && !live.isRemoved && globalAbstractViews[@(id)] == live &&
+             !g_eventLoopStopping.load();
+    };
+    owner.strictPolicy = policy;
+    owner.policyEligible = NO;
+    [owner attachPolicy];
+    status = 0;
+  });
+  return status;
+}
+
+extern "C" uint32_t replyWebviewRequest(uint32_t id, uint64_t epoch,
+    uint64_t nativeRequestId, bool success, const char *resultJSON) {
+  if (!resultJSON || strnlen(resultJSON, 32769) > 32768) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(id)];
+    if (![tracked isKindOfClass:WKWebViewImpl.class] || tracked.isRemoved) return;
+    EBWebviewPolicy *policy = ((WKWebViewImpl *)tracked).strictPolicy;
+    if (!policy) return;
+    NSString *result = [NSString stringWithUTF8String:resultJSON];
+    status = result ? [policy reply:nativeRequestId epoch:epoch success:success result:result] : 5;
+  });
+  return status;
 }
 
 extern "C" void setWebviewNavigationRules(AbstractView *abstractView,
@@ -10850,6 +11013,14 @@ extern "C" const char *getPrimaryDisplay(void) {
 
 extern "C" void freeDisplayJSON(const char *json) {
   electrobun::freeMacOSDisplayJSON(json);
+}
+
+extern "C" uint32_t getSystemAppearance(uint32_t *available, uint32_t *flags, uint32_t *accentRGBA) {
+  return g_appearanceChanges.get(available, flags, accentRGBA);
+}
+
+extern "C" uint32_t setSystemAppearanceChangeHandler(electrobun::MacAppearanceChanges::Handler handler) {
+  return g_appearanceChanges.set(handler);
 }
 
 extern "C" uint32_t setDisplayChangeHandler(electrobun::MacDisplayChanges::Wake handler) {

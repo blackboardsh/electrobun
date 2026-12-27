@@ -12,6 +12,7 @@ const fixtures = [
   "test-macos-url-open.sh",
   "test-macos-text-drag.sh",
   "test-macos-frame-policy.sh",
+  "test-macos-webview-policy.sh",
   "test-macos-inspector-layout.sh",
   "test-macos-spell-check.sh",
   "test-macos-cookies.sh",
@@ -23,6 +24,7 @@ const fixtures = [
   "test-macos-window-geometry.mjs",
   "test-macos-notifications.sh",
   "test-macos-login-item.sh",
+  "test-macos-system-appearance.sh",
   "test-macos-save-as.sh",
   "test-macos-overlay-clipping.mjs",
 ];

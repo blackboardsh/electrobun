@@ -54,6 +54,7 @@ func registerWebviewCallbacks(webviewID uint32, callbacks WebviewCallbacks) {
 func forgetWebviewCallbacks(webviewID uint32) {
 	callbackMu.Lock()
 	delete(webviewCallbackRegistry, webviewID)
+	delete(policyViews, webviewID)
 	callbackMu.Unlock()
 }
 
@@ -92,6 +93,7 @@ func electrobunWindowCloseHandler(windowID C.uint32_t) {
 	id := uint32(windowID)
 	invalidateSaveAs(id)
 	invalidateFileViews(id)
+	invalidatePolicyViews(id)
 	callbackMu.Lock()
 	handler := windowCallbackRegistry[id].Close
 	delete(windowCallbackRegistry, id)

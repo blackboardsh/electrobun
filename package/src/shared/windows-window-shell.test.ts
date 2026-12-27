@@ -120,7 +120,7 @@ describe("Windows per-monitor DPI and window shell", () => {
 	it("routes committed WM_CHAR text separately from virtual-key events", () => {
 		const textBridge = sourceBetween(
 			"typedef void (*WindowTextHandler)",
-			"static bool readAppsUseDarkTheme(",
+			"static void updateWindowTheme(",
 		);
 		const inputMessages = sourceBetween(
 			"// Forward mouse and keyboard events to CEF OSR view if present",
@@ -301,7 +301,12 @@ describe("Windows per-monitor DPI and window shell", () => {
 	});
 
 	it("keeps native title bars synchronized with the Windows app theme", () => {
-		expect(windowsWrapper).toContain('L"AppsUseLightTheme"');
+		const appearance = readFileSync(
+			join(import.meta.dirname, "../native/win/appearance_observer.h"),
+			"utf8",
+		);
+		expect(appearance).toContain('L"AppsUseLightTheme"');
+		expect(windowsWrapper).toContain("readAppsUseDarkTheme(&useDarkTheme)");
 		expect(windowsWrapper).toContain("case WM_SETTINGCHANGE:");
 		expect(windowsWrapper).toContain("updateWindowTheme(hwnd)");
 		expect(windowsWrapper).toContain(

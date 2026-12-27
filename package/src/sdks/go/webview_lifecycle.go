@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 )
 
 type WebviewPhase string
@@ -93,14 +94,11 @@ func (c *Core) ReadWebviewLifecycleEvent(webviewID uint32) (WebviewLifecycleEven
 	}
 	buf := webviewEventBuffers.Get().(*webviewEventBuffer)
 	defer webviewEventBuffers.Put(buf)
-	var length C.uint32_t
-	if err := desktopResult(C.eb_read_webview_event(fn, C.uint32_t(webviewID), (*C.uint8_t)(&buf[0]), C.uint32_t(len(buf)), &length)); err != nil {
+	var event WebviewLifecycleEvent
+	if err := readWebviewJSON(fn, webviewID, buf[:], &event); err != nil {
 		return empty, err
 	}
-	var event WebviewLifecycleEvent
-	if length > C.uint32_t(len(buf)) || !utf8.Valid(buf[:length]) ||
-		json.Unmarshal(buf[:length], &event) != nil ||
-		event.WebviewID != webviewID || event.Sequence == 0 {
+	if event.WebviewID != webviewID || event.Sequence == 0 {
 		return empty, DesktopFailed
 	}
 	switch event.Phase {
@@ -113,4 +111,17 @@ func (c *Core) ReadWebviewLifecycleEvent(webviewID uint32) (WebviewLifecycleEven
 		return empty, DesktopFailed
 	}
 	return event, nil
+}
+
+// Lifecycle events and policy requests share the Core read ABI. Decode
+// before returning the buffer to the pool so no borrowed bytes escape.
+func readWebviewJSON(fn unsafe.Pointer, id uint32, buf []byte, out any) error {
+	var length C.uint32_t
+	if err := desktopResult(C.eb_read_webview_event(fn, C.uint32_t(id), (*C.uint8_t)(&buf[0]), C.uint32_t(len(buf)), &length)); err != nil {
+		return err
+	}
+	if length > C.uint32_t(len(buf)) || !utf8.Valid(buf[:length]) || json.Unmarshal(buf[:length], out) != nil {
+		return DesktopFailed
+	}
+	return nil
 }

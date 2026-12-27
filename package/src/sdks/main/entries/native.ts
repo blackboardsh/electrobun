@@ -1,6 +1,7 @@
 export {
 	GlobalShortcut,
 	Screen,
+	SystemAppearance,
 	Session,
 	WGPUBridge,
 } from "../proc/native";
@@ -14,5 +15,6 @@ export type {
 	Rectangle,
 	StorageType,
 } from "../proc/native";
+export type { SystemAppearanceSnapshot } from "../proc/systemAppearance";
 export { DesktopError, type WindowContentLimits } from "../proc/windowDisplay";
 export { WindowState, type WindowMode, type WindowPlacement } from "../core/WindowState";

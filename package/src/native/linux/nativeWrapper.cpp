@@ -47,6 +47,7 @@
 #include "webkit_mask.h"
 #include "webkit_focus.h"
 #include "webkit_lifecycle.h"
+#include "webkit_navigation_guard.h"
 #include <gio/gio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -94,6 +95,7 @@
 #include "window_resize_handles.h"
 #include "window_management.h"
 #include "display_observer.h"
+#include "system_appearance.h"
 
 using namespace electrobun;
 
@@ -132,6 +134,7 @@ static std::atomic<bool> g_shutdownComplete{false};
 static std::atomic<bool> g_eventLoopStopping{false};
 static electrobun::shortcuts::Controller shortcutController;
 static screens::Observer displayObserver;
+static appearance::Observer appearanceObserver;
 static screens::Observer::Wake displayWake = nullptr;
 static void deliverDisplayChange() {
     if (!g_eventLoopStopping.load() && displayWake) displayWake();
@@ -317,13 +320,6 @@ extern "C" ELECTROBUN_EXPORT void setWebviewHTMLContent(uint32_t webviewId, cons
 
 // MIME type detection function is in shared/mime_types.h
 // Permission cache types and functions are in shared/permissions.h
-
-// Linux-specific permission request helper
-std::string getOriginFromPermissionRequest(WebKitPermissionRequest* request) {
-    // For views:// scheme, use a constant origin since these are local files
-    // For other schemes, you would use webkit_permission_request_get_requesting_origin() when available
-    return "views://";
-}
 
 // Menu JSON structure is now defined in shared/json_menu_parser.h
 // Alias for backward compatibility with existing code
@@ -2002,12 +1998,23 @@ public:
     }
     
     // Permission Handler methods for CEF
+    bool denyBootstrapPermission(CefRefPtr<CefBrowser> browser) const {
+        if (owner_detached_.load() || g_shuttingDown.load()) return true;
+        if (!is_sandboxed_) return false;
+        auto main = browser ? browser->GetMainFrame() : nullptr;
+        return !main || isBootstrapDocument(main->GetURL().ToString().c_str());
+    }
+
     virtual bool OnRequestMediaAccessPermission(
         CefRefPtr<CefBrowser> browser,
         CefRefPtr<CefFrame> frame,
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefMediaAccessCallback> callback) override {
+        if (denyBootstrapPermission(browser)) {
+            callback->Cancel();
+            return true;
+        }
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Media access permission requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);
@@ -2085,6 +2092,10 @@ public:
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefPermissionPromptCallback> callback) override {
+        if (denyBootstrapPermission(browser)) {
+            callback->Continue(CEF_PERMISSION_RESULT_DENY);
+            return true;
+        }
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Permission prompt requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);
@@ -3033,6 +3044,7 @@ public:
     
     // Navigation state tracking
     WebKitLifecycle lifecycle{webviewId};
+    WebKitNavigationGuard navigationGuard;
     bool lastNavigationWasBlocked = false;
     
     WebKitWebViewImpl(uint32_t webviewId,
@@ -3260,6 +3272,7 @@ public:
         releasePartitionContextIfNeeded();
         if (webview) {
             lifecycle.retire(WEBKIT_WEB_VIEW(webview));
+            g_signal_handlers_disconnect_by_data(webview, this);
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
             webview = nullptr;
         }
@@ -3303,6 +3316,11 @@ public:
     
     void loadURL(const char* urlString) override {
         if (webview && urlString) {
+            if (!navigationGuard.allows(webviewId, urlString, navigationRules)) {
+                lifecycle::emit(webviewId, lifecycle::blocked, urlString, 0, "policy");
+                return;
+            }
+            navigationGuard.noteLoad(urlString);
             webkit_web_view_load_uri(WEBKIT_WEB_VIEW(webview), urlString);
         } else {
             fprintf(stderr, "ERROR: Cannot load URL - webview=%p, urlString=%s\n", webview, urlString ? urlString : "NULL");
@@ -3311,6 +3329,12 @@ public:
     
     void loadHTML(const char* htmlString) override {
         if (webview && htmlString) {
+            // load_html may bypass navigation policy callbacks altogether.
+            if (navigationGuard.installed()) {
+                lifecycle::emit(webviewId, lifecycle::blocked, nullptr, 0, "policy");
+                return;
+            }
+            navigationGuard.noteHtmlLoad();
             webkit_web_view_load_html(WEBKIT_WEB_VIEW(webview), htmlString, nullptr);
         } else {
             fprintf(stderr, "ERROR: Cannot load HTML - webview=%p, htmlString=%s\n", webview, htmlString ? htmlString : "NULL");
@@ -3358,6 +3382,7 @@ public:
             GtkWidget* widget_to_destroy = wrapper && wrapper == gtk_widget_get_parent(webview)
                 ? wrapper : webview;
             lifecycle.retire(WEBKIT_WEB_VIEW(webview));
+            g_signal_handlers_disconnect_by_data(webview, this);
             g_object_remove_weak_pointer(G_OBJECT(webview), reinterpret_cast<gpointer*>(&webview));
             webview = nullptr;  // Clear our reference immediately
             
@@ -3586,6 +3611,21 @@ public:
     static gboolean onDecidePolicy(WebKitWebView* webview, WebKitPolicyDecision* decision, WebKitPolicyDecisionType type, gpointer user_data) {
         WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
 
+        if (impl->focusRetired.load()) {
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+        if (impl->navigationGuard.reject(impl->webviewId, decision, type, impl->navigationRules)) {
+            if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+                auto* action = webkit_navigation_policy_decision_get_navigation_action(
+                    WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+                impl->lifecycle.policy(webview,
+                    webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)), false);
+            }
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
+
         if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
             auto* action = webkit_navigation_policy_decision_get_navigation_action(
                 WEBKIT_NAVIGATION_POLICY_DECISION(decision));
@@ -3603,6 +3643,7 @@ public:
             WebKitNavigationAction* action = webkit_navigation_policy_decision_get_navigation_action(nav_decision);
             WebKitURIRequest* request = webkit_navigation_action_get_request(action);
             const char* uri = webkit_uri_request_get_uri(request);
+            impl->navigationGuard.noteLoad(uri);
 
             // Check for Ctrl key using GDK (must use pointer device, not keyboard, for gdk_device_get_state)
             GdkDisplay* display = gdk_display_get_default();
@@ -3616,6 +3657,11 @@ public:
                 isCtrlHeld = (modifiers & GDK_CONTROL_MASK) != 0;
             }
 
+            if (isCtrlHeld && impl->navigationGuard.installed()) {
+                impl->lifecycle.policy(webview, uri, false);
+                webkit_policy_decision_ignore(decision);
+                return TRUE;
+            }
             if (isCtrlHeld && impl->eventHandler) {
                 // Debounce: ignore ctrl+click navigations within 500ms
                 double now = g_get_monotonic_time() / 1000000.0;
@@ -3745,114 +3791,18 @@ public:
     }
     
     static gboolean onPermissionRequest(WebKitWebView* webview, WebKitPermissionRequest* request, gpointer user_data) {
-        WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
-        
-        // Check if this is a user media permission request (camera/microphone)
-        if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
-            std::string origin = getOriginFromPermissionRequest(request);
-            
-            // Check cache first
-            PermissionStatus cachedStatus = getPermissionFromCache(origin, PermissionType::USER_MEDIA);
-            
-            if (cachedStatus == PermissionStatus::ALLOWED) {
-                printf("Using cached permission: User previously allowed camera/microphone access for %s\n", origin.c_str());
-                webkit_permission_request_allow(request);
-                return TRUE;
-            } else if (cachedStatus == PermissionStatus::DENIED) {
-                printf("Using cached permission: User previously blocked camera/microphone access for %s\n", origin.c_str());
-                webkit_permission_request_deny(request);
-                return TRUE;
-            }
-            
-            // No cached permission, show dialog
-            printf("No cached permission found for %s, showing dialog\n", origin.c_str());
-            
-            // Create camera/microphone permission dialog
-            std::string message = "This page wants to access your camera and/or microphone.\n\nDo you want to allow this?";
-            std::string title = "Camera & Microphone Access";
-            
-            // Create permission dialog with custom buttons
-            GtkWidget* dialog = gtk_dialog_new_with_buttons(
-                title.c_str(),
-                nullptr,
-                GTK_DIALOG_MODAL,
-                "Allow", GTK_RESPONSE_YES,
-                "Block", GTK_RESPONSE_NO,
-                nullptr
-            );
-            
-            // Add message label
-            GtkWidget* content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-            GtkWidget* label = gtk_label_new(message.c_str());
-            gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
-            gtk_widget_set_margin_top(label, 10);
-            gtk_widget_set_margin_bottom(label, 10);
-            gtk_widget_set_margin_start(label, 10);
-            gtk_widget_set_margin_end(label, 10);
-            gtk_container_add(GTK_CONTAINER(content_area), label);
-            gtk_widget_show_all(dialog);
-            
-            gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
-            
-            // Show dialog and get response
-            gint response = gtk_dialog_run(GTK_DIALOG(dialog));
-            gtk_widget_destroy(dialog);
-            
-            // Handle response and cache the decision
-            if (response == GTK_RESPONSE_YES) {
-                webkit_permission_request_allow(request);
-                cachePermission(origin, PermissionType::USER_MEDIA, PermissionStatus::ALLOWED);
-                printf("User allowed camera/microphone access for %s (cached)\n", origin.c_str());
-            } else {
-                webkit_permission_request_deny(request);
-                cachePermission(origin, PermissionType::USER_MEDIA, PermissionStatus::DENIED);
-                printf("User blocked camera/microphone access for %s (cached)\n", origin.c_str());
-            }
-            
-            return TRUE;
-        }
-        
-        // For other permission types (geolocation, notifications, etc.)
-        std::string message = "This page is requesting additional permissions.\n\nDo you want to allow this?";
-        std::string title = "Permission Request";
-        
-        // Create permission dialog with custom buttons
-        GtkWidget* dialog = gtk_dialog_new_with_buttons(
-            title.c_str(),
-            nullptr,
-            GTK_DIALOG_MODAL,
-            "Allow", GTK_RESPONSE_YES,
-            "Block", GTK_RESPONSE_NO,
-            nullptr
-        );
-        
-        // Add message label
-        GtkWidget* content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-        GtkWidget* label = gtk_label_new(message.c_str());
-        gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
-        gtk_widget_set_margin_top(label, 10);
-        gtk_widget_set_margin_bottom(label, 10);
-        gtk_widget_set_margin_start(label, 10);
-        gtk_widget_set_margin_end(label, 10);
-        gtk_container_add(GTK_CONTAINER(content_area), label);
-        gtk_widget_show_all(dialog);
-        
-        gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER);
-        
-        gint response = gtk_dialog_run(GTK_DIALOG(dialog));
-        gtk_widget_destroy(dialog);
-        
-        if (response == GTK_RESPONSE_YES) {
+        auto* impl = static_cast<WebKitWebViewImpl*>(user_data);
+        if (!impl->focusRetired.load() && !g_shuttingDown.load() &&
+            impl->navigationGuard.askPermission(webview, impl->isSandboxed,
+                WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request),
+                WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request))) {
             webkit_permission_request_allow(request);
-            printf("User allowed permission request\n");
         } else {
             webkit_permission_request_deny(request);
-            printf("User blocked permission request\n");
         }
-        
         return TRUE;
     }
-    
+
     static gboolean onRunFileChooser(WebKitWebView* webview, WebKitFileChooserRequest* request, gpointer user_data) {
         WebKitWebViewImpl* impl = static_cast<WebKitWebViewImpl*>(user_data);
         
@@ -10803,6 +10753,49 @@ ELECTROBUN_EXPORT bool webviewSetSpellCheck(AbstractView* abstractView, bool ena
     return false;
 }
 
+// Neither GTK's permission/script messages nor the CEF browser-side bridge
+// bind the sender to a particular committed document across same-URL reloads.
+// Never infer that identity from the active URL or retain partial callbacks.
+using PolicyCurrentDocument = uint64_t (*)(uint32_t, const char*, bool);
+using PolicyGrant = uint32_t (*)(uint32_t, uint64_t, const char*, bool, const char*);
+using PolicyRequest = uint32_t (*)(uint32_t, uint64_t, const char*, bool, uint64_t, const char*, const char*);
+
+ELECTROBUN_EXPORT uint32_t installWebviewPolicy(
+    uint32_t, const char*, uint32_t, PolicyCurrentDocument, PolicyGrant, PolicyRequest) {
+    return 1; // unavailable
+}
+
+ELECTROBUN_EXPORT uint32_t replyWebviewRequest(
+    uint32_t, uint64_t, uint64_t, bool, const char*) {
+    return 1;
+}
+
+ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
+    AbstractView* raw, const char* rules, DecideNavigationCallback guard) {
+    if (!raw) return 6;
+    if (!guard || !rules) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=]() -> uint32_t {
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            for (const auto& entry : g_webviewMap) {
+                if (entry.second.get() == raw) { owner = entry.second; break; }
+            }
+        }
+        if (!owner || owner->isRemoved) return 6;
+        // CEF's resource redirect notification cannot veto every hop.
+        auto* view = dynamic_cast<WebKitWebViewImpl*>(owner.get());
+        if (!view) return 1;
+        if (!view->webview || view->focusRetired.load()) return 6;
+        const auto status = view->navigationGuard.install(
+            WEBKIT_WEB_VIEW(view->webview), view->isSandboxed, guard);
+        if (status == 0) view->setNavigationRulesFromJSON(rules);
+        return status;
+    });
+}
+
 ELECTROBUN_EXPORT void setWebviewNavigationRules(AbstractView* abstractView, const char* rulesJson) {
     if (abstractView) {
         std::string rulesStr(rulesJson ? rulesJson : "");  // Copy the string to ensure it survives
@@ -11853,6 +11846,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
     runOnMainThreadAsyncVoid([]() {
         displayWake = nullptr;
         displayObserver.stop();
+        appearanceObserver.stop();
         saveAsDialogs.stop();
         notificationController.stop();
         wayland_screen_capture::shutdown();
@@ -13130,6 +13124,25 @@ ELECTROBUN_EXPORT const char* getPrimaryDisplay() {
 
 ELECTROBUN_EXPORT void freeDisplayJSON(const char* json) {
     free(const_cast<char*>(json));
+}
+
+ELECTROBUN_EXPORT uint32_t getSystemAppearance(uint32_t* available, uint32_t* flags, uint32_t* accentRGBA) {
+    if (!available || !flags || !accentRGBA) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
+    return dispatch_sync_main([=]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return 9;
+        return appearanceObserver.get(available, flags, accentRGBA);
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t setSystemAppearanceChangeHandler(appearance::Handler handler) {
+    if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return handler ? 1 : 0;
+    return dispatch_sync_main([handler]() -> uint32_t {
+        if (g_eventLoopStopping.load()) return handler ? 9 : 0;
+        return appearanceObserver.set(handler);
+    });
 }
 
 ELECTROBUN_EXPORT uint32_t setDisplayChangeHandler(screens::Observer::Wake wake) {

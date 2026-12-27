@@ -1,3 +1,4 @@
+import { createWebviewPolicies } from "./webviewPolicy";
 import { createFileDrag } from "./fileDrag";
 import { supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleHandler } from "./webviewLifecycle";
 import { createSaveDialogs } from "./saveAs";
@@ -39,6 +40,7 @@ import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
+import { createSystemAppearance } from "./systemAppearance";
 import { listWindowIds, readClipboardImage } from "./desktop";
 import { watchLaunchEvents, claimInstance, releaseInstance, type InstanceOptions } from "./launch";
 import { normalizeNavigationRules } from "./navigationRules";
@@ -1199,6 +1201,10 @@ const displayCopy = optionalSymbols(coreFileName, {
 const displayChange = optionalSymbols(coreFileName, {
 	electrobunSetDisplayChangeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
 });
+const appearanceSymbols = optionalSymbols(coreFileName, {
+	electrobunGetSystemAppearance: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunSetSystemAppearanceChangeHandler: { args: [FFIType.ptr], returns: FFIType.u32 },
+});
 const displayGeometry = optionalSymbols(coreFileName, {
 	electrobunBestDisplay: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
 	electrobunLogicalToPhysical: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
@@ -2340,6 +2346,7 @@ const _ffiImpl = {
 			fileDrag.stop();
 			saveDialogs.stop();
 			displayEvents.stop();
+			appearance.stop();
 			stopViewLifecycle();
 			stopLaunchEvents();
 			shutdownUpdater();
@@ -2606,7 +2613,24 @@ const saveDialogs = createSaveDialogs(
 	wake => new JSCallback(wake, { args: [], returns: "void", threadsafe: true }),
 );
 
+const policySymbols = optionalSymbols(coreFileName, {
+	electrobunConfigureWebviewPolicy: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewRequest: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunReplyWebviewRequest: {
+		args: [FFIType.u32, FFIType.u64, FFIType.bool, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+// Policy configuration and replies are never forwarded over the host proxy.
+const webviewPolicy = createWebviewPolicies(
+	() => trusted && supportsLifecycleWake(process.versions) ? policySymbols() : undefined,
+	onWebviewLifecycle,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+);
+
 export const ffi = {
+	webviewPolicy,
 	fileDrag,
 	saveAs: saveDialogs.saveAs,
 	// Never route login settings or restart arguments over the worker bridge.
@@ -2761,6 +2785,7 @@ process.on("uncaughtException", (err) => {
 	fileDrag.stop();
 	saveDialogs.stop();
 	displayEvents.stop();
+	appearance.stop();
 	stopViewLifecycle();
 	stopLaunchEvents();
 	shutdownUpdater();
@@ -3158,6 +3183,7 @@ let viewLifecycle: ReturnType<typeof webviewLifecycleObserver> | undefined;
 let lifecycleStopped = false;
 
 function stopViewLifecycle() {
+	webviewPolicy.stop();
 	lifecycleStopped = true;
 	viewLifecycle?.stop();
 }
@@ -3316,6 +3342,38 @@ const displayEvents = displayObserver(wake => {
 	displayWake ??= new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
 	return api.electrobunSetDisplayChangeHandler(displayWake.ptr);
 }, getAllDisplays);
+
+let appearanceCallback: JSCallback | undefined;
+const appearance = createSystemAppearance(
+	(available, flags, accent) =>
+		trusted ? appearanceSymbols()?.electrobunGetSystemAppearance(available, flags, accent) : undefined,
+	handler => {
+		const api = trusted ? appearanceSymbols() : undefined;
+		if (!api) return;
+		if (!handler) return api.electrobunSetSystemAppearanceChangeHandler(null);
+		if (!supportsLifecycleWake(process.versions)) return;
+		// Native detach cannot cancel notifications already queued on the JS
+		// worker. Keep one rooted trampoline for the lifetime of this worker.
+		if (!appearanceCallback) {
+			appearanceCallback = new JSCallback(handler, {
+				args: ["u32", "u32", "u32"], returns: "void", threadsafe: true,
+			});
+			process.once("exit", appearance.stop);
+		}
+		return api.electrobunSetSystemAppearanceChangeHandler(appearanceCallback.ptr);
+	},
+);
+
+export const SystemAppearance = {
+	/** Read system preferences without applying an app theme. Null if unavailable. */
+	get: appearance.get,
+	/**
+	 * Subscribe before calling get(). No initial callback. Subsequent changes
+	 * may coalesce to the latest preferences. Requires Bun 1.4.4+ or Cottontail.
+	 * Returns an unsubscribe function or null when observation is unavailable.
+	 */
+	onChange: appearance.onChange,
+};
 
 function getAllDisplays(): Display[] {
 	if (!hasFFI) return [];

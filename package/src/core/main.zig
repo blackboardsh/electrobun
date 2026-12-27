@@ -186,6 +186,10 @@ const PendingHostTransportSend = struct {
 };
 
 const WebviewState = struct {
+    sandbox: bool = false,
+    policy_eligible: bool = false,
+    installing_policy: bool = false,
+    policy: ?*policy.Policy = null,
     ptr: WebviewPtr,
     window_id: u32,
     host_webview_id: ?u32,
@@ -1358,7 +1362,7 @@ fn attachWebviewSocketHandle(webview_id: u32, handle: std.posix.socket_t, protoc
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
     const state = webview_registry.getPtr(webview_id) orelse return .unauthorized;
-    if (!std.crypto.timing_safe.eql(WebviewSocketToken, token, state.socket_token)) return .unauthorized;
+    if (state.sandbox or !std.crypto.timing_safe.eql(WebviewSocketToken, token, state.socket_token)) return .unauthorized;
     // Claim under the same lock as authentication, before sending HTTP 101.
     // A second connection must never evict the live, authenticated transport.
     if (state.socket_handle != null) return .busy;
@@ -3194,7 +3198,7 @@ export fn electrobun_core_run_main_thread(
     in_native_event_loop = false;
     shutdownFileDrags();
     shutdownSaveAs();
-    _ = electrobunSetWebviewLifecycleWakeHandler(null);
+    shutdownWebviewEvents();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(500);
     updaterShutdown();
@@ -4088,6 +4092,8 @@ export fn createWebview(
     }
 
     webview_registry.put(webview_id, .{
+        .sandbox = sandbox,
+        .policy_eligible = sandbox and url[0] == 0,
         .ptr = null,
         .window_id = window_id,
         .host_webview_id = if (host_webview_id == 0) null else host_webview_id,
@@ -4138,8 +4144,8 @@ export fn createWebview(
         callbacks.navigation,
         callbacks.event,
         callbacks.event_bridge,
-        hostBridgeQueueTrampoline,
-        internalBridgeCoreTrampoline,
+        if (sandbox) ignorePrivilegedBridge else hostBridgeQueueTrampoline,
+        if (sandbox) ignorePrivilegedBridge else internalBridgeCoreTrampoline,
         electrobun_preload_script.ptr,
         custom_preload_script,
         views_root,
@@ -4207,7 +4213,7 @@ export fn resizeWebview(
 export fn loadURLInWebView(webview_id: u32, url: [*:0]const u8) void {
     clearLastError();
     const LoadURLInWebViewFn = *const fn (WebviewPtr, [*:0]const u8) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const load_url_in_webview = lookupNativeSymbol(LoadURLInWebViewFn, "loadURLInWebView") orelse return;
     load_url_in_webview(webview, url);
 }
@@ -4215,7 +4221,7 @@ export fn loadURLInWebView(webview_id: u32, url: [*:0]const u8) void {
 export fn loadHTMLInWebView(webview_id: u32, html: [*:0]const u8) void {
     clearLastError();
     const LoadHTMLInWebViewFn = *const fn (WebviewPtr, [*:0]const u8) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const load_html_in_webview = lookupNativeSymbol(LoadHTMLInWebViewFn, "loadHTMLInWebView") orelse return;
     load_html_in_webview(webview, html);
 }
@@ -4263,7 +4269,7 @@ export fn webviewFocus(webview_id: u32) void {
 export fn webviewGoBack(webview_id: u32) void {
     clearLastError();
     const WebviewGoBackFn = *const fn (WebviewPtr) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const webview_go_back = lookupNativeSymbol(WebviewGoBackFn, "webviewGoBack") orelse return;
     webview_go_back(webview);
 }
@@ -4271,7 +4277,7 @@ export fn webviewGoBack(webview_id: u32) void {
 export fn webviewGoForward(webview_id: u32) void {
     clearLastError();
     const WebviewGoForwardFn = *const fn (WebviewPtr) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const webview_go_forward = lookupNativeSymbol(WebviewGoForwardFn, "webviewGoForward") orelse return;
     webview_go_forward(webview);
 }
@@ -4279,10 +4285,264 @@ export fn webviewGoForward(webview_id: u32) void {
 export fn webviewReload(webview_id: u32) void {
     clearLastError();
     const WebviewReloadFn = *const fn (WebviewPtr) callconv(.c) void;
-    const webview = requireWebviewPtr(webview_id) orelse return;
+    const webview = requireNavigationTarget(webview_id) orelse return;
     const webview_reload = lookupNativeSymbol(WebviewReloadFn, "webviewReload") orelse return;
     webview_reload(webview);
 }
+
+const policy = @import("webview_policy.zig");
+var policy_count: usize = 0;
+var policy_request_serial: u64 = 0;
+
+fn currentPolicy(id: u32) ?*policy.Policy {
+    const state = webview_registry.getPtr(id) orelse return null;
+    return state.policy;
+}
+
+fn nativePolicyDocument(id: u32, origin: ?[*:0]const u8, main: bool) callconv(.c) u64 {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const p = currentPolicy(id) orelse return 0;
+    return p.current(origin, main);
+}
+
+fn nativePolicyGrant(id: u32, epoch: u64, origin: ?[*:0]const u8, main: bool, name: ?[*:0]const u8) callconv(.c) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const p = currentPolicy(id) orelse return .denied;
+    return p.grant(epoch, origin, main, name);
+}
+
+fn nativePolicyRequest(id: u32, epoch: u64, origin: ?[*:0]const u8, main: bool, native_id: u64, method: ?[*:0]const u8, params: ?[*:0]const u8) callconv(.c) api.Status {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const p = currentPolicy(id) orelse return .denied;
+    const wake = p.wake orelse return .denied;
+    const status = p.enqueue(id, epoch, origin, main, native_id, method, params, &policy_request_serial);
+    if (status != .ok or p.waking != null) return status;
+    p.waking = std.Thread.getCurrentId();
+    while (p.notify) {
+        p.notify = false;
+        webview_registry_mutex.unlock(coreIo());
+        wake(id);
+        webview_registry_mutex.lockUncancelable(coreIo());
+    }
+    p.waking = null;
+    if (p.destroy_after_wake) p.destroy();
+    webview_dispatch_complete.broadcast(coreIo());
+    return .ok;
+}
+
+// Caller holds the registry lock and has removed this policy from lookup.
+fn releaseWebviewPolicy(p: *policy.Policy) void {
+    p.transition(.destroyed, null);
+    policy_count -= 1;
+    if (policy_count == 0 and webview_wake == null) {
+        if (webview_event_setter) |detach| detach(null);
+        webview_event_setter = null;
+    }
+    if (p.waking == std.Thread.getCurrentId()) {
+        p.destroy_after_wake = true;
+        return;
+    }
+    while (p.waking != null)
+        webview_dispatch_complete.waitUncancelable(coreIo(), &webview_registry_mutex);
+    p.destroy();
+}
+
+fn shutdownWebviewEvents() void {
+    _ = electrobunSetWebviewLifecycleWakeHandler(null);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    while (policy_count != 0) {
+        var views = webview_registry.valueIterator();
+        while (views.next()) |view| {
+            const p = view.policy orelse continue;
+            view.policy = null;
+            releaseWebviewPolicy(p);
+            // release may have dropped the lock while joining a wake.
+            break;
+        } else break;
+    }
+}
+
+export fn electrobunConfigureWebviewPolicy(id: u32, json: ?[*:0]const u8, wake: ?lifecycle.Wake) api.Status {
+    return configureWebviewPolicy(id, json, wake, lookupOptionalNativeSymbol);
+}
+
+fn configureWebviewPolicy(id: u32, json: ?[*:0]const u8, wake: ?lifecycle.Wake, comptime lookup: anytype) api.Status {
+    const raw = policy.bounded(json, 8192) orelse return .invalid_argument;
+    const p = policy.Policy.create(allocator, raw, wake) catch |err| return if (err == error.OutOfMemory) .failed else .invalid_argument;
+    var owned = true;
+    defer if (owned) p.destroy();
+    const install = lookup(policy.Install, "installWebviewPolicy") orelse return .unavailable;
+    const attach = lookup(lifecycle.Setter, "setWebviewLifecycleHandler") orelse return .unavailable;
+    if (p.flags & 1 != 0) p.reply = lookup(policy.Reply, "replyWebviewRequest") orelse return .unavailable;
+
+    {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        if (!view.sandbox or !view.policy_eligible or view.policy != null) return .denied;
+        view.policy_eligible = false;
+        view.installing_policy = true;
+    }
+    // UI-thread dispatch must not run under the registry lock. Until the
+    // wrapper has acknowledged installation all policy callbacks deny.
+    const result = install(id, p.origin.ptr, p.flags, nativePolicyDocument, nativePolicyGrant, nativePolicyRequest);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (!view.installing_policy) return .denied;
+    view.installing_policy = false;
+    if (result != .ok) return result;
+    if (webview_event_setter == null) {
+        webview_event_setter = attach;
+        attach(nativeWebviewLifecycle);
+    }
+    view.policy = p;
+    policy_count += 1;
+    owned = false;
+    return .ok;
+}
+
+export fn electrobunReadWebviewRequest(id: u32, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (id == 0 or (dst == null and capacity != 0)) return .invalid_argument;
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    const p = view.policy orelse return .denied;
+    return p.read(dst, capacity, length);
+}
+
+export fn electrobunReplyWebviewRequest(id: u32, request_id: u64, success: bool, result: ?[*:0]const u8) api.Status {
+    const json = policy.bounded(result, 32768) orelse return .invalid_argument;
+    if (request_id == 0 or !policy.validJSON(allocator, json)) return .invalid_argument;
+    const delivery, const reply = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        const p = view.policy orelse return .denied;
+        break :blk .{ p.take(request_id) orelse return .denied, p.reply orelse return .unavailable };
+    };
+    // The wrapper rechecks its native document at actual delivery. No
+    // unscoped evaluateJavaScript fallback can safely satisfy this ABI.
+    return reply(id, delivery.epoch, delivery.native, success, result.?);
+}
+
+test "strict WebView policies survive observer detach and reject stale, mixed-view and replayed work" {
+    const t = std.testing;
+    const Native = struct {
+        const origin = "https://app.test";
+        const json =
+            \\{"origin":"https://app.test","methods":["getTheme"],"grants":["camera"]}
+        ;
+        var callback: ?lifecycle.Native = null;
+        var current: policy.Current = undefined;
+        var grant: policy.Grant = undefined;
+        var request: policy.Request = undefined;
+        var replies: usize = 0;
+        var removing = false;
+
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "installWebviewPolicy")) return install;
+            if (comptime std.mem.eql(u8, name, "setWebviewLifecycleHandler")) return attach;
+            if (comptime std.mem.eql(u8, name, "replyWebviewRequest")) return reply;
+            return null;
+        }
+
+        fn attach(next: ?lifecycle.Native) callconv(.c) void {
+            callback = next;
+        }
+        fn install(id: u32, target: [*:0]const u8, flags: u32, doc: policy.Current, allow: policy.Grant, enqueue: policy.Request) callconv(.c) api.Status {
+            if (id == 52) return .unavailable;
+            if (flags != 3 or !std.mem.eql(u8, std.mem.span(target), origin)) return .failed;
+            current = doc;
+            grant = allow;
+            request = enqueue;
+            return .ok;
+        }
+        fn reply(id: u32, epoch: u64, native: u64, success: bool, json_result: [*:0]const u8) callconv(.c) api.Status {
+            if (id != 50 or epoch != 2 or native != 17 or !success or !std.mem.eql(u8, std.mem.span(json_result), "42")) return .denied;
+            replies += 1;
+            return .ok;
+        }
+        fn wake(id: u32) callconv(.c) void {
+            if (removing) webviewRemove(id);
+        }
+        fn open(id: u32) u64 {
+            callback.?(id, 1, origin, 0, null);
+            callback.?(id, 3, origin, 0, null);
+            return current(id, origin, true);
+        }
+    };
+    defer {
+        for (50..54) |id| webviewRemove(@intCast(id));
+        shutdownWebviewEvents();
+    }
+    var state = std.mem.zeroes(WebviewState);
+    state.sandbox = true;
+    state.policy_eligible = true;
+    for (50..53) |id| try webview_registry.put(@intCast(id), state);
+    state.sandbox = false;
+    try webview_registry.put(53, state);
+    try t.expectEqual(api.Status.denied, configureWebviewPolicy(53, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.unavailable, configureWebviewPolicy(52, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.ok, configureWebviewPolicy(50, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.denied, configureWebviewPolicy(50, Native.json, Native.wake, Native.lookup));
+    try t.expectEqual(api.Status.ok, configureWebviewPolicy(51, Native.json, Native.wake, Native.lookup));
+    const first = Native.open(50);
+    _ = Native.open(51);
+    try t.expectEqual(api.Status.ok, setWebviewLifecycleConsumer(Native.wake, Native.attach));
+    try t.expectEqual(api.Status.ok, electrobunSetWebviewLifecycleWakeHandler(null));
+    try t.expect(Native.callback != null);
+    try t.expectEqual(api.Status.ok, Native.grant(50, first, Native.origin, true, "camera"));
+    try t.expectEqual(api.Status.ok, Native.request(50, first, Native.origin, true, 15, "getTheme", "null"));
+    const old = policy_request_serial;
+    var buf: [1024]u8 = undefined;
+    var len: u32 = 0;
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.denied, electrobunReplyWebviewRequest(51, old, true, "42"));
+    try t.expectEqual(api.Status.ok, Native.request(50, first, Native.origin, true, 16, "getTheme", "null"));
+    const next = Native.open(50);
+    try t.expect(next > first);
+    try t.expectEqual(api.Status.denied, Native.grant(50, first, Native.origin, true, "camera"));
+    try t.expectEqual(api.Status.denied, Native.request(50, first, Native.origin, true, 17, "getTheme", "null"));
+    try t.expectEqual(api.Status.would_block, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.denied, electrobunReplyWebviewRequest(50, old, true, "42"));
+    try t.expectEqual(api.Status.ok, Native.request(50, next, Native.origin, true, 17, "getTheme", "null"));
+    const valid = policy_request_serial;
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.invalid_argument, electrobunReplyWebviewRequest(50, valid, true, "!"));
+    try t.expectEqual(api.Status.ok, electrobunReplyWebviewRequest(50, valid, true, "42"));
+    try t.expectEqual(api.Status.denied, electrobunReplyWebviewRequest(50, valid, true, "42"));
+    try t.expectEqual(1, Native.replies);
+    Native.removing = true;
+    try t.expectEqual(api.Status.ok, Native.request(50, next, Native.origin, true, 18, "getTheme", "null"));
+    try t.expectEqual(api.Status.invalid_handle, electrobunReadWebviewRequest(50, &buf, buf.len, &len));
+    try t.expectEqual(api.Status.denied, Native.grant(50, next, Native.origin, true, "camera"));
+    webviewRemove(51);
+    try t.expect(Native.callback == null);
+}
+
+fn requireNavigationTarget(id: u32) WebviewPtr {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    if (webview_registry.getPtr(id)) |view| {
+        view.policy_eligible = false;
+        if (view.installing_policy) {
+            setLastError("Webview {d} policy installation in progress", .{id});
+            return null;
+        }
+        if (view.ptr) |ptr| return ptr;
+    }
+    setLastError("Webview {d} not found", .{id});
+    return null;
+}
+
+fn ignorePrivilegedBridge(_: u32, _: [*:0]const u8) callconv(.c) void {}
 
 const lifecycle = @import("webview_lifecycle.zig");
 
@@ -4313,7 +4573,8 @@ fn nativeWebviewLifecycle(id: u32, phase: u32, url: ?[*:0]const u8, code: i32, r
     if (phase < 1 or phase > 8) return;
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
-    if (!webview_registry.contains(id)) return;
+    const view = webview_registry.getPtr(id) orelse return;
+    if (view.policy) |p| p.transition(@fromBackingInt(@intCast(phase)), url);
     if (webview_wake != null) {
         webview_events.record(id, @fromBackingInt(@intCast(phase)), url, code, reason);
         dispatchWebviewWakes();
@@ -4332,11 +4593,13 @@ fn setWebviewLifecycleConsumer(handler: ?lifecycle.Wake, setter: ?lifecycle.Sett
     webview_registry_mutex.lockUncancelable(coreIo());
     defer webview_registry_mutex.unlock(coreIo());
     if (webview_wake != handler) {
-        if (webview_event_setter) |detach| detach(null);
         webview_events.clear();
         webview_wake = handler;
-        webview_event_setter = setter;
-        if (setter) |attach| attach(nativeWebviewLifecycle);
+        if (policy_count == 0) {
+            if (webview_event_setter) |detach| detach(null);
+            webview_event_setter = setter;
+            if (setter) |attach| attach(nativeWebviewLifecycle);
+        }
     }
     // Never return from detach with an SDK callback still executing on
     // another thread. Detach from inside a wake is safe and non-blocking.
@@ -4405,6 +4668,7 @@ export fn webviewRemove(webview_id: u32) void {
 
     webview_registry_mutex.lockUncancelable(coreIo());
     const removed = webview_registry.fetchRemove(webview_id);
+    if (removed) |entry| if (entry.value.policy) |p| releaseWebviewPolicy(p);
     if (removed != null and webview_wake != null) {
         webview_events.record(webview_id, .destroyed, null, 0, null);
         dispatchWebviewWakes();
@@ -4471,6 +4735,79 @@ export fn webviewSetSpellCheck(webview_id: u32, enabled: bool) bool {
         "webviewSetSpellCheck",
     ) orelse return false;
     return webview_set_spell_check(webview, enabled);
+}
+
+// Optional restricted-view contract. The native renderer owns the immutable
+// decision callback for the view's lifetime. Host callbacks are pure and
+// callable on any thread. Later rule updates may only narrow the boundary.
+const NavigationGuardInstall = *const fn (WebviewPtr, [*:0]const u8, DecideNavigationHandler) callconv(.c) u32;
+
+export fn electrobunSetWebviewNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNavigationHandler) api.Status {
+    const install = lookupOptionalNativeSymbol(NavigationGuardInstall, "installWebviewNavigationGuard");
+    return installNavigationGuard(id, rules_json, guard, install);
+}
+
+fn installNavigationGuard(id: u32, rules_json: ?[*:0]const u8, guard: ?DecideNavigationHandler, install: ?NavigationGuardInstall) api.Status {
+    const bind = install orelse return .unavailable;
+    const check = guard orelse return .invalid_argument;
+    const raw = policy.bounded(rules_json, 16384) orelse return .invalid_argument;
+    // Serialized-rule parsers in older wrappers disagree about escapes.
+    // The Spark host decodes and normalizes the array before this call.
+    if (std.mem.indexOfScalar(u8, raw, '\\') != null) return .invalid_argument;
+    const parsed = std.json.parseFromSlice([]const []const u8, allocator, raw, .{}) catch return .invalid_argument;
+    defer parsed.deinit();
+    if (parsed.value.len > 128) return .invalid_argument;
+
+    const ptr = blk: {
+        webview_registry_mutex.lockUncancelable(coreIo());
+        defer webview_registry_mutex.unlock(coreIo());
+        const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+        if (!view.sandbox or !view.policy_eligible or view.policy != null) return .denied;
+        const ptr = view.ptr orelse return .invalid_handle;
+        view.policy_eligible = false;
+        view.installing_policy = true;
+        break :blk ptr;
+    };
+    // The caller owns this new, empty view on its UI thread. Do not hold
+    // the registry lock across native callbacks or UI dispatch.
+    const result = bind(ptr, rules_json.?, check);
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
+    const view = webview_registry.getPtr(id) orelse return .invalid_handle;
+    if (view.ptr != ptr or !view.installing_policy) return .invalid_handle;
+    view.installing_policy = false;
+    return std.enums.fromInt(api.Status, result) orelse .failed;
+}
+
+test "navigation guard consumes an empty sandbox once and blocks loading during install" {
+    const t = std.testing;
+    const Mock = struct {
+        var calls: usize = 0;
+        fn bind(ptr: WebviewPtr, json: [*:0]const u8, check: DecideNavigationHandler) callconv(.c) u32 {
+            std.debug.assert(@intFromPtr(ptr) == 123 and check(52, json) == 1);
+            std.debug.assert(requireNavigationTarget(52) == null);
+            calls += 1;
+            return 0;
+        }
+        fn decide(_: u32, text: [*:0]const u8) callconv(.c) u32 {
+            return @intFromBool(std.mem.eql(u8, std.mem.span(text), "[\"^*\"]"));
+        }
+    };
+    var state = std.mem.zeroes(WebviewState);
+    state.ptr = @ptrFromInt(123);
+    state.policy_eligible = true;
+    try webview_registry.put(52, state);
+    defer _ = webview_registry.remove(52);
+    defer clearLastError();
+    try t.expectEqual(api.Status.unavailable, installNavigationGuard(52, "[]", Mock.decide, null));
+    try t.expectEqual(api.Status.denied, installNavigationGuard(52, "[]", Mock.decide, Mock.bind));
+    webview_registry.getPtr(52).?.sandbox = true;
+    try t.expectEqual(api.Status.invalid_argument, installNavigationGuard(52, "[12]", Mock.decide, Mock.bind));
+    try t.expectEqual(api.Status.invalid_argument, installNavigationGuard(52, "[]", null, Mock.bind));
+    try t.expectEqual(api.Status.ok, installNavigationGuard(52, "[\"^*\"]", Mock.decide, Mock.bind));
+    try t.expectEqual(api.Status.denied, installNavigationGuard(52, "[]", Mock.decide, Mock.bind));
+    try t.expectEqual(123, @intFromPtr(requireNavigationTarget(52)));
+    try t.expectEqual(1, Mock.calls);
 }
 
 export fn setWebviewNavigationRules(webview_id: u32, rules_json: [*:0]const u8) void {
@@ -5860,6 +6197,28 @@ export fn clipboardAvailableFormats() ?[*:0]const u8 {
     return clipboard_available_formats();
 }
 
+const appearance = @import("system_appearance.zig");
+
+export fn electrobunGetSystemAppearance(available: ?*u32, flags: ?*u32, accent: ?*u32) api.Status {
+    if (available == null or flags == null or accent == null) return .invalid_argument;
+    const get = lookupOptionalNativeSymbol(appearance.Getter, "getSystemAppearance");
+    return appearance.get(get, available.?, flags.?, accent.?);
+}
+
+export fn electrobunSetSystemAppearanceChangeHandler(handler: ?appearance.Handler) api.Status {
+    if (handler == null and !appearance.active()) return .ok;
+    const set = lookupOptionalNativeSymbol(appearance.Setter, "setSystemAppearanceChangeHandler") orelse return .unavailable;
+    return appearance.set(set, handler);
+}
+
+test "system appearance rejects missing outputs and no-op detach needs no native runtime" {
+    var out: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(null, &out, &out));
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(&out, null, &out));
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(&out, &out, null));
+    try std.testing.expectEqual(.ok, electrobunSetSystemAppearanceChangeHandler(null));
+}
+
 const display_geometry = @import("display_geometry.zig");
 const DisplayWake = *const fn () callconv(.c) void;
 const DisplaySetter = *const fn (?DisplayWake) callconv(.c) u32;
@@ -6574,6 +6933,7 @@ export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
     };
     if (stop != null) {
         _ = setNotificationHandler(null);
+        _ = electrobunSetSystemAppearanceChangeHandler(null);
         _ = electrobunSetDisplayChangeHandler(null);
     }
     return commitRelaunch(stop);
@@ -6613,7 +6973,7 @@ test "desktop relaunch returns to the event loop with the reserved code and reje
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     shutdownFileDrags();
     shutdownSaveAs();
-    _ = electrobunSetWebviewLifecycleWakeHandler(null);
+    shutdownWebviewEvents();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(@intCast(std.math.clamp(timeout_ms, 0, 500)));
     updaterShutdown();
@@ -6622,6 +6982,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     pending_graceful_exit_code.store(code, .release);
     // Detach while the UI loop is still running; native registration is UI-owned.
     _ = setNotificationHandler(null);
+    _ = electrobunSetSystemAppearanceChangeHandler(null);
     _ = electrobunSetDisplayChangeHandler(null);
 
     const StopEventLoopFn = *const fn () callconv(.c) void;
@@ -6645,6 +7006,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
 export fn stopEventLoop() void {
     shutdownFileDrags();
     shutdownSaveAs();
+    _ = electrobunSetSystemAppearanceChangeHandler(null);
     _ = electrobunSetDisplayChangeHandler(null);
     clearLastError();
     const StopEventLoopFn = *const fn () callconv(.c) void;
@@ -6665,7 +7027,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 export fn forceExit(code: c_int) void {
     shutdownFileDrags();
     shutdownSaveAs();
-    _ = electrobunSetWebviewLifecycleWakeHandler(null);
+    shutdownWebviewEvents();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(0);
     updaterShutdown();

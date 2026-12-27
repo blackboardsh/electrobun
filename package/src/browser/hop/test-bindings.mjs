@@ -271,3 +271,4 @@ assert.ok(projected.exports.check())
 assert.deepEqual(requests, [
   ['window', 26, 17], ['window', 25, 17], ['drop', 1, 17], ['save', 0, 17], ['login', 0],
 ])
+await import('./test-appearance.mjs')

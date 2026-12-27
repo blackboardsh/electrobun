@@ -28,6 +28,8 @@ const View = struct {
     token: [64]u8 = @splat(0),
     local: bool = false,
     partition: []const u8 = "",
+    initial_rules: ?[:0]u8 = null,
+    invalid_rules: bool = false,
     masks: []const u8 = "[]",
 
     fn cancelDeadlines(self: *View) void {
@@ -40,6 +42,7 @@ const View = struct {
         a.free(self.handler);
         a.free(self.lifecycle_handler);
         a.free(self.partition);
+        if (self.initial_rules) |rules| a.free(rules);
         if (self.masks.len > 2) a.free(self.masks);
         self.* = .{};
     }
@@ -63,8 +66,9 @@ pub fn removeForWindow(native_id: u32) void {
 
 fn validUrl(url: []const u8) bool {
     if (std.mem.indexOfAny(u8, url, " \t\r\n\\") != null) return false;
+    for (url) |byte| if (byte < 0x20 or byte == 0x7f) return false;
     const uri = std.Uri.parse(url) catch return false;
-    if (uri.host == null or uri.user != null or uri.password != null) return false;
+    if (uri.host == null or uri.host.?.isEmpty() or uri.user != null or uri.password != null) return false;
     if (std.mem.startsWith(u8, url, "https://")) return true;
     if (!std.mem.startsWith(u8, url, "views://") or uri.port != null) return false;
     // Bundle paths have no encoded separators, absolute path or parent components.
@@ -78,7 +82,8 @@ fn localNavigation(_: u32, url: [*:0]const u8) callconv(.c) u32 {
     return @intFromBool(std.mem.startsWith(u8, std.mem.span(url), "views://") and validUrl(std.mem.span(url)));
 }
 fn remoteNavigation(_: u32, url: [*:0]const u8) callconv(.c) u32 {
-    return @intFromBool(std.mem.startsWith(u8, std.mem.span(url), "https://"));
+    const text = std.mem.span(url);
+    return @intFromBool(std.mem.startsWith(u8, text, "https://") and validUrl(text));
 }
 
 const guard = "if(window===window.top && window.location.protocol==='views:'){\n";
@@ -102,39 +107,76 @@ fn bootstrap(token: []const u8) ![]u8 {
     });
 }
 
+// Native wrappers historically disagreed on escaped JSON patterns. Decode
+// and canonicalize them once; reject patterns that must stay escaped.
+fn canonicalRules(json: []const u8) ![:0]u8 {
+    const parsed = try std.json.parseFromSlice([]const []const u8, a, json, .{});
+    defer parsed.deinit();
+    if (parsed.value.len > 128) return error.InvalidNavigationRules;
+    for (parsed.value) |rule| {
+        for (rule) |c| if (c < 0x20 or c == '\\' or c == '"') return error.InvalidNavigationRules;
+    }
+    const normalized = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(normalized);
+    return a.dupeSentinel(u8, normalized, 0);
+}
+
+const Install = *const fn (u32, [*:0]const u8, eb.DecideNavigationHandler) callconv(.c) u32;
+
+fn guardedLoad(host: anytype, install: ?Install, v: *View, options: eb.WebviewOptions, url: []const u8) !u32 {
+    const bind = install orelse return error.NavigationGuardUnavailable;
+    if (v.invalid_rules) return error.InvalidNavigationRules;
+    const check: eb.DecideNavigationHandler = if (v.local) localNavigation else remoteNavigation;
+    var sandbox = options;
+    sandbox.url = "";
+    sandbox.sandbox = true;
+    sandbox.allowed_protocols = .{ .views = v.local };
+    sandbox.callbacks = .{
+        .decide_navigation = check,
+        .event = onEvent,
+        .event_bridge = if (v.local) onBridge else null,
+    };
+    if (!v.local) sandbox.preload = "";
+    const id = try host.createWebview(sandbox);
+    if (id == 0) return error.NoWebview;
+    errdefer host.removeWebview(id) catch {};
+    const rules: [:0]const u8 = v.initial_rules orelse "[]";
+    switch (bind(id, rules.ptr, check)) {
+        0 => {},
+        1 => return error.NavigationGuardUnavailable,
+        else => return error.NavigationGuardDenied,
+    }
+    try host.loadURLInWebview(id, url);
+    return id;
+}
+
 fn create(v: *View, url: []const u8, auto: bool) !void {
     const parent = windows.resolve(v.owner) orelse return error.MissingParent;
     v.parent = parent;
     const rect = try core.getWindowFrame(parent);
     try core.setWebviewHostTransportEnabled(false);
     if (!core.symbols.configure_webview_runtime(0, "", "")) return error.NoWebRuntime;
-    var bytes: [32]u8 = undefined;
-    try eb.defaultIo().randomSecure(&bytes);
-    v.token = std.fmt.bytesToHex(bytes, .lower);
-    try eb.defaultIo().randomSecure(&bytes);
-    var key: [128]u8 = undefined;
-    var used: usize = 0;
-    for (bytes) |byte| used += (try std.fmt.bufPrint(key[used..], "{d},", .{byte})).len;
+    // Only a bundled page has a Spark message bridge. The SDK separately
+    // generates and clears its own per-view transport secret.
+    if (v.local) {
+        var bytes: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &bytes);
+        try eb.defaultIo().randomSecure(&bytes);
+        v.token = std.fmt.bytesToHex(bytes, .lower);
+    }
     const preload = if (v.local) try bootstrap(&v.token) else "";
     defer a.free(preload);
     v.observed = delivery.enabled;
-    v.native = try core.createWebview(.{
+    const install = core.lib.lookup(Install, "electrobunSetWebviewNavigationGuard");
+    v.native = try guardedLoad(core, install, v, .{
         .window_id = parent,
-        .url = url,
         .frame = .{ .x = 0, .y = 0, .width = rect.width, .height = rect.height },
         .auto_resize = auto,
-        .sandbox = true,
         .partition = if (v.partition.len == 0) "persist:default" else v.partition,
-        .secret_key = key[0 .. used - 1],
-        .allowed_protocols = .{ .views = v.local },
         .preload = preload,
-        .callbacks = .{
-            .decide_navigation = if (v.local) localNavigation else remoteNavigation,
-            .event = onEvent,
-            .event_bridge = if (v.local) onBridge else null,
-        },
-    });
-    if (v.native == 0) return error.NoWebview;
+    }, url);
+    if (v.initial_rules) |rules| a.free(rules);
+    v.initial_rules = null;
     // A synchronous native callback can run before the ID has been assigned.
     if (delivery.enabled) delivery.wake(v.native);
 }
@@ -436,6 +478,8 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         return 0;
     } else lookup(id) orelse return 0;
     if (v.gone and op != 6 and op != 18 and op != 21 and op != 31) return 0;
+    var normalized: ?[:0]u8 = null;
+    defer if (normalized) |rules| a.free(rules);
     switch (op) {
         0, 3...9, 11...14, 30 => {},
         1 => {
@@ -455,9 +499,19 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
             _ = layout(arg) catch return 0;
         },
         24 => {
-            const parsed = std.json.parseFromSlice([]const []const u8, a, arg, .{}) catch return 0;
-            defer parsed.deinit();
-            if (parsed.value.len > 128) return 0;
+            const rules = canonicalRules(arg) catch {
+                if (v.native == 0) v.invalid_rules = true;
+                return 0;
+            };
+            // Construction is queued. Capture synchronous rule updates on the
+            // pending view itself, before the first URL can be submitted.
+            if (v.native == 0) {
+                if (v.initial_rules) |old| a.free(old);
+                v.initial_rules = rules;
+                v.invalid_rules = false;
+                return 1;
+            }
+            normalized = rules;
         },
         21, 31 => {
             if (op == 31 and arg.len != 0) {
@@ -477,7 +531,7 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         if (op == 0) v.release();
         return 0;
     }
-    const text = a.dupe(u8, arg) catch {
+    const text = a.dupe(u8, normalized orelse arg) catch {
         if (op == 0) v.release();
         return 0;
     };
@@ -688,4 +742,71 @@ test "authoritative view events expose only the matching guest handle and retire
     try t.expectEqual(1, command(18, 8, "", 0));
     var buf: [32]u8 = undefined;
     try t.expectEqual(0, event(7, 0, &buf));
+}
+
+test "guard installation precedes any target URL and cannot widen the original scheme" {
+    const t = std.testing;
+    const Mock = struct {
+        created: usize = 0,
+        loaded: usize = 0,
+        removed: usize = 0,
+        local: bool = false,
+        var result: u32 = 0;
+        var installed: bool = false;
+        fn createWebview(self: *@This(), opts: eb.WebviewOptions) !u32 {
+            try t.expect(opts.url.len == 0 and opts.sandbox);
+            try t.expect(opts.allowed_protocols.views == self.local and !opts.allowed_protocols.app_data);
+            try t.expect(opts.callbacks.internal_bridge == null and opts.callbacks.host_bridge == null);
+            try t.expect((opts.callbacks.event_bridge != null) == self.local);
+            try t.expect((opts.preload.len > 0) == self.local);
+            installed = false;
+            self.created += 1;
+            return 123;
+        }
+        fn install(id: u32, rules: [*:0]const u8, check: eb.DecideNavigationHandler) callconv(.c) u32 {
+            std.debug.assert(id == 123 and !installed);
+            std.debug.assert(std.mem.eql(u8, std.mem.span(rules), "[\"^*\",\"https://example.org/*\"]"));
+            std.debug.assert(check(id, "https://example.org/") != check(id, "views://main/index.html"));
+            for ([_][*:0]const u8{ "http://example.org/", "https://user:pass@example.org", "https://", "https:///bad", "views://main/%2e%2e", "file:///tmp/test", "javascript:x", "data:text/plain,hi" }) |url|
+                std.debug.assert(check(id, url) == 0);
+            installed = true;
+            return result;
+        }
+        fn loadURLInWebview(self: *@This(), id: u32, url: []const u8) !void {
+            try t.expect(id == 123 and installed);
+            try t.expectEqualStrings(if (self.local) "views://main/index.html" else "https://example.org/", url);
+            self.loaded += 1;
+        }
+        fn removeWebview(self: *@This(), id: u32) !void {
+            try t.expectEqual(123, id);
+            self.removed += 1;
+        }
+    };
+    var host = Mock{};
+    const opts = eb.WebviewOptions{ .window_id = 1, .preload = "local only", .sandbox = false };
+    views[0] = .{ .handle = 9 };
+    const view = &views[0];
+    defer view.release();
+    const url = "https://example.org/";
+    try t.expectEqual(0, command(24, 9, "[42]", 0));
+    try t.expectError(error.InvalidNavigationRules, guardedLoad(&host, Mock.install, view, opts, url));
+    try t.expectEqual(1, command(24, 9, "[\"*\"]", 0));
+    try t.expectEqual(1, command(24, 9,
+        \\[ "\u005e*", "https:\/\/example.org/*" ]
+    , 0));
+    try t.expectError(error.NavigationGuardUnavailable, guardedLoad(&host, null, view, opts, url));
+    try t.expectEqual(0, host.created);
+    Mock.result = 1;
+    try t.expectError(error.NavigationGuardUnavailable, guardedLoad(&host, Mock.install, view, opts, url));
+    try t.expectEqual(1, host.removed);
+    try t.expectEqual(0, host.loaded);
+    Mock.result = 0;
+    try t.expectEqual(123, try guardedLoad(&host, Mock.install, view, opts, url));
+    for ([_]i32{ 19, 20, 22, 25, 26, 27 }) |op| try t.expectEqual(0, command(op, 9, "test", 0));
+    try t.expectEqual(0, command(2, 9, "views://main/index.html", 0));
+    view.local = true;
+    host.local = true;
+    try t.expectEqual(123, try guardedLoad(&host, Mock.install, view, opts, "views://main/index.html"));
+    try t.expectEqual(0, command(2, 9, url, 0));
+    try t.expectEqual(2, host.loaded);
 }

@@ -153,6 +153,11 @@ public:
     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
 {
     (void)webView;
+    if (![self guardAllowsAction:action]) {
+        [self blockedNavigation:action];
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
     bool allow = true;
     if (electrobun::shouldApplyMainFrameNavigationRules(action)) {
         allow = electrobun::checkNavigationRulesForUrl(
@@ -262,6 +267,27 @@ int main()
               "preserve native error code and failing URL");
         [probe webView:view didFinishNavigation:failed];
         CHECK(events.size() == 2, "a late finish after error must be ignored");
+        events.clear();
+
+        // Even a permissive rules update cannot override the guard. A redirect
+        // can reach WebKit without a second action policy callback.
+        unsigned refused = 0; unsigned *counter = &refused;
+        probe.navigationGuard = ^BOOL(NSString *url) {
+            if ([url isEqual:redirect]) return YES;
+            ++*counter;
+            return NO;
+        };
+        [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:probe.childURL]]];
+        CHECK(waitUntil([&] { return phases({lifecycle::blocked}); }),
+              "the immutable guard rejects an otherwise allowed action");
+        events.clear();
+        refused = 0;
+        [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:redirect]]];
+        CHECK(waitUntil([&] { return refused && !view.loading; }), "the guard rechecks redirect destinations");
+        for (const auto &e : events)
+            CHECK(e.phase != lifecycle::committed && e.phase != lifecycle::finished,
+                  "a rejected redirect never commits a document");
+        probe.navigationGuard = nil;
         events.clear();
 
         // Replay out-of-order callbacks with real, distinct WKNavigation objects.
