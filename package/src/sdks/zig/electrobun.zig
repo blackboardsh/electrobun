@@ -449,6 +449,37 @@ pub const WebviewOptions = struct {
     spell_check: bool = false,
 };
 
+pub const WebviewResourceWakeHandler = *const fn (webview_id: u32) callconv(.c) void;
+
+/// Local documents only. No custom preloads, bridge callbacks or app data.
+pub const ResourceWebviewOptions = struct {
+    window_id: u32,
+    origin: []const u8,
+    url: []const u8,
+    wake: WebviewResourceWakeHandler,
+    renderer: Renderer = .native,
+    frame: Rect = .{},
+    auto_resize: bool = true,
+    partition: []const u8 = "persist:default",
+    views_root: []const u8 = "",
+    start_transparent: bool = false,
+    start_passthrough: bool = false,
+    spell_check: bool = false,
+};
+
+pub const WebviewResourceEvent = struct {
+    kind: enum { request, writable, cancelled },
+    requestId: u64,
+    /// A relative resource identifier, never a filesystem grant.
+    path: []const u8 = "",
+    range: []const u8 = "",
+
+    const max_bytes = 32768;
+    const max_id = (1 << 53) - 1;
+};
+
+pub const WebviewResourceRange = struct { offset: u64, length: u64 };
+
 pub const WebviewDownloadWakeHandler = *const fn (webview_id: u32) callconv(.c) void;
 pub const WebviewDownloadAction = enum(u32) { accept = 1, cancel = 2, pause = 3, @"resume" = 4 };
 pub const WebviewDownloadPhase = enum { requested, started, progress, completed, cancelled, failed, paused };
@@ -1932,6 +1963,10 @@ pub const Core = struct {
     const ReleaseInstanceFn = *const fn () callconv(.c) u32;
     const ClaimInstanceFn = *const fn ([*]const u8, u32, *u32) callconv(.c) u32;
     const SetWebviewLifecycleWakeHandlerFn = *const fn (?WebviewLifecycleWakeHandler) callconv(.c) u32;
+    const InstallWebviewResourcesFn = *const fn (u32, [*:0]const u8, WebviewResourceWakeHandler) callconv(.c) u32;
+    const BeginWebviewResourceFn = *const fn (u32, u64, u32, [*:0]const u8, u64, *u64, *u64) callconv(.c) u32;
+    const WriteWebviewResourceFn = *const fn (u32, u64, [*]const u8, u32) callconv(.c) u32;
+    const CancelWebviewResourceFn = *const fn (u32, u64) callconv(.c) u32;
     const ConfigureWebviewDownloadsFn = *const fn (u32, WebviewDownloadWakeHandler) callconv(.c) u32;
     const ControlWebviewDownloadFn = *const fn (u32, u32, u32, ?[*:0]const u8) callconv(.c) u32;
     const WebviewOutputCapabilitiesFn = *const fn (u32, *u32) callconv(.c) u32;
@@ -2128,6 +2163,11 @@ pub const Core = struct {
         release_instance: ?ReleaseInstanceFn,
         claim_instance: ?ClaimInstanceFn,
         set_webview_lifecycle_wake_handler: ?SetWebviewLifecycleWakeHandlerFn,
+        install_webview_resources: ?InstallWebviewResourcesFn,
+        read_webview_resource_event: ?ReadWebviewPayloadFn,
+        begin_webview_resource_response: ?BeginWebviewResourceFn,
+        write_webview_resource: ?WriteWebviewResourceFn,
+        cancel_webview_resource: ?CancelWebviewResourceFn,
         configure_webview_downloads: ?ConfigureWebviewDownloadsFn,
         read_webview_download: ?ReadWebviewPayloadFn,
         control_webview_download: ?ControlWebviewDownloadFn,
@@ -2347,6 +2387,11 @@ pub const Core = struct {
                 .release_instance = lib.lookup(ReleaseInstanceFn, "electrobunReleaseInstance"),
                 .claim_instance = lib.lookup(ClaimInstanceFn, "electrobunClaimInstance"),
                 .set_webview_lifecycle_wake_handler = lib.lookup(SetWebviewLifecycleWakeHandlerFn, "electrobunSetWebviewLifecycleWakeHandler"),
+                .install_webview_resources = lib.lookup(InstallWebviewResourcesFn, "electrobunInstallWebviewResources"),
+                .read_webview_resource_event = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewResourceEvent"),
+                .begin_webview_resource_response = lib.lookup(BeginWebviewResourceFn, "electrobunBeginWebviewResourceResponse"),
+                .write_webview_resource = lib.lookup(WriteWebviewResourceFn, "electrobunWriteWebviewResource"),
+                .cancel_webview_resource = lib.lookup(CancelWebviewResourceFn, "electrobunCancelWebviewResource"),
                 .configure_webview_downloads = lib.lookup(ConfigureWebviewDownloadsFn, "electrobunConfigureWebviewDownloads"),
                 .read_webview_download = lib.lookup(ReadWebviewPayloadFn, "electrobunReadWebviewDownload"),
                 .control_webview_download = lib.lookup(ControlWebviewDownloadFn, "electrobunControlWebviewDownload"),
@@ -2914,6 +2959,86 @@ pub const Core = struct {
         try checkCoreStatus(release(webview_id, token));
     }
 
+    fn createEmptySandbox(self: *Core, options: anytype, views: bool) !u32 {
+        if (!validText(options.url) or !validText(options.partition) or !validText(options.views_root)) return error.InvalidArgument;
+        return self.createWebview(.{
+            .window_id = options.window_id,
+            .renderer = options.renderer,
+            .url = "",
+            .sandbox = true,
+            .allowed_protocols = .{ .views = views },
+            .frame = options.frame,
+            .auto_resize = options.auto_resize,
+            .partition = options.partition,
+            .views_root = options.views_root,
+            .start_transparent = options.start_transparent,
+            .start_passthrough = options.start_passthrough,
+            .spell_check = options.spell_check,
+        });
+    }
+
+    /// Install the reserved /__electrobun_resource/ route before loading the
+    /// bundled page. Unsupported engines fail closed. Keep wake alive through
+    /// view removal and only schedule a drain from the producer thread.
+    pub fn createResourceWebview(self: *Core, options: ResourceWebviewOptions) !u32 {
+        const install = self.symbols.install_webview_resources orelse return error.Unavailable;
+        if (self.symbols.read_webview_resource_event == null or self.symbols.begin_webview_resource_response == null or
+            self.symbols.write_webview_resource == null or self.symbols.cancel_webview_resource == null) return error.Unavailable;
+        const origin = options.origin;
+        if (origin.len <= 8 or origin.len > 261 or !std.mem.startsWith(u8, origin, "views://") or !validText(origin) or
+            !std.mem.startsWith(u8, options.url, origin) or options.url.len <= origin.len or options.url[origin.len] != '/' or
+            std.mem.startsWith(u8, options.url[origin.len..], "/__electrobun_resource/")) return error.InvalidArgument;
+        const origin_z = try self.dupeZ(origin);
+        defer self.allocator.free(origin_z);
+        const id = try self.createEmptySandbox(options, true);
+        errdefer self.symbols.webview_remove(id);
+        try checkCoreStatus(install(id, origin_z.ptr, options.wake));
+        try self.loadURLInWebview(id, options.url);
+        return id;
+    }
+
+    /// Drain until error.WouldBlock. Call deinit() on each owned event.
+    pub fn readWebviewResourceEvent(self: *Core, webview_id: u32) !std.json.Parsed(WebviewResourceEvent) {
+        const read = self.symbols.read_webview_resource_event orelse return error.Unavailable;
+        const parsed = try self.readWebviewPayload(WebviewResourceEvent, read, webview_id);
+        errdefer parsed.deinit();
+        const event = parsed.value;
+        if (event.requestId == 0 or event.requestId > WebviewResourceEvent.max_id or
+            event.path.len > 4096 or event.range.len > 64 or !validText(event.path) or !validText(event.range) or
+            (event.kind == .request and event.path.len == 0)) return error.ElectrobunCoreFailure;
+        return parsed;
+    }
+
+    /// Supply the complete representation size. Send exactly the range
+    /// returned by Core. A zero length completes the response immediately.
+    pub fn beginWebviewResourceResponse(self: *Core, webview_id: u32, request_id: u64, status: u32, mime: []const u8, total: u64) !WebviewResourceRange {
+        const begin = self.symbols.begin_webview_resource_response orelse return error.Unavailable;
+        if (request_id == 0 or request_id > WebviewResourceEvent.max_id or total > WebviewResourceEvent.max_id or
+            (status != 200 and (status < 400 or status > 599 or status == 416)) or
+            mime.len == 0 or mime.len > 127 or !validText(mime)) return error.InvalidArgument;
+        var buffer: [128]u8 = undefined;
+        @memcpy(buffer[0..mime.len], mime);
+        buffer[mime.len] = 0;
+        var offset: u64 = 0;
+        var length: u64 = 0;
+        try checkCoreStatus(begin(webview_id, request_id, status, buffer[0..mime.len :0].ptr, total, &offset, &length));
+        if (offset > total or length > total - offset) return error.ElectrobunCoreFailure;
+        return .{ .offset = offset, .length = length };
+    }
+
+    /// Each write consumes the entire chunk or none of it. On error.WouldBlock
+    /// retry the same bytes after writable. Cancel if the producer fails.
+    pub fn writeWebviewResource(self: *Core, webview_id: u32, request_id: u64, bytes: []const u8) !void {
+        const write = self.symbols.write_webview_resource orelse return error.Unavailable;
+        if (bytes.len == 0 or bytes.len > 65536) return error.InvalidArgument;
+        try checkCoreStatus(write(webview_id, request_id, bytes.ptr, @intCast(bytes.len)));
+    }
+
+    pub fn cancelWebviewResource(self: *Core, webview_id: u32, request_id: u64) !void {
+        const cancel = self.symbols.cancel_webview_resource orelse return error.Unavailable;
+        try checkCoreStatus(cancel(webview_id, request_id));
+    }
+
     /// Create an empty sandbox, install the native policy, then navigate.
     /// A missing capability fails closed. Never retry as a privileged view.
     /// The wake must only schedule a drain and remain live until removeWebview.
@@ -2926,8 +3051,7 @@ pub const Core = struct {
             if (self.symbols.read_webview_request == null or self.symbols.reply_webview_request == null) return error.Unavailable;
         } else if (policy.grants.len == 0) return error.InvalidArgument;
         if (policy.methods.len > 64 or policy.grants.len > 3 or policy.origin.len == 0 or
-            policy.origin.len > 280 or !validText(policy.origin) or !validText(options.url) or
-            !validText(options.partition) or !validText(options.views_root)) return error.InvalidArgument;
+            policy.origin.len > 280 or !validText(policy.origin)) return error.InvalidArgument;
         for (policy.methods) |method| {
             if (method.len == 0 or method.len > 64 or !validText(method)) return error.InvalidArgument;
         }
@@ -2937,20 +3061,7 @@ pub const Core = struct {
         var writer = std.Io.Writer.fixed(data[0..8192]);
         std.json.Stringify.value(policy, .{}, &writer) catch return error.InvalidArgument;
         data[writer.end] = 0;
-        const id = try self.createWebview(.{
-            .window_id = options.window_id,
-            .renderer = options.renderer,
-            .url = "",
-            .sandbox = true,
-            .allowed_protocols = .{ .views = std.mem.startsWith(u8, policy.origin, "views://") },
-            .frame = options.frame,
-            .auto_resize = options.auto_resize,
-            .partition = options.partition,
-            .views_root = options.views_root,
-            .start_transparent = options.start_transparent,
-            .start_passthrough = options.start_passthrough,
-            .spell_check = options.spell_check,
-        });
+        const id = try self.createEmptySandbox(options, std.mem.startsWith(u8, policy.origin, "views://"));
         errdefer self.symbols.webview_remove(id);
         try checkCoreStatus(configure(id, data[0..writer.end :0].ptr, options.wake));
         if (options.url.len != 0) try self.loadURLInWebview(id, options.url);
@@ -3096,7 +3207,7 @@ pub const Core = struct {
             .ignore_unknown_fields = true,
         });
         errdefer parsed.deinit();
-        if (parsed.value.webviewId != webview_id) return error.ElectrobunCoreFailure;
+        if (@hasField(Payload, "webviewId") and parsed.value.webviewId != webview_id) return error.ElectrobunCoreFailure;
         return parsed;
     }
 
@@ -7319,4 +7430,109 @@ test "tray popup modes preserve negative logical coordinates and unavailable bou
     try t.expectError(error.InvalidArgument, core.getTrayPopupBounds(8, 0, 300, 2));
     const rect = try core.getTrayPopupBounds(8, 800, 300, 2.5);
     try t.expect(rect.x == -640 and rect.y == 55.5 and rect.width == 640 and rect.height == 300);
+}
+
+test "webview resources install on a blank sandbox and retry only after writable" {
+    const Stub = struct {
+        const request = WebviewResourceEvent.max_id;
+        var installed = false;
+        var removed = false;
+        var loaded = false;
+        var writes: usize = 0;
+        var reads: usize = 0;
+        fn protocols(views: bool, app: bool) callconv(.c) void {
+            std.debug.assert(views and !app);
+        }
+        fn create(_: u32, _: u32, _: [*:0]const u8, url: [*:0]const u8, _: f64, _: f64, _: f64, _: f64, _: bool, _: [*:0]const u8, _: ?DecideNavigationHandler, _: ?WebviewEventHandler, _: ?WebviewPostMessageHandler, _: ?WebviewPostMessageHandler, _: ?WebviewPostMessageHandler, _: [*:0]const u8, preload: [*:0]const u8, _: [*:0]const u8, sandbox: bool, _: bool, _: bool, _: bool) callconv(.c) u32 {
+            std.debug.assert(sandbox and url[0] == 0 and preload[0] == 0);
+            return 11;
+        }
+        fn wake(_: u32) callconv(.c) void {}
+        fn install(id: u32, origin: [*:0]const u8, handler: WebviewResourceWakeHandler) callconv(.c) u32 {
+            std.debug.assert(id == 11 and handler == wake and std.mem.eql(u8, std.mem.span(origin), "views://app"));
+            if (!removed) return 1;
+            installed = true;
+            return 0;
+        }
+        fn load(_: u32, _: [*:0]const u8) callconv(.c) void {
+            std.debug.assert(installed);
+            loaded = true;
+        }
+        fn remove(_: u32) callconv(.c) void {
+            removed = true;
+        }
+        fn lastError() callconv(.c) [*:0]const u8 {
+            return "";
+        }
+        fn read(_: u32, out: [*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            defer reads += 1;
+            const json: []const u8 = switch (reads) {
+                0 =>
+                \\{"kind":"request","requestId":9007199254740991,"path":"blob","range":"bytes=2-4"}
+                ,
+                1 =>
+                \\{"kind":"writable","requestId":9007199254740991}
+                ,
+                else => return 8,
+            };
+            std.debug.assert(capacity >= json.len);
+            @memcpy(out[0..json.len], json);
+            len.* = @intCast(json.len);
+            return 0;
+        }
+        fn begin(id: u32, req: u64, code: u32, mime: [*:0]const u8, total: u64, offset: *u64, length: *u64) callconv(.c) u32 {
+            std.debug.assert(id == 11 and req == request and code == 200 and total == 5 and std.mem.eql(u8, std.mem.span(mime), "text/plain"));
+            offset.* = 2;
+            length.* = 3;
+            return 0;
+        }
+        fn write(id: u32, req: u64, bytes: [*]const u8, len: u32) callconv(.c) u32 {
+            std.debug.assert(id == 11 and req == request and std.mem.eql(u8, bytes[0..len], "cde"));
+            writes += 1;
+            return if (writes == 1) 8 else 0;
+        }
+        fn cancel(_: u32, _: u64) callconv(.c) u32 {
+            return 9;
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.set_next_webview_allowed_protocols = Stub.protocols;
+    core.symbols.create_webview = Stub.create;
+    core.symbols.load_url_in_webview = Stub.load;
+    core.symbols.webview_remove = Stub.remove;
+    core.symbols.last_error = Stub.lastError;
+    core.symbols.install_webview_resources = Stub.install;
+    core.symbols.read_webview_resource_event = Stub.read;
+    core.symbols.begin_webview_resource_response = Stub.begin;
+    core.symbols.write_webview_resource = Stub.write;
+    core.symbols.cancel_webview_resource = null;
+    var options: ResourceWebviewOptions = .{ .window_id = 1, .origin = "views://app", .url = "views://app/index.html", .wake = Stub.wake };
+    try t.expectError(error.Unavailable, core.createResourceWebview(options));
+    try t.expect(!Stub.removed);
+    core.symbols.cancel_webview_resource = Stub.cancel;
+    try t.expectError(error.Unavailable, core.createResourceWebview(options));
+    try t.expect(Stub.removed and !Stub.loaded);
+    const id = try core.createResourceWebview(options);
+    try t.expect(Stub.loaded);
+    for ([_][]const u8{ "views://app.other/home", "https://app/home", "views://app/__electrobun_resource/a" }) |url| {
+        options.url = url;
+        try t.expectError(error.InvalidArgument, core.createResourceWebview(options));
+    }
+    const event = try core.readWebviewResourceEvent(id);
+    defer event.deinit();
+    const request = event.value.requestId;
+    try t.expectError(error.InvalidArgument, core.beginWebviewResourceResponse(id, request, 416, "text/plain", 5));
+    const span = try core.beginWebviewResourceResponse(id, request, 200, "text/plain", 5);
+    const bytes = "abcde"[span.offset..][0..span.length];
+    try t.expectError(error.InvalidArgument, core.writeWebviewResource(id, request, ""));
+    try t.expectError(error.WouldBlock, core.writeWebviewResource(id, request, bytes));
+    const ready = try core.readWebviewResourceEvent(id);
+    defer ready.deinit();
+    try t.expect(ready.value.kind == .writable and ready.value.requestId == request);
+    try t.expectEqualStrings("blob", event.value.path);
+    try core.writeWebviewResource(id, request, bytes);
+    try t.expectError(error.WouldBlock, core.readWebviewResourceEvent(id));
+    try t.expectError(error.Closed, core.cancelWebviewResource(id, request));
 }
