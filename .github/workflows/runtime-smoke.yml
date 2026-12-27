@@ -16,6 +16,7 @@ jobs:
       matrix:
         include:
           - {runner: namespace-profile-linux-x64, mode: release, arch: x64}
+          - {runner: namespace-profile-linux-arm, mode: release, arch: arm64}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 24
     env:
