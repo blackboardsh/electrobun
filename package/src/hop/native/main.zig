@@ -1005,6 +1005,14 @@ fn clipboardImage(c: *Caller, write: i32, ptr: i32, capacity: i32) i32 {
     const copy = core.lib.lookup(*const fn (?[*]u8, usize) callconv(.c) usize, "clipboardCopyPNG") orelse return 0;
     return @intCast(copy(if (capacity == 0) null else bytes.ptr, bytes.len));
 }
+const rich_clipboard = @import("clipboard.zig");
+fn clipboardReadHTML(c: *Caller, ptr: i32, capacity: i32) i32 {
+    return rich_clipboard.read(&core, destination(c, ptr, capacity) orelse return -1);
+}
+fn clipboardWriteHTML(c: *Caller, html: i32, html_len: i32, text_ptr: i32, text_len: i32, png: i32, png_len: i32) i32 {
+    return rich_clipboard.write(&core, c.bytes orelse return 0, html, html_len, text_ptr, text_len, png, png_len);
+}
+
 fn clipboardClear(_: *Caller) void {
     core.clipboardClear() catch fail();
 }
@@ -1459,6 +1467,8 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "unregisterAllShortcuts", desktop.unregisterAllShortcuts },
         .{ "hop", "clipboardReadText", clipboardReadText },
         .{ "hop", "clipboardImage", clipboardImage },
+        .{ "hop", "clipboardReadHTML", clipboardReadHTML },
+        .{ "hop", "clipboardWriteHTML", clipboardWriteHTML },
         .{ "hop", "clipboardClear", clipboardClear },
         .{ "hop", "show", showApp },
         .{ "hop", "hide", hideApp },

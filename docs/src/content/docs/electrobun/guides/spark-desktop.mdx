@@ -250,3 +250,33 @@ It returns whether the host accepted the request. `clipboardReadImage()`
 returns PNG bytes or `null`. Windows reads the registered PNG format.
 A clipboard with only a Windows device-independent bitmap yields `null`.
 Spark OS keeps clipboard data inside the desktop session.
+
+## Copy and paste HTML
+
+Native Spark desktop apps can publish one clipboard item containing an HTML
+fragment, a required plain-text fallback and an optional PNG. Use these
+helpers in response to an explicit copy or paste action.
+
+```ts sdk=spark
+import { clipboardWriteHTML, clipboardReadHTML, text } from "electrobun"
+
+export function copySelection(): void {
+  const copied = clipboardWriteHTML("<strong>Quarterly report</strong>", "Quarterly report")
+  text("status", copied ? "Copied" : "Rich copy unavailable")
+}
+
+export function inspectPaste(): void {
+  const fragment = clipboardReadHTML()
+  text("status", fragment === null ? "No HTML available" : "HTML received")
+}
+```
+
+Pass a PNG byte array as the third argument to include it in the same
+operation. Unsupported combinations return `false` without separate fallback
+writes. Each string is limited to 1 MiB of UTF-8 without embedded NULs.
+The PNG limit is 16 MiB, subject to available guest memory.
+
+`clipboardReadHTML()` returns raw, untrusted markup. Sanitize it before
+rendering. An empty fragment returns `""`. Missing, invalid, oversized or
+unreadable HTML returns `null`. These helpers cannot read file lists. Only
+native desktop guests can import them. Browser previews reject these imports.

@@ -123,6 +123,38 @@ export function clipboardReadImage(): Uint8Array | null {
 export function clipboardWriteImage(png: Uint8Array): bool {
   return clipboardImage(1, png.dataStart, png.length) == 1
 }
+// Native desktop only. No file, generic format or browser-page capability.
+const clipboardTextLimit: i32 = 1 << 20
+@external("hop", "clipboardWriteHTML")
+declare function writeHTML(html: usize, htmlLen: i32, text: usize, textLen: i32, png: usize, pngLen: i32): i32
+@external("hop", "clipboardReadHTML")
+declare function readHTML(ptr: usize, capacity: i32): i32
+
+// Publish a single item. A plain-text fallback is required even when empty.
+export function clipboardWriteHTML(html: string, textFallback: string, png: Uint8Array | null = null): bool {
+  if (html.length > clipboardTextLimit || textFallback.length > clipboardTextLimit ||
+      html.includes("\0") || textFallback.includes("\0") ||
+      (png && (png.length < 8 || png.length > 16 << 20))) return false
+  const fragment = String.UTF8.encode(html)
+  if (fragment.byteLength > clipboardTextLimit) return false
+  const text = String.UTF8.encode(textFallback)
+  if (text.byteLength > clipboardTextLimit) return false
+  return writeHTML(changetype<usize>(fragment), fragment.byteLength,
+    changetype<usize>(text), text.byteLength, png ? png.dataStart : 0, png ? png.length : 0) == 1
+}
+
+// Raw, untrusted markup. A changing clipboard gets one bounded resize.
+export function clipboardReadHTML(): string | null {
+  let buffer = new Uint8Array(4096)
+  let n = readHTML(buffer.dataStart, buffer.length)
+  if (n > clipboardTextLimit) return null
+  if (n > buffer.length) {
+    buffer = new Uint8Array(n)
+    n = readHTML(buffer.dataStart, buffer.length)
+  }
+  return n < 0 || n > buffer.length ? null : String.UTF8.decodeUnsafe(buffer.dataStart, n)
+}
+
 @external("hop", "clipboardClear")
 export declare function clipboardClear(): void
 
