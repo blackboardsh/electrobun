@@ -78,6 +78,19 @@ test("SDK projection, shader generators and their consuming native checks stay l
 	assert.deepEqual(chain, [header, stage, sdkTest]);
 });
 
+test("ray inputs reach the shared native build only after the Linux producer translates them", () => {
+	const stage = "package/scripts/stage-spark-shaders.mjs";
+	const inputs = ["compile.py", "query.wgsl"].map(name => src + "hop/native/ray/" + name);
+	const tree = trackedFiles(stage, ...inputs);
+	const earlier = { ...tree, files: new Map(tree.files).set(stage, "export function generateSparkShaders() {}") };
+	for (const input of inputs) {
+		assert.deepEqual(targets(analyze(earlier, earlier, [input]), "spark-native-build"), []);
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "spark-native-build"), ["linux", "macos", "win"]);
+		assert.deepEqual(result.recommendations.find(r => r.suite === "spark-native-build").chain, [input, stage]);
+	}
+});
+
 test("the Spark Kitchen command reaches nested ray translation, scene fixtures, sockets and the compiled guest", () => {
 	const kitchen = "scripts/test-spark-kitchen.mjs";
 	const rays = "scripts/test-spark-rays.mjs";
@@ -85,7 +98,7 @@ test("the Spark Kitchen command reaches nested ray translation, scene fixtures, 
 	const compile = "kitchen/src/spark/compile.mjs";
 	const tree = trackedFiles(kitchen, rays, compile, "kitchen/src/spark/ray-check.ts", "kitchen/src/spark/scenes-check.ts",
 		"kitchen/src/spark/scene.ts", native + "ray/compile.py", native + "ray/query.wgsl", native + "test-sockets.mjs",
-		native + "sockets.zig", native + "test-linux.sh");
+		native + "sockets.zig", native + "socket_wait_test.zig", native + "test-linux.sh");
 	tree.inputPaths = new Set(["kitchen/src/spark/icon.png"]);
 	for (const input of [rays, native + "ray/compile.py", native + "ray/query.wgsl", "kitchen/src/spark/ray-check.ts",
 		"kitchen/src/spark/scenes-check.ts", "kitchen/src/spark/scene.ts", "kitchen/src/spark/icon.png"]) {
@@ -100,6 +113,9 @@ test("the Spark Kitchen command reaches nested ray translation, scene fixtures, 
 	const sockets = analyze(tree, tree, [native + "sockets.zig"]);
 	assert.deepEqual(targets(sockets, "spark-sockets"), ["linux", "macos", "win"]);
 	assert.deepEqual(targets(sockets, "spark-host"), ["linux"]);
+	const wait = analyze(tree, tree, [native + "socket_wait_test.zig"]);
+	assert.deepEqual(targets(wait, "spark-sockets"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(wait, "spark-host"), ["linux"]);
 });
 
 test("scratch filenames never link an unrelated application to packaged Spark checks", () => {

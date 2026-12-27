@@ -284,6 +284,11 @@ function reverseGraph(files) {
 		byName.get(name).push(file);
 	}
 	for (const [file, body] of files) {
+		// The ray fixture used to be compiled only by Kitchen on the Mac.
+		// Include Linux's shared shader artifact only where it builds the fixture.
+		if (file === stageShaders && body.includes("compileRayFixture")) {
+			for (const input of ["compile.py", "query.wgsl"]) edge(src + "hop/native/ray/" + input, file);
+		}
 		// stageZigSdk copies the entire UI module and a fixed list of native
 		// files. Read that revision's staging list without loading its JS.
 		if (file === stageSdk) {
