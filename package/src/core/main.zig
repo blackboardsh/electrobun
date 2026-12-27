@@ -5726,3 +5726,7 @@ test "tray replacement rejects stale IDs and preserves a valid menu after bad in
         try std.testing.expectEqualStrings(good, tray_registry.get(1).?.menu_config.?);
     }
 }
+
+comptime {
+    if (builtin.is_test) _ = @import("streams.zig");
+}
