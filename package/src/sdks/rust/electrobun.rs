@@ -1326,6 +1326,192 @@ pub type SaveAsWakeHandler = extern "C" fn(u64);
 const FILE_PATH_LIMIT: usize = 131072;
 type FileRequestActionFn = unsafe extern "C" fn(u32, u64) -> u32;
 
+/// Permanent dispatcher. Enqueue the view ID only. Never wait for user
+/// input, block, unwind, or access UI from this callback. It may run inline.
+pub type WebviewDownloadWakeHandler = extern "C" fn(u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebviewDownloadPhase {
+    Requested,
+    Started,
+    Progress,
+    Completed,
+    Cancelled,
+    Failed,
+    Paused,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WebviewDownloadEvent {
+    pub webview_id: u32,
+    pub download_id: u32,
+    pub phase: WebviewDownloadPhase,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub url: String,
+    /// Untrusted suggestion only. Never use as an approved destination.
+    pub filename: String,
+    /// Actual path on Started and Completed. No destination at Requested.
+    pub destination_path: Option<PathBuf>,
+    pub error_message: String,
+}
+
+const DOWNLOAD_PATH_LIMIT: usize = 16 << 10;
+
+impl WebviewDownloadEvent {
+    fn decode(id: u32, bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        use WebviewDownloadPhase::*;
+        let source = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(source).ok_or(InvalidResponse)?;
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, val)| (name == key).then_some(*val))
+                .ok_or(InvalidResponse)
+        };
+        let string = |key| insights_decode_string(get(key)?).ok_or(InvalidResponse);
+        let boolean = |key| get(key)?.parse::<bool>().map_err(|_| InvalidResponse);
+        let number = |key| get(key)?.parse::<i64>().map_err(|_| InvalidResponse);
+        let view = get("webviewId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let download_id = get("downloadId")?
+            .parse::<u32>()
+            .map_err(|_| InvalidResponse)?;
+        let phase = match string("phase")?.as_str() {
+            "requested" => Requested,
+            "started" => Started,
+            "progress" => Progress,
+            "completed" => Completed,
+            "cancelled" => Cancelled,
+            "failed" => Failed,
+            "paused" => Paused,
+            _ => return Err(InvalidResponse),
+        };
+        let path = string("destinationPath")?;
+        let destination_path = if path.is_empty() {
+            if matches!(phase, Started | Completed) {
+                return Err(InvalidResponse);
+            }
+            None
+        } else {
+            if phase == Requested
+                || path.len() > DOWNLOAD_PATH_LIMIT
+                || path.contains('\0')
+                || !std::path::Path::new(&path).is_absolute()
+            {
+                return Err(InvalidResponse);
+            }
+            Some(PathBuf::from(path))
+        };
+        let received = number("receivedBytes")?;
+        let total = number("totalBytes")?;
+        if view != id || download_id == 0 || received < 0 || total < -1 {
+            return Err(InvalidResponse);
+        }
+        Ok(Self {
+            webview_id: view,
+            download_id,
+            phase,
+            can_pause: boolean("canPause")?,
+            can_resume: boolean("canResume")?,
+            received_bytes: received as u64,
+            total_bytes: (total >= 0).then_some(total as u64),
+            url: string("url")?,
+            filename: string("filename")?,
+            destination_path,
+            error_message: string("errorMessage")?,
+        })
+    }
+}
+
+pub enum WebviewDownloadAction<'a> {
+    /// A host-approved absolute destination. Existing files are never silently replaced.
+    Accept(&'a str),
+    Cancel,
+    Pause,
+    Resume,
+}
+
+/// One consumer per WebView. Keep this handle while the view is live.
+/// Dropping it does not restore legacy downloads. Only view teardown
+/// detaches the permanent callback and cancels outstanding downloads.
+#[must_use = "retain the download consumer until view teardown"]
+pub struct WebviewDownloads<'core> {
+    _core: &'core Core,
+    view_id: u32,
+    read: ReadWebviewJsonFn,
+    control: unsafe extern "C" fn(u32, u32, u32, *const c_char) -> u32,
+}
+
+impl Core {
+    /// Trusted host only. Opt in once before any untrusted navigation.
+    /// If unavailable, remove the view instead of relying on legacy handling.
+    /// Remove configured views before unloading the host callback or Core.
+    pub fn configure_webview_downloads(
+        &self,
+        view_id: u32,
+        wake: WebviewDownloadWakeHandler,
+    ) -> Result<WebviewDownloads<'_>, DesktopError> {
+        if view_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let configure: unsafe extern "C" fn(u32, WebviewDownloadWakeHandler) -> u32 =
+            self.desktop_symbol("electrobunConfigureWebviewDownloads")?;
+        let consumer = WebviewDownloads {
+            _core: self,
+            view_id,
+            read: self.desktop_symbol("electrobunReadWebviewDownload")?,
+            control: self.desktop_symbol("electrobunControlWebviewDownload")?,
+        };
+        desktop_status(unsafe { configure(view_id, wake) }, 0)?;
+        Ok(consumer)
+    }
+}
+
+impl WebviewDownloads<'_> {
+    /// Drain until WouldBlock after each wake. Progress may be coalesced.
+    /// Unanswered requests expire, so arrange asynchronous approval promptly.
+    pub fn read(&mut self) -> Result<WebviewDownloadEvent, DesktopError> {
+        read_webview_json(self.read, self.view_id, 256 << 10, |bytes| {
+            WebviewDownloadEvent::decode(self.view_id, bytes)
+        })
+    }
+
+    /// Controls may wake inline. Pause and resume depend on current capabilities.
+    pub fn control(
+        &self,
+        download_id: u32,
+        action: WebviewDownloadAction<'_>,
+    ) -> Result<(), DesktopError> {
+        use WebviewDownloadAction::*;
+        if download_id == 0 {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let (op, path) = match action {
+            Accept(path) if path.len() <= DOWNLOAD_PATH_LIMIT => (1, Some(host_destination(path)?)),
+            Accept(_) => return Err(DesktopError::InvalidArgument),
+            Cancel => (2, None),
+            Pause => (3, None),
+            Resume => (4, None),
+        };
+        desktop_status(
+            unsafe {
+                (self.control)(
+                    self.view_id,
+                    download_id,
+                    op,
+                    path.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                )
+            },
+            0,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WebviewOutputCapabilities {
     pub print_dialog: bool,
@@ -9099,6 +9285,153 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
             core.set_file_drop(42, Some(FileActions::Copy), None),
             Err(DesktopError::Unavailable)
         );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn download_mock_defers_until_explicit_accept_and_preserves_control_status() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static void (*notify_download)(uint32_t);
+    static int pending,stage;
+    EB_EXPORT uint32_t electrobunConfigureWebviewDownloads(uint32_t view,void (*wake)(uint32_t)) {
+        if (view!=70 || !wake) return 6;
+        if (notify_download) return 2;
+        pending=1;
+        notify_download=wake;
+        wake(view);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewDownload(uint32_t view,uint8_t *dst,uint32_t cap,uint32_t *len) {
+        if (view!=70) return 6;
+        if (!pending) return 8;
+        const char *phases[]={"requested","started","paused","progress","cancelled"};
+        const char *path=stage==0?"":ROOT "approved";
+        const char *format="{\"webviewId\":70,\"downloadId\":4294967295,\"phase\":\"%s\",\"canPause\":%s,"
+          "\"canResume\":%s,\"receivedBytes\":%s,\"totalBytes\":-1,\"url\":\"https://example.invalid\","
+          "\"filename\":\"../untrusted\",\"destinationPath\":\"%s\",\"errorMessage\":\"\"}";
+        *len=stage?1024:70000;
+        if (cap<*len) return 7;
+        memset(dst,' ',*len);
+        int n=snprintf((char*)dst,cap,format,phases[stage],stage==1?"true":"false",
+                       stage==2?"true":"false",stage==3?"9007199254740993":"0",path);
+        if (n<0 || (uint32_t)n>=*len) return 4;
+        dst[n]=' ';pending=0;return 0;
+    }
+    EB_EXPORT uint32_t electrobunControlWebviewDownload(uint32_t view,uint32_t id,uint32_t action,const char *path) {
+        if (view!=70 || id!=UINT32_MAX) return 6;
+        if (stage==4) return 9;
+        if (action==1 && (!path || strcmp(path,ROOT "approved"))) return 2;
+        if (action!=1 && path) return 5;
+        const uint32_t actions[]={1,3,4,2};
+        if (action!=actions[stage]) return 1;
+        stage++;pending=1;
+        notify_download(view);
+        return 0;
+    }
+    "#,
+        );
+        use WebviewDownloadAction::*;
+        use WebviewDownloadPhase::*;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(id: u32) {
+            if id == 70 {
+                WAKES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut downloads = core.configure_webview_downloads(70, wake).unwrap();
+        assert!(matches!(
+            core.configure_webview_downloads(70, wake),
+            Err(DesktopError::Denied)
+        ));
+        let request = downloads.read().unwrap();
+        assert_eq!(request.phase, Requested);
+        assert_eq!(request.filename, "../untrusted");
+        assert_eq!(request.total_bytes, None);
+        assert_eq!(request.destination_path, None);
+        assert_eq!(request.download_id, u32::MAX);
+        let id = request.download_id;
+        assert_eq!(downloads.read(), Err(DesktopError::WouldBlock));
+        assert_eq!(downloads.control(id, Pause), Err(DesktopError::Unavailable));
+        assert_eq!(
+            downloads.control(id, Accept(&request.filename)),
+            Err(DesktopError::InvalidArgument)
+        );
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        assert_eq!(
+            downloads.control(id, Accept(&format!("{root}exists"))),
+            Err(DesktopError::Denied)
+        );
+        let approved = format!("{root}approved");
+        downloads.control(id, Accept(&approved)).unwrap();
+        let start = downloads.read().unwrap();
+        assert_eq!(start.destination_path, Some(PathBuf::from(approved)));
+        assert_eq!(start.phase, Started);
+        assert!(start.can_pause);
+        downloads.control(id, Pause).unwrap();
+        let paused = downloads.read().unwrap();
+        assert_eq!(paused.phase, Paused);
+        assert!(paused.can_resume);
+        downloads.control(id, Resume).unwrap();
+        let progress = downloads.read().unwrap();
+        assert_eq!(progress.phase, Progress);
+        assert_eq!(progress.received_bytes, 9007199254740993);
+        downloads.control(id, Cancel).unwrap();
+        assert_eq!(downloads.read().unwrap().phase, Cancelled);
+        assert_eq!(downloads.control(id, Cancel), Err(DesktopError::Closed));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 5);
+        core.remove_webview(70).unwrap();
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "remove-view\nunload\n");
+    }
+
+    #[test]
+    fn download_record_checks_view_id_size_and_actual_destination() {
+        let path = if cfg!(windows) { "C:/final" } else { "/final" };
+        let record=r#"{"webviewId":1,"downloadId":2,"phase":"completed","canPause":false,"canResume":false,"receivedBytes":4,"totalBytes":4,"url":"","filename":"","destinationPath":"DEST","errorMessage":""}"#.replace("DEST",path);
+        let decode = |json: &str| WebviewDownloadEvent::decode(1, json.as_bytes());
+        let completed = decode(&record).unwrap();
+        assert_eq!(completed.phase, WebviewDownloadPhase::Completed);
+        assert_eq!(completed.destination_path, Some(PathBuf::from(path)));
+        assert_eq!(completed.total_bytes, Some(4));
+        let failed = record.replace("completed", "failed").replace(path, "");
+        assert_eq!(decode(&failed).unwrap().phase, WebviewDownloadPhase::Failed);
+        for bad in [
+            record.replace(path, ""),
+            record.replace(path, "relative"),
+            record.replace("completed", "requested"),
+            record.replace("completed", "other"),
+            record.replace("Id\":1", "Id\":2"),
+            record.replace("Id\":2", "Id\":0"),
+            record.replace("false", "0"),
+            record.replace("Bytes\":4", "Bytes\":-2"),
+        ] {
+            assert_eq!(decode(&bad), Err(DesktopError::InvalidResponse));
+        }
+    }
+
+    #[test]
+    fn download_opt_in_verifies_all_operations_before_install() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunConfigureWebviewDownloads(uint32_t id,void (*wake)(uint32_t)) {
+        record("unexpected install\n");return 4;
+    }
+    "#,
+        );
+        extern "C" fn wake(_: u32) {}
+        assert!(matches!(
+            core.configure_webview_downloads(3, wake),
+            Err(DesktopError::Unavailable)
+        ));
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
     }
