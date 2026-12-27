@@ -191,10 +191,23 @@ var pause_once = std.atomic.Value(bool).init(false);
 var empty: Io.Event = .unset;
 var resume_worker: Io.Event = .unset;
 
+// Event.waitTimeout may report a spurious timeout. Keep the original
+// deadline on retries and let worker cancellation propagate immediately.
+fn waitBarrier(event: *Io.Event) !void {
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(10) });
+    while (true) {
+        event.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Timeout => if (deadline.durationFromNow(io).raw.nanoseconds > 0) continue else return err,
+            else => return err,
+        };
+        return;
+    }
+}
+
 pub fn afterEmpty() !void {
     if (!pause_once.swap(false, .acq_rel)) return;
     empty.set(io);
-    try resume_worker.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+    try waitBarrier(&resume_worker);
 }
 
 pub fn writeThenClose() !void {
@@ -210,7 +223,7 @@ pub fn writeThenClose() !void {
     const id = sockets.connectNotifying(io, url, "probe", notify);
     try std.testing.expect(id > 0);
     try awaitCount(&opens, 1);
-    try empty.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+    try waitBarrier(&empty);
     try std.testing.expect(sockets.write(id, "X", false));
     sockets.close(id);
     resume_worker.set(io);
