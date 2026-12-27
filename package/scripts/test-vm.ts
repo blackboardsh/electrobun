@@ -500,6 +500,13 @@ export function createVmTestCommands({
 			cwd: packageDir,
 			env: kitchenEnv,
 			requires: releaseVerifyLabel,
+		}, {
+			label: "macOS WebView focus transfers",
+			command: "node",
+			args: ["scripts/test-macos-webview-focus.mjs"],
+			cwd: packageDir,
+			env: kitchenEnv,
+			requires: releaseVerifyLabel,
 		}, ...(!excludeCottontail ? [{
 			label: "macOS runtime startup and watch memory regressions",
 			command: hutchBinary,

@@ -568,6 +568,10 @@ for (const arch of ["x64", "arm64"]) {
 			`${arch} fullscreen diagnostics should be scoped to Kitchen launches`);
 	}
 	assert(!macCommands.some(command => command.label === "Windows uninstaller command diagnostics"), `${arch} macOS should not schedule Windows-only uninstaller diagnostics`);
+	const focus = macCommands.filter(command => command.args[0] === "scripts/test-macos-webview-focus.mjs");
+	assert(focus.length === 1 && focus[0]?.requires === releaseVerify.label &&
+		focus[0].env?.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist"),
+		`${arch} WebView focus must use the verified release wrapper`);
 	const verifications = macCommands.filter(command => command.label.startsWith("Verify Kitchen macOS binaries"));
 	assert(verifications.length === vmVariants.length, `${arch} should validate every system and CEF app bundle`);
 	for (const [index, variant] of vmVariants.entries()) {
@@ -630,6 +634,8 @@ for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"], ["win32",
 	for (const task of ["test:unit", "test:tooling", "test:updater-unit", "build:release", "scripts/verify-architecture-devkit.mjs"]) {
 		assert(commands.filter(command => command.args[0] === task).length === 1, `${target} retains full ${task}`);
 	}
+	assert(commands.some(command => command.args[0] === "scripts/test-macos-webview-focus.mjs") === (platform === "darwin"),
+		`${target} runs the AppKit WebView focus fixture only on macOS`);
 	const lifecycles = commands.filter(command => command.args[0] === "scripts/test-updater-lifecycle.mjs");
 	assertArray(lifecycles.map(command => command.args.slice(1).join(" ")), ["--backend=bun", "--backend=zig"],
 		`${target} runs both full lifecycles against the shared build`);
