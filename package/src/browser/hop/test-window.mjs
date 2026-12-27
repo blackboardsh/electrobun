@@ -7,10 +7,13 @@ const engines = createRequire(import.meta.url)(process.env.MOBILE_PLAYWRIGHT || 
 const script = (await build({ entryPoints:[new URL('../gpu-ui/components/surface.js',import.meta.url).pathname],
   bundle:true, format:'iife',globalName:'UI',write:false,define:{'import.meta.url':'self.location.href'} })).outputFiles[0].text
 const kit = name => readFileSync(new URL('../../ui-core/zig-out/browser/'+name,import.meta.url)).toString('base64')
+const actualFocus=[]
 for (const engine of ['chromium','webkit']) {
   const browser = await engines[engine].launch()
   try {
     const page = await browser.newPage()
+    page.on('pageerror',e=>console.log(engine,'PAGE ERROR',String(e)))
+    page.on('console',m=>console.log(engine,m.type(),m.text()))
     page.setDefaultTimeout(4500)
     await page.setContent('<main style="position:relative;display:flex;width:600px;height:200px"><div style="width:50%"></div><div style="width:50%"></div></main>')
     await page.addScriptTag({content:script})
@@ -114,6 +117,7 @@ for (const engine of ['chromium','webkit']) {
         }
         const strip = UI.mountUI(host.querySelector('div'),kit,{
           windowRenderer, values:{later:0},
+          afterPaint(){window.traceFocus?.('paint')},
           html:`<button onclick={add}>New script</button>
             <div role="tablist" aria-label="Sections">
               <button id="first" role="tab" aria-selected={!later} onclick={first}>First</button>
@@ -130,6 +134,16 @@ for (const engine of ['chromium','webkit']) {
         panel.setAttribute('aria-labelledby','first-tab')
         panel.tabIndex = 0
         host.append(panel)
+        const name=e=>e===strip.root?'root':e?.id||e?.tagName||'-'
+        const log=window.focusLog=[]
+        const trace=window.traceFocus=(label,event)=>log.push([label,name(event?.target),name(event?.relatedTarget),
+          name(document.activeElement),strip.ui.focusedNode(),strip.root.getAttribute('aria-activedescendant'),
+          document.getElementById('first-tab')?.getAttribute('aria-selected'),event?.defaultPrevented])
+        for (const type of ['pointerdown','pointerup','mousedown','mouseup','click','focus','blur','focusin','focusout','keydown','keyup','lostpointercapture']) {
+          document.addEventListener(type,e=>trace(type+':capture',e),true)
+          document.addEventListener(type,e=>trace(type+':bubble',e))
+        }
+        trace('mounted first='+strip.node('#first')+' later='+strip.node('#later'))
         calls.length = 0
       }
       window.changeTheme = async () => {
@@ -277,12 +291,22 @@ for (const engine of ['chromium','webkit']) {
     assert.equal(await focused(),'first-panel')
     await page.keyboard.press('Shift+Tab')
     assert.equal(await focused(),'later-tab')
+    await page.evaluate(()=>window.traceFocus('click-next'))
     const box = await first.boundingBox()
     assert.equal(await first.evaluate(el=>getComputedStyle(el).pointerEvents),'none')
     await page.mouse.click(box.x+box.width/2,box.y+box.height/2)
     await list.getByRole('tab',{name:'First',selected:true}).waitFor()
-    assert.equal(await focused(),'first-tab')
+    actualFocus.push(await focused())
+    const trace=await page.evaluate(async()=>{
+      window.traceFocus('selected')
+      await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+      window.traceFocus('settled')
+      return window.focusLog
+    })
+    console.log(engine,'EVENT TARGET RELATED ACTIVE WASM ARIA-ACTIVE SELECTED PREVENTED')
+    for (const row of trace) console.log(engine,JSON.stringify(row))
     assert.deepEqual(await page.evaluate(()=>window.calls),['add','Later','First','Later','First','Later','Later','First'])
     console.log(engine,'shared UI heap, isolated fields, actions, disposal and independent region paints passed')
   } finally {await browser.close()}
 }
+assert.deepEqual(actualFocus,['first-tab','first-tab'])
