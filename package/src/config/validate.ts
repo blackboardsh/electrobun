@@ -19,7 +19,7 @@ function assertExactVersion(
 ): void {
 	if (!isValid(value)) {
 		throw new Error(
-			`${label} must be an exact version, got ${JSON.stringify(value)}. Versions must use strict SemVer 2.0.0${label === "build.odin.version" ? " or an Odin dev-YYYY-MM[a-z] release" : ""}; ranges, channels, paths, and aliases are not supported.`,
+			`${label} must be an exact version, got ${JSON.stringify(value)}. Versions must use strict SemVer 2.0.0${isValid === isExactOdinRelease ? " or an Odin dev-YYYY-MM[a-z] release" : ""}; ranges, channels, paths, and aliases are not supported.`,
 		);
 	}
 }
@@ -54,22 +54,23 @@ export function assertValidVersionPins(config: unknown): void {
 	const build = record(configRecord["build"]);
 	if (!build) return;
 
-	for (const language of ["zig", "rust", "go"] as const) {
+	assertNativeVersionPins(build, "build");
+	const sidecars = record(build["sidecars"]);
+	if (!sidecars) return;
+	for (const [name, value] of Object.entries(sidecars)) {
+		const helper = record(value);
+		if (helper) assertNativeVersionPins(helper, `build.sidecars.${name}`);
+	}
+}
+
+function assertNativeVersionPins(build: Record<string, unknown>, path: string): void {
+	for (const language of ["zig", "rust", "go", "odin"] as const) {
 		const languageConfig = record(build[language]);
 		if (!languageConfig || !Object.hasOwn(languageConfig, "version")) continue;
 		assertExactVersion(
 			languageConfig["version"],
-			`build.${language}.version`,
-			isStrictSemVer,
-		);
-	}
-
-	const odin = record(build["odin"]);
-	if (odin && Object.hasOwn(odin, "version")) {
-		assertExactVersion(
-			odin["version"],
-			"build.odin.version",
-			isExactOdinRelease,
+			`${path}.${language}.version`,
+			language === "odin" ? isExactOdinRelease : isStrictSemVer,
 		);
 	}
 }

@@ -1,42 +1,10 @@
-import type { ElectrobunConfig } from "./ElectrobunConfig";
-import type { SupportedOS, SupportedArch } from "../shared/platform";
+import type { ElectrobunConfig, SidecarConfig, SidecarTarget } from "./ElectrobunConfig";
 import { assertValidVersionPins } from "./validate";
 
-type Build = NonNullable<ElectrobunConfig["build"]>;
-type Source = NonNullable<Build["mainProcess"]>;
-export type SidecarTarget = `${SupportedOS}-${SupportedArch}`;
-type Launch = {
-	/** Permit arguments following the fixed entrypoint. Never a shell command. */
-	allowArgs: boolean;
-	/** Only these environment names may be supplied by the caller. */
-	env: string[];
-};
-
-type Options = {
-	[K in Source]: K extends "spark" | "hop"
-		? Omit<NonNullable<Build[K]>, "view" | "optimize"> & (K extends "spark" ? { optimize?: "releaseSmall" } : {})
-		: NonNullable<Build[K]>;
-};
-type SourceConfig = {
-	[K in Source]: { mainProcess: K; binary?: never }
-		& Pick<Partial<Options>, K>
-		& Partial<Record<Exclude<Source, K>, never>>;
-}[Source];
-type BinaryConfig = {
-	binary: string | Partial<Record<SidecarTarget, string>>;
-	mainProcess?: never;
-} & Partial<Record<Source, never>>;
-
-export type SidecarConfig = {
-	/** Project-relative directory. Source and file paths are relative to this root. */
-	root?: string;
-	/** Companion files to stage with their relative paths intact. */
-	files?: string[];
-	launch?: Partial<Launch>;
-} & (SourceConfig | BinaryConfig);
-
-/** Opt-in adapter contract. Do not expose on ElectrobunConfig until Hutch consumes it. */
-export type SidecarBuildConfig = Build & { sidecars?: Record<string, SidecarConfig> };
+export type { SidecarConfig, SidecarTarget } from "./ElectrobunConfig";
+export type SidecarBuildConfig = NonNullable<ElectrobunConfig["build"]>;
+type Source = NonNullable<SidecarBuildConfig["mainProcess"]>;
+type Launch = Required<NonNullable<SidecarConfig["launch"]>>;
 
 type StagedSidecar = { executable: string; launch: Launch } & (
 	| { runtime: "binary" | "zig" | "rust" | "go" | "odin"; entrypoint?: never }
@@ -165,10 +133,10 @@ function sourceOptions(runtime: Source, value: unknown, label: string) {
 				if (typeof v !== "boolean") throw new Error(`Invalid ${field}`);
 				break;
 			case "bytecode":
-				if (typeof v !== "boolean" && v !== "obfuscate") throw new Error(`Invalid ${field}`);
+				if (v !== false) throw new Error(`${field} is unsupported in sidecar releases`);
 				break;
 			case "sourcemap":
-				if (typeof v === "boolean" || v === "inline" || v === "linked" || v === "external") break;
+				if (v === false || v === "inline") break;
 				throw new Error(`Invalid ${field}`);
 			case "optimize":
 				if (v === "releaseSmall") break;
@@ -183,7 +151,7 @@ export type SidecarPlan = {
 	files: string[];
 	launch: Launch;
 } & ({ runtime: "binary"; binary: string } | {
-	[K in Exclude<Source, "hop">]: { runtime: K; options: Options[K] };
+	[K in Exclude<Source, "hop">]: { runtime: K; options: NonNullable<SidecarConfig[K]> };
 }[Exclude<Source, "hop">]);
 
 /**
@@ -234,7 +202,10 @@ export function planSidecars(
 			}
 			record(config, label, [...keys, "mainProcess", mainProcess]);
 			const { [mainProcess]: options = {} } = config;
-			unique(common.files, `${label} file`);
+			const output = mainProcess === "spark" || mainProcess === "hop" ? "main.wasm"
+				: mainProcess === "bun" || mainProcess === "cottontail" ? "index.js"
+				: target.startsWith("win-") ? `${name}.exe` : name;
+			unique([...common.files, output], `${label} file`);
 			plans[name] = {
 				...common,
 				runtime: mainProcess === "hop" ? "spark" : mainProcess,

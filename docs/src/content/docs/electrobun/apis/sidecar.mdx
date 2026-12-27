@@ -9,13 +9,78 @@ selects the executable and allowed launch options. Pass a declared name.
 Arguments are passed individually without a shell. Keep process control
 out of remote webviews and their RPC handlers.
 
+## Declare helpers
+
+Add `build.sidecars` to `electrobun.config.ts`. Each key is the name passed
+to `Sidecar.start`. Choose a source runtime with `mainProcess` or supply a
+prebuilt executable with `binary`. The helper runtime can differ from the
+app's main process.
+
+```ts
+import type { ElectrobunConfig } from "electrobun";
+
+export default {
+  app: { name: "Catalog", identifier: "com.example.catalog", version: "1.0.0" },
+  build: {
+    mainProcess: "bun",
+    sidecars: {
+      indexer: {
+        root: "workers/indexer",
+        mainProcess: "bun",
+        bun: { entrypoint: "index.ts" },
+        launch: { allowArgs: true },
+      },
+    },
+  },
+} satisfies ElectrobunConfig;
+```
+
+For a quick smoke test, put this in `workers/indexer/index.ts`.
+
+```ts
+if (process.argv.includes("--summary")) {
+  process.stdout.write(JSON.stringify({ count: 42 }) + "\n");
+}
+```
+
+The helper's `root` defaults to the project directory. Use paths relative
+to that root for the entrypoint, binary and any companion `files`.
+By default the caller cannot pass arguments or environment overrides.
+Enable only what you need with `launch.allowArgs` and `launch.env`, an
+array of permitted environment variable names.
+
+Hutch can build Bun, Cottontail, Spark, Zig, Rust, Go and Odin helpers.
+JavaScript helpers must bundle to one file. Use inline source maps if
+needed and leave Cottontail bytecode off. Headless Spark helpers ship
+Wasm (`releaseSmall`) without a view.
+
+For a prebuilt helper, provide one executable path or a map covering
+each target you ship. This example covers two targets. Windows requires
+an `.exe` file. Verify that Unix binaries are executable.
+
+```ts
+import type { ElectrobunConfig } from "electrobun";
+
+export const build = {
+  sidecars: {
+    reader: {
+      root: "vendor/reader",
+      binary: {
+        "macos-arm64": "macos/reader",
+        "win-x64": "windows/reader.exe",
+      },
+      files: ["data/schema.json"],
+    },
+  },
+} satisfies NonNullable<ElectrobunConfig["build"]>;
+```
+
 ## Check the packaged app
 
-**Preview.** Automatic packaging requires a sidecar-aware build of Hutch.
-The published Hutch versions pinned by this branch do not stage helpers.
-Adding an entry to an app config alone will not make the helper available.
+Use a Hutch build and Electrobun devkit that both support sidecars.
+Older toolchains may omit helpers even when the config type-checks.
 
-For an integration build, check the staged app before signing it. The
+Check the staged app before signing it. The
 optional supervisor library belongs beside the executable. Look for
 `libElectrobunSidecars.dylib` on macOS, `ElectrobunSidecars.dll` on Windows
 or `libElectrobunSidecars.so` on Linux. The executable directory must have

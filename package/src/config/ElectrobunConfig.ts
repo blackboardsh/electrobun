@@ -14,6 +14,42 @@ export type InstallerJSONValue =
 	| InstallerJSONValue[]
 	| { [key: string]: InstallerJSONValue };
 
+type AppBuild = NonNullable<ElectrobunConfig["build"]>;
+type SidecarSource = NonNullable<AppBuild["mainProcess"]>;
+export type SidecarTarget = `${"macos" | "win" | "linux"}-${"arm64" | "x64"}`;
+type SidecarLaunch = {
+	/** Permit arguments following the fixed entrypoint. Never a shell command. */
+	allowArgs: boolean;
+	/** Only these environment names may be supplied by the caller. */
+	env: string[];
+};
+
+// Only options that produce a standalone headless release artifact are supported.
+type SidecarOptions = {
+	[K in SidecarSource]: Omit<NonNullable<AppBuild[K]>, "view" | "optimize" | "sourcemap" | "bytecode">
+		& (K extends "spark" ? { optimize?: "releaseSmall" } : {})
+		& (K extends "bun" | "cottontail" ? { sourcemap?: false | "inline" } : {})
+		& (K extends "cottontail" ? { bytecode?: false } : {});
+};
+type SidecarSourceConfig = {
+	[K in SidecarSource]: { mainProcess: K; binary?: never }
+		& Pick<Partial<SidecarOptions>, K>
+		& Partial<Record<Exclude<SidecarSource, K>, never>>;
+}[SidecarSource];
+type SidecarBinaryConfig = {
+	/** A single executable or a path for each platform and architecture you ship. */
+	binary: string | Partial<Record<SidecarTarget, string>>;
+	mainProcess?: never;
+} & Partial<Record<SidecarSource, never>>;
+
+export type SidecarConfig = {
+	/** Project-relative directory. Source and file paths are relative to this root. */
+	root?: string;
+	/** Companion files to stage with their relative paths intact. */
+	files?: string[];
+	launch?: Partial<SidecarLaunch>;
+} & (SidecarSourceConfig | SidecarBinaryConfig);
+
 type BundlerOptions = {
 	external?: string[];
 	define?: Record<string, string>;
@@ -225,6 +261,9 @@ export interface ElectrobunConfig {
 		 * Defaults to Spark with a spark section, otherwise Bun for legacy projects.
 		 */
 		mainProcess?: "spark" | "hop" | "bun" | "cottontail" | "zig" | "rust" | "go" | "odin";
+
+		/** Named desktop helpers packaged by Hutch. Each uses its own mainProcess or binary. */
+		sidecars?: Record<string, SidecarConfig>;
 
 		/** Spark source or precompiled Wasm alongside view.html, style.css and an icon. */
 		spark?: {

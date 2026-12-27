@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import example from "./fixtures/sidecars.json";
-import { createSidecarManifest, planSidecars, validateSidecarManifest, type SidecarBuildConfig, type SidecarConfig } from "./sidecars";
+import { createSidecarManifest, planSidecars, validateSidecarManifest } from "./sidecars";
+import type { ElectrobunConfig } from "./ElectrobunConfig";
 
+type Build = NonNullable<ElectrobunConfig["build"]>;
+type SidecarConfig = NonNullable<Build["sidecars"]>[string];
 const target = "macos-arm64";
 const build = {
 	mainProcess: "spark",
@@ -18,7 +21,7 @@ const build = {
 			files: ["./lib/codec.dylib"],
 		},
 	},
-} satisfies SidecarBuildConfig;
+} satisfies Build;
 
 describe("sidecar plans", () => {
 	test("no helpers by default", () => {
@@ -77,7 +80,29 @@ describe("sidecar plans", () => {
 		const mixed: SidecarConfig = { mainProcess: "bun", binary: "x" };
 		// @ts-expect-error Options must match the selected runtime.
 		const wrong: SidecarConfig = { mainProcess: "rust", zig: {} };
-		for (const tool of [mixed, wrong]) expect(() => planSidecars({ tool }, target)).toThrow();
+		// @ts-expect-error Headless Spark helpers ship Wasm only.
+		const native: SidecarConfig = { mainProcess: "spark", spark: { optimize: "releaseFast" } };
+		// @ts-expect-error Keys combine a supported platform and architecture.
+		const unknown: SidecarConfig = { binary: { "windows-x64": "a.exe" } };
+		// @ts-expect-error The sidecar entrypoint must bundle to one file.
+		const extra: SidecarConfig = { mainProcess: "bun", bun: { sourcemap: "external" } };
+		// @ts-expect-error Hutch cannot produce bytecode for a Cottontail helper.
+		const bytecode: SidecarConfig = { mainProcess: "cottontail", cottontail: { bytecode: true } };
+		for (const tool of [mixed, wrong, native, unknown, extra, bytecode]) {
+			expect(() => planSidecars({ tool }, target)).toThrow();
+		}
+	});
+
+	test("companion files cannot replace generated helper outputs", () => {
+		for (const [mainProcess, file] of [
+			["spark", "main.wasm"], ["hop", "./MAIN.WASM"], ["bun", "index.js"],
+			["cottontail", "INDEX.js"], ["go", "Tool"],
+		] as const) {
+			expect(() => planSidecars({ tool: { mainProcess, files: [file] } }, target)).toThrow("Duplicate");
+		}
+		const windows = { tool: { mainProcess: "zig", files: ["tool.EXE"] } };
+		expect(() => planSidecars(windows, "win-x64")).toThrow("Duplicate");
+		expect(planSidecars(windows, target)["tool"]?.files).toEqual(["tool.EXE"]);
 	});
 
 	test("invalid options, traversal, ambiguous names and unsafe launch policies", () => {

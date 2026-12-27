@@ -53,6 +53,12 @@ describe("assertValidVersionPins", () => {
 		).not.toThrow();
 	});
 
+	it("accepts an independent toolchain pin on a sidecar", () => {
+		expect(() => assertValidVersionPins({
+			build: { sidecars: { parser: { mainProcess: "odin", odin: { version: "dev-2026-07a" } } } },
+		})).not.toThrow();
+	});
+
 	it("accepts an application config without product selection", () => {
 		expect(() =>
 			assertValidVersionPins({
@@ -93,5 +99,10 @@ describe("assertValidVersionPins", () => {
 				build: { [language]: { version } },
 			}),
 		).toThrow(`build.${language}.version must be an exact version`);
+		expect(() =>
+			assertValidVersionPins({
+				build: { sidecars: { parser: { mainProcess: language, [language]: { version } } } },
+			}),
+		).toThrow(`build.sidecars.parser.${language}.version must be an exact version`);
 	});
 });
