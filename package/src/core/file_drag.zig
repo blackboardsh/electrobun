@@ -6,7 +6,7 @@ const Status = @import("api.zig").Status;
 const allocator = std.heap.c_allocator;
 
 pub const DropWake = *const fn (u32) callconv(.c) void;
-pub const DragWake = *const fn (u64) callconv(.c) void;
+pub const DragWake = @import("operation_wake.zig").Wake;
 pub const Deliver = *const fn (u32, u64, f64, f64, u32, ?[*:0]const u8) callconv(.c) u32;
 pub const Install = *const fn (?*anyopaque, u32, u64, ?Deliver) callconv(.c) u32;
 pub const Done = *const fn (u64, u32, u32) callconv(.c) void;

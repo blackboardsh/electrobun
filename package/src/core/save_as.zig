@@ -3,7 +3,7 @@
 const std = @import("std");
 const Status = @import("api.zig").Status;
 
-pub const Wake = *const fn (u64) callconv(.c) void;
+pub const Wake = @import("operation_wake.zig").Wake;
 pub const Done = *const fn (u64, u32, ?[*:0]const u8) callconv(.c) void;
 pub const Cancel = *const fn (u64) callconv(.c) void;
 pub const Start = *const fn (?*anyopaque, u32, [*:0]const u8, [*:0]const u8, [*:0]const u8, u64, Done) callconv(.c) u32;

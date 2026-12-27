@@ -1,4 +1,5 @@
 const std = @import("std");
+const operation_wake = @import("operation_wake.zig");
 const api = @import("api.zig");
 const launch = @import("launch.zig");
 const builtin = @import("builtin");
@@ -4794,8 +4795,12 @@ export fn electrobunReadFileDrop(id: u32, dst: ?[*]u8, capacity: u32, out_length
     return target.read(dst, capacity, length, x, y, action);
 }
 
-export fn electrobunDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?file_drag.DragWake, out: ?*u64) api.Status {
-    return startDragFiles(id, paths, count, actions, wake, out, lookupOptionalNativeSymbol);
+export fn electrobunDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startDragFiles(id, paths, count, actions, if (wake) |call| .{ .token = call } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunDragFilesWithWake(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startDragFiles(id, paths, count, actions, if (wake) |call| .{ .plain = call } else null, out, lookupOptionalNativeSymbol);
 }
 
 fn startDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32, wake: ?file_drag.DragWake, out: ?*u64, comptime lookup: anytype) api.Status {
@@ -4831,7 +4836,7 @@ fn startDragFiles(id: u32, paths: ?file_drag.PathList, count: u32, actions: u32,
         source.published = true;
         break :blk if (source.status != .would_block) wake else null;
     };
-    if (notify) |dispatch| dispatch(token);
+    if (notify) |dispatch| dispatch.dispatch(token);
     return .ok;
 }
 
@@ -4844,7 +4849,7 @@ fn dragFilesDone(token: u64, status: u32, action: u32) callconv(.c) void {
         const source = drag.find(token) orelse return;
         break :blk source.finish(status, action);
     };
-    if (notify) |dispatch| dispatch(token);
+    if (notify) |dispatch| dispatch.dispatch(token);
 }
 
 export fn electrobunReadDragFiles(id: u32, token: u64, out_action: ?*u32) api.Status {
@@ -4908,7 +4913,7 @@ test "file drag routes only live views, copies payloads, and preserves failed re
             drag_wakes += 1;
         }
         fn begin() api.Status {
-            return startDragFiles(1, &files, 1, 1, dragWake, &token, lookup);
+            return startDragFiles(1, &files, 1, 1, .{ .token = dragWake }, &token, lookup);
         }
     };
     const t = std.testing;
@@ -4959,6 +4964,17 @@ test "file drag routes only live views, copies payloads, and preserves failed re
 
     try t.expectEqual(.invalid_argument, startDragFiles(1, &Mock.files, 65, 1, null, &Mock.token, Mock.lookup));
     try t.expectEqual(.invalid_argument, startDragFiles(1, &.{null}, 1, 1, null, &Mock.token, Mock.lookup));
+    const Plain = struct {
+        var count: u32 = 0;
+        fn ready() callconv(.c) void {
+            count += 1;
+        }
+    };
+    Mock.complete_inline = true;
+    try t.expectEqual(.ok, startDragFiles(1, &Mock.files, 1, 1, .{ .plain = Plain.ready }, &Mock.token, Mock.lookup));
+    try t.expectEqual(1, Plain.count);
+    try t.expectEqual(.ok, electrobunReleaseDragFiles(1, Mock.token));
+    Mock.complete_inline = false;
     Mock.result = 2;
     try t.expectEqual(.denied, Mock.begin());
     try t.expectEqual(0, Mock.token);
@@ -5355,8 +5371,12 @@ export fn isDockIconVisible() bool {
 const save_as = @import("save_as.zig");
 var save_dialogs: save_as.Registry = .{};
 
-export fn electrobunSaveAs(owner: u32, folder: ?[*:0]const u8, filename: ?[*:0]const u8, extensions: ?[*:0]const u8, wake: ?save_as.Wake, out: ?*u64) api.Status {
-    return startSaveAs(owner, folder orelse "", filename orelse "", extensions orelse "", wake, out, lookupOptionalNativeSymbol);
+export fn electrobunSaveAs(owner: u32, folder: ?[*:0]const u8, filename: ?[*:0]const u8, extensions: ?[*:0]const u8, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startSaveAs(owner, folder orelse "", filename orelse "", extensions orelse "", if (wake) |call| .{ .token = call } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunSaveAsWithWake(owner: u32, folder: ?[*:0]const u8, filename: ?[*:0]const u8, extensions: ?[*:0]const u8, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startSaveAs(owner, folder orelse "", filename orelse "", extensions orelse "", if (wake) |call| .{ .plain = call } else null, out, lookupOptionalNativeSymbol);
 }
 
 fn startSaveAs(owner: u32, folder: [*:0]const u8, filename: [*:0]const u8, extensions: [*:0]const u8, wake: ?save_as.Wake, out: ?*u64, comptime lookup: anytype) api.Status {
@@ -5394,7 +5414,7 @@ fn startSaveAs(owner: u32, folder: [*:0]const u8, filename: [*:0]const u8, exten
     entry.published = true;
     const notify = if (entry.status != .would_block) wake else null;
     window_registry_mutex.unlock(io);
-    if (notify) |dispatch| dispatch(token);
+    if (notify) |dispatch| dispatch.dispatch(token);
     return .ok;
 }
 
@@ -5403,7 +5423,7 @@ fn saveAsDone(token: u64, code: u32, path: ?[*:0]const u8) callconv(.c) void {
     window_registry_mutex.lockUncancelable(io);
     const notify = if (save_dialogs.find(token)) |entry| entry.complete(code, path) else null;
     window_registry_mutex.unlock(io);
-    if (notify) |dispatch| dispatch(token);
+    if (notify) |dispatch| dispatch.dispatch(token);
 }
 
 export fn electrobunReadSaveAs(owner: u32, token: u64, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
@@ -5428,7 +5448,7 @@ export fn electrobunCancelSaveAs(owner: u32, token: u64) api.Status {
         break :blk .{ entry.dismiss(), entry.wake };
     };
     dismiss.run();
-    if (notify) |dispatch| dispatch(token);
+    if (notify) |dispatch| dispatch.dispatch(token);
     return .ok;
 }
 
@@ -5494,7 +5514,7 @@ test "Save As publishes once, owns results and dismisses on teardown" {
             notifications += 1;
         }
         fn request() api.Status {
-            return startSaveAs(1, "", "name.txt", "txt", wake, &token, lookup);
+            return startSaveAs(1, "", "name.txt", "txt", .{ .token = wake }, &token, lookup);
         }
     };
     const t = std.testing;
@@ -5563,6 +5583,16 @@ test "Save As publishes once, owns results and dismisses on teardown" {
     try t.expectEqual(3, Mock.dismissals);
     try window_registry.put(1, state);
     Mock.close_inline = false;
+    const Plain = struct {
+        var count: u32 = 0;
+        fn ready() callconv(.c) void {
+            count += 1;
+        }
+    };
+    try t.expectEqual(.ok, startSaveAs(1, "", "name.txt", "txt", .{ .plain = Plain.ready }, &Mock.token, Mock.lookup));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, Mock.token));
+    try t.expectEqual(1, Plain.count);
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, Mock.token));
     const Race = struct {
         fn finish(handle: u64) void {
             saveAsDone(handle, 0, Mock.path);

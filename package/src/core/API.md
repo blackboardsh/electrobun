@@ -278,6 +278,13 @@ Linux manages only the app's own XDG autostart entry. Uninstall leaves
 externally edited entries untouched. OS or enterprise policy may still
 prevent an enabled app from starting.
 
+## Operation notifications
+
+`electrobunSaveAsWithWake` and `electrobunDragFilesWithWake` use the same ABI as
+their respective operations below except that the wake argument has type
+`void (*wake)(void)`. Hosts that use these entry points check their outstanding
+tokens for completion on wake and after registration, since completion can be
+inline. Each operation retains its own callback. Read and release rules are unchanged.
 ## Native Save As
 
 ```c
