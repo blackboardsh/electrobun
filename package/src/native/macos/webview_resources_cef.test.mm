@@ -94,7 +94,7 @@ static void checkNestedClose(NSWindow *window) {
   });
 }
 
-static void checkNestedPresent(NSWindow *window) {
+static void checkNestedPresent(NSWindow *window, bool remove) {
   auto owner = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
   wgpuRunGPUTest(owner);
   dispatch_async(dispatch_get_main_queue(), ^{
@@ -102,17 +102,28 @@ static void checkNestedPresent(NSWindow *window) {
     auto timer = g_cubeTimer;
     fake::deliverAdapter();
     CAMetalLayer *layer = (CAMetalLayer *)owner.nsView.layer;
-    fake::gpu.beforePresent = [] {
+    auto drawable = owner.nsView;
+    auto close = +[] {
       fake::gpu.beforePresent = nullptr;
       closeGPUInteractions(nil);
       assert(!g_cubeSession && !g_cubeTimer && !g_cubeView);
       // The surface must be released only after leaving the driver.
       assert(surfaceOwner.window);
     };
+    auto detach = +[] {
+      fake::gpu.beforePresent = nullptr;
+      WGPUViewImpl *target = globalWGPUViews[@(viewID)];
+      wgpuViewRemove(target);
+      assert(!g_cubeSession && !g_cubeTimer && !g_cubeView);
+      assert(target.isRemoved && !globalWGPUViews[@(viewID)] && surfaceOwner.window);
+    };
+    fake::gpu.beforePresent = remove ? detach : close;
     tickCube(layer);
     assert(!fake::gpu.beforePresent);
     checkStopped(timer);
+    if (remove) assert(!drawable.superview && !owner.nsView);
     wgpuViewRemove(owner);
+    if (!remove) return checkNestedPresent(window, true);
     checkNestedClose(window);
   });
 }
@@ -142,7 +153,7 @@ static void checkRendering(NSWindow *window, AbstractView *owner) {
     wgpuViewRemove(owner);
     assert(destroyed);
     checkStopped(timer);
-    checkNestedPresent(window);
+    checkNestedPresent(window, false);
   });
 }
 
@@ -176,9 +187,14 @@ static void run() {
   dispatch_async(dispatch_get_main_queue(), ^{
     checkRunning(first);
     auto timer = g_cubeTimer;
+    NSView *oldDrawable = first.nsView;
+    ContainerView *container = (ContainerView *)oldDrawable.superview;
+    assert([container.abstractViews containsObject:first]);
     wgpuRunGPUTest(first);
     auto replacement = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
     checkStopped(timer);
+    assert(first.isRemoved && !first.nsView && !oldDrawable.superview);
+    assert(![container.abstractViews containsObject:first]);
     deliverRetiredAdapter();
     fake::checkHandles(true);
     wgpuRunGPUTest(replacement);
@@ -186,6 +202,7 @@ static void run() {
     dispatch_async(dispatch_get_main_queue(), ^{
       assert(g_cubeGeneration == before + 2);
       wgpuViewRemove(first);
+      assert(globalWGPUViews[@(viewID)] == replacement);
       checkRendering(window, replacement);
     });
   });
