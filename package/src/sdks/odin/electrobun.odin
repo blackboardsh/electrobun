@@ -43,6 +43,9 @@ Error :: enum {
 	UpdaterUnavailable,
 	UpdaterRejected,
 	UpdaterSchemaMismatch,
+	InvalidPNG,
+	InvalidNotification,
+	InvalidTrayValue,
 }
 
 // ---------------------------------------------------------------------------
@@ -371,6 +374,27 @@ NotificationOptions :: struct {
 	body:     string,
 	subtitle: string,
 	silent:   bool,
+}
+
+// Use defaultInteractiveNotificationOptions for foreground presentation. The click
+// identifier is supplied by the app. Data is borrowed through submission.
+InteractiveNotificationOptions :: struct {
+	id:              string,
+	title:           string,
+	body:            string,
+	subtitle:        string,
+	silent:          bool,
+	showWhenFocused: bool,
+	data:            json.Value,
+}
+
+defaultInteractiveNotificationOptions :: proc(id, title: string) -> InteractiveNotificationOptions {
+	return {id = id, title = title, showWhenFocused = true}
+}
+
+NotificationCapabilities :: struct {
+	click_events:            bool,
+	foreground_presentation: bool,
 }
 
 Cookie :: struct {
@@ -714,6 +738,10 @@ getFrame :: proc(self: BrowserWindowRef) -> (Rect, Error) {
 	return getWindowFrame(self.registry.core, self.id)
 }
 
+getContentBounds :: proc(self: BrowserWindowRef) -> (Rect, Error) {
+	return getWindowContentBounds(self.registry.core, self.id)
+}
+
 windowSetWindowButtonPosition :: proc(self: BrowserWindowRef, x: f64, y: f64) -> Error {
 	return coreSetWindowButtonPosition(self.registry.core, self.id, x, y)
 }
@@ -939,6 +967,12 @@ GetCstringFn :: proc "c" () -> cstring
 CaptureScreenRegionFn :: proc "c" (f64, f64, u32, u32, rawptr, u64) -> bool
 CstringToBoolFn :: proc "c" (cstring) -> bool
 CstringVoidFn :: proc "c" (cstring)
+ListWindowIdsFn :: proc "c" ([^]u32, u32, ^u32) -> u32
+ClipboardCopyPNGFn :: proc "c" ([^]u8, uintptr) -> uintptr
+ClipboardWriteImageFn :: proc "c" (rawptr, u64)
+NotificationCapabilitiesFn :: proc "c" () -> i32
+NotificationHandler :: proc "c" (u32, cstring)
+SetNotificationHandlerFn :: proc "c" (NotificationHandler) -> bool
 ShowNotificationFn :: proc "c" (cstring, cstring, cstring, bool)
 VoidFn :: proc "c" ()
 SetMenuFn :: proc "c" (cstring, StatusItemHandler)
@@ -993,6 +1027,9 @@ Symbols :: struct {
 	centerWindow:                           WindowIdFn,
 	setWindowSize:                          SetWindowXYFn,
 	setWindowFrame:                         SetWindowFrameFn,
+	electrobunListWindowIds:                ListWindowIdsFn,
+	getWindowContentSize:                   GetWindowPointFn,
+	getWindowContentOrigin:                 GetWindowPointFn,
 	getWindowFrame:                         GetWindowFrameFn,
 	closeWindow:                            WindowIdFn,
 	requestWindowClose:                     WindowIdFn,
@@ -1004,6 +1041,7 @@ Symbols :: struct {
 	webviewCanGoForward:                    WindowIdBoolFn,
 	webviewGoBack:                          WindowIdFn,
 	webviewGoForward:                       WindowIdFn,
+	webviewFocus:                           WindowIdFn,
 	webviewReload:                          WindowIdFn,
 	webviewRemove:                          WindowIdFn,
 	setWebviewHTMLContent:                  IdCstringFn,
@@ -1052,6 +1090,8 @@ Symbols :: struct {
 	createTray:                             CreateTrayFn,
 	showTray:                               WindowIdBoolFn,
 	hideTray:                               WindowIdFn,
+	setTrayImage:                           IdCstringFn,
+	setTrayMenu:                            IdCstringFn,
 	setTrayTitle:                           IdCstringFn,
 	removeTray:                             WindowIdFn,
 	getTrayBounds:                          GetTrayBoundsFn,
@@ -1065,6 +1105,11 @@ Symbols :: struct {
 	showItemInFolder:                       CstringVoidFn,
 	openExternal:                           CstringToBoolFn,
 	openPath:                               CstringToBoolFn,
+	notificationCapabilities:               NotificationCapabilitiesFn,
+	setNotificationHandler:                 SetNotificationHandlerFn,
+	showNotificationWithOptions:            CstringToBoolFn,
+	clipboardCopyPNG:                       ClipboardCopyPNGFn,
+	clipboardWriteImage:                    ClipboardWriteImageFn,
 	showNotification:                       ShowNotificationFn,
 	clipboardReadText:                      GetCstringFn,
 	clipboardWriteText:                     CstringVoidFn,
@@ -1106,6 +1151,7 @@ Symbols :: struct {
 Core :: struct {
 	allocator: runtime.Allocator,
 	symbols:   Symbols,
+	notification_registration: u64,
 	updater_configured: bool,
 }
 
@@ -1146,6 +1192,7 @@ coreLoad :: proc(allocator := context.allocator) -> (core: Core, err: Error) {
 }
 
 coreClose :: proc(self: ^Core) {
+	release_notification_handler(self)
 	// Join workers started through this application handle before unloading.
 	// Normal applications use one Core handle; an unused secondary handle
 	// must not shut down the process-wide updater.
@@ -2122,6 +2169,51 @@ getWindowFrame :: proc(self: ^Core, window_id: u32) -> (frame: Rect, err: Error)
 	return Rect{x = x, y = y, width = width, height = height}, .None
 }
 
+// Return the client area in window-local logical coordinates.
+getWindowContentBounds :: proc(self: ^Core, window_id: u32) -> (bounds: Rect, err: Error) {
+	if self.symbols.getWindowContentSize == nil { return {}, .MissingCoreSymbol }
+	self.symbols.getWindowContentSize(window_id, &bounds.width, &bounds.height)
+	ensure_last_call_succeeded(self) or_return
+	if !(bounds.width > 0 && bounds.height > 0) { return {}, .ElectrobunCoreFailure }
+	return bounds, .None
+}
+
+// The content origin is a separate desktop-coordinate query.
+getWindowContentOrigin :: proc(self: ^Core, window_id: u32) -> (origin: Point, err: Error) {
+	if self.symbols.getWindowContentOrigin == nil { return {}, .MissingCoreSymbol }
+	self.symbols.getWindowContentOrigin(window_id, &origin.x, &origin.y)
+	ensure_last_call_succeeded(self) or_return
+	return origin, .None
+}
+
+// Caller owns the slice and calls delete(ids, core.allocator). The sorted IDs
+// are borrowed snapshots. Closing a window can invalidate its ID at any time.
+listWindowIds :: proc(self: ^Core) -> ([]u32, Error) {
+	list := self.symbols.electrobunListWindowIds
+	if list == nil { return nil, .MissingCoreSymbol }
+	BUFFER_TOO_SMALL :: 7
+	count: u32
+	status := list(nil, 0, &count)
+	if status == 0 && count == 0 { return nil, .None }
+	if status != BUFFER_TOO_SMALL { return nil, .ElectrobunCoreFailure }
+
+	// Windows can open and close between calls. Bound retries and return an
+	// exact allocation so the caller can free it with any Odin allocator.
+	for _ in 0..<3 {
+		if count == 0 || u64(count) > u64(max(int)) / size_of(u32) {
+			return nil, .ElectrobunCoreFailure
+		}
+		ids, alloc_err := make([]u32, int(count), self.allocator)
+		if alloc_err != nil { return nil, .AllocationFailed }
+		status = list(raw_data(ids), count, &count)
+		if status == 0 && count == u32(len(ids)) { return ids, .None }
+		delete(ids, self.allocator)
+		if status == 0 && count == 0 { return nil, .None }
+		if status != 0 && status != BUFFER_TOO_SMALL { break }
+	}
+	return nil, .ElectrobunCoreFailure
+}
+
 closeWindow :: proc(self: ^Core, window_id: u32) -> Error {
 	self.symbols.closeWindow(window_id)
 	return ensure_last_call_succeeded(self)
@@ -2238,6 +2330,12 @@ webviewGoBack :: proc(self: ^Core, webview_id: u32) -> Error {
 
 webviewGoForward :: proc(self: ^Core, webview_id: u32) -> Error {
 	self.symbols.webviewGoForward(webview_id)
+	return ensure_last_call_succeeded(self)
+}
+
+webviewFocus :: proc(self: ^Core, webview_id: u32) -> Error {
+	if self.symbols.webviewFocus == nil { return .MissingCoreSymbol }
+	self.symbols.webviewFocus(webview_id)
 	return ensure_last_call_succeeded(self)
 }
 
@@ -2459,12 +2557,22 @@ sendInternalMessageToWebview :: proc(self: ^Core, webview_id: u32, message: any)
 }
 
 createTray :: proc(self: ^Core, options: TrayOptions) -> (tray_id: u32, err: Error) {
+	return createTrayWithHandler(self, options, nil)
+}
+
+// The action string is borrowed for the duration of the callback.
+createTrayWithHandler :: proc(self: ^Core, options: TrayOptions, handler: StatusItemHandler) -> (tray_id: u32, err: Error) {
+	if strings.contains(options.image, "\x00") || strings.contains(options.title, "\x00") {
+		return 0, .InvalidTrayValue
+	}
 	title_z := dupe_cstring(self, options.title)
+	if title_z == nil { return 0, .AllocationFailed }
 	defer delete(title_z, self.allocator)
 	image_z := dupe_cstring(self, options.image)
+	if image_z == nil { return 0, .AllocationFailed }
 	defer delete(image_z, self.allocator)
 
-	tray_id = self.symbols.createTray(title_z, image_z, options.is_template, options.width, options.height, nil)
+	tray_id = self.symbols.createTray(title_z, image_z, options.is_template, options.width, options.height, handler)
 	if tray_id == 0 {
 		return 0, error_from_last_error(last_error_string(self))
 	}
@@ -2501,6 +2609,26 @@ setTrayTitle :: proc(self: ^Core, tray_id: u32, title: string) -> Error {
 	title_z := dupe_cstring(self, title)
 	defer delete(title_z, self.allocator)
 	self.symbols.setTrayTitle(tray_id, title_z)
+	return ensure_last_call_succeeded(self)
+}
+
+setTrayImage :: proc(self: ^Core, tray_id: u32, image: string) -> Error {
+	if self.symbols.setTrayImage == nil { return .MissingCoreSymbol }
+	if strings.contains(image, "\x00") { return .InvalidTrayValue }
+	image_z := dupe_cstring(self, image)
+	if image_z == nil { return .AllocationFailed }
+	defer delete(image_z, self.allocator)
+	self.symbols.setTrayImage(tray_id, image_z)
+	return ensure_last_call_succeeded(self)
+}
+
+setTrayMenuJson :: proc(self: ^Core, tray_id: u32, menu_json: string) -> Error {
+	if self.symbols.setTrayMenu == nil { return .MissingCoreSymbol }
+	if strings.contains(menu_json, "\x00") { return .InvalidTrayValue }
+	menu_z := dupe_cstring(self, menu_json)
+	if menu_z == nil { return .AllocationFailed }
+	defer delete(menu_z, self.allocator)
+	self.symbols.setTrayMenu(tray_id, menu_z)
 	return ensure_last_call_succeeded(self)
 }
 
@@ -2660,6 +2788,113 @@ showMessageBox :: proc(self: ^Core, options: MessageBoxOptions) -> (response: c.
 	)
 	ensure_last_call_succeeded(self) or_return
 	return response, .None
+}
+
+// These flags describe the native implementation, not OS permission.
+notificationCapabilities :: proc(self: ^Core) -> NotificationCapabilities {
+	if self.symbols.notificationCapabilities == nil { return {} }
+	flags := self.symbols.notificationCapabilities()
+	return {
+		click_events = flags & 1 != 0 && self.symbols.setNotificationHandler != nil,
+		foreground_presentation = flags & 2 != 0 && self.symbols.showNotificationWithOptions != nil,
+	}
+}
+
+// Register and close on the application thread. The process has one listener.
+// Track its registration so closing a superseded Core leaves the new one alone.
+@(private = "file")
+notification_generation: u64
+
+// The second parameter is borrowed JSON {id, data?, actionIdentifier} valid
+// until the C callback returns. The first parameter is reserved (always zero).
+// Pass nil to detach. Already executing callbacks may finish after detachment.
+setNotificationHandler :: proc(self: ^Core, handler: NotificationHandler) -> Error {
+	if self.symbols.setNotificationHandler == nil { return .MissingCoreSymbol }
+	if !self.symbols.setNotificationHandler(handler) { return .ElectrobunCoreFailure }
+	notification_generation += 1
+	self.notification_registration = handler != nil ? notification_generation : 0
+	return .None
+}
+
+@(private = "file")
+release_notification_handler :: proc(self: ^Core) {
+	if self.notification_registration != 0 && self.notification_registration == notification_generation {
+		setNotificationHandler(self, nil)
+	}
+}
+
+@(private = "file")
+valid_notification_data :: proc(value: json.Value, remaining: ^int, depth := 0) -> bool {
+	// Bound nesting before marshalling, including caller-created cycles.
+	if depth > 64 || remaining^ <= 0 { return false }
+	remaining^ -= 1
+	switch v in value {
+	case json.Array:
+		for child in v {
+			if !valid_notification_data(child, remaining, depth + 1) { return false }
+		}
+	case json.Object:
+		for _, child in v {
+			if !valid_notification_data(child, remaining, depth + 1) { return false }
+		}
+	case json.Float: return !math.is_nan(v) && !math.is_inf(v)
+	case json.String: return len(v) <= 64 * 1024
+	case json.Integer, json.Boolean, json.Null, nil:
+	}
+	return true
+}
+
+showNotificationWithOptions :: proc(self: ^Core, options: InteractiveNotificationOptions) -> Error {
+	if self.symbols.showNotificationWithOptions == nil { return .MissingCoreSymbol }
+	MAX_BYTES :: 64 * 1024
+	remaining := int(MAX_BYTES)
+	if len(options.id) < 1 || len(options.id) > 256 ||
+	   len(options.title) + len(options.body) + len(options.subtitle) > MAX_BYTES ||
+	   !valid_notification_data(options.data, &remaining) {
+		return .InvalidNotification
+	}
+	// Encode directly into the wire buffer, including room for the C terminator.
+	storage, alloc_err := make([]byte, MAX_BYTES + 1, self.allocator)
+	if alloc_err != nil { return .AllocationFailed }
+	defer delete(storage, self.allocator)
+	builder := strings.builder_from_bytes(storage[:MAX_BYTES])
+	format := json.Marshal_Options{spec = .JSON}
+	if json.marshal_to_builder(&builder, options, &format) != nil { return .InvalidNotification }
+	storage[len(builder.buf)] = 0
+	if !self.symbols.showNotificationWithOptions(cstring(raw_data(storage))) { return .ElectrobunCoreFailure }
+	return .None
+}
+
+CLIPBOARD_PNG_LIMIT :: 16 << 20
+@(private = "file")
+PNG_SIGNATURE :: "\x89PNG\r\n\x1a\n"
+
+// No image returns (nil, .None). Caller owns non-nil bytes and must call
+// delete(png, core.allocator). Core frees the native wrapper's allocation.
+clipboardReadPNG :: proc(self: ^Core) -> ([]u8, Error) {
+	read := self.symbols.clipboardCopyPNG
+	if read == nil { return nil, .MissingCoreSymbol }
+	size := read(nil, 0)
+	if size == 0 { return nil, .None }
+	if size < len(PNG_SIGNATURE) || size > CLIPBOARD_PNG_LIMIT { return nil, .InvalidPNG }
+	png, alloc_err := make([]u8, int(size), self.allocator)
+	if alloc_err != nil { return nil, .AllocationFailed }
+	// Another application can replace the clipboard between these calls.
+	if read(raw_data(png), size) != size || !strings.has_prefix(string(png), PNG_SIGNATURE) {
+		delete(png, self.allocator)
+		return nil, .InvalidPNG
+	}
+	return png, .None
+}
+
+// Accept PNG bytes only. The native void API confirms dispatch, not OS delivery.
+clipboardWritePNG :: proc(self: ^Core, png: []u8) -> Error {
+	if self.symbols.clipboardWriteImage == nil { return .MissingCoreSymbol }
+	if len(png) > CLIPBOARD_PNG_LIMIT || !strings.has_prefix(string(png), PNG_SIGNATURE) {
+		return .InvalidPNG
+	}
+	self.symbols.clipboardWriteImage(raw_data(png), u64(len(png)))
+	return ensure_last_call_succeeded(self)
 }
 
 showNotification :: proc(self: ^Core, options: NotificationOptions) -> Error {
@@ -2973,7 +3208,7 @@ error_from_last_error :: proc(message: string) -> Error {
 @(private = "file")
 missing_symbol_name :: proc(table: ^$T) -> (name: string, missing: bool) {
 	for field in reflect.struct_fields_zipped(T) {
-		if field.name == "__handle" || !reflect.is_procedure(field.type) || optional_insights_symbol(field.name) {
+		if field.name == "__handle" || !reflect.is_procedure(field.type) || optional_core_symbol(field.name) {
 			continue
 		}
 		field_ptr := rawptr(uintptr(table) + field.offset)
@@ -2985,8 +3220,12 @@ missing_symbol_name :: proc(table: ^$T) -> (name: string, missing: bool) {
 }
 
 @(private = "file")
-optional_insights_symbol :: proc(name: string) -> bool {
+optional_core_symbol :: proc(name: string) -> bool {
 	switch name {
+	case "electrobunListWindowIds", "getWindowContentSize", "getWindowContentOrigin", "webviewFocus",
+	     "setTrayImage", "setTrayMenu", "notificationCapabilities", "setNotificationHandler",
+	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
+		return true
 	case "updaterConfigure", "updaterRequest", "updaterGetState", "updaterGetEvents", "updaterShutdown":
 		return true
 	case "installationConfigure", "getInstallationId":
