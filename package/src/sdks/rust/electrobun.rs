@@ -1046,7 +1046,8 @@ impl ResourceWebview<'_> {
 }
 
 // Match CefWebviewResources::reserved for the initial navigation only.
-// The browser can resolve dot segments before native request interception.
+// The browser lets ".." pop an empty segment in "a//..". Only leading
+// empties can be ignored because CEF compares the first nonempty segment.
 fn reserved_resource_route(path: &str) -> bool {
     const ROUTE: &[u8] = b"__electrobun_resource";
     if path.starts_with("/__electrobun_resource/") {
@@ -1075,7 +1076,8 @@ fn reserved_resource_route(path: &str) -> bool {
             part = &decoded;
         }
         match part {
-            b"" | b"." => continue,
+            b"" if depth == 0 => continue,
+            b"." => continue,
             b".." => depth = depth.saturating_sub(1),
             _ => {
                 if depth == 0 {
