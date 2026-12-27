@@ -1025,7 +1025,9 @@ fn resource(name: []const u8) ![:0]u8 {
 }
 
 fn read(name: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), try resource(name), a, .limited(16 << 20));
+    const path = try resource(name);
+    defer a.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), path, a, .limited(16 << 20));
 }
 
 fn installTray() !void {
@@ -1325,14 +1327,23 @@ pub fn main(init: std.process.Init) !void {
         try rt.defineHandler(scope, item.name, .{ .func = handler, .ctx = @ptrCast(@constCast(&item.name)) });
     }
     loop.post(0, null, begin);
+    // Keep decoded identity and version from one bounded read alive through
+    // the event loop. In particular, escaped strings belong to the parser.
+    var metadata = std.heap.ArenaAllocator.init(a);
+    defer metadata.deinit();
     if (launched) {
-        const info = try eb.resolveAppInfoFromBundle(a, &paths);
-        app_info = info.borrowed();
-        const metadata = try read("version.json");
-        defer a.free(metadata);
-        const parsed = try std.json.parseFromSlice(struct { version: []const u8 = "" }, a, metadata, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        app_version = try a.dupe(u8, parsed.value.version);
+        const path = try resource("version.json");
+        defer a.free(path);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(eb.defaultIo(), path, a, .limited(1 << 20));
+        defer a.free(bytes);
+        const info = try std.json.parseFromSliceLeaky(struct {
+            identifier: []const u8,
+            name: []const u8,
+            channel: []const u8,
+            version: []const u8 = "",
+        }, metadata.allocator(), bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        app_info = .{ .identifier = info.identifier, .name = info.name, .channel = info.channel };
+        app_version = info.version;
     }
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);

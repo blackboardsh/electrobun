@@ -766,6 +766,7 @@ pub fn resolveBundlePaths(allocator: std.mem.Allocator) !BundlePaths {
 
     const exe_dir_name = std.fs.path.dirname(exe_path) orelse return error.InvalidExePath;
     const exe_dir = try allocator.dupe(u8, exe_dir_name);
+    errdefer allocator.free(exe_dir);
     const resources_dir = try std.fs.path.join(allocator, &.{ exe_dir_name, "..", "Resources" });
 
     return .{
@@ -781,22 +782,34 @@ pub fn resolveAppInfoFromBundle(allocator: std.mem.Allocator, bundle_paths: *con
     const version_json = try readFileAlloc(allocator, version_json_path);
     defer allocator.free(version_json);
 
-    const ParsedAppInfo = struct {
-        identifier: []const u8,
-        name: []const u8,
-        channel: []const u8,
-    };
-
-    var parsed = try std.json.parseFromSlice(ParsedAppInfo, allocator, version_json, .{
-        .ignore_unknown_fields = true,
-    });
+    const parsed = try parseBundleIdentity(allocator, version_json);
     defer parsed.deinit();
-
+    const identifier = try allocator.dupe(u8, parsed.value.identifier);
+    errdefer allocator.free(identifier);
+    const name = try allocator.dupe(u8, parsed.value.name);
+    errdefer allocator.free(name);
     return .{
-        .identifier = try allocator.dupe(u8, parsed.value.identifier),
-        .name = try allocator.dupe(u8, parsed.value.name),
+        .identifier = identifier,
+        .name = name,
         .channel = try allocator.dupe(u8, parsed.value.channel),
     };
+}
+
+fn parseBundleIdentity(allocator: std.mem.Allocator, json: []const u8) !std.json.Parsed(AppInfo) {
+    return std.json.parseFromSlice(AppInfo, allocator, json, .{ .ignore_unknown_fields = true });
+}
+
+test "bundle identity reads escaped names and requires the channel from the same metadata" {
+    const a = std.testing.allocator;
+    const parsed = try parseBundleIdentity(a,
+        \\{"identifier":"app.example","name":"Tea \u0026 toast","channel":"canary","version":"1"}
+    );
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("Tea & toast", parsed.value.name);
+    try std.testing.expect(parsed.value.isPackaged());
+    try std.testing.expectError(error.MissingField, parseBundleIdentity(a,
+        \\{"identifier":"app.example","name":"Foo"}
+    ));
 }
 
 /// Reads `runtime.exitOnLastWindowClosed` out of the bundled
@@ -2164,9 +2177,9 @@ pub const Core = struct {
         defer self.allocator.free(version_path);
         const version_json = try readFileAlloc(self.allocator, version_path);
         defer self.allocator.free(version_json);
-        const app_info = try resolveAppInfoFromBundle(self.allocator, bundle_paths);
-        defer app_info.deinit(self.allocator);
-        const paths = try Paths.resolve(self.allocator, app_info.borrowed());
+        const identity = try parseBundleIdentity(self.allocator, version_json);
+        defer identity.deinit();
+        const paths = try Paths.resolve(self.allocator, identity.value);
         defer paths.deinit(self.allocator);
         const storage_path = try std.fs.path.join(self.allocator, &.{ paths.userData, "insights" });
         defer self.allocator.free(storage_path);
