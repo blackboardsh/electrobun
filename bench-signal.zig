@@ -14,7 +14,7 @@ const Original = struct {
         if (self.heap) |s| allocator.free(s);
     }
 };
-const Candidate = Original;
+const Candidate = @import("package/src/hop/native/guest_string.zig").Temporary;
 var memory: [1024]u8 align(4) = undefined;
 const names = [_][]const u8{ "seats", "first", "last", "admission", "session", "type", "isMotion", "isArt", "reminder", "notice", "2 guests", "3 guests", "Typography", "Reminder off" };
 fn guestOffset(index: usize) i32 {
