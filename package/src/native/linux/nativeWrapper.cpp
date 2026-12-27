@@ -350,7 +350,6 @@ void initializeGTK();
 
 // X11 Window structure to replace GTK windows
 struct X11Window {
-    X11EventSource events;
     Display* display;
     Window window;
     uint32_t windowId;
@@ -406,6 +405,8 @@ struct X11Window {
             requestedGeometry.hasSize = false;
         }
     }
+
+    X11EventSource events;
 
     X11Window() : display(nullptr), window(0), windowId(0), x(0), y(0), width(800), height(600), closeCallback(nullptr), shouldCloseCallback(nullptr), moveCallback(nullptr), resizeCallback(nullptr), focusCallback(nullptr), blurCallback(nullptr), keyCallback(nullptr), transparent(false) {}
 };
@@ -6161,6 +6162,27 @@ static std::shared_ptr<ContainerView> getContainerViewForWindow(GtkWidget* windo
     return nullptr;
 }
 
+// GTK_IS_WIDGET dereferences a GTypeInstance. Opaque SDK handles can
+// instead point to a plain X11Window. Compare pointer identities first:
+// createGTKWindow is also callable directly in CEF-enabled processes.
+static bool usesGtkWindow(void* raw) {
+    // Only inspect the opposite registry, normally empty.
+    if (isCEFAvailable()) {
+        std::lock_guard<std::mutex> lock(g_containersMutex);
+        for (const auto& entry : g_containers) {
+            if (entry.second && entry.second->window == raw) return true;
+        }
+        return false;
+    }
+    // GTK teardown may have unregistered the container already. Keep that
+    // path working without ever asking GTK to inspect a live X11 parent.
+    std::lock_guard<std::mutex> lock(g_x11WindowsMutex);
+    for (const auto& entry : g_x11_windows) {
+        if (entry.second.get() == raw) return false;
+    }
+    return true;
+}
+
 // Menu item click callback
 static void onMenuItemActivate(GtkMenuItem* menuItem, gpointer userData) {
     MenuItemData* itemData = static_cast<MenuItemData*>(userData);
@@ -6733,7 +6755,7 @@ static void autoSetWindowIcon(void* window) {
     GdkPixbuf* pixbuf = gdk_pixbuf_new_from_file(iconPath, &error);
     
     if (pixbuf) {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             gtk_window_set_icon(GTK_WINDOW(window), pixbuf);
         } else {
             // For X11/CEF windows
@@ -7798,7 +7820,7 @@ void setGTKWindowTitle(void* window, const char* title) {
 
 // Cross-platform compatible function for Linux
 ELECTROBUN_EXPORT void setWindowTitle(void* window, const char* title) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         setX11WindowTitle(window, title);
     } else {
         setGTKWindowTitle(window, title);
@@ -7885,7 +7907,7 @@ void activateGTKWindow(void* window) {
 }
 
 ELECTROBUN_EXPORT void showWindow(void* window, bool activate) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         if (activate) {
             showX11Window(window);
         } else {
@@ -7901,7 +7923,7 @@ ELECTROBUN_EXPORT void showWindow(void* window, bool activate) {
 }
 
 ELECTROBUN_EXPORT void activateWindow(void* window) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         activateX11Window(window);
     } else {
         activateGTKWindow(window);
@@ -7925,7 +7947,7 @@ void hideGTKWindow(void* window) {
 }
 
 ELECTROBUN_EXPORT void hideWindow(void* window) {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
         hideX11Window(window);
     } else {
         hideGTKWindow(window);
@@ -7952,7 +7974,7 @@ bool isGTKWindowVisible(void* window) {
 }
 
 ELECTROBUN_EXPORT bool isWindowVisible(void* window) {
-    return isCEFAvailable() ? isX11WindowVisible(window) : isGTKWindowVisible(window);
+    return !usesGtkWindow(window) ? isX11WindowVisible(window) : isGTKWindowVisible(window);
 }
 
 // Cross-platform compatible function for Linux - return dummy style mask
@@ -11076,7 +11098,7 @@ static gboolean onWindowDragButtonRelease(GtkWidget* widget, GdkEventButton* eve
 
 ELECTROBUN_EXPORT void startWindowMove(void *window) {
   dispatch_sync_main_void([&]() {
-    if (isCEFAvailable()) {
+    if (!usesGtkWindow(window)) {
       // CEF is always forced to X11 mode (--ozone-platform=x11 / --use-x11),
       // so _NET_WM_MOVERESIZE works even on Wayland via XWayland.
       X11Window *x11win = static_cast<X11Window *>(window);
@@ -12263,7 +12285,7 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
     
     dispatch_sync_main_void([&]() {
         // Check if it's a GTK window first
-        if (!isCEFAvailable()) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             
             // Find the container for this window to get the windowId and callback.
@@ -12368,7 +12390,7 @@ ELECTROBUN_EXPORT void requestWindowClose(void* window) {
     if (!window || g_shuttingDown.load()) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             gtk_window_close(GTK_WINDOW(window));
             return;
         }
@@ -12394,7 +12416,7 @@ ELECTROBUN_EXPORT void minimizeWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_iconify(GTK_WINDOW(gtkWindow));
@@ -12413,7 +12435,7 @@ ELECTROBUN_EXPORT void restoreWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_deiconify(GTK_WINDOW(gtkWindow));
@@ -12483,7 +12505,7 @@ ELECTROBUN_EXPORT bool isWindowMinimized(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GdkWindow* gdkWindow = gtk_widget_get_window(gtkWindow);
@@ -12548,7 +12570,7 @@ ELECTROBUN_EXPORT void maximizeWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_maximize(GTK_WINDOW(gtkWindow));
@@ -12582,7 +12604,7 @@ ELECTROBUN_EXPORT void unmaximizeWindow(void* window) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_unmaximize(GTK_WINDOW(gtkWindow));
@@ -12617,7 +12639,7 @@ ELECTROBUN_EXPORT bool isWindowMaximized(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 result = gtk_window_is_maximized(GTK_WINDOW(gtkWindow));
@@ -12656,7 +12678,7 @@ ELECTROBUN_EXPORT void setWindowFullScreen(void* window, bool fullScreen) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 if (fullScreen) {
@@ -12694,7 +12716,7 @@ ELECTROBUN_EXPORT bool isWindowFullScreen(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GdkWindow* gdkWindow = gtk_widget_get_window(gtkWindow);
@@ -12736,7 +12758,7 @@ ELECTROBUN_EXPORT void setWindowAlwaysOnTop(void* window, bool alwaysOnTop) {
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_set_keep_above(GTK_WINDOW(gtkWindow), alwaysOnTop ? TRUE : FALSE);
@@ -12774,7 +12796,7 @@ ELECTROBUN_EXPORT bool isWindowAlwaysOnTop(void* window) {
 
     bool result = false;
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GdkWindow* gdkWindow = gtk_widget_get_window(gtkWindow);
@@ -12825,7 +12847,7 @@ ELECTROBUN_EXPORT void setWindowPosition(void* window, double x, double y) {
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_move(GTK_WINDOW(gtkWindow), (int)x, (int)y);
@@ -12867,7 +12889,7 @@ ELECTROBUN_EXPORT void centerWindow(void* window) {
         GdkRectangle workarea{};
         gdk_monitor_get_workarea(monitor, &workarea);
 
-        if (isCEFAvailable()) {
+        if (!usesGtkWindow(window)) {
             X11Window* x11win = static_cast<X11Window*>(window);
             if (!x11win || !x11win->display || !x11win->window) return;
             XWindowAttributes attributes{};
@@ -12975,7 +12997,7 @@ ELECTROBUN_EXPORT void setWindowSize(void* window, double width, double height) 
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (!isCEFAvailable()) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_resize(GTK_WINDOW(gtkWindow), (int)width, (int)height);
@@ -12997,7 +13019,7 @@ ELECTROBUN_EXPORT void setWindowFrame(void* window, double x, double y, double w
     if (!window) return;
 
     dispatch_sync_main_void([=]() {
-        if (!isCEFAvailable()) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gtk_window_move(GTK_WINDOW(gtkWindow), (int)x, (int)y);
@@ -13027,7 +13049,7 @@ ELECTROBUN_EXPORT void getWindowFrame(void* window, double* outX, double* outY, 
     }
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 gint wx, wy, ww, wh;
@@ -13105,7 +13127,7 @@ ELECTROBUN_EXPORT void getWindowContentSize(void* window, double* outWidth, doub
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             auto* widget = static_cast<GtkWidget*>(window);
             if (!GTK_IS_WINDOW(widget)) return;
             gint w = 0, h = 0;
@@ -13134,7 +13156,7 @@ ELECTROBUN_EXPORT void getWindowContentOrigin(void* window, double* outX, double
     if (!window) return;
 
     dispatch_sync_main_void([&]() {
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (!GTK_IS_WINDOW(gtkWindow)) return;
 
@@ -13223,7 +13245,7 @@ ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
                         if (pixbuf) {
                             g_object_ref(pixbuf); // Keep a reference
                             
-                            if (GTK_IS_WIDGET(window)) {
+                            if (usesGtkWindow(window)) {
                                 gtk_window_set_icon(GTK_WINDOW(window), pixbuf);
                             } else {
                                 // Handle X11 window icon setting (moved to separate function)
@@ -13251,7 +13273,7 @@ ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
             actualPath = "Resources/app/views/" + viewPath;
         }
         
-        if (GTK_IS_WIDGET(window)) {
+        if (usesGtkWindow(window)) {
             GtkWidget* gtkWindow = static_cast<GtkWidget*>(window);
             if (GTK_IS_WINDOW(gtkWindow)) {
                 GError* error = nullptr;
