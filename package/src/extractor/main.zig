@@ -7062,7 +7062,7 @@ fn legacyApplyUpdateDisplayName(
 fn validateApplyUpdateHelper(
     allocator: std.mem.Allocator,
     transaction_id: []const u8,
-) ![]u8 {
+) ![:0]u8 {
     const executable_path = try std.process.executablePathAlloc(g_io, allocator);
     errdefer allocator.free(executable_path);
     const expected_name = try applyUpdateHelperName(allocator, transaction_id);
@@ -8334,7 +8334,7 @@ const ApplyUpdateManagerCleanup = struct {
     lifecycle_lock: ?std.Io.File = null,
     cleanup_transport: bool = false,
     cleanup_plan: bool = false,
-    helper_path: ?[]u8 = null,
+    helper_path: ?[:0]u8 = null,
 
     fn finish(
         self: *@This(),
@@ -11385,6 +11385,12 @@ test "apply-update recovery starts after transport cleanup and lifecycle lock re
             .parent_exited = &parent_exited,
         };
         defer cleanup.finish(allocator, RecoveryProbe.recover);
+        if (builtin.os.tag != .windows) {
+            // executablePathAlloc owns the sentinel too. Exercise that exact
+            // allocation shape when the helper deletes itself before recovery.
+            try tmp.dir.writeFile(g_io, .{ .sub_path = "fixture-helper", .data = "" });
+            cleanup.helper_path = try std.fs.path.joinZ(allocator, &.{ root, "fixture-helper" });
+        }
         cleanup.channel_dir = try std.Io.Dir.openDirAbsolute(g_io, root, .{});
         cleanup.lifecycle_lock = try headless_backend.acquireLifecycleLock(g_io, cleanup.channel_dir.?);
         try std.testing.expectError(error.InstallationBusy, headless_backend.acquireLifecycleLock(g_io, tmp.dir));
@@ -11394,6 +11400,7 @@ test "apply-update recovery starts after transport cleanup and lifecycle lock re
         try publishApplyUpdateResult(allocator, plan, false, phase, "AccessDenied");
         cleanup.recovery_error = error.AccessDenied;
     }
+    if (builtin.os.tag != .windows) try std.testing.expectError(error.FileNotFound, tmp.dir.access(g_io, "fixture-helper", .{}));
     try std.testing.expectEqual(@as(usize, 1), RecoveryProbe.calls);
     if (RecoveryProbe.failure) |err| return err;
 }
