@@ -1,4 +1,4 @@
-import { parse } from "node:path";
+import { join, parse } from "node:path";
 
 // Keep native compile, link, cleanup and Windows fixture freshness on the
 // same source list. Paths are relative to src/native. The largest unit is
@@ -24,6 +24,16 @@ export const linuxWrapper = plan("linux", [
 ]);
 export const macosWrapper = plan("macos", ["macos/nativeWrapper.mm", "macos/ui_text.cpp"]);
 export const windowsWrapper = plan("win", ["win/nativeWrapper.cpp"]);
+
+// Keep evidence out of compile_flags.txt, devkits and local editor builds.
+// MSVC writes JSON for each translation unit to an existing directory.
+/** @param {string | undefined} directory @param {string} [object] */
+export function wrapperTraceFlags(directory, object) {
+	if (!directory) return [];
+	if (!object) return ["/sourceDependencies", directory];
+	const { name, base } = parse(object);
+	return ["-MMD", "-MF", join(directory, name + ".d"), "-MT", base];
+}
 
 /**
  * On macOS and Linux, overlap at most one small compiler with the

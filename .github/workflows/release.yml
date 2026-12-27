@@ -472,14 +472,42 @@ jobs:
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/linux-release-symbols.mjs') != '')
         run: node --test package/scripts/linux-release-symbols.test.mjs
 
+      - name: Prepare native compiler evidence
+        id: native-trace
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-impact-native.mjs') != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ runner.temp }}/native-deps
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" --init
+          printf 'directory=%s\n' "$TRACE" >> "$GITHUB_OUTPUT"
+
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         env:
+          ELECTROBUN_NATIVE_TRACE_DIR: ${{ steps.native-trace.outputs.directory }}
           ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
           ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
           ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
           ELECTROBUN_LINUX_SYMBOLS_DIR: ${{ runner.temp }}/linux-runtime-symbols
         run: node scripts/package-release.js
         working-directory: package
+
+      - name: Audit native test impact against compiler dependencies
+        if: steps.native-trace.outputs.directory != ''
+        shell: bash
+        env:
+          TARGET: ${{ matrix.artifact_platform }}
+          TRACE: ${{ steps.native-trace.outputs.directory }}
+        run: |
+          node package/scripts/test-impact-native.mjs "$TARGET" "$TRACE" > native-impact.json
+          node -e 'const r = require("./native-impact.json"); console.log(r.status, r.units.length, "units,", r.inputCount, "inputs,", r.missingEdges.length, "missing edges,", r.missingSuites.length, "missing suites"); if (r.status !== "matched") console.log("::warning::Check native-impact.json before using test selection")'
+      - uses: actions/upload-artifact@v7
+        if: steps.native-trace.outputs.directory != ''
+        with:
+          name: native-impact-${{ matrix.artifact_platform }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: native-impact.json
+          if-no-files-found: error
 
       - name: Verify shared WebGPU resource ownership
         if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-wgpu-cube.mjs') != ''

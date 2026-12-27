@@ -11,9 +11,15 @@ Set the target to `linux`, `macos` or `win`. For a cross-build set
 `ELECTROBUN_BUILD_ARCH` to the build target (`arm64` or `x64`) for both
 commands. Otherwise the audit records the architecture of the Node process.
 
+The release workflow collects these traces for all six targets. It uploads
+only the audit JSON as a separate Actions artifact and continues full validation
+regardless of the predictions. To repeat locally, use the same checkout and
+normal build command between the two audit calls. Export the trace directory
+for the build so the wrapper compilers emit their dependency files.
+
 ```sh
 node scripts/test-impact-native.mjs "$target" "$trace" --init
-# Compile the wrapper from package with the flags below.
+ELECTROBUN_NATIVE_TRACE_DIR="$trace" hutch build.ts --release --core-only
 node scripts/test-impact-native.mjs "$target" "$trace" > native-impact.json
 ```
 
