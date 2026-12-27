@@ -278,7 +278,7 @@ describe("Linux X11 geometry integration", () => {
 		expect(createdFullSizeBranch).toContain("queryParentPhysicalBounds");
 	});
 
-	test("removes children before destroying either parent-window close path", () => {
+	test("detaches children before retiring the parent on both close paths", () => {
 		const processEvents = balancedBlock(source, "gboolean process_x11_events");
 		const deferredClose = processEvents.slice(
 			processEvents.indexOf("for (uint32_t windowId : windows_to_close)"),
@@ -292,10 +292,12 @@ describe("Linux X11 geometry integration", () => {
 			const removeChildren = closePath.indexOf(
 				"removeCEFViewsForParentWindow",
 			);
-			const destroyParent = closePath.indexOf("XDestroyWindow");
+			const retireParent = closePath.indexOf("connection->retireParent");
+			// Pending native child creation still uses the XID.
+			expect(closePath).not.toContain("XDestroyWindow(");
 
 			expect(removeChildren).toBeGreaterThan(-1);
-			expect(destroyParent).toBeGreaterThan(removeChildren);
+			expect(retireParent).toBeGreaterThan(removeChildren);
 			expectCallAfterLatestMutexScope(
 				closePath,
 				"removeCEFViewsForParentWindow",
@@ -303,7 +305,7 @@ describe("Linux X11 geometry integration", () => {
 			);
 			expectCallAfterLatestMutexScope(
 				closePath,
-				"XDestroyWindow",
+				"connection->retireParent",
 				"g_x11WindowsMutex",
 			);
 		}
