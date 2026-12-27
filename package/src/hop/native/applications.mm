@@ -47,3 +47,18 @@ extern "C" void hopSampleColor(void (*callback)(int32_t)) {
                   int32_t(lround(color.blueComponent * 255)));
     }];
 }
+
+// A programmatic AppKit app starts without a menu nib. Use the responder
+// chain so Core's applicationShouldTerminate: delegate can still veto quit.
+extern "C" void hopInstallDefaultMenu() {
+    if (!NSApp || !NSThread.isMainThread || NSApp.mainMenu.numberOfItems) return;
+    NSMenu *bar = NSApp.mainMenu ?: [[NSMenu alloc] initWithTitle:@""];
+    NSString *name = NSBundle.mainBundle.infoDictionary[@"CFBundleDisplayName"] ?:
+        NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
+    NSMenuItem *root = [bar addItemWithTitle:name action:nil keyEquivalent:@""];
+    root.submenu = [[NSMenu alloc] initWithTitle:name];
+    NSMenuItem *quit = [root.submenu addItemWithTitle:[@"Quit " stringByAppendingString:name]
+                                               action:@selector(terminate:) keyEquivalent:@"q"];
+    quit.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    if (!NSApp.mainMenu) NSApp.mainMenu = bar;
+}

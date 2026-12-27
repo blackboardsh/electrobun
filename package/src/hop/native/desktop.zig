@@ -15,6 +15,8 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
         var last_path: []const u8 = "";
         var last_url: []const u8 = "";
         var ready = false;
+        var app_menu_requested = false;
+        extern fn hopInstallDefaultMenu() void;
 
         const timer = @import("timers.zig");
         const timers = timer.Timers(struct {
@@ -55,6 +57,7 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
                 defer a.free(action);
                 Host.dispatch(action, null);
             }
+            if (@import("builtin").os.tag == .macos and !app_menu_requested) hopInstallDefaultMenu();
         }
         pub fn onReopen(c: *Caller, ptr: i32) void {
             replace(&reopen_action, c, ptr);
@@ -195,6 +198,8 @@ pub fn Desktop(comptime Caller: type, comptime Host: type) type {
             }
         };
         pub fn setApplicationMenu(c: *Caller, ptr: i32) void {
+            // A queued menu (even an empty one) belongs to the application.
+            app_menu_requested = true;
             Request.post(c, .menu, &.{ptr});
         }
         pub fn showContextMenu(c: *Caller, ptr: i32) void {
