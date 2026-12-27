@@ -544,6 +544,7 @@ pub const Renderer = struct {
 
     const Builder = struct {
         r: *Renderer,
+        transform: Transform = Transform.identity,
         transforms: std.ArrayList(Transform) = .empty,
         clips: std.ArrayList(ClipEntry) = .empty,
         layer_stack: std.ArrayList(struct { target: u32, opacity: f32, filters: []const style_mod.Filter, bounds: Rect, saved_clips: usize }) = .empty,
@@ -561,7 +562,7 @@ pub const Renderer = struct {
         }
 
         fn xf(b: *Builder) Transform {
-            return b.transforms.items[b.transforms.items.len - 1];
+            return b.transform;
         }
 
         /// flush pending prims as a draw op
@@ -708,7 +709,6 @@ pub const Renderer = struct {
         r.lut_data.clearRetainingCapacity();
         var b = Builder{ .r = r };
         defer b.deinit();
-        try b.transforms.append(r.gpa, Transform.identity);
         // background
         try b.emit(.{ .bounds = .{ 0, 0, @as(f32, @floatFromInt(r.width)) / r.scale, @as(f32, @floatFromInt(r.height)) / r.scale }, .rect = .{ -1, -1, 1e6, 1e6 }, .color = premulF(dl.background), .xf1 = .{ 0, 0, kindBits(.rect), 0 } });
         const aa = 1.0 / r.scale;
@@ -828,11 +828,11 @@ pub const Renderer = struct {
                         .uv = .{ @as(f32, @floatFromInt(g.x)) / atlas_size, @as(f32, @floatFromInt(g.y)) / atlas_size, @as(f32, @floatFromInt(g.w)) / atlas_size, @as(f32, @floatFromInt(g.h)) / atlas_size },
                         .xf1 = .{ 0, 0, kindBits(if (g.color) .color_glyph else .glyph), 0 },
                     };
-                    const saved = b.transforms.items[b.transforms.items.len - 1];
-                    b.transforms.items[b.transforms.items.len - 1] = ink_transform;
+                    const saved = b.transform;
+                    b.transform = ink_transform;
                     p.rect = p.bounds;
                     try b.emit(p);
-                    b.transforms.items[b.transforms.items.len - 1] = saved;
+                    b.transform = saved;
                 }
             },
             .image => |c| {
@@ -863,10 +863,10 @@ pub const Renderer = struct {
             },
             .pop_clip => _ = b.clips.pop(),
             .push_transform => |t| {
-                const cur = b.xf();
-                try b.transforms.append(r.gpa, t.then(cur));
+                try b.transforms.append(r.gpa, b.transform);
+                b.transform = t.then(b.transform);
             },
-            .pop_transform => _ = b.transforms.pop(),
+            .pop_transform => b.transform = b.transforms.pop() orelse Transform.identity,
             .push_layer => |l| {
                 if (external) {
                     if (l.backdrop.len != 0) {
@@ -957,8 +957,8 @@ pub const Renderer = struct {
                 try b.setBind(r.targets.items[layer].bind);
                 const full = Rect{ .w = @as(f32, @floatFromInt(r.width)) / r.scale, .h = @as(f32, @floatFromInt(r.height)) / r.scale };
                 const m = matrix orelse identityMatrix();
-                const saved = b.transforms.items[b.transforms.items.len - 1];
-                b.transforms.items[b.transforms.items.len - 1] = Transform.identity;
+                const saved = b.transform;
+                b.transform = Transform.identity;
                 // layers are composited in device space, unclipped by the clips pushed inside
                 const saved_clip_len = b.clips.items.len;
                 b.clips.shrinkRetainingCapacity(@min(saved_clip_len, top.saved_clips));
@@ -972,7 +972,7 @@ pub const Renderer = struct {
                     .uv = .{ 0, 0, 1, 1 },
                     .xf1 = .{ 0, 0, kindBits(.layer), 0 },
                 });
-                b.transforms.items[b.transforms.items.len - 1] = saved;
+                b.transform = saved;
                 try b.setBind(null);
                 try r.free_layers.append(r.gpa, layer);
             },
@@ -1109,9 +1109,6 @@ pub const Renderer = struct {
         const enc = api.deviceCreateCommandEncoder(r.ctx.device, null) orelse return error.Encoder;
         defer api.commandEncoderRelease(enc);
         var blur_index: u32 = 0;
-        var cleared = std.ArrayList(bool).empty;
-        defer cleared.deinit(r.gpa);
-        try cleared.appendNTimes(r.gpa, false, r.targets.items.len);
         for (r.ops.items) |op| switch (op) {
             .draw => |d| {
                 const t = r.targets.items[d.target];
@@ -1370,6 +1367,52 @@ test "Dawn renderer retries failed targets and buffer growth without stale bindi
     try t.expectEqual(with_target + 2, probe.live);
     r.deinit();
     try t.expectEqual(0, probe.live);
+}
+
+test "Dawn and external plain frames reuse storage and restore nested transforms" {
+    const Probe = @import("gpu_test_device.zig");
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    var dl = paint.DisplayList.init(t.allocator);
+    defer dl.deinit();
+    const box = paint.Cmd{ .rect = .{ .rect = .{ .w = 4, .h = 5 }, .radii = .{}, .color = .black } };
+    try dl.push(box);
+    var tracked = t.FailingAllocator.init(t.allocator, .{});
+    const api = Probe.api();
+    var probe = Probe{};
+    const native = try Renderer.init(tracked.allocator(), &api, probe.context(&api), fonts, wgpu.TextureFormat.bgra8_unorm);
+    defer native.deinit();
+    var external = Renderer.initBrowser(tracked.allocator(), fonts);
+    defer external.deinitSinglePass();
+    try native.render(&dl, 64, 64, 1);
+    _ = try external.browserFrame(&dl, 64, 64, 1);
+    const allocations = tracked.allocations;
+    for (0..3) |_| {
+        try native.render(&dl, 64, 64, 1);
+        _ = try external.browserFrame(&dl, 64, 64, 1);
+    }
+    try t.expectEqual(4, native.frame_count);
+    try t.expectEqual(allocations, tracked.allocations);
+
+    try dl.push(.{ .push_transform = Transform.translation(4, 7) });
+    try dl.push(.{ .push_transform = Transform.scaling(2, 3) });
+    try dl.push(box);
+    try dl.push(.pop_transform);
+    try dl.push(box);
+    try dl.push(.pop_transform);
+    try dl.push(box);
+    try native.render(&dl, 64, 64, 1);
+    _ = try external.browserFrame(&dl, 64, 64, 1);
+    for ([_]*Renderer{ native, &external }) |renderer| {
+        const p = renderer.prims.items;
+        try t.expectEqual(5, p.len);
+        try t.expectEqual([4]f32{ 2, 0, 0, 3 }, p[2].xf0);
+        try t.expectEqual([2]f32{ 4, 7 }, p[2].xf1[0..2].*);
+        try t.expectEqual(p[1].xf0, p[3].xf0);
+        try t.expectEqual(p[2].xf1, p[3].xf1);
+        try t.expectEqual(p[1], p[4]);
+    }
 }
 
 test "native external presenter preserves wide pixel addresses and nested opacity batches" {

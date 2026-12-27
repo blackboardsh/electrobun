@@ -53,10 +53,22 @@ fn create(comptime T: type, comptime Desc: type) *const fn (wgpu.Device, Desc) c
     }.make;
 }
 
-fn createView(tex: wgpu.Texture, _: ?*const anyopaque) callconv(.c) ?wgpu.TextureView {
-    const handle: *Handle = @ptrCast(@alignCast(tex));
+fn child(parent: anytype, comptime T: type) ?T {
+    const handle: *Handle = @ptrCast(@alignCast(parent));
     std.debug.assert(handle.live);
-    return handle.probe.acquire(wgpu.TextureView);
+    return handle.probe.acquire(T);
+}
+
+fn createView(tex: wgpu.Texture, _: ?*const anyopaque) callconv(.c) ?wgpu.TextureView {
+    return child(tex, wgpu.TextureView);
+}
+
+fn beginPass(encoder: wgpu.CommandEncoder, _: *const wgpu.RenderPassDescriptor) callconv(.c) ?wgpu.RenderPassEncoder {
+    return child(encoder, wgpu.RenderPassEncoder);
+}
+
+fn finish(encoder: wgpu.CommandEncoder, _: ?*const anyopaque) callconv(.c) ?wgpu.CommandBuffer {
+    return child(encoder, wgpu.CommandBuffer);
 }
 
 fn createSurface(instance: wgpu.Instance, _: *const wgpu.SurfaceDescriptor) callconv(.c) ?wgpu.Surface {
@@ -69,6 +81,12 @@ fn noCapabilities(_: wgpu.Surface, _: wgpu.Adapter, _: *wgpu.SurfaceCapabilities
 }
 
 fn writeTexture(_: wgpu.Queue, _: *const wgpu.TexelCopyTextureInfo, _: *const anyopaque, _: usize, _: *const wgpu.TexelCopyBufferLayout, _: *const wgpu.Extent3D) callconv(.c) void {}
+fn writeBuffer(_: wgpu.Queue, _: wgpu.Buffer, _: u64, _: *const anyopaque, _: usize) callconv(.c) void {}
+fn submit(_: wgpu.Queue, _: usize, _: [*]const wgpu.CommandBuffer) callconv(.c) void {}
+fn setPipeline(_: wgpu.RenderPassEncoder, _: wgpu.RenderPipeline) callconv(.c) void {}
+fn setBindGroup(_: wgpu.RenderPassEncoder, _: u32, _: ?wgpu.BindGroup, _: usize, _: ?[*]const u32) callconv(.c) void {}
+fn draw(_: wgpu.RenderPassEncoder, _: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+fn endPass(_: wgpu.RenderPassEncoder) callconv(.c) void {}
 
 pub fn api() wgpu.Api {
     var a: wgpu.Api = undefined;
@@ -96,6 +114,18 @@ pub fn api() wgpu.Api {
     a.deviceCreateBindGroup = create(wgpu.BindGroup, *const wgpu.BindGroupDescriptor);
     a.bindGroupRelease = release(wgpu.BindGroup);
     a.queueWriteTexture = writeTexture;
+    a.queueWriteBuffer = writeBuffer;
+    a.queueSubmit = submit;
+    a.deviceCreateCommandEncoder = create(wgpu.CommandEncoder, ?*const anyopaque);
+    a.commandEncoderBeginRenderPass = beginPass;
+    a.commandEncoderFinish = finish;
+    a.commandEncoderRelease = release(wgpu.CommandEncoder);
+    a.commandBufferRelease = release(wgpu.CommandBuffer);
+    a.renderPassSetPipeline = setPipeline;
+    a.renderPassSetBindGroup = setBindGroup;
+    a.renderPassDraw = draw;
+    a.renderPassEnd = endPass;
+    a.renderPassRelease = release(wgpu.RenderPassEncoder);
     return a;
 }
 
