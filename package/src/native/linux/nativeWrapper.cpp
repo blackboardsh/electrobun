@@ -67,6 +67,7 @@
 #include <netinet/in.h>
 #include "dawn/webgpu.h"
 #include "../shared/wgpu_cube.h"
+#include "../shared/wgpu_request.h"
 
 // Shared cross-platform utilities
 #include "../shared/glob_match.h"
@@ -9350,7 +9351,7 @@ static void logWgpuStringView(const char* prefix, WGPUStringView sv) {
     wgpu_log("%s %s", prefix, msg.c_str());
 }
 
-static void gpuTestUncapturedErrorCallback(WGPUDevice const* /*device*/, WGPUErrorType type, WGPUStringView message, void* /*userdata1*/, void* /*userdata2*/) {
+static void wgpuUncapturedError(WGPUDevice const* /*device*/, WGPUErrorType type, WGPUStringView message, void* /*userdata1*/, void* /*userdata2*/) {
     char prefix[64];
     snprintf(prefix, sizeof(prefix), "uncaptured error type=%d:", (int)type);
     logWgpuStringView(prefix, message);
@@ -9789,103 +9790,14 @@ ELECTROBUN_EXPORT void wgpuToggleGPUTestShader(void* abstractView) {
 }
 
 ELECTROBUN_EXPORT void wgpuCreateAdapterDeviceMainThread(void* instancePtr, void* surfacePtr, void* outAdapterDevice) {
-    auto p_wgpuInstanceRequestAdapter = reinterpret_cast<WGPUProcInstanceRequestAdapter>(
-        lookupWgpuSymbol("wgpuInstanceRequestAdapter"));
-    auto p_wgpuAdapterRequestDevice = reinterpret_cast<WGPUProcAdapterRequestDevice>(
-        lookupWgpuSymbol("wgpuAdapterRequestDevice"));
-    if (!p_wgpuInstanceRequestAdapter || !p_wgpuAdapterRequestDevice) return;
-    runOnMainThreadSyncVoid([&]() {
-        WGPUInstance instance = (WGPUInstance)instancePtr;
-        WGPUSurface surface = (WGPUSurface)surfacePtr;
-        if (!instance) return;
-
-        struct AdapterRequestCtx {
-            std::mutex* mutex;
-            std::condition_variable* cv;
-            bool* done;
-            WGPUAdapter* adapter;
-        };
-        struct DeviceRequestCtx {
-            std::mutex* mutex;
-            std::condition_variable* cv;
-            bool* done;
-            WGPUDevice* device;
-        };
-
-        WGPUAdapter adapter = nullptr;
-        WGPUDevice device = nullptr;
-
-        std::mutex adapterMutex;
-        std::condition_variable adapterCv;
-        bool adapterDone = false;
-
-        WGPURequestAdapterOptions opts = {};
-        // Only set compatibleSurface if we have a valid surface (for rendering)
-        // For compute-only operations, surface can be null
-        if (surface) {
-            opts.compatibleSurface = surface;
-        }
-        WGPURequestAdapterCallbackInfo adapterInfo = {};
-        adapterInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        adapterInfo.callback = [](WGPURequestAdapterStatus status, WGPUAdapter cbAdapter, WGPUStringView /*message*/, void* userdata1, void* /*userdata2*/) {
-            AdapterRequestCtx* ctx = (AdapterRequestCtx*)userdata1;
-            {
-                std::lock_guard<std::mutex> lock(*ctx->mutex);
-                if (status == WGPURequestAdapterStatus_Success) {
-                    *ctx->adapter = cbAdapter;
-                }
-                *ctx->done = true;
-            }
-            ctx->cv->notify_one();
-        };
-        AdapterRequestCtx adapterCtx = {&adapterMutex, &adapterCv, &adapterDone, &adapter};
-        adapterInfo.userdata1 = &adapterCtx;
-        p_wgpuInstanceRequestAdapter(instance, &opts, adapterInfo);
-
-        {
-            std::unique_lock<std::mutex> lock(adapterMutex);
-            adapterCv.wait(lock, [&]() { return adapterDone; });
-        }
-        if (!adapter) {
-            return;
-        }
-
-        std::mutex deviceMutex;
-        std::condition_variable deviceCv;
-        bool deviceDone = false;
-
-        WGPURequestDeviceCallbackInfo deviceInfo = {};
-        deviceInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        deviceInfo.callback = [](WGPURequestDeviceStatus status, WGPUDevice cbDevice, WGPUStringView /*message*/, void* userdata1, void* /*userdata2*/) {
-            DeviceRequestCtx* ctx = (DeviceRequestCtx*)userdata1;
-            {
-                std::lock_guard<std::mutex> lock(*ctx->mutex);
-                if (status == WGPURequestDeviceStatus_Success) {
-                    *ctx->device = cbDevice;
-                }
-                *ctx->done = true;
-            }
-            ctx->cv->notify_one();
-        };
-        DeviceRequestCtx deviceCtx = {&deviceMutex, &deviceCv, &deviceDone, &device};
-        deviceInfo.userdata1 = &deviceCtx;
-
-        WGPUDeviceDescriptor deviceDesc = {};
-        deviceDesc.uncapturedErrorCallbackInfo.callback = gpuTestUncapturedErrorCallback;
-        deviceDesc.uncapturedErrorCallbackInfo.userdata1 = &deviceCtx;
-        p_wgpuAdapterRequestDevice(adapter, &deviceDesc, deviceInfo);
-
-        {
-            std::unique_lock<std::mutex> lock(deviceMutex);
-            deviceCv.wait(lock, [&]() { return deviceDone; });
-        }
-
-        if (outAdapterDevice) {
-            uint64_t* out = (uint64_t*)outAdapterDevice;
-            out[0] = (uint64_t)adapter;
-            out[1] = (uint64_t)device;
-        }
-    });
+    auto dispatch = [](electrobun::wgpu::Task task, void* context) {
+        if (g_eventLoopStopping.load()) return;
+        dispatch_sync_main_void([task, context]() {
+            if (!g_eventLoopStopping.load()) task(context);
+        });
+    };
+    electrobun::wgpu::createAdapterDevice(lookupWgpuSymbol, dispatch, instancePtr, surfacePtr,
+                                          outAdapterDevice, wgpuUncapturedError);
 }
 
 ELECTROBUN_EXPORT void loadHTMLInWebView(AbstractView* abstractView, const char* htmlString) {

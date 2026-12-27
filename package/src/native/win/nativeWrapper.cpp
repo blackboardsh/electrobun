@@ -25,6 +25,7 @@
 #include "../shared/retained_view_callback.h"
 #include "dawn/webgpu.h"
 #include "../shared/wgpu_cube.h"
+#include "../shared/wgpu_request.h"
 #include "dawn/native/D3D12Backend.h"
 #include <wrl.h>
 #include <WebView2.h>
@@ -11549,11 +11550,6 @@ static void wgpu_log(const char* fmt, ...) {
     std::cout.flush();
 }
 
-static WGPUProcInstanceRequestAdapter p_wgpuInstanceRequestAdapter = nullptr;
-static WGPUProcAdapterRequestDevice p_wgpuAdapterRequestDevice = nullptr;
-static WGPUProcAdapterHasFeature p_wgpuAdapterHasFeature = nullptr;
-static WGPUProcSurfaceCapabilitiesFreeMembers p_wgpuSurfaceCapabilitiesFreeMembers = nullptr;
-
 // DComp zero-copy bridge function pointers (SharedTextureMemory API)
 static WGPUProcDeviceHasFeature p_wgpuDeviceHasFeature = nullptr;
 static WGPUProcDeviceImportSharedFence p_wgpuDeviceImportSharedFence = nullptr;
@@ -11730,6 +11726,9 @@ static std::wstring getExecutableDirW() {
 }
 
 static HMODULE loadWgpuLibrary() {
+    // A worker requesting a device can race UI initialization.
+    static std::mutex loadMutex;
+    std::lock_guard<std::mutex> lock(loadMutex);
     if (wgpuLibHandle) return wgpuLibHandle;
     std::wstring execDir = getExecutableDirW();
     std::vector<std::wstring> candidates = {
@@ -11779,28 +11778,21 @@ static bool ensureWgpuSymbols() {
     return true;
 }
 
-static bool ensureWgpuTestSymbols() {
-    if (!ensureWgpuSymbols()) return false;
+static WGPUProc lookupWgpuSymbol(const char* name) {
     HMODULE handle = loadWgpuLibrary();
-    if (!handle) return false;
-#define LOAD_TEST_SYM(name) \
-    p_##name = (decltype(p_##name))GetProcAddress(handle, #name); \
-    if (!p_##name) { \
-        wgpu_log("WGPU test: missing symbol " #name); \
-        return false; \
-    }
-    LOAD_TEST_SYM(wgpuInstanceRequestAdapter);
-    LOAD_TEST_SYM(wgpuAdapterRequestDevice);
-    LOAD_TEST_SYM(wgpuAdapterHasFeature);
-    LOAD_TEST_SYM(wgpuSurfaceCapabilitiesFreeMembers);
-#undef LOAD_TEST_SYM
-    return true;
+    if (!handle) return nullptr;
+    auto proc = reinterpret_cast<WGPUProc>(GetProcAddress(handle, name));
+    if (!proc) wgpu_log("missing symbol: %s", name);
+    return proc;
 }
 
 ELECTROBUN_EXPORT void wgpuSurfaceCapabilitiesFreeMembersShim(void* capabilitiesPtr) {
-    if (!capabilitiesPtr || !ensureWgpuTestSymbols()) return;
-    WGPUSurfaceCapabilities* capabilities = (WGPUSurfaceCapabilities*)capabilitiesPtr;
-    p_wgpuSurfaceCapabilitiesFreeMembers(*capabilities);
+    if (!capabilitiesPtr) return;
+    auto freeMembers = reinterpret_cast<WGPUProcSurfaceCapabilitiesFreeMembers>(
+        lookupWgpuSymbol("wgpuSurfaceCapabilitiesFreeMembers"));
+    if (!freeMembers) return;
+    auto* capabilities = static_cast<WGPUSurfaceCapabilities*>(capabilitiesPtr);
+    freeMembers(*capabilities);
     *capabilities = {};
 }
 
@@ -11891,7 +11883,7 @@ static void logWgpuStringView(const char* prefix, WGPUStringView sv) {
     wgpu_log("%s %s", prefix, msg.c_str());
 }
 
-static void gpuTestUncapturedErrorCallback(WGPUDevice const* device, WGPUErrorType type, WGPUStringView message, void* userdata1, void* userdata2) {
+static void wgpuUncapturedError(WGPUDevice const* device, WGPUErrorType type, WGPUStringView message, void* userdata1, void* userdata2) {
     (void)device;
     (void)userdata1;
     (void)userdata2;
@@ -12827,9 +12819,7 @@ ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {
         source.hwnd = window;
         WGPUSurfaceDescriptor surface{};
         surface.nextInChain = &source.chain;
-        cube->session = electrobun::cube::start([](const char* name) {
-            return reinterpret_cast<WGPUProc>(GetProcAddress(wgpuLibHandle, name));
-        }, surface, false);
+        cube->session = electrobun::cube::start(lookupWgpuSymbol, surface, false);
         if (g_cube != cube) return;
         if (!cube->session || !cubeViewCurrent(owner, window) ||
             !SetTimer(window, cube->ticket, 16, cubeTimerProc)) {
@@ -12851,106 +12841,15 @@ ELECTROBUN_EXPORT void wgpuToggleGPUTestShader(void* abstractView) {
 }
 
 ELECTROBUN_EXPORT void wgpuCreateAdapterDeviceMainThread(void* instancePtr, void* surfacePtr, void* outAdapterDevice) {
-    printf("[WGPU] createAdapterDeviceMainThread: instance=%p surface=%p\n", instancePtr, surfacePtr);
-    if (!ensureWgpuTestSymbols()) { printf("[WGPU] createAdapterDeviceMainThread: ensureWgpuTestSymbols FAILED\n"); return; }
-    MainThreadDispatcher::dispatch_sync([instancePtr, surfacePtr, outAdapterDevice]() {
-        WGPUInstance instance = (WGPUInstance)instancePtr;
-        WGPUSurface surface = (WGPUSurface)surfacePtr;
-
-        WGPUAdapter adapter = nullptr;
-        WGPUDevice device = nullptr;
-        HANDLE adapterEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-        HANDLE deviceEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
-
-        // Request adapter
-        struct AdapterCtx { WGPUAdapter* adapter; HANDLE event; };
-        AdapterCtx adapterCtx = { &adapter, adapterEvent };
-
-        WGPURequestAdapterOptions opts = {};
-        // The Windows presentation path uses Dawn's D3D12 interop APIs below.
-        // Leaving this undefined can select D3D11, which then cannot supply the
-        // device expected by the D3D12 DirectComposition bridge.
-        opts.backendType = WGPUBackendType_D3D12;
-        opts.compatibleSurface = surface;
-        WGPURequestAdapterCallbackInfo adapterInfo = {};
-        adapterInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        adapterInfo.callback = [](WGPURequestAdapterStatus status, WGPUAdapter cbAdapter, WGPUStringView message, void* userdata1, void* userdata2) {
-            (void)userdata2;
-            AdapterCtx* ctx = (AdapterCtx*)userdata1;
-            if (status == WGPURequestAdapterStatus_Success) {
-                *(ctx->adapter) = cbAdapter;
-            } else {
-                logWgpuStringView("WGPU adapter request failed:", message);
-            }
-            SetEvent(ctx->event);
-        };
-        adapterInfo.userdata1 = &adapterCtx;
-        p_wgpuInstanceRequestAdapter(instance, &opts, adapterInfo);
-        WaitForSingleObject(adapterEvent, INFINITE);
-        CloseHandle(adapterEvent);
-
-        if (!adapter) {
-            wgpu_log("WGPU: adapter request failed in wgpuCreateAdapterDeviceMainThread");
-            if (outAdapterDevice) {
-                uint64_t* out = (uint64_t*)outAdapterDevice;
-                out[0] = 0;
-                out[1] = 0;
-            }
-            CloseHandle(deviceEvent);
-            return;
-        }
-
-        // Request device
-        struct DeviceCtx { WGPUDevice* device; HANDLE event; };
-        DeviceCtx deviceCtx = { &device, deviceEvent };
-
-        WGPURequestDeviceCallbackInfo deviceInfo = {};
-        deviceInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        deviceInfo.callback = [](WGPURequestDeviceStatus status, WGPUDevice cbDevice, WGPUStringView message, void* userdata1, void* userdata2) {
-            (void)userdata2;
-            DeviceCtx* ctx = (DeviceCtx*)userdata1;
-            if (status == WGPURequestDeviceStatus_Success) {
-                *(ctx->device) = cbDevice;
-            } else {
-                logWgpuStringView("WGPU device request failed:", message);
-            }
-            SetEvent(ctx->event);
-        };
-        deviceInfo.userdata1 = &deviceCtx;
-        // Request shared texture memory features for zero-copy DComp bridge
-        WGPUFeatureName zeroCopyFeatures[2];
-        size_t zeroCopyFeatureCount = 0;
-
-        if (p_wgpuAdapterHasFeature) {
-            if (p_wgpuAdapterHasFeature(adapter, WGPUFeatureName_SharedTextureMemoryDXGISharedHandle)) {
-                zeroCopyFeatures[zeroCopyFeatureCount++] = WGPUFeatureName_SharedTextureMemoryDXGISharedHandle;
-                printf("[WGPU] Adapter supports SharedTextureMemoryDXGISharedHandle\n");
-            }
-            if (p_wgpuAdapterHasFeature(adapter, WGPUFeatureName_SharedFenceDXGISharedHandle)) {
-                zeroCopyFeatures[zeroCopyFeatureCount++] = WGPUFeatureName_SharedFenceDXGISharedHandle;
-                printf("[WGPU] Adapter supports SharedFenceDXGISharedHandle\n");
-            }
-        }
-        if (zeroCopyFeatureCount == 0) {
-            printf("[WGPU] Adapter does not support any SharedTextureMemory features\n");
-        }
-
-        WGPUDeviceDescriptor deviceDesc = {};
-        deviceDesc.uncapturedErrorCallbackInfo.callback = gpuTestUncapturedErrorCallback;
-        deviceDesc.requiredFeatureCount = zeroCopyFeatureCount;
-        deviceDesc.requiredFeatures = zeroCopyFeatures;
-
-        p_wgpuAdapterRequestDevice(adapter, &deviceDesc, deviceInfo);
-        WaitForSingleObject(deviceEvent, INFINITE);
-        CloseHandle(deviceEvent);
-
-        printf("[WGPU] createAdapterDeviceMainThread: adapter=%p device=%p\n", adapter, device);
-        if (outAdapterDevice) {
-            uint64_t* out = (uint64_t*)outAdapterDevice;
-            out[0] = (uint64_t)adapter;
-            out[1] = (uint64_t)device;
-        }
-    });
+    auto dispatch = [](electrobun::wgpu::Task task, void* context) {
+        if (g_eventLoopStopping.load()) return;
+        MainThreadDispatcher::dispatch_sync([task, context]() {
+            if (!g_eventLoopStopping.load()) task(context);
+        });
+    };
+    electrobun::wgpu::createAdapterDevice(lookupWgpuSymbol, dispatch, instancePtr, surfacePtr,
+                                          outAdapterDevice, wgpuUncapturedError,
+                                          electrobun::wgpu::AdapterMode::D3D12Interop);
 }
 
 ELECTROBUN_EXPORT void loadHTMLInWebView(AbstractView *abstractView, const char *htmlString) {

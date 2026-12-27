@@ -6,6 +6,7 @@
 
 #include "dawn/webgpu.h"
 #include "../shared/wgpu_cube.h"
+#include "../shared/wgpu_request.h"
 #import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -4483,6 +4484,9 @@ static PFN_wgpuBufferGetConstMappedRange p_wgpuBufferGetConstMappedRange =
 static PFN_wgpuBufferUnmap p_wgpuBufferUnmap = nullptr;
 
 static void *loadWgpuLibrary() {
+  // A worker requesting a device can race UI initialization.
+  static std::mutex loadMutex;
+  std::lock_guard<std::mutex> lock(loadMutex);
   if (wgpuLibHandle)
     return wgpuLibHandle;
   NSString *execDir =
@@ -4930,121 +4934,22 @@ extern "C" void wgpuBufferReadbackFreeShim(void *jobPtr) {
 
 // ----------------------- WGPU adapter and capability shims -----------------------
 
-static WGPUProcInstanceRequestAdapter p_wgpuInstanceRequestAdapter = nullptr;
-static WGPUProcAdapterRequestDevice p_wgpuAdapterRequestDevice = nullptr;
-static WGPUProcSurfaceCapabilitiesFreeMembers p_wgpuSurfaceCapabilitiesFreeMembers = nullptr;
-
-static void uncapturedErrorCallback(WGPUDevice const *device,
-                                    WGPUErrorType type, WGPUStringView message,
-                                    void *userdata1, void *userdata2);
-
-static bool ensureWgpuTestSymbols() {
-  if (!ensureWgpuSymbols())
-    return false;
+static WGPUProc lookupWgpuSymbol(const char *name) {
   void *handle = loadWgpuLibrary();
-  if (!handle)
-    return false;
-#define LOAD_SYM(name)                                                         \
-  p_##name = (decltype(p_##name))dlsym(handle, #name);                         \
-  if (!p_##name) {                                                             \
-    NSLog(@"WGPU: missing symbol %s", #name);                                  \
-    return false;                                                              \
-  }
-  LOAD_SYM(wgpuInstanceRequestAdapter);
-  LOAD_SYM(wgpuAdapterRequestDevice);
-  LOAD_SYM(wgpuSurfaceCapabilitiesFreeMembers);
-#undef LOAD_SYM
-  return true;
+  if (!handle) return nullptr;
+  auto proc = reinterpret_cast<WGPUProc>(dlsym(handle, name));
+  if (!proc) NSLog(@"WGPU: missing symbol %s", name);
+  return proc;
 }
 
 extern "C" void wgpuSurfaceCapabilitiesFreeMembersShim(void *capabilitiesPtr) {
-  if (!capabilitiesPtr || !ensureWgpuTestSymbols())
-    return;
-  WGPUSurfaceCapabilities *capabilities =
-      (WGPUSurfaceCapabilities *)capabilitiesPtr;
-  p_wgpuSurfaceCapabilitiesFreeMembers(*capabilities);
+  if (!capabilitiesPtr) return;
+  auto freeMembers = reinterpret_cast<WGPUProcSurfaceCapabilitiesFreeMembers>(
+      lookupWgpuSymbol("wgpuSurfaceCapabilitiesFreeMembers"));
+  if (!freeMembers) return;
+  auto *capabilities = static_cast<WGPUSurfaceCapabilities *>(capabilitiesPtr);
+  freeMembers(*capabilities);
   *capabilities = {};
-}
-
-extern "C" void wgpuCreateAdapterDeviceMainThread(void *instancePtr,
-                                                  void *surfacePtr,
-                                                  void *outAdapterDevice) {
-  if (!ensureWgpuTestSymbols())
-    return;
-  runOnMainThreadSyncVoid(^{
-    WGPUInstance instance = (WGPUInstance)instancePtr;
-    WGPUSurface surface = (WGPUSurface)surfacePtr;
-
-    __block WGPUAdapter adapter = nullptr;
-    __block WGPUDevice device = nullptr;
-
-    dispatch_semaphore_t adapterSem = dispatch_semaphore_create(0);
-    dispatch_semaphore_t deviceSem = dispatch_semaphore_create(0);
-
-    WGPURequestAdapterOptions opts = {};
-    opts.compatibleSurface = surface;
-    WGPURequestAdapterCallbackInfo adapterInfo = {};
-    adapterInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    adapterInfo.callback = [](WGPURequestAdapterStatus status,
-                              WGPUAdapter cbAdapter, WGPUStringView message,
-                              void *userdata1, void *userdata2) {
-      (void)message;
-      (void)userdata2;
-      struct {
-        WGPUAdapter *adapter;
-        dispatch_semaphore_t sem;
-      } *ctx = (decltype(ctx))userdata1;
-      if (status == WGPURequestAdapterStatus_Success) {
-        *(ctx->adapter) = cbAdapter;
-      }
-      dispatch_semaphore_signal(ctx->sem);
-    };
-    struct {
-      WGPUAdapter *adapter;
-      dispatch_semaphore_t sem;
-    } adapterCtx = {&adapter, adapterSem};
-    adapterInfo.userdata1 = &adapterCtx;
-    p_wgpuInstanceRequestAdapter(instance, &opts, adapterInfo);
-
-    dispatch_semaphore_wait(adapterSem, DISPATCH_TIME_FOREVER);
-    if (!adapter) {
-      return;
-    }
-
-    WGPURequestDeviceCallbackInfo deviceInfo = {};
-    deviceInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    deviceInfo.callback = [](WGPURequestDeviceStatus status,
-                             WGPUDevice cbDevice, WGPUStringView message,
-                             void *userdata1, void *userdata2) {
-      (void)message;
-      (void)userdata2;
-      struct {
-        WGPUDevice *device;
-        dispatch_semaphore_t sem;
-      } *ctx = (decltype(ctx))userdata1;
-      if (status == WGPURequestDeviceStatus_Success) {
-        *(ctx->device) = cbDevice;
-      }
-      dispatch_semaphore_signal(ctx->sem);
-    };
-    struct {
-      WGPUDevice *device;
-      dispatch_semaphore_t sem;
-    } deviceCtx = {&device, deviceSem};
-    deviceInfo.userdata1 = &deviceCtx;
-    WGPUDeviceDescriptor deviceDesc = {};
-    deviceDesc.uncapturedErrorCallbackInfo.callback = uncapturedErrorCallback;
-    deviceDesc.uncapturedErrorCallbackInfo.userdata1 = &deviceCtx;
-    p_wgpuAdapterRequestDevice(adapter, &deviceDesc, deviceInfo);
-
-    dispatch_semaphore_wait(deviceSem, DISPATCH_TIME_FOREVER);
-
-    if (outAdapterDevice) {
-      uint64_t *out = (uint64_t *)outAdapterDevice;
-      out[0] = (uint64_t)adapter;
-      out[1] = (uint64_t)device;
-    }
-  });
 }
 
 static void logStringView(const char *prefix, WGPUStringView view) {
@@ -5067,6 +4972,19 @@ static void uncapturedErrorCallback(WGPUDevice const *device,
   char buf[64];
   snprintf(buf, sizeof(buf), "WGPU uncaptured error type=%d:", (int)type);
   logStringView(buf, message);
+}
+
+extern "C" void wgpuCreateAdapterDeviceMainThread(void *instancePtr,
+                                                  void *surfacePtr,
+                                                  void *outAdapterDevice) {
+  auto dispatch = [](electrobun::wgpu::Task task, void *context) {
+    if (g_eventLoopStopping.load()) return;
+    runOnMainThreadSyncVoid(^{
+      if (!g_eventLoopStopping.load()) task(context);
+    });
+  };
+  electrobun::wgpu::createAdapterDevice(lookupWgpuSymbol, dispatch, instancePtr,
+                                        surfacePtr, outAdapterDevice, uncapturedErrorCallback);
 }
 
 // ----------------------- WGPU native cube (macOS) -----------------------
@@ -5122,10 +5040,7 @@ static void startCube(WGPUInputView *view, CAMetalLayer *layer) {
   source.layer = (__bridge void *)layer;
   WGPUSurfaceDescriptor descriptor = {};
   descriptor.nextInChain = &source.chain;
-  auto lookup = [](const char *name) {
-    return reinterpret_cast<WGPUProc>(dlsym(wgpuLibHandle, name));
-  };
-  auto *session = electrobun::cube::start(lookup, descriptor, false);
+  auto *session = electrobun::cube::start(lookupWgpuSymbol, descriptor, false);
   if (!session) return;
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                    dispatch_get_main_queue());
