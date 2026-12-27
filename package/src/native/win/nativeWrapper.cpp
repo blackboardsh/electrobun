@@ -80,6 +80,8 @@
 #include "../shared/windows_profile_paths.h"
 #include "../shared/windows_resource_paths.h"
 #include "../shared/windows_dpi.h"
+#include "display_observer.h"
+#include "window_controls.h"
 #include "../shared/windows_hotkeys.h"
 #include "../shared/windows_osr_bitmap.h"
 #include "../shared/windows_ui_frame_schedule.h"
@@ -5677,7 +5679,79 @@ typedef struct {
     ChromeStyle chromeStyle;
     bool bypassShouldClose;
     wchar_t pendingHighSurrogate;
+    WindowControls controls;
+    bool closing;
 } WindowData;
+
+static DisplayObserver displayObserver;
+LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
+
+// HWNDs can be reused while a worker is waiting for the UI dispatcher.
+// Check the owning thread and class before touching GWLP_USERDATA.
+static WindowData* appWindowData(HWND hwnd) {
+    if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId() ||
+        GetClassLongPtrW(hwnd, GCLP_WNDPROC) != reinterpret_cast<ULONG_PTR>(WindowProc)) return nullptr;
+    return reinterpret_cast<WindowData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
+static WindowData* checkedWindow(HWND hwnd, uint32_t id) {
+    auto* data = appWindowData(hwnd);
+    return data && !data->closing && data->windowId == id ? data : nullptr;
+}
+
+// Native callbacks can reenter the wrapper during EnableWindow. Record
+// ownership first and never re-enable a window disabled by another dialog.
+static void updateModalOwner(WindowControls& controls, bool visible) {
+    if (!controls.modal || !checkedWindow(controls.owner, controls.ownerId)) return;
+    if (visible && !controls.disabledOwner && IsWindowEnabled(controls.owner)) {
+        controls.disabledOwner = true;
+        EnableWindow(controls.owner, FALSE);
+    } else if (!visible && controls.disabledOwner) {
+        controls.disabledOwner = false;
+        EnableWindow(controls.owner, TRUE);
+    }
+}
+
+static BOOL CALLBACK detachOwnedWindow(HWND child, LPARAM context) {
+    HWND owner = reinterpret_cast<HWND>(context);
+    if (GetWindow(child, GW_OWNER) != owner) return TRUE;
+    auto* data = appWindowData(child);
+    if (data && data->controls.owner == owner) {
+        data->controls.owner = nullptr;
+        data->controls.ownerId = 0;
+        data->controls.modal = data->controls.disabledOwner = false;
+        SetWindowLongPtrW(child, GWLP_HWNDPARENT, 0);
+    }
+    return TRUE;
+}
+
+static void prepareWindowClose(HWND hwnd, WindowData* data) {
+    data->closing = true;
+    // DestroyWindow would otherwise recursively destroy owned top-level
+    // windows without routing their close notifications through Core.
+    EnumThreadWindows(GetCurrentThreadId(), detachOwnedWindow, reinterpret_cast<LPARAM>(hwnd));
+    const auto controls = data->controls;
+    const bool restore = controls.owner && GetForegroundWindow() == hwnd;
+    updateModalOwner(data->controls, false);
+    if (restore && checkedWindow(controls.owner, controls.ownerId) &&
+        IsWindowVisible(controls.owner) && IsWindowEnabled(controls.owner)) {
+        SetActiveWindow(controls.owner);
+        SetFocus(controls.owner);
+    }
+}
+
+// A failed PostMessage otherwise returns a zero-initialized value from
+// dispatch_sync, which would be indistinguishable from a successful status.
+template<class Action>
+static uint32_t dispatchWindowOperation(Action action) {
+    if (g_eventLoopStopping.load()) return 9;
+    if (!MainThreadDispatcher::message_window()) return 1;
+    uint32_t status = 4;
+    MainThreadDispatcher::dispatch_sync([&] {
+        status = g_eventLoopStopping.load() ? 9 : action();
+    });
+    return status;
+}
 
 // Text produced by TranslateMessage/WM_CHAR, after Windows has applied the
 // active keyboard layout, dead keys, and IME composition. The value is one
@@ -5895,6 +5969,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     
     switch (msg) {
         case WM_GETMINMAXINFO: {
+            if (data && data->controls.fullscreen) break;
+            auto* minMaxInfo = reinterpret_cast<MINMAXINFO*>(lParam);
+            bool adjusted = false;
             // WS_POPUP is used for hidden/custom chrome and otherwise maximizes
             // to rcMonitor, covering the taskbar. Clamp it to this monitor's
             // work area, including monitors with negative desktop coordinates.
@@ -5903,7 +5980,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 MONITORINFO monitorInfo = { sizeof(MONITORINFO) };
                 if (GetMonitorInfoW(monitor, &monitorInfo)) {
-                    MINMAXINFO* minMaxInfo = reinterpret_cast<MINMAXINFO*>(lParam);
                     minMaxInfo->ptMaxPosition.x =
                         monitorInfo.rcWork.left - monitorInfo.rcMonitor.left;
                     minMaxInfo->ptMaxPosition.y =
@@ -5912,13 +5988,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         monitorInfo.rcWork.right - monitorInfo.rcWork.left;
                     minMaxInfo->ptMaxSize.y =
                         monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
-                    return 0;
+                    adjusted = true;
                 }
             }
+            if (data && data->controls.limits.active())
+                adjusted |= data->controls.limits.applyToWindow(hwnd, *minMaxInfo);
+            if (adjusted) return 0;
+            break;
+        }
+
+        case WM_WINDOWPOSCHANGED: {
+            const auto flags = reinterpret_cast<WINDOWPOS*>(lParam)->flags;
+            if (data && (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+                updateModalOwner(data->controls, (flags & SWP_SHOWWINDOW) != 0);
             break;
         }
 
         case WM_DPICHANGED: {
+            displayObserver.schedule();
             // Windows supplies a physical-pixel rectangle that preserves the
             // window's logical size on the destination monitor.
             const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
@@ -6124,6 +6211,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 data->shouldCloseHandler(data->windowId);
                 return 0;
             }
+            if (data) {
+                if (data->closing) return 0;
+                prepareWindowClose(hwnd, data);
+                if (appWindowData(hwnd) != data) return 0;
+            }
             if (data && data->closeHandler) {
                 data->bypassShouldClose = false;
                 data->closeHandler(data->windowId);
@@ -6249,6 +6341,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
             
         case WM_DESTROY:
+            if (data && !data->closing) prepareWindowClose(hwnd, data);
             // The application menu is shared by other windows and owns its
             // handle. Detach it so window destruction cannot destroy it twice.
             if (g_menuResourcesByHandle.count(GetMenu(hwnd))) SetMenu(hwnd, NULL);
@@ -9091,6 +9184,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             DispatchMessageW(&msg);
         }
     }
+    displayObserver.set(g_hInstanceDll, nullptr);
     g_hotkeys.join();
     g_shutdownComplete.store(true);
 }
@@ -13405,7 +13499,7 @@ ELECTROBUN_EXPORT HWND createWindowWithFrameAndStyleFromWorker(
         }
 
         // Create window data structure to store callbacks
-        WindowData* data = (WindowData*)malloc(sizeof(WindowData));
+        WindowData* data = (WindowData*)calloc(1, sizeof(WindowData));
         if (!data) return NULL;
 
         data->windowId = windowId;
@@ -13771,6 +13865,89 @@ ELECTROBUN_EXPORT bool isWindowMaximized(NSWindow *window) {
     return IsZoomed(hwnd) != 0;
 }
 
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowContentLimits(
+    void* window, uint32_t id, double minWidth, double minHeight, double maxWidth, double maxHeight
+) {
+    const ContentLimits limits{minWidth, minHeight, maxWidth, maxHeight};
+    if (!limits.valid()) return 5;
+    auto hwnd = static_cast<HWND>(window);
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data) return 6;
+        if (!limits.active() || IsIconic(hwnd) || IsZoomed(hwnd) || data->controls.fullscreen) {
+            data->controls.limits = limits;
+            return 0;
+        }
+        RECT frame{};
+        MINMAXINFO bounds{};
+        bounds.ptMaxTrackSize = {LONG_MAX, LONG_MAX};
+        if (!GetWindowRect(hwnd, &frame) || !limits.applyToWindow(hwnd, bounds)) return 4;
+        const LONG w = frame.right - frame.left, h = frame.bottom - frame.top;
+        const LONG width = std::clamp(w, bounds.ptMinTrackSize.x, bounds.ptMaxTrackSize.x);
+        const LONG height = std::clamp(h, bounds.ptMinTrackSize.y, bounds.ptMaxTrackSize.y);
+        const auto old = data->controls.limits;
+        data->controls.limits = limits;
+        if ((width != w || height != h) && !SetWindowPos(hwnd, nullptr, 0, 0, width, height,
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER)) {
+            if (checkedWindow(hwnd, id)) data->controls.limits = old;
+            return 4;
+        }
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowResizable(void* window, uint32_t id, bool enabled) {
+    auto hwnd = static_cast<HWND>(window);
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data) return 6;
+        const bool fullscreen = data->controls.fullscreen;
+        const LONG style = fullscreen ? data->controls.restoreStyle : GetWindowLongW(hwnd, GWL_STYLE);
+        constexpr LONG mask = WS_THICKFRAME | WS_MAXIMIZEBOX;
+        const LONG next = enabled ? style | mask : style & ~mask;
+        if (next == style) return 0;
+        if (fullscreen) {
+            data->controls.restoreStyle = next;
+            return 0;
+        }
+        SetLastError(0);
+        if (!SetWindowLongW(hwnd, GWL_STYLE, next) && GetLastError()) return 4;
+        if (!SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED)) {
+            if (checkedWindow(hwnd, id)) SetWindowLongW(hwnd, GWL_STYLE, style);
+            return 4;
+        }
+        return 0;
+    });
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeSetWindowParent(
+    void* window, uint32_t id, void* parentWindow, uint32_t parentId, bool modal
+) {
+    auto hwnd = static_cast<HWND>(window);
+    auto parent = static_cast<HWND>(parentWindow);
+    if (parent == hwnd || (!parent && (modal || parentId))) return 5;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        auto* data = checkedWindow(hwnd, id);
+        if (!data || (parent && !checkedWindow(parent, parentId))) return 6;
+        // GWLP_HWNDPARENT sets owner on a top-level HWND. SetParent would
+        // make a child control and change its coordinates and visibility.
+        SetLastError(0);
+        if (!SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(parent)) && GetLastError()) return 4;
+        auto& controls = data->controls;
+        if (controls.owner != parent || controls.modal != modal) {
+            auto previous = controls;
+            controls.owner = parent;
+            controls.ownerId = parentId;
+            controls.modal = modal;
+            controls.disabledOwner = false;
+            updateModalOwner(previous, false);
+        }
+        if (checkedWindow(hwnd, id)) updateModalOwner(controls, IsWindowVisible(hwnd) != FALSE);
+        return 0;
+    });
+}
+
 ELECTROBUN_EXPORT void setWindowFullScreen(NSWindow *window, bool fullScreen) {
     HWND hwnd = reinterpret_cast<HWND>(window);
 
@@ -13780,18 +13957,19 @@ ELECTROBUN_EXPORT void setWindowFullScreen(NSWindow *window, bool fullScreen) {
     }
 
     MainThreadDispatcher::dispatch_sync([=]() {
-        static std::map<HWND, WINDOWPLACEMENT> savedPlacements;
-        static std::map<HWND, LONG> savedStyles;
-
+        auto* data = appWindowData(hwnd);
+        if (!data) return;
+        auto& controls = data->controls;
         LONG style = GetWindowLong(hwnd, GWL_STYLE);
-        bool isCurrentlyFullScreen = (style & WS_POPUP) && !(style & WS_OVERLAPPEDWINDOW);
+        const bool isCurrentlyFullScreen = controls.fullscreen;
 
         if (fullScreen && !isCurrentlyFullScreen) {
             // Save current state
             WINDOWPLACEMENT wp = { sizeof(WINDOWPLACEMENT) };
             GetWindowPlacement(hwnd, &wp);
-            savedPlacements[hwnd] = wp;
-            savedStyles[hwnd] = style;
+            controls.placement = wp;
+            controls.restoreStyle = style;
+            controls.fullscreen = true;
 
             // Get the monitor info for the window
             HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -13807,17 +13985,10 @@ ELECTROBUN_EXPORT void setWindowFullScreen(NSWindow *window, bool fullScreen) {
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         } else if (!fullScreen && isCurrentlyFullScreen) {
             // Restore saved state
-            auto styleIt = savedStyles.find(hwnd);
-            if (styleIt != savedStyles.end()) {
-                SetWindowLong(hwnd, GWL_STYLE, styleIt->second);
-                savedStyles.erase(styleIt);
-            }
-
-            auto placementIt = savedPlacements.find(hwnd);
-            if (placementIt != savedPlacements.end()) {
-                SetWindowPlacement(hwnd, &placementIt->second);
-                savedPlacements.erase(placementIt);
-            }
+            controls.fullscreen = false;
+            const WINDOWPLACEMENT placement = controls.placement;
+            SetWindowLong(hwnd, GWL_STYLE, controls.restoreStyle);
+            SetWindowPlacement(hwnd, &placement);
 
             SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
@@ -13832,8 +14003,10 @@ ELECTROBUN_EXPORT bool isWindowFullScreen(NSWindow *window) {
         return false;
     }
 
-    LONG style = GetWindowLong(hwnd, GWL_STYLE);
-    return (style & WS_POPUP) && !(style & WS_OVERLAPPEDWINDOW);
+    return MainThreadDispatcher::dispatch_sync([=]() -> bool {
+        const auto* data = appWindowData(hwnd);
+        return data && data->controls.fullscreen;
+    });
 }
 
 ELECTROBUN_EXPORT void setWindowAlwaysOnTop(NSWindow *window, bool alwaysOnTop) {
@@ -15890,6 +16063,18 @@ static std::string serializeWindowsDisplay(
     json << "\"isPrimary\":" << (monitor.primary ? "true" : "false");
     json << "}";
     return json.str();
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t setDisplayChangeHandler(DisplayObserver::Handler handler) {
+    if (!handler && !MainThreadDispatcher::message_window()) return 0;
+    return dispatchWindowOperation([=]() -> uint32_t {
+        return displayObserver.set(g_hInstanceDll, handler) ? 0 : 4;
+    });
+}
+
+// The legacy display getters use _strdup in this DLL's CRT.
+extern "C" ELECTROBUN_EXPORT void freeDisplayJSON(const char* json) {
+    free(const_cast<char*>(json));
 }
 
 // Get all displays as JSON array
