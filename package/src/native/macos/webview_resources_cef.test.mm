@@ -4,6 +4,7 @@
 #include <cassert>
 #include <algorithm>
 #include <ctime>
+#include <thread>
 
 // Both Core registries start at ID 1. Removing the older view from one
 // container must leave its newer sibling attached and able to resize.
@@ -408,13 +409,21 @@ int main(int argc, char **argv) {
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     ContainerView *closingContainer = [[ContainerView alloc] initWithFrame:bounds];
     closingWindow.contentView = closingContainer;
+    // The caller denies views. A second creator on another thread cannot
+    // re-enable them before the native call consumes this grant.
+    setNextWebviewAllowedProtocols(false, false);
+    std::thread([] { setNextWebviewAllowedProtocols(true, false); }).join();
     CEFWebViewImpl *closing = (CEFWebViewImpl *)initWebview(
         72, closingWindow, "cef", "", 0, 0, 320, 200, false, "", nullptr, nullptr,
         nullptr, nullptr, nullptr, "", "", "", false, true);
+    assert(closing && !closing.resourceEligible);
     CefRefPtr<RemoveDuringCreation> probe = new RemoveDuringCreation();
     closing.client = probe;
     webviewSetPageZoom(closing, 1.5);
 
+    // No setter on this thread. The prior denial has expired and the other
+    // thread's appdata grant must not prevent installation on this browser.
+    std::thread([] { setNextWebviewAllowedProtocols(true, true); }).join();
     auto view = initWebview(6, window, "cef", "", 0, 0, 320, 200, false, "", nullptr,
                             nullptr, listener, nullptr, nullptr, "", "", "", true, true);
     const char *preloaded = getWebviewHTMLContent(6);

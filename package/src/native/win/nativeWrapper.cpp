@@ -68,6 +68,7 @@
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
 #include "../shared/webview_html.h"
+#include "../shared/webview_init.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -9573,20 +9574,14 @@ ELECTROBUN_EXPORT void shutdownApplication() {
     stopEventLoop();
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-    bool startTransparent;
-    bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-static AllowedProtocols g_nextAllowedProtocols = {true, false};
-
 ELECTROBUN_EXPORT void setNextWebviewFlags(bool startTransparent, bool startPassthrough) {
-    g_nextWebviewFlags.startTransparent = startTransparent;
-    g_nextWebviewFlags.startPassthrough = startPassthrough;
+    electrobun::nextWebviewInit.startTransparent = startTransparent;
+    electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 ELECTROBUN_EXPORT void setNextWebviewAllowedProtocols(bool allowViews, bool allowAppData) {
-    g_nextAllowedProtocols = {allowViews, allowAppData};
+    electrobun::nextWebviewInit.views = allowViews;
+    electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 // Clean, elegant initWebview function - Windows version matching Mac pattern
@@ -9609,12 +9604,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                          bool transparent,
                          bool sandbox) {
 
-    // Read and clear pre-set flags
-    bool startTransparent = g_nextWebviewFlags.startTransparent;
-    bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-    g_nextWebviewFlags = {false, false};
-    const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
-    g_nextAllowedProtocols = {true, false};
+    const auto options = electrobun::takeWebviewInit();
+    const bool startTransparent = options.startTransparent;
+    const bool startPassthrough = options.startPassthrough;
+    const AllowedProtocols allowedProtocols{options.views, options.appData};
     if (renderer && strcmp(renderer, "cef") == 0 && partitionIdentifier &&
         networkProfiles.begin(partitionIdentifier)) return nullptr;
     {
@@ -9653,6 +9646,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
     // Note: Object lifetime is managed by the ContainerView which holds shared_ptr references
     // The factories add the views to containers, so they remain alive after this function returns
 
+    if (!view) {
+        std::lock_guard<std::mutex> protocolsLock(g_allowedProtocolsMutex);
+        g_allowedProtocols.erase(webviewId);
+    }
     return view;
 
 }

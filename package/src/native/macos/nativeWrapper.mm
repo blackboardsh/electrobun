@@ -120,6 +120,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/thread_safe_map.h"
 #include "../shared/views_url.h"
 #include "../shared/webview_html.h"
+#include "../shared/webview_init.h"
 #include "../shared/webview_resources_cef.h"
 
 using namespace electrobun;
@@ -8683,27 +8684,16 @@ extern "C" void shutdownApplication() {
   stopEventLoop();
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-  bool startTransparent;
-  bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-
-static struct {
-  bool views;
-  bool appData;
-} g_nextWebviewAllowedProtocols = {true, false};
-
 extern "C" void setNextWebviewFlags(bool startTransparent,
                                     bool startPassthrough) {
-  g_nextWebviewFlags.startTransparent = startTransparent;
-  g_nextWebviewFlags.startPassthrough = startPassthrough;
+  electrobun::nextWebviewInit.startTransparent = startTransparent;
+  electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 extern "C" void setNextWebviewAllowedProtocols(bool allowViews,
                                                bool allowAppData) {
-  g_nextWebviewAllowedProtocols.views = allowViews;
-  g_nextWebviewAllowedProtocols.appData = allowAppData;
+  electrobun::nextWebviewInit.views = allowViews;
+  electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 extern "C" AbstractView *initWebview(
@@ -8717,13 +8707,11 @@ extern "C" AbstractView *initWebview(
     const char *electrobunPreloadScript, const char *customPreloadScript,
     const char *viewsRoot, bool transparent, bool sandbox) {
 
-  // Read and clear pre-set flags
-  bool startTransparent = g_nextWebviewFlags.startTransparent;
-  bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-  g_nextWebviewFlags = {false, false};
-  bool allowViewsProtocol = g_nextWebviewAllowedProtocols.views;
-  bool allowAppDataProtocol = g_nextWebviewAllowedProtocols.appData;
-  g_nextWebviewAllowedProtocols = {true, false};
+  const auto options = electrobun::takeWebviewInit();
+  const bool startTransparent = options.startTransparent;
+  const bool startPassthrough = options.startPassthrough;
+  const bool allowViewsProtocol = options.views;
+  const bool allowAppDataProtocol = options.appData;
 
   // Validate frame values - use defaults if NaN or invalid
   if (isnan(x) || isinf(x)) {

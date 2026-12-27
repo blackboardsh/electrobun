@@ -543,6 +543,8 @@ fn rememberDefaultWebviewCallbacks(
     webview_event_handler: ?WebviewEventHandler,
     event_bridge_handler: ?WebviewPostMessageHandler,
 ) void {
+    webview_registry_mutex.lockUncancelable(coreIo());
+    defer webview_registry_mutex.unlock(coreIo());
     if (navigation_callback) |handler| {
         default_webview_callbacks.navigation_callback = handler;
     }
@@ -2640,7 +2642,9 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
         return null;
     }
 
+    webview_registry_mutex.lockUncancelable(coreIo());
     const callbacks = default_webview_callbacks;
+    webview_registry_mutex.unlock(coreIo());
     if (callbacks.webview_event_handler == null or callbacks.event_bridge_handler == null) {
         return null;
     }
@@ -2693,6 +2697,9 @@ fn createManagedWebviewFromInternalRequest(params: std.json.Value) ?u32 {
     const url_z = duplicateSentinelString(if (has_html or rules_json != null) "" else url) orelse return null;
     defer allocator.free(url_z);
 
+    // Managed children do not inherit an interrupted SDK caller's next grant.
+    const pending = WebviewProtocols.take();
+    defer next_webview_protocols = pending;
     const webview_id = createWebview(
         window_id,
         host_webview_id,
@@ -4206,6 +4213,8 @@ export fn createWebview(
     spell_check: bool,
 ) u32 {
     clearLastError();
+    // Consume even if validation fails before the wrapper is reached.
+    const protocols = WebviewProtocols.take();
     _ = _host_bridge_handler;
     rememberDefaultWebviewCallbacks(
         navigation_callback,
@@ -4247,6 +4256,7 @@ export fn createWebview(
     };
     const set_next_webview_flags = lookupNativeSymbol(SetNextWebviewFlagsFn, "setNextWebviewFlags") orelse return 0;
     const init_webview = lookupNativeSymbol(InitWebviewFn, "initWebview") orelse return 0;
+    const set_protocols = protocols.resolve(lookupOptionalNativeSymbol) orelse return 0;
     const parsed_secret_key = parseWebviewSecretKey(secret_key) orelse return 0;
     if (!network_registry.use(coreIo(), partition_identifier, parseWebviewRenderer(renderer) == .cef)) {
         setLastError("Profile network configuration is pending or unsupported by this renderer", .{});
@@ -4314,9 +4324,9 @@ export fn createWebview(
     };
     defer allocator.free(electrobun_preload_script);
 
-    set_next_webview_flags(start_transparent, start_passthrough);
-
     const callbacks = NativeWebviewCallbacks.init(builtin.os.tag, navigation_callback, webview_event_handler);
+    set_next_webview_flags(start_transparent, start_passthrough);
+    set_protocols(protocols.views, protocols.app_data);
     const webview_ptr = init_webview(
         webview_id,
         window,
@@ -4367,14 +4377,77 @@ export fn createWebview(
     return webview_id;
 }
 
+const WebviewProtocols = struct {
+    views: bool = true,
+    app_data: bool = false,
+
+    const Setter = *const fn (bool, bool) callconv(.c) void;
+
+    fn take() WebviewProtocols {
+        const protocols = next_webview_protocols;
+        next_webview_protocols = .{};
+        return protocols;
+    }
+
+    fn legacyDefaults(_: bool, _: bool) callconv(.c) void {}
+
+    fn resolve(self: WebviewProtocols, comptime lookup: anytype) ?Setter {
+        if (lookup(Setter, "setNextWebviewAllowedProtocols")) |setter| return setter;
+        if (self.views and !self.app_data) return legacyDefaults;
+        setLastError("Native wrapper cannot apply WebView protocol permissions", .{});
+        return null;
+    }
+};
+
+threadlocal var next_webview_protocols: WebviewProtocols = .{};
+
 export fn setNextWebviewAllowedProtocols(allow_views: bool, allow_app_data: bool) void {
     clearLastError();
-    const SetNextWebviewAllowedProtocolsFn = *const fn (bool, bool) callconv(.c) void;
-    const set_allowed_protocols = lookupNativeSymbol(
-        SetNextWebviewAllowedProtocolsFn,
-        "setNextWebviewAllowedProtocols",
-    ) orelse return;
-    set_allowed_protocols(allow_views, allow_app_data);
+    next_webview_protocols = .{ .views = allow_views, .app_data = allow_app_data };
+}
+
+test "WebView protocol grants are thread-local, consumed on failure and fail closed on old wrappers" {
+    const Probe = struct {
+        var received: WebviewProtocols = .{};
+
+        fn set(views: bool, app_data: bool) callconv(.c) void {
+            received = .{ .views = views, .app_data = app_data };
+        }
+
+        fn available(comptime T: type, comptime _: [:0]const u8) ?T {
+            return set;
+        }
+
+        fn absent(comptime T: type, comptime _: [:0]const u8) ?T {
+            return null;
+        }
+
+        fn worker() void {
+            setNextWebviewAllowedProtocols(true, true);
+            const trusted = WebviewProtocols.take();
+            const apply = trusted.resolve(available).?;
+            apply(trusted.views, trusted.app_data);
+        }
+    };
+    defer clearLastError();
+    defer next_webview_protocols = .{};
+    const defaults = WebviewProtocols{};
+    setNextWebviewAllowedProtocols(false, false);
+    const thread = try std.Thread.spawn(.{}, Probe.worker, .{});
+    thread.join();
+    try std.testing.expectEqual(WebviewProtocols{ .app_data = true }, Probe.received);
+    const restricted = WebviewProtocols.take();
+    try std.testing.expectEqual(WebviewProtocols{ .views = false }, restricted);
+    try std.testing.expect(restricted.resolve(Probe.absent) == null);
+    try std.testing.expect(Probe.received.resolve(Probe.absent) == null);
+    try std.testing.expect(defaults.resolve(Probe.absent) != null);
+
+    setNextWebviewAllowedProtocols(true, true);
+    try std.testing.expectEqual(0, createWebview(
+        0, 0, "cef", "", 0, 0, 100, 100, false, "persist:fixture",
+        null, null, null, null, null, "", "", "", true, false, false, false,
+    ));
+    try std.testing.expectEqual(defaults, WebviewProtocols.take());
 }
 
 export fn getWebviewPointer(webview_id: u32) WebviewPtr {
