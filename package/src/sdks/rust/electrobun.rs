@@ -960,6 +960,217 @@ pub struct OpenFileDialogOptions<'a> {
     pub allows_multiple_selection: bool,
 }
 
+/// One atomic clipboard publication by a trusted host. None omits the
+/// format. HTML requires an explicit plain-text fallback (which may be empty).
+#[derive(Clone, Copy, Default)]
+pub struct ClipboardWrite<'a> {
+    pub text: Option<&'a str>,
+    pub html: Option<&'a str>,
+    pub png: Option<&'a [u8]>,
+    pub files: Option<&'a [&'a str]>,
+}
+
+/// Each read requests exactly one format. Files are never read implicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ClipboardFormat {
+    Text = 1,
+    Html = 2,
+    Png = 4,
+    Files = 8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClipboardData {
+    Text(String),
+    Html(String),
+    Png(Vec<u8>),
+    Files(Vec<PathBuf>),
+}
+
+const CLIPBOARD_TEXT_LIMIT: usize = 4 << 20;
+const CLIPBOARD_PNG_LIMIT: usize = 32 << 20;
+
+// These are path strings, not URLs or a CSV list. Bound the decoded data
+// independently of the size of the escaped JSON envelope.
+fn clipboard_paths(json: &str) -> Option<Vec<PathBuf>> {
+    let mut offset = insights_skip_space(json, 0);
+    if json.as_bytes().get(offset) != Some(&b'[') {
+        return None;
+    }
+    let mut files = Vec::new();
+    let mut remaining: usize = 1 << 20;
+    loop {
+        if files.len() == 64 {
+            return None;
+        }
+        let (path, end) = decoded_json_string(json, insights_skip_space(json, offset + 1))?;
+        if path.len() > FILE_PATH_LIMIT
+            || path.contains('\0')
+            || !std::path::Path::new(&path).is_absolute()
+        {
+            return None;
+        }
+        remaining = remaining.checked_sub(path.len())?;
+        files.push(PathBuf::from(path));
+        offset = insights_skip_space(json, end);
+        match json.as_bytes().get(offset)? {
+            b',' => {}
+            b']' if insights_skip_space(json, offset + 1) == json.len() => return Some(files),
+            _ => return None,
+        }
+    }
+}
+
+fn clipboard_string(value: Option<&str>) -> Result<Option<CString>, DesktopError> {
+    value
+        .map(|s| {
+            if s.len() > CLIPBOARD_TEXT_LIMIT {
+                return Err(DesktopError::InvalidArgument);
+            }
+            CString::new(s).map_err(|_| DesktopError::InvalidArgument)
+        })
+        .transpose()
+}
+
+impl Core {
+    /// Trusted hosts only. Publish all requested formats together or report
+    /// the native error. Never clear first or fall back to sequential writes.
+    /// Core checks PNG structure and dimensions before native publication.
+    pub fn write_clipboard(&self, data: ClipboardWrite<'_>) -> Result<(), DesktopError> {
+        use DesktopError::InvalidArgument;
+        if data.text.is_none()
+            && (data.html.is_some() || (data.png.is_none() && data.files.is_none()))
+        {
+            return Err(InvalidArgument);
+        }
+        let (png, len) = match data.png {
+            Some(png) if png.len() <= CLIPBOARD_PNG_LIMIT && png.starts_with(PNG_SIGNATURE) => {
+                (png.as_ptr(), png.len() as u32)
+            }
+            Some(_) => return Err(InvalidArgument),
+            None => (ptr::null(), 0),
+        };
+        let text = clipboard_string(data.text)?;
+        let html = clipboard_string(data.html)?;
+        let files = data
+            .files
+            .map(absolute_file_strings)
+            .transpose()?
+            .unwrap_or_default();
+        let paths: Vec<_> = files.iter().map(|p| p.as_ptr()).collect();
+        let write: unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const u8,
+            u32,
+            *const *const c_char,
+            u32,
+        ) -> u32 = self.desktop_symbol("electrobunWriteClipboard")?;
+        desktop_status(
+            unsafe {
+                write(
+                    text.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    html.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                    png,
+                    len,
+                    if paths.is_empty() {
+                        ptr::null()
+                    } else {
+                        paths.as_ptr()
+                    },
+                    paths.len() as u32,
+                )
+            },
+            0,
+        )
+    }
+
+    /// Trusted hosts only. Missing formats return Unavailable. Clipboard data
+    /// is untrusted. Do not forward it or grant path access to a guest.
+    pub fn read_clipboard(&self, format: ClipboardFormat) -> Result<ClipboardData, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let read = self.desktop_symbol("electrobunReadClipboard")?;
+        let limit = match format {
+            ClipboardFormat::Text | ClipboardFormat::Html => CLIPBOARD_TEXT_LIMIT,
+            ClipboardFormat::Png => CLIPBOARD_PNG_LIMIT,
+            ClipboardFormat::Files => 6 << 20,
+        };
+        let bytes = read_bounded_snapshot(read, format as u32, limit)?;
+        let text = |bytes: Vec<u8>| {
+            if bytes.contains(&0) {
+                return Err(InvalidResponse);
+            }
+            String::from_utf8(bytes).map_err(|_| InvalidResponse)
+        };
+        Ok(match format {
+            ClipboardFormat::Text => ClipboardData::Text(text(bytes)?),
+            ClipboardFormat::Html => ClipboardData::Html(text(bytes)?),
+            ClipboardFormat::Files => {
+                ClipboardData::Files(clipboard_paths(&text(bytes)?).ok_or(InvalidResponse)?)
+            }
+            ClipboardFormat::Png if bytes.starts_with(PNG_SIGNATURE) => ClipboardData::Png(bytes),
+            ClipboardFormat::Png => return Err(InvalidResponse),
+        })
+    }
+}
+
+fn absolute_file_strings(paths: &[&str]) -> Result<Vec<CString>, DesktopError> {
+    use DesktopError::InvalidArgument;
+    if !(1..=64).contains(&paths.len()) {
+        return Err(InvalidArgument);
+    }
+    let mut remaining = 1 << 20;
+    let mut strings = Vec::with_capacity(paths.len());
+    for &path in paths {
+        if path.len() > FILE_PATH_LIMIT
+            || path.len() > remaining
+            || !std::path::Path::new(path).is_absolute()
+        {
+            return Err(InvalidArgument);
+        }
+        remaining -= path.len();
+        strings.push(CString::new(path).map_err(|_| InvalidArgument)?);
+    }
+    Ok(strings)
+}
+
+fn read_bounded_snapshot(
+    copy: CopySnapshotFn,
+    selector: u32,
+    limit: usize,
+) -> Result<Vec<u8>, DesktopError> {
+    let mut bytes = vec![0; 4096];
+    for attempt in 0..4 {
+        let mut len = 0;
+        let status = unsafe { copy(selector, bytes.as_mut_ptr(), bytes.len() as u32, &mut len) };
+        match desktop_status(status, len) {
+            Ok(()) if len as usize <= bytes.len() => {
+                bytes.truncate(len as usize);
+                // A large selection can be replaced with a tiny item mid-read.
+                if bytes.capacity() > 4096 && bytes.len() < bytes.capacity() / 2 {
+                    bytes.shrink_to_fit();
+                }
+                return Ok(bytes);
+            }
+            Err(DesktopError::BufferTooSmall(n)) if n > bytes.len() && n <= limit => {
+                if attempt == 3 {
+                    break;
+                }
+                bytes
+                    .try_reserve_exact(n - bytes.len())
+                    .map_err(|_| DesktopError::Failed)?;
+                bytes.resize(n, 0);
+            }
+            Ok(()) | Err(DesktopError::BufferTooSmall(_)) => {
+                return Err(DesktopError::InvalidResponse)
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(DesktopError::WouldBlock)
+}
+
 /// Suggested defaults for the native Save As sheet. Extensions are hints
 /// such as `&["txt", "tar.gz"]`, without leading dots. Empty fields use OS defaults.
 #[derive(Clone, Copy, Default)]
@@ -1256,21 +1467,10 @@ impl Core {
         wake: Option<DragFilesWakeHandler>,
     ) -> Result<DragFiles<'_>, DesktopError> {
         use DesktopError::InvalidArgument;
-        if view_id == 0 || !(1..=64).contains(&paths.len()) {
+        if view_id == 0 {
             return Err(InvalidArgument);
         }
-        let mut remaining = 1 << 20;
-        let mut strings = Vec::with_capacity(paths.len());
-        for &path in paths {
-            if path.len() > FILE_PATH_LIMIT
-                || path.len() > remaining
-                || !std::path::Path::new(path).is_absolute()
-            {
-                return Err(InvalidArgument);
-            }
-            remaining -= path.len();
-            strings.push(CString::new(path).map_err(|_| InvalidArgument)?);
-        }
+        let strings = absolute_file_strings(paths)?;
         let pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
         let start: unsafe extern "C" fn(
             u32,
@@ -1593,36 +1793,15 @@ type SetAppearanceFn = unsafe extern "C" fn(Option<SystemAppearanceChangeHandler
 /// loop, without blocking, unwinding or dropping the last Core reference.
 pub type DisplayChangeHandler = extern "C" fn();
 type SetDisplayChangeFn = unsafe extern "C" fn(Option<DisplayChangeHandler>) -> u32;
-type CopyDisplayFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
+type CopySnapshotFn = unsafe extern "C" fn(u32, *mut u8, u32, *mut u32) -> u32;
 type ConvertDisplayFn = unsafe extern "C" fn(*const f64, *const f64, *mut f64) -> u32;
 
-fn read_display_snapshot(copy: CopyDisplayFn, primary: bool) -> Result<String, DesktopError> {
-    let mut bytes = vec![0; 4096];
-    for _ in 0..4 {
-        let mut len = 0;
-        let status = unsafe {
-            copy(
-                primary.into(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                &mut len,
-            )
-        };
-        match desktop_status(status, len) {
-            Ok(()) if len > 0 && len as usize <= bytes.len() => {
-                bytes.truncate(len as usize);
-                return String::from_utf8(bytes).map_err(|_| DesktopError::InvalidResponse);
-            }
-            Err(DesktopError::BufferTooSmall(n)) if n > bytes.len() && n <= 1 << 20 => {
-                bytes.resize(n, 0);
-            }
-            Ok(()) | Err(DesktopError::BufferTooSmall(_)) => {
-                return Err(DesktopError::InvalidResponse)
-            }
-            Err(error) => return Err(error),
-        }
+fn read_display_snapshot(copy: CopySnapshotFn, primary: bool) -> Result<String, DesktopError> {
+    let bytes = read_bounded_snapshot(copy, primary.into(), 1 << 20)?;
+    if bytes.is_empty() {
+        return Err(DesktopError::InvalidResponse);
     }
-    Err(DesktopError::WouldBlock)
+    String::from_utf8(bytes).map_err(|_| DesktopError::InvalidResponse)
 }
 
 // Keep the Rust SDK's public layout independent of Core's packed doubles.
@@ -2126,8 +2305,7 @@ fn json_object_fields_with_depth(source: &str, depth: usize) -> Option<Vec<(Stri
         if source.as_bytes().get(offset) == Some(&b'}') {
             return Some(fields);
         }
-        let end = insights_json_string_end(source, offset)?;
-        let key = insights_decode_string(&source[offset..end])?;
+        let (key, end) = decoded_json_string(source, offset)?;
         if fields.iter().any(|(name, _)| name == &key) {
             return None;
         }
@@ -2154,6 +2332,10 @@ fn insights_skip_space(source: &str, mut offset: usize) -> usize {
 }
 
 fn insights_json_string_end(source: &str, start: usize) -> Option<usize> {
+    decoded_json_string(source, start).map(|(_, end)| end)
+}
+
+fn decoded_json_string(source: &str, start: usize) -> Option<(String, usize)> {
     if source.as_bytes().get(start) != Some(&b'"') {
         return None;
     }
@@ -2162,8 +2344,7 @@ fn insights_json_string_end(source: &str, start: usize) -> Option<usize> {
         match byte {
             b'"' => {
                 let end = offset + 1;
-                insights_decode_string(&source[start..end])?;
-                return Some(end);
+                return Some((insights_decode_string(&source[start..end])?, end));
             }
             b'\\' => {
                 offset += 1;
@@ -5044,7 +5225,7 @@ impl Core {
     // The allocating wrapper must release its own JSON. Only use legacy
     // pointers when the copy ABI or its wrapper-side release is unavailable.
     fn display_json(&self, primary: bool) -> Result<String, String> {
-        let copy: Result<CopyDisplayFn, _> = self.desktop_symbol("electrobunCopyDisplayJSON");
+        let copy: Result<CopySnapshotFn, _> = self.desktop_symbol("electrobunCopyDisplayJSON");
         if let Ok(copy) = copy {
             match read_display_snapshot(copy, primary) {
                 Ok(text) => return Ok(text),
@@ -7870,6 +8051,176 @@ EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
             Err(DesktopError::Unavailable)
         );
         assert_eq!(fs::read_to_string(log).unwrap(), "primary\nall\n");
+    }
+
+    #[test]
+    fn clipboard_formats_use_one_transaction_and_explicit_reads() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static const uint8_t png[] = {
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,4,0,0,0,181,28,12,2,0,
+        0,0,11,73,68,65,84,120,218,99,100,248,15,0,1,5,1,1,39,24,227,102,0,0,0,0,73,69,78,68,174,66,96,130
+    };
+    EB_EXPORT uint32_t electrobunWriteClipboard(const char *text, const char *html,
+            const uint8_t *image, uint32_t n, const char *const *paths, uint32_t count) {
+        record("publish\n");
+        if (!text || *text || !html || strcmp(html,"<b></b>")) return 5;
+        if (!image && !n && !paths && !count) return 0;
+        if (!image || n!=sizeof(png) || memcmp(image,png,n) || !paths || count!=2 ||
+            strcmp(paths[0],ROOT "one,two") || strcmp(paths[1],ROOT "\xe9\x9b\xaa")) return 5;
+        return 1;
+    }
+    EB_EXPORT uint32_t electrobunReadClipboard(uint32_t format, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        const char files[]="[\"" ROOT "one,two\", \"" ROOT "\\u96ea\"]";
+        switch (format) {
+            case 1: record("text\n"); *len=0; return 0;
+            case 2:
+                if (cap<6000) { *len=6000; return 7; }
+                record("html\n"); *len=7; memcpy(dst,"<b></b>",7); return 0;
+            case 4: record("png\n"); *len=sizeof(png); memcpy(dst,png,*len); return 0;
+            case 8: record("paths\n"); *len=sizeof(files)-1; memcpy(dst,files,*len); return 0;
+            default: return 5;
+        }
+    }
+    "#,
+        );
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Text),
+            Ok(ClipboardData::Text(String::new()))
+        );
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Html),
+            Ok(ClipboardData::Html("<b></b>".into()))
+        );
+        let ClipboardData::Png(png) = core.read_clipboard(ClipboardFormat::Png).unwrap() else {
+            panic!()
+        };
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let files = [format!("{root}one,two"), format!("{root}雪")];
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Files),
+            Ok(ClipboardData::Files(
+                files.iter().map(PathBuf::from).collect()
+            ))
+        );
+        let fallback = ClipboardWrite {
+            text: Some(""),
+            html: Some("<b></b>"),
+            ..Default::default()
+        };
+        core.write_clipboard(fallback).unwrap();
+        assert_eq!(
+            core.write_clipboard(ClipboardWrite {
+                png: Some(&png),
+                files: Some(&[&files[0], &files[1]]),
+                ..fallback
+            }),
+            Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "text\nhtml\npng\npaths\npublish\npublish\nunload\n"
+        );
+    }
+
+    #[test]
+    fn clipboard_snapshots_reject_bad_lengths_paths_and_corrupt_bytes() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunReadClipboard(uint32_t format, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        static int changes;
+        switch (format) {
+            case 1:
+                switch (changes++) {
+                    case 0: *len=1; dst[0]=255; return 0;
+                    case 1: *len=cap+1; return 0;
+                    case 2: *len=4194305; return 7;
+                    default: return 2;
+                }
+            case 2: *len=cap+1; return 7;
+            case 4: *len=1; dst[0]=0; return 0;
+            case 8: *len=2; memcpy(dst,"[]",2); return 0;
+            default: return 5;
+        }
+    }
+    "#,
+        );
+        use ClipboardFormat::*;
+        for format in [Text, Text, Text, Png, Files] {
+            assert_eq!(
+                core.read_clipboard(format),
+                Err(DesktopError::InvalidResponse)
+            );
+        }
+        assert_eq!(core.read_clipboard(Text), Err(DesktopError::Denied));
+        assert_eq!(core.read_clipboard(Html), Err(DesktopError::WouldBlock));
+        for bad in [
+            r#"["relative"]"#,
+            r#"["file:///tmp/name"]"#,
+            r#"["/a",]"#,
+            r#"["/a\u0000x"]"#,
+            r#"[123]"#,
+        ] {
+            assert!(clipboard_paths(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn clipboard_write_requires_explicit_text_fallback_and_bounded_formats() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        let empty = ClipboardWrite::default();
+        for item in [
+            empty,
+            ClipboardWrite {
+                html: Some("<b>test</b>"),
+                ..empty
+            },
+            ClipboardWrite {
+                text: Some("a\0b"),
+                ..empty
+            },
+            ClipboardWrite {
+                text: Some(&"a".repeat(CLIPBOARD_TEXT_LIMIT + 1)),
+                ..empty
+            },
+            ClipboardWrite {
+                png: Some(&[]),
+                ..empty
+            },
+            ClipboardWrite {
+                files: Some(&[]),
+                ..empty
+            },
+            ClipboardWrite {
+                files: Some(&["relative"]),
+                ..empty
+            },
+        ] {
+            assert_eq!(
+                core.write_clipboard(item),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            core.read_clipboard(ClipboardFormat::Text),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.write_clipboard(ClipboardWrite {
+                text: Some(""),
+                ..empty
+            }),
+            Err(DesktopError::Unavailable)
+        );
     }
 
     #[test]
