@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtk/gtk.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -47,6 +48,34 @@ struct Payload {
 inline GtkClipboard* selection() {
     auto* display = gdk_display_get_default();
     return display ? gtk_clipboard_get_for_display(display, GDK_SELECTION_CLIPBOARD) : nullptr;
+}
+
+// Query only the offered targets, once. Keep GTK's legacy text/image/URI
+// detection and report either HTML target accepted by read() as one format.
+inline std::string availableFormats() {
+    auto* clipboard = selection();
+    g_autofree GdkAtom* targets = nullptr;
+    gint count = 0;
+    if (!clipboard || !gtk_clipboard_wait_for_targets(clipboard, &targets, &count) || count <= 0)
+        return {};
+
+    std::string result;
+    auto append = [&](const char* name) {
+        if (!result.empty()) result += ',';
+        result += name;
+    };
+    if (gtk_targets_include_text(targets, count)) append("text");
+    if (gtk_targets_include_image(targets, count, FALSE)) append("image");
+    if (gtk_targets_include_uri(targets, count)) append("files");
+    for (auto format : formats) {
+        if (format.bit != html) continue;
+        const auto atom = gdk_atom_intern_static_string(format.mime);
+        if (std::find(targets, targets + count, atom) != targets + count) {
+            append("html");
+            break;
+        }
+    }
+    return result;
 }
 
 // Core validates PNG structure and dimensions on both sides. Preserve the

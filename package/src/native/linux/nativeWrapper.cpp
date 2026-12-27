@@ -10908,33 +10908,8 @@ ELECTROBUN_EXPORT void clipboardClear() {
 // clipboardAvailableFormats - Get available formats in clipboard
 // Returns: comma-separated list of formats (caller must free)
 ELECTROBUN_EXPORT const char* clipboardAvailableFormats() {
-    return dispatch_sync_main([&]() -> const char* {
-        GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-        std::vector<std::string> formats;
-
-        // Check for text
-        if (gtk_clipboard_wait_is_text_available(clipboard)) {
-            formats.push_back("text");
-        }
-
-        // Check for image
-        if (gtk_clipboard_wait_is_image_available(clipboard)) {
-            formats.push_back("image");
-        }
-
-        // Check for URIs (files)
-        if (gtk_clipboard_wait_is_uris_available(clipboard)) {
-            formats.push_back("files");
-        }
-
-        // Join formats with comma
-        std::string result;
-        for (size_t i = 0; i < formats.size(); i++) {
-            if (i > 0) result += ",";
-            result += formats[i];
-        }
-
-        return strdup(result.c_str());
+    return dispatch_sync_main([]() -> const char* {
+        return strdup(clipboard_formats::availableFormats().c_str());
     });
 }
 
