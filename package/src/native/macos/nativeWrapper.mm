@@ -4994,16 +4994,14 @@ extern "C" void wgpuCreateAdapterDeviceMainThread(void *instancePtr,
 static __weak WGPUInputView *g_cubeView;
 static dispatch_source_t g_cubeTimer;
 static uint64_t g_cubeGeneration;
-static electrobun::cube::Session *g_cubeSession;
+using CubeSession = std::shared_ptr<electrobun::cube::Session>;
+static CubeSession g_cubeSession;
 
 static void stopCube() {
-  if (!g_cubeSession) return;
-  dispatch_source_cancel(g_cubeTimer);
+  if (g_cubeTimer) dispatch_source_cancel(g_cubeTimer);
   g_cubeTimer = nil;
   g_cubeView = nil;
-  auto *retired = g_cubeSession;
-  g_cubeSession = nullptr;
-  electrobun::cube::stop(retired);
+  g_cubeSession.reset();
 }
 
 static void stopCubeForView(WGPUInputView *view) {
@@ -5011,6 +5009,10 @@ static void stopCubeForView(WGPUInputView *view) {
 }
 
 static void tickCube(CAMetalLayer *layer) {
+  // A driver call can synchronously re-enter window teardown. Retire the
+  // timer immediately, but keep this frame's surface alive until it returns.
+  auto session = g_cubeSession;
+  if (!session) return;
   WGPUInputView *view = g_cubeView;
   NSWindow *window = view.window;
   if (g_eventLoopStopping.load() || !window || !layer || view.layer != layer) {
@@ -5029,30 +5031,41 @@ static void tickCube(CAMetalLayer *layer) {
     frame.mouseY = fminf(1, fmaxf(0, point.y / size.height));
     frame.mouseDown = ([NSEvent pressedMouseButtons] & 1) ? 1.0f : 0.0f;
   }
-  if (!electrobun::cube::tick(g_cubeSession, frame)) stopCube();
+  if (session != g_cubeSession) return;
+  const bool running = electrobun::cube::tick(session.get(), frame);
+  if (!running && session == g_cubeSession) stopCube();
 }
 
-static void startCube(WGPUInputView *view, CAMetalLayer *layer) {
+static void startCube(WGPUViewImpl *owner, WGPUInputView *view, CAMetalLayer *layer) {
   if (!loadWgpuLibrary()) return;
   stopCube();
+  if (owner.isRemoved || owner.cubeTarget != view || !view.window || view.layer != layer) return;
+  // Register the target before entering Dawn. A nested close can revoke
+  // this start even before the session and timer are ready for publication.
+  const uint64_t generation = ++g_cubeGeneration;
+  g_cubeView = view;
   WGPUSurfaceSourceMetalLayer source = {};
   source.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
   source.layer = (__bridge void *)layer;
   WGPUSurfaceDescriptor descriptor = {};
   descriptor.nextInChain = &source.chain;
-  auto *session = electrobun::cube::start(lookupWgpuSymbol, descriptor, false);
-  if (!session) return;
+  CubeSession session(electrobun::cube::start(lookupWgpuSymbol, descriptor, false),
+                      electrobun::cube::stop);
+  if (generation != g_cubeGeneration || g_cubeView != view) return;
+  if (!session || g_eventLoopStopping.load() || owner.isRemoved ||
+      owner.cubeTarget != view || !view.window || view.layer != layer) {
+    stopCube();
+    return;
+  }
   dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                    dispatch_get_main_queue());
   if (!timer) {
-    electrobun::cube::stop(session);
+    stopCube();
     return;
   }
 
-  g_cubeSession = session;
-  g_cubeView = view;
+  g_cubeSession = std::move(session);
   g_cubeTimer = timer;
-  const uint64_t generation = ++g_cubeGeneration;
   __weak CAMetalLayer *weakLayer = layer;
   dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
                             16 * NSEC_PER_MSEC, NSEC_PER_MSEC);
@@ -5078,9 +5091,9 @@ static void queueCubeCommand(void *address, bool toggle) {
       if (!window || ([window isKindOfClass:ElectrobunWindow.class] &&
                       ((ElectrobunWindow *)window).webFocusClosing)) return;
       if (toggle) {
-        if (g_cubeSession && view == g_cubeView) electrobun::cube::toggle(g_cubeSession);
+        if (g_cubeSession && view == g_cubeView) electrobun::cube::toggle(g_cubeSession.get());
       } else if ([view.layer isKindOfClass:CAMetalLayer.class]) {
-        startCube(view, (CAMetalLayer *)view.layer);
+        startCube(owner, view, (CAMetalLayer *)view.layer);
       }
       return;
     }

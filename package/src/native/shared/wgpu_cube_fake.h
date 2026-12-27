@@ -29,6 +29,7 @@ struct Object {
 };
 
 struct Fake {
+    void (*beforeAdapterRequest)() = nullptr;
     void (*beforePresent)() = nullptr;
     void (*beforeSurfaceRelease)() = nullptr;
     std::deque<Object> objects;
@@ -133,6 +134,7 @@ WGPUProc lookup(const char* name) {
         live(instance);
         live(options->compatibleSurface);
         assert(!gpu.adapter.callback);
+        if (gpu.beforeAdapterRequest) gpu.beforeAdapterRequest();
         gpu.adapter = callback;
         if (!gpu.delayAdapter) deliverAdapter();
         return WGPUFuture{1};

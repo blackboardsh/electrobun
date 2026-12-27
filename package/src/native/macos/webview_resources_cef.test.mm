@@ -68,6 +68,26 @@ static void checkClose(NSWindow *window, bool shutdown) {
   });
 }
 
+static void checkNestedClose(NSWindow *window) {
+  auto owner = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+  fake::gpu.beforeAdapterRequest = [] {
+    fake::gpu.beforeAdapterRequest = nullptr;
+    surfaceOwner = g_cubeView;
+    assert(surfaceOwner.window);
+    closeGPUInteractions(nil);
+    assert(!g_cubeTimer && !g_cubeSession && !g_cubeView);
+  };
+  wgpuRunGPUTest(owner);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    assert(!fake::gpu.beforeAdapterRequest && !surfaceOwner);
+    assert(!g_cubeTimer && !g_cubeSession && !g_cubeView);
+    fake::deliverAdapter();
+    fake::checkHandles(true);
+    wgpuViewRemove(owner);
+    checkClose(window, true);
+  });
+}
+
 static void checkRendering(NSWindow *window, AbstractView *owner) {
   checkRunning(owner);
   fake::deliverAdapter();
@@ -85,6 +105,16 @@ static void checkRendering(NSWindow *window, AbstractView *owner) {
     assert(fake::gpu.pipeline != primary && fake::gpu.width != width);
     assert(fake::gpu.width == layer.drawableSize.width && fake::gpu.height == layer.drawableSize.height);
     auto timer = g_cubeTimer;
+    fake::gpu.beforePresent = [] {
+      fake::gpu.beforePresent = nullptr;
+      closeGPUInteractions(nil);
+      assert(!g_cubeSession && !g_cubeTimer && !g_cubeView);
+      // The surface must be released only after leaving the driver.
+      assert(surfaceOwner.window);
+    };
+    tickCube(layer);
+    assert(!fake::gpu.beforePresent);
+    checkStopped(timer);
     wgpuViewSetUIDestroyHandler(owner, nullptr, [](void *) {
       assert(!g_cubeSession && !g_cubeTimer);
       destroyed = true;
@@ -93,7 +123,7 @@ static void checkRendering(NSWindow *window, AbstractView *owner) {
     wgpuViewRemove(owner);
     assert(destroyed);
     checkStopped(timer);
-    checkClose(window, true);
+    checkNestedClose(window);
   });
 }
 
