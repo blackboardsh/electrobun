@@ -128,3 +128,12 @@ Two steps had no matching test family, [Kitchen codesign in beta.52](https://git
 and [artifact upload DNS failure in beta.54](https://github.com/blackboardsh/electrobun/actions/runs/52006773338/job/160837745078).
 All 12 comparisons required fallback, including version and configuration
 changes. Zero runs qualified and zero runner-seconds were credited.
+
+The follow-up models command launches and compiler selection. The beta.41
+diff changed the Hutch pin in `package/hutch.config.ts`. Hutch drives the
+Warren test tasks and compiles the browser fixture. This dependency warrants
+running the suite regardless of what caused the switch-state assertion.
+Replaying the same data after adding these edges covered all 11 mapped
+failures. Both operational failures stayed unmapped and all 12 runs still
+required fallback. This is an in-sample correction. Validate against new
+runs before drawing conclusions about prediction accuracy.

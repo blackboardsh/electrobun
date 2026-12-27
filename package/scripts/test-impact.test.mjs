@@ -127,3 +127,32 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 	assert.deepEqual(comparison.unpredicted, ["macos/test:vm", "unknown"]);
 	assert.throws(() => compareFailures(r, { head: r.base, failures: [] }), /matching head/);
 });
+
+test("Hutch compiler pin changes affect the tasks it launches even with unchanged application sources", () => {
+	const config = "package/hutch.config.ts";
+	const tree = ref => ({ revision: ref, files: new Map([[config, "// @hutch cli=" + ref]]) });
+	const r = analyze(tree("old"), tree("new"), [config]);
+	assert.deepEqual(targets(r, "test:warren:browser"), ["linux"]);
+	for (const suite of ["test:vm", "test:managed-services", "test:warren", "test:native-symbol-contract"]) {
+		assert.deepEqual(targets(r, suite), ["linux", "macos", "win"]);
+	}
+	assert.ok(r.fallback.length, "configuration changes must still retain full policy fallback");
+});
+
+test("launcher imports and dynamically bundled fixtures reach their actual command consumers", () => {
+	const project = { revision: "head", files: new Map([
+		["package/scripts/hutch-launcher.mjs", ""],
+		["package/scripts/fixtures/warren-dom.ts", ""],
+		["package/scripts/warren-dom.browser.test.mjs",
+			'import { selectHutchBinary } from "./hutch-launcher.mjs"; join(root, "scripts/fixtures/warren-dom.ts");'],
+		["package/scripts/test-vm.ts", 'import { selectHutchBinary } from "./hutch-launcher.mjs";'],
+	]) };
+	for (const [path, vm] of [["hutch-launcher.mjs", true], ["fixtures/warren-dom.ts", false]]) {
+		const r = analyze(project, project, ["package/scripts/" + path]);
+		assert.deepEqual(targets(r, "test:warren:browser"), ["linux"]);
+		assert.equal(targets(r, "test:vm").length > 0, vm);
+		assert.deepEqual(r.recommendations.find(s => s.suite === "test:warren:browser").chain, [
+			"package/scripts/" + path, "package/scripts/warren-dom.browser.test.mjs",
+		]);
+	}
+});

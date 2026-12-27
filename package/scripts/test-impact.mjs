@@ -29,6 +29,21 @@ const externalEdges = [
 	["@Core-ABI", src + "shared/native-symbol-contract.test.ts"],
 	[src + "core/updater_spawn.c", src + "core/main.zig"],
 ];
+// Test launches are runtime edges. In particular, the package pin selects
+// the compiler used by fixtures even when the script text is unchanged.
+// Keep policy fallback on these files as well as reporting affected suites.
+const bunHarness = ["test:unit", "test:managed-services", "test:warren", "test:native-symbol-contract"];
+const taskConsumers = new Map([
+	["package/hutch.config.ts", [...bunHarness, "test:warren:browser", "test:vm", "test:core-synchronization"]],
+	["package/scripts/run-bun-test.js", bunHarness],
+	["package/scripts/test-vm.ts", ["test:vm"]],
+	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
+	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
+	["package/scripts/core-synchronization-stress.mjs", ["test:core-synchronization", "test:vm"]],
+	["package/scripts/test-native-sdk-architecture.mjs", ["sdk-architecture", "architecture-checks"]],
+	["package/scripts/warren-dom.browser.test.mjs", ["test:warren:browser"]],
+	["scripts/test-spark-kitchen.mjs", ["spark-kitchen"]],
+]);
 const zigModules = {
 	electrobun: src + "sdks/zig/electrobun.zig",
 	electrobun_ui: src + "ui-core/src/root.zig",
@@ -147,6 +162,9 @@ export function analyze(base, head, changed) {
 							suites.set(key, { suite, platform, revision: tree.revision, chain });
 						}
 					}
+				}
+				for (const suite of taskConsumers.get(file) ?? []) {
+					suggest(suite, suite === "test:warren:browser" ? ["linux"] : platforms);
 				}
 				if (fixture.test(file)) {
 					if (tree.files.has(file)) tests.add(file);
