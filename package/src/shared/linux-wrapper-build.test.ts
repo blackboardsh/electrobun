@@ -39,7 +39,7 @@ test("large hosts overlap the wrapper with one small compilation at a time", asy
 	expect(peak).toBe(2);
 	wrapper.resolve();
 	await build;
-	expect(finished.at(-1)).toBe(linuxWrapperObjects[0]);
+	expect(finished).toEqual([...linuxWrapperObjects.slice(1), ...linuxWrapperObjects.slice(0, 1)]);
 });
 
 for (const failed of linuxWrapperObjects.slice(0, 2)) {
