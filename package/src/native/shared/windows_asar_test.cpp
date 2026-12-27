@@ -64,7 +64,40 @@ void runWindowsAsarTests(const std::filesystem::path& directory) {
     assert(!WindowsAssetStream::copy({}));
 #endif
     archive.reset();
+    // Escaped UTF-16 and literal UTF-8 must address the same byte paths.
+    // Literal backslashes must not start a second round of escape decoding.
+    archive = open(R"({"f\u0069les":{"vi\u0065ws":{"files":{
+        "index.html":{"size":3,"offset":"0","metadata":["\/","\u0000"]},
+        "caf\u00E9-\u96ea-\uD83d\uDE80.js":{"size":3,"offset":"3"},
+        "raw-雪.js":{"size":3,"offset":"0"},
+        "\\u0061\"\b\f\n\r\t":{"size":3,"offset":"3"},
+        "line\nbreak":{"size":3,"offset":"0"},
+        "linenbreak":{"size":3,"offset":"3"}
+    }}}})");
+    assert(archive);
+    read("views/index.html", binary);
+    read("views/caf\xc3\xa9-\xe9\x9b\xaa-\xf0\x9f\x9a\x80.js", "xyz");
+    read("views/raw-\xe9\x9b\xaa.js", binary);
+    read("views/\\u0061\"\b\f\n\r\t", "xyz");
+    read("views/line\nbreak", binary);
+    read("views/linenbreak", "xyz");
+    archive.reset();
+
+    constexpr char nulName[] = "{\"files\":{\"a\0b\":{\"files\":{}}}}";
+    assert(!open(std::string_view(nulName, sizeof(nulName) - 1)));
     for (auto malformed : {
+        R"({"files":{"a\q":{"files":{}}}})",
+        R"({"files":{"a\u00xz":{"files":{}}}})",
+        R"({"files":{"a\u123":{"files":{}}}})",
+        R"({"files":{"a\uD800":{"files":{}}}})",
+        R"({"files":{"a\uD800\u0061":{"files":{}}}})",
+        R"({"files":{"a\uDC00":{"files":{}}}})",
+        R"({"files":{"a\u0000b":{"files":{}}}})",
+        R"({"files":{"a":{"files":{}},"\u0061":{"files":{}}}})",
+        R"({"files":{},"metadata":"\x41"})",
+        R"({"files":{"a\u12)",
+        R"({"files":{"a\)",
+        "{\"files\":{\"a\nb\":{\"files\":{}}}}",
         R"({"files":{"x":{"size":1}}})",
         R"({"files":{"x":{"size":-1,"offset":"0"}}})",
         R"({"files":{"x":{"size":1,"offset":"18446744073709551616"}}})",

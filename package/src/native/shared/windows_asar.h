@@ -47,16 +47,77 @@ class WindowsAsarArchive {
             return true;
         }
 
+        bool hexUnit(uint32_t& unit) {
+            if (rest.size() < 4) return false;
+            const auto end = rest.data() + 4;
+            const auto result = std::from_chars(rest.data(), end, unit, 16);
+            if (result.ec != std::errc{} || result.ptr != end) return false;
+            rest.remove_prefix(4);
+            return true;
+        }
+
+        // JSON escapes encode UTF-16 units. Archive lookup uses UTF-8 bytes.
+        bool unicodeEscape(std::string* out) {
+            uint32_t cp;
+            if (!hexUnit(cp)) return false;
+            if (cp >= 0xd800 && cp <= 0xdbff) {
+                if (rest.substr(0, 2) != "\\u") return false;
+                rest.remove_prefix(2);
+                uint32_t low;
+                if (!hexUnit(low) || low < 0xdc00 || low > 0xdfff) return false;
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+            } else if (cp >= 0xdc00 && cp <= 0xdfff) return false;
+            if (!out) return true;
+            if (cp < 0x80) {
+                out->push_back(static_cast<char>(cp));
+                return true;
+            }
+            const auto continuation = [&](uint32_t bits) {
+                out->push_back(static_cast<char>(0x80 | (bits & 0x3f)));
+            };
+            if (cp < 0x800) {
+                out->push_back(static_cast<char>(0xc0 | (cp >> 6)));
+            } else {
+                if (cp < 0x10000) {
+                    out->push_back(static_cast<char>(0xe0 | (cp >> 12)));
+                } else {
+                    out->push_back(static_cast<char>(0xf0 | (cp >> 18)));
+                    continuation(cp >> 12);
+                }
+                continuation(cp >> 6);
+            }
+            continuation(cp);
+            return true;
+        }
+
         bool string(std::string* out = nullptr) {
             if (!take('"')) return false;
             while (!rest.empty()) {
+                // Copy ordinary UTF-8 runs directly, including non-ASCII names.
+                size_t n = 0;
+                while (n < rest.size() && rest[n] != '"' && rest[n] != '\\') {
+                    if (static_cast<unsigned char>(rest[n]) < 0x20) return false;
+                    ++n;
+                }
+                if (n == rest.size()) return false;
+                if (out) out->append(rest.data(), n);
+                const bool done = rest[n] == '"';
+                rest.remove_prefix(n + 1);
+                if (done) return true;
+                if (rest.empty()) return false;
                 char c = rest.front();
                 rest.remove_prefix(1);
-                if (c == '"') return true;
-                if (c == '\\') {
-                    if (rest.empty()) return false;
-                    c = rest.front();
-                    rest.remove_prefix(1);
+                switch (c) {
+                    case '"': case '\\': case '/': break;
+                    case 'b': c = '\b'; break;
+                    case 'f': c = '\f'; break;
+                    case 'n': c = '\n'; break;
+                    case 'r': c = '\r'; break;
+                    case 't': c = '\t'; break;
+                    case 'u':
+                        if (!unicodeEscape(out)) return false;
+                        continue;
+                    default: return false;
                 }
                 if (out) out->push_back(c);
             }
@@ -106,7 +167,7 @@ class WindowsAsarArchive {
                     if (!take('}')) {
                         do {
                             std::string name;
-                            if (!string(&name) || !take(':')) return false;
+                            if (!string(&name) || name.find('\0') != std::string::npos || !take(':')) return false;
                             auto [it, inserted] = out.files->try_emplace(std::move(name));
                             if (!inserted || !entry(it->second, depth + 1)) return false;
                         } while (take(','));
