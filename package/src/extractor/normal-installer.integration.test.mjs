@@ -109,7 +109,10 @@ async function assertRecipe(root, app, archive, hash) {
   assert.deepEqual(Buffer.concat(chunks), archive, "normal install must retain an exact updater baseline");
 }
 
-test("graphical installer creates a missing profile and preserves data through native uninstall", {
+const installedLaunch = process.env.ELECTROBUN_TEST_INSTALLED_LAUNCH === "1";
+for (const native of installedLaunch ? [false, true] : [false]) test(native
+  ? "installed launcher delivers cold and warm associations to Core across reinstalls"
+  : "graphical installer creates a missing profile and preserves data through native uninstall", {
   skip: skipReason, timeout: 360_000,
 }, async t => {
   if (linux) {
@@ -168,7 +171,11 @@ test("graphical installer creates a missing profile and preserves data through n
   const document = join(sandbox, `Test 文書.${scheme}`);
   env.NORMAL_INSTALLER_ARGS = launchArgs;
   let launcher = Buffer.from('#!/bin/sh\nif [ "$#" -gt 0 ]; then printf "%s\\n" "$@" > "$NORMAL_INSTALLER_ARGS"; fi\nprintf launched > "$NORMAL_INSTALLER_LAUNCH_SENTINEL"\n');
-  if (windows) {
+  const binary = file => readFile(join(directory, "zig-out", "bin", file));
+  if (native) {
+    launcher = await readFile(join(directory, "../launcher/zig-out/bin", `launcher${extension}`));
+    env.NORMAL_INSTALLER_ID = identifier;
+  } else if (windows) {
     launcher = await readFile(process.execPath);
     const hook = join(sandbox, "launcher-hook.cjs");
     await writeFile(hook, "require('node:fs').writeFileSync(process.env.NORMAL_INSTALLER_LAUNCH_SENTINEL, 'launched'); process.exit(0);\n");
@@ -184,13 +191,22 @@ test("graphical installer creates a missing profile and preserves data through n
     { path: `${bundle}/Resources/uninstall`, bytes: extractorBytes, mode: 0o755 },
     { path: `${bundle}/Resources/version.json`, bytes: Buffer.from(JSON.stringify(version)) },
   ];
-  if (linux) entries.push({
+  if (native) {
+    const core = windows ? "ElectrobunCore.dll" : "libElectrobunCore.so";
+    entries.push(
+      { path: `${bundle}/bin/main${extension}`, bytes: await binary(`main${extension}`), mode: 0o755 },
+      { path: `${bundle}/bin/${core}`, bytes: await readFile(join(directory, "../core/zig-out", windows ? "bin" : "lib", core)), mode: 0o755 },
+      { path: `${bundle}/Resources/build.json`, bytes: Buffer.from(JSON.stringify({ mainProcess: "zig" })) },
+    );
+  }
+  if (linux || native) entries.push({
     path: `${bundle}/Resources/launch-associations.json`,
     bytes: Buffer.from(JSON.stringify({
       schemaVersion: 1, urlSchemes: [scheme],
       fileAssociations: [{ name: "Drawing & <絵>", ext: [scheme], mimeTypes: [mime] }],
     })),
-  }, {
+  });
+  if (linux) entries.push({
     path: `${bundle}/${name}.desktop`, mode: 0o755,
     bytes: Buffer.from(`[Desktop Entry]\nType=Application\nName=${name}\nExec=launcher\nTerminal=false\n`),
   });
@@ -209,11 +225,63 @@ test("graphical installer creates a missing profile and preserves data through n
   }
 
   const commands = [];
-  const report = { platform: process.platform, arch: process.arch, extractor, extractorSha256: sha256(extractorBytes), identifier, root, setup, commands };
+  const report = { native, platform: process.platform, arch: process.arch, extractor, extractorSha256: sha256(extractorBytes), identifier, root, setup, commands };
   const diagnostics = join(process.env.RUNNER_TEMP || await realpath(tmpdir()), `normal-installer-diagnostics-${process.platform}-${process.arch}-${token}`);
   const registryKey = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${identifier}.${channel}`;
   const reg = windows ? join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe") : undefined;
   const run = (command, args, label) => execute(command, args, env, commands, label);
+  const launchId = "EB" + sha256(identifier + "\0" + channel).slice(0, 32);
+  const capabilities = `HKCU\\Software\\Electrobun\\${launchId}\\Capabilities`;
+  const targets = [
+    { kind: "url", value: `${scheme}://callback/abc?name=a%20b&status=ok`, type: "URL", field: scheme },
+    { kind: "file", value: document, type: "File", field: "." + scheme },
+  ];
+  async function checkWindowsHandlers(installed) {
+    for (const { type, field } of targets) {
+      const progId = launchId + "." + type;
+      for (const [key, query, value] of [
+        [capabilities + "\\" + type + "Associations", ["/v", field], progId],
+        [`HKCU\\Software\\Classes\\${progId}\\shell\\open\\command`, ["/ve"], `"${join(app, "bin", "launcher.exe")}" --electrobun-open -- "%1"`],
+      ]) {
+        const result = await run(reg, ["query", key, ...query, "/reg:64"], "verify fixture handler");
+        if (!installed) assert.equal(result.code, 1, result.stdout);
+        else {
+          assert.equal(result.code, 0, result.stderr);
+          assert.equal(result.stdout.match(/\sREG_SZ\s+([^\r\n]+)/)?.[1].trim(), value);
+        }
+      }
+    }
+  }
+  async function verifyDelivery(manifest, reverse) {
+    await writeFile(document, "demo");
+    for (const suffix of [".cold", ".warm", ".forwarded", ".done", ".error"]) await rm(sentinel + suffix, { force: true });
+    // Address the installed handler explicitly. Never set defaults or use the
+    // user's preferred application. ShellExecute waits for launcher exit.
+    const launch = ({ type, value }) => windows
+      ? run(join(directory, "zig-out/bin/shell-open.exe"), [launchId + "." + type, value], "ShellExecuteExW " + type)
+      : run("gio", ["launch", manifest.application_entry, value], "GIO " + type);
+    const [cold, warm] = reverse ? [...targets].reverse() : targets;
+    const ready = async suffix => {
+      if (existsSync(sentinel + ".error")) assert.fail(await readFile(sentinel + ".error", "utf8"));
+      return existsSync(sentinel + suffix);
+    };
+    const primary = launch(cold);
+    try {
+      await waitFor("primary to drain cold open", () => ready(".cold"), 40_000);
+      const secondary = await launch(warm);
+      assert.equal(secondary.code, 0, secondary.stderr);
+      await waitFor("forwarded event and instance release", () => ready(".done"), 50_000);
+    } finally {
+      const result = await primary;
+      assert.equal(result.code, 0, result.stderr);
+    }
+    assert.equal(await readFile(sentinel + ".forwarded", "utf8"), "secondary");
+    for (const [suffix, { kind, value }] of [[".cold", cold], [".warm", warm]]) {
+      const event = JSON.parse(await readFile(sentinel + suffix, "utf8"));
+      assert.equal(event.kind, kind);
+      assert.equal(event.url, kind === "file" ? pathToFileURL(value).href : value);
+    }
+  }
   async function checkRegistration() {
     const manifest = JSON.parse(await readFile(join(root, ".electrobun-uninstall.json"), "utf8"));
     assert.equal(manifest.identifier, identifier);
@@ -226,6 +294,7 @@ test("graphical installer creates a missing profile and preserves data through n
       assert.equal(registration.code, 0, registration.stderr);
       const installedPath = registration.stdout.match(/\sInstallLocation\s+REG_SZ\s+([^\r\n]+)/)?.[1].trim();
       assert.equal(installedPath?.toLowerCase(), app.toLowerCase());
+      if (native) await checkWindowsHandlers(true);
     } else {
       assert.equal(manifest.application_entry, join(data, "applications", `${name}.desktop`));
       assert.equal(manifest.desktop_entry, join(home, "Desktop", `${name}.desktop`));
@@ -243,6 +312,7 @@ test("graphical installer creates a missing profile and preserves data through n
       const info = await run("gio", ["info", "-a", "standard::content-type", document], "query registered extension");
       assert.equal(info.code, 0, info.stderr);
       assert.ok(info.stdout.includes(mime), info.stdout);
+      if (native) return manifest;
       // Launch only the isolated fixture, without changing user defaults.
       async function launchWithGio(...items) {
         await rm(launchArgs, { force: true });
@@ -294,6 +364,7 @@ test("graphical installer creates a missing profile and preserves data through n
     if (windows) {
       const registration = await run(reg, ["query", registryKey, "/reg:64"], "verify removed install registration");
       assert.notEqual(registration.code, 0, "uninstall left an Installed Apps registration");
+      if (native) await checkWindowsHandlers(false);
     }
     if (deleteData) await waitFor("delete-data uninstall to remove its channel root", () => !existsSync(root));
     else assert.equal(await readFile(marker, "utf8"), "preserved user data");
@@ -304,10 +375,12 @@ test("graphical installer creates a missing profile and preserves data through n
     assert.equal(existsSync(data), false);
     assert.equal(existsSync(root), false);
     const firstManifest = await install("first graphical install with absent profile");
+    if (native) await verifyDelivery(firstManifest, false);
     await writeFile(marker, "preserved user data");
     await uninstall(firstManifest, false);
     const secondManifest = await install("graphical reinstall preserving user data");
     assert.equal(await readFile(marker, "utf8"), "preserved user data");
+    if (native) await verifyDelivery(secondManifest, true);
     await uninstall(secondManifest, true);
     report.success = true;
   } catch (error) {
