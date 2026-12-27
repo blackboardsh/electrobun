@@ -110,6 +110,16 @@ pub const Supervisor = struct {
         return instance.channels[index];
     }
 
+    /// Worker-only readiness. Releasing the stream wakes all waiting callers.
+    pub fn waitReady(self: *Supervisor, id: u64, channel: u32) Status {
+        if (channel > 2) return .invalid_argument;
+        const handle = self.channelId(id, channel) orelse return .invalid_handle;
+        return if (channel == 0)
+            self.streams.waitWritable(self.owner, handle)
+        else
+            self.streams.waitReadable(self.owner, handle);
+    }
+
     pub fn write(self: *Supervisor, id: u64, bytes: String, transferred: *usize) Status {
         transferred.* = 0;
         const handle = self.channelId(id, 0) orelse return .invalid_handle;

@@ -3166,6 +3166,7 @@ export fn electrobun_core_run_main_thread(
         name,
         if (install_root_name) |value| value.ptr else channel,
     );
+    _ = electrobunSidecarShutdown(500);
     updaterShutdown();
     insightsShutdown();
     native_wrapper_state.force_exit(mainThreadExitCode(exit_code));
@@ -5193,7 +5194,135 @@ export fn setExitOnLastWindowClosed(enabled: bool) void {
     exit_on_last_window_closed = enabled;
 }
 
+// The package builder stages this library beside the executable only when
+// helpers are declared. Keep its code and all workers out of ordinary apps.
+// Publish the complete immutable table once. Never unload under an FFI call.
+const SidecarMethods = struct {
+    Start: *const @TypeOf(electrobunSidecarStart),
+    Read: *const @TypeOf(electrobunSidecarRead),
+    Ready: *const @TypeOf(electrobunSidecarReady),
+    Write: *const @TypeOf(electrobunSidecarWrite),
+    CloseInput: *const @TypeOf(electrobunSidecarCloseInput),
+    Wait: *const @TypeOf(electrobunSidecarWait),
+    Cancel: *const @TypeOf(electrobunSidecarCancel),
+    Release: *const @TypeOf(electrobunSidecarRelease),
+    Shutdown: *const @TypeOf(electrobunSidecarShutdown),
+};
+
+const SidecarLoader = struct {
+    mutex: synchronization.Mutex = .init,
+    closed: bool = false,
+    methods: SidecarMethods = undefined,
+    ready: std.atomic.Value(bool) = .init(false),
+
+    fn get(self: *@This()) ?*const SidecarMethods {
+        return if (self.ready.load(.acquire)) &self.methods else null;
+    }
+
+    fn load(self: *@This()) api.Status {
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (self.closed) return .closed;
+        if (self.get() != null) return .ok;
+
+        const name = switch (builtin.os.tag) {
+            .windows => "libElectrobunSidecars.dll",
+            .macos => "libElectrobunSidecars.dylib",
+            else => "libElectrobunSidecars.so",
+        };
+        const exe = std.process.executablePathAlloc(coreIo(), allocator) catch return .failed;
+        defer allocator.free(exe);
+        const dir = std.fs.path.dirname(exe) orelse return .failed;
+        const path = std.fs.path.join(allocator, &.{ dir, name }) catch return .failed;
+        defer allocator.free(path);
+        var lib = CoreDynLib.open(path) catch return .unavailable;
+        const info = @typeInfo(SidecarMethods).@"struct";
+        inline for (info.field_names, info.field_types) |field, T| {
+            @field(self.methods, field) = lib.lookup(T, "electrobunSidecar" ++ field) orelse {
+                lib.close();
+                return .unavailable;
+            };
+        }
+        self.ready.store(true, .release);
+        return .ok;
+    }
+
+    fn shutdown(self: *@This(), grace_ms: u32) api.Status {
+        // Serialize with first launch and other exits. A racing force_exit
+        // must not terminate this process halfway through child cleanup.
+        self.mutex.lockUncancelable(coreIo());
+        defer self.mutex.unlock(coreIo());
+        if (self.closed) return .ok;
+        self.closed = true;
+        const methods = self.get() orelse return .ok;
+        return methods.Shutdown(grace_ms);
+    }
+};
+
+var sidecar_loader: SidecarLoader = .{};
+
+export fn electrobunSidecarStart(request: ?[*]const u8, len: u32, id: ?*u64) api.Status {
+    const out = id orelse return .invalid_argument;
+    out.* = 0;
+    if (request == null or len == 0 or len > 65536) return .invalid_argument;
+    const status = sidecar_loader.load();
+    if (status != .ok) return status;
+    return sidecar_loader.methods.Start(request, len, out);
+}
+
+export fn electrobunSidecarReady(id: u64, stream: u32) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Ready(id, stream);
+}
+
+export fn electrobunSidecarRead(id: u64, output: u32, dst: ?[*]u8, len: u32, used: ?*u32) api.Status {
+    const count = used orelse return .invalid_argument;
+    count.* = 0;
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Read(id, output, dst, len, count);
+}
+
+export fn electrobunSidecarWrite(id: u64, src: ?[*]const u8, len: u32, used: ?*u32) api.Status {
+    const count = used orelse return .invalid_argument;
+    count.* = 0;
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Write(id, src, len, count);
+}
+
+export fn electrobunSidecarWait(id: u64, timeout_ms: u32, kind: ?*u32, code: ?*u32) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Wait(id, timeout_ms, kind, code);
+}
+
+export fn electrobunSidecarCloseInput(id: u64) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.CloseInput(id);
+}
+
+export fn electrobunSidecarCancel(id: u64) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Cancel(id);
+}
+
+export fn electrobunSidecarRelease(id: u64) api.Status {
+    const methods = sidecar_loader.get() orelse return .invalid_handle;
+    return methods.Release(id);
+}
+
+export fn electrobunSidecarShutdown(grace_ms: u32) api.Status {
+    return sidecar_loader.shutdown(@min(grace_ms, 5000));
+}
+
+test "sidecar shutdown is terminal and never loads a helper library" {
+    var loader: SidecarLoader = .{};
+    try std.testing.expectEqual(api.Status.ok, loader.shutdown(5000));
+    try std.testing.expectEqual(api.Status.ok, loader.shutdown(0));
+    try std.testing.expectEqual(api.Status.closed, loader.load());
+    try std.testing.expect(loader.get() == null);
+}
+
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
+    _ = electrobunSidecarShutdown(@intCast(std.math.clamp(timeout_ms, 0, 500)));
     updaterShutdown();
     insightsShutdown();
     clearLastError();
@@ -5237,6 +5366,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 }
 
 export fn forceExit(code: c_int) void {
+    _ = electrobunSidecarShutdown(0);
     updaterShutdown();
     insightsShutdown();
     clearLastError();
