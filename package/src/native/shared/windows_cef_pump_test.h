@@ -72,18 +72,40 @@ inline void testWindowsCefPump() {
     check(!pump.take(window, work, obsolete), "Ignore replaced worker notification");
     check(pump.take(window, WM_TIMER, receive(WM_TIMER)), "Preserve owner's deadline");
 
-    check(pump.schedule(0) && pump.take(window, work, receive(work)), "Deliver immediate work");
+    check(pump.schedule(0), "Post immediate work");
+    const auto replaced = receive(work);
+    check(pump.schedule(60000), "Replace immediate work with a delay");
+    check(!pump.take(window, work, replaced), "Reject replaced immediate wake");
+
+    const auto burst = fromWorker([&] {
+        for (int i = 0; i < 256; ++i)
+            if (!pump.schedule(i % 2 ? 0 : -1)) return false;
+        return true;
+    });
+    MSG extra{};
+    check(!PeekMessageW(&extra, window, work, work, PM_REMOVE), "Coalesce immediate work");
+    check(burst != replaced && pump.take(window, work, burst), "Deliver one fresh wake");
+    check(!pump.take(window, work, burst), "Consume immediate work only once");
+
+    check(pump.schedule(10), "Arm before immediate supersession");
+    const auto delayed = receive(WM_TIMER);
     check(pump.schedule(-1), "Post negative delay");
     const auto immediate = receive(work);
-    check(pump.schedule(10), "Schedule delayed work before teardown");
+    check(!pump.take(window, WM_TIMER, delayed), "Immediate work supersedes delayed timer");
+    const auto workerDelay = fromWorker([&] { return pump.schedule(60000); });
+    check(!pump.take(window, work, immediate), "Worker delay supersedes immediate work");
+    check(pump.schedule(0), "Replace queued worker delay");
+    check(!pump.take(window, work, workerDelay), "Reject superseded worker deadline");
+    const auto retiring = receive(work);
     for (UINT_PTR id = 1; id <= 3; ++id)
         check(!pump.take(window, WM_TIMER, id), "Ignore reserved timer");
     pump.detach(window);
     check(!pump.schedule(1), "Reject work after teardown");
     pump.attach(window);
-    check(!pump.take(window, work, immediate), "Reject stale work on reused HWND");
-    quiet();
+    check(!pump.take(window, work, retiring), "Reject stale work on reused HWND");
+    check(pump.schedule(10), "Schedule delayed work before teardown");
     pump.detach(window);
+    quiet();
     check(DestroyWindow(window) != FALSE, "Destroy CEF pump probe window");
     std::puts("PASS: one-shot Windows CEF scheduling and stale wake rejection");
 }

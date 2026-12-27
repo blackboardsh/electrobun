@@ -13,7 +13,6 @@ class WindowsCefPump {
     HWND window_ = nullptr;
     DWORD owner_ = 0;
     UINT_PTR next_ = 4; // 2 and 3 belong to the baseline and shutdown timers
-    UINT_PTR immediate_ = 0;
     UINT_PTR posted_ = 0;
     UINT_PTR armed_ = 0;
     ULONGLONG deadline_ = 0;
@@ -45,7 +44,6 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         window_ = window;
         owner_ = GetCurrentThreadId();
-        immediate_ = ticket();
     }
 
     // Owner thread, before DestroyWindow. Serialize with the actual
@@ -66,19 +64,20 @@ public:
     bool schedule(int64_t delayMs) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!window_) return false;
-        if (delayMs <= 0) return PostMessageW(window_, message, immediate_, 0) != FALSE;
-        const UINT delay = delayMs > USER_TIMER_MAXIMUM ? USER_TIMER_MAXIMUM : static_cast<UINT>(delayMs);
-        if (GetCurrentThreadId() == owner_) {
-            posted_ = 0; // supersede an earlier worker request
-            return arm(ticket(), delay);
+        const bool immediate = delayMs <= 0;
+        const auto delay = delayMs > USER_TIMER_MAXIMUM ? USER_TIMER_MAXIMUM : delayMs;
+        if (!immediate && GetCurrentThreadId() == owner_) {
+            posted_ = 0; // supersede pending immediate or worker work
+            return arm(ticket(), static_cast<UINT>(delay));
         }
-        // Coalesce worker updates. Time spent queued counts toward the delay.
-        if (!posted_) {
+        // One posted wake per burst. Switching between immediate work and
+        // a worker deadline invalidates even an already-retrieved message.
+        if (!posted_ || immediate != (deadline_ == 0)) {
             const auto id = ticket();
             if (!PostMessageW(window_, message, id, 0)) return false;
             posted_ = id;
         }
-        deadline_ = GetTickCount64() + delay;
+        deadline_ = immediate ? 0 : GetTickCount64() + delay;
         return true;
     }
 
@@ -92,9 +91,7 @@ public:
             cancel();
             return !posted_;
         }
-        if (msg != message) return false;
-        if (id == immediate_) return true;
-        if (id != posted_) return false;
+        if (msg != message || id != posted_) return false;
         posted_ = 0;
         const auto now = GetTickCount64();
         if (now >= deadline_) {
