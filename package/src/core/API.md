@@ -155,3 +155,13 @@ claim is a new request.
 The wake callback can run on the listener thread. Schedule work on the app
 thread and return promptly. Claim and release return would_block from a
 forwarding callback. Release is idempotent and may wait for the listener.
+
+On Windows and Linux, the installers pass `--electrobun-open --` followed
+by OS association targets. Preserve this prefix when claiming an instance.
+For a participating app the primary queues each open exactly once in argument
+order, including its initial targets. A batch either fits or fails as a unit.
+An empty desktop shortcut launch does not enqueue an open. Existing URL
+escapes are preserved, and absolute file paths become escaped file URLs.
+Plain arguments including an ordinary `--` remain second-instance events.
+The marker is a routing convention, never proof of origin or authorization.
+Multi-instance apps continue to receive the raw launch arguments.

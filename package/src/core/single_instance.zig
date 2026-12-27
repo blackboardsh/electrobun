@@ -83,6 +83,8 @@ const receipt_count = 512;
 
 pub const Instance = struct {
     transport: Transport = undefined,
+    startup: @import("synchronization.zig").Mutex = .init,
+    ready: bool = false,
     enqueue: Enqueue,
     io: Io,
     receipts: [receipt_count]Receipt = undefined,
@@ -93,11 +95,33 @@ pub const Instance = struct {
     /// means this process owns the profile. Any status means a secondary
     /// launch; only .ok means its payload reached the primary's queue.
     pub fn elect(self: *Instance, allocator: std.mem.Allocator, io: Io, identity: Identity, argv: []const String, cwd: String, enqueue: Enqueue) !?Status {
+        return self.electWithInitial(allocator, io, identity, argv, cwd, enqueue, false);
+    }
+
+    /// Hold back competing opens until the primary has queued its own
+    /// initial association. Secondary processes never dispatch locally.
+    pub fn electWithInitial(self: *Instance, allocator: std.mem.Allocator, io: Io, identity: Identity, argv: []const String, cwd: String, enqueue: Enqueue, deliver_initial: bool) !?Status {
         const key = try identity.key();
         const frame = try encode(allocator, io, argv, cwd);
         defer allocator.free(frame);
         self.* = .{ .io = io, .enqueue = enqueue };
-        return self.transport.elect(allocator, io, &key, self, receive, frame);
+        self.startup.lockUncancelable(io);
+        const role = self.transport.elect(allocator, io, &key, self, receive, frame) catch |err| {
+            self.startup.unlock(io);
+            return err;
+        };
+        if (role) |status| {
+            self.startup.unlock(io);
+            return status;
+        }
+        const opened = if (deliver_initial) enqueue(argv, cwd) else Status.ok;
+        self.ready = opened == .ok;
+        self.startup.unlock(io);
+        if (opened != .ok) {
+            self.stop();
+            return opened;
+        }
+        return null;
     }
 
     /// Primary-only, exactly once after approval and before queue teardown.
@@ -129,6 +153,10 @@ pub const Instance = struct {
             if (std.mem.eql(u8, &id, &self.receipts[(self.head + i) % receipt_count].id)) return .ok;
         }
         if (self.count == receipt_count) return .would_block;
+        self.startup.lockUncancelable(self.io);
+        const ready = self.ready;
+        self.startup.unlock(self.io);
+        if (!ready) return .closed;
         const status = self.enqueue(argv[0..n], cwd);
         if (status == .ok) {
             self.receipts[(self.head + self.count) % receipt_count] = .{ .id = id, .expires = now + retention_ms };
@@ -188,7 +216,7 @@ test "lost acknowledgments are idempotent, rejected requests are retryable" {
             return .would_block;
         }
     };
-    var instance: Instance = .{ .io = t.io, .enqueue = Busy.reject };
+    var instance: Instance = .{ .io = t.io, .ready = true, .enqueue = Busy.reject };
     Sample.count.store(0, .monotonic);
     try t.expectEqual(Status.would_block, Instance.receive(&instance, frame));
     instance.enqueue = Sample.enqueue;
@@ -229,4 +257,26 @@ test "reject invalid text, oversized launches and malformed or truncated frames"
     try t.expectEqual(Status.invalid_argument, Instance.receive(&instance, frame));
     std.mem.writeInt(u32, frame[24..28], 0xffffffff, .little);
     try t.expectEqual(Status.invalid_argument, Instance.receive(&instance, frame));
+}
+
+test "initial admission failure releases ownership and only the elected primary dispatches" {
+    const t = std.testing;
+    var nonce: Token = undefined;
+    try t.io.randomSecure(&nonce);
+    const name = std.fmt.bytesToHex(nonce, .lower);
+    const identity: Identity = .{ .identifier = &name, .channel = "stable", .profile = "" };
+    const Reject = struct {
+        fn enqueue(_: []const String, _: String) Status {
+            return .would_block;
+        }
+    };
+    var first: Instance = undefined;
+    var other: Instance = undefined;
+    Sample.count.store(0, .monotonic);
+    try t.expectEqual(@as(?Status, .would_block), try first.electWithInitial(t.allocator, t.io, identity, &Sample.args, Sample.cwd, Reject.enqueue, true));
+    try t.expect(try first.electWithInitial(t.allocator, t.io, identity, &Sample.args, Sample.cwd, Sample.enqueue, true) == null);
+    defer first.stop();
+    try t.expectEqual(1, Sample.count.load(.monotonic));
+    try t.expectEqual(@as(?Status, .ok), try other.electWithInitial(t.allocator, t.io, identity, &Sample.args, Sample.cwd, Reject.enqueue, true));
+    try t.expectEqual(2, Sample.count.load(.monotonic));
 }

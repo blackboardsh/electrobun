@@ -28,6 +28,39 @@ fn valid(value: []const u8) bool {
     return std.mem.indexOfScalar(u8, value, 0) == null and std.unicode.utf8ValidateSlice(value);
 }
 
+pub fn marked(argv: []const []const u8) bool {
+    return argv.len >= 2 and std.mem.eql(u8, argv[0], "--electrobun-open") and std.mem.eql(u8, argv[1], "--");
+}
+
+// The platform may pass an absolute native filename or an already escaped
+// URI. Never decode and re-encode a redirect, including its query string.
+fn associationURL(a: std.mem.Allocator, arg: []const u8, windows: bool) ![]const u8 {
+    if (arg.len == 0 or !valid(arg)) return error.InvalidOpen;
+    const drive = windows and arg.len >= 3 and std.ascii.isAlphabetic(arg[0]) and arg[1] == ':' and (arg[2] == '\\' or arg[2] == '/');
+    const unc = windows and std.mem.startsWith(u8, arg, "\\\\");
+    if (!drive and !unc and (windows or arg[0] != '/')) {
+        const colon = std.mem.indexOfScalar(u8, arg, ':') orelse return error.InvalidOpen;
+        if (colon == 0 or !std.ascii.isAlphabetic(arg[0]) or (windows and colon == 1)) return error.InvalidOpen;
+        for (arg[1..colon]) |c| if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '-' and c != '.') return error.InvalidOpen;
+        for (arg) |c| if (std.ascii.isControl(c)) return error.InvalidOpen;
+        return arg;
+    }
+    if (unc and (arg.len <= 2 or arg[2] == '?' or arg[2] == '.')) return error.InvalidOpen;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, if (drive) "file:///" else if (unc) "file:" else "file://");
+    const hex = "0123456789ABCDEF";
+    for (arg, 0..) |c, i| {
+        if (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/-._~", c) != null or (drive and i == 1)) {
+            try out.append(a, c);
+        } else if (windows and c == '\\') {
+            try out.append(a, '/');
+        } else {
+            try out.appendSlice(a, &.{ '%', hex[c >> 4], hex[c & 15] });
+        }
+    }
+    return out.items;
+}
+
 pub const Queue = struct {
     allocator: std.mem.Allocator,
     mutex: sync.Mutex = .init,
@@ -82,6 +115,34 @@ pub const Queue = struct {
         if (url.len == 0 or url.len > max_input or !valid(url)) return .invalid_argument;
         const kind: []const u8 = if (std.ascii.startsWithIgnoreCase(url, "file:")) "file" else "url";
         return self.push(io, .{ .kind = kind, .url = url }, url);
+    }
+
+    // Admit the whole group or none. A partial enqueue would duplicate
+    // earlier documents when a sender retries a failed request.
+    pub fn associations(self: *Queue, io: std.Io, args: []const []const u8, windows: bool) Status {
+        if (args.len == 0) return .ok;
+        if (args.len > max_events) return .invalid_argument;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var staged: Queue = .{ .allocator = self.allocator };
+        defer staged.close(io);
+        var remaining: usize = max_input;
+        for (args) |arg| {
+            if (arg.len > remaining) return .invalid_argument;
+            remaining -= arg.len;
+            const url = associationURL(arena.allocator(), arg, windows) catch |err| return if (err == error.OutOfMemory) .failed else .invalid_argument;
+            const status = staged.openURL(io, url);
+            if (status != .ok) return status;
+        }
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closed) return .closed;
+        if (args.len > max_events - self.entries.items.len or staged.used > max_bytes - self.used) return .would_block;
+        self.entries.appendSlice(self.allocator, staged.entries.items) catch return .failed;
+        self.used += staged.used;
+        staged.entries.clearRetainingCapacity();
+        self.dispatch(io);
+        return .ok;
     }
 
     pub fn secondInstance(self: *Queue, io: std.Io, argv: []const []const u8, cwd: []const u8) Status {
@@ -286,4 +347,23 @@ test "launch admission is bounded, rejects invalid text and closes deterministic
     try std.testing.expectEqual(.closed, queue.openURL(io, "app://closed"));
     try std.testing.expectEqual(.closed, queue.read(io, &buf, &len));
     try std.testing.expectEqual(0, queue.used);
+}
+
+test "association batches preserve redirect escapes, encode filenames and reject partial admission" {
+    const t = std.testing;
+    const io = t.io;
+    var q: Queue = .{ .allocator = t.allocator };
+    defer q.close(io);
+    try t.expect(!marked(&.{ "--", "file:///example" }));
+    try t.expect(marked(&.{ "--electrobun-open", "--", "file:///example" }));
+    try t.expectEqual(.invalid_argument, q.associations(io, &.{ "app:doc", "--delete" }, false));
+    try t.expectEqual(0, q.entries.items.len);
+    try t.expectEqual(.ok, q.associations(io, &.{ "app://oauth?code=a%2Bb", "/名 #%.txt", "file:///x%20y" }, false));
+    try t.expectEqual(.ok, q.associations(io, &.{ "C:\\A #%.txt", "\\\\files\\a b" }, true));
+    for ([_][]const u8{ "app://oauth?code=a%2Bb", "file:///%E5%90%8D%20%23%25.txt", "file:///x%20y", "file:///C:/A%20%23%25.txt", "file://files/a%20b" }, q.entries.items) |expected, entry| {
+        try t.expectEqualStrings(expected, entry.url.?);
+    }
+    while (q.entries.items.len < max_events - 1) try t.expectEqual(.ok, q.openURL(io, "app:a"));
+    try t.expectEqual(.would_block, q.associations(io, &.{ "app:a", "app:b" }, false));
+    try t.expectEqual(max_events - 1, q.entries.items.len);
 }

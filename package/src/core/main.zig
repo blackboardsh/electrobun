@@ -5199,11 +5199,11 @@ const InstanceOwner = struct {
         if (self.primary != null) return .invalid_argument;
         const instance = allocator.create(instances.Instance) catch return .failed;
         defer if (self.primary == null) allocator.destroy(instance);
-        const forwarded = instance.elect(allocator, coreIo(), .{
+        const forwarded = instance.electWithInitial(allocator, coreIo(), .{
             .identifier = identifier.string,
             .channel = channel.string,
             .profile = profile.string,
-        }, args, cwd, receiveInstance) catch |err| return switch (err) {
+        }, args, cwd, receiveInstance, isAssociation(args) and args.len > 2) catch |err| return switch (err) {
             error.InvalidIdentity, error.InvalidArguments => .invalid_argument,
             else => .failed,
         };
@@ -5241,10 +5241,16 @@ fn originalLaunchDirectory(a: std.mem.Allocator) ![]const u8 {
 
 var instance_owner: InstanceOwner = .{};
 threadlocal var in_instance_callback = false;
+fn isAssociation(argv: []const []const u8) bool {
+    return (builtin.os.tag == .windows or builtin.os.tag == .linux) and launch.marked(argv);
+}
+
 fn receiveInstance(argv: []const []const u8, cwd: []const u8) api.Status {
     in_instance_callback = true;
     defer in_instance_callback = false;
-    return enqueueSecondInstance(argv, cwd);
+    if (isAssociation(argv) and argv.len > 2)
+        return launch_events.associations(coreIo(), argv[2..], builtin.os.tag == .windows);
+    return enqueueSecondInstance(if (isAssociation(argv)) &.{} else argv, cwd);
 }
 
 export fn electrobunClaimInstance(data: ?[*]const u8, len: u32, primary: ?*u32) api.Status {
