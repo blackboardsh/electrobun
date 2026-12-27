@@ -101,3 +101,13 @@ On macOS set `SPARK_PROFILE_PASSES=1` when launching the native executable to lo
 timestamps at a fixed drawable size. Keep the app visible and motion
 enabled. Submission intervals measure pacing on the CPU. They do not measure
 GPU execution time or guarantee display timing.
+
+## Spark launch delivery on macOS
+
+On an interactive Mac, run `node test-launch.mjs <native-devkit>` from this
+directory. It stages and ad hoc signs a releaseSmall Spark app, directs cold
+and warm opens to it through LaunchServices, then starts a second copy with
+application arguments from a different directory. The app delays subscription
+until after startup and verifies both `onLaunch` and legacy `onOpenURL`
+delivery. The test uses a unique app identifier and cleans up its temporary
+bundle and private event files. It leaves default URL and file handlers alone.
