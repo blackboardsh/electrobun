@@ -148,6 +148,11 @@ pub type WebviewPostMessageHandler = extern "C" fn(u32, *const c_char);
 pub type StatusItemHandler = extern "C" fn(u32, *const c_char);
 pub type GlobalShortcutHandler = extern "C" fn(*const c_char);
 pub type QuitRequestedHandler = extern "C" fn();
+/// Only schedule a drain on the application loop. This callback can run
+/// synchronously during registration or on a Core producer thread. Never
+/// block, unwind, stop the launcher or drop the last Core reference here.
+pub type LaunchWakeHandler = extern "C" fn();
+
 pub type URLOpenHandler = extern "C" fn(*const c_char);
 pub type AppReopenHandler = extern "C" fn();
 
@@ -205,6 +210,115 @@ impl AppInfo {
     pub fn is_packaged(&self) -> bool {
         matches!(self.channel.as_str(), "stable" | "canary")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceRole {
+    /// This process owns the profile until Core shutdown.
+    Primary,
+    /// The existing process accepted this launch. The caller decides when to exit.
+    Forwarded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchError {
+    Unavailable,
+    Denied,
+    Cancelled,
+    Failed,
+    InvalidArgument,
+    InvalidHandle,
+    BufferTooSmall(usize),
+    WouldBlock,
+    Closed,
+    InvalidResponse,
+    UnknownStatus(u32),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "launch operation failed ({self:?})")
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+fn launch_status(status: u32, required: u32) -> Result<(), LaunchError> {
+    use LaunchError::*;
+    Err(match status {
+        0 => return Ok(()),
+        1 => Unavailable,
+        2 => Denied,
+        3 => Cancelled,
+        4 => Failed,
+        5 => InvalidArgument,
+        6 => InvalidHandle,
+        7 => BufferTooSmall(required as usize),
+        8 => WouldBlock,
+        9 => Closed,
+        other => UnknownStatus(other),
+    })
+}
+
+type SetLaunchWakeFn = unsafe extern "C" fn(Option<LaunchWakeHandler>) -> u32;
+type ReleaseInstanceFn = unsafe extern "C" fn() -> u32;
+
+#[derive(Default)]
+struct LaunchState {
+    unregister: Option<SetLaunchWakeFn>,
+    release: Option<ReleaseInstanceFn>,
+}
+
+fn instance_request(
+    app: &AppInfo,
+    profile: Option<&str>,
+    argv: &[&str],
+    cwd: Option<&str>,
+) -> Result<String, LaunchError> {
+    let fields = [
+        app.identifier.as_str(),
+        app.channel.as_str(),
+        profile.unwrap_or_default(),
+    ];
+    if app.identifier.is_empty()
+        || fields.iter().any(|s| s.len() > 4096 || s.contains('\0'))
+        || argv.len() > 4096
+    {
+        return Err(LaunchError::InvalidArgument);
+    }
+    let mut remaining: usize = 256 * 1024;
+    for text in argv.iter().copied().chain(cwd) {
+        if text.len() > remaining || text.contains('\0') {
+            return Err(LaunchError::InvalidArgument);
+        }
+        remaining -= text.len();
+    }
+    let mut json = format!(
+        r#"{{"identifier":{},"channel":{}"#,
+        json_string_literal(&app.identifier),
+        json_string_literal(&app.channel)
+    );
+    if let Some(profile) = profile {
+        json.push_str(r#","profile":"#);
+        json.push_str(&json_string_literal(profile));
+    }
+    json.push_str(r#","argv":["#);
+    for (i, arg) in argv.iter().enumerate() {
+        if i != 0 {
+            json.push(',');
+        }
+        json.push_str(&json_string_literal(arg));
+    }
+    json.push(']');
+    if let Some(cwd) = cwd {
+        json.push_str(r#","cwd":"#);
+        json.push_str(&json_string_literal(cwd));
+    }
+    json.push('}');
+    if json.len() > (1 << 20) {
+        return Err(LaunchError::InvalidArgument);
+    }
+    Ok(json)
 }
 
 #[derive(Clone, Copy)]
@@ -2221,6 +2335,7 @@ pub struct Core {
     installation: InstallationSymbols,
     insights: InsightsSymbols,
     insights_configured: AtomicBool,
+    launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
     tray_owner: usize,
     updater: UpdaterBinding,
@@ -2389,6 +2504,7 @@ impl Core {
             symbols,
             installation,
             insights,
+            launch: Mutex::new(LaunchState::default()),
             notification_unregister: Mutex::new(None),
             tray_owner: NEXT_TRAY_OWNER.fetch_add(1, Ordering::Relaxed),
             insights_configured: AtomicBool::new(false),
@@ -3831,6 +3947,93 @@ impl Core {
         self.ensure_last_call_succeeded()
     }
 
+    /// Opt in to a single process for this app, channel and optional profile.
+    /// Supply only the application arguments, preserving any `--` and omitting
+    /// executable/script paths. A missing cwd uses the original launcher cwd.
+    /// Call at startup outside callbacks. Core teardown releases the primary.
+    pub fn claim_instance(
+        &self,
+        app: &AppInfo,
+        profile: Option<&str>,
+        argv: &[&str],
+        cwd: Option<&str>,
+    ) -> Result<InstanceRole, LaunchError> {
+        let request = instance_request(app, profile, argv, cwd)?;
+        let claim: unsafe extern "C" fn(*const u8, u32, *mut u32) -> u32 = self
+            ._lib
+            .symbol("electrobunClaimInstance")
+            .map_err(|_| LaunchError::Unavailable)?;
+        // Verify teardown support before acquiring ownership.
+        let release: ReleaseInstanceFn = self
+            ._lib
+            .symbol("electrobunReleaseInstance")
+            .map_err(|_| LaunchError::Unavailable)?;
+        let mut state = self
+            .launch
+            .try_lock()
+            .map_err(|_| LaunchError::WouldBlock)?;
+        let mut primary = u32::MAX;
+        let status = unsafe { claim(request.as_ptr(), request.len() as u32, &mut primary) };
+        launch_status(status, 0)?;
+        match primary {
+            0 => Ok(InstanceRole::Forwarded),
+            1 => {
+                state.release = Some(release);
+                Ok(InstanceRole::Primary)
+            }
+            _ => Err(LaunchError::InvalidResponse),
+        }
+    }
+
+    /// Register the trusted application's one wake handler before draining
+    /// pending opens. While attached, it takes priority over the legacy URL
+    /// callback. Pass None to detach. Concurrent changes return WouldBlock.
+    pub fn set_launch_wake_handler(
+        &self,
+        handler: Option<LaunchWakeHandler>,
+    ) -> Result<(), LaunchError> {
+        let set: SetLaunchWakeFn = self
+            ._lib
+            .symbol("electrobunSetLaunchWakeHandler")
+            .map_err(|_| LaunchError::Unavailable)?;
+        // Registration can synchronously wake a consumer. Never wait on it.
+        let mut state = self
+            .launch
+            .try_lock()
+            .map_err(|_| LaunchError::WouldBlock)?;
+        launch_status(unsafe { set(handler) }, 0)?;
+        state.unregister = handler.map(|_| set);
+        Ok(())
+    }
+
+    /// A single reader must drain each wake until [LaunchError::WouldBlock].
+    /// Success copies one UTF-8 JSON event (url, file or second-instance)
+    /// into the returned prefix without a terminator. Keep launch data private.
+    /// An empty or short slice returns [LaunchError::BufferTooSmall] with
+    /// the required byte count and leaves the event queued.
+    pub fn read_launch_event(&self, bytes: &mut [u8]) -> Result<usize, LaunchError> {
+        let read: unsafe extern "C" fn(*mut u8, u32, *mut u32) -> u32 = self
+            ._lib
+            .symbol("electrobunReadLaunchEvent")
+            .map_err(|_| LaunchError::Unavailable)?;
+        let data = if bytes.is_empty() {
+            ptr::null_mut()
+        } else {
+            bytes.as_mut_ptr()
+        };
+        let capacity = bytes.len().min(1 << 20) as u32;
+        let mut len = 0;
+        let status = unsafe { read(data, capacity, &mut len) };
+        match launch_status(status, len) {
+            Ok(()) if len > 0 && len <= capacity => Ok(len as usize),
+            Ok(()) => Err(LaunchError::InvalidResponse),
+            Err(LaunchError::BufferTooSmall(_)) if len <= capacity || len > 1 << 20 => {
+                Err(LaunchError::InvalidResponse)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn set_url_open_handler(&self, handler: Option<URLOpenHandler>) -> Result<(), String> {
         unsafe {
             (self.symbols.set_url_open_handler)(handler);
@@ -3987,7 +4190,14 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
-        // Unregister all callbacks before the first native call. Removing a
+        let launch = self.launch.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(release) = launch.release.take() {
+            unsafe { release() };
+        }
+        if let Some(unregister) = launch.unregister.take() {
+            unsafe { unregister(None) };
+        }
+        // Unregister all tray callbacks before native removal. Removing a
         // tray can itself run the event loop and dispatch pending clicks.
         let mut trays = Vec::new();
         TRAY_HANDLERS.lock().unwrap().retain(|tray| {
@@ -5451,6 +5661,129 @@ EB_EXPORT bool setNotificationHandler(void (*handler)(uint32_t, const char *)) {
         );
     }
 
+    fn launch_app() -> AppInfo {
+        AppInfo {
+            identifier: "dev.example".into(),
+            name: "Ignored".into(),
+            channel: "stable".into(),
+        }
+    }
+
+    #[test]
+    fn launch_forwarding_preserves_the_app_tail_and_never_releases_a_secondary() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let app = launch_app();
+        assert_eq!(
+            instance_request(
+                &app,
+                Some("p 雪"),
+                &["--", "", "a b", "\"\\\n"],
+                Some("/tmp/案")
+            )
+            .unwrap(),
+            r#"{"identifier":"dev.example","channel":"stable","profile":"p 雪","argv":["--","","a b","\"\\\n"],"cwd":"/tmp/案"}"#
+        );
+        assert_eq!(
+            instance_request(&app, None, &["\0"], None),
+            Err(LaunchError::InvalidArgument)
+        );
+        assert_eq!(
+            instance_request(&app, None, &[""; 4097], None),
+            Err(LaunchError::InvalidArgument)
+        );
+        assert_eq!(
+            instance_request(&app, None, &[&"\u{1}".repeat(256 * 1024)], None),
+            Err(LaunchError::InvalidArgument)
+        );
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunClaimInstance(const uint8_t *req, uint32_t len, uint32_t *primary) {
+    const char expected[] = "{\"identifier\":\"dev.example\",\"channel\":\"stable\",\"argv\":[\"--\",\"a b\"]}";
+    if (len != sizeof(expected) - 1 || memcmp(req, expected, len)) {
+        *primary = 1; return 2; // garbage output must be ignored on failure
+    }
+    *primary = 0; return 0;
+}
+EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\n"); return 0; }
+"#,
+        );
+        assert_eq!(
+            core.claim_instance(&app, None, &[], None),
+            Err(LaunchError::Denied)
+        );
+        assert_eq!(
+            core.claim_instance(&app, None, &["--", "a b"], None),
+            Ok(InstanceRole::Forwarded)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn launch_wake_drains_duplicate_events_and_releases_primary_before_unload() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake() {
+            WAKES.fetch_add(1, Ordering::Relaxed);
+        }
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT uint32_t electrobunClaimInstance(const uint8_t *req, uint32_t len, uint32_t *primary) {
+    *primary = 1; return 0;
+}
+EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("release\n"); return 0; }
+static uint32_t queued = 2;
+EB_EXPORT uint32_t electrobunSetLaunchWakeHandler(void (*wake)(void)) {
+    record(wake ? "attach\n" : "detach\n");
+    if (wake && queued) wake();
+    return 0;
+}
+EB_EXPORT uint32_t electrobunReadLaunchEvent(uint8_t *dst, uint32_t capacity, uint32_t *len) {
+    const char event[] = "{\"kind\":\"url\",\"url\":\"demo://a%20b\"}";
+    if (!queued) return 8;
+    if (capacity == 0 && dst != NULL) return 5;
+    *len = sizeof(event) - 1;
+    if (capacity < *len) return 7;
+    memcpy(dst, event, *len);
+    --queued;
+    return 0;
+}
+"#,
+        );
+        assert_eq!(
+            core.claim_instance(&launch_app(), Some("work"), &[], None),
+            Ok(InstanceRole::Primary)
+        );
+        core.set_launch_wake_handler(Some(wake)).unwrap();
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        let expected = br#"{"kind":"url","url":"demo://a%20b"}"#;
+        let mut buf = [0xcc; 128];
+        for len in [0, expected.len() - 1] {
+            assert_eq!(
+                core.read_launch_event(&mut buf[..len]),
+                Err(LaunchError::BufferTooSmall(expected.len()))
+            );
+            assert_eq!(buf, [0xcc; 128]);
+        }
+        for _ in 0..2 {
+            let n = core.read_launch_event(&mut buf).unwrap();
+            assert_eq!(&buf[..n], expected);
+            assert_eq!(buf[n], 0xcc);
+        }
+        assert_eq!(
+            core.read_launch_event(&mut buf),
+            Err(LaunchError::WouldBlock)
+        );
+        core.set_launch_wake_handler(None).unwrap();
+        core.set_launch_wake_handler(Some(wake)).unwrap();
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "attach\ndetach\nattach\nrelease\ndetach\nunload\n"
+        );
+    }
+
     #[test]
     fn core_drop_shuts_down_before_the_native_library_unloads() {
         let _lock = TEST_LOCK.lock().unwrap();
@@ -5459,6 +5792,18 @@ EB_EXPORT bool setNotificationHandler(void (*handler)(uint32_t, const char *)) {
         assert_eq!(
             core.notification_capabilities(),
             NotificationCapabilities::default()
+        );
+        assert_eq!(
+            core.claim_instance(&launch_app(), None, &[], None),
+            Err(LaunchError::Unavailable)
+        );
+        assert_eq!(
+            core.set_launch_wake_handler(None),
+            Err(LaunchError::Unavailable)
+        );
+        assert_eq!(
+            core.read_launch_event(&mut []),
+            Err(LaunchError::Unavailable)
         );
         assert!(core.list_window_ids().is_err());
         assert!(core.clipboard_read_png().is_err());
