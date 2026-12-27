@@ -1,65 +1,142 @@
-name: Runtime smoke checks
+name: Spark native runner diagnostics
 
 on:
   workflow_dispatch:
 
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
+  actions: read
+
+env:
+  HUTCH_RUNTIME: bun
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  ZIG_BINARY: zig
 
 jobs:
   native:
+    name: Spark on ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - target: linux-x64
+            runner: namespace-profile-linux-x64
+            os: linux
+            arch: x86_64
+          - target: macos-arm64
+            runner: namespace-profile-macos-arm
+            os: macos
+            arch: aarch64
+          - target: windows-x64
+            runner: namespace-profile-win-x64
+            os: windows
+            arch: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Check the native runner and install the pinned compiler dependencies
         run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
+          python - <<'PY'
+          import platform
+          got = {'amd64':'x86_64', 'arm64':'aarch64'}.get(platform.machine().lower(), platform.machine().lower())
+          assert got == '${{ matrix.arch }}', got
+          PY
+          test "$(zig version)" = 0.17.0
+          npm ci --prefix package/src/browser/hop --no-fund --no-audit
+      - name: Fetch beta.59 shaders
+        uses: actions/download-artifact@v7
         with:
-          channel: canary
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
+          github-token: ${{ github.token }}
+          run-id: '52154198817'
+          name: spark-sdk-shaders
+          path: .scene-ci/shaders
+      - name: Verify all shader stamps against this checkout
+        run: |
+          node --input-type=module <<'JS'
+          import { mkdirSync, copyFileSync } from 'node:fs'
+          import { shaders, stageSparkShaders } from './package/scripts/stage-spark-shaders.mjs'
+          const root = '.scene-ci/sdk'
+          mkdirSync(root + '/ui/render', {recursive:true})
+          mkdirSync(root + '/spark-native', {recursive:true})
+          copyFileSync('package/src/ui-core/src/render/ui.wgsl', root + '/ui/render/ui.wgsl')
+          for (const [script] of shaders)
+            copyFileSync('package/src/hop/native/' + script, root + '/spark-native/' + script)
+          console.log(stageSparkShaders(root, '.scene-ci/shaders'))
+          JS
+      - name: Install Linux SPIR-V translator and X11 dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            libgl1-mesa-dri mesa-vulkan-drivers libvulkan1 xvfb xauth dbus-x11 openbox xdotool x11-utils x11-xserver-utils
+          cargo install naga-cli --version 30.0.2 --locked
+      - name: Build native releaseSmall and releaseFast runners with and without Thunder
+        run: |
+          unset ZIG
+          python package/src/hop/native/build-target.py --os ${{ matrix.os }} --arch ${{ matrix.arch }} \
+            --out .scene-ci/build --stage-devkit .scene-ci/kit --ui-shaders .scene-ci/sdk/spark-native/shaders
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs'
+          import { createHash } from 'node:crypto'
+          for (const file of ['hop', 'hop-ui', 'hop-fast', 'hop-ui-fast', 'spark-worker']) {
+            const data = readFileSync('.scene-ci/kit/' + file + (process.platform === 'win32' ? '.exe' : ''))
+            if (!data.length) throw Error(file + ' is empty')
+            console.log(file, data.length, createHash('sha256').update(data).digest('hex'))
+          }
+          JS
+      - name: Test scene input, ownership, scheduling, blur and retained retries
+        run: |
+          zig c++ -std=c++17 -O1 -fno-rtti -fno-exceptions -nostdinc++ -nostdlib++ \
+            package/src/hop/native/indexed_test.cpp -o .scene-ci/indexed-test${{ runner.os == 'Windows' && '.exe' || '' }}
+          ./.scene-ci/indexed-test
+          node package/scripts/perf/scene/bench.mjs --zig zig --samples 2
+      - name: Exercise the native UI presenter
+        run: |
+          shaders=.scene-ci/sdk/spark-native/shaders
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            sh package/src/hop/native/test-macos-presenters.sh "$PWD/$shaders"
+          else
+            node package/src/hop/native/test-presenters.mjs "$shaders"
+          fi
+      - name: Check browser fallback, older hosts and all native Cloud Lab selectors
+        if: runner.os == 'Linux'
+        run: |
+          node package/src/browser/hop/test-bindings.mjs
+          node templates/test-hop.mjs clouds
+      - name: Verify the window blur handler and component device
+        if: runner.os == 'Linux'
+        working-directory: package/src/hop/native
+        run: |
+          zig test --dep electrobun -Mroot=windows.zig -Melectrobun=../../sdks/zig/electrobun.zig -lc
+          zig test -lc --dep electrobun_ui -Mroot=component_device_test.zig -Melectrobun_ui=../../ui-core/src/root.zig
+      - name: Fetch beta.59 Linux wrapper and ASAR library
+        if: runner.os == 'Linux'
+        uses: actions/download-artifact@v7
         with:
-          arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
-        if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+          github-token: ${{ github.token }}
+          run-id: '52154198817'
+          name: electrobun-core-linux-x64
+          path: .scene-ci/published
+      - name: Build current Linux Core and drive both native guests on a private display
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: |
+          (cd package/src/core && zig build -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSmall -p "$GITHUB_WORKSPACE/.scene-ci/core")
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24' bash .github/diagnostics/scene-linux.sh
