@@ -95,6 +95,22 @@ For a live check, open the Bun UI template, let it idle, hide and restore it,
 then animate a view. Inspect the first drawable after each transition. A
 screenshot from the renderer's offscreen target cannot verify presentation.
 
+### Checking idle Dawn views
+
+An idle, focused insertion point needs one frame per blink. At the end of
+the frame, the Dawn host can call the optional native function
+`bool wgpuViewRequestFrameAfter(AbstractView *, uint32_t delayMs)` on the
+event thread. A delay of 1–500 ms arms a single wakeup through the normal
+frame pacer. A new deadline replaces the previous one. An ordinary frame
+request takes priority, and detachment must cancel pending work. The timer
+belongs to the native view and must never retain a Zig callback context.
+Older wrappers and rejected deadlines use refresh-paced requests.
+
+Run `zig build test -Dtest-filter="Dawn caret"` and check a native text
+input. Typing and animation should wake immediately. Selecting text or
+blurring should stop blinking. Hide and restore the view, then detach and
+reattach it while a blink is pending.
+
 ### Reviewing native host changes
 
 Review the OS wrapper and the UI host together. A passing renderer test does

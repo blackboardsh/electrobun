@@ -22,6 +22,7 @@ const TextCb = *const fn (?*anyopaque, u32, [*:0]const u8, u32) callconv(.c) voi
 const ImeEditCb = *const fn (?*anyopaque, u32, [*:0]const u8, usize, usize, usize, usize) callconv(.c) void;
 const ImeRangesCb = *const fn (?*anyopaque, *[4]usize) callconv(.c) bool;
 const FrameCb = *const fn (?*anyopaque, f64) callconv(.c) void;
+const RequestFrameAfter = *const fn (?*anyopaque, u32) callconv(.c) bool;
 const DestroyCb = *const fn (?*anyopaque) callconv(.c) void;
 const A11yRequestCb = *const fn (?*anyopaque) callconv(.c) void;
 const A11yActionCb = *const fn (?*anyopaque, u32, u32, [*:0]const u8) callconv(.c) void;
@@ -43,6 +44,9 @@ const Native = struct {
     setUIDestroyHandler: *const fn (?*anyopaque, ?*anyopaque, ?DestroyCb) callconv(.c) void,
     setUIHandlers: *const fn (?*anyopaque, ?*anyopaque, ?PointerCb, ?KeyCb, ?TextCb, ?FrameCb) callconv(.c) void,
     requestFrame: *const fn (?*anyopaque) callconv(.c) void,
+    /// One normal frame after a positive delay. Called on the event thread
+    /// under the UI lock. Ordinary requests preempt the native timer.
+    requestFrameAfter: ?RequestFrameAfter = null,
     setImeHandlers: ?*const fn (?*anyopaque, ?*anyopaque, ImeEditCb, ImeRangesCb) callconv(.c) void = null,
     setImeRect: *const fn (?*anyopaque, f64, f64, f64, f64) callconv(.c) void,
     getMetrics: *const fn (?*anyopaque, *f64, *f64, *f64) callconv(.c) void,
@@ -107,6 +111,7 @@ fn loadNative() ?Native {
         .setUIDestroyHandler = sym(@FieldType(Native, "setUIDestroyHandler"), "wgpuViewSetUIDestroyHandler") orelse return null,
         .setUIHandlers = sym(@FieldType(Native, "setUIHandlers"), "wgpuViewSetUIHandlers") orelse return null,
         .requestFrame = sym(@FieldType(Native, "requestFrame"), "wgpuViewRequestFrame") orelse return null,
+        .requestFrameAfter = sym(RequestFrameAfter, "wgpuViewRequestFrameAfter"),
         .setImeHandlers = sym(*const fn (?*anyopaque, ?*anyopaque, ImeEditCb, ImeRangesCb) callconv(.c) void, "wgpuViewSetUIImeHandlers"),
         .setImeRect = sym(@FieldType(Native, "setImeRect"), "wgpuViewSetImeRect") orelse return null,
         .getMetrics = sym(@FieldType(Native, "getMetrics"), "wgpuViewGetMetrics") orelse return null,
@@ -175,6 +180,8 @@ const View = struct {
     start: f64 = 0,
     force: bool = true,
     in_frame: bool = false,
+    /// Set only while this Dawn attachment owns the caret deadline.
+    previous_caret: ?bool = null,
     /// an assistive technology has queried the view
     a11y_active: bool = false,
     semantic: a11y.Cache = .{},
@@ -193,6 +200,14 @@ const View = struct {
     fn request(self: *View, n: Native) void {
         if (self.queue()) |q| if (!q.request()) return;
         n.requestFrame(self.view);
+    }
+    fn scheduleNext(self: *View, ui: *ui_mod.Ui, n: Native, animate: bool) void {
+        if (animate or ui.wantsFrames()) return self.request(n);
+        if (self.previous_caret == null) return;
+        const delay = ui.caretBlinkDelay() orelse return;
+        // Preserve immediate retries for unavailable surfaces. A failed
+        // one-shot falls back to the old refresh-paced blink for this frame.
+        if (self.force or !n.requestFrameAfter.?(self.view, delay)) self.request(n);
     }
     fn input(self: *View) void {
         if (self.queue()) |q| if (q.counters) |p| {
@@ -398,6 +413,13 @@ fn register(hv: *View, ui: *ui_mod.Ui, n: Native) ?*View {
     const ui_id = hv.ui_id;
     next_callback_id += 1;
     views.append(gpa, hv) catch return null;
+    // capi.unlock also checks wantsFrames(). Suppress continuous refreshes
+    // only for a successfully registered Dawn view with a timer-capable host.
+    // Spark and the native component presenter manage their own deadlines.
+    if (hv.presenter == null and n.requestFrameAfter != null) {
+        hv.previous_caret = ui.host_ticks_caret;
+        ui.host_ticks_caret = true;
+    }
     ui.ix.host = .{
         .ctx = callbackContext(hv),
         .set_cursor = setCursor,
@@ -488,6 +510,7 @@ fn retireView(ui_id: u32) ?*View {
         break;
     };
     if (capi.instance(ui_id)) |inst| {
+        if (hv.previous_caret) |previous| inst.ui.host_ticks_caret = previous;
         hv.composition_input.reset(inst.ui.gpa);
         inst.ui.ix.cancelComposition();
         inst.request_frame = null;
@@ -889,7 +912,7 @@ fn onFrame(ctx: ?*anyopaque, t: f64) callconv(.c) void {
     if (hv.presenter) |p| if (p.scene_frame) |frame| {
         animate = frame(now(), w, h, scale);
     };
-    if (animate or ui.wantsFrames()) hv.request(n);
+    hv.scheduleNext(ui, n, animate);
 }
 
 fn pushA11y(hv: *View, ui: *ui_mod.Ui, requested: bool) void {
@@ -1092,6 +1115,148 @@ fn beginDrag(ctx: ?*anyopaque) bool {
     const hv = liveView(ctx) orelse return false;
     const n = native orelse return false;
     return n.beginWindowDrag(hv.view);
+}
+
+const TestCaretHost = struct {
+    immediate: usize = 0,
+    delay: ?u32 = null,
+    reject: bool = false,
+
+    fn request(ptr: ?*anyopaque) callconv(.c) void {
+        const host: *@This() = @ptrCast(@alignCast(ptr.?));
+        host.immediate += 1;
+    }
+    fn after(ptr: ?*anyopaque, delay: u32) callconv(.c) bool {
+        const host: *@This() = @ptrCast(@alignCast(ptr.?));
+        std.debug.assert(host.delay == null and delay > 0 and delay <= 500);
+        host.delay = delay;
+        return !host.reject;
+    }
+    fn hidden(_: ?*anyopaque, w: *f64, h: *f64, scale: *f64) callconv(.c) void {
+        w.* = 0;
+        h.* = 0;
+        scale.* = 1;
+    }
+    fn cursor(_: [*:0]const u8) callconv(.c) void {}
+    fn ignoreIme(_: ?*anyopaque, _: f64, _: f64, _: f64, _: f64) callconv(.c) void {}
+    fn callbacks() Native {
+        var n: Native = undefined;
+        n.requestFrame = request;
+        n.requestFrameAfter = after;
+        n.runOnMainThread = null;
+        n.textDrag = null;
+        n.getMetrics = hidden;
+        n.setCursor = cursor;
+        n.setImeRect = ignoreIme;
+        return n;
+    }
+    fn view(self: *@This(), id: u32) View {
+        return .{ .callback_id = next_callback_id, .ui_id = id, .view = self, .renderer = undefined, .surface = undefined, .force = false };
+    }
+    // Drive the real document and scheduling policy with a deterministic
+    // clock. Include the outer unlock, which can itself issue frame requests.
+    fn step(self: *@This(), hv: *View, ui: *ui_mod.Ui, time: f64) !void {
+        self.immediate = 0;
+        self.delay = null;
+        capi.lock();
+        defer capi.unlock();
+        hv.in_frame = true;
+        defer hv.in_frame = false;
+        ui.tick(time);
+        _ = try ui.update();
+        hv.scheduleNext(ui, native.?, false);
+    }
+};
+
+test "Dawn caret uses deadlines, yields to input and animation, and survives a rejected timer" {
+    const t = std.testing;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<input id='field'>");
+    ui.resize(400, 160, 1);
+    _ = try ui.update();
+    const field = ui.doc.elementById("field");
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h: TestCaretHost = .{};
+    var hv = h.view(id);
+    try t.expect(register(&hv, ui, native.?) != null);
+    defer _ = retireView(id);
+    const ctx = callbackContext(&hv);
+    try h.step(&hv, ui, 0);
+    try t.expect(h.delay == null and h.immediate == 0);
+    onA11yAction(ctx, field, @backingInt(a11y.Action.focus), "");
+    try t.expect(h.immediate > 0);
+    try h.step(&hv, ui, 1);
+    try t.expect(h.delay == 500 and h.immediate == 0);
+    try h.step(&hv, ui, 1.125);
+    try t.expect(h.delay == 375 and h.immediate == 0);
+    h.reject = true;
+    try h.step(&hv, ui, 1.25);
+    try t.expect(h.delay == 250 and h.immediate == 1);
+    h.reject = false;
+    try h.step(&hv, ui, 1.5);
+    try t.expect(!ui.paint_hooks.caret_visible and h.delay == 500 and h.immediate == 0);
+    h.delay = null;
+    onFrame(ctx, 0); // zero-size view
+    try t.expect(h.delay == null and h.immediate == 0);
+    onText(ctx, 1, "x", 1);
+    try t.expect(h.immediate > 0);
+    h.immediate = 0;
+    onText(ctx, 0, "x", 1);
+    try t.expect(h.immediate > 0);
+    try h.step(&hv, ui, 20);
+    try t.expect(ui.paint_hooks.caret_visible and h.delay == 500 and h.immediate == 0);
+    try t.expect(ui.ix.setSelectionRange(field, 0, 1));
+    try h.step(&hv, ui, 21);
+    try t.expect(h.delay == null and h.immediate == 0);
+    try t.expect(ui.ix.setSelectionRange(field, 1, 1));
+    try ui.addCss("@keyframes pulse { from { opacity: 0 } to { opacity: 1 } } #field { animation: pulse 2s linear infinite }");
+    try h.step(&hv, ui, 22);
+    try t.expect(ui.animator.active() and h.delay == null and h.immediate > 0);
+}
+
+test "Dawn caret ownership ends on detach and excludes presenters and old wrappers" {
+    const t = std.testing;
+    const id = capi.ebui_create();
+    try t.expect(id != 0);
+    defer capi.ebui_destroy(id);
+    const ui = capi.engine(id).?;
+    try ui.setHtml("<input id='field'>");
+    ui.resize(320, 160, 1);
+    _ = try ui.update();
+    ui.ix.focus(ui.doc.elementById("field"), true);
+    const saved = native;
+    defer native = saved;
+    native = TestCaretHost.callbacks();
+    var h: TestCaretHost = .{};
+    var hv = h.view(id);
+    defer _ = retireView(id);
+    for ([_]bool{ false, true }) |previous| {
+        ui.host_ticks_caret = previous;
+        hv = h.view(id);
+        try t.expect(register(&hv, ui, native.?) != null);
+        try t.expect(ui.host_ticks_caret);
+        const stale = callbackContext(&hv);
+        try t.expect(retireView(id) == &hv);
+        try t.expect(ui.host_ticks_caret == previous);
+        onFrame(stale, 0);
+        try t.expect(h.delay == null and h.immediate == 0);
+    }
+    ui.host_ticks_caret = false;
+    hv = h.view(id);
+    hv.presenter = .{ .draw = undefined, .release = undefined };
+    try t.expect(register(&hv, ui, native.?) != null);
+    try t.expect(!ui.host_ticks_caret);
+    try t.expect(retireView(id) == &hv);
+    native.?.requestFrameAfter = null;
+    hv = h.view(id);
+    try t.expect(register(&hv, ui, native.?) != null);
+    try h.step(&hv, ui, 0);
+    try t.expect(!ui.host_ticks_caret and h.delay == null and h.immediate > 0);
 }
 
 test "requesting a host frame preserves captures and does not schedule a readback" {
