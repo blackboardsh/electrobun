@@ -46,7 +46,8 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
   services: `startSidecar getInstallationId insightsTrack insightsTrackJson insightsIdentify insightsReset insightsSetEnabled
     insightsGetInstallationId insightsFlush updaterAvailable updaterCheck updaterDownload updaterRequestApply
     updaterApproveApply updaterReconcile updaterCancel updaterGetState updaterGetEvents`,
-  hostOwned: `load close setWebviewHostTransportEnabled configureWebviewRuntimeFromExecutableDir defaultWindowStyle
+  hostOwned: `createPolicyWebview readWebviewRequest replyWebviewRequest
+    load close setWebviewHostTransportEnabled configureWebviewRuntimeFromExecutableDir defaultWindowStyle
     sendHostMessageToWebview popNextQueuedHostMessage freeCoreString installationConfigure installationConfigureJson
     insightsConfigure insightsConfigureJson insightsShutdown updaterConfigure updaterRequestJson updaterGetStateJson
     updaterGetEventsJson updaterShutdown sendInternalMessageToWebview freeDialogPaths stopEventLoop

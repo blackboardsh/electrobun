@@ -35,3 +35,11 @@ execFileSync('cl.exe', [
   '/Fe' + drag, 'user32.lib', 'shell32.lib', 'ole32.lib',
 ], { stdio: 'inherit', cwd: work, env })
 execFileSync(drag, [], { stdio: 'inherit', cwd: work, timeout: 15000 })
+
+const appearance = join(work, 'appearance_observer_test.exe')
+execFileSync('cl.exe', [
+  '/EHsc', '/std:c++20', '/MT',
+  resolve('package/src/native/win/appearance_observer_test.cpp'),
+  '/Fe' + appearance, 'user32.lib', 'advapi32.lib', 'windowsapp.lib',
+], { stdio: 'inherit', cwd: work, env })
+execFileSync(appearance, [], { stdio: 'inherit', cwd: work, timeout: 15000 })
