@@ -36,11 +36,15 @@ fn configure(fd: c_int) !void {
     if (flags < 0 or c.fcntl(fd, c.F.SETFL, flags | nonblocking) < 0) return error.ConfigureFailed;
 }
 
+// Linux can set these flags atomically with descriptor creation. A
+// concurrent spawn must not extend an abstract socket's lifetime.
+const socket_flags = if (is_mac) 0 else c.SOCK.CLOEXEC | c.SOCK.NONBLOCK;
+
 fn socket() !c_int {
-    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM | socket_flags, 0);
     if (fd < 0) return error.SocketFailed;
     errdefer _ = c.close(fd);
-    try configure(fd);
+    if (is_mac) try configure(fd);
     return fd;
 }
 
@@ -209,11 +213,12 @@ pub const Transport = struct {
         errdefer addr.release();
         if (c.listen(fd, 32) != 0) return error.ListenFailed;
         var wake: [2]c_int = undefined;
-        if (c.pipe(&wake) != 0) return error.WakeupFailed;
+        const result = if (is_mac) c.pipe(&wake) else c.pipe2(&wake, .{ .NONBLOCK = true, .CLOEXEC = true });
+        if (result != 0) return error.WakeupFailed;
         errdefer for (wake) |end| {
             _ = c.close(end);
         };
-        for (wake) |end| try configure(end);
+        if (is_mac) for (wake) |end| try configure(end);
         self.* = .{ .allocator = allocator, .io = io, .context = context, .receive = receive, .addr = addr, .fd = fd, .wake = wake };
         self.thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, run, .{self});
         return null;
@@ -223,13 +228,13 @@ pub const Transport = struct {
         const listener: Connection = .{ .io = self.io, .fd = self.fd, .wake = self.wake[0], .deadline = null };
         while (true) {
             listener.ready(c.POLL.IN) catch return;
-            const fd = c.accept(self.fd, null, null);
+            const fd = if (is_mac) c.accept(self.fd, null, null) else c.accept4(self.fd, null, null, socket_flags);
             if (fd < 0) switch (posix.errno(fd)) {
                 .INTR, .AGAIN, .CONNABORTED => continue,
                 else => return,
             };
             defer _ = c.close(fd);
-            configure(fd) catch continue;
+            if (is_mac) configure(fd) catch continue;
             _ = peerPid(fd) orelse continue;
             const conn: Connection = .{ .io = self.io, .fd = fd, .wake = self.wake[0], .deadline = now(self.io) + 1500 };
             var header: [4]u8 = undefined;
@@ -245,6 +250,10 @@ pub const Transport = struct {
     }
 
     pub fn stop(self: *Transport) void {
+        // A fork may have duplicated the writer. Signal readiness directly
+        // rather than waiting for every copy to close. The reader stays open
+        // until join, and a full nonblocking pipe is already readable.
+        while (posix.errno(c.write(self.wake[1], "x", 1)) == .INTR) {}
         _ = c.close(self.wake[1]);
         self.thread.join();
         _ = c.close(self.wake[0]);
@@ -274,4 +283,37 @@ test "stopping the primary interrupts an incomplete frame" {
     transport.stop();
     active = false;
     try t.expect(now(t.io) - start < 1200);
+}
+
+test "an inherited wake writer cannot hold primary shutdown open" {
+    const t = std.testing;
+    const Context = struct {
+        fn receive(_: *anyopaque, _: []const u8) Status {
+            return .ok;
+        }
+
+        fn stop(transport: *Transport, done: *Io.Event) void {
+            transport.stop();
+            done.set(t.io);
+        }
+    };
+    var key: [32]u8 = undefined;
+    try t.io.randomSecure(&key);
+    var transport: Transport = undefined;
+    try t.expect(try transport.elect(t.allocator, t.io, &key, &key, Context.receive, "x") == null);
+    // Simulate a long-running helper inheriting a duplicate at fork.
+    const inherited = c.dup(transport.wake[1]);
+    if (inherited < 0) {
+        transport.stop();
+        return error.DuplicateFailed;
+    }
+    var done: Io.Event = .unset;
+    const thread = std.Thread.spawn(.{}, Context.stop, .{ &transport, &done }) catch |err| {
+        _ = c.close(inherited);
+        transport.stop();
+        return err;
+    };
+    defer thread.join();
+    defer _ = c.close(inherited); // Unblock the old EOF-only path on timeout.
+    try done.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
 }
