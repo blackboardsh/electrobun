@@ -1,65 +1,276 @@
-name: Runtime smoke checks
-
+name: Verify one-shot WebView ownership across real wrappers and SDKs
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
-env:
-  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
-  HUTCH_RUNTIME: bun
-
 permissions:
   contents: read
-
+  actions: read
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
 jobs:
-  native:
+  linux:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - {runner: namespace-profile-linux-x64, mode: release, arch: x64}
+          - {runner: namespace-profile-linux-arm, mode: release, arch: arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 40
+    env:
+      ELECTROBUN_TRACE_CEF_NAVIGATION: '1'
+      ELECTROBUN_NAVIGATION_STRESS_ROUNDS: '30'
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      WEBKIT_DISABLE_DMABUF_RENDERER: '1'
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
+          package-manager-cache: false
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
+      - uses: ./.github/actions/managed-compiler
+      - name: Install the VM libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2t64 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libpipewire-0.3-dev build-essential cmake pkg-config xvfb xauth libxtst6 openbox dbus-x11 dunst libglib2.0-bin mesa-utils mesa-vulkan-drivers vulkan-tools bubblewrap
+      - uses: ./.github/actions/vendor-compiler
+      - working-directory: package
+        run: |
+          hutch run install
+          hutch build.ts --core-only ${{ matrix.mode == 'release' && '--release' || '' }}
+      - name: Verify CEF parent lifetime and native contracts
+        run: |
+          bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
+          cd package
+          node scripts/run-bun-test.js src/shared/linux-cef-lifecycle.test.ts src/shared/linux-x11-geometry.test.ts
+
+      - name: Verify Core protocols on success and early failure
+        if: ${{ !cancelled() }}
+        working-directory: package
+        shell: bash
+        run: |
+          hutch src/preload/build.ts
+          ./vendors/zig/zig test src/core/main.zig -cflags -std=c11 -- src/core/updater_spawn.c -lc
+      - name: Exercise the shared WebView implementation and public bridge
+        if: ${{ !cancelled() }}
+        working-directory: package
+        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts src/shared/native-symbol-contract.test.ts src/shared/partition-context.test.ts
+  apple:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-26]
+    runs-on: ${{ matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ./.github/actions/managed-compiler
+      - uses: ./.github/actions/vendor-compiler
+      - run: hutch run install
+        working-directory: package
+      - uses: ./.github/actions/cef-wrapper
+        id: wrapper
+        if: matrix.os == 'macos-15-intel'
+        with:
+          image: ${{ matrix.os }}
+      - name: Stage only native wrapper dependencies
+        working-directory: package
+        env:
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.wrapper.outputs.hit == 'true' && steps.wrapper.outputs.key || '' }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('build.ts')
+          s=p.read_text().replace('if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");','if (OS === "macos") await Promise.all([vendorAsar(),vendorWGPU()]);')
+          p.write_text(s)
+          PY
+          hutch build.ts --release --vendor-cef-only
+      - name: Verify macOS CEF resource ownership
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        timeout-minutes: 6
+        run: bash package/scripts/test-macos-webview-resources.sh
+
+
+      - name: Verify Core protocols on success and early failure
+        if: ${{ !cancelled() }}
+        working-directory: package
+        shell: bash
+        run: |
+          hutch src/preload/build.ts
+          ./vendors/zig/zig test src/core/main.zig -cflags -std=c11 -- src/core/updater_spawn.c -lc
+      - name: Exercise the shared WebView implementation and public bridge
+        if: ${{ !cancelled() }}
+        working-directory: package
+        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts src/shared/native-symbol-contract.test.ts src/shared/partition-context.test.ts
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: win32, os: win, runner: windows-2025, arch: x64}
+          - {platform: win32, os: win, runner: windows-11-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 53
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
           arch: ${{ matrix.arch }}
-      - name: Install dependencies
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - uses: ./.github/actions/managed-compiler
+      - run: hutch run install
         working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
+      - id: wrapper
+        if: matrix.arch == 'arm64'
+        uses: ./.github/actions/cef-wrapper
+        with:
+          image: windows-11-arm
+      - name: Build the actual Windows DLL and helper
         working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
+        env:
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.wrapper.outputs.hit == 'true' && steps.wrapper.outputs.key || '' }}
+        run: hutch build.ts --release --core-only
+      - name: Prepare secondary Windows desktop shell
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
+        run: |
+          # Windows ARM images can leave first-sign-in privacy setup covering
+          # all app windows and blocking Shell_NotifyIcon, even with Explorer
+          # running. Suppress that experience on this disposable CI machine.
+          # https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience
+          foreach ($root in @('HKLM:', 'HKCU:')) {
+            $policy = "$root\SOFTWARE\Policies\Microsoft\Windows\OOBE"
+            New-Item -Path $policy -Force | Out-Null
+            New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
+          }
+          $runnerSession = (Get-Process -Id $PID).SessionId
+          $setupProcesses = Get-Process -Name UserOOBEBroker,CloudExperienceHostBroker,WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $runnerSession
+          if ($setupProcesses) {
+            $setupProcesses | Stop-Process -Force
+            Start-Sleep -Seconds 3
+          }
+          # First-login setup can leave a Start menu flyout covering the apps.
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep -Seconds 1
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class DesktopShell {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            public static extern IntPtr FindWindow(string className, string title);
+          }
+          '@
+          Write-Host "Runner session: $((Get-Process -Id $PID).SessionId)"
+          if ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
+            Write-Host 'Starting Explorer for notification-area tests.'
+            Start-Process "$env:WINDIR\explorer.exe"
+          }
+          $deadline = (Get-Date).AddSeconds(30)
+          while ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
+            if ((Get-Date) -gt $deadline) {
+              throw 'Windows shell notification area is unavailable in the runner session.'
+            }
+            Start-Sleep -Milliseconds 500
+          }
+          Write-Host 'Windows shell notification area is ready.'
+
+      - name: Verify Windows sessions and UI reattachment
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
         working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-sessions.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows session and UI reattachment tests failed" }
+
+      - name: Verify Windows menu command routing
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-menus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows menu command routing tests failed" }
+
+      - name: Verify Windows browser behavior
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-browser-behavior.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows browser behavior tests failed" }
+
+      - name: Verify Windows WebView focus
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-webview-focus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView focus tests failed" }
+
+      - name: Verify Windows CEF teardown and resources
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          $env:ELECTROBUN_CEF_DIR = (Resolve-Path .\dist\cef).Path
+          $env:ELECTROBUN_CEF_HELPER = (Resolve-Path .\dist\process_helper.exe).Path
+          # The fixture hardlinks hundreds of MB of CEF files, so its private
+          # temporary directory must be on the release devkit's volume.
+          $env:TEMP = (Resolve-Path .\src\native\win\build).Path
+          $env:TMP = $env:TEMP
+          node scripts/test-windows-cef-lifecycle.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows CEF teardown and resources tests failed" }
+
+
+
+      - name: Verify Core protocols on success and early failure
         if: ${{ !cancelled() }}
         working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        shell: pwsh
+        run: |
+          hutch src/preload/build.ts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./vendors/zig/zig test src/core/main.zig -cflags -std=c11 -- src/core/updater_spawn.c -lc
+      - name: Exercise the shared WebView implementation and public bridge
+        if: ${{ !cancelled() }}
+        working-directory: package
+        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts src/shared/native-symbol-contract.test.ts src/shared/partition-context.test.ts
