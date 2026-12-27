@@ -26,6 +26,7 @@
 #include "dawn/webgpu.h"
 #include "../shared/wgpu_cube.h"
 #include "../shared/wgpu_request.h"
+#include "../shared/wgpu_readback.h"
 #include "dawn/native/D3D12Backend.h"
 #include <wrl.h>
 #include <WebView2.h>
@@ -11518,9 +11519,6 @@ typedef int32_t (*PFN_wgpuSurfacePresent)(void* surface);
 typedef WGPUFuture (*PFN_wgpuQueueOnSubmittedWorkDone)(WGPUQueue queue, WGPUQueueWorkDoneCallbackInfo callbackInfo);
 typedef WGPUFuture (*PFN_wgpuBufferMapAsync)(WGPUBuffer buffer, WGPUMapMode mode, size_t offset, size_t size, WGPUBufferMapCallbackInfo callbackInfo);
 typedef WGPUWaitStatus (*PFN_wgpuInstanceWaitAny)(WGPUInstance instance, size_t futureCount, WGPUFutureWaitInfo* futures, uint64_t timeoutNS);
-typedef void* (*PFN_wgpuBufferGetMappedRange)(WGPUBuffer buffer, size_t offset, size_t size);
-typedef void* (*PFN_wgpuBufferGetConstMappedRange)(WGPUBuffer buffer, size_t offset, size_t size);
-typedef void (*PFN_wgpuBufferUnmap)(WGPUBuffer buffer);
 
 static HMODULE wgpuLibHandle = nullptr;
 static PFN_wgpuInstanceCreateSurface p_wgpuInstanceCreateSurface = nullptr;
@@ -11530,9 +11528,7 @@ static PFN_wgpuSurfacePresent p_wgpuSurfacePresent = nullptr;
 static PFN_wgpuQueueOnSubmittedWorkDone p_wgpuQueueOnSubmittedWorkDone = nullptr;
 static PFN_wgpuBufferMapAsync p_wgpuBufferMapAsync = nullptr;
 static PFN_wgpuInstanceWaitAny p_wgpuInstanceWaitAny = nullptr;
-static PFN_wgpuBufferGetMappedRange p_wgpuBufferGetMappedRange = nullptr;
-static PFN_wgpuBufferGetConstMappedRange p_wgpuBufferGetConstMappedRange = nullptr;
-static PFN_wgpuBufferUnmap p_wgpuBufferUnmap = nullptr;
+
 
 // ----------------------- WGPU adapter and surface helpers -----------------------
 
@@ -11768,12 +11764,8 @@ static bool ensureWgpuSymbols() {
     p_wgpuQueueOnSubmittedWorkDone = (PFN_wgpuQueueOnSubmittedWorkDone)GetProcAddress(handle, "wgpuQueueOnSubmittedWorkDone");
     p_wgpuBufferMapAsync = (PFN_wgpuBufferMapAsync)GetProcAddress(handle, "wgpuBufferMapAsync");
     p_wgpuInstanceWaitAny = (PFN_wgpuInstanceWaitAny)GetProcAddress(handle, "wgpuInstanceWaitAny");
-    p_wgpuBufferGetMappedRange = (PFN_wgpuBufferGetMappedRange)GetProcAddress(handle, "wgpuBufferGetMappedRange");
-    p_wgpuBufferGetConstMappedRange = (PFN_wgpuBufferGetConstMappedRange)GetProcAddress(handle, "wgpuBufferGetConstMappedRange");
-    p_wgpuBufferUnmap = (PFN_wgpuBufferUnmap)GetProcAddress(handle, "wgpuBufferUnmap");
     if (!p_wgpuInstanceCreateSurface || !p_wgpuSurfaceConfigure || !p_wgpuSurfaceGetCurrentTexture || !p_wgpuSurfacePresent
-        || !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync || !p_wgpuInstanceWaitAny
-        || !p_wgpuBufferGetMappedRange || !p_wgpuBufferUnmap) {
+        || !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync || !p_wgpuInstanceWaitAny) {
         ::log("WGPU: missing symbols");
         return false;
     }
@@ -12596,6 +12588,14 @@ ELECTROBUN_EXPORT int32_t wgpuInstanceWaitAnyShim(void* instance, uint64_t futur
     return 0;
 }
 
+static const electrobun::wgpu::ReadbackApi& readbackApi() {
+    // Retry after a missing library, but resolve a loaded library only once.
+    static const electrobun::wgpu::ReadbackApi unavailable{};
+    if (!loadWgpuLibrary()) return unavailable;
+    static const auto api = electrobun::wgpu::ReadbackApi::resolve(lookupWgpuSymbol);
+    return api;
+}
+
 ELECTROBUN_EXPORT uint8_t* wgpuBufferReadSyncShim(
     void* instance,
     void* buffer,
@@ -12604,53 +12604,7 @@ ELECTROBUN_EXPORT uint8_t* wgpuBufferReadSyncShim(
     uint64_t timeoutNS,
     uint64_t* outSize
 ) {
-    if (!ensureWgpuSymbols()) return nullptr;
-    if (!instance || !buffer || size == 0) return nullptr;
-
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture = p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status = p_wgpuInstanceWaitAny(
-        (WGPUInstance)instance,
-        1,
-        &waitInfo,
-        timeoutNS
-    );
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-        return nullptr;
-    }
-
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) return nullptr;
-
-    uint8_t* out = (uint8_t*)malloc((size_t)size);
-    if (!out) return nullptr;
-    memcpy(out, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-
-    if (outSize) *outSize = size;
-    return out;
+    return electrobun::wgpu::readSync(readbackApi(), instance, buffer, offset, size, timeoutNS, outSize);
 }
 
 ELECTROBUN_EXPORT int32_t wgpuBufferReadSyncIntoShim(
@@ -12661,91 +12615,7 @@ ELECTROBUN_EXPORT int32_t wgpuBufferReadSyncIntoShim(
     uint64_t timeoutNS,
     void* dst
 ) {
-    if (!ensureWgpuSymbols()) return 0;
-    if (!instance || !buffer || !dst || size == 0) return 0;
-
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture = p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status = p_wgpuInstanceWaitAny(
-        (WGPUInstance)instance,
-        1,
-        &waitInfo,
-        timeoutNS
-    );
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-        return 0;
-    }
-
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset, (size_t)size);
-    }
-    if (!mapped) return 0;
-    memcpy(dst, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-    return 1;
-}
-
-struct WGPUReadbackJob {
-    std::atomic<int> done;
-    std::atomic<int> ok;
-    std::atomic<int> status;
-    uint8_t* dst;
-    size_t size;
-    WGPUBuffer buffer;
-    size_t offset;
-};
-
-static void wgpuReadbackCallback(
-    WGPUMapAsyncStatus status,
-    WGPUStringView /*message*/,
-    void* userdata1,
-    void* /*userdata2*/
-) {
-    WGPUReadbackJob* job = (WGPUReadbackJob*)userdata1;
-    if (!job) return;
-    if (status != WGPUMapAsyncStatus_Success) {
-        job->ok.store(0);
-        job->status.store(2);
-        job->done.store(1);
-        return;
-    }
-    void* mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-        mapped = p_wgpuBufferGetConstMappedRange(job->buffer, job->offset, job->size);
-    }
-    if (!mapped) {
-        mapped = p_wgpuBufferGetMappedRange(job->buffer, job->offset, job->size);
-    }
-    if (mapped && job->dst) {
-        memcpy(job->dst, mapped, job->size);
-        job->ok.store(1);
-        job->status.store(1);
-    } else {
-        job->ok.store(0);
-        job->status.store(3);
-    }
-    p_wgpuBufferUnmap(job->buffer);
-    job->done.store(1);
+    return electrobun::wgpu::readSyncInto(readbackApi(), instance, buffer, offset, size, timeoutNS, dst);
 }
 
 ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginShim(
@@ -12754,47 +12624,23 @@ ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginShim(
     uint64_t size,
     void* dst
 ) {
-    if (!ensureWgpuSymbols()) return nullptr;
-    if (!buffer || !dst || size == 0) return nullptr;
+    return electrobun::wgpu::beginReadback(readbackApi(), buffer, offset, size, dst);
+}
 
-    WGPUReadbackJob* job = (WGPUReadbackJob*)malloc(sizeof(WGPUReadbackJob));
-    if (!job) return nullptr;
-    job->done.store(0);
-    job->ok.store(0);
-    job->status.store(0);
-    job->dst = (uint8_t*)dst;
-    job->size = (size_t)size;
-    job->buffer = (WGPUBuffer)buffer;
-    job->offset = (size_t)offset;
+ELECTROBUN_EXPORT void* wgpuBufferReadbackBeginCopyShim(void* buffer, uint64_t offset, uint64_t size) {
+    return electrobun::wgpu::beginReadbackCopy(readbackApi(), buffer, offset, size);
+}
 
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = wgpuReadbackCallback;
-    mapInfo.userdata1 = job;
-    mapInfo.userdata2 = nullptr;
-
-    p_wgpuBufferMapAsync(
-        (WGPUBuffer)buffer,
-        WGPUMapMode_Read,
-        (size_t)offset,
-        (size_t)size,
-        mapInfo
-    );
-
-    return job;
+ELECTROBUN_EXPORT int32_t wgpuBufferReadbackCopyShim(void* jobPtr, void* dst, uint64_t capacity) {
+    return electrobun::wgpu::copyReadback(jobPtr, dst, capacity);
 }
 
 ELECTROBUN_EXPORT int32_t wgpuBufferReadbackStatusShim(void* jobPtr) {
-    if (!jobPtr) return 2;
-    WGPUReadbackJob* job = (WGPUReadbackJob*)jobPtr;
-    if (job->done.load() == 0) return 0;
-    return job->status.load();
+    return electrobun::wgpu::readbackStatus(jobPtr);
 }
 
 ELECTROBUN_EXPORT void wgpuBufferReadbackFreeShim(void* jobPtr) {
-    if (!jobPtr) return;
-    WGPUReadbackJob* job = (WGPUReadbackJob*)jobPtr;
-    free(job);
+    electrobun::wgpu::freeReadback(jobPtr);
 }
 
 ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {

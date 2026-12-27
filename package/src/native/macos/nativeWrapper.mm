@@ -7,6 +7,7 @@
 #include "dawn/webgpu.h"
 #include "../shared/wgpu_cube.h"
 #include "../shared/wgpu_request.h"
+#include "../shared/wgpu_readback.h"
 #import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -4462,11 +4463,6 @@ typedef WGPUWaitStatus (*PFN_wgpuInstanceWaitAny)(WGPUInstance instance,
                                                   size_t futureCount,
                                                   WGPUFutureWaitInfo *futures,
                                                   uint64_t timeoutNS);
-typedef void *(*PFN_wgpuBufferGetMappedRange)(WGPUBuffer buffer, size_t offset,
-                                              size_t size);
-typedef void *(*PFN_wgpuBufferGetConstMappedRange)(WGPUBuffer buffer,
-                                                   size_t offset, size_t size);
-typedef void (*PFN_wgpuBufferUnmap)(WGPUBuffer buffer);
 
 static void *wgpuLibHandle = nullptr;
 static PFN_wgpuInstanceCreateSurface p_wgpuInstanceCreateSurface = nullptr;
@@ -4478,10 +4474,6 @@ static PFN_wgpuQueueOnSubmittedWorkDone p_wgpuQueueOnSubmittedWorkDone =
     nullptr;
 static PFN_wgpuBufferMapAsync p_wgpuBufferMapAsync = nullptr;
 static PFN_wgpuInstanceWaitAny p_wgpuInstanceWaitAny = nullptr;
-static PFN_wgpuBufferGetMappedRange p_wgpuBufferGetMappedRange = nullptr;
-static PFN_wgpuBufferGetConstMappedRange p_wgpuBufferGetConstMappedRange =
-    nullptr;
-static PFN_wgpuBufferUnmap p_wgpuBufferUnmap = nullptr;
 
 static void *loadWgpuLibrary() {
   // A worker requesting a device can race UI initialization.
@@ -4528,16 +4520,10 @@ static bool ensureWgpuSymbols() {
       (PFN_wgpuBufferMapAsync)dlsym(handle, "wgpuBufferMapAsync");
   p_wgpuInstanceWaitAny =
       (PFN_wgpuInstanceWaitAny)dlsym(handle, "wgpuInstanceWaitAny");
-  p_wgpuBufferGetMappedRange =
-      (PFN_wgpuBufferGetMappedRange)dlsym(handle, "wgpuBufferGetMappedRange");
-  p_wgpuBufferGetConstMappedRange = (PFN_wgpuBufferGetConstMappedRange)dlsym(
-      handle, "wgpuBufferGetConstMappedRange");
-  p_wgpuBufferUnmap = (PFN_wgpuBufferUnmap)dlsym(handle, "wgpuBufferUnmap");
   if (!p_wgpuInstanceCreateSurface || !p_wgpuSurfaceConfigure ||
       !p_wgpuSurfaceGetCurrentTexture || !p_wgpuSurfacePresent ||
       !p_wgpuQueueOnSubmittedWorkDone || !p_wgpuBufferMapAsync ||
-      !p_wgpuInstanceWaitAny || !p_wgpuBufferGetMappedRange ||
-      !p_wgpuBufferUnmap) {
+      !p_wgpuInstanceWaitAny) {
     NSLog(@"WGPU: missing symbols (create=%p configure=%p getTexture=%p "
           @"present=%p)",
           p_wgpuInstanceCreateSurface, p_wgpuSurfaceConfigure,
@@ -4741,199 +4727,6 @@ extern "C" int32_t wgpuInstanceWaitAnyShim(void *instance, uint64_t futureId,
   return 0;
 }
 
-extern "C" uint8_t *wgpuBufferReadSyncShim(void *instance, void *buffer,
-                                           uint64_t offset, uint64_t size,
-                                           uint64_t timeoutNS,
-                                           uint64_t *outSize) {
-  if (!ensureWgpuSymbols())
-    return nullptr;
-  if (!instance || !buffer || size == 0)
-    return nullptr;
-
-  WGPUBufferMapCallbackInfo mapInfo = {};
-  mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-  mapInfo.callback = nullptr;
-  mapInfo.userdata1 = nullptr;
-  mapInfo.userdata2 = nullptr;
-
-  WGPUFuture mapFuture =
-      p_wgpuBufferMapAsync((WGPUBuffer)buffer, WGPUMapMode_Read, (size_t)offset,
-                           (size_t)size, mapInfo);
-
-  WGPUFutureWaitInfo waitInfo;
-  waitInfo.future = mapFuture;
-  waitInfo.completed = WGPU_FALSE;
-  WGPUWaitStatus status =
-      p_wgpuInstanceWaitAny((WGPUInstance)instance, 1, &waitInfo, timeoutNS);
-
-  if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-    return nullptr;
-  }
-
-  void *mapped = nullptr;
-  if (p_wgpuBufferGetConstMappedRange) {
-    mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer, (size_t)offset,
-                                             (size_t)size);
-  }
-  if (!mapped) {
-    mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset,
-                                        (size_t)size);
-  }
-  if (!mapped)
-    return nullptr;
-
-  uint8_t *out = (uint8_t *)malloc((size_t)size);
-  if (!out)
-    return nullptr;
-  memcpy(out, mapped, (size_t)size);
-  p_wgpuBufferUnmap((WGPUBuffer)buffer);
-
-  if (outSize)
-    *outSize = size;
-  return out;
-}
-
-extern "C" int32_t wgpuBufferReadSyncIntoShim(void *instance, void *buffer,
-                                              uint64_t offset, uint64_t size,
-                                              uint64_t timeoutNS, void *dst) {
-  if (!ensureWgpuSymbols())
-    return 0;
-  if (!instance || !buffer || !dst || size == 0)
-    return 0;
-  __block int32_t result = 0;
-  runOnMainThreadSyncVoid(^{
-    WGPUBufferMapCallbackInfo mapInfo = {};
-    mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    mapInfo.callback = nullptr;
-    mapInfo.userdata1 = nullptr;
-    mapInfo.userdata2 = nullptr;
-
-    WGPUFuture mapFuture =
-        p_wgpuBufferMapAsync((WGPUBuffer)buffer, WGPUMapMode_Read,
-                             (size_t)offset, (size_t)size, mapInfo);
-
-    WGPUFutureWaitInfo waitInfo;
-    waitInfo.future = mapFuture;
-    waitInfo.completed = WGPU_FALSE;
-    WGPUWaitStatus status =
-        p_wgpuInstanceWaitAny((WGPUInstance)instance, 1, &waitInfo, timeoutNS);
-
-    if (status != WGPUWaitStatus_Success || !waitInfo.completed) {
-      result = 0;
-      return;
-    }
-
-    void *mapped = nullptr;
-    if (p_wgpuBufferGetConstMappedRange) {
-      mapped = p_wgpuBufferGetConstMappedRange((WGPUBuffer)buffer,
-                                               (size_t)offset, (size_t)size);
-    }
-    if (!mapped) {
-      mapped = p_wgpuBufferGetMappedRange((WGPUBuffer)buffer, (size_t)offset,
-                                          (size_t)size);
-    }
-    if (!mapped) {
-      result = 0;
-      return;
-    }
-    memcpy(dst, mapped, (size_t)size);
-    p_wgpuBufferUnmap((WGPUBuffer)buffer);
-    result = 1;
-  });
-  return result;
-}
-
-struct WGPUReadbackJob {
-  std::atomic<int> done;
-  std::atomic<int> ok;
-  std::atomic<int> status;
-  uint8_t *dst;
-  size_t size;
-  WGPUBuffer buffer;
-  size_t offset;
-};
-
-static void wgpuReadbackCallback(WGPUMapAsyncStatus status,
-                                 WGPUStringView /*message*/, void *userdata1,
-                                 void * /*userdata2*/
-) {
-  WGPUReadbackJob *job = (WGPUReadbackJob *)userdata1;
-  if (!job)
-    return;
-  if (status != WGPUMapAsyncStatus_Success) {
-    job->ok.store(0);
-    job->status.store(2);
-    job->done.store(1);
-    return;
-  }
-  void *mapped = nullptr;
-  if (p_wgpuBufferGetConstMappedRange) {
-    mapped =
-        p_wgpuBufferGetConstMappedRange(job->buffer, job->offset, job->size);
-  }
-  if (!mapped) {
-    mapped = p_wgpuBufferGetMappedRange(job->buffer, job->offset, job->size);
-  }
-  if (mapped && job->dst) {
-    memcpy(job->dst, mapped, job->size);
-    job->ok.store(1);
-    job->status.store(1);
-  } else {
-    job->ok.store(0);
-    job->status.store(3);
-  }
-  p_wgpuBufferUnmap(job->buffer);
-  job->done.store(1);
-}
-
-extern "C" void *wgpuBufferReadbackBeginShim(void *buffer, uint64_t offset,
-                                             uint64_t size, void *dst) {
-  if (!ensureWgpuSymbols())
-    return nullptr;
-  if (!buffer || !dst || size == 0)
-    return nullptr;
-
-  WGPUReadbackJob *job = (WGPUReadbackJob *)malloc(sizeof(WGPUReadbackJob));
-  if (!job)
-    return nullptr;
-  job->done.store(0);
-  job->ok.store(0);
-  job->status.store(0);
-  job->dst = (uint8_t *)dst;
-  job->size = (size_t)size;
-  job->buffer = (WGPUBuffer)buffer;
-  job->offset = (size_t)offset;
-
-  WGPUBufferMapCallbackInfo mapInfo = {};
-  mapInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-  mapInfo.callback = wgpuReadbackCallback;
-  mapInfo.userdata1 = job;
-  mapInfo.userdata2 = nullptr;
-
-  p_wgpuBufferMapAsync((WGPUBuffer)buffer, WGPUMapMode_Read, (size_t)offset,
-                       (size_t)size, mapInfo);
-
-  return job;
-}
-
-extern "C" int32_t wgpuBufferReadbackStatusShim(void *jobPtr) {
-  if (!jobPtr)
-    return 2;
-  WGPUReadbackJob *job = (WGPUReadbackJob *)jobPtr;
-  if (job->done.load() == 0)
-    return 0;
-  return job->status.load();
-}
-
-extern "C" void wgpuBufferReadbackFreeShim(void *jobPtr) {
-  if (!jobPtr)
-    return;
-  WGPUReadbackJob *job = (WGPUReadbackJob *)jobPtr;
-  free(job);
-}
-
-// ----------------------- WGPU adapter and capability shims -----------------------
-
 static WGPUProc lookupWgpuSymbol(const char *name) {
   void *handle = loadWgpuLibrary();
   if (!handle) return nullptr;
@@ -4941,6 +4734,57 @@ static WGPUProc lookupWgpuSymbol(const char *name) {
   if (!proc) NSLog(@"WGPU: missing symbol %s", name);
   return proc;
 }
+
+static const electrobun::wgpu::ReadbackApi &readbackApi() {
+  // Retry after a missing library, but resolve a loaded library only once.
+  static const electrobun::wgpu::ReadbackApi unavailable{};
+  if (!loadWgpuLibrary()) return unavailable;
+  static const auto api = electrobun::wgpu::ReadbackApi::resolve(lookupWgpuSymbol);
+  return api;
+}
+
+extern "C" uint8_t *wgpuBufferReadSyncShim(void *instance, void *buffer,
+                                           uint64_t offset, uint64_t size,
+                                           uint64_t timeoutNS,
+                                           uint64_t *outSize) {
+  return electrobun::wgpu::readSync(readbackApi(), instance, buffer, offset, size, timeoutNS, outSize);
+}
+
+extern "C" int32_t wgpuBufferReadSyncIntoShim(void *instance, void *buffer,
+                                              uint64_t offset, uint64_t size,
+                                              uint64_t timeoutNS, void *dst) {
+  if (!instance || !buffer || !size || !dst) return 0;
+  __block int32_t result = 0;
+  runOnMainThreadSyncVoid(^{
+    result = electrobun::wgpu::readSyncInto(readbackApi(), instance, buffer, offset, size, timeoutNS, dst);
+  });
+  return result;
+}
+
+extern "C" void *wgpuBufferReadbackBeginShim(void *buffer, uint64_t offset,
+                                             uint64_t size, void *dst) {
+  return electrobun::wgpu::beginReadback(readbackApi(), buffer, offset, size, dst);
+}
+
+extern "C" void *wgpuBufferReadbackBeginCopyShim(void *buffer, uint64_t offset,
+                                                 uint64_t size) {
+  return electrobun::wgpu::beginReadbackCopy(readbackApi(), buffer, offset, size);
+}
+
+extern "C" int32_t wgpuBufferReadbackCopyShim(void *jobPtr, void *dst,
+                                               uint64_t capacity) {
+  return electrobun::wgpu::copyReadback(jobPtr, dst, capacity);
+}
+
+extern "C" int32_t wgpuBufferReadbackStatusShim(void *jobPtr) {
+  return electrobun::wgpu::readbackStatus(jobPtr);
+}
+
+extern "C" void wgpuBufferReadbackFreeShim(void *jobPtr) {
+  electrobun::wgpu::freeReadback(jobPtr);
+}
+
+// ----------------------- WGPU adapter and capability shims -----------------------
 
 extern "C" void wgpuSurfaceCapabilitiesFreeMembersShim(void *capabilitiesPtr) {
   if (!capabilitiesPtr) return;
