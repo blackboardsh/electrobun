@@ -2062,6 +2062,7 @@ test("the wrapper source plan reaches shipped artifacts, isolated fixtures and t
 	}
 	for (const input of [text, mac + "ui_text_test.cpp", mac + "ui_text.cpp"]) {
 		const result = analyze(active, active, [input]);
+		assert.deepEqual(targets(result, "macos-text"), input === text ? [] : ["macos"]);
 		assert.deepEqual(targets(result, "test:vm"), ["macos"]);
 		assert.ok(result.testFiles.includes(text));
 		assert.deepEqual(targets(result, "spark-native-build"), input.endsWith("/ui_text.cpp") ? ["macos"] : []);

@@ -58,6 +58,7 @@ const releaseWorkflow = ".github/workflows/release.yml";
 const wrapperManifest = "package/scripts/native-wrapper-build.mjs";
 const cubeRunner = "package/scripts/test-wgpu-cube.mjs";
 const textBitmap = src + "sdks/main/__tests__/native-text-bitmap.test.ts";
+const macTextTest = native + "macos/ui_text_test.cpp";
 const macWrapperScript = src + "hop/native/wrapper.sh";
 const linuxSymbols = "package/scripts/linux-release-symbols.mjs";
 const linuxSymbolTest = "package/scripts/linux-release-symbols.test.mjs";
@@ -363,6 +364,8 @@ featureEdges.push(
 	[native + "win/cef_process_helper_win.cpp", winCef],
 	...[native + "shared/wgpu_cube.cpp", native + "shared/wgpu_cube_test.cpp", src + "shared/build-dependencies.ts",
 		"package/hutch.config.ts"].map(input => [input, cubeRunner]),
+	...[native + "macos/ui_text.cpp", "package/build.ts", wrapperManifest,
+		src + "shared/native-compile-flags.ts"].map(input => [input, macTextTest]),
 	// The isolated verifier links both vendor CEF and the staged wrapper.
 	// It does not run the Kitchen app or depend on its VM launcher.
 	...cefProbes.map(input => [input, cefBuild]),
@@ -968,6 +971,7 @@ export function analyze(base, head, changed) {
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
 				if (file === cubeRunner) probe("wgpu-cube");
+				if (file === macTextTest) probe("macos-text", ["macos"]);
 				if (file === macWrapperScript) {
 					probe("spark-native-build", ["macos"]);
 					continue;

@@ -41,6 +41,8 @@ const mappings = [
 	["build (", "spark-sockets", /^Verify Spark socket delivery on Windows and macOS$/, ["macos", "win"]],
 	["build (", "spark-sdk", /^Verify portable Spark SDK and projected Zig host$/, ["linux"]],
 	["build (", "spark-metal-presenters", /^Verify Spark bitmap and Metal presenter pixels$/, ["macos"]],
+	["build (", "wgpu-cube", /^Verify shared WebGPU resource ownership$/],
+	["build (", "macos-text", /^Verify macOS text measurement and rasterization$/, ["macos"]],
 	["build (", "spark-native-presenters", /^Verify Spark native UI presenters$/, ["linux", "win"]],
 	["build (", "spark-x11-exposure", /^Verify Spark X11 exposure recovery$/, ["linux"]],
 	["build (", "linux-ui-frame", /^Verify Linux UI frame scheduling$/, ["linux"]],

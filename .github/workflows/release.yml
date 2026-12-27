@@ -481,6 +481,19 @@ jobs:
         run: node scripts/package-release.js
         working-directory: package
 
+      - name: Verify shared WebGPU resource ownership
+        if: github.event_name != 'workflow_dispatch' || hashFiles('package/scripts/test-wgpu-cube.mjs') != ''
+        timeout-minutes: 4
+        run: node package/scripts/test-wgpu-cube.mjs
+
+      - name: Verify macOS text measurement and rasterization
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/macos/ui_text_test.cpp') != '')
+        working-directory: package/src/native/macos
+        run: |
+          clang++ -std=c++20 -UNDEBUG ui_text_test.cpp build/ui_text.o -framework CoreText \
+            -framework CoreGraphics -framework CoreFoundation -o "$RUNNER_TEMP/test-ui-text"
+          "$RUNNER_TEMP/test-ui-text"
+
       - name: Verify Spark bitmap and Metal presenter pixels
         if: runner.os == 'macOS'
         run: |
