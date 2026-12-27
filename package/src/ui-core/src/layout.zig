@@ -3203,17 +3203,22 @@ test "large editor retains only populated fragments and final shaped glyphs" {
     defer ui.destroy();
     // Exercise joining and expansion without depending on a system font.
     var backend = ui.layout.fonts.vtable.*;
+    backend.metrics = struct {
+        fn metrics(_: *anyopaque, fid: font.FontId) font.Metrics {
+            if (fid == 999) return .{ .ascent = 17, .descent = 6 };
+            return .{ .ascent = 10, .descent = 3, .line_gap = 2 };
+        }
+    }.metrics;
     backend.shape = struct {
         fn shape(_: *anyopaque, fid: font.FontId, text: []const u8, out: *std.ArrayList(font.Glyph), gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
             for (text, 0..) |ch, i| {
                 if (ch == 'j' and i > 0) continue;
-                try out.appendNTimes(gpa, .{ .font = fid, .id = ch, .cluster = @intCast(i), .advance = 6 }, if (ch == 'e') 2 else 1);
+                try out.appendNTimes(gpa, .{ .font = if (ch == 'j') 999 else fid, .id = ch, .cluster = @intCast(i), .advance = 6 }, if (ch == 'e') 2 else 1);
             }
         }
     }.shape;
     ui.layout.fonts.vtable = &backend;
     try ui.setHtml(
-        \\<style>textarea {white-space:pre;line-height:18px}</style>
         \\<textarea id="editor" data-code-editor></textarea>
         \\<textarea id="ref" data-code-editor data-private></textarea>
     );
@@ -3235,6 +3240,7 @@ test "large editor retains only populated fragments and final shaped glyphs" {
         const a = actual.inline_layout.?;
         const b = expected.inline_layout.?;
         try t.expectEqual(@as(usize, 1), a.frags.len);
+        try t.expectEqual(@as(f32, if (kind == 'j') 23 else 15), a.lines[0].h);
         try t.expectEqual(@as(usize, switch (kind) {
             'j' => 1,
             'e' => 80000,

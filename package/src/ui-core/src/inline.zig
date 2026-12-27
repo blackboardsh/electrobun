@@ -666,21 +666,13 @@ pub const Builder = struct {
         return b.L.shapeCached(fid, text, glyphs, b.arena);
     }
 
-    /// `map[k]` is the source byte offset of `text[k]`; `map[text.len]` is
-    /// the source offset just past the run.
-    fn pushTextItem(b: *Builder, item: Item, st: *const Style, text: []const u8, map: []const u32) !void {
-        std.debug.assert(map.len == text.len + 1);
-        const spec = layout.fontSpec(st);
-        const fid = b.L.fonts.resolve(spec);
-        var glyphs: std.ArrayList(font.Glyph) = .empty;
-        try b.shapeText(fid, text, &glyphs);
-        const m = b.L.fonts.metrics(fid);
+    fn runMetrics(b: *Builder, st: *const Style, fid: font.FontId, m: font.Metrics, glyphs: []const font.Glyph) font.Metrics {
         var asc = m.ascent;
         var desc = m.descent;
         if (st.line_height == .normal) {
             // fallback fonts (emoji) can grow normal line boxes
             var last_font: font.FontId = fid;
-            for (glyphs.items) |g| {
+            for (glyphs) |g| {
                 if (g.font != last_font) {
                     last_font = g.font;
                     const fm = b.L.fonts.metrics(g.font);
@@ -689,6 +681,18 @@ pub const Builder = struct {
                 }
             }
         }
+        return .{ .ascent = asc, .descent = desc };
+    }
+
+    /// `map[k]` is the source byte offset of `text[k]`; `map[text.len]` is
+    /// the source offset just past the run.
+    fn pushTextItem(b: *Builder, item: Item, st: *const Style, text: []const u8, map: []const u32) !void {
+        std.debug.assert(map.len == text.len + 1);
+        const spec = layout.fontSpec(st);
+        const fid = b.L.fonts.resolve(spec);
+        var glyphs: std.ArrayList(font.Glyph) = .empty;
+        try b.shapeText(fid, text, &glyphs);
+        const m = b.runMetrics(st, fid, b.L.fonts.metrics(fid), glyphs.items);
         const starts = try b.arena.alloc(u32, glyphs.items.len);
         for (glyphs.items, starts) |g, *c| c.* = @min(g.cluster, @as(u32, @intCast(text.len)));
         std.mem.sort(u32, starts, {}, std.sort.asc(u32));
@@ -709,8 +713,8 @@ pub const Builder = struct {
             .glyphs = glyphs.items,
             .cluster_starts = uniq,
             .font = fid,
-            .ascent = asc,
-            .descent = desc,
+            .ascent = m.ascent,
+            .descent = m.descent,
             .shift = verticalShift(st),
         });
     }
@@ -826,15 +830,15 @@ pub const Builder = struct {
     /// source offsets directly, without building per-byte maps or wrap units.
     /// Only the finished lines, fragments and positioned glyphs survive.
     pub fn plainViewport(b: *Builder, item: Item, st: *const Style, text: []const u8) !?*InlineLayout {
-        if (st.white_space != .pre or st.line_clamp != null or st.line_height == .normal or
+        if (st.white_space != .pre or st.line_clamp != null or (st.line_height == .normal and b.editor_shapes == null) or
             st.text_transform != .none or resolveAlign(st.text_align) != .left or
             verticalShift(st) != 0 or st.word_spacing != 0 or st.letter_spacing != 0 or
             std.mem.indexOfAny(u8, text, "\t\r") != null) return null;
         const fid = b.L.fonts.resolve(layout.fontSpec(st));
         const m = b.L.fonts.metrics(fid);
         const half = (lineHeightFor(st, m) - (m.ascent + m.descent)) / 2;
-        const ascent = m.ascent + half;
-        const height = (m.descent + half) + ascent;
+        const strut_ascent = m.ascent + half;
+        const strut_descent = m.descent + half;
         const breaks = std.mem.countScalar(u8, text, '\n');
         // Reserve by codepoint for large editors. Reserving one glyph per
         // byte overestimates UTF-8 text, and blank rows need no fragments.
@@ -862,6 +866,13 @@ pub const Builder = struct {
             shaped.clearRetainingCapacity();
             if (row.len > 0) try b.shapeText(fid, row, &shaped);
             const gs = shaped.items;
+            const run = b.runMetrics(st, fid, m, gs);
+            // As in finish(), normal line boxes include the font's strut
+            // plus any taller fallback glyphs. Blank rows use only the strut.
+            const variable = st.line_height == .normal and gs.len != 0;
+            const ascent = if (variable) @max(strut_ascent, run.ascent) else strut_ascent;
+            const descent = if (variable) @max(strut_descent, run.descent) else strut_descent;
+            const height = descent + ascent;
             const baseline = il.height + ascent;
             const first: u32 = @intCast(frags.items.len);
             var w: f32 = 0;
@@ -889,9 +900,9 @@ pub const Builder = struct {
                     .style = st,
                     .line = @intCast(li),
                     .x = 0,
-                    .y = baseline - m.ascent,
+                    .y = baseline - run.ascent,
                     .w = w,
-                    .h = m.ascent + m.descent,
+                    .h = run.ascent + run.descent,
                     .baseline = baseline,
                     .glyph_start = begin,
                     .glyph_end = @intCast(glyphs.items.len),
