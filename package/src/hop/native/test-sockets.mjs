@@ -2,7 +2,10 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 const server = createServer()
 let finished = false
@@ -75,26 +78,32 @@ server.on('upgrade', (req, socket) => {
     }
   })
 })
-server.listen(0, '127.0.0.1')
-await once(server, 'listening')
+// A cold Windows Zig cache can take longer than the entire runtime budget.
+// Compile before exposing the server, then time the actual client separately.
+const dir = mkdtempSync(join(tmpdir(), 'spark-sockets-'))
+const binary = join(dir, process.platform === 'win32' ? 'client.exe' : 'client')
 try {
-  const client = spawn(
-    process.env.ZIG || 'zig',
-    ['test', 'sockets.zig', '-lc'],
-    {
-      cwd: import.meta.dirname,
-      timeout: 120000,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        SPARK_SOCKET_TEST_URL:
-          'ws://127.0.0.1:' + server.address().port + '/test?q=1',
-      },
+  console.log('Compiling Spark socket tests')
+  execFileSync(process.env.ZIG || 'zig', [
+    'test', 'sockets.zig', '-lc', '--test-no-exec', '-femit-bin=' + binary,
+  ], { cwd: import.meta.dirname, timeout: 300000, stdio: 'inherit' })
+  console.log('Running Spark socket tests')
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const client = spawn(binary, [], {
+    cwd: import.meta.dirname,
+    timeout: 120000,
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      SPARK_SOCKET_TEST_URL:
+        'ws://127.0.0.1:' + server.address().port + '/test?q=1',
     },
-  )
-  const [code] = await once(client, 'exit')
-  assert.equal(code, 0)
+  })
+  const [code, signal] = await once(client, 'exit')
+  assert.equal(code, 0, 'Spark socket tests exited with ' + (signal ?? code))
   assert.ok(finished)
 } finally {
-  server.close()
+  if (server.listening) server.close()
+  rmSync(dir, { recursive: true, force: true, maxRetries: 10 })
 }
