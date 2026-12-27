@@ -1,0 +1,248 @@
+// Advisory only. Read two Git trees, never import or run their code. See test-impact.md.
+import { execFileSync } from "node:child_process";
+import { readFileSync, realpathSync } from "node:fs";
+import path from "node:path/posix";
+import { pathToFileURL } from "node:url";
+
+const src = "package/src/";
+const native = src + "native/";
+const platforms = ["linux", "macos", "win"];
+const source = /\.(?:[mc]|mm|cc|cpp|h|hpp|inc|zig|wgsl|[mc]?[jt]sx?|rs|go|odin|py|sh)$/;
+const fixture = /(?:[._]test\.|\/test[-.])/;
+const nativeRoot = /^(linux|macos|win)\/(?:nativeWrapper|cef_loader|cef_process_helper_\w+|wayland_(?:pipewire|screen)_capture)\.(?:cpp|mm|cc)$/;
+const abi = /^(?:core\/main\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
+
+// These components are assembled or discovered at runtime, without a direct import.
+// Track logical artifacts separately from paths that exist in the Git tree.
+const preload = src + "preload/.generated/compiled.ts";
+const externalEdges = [
+	[src + "preload/index.ts", preload],
+	[src + "preload/index-sandboxed.ts", preload],
+	[src + "preload/build.ts", preload],
+	[src + "ui-core/src/render/ui.wgsl", "package/scripts/stage-spark-shaders.mjs"],
+	["package/scripts/stage-spark-shaders.mjs", "@native-shaders"],
+	["@native-shaders", src + "hop/native/main.zig"],
+	[src + "ui-core/src/browser.zig", "@ui.wasm"],
+	["@ui.wasm", src + "browser/hop/build.mjs"],
+	[src + "browser/hop/build.mjs", "@mobile-browser-kit"],
+	[src + "core/main.zig", "@Core-ABI"],
+	["@Core-ABI", src + "shared/native-symbol-contract.test.ts"],
+	[src + "core/updater_spawn.c", src + "core/main.zig"],
+];
+const zigModules = {
+	electrobun: src + "sdks/zig/electrobun.zig",
+	electrobun_ui: src + "ui-core/src/root.zig",
+};
+
+function snapshot(cwd, commit) {
+	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
+	const revision = git("rev-parse", "--verify", "--end-of-options", commit + "^{commit}").trim();
+	const records = git("ls-tree", "-rz", "--full-tree", revision).split("\0").filter(Boolean);
+	const entries = records.map(record => {
+		const i = record.indexOf("\t");
+		const [mode, , oid] = record.slice(0, i).split(" ");
+		return { file: record.slice(i + 1), mode, oid };
+	}).filter(({ file, mode }) => source.test(file) && mode.startsWith("100"));
+	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
+	const data = execFileSync("git", ["cat-file", "--batch"], {
+		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
+	});
+	const files = new Map();
+	let start = 0;
+	for (const { file, oid } of entries) {
+		const end = data.indexOf(10, start);
+		const [id, type, size] = data.toString("ascii", start, end).split(" ");
+		if (id !== oid || type !== "blob" || !/^\d+$/.test(size)) throw Error("Incomplete Git batch");
+		start = end + 1;
+		files.set(file, data.toString("utf8", start, start + Number(size)));
+		start += Number(size);
+		if (data[start++] !== 10) throw Error("Truncated Git blob");
+	}
+	return { revision, files };
+}
+
+function reverseGraph(files) {
+	const consumers = new Map();
+	function edge(input, output) {
+		if (!consumers.has(input)) consumers.set(input, new Set());
+		consumers.get(input).add(output);
+	}
+	for (const [input, output] of externalEdges) edge(input, output);
+	// Some tests read source or compile a fixture via paths assembled from fragments.
+	// Use all matching filenames as an overestimate and report these tests as evidence.
+	const byName = new Map();
+	for (const file of files.keys()) {
+		const name = path.basename(file);
+		if (!byName.has(name)) byName.set(name, []);
+		byName.get(name).push(file);
+	}
+	for (const [file, body] of files) {
+		function local(relative) {
+			const candidate = path.join(path.dirname(file), relative);
+			if (files.has(candidate) || candidate === preload) edge(candidate, file);
+		}
+		if (/\.(c|m|cc|mm|cpp|h|hpp|inc)$/.test(file)) {
+			for (const [, relative] of body.matchAll(/^\s*#\s*(?:include|import)\s*"([^"]+)"/gm)) local(relative);
+		}
+		if (file.endsWith(".zig")) {
+			for (const [, dep] of body.matchAll(/@(?:import|embedFile)\s*\(\s*"([^"]+)"/g)) {
+				if (Object.hasOwn(zigModules, dep)) edge(zigModules[dep], file);
+				else local(dep);
+			}
+		}
+		if (/\.[mc]?[jt]sx?$/.test(file)) {
+			for (const [, relative] of body.matchAll(/\b(?:from|require|import)\s*\(?\s*["'](\.[^"']+)["']/g)) {
+				local(relative);
+				const stem = relative.replace(/\.js$/, "");
+				for (const ext of [".ts", ".tsx", ".js", ".mjs", ".jsx"]) {
+					local(stem + ext);
+					local(stem + "/index" + ext);
+				}
+			}
+			if (fixture.test(file)) {
+				for (const [name] of body.matchAll(/[\w.-]+\.(?:ts|js|mjs|zig|cpp|mm|h|go|rs|odin|wgsl)\b/g)) {
+					for (const input of byName.get(name) ?? []) edge(input, file);
+				}
+			}
+		}
+		if (file.startsWith(src + "sdks/hop/")) edge(file, src + "browser/hop/build.mjs");
+		if (file.startsWith(src + "native/") && /\/nativeWrapper\.(?:mm|cpp)$/.test(file)) {
+			edge(file, src + "shared/native-symbol-contract.test.ts");
+		}
+	}
+	return consumers;
+}
+
+function report() {
+	return { advisoryOnly: true, requiredCoverage: "full", base: null, head: null, changed: [],
+		fallback: [], recommendations: [], testFiles: [] };
+}
+
+// Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
+export function analyze(base, head, changed) {
+	const result = { ...report(), base: base.revision, head: head.revision, changed };
+	const suites = new Map();
+	const tests = new Set();
+	const fallback = new Set();
+	if (!changed.length || changed.length > 500) {
+		result.fallback.push("Empty or large diff. Retain full coverage.");
+		return result;
+	}
+	for (const tree of [base, head]) {
+		const graph = reverseGraph(tree.files);
+		for (const input of changed) {
+			if (!tree.files.has(input)) continue;
+			const paths = new Map([[input, [input]]]);
+			let classified = false;
+			for (const [file, chain] of paths) {
+				function suggest(suite, targets = platforms) {
+					// Primary and secondary jobs are distinct in release.yml. Keep
+					// every architecture and the existing ordered Kitchen categories.
+					if (suite === "test:vm") suggest("architecture-checks", targets);
+					classified = true;
+					for (const platform of targets) {
+						const key = platform + "/" + suite;
+						const previous = suites.get(key);
+						if (!previous || (fixture.test(previous.chain[0]) && !fixture.test(input))) {
+							suites.set(key, { suite, platform, revision: tree.revision, chain });
+						}
+					}
+				}
+				if (fixture.test(file)) {
+					if (tree.files.has(file)) tests.add(file);
+					// A source-read test can run on another OS without requiring
+					// that OS's entire VM. Never treat it as a production import.
+					if (file !== input && /\.[mc]?[jt]sx?$/.test(file)) continue;
+				}
+				const relative = file.startsWith(src) ? file.slice(src.length) : "";
+				const unit = file.startsWith(native) && nativeRoot.exec(file.slice(native.length));
+				if (unit) {
+					if (input === file) fallback.add("Native entry point or exports: " + file);
+					// Runtime lookup of the wrapper affects every renderer and language on this OS.
+					for (const suite of ["test:vm", "test:unit", "spark-kitchen", "desktop-smoke"]) suggest(suite, [unit[1]]);
+					suggest("test:native-symbol-contract", ["linux"]);
+				}
+				if (/^sdks\/(?:rust|zig|go|odin)\//.test(relative)) suggest("sdk-architecture");
+				if (file === input && abi.test(relative)) fallback.add("Public ABI input: " + file);
+				if (relative.startsWith("core/")) {
+					for (const suite of ["test:vm", "test:managed-services", "test:core-synchronization",
+						"test:native-symbol-contract", "spark-kitchen", "desktop-smoke"]) suggest(suite);
+				}
+				if (/^(sdks\/|browser\/|preload\/)/.test(relative)) {
+					for (const suite of ["test:unit", "test:vm", "desktop-smoke", "test:native-symbol-contract"]) suggest(suite);
+				}
+				if (/^(sdks\/(hop|zig)\/|ui-core\/|hop\/|browser\/(gpu-ui|hop)\/)/.test(relative)) {
+					for (const suite of ["spark-kitchen", "spark-cross-bundle", "ui-core", "desktop-smoke", "test:vm"]) suggest(suite);
+				}
+				if (/^(browser\/ui\/|shared\/warren\/)/.test(relative)) {
+					suggest("test:warren");
+					suggest("test:warren:browser", ["linux"]);
+				}
+				if (file === "@mobile-browser-kit" || /^(mobile\/|ui-core\/|browser\/(gpu-ui|hop)\/|hop\/)/.test(relative)) {
+					suggest("mobile-android-probe", ["linux"]);
+					suggest("mobile-ios-probe", ["macos"]);
+				}
+				if (file.startsWith("templates/spark-")) {
+					suggest("spark-cross-bundle");
+					suggest("spark-kitchen");
+					if (file.startsWith("templates/spark-mobile")) {
+						suggest("mobile-android-probe", ["linux"]);
+						suggest("mobile-ios-probe", ["macos"]);
+					}
+				}
+				if (file.startsWith("templates/")) {
+					suggest("template-acceptance");
+					suggest("desktop-smoke");
+				}
+				for (const next of graph.get(file) ?? []) {
+					if (!paths.has(next)) paths.set(next, [...chain, next]);
+				}
+			}
+			if (!classified) fallback.add("No mapped suite: " + input);
+		}
+	}
+	for (const file of changed) {
+		if ((!file.startsWith(src) && !file.startsWith("templates/")) ||
+			(!base.files.has(file) && !head.files.has(file)) ||
+			/(?:^|\/)(?:build(?:[-.]|$)|hutch\.config\.|electrobun\.config\.|[^/]*-version\.|build-dependencies\.)/.test(file)) {
+			fallback.add("Unknown, build or policy input: " + file);
+		}
+	}
+	result.recommendations = [...suites.values()].sort((a, b) => a.platform.localeCompare(b.platform) || a.suite.localeCompare(b.suite));
+	result.testFiles = [...tests].sort();
+	result.fallback = [...fallback].sort();
+	return result;
+}
+
+export function plan(cwd, before, after = "HEAD") {
+	try {
+		if (!before) throw Error("Explicit successful baseline required");
+		const base = snapshot(cwd, before);
+		const head = snapshot(cwd, after);
+		const changed = execFileSync("git", ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+			base.revision, head.revision, "--"], { cwd, encoding: "utf8", maxBuffer: 8 << 20 }).split("\0").filter(Boolean);
+		return analyze(base, head, changed);
+	} catch (error) {
+		return { ...report(), fallback: ["Cannot compute impact. Retain full coverage. " + error.message.split("\n")[0]] };
+	}
+}
+
+// Compare against a full run's failed suite groups. No green result can
+// authorize skipping tests. Unrecognized groups must appear as misses.
+export function compareFailures(report, observed) {
+	if (!report.head || observed?.head !== report.head || !Array.isArray(observed.failures) ||
+		!observed.failures.every(name => typeof name === "string" && name.length)) {
+		throw Error("Expected matching head SHA and an array of failed suite IDs");
+	}
+	const predicted = new Set(report.recommendations.map(({ platform, suite }) => platform + "/" + suite));
+	return { failures: observed.failures, unpredicted: observed.failures.filter(id => !predicted.has(id)) };
+}
+
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+	const result = plan(process.cwd(), process.argv[2], process.argv[3]);
+	if (process.argv[4]) {
+		const observed = JSON.parse(readFileSync(process.argv[4], "utf8"));
+		result.comparison = compareFailures(result, observed);
+	}
+	console.log(JSON.stringify(result, null, 2));
+}
