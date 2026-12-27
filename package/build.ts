@@ -110,6 +110,19 @@ const rustBinary = OS === "win" ? "rustc.exe" : "rustc";
 const cargoBinary = OS === "win" ? "cargo.exe" : "cargo";
 const goBinary = OS === "win" ? "go.exe" : "go";
 const odinBinary = OS === "win" ? "odin.exe" : "odin";
+// Both Linux libraries link these same objects. Keep compilation and CEF
+// version cleanup in sync when extracting another native implementation.
+const linuxWrapperUnits = [
+	"nativeWrapper",
+	"global_shortcuts",
+	"wayland_screen_capture",
+	"wayland_pipewire_capture",
+].map((name) => ({
+	source: `src/native/linux/${name}.cpp`,
+	object: `src/native/linux/build/${name}.o`,
+}));
+const linuxWrapperObjects = linuxWrapperUnits.map(({ object }) => object);
+
 const macosClangTargetFlags = [
 	"-arch",
 	macosNativeArchitecture(ARCH),
@@ -1799,7 +1812,7 @@ async function vendorCEF() {
 			await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 			await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
 			await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-			await $`rm -f src/native/macos/build/nativeWrapper.o src/native/linux/build/nativeWrapper.o src/native/linux/build/wayland_screen_capture.o src/native/linux/build/wayland_pipewire_capture.o`;
+			await $`rm -f src/native/macos/build/nativeWrapper.o ${linuxWrapperObjects}`;
 		}
 	} else if (existsSync(cefDir) && !existsSync(versionFile)) {
 		// CEF dir exists but no version file (legacy state) — force re-vendor
@@ -1811,7 +1824,7 @@ async function vendorCEF() {
 		await $`rm -f src/native/build/process_helper_mac.o src/native/build/process_helper_win.obj src/native/linux/build/process_helper_linux.o`;
 		await $`rm -f src/native/build/libNativeWrapper.dylib src/native/build/libNativeWrapper.so src/native/build/libNativeWrapper_cef.so`;
 		await $`rm -f src/native/win/build/libNativeWrapper.dll src/native/win/build/nativeWrapper.obj`;
-		await $`rm -f src/native/macos/build/nativeWrapper.o src/native/linux/build/nativeWrapper.o src/native/linux/build/wayland_screen_capture.o src/native/linux/build/wayland_pipewire_capture.o`;
+		await $`rm -f src/native/macos/build/nativeWrapper.o ${linuxWrapperObjects}`;
 	}
 
 	if (OS === "macos") {
@@ -2511,36 +2524,9 @@ async function buildNative() {
 					: []),
 			];
 			writeNativeCompileFlags("linux", compileFlags);
-			const compileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/nativeWrapper.o",
-				"src/native/linux/nativeWrapper.cpp",
-			];
-
-			await $`${compileCmd}`;
-
-			const waylandCaptureCompileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/wayland_screen_capture.o",
-				"src/native/linux/wayland_screen_capture.cpp",
-			];
-			await $`${waylandCaptureCompileCmd}`;
-
-			const waylandPipeWireCaptureCompileCmd = [
-				"g++",
-				"-c",
-				...compileFlags,
-				"-o",
-				"src/native/linux/build/wayland_pipewire_capture.o",
-				"src/native/linux/wayland_pipewire_capture.cpp",
-			];
-			await $`${waylandPipeWireCaptureCompileCmd}`;
+			for (const { source, object } of linuxWrapperUnits) {
+				await $`g++ -c ${compileFlags} -o ${object} ${source}`;
+			}
 
 			// Link with WebKitGTK, AppIndicator, and optionally CEF libraries using weak linking
 			await $`mkdir -p src/native/build`;
@@ -2554,9 +2540,7 @@ async function buildNative() {
 				"-shared",
 				"-o",
 				"src/native/build/libNativeWrapper.so",
-				"src/native/linux/build/nativeWrapper.o",
-				"src/native/linux/build/wayland_screen_capture.o",
-				"src/native/linux/build/wayland_pipewire_capture.o",
+				...linuxWrapperObjects,
 				asarLib,
 				...pkgConfigLibs.split(/\s+/).filter((f) => f),
 				"-ldl",
@@ -2576,9 +2560,7 @@ async function buildNative() {
 					"-shared",
 					"-o",
 					"src/native/build/libNativeWrapper_cef.so",
-					"src/native/linux/build/nativeWrapper.o",
-					"src/native/linux/build/wayland_screen_capture.o",
-					"src/native/linux/build/wayland_pipewire_capture.o",
+					...linuxWrapperObjects,
 					"src/native/linux/build/cef_loader.o",
 					asarLib,
 					...pkgConfigLibs.split(/\s+/).filter((f) => f),

@@ -9,7 +9,7 @@ const native = src + "native/";
 const platforms = ["linux", "macos", "win"];
 const source = /\.(?:[mc]|mm|cc|cpp|h|hpp|inc|zig|wgsl|[mc]?[jt]sx?|rs|go|odin|py|sh)$/;
 const fixture = /(?:[._]test\.|\/test[-.])/;
-const nativeRoot = /^(linux|macos|win)\/(?:nativeWrapper|cef_loader|cef_process_helper_\w+|wayland_(?:pipewire|screen)_capture)\.(?:cpp|mm|cc)$/;
+const nativeRoot = /^(linux|macos|win)\/(?:nativeWrapper|global_shortcuts|cef_loader|cef_process_helper_\w+|wayland_(?:pipewire|screen)_capture)\.(?:cpp|mm|cc)$/;
 const abi = /^(?:core\/main\.zig|sdks\/(?:main\/proc\/native\.ts|(?:go|rust|odin|zig)\/electrobun\.\w+)|native\/shared\/callbacks\.h)$/;
 
 // These components are assembled or discovered at runtime, without a direct import.

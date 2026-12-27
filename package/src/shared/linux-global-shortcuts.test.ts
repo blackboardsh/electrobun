@@ -11,14 +11,16 @@ test.skipIf(!hasXvfb)("X11 shortcuts wake on demand and release their GLib sourc
 	const scratch = mkdtempSync(join(tmpdir(), "electrobun-shortcuts-"));
 	try {
 		const binary = join(scratch, "shortcuts-test");
-		const fixture = join(import.meta.dirname, "../native/linux/tests/global_shortcuts_test.cpp");
+		const root = join(import.meta.dirname, "../native/linux");
+		const fixture = join(root, "tests/global_shortcuts_test.cpp");
+		const implementation = join(root, "global_shortcuts.cpp");
 		const flags = spawnSync("pkg-config", ["--cflags", "--libs", "glib-2.0", "x11"], {
 			encoding: "utf8", timeout: 5_000,
 		});
 		expect(flags.status, flags.error?.message ?? flags.stderr).toBe(0);
 		const compile = spawnSync(process.env["CXX"] || "c++", [
 			"-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
-			fixture, "-o", binary, ...flags.stdout.trim().split(/\s+/),
+			fixture, implementation, "-o", binary, ...flags.stdout.trim().split(/\s+/),
 		], { encoding: "utf8", timeout: 30_000 });
 		expect(compile.status, compile.error?.message ?? compile.stderr).toBe(0);
 		const run = spawnSync("xvfb-run", ["-a", binary], {

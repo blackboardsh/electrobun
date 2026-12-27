@@ -1,4 +1,5 @@
 #include "../global_shortcuts.h"
+#include <X11/keysym.h>
 #include <cassert>
 #include <cstdio>
 #include <thread>

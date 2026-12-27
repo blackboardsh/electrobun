@@ -36,6 +36,19 @@ test("follows a quoted native include through a header to a wrapper, fixture and
 	]);
 });
 
+test("the standalone Linux shortcut object reaches its own native fixture and both renderer lanes", () => {
+	const paths = ["native/linux/global_shortcuts.cpp", "native/linux/global_shortcuts.h",
+		"shared/linux-global-shortcuts.test.ts"];
+	const sources = Object.fromEntries(paths.map(p => [p,
+		readFileSync(new URL("../src/" + p, import.meta.url), "utf8")]));
+	for (const file of paths.slice(0, 2)) {
+		const r = check(file, sources);
+		assert.deepEqual(targets(r, "test:vm"), ["linux"]);
+		assert.deepEqual(targets(r, "desktop-smoke"), ["linux"]);
+		assert.ok(r.testFiles.includes(src + "shared/linux-global-shortcuts.test.ts"));
+	}
+});
+
 test("the real macOS resize queue has the same basename but a different path", () => {
 	const paths = ["shared/pending_resize_queue.h", "macos/pending_resize_queue.h",
 		"linux/nativeWrapper.cpp", "win/nativeWrapper.cpp", "macos/nativeWrapper.mm"];
