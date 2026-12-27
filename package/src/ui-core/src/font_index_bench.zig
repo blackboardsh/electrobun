@@ -41,8 +41,13 @@ pub fn main(init: std.process.Init) !void {
             hash.update(&.{@intFromBool(entry.face == selected)});
         }
         std.debug.print("{d},{d},{x},{d},{d}\n", .{
-            sample, loader.sys.items.len, hash.final(),
+            sample,                                  loader.sys.items.len,                hash.final(),
             indexed.nanoseconds - start.nanoseconds, end.nanoseconds - start.nanoseconds,
         });
     }
+}
+
+// Allow isolated loader tests without linking the desktop or GPU backends.
+test {
+    _ = portable;
 }
