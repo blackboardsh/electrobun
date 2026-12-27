@@ -10,6 +10,7 @@ const nativeUnitTestFiles = [
 	"src/shared/cef-find-session.test.ts",
 	"src/shared/linux-cef-lifecycle.test.ts",
 	"src/shared/linux-ui-focus.test.ts",
+	"src/shared/linux-global-shortcuts.test.ts",
 	"src/shared/linux-desktop-wm-class.test.ts",
 	"src/shared/native-cpp-harness.test.ts",
 	"src/shared/native-compile-flags.test.ts",
