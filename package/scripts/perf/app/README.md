@@ -14,7 +14,7 @@ python3 scripts/perf/app/studio.py --cpu --mode releaseSmall --samples 10 --idle
 Each invocation compiles Component Studio from the repository template and
 uses the selected devkit's Spark bundler to produce unpacked macOS development
 apps. The benchmark opens temporary windows and terminates only its own
-launcher groups. It excludes one warmup per mode, alternates launch order
+launcher groups. By default it excludes one warmup per mode, alternates launch order
 and emits one JSON object on stdout with raw `samples` and flat median
 `metrics` keyed by guest mode, requested renderer and measurement. Both
 modes run by default. Compilation and bundle creation are outside launch timing.
@@ -37,6 +37,36 @@ template, with no concurrent builds. Keep the windows unobscured and do not
 interact. Record the devkit commit and hardware alongside the report. The
 Core digest distinguishes rebuilds with the same version. For idle experiments,
 sample at least 60 seconds and review the spread before drawing conclusions.
+
+## Interleaved comparison
+
+Use two compatible devkits on the same Mac. Point both paths at the same
+devkit for an A/A noise check. Both fixtures support paired runs.
+
+```sh
+python3 scripts/perf/app/studio.py --devkit /tmp/candidate --baseline-devkit /tmp/baseline \
+  --mode releaseSmall --samples 4 --warmups 2 --idle-seconds 60 > paired.json
+python3 scripts/perf/app/studio.py --devkit /tmp/candidate --baseline-devkit /tmp/baseline \
+  --input --order shuffle --seed 27 --samples 10 > paired-input.json
+```
+
+The baseline Hop compiler produces one shared guest. Both bundlers receive
+the same Wasm, HTML and CSS (digests in `workloadSha256`). Each kit runs its
+own AOT compiler in releaseFast. Use separate single-kit runs to investigate
+changes to the Hop compiler itself.
+
+`--warmups` (at least one) and `--samples` count rounds. Each round launches
+each mode once per kit, keeping the two kits adjacent for each mode. Warmups
+skip idle sampling and are excluded from results. The default `--order abba`
+starts with baseline then candidate and reverses the full sequence on the
+following round. `--order shuffle` randomizes mode order and which kit goes
+first per mode at the start of each two-round block (default seed 0), then
+reverses the sequence. Use an even sample count for balanced ordering.
+
+Top-level `metrics`, `samples`, `devkitVersion`, `coreSha256` and `binarySha256`
+describe the candidate. The `baseline` object contains the same fields for
+the baseline. Merge samples by zero-based `launchIndex` to inspect drift or
+compare adjacent pairs. Keep paired results separate from single-kit history.
 
 ## First interaction and guest response
 

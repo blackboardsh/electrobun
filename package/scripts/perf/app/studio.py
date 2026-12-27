@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import selectors
 import shutil
@@ -82,16 +83,22 @@ def install_input_driver(app):
         subprocess.run(command, check=True, stdout=sys.stderr, timeout=60)
 
 
-def build(kit, work, modes, template=TEMPLATE):
+def compile_fixture(kit, work, template, env):
     resources = work / "resources"
     resources.mkdir()
     for name in ("view.html", "style.css"):
         shutil.copyfile(template / name, resources / name)
-    env = os.environ.copy()
-    if "ZIG" not in env and (PACKAGE / "vendors/zig/zig").is_file():
-        env["ZIG"] = str(PACKAGE / "vendors/zig/zig")
     subprocess.run(["node", kit / "hop-compiler.mjs", template / "main.ts", resources / "main.wasm"],
                    check=True, stdout=sys.stderr, env=env, timeout=120)
+    return resources
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build(kit, work, modes, resources, workload, env, instrument):
+    work.mkdir()
     apps = {}
     for mode in modes:
         config = work / (mode + ".json")
@@ -102,7 +109,12 @@ def build(kit, work, modes, template=TEMPLATE):
         subprocess.run(["node", kit / "spark-bundle.mjs", kit, resources, work / mode, config],
                        check=True, stdout=sys.stderr, env=env, timeout=300)
         apps[mode] = work / mode / "PerfStudio.app"
-        if template == INPUT:
+        for name, expected in workload.items():
+            if mode == "releaseFast" and name == "main.wasm":
+                continue  # Compiled into the native guest by this devkit.
+            if digest(apps[mode] / "Contents/Resources" / name) != expected:
+                raise RuntimeError(f"Bundler changed {name} for {mode} in {work}")
+        if instrument:
             install_input_driver(apps[mode])
     return apps
 
@@ -193,62 +205,109 @@ def summarize(rows, backend):
     return metrics
 
 
+def schedule(modes, roles, rounds, order, seed):
+    """Keep a mode's two kits adjacent. Reverse every second round for balance."""
+    rng = random.Random(seed) if order == "shuffle" else None
+    for index in range(0, rounds, 2):
+        sequence = []
+        group = list(modes)
+        if rng:
+            rng.shuffle(group)
+        for mode in group:
+            pair = list(roles)
+            if rng:
+                rng.shuffle(pair)
+            sequence.extend((role, mode) for role in pair)
+        yield from sequence
+        if index + 1 < rounds:
+            yield from reversed(sequence)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--devkit", type=Path,
                         default=Path(os.environ.get("HUTCH_ELECTROBUN_DEVKIT_ROOT", PACKAGE / "dist")))
-    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--baseline-devkit", type=Path, help="Interleave baseline and candidate launches")
+    parser.add_argument("--order", choices=("abba", "shuffle"), default="abba")
+    parser.add_argument("--seed", type=int, help="Shuffle seed (default 0)")
+    parser.add_argument("--warmups", type=int, default=1, help="Excluded rounds per kit and mode")
+    parser.add_argument("--samples", type=int, default=5, help="Measured rounds per kit and mode")
     parser.add_argument("--idle-seconds", type=float, default=5)
     parser.add_argument("--mode", choices=(*MODES, "both"), default="both")
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--input", action="store_true",
                         help="Use an instrumented button app instead of idle Component Studio")
     args = parser.parse_args()
+    if args.warmups < 1:
+        parser.error("Require at least one warmup")
+    if args.seed is not None and args.order != "shuffle":
+        parser.error("--seed requires --order shuffle")
+    if args.order == "shuffle" and args.seed is None:
+        args.seed = 0
     if args.input:
         args.idle_seconds = 0
     if args.samples < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds < 0:
         parser.error("Require positive samples and a nonnegative finite idle duration")
     if sys.platform != "darwin":
         parser.error("Component Studio process sampling requires a macOS desktop")
-    kit = args.devkit.resolve()
-    manifest = json.loads((kit / "native-devkit.json").read_text())
-    target = manifest["target"]
+    kits = {}
+    if args.baseline_devkit:
+        kits["baseline"] = args.baseline_devkit.expanduser().resolve()
+    kits["candidate"] = args.devkit.expanduser().resolve()
     arch = {"arm64": "arm64", "x86_64": "x64"}.get(platform.machine())
-    if target["os"] != "macos" or not arch or target["arch"] != arch:
-        parser.error(f"Expected macos-{arch} devkit")
+    results = {}
+    for role, kit in kits.items():
+        manifest = json.loads((kit / "native-devkit.json").read_text())
+        target = manifest["target"]
+        if target["os"] != "macos" or not arch or target["arch"] != arch:
+            parser.error(f"Expected macos-{arch} {role} devkit")
+        results[role] = {"devkitVersion": manifest["product"]["version"], "samples": []}
+
     modes = MODES if args.mode == "both" else (args.mode,)
     sampler = Sampler()
     backend = "cpu" if args.cpu else "auto"
-    samples = []
+    env = os.environ.copy()
+    if "ZIG" not in env and (PACKAGE / "vendors/zig/zig").is_file():
+        env["ZIG"] = str(PACKAGE / "vendors/zig/zig")
     with tempfile.TemporaryDirectory(prefix="spark-studio-") as folder:
-        apps = build(kit, Path(folder).resolve(), modes, INPUT if args.input else TEMPLATE)
-        sizes = {mode: sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
-                 for mode, app in apps.items()}
-        for app in apps.values():
-            run(app, sampler, args.cpu, 0, [] if args.input else None)  # excluded warmup
-        for index in range(args.samples):
-            for mode in (modes if index % 2 == 0 else reversed(modes)):
-                durations = [] if args.input else None
-                values = run(apps[mode], sampler, args.cpu, args.idle_seconds, durations)
-                row = {"mode": mode, "values": values}
-                if args.input:
-                    row["inputMs"] = durations
-                else:
-                    values["bundle_bytes"] = sizes[mode]
-                samples.append(row)
-        # Identify the measured copies even if the devkit was rebuilt in place.
-        binaries = {
-            mode: {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
-                   for f in sorted((app / "Contents/MacOS").iterdir()) if f.is_file()}
-            for mode, app in apps.items()
-        }
-    print(json.dumps({
-        "schemaVersion": 1, "suite": "spark-input" if args.input else "spark-studio", "macOS": platform.mac_ver()[0],
-        "arch": arch, "devkitVersion": manifest["product"]["version"],
-        "coreSha256": binaries[modes[0]]["libElectrobunCore.dylib"], "binarySha256": binaries,
+        work = Path(folder).resolve()
+        # Compile once to keep compiler changes out of runtime comparisons.
+        compiler = kits.get("baseline", kits["candidate"])
+        resources = compile_fixture(compiler, work, INPUT if args.input else TEMPLATE, env)
+        workload = {name: digest(resources / name) for name in ("main.wasm", "style.css", "view.html")}
+        apps = {role: build(kit, work / role, modes, resources, workload, env, args.input)
+                for role, kit in kits.items()}
+        sizes = {(role, mode): sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
+                 for role in kits for mode, app in apps[role].items()}
+        for role, mode in schedule(modes, kits, args.warmups, args.order, args.seed):
+            run(apps[role][mode], sampler, args.cpu, 0, [] if args.input else None)
+        launches = schedule(modes, kits, args.samples, args.order, args.seed)
+        for index, (role, mode) in enumerate(launches):
+            durations = [] if args.input else None
+            values = run(apps[role][mode], sampler, args.cpu, args.idle_seconds, durations)
+            row = {"launchIndex": index, "mode": mode, "values": values}
+            if args.input:
+                row["inputMs"] = durations
+            else:
+                values["bundle_bytes"] = sizes[role, mode]
+            results[role]["samples"].append(row)
+        for role, result in results.items():
+            binaries = {
+                mode: {f.name: digest(f) for f in sorted((app / "Contents/MacOS").iterdir()) if f.is_file()}
+                for mode, app in apps[role].items()
+            }
+            result.update(binarySha256=binaries, coreSha256=binaries[modes[0]]["libElectrobunCore.dylib"],
+                          metrics=summarize(result["samples"], backend))
+    report = {
+        "schemaVersion": 1, "suite": "spark-input" if args.input else "spark-studio",
+        "macOS": platform.mac_ver()[0], "arch": arch, "workloadSha256": workload,
+        "order": args.order, "seed": args.seed, "warmups": args.warmups,
         "requestedRenderer": backend, "idleSeconds": args.idle_seconds,
-        "settleSeconds": 0 if args.input else SETTLE_SECONDS, "samples": samples, "metrics": summarize(samples, backend),
-    }, allow_nan=False))
+        "settleSeconds": 0 if args.input else SETTLE_SECONDS, **results["candidate"],
+    }
+    if "baseline" in results:
+        report["baseline"] = results["baseline"]
+    print(json.dumps(report, allow_nan=False))
 
 
 if __name__ == "__main__":

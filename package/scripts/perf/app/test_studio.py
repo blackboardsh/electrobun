@@ -1,7 +1,13 @@
 """POSIX tests for the macOS Studio benchmark runner."""
+from contextlib import redirect_stdout
+import io
+import json
 import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -11,6 +17,95 @@ import studio
 
 @unittest.skipUnless(os.name == "posix", "uses POSIX process groups and selectable pipes")
 class TestStudio(unittest.TestCase):
+    def test_order_is_balanced_for_each_mode(self):
+        roles = ("baseline", "candidate")
+        initial = [(role, mode) for mode in studio.MODES for role in roles]
+        for order in ("abba", "shuffle"):
+            def schedule(seed):
+                return list(studio.schedule(studio.MODES, roles, 5, order, seed))
+
+            launches = schedule(27)
+            self.assertEqual(launches, schedule(27))
+            if order == "abba":
+                self.assertEqual(launches[:4], initial)
+            else:
+                self.assertNotEqual(launches, schedule(1))
+            self.assertEqual(len(launches), 20)
+            for i in range(0, 20, 4):
+                self.assertCountEqual(launches[i:i+4], initial)
+                self.assertEqual(launches[i][1], launches[i+1][1])
+                if i % 8:
+                    self.assertEqual(launches[i:i+4], launches[i-4:i][::-1])
+
+    def test_paired_report(self):
+        compilers = []
+        launches = []
+
+        def execute(command, **options):
+            self.assertTrue(all(p.is_absolute() for p in command[1:]))
+            if command[1].name == "hop-compiler.mjs":
+                compilers.append(command[1].parent.name)
+                command[3].write_bytes(b"guest")
+            else:
+                _, _, kit, resources, output, _ = command
+                root = output / "PerfStudio.app/Contents"
+                (root / "MacOS").mkdir(parents=True)
+                (root / "MacOS/libElectrobunCore.dylib").write_bytes(kit.name.encode())
+                shutil.copytree(resources, root / "Resources")
+
+        def launch(app, sampler, cpu, seconds, durations):
+            role = app.parent.parent.name
+            launches.append((role, seconds))
+            return {"mount_ms": len(launches) if role == "baseline" else 100}
+
+        with tempfile.TemporaryDirectory() as folder:
+            args = ["studio", "--warmups", "2", "--samples", "2", "--mode", "releaseSmall"]
+            for role, flag in (("candidate", "--devkit"), ("baseline", "--baseline-devkit")):
+                kit = Path(folder) / role
+                kit.mkdir()
+                (kit / "native-devkit.json").write_text(json.dumps({
+                    "product": {"version": role}, "target": {"os": "macos", "arch": "arm64"}}))
+                args.extend([flag, os.path.relpath(kit)])
+            report = io.StringIO()
+            with patch("studio.sys.argv", args), patch("studio.sys.platform", "darwin"), \
+                    patch("studio.platform.machine", return_value="arm64"), patch("studio.platform.mac_ver"), \
+                    patch("studio.Sampler"), patch("studio.subprocess.run", side_effect=execute), \
+                    patch("studio.run", side_effect=launch), redirect_stdout(report):
+                studio.platform.mac_ver.return_value = ("test", (), "")
+                studio.main()
+        self.assertEqual(compilers, ["baseline"])
+        self.assertEqual(launches, [(role, seconds) for seconds in (0, 5)
+                                    for role in ("baseline", "candidate", "candidate", "baseline")])
+        result = json.loads(report.getvalue())
+        baseline = result["baseline"]
+        self.assertNotEqual(result["coreSha256"], baseline["coreSha256"])
+        self.assertEqual(set(result["workloadSha256"]), {"view.html", "style.css", "main.wasm"})
+        self.assertEqual(result["metrics"]["releaseSmall.auto.mount_ms"], 100)
+        self.assertEqual(baseline["metrics"]["releaseSmall.auto.mount_ms"], 6.5)
+        self.assertEqual([r["launchIndex"] for r in result["samples"]], [1, 2])
+        self.assertEqual([r["launchIndex"] for r in baseline["samples"]], [0, 3])
+
+    def test_invalid_baseline_stops_before_compilation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = {"target": {"os": "linux", "arch": "arm64"}}
+            (Path(folder) / "native-devkit.json").write_text(json.dumps(manifest))
+            with patch("studio.sys.argv", ["studio", "--baseline-devkit", folder]), \
+                    patch("studio.sys.platform", "darwin"), patch("studio.sys.stderr", io.StringIO()), \
+                    patch("studio.compile_fixture") as compiler, self.assertRaises(SystemExit):
+                studio.main()
+            compiler.assert_not_called()
+
+    def test_changed_fixture_fails(self):
+        def bundle(command, **options):
+            target = command[4] / "PerfStudio.app/Contents/Resources"
+            target.mkdir(parents=True)
+            (target / "main.wasm").write_bytes(b"unexpected")
+
+        with tempfile.TemporaryDirectory() as folder, patch("studio.subprocess.run", side_effect=bundle):
+            root = Path(folder)
+            with self.assertRaisesRegex(RuntimeError, "Bundler changed main.wasm"):
+                studio.build(root, root / "out", ("releaseSmall",), root, {"main.wasm": "other"}, {}, False)
+
     def test_markers_across_reads(self):
         reader, writer = os.pipe()
         with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb") as feed:
