@@ -86,6 +86,19 @@ steps. They do not imply that a job already runs in release CI.
   build arguments in the Linux x64 build. `spark-native-build` also records
   the runner build manifest and conditional zwasm patches. Patches retain
   full fallback. The replay leaves generic build failures unattributed.
+- The planner reads literal wrapper source lists from each revision of
+  `package/scripts/native-wrapper-build.mjs` without running the module.
+  A moved unit retains both sets of consumers. An unreadable list or a
+  missing unit broadens native coverage and flags fallback. The macOS
+  CoreText implementation also feeds the Spark wrapper build and the
+  native text bitmap test in both desktop architecture lanes.
+- `wgpu-cube` runs a CPU test double against the staged Dawn headers.
+  Changes to the shared cube implementation, test, Dawn pin or runner
+  warrant both architectures on all three platforms. A platform wrapper
+  change recommends the same check on that platform. The fake exports
+  also exercise Linux CEF parent lifetime and Windows sessions. The
+  macOS WebView resource fixture uses the fake directly. These tests
+  provide no evidence of hardware rendering speed or presentation latency.
 - The UI host dynamically loads the frame timer. A host change reaches all
   three wrappers and their staged export check. A GLib timer change reaches
   the Spark host and both Linux release builds. Windows timer fixtures run

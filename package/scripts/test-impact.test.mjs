@@ -2020,3 +2020,96 @@ test("Windows wrapper freshness changes reach helper tests and the native UI run
 	assert.deepEqual(targets(native, "test:vm"), ["linux", "win"]);
 	assert.deepEqual(targets(analyze(tree, tree, [windowsOnly]), "test:vm"), ["win"]);
 });
+
+test("the wrapper source plan reaches shipped artifacts, isolated fixtures and the Mac CoreText test", () => {
+	const native = src + "native/";
+	const shared = native + "shared/";
+	const mac = native + "macos/";
+	const runner = "package/scripts/test-wgpu-cube.mjs";
+	const manifest = "package/scripts/native-wrapper-build.mjs";
+	const text = src + "sdks/main/__tests__/native-text-bitmap.test.ts";
+	const build = "package/build.ts";
+	const workflow = ".github/workflows/release.yml";
+	const all = ["linux", "macos", "win"];
+	const roots = [native + "linux/nativeWrapper.cpp", mac + "nativeWrapper.mm", native + "win/nativeWrapper.cpp"];
+	const tree = trackedFiles(manifest, shared + "wgpu_cube.cpp", shared + "wgpu_cube_test.cpp", shared + "wgpu_cube.h",
+		mac + "ui_text.cpp", mac + "ui_text_test.cpp", text, src + "hop/native/wrapper.sh",
+		"package/scripts/windows-ui-wrapper.mjs", "package/scripts/windows-ui-wrapper.test.mjs",
+		"package/scripts/test-windows-browser-behavior.mjs", "package/scripts/test-macos-webview-resources.sh");
+	for (const path of [...roots, build, workflow, "package/hutch.config.ts", src + "shared/build-dependencies.ts",
+		native + "linux/tests/verify_cef_isolated.sh"]) tree.files.set(path, "");
+	for (const [, path] of tree.files.get(manifest).matchAll(/"([\w./-]+\.(?:cpp|mm|cc))"/g)) {
+		if (!tree.files.has(native + path)) tree.files.set(native + path, "");
+	}
+	const active = { revision: "release", files: new Map([...tree.files, [runner, ""],
+		[workflow, "- name: Cube\n  run: node " + runner]]) };
+	for (const input of [manifest, build, "package/hutch.config.ts", shared + "wgpu_cube.cpp", shared + "wgpu_cube.h"]) {
+		const result = analyze(tree, active, [input]);
+		assert.deepEqual(targets(result, "wgpu-cube"), all, input);
+		assert.deepEqual(targets(result, "test:vm"), all, input);
+		assert.deepEqual(targets(result, "test:windows-browser-behavior"), ["win"]);
+		assert.deepEqual(targets(result, "test:windows-ui-native"), ["win"]);
+		assert.deepEqual(targets(result, "cef-isolated"), ["linux"]);
+		assert.ok(result.fallback.length && !result.fallback.some(f => f.startsWith("Unresolved")), input);
+	}
+	for (const input of [runner, workflow, src + "shared/build-dependencies.ts", shared + "wgpu_cube_test.cpp", ...roots]) {
+		for (const [a, b] of [[tree, active], [active, tree]]) {
+			const result = analyze(a, b, [input]);
+			assert.deepEqual(targets(result, "wgpu-cube"), roots.includes(input) ? [all[roots.indexOf(input)]] : all, input);
+			assert.equal(result.recommendations.find(r => r.suite === "wgpu-cube").revision, "release");
+			assert.ok(result.testFiles.includes(runner));
+		}
+	}
+	for (const input of [text, mac + "ui_text_test.cpp", mac + "ui_text.cpp"]) {
+		const result = analyze(active, active, [input]);
+		assert.deepEqual(targets(result, "test:vm"), ["macos"]);
+		assert.ok(result.testFiles.includes(text));
+		assert.deepEqual(targets(result, "spark-native-build"), input.endsWith("/ui_text.cpp") ? ["macos"] : []);
+		assert.deepEqual(targets(result, "test:windows-ui-native"), []);
+		assert.ok(result.fallback.length);
+	}
+
+	// A renamed translation unit can change platform. Preserve both consumers.
+	const extra = native + "linux/extra.cpp";
+	const header = shared + "extra.h";
+	const move = (before, after) => ({ revision: after, files: new Map([...active.files, [header, ""],
+		[extra, '#include "../shared/extra.h"'], [manifest, tree.files.get(manifest).replace(before, after)]]) });
+	const linux = move('"linux/global_shortcuts.cpp"', '"linux/extra.cpp"');
+	const win = move('"win/nativeWrapper.cpp"', '"win/nativeWrapper.cpp", "linux/extra.cpp"');
+	assert.deepEqual(targets(analyze(linux, win, [header]), "test:vm"), ["linux", "win"]);
+	const missing = { ...linux, files: new Map(linux.files) };
+	missing.files.delete(extra);
+	const removed = analyze(linux, missing, [header]);
+	assert.deepEqual(targets(removed, "wgpu-cube"), all);
+	assert.ok(removed.fallback.some(f => f.startsWith("Unresolved native wrapper")));
+	const dynamic = move('"linux/global_shortcuts.cpp"', '...generated()');
+	const uncertain = analyze(dynamic, dynamic, [header]);
+	assert.deepEqual(targets(uncertain, "test:vm"), all);
+	assert.ok(uncertain.fallback.some(f => f.startsWith("Unresolved native wrapper")));
+	assert.equal(uncertain.requiredCoverage, "full");
+});
+
+test("cube fake exports reach only the Windows and Linux consumers while the fake itself reaches all fixtures", () => {
+	const native = src + "native/";
+	const shared = native + "shared/";
+	const fake = shared + "wgpu_cube_fake.h";
+	const exports = shared + "wgpu_cube_fake_exports.h";
+	const tree = trackedFiles("package/scripts/test-windows-sessions.mjs", "package/scripts/test-macos-webview-resources.sh",
+		native + "linux/tests/run_cef_parent_lifetime.sh");
+	for (const [path, source] of [
+		[fake, ""], [exports, '#include "wgpu_cube_fake.h"'],
+		[shared + "windows_session_integration_test.cpp", '#include "wgpu_cube_fake_exports.h"'],
+		[native + "linux/tests/cef_parent_lifetime_test.cpp", '#include "../../shared/wgpu_cube_fake_exports.h"'],
+		[native + "macos/webview_resources_cef.test.mm", '#include "../shared/wgpu_cube_fake.h"'],
+		[shared + "wgpu_cube_test.cpp", '#include "wgpu_cube_fake.h"'], ["package/scripts/test-wgpu-cube.mjs", ""],
+	]) tree.files.set(path, source);
+	for (const input of [fake, exports]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "test:windows-sessions"), ["win"]);
+		assert.deepEqual(targets(result, "linux-cef-parent"), ["linux"]);
+		assert.deepEqual(targets(result, "macos-cef-resources"), input === fake ? ["macos"] : []);
+		assert.deepEqual(targets(result, "wgpu-cube"), input === fake ? ["linux", "macos", "win"] : []);
+		assert.deepEqual(targets(result, "test:vm"), []);
+		assert.ok(result.fallback.length);
+	}
+});

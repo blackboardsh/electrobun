@@ -55,6 +55,10 @@ const nativeBuild = src + "hop/native/build-target.py";
 const nativeBuildTest = src + "hop/native/test-build-target.py";
 const releaseScript = "package/scripts/package-release.js";
 const releaseWorkflow = ".github/workflows/release.yml";
+const wrapperManifest = "package/scripts/native-wrapper-build.mjs";
+const cubeRunner = "package/scripts/test-wgpu-cube.mjs";
+const textBitmap = src + "sdks/main/__tests__/native-text-bitmap.test.ts";
+const macWrapperScript = src + "hop/native/wrapper.sh";
 const linuxSymbols = "package/scripts/linux-release-symbols.mjs";
 const linuxSymbolTest = "package/scripts/linux-release-symbols.test.mjs";
 // Staging rewrites selected binaries in dist before the ABI checks run.
@@ -183,7 +187,7 @@ const desktopWorkflows = new Map([
 	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
 	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
 ]);
-const nativeReleaseProbes = new Set([macResources, cefIsolated, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
+const nativeReleaseProbes = new Set([macResources, cefIsolated, cubeRunner, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
@@ -357,6 +361,8 @@ featureEdges.push(
 	[native + "macos/cef_process_helper_mac.cc", macResources],
 	["package/scripts/macos-release.js", macResources],
 	[native + "win/cef_process_helper_win.cpp", winCef],
+	...[native + "shared/wgpu_cube.cpp", native + "shared/wgpu_cube_test.cpp", src + "shared/build-dependencies.ts",
+		"package/hutch.config.ts"].map(input => [input, cubeRunner]),
 	// The isolated verifier links both vendor CEF and the staged wrapper.
 	// It does not run the Kitchen app or depend on its VM launcher.
 	...cefProbes.map(input => [input, cefBuild]),
@@ -634,6 +640,45 @@ function workflowProbeEdges(files, edge) {
 	}
 }
 
+// The wrapper manifest is code from a Git revision. Read only the literal
+// source lists. Never evaluate it or borrow another revision's target list.
+function wrapperEdges(files, edge) {
+	const body = files.get(wrapperManifest);
+	if (body === undefined && !files.has(native + "shared/wgpu_cube.cpp") &&
+		!files.get("package/build.ts")?.includes("native-wrapper-build")) return true;
+	const roots = { linux: native + "linux/nativeWrapper.cpp", macos: native + "macos/nativeWrapper.mm", win: winDll };
+	const link = (source, root) => {
+		if (source !== root && files.has(root)) edge(source, root);
+	};
+	for (const root of Object.values(roots)) link(wrapperManifest, root);
+	function readList(text) {
+		if (!text) return null;
+		let list;
+		try { list = JSON.parse(text.replace(/,\s*\]$/, "]")); } catch { return null; }
+		return list.every(name => typeof name === "string" &&
+			/^(linux|macos|win|shared)\/[\w./-]+\.(cpp|cc|mm)$/.test(name) && files.has(native + name)) ? list : null;
+	}
+	const shared = readList(/^const\s+shared\s*=\s*(\[[^\]]*\])\s*;/m.exec(body)?.[1]);
+	const targets = new Set();
+	const declaration = /^export const \w+\s*=\s*plan\(\s*"(linux|macos|win)"\s*,\s*(\[[^\]]*\])\s*\)\s*;/gm;
+	for (const [, platform, text] of body?.matchAll(declaration) ?? []) {
+		const list = readList(text);
+		if (!list?.includes(roots[platform].slice(native.length))) continue;
+		targets.add(platform);
+		for (const name of [...list, ...(shared ?? [])]) link(native + name, roots[platform]);
+	}
+	if (shared && targets.size === platforms.length && body.includes("[...files, ...shared]") &&
+		!/\bshared\s*(?:\.|\[)/.test(body)) return true;
+	// A missing unit, renamed manifest, or generated list cannot establish
+	// platform isolation. Retain every native target and flag the uncertainty.
+	for (const file of files.keys()) {
+		if (file.startsWith(native) && /\.(?:cpp|mm|cc|h|hpp|inc)$/.test(file)) {
+			for (const root of Object.values(roots)) link(file, root);
+		}
+	}
+	return false;
+}
+
 // Limit candidate edges before de-duplication. Reading a fixture by basename
 // can fan out to many files, even when very few unique edges would survive.
 const denseGraph = new Error("Too many dependency edges. No advisory evidence. Retain full coverage.");
@@ -645,6 +690,7 @@ function reverseGraph(files, inputPaths) {
 		if (!consumers.has(input)) consumers.set(input, new Set());
 		consumers.get(input).add(output);
 	}
+	const knownWrappers = wrapperEdges(files, edge);
 	for (const [input, output] of externalEdges) edge(input, output);
 	// A new host or fixture must not be attributed to a revision before it existed.
 	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
@@ -763,7 +809,9 @@ function reverseGraph(files, inputPaths) {
 				}
 			}
 		}
-		if (file === macResources && body.includes("$P/")) {
+		if (file === macWrapperScript) {
+			for (const [name] of body.matchAll(/\.\.\/\.\.\/native\/[\w./-]+\.(?:cpp|mm)\b/g)) local(name);
+		} else if (file === macResources && body.includes("$P/")) {
 			for (const [, relative] of body.matchAll(/\$P\/([\w./-]+\.(?:mm|cpp))\b/g)) {
 				const target = path.join(native, "macos", relative);
 				if (files.has(target)) edge(target, file);
@@ -822,7 +870,7 @@ function reverseGraph(files, inputPaths) {
 		for (const binary of binaries) edge(binary, module);
 		for (const check of checks) if (files.has(check)) edge(module, check);
 	}
-	return { consumers, stages };
+	return { consumers, stages, knownWrappers };
 }
 
 function report() {
@@ -870,6 +918,12 @@ export function analyze(base, head, changed) {
 		for (const input of changed) {
 			if (!tree.files.has(input) && !tree.inputPaths?.has(input)) continue;
 			const parents = new Map([[input, null]]);
+			if (!graph.knownWrappers && (input.startsWith(native) || input === wrapperManifest || input === "package/build.ts")) {
+				fallback.add("Unresolved native wrapper source list: " + input);
+			}
+			if ((input === "package/build.ts" || input === "package/hutch.config.ts") && tree.files.has(wrapperManifest)) {
+				parents.set(wrapperManifest, input);
+			}
 			// Direct edits to shared packaging affect each active branch. Walking
 			// back through its imports would also send ELF changes to Mach-O.
 			if (input === releaseScript || input === releaseWorkflow || input === "package/build.ts") {
@@ -913,6 +967,16 @@ export function analyze(base, head, changed) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				if (file === cubeRunner) probe("wgpu-cube");
+				if (file === macWrapperScript) {
+					probe("spark-native-build", ["macos"]);
+					continue;
+				}
+				if (file === textBitmap) {
+					tests.add(file);
+					for (const suite of ["test:unit", "test:vm"]) probe(suite, ["macos"]);
+					continue;
+				}
 				if (file === uiWorkflow) probe("ui-core");
 				if (file === vulkanInclude) probe("spark-native-build", ["linux"]);
 				if (file === shaderTest || file === spirvTest) probe("spark-shader-generation", ["linux"]);
@@ -1070,6 +1134,10 @@ export function analyze(base, head, changed) {
 				const unit = file.startsWith(native) && nativeRoot.exec(file.slice(native.length));
 				if (unit) {
 					if (input === file) fallback.add("Native entry point or exports: " + file);
+					if (path.basename(file).startsWith("nativeWrapper.") && tree.files.has(cubeRunner)) {
+						tests.add(cubeRunner);
+						suggest("wgpu-cube", [unit[1]], true, cubeRunner);
+					}
 					// Runtime lookup of the wrapper affects every renderer and language on this OS.
 					for (const suite of ["test:vm", "test:unit", "spark-kitchen", "desktop-smoke"]) suggest(suite, [unit[1]]);
 					suggest("test:native-symbol-contract", ["linux"]);
@@ -1089,9 +1157,9 @@ export function analyze(base, head, changed) {
 					suggest("spark-kitchen");
 					suggest("test:native-symbol-contract");
 				}
-				// Linux CEF probe names also begin with cef_output or cef_resources.
+				// CEF probe names also begin with webview_resources, cef_output or cef_resources.
 				// These are consumers of the bridge, never SDK entry points.
-				if ((desktopBridge(file) && !cefFixtures.has(file)) || coreFeatures.has(file)) {
+				if ((desktopBridge(file) && !cefFixtures.has(file) && file !== native + "macos/webview_resources_cef.test.mm") || coreFeatures.has(file)) {
 					suggest("sdk-architecture");
 					suggest("test:updater-unit");
 				}
@@ -1154,7 +1222,9 @@ export function analyze(base, head, changed) {
 		}
 	}
 	for (const file of changed) {
-		if (dataFixtures.has(file) || desktopBridge(file) || linuxHarness.test(file) ||
+		if (dataFixtures.has(file) || desktopBridge(file) ||
+			[textBitmap, macWrapperScript, native + "macos/ui_text.cpp"].includes(file) ||
+			file.startsWith(native + "shared/wgpu_cube") || linuxHarness.test(file) ||
 			cefFixtures.has(file) || file === native + "shared/cef_viewport_png.h" ||
 			/^package\/src\/(?:config|extractor|launcher)\//.test(file) ||
 			(!file.startsWith(src) && !file.startsWith("templates/")) ||
