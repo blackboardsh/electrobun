@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <webkit2/webkit2.h>
@@ -18,7 +19,7 @@ class WebKitDownloadSession {
     struct Transfer : std::enable_shared_from_this<Transfer> {
         WebKitDownloadSession& session;
         WebKitDownload* item;
-        uint32_t id;
+        uint32_t id = 0; // Private until decide-destination.
         uint32_t view;
         DownloadObserver observer;
         std::string filename;
@@ -26,13 +27,14 @@ class WebKitDownloadSession {
         guint timer = 0;
         bool done = false;
 
-        Transfer(WebKitDownloadSession& parent, WebKitDownload* download, uint32_t number)
+        Transfer(WebKitDownloadSession& parent, WebKitDownload* download)
             : session(parent), item(WEBKIT_DOWNLOAD(g_object_ref(download))),
-              id(number), view(parent.view), observer(parent.observer) {}
+              view(parent.view), observer(parent.observer) {}
 
         ~Transfer() { g_object_unref(item); }
 
         uint32_t notify(Phase phase, const char* error = nullptr) {
+            if (!id) return 2; // No public request to notify.
             auto* response = webkit_download_get_response(item);
             const auto total = response ? webkit_uri_response_get_content_length(response) : -1;
             auto* request = webkit_download_get_request(item);
@@ -52,20 +54,38 @@ class WebKitDownloadSession {
             done = true;
             clearTimer();
             g_signal_handlers_disconnect_by_data(item, this);
-            session.active.erase(id);
+            for (auto& slot : session.active) {
+                if (slot.get() == this) {
+                    slot.reset();
+                    break;
+                }
+            }
             if (phase == cancelled) webkit_download_cancel(item);
             notify(phase, error);
         }
 
-        static gboolean decide(WebKitDownload*, const gchar* suggested, Transfer* raw) {
-            auto self = raw->shared_from_this();
-            self->filename = suggested ? suggested : "";
-            self->timer = g_timeout_add(self->session.timeoutMs, [](gpointer data) -> gboolean {
+        bool armTimer() {
+            clearTimer();
+            timer = g_timeout_add(session.timeoutMs, [](gpointer data) -> gboolean {
                 auto* pending = static_cast<Transfer*>(data);
                 pending->timer = 0;
                 pending->finish(cancelled);
                 return G_SOURCE_REMOVE;
-            }, raw);
+            }, this);
+            return timer != 0;
+        }
+
+        static gboolean decide(WebKitDownload*, const gchar* suggested, Transfer* raw) {
+            auto self = raw->shared_from_this();
+            // Concurrent downloads may reach this signal in either order.
+            // Core accepts increasing request IDs. Give the host its full
+            // decision interval independently of the initial response wait.
+            if (self->id || !self->session.nextId || !self->armTimer()) {
+                self->finish(cancelled);
+                return TRUE;
+            }
+            self->filename = suggested ? suggested : "";
+            self->id = self->session.nextId++;
             if (self->notify(requested)) self->finish(cancelled);
             return TRUE; // WebKitGTK >= 2.40 defers until set_destination or cancel.
         }
@@ -118,21 +138,23 @@ class WebKitDownloadSession {
     DownloadObserver observer;
     guint timeoutMs;
     uint32_t nextId = 1;
-    std::map<uint32_t, std::shared_ptr<Transfer>> active;
+    // Match the Core per-view limit even before WebKit has a filename.
+    std::array<std::shared_ptr<Transfer>, 16> active{};
 
 public:
     WebKitDownloadSession(uint32_t id, DownloadObserver callback, guint timeout = 30000)
         : view(id), observer(callback), timeoutMs(timeout) {}
 
     ~WebKitDownloadSession() {
-        while (!active.empty()) active.begin()->second->finish(cancelled);
+        for (auto& slot : active) if (slot) slot->finish(cancelled);
     }
 
     void start(WebKitDownload* item) {
-        if (!nextId) return webkit_download_cancel(item);
-        const auto id = nextId++;
-        auto transfer = std::make_shared<Transfer>(*this, item, id);
-        active.emplace(id, transfer);
+        auto slot = std::find(active.begin(), active.end(), nullptr);
+        if (!nextId || slot == active.end()) return webkit_download_cancel(item);
+        auto transfer = std::make_shared<Transfer>(*this, item);
+        if (!transfer->armTimer()) return webkit_download_cancel(item);
+        *slot = transfer;
         g_signal_connect(item, "decide-destination", G_CALLBACK(Transfer::decide), transfer.get());
         g_signal_connect(item, "created-destination", G_CALLBACK(Transfer::created), transfer.get());
         g_signal_connect(item, "received-data", G_CALLBACK(Transfer::received), transfer.get());
@@ -141,10 +163,12 @@ public:
     }
 
     uint32_t control(uint32_t id, uint32_t action, const char* path) {
-        auto it = active.find(id);
-        if (it == active.end()) return 6;
-        auto keepAlive = it->second;
-        return keepAlive->control(action, path);
+        for (const auto& slot : active) {
+            if (!id || !slot || slot->id != id) continue;
+            auto keepAlive = slot;
+            return keepAlive->control(action, path);
+        }
+        return 6;
     }
 };
 
