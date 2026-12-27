@@ -969,6 +969,26 @@ test("release keeps six artifact builds and six published desktop acceptance tar
 		["linux-arm64", "linux-x64", "macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]);
 });
 
+test("only paired release VMs delegate callback fixtures to all six mandatory release builds", () => {
+	assert.match(job(workflow, "test-vm"), /^      callback_tests_in_build: true$/m);
+	assert.match(windowDiagnosticWorkflow,
+		/callback_tests_in_build:\n        description: [^\n]+\n        type: boolean\n        default: false/);
+	const selection = job(windowDiagnosticWorkflow, "test").match(/^      ELECTROBUN_CALLBACK_TESTS_IN_BUILD: (.+)$/m)?.[1];
+	assert.ok(selection);
+	for (const inputs of [{}, { release_validation: true }, { callback_tests_in_build: true }]) {
+		assert.equal(evaluateWorkflowExpression(selection, { inputs }), "0");
+	}
+	assert.equal(evaluateWorkflowExpression(selection, {
+		inputs: { release_validation: true, callback_tests_in_build: true },
+	}), "1");
+	const build = job(workflow, "build");
+	for (const name of ["Rust", "Go", "Zig"]) {
+		const step = namedStep(build, `Test ${name} Kitchen callback isolation`);
+		assert.match(step, /^        working-directory: kitchen$/m);
+		assert.equal(step.match(/^        run: (.+)$/m)?.[1], `node scripts/test-${name.toLowerCase()}-webview-observations.mjs`);
+	}
+});
+
 test("release runs three primary VM suites while standalone full matrices remain available", () => {
 	assert.match(windowDiagnosticWorkflow,
 		/release_validation:\n        description: [^\n]+\n        type: boolean\n        default: false/);

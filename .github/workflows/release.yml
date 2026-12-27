@@ -102,6 +102,7 @@ jobs:
     with:
       release_validation: true
       primary_only: true
+      callback_tests_in_build: true
       ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
   ui-core:

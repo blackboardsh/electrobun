@@ -21,6 +21,7 @@ type CreateVmTestCommandsOptions = {
 	platform?: NodeJS.Platform;
 	arch?: string;
 	releaseValidation?: boolean;
+	callbackTestsInBuild?: boolean;
 	architectureOnly?: boolean;
 	reuseDevkit?: boolean;
 	excludeCottontail?: boolean;
@@ -190,6 +191,7 @@ export function createVmTestCommands({
 	platform = process.platform,
 	arch = process.arch,
 	releaseValidation = false,
+	callbackTestsInBuild = false,
 	architectureOnly: explicitArchitecture = false,
 	reuseDevkit = false,
 	excludeCottontail = false,
@@ -388,7 +390,7 @@ export function createVmTestCommands({
 		{
 			label: "Kitchen tooling tests",
 			command: hutchBinary,
-			args: ["test:tooling"],
+			args: [releaseValidation && callbackTestsInBuild ? "test:tooling:release-vm" : "test:tooling"],
 			cwd: kitchenDir,
 		},
 		{
@@ -633,7 +635,10 @@ async function main(): Promise<void> {
 		? mkdtempSync(join(process.env.ELECTROBUN_DIAGNOSTICS_TEMP || tmpdir(), "electrobun-window-diagnostic-"))
 		: undefined;
 	const excludeCottontail = process.env.ELECTROBUN_CI_EXCLUDE_COTTONTAIL === "1";
-	const commands = createVmTestCommands({ hutchBinary, packageDir, ...selection, excludeCottontail, reportDir });
+	const commands = createVmTestCommands({
+		hutchBinary, packageDir, ...selection, excludeCottontail, reportDir,
+		callbackTestsInBuild: process.env.ELECTROBUN_CALLBACK_TESTS_IN_BUILD === "1",
+	});
 	if (selection.releaseValidation || selection.architectureOnly) {
 		console.log(`[test:vm] Release coverage: ${selection.architectureOnly ? "architecture" : "full"} (${process.platform}/${process.arch})`);
 	}

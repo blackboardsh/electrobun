@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { createDevCommands, parseDevArgs } from "./dev.ts";
 import { createMatrixDevCommands } from "./dev-matrix.ts";
 import packageConfig from "../hutch.config.ts";
+import kitchenConfig from "../../kitchen/hutch.config.ts";
 import { createReleaseCheckCommands } from "./check-release.ts";
 import {
 	createVmTestCommands,
@@ -455,6 +456,19 @@ assertArray(unitStage?.args ?? [], ["test:unit"], "Unit and native test argv");
 assert(unitStage?.cwd === packageDir, "Unit tests should run from package");
 assertArray(kitchenToolingStage?.args ?? [], ["test:tooling"], "Kitchen tooling test argv");
 assert(kitchenToolingStage?.cwd === kitchenDir, "Kitchen tooling tests should run from Kitchen");
+const standaloneTooling = kitchenConfig.scripts["test:tooling"].split(" && ");
+const releaseTooling = kitchenConfig.scripts["test:tooling:release-vm"].split(" && ");
+const callbackTasks = (["rust", "go", "zig"] as const).map(language => {
+	const task = `test:${language}-webview-observations` as const;
+	assertArray(kitchenConfig.scripts[task], ["node", `scripts/test-${language}-webview-observations.mjs`],
+		`${language} observations match the release build command`);
+	return `hutch ${task}`;
+});
+assertArray(standaloneTooling.filter(task => callbackTasks.includes(task)), callbackTasks,
+	"Standalone tooling retains all three native callback fixtures");
+assertArray(releaseTooling, standaloneTooling.filter(task => !callbackTasks.includes(task)),
+	"Paired release VM tooling omits only the callback fixtures covered by the release build");
+assert(releaseTooling.includes("hutch test:odin-window-size-observation"), "Odin observations stay in VM tooling");
 assertArray(sharedUpdaterStage?.args ?? [], ["test:updater-unit"], "Shared updater and all native SDK tests run in CI");
 assertArray(releaseBuild.args, ["build:release"], "Build a release devkit independently of Kitchen");
 assertArray(releaseVerify.args, ["scripts/verify-architecture-devkit.mjs"], "Check release version and architecture before reuse");
@@ -630,6 +644,11 @@ for (const [platform, arch] of [["linux", "x64"], ["darwin", "arm64"], ["win32",
 	assert(releaseVmCoverage(platform, arch) === "full", `${target} owns full OS behavior`);
 	const commands = createVmTestCommands({ hutchBinary, packageDir, platform, arch,
 		releaseValidation: true, excludeCottontail: true, windowsSigning: true });
+	const paired = createVmTestCommands({ hutchBinary, packageDir, platform, arch,
+		releaseValidation: true, callbackTestsInBuild: true, excludeCottontail: true, windowsSigning: true });
+	assertArray(paired.map(command => command.args.join(" ")),
+		commands.map(command => command.args[0] === "test:tooling" ? "test:tooling:release-vm" : command.args.join(" ")),
+		`${target} sharing callback tests changes only the tooling selection`);
 	assert(!JSON.stringify(commands).toLowerCase().includes("cottontail"), `${target} excludes Cottontail CI execution`);
 	for (const task of ["test:unit", "test:tooling", "test:updater-unit", "build:release", "scripts/verify-architecture-devkit.mjs"]) {
 		assert(commands.filter(command => command.args[0] === task).length === 1, `${target} retains full ${task}`);
