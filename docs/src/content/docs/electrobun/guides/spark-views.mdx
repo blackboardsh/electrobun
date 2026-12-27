@@ -274,7 +274,18 @@ Spark OS renders a static subset of the markup. Reloading restores the original 
 
 ## Content and platform limits
 
-Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPreload`. The preload applies on future navigations. The native bridge runs in the top-level bundled document. HTTPS views have no Spark messaging or script API. Create another view to switch between bundled content and HTTPS. Use `setNavigationRules` with a JSON array of Electrobun glob rules to further restrict navigation.
+Bundled `views://` pages can use `sendMessage`, `executeJavascript` and `setPreload`. The preload applies on future navigations. The native bridge runs in the top-level bundled document. HTTPS views have no Spark messaging or script API. Create another view to switch between bundled content and HTTPS. Native Spark creates an empty sandbox and installs the navigation guard before loading the first URL. If the Core or renderer lacks guard support, creation reports an error and the page stays unloaded.
+
+Call `setNavigationRules` in the same synchronous turn as the constructor to restrict the first load. This example allows only pages under the specified HTTPS host. The last matching rule wins.
+
+```ts
+const page = new BrowserView(0, "https://docs.example.org/", "onPageEvent", "persist:docs-v1")
+const accepted = page.setNavigationRules('["^*", "https://docs.example.org/*"]')
+```
+
+Check the returned boolean. Malformed initial rules prevent loading. A later call with `"[]"` clears the optional rules while keeping the original scheme restriction. Neither rules nor redirects can grant a remote page Spark messaging, a preload or native APIs.
+
+Native Spark denies new camera, microphone and location requests. On Windows, WebView2 may reuse a previously stored HTTPS permission without issuing a new request. Spark preserves partition names and cookies. To exclude old permissions, choose a fresh app-specific partition such as `persist:docs-v1` and keep it separate from any views that can receive grants. A fresh partition starts with separate cookies and session data.
 
 Spell checking and developer tools depend on the platform's system webview. Spark OS can preview bundled pages and a subset of remote sites. Test scripts, messaging, custom partitions and platform-specific features in native builds.
 
