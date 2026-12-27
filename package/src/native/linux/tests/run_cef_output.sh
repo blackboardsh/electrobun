@@ -9,13 +9,17 @@ trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/bin" "$work/Resources" "$work/profile"
 cd "$work/bin"
 extra=()
+paths=()
 case "${1:-}" in
   standalone)
     cef="$root"
     "$out/decoder"
     cp "$out/standalone" ./probe
-    ln -s "$cef/Resources/"* "$cef/Release/"*.bin .
-    libs="$cef/Release"
+    # Chromium locates ICU data relative to the loaded library. Keep the
+    # loader, resource and locale paths together in this private runtime.
+    ln -s "$cef/Release/libcef.so" "$cef/Resources/"* "$cef/Release/"*.bin .
+    libs="$work/bin"
+    paths=("--resources-dir-path=$work/bin" "--locales-dir-path=$work/bin/locales")
     ;;
   wrapper)
     mkdir -p ../Resources/app/views/fixture
@@ -29,10 +33,11 @@ case "${1:-}" in
     ;;
   *) echo "Expected standalone or wrapper" >&2; exit 2 ;;
 esac
-timeout 55s xvfb-run -a -s '-screen 0 800x600x24 -noreset' \
+test -r ./icudtl.dat && test -d ./locales || { echo "Missing CEF ICU data or locales" >&2; exit 1; }
+timeout --kill-after=5s 55s xvfb-run -a -s '-screen 0 800x600x24 -noreset' \
   env -u WAYLAND_DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
   HOME="$work" TMPDIR="$work" XDG_RUNTIME_DIR="$work" XDG_CACHE_HOME="$work/cache" \
   XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" \
   GDK_BACKEND=x11 GDK_SCALE=1 NO_AT_BRIDGE=1 ELECTROBUN_CEF_REMOTE_DEBUGGING_PORT=0 \
   LD_LIBRARY_PATH="$libs" "${extra[@]}" ./probe --ozone-platform=x11 --no-sandbox --disable-gpu \
-  --disable-dev-shm-usage --disable-background-networking --password-store=basic
+  --disable-dev-shm-usage --disable-background-networking --password-store=basic "${paths[@]}"
