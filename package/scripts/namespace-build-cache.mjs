@@ -19,8 +19,10 @@ export const VENDOR_INPUTS = [
 ];
 export const METADATA_FILENAME = ".electrobun-ci-cache.json";
 // Keep the existing Linux input list and serialization unchanged.
-export const MACOS_VENDOR_INPUTS = [...VENDOR_INPUTS, "package/scripts/macos-release.js"];
-export const WINDOWS_VENDOR_INPUTS = [...VENDOR_INPUTS, "package/scripts/windows-msvc-environment.mjs"];
+const DESKTOP_VENDOR_INPUTS = [...VENDOR_INPUTS, "package/scripts/cef-wrapper-recipe.ts"];
+export const MACOS_VENDOR_INPUTS = [...DESKTOP_VENDOR_INPUTS, "package/scripts/macos-release.js"];
+export const WINDOWS_VENDOR_INPUTS = [...DESKTOP_VENDOR_INPUTS, "package/scripts/windows-msvc-environment.mjs",
+	"package/src/shared/windows-build-target.ts"];
 const MACOS_IDENTITY_KEYS = ["arch", "osVersion", "osBuild", "developerDir", "xcode", "clang", "clangPath", "sdkPath", "sdkVersion", "sdkBuild", "cmake"];
 const WINDOWS_IDENTITY_KEYS = ["arch", "osBuild", "msvcToolset", "compilerVersion", "linkerVersion", "windowsSdk", "ucrtVersion", "cmake", "cmakeGenerator", "tarVersion", "tarSha256"];
 const DESKTOP_LAYOUT = "per-project-compiler-v2";

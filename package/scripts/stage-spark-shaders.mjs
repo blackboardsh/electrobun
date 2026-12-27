@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 // Naga emits portable source text. Consumers compile it for the actual device
 // and retain the CPU presenter if the graphics API isn't available.
 const version = "30.0.2";
+const python = process.platform === "win32" ? "python" : "python3";
 export const shaders = [
 	["shader.py", "ui.inc"],
 	["component_linux_shader.py", "component_linux_shader.inc"],
@@ -18,16 +19,38 @@ function header(wgsl, generator, source) {
 	for (const entry of ["vs_main", "fs_main", "vs_fullscreen", "fs_backdrop"]) {
 		if (source.length < 1024 || !source.includes(entry)) throw Error("Incomplete GPU UI shader " + generator);
 	}
+	return stamp(wgsl, generator, source);
+}
+
+function stamp(wgsl, generator, source) {
 	const digest = createHash("sha256").update(readFileSync(wgsl)).update("\0")
 		.update(readFileSync(generator)).update("\0").update(source).digest("hex");
 	return Buffer.concat([Buffer.from("// naga-cli " + version + " sha256 " + digest + "\n"), source]);
+}
+
+// A Kitchen fixture travels with the CI artifact but never enters the SDK.
+// Keep local test runs independent of the release artifact.
+export function compileRayFixture(ray, path) {
+	const generator = join(ray, "compile.py");
+	const wgsl = join(ray, "query.wgsl");
+	execFileSync(python, [generator, wgsl, "--spark", path], { timeout: 30000 });
+	writeFileSync(path, stamp(wgsl, generator, readFileSync(path)));
+}
+
+export function readRayFixture(ray, path) {
+	if (!lstatSync(path).isFile()) throw Error("Expected regular ray fixture " + path);
+	const bytes = readFileSync(path);
+	const source = bytes.subarray(bytes.indexOf(10) + 1);
+	if (!bytes.equals(stamp(join(ray, "query.wgsl"), join(ray, "compile.py"), source))) {
+		throw Error("Stale Spark ray fixture " + path);
+	}
+	return source.toString("utf8");
 }
 
 export function generateSparkShaders(native, wgsl, out) {
 	const naga = process.env.NAGA || "naga";
 	const actual = execFileSync(naga, ["--version"], { encoding: "utf8" }).trim();
 	if (actual !== version) throw Error("Expected naga-cli " + version + ", found " + actual);
-	const python = process.platform === "win32" ? "python" : "python3";
 	const work = mkdtempSync(join(tmpdir(), "spark-shaders-"));
 	try {
 		mkdirSync(out, { recursive: true });
@@ -63,4 +86,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 	const src = fileURLToPath(new URL("../src", import.meta.url));
 	if (!process.argv[2]) throw Error("Expected an output directory for the GPU UI shaders");
 	generateSparkShaders(join(src, "hop/native"), join(src, "ui-core/src/render/ui.wgsl"), resolve(process.argv[2]));
+	compileRayFixture(join(src, "hop/native/ray"), resolve(process.argv[2], "ray-query.ts"));
 }

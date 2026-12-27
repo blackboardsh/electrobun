@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve, win32 } from "node:path";
 import { resolveBuildArch, windowsBuildTarget } from "../src/shared/windows-build-target.ts";
 
 const value = (env, name) => env[Object.keys(env).find(key => key.toLowerCase() === name.toLowerCase())] ?? "";
+export { value as windowsEnvironmentValue };
 
 // Windows treats environment names case-insensitively. Passing both Path and
 // PATH to Node children can silently select the old compiler search path.
@@ -61,6 +62,18 @@ export function loadMsvcEnvironment(vcvars, arch, env, { spawn = spawnSync } = {
   }
 }
 
+// Keep the build and cache probes on the same installation, even when an
+// inherited developer shell already provides a usable (but older) compiler.
+export function findVisualStudioInstallation(arch, env = process.env, { spawn = spawnSync, exists = existsSync } = {}) {
+  const target = windowsBuildTarget(resolveBuildArch(arch));
+  const locator = win32.join(value(env, "ProgramFiles(x86)") || "C:\\Program Files (x86)", "Microsoft Visual Studio", "Installer", "vswhere.exe");
+  const found = spawn(exists(locator) ? locator : "vswhere.exe", ["-latest", "-products", "*", "-requires", target.vcComponent, "-property", "installationPath"],
+    { env: { ...env }, encoding: "utf8", windowsHide: true, timeout: 10_000 });
+  const installation = String(found.stdout || "").trim();
+  if (found.error || found.status !== 0 || !installation || !win32.isAbsolute(installation) || /[\r\n]/u.test(installation)) return;
+  return { installation, vcvars: win32.join(installation, "VC", "Auxiliary", "Build", "vcvarsall.bat") };
+}
+
 export function msvcEnvironment({ arch = process.arch, env = process.env,
   spawn = spawnSync, exists = existsSync, load = loadMsvcEnvironment } = {}) {
   const target = windowsBuildTarget(resolveBuildArch(arch));
@@ -77,14 +90,11 @@ export function msvcEnvironment({ arch = process.arch, env = process.env,
     return !probe.error && actual === arch;
   };
   if (usable(env)) return { ...env };
-  const locator = win32.join(value(env, "ProgramFiles(x86)") || "C:\\Program Files (x86)", "Microsoft Visual Studio", "Installer", "vswhere.exe");
-  const found = spawn(exists(locator) ? locator : "vswhere.exe", ["-latest", "-products", "*", "-requires", target.vcComponent, "-property", "installationPath"],
-    { env: { ...env }, encoding: "utf8", windowsHide: true, timeout: 10_000 });
-  const installation = String(found.stdout || "").trim();
-  if (found.error || found.status !== 0 || !installation || !win32.isAbsolute(installation) || /[\r\n]/u.test(installation)) {
+  const selected = findVisualStudioInstallation(arch, env, { spawn, exists });
+  if (!selected) {
     throw new Error(`Visual Studio C++ tools for ${arch} were not found; install the ${target.vcComponent} component`);
   }
-  const vcvars = win32.join(installation, "VC", "Auxiliary", "Build", "vcvarsall.bat");
+  const { vcvars } = selected;
   if (!exists(vcvars)) throw new Error(`Visual Studio vcvarsall.bat was not found for ${arch}`);
   const configured = load(vcvars, arch, env, { spawn });
   if (!usable(configured)) throw new Error(`MSVC setup did not provide a working ${arch} compiler, INCLUDE and LIB`);

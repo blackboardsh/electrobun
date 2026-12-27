@@ -324,22 +324,94 @@ static void warp() {
 #include "bitmap.h"
 #endif
 
+struct GdiTarget {
+    HDC dc;
+    HBITMAP bitmap;
+    HGDIOBJ old;
+    void *bits;
+
+    GdiTarget(unsigned w, unsigned h) : dc(CreateCompatibleDC(nullptr)), bits(nullptr) {
+        assert(dc);
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -LONG(h);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        assert(bitmap && bits);
+        old = SelectObject(dc, bitmap);
+        assert(old);
+    }
+
+    ~GdiTarget() {
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+};
+
+// Non-aligned source, odd pitch, multiple full bands and a short final
+// band. A clipped tile must not overwrite any unchanged pixel beside it.
+static void gdiBands() {
+    constexpr unsigned w = 1027, h = 273;
+    constexpr size_t len = w * h * 4;
+    auto *storage = static_cast<unsigned char *>(malloc(len + 1));
+    assert(storage);
+    auto *pixels = storage + 1;
+    auto fill = [&](unsigned char salt) {
+        for (size_t i = 0; i < len; ++i)
+            pixels[i] = static_cast<unsigned char>(i * 37 + (i >> 8) + salt);
+    };
+    fill(0);
+    unsigned char sample[4 * 7 + 2] = {};
+    packBgra(sample + 1, pixels, 7); // vector and scalar tail include alpha
+    const unsigned channels[] = {2, 1, 0, 3};
+    for (unsigned i = 0; i < 7; ++i)
+        for (unsigned c = 0; c < 4; ++c)
+            assert(sample[1 + 4*i + c] == pixels[4*i + channels[c]]);
+    assert(!sample[0] && !sample[29]);
+
+    GdiTarget target(w, h);
+    HDC dc = target.dc;
+    ComponentGdiBitmap bitmap = {};
+    auto check = [&](bool updated) {
+        GdiFlush();
+        const auto *bgr = static_cast<const unsigned char *>(target.bits);
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                const unsigned offset = 4 * (y*w+x);
+                const bool changed = updated && x >= 6 && y >= 5;
+                for (unsigned c = 0; c < 4; ++c) {
+                    const unsigned i = offset + c;
+                    const unsigned byte = i * 37 + (i >> 8);
+                    assert(pixels[i] == ((byte + (updated ? 91 : 0)) & 255));
+                    if (c < 3) assert(bgr[offset+2-c] == ((byte + (changed ? 91 : 0)) & 255));
+                }
+            }
+        }
+    };
+    assert(bitmap.submit(dc,w,h,pixels,nullptr) == len);
+    assert(bitmap.capacity && bitmap.capacity <= 256 * 1024);
+    check(false);
+    fill(91);
+    const uint32_t tile[] = {6,5,UINT32_MAX,UINT32_MAX};
+    assert(bitmap.submit(dc,w,h,pixels,tile) == (w-6)*(h-5)*4);
+    assert(bitmap.capacity <= 256 * 1024);
+    check(true);
+    assert(!bitmap.submit(dc,16385,1,pixels,nullptr));
+    assert(!bitmap.submit(dc,1,16385,pixels,nullptr));
+    bitmap.close();
+    assert(!bitmap.capacity && !bitmap.scratch);
+    free(storage);
+    puts("Windows GDI band and color checks passed");
+}
+
 // Keep GDI tests independent of GPU or WARP support. Compare every pixel,
 // including untouched pixels outside each update, on a real offscreen DC.
 static void gdiDamage() {
-    HDC dc = CreateCompatibleDC(nullptr);
-    assert(dc);
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = 8;
-    info.bmiHeader.biHeight = -7;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    void *bits = nullptr;
-    HBITMAP target = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    assert(target && bits);
-    auto old = SelectObject(dc, target);
-    assert(old);
+    GdiTarget target(8, 7);
+    HDC dc = target.dc;
     ComponentGdiBitmap bitmap = {};
     uint32_t rgba[56], expected[56] = {};
     unsigned color = 0;
@@ -382,9 +454,6 @@ static void gdiDamage() {
     assert(!bitmap.submit(nullptr,7,6,reinterpret_cast<unsigned char *>(rgba),tile));
     check(7,6,tile,0,0,7,6); // invalidated after failed present
     bitmap.close();
-    SelectObject(dc, old);
-    DeleteObject(target);
-    DeleteDC(dc);
     puts("Windows GDI damage pixels passed");
 }
 #endif
@@ -392,6 +461,7 @@ static void gdiDamage() {
 int main() {
 #ifdef _WIN32
     gdiDamage();
+    gdiBands();
 #endif
 #if defined(_WIN32) && defined(HOP_TEST_WARP)
     warp();

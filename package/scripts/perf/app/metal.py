@@ -10,7 +10,10 @@ sampled before installing callbacks and committing, not an input timestamp.
 A zero presentedTime records a known skip. Missing presentation callbacks
 or gaps in frame numbers break the pacing series.
 """
+from collections import Counter
 import json
+from math import ceil, isfinite
+from statistics import median
 import sys
 
 
@@ -50,6 +53,72 @@ def frames(lines):
                 row["present_interval_ms"] = round((shown - last_shown) * 1000, 6)
             last_shown = shown
         yield dict(stream=stream, frame=frame, **row)
+
+
+def input_frames(lines, boundaries):
+    """Associate frames by time only. The trace has no guest state identifiers."""
+    trace = list(frames(lines))
+    if len({f["stream"] for f in trace}) != 1:
+        raise ValueError("Expected one Metal UI stream for the input fixture")
+    for i, (start, end) in enumerate(zip(boundaries, boundaries[1:]), 1):
+        if not 0 < start < end or not isfinite(end):
+            raise ValueError("Invalid dispatch timing window")
+        # Never credit a frame already acquiring a drawable at dispatch.
+        rows = [f for f in trace if start <= f.get("acquire_s", 0) < end]
+        sample = {"input": i, "dispatch_s": start, "candidates": len(rows)}
+        if len(rows) != 1:
+            sample["status"] = "ambiguous" if rows else "missing"
+            yield sample
+            continue
+        frame, = rows
+        sample["frame"] = frame["frame"]
+        submit = frame.get("submit_s", 0)
+        if (frame.get("completed") != 1 or
+                not frame["acquire_s"] <= frame.get("acquired_s", 0) <= submit < end):
+            sample["status"] = "invalid"  # Includes work spanning two dispatches.
+            yield sample
+            continue
+        sample["status"] = "observed"
+        sample["dispatch_to_submit_ms"] = round((submit - start) * 1000, 6)
+        gpu_end = frame.get("gpu_end_s", 0)
+        if submit <= frame.get("gpu_start_s", 0) < gpu_end and isfinite(gpu_end):
+            sample["gpu_ms"] = frame["gpu_ms"]
+        presented = frame.get("presented_s")
+        if presented is None:
+            sample["presentation"] = "missing"
+        elif presented == 0:
+            sample["presentation"] = "skipped"
+        elif not isfinite(presented) or presented <= submit or ("gpu_ms" in sample and presented < gpu_end):
+            sample["presentation"] = "invalid"
+        else:
+            sample["presentation"] = "reported"
+            sample["presented_s"] = presented
+            sample["dispatch_to_present_ms"] = round((presented - start) * 1000, 6)
+        yield sample
+
+
+def summarize_inputs(launches):
+    """Exclude the initial interaction. Keep missing timings out of aggregates."""
+    steady = [rows[1:] for rows in launches]
+    intervals = Counter(observed=0, missing=0, ambiguous=0, invalid=0)
+    presentation = Counter(reported=0, missing=0, skipped=0, invalid=0)
+    for rows in steady:
+        intervals.update(r["status"] for r in rows)
+        presentation.update(r["presentation"] for r in rows if "presentation" in r)
+    summary = {
+        "association": "temporal",
+        "intervals": intervals,
+        "presentation": presentation,
+    }
+    for key in ("dispatch_to_submit_ms", "gpu_ms", "dispatch_to_present_ms"):
+        batches = [sorted(r[key] for r in rows if key in r) for rows in steady]
+        batches = [b for b in batches if b]
+        result = {"samples": sum(map(len, batches)), "launches": len(batches)}
+        if batches:
+            result["p50"] = median(median(b) for b in batches)
+            result["p95"] = median(b[ceil(.95 * len(b)) - 1] for b in batches)
+        summary[key] = result
+    return summary
 
 
 if __name__ == "__main__":

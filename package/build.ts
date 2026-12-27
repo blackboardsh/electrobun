@@ -42,8 +42,10 @@ import { compileLinuxWrapper, linuxWrapperObjects } from "./src/shared/linux-wra
 import { resolveBuildArch, windowsBuildTarget } from "./src/shared/windows-build-target";
 import { goHostTuple, rustHostTriple, verifyGoToolchain, verifyRustToolchain } from "./src/shared/vendored-toolchain-host";
 import { assertWindowsBinaryArchitecture } from "./scripts/windows-binary-architecture.mjs";
+import { findVisualStudioInstallation } from "./scripts/windows-msvc-environment.mjs";
 import { zigCompilerHostArchitecture } from "./scripts/zig-compiler-host.mjs";
-import { restoreWrapper, stageWrapper } from "./scripts/cef-wrapper-cache.mjs";
+import { hasWrapperOverrides, restoreWrapper, stageWrapper, wrapperIdentity } from "./scripts/cef-wrapper-cache.mjs";
+import { macosCefRecipe, windowsCefRecipe } from "./scripts/cef-wrapper-recipe";
 import { systemTarBinary } from "./scripts/windows-tar.mjs";
 import { stageZigSdk } from "./scripts/stage-zig-sdk.mjs";
 import { missingBsdiffPackageFiles, stageBsdiffPackage } from "./scripts/bsdiff-package.mjs";
@@ -407,48 +409,17 @@ function findWindowsExecutable(name: string) {
 	}
 }
 
-function findVisualStudioInstallation() {
-	const vswherePath = join(
-		process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
-		"Microsoft Visual Studio",
-		"Installer",
-		"vswhere.exe",
-	);
-	const command = existsSync(vswherePath) ? vswherePath : "vswhere.exe";
-	const result = spawnSync(
-		command,
-		[
-			"-latest",
-			"-products",
-			"*",
-			"-requires",
-			WINDOWS_TARGET.vcComponent,
-			"-property",
-			"installationPath",
-		],
-		{ encoding: "utf8", stdio: "pipe" },
-	);
-	if (result.error || result.status !== 0) return "";
-	return String(result.stdout || "").trim();
-}
-
 async function findMsvcTools() {
 	if (OS !== "win") return;
 
 	try {
-		const vsInstallPath = findVisualStudioInstallation();
-		if (!vsInstallPath) {
+		const selected = findVisualStudioInstallation(ARCH);
+		if (!selected) {
 			console.log("Could not find Visual Studio installation path");
 			return;
 		}
 
-		VCVARSALL_PATH = join(
-			vsInstallPath,
-			"VC",
-			"Auxiliary",
-			"Build",
-			"vcvarsall.bat",
-		);
+		VCVARSALL_PATH = selected.vcvars;
 
 		if (!existsSync(VCVARSALL_PATH)) {
 			console.log("vcvarsall.bat not found at expected location");
@@ -503,13 +474,6 @@ async function runMsvcCommand(command: string) {
 		}
 		if (cleanupError) throw cleanupError;
 	}
-}
-
-function getWindowsCmakeGenerator() {
-	// Prefer a toolchain-driven generator over the Visual Studio IDE generator.
-	// On CI we may have MSVC Build Tools + vcvarsall without a full VS instance
-	// that CMake can discover for `-G "Visual Studio 17 2022"`.
-	return VCVARSALL_PATH ? "NMake Makefiles" : "Visual Studio 17 2022";
 }
 
 function getWindowsCefWrapperLibPath() {
@@ -587,7 +551,7 @@ async function checkDependencies() {
 			missingDeps.push("cmake");
 		}
 
-		if (!findVisualStudioInstallation()) missingDeps.push("visual-studio");
+		if (!findVisualStudioInstallation(ARCH)) missingDeps.push("visual-studio");
 
 		if (missingDeps.length > 0) {
 			// In CI we should not attempt interactive installs
@@ -612,7 +576,7 @@ async function checkDependencies() {
 				}
 
 				// Re-check Visual Studio
-				if (!findVisualStudioInstallation()) {
+				if (!findVisualStudioInstallation(ARCH)) {
 					newMissing.push("visual-studio");
 				}
 
@@ -1746,14 +1710,13 @@ function macCefBuildIsCurrent(wrapperPath: string): boolean {
 	);
 }
 
-async function buildMacCefWrapper(): Promise<string> {
+async function buildMacCefWrapper(recipe = macosCefRecipe(ARCH)): Promise<string> {
 	const buildDir = macCefBuildDir();
 	const wrapperPath = join(buildDir, "libcef_dll_wrapper", "libcef_dll_wrapper.a");
-	const buildArch = macosNativeArchitecture(ARCH);
 
 	rmSync(buildDir, { recursive: true, force: true });
 	mkdirSync(buildDir, { recursive: true });
-	await $`cd ${buildDir} && "${CMAKE_BIN}" -DPROJECT_ARCH=${buildArch} -DCMAKE_OSX_ARCHITECTURES=${buildArch} -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_DEPLOYMENT_TARGET} .. && make -j8 libcef_dll_wrapper`;
+	await $`cd ${buildDir} && "${CMAKE_BIN}" ${recipe.configure} && ${recipe.generator} ${recipe.build}`;
 
 	if (!existsSync(wrapperPath)) {
 		throw new Error(`CEF wrapper library not found at ${wrapperPath}`);
@@ -1769,16 +1732,17 @@ async function vendorCEF() {
 	// Stage outside vendors/cef. Version checks and release cleanup both remove
 	// that tree. The library becomes visible only after fresh CEF extraction.
 	const archiveDir = join(process.cwd(), "..", ".ci-cef-wrapper");
-	const generator = OS === "win" ? getWindowsCmakeGenerator() : "make";
-	const identity = (key: string) => [key, expectedVersionString, generator].join("/");
-	const restoreKey = process.env.ELECTROBUN_CEF_WRAPPER_KEY;
+	const recipe = OS === "win" ? windowsCefRecipe(ARCH, CMAKE_BIN, !!VCVARSALL_PATH)
+		: OS === "macos" ? macosCefRecipe(ARCH) : undefined;
+	const identity = (key: string) => wrapperIdentity(key, expectedVersionString, recipe, CMAKE_BIN, VCVARSALL_PATH);
+	let restoreKey = process.env.ELECTROBUN_CEF_WRAPPER_KEY;
 	const seedKey = args["vendor-cef-only"] && process.env.ELECTROBUN_CEF_WRAPPER_SEED;
+	if ((restoreKey || seedKey) && (hasWrapperOverrides(OS, process.env) || (OS === "win" && !VCVARSALL_PATH))) {
+		if (seedKey) throw new Error("Cannot seed a CEF wrapper with an unverified toolchain");
+		console.warn("Skipping static CEF wrapper cache for an unverified toolchain");
+		restoreKey = undefined;
+	}
 
-	// Keep per-platform aliases for backward compatibility in URL construction below.
-	const CEF_VERSION_MAC = CEF_VERSION;
-	const CHROMIUM_VERSION_MAC = CHROMIUM_VERSION;
-	const CEF_VERSION_WIN = CEF_VERSION;
-	const CHROMIUM_VERSION_WIN = CHROMIUM_VERSION;
 	const CEF_VERSION_LINUX = CEF_VERSION;
 	const CHROMIUM_VERSION_LINUX = CHROMIUM_VERSION;
 
@@ -1817,11 +1781,10 @@ async function vendorCEF() {
 		await $`rm -f src/native/macos/build/nativeWrapper.o src/native/macos/build/webview_html.o ${linuxWrapperObjects}`;
 	}
 
-	if (OS === "macos") {
+	if (recipe?.platform === "macos") {
 		if (!existsSync(join(process.cwd(), "vendors", "cef"))) {
-			const cefArch = ARCH === "arm64" ? "macosarm64" : "macosx64";
 			console.log(`Downloading CEF for macOS ${ARCH}...`);
-			const cefUrl = `https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION_MAC}+chromium-${CHROMIUM_VERSION_MAC}_${cefArch}_minimal.tar.bz2`;
+			const cefUrl = recipe.url;
 			console.log("CEF URL:", cefUrl);
 
 			// Never fall back to an older Chromium build when the pinned artifact
@@ -1919,7 +1882,7 @@ async function vendorCEF() {
 			await $`mkdir -p src/native/build`;
 			if (wrapperNeedsBuild) {
 				console.log("Building CEF wrapper library...");
-				await buildMacCefWrapper();
+				await buildMacCefWrapper(recipe);
 				console.log("CEF wrapper library built successfully");
 			}
 
@@ -1932,7 +1895,7 @@ async function vendorCEF() {
 			await $`install_name_tool -change "@executable_path/../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" "@executable_path/../../../../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" src/native/build/process_helper`;
 		}
 		if (seedKey) stageWrapper(archiveDir, identity(seedKey), wrapperPath);
-	} else if (OS === "win") {
+	} else if (recipe?.platform === "win") {
 		if (!existsSync(join(process.cwd(), "vendors", "cef"))) {
 			// Download Windows CEF binaries (minimal distribution)
 			const tempPath = join(process.cwd(), "vendors", "cef_temp.tar.bz2");
@@ -1940,9 +1903,8 @@ async function vendorCEF() {
 
 			// Download CEF - using URL encoding for the + character
 			console.log("Downloading CEF binaries...");
-			const cefArch = WINDOWS_TARGET.cef;
 			console.log(`Downloading CEF for Windows ${ARCH}...`);
-			await $`curl -fL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 "https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION_WIN}%2Bchromium-${CHROMIUM_VERSION_WIN}_${cefArch}_minimal.tar.bz2" -o "${tempPath}"`;
+			await $`curl -fL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 30 "${recipe.url}" -o "${tempPath}"`;
 
 			// Validate download
 			validateDownload(tempPath, "cef");
@@ -1986,21 +1948,8 @@ async function vendorCEF() {
 			// Clean and create build directory
 			await $`cd vendors/cef && powershell -command "if (Test-Path build) { Remove-Item -Recurse -Force build }"`;
 			await $`cd vendors/cef && mkdir build`;
-			const generatorArgs =
-				generator === "Visual Studio 17 2022"
-					? `-G "${generator}" -A ${WINDOWS_TARGET.cmake}`
-					: `-G "${generator}"`;
-
-			// Generate the CEF wrapper project with sandbox disabled.
-			// When vcvarsall is available, prefer an MSVC toolchain generator that
-			// does not require a full Visual Studio IDE instance to be discoverable.
-			await runMsvcCommand(
-				`cd vendors\\cef\\build && "${CMAKE_BIN}" ${generatorArgs} -DPROJECT_ARCH=${ARCH === "arm64" ? "arm64" : "x86_64"} -DCEF_USE_SANDBOX=OFF -DCMAKE_BUILD_TYPE=Release ..`,
-			);
-			// Build the wrapper library only.
-			await runMsvcCommand(
-				`cd vendors\\cef\\build && "${CMAKE_BIN}" --build . --target libcef_dll_wrapper`,
-			);
+			await runMsvcCommand(recipe.configure);
+			await runMsvcCommand(recipe.build);
 		}
 
 		// Build process_helper binary for Windows

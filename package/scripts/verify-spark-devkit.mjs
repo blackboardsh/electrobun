@@ -18,7 +18,7 @@ const core = [
 ];
 const wrapper = [
 	"initWGPUView", "initWebview", "uiRunOnMainThread", "wgpuViewSetUIDestroyHandler",
-	"wgpuViewSetUIHandlers", "wgpuViewRequestFrame", "wgpuViewSetImeRect", "wgpuViewGetMetrics",
+	"wgpuViewSetUIHandlers", "wgpuViewRequestFrame", "wgpuViewRequestFrameAfter", "wgpuViewSetImeRect", "wgpuViewGetMetrics",
 	"wgpuViewGetNativeHandle", "wgpuViewBeginWindowDrag", "uiSetCursor",
 ];
 const extras = {

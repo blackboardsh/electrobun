@@ -83,6 +83,8 @@ jobs:
 
       # The three presenters embed portable MSL, GLSL and HLSL source. Build
       # the whole set once and distribute it to all six native devkits.
+      # Also translate the Kitchen ray fixture here. Each Mac still builds
+      # its own runners and tests the shaders against its local Metal device.
       - name: Generate GPU UI SDK shaders
         if: matrix.platform == 'linux-x64'
         run: |
@@ -428,19 +430,23 @@ jobs:
       - name: Install the Spark compiler dependencies
         run: npm ci --prefix package/src/browser/hop
 
-      - name: Install the Thunder shader translator
-        if: runner.os != 'Windows'
-        run: cargo install naga-cli --version 30.0.2 --locked
-
       - name: Fetch GPU UI SDK shaders
         uses: actions/download-artifact@v7
         with:
           name: spark-sdk-shaders
           path: ${{ runner.temp }}/spark-sdk-shaders
 
-      - name: Verify Spark bitmap and Metal presenter pixels
-        if: runner.os == 'macOS'
-        run: sh package/src/hop/native/test-macos-presenters.sh "$RUNNER_TEMP/spark-sdk-shaders"
+      # Linux builds SPIR-V locally. Manual releases can also target older
+      # tags whose Macs still translate the UI and ray fixture themselves.
+      - name: Install the Thunder shader translator
+        if: runner.os != 'Windows'
+        run: |
+          fixture="$RUNNER_TEMP/spark-sdk-shaders/ray-query.ts"
+          if [[ "$RUNNER_OS" == macOS && -s "$fixture" ]]; then
+            echo "ELECTROBUN_SPARK_RAY_FIXTURE=$fixture" >> "$GITHUB_ENV"
+          else
+            cargo install naga-cli --version 30.0.2 --locked
+          fi
 
       - name: Build for ${{ matrix.platform_name }}-${{ matrix.arch }}
         env:
@@ -449,6 +455,32 @@ jobs:
           ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
         run: node scripts/package-release.js
         working-directory: package
+
+      - name: Verify Spark bitmap and Metal presenter pixels
+        if: runner.os == 'macOS'
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          dawn="$(node -p "require('./package/dist/native-devkit.json').layout.runtime.wgpuLibrary")"
+          ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-macos-presenters.sh \
+            "$PWD/package/dist/$sdk/spark-native/shaders" "$PWD/package/dist/$dawn"
+
+      - name: Verify Linux UI frame scheduling
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_ui_frame.sh') != '')
+        run: bash package/src/native/linux/tests/run_ui_frame.sh
+
+      # A manual dispatch may build an old tag without the shared presenter.
+      - name: Verify Spark native UI presenters
+        if: runner.os != 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-presenters.mjs') != '')
+        shell: bash
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          node package/src/hop/native/test-presenters.mjs "package/dist/$sdk/spark-native/shaders"
+
+      - name: Verify Spark X11 exposure recovery
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/fixture/exposure/check.sh') != '')
+        run: bash package/src/hop/native/fixture/exposure/check.sh package/dist
 
       # Keep the matching original Mach-O files for atos and crash reports.
       # Separate from the electrobun-* release publication pattern.
@@ -575,6 +607,7 @@ jobs:
           export ZWASM_SRC="$PWD/package/src/hop/native/build/targets/x86_64-linux-gnu/zwasm"
           NAGA="$(command -v naga)"
           export NAGA
+          python3 -B package/src/hop/native/test-build-target.py
           node --test package/scripts/stage-spark-sdk.test.mjs package/scripts/stage-zig-sdk.test.mjs package/scripts/verify-spark-devkit.test.mjs package/scripts/spark-bundle.test.mjs
           node --test package/src/browser/gpu-ui/components/*.test.mjs
 
@@ -669,7 +702,14 @@ jobs:
 
       - name: Test Windows release validation contract
         if: matrix.platform == 'win32'
-        run: node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs
+        run: node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/windows-signing-batches.test.mjs
+        working-directory: package
+
+      # Exercise the extra certificate isolation/cleanup contract once. The
+      # signed updater E2E and batch tests still run on both architectures.
+      - name: Test Windows signing certificate lifecycle
+        if: matrix.platform == 'win32' && matrix.arch == 'x64' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
+        run: node --test scripts/windows-signing-test.test.mjs
         working-directory: package
 
       - name: Test Windows profile paths and WebView2 teardown
@@ -797,6 +837,9 @@ jobs:
         env:
           ELECTROBUN_UPDATER_E2E_RELAUNCH_TIMEOUT_MS: ${{ matrix.platform == 'win32' && '900000' || '300000' }}
           ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING: ${{ matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1' && '1' || '0' }}
+          # Only read-only signature queries opt in. Provisioning and cleanup
+          # retain the Windows PowerShell certificate provider.
+          ELECTROBUN_WINDOWS_SIGNING_PWSH: ${{ matrix.platform == 'win32' && matrix.arch == 'arm64' && '1' || '0' }}
         run: hutch scripts/test-vm.ts --architecture-only --reuse-devkit
 
       - name: Upload secondary architecture diagnostics

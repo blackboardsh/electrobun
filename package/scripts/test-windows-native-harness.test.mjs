@@ -113,9 +113,23 @@ test("manual workflow selects both native Windows hosts and needs no SDK build o
   assert.match(workflow, /uses: \.\/\.github\/actions\/install-hutch\n\s+with:\n\s+channel: canary/);
   assert.deepEqual([...workflow.matchAll(/^\s+run: (?!\|)(.+)$/gm)].map(match => match[1]), [
     "node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs",
+    "node --test package/scripts/windows-signing-batches.test.mjs package/scripts/windows-signing-test.test.mjs",
     "node scripts/test-windows-native-harness.mjs",
+    "node scripts/test-windows-ui-native.js",
   ]);
   assert.doesNotMatch(workflow, /submodules:|actions\/cache@|npm (?:ci|install)|build\.ts|dev:matrix|setup-zig|msvc-dev-cmd/);
   assert.match(workflow, /name: Retain native harness diagnostics\n\s+if: always\(\)/);
   assert.match(workflow, /path: \$\{\{ runner.temp \}\}\/electrobun-native-harness\/\*\*/);
+});
+
+test("the diagnostic installs a temporary test certificate only with both signing opt-ins", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/windows-native-harness.yml", import.meta.url), "utf8");
+  const guard = workflow.match(/name: Test Windows signing certificate lifecycle\n\s+if: (.+)/)?.[1];
+  assert.ok(guard);
+  for (const signing of [false, true]) {
+    for (const enabled of ["", "0", "1"]) {
+      const allowed = runInNewContext(guard, { inputs: { signing }, vars: { ELECTROBUN_WINDOWS_SIGNING_TESTS: enabled } });
+      assert.equal(allowed, signing && enabled === "1");
+    }
+  }
 });

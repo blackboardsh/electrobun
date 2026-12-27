@@ -3,10 +3,13 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
+// For a longer Windows baseline use SPARK_SOCKET_IDLE_MS=60000.
+const idleMs = Number(process.env.SPARK_SOCKET_IDLE_MS ?? 1200)
+assert.ok(Number.isSafeInteger(idleMs) && idleMs >= 0 && idleMs <= 600000)
 const server = createServer()
 let finished = false
 server.on('upgrade', (req, socket) => {
@@ -16,7 +19,12 @@ server.on('upgrade', (req, socket) => {
     )
     return
   }
-  assert.equal(req.url, '/test?q=1')
+  const push = req.url === '/test?q=1&wait=push'
+  const drain = req.url === '/test?q=1&wait=drain'
+  const echo = drain || push || req.url === '/test?q=1&wait=echo'
+  const partial = req.url === '/test?q=1&wait=partial'
+  const noClose = req.url === '/test?q=1&wait=no-close'
+  if (!echo && !partial && !noClose) assert.equal(req.url, '/test?q=1')
   const accept = createHash('sha1')
     .update(
       req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11',
@@ -27,6 +35,15 @@ server.on('upgrade', (req, socket) => {
       accept +
       '\r\n\r\n',
   )
+  if (push) setTimeout(() => socket.write(Buffer.from([129, 1, 88])), 50)
+  if (partial || noClose) {
+    // Leave one read incomplete and one normal close unacknowledged.
+    if (partial) socket.write(Buffer.from([129, 6, 88]))
+    socket.on('error', err => assert.equal(err.code, 'ECONNRESET'))
+    socket.on('end', () => socket.destroy())
+    socket.resume()
+    return
+  }
   let buf = Buffer.alloc(0)
   let step = 0
   let firstReceipt
@@ -39,6 +56,25 @@ server.on('upgrade', (req, socket) => {
       const op = buf[0]
       const payload = buf.subarray(6, 6 + n).map((v, i) => v ^ buf[2 + (i % 4)])
       buf = buf.subarray(6 + n)
+      if (echo) {
+        if (op === 136) {
+          // Acknowledge only if the queued application frame arrived first.
+          if (drain && step !== 1) {
+            socket.destroy()
+            return
+          }
+          socket.end(Buffer.from([136, 2, 3, 232]))
+          return
+        }
+        assert.equal(op, 129)
+        assert.equal(payload.toString(), 'X')
+        if (drain) {
+          ++step
+          continue
+        }
+        socket.write(Buffer.from([129, 1, 88]))
+        continue
+      }
       assert.equal(op, [129, 129, 129, 129, 138, 130, 136][step++])
       if (op === 129) {
         assert.equal(payload.toString(), ['one', 'two', 'three', 'spark'][step - 1])
@@ -80,7 +116,7 @@ server.on('upgrade', (req, socket) => {
 })
 // A cold Windows Zig cache can take longer than the entire runtime budget.
 // Compile before exposing the server, then time the actual client separately.
-const dir = mkdtempSync(join(tmpdir(), 'spark-sockets-'))
+const dir = await mkdtemp(join(tmpdir(), 'spark-sockets-'))
 const binary = join(dir, process.platform === 'win32' ? 'client.exe' : 'client')
 try {
   console.log('Compiling Spark socket tests')
@@ -92,10 +128,11 @@ try {
   await once(server, 'listening')
   const client = spawn(binary, [], {
     cwd: import.meta.dirname,
-    timeout: 120000,
+    timeout: 120000 + 2 * idleMs,
     stdio: 'inherit',
     env: {
       ...process.env,
+      SPARK_SOCKET_IDLE_MS: String(idleMs),
       SPARK_SOCKET_TEST_URL:
         'ws://127.0.0.1:' + server.address().port + '/test?q=1',
     },
@@ -105,5 +142,5 @@ try {
   assert.ok(finished)
 } finally {
   if (server.listening) server.close()
-  rmSync(dir, { recursive: true, force: true, maxRetries: 10 })
+  await rm(dir, { recursive: true, force: true, maxRetries: 10 })
 }

@@ -954,6 +954,9 @@ void releaseObjCObject(id objcObject) {
 @property(nonatomic, copy) NSArray *overlayCutouts;
 @property(nonatomic, strong) NSArray<NSString *> *navigationRules;
 @property(atomic, assign) uint32_t resizeGeneration;
+// Only the main thread writes this. Workers can sample the attachment
+// without accessing nsView or a borrowed callback context.
+@property(atomic, assign) uint64_t uiFrameGeneration;
 
 - (void)loadURL:(const char *)urlString;
 - (void)loadHTML:(const char *)htmlString;
@@ -3762,6 +3765,8 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, assign) UIViewTextCallback uiText;
 @property(nonatomic, assign) UIViewFrameCallback uiFrame;
 @property(nonatomic, strong) id uiDisplayLink;
+@property(nonatomic, strong) NSTimer *uiFrameTimer;
+@property(nonatomic, assign) BOOL uiFrameDeferred;
 @property(nonatomic, assign) NSRect uiImeRect;
 @property(nonatomic, assign) BOOL uiComposing;
 @property(nonatomic, assign) UIViewImeEdit uiImeEdit;
@@ -3776,6 +3781,9 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 @property(nonatomic, strong) NSMutableDictionary *uiA11yElements;
 @property(nonatomic, assign) BOOL uiA11yBuilt;
 - (void)uiRequestFrame;
+- (BOOL)uiRequestFrameAfter:(uint32_t)milliseconds;
+- (void)uiResetFrames;
+- (void)uiRetireFrames;
 @end
 
 @implementation EBAXElement
@@ -4063,9 +4071,64 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
 
 // ---- UI core: frames ----
 
+- (void)uiCancelFrameTimer {
+  if (!_uiFrameTimer && !_uiFrameDeferred) return;
+  [self.uiFrameTimer invalidate];
+  self.uiFrameTimer = nil;
+  self.uiFrameDeferred = NO;
+}
+
+- (void)uiResetFrames {
+  [self uiCancelFrameTimer];
+  [(CADisplayLink *)self.uiDisplayLink invalidate];
+  self.uiDisplayLink = nil;
+  self.uiFrameRequested = NO;
+}
+
+// Closure may race a queued frame request from the app thread.
+- (void)uiRetireFrames {
+  self.uiFrame = nullptr;
+  [self uiResetFrames];
+}
+
+// At most one one-shot belongs to a view. An immediate request takes
+// precedence over a blink deadline. Neither timer holds the attachment.
+- (BOOL)uiArmFrameTimer:(NSTimeInterval)delay {
+  [self uiCancelFrameTimer];
+  __weak WGPUInputView *weakView = self;
+  NSTimer *timer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *fired) {
+    WGPUInputView *view = weakView;
+    if (view.uiFrameTimer != fired) return;
+    view.uiFrameTimer = nil;
+    if (view.uiFrameRequested) {
+      // The ordinary 8 ms fallback when no display link is available.
+      [view uiOnDisplayLink:nil];
+    } else {
+      // A delayed request still goes through the normal frame pacer.
+      [view uiRequestFrame];
+    }
+  }];
+  if (!timer) return NO;
+  self.uiFrameTimer = timer;
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+  return YES;
+}
+
+- (BOOL)uiRequestFrameAfter:(uint32_t)milliseconds {
+  if (!self.uiFrame) return NO;
+  if (self.uiFrameRequested) return YES;
+  if (!self.window || self.isHiddenOrHasHiddenAncestor) {
+    [self uiCancelFrameTimer];
+    self.uiFrameDeferred = YES;
+    return YES;
+  }
+  return [self uiArmFrameTimer:milliseconds / 1000.0];
+}
+
 - (void)uiRequestFrame {
   if (!self.uiFrame || self.uiFrameRequested)
     return;
+  [self uiCancelFrameTimer];
   self.uiFrameRequested = YES;
   if (!self.uiDisplayLink && [self respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
     CADisplayLink *link = [self displayLinkWithTarget:self selector:@selector(uiOnDisplayLink:)];
@@ -4076,21 +4139,23 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
     // If drawing takes longer than a refresh interval, immediately rearming
     // from the display callback can starve the main queue indefinitely.
     // Give pending window commands, timers and webview events a turn.
+    __weak WGPUInputView *weakView = self;
+    __weak CADisplayLink *weakLink = self.uiDisplayLink;
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (self.uiFrameRequested && self.uiFrame)
-        ((CADisplayLink *)self.uiDisplayLink).paused = NO;
+      WGPUInputView *view = weakView;
+      CADisplayLink *link = weakLink;
+      if (view.uiFrameRequested && view.uiDisplayLink == link)
+        link.paused = NO;
     });
-  } else {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC),
-                   dispatch_get_main_queue(), ^{
-                     [self uiOnDisplayLink:nil];
-                   });
+  } else if (![self uiArmFrameTimer:0.008]) {
+    self.uiFrameRequested = NO;
   }
 }
 
 - (void)uiOnDisplayLink:(id)link {
-  if (self.uiDisplayLink)
-    ((CADisplayLink *)self.uiDisplayLink).paused = YES;
+  if (link != self.uiDisplayLink) return;
+  ((CADisplayLink *)link).paused = YES;
+  if (!self.uiFrameRequested) return;
   self.uiFrameRequested = NO;
   if (self.uiFrame)
     self.uiFrame(self.uiCtx, CACurrentMediaTime());
@@ -4100,8 +4165,37 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   [super setFrameSize:newSize];
   if (self.uiFrame) {
     // render synchronously so live resize never shows stale content
+    if (!self.uiFrameRequested) [self uiCancelFrameTimer];
     self.uiFrame(self.uiCtx, CACurrentMediaTime());
   }
+}
+
+- (void)viewDidHide {
+  [super viewDidHide];
+  if (self.uiFrameTimer && !self.uiFrameRequested) {
+    [self uiCancelFrameTimer];
+    self.uiFrameDeferred = YES;
+  }
+}
+
+- (void)viewDidUnhide {
+  [super viewDidUnhide];
+  if (self.uiFrameDeferred && self.window) [self uiRequestFrame];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+  if (self.window && self.window != window) {
+    const BOOL resume = self.uiFrameRequested || self.uiFrameTimer || self.uiFrameDeferred;
+    [self uiResetFrames];
+    self.uiFrameDeferred = resume;
+  }
+  [super viewWillMoveToWindow:window];
+}
+
+- (void)viewDidMoveToWindow {
+  [super viewDidMoveToWindow];
+  if (self.window && self.uiFrameDeferred && !self.isHiddenOrHasHiddenAncestor)
+    [self uiRequestFrame];
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -4365,6 +4459,7 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   self.pendingFileReceiver = nil;
   // Native window closure does not wait for a threadsafe JS close callback.
   // Retire the UI attachment while its view and Metal layer are still alive.
+  [(WGPUInputView *)self.nsView uiRetireFrames];
   UIViewDestroyCallback destroy = self.uiDestroy;
   void *destroyCtx = self.uiDestroyCtx;
   self.uiDestroy = nullptr;
@@ -8173,11 +8268,13 @@ static void closeWebviewDownloads(NSWindow *owner) {
   }
 }
 
-static void closeFileDrags(NSWindow *owner) {
+static void closeGPUInteractions(NSWindow *owner) {
   for (NSWindow *window in owner ? @[owner] : NSApp.windows) {
     for (NSView *view in [window.contentView.subviews copy])
-      if ([view isKindOfClass:WGPUInputView.class])
+      if ([view isKindOfClass:WGPUInputView.class]) {
+        [(WGPUInputView *)view uiRetireFrames];
         [(WGPUInputView *)view ebCloseFileDrags];
+      }
   }
 }
 
@@ -8192,7 +8289,7 @@ static void closeFileDrags(NSWindow *owner) {
   (void)notification;
   g_eventLoopStopping.store(true);
   closeWebviewDownloads(nil);
-  closeFileDrags(nil);
+  closeGPUInteractions(nil);
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
   g_appearanceChanges.set(nullptr);
@@ -8306,7 +8403,7 @@ static void closeFileDrags(NSWindow *owner) {
     host.webFocusClosing = YES;
     host.reportedWebFocus = nil;
     closeWebviewDownloads(window);
-    closeFileDrags(window);
+    closeGPUInteractions(window);
     electrobun::closeSavePanels(window);
     electrobun::windowClosing(window);
   }
@@ -8535,7 +8632,7 @@ extern "C" void stopEventLoop() {
       electrobun::closeWebviewOutputs();
       closeWebviewDownloads(nil);
       g_powerChanges.set(nullptr);
-      closeFileDrags(nil);
+      closeGPUInteractions(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
@@ -8550,7 +8647,7 @@ extern "C" void stopEventLoop() {
       electrobun::closeWebviewOutputs();
       closeWebviewDownloads(nil);
       g_powerChanges.set(nullptr);
-      closeFileDrags(nil);
+      closeGPUInteractions(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
@@ -8931,6 +9028,9 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     WGPUInputView *view = uiInputViewOf(abstractView);
     if (!view)
       return;
+    const bool replaceFrames = !frame || view.uiCtx != ctx || view.uiFrame != frame;
+    if (replaceFrames)
+      [view uiResetFrames];
     if (view.uiCtx != ctx || !pointer) {
       view.uiImeEdit = nullptr;
       view.uiImeRanges = nullptr;
@@ -8946,11 +9046,8 @@ extern "C" void wgpuViewSetUIHandlers(AbstractView *abstractView, void *ctx,
     view.uiKey = key;
     view.uiText = text;
     view.uiFrame = frame;
-    if (!frame && view.uiDisplayLink) {
-      [(CADisplayLink *)view.uiDisplayLink invalidate];
-      view.uiDisplayLink = nil;
-      view.uiFrameRequested = NO;
-    }
+    if (replaceFrames)
+      abstractView.uiFrameGeneration += 1;
   });
 }
 
@@ -9046,9 +9143,27 @@ extern "C" uint32_t electrobunNativeDragFiles(void *ptr, uint32_t viewId,
 
 // Request one frame callback at the next display refresh (any thread).
 extern "C" void wgpuViewRequestFrame(AbstractView *abstractView) {
-  runOnMainThreadAsyncVoid(^{
+  if (NSThread.isMainThread) {
     [uiInputViewOf(abstractView) uiRequestFrame];
+    return;
+  }
+  // An old app-thread request must not consume a new attachment's timer,
+  // even if the next attachment reuses the previous context address.
+  const uint64_t generation = abstractView.uiFrameGeneration;
+  __weak AbstractView *weakOwner = abstractView;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    AbstractView *owner = weakOwner;
+    if (owner && owner.uiFrameGeneration == generation)
+      [uiInputViewOf(owner) uiRequestFrame];
   });
+}
+
+// Called synchronously at the end of a native UI frame, with the UI lock
+// held. Never dispatch to another thread or keep the borrowed AbstractView.
+extern "C" bool wgpuViewRequestFrameAfter(AbstractView *abstractView, uint32_t delayMs) {
+  if (!NSThread.isMainThread || !delayMs || delayMs > 500 || abstractView.isRemoved)
+    return false;
+  return [uiInputViewOf(abstractView) uiRequestFrameAfter:delayMs];
 }
 
 // Install only on the attachment that registered the original callbacks.

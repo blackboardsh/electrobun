@@ -19,6 +19,9 @@ struct LinuxUI {
 // Mount, paint and release all run on the event thread, like the native
 // view's input callbacks. Child documents have independent contexts/atlases.
 static LinuxUI presenters[33];
+#ifdef HOP_SPARK_RUNNER
+extern "C" void thunderPrepareSoftwareUI();
+#endif
 
 extern "C" void *componentNativeCreate(unsigned slot, void *view) {
     if (!view || slot >= sizeof(presenters) / sizeof(*presenters)) return nullptr;
@@ -39,7 +42,13 @@ extern "C" void *componentNativeCreate(unsigned slot, void *view) {
         ui = {};
         return nullptr;
     }
-    if (!forceSoftware() && !ui.gpu.open(ui.display, (Window)ui.window)) ui.gpu.close();
+    bool driverless = forceSoftware();
+    if (!driverless && !ui.gpu.open(ui.display, (Window)ui.window, driverless)) ui.gpu.close();
+#ifdef HOP_SPARK_RUNNER
+    // Only the root slot precedes WebKit initialization. A child that cannot
+    // use this visual or shader must not change the rest of the application.
+    if (!slot && driverless) thunderPrepareSoftwareUI();
+#endif
     return &ui;
 }
 
@@ -80,11 +89,13 @@ extern "C" bool componentNativeRender(LinuxUI *ui, unsigned w, unsigned h, float
         return len == size_t(w)*h*4 && presentBitmap(ui->window, ui->display, w, h, bytes);
     }
     if (componentNativeSoftware(ui) || len % 224 || len > INT32_MAX ||
-        (imageCount && !images) || (layerCount && !layers)) return false;
+        imageCount > len / 224 || (imageCount && !images) || (layerCount && !layers)) return false;
     // An unavailable optional blur pass falls back for this frame only.
     if (!ui->gpu.blurProgram) for (size_t i=0; i<layerCount; ++i)
         if (layers[i][1] == 2) return false;
-    if (ui->gpu.draw(w, h, scale, bytes, len, images, imageCount, layers, layerCount)) return true;
+    LinuxGL::FramePictures frame;
+    if ((imageCount || ui->gpu.pictures) && !frame.prepare(images, imageCount)) return false;
+    if (ui->gpu.draw(frame, w, h, scale, bytes, len, images, imageCount, layers, layerCount)) return true;
     // Returning false tells the shared presenter to rasterize this same frame.
     ui->gpu.close();
     return false;

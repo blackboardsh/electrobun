@@ -26,6 +26,15 @@ static unsigned uiFrames;
 }
 @end
 
+// The queue and drawable are valid, but texture creation through the layer's
+// nil device returns nil. Exercise failure without exhausting system memory.
+@interface MissingUploadLayer : CAMetalLayer
+@property(nonatomic,strong) id<CAMetalDrawable> drawable;
+@end
+@implementation MissingUploadLayer
+-(id<CAMetalDrawable>)nextDrawable { return self.drawable; }
+@end
+
 // Read the drawable, not the backing texture. This also checks that the
 // retained pixels were copied onto each fresh drawable.
 static NSData *readback(MetalUI &m, TestLayer *layer) {
@@ -38,6 +47,66 @@ static NSData *readback(MetalUI &m, TestLayer *layer) {
     [blit endEncoding];
     [cmd commit]; [cmd waitUntilCompleted];
     return cmd.error ? nil : [NSData dataWithBytes:frame.contents length:w*h*4];
+}
+
+static int checkBitmapFailure(MetalUI &m, TestLayer *layer) {
+    uint8_t pixels[64*64*4] = {};
+    for (size_t i=0; i<sizeof(pixels); i+=4) pixels[i]=pixels[i+3]=255;
+    const auto before=m.frames;
+    @autoreleasepool {
+        auto missing=[MissingUploadLayer layer];
+        missing.device=nil;
+        missing.drawable=[layer nextDrawable];
+        if (!missing.drawable || missing.device) return 26;
+        m.uiLayer=missing;
+        bool ok=m.thunderUIRender(64,64,1,pixels,sizeof(pixels),true);
+        m.uiLayer=layer;
+        if (ok || m.frames!=before || m.uiBitmap) return 27;
+    }
+    // A failed bitmap upload must not poison later submissions.
+    if (!m.thunderUIRender(64,64,1,pixels,sizeof(pixels),true) || m.frames!=before+1) return 28;
+    auto actual=readback(m,layer);
+    const uint8_t red[]={0,0,255,255};
+    if (!actual || memcmp(actual.bytes,red,sizeof red)!=0) return 29;
+    return 0;
+}
+
+// Compare the folded image parameters emitted by gpu.zig with the original
+// full-size opacity layer, including the intermediate UNORM rounding.
+static int compareImageOpacity(MetalUI &m, TestLayer *layer) {
+    uint8_t texels[]={128,0,0,128, 0,192,0,192, 0,0,255,255, 0,0,0,0};
+    const uintptr_t images[][6]={{1,2,1,2,2,(uintptr_t)texels}};
+    const uint32_t ops[][2]={{1,1},{2,0}};
+    for (int i=0;i<4;++i) @autoreleasepool {
+        float p[3][56]={};
+        for (auto &r:p) {
+            r[2]=r[3]=r[6]=r[7]=64;
+            r[32]=r[35]=1;
+            r[42]=r[43]=64;
+        }
+        p[0][15]=1; // black
+        auto &img=p[1];
+        img[38]=6;
+        img[28]=.75f;
+        img[29]=i%2;
+        img[54]=img[55]=1;
+        img[8]=img[9]=img[10]=img[11]=11.5f;
+        p[2][38]=7;
+        p[2][28]=i<2 ? .5f : .0625f;
+        if (!m.thunderUIRender(64,64,1,p,sizeof(p),false,images,1,ops,2) || !m.layers[0]) return 30;
+        auto expected=readback(m,layer);
+        img[30]=img[28];
+        img[31]=p[2][28];
+        img[28]*=img[31];
+        if (!m.thunderUIRender(64,64,1,p,2*sizeof(*p),false,images,1) || m.layers[0]) return 31;
+        auto actual=readback(m,layer);
+        if (expected.length!=64*64*4 || actual.length!=expected.length) return 32;
+        const auto *a=static_cast<const uint8_t *>(actual.bytes);
+        const auto *b=static_cast<const uint8_t *>(expected.bytes);
+        if (!b[(16*64+16)*4+2] || b[2]) return 33; // visible image and clear rounded corner
+        for (NSUInteger j=0;j<expected.length;++j) if (abs(a[j]-b[j])>1) return 34;
+    }
+    return 0;
 }
 
 static int compareRetained(id<MTLDevice> device) {
@@ -199,6 +268,8 @@ int main() {
         if (!m.layers[0] || m.layers[1]) return 8;
         // The retained texture must be released after dismissing the scrim.
         if (!m.thunderUIRender(64,64,1,scene,sizeof(scene),false) || m.layers[0]) return 9;
+        if (int code=checkBitmapFailure(m,layer)) return code;
+        if (int code=compareImageOpacity(m,layer)) return code;
         m.thunderUIRelease();
         return compareRetained(layer.device);
     }

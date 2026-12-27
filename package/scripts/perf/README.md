@@ -9,10 +9,17 @@ hutch test:perf --suite app --devkit dist --samples 5 --idle-seconds 10
 hutch test:perf --suite app --devkit dist --samples 5 --cpu
 hutch test:perf --suite app --devkit dist --baseline-devkit ../baseline --order abba --samples 8
 hutch test:perf --suite app --devkit dist --input --samples 5
+hutch test:perf --suite app --devkit dist --editor --samples 6
+hutch test:perf --suite app --devkit dist --editor --metal-timing --samples 6
 hutch test:perf --suite ipc --devkit dist --samples 30
 ```
 
-The equivalent direct entrypoint is `node scripts/perf/run.mjs`. The [UI suite](ui/README.md)
+The equivalent direct entrypoint is `node scripts/perf/run.mjs`. With
+`--editor` or `--input`, [Metal timing](app/README.md#metal-timing-during-input)
+reports submission, GPU execution and available presentation timestamps
+separately from guest acknowledgement.
+
+The [UI suite](ui/README.md)
 checks pixel parity and times layout, large editor interactions and CPU frame
 preparation. [Studio](app/README.md) measures both guest formats on macOS.
 [IPC](ipc/README.md) exercises a real WebView. The DOM acknowledgment and next
@@ -20,6 +27,8 @@ animation callback are input-response proxies. Measure physical input and scanou
 externally. For Spark host counters enable HOP_UI_PROFILE=1. The macOS app suite with
 `--input` uses a separate instrumented button app to measure AppKit event
 dispatch through a guest response observed in the window title.
+Use `--editor` for verified insertions halfway through 2,000 lines of code.
+These acknowledgements can arrive before rendering finishes.
 
 For Metal timing, run a single macOS Spark UI process with
 `HOP_UI_METAL_TIMING=1` and redirect stderr to metal.log. Run
@@ -28,7 +37,10 @@ encoding and available presentation times. Zero presentation timestamps
 are excluded. Submission time alone cannot establish GPU execution time.
 
 Save stdout as JSON. Paired app runs keep both sets of raw samples and binary
-digests together. Use history for single-build runs only. Add `--history /path/to/history.jsonl --runner mac1-2x-ac`
+digests together. Use [paired history](app/README.md#paired-history) with
+`--baseline-devkit /path/to/control --paired-history pairs.jsonl --runner mac1-2x-60hz-ac`
+to track reversed-order comparisons and calibrate advisories from same-build runs.
+Use a separate file for single-build runs. Add `--history /path/to/history.jsonl --runner mac1-2x-ac`
 to append metrics and compare against up to 12 prior invocations with the same
 settings. Choose a separate runner label for each display, backend and power
 configuration. Use a consistent devkit location and record the exact binary

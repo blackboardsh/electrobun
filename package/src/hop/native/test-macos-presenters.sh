@@ -21,3 +21,10 @@ for test in component_bitmap_test component_metal_test; do
         fi
     }
 done
+
+# Verify the optional hook against the exact Dawn image staged for this SDK.
+# This needs no display or Metal adapter on the build runner.
+if [ -n "${2:-}" ]; then
+    cd ../../ui-core
+    ELECTROBUN_UI_TEST_DAWN="$2" "${ZIG:-zig}" build test -Dtest-filter="Dawn Metal" --summary all
+fi

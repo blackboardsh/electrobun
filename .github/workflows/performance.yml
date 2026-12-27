@@ -1,10 +1,13 @@
 name: Spark performance and test impact
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       baseline:
-        description: Last full green commit SHA for comparable coverage
+        description: Last full green commit SHA, or auto for the latest green ancestor tag
         required: true
+        default: auto
         type: string
   schedule:
     - cron: '35 8 * * 2,5'
@@ -13,6 +16,7 @@ env:
   HUTCH_RUNTIME: bun
 permissions:
   contents: read
+  actions: read
 jobs:
   report:
     runs-on: ubuntu-24.04
@@ -25,6 +29,28 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
+      # Archive the original forecast before any benchmark or test results.
+      # Release jobs never depend on this report or use it to skip checks.
+      - name: Forecast from a comparable release
+        if: github.event_name != 'schedule'
+        env:
+          BASE: ${{ inputs.baseline || 'auto' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$BASE" == auto ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&status=success&per_page=30" > "$RUNNER_TEMP/green.json"
+            node package/scripts/test-impact-forecast.mjs "$GITHUB_SHA" < "$RUNNER_TEMP/green.json" > impact.json
+          else
+            [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || exit 1
+            node package/scripts/test-impact.mjs "$BASE" HEAD > impact.json
+          fi
+          if [[ ! -s impact.json ]]; then rm -f impact.json; fi
+      - uses: actions/upload-artifact@v6
+        if: github.event_name != 'schedule' && hashFiles('impact.json') != ''
+        with:
+          name: impact-forecast-${{ github.run_attempt }}
+          path: impact.json
+          if-no-files-found: error
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
@@ -32,15 +58,8 @@ jobs:
         run: python3 -B -m unittest discover -s package/scripts/perf/app
       - name: Test report tools
         run: node --test package/scripts/test-impact*.test.mjs package/scripts/perf/*.test.mjs package/scripts/perf/*/*.test.mjs
-      - name: Report only, always preserve full coverage
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          BASE: ${{ inputs.baseline }}
-        run: |
-          [[ "$BASE" =~ ^[a-fA-F0-9]{40}$ ]] || exit 1
-          node package/scripts/test-impact.mjs "$BASE" HEAD > impact.json
       - name: Restore advisory benchmark history
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/perf.jsonl
@@ -51,6 +70,7 @@ jobs:
           ZIG_BINARY: zig
         run: |
           node package/scripts/perf/run.mjs --suite ui --history "$RUNNER_TEMP/perf.jsonl" --runner ubuntu-24.04 > ui.json
+          cp "$RUNNER_TEMP/perf.jsonl" ui-history.jsonl
           node -e 'const {comparison:c}=require("./ui.json"); console.log("Matched prior runs", c.priorRuns); console.table(c.alerts)' >> "$GITHUB_STEP_SUMMARY"
       - name: Save advisory benchmark history
         if: github.ref == 'refs/heads/main'
@@ -64,4 +84,5 @@ jobs:
           path: |
             impact.json
             ui.json
+            ui-history.jsonl
           if-no-files-found: error

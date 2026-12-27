@@ -17,6 +17,25 @@ const mappings = [
 	["build (", "architecture-checks", /^Test secondary (Linux|desktop) architecture against release devkit$/],
 	["build (", "spark-kitchen", /^Test Spark Kitchen with the (Linux )?release devkit$/],
 	["build (", "test:native-symbol-contract", /^Test cross-platform native symbol contracts$/],
+	// These standalone checks can attribute failures. They do not contribute
+	// to the candidate-time estimate or change the historical baseline matrix.
+	["build (", "test:rust-webview-observations", /^Test Rust Kitchen callback isolation$/],
+	["build (", "test:go-webview-observations", /^Test Go Kitchen callback isolation$/],
+	["build (", "test:zig-webview-observations", /^Test Zig Kitchen callback isolation$/],
+	["build (", "launcher-arguments", /^Test launcher application argument forwarding$/],
+	["build (", "test:windows-launcher-identity", /^Test Windows release launcher identity and full exit status$/, ["win"]],
+	["build (", "test:windows-release-contract", /^Test Windows release validation contract$/, ["win"]],
+	["build (", "windows-signing-certificates", /^Test Windows signing certificate lifecycle$/, ["win"]],
+	["build (", "headless-installer", /^Test unattended installation with native release artifacts$/],
+	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Linux$/, ["linux"]],
+	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Windows$/, ["win"]],
+	["build (", "spark-sidecars", /^Test packaged Spark sidecars in both optimization modes$/, ["macos"]],
+	["build (", "spark-sockets", /^Verify Spark socket delivery on Windows and macOS$/, ["macos", "win"]],
+	["build (", "spark-sdk", /^Verify portable Spark SDK and projected Zig host$/, ["linux"]],
+	["build (", "spark-metal-presenters", /^Verify Spark bitmap and Metal presenter pixels$/, ["macos"]],
+	["build (", "spark-native-presenters", /^Verify Spark native UI presenters$/, ["linux", "win"]],
+	["build (", "spark-x11-exposure", /^Verify Spark X11 exposure recovery$/, ["linux"]],
+	["build (", "linux-ui-frame", /^Verify Linux UI frame scheduling$/, ["linux"]],
 	["spark-cross-bundle / launch (", "spark-cross-bundle", /^Run downloaded (Linux bundle on X11|Windows bundle on the interactive desktop|desktop bundle)$/],
 	["desktop-smoke / smoke (", "desktop-smoke", /^Smoke published templates \((Linux|macOS|Windows)\)$/],
 	["template-acceptance (", "template-acceptance", /^Accept published templates on (Linux|desktop)$/],
@@ -27,7 +46,8 @@ export function groupFor(job, step) {
 		/\b(ubuntu|linux)-/.test(job) ? "linux" :
 		/\bmacos-/.test(job) ? "macos" :
 		/\bwindows-/.test(job) ? "win" : null;
-	const match = mappings.find(([prefix, , pattern]) => job.startsWith(prefix) && pattern.test(step));
+	const match = mappings.find(([prefix, , pattern, targets]) =>
+		job.startsWith(prefix) && pattern.test(step) && (!targets || targets.includes(platform)));
 	return platform && match ? platform + "/" + match[1] : null;
 }
 
@@ -44,7 +64,7 @@ export function collect(run, pages) {
 		new Set(jobs.map(job => job.run_attempt)).size !== run.run_attempt) {
 		throw Error("Incomplete job history for " + run.id + ". Fetch all attempts and pages.");
 	}
-	const seen = new Set();
+	const seen = new Map();
 	const failures = [];
 	const successfulSteps = [];
 	let runnerSeconds = 0;
@@ -57,8 +77,12 @@ export function collect(run, pages) {
 		// GitHub can carry a prior job forward with a new job ID and the
 		// same name and execution times. Count the physical execution once.
 		const key = JSON.stringify([job.name, job.started_at, job.completed_at, job.conclusion]);
-		if (seen.has(key)) continue;
-		seen.add(key);
+		const steps = JSON.stringify(job.steps.map(s => [s.name, s.started_at, s.completed_at, s.conclusion]));
+		if (seen.has(key)) {
+			if (seen.get(key) !== steps) throw Error("Ambiguous carried job: " + job.name);
+			continue;
+		}
+		seen.set(key, steps);
 		runnerSeconds += seconds(job);
 		const record = step => ({ attempt: job.run_attempt, job: job.name, step: step?.name ?? null,
 			group: step ? groupFor(job.name, step.name) : null });
@@ -76,18 +100,64 @@ export function collect(run, pages) {
 	return { runnerSeconds, failures, successfulSteps };
 }
 
-// Count the known release matrix by distinct job per suite. This guard also
-// flags renamed or missing test steps before accepting a new baseline.
-const coverage = {
-	"test:managed-services": 3, "ui-core": 5, "test:warren": 1, "test:warren:browser": 1,
-	"test:vm": 3, "architecture-checks": 3, "spark-kitchen": 6, "test:native-symbol-contract": 1,
-	"spark-cross-bundle": 6, "desktop-smoke": 6, "template-acceptance": 6,
-};
+// A different platform, a repeated target or a partial UI job must not
+// replace a missing release check. Accept explicit target labels and the
+// expanded Actions matrix tuples. An unknown layout cannot certify a base.
+const coverage = new Map();
+function requireCheck(suite, step, ...jobs) {
+	if (!coverage.has(suite)) coverage.set(suite, []);
+	coverage.get(suite).push({ step, jobs });
+}
+requireCheck("test:warren", "Test DOM reconciliation", "warren / browser");
+requireCheck("test:warren:browser", "Test browser selection and interaction state", "warren / browser");
+for (const [runner, os, arch, platform, name, display] of [
+	["ubuntu-24.04", "linux", "x64", "linux", "linux", "Linux"],
+	["ubuntu-24.04-arm", "linux", "arm64", "linux", "linux", "Linux"],
+	["macos-26", "macos", "arm64", "darwin", "darwin", "macOS"],
+	["macos-15-intel", "macos", "x64", "darwin", "darwin", "macOS"],
+	["windows-2022", "windows", "x64", "win32", "win", "Windows"],
+	["windows-11-arm", "windows", "arm64", "win32", "win", "Windows"],
+]) {
+	const target = os + "-" + arch;
+	const linux = os === "linux";
+	const primary = arch === (os === "macos" ? "arm64" : "x64");
+	const build = [`build (${runner}, ${platform}, ${arch}, ${name}, ${os === "windows" ? "win" : os})`, `build (${target})`];
+	if (primary) {
+		requireCheck("test:managed-services", "Test managed SDKs, native Insights, and lifecycle adapter",
+			`Managed SDK and native core (${target})`);
+		requireCheck("test:vm", linux ? "Run Linux desktop tests" : "Run VM validation (macOS and Windows desktop)",
+			`test-vm / test:vm (${runner})`);
+	} else {
+		requireCheck("architecture-checks", `Test secondary ${linux ? "Linux" : "desktop"} architecture against release devkit`, ...build);
+	}
+	if (target !== "macos-x64") {
+		requireCheck("ui-core", "Test", "ui-core / " + target);
+		requireCheck("ui-core", "Compare native and Wasm component frames (CPU)", "ui-core / " + target);
+	}
+	if (target === "linux-x64") {
+		requireCheck("ui-core", "Test component input in WebKit and Chromium", "ui-core / " + target);
+		requireCheck("test:native-symbol-contract", "Test cross-platform native symbol contracts", ...build);
+	}
+	requireCheck("spark-kitchen", `Test Spark Kitchen with the ${linux ? "Linux " : ""}release devkit`, ...build);
+	requireCheck("spark-cross-bundle", linux ? "Run downloaded Linux bundle on X11" :
+		os === "windows" ? "Run downloaded Windows bundle on the interactive desktop" : "Run downloaded desktop bundle",
+		`spark-cross-bundle / launch (${runner}, ${target}, ${arch})`, `spark-cross-bundle / launch (${target})`);
+	// The last smoke field names Python's architecture. Windows ARM uses x64 Python.
+	const pythonArch = os === "windows" ? "x64" : arch;
+	requireCheck("desktop-smoke", `Smoke published templates (${display})`,
+		`desktop-smoke / smoke (${runner}, ${target}, ${pythonArch})`, `desktop-smoke / smoke (${target})`);
+	requireCheck("template-acceptance", "Accept published templates on " + (linux ? "Linux" : "desktop"),
+		`template-acceptance (${runner}, ${target})`, `template-acceptance (${target})`);
+}
+
 function gaps(steps) {
-	return Object.keys(coverage).filter(suite => {
-		const matching = steps.filter(s => s.group.endsWith("/" + suite));
-		return new Set(matching.map(s => s.job)).size !== coverage[suite];
-	});
+	const missing = [];
+	for (const [suite, expected] of coverage) {
+		const actual = steps.filter(s => s.group.endsWith("/" + suite));
+		if (actual.length !== expected.length || expected.some(({ step, jobs }) =>
+			!actual.some(s => s.step === step && jobs.includes(s.job)))) missing.push(suite);
+	}
+	return missing;
 }
 
 // Only these validation steps are candidates for comparing manual test costs.

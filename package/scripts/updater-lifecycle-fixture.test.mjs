@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { windowsSigningTargets } from "./windows-signing-test.mjs";
 import { assertLifecycleInstallation, assertLifecycleProfile } from "./updater-lifecycle-host.mjs";
 import {
 	parseUpdaterLifecycleBackend,
@@ -74,6 +75,61 @@ test("install-uninstall focus builds only v1 and requires launch before cleanup"
 			assert.deepEqual(calls, ["prepare", "signer", "build-v1", ...(windowsHeadless ? ["publish"] : []),
 				"install", "probe", ...(failedOperation === "probe" ? [] : ["uninstall"])]);
 		}
+	}
+});
+
+test("signed lifecycle verifies each build before tamper probes and cleans extracted trees even on failure", async t => {
+	const pe = Buffer.alloc(128);
+	pe.writeUInt16LE(0x5a4d, 0);
+	pe.writeUInt32LE(80, 0x3c);
+	pe.writeUInt32LE(0x00004550, 80);
+	for (const scenario of ["initial", "headless", "later", "failure"]) {
+		const temporaryRoot = project(t);
+		const root = join(temporaryRoot, "release");
+		const build = join(temporaryRoot, "build", "stable-win-arm64");
+		const version = scenario === "later" ? "2.0.0" : "1.0.0";
+		const headless = scenario === "headless";
+		const actions = [];
+		mkdirSync(root);
+		mkdirSync(join(build, "App"), { recursive: true });
+		for (const path of ["App/launcher.exe", "App-Setup.exe", "unsigned-staging.exe"]) writeFileSync(join(build, path), pe);
+		for (const name of ["stable-win-arm64-update.json", "stable-win-arm64-App.tar.zst", "win-arm64-App.zip"]) {
+			writeFileSync(join(root, name), "");
+		}
+		if (headless) writeFileSync(join(root, "win-arm64-App-Headless-Setup.exe"), pe);
+		const inspect = runInNewContext(`${lifecycleFunction("async function inspectArtifacts(", "\nasync function publishRelease(")}\ninspectArtifacts`, {
+			assert, basename, join, readdirSync, mkdirSync, rmSync, pathExists: existsSync, windowsSigningTargets,
+			temporaryRoot, devkitRoot: temporaryRoot, systemTarBinary: () => "tar", executableSuffix: ".exe",
+			CHANNEL: "stable", INITIAL_VERSION: "1.0.0", artifactAppName: "App", identifier: "app", windowsHeadless: headless,
+			platform: { updatePlatform: "win", updateArch: "arm64", isInstaller: name => name.endsWith(".zip") },
+			readJson: () => ({ schemaVersion: 1, identifier: "app", channel: "stable", platform: "win", arch: "arm64",
+				hash: "abc", version, artifact: { file: "stable-win-arm64-App.tar.zst" } }),
+			readCompressedTarIdentity() {}, inspectLifecycleChecksum: () => ({}),
+			exactlyOne: values => { assert.equal(values.length, 1); return values[0]; },
+			removeTreeWithRetry: path => rmSync(path, { recursive: true }),
+			run: (_, args) => {
+				if (args[0] === "decompress") writeFileSync(args[4], "");
+				else writeFileSync(join(args[3], args[4] ?? "uninstall"), pe);
+			},
+			windowsTestSigner: {
+				verifyGroups(groups) {
+					actions.push("verify");
+					assert.deepEqual(Array.from(groups, group => group.files.map(path => basename(path)).join(",")), [
+						"launcher.exe,App-Setup.exe", ...(headless ? ["win-arm64-App-Headless-Setup.exe"] : []),
+						"uninstall", "App-Setup.exe",
+					]);
+					for (const { files } of groups) for (const path of files) assert.ok(existsSync(path));
+					if (scenario === "failure") throw new Error("signature rejected");
+				},
+				verifyTamperRejected(path) { assert.ok(existsSync(path)); actions.push(basename(path)); },
+			},
+		});
+		const release = inspect(root, version, scenario, undefined, temporaryRoot);
+		if (scenario === "failure") await assert.rejects(release, /signature rejected/);
+		else await release;
+		assert.deepEqual(actions, ["verify", ...(headless ? ["win-arm64-App-Headless-Setup.exe"] : []),
+			...(["initial", "headless"].includes(scenario) ? ["App-Setup.exe"] : [])]);
+		assert.equal(existsSync(join(temporaryRoot, `signed-artifacts-${scenario}`)), false);
 	}
 });
 

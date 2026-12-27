@@ -2,6 +2,8 @@
 // Bounded mailboxes avoid tying up the UI thread behind socket I/O.
 const std = @import("std");
 const Io = std.Io;
+const builtin = @import("builtin");
+const wait_test = if (builtin.is_test) @import("socket_wait_test.zig") else struct {};
 const a = std.heap.c_allocator;
 const Connection = std.http.Client.Connection;
 const max_message = 1048576;
@@ -27,6 +29,8 @@ const WriteBurst = struct {
     }
 };
 
+const WorkerWake = if (builtin.os.tag == .windows) WindowsWake else WakePipe;
+
 // Keep both descriptors alive until the session and watchdog have joined.
 // A full pipe is already readable. Its bytes are hints to recheck the queues,
 // never message counts. If no descriptors are available keep polling as before.
@@ -35,9 +39,8 @@ const WakePipe = struct {
     fds: [2]c_int = .{ -1, -1 },
 
     fn init() WakePipe {
-        if (@import("builtin").os.tag == .windows) return .{};
         var pipe = WakePipe{};
-        if (@import("builtin").os.tag == .linux) {
+        if (builtin.os.tag == .linux) {
             if (std.c.pipe2(&pipe.fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return .{};
         } else {
             if (std.c.pipe(&pipe.fds) != 0) return .{};
@@ -55,15 +58,18 @@ const WakePipe = struct {
         return pipe;
     }
 
+    fn enabled(pipe: *const WakePipe) bool {
+        return pipe.fds[0] >= 0;
+    }
+
     fn deinit(pipe: WakePipe) void {
-        if (@import("builtin").os.tag == .windows) return;
         for (pipe.fds) |fd| if (fd >= 0) {
             _ = std.c.close(fd);
         };
     }
 
     fn notify(pipe: *WakePipe) void {
-        if (@import("builtin").os.tag == .windows or pipe.fds[1] < 0) return;
+        if (pipe.fds[1] < 0) return;
         if (pipe.pending.swap(true, .acq_rel)) return;
         while (true) switch (std.c.errno(std.c.write(pipe.fds[1], "x", 1))) {
             .SUCCESS, .AGAIN => return,
@@ -96,39 +102,135 @@ const WakePipe = struct {
     }
 };
 
-// Zig opens native AFD endpoints directly. They are not Winsock SOCKETs,
-// so WSAPoll rejects them even after WSAStartup. Use the same cancellable
-// device operation as std.Io.Threaded's Windows stream reader.
-fn windowsReadable(io: Io, fd: std.os.windows.HANDLE, timeout_ms: i32) !bool {
-    const windows = std.os.windows;
-    const PollInfo = extern struct {
-        timeout: i64,
-        count: u32 = 1,
-        exclusive: u32 = 0,
-        handle: windows.HANDLE,
-        events: u32 = 0x01 | 0x08 | 0x10 | 0x20, // RECEIVE, DISCONNECT, ABORT, LOCAL_CLOSE
-        status: windows.NTSTATUS = .SUCCESS,
-    };
+// Zig opens native AFD endpoints directly. Use the same AFD
+// operation for both the short network-only checks and interruptible waits.
+const win = std.os.windows;
+const PollInfo = extern struct {
+    timeout: i64,
+    count: u32 = 1,
+    exclusive: u32 = 0,
+    handle: win.HANDLE,
+    events: u32 = 0x01 | 0x08 | 0x10 | 0x20, // RECEIVE, DISCONNECT, ABORT, LOCAL_CLOSE
+    status: win.NTSTATUS = .SUCCESS,
+};
+
+const WindowsWake = struct {
+    // Only the session worker submits a poll. Writers and the watchdog
+    // signal a separate auto-reset event, including before the wait starts.
+    hint: ?win.HANDLE = null,
+    completion: ?win.HANDLE = null,
+
+    extern "kernel32" fn CreateEventW(?*win.SECURITY_ATTRIBUTES, i32, i32, ?[*:0]const u16) callconv(.winapi) ?win.HANDLE;
+    extern "kernel32" fn SetEvent(win.HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn ResetEvent(win.HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn WaitForMultipleObjects(u32, [*]const win.HANDLE, i32, u32) callconv(.winapi) u32;
+    extern "kernel32" fn WaitForSingleObject(win.HANDLE, u32) callconv(.winapi) u32;
+
+    fn init() WindowsWake {
+        const hint = CreateEventW(null, 0, 0, null) orelse return .{};
+        const created = if (builtin.is_test and wait_test.force_poll) null else CreateEventW(null, 1, 0, null);
+        const completion = created orelse {
+            _ = win.ntdll.NtClose(hint);
+            return .{};
+        };
+        return .{ .hint = hint, .completion = completion };
+    }
+
+    fn enabled(self: WindowsWake) bool {
+        return self.hint != null;
+    }
+
+    fn deinit(self: WindowsWake) void {
+        if (self.hint) |event| _ = win.ntdll.NtClose(event);
+        if (self.completion) |event| _ = win.ntdll.NtClose(event);
+    }
+
+    fn notify(self: *WindowsWake) void {
+        if (self.hint) |event| _ = SetEvent(event);
+    }
+
+    const infinite = std.math.maxInt(u32);
+
+    fn submit(self: *WindowsWake, info: *PollInfo, iosb: *win.IO_STATUS_BLOCK) !win.NTSTATUS {
+        if (ResetEvent(self.completion.?) == 0) return error.PollFailed;
+        return win.ntdll.NtDeviceIoControlFile(
+            info.handle,
+            self.completion,
+            null,
+            null,
+            iosb,
+            win.IOCTL.AFD.POLL,
+            info,
+            @sizeOf(PollInfo),
+            info,
+            @sizeOf(PollInfo),
+        );
+    }
+
+    fn waitAny(self: *WindowsWake) u32 {
+        // The AFD operation has its own bounded timeout. Prefer network
+        // readiness if both events are set. Never reset the producer hint.
+        return WaitForMultipleObjects(2, &.{ self.completion.?, self.hint.? }, 0, infinite);
+    }
+
+    fn finish(self: *WindowsWake, fd: win.HANDLE, iosb: *win.IO_STATUS_BLOCK, ready: u32) !?win.NTSTATUS {
+        if (ready == 0) return iosb.u.Status;
+        // Cancel only this poll. The kernel retains both stack buffers until
+        // completion, even if cancellation loses the race to a network event.
+        var cancel: win.IO_STATUS_BLOCK = undefined;
+        _ = win.ntdll.NtCancelIoFileEx(fd, iosb, &cancel);
+        if (WaitForSingleObject(self.completion.?, infinite) != 0) @panic("lost socket poll completion");
+        if (ready != 1) return error.PollFailed;
+        if (iosb.u.Status == .CANCELLED) {
+            if (builtin.is_test) _ = wait_test.interruptions.fetchAdd(1, .monotonic);
+            return null;
+        }
+        return iosb.u.Status;
+    }
+
+    fn wait(self: *WindowsWake, info: *PollInfo) !?win.NTSTATUS {
+        // AFD uses info as an output buffer too. Never read it while pending.
+        const fd = info.handle;
+        var iosb: win.IO_STATUS_BLOCK = undefined;
+        const submitted = try self.submit(info, &iosb);
+        if (submitted != .PENDING) return submitted;
+        return self.finish(fd, &iosb, self.waitAny());
+    }
+};
+
+fn windowsReadable(io: Io, fd: win.HANDLE, wake: *WindowsWake, timeout_ms: i32) !bool {
     // NT relative timeouts are negative 100 ns intervals.
     var info = PollInfo{ .timeout = -@as(i64, timeout_ms) * 10_000, .handle = fd };
-    const bytes = std.mem.asBytes(&info);
-    const result = try io.operate(.{ .device_io_control = .{
-        .file = .{ .handle = fd, .flags = .{ .nonblocking = true } },
-        .code = windows.IOCTL.AFD.POLL,
-        .in = bytes,
-        .out = bytes,
-    } });
-    switch (result.device_io_control.u.Status) {
-        .TIMEOUT => return false,
+    const status = if (wake.enabled()) blk: {
+        const result = try wake.wait(&info);
+        try io.checkCancel();
+        break :blk result orelse return false;
+    } else blk: {
+        // Event allocation failed, or we deliberately disabled local wakes
+        // during a write burst. Retain Zig's cancellable single-handle wait.
+        const bytes = std.mem.asBytes(&info);
+        const result = try io.operate(.{ .device_io_control = .{
+            .file = .{ .handle = fd, .flags = .{ .nonblocking = true } },
+            .code = win.IOCTL.AFD.POLL,
+            .in = bytes,
+            .out = bytes,
+        } });
+        break :blk result.device_io_control.u.Status;
+    };
+    switch (status) {
+        .TIMEOUT => {
+            if (builtin.is_test) _ = wait_test.timeouts.fetchAdd(1, .monotonic);
+            return false;
+        },
         .SUCCESS => return info.count != 0 and info.events != 0,
         else => return error.PollFailed,
     }
 }
 
-fn readable(io: Io, conn: *Connection, pipe: *WakePipe, timeout_ms: i32) !bool {
+fn readable(io: Io, conn: *Connection, pipe: *WorkerWake, timeout_ms: i32) !bool {
     if (conn.reader().bufferedLen() > 0 or conn.stream_reader.interface.bufferedLen() > 0) return true;
     const fd = conn.stream_reader.stream.socket.handle;
-    if (@import("builtin").os.tag == .windows) return windowsReadable(io, fd, timeout_ms);
+    if (builtin.os.tag == .windows) return windowsReadable(io, fd, pipe, timeout_ms);
     return pipe.wait(fd, timeout_ms);
 }
 
@@ -224,7 +326,7 @@ const Socket = struct {
     io: Io,
     id: i32,
     active: bool = false,
-    wake: WakePipe = .{},
+    wake: WorkerWake = .{},
     expired: std.atomic.Value(bool) = .init(false),
     closing: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
@@ -273,11 +375,17 @@ const Socket = struct {
             var wrote = false;
             if (!sent_close) {
                 s.progress.store(now(s.io), .release);
-                if (take(&s.outgoing, s.io)) |msg| {
+                // Observe close before checking the outbox. The UI publishes
+                // accepted writes before closing, so this snapshot cannot
+                // authorize a close based on an earlier empty-queue check.
+                const closing = s.closing.load(.acquire);
+                const queued = take(&s.outgoing, s.io);
+                if (builtin.is_test and queued == null) try wait_test.afterEmpty();
+                if (queued) |msg| {
                     defer a.free(msg.bytes);
                     try send(s.io, conn, if (msg.event == .text) 1 else 2, @constCast(msg.bytes));
                     wrote = true;
-                } else if (s.closing.load(.acquire)) {
+                } else if (closing) {
                     var normal = [_]u8{ 3, 232 };
                     try send(s.io, conn, 8, &normal);
                     sent_close = true;
@@ -288,9 +396,9 @@ const Socket = struct {
             const timeout = burst.readTimeout(wrote);
             // During a burst, poll only the network so producers cannot
             // interrupt the yield after one full mailbox.
-            var disabled = WakePipe{};
+            var disabled = WorkerWake{};
             const wake = if (wrote) &disabled else &s.wake;
-            if (!try readable(s.io, conn, wake, if (wake.fds[0] >= 0) 1000 else timeout)) continue;
+            if (!try readable(s.io, conn, wake, if (wake.enabled()) 1000 else timeout)) continue;
             const first = try r.takeByte();
             const second = try r.takeByte();
             if (first & 0x70 != 0 or second & 0x80 != 0) return error.BadFrame;
@@ -431,7 +539,7 @@ pub fn connectNotifying(io: Io, url: []const u8, handler: []const u8, notify: ?*
         s.* = .{ .notify = notify, .id = serial, .io = io, .url = path, .handler = name, .progress = .init(now(io)) };
         s.incoming = .init(&s.inbox);
         s.outgoing = .init(&s.outbox);
-        s.wake = WakePipe.init();
+        s.wake = WorkerWake.init();
         const thread = std.Thread.spawn(.{}, Socket.work, .{s}) catch {
             s.destroy();
             return 0;
@@ -523,7 +631,7 @@ test "one post covers a burst and publications during guest callbacks request a 
 }
 
 test "worker wakeups coalesce and preserve simultaneous network readiness" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     for (0..50) |_| {
         var wake = WakePipe.init();
         defer wake.deinit();
@@ -614,4 +722,74 @@ test "loopback client" {
     };
     try Driver.drain(io, Reject.callback);
     try std.testing.expect(Reject.seen);
+}
+
+test "Windows worker hints coalesce and partial setup releases event handles" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const before = wait_test.handles();
+    defer wait_test.force_poll = false;
+    for (0..64) |_| {
+        wait_test.force_poll = true;
+        try std.testing.expect(!WindowsWake.init().enabled());
+        wait_test.force_poll = false;
+        var wake = WindowsWake.init();
+        defer wake.deinit();
+        try std.testing.expect(wake.enabled());
+        for (0..mailbox_size) |_| wake.notify();
+        try std.testing.expectEqual(0, WindowsWake.WaitForSingleObject(wake.hint.?, 0));
+        try std.testing.expectEqual(258, WindowsWake.WaitForSingleObject(wake.hint.?, 0)); // WAIT_TIMEOUT
+    }
+    try std.testing.expect(wait_test.handles() <= before + 2);
+}
+
+test "Windows pending socket poll preserves simultaneous input and late cancellation" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer client.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    const fd = client.socket.handle;
+    var wake = WindowsWake.init();
+    defer wake.deinit();
+    try std.testing.expect(wake.enabled());
+
+    for ([_]bool{ true, false }) |simultaneous| {
+        var info = PollInfo{ .handle = fd, .timeout = -5 * 10000000 };
+        var iosb: win.IO_STATUS_BLOCK = undefined;
+        try std.testing.expectEqual(win.NTSTATUS.PENDING, try wake.submit(&info, &iosb));
+        var pending = true;
+        defer if (pending) {
+            _ = wake.finish(fd, &iosb, 1) catch {};
+        };
+        wake.notify();
+        // In the second case the local wake has already won the wait, but
+        // network I/O completes before the worker asks the kernel to cancel.
+        const local = if (simultaneous) null else wake.waitAny();
+        var writer = peer.writer(io, &.{});
+        try writer.interface.writeAll("X");
+        try std.testing.expectEqual(0, WindowsWake.WaitForSingleObject(wake.completion.?, 2000));
+        const ready = local orelse wake.waitAny();
+        pending = false;
+        try std.testing.expectEqual(win.NTSTATUS.SUCCESS, (try wake.finish(fd, &iosb, ready)).?);
+        try std.testing.expectEqual(@intFromBool(!simultaneous), ready);
+        try std.testing.expect(info.count == 1 and info.events & 1 != 0);
+        if (simultaneous) try std.testing.expectEqual(0, WindowsWake.WaitForSingleObject(wake.hint.?, 0));
+        try std.testing.expectEqual(258, WindowsWake.WaitForSingleObject(wake.hint.?, 0));
+        var byte: [1]u8 = undefined;
+        var reader = client.reader(io, &byte);
+        try std.testing.expectEqual('X', try reader.interface.takeByte());
+    }
+}
+
+test "Windows socket idle and notification" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try wait_test.run();
+}
+
+test "a graceful close drains a write accepted after the worker saw an empty queue" {
+    try wait_test.writeThenClose();
 }

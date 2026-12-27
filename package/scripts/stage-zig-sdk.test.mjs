@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { stageZigSdk } from "./stage-zig-sdk.mjs";
-import { generateSparkShaders, stageSparkShaders } from "./stage-spark-shaders.mjs";
+import { generateSparkShaders, readRayFixture, stageSparkShaders } from "./stage-spark-shaders.mjs";
 
 function project(t) {
 	const root = mkdtempSync(join(tmpdir(), "electrobun sdk "));
@@ -34,7 +34,7 @@ test("the projected Zig SDK contains the component host and all platform include
 	assert.ok(!existsSync(join(sdk, "sidecar-protocol-v1.json")));
 	assert.match(readFileSync(wgsl, "utf8"), /fn vs_main/);
 	const files = readdirSync(native);
-	for (const file of ["component_build.zig", "component_presenter.zig", "component_vm.zig",
+	for (const file of ["component_build.zig", "component_presenter.zig", "component_device.zig", "component_vm.zig",
 		"component_presenter.mm", "component_linux.cpp", "component_windows.cpp", "component_backdrop.h",
 		...shaders.map(([script]) => script)]) assert.ok(files.includes(file), file);
 	assert.ok(!files.some(file => /_test\.|\.inc$|\.wgsl$/.test(file)));
@@ -52,6 +52,32 @@ test("window persistence runs against the projected Zig SDK", { skip: !process.e
 	execFileSync(process.env.ZIG, ["test", "-lc", "--dep", "electrobun",
 		"-Mroot=" + join(sdk, "window_state.zig"),
 		"-Melectrobun=" + join(sdk, "electrobun.zig")], { cwd: root });
+});
+
+test("Kitchen's portable ray fixture matches local translation, rejects drift and stays outside the SDK", {
+	skip: !process.env.NAGA,
+}, t => {
+	const { root, native, sdk } = project(t);
+	const ray = join(root, "ray");
+	mkdirSync(ray);
+	for (const name of ["compile.py", "query.wgsl"]) {
+		cpSync(new URL("../src/hop/native/ray/" + name, import.meta.url), join(ray, name));
+	}
+	const inputs = join(root, "headers");
+	execFileSync(process.execPath, [fileURLToPath(new URL("./stage-spark-shaders.mjs", import.meta.url)), inputs]);
+	const fixture = join(inputs, "ray-query.ts");
+	const plain = join(root, "plain.ts");
+	execFileSync(process.platform === "win32" ? "python" : "python3",
+		[join(ray, "compile.py"), join(ray, "query.wgsl"), "--spark", plain]);
+	assert.equal(readRayFixture(ray, fixture), readFileSync(plain, "utf8"));
+	stageSparkShaders(sdk, inputs);
+	assert.ok(!existsSync(join(native, "shaders", "ray-query.ts")));
+	for (const path of [fixture, join(ray, "compile.py"), join(ray, "query.wgsl")]) {
+		const before = readFileSync(path);
+		writeFileSync(path, "changed", { flag: "a" });
+		assert.throws(() => readRayFixture(ray, fixture), /Stale Spark ray fixture/);
+		writeFileSync(path, before);
+	}
 });
 
 test("portable SDK shaders match all three source generators, the UI and the archive", { skip: !process.env.NAGA }, t => {

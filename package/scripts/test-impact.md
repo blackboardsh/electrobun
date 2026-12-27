@@ -33,7 +33,8 @@ versions. The caller must establish baseline success and toolchain equivalence.
 
 Suite IDs use the form `platform/suite`, with `linux`, `win` or `macos`.
 Treat each suite as a whole, preserving renderer, SDK, architecture, target
-and stateful test order. `test:*` names identify Hutch tasks from `package`.
+and stateful test order. `test:*` names identify Hutch tasks from `package`
+except for the three Kitchen tasks listed below.
 `test:vm` means full primary VM coverage. `architecture-checks` means the
 secondary job against its verified devkit, including native SDK architecture
 tests (`sdk-architecture`). `spark-kitchen` covers release Spark Kitchen
@@ -49,6 +50,40 @@ steps. They do not imply that a job already runs in release CI.
   `launcher-arguments` covers the launcher's argument forwarding integration test.
 - `native-installer-lifecycle` covers installed Windows and Linux launches.
   `headless-installer` covers unattended installation and delta updates.
+- `test:windows-release-contract` includes the signing batch tests.
+  `windows-signing-certificates` covers the separate Windows certificate
+  lifecycle fixture. It creates and removes a temporary signing identity
+  on x64 at release. The Windows native diagnostic workflow accepts
+  `signing=true` for either or both architectures. Both workflows require
+  `ELECTROBUN_WINDOWS_SIGNING_TESTS=1` for that extra check.
+  `test:windows-signing` runs the signed updater lifecycle on both Windows
+  architectures. The signing
+  helper also feeds the portable updater and managed-service fixtures.
+- The native SDK compiler pins affect the secondary architecture harness
+  and the `dev:test` Node tests in the primary release VM checks.
+- Run `test:rust-webview-observations`, `test:go-webview-observations` and
+  `test:zig-webview-observations` from `kitchen`. Each task builds a separate
+  fixture with the host compiler. Rust also consumes `kitchen/Cargo.lock`.
+- `spark-sdk` covers the portable SDK, projected Zig host and native runner
+  build arguments in the Linux x64 build. `spark-native-build` also records
+  the runner build manifest and conditional zwasm patches. Patches retain
+  full fallback. The replay leaves generic build failures unattributed.
+- The UI host dynamically loads the frame timer. A host change reaches all
+  three wrappers and their staged export check. A GLib timer change reaches
+  the Spark host and both Linux release builds. Windows timer fixtures run
+  in the native diagnostic and desktop validation. AppKit timer coverage
+  shares the macOS WebView focus harness.
+- `spark-metal-presenters` covers the two macOS pixel tests and checks the
+  scheduling hook in the staged Dawn library even on a host without a GPU.
+  `spark-native-presenters` follows the Linux and Windows fixtures separately
+  through their shared launcher. A shared bitmap header or staged shader
+  change reaches both. The Linux-only `spark-x11-exposure` runs the staged
+  app on a private Xvfb display and checks the pixels after two kinds of
+  exposure in automatic and forced CPU modes. The `spark-host` suite also tests retained
+  frame recovery after a lost submission.
+- `spark-sockets` runs through the Linux host script and a separate step
+  on Windows and macOS. `spark-kitchen` includes its launched relaunch
+  fixture and its ray checks, which translate a query shader on macOS.
 
 The two JSON fixtures for sidecars and RPC are tracked through imports
 and Zig embeds. They still trigger full fallback, as do installer, config
@@ -125,6 +160,15 @@ can repeat completed jobs with new IDs on retries. The report counts
 matching name, start, end and conclusion tuples once per run. Runner
 seconds include distinct retries, not queue time, pricing or wall time.
 
+Standalone callback, installer, launcher, Spark SDK, presenter, socket
+and sidecar steps have separate failure mappings. Windows release contracts
+and the opt-in certificate test also have distinct mappings. Verification
+of Kitchen signatures stays unmapped. A step running several commands
+identifies only the whole group. For example, the launcher argument
+step also runs the packaged desktop relaunch test in beta.57. An earlier
+failure of this step cannot establish a relaunch failure. These mappings
+do not change the baseline matrix or earn manual candidate time.
+
 Only successful comparisons with the known target counts, no retry
 failures, nonempty predictions and zero fallback reasons qualify for the
 manual candidate estimate. It sums only final successful VM, architecture,
@@ -152,6 +196,15 @@ Replaying the same data after adding these edges covered all 11 mapped
 failures. Both operational failures stayed unmapped and all 12 runs still
 required fallback. This is an in-sample correction. Validate against new
 runs before drawing conclusions about prediction accuracy.
+
+### Replay through beta.55
+
+The 13 comparisons after the beta.39 baseline used 329,669 runner-seconds.
+All 13 required full fallback. The additional mappings preserved the same
+12 predicted failures out of 14 failed steps, both unmapped failures and
+zero manual candidate seconds. Counting each physical execution once,
+the three Kitchen callback tasks accounted for 240 successful steps and
+4,978 runner-seconds. This is measured work, with no assumed savings.
 
 ### Combined API validation on December 27, 2026
 

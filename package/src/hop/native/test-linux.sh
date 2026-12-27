@@ -7,6 +7,7 @@ export ZIG
 node test-rpc.mjs
 node test-sockets.mjs
 sh test-applications.sh
+"$ZIG" test -lc --dep electrobun_ui -Mroot=component_device_test.zig -Melectrobun_ui=../../ui-core/src/root.zig
 for module in timers launch lifecycle windows display_commands appearance power clipboard images save_as file_drag sessions storage updates insights sidecars views notifications trays; do
   "$ZIG" test --dep electrobun -Mroot="$module.zig" -Melectrobun=../../sdks/zig/electrobun.zig -lc
 done
