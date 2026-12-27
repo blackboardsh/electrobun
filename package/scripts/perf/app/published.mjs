@@ -101,6 +101,12 @@ export async function measure(config, results, {prepare = stage, run = execFileS
     }
     const releases = [...kits.values()].map(({receipt}) => receipt);
     writeFileSync(join(results, "releases.json"), JSON.stringify({...config, releases}, null, 2));
+    if (config.platform === "darwin" && config.jobs.some(job => job.args.includes("--input"))) {
+      // Deliberately park the input view in a separate untimed launch.
+      run("python3", ["-B", join(import.meta.dirname, "test_mac_input.py")], {
+        env: {...process.env, STUDIO_MAC_ROUTING_KIT: kits.get(config.candidate).kit}, stdio: "inherit",
+      });
+    }
     const script = resolve(import.meta.dirname, "../run.mjs");
     const runner = [config.target, process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT].join("-");
     for (const {name, args} of config.jobs) {
