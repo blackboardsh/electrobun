@@ -3133,14 +3133,14 @@ test "large unwrapped editor keeps shaped rows, hit targets and syntax through e
     defer ui.destroy();
     // The private reference keeps the general layout path throughout.
     try ui.setHtml(
-        \\<style>textarea {display:block;width:320px;height:90px;font-size:13px;line-height:17.5px}</style>
+        \\<style>textarea {display:block;width:320px;height:90px;font-size:13px;line-height:17.5px;tab-size:3.5}</style>
         \\<textarea id="editor" data-code-editor data-language="ts" data-line-numbers aria-label="Source"></textarea>
         \\<textarea id="ref" data-code-editor data-language="ts" data-line-numbers data-private></textarea>
     );
     ui.resize(400, 300, 1.25);
     const id = ui.doc.elementById("editor");
     const ref = ui.doc.elementById("ref");
-    const row = "const name = 'é 🐇 العربية שלום'; // comment   \n";
+    const row = "const name = 'é 🐇 العربية שלום'; // comment   \r\n";
     var document: std.ArrayList(u8) = .empty;
     defer document.deinit(t.allocator);
     for (0..700) |_| try document.appendSlice(t.allocator, row);
@@ -3151,11 +3151,12 @@ test "large unwrapped editor keeps shaped rows, hit targets and syntax through e
     const start = row.len * 350;
     try t.expect(ui.ix.setSelectionRange(id, start + 5, start));
     const primary = @import("events.zig").Modifiers{ .ctrl = true, .meta = true };
+    const indented = "\tlet\tשלום\r\n\r\n\t\t🐇\r\nfoo";
     for (0..4) |step| {
         switch (step) {
             1 => ui.ix.textInput("let"),
             2 => ui.ix.keyDown("z", primary),
-            3 => ui.ix.textInput("\tlet"), // leave the direct path
+            3 => ui.ix.textInput("\tlet\tשלום\n\n\t\t🐇\rfoo"), // adopt document CRLF
             else => {},
         }
         const text = ui.ix.value(id);
@@ -3167,7 +3168,7 @@ test "large unwrapped editor keeps shaped rows, hit targets and syntax through e
             try t.expectEqual(start + 5, edit.anchor);
             try t.expectEqual(start, edit.caret);
         } else {
-            try t.expect(std.mem.startsWith(u8, text[start..], if (step == 1) "let " else "\tlet "));
+            try t.expect(std.mem.startsWith(u8, text[start..], if (step == 1) "let " else indented ++ " "));
         }
         try t.expect(ui.doc.node(id).scroll_y > 0);
         try t.expect(ui.ix.caretBounds(id) != null);
@@ -3178,7 +3179,7 @@ test "large unwrapped editor keeps shaped rows, hit targets and syntax through e
         const b = expected.inline_layout.?;
         try t.expectEqual(text.len, a.syntax.len);
         try t.expectEqualSlices(@import("code_syntax.zig").Kind, b.syntax, a.syntax);
-        for ([_]usize{ 0, edit.anchor, edit.caret, text.len - 1, text.len }) |offset| {
+        for ([_]usize{ 0, start, start + 1, start + 4, edit.anchor, edit.caret, text.len - 1, text.len }) |offset| {
             const point = inline_mod.TextOffset.of(@intCast(offset));
             const caret = a.caretAt(id, point).?;
             try t.expectEqual(b.caretAt(ref, point).?, caret);

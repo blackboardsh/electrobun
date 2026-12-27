@@ -619,11 +619,7 @@ pub const Builder = struct {
                 continue;
             }
             if (c == '\t' and !collapse) {
-                const n: usize = @intFromFloat(@max(1, st.tab_size));
-                for (0..n) |_| {
-                    try out.append(b.arena, ' ');
-                    try map.append(b.arena, @intCast(base + i));
-                }
+                try appendTab(b.arena, &out, &map, st, base + i);
                 i += 1;
                 continue;
             }
@@ -826,14 +822,57 @@ pub const Builder = struct {
         return b.owner_wraps;
     }
 
-    /// Unwrapped terminals and editors already supply visual rows. Preserve
-    /// source offsets directly, without building per-byte maps or wrap units.
-    /// Only the finished lines, fragments and positioned glyphs survive.
+    fn tabColumns(st: *const Style) u32 {
+        return std.math.lossyCast(u32, @max(1, st.tab_size));
+    }
+
+    fn appendTab(arena: Allocator, out: *std.ArrayList(u8), map: *std.ArrayList(u32), st: *const Style, offset: usize) !void {
+        const n = tabColumns(st);
+        try out.appendNTimes(arena, ' ', n);
+        try map.appendNTimes(arena, @intCast(offset), n);
+    }
+
+    // The editor keeps raw CRLF and tabs. Transform only affected rows,
+    // reusing one scratch map just like the shaped glyph buffer.
+    const RowText = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        map: std.ArrayList(u32) = .empty,
+
+        fn prepare(r: *RowText, arena: Allocator, st: *const Style, raw: []const u8) ![]const u8 {
+            r.map.clearRetainingCapacity();
+            // A trailing CR needs no map: the row's logical end stays
+            // at raw.len while visible byte offsets remain unchanged.
+            const content = std.mem.trimEnd(u8, raw, "\r");
+            var i = std.mem.indexOfAny(u8, content, "\t\r") orelse return content;
+            r.bytes.clearRetainingCapacity();
+            var first: usize = 0;
+            while (true) {
+                try r.bytes.appendSlice(arena, content[first..i]);
+                const offsets = try r.map.addManyAsSlice(arena, i - first);
+                for (offsets, first..) |*offset, pos| offset.* = @intCast(pos);
+                if (i == content.len) break;
+                if (content[i] == '\t') try appendTab(arena, &r.bytes, &r.map, st, i);
+                first = i + 1;
+                i = std.mem.findAnyPos(u8, content, first, "\t\r") orelse content.len;
+            }
+            return r.bytes.items;
+        }
+    };
+
+    /// Unwrapped terminals and editors already supply visual rows. Keep
+    /// source offsets without building document-wide maps or wrap units.
     pub fn plainViewport(b: *Builder, item: Item, st: *const Style, text: []const u8) !?*InlineLayout {
         if (st.white_space != .pre or st.line_clamp != null or (st.line_height == .normal and b.editor_shapes == null) or
             st.text_transform != .none or resolveAlign(st.text_align) != .left or
-            verticalShift(st) != 0 or st.word_spacing != 0 or st.letter_spacing != 0 or
-            std.mem.indexOfAny(u8, text, "\t\r") != null) return null;
+            verticalShift(st) != 0 or st.word_spacing != 0 or st.letter_spacing != 0) return null;
+        const tabs = std.mem.countScalar(u8, text, '\t');
+        const crs = std.mem.countScalar(u8, text, '\r');
+        const transform = tabs != 0 or crs != 0;
+        if (transform and b.editor_shapes == null) return null;
+        // Source byte offsets and shaped clusters are both u32.
+        if (text.len > std.math.maxInt(u32)) return error.OutOfMemory;
+        const spaces = @as(u64, tabs) * (tabColumns(st) - 1);
+        if (text.len - crs + spaces > std.math.maxInt(u32)) return error.OutOfMemory;
         const fid = b.L.fonts.resolve(layout.fontSpec(st));
         const m = b.L.fonts.metrics(fid);
         const half = (lineHeightFor(st, m) - (m.ascent + m.descent)) / 2;
@@ -843,7 +882,7 @@ pub const Builder = struct {
         // Reserve by codepoint for large editors. Reserving one glyph per
         // byte overestimates UTF-8 text, and blank rows need no fragments.
         const estimate = if (b.editor_shapes != null)
-            (std.unicode.utf8CountCodepoints(text) catch return null) - breaks
+            (std.unicode.utf8CountCodepoints(text) catch return null) - breaks - crs + @as(usize, @intCast(spaces))
         else
             text.len - breaks;
         const il = try b.gpa.create(InlineLayout);
@@ -857,14 +896,18 @@ pub const Builder = struct {
         var shaped: std.ArrayList(font.Glyph) = .empty;
         var nonempty: usize = 0;
         var rows = std.mem.tokenizeScalar(u8, text, '\n');
-        while (rows.next() != null) nonempty += 1;
+        while (rows.next()) |row| {
+            if (crs == 0 or std.mem.trimEnd(u8, row, "\r").len != 0) nonempty += 1;
+        }
         try frags.ensureTotalCapacityPrecise(out, nonempty);
         try glyphs.ensureTotalCapacityPrecise(out, estimate);
+        var normalized: RowText = .{};
         var start: usize = 0;
         for (il.lines, 0..) |*line, li| {
             const row = std.mem.sliceTo(text[start..], '\n');
+            const display = if (transform) try normalized.prepare(b.arena, st, row) else row;
             shaped.clearRetainingCapacity();
-            if (row.len > 0) try b.shapeText(fid, row, &shaped);
+            if (display.len > 0) try b.shapeText(fid, display, &shaped);
             const gs = shaped.items;
             const run = b.runMetrics(st, fid, m, gs);
             // As in finish(), normal line boxes include the font's strut
@@ -882,7 +925,7 @@ pub const Builder = struct {
                 var i: usize = 0;
                 while (i < gs.len) : (i += 1) {
                     const g = gs[i];
-                    const cluster = @min(g.cluster, row.len);
+                    const cluster = if (g.cluster >= display.len) row.len else if (normalized.map.items.len != 0) normalized.map.items[g.cluster] else g.cluster;
                     min_src = @min(min_src, cluster);
                     try glyphs.append(out, .{ .id = g.id, .font = g.font, .x = w + g.x_offset, .y = g.y_offset, .advance = g.advance, .src = @intCast(start + cluster) });
                     // The general builder advances the first glyph of a
