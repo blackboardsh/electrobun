@@ -111,7 +111,26 @@ fn now(io: Io) i64 {
     return Io.Clock.awake.now(io).toMilliseconds();
 }
 
+// A single outstanding post covers every mailbox. Keep its ticket while
+// running guest callbacks, including nested native event loops. If a producer
+// published anything during the drain, take another turn after releasing
+// the UI lock. A mailbox holds four messages and pump consumes up to eight.
+pub const Wake = struct {
+    tickets: std.atomic.Value(u32) = .init(0),
+
+    pub fn signal(self: *Wake) bool {
+        return self.tickets.fetchAdd(1, .acq_rel) == 0;
+    }
+    pub fn begin(self: *Wake) u32 {
+        return self.tickets.load(.acquire);
+    }
+    pub fn finish(self: *Wake, started: u32) bool {
+        return self.tickets.fetchSub(started, .acq_rel) != started;
+    }
+};
+
 const Socket = struct {
+    notify: ?*const fn () void = null,
     url: []u8,
     handler: []u8,
     io: Io,
@@ -151,6 +170,7 @@ const Socket = struct {
         const response = try req.receiveHead(&.{});
         try validateUpgrade(response.head, key);
         if (!give(&s.incoming, s.io, .open, "")) return error.Full;
+        if (s.notify) |notify| notify();
         const r = conn.reader();
         var data: std.ArrayList(u8) = .empty;
         defer data.deinit(a);
@@ -228,6 +248,7 @@ const Socket = struct {
                 a.free(payload);
                 return err;
             };
+            if (s.notify) |notify| notify();
             data.clearRetainingCapacity();
             opcode = 0;
         }
@@ -258,7 +279,10 @@ const Socket = struct {
     }
     fn work(s: *Socket) void {
         s.success = s.run();
+        // The consumer can destroy s immediately after publication.
+        const wake = s.notify;
         s.done.store(true, .release);
+        if (wake) |notify| notify();
     }
     fn destroy(s: *Socket) void {
         while (take(&s.incoming, s.io)) |m| a.free(m.bytes);
@@ -274,6 +298,9 @@ var serial: i32 = 0;
 var current_id: i32 = 0;
 var current_bytes: []const u8 = "";
 pub fn connect(io: Io, url: []const u8, handler: []const u8) i32 {
+    return connectNotifying(io, url, handler, null);
+}
+pub fn connectNotifying(io: Io, url: []const u8, handler: []const u8, notify: ?*const fn () void) i32 {
     if (handler.len == 0 or handler.len > 256) return 0;
     for (url) |c| if (c <= 32 or c == 127 or c == '\\') return 0;
     const uri = std.Uri.parse(url) catch return 0;
@@ -298,7 +325,7 @@ pub fn connect(io: Io, url: []const u8, handler: []const u8) i32 {
             return 0;
         };
         serial = if (serial == std.math.maxInt(i32)) 1 else serial + 1;
-        s.* = .{ .id = serial, .io = io, .url = path, .handler = name, .progress = .init(now(io)) };
+        s.* = .{ .notify = notify, .id = serial, .io = io, .url = path, .handler = name, .progress = .init(now(io)) };
         s.incoming = .init(&s.inbox);
         s.outgoing = .init(&s.outbox);
         const thread = std.Thread.spawn(.{}, Socket.work, .{s}) catch {
@@ -327,6 +354,10 @@ pub fn close(id: i32) void {
 }
 pub fn read(id: i32) []const u8 {
     return if (id == current_id) current_bytes else "";
+}
+pub fn hasConnections() bool {
+    for (sockets) |slot| if (slot != null) return true;
+    return false;
 }
 pub fn pump(callback: *const fn ([]const u8, i32, i32) void) bool {
     var active = false;
@@ -372,13 +403,44 @@ test "a silent peer cannot pace each write and a busy producer still yields" {
     try std.testing.expectEqual(0, burst.readTimeout(true));
 }
 
+test "one post covers a burst and publications during guest callbacks request a new turn" {
+    var wake = Wake{};
+    try std.testing.expect(wake.signal());
+    try std.testing.expect(!wake.signal());
+    const before = wake.begin();
+    try std.testing.expect(!wake.signal());
+    try std.testing.expect(wake.finish(before));
+    try std.testing.expect(!wake.finish(wake.begin()));
+    try std.testing.expect(wake.signal());
+}
+
 test "loopback client" {
     const io = std.testing.io;
     try std.testing.expect(connect(io, "ws://example.com/ws", "go") == 0);
     try std.testing.expect(connect(io, "wss://yoav:password@example.com", "go") == 0);
     const url = std.process.Environ.getAlloc(std.testing.environ, a, "SPARK_SOCKET_TEST_URL") catch return error.SkipZigTest;
     defer a.free(url);
-    const id = connect(io, url, "go");
+    const Driver = struct {
+        var wake = Wake{};
+        fn signal() void {
+            _ = wake.signal();
+        }
+        fn drain(io_: Io, cb: *const fn ([]const u8, i32, i32) void) !void {
+            const start = now(io_);
+            while (true) {
+                if (now(io_) - start > 15000) return error.MissingSocketWake;
+                const pending = wake.begin();
+                if (pending == 0) {
+                    try Io.sleep(io_, .fromMilliseconds(1), .awake);
+                    continue;
+                }
+                const active = pump(cb);
+                _ = wake.finish(pending);
+                if (!active) return;
+            }
+        }
+    };
+    const id = connectNotifying(io, url, "go", Driver.signal);
     try std.testing.expect(id != 0);
     const Check = struct {
         var event: i32 = 0;
@@ -407,13 +469,13 @@ test "loopback client" {
             }
         }
     };
-    while (pump(Check.callback)) try Io.sleep(io, .fromMilliseconds(10), .awake);
+    try Driver.drain(io, Check.callback);
     try std.testing.expectEqual(4, Check.event);
     try std.testing.expectEqual(20, Check.count);
 
     const rejected = try std.fmt.allocPrint(a, "{s}&reject=1", .{url});
     defer a.free(rejected);
-    try std.testing.expect(connect(io, rejected, "bad") != 0);
+    try std.testing.expect(connectNotifying(io, rejected, "bad", Driver.signal) != 0);
     const Reject = struct {
         var seen = false;
         fn callback(_: []const u8, _: i32, event: i32) void {
@@ -421,6 +483,6 @@ test "loopback client" {
             seen = true;
         }
     };
-    while (pump(Reject.callback)) try Io.sleep(io, .fromMilliseconds(10), .awake);
+    try Driver.drain(io, Reject.callback);
     try std.testing.expect(Reject.seen);
 }
