@@ -1,5 +1,7 @@
 # Tab Browser · Spark
 
+Browse in tabs with independent histories and an animated sunset on each new tab.
+
 Run `hutch run dev` to browse with your system webview. Use `hutch run build` to package the app.
 
 A new tab opens on a local sunset. Press **Pause animation** for a still view. Enter an HTTPS address and press Enter, or choose **Random Wikipedia article**. Use **+** to open another tab. Each tab keeps its own page, history and unfinished address.

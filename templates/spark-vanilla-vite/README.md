@@ -1,6 +1,8 @@
 # Vanilla Vite · Spark
 
-The main process runs Spark. The system webview loads the local Vite bundle. Use `hutch run dev:hmr` for live edits in `src/mainview`.
+Build a desktop counter with TypeScript, CSS and Vite.
+
+Spark runs the main process. The system webview loads the local Vite bundle. Use `hutch run dev:hmr` for live edits in `src/mainview`.
 
 Run `hutch run install` once to install dependencies. Run `hutch run dev` to launch and `hutch run build` to package.
 

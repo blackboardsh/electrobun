@@ -1,5 +1,7 @@
 # Cursor Bunny
 
+A tiny rabbit follows your pointer, dashes to catch up and naps when you stop.
+
 Run `hutch run dev` to launch. Run `hutch run build` to package the app.
 
 Move your pointer to lead the rabbit. It hops to catch up, dashes across longer distances and falls asleep after five quiet seconds. Shake the pointer back and forth for a surprise.
