@@ -15,9 +15,7 @@ echo '<gpuview id="scene"></gpuview>' > Resources/view.html
 echo 'gpuview { position:absolute; top:0; left:0; width:100%; height:100% }' > Resources/style.css
 
 # Package one constant-color fragment with one output and no bindings.
-# The same native shader compiler is already required by build-target.py.
-echo '@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(0.25,0.65,0.75,1.0); }' > shade.wgsl
-naga shade.wgsl shade.spv
+python3 "$src/../../spirv.py" --scene "$work"
 {
   printf 'export const shader = "'
   { printf 'TVK1\x01\x00\x00\x00'; cat shade.spv; } | base64 -w 0
