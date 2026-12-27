@@ -31,10 +31,23 @@ def prepare():
         print(results,flush=True)
 def micro():
     funcs={}
+    handles=[]
+    if not win:
+        dl=ctypes.CDLL(None)
+        dl.dlopen.argtypes=[ctypes.c_char_p, ctypes.c_int]
+        dl.dlopen.restype=ctypes.c_void_p
+        dl.dlerror.restype=ctypes.c_char_p
     for mode in modes:
         kit=Path(mode).resolve()
-        if win: os.add_dll_directory(str(kit))
-        fn=ctypes.CDLL(str(kit/wrap)).setWebviewHTMLContent
+        if win:
+            handles.append(os.add_dll_directory(str(kit)))
+            lib=ctypes.CDLL(str(kit/wrap))
+        else:
+            handle=dl.dlopen(os.fsencode(kit/wrap),os.RTLD_LAZY|os.RTLD_LOCAL)
+            assert handle,dl.dlerror()
+            lib=ctypes.CDLL(None,handle=handle)
+        handles.append(lib)
+        fn=lib.setWebviewHTMLContent
         fn.argtypes=[ctypes.c_uint32,ctypes.c_char_p]
         fn.restype=None
         funcs[mode]=fn

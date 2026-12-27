@@ -15,6 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {os: win, runner: windows-2022, arch: x64}
+          - {os: win, runner: windows-11-arm, arch: arm64}
           - {os: linux, runner: namespace-profile-linux-x64, arch: x64}
           - {os: linux, runner: namespace-profile-linux-arm, arch: arm64}
     runs-on: ${{ matrix.runner }}
@@ -68,13 +70,22 @@ jobs:
         run: hutch build.ts --release --core-only
       - name: Compare bytes and exported functions
         run: python flags-trial.py prepare
-      - name: Measure the HTML setter through the C ABI
-        shell: bash
-        run: LD_LIBRARY_PATH="$PWD/kit" python flags-trial.py micro
       - name: Compare equivalent Studio launch, idle and input workloads
         run: python flags-trial.py studio
       - name: Measure editor paint and editing latency
         run: python flags-trial.py editor
+      - name: Measure the HTML setter through the C ABI
+        shell: bash
+        run: LD_LIBRARY_PATH="$PWD/kit" python flags-trial.py micro
+      - name: Check sessions, queued input reset, Unicode and replacement frame
+        if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: |
+          foreach ($mode in 'size','speed','default') {
+            $env:ELECTROBUN_NATIVE_WRAPPER_DLL=(Resolve-Path "$mode/libNativeWrapper.dll").Path
+            node package/scripts/test-windows-sessions.mjs
+            if ($LASTEXITCODE) { throw "Session tests failed $mode" }
+          }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
