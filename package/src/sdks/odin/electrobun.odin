@@ -1059,6 +1059,10 @@ InsightsTrackFn :: proc "c" (cstring, cstring) -> bool
 SessionRemoveCookieFn :: proc "c" (cstring, cstring, cstring) -> bool
 SetLaunchWakeHandlerFn :: proc "c" (LaunchWakeHandler) -> u32
 SetWebviewLifecycleWakeHandlerFn :: proc "c" (WebviewLifecycleWakeHandler) -> u32
+WebviewResourceWakeHandler :: WebviewRequestWakeHandler
+BeginWebviewResourceResponseFn :: proc "c" (u32, u64, u32, cstring, u64, ^u64, ^u64) -> u32
+WriteWebviewResourceFn :: proc "c" (u32, u64, [^]u8, u32) -> u32
+CancelWebviewResourceFn :: proc "c" (u32, u64) -> u32
 ConfigureWebviewPolicyFn :: proc "c" (u32, cstring, WebviewRequestWakeHandler) -> u32
 ReplyWebviewRequestFn :: proc "c" (u32, u64, bool, cstring) -> u32
 ReadWebviewLifecycleEventFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
@@ -1265,6 +1269,11 @@ Symbols :: struct {
 	sessionClearStorageData:                proc "c" (cstring, cstring),
 	electrobunSetLaunchWakeHandler:         SetLaunchWakeHandlerFn,
 	electrobunSetWebviewLifecycleWakeHandler: SetWebviewLifecycleWakeHandlerFn,
+	electrobunInstallWebviewResources:      ConfigureWebviewPolicyFn,
+	electrobunReadWebviewResourceEvent:     ReadWebviewLifecycleEventFn,
+	electrobunBeginWebviewResourceResponse: BeginWebviewResourceResponseFn,
+	electrobunWriteWebviewResource:         WriteWebviewResourceFn,
+	electrobunCancelWebviewResource:        CancelWebviewResourceFn,
 	electrobunConfigureWebviewPolicy:        ConfigureWebviewPolicyFn,
 	electrobunReadWebviewRequest:           ReadWebviewLifecycleEventFn,
 	electrobunReplyWebviewRequest:          ReplyWebviewRequestFn,
@@ -4633,6 +4642,95 @@ readLaunchEvent :: proc(self: ^Core, dst: []u8) -> (n: int, status: CoreStatus) 
 	return int(size), status
 }
 
+WebviewResourceKind :: enum { Request, Writable, Cancelled }
+WebviewResourceEvent :: struct {
+	kind: WebviewResourceKind,
+	request_id: u64,
+	path, range: string, // Present only on Request. Borrow the caller's buffer.
+}
+WebviewResourceSpan :: struct { offset, length: u64 }
+WEBVIEW_RESOURCE_EVENT_LIMIT :: 32768
+WEBVIEW_RESOURCE_CHUNK_LIMIT :: 65536
+
+// Trusted host streaming at views://host/__electrobun_resource/ only.
+// Supply the usual secret_key and a sandboxed bundled document URL. Core
+// verifies the exact origin and native initiator. Never retry without guards.
+// Keep wake alive until removeWebview. Only schedule a drain from wake.
+createResourceWebview :: proc(self: ^Core, options: WebviewOptions, origin: string, wake: WebviewResourceWakeHandler) -> (webview_id: u32, status: CoreStatus) {
+	s := &self.symbols
+	if s.electrobunInstallWebviewResources == nil || s.electrobunReadWebviewResourceEvent == nil ||
+	   s.electrobunBeginWebviewResourceResponse == nil || s.electrobunWriteWebviewResource == nil ||
+	   s.electrobunCancelWebviewResource == nil { return 0, .Unavailable }
+	if wake == nil || !options.allowed_protocols.views || !valid_launch_text(origin, 261) ||
+	   !strings.has_prefix(origin, "views://") || len(origin) <= 8 ||
+	   !strings.has_prefix(options.url, origin) || len(options.url) <= len(origin) || options.url[len(origin)] != '/' {
+		return 0, .InvalidArgument
+	}
+	value: [262]u8
+	copy(value[:], origin)
+	return create_guarded_webview(self, options, s.electrobunInstallWebviewResources, cstring(&value[0]), wake)
+}
+
+// Single consumer per view. Drain until WouldBlock. Never use the decoded
+// relative path as filesystem authority. Map it to an allowed resource.
+readWebviewResourceEvent :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (event: WebviewResourceEvent, n: int, status: CoreStatus) {
+	n, status = read_webview_record(self.symbols.electrobunReadWebviewResourceEvent, webview_id, dst, WEBVIEW_RESOURCE_EVENT_LIMIT)
+	if status != .Ok { return {}, n, status }
+	Field :: enum { kind, requestId, path, range }
+	fields: [Field]json.Token
+	if !host_record_fields(string(dst[:n]), &fields, allow_missing=true) { return {}, 0, .Failed }
+	id, valid := host_record_integer(fields[.requestId])
+	if !valid || id <= 0 || id > WEBVIEW_REQUEST_MAX_ID { return {}, 0, .Failed }
+	event.request_id = u64(id)
+	switch fields[.kind].text {
+	case `"request"`:
+		event.kind = .Request
+		path, path_ok := webview_string(dst[:n], fields[.path], self.allocator)
+		range, range_ok := webview_string(dst[:n], fields[.range], self.allocator)
+		if !path_ok || !range_ok || path == "" || len(path) > 4096 || len(range) > 64 { return {}, 0, .Failed }
+		event.path, event.range = path, range
+	case `"writable"`: event.kind = .Writable
+	case `"cancelled"`: event.kind = .Cancelled
+	case: return {}, 0, .Failed
+	}
+	if event.kind != .Request && (fields[.path].kind != .Invalid || fields[.range].kind != .Invalid) {
+		return {}, 0, .Failed
+	}
+	return
+}
+
+// Begin once. Core applies range semantics and returns the exact bytes to
+// produce. Zero length finishes immediately. Cancel if production fails.
+beginWebviewResourceResponse :: proc(self: ^Core, webview_id: u32, request_id: u64, code: u32, mime: string, total: u64) -> (span: WebviewResourceSpan, status: CoreStatus) {
+	begin := self.symbols.electrobunBeginWebviewResourceResponse
+	if begin == nil { return {}, .Unavailable }
+	if webview_id == 0 || request_id == 0 || request_id > WEBVIEW_REQUEST_MAX_ID { return {}, .InvalidHandle }
+	if (code != 200 && (code < 400 || code > 599 || code == 416)) || total > WEBVIEW_REQUEST_MAX_ID ||
+	   mime == "" || !valid_launch_text(mime, 127) { return {}, .InvalidArgument }
+	value: [128]u8
+	copy(value[:], mime)
+	status = core_status(begin(webview_id, request_id, code, cstring(&value[0]), total, &span.offset, &span.length))
+	if status != .Ok { return {}, status }
+	if span.offset > total || span.length > total - span.offset { return {}, .Failed }
+	return
+}
+
+// All-or-nothing. On WouldBlock keep this chunk and retry it on Writable.
+writeWebviewResource :: proc(self: ^Core, webview_id: u32, request_id: u64, chunk: []u8) -> CoreStatus {
+	write := self.symbols.electrobunWriteWebviewResource
+	if write == nil { return .Unavailable }
+	if webview_id == 0 || request_id == 0 || request_id > WEBVIEW_REQUEST_MAX_ID { return .InvalidHandle }
+	if len(chunk) == 0 || len(chunk) > WEBVIEW_RESOURCE_CHUNK_LIMIT { return .InvalidArgument }
+	return core_status(write(webview_id, request_id, raw_data(chunk), u32(len(chunk))))
+}
+
+cancelWebviewResource :: proc(self: ^Core, webview_id: u32, request_id: u64) -> CoreStatus {
+	cancel := self.symbols.electrobunCancelWebviewResource
+	if cancel == nil { return .Unavailable }
+	if webview_id == 0 || request_id == 0 || request_id > WEBVIEW_REQUEST_MAX_ID { return .InvalidHandle }
+	return core_status(cancel(webview_id, request_id))
+}
+
 WebviewGrant :: enum { camera, microphone, geolocation }
 WebviewPolicy :: struct {
 	origin: string, // Exact canonical HTTPS or views:// origin, without path.
@@ -4664,13 +4762,7 @@ createPolicyWebview :: proc(self: ^Core, options: WebviewOptions, policy: Webvie
 	if configure == nil || (rpc && (self.symbols.electrobunReadWebviewRequest == nil || self.symbols.electrobunReplyWebviewRequest == nil)) {
 		return 0, .Unavailable
 	}
-	cb := options.callbacks
-	if !options.sandbox || options.host_webview_id != 0 || options.preload != "" ||
-	   cb.event_bridge != nil || cb.host_bridge != nil || cb.bun_bridge != nil || cb.internal_bridge != nil {
-		return 0, .Denied
-	}
-	if !valid_launch_text(options.secret_key, max(int)) || !valid_launch_text(options.url, max(int)) || !valid_launch_text(options.partition, max(int)) ||
-	   !valid_launch_text(options.views_root, max(int)) || !valid_launch_text(policy.origin, 280) ||
+	if !valid_launch_text(policy.origin, 280) ||
 	   policy.origin == "" || len(policy.methods) > 64 || len(policy.grants) > 3 ||
 	   (!rpc && len(policy.grants) == 0) || (rpc && wake == nil) {
 		return 0, .InvalidArgument
@@ -4686,6 +4778,20 @@ createPolicyWebview :: proc(self: ^Core, options: WebviewOptions, policy: Webvie
 	if alloc_err != nil { return 0, .Failed }
 	defer delete(cfg, self.allocator)
 
+	return create_guarded_webview(self, options, configure, cfg, wake)
+}
+
+@(private = "file")
+create_guarded_webview :: proc(self: ^Core, options: WebviewOptions, configure: ConfigureWebviewPolicyFn, cfg: cstring, wake: WebviewRequestWakeHandler) -> (webview_id: u32, status: CoreStatus) {
+	cb := options.callbacks
+	if !options.sandbox || options.host_webview_id != 0 || options.preload != "" ||
+	   cb.event_bridge != nil || cb.host_bridge != nil || cb.bun_bridge != nil || cb.internal_bridge != nil {
+		return 0, .Denied
+	}
+	if !valid_launch_text(options.secret_key, max(int)) || !valid_launch_text(options.url, max(int)) || !valid_launch_text(options.partition, max(int)) ||
+	   !valid_launch_text(options.views_root, max(int)) {
+		return 0, .InvalidArgument
+	}
 	empty := options
 	empty.url = ""
 	id, create_err := createWebview(self, empty)
@@ -4849,12 +4955,13 @@ host_record_integer :: proc(token: json.Token) -> (i128, bool) {
 // Core emits fixed records. Tokenize only the envelope so guest params can
 // be passed to a typed decoder without reserializing numbers or strings.
 @(private = "file")
-host_record_fields :: proc(data: string, fields: ^[$Field]json.Token) -> bool {
+host_record_fields :: proc(data: string, fields: ^[$Field]json.Token, allow_missing := false) -> bool {
 	// The reader already enforced the per-record size limit.
 	if !valid_launch_text(data, max(int)) { return false }
 	p := json.make_parser(data, .JSON, true, mem.nil_allocator())
 	if json.expect_token(&p, .Open_Brace) != .None { return false }
 	for i in 0..<len(fields^) {
+		if allow_missing && p.curr_token.kind == .Close_Brace { break }
 		if i != 0 && json.expect_token(&p, .Comma) != .None { return false }
 		key := p.curr_token
 		if json.expect_token(&p, .String) != .None || json.expect_token(&p, .Colon) != .None { return false }
@@ -5167,6 +5274,9 @@ optional_core_symbol :: proc(name: string) -> bool {
 	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
 		return true
 	case "electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved":
+		return true
+	case "electrobunInstallWebviewResources", "electrobunReadWebviewResourceEvent",
+	     "electrobunBeginWebviewResourceResponse", "electrobunWriteWebviewResource", "electrobunCancelWebviewResource":
 		return true
 	case "electrobunConfigureWebviewPolicy", "electrobunReadWebviewRequest", "electrobunReplyWebviewRequest":
 		return true
