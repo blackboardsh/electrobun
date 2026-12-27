@@ -1318,7 +1318,10 @@ public:
                        bool is_redirect) override {
         std::string url = request->GetURL().ToString();
 
-        if (frame->IsMain()) resources.begin(browser, url);
+        if (frame->IsMain()) {
+            resources.begin(browser, url);
+            output.beginNavigation(browser);
+        }
 
         // Check for Ctrl key using GDK (must use pointer device, not keyboard, for gdk_device_get_state)
         GdkDisplay* display = gdk_display_get_default();
@@ -1372,7 +1375,6 @@ public:
             }
         }
 
-        if (shouldAllow && frame->IsMain()) output.invalidate(browser);
         if (frame->IsMain() && observesBrowser(browser))
             lifecycle_.before(webview_id_, url, shouldAllow, is_redirect);
         // Fire will-navigate event with allowed status
@@ -1450,7 +1452,7 @@ public:
     void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                   CefRefPtr<CefFrame> frame,
                   int httpStatusCode) override {
-        output.loaded(browser, frame);
+        output.loaded(browser, frame, httpStatusCode);
         if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-end", url, httpStatusCode);
@@ -1470,7 +1472,7 @@ public:
                      ErrorCode errorCode, const CefString& errorText,
                      const CefString& failedUrl) override {
         if (frame->IsMain()) {
-            output.invalidate(browser);
+            output.failed(browser);
             const auto url = failedUrl.ToString();
             if (observesBrowser(browser)) resources.revoke();
             if (observesBrowser(browser))
@@ -1808,6 +1810,7 @@ public:
                             bool canGoForward) override {
         if (owner_detached_.load()) return;
         if (!isLoading) {
+            output.settled(browser);
             // Notify browser of resize when loading completes to ensure OOPIFs are positioned
             browser->GetHost()->WasResized();
             

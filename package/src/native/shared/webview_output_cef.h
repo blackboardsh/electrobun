@@ -125,15 +125,23 @@ class CefWebviewOutput {
         IMPLEMENT_REFCOUNTING(Observer);
     };
 
+    enum class Document { none, committed, loaded, suspended };
+    Document state_ = Document::none;
     int browser_ = 0;
     std::string frame_;
+    int64_t completion_ = 0;
     uint64_t ticket_ = 0;
-    bool loaded_ = false;
     std::atomic<bool> retired_{false};
     std::atomic<uint64_t> token_{0};
 
     bool owns(CefRefPtr<CefBrowser> browser) const {
         return browser_ && browser && browser->GetIdentifier() == browser_;
+    }
+    static int64_t completion(CefRefPtr<CefBrowser> browser) {
+        auto host = browser->GetHost();
+        if (!host) return 0;
+        auto entry = host->GetVisibleNavigationEntry();
+        return entry && entry->IsValid() ? entry->GetCompletionTime().val : 0;
     }
 
 public:
@@ -152,21 +160,60 @@ public:
     }
     void invalidate(CefRefPtr<CefBrowser> browser) {
         if (!owns(browser)) return;
+        state_ = Document::none;
         ticket_ = 0;
-        loaded_ = false;
+        completion_ = 0;
         frame_.clear();
+        cancel(token_);
+    }
+    void beginNavigation(CefRefPtr<CefBrowser> browser) {
+        if (!owns(browser) || retired_) return;
+        // Redirects may repeat this callback. Only a previously completed
+        // main document can survive an uncommitted navigation.
+        if (state_ != Document::loaded && state_ != Document::suspended)
+            return invalidate(browser);
+        state_ = Document::suspended;
+        ticket_ = 0;
         cancel(token_);
     }
     void commit(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
         if (!owns(browser) || !frame || !frame->IsMain()) return;
+        // OnLoadStart replaces the candidate even on a same-URL reload.
         invalidate(browser);
         if (retired_ || !frame->IsValid()) return;
         frame_ = frame->GetIdentifier().ToString();
-        if (!frame_.empty()) ticket_ = nextOutputDocument();
+        if (frame_.empty()) return;
+        completion_ = completion(browser);
+        state_ = Document::committed;
     }
-    void loaded(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
-        if (owns(browser) && frame && frame->IsMain() && frame->IsValid() && ticket_)
-            loaded_ = frame->GetIdentifier() == frame_;
+    void loaded(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int status) {
+        if (!owns(browser) || retired_ || state_ != Document::committed || !frame ||
+            !frame->IsValid() || !frame->IsMain() || frame->GetIdentifier() != frame_) return;
+        // CEF also calls OnLoadEnd with a negative network error on failure
+        // after commit. Zero is valid for a restored back/forward entry.
+        if (status < 0) return invalidate(browser);
+        if (!completion_) completion_ = completion(browser);
+        state_ = Document::loaded;
+        ticket_ = nextOutputDocument();
+    }
+    void failed(CefRefPtr<CefBrowser> browser) {
+        if (!owns(browser) || retired_) return;
+        // An aborted request can report its error after a replacement
+        // committed, or even after loading stopped. Never grant on an error.
+        // A newly committed error page clears HasDocument before OnLoadError.
+        if (state_ != Document::committed && !browser->HasDocument())
+            return invalidate(browser);
+        if (state_ != Document::suspended && (!completion_ || completion(browser) != completion_))
+            invalidate(browser);
+    }
+    void settled(CefRefPtr<CefBrowser> browser) {
+        if (!owns(browser) || retired_ || state_ != Document::suspended || browser->IsLoading()) return;
+        // No replacement committed or renderer terminated between callbacks.
+        // Prove the original navigation entry and its main frame survived.
+        if (!completion_ || !stable(browser, frame_) || completion(browser) != completion_)
+            return invalidate(browser);
+        state_ = Document::loaded;
+        ticket_ = nextOutputDocument();
     }
     void close(CefRefPtr<CefBrowser> browser) {
         if (owns(browser)) retire();
@@ -175,7 +222,7 @@ public:
         if (!out) return 5;
         *out = 0;
         if (auto status = available(browser)) return status;
-        if (!ticket_ || !loaded_ || !stable(browser, frame_)) return 8;
+        if (!ticket_ || state_ != Document::loaded || !stable(browser, frame_)) return 8;
         *out = ticket_;
         return 0;
     }

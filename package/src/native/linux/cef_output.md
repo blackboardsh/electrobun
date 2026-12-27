@@ -15,6 +15,19 @@ detachment invalidates the pending result. A 15-second deadline bounds the
 wait for the renderer or worker. Chromium can finish a cancelled capture
 internally. Its late reply cannot complete a retired request.
 
+Starting a main-frame navigation immediately retires the ticket and any
+pending capture. A denied request, precommit abort or attachment download
+can leave the original page visible without another
+[load start or end](https://github.com/chromiumembedded/cef/blob/47dbc1d/include/cef_load_handler.h).
+Once loading stops, the host can obtain a new ticket only if the previously
+loaded document survived in the same main frame with the same nonzero
+[navigation completion time](https://github.com/chromiumembedded/cef/blob/47dbc1d/include/cef_navigation_entry.h).
+A replacement commit or renderer exit discards that evidence. A late
+error cannot issue a ticket, and a [failed committed load](https://github.com/chromiumembedded/cef/blob/47dbc1d/libcef/browser/browser_contents_delegate.cc#L532-L542)
+cannot become ready through its final load callback. Recovery grants no
+resource access. If survival cannot be established, output waits for a
+new successful load.
+
 The trusted host uses [CEF's in-process observer](https://github.com/chromiumembedded/cef/blob/47dbc1d/include/cef_browser.h)
 for one [Page.captureScreenshot](https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot)
 command with PNG and surface capture limited to the viewport. No script,

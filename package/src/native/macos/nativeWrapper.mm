@@ -6608,6 +6608,7 @@ public:
     if (frame->IsMain() && !browser->IsPopup()) {
       requestedBeforeBootstrap = bootstrapPending && !url.empty() && url != "about:blank";
       resources.begin(browser, url);
+      output.beginNavigation(browser);
     }
     // Check if cmd key is held - if so, fire new-window-open event and block
     // navigation Use NSEvent to get current modifier flags since CEF doesn't
@@ -6704,7 +6705,6 @@ public:
       }
     }
 
-    if (shouldAllow && frame->IsMain()) output.invalidate(browser);
     // Fire will-navigate event with allowed status
     if (webview_event_handler_) {
       std::string eventData = "{\"url\":\"" + escapedUrl + "\",\"allowed\":" +
@@ -6744,6 +6744,10 @@ public:
     return nullptr;
   }
 
+  void OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) override {
+    if (!loading) output.settled(browser);
+  }
+
   virtual void OnLoadStart(CefRefPtr<CefBrowser> browser,
                            CefRefPtr<CefFrame> frame,
                            TransitionType transition_type) override {
@@ -6780,7 +6784,7 @@ public:
     if (!frame->IsMain()) return;
     ApplyRequestedPageZoom(browser);
     std::string url = frame->GetURL().ToString();
-    output.loaded(browser, frame);
+    output.loaded(browser, frame, httpStatusCode);
     if (IsLiveLifecycleSource()) lifecycle_.finish(webview_id_, url, httpStatusCode);
     if (webview_event_handler_) {
       char *urlCopy = strdup(url.c_str());
@@ -6797,7 +6801,7 @@ public:
 
   void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                    ErrorCode error, const CefString &text, const CefString &url) override {
-    if (frame->IsMain()) output.invalidate(browser);
+    if (frame->IsMain()) output.failed(browser);
     if (frame->IsMain() && !browser->IsPopup()) resources.revoke();
     if (frame->IsMain() && IsLiveLifecycleSource())
       lifecycle_.fail(webview_id_, url.ToString(), error, error == ERR_ABORTED);

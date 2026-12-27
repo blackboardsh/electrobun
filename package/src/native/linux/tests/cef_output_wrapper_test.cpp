@@ -24,6 +24,8 @@ AbstractView* initWebview(uint32_t, void*, const char*, const char*, double, dou
     HandlePostMessage, HandlePostMessage, const char*, const char*, const char*, bool, bool);
 void webviewReload(AbstractView*);
 void webviewRemove(AbstractView*);
+void setWebviewNavigationRules(AbstractView*, const char*);
+void loadURLInWebView(AbstractView*, const char*);
 uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t, uint32_t*);
 uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t, uint64_t*);
 uint32_t electrobunNativeStartWebviewOutput(uint32_t, uint32_t, const EBPageSettings*,
@@ -38,7 +40,7 @@ using namespace fixture;
 constexpr uint32_t viewId = 78;
 void* window;
 AbstractView* page;
-uint64_t first = 0;
+uint64_t first = 0, restored = 0;
 unsigned stage = 0;
 
 void replacePage(const char* html) {
@@ -176,26 +178,39 @@ gboolean step(gpointer) {
         std::thread cancel([] { electrobunNativeCancelWebviewOutput(2); });
         cancel.join();
         assert(deliveries == 2);
-        replacePage(blue);
-        assert(!capture(3, first));
-        webviewReload(page);
-        electrobunNativeCancelWebviewOutput(3);
-        assert(deliveries == 3);
+        // Exercise an actual ERR_ABORTED without a replacement document.
+        setWebviewNavigationRules(page, R"(["^views://fixture/rejected"])");
+        loadURLInWebView(page, "views://fixture/rejected");
         stage = 3;
     } else if (stage == 3 && !electrobunNativeGetWebviewOutputDocument(viewId, &ticket) &&
                ticket != first) {
         assert(ticket && capture(9, first) == 3);
-        assert(!capture(4, ticket));
+        restored = ticket;
+        assert(!electrobunNativeStartWebviewOutputForDocument(
+            viewId, restored, 4, nullptr, 3,
+            [](uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t length) {
+                assert(token == 3);
+                checkResult(token, status, bytes, length, 0x98231eu);
+            }));
         stage = 4;
-    } else if (stage == 4 && deliveries == 4) {
+    } else if (stage == 4 && deliveries == 3) {
+        replacePage(blue);
+        webviewReload(page);
+        stage = 5;
+    } else if (stage == 5 && !electrobunNativeGetWebviewOutputDocument(viewId, &ticket) &&
+               ticket != restored) {
+        assert(ticket && ticket != first && capture(9, restored) == 3);
+        assert(!capture(4, ticket));
+        stage = 6;
+    } else if (stage == 6 && deliveries == 4) {
         assert(!capture(5));
         std::thread remove([] { webviewRemove(page); });
         remove.join();
         assert(deliveries == 5);
         assert(electrobunNativeGetWebviewOutputDocument(viewId, &ticket) == 6 && !ticket);
         assert(capture(9, first) == 6);
-        stage = 5;
-    } else if (stage == 5) {
+        stage = 7;
+    } else if (stage == 7) {
         closeWindow(window);
         stopEventLoop();
         return G_SOURCE_REMOVE;
@@ -223,7 +238,7 @@ int main() {
         std::puts("PASS CEF retention trial");
         return 0;
     }
-    assert(stage == 5 && fixture::deliveries == 5);
+    assert(stage == 7 && fixture::deliveries == 5);
     XCloseDisplay(fixture::display);
-    std::puts("PASS Linux CEF wrapper output, occlusion, same-URL replacement and teardown");
+    std::puts("PASS Linux CEF wrapper output, occlusion, provisional abort, same-URL replacement and teardown");
 }

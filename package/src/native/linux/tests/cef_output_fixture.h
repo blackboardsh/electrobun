@@ -29,10 +29,11 @@ inline void cover() {
     XSync(display, False);
 }
 
-inline void done(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t length) {
+inline void checkResult(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t length,
+                        uint32_t expectedPixel) {
     std::fprintf(stderr, "CEF output token %llu, status %u\n", (unsigned long long)token, status);
     assert(token == deliveries + 1 && token <= 5);
-    if (token == 1 || token == 4) {
+    if (expectedPixel) {
         assert(status == 0 && bytes && length && std::this_thread::get_id() != ui);
         struct Span { const uint8_t* p; uint32_t n; } source{bytes, length};
         auto* image = cairo_image_surface_create_from_png_stream(
@@ -52,12 +53,16 @@ inline void done(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t
         for (unsigned y = height / 4; y <= 3 * height / 4; y += height / 4) {
             uint32_t pixel;
             std::memcpy(&pixel, data + y * stride + width * 2, sizeof(pixel));
-            assert((pixel & 0xffffff) == (token == 1 ? 0x98231eu : 0x1e2398u));
+            assert((pixel & 0xffffff) == expectedPixel);
         }
         cairo_surface_destroy(image);
     } else {
         assert(status == 3 && !bytes && !length);
     }
     ++deliveries;
+}
+
+inline void done(uint64_t token, uint32_t status, const uint8_t* bytes, uint32_t length) {
+    checkResult(token, status, bytes, length, token == 1 ? 0x98231eu : token == 4 ? 0x1e2398u : 0);
 }
 } // namespace fixture

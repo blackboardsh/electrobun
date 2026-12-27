@@ -701,11 +701,14 @@ public:
     void SetWebviewEventHandler(WebviewEventHandler handler) { webview_event_handler_ = handler; }
     void SetClient(CefRefPtr<ElectrobunCefClient> client) { client_ = client; }
 
+    void OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) override {
+        if (!loading && output) output->settled(browser);
+    }
     void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType transition_type) override;
     void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) override;
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) override {
         if (frame && frame->IsMain()) {
-            if (output) output->invalidate(browser);
+            if (output) output->failed(browser);
             if (resources) resources->revoke(browser);
             if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
                 navigation->fail(webview_id_, failedUrl.ToString(), errorCode, errorCode == ERR_ABORTED);
@@ -1142,6 +1145,7 @@ public:
         std::string url = request->GetURL().ToString();
 
         if (resources && frame && frame->IsMain()) resources->routes.begin(browser, url);
+        if (output && frame && frame->IsMain()) output->beginNavigation(browser);
         // Check if Ctrl key is held
         SHORT ctrlState = GetKeyState(VK_CONTROL);
         bool isCtrlHeld = (ctrlState & 0x8000) != 0;
@@ -1194,7 +1198,6 @@ public:
         }
 
         if (frame && frame->IsMain()) {
-            if (shouldAllow && output) output->invalidate(browser);
             if (auto* navigation = cefNavigation(client_.get(), browser.get())) {
                 navigation->before(webview_id_, url, shouldAllow, is_redirect);
             }
@@ -2673,7 +2676,7 @@ void ElectrobunLoadHandler::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr
 void ElectrobunLoadHandler::OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int httpStatusCode) {
     // Fire did-navigate event
     if (frame->IsMain()) {
-        if (output) output->loaded(browser, frame);
+        if (output) output->loaded(browser, frame, httpStatusCode);
         auto* navigation = cefNavigation(client_.get(), browser.get());
         if (navigation || webview_event_handler_) {
             std::string url = frame->GetURL().ToString();

@@ -11,6 +11,8 @@ using namespace fixture;
 using Output = electrobun::CefWebviewOutput;
 Output output;
 std::atomic_uint pages{0};
+constexpr const char abortedUrl[] = "views://fixture/abort";
+bool aborted = false;
 
 class App final : public CefApp {
     void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
@@ -31,7 +33,7 @@ class Bundle final : public CefSchemeHandlerFactory {
 
 class Step final : public CefTask {
     CefRefPtr<CefBrowser> browser;
-    uint64_t first = 0;
+    uint64_t first = 0, restored = 0;
     unsigned stage = 0;
     void Execute() override {
         uint64_t ticket = 0;
@@ -55,18 +57,53 @@ class Step final : public CefTask {
             cancel.join();
             assert(deliveries == 2);
             assert(capture(3, first) == 0);
-            output.invalidate(browser);
+            // Deliver the real client callback on this UI turn, before a
+            // screenshot result can arrive. No explicit cancellation here.
+            auto request = CefRequest::Create();
+            request->SetURL(abortedUrl);
+            auto handler = browser->GetHost()->GetClient()->GetRequestHandler();
+            assert(!handler->OnBeforeBrowse(browser, browser->GetMainFrame(), request, false, false));
             assert(deliveries == 3);
             assert(output.document(browser, &ticket) == 8 && !ticket);
             assert(capture(9, first) == 3);
-            browser->ReloadIgnoreCache();
+            // Now exercise a real allowed navigation aborted on the IO thread.
+            browser->GetMainFrame()->LoadURL(abortedUrl);
             stage = 2;
-        } else if (stage == 2 && !output.document(browser, &ticket)) {
-            assert(ticket && ticket != first && pages == 2);
-            assert(capture(9, first) == 3 && deliveries == 3);
-            assert(capture(4, ticket) == 0);
+        } else if (stage == 2 && aborted && !output.document(browser, &restored)) {
+            assert(restored && restored != first && pages == 1 && capture(9, first) == 3);
+            output.failed(browser); // Late error after the loading-stopped callback.
+            assert(!output.document(browser, &ticket) && ticket == restored);
+            browser->ReloadIgnoreCache();
             stage = 3;
-        } else if (stage == 3 && deliveries == 4) {
+        } else if (stage == 3 && !output.document(browser, &ticket) && ticket != restored) {
+            assert(ticket && ticket != first && pages == 2);
+            assert(capture(9, restored) == 3 && deliveries == 3);
+            output.failed(browser); // A late abort cannot poison the replacement.
+            assert(capture(4, ticket) == 0);
+            stage = 4;
+        } else if (stage == 4 && deliveries == 4) {
+            auto main = browser->GetMainFrame();
+            Output probe;
+            probe.attach(browser);
+            probe.beginNavigation(browser);
+            probe.settled(browser);
+            assert(probe.document(browser, &ticket) == 8 && !ticket);
+            probe.commit(browser, main);
+            probe.failed(browser); // An earlier request aborts after commit.
+            assert(probe.document(browser, &ticket) == 8 && !ticket);
+            probe.loaded(browser, main, 200);
+            assert(!probe.document(browser, &ticket) && ticket);
+            probe.beginNavigation(browser);
+            probe.invalidate(browser); // Renderer termination discards the candidate.
+            probe.failed(browser);
+            probe.settled(browser);
+            probe.loaded(browser, main, 200);
+            assert(probe.document(browser, &ticket) == 8 && !ticket);
+            probe.commit(browser, main);
+            probe.failed(browser);
+            probe.loaded(browser, main, ERR_ABORTED);
+            probe.settled(browser);
+            assert(probe.document(browser, &ticket) == 8 && !ticket);
             assert(capture(5, 0) == 0);
             std::thread teardown([] { output.retire(); });
             teardown.join();
@@ -84,6 +121,7 @@ public:
 };
 
 class Client final : public CefClient, public CefRequestHandler, public CefLoadHandler,
+                     public CefResourceRequestHandler,
                      public CefLifeSpanHandler {
     CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
     CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
@@ -96,14 +134,36 @@ class Client final : public CefClient, public CefRequestHandler, public CefLoadH
     }
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefRequest>, bool, bool) override {
-        if (frame->IsMain()) output.invalidate(browser);
+        if (frame->IsMain()) output.beginNavigation(browser);
         return false;
+    }
+    CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+        CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+        bool navigation, bool, const CefString&, bool&) override {
+        if (navigation && request->GetURL() == abortedUrl) return this;
+        return nullptr;
+    }
+    CefResourceRequestHandler::ReturnValue OnBeforeResourceLoad(
+        CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+        CefRefPtr<CefCallback>) override {
+        assert(request->GetURL() == abortedUrl);
+        return RV_CANCEL;
+    }
+    void OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) override {
+        if (!loading) output.settled(browser);
     }
     void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) override {
         output.commit(browser, frame);
     }
-    void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int) override {
-        output.loaded(browser, frame);
+    void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int status) override {
+        output.loaded(browser, frame, status);
+    }
+    void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+                     ErrorCode code, const CefString&, const CefString& failedUrl) override {
+        if (!frame->IsMain()) return;
+        assert(code == ERR_ABORTED && failedUrl == abortedUrl);
+        aborted = true;
+        output.failed(browser);
     }
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
         output.close(browser);
@@ -132,7 +192,7 @@ int main(int argc, char** argv) {
     assert(CefBrowserHost::CreateBrowser(info, new Client, fixture::url, CefBrowserSettings(), nullptr, nullptr));
     CefRunMessageLoop();
     CefShutdown();
-    assert(fixture::deliveries == 5 && pages == 2);
+    assert(aborted && fixture::deliveries == 5 && pages == 2);
     XCloseDisplay(fixture::display);
     std::puts("PASS CEF compositor PNG, cancellation, reload and retirement");
 }
