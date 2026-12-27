@@ -1925,3 +1925,24 @@ test("advisory limits discard partial results and preserve the compared revision
 	for (const name of names) head.files.set(src + name, body);
 	limited([core, ...head.files.keys()], "walk limit");
 });
+
+test("Windows wrapper freshness changes reach helper tests and the native UI runner", () => {
+	const helper = "package/scripts/windows-ui-wrapper.mjs";
+	const runner = "package/scripts/test-windows-ui-native.js";
+	const checks = "package/scripts/windows-ui-wrapper.test.mjs";
+	const linux = src + "native/linux/nativeWrapper.cpp";
+	const win = src + "native/win/nativeWrapper.cpp";
+	const header = src + "native/shared/webview_init.h";
+	const windowsOnly = src + "native/win/webview2_navigation.h";
+	const tree = trackedFiles(helper, runner, checks, linux, win, header, windowsOnly);
+	const r = analyze(tree, tree, [helper]);
+	assert.ok(r.testFiles.includes(runner) && r.testFiles.includes(checks));
+	assert.deepEqual(targets(r, "windows-native-harness"), ["win"]);
+	assert.deepEqual(targets(r, "test:unit"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(analyze(tree, tree, [checks]), "test:windows-ui-native"), ["win"]);
+	assert.ok(!analyze(tree, tree, [linux]).testFiles.includes(checks));
+	const native = analyze(tree, tree, [header]);
+	assert.ok(native.testFiles.includes(checks));
+	assert.deepEqual(targets(native, "test:vm"), ["linux", "win"]);
+	assert.deepEqual(targets(analyze(tree, tree, [windowsOnly]), "test:vm"), ["win"]);
+});

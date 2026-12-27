@@ -176,6 +176,7 @@ const desktopWorkflows = new Map([
 ]);
 const nativeReleaseProbes = new Set([macResources, sceneIdle, spirvTest, shaderTest, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
+const winWrapperTest = "package/scripts/windows-ui-wrapper.test.mjs";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
 const uiHost = src + "ui-core/src/host/electrobun.zig";
 const macRunner = "package/scripts/test-macos-native.mjs";
@@ -775,7 +776,11 @@ function reverseGraph(files, inputPaths) {
 					local(stem + "/index" + ext);
 				}
 			}
-			if (winDllTasks.has(file)) {
+			if (file === winWrapperTest) {
+				// The test traverses the real DLL sources and creates a separate
+				// scratch tree. Its synthetic filenames have no other consumers.
+				if (files.has(winDll)) edge(winDll, file);
+			} else if (winDllTasks.has(file)) {
 				// The DLL is injected via ELECTROBUN_NATIVE_WRAPPER_DLL.
 				// Resolve cl.exe arguments from packageRoot, not by basename.
 				if (files.has(winDll)) edge(winDll, file);
@@ -965,6 +970,12 @@ export function analyze(base, head, changed) {
 				}
 				if (file === linuxSymbolTest) probe("linux-release-symbols", ["linux"]);
 				if (file === macFocus) probe("test:vm", ["macos"]);
+				if (file === winWrapperTest) {
+					// The Node fixtures run before the platform guard in test:windows-ui-native.
+					probe("test:unit");
+					probe("test:windows-ui-native", ["win"]);
+					if (file === input || input === "package/scripts/windows-ui-wrapper.mjs") probe("test:vm");
+				}
 				if (file === winUi) {
 					probe("windows-native-harness", ["win"]);
 					probe("test:windows-ui-native", ["win"]);
