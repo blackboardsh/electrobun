@@ -59,8 +59,11 @@ export async function runProjects(commands, slots, run, now = () => performance.
   return { wallMs: now() - start, projects };
 }
 
-export async function buildWindowsProjects(commands, { root, target, native, release, actions, zig, runSync }, runAsync = spawnProject) {
-  if (!release || !native || actions !== "true") {
+export async function buildWindowsProjects(commands, { root, target, native, release, actions, localCache, zig, runSync }, runAsync = spawnProject) {
+  // Only the default and the release runner's project-relative directory
+  // are known to be isolated. A custom local cache can cross project roots.
+  const isolated = localCache === undefined || localCache === ".zig-cache/compiler";
+  if (!release || !native || actions !== "true" || !isolated) {
     for (const { cwd, args } of commands) runSync(zig, args, cwd);
     return;
   }

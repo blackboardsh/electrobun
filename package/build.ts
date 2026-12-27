@@ -698,6 +698,7 @@ async function build() {
 		await buildWindowsProjects(await Promise.all(zigProjects()), {
 			root: process.cwd(), target: WINDOWS_TARGET.zig, native: ARCH === ZIG_HOST_ARCH,
 			release: CHANNEL === "release", actions: process.env["GITHUB_ACTIONS"],
+			localCache: process.env["ZIG_LOCAL_CACHE_DIR"],
 			zig: PATH.zig.BIN, runSync: runInherited,
 		});
 		await buildMainJs();

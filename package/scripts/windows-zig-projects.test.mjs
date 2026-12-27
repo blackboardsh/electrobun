@@ -17,8 +17,10 @@ function plan(target) {
 }
 const commands = releaseProjects(plan(target), root, target);
 
-test("developer, debug and cross-target builds retain the synchronous Windows invocation", async () => {
-  for (const overrides of [{actions: undefined}, {actions: "false"}, {release: false}, {native: false}]) {
+test("local, cross-target and custom-cache builds retain the synchronous Windows invocation", async () => {
+  for (const overrides of [{actions: undefined}, {actions: "false"}, {release: false}, {native: false},
+    {localCache: "D:\\shared"}, {localCache: "../cache"}, {localCache: ".zig-cache/../../shared"},
+    {localCache: "\\\\server\\shared"}, {localCache: "D:shared"}]) {
     const commands = plan(target);
     if (overrides.release === false) commands[0].args.splice(1, 1);
     const called = [];
@@ -32,7 +34,8 @@ test("both native release targets reuse freed slots without waiting for the slow
     const commands = plan(target);
     const called = [];
     const pending = commands.map(() => Promise.withResolvers());
-    const result = buildWindowsProjects(commands, {...release, target}, (...args) => {
+    const localCache = target === "x86_64-windows-gnu" ? ".zig-cache/compiler" : undefined;
+    const result = buildWindowsProjects(commands, {...release, target, localCache}, (...args) => {
       called.push(args);
       return pending[called.length - 1].promise;
     });
