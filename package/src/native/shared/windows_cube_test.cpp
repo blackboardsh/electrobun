@@ -94,6 +94,14 @@ EB_CUBE_FAKE_EXPORT void runWindowsCube(HMODULE wrapper) {
     size_t retiredCount = 0;
     std::string primary;
     onUI([&] {
+        // A regular HWND surface is still owned by the release shim when
+        // the optional DirectComposition entry points are absent.
+        auto release = symbol<void(*)(void*)>(wrapper, "wgpuReleaseSurfaceForView");
+        WGPUSurface surface = create<WGPUSurface>("surface");
+        Object& object = live(surface);
+        release(surface);
+        assert(!object.live);
+
         drawable = native(first);
         gpu.beforeSurfaceRelease = [] {
             assert(std::this_thread::get_id() == ui && IsWindow(drawable));
