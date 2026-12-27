@@ -49,6 +49,7 @@ static bool wgpuDebugEnabled() {
 #include "window_geometry.h"
 #include "window_controls.h"
 #include "save_as.h"
+#include "webview_output.h"
 #include "window_input.h"
 #include "text_drag.h"
 #import <UserNotifications/UserNotifications.h>
@@ -1050,7 +1051,7 @@ static NSMutableDictionary<NSNumber *, AbstractView *> *globalAbstractViews =
 @end
 
 @class WKWebViewImpl;
-@interface MyNavigationDelegate : EBWebviewLifecycle <WKDownloadDelegate>
+@interface MyNavigationDelegate : EBOutputNavigation <WKDownloadDelegate>
 @property(nonatomic, weak) WKWebViewImpl *focusOwner;
 - (BOOL)isLiveFocusSource;
 @property(nonatomic, assign) DecideNavigationCallback zigCallback;
@@ -3210,6 +3211,8 @@ static NSArray<NSString *> *ebGuardRules(const char *json) {
 
   uint32_t webviewIdForLogging = self.webviewId;
   WKWebView *webViewToClean = self.webView;
+  if ([webViewToClean.navigationDelegate isKindOfClass:EBOutputNavigation.class])
+    [(EBOutputNavigation *)webViewToClean.navigationDelegate invalidateOutput];
 
   // Keep native tracking consistent even if this remove path is called
   // directly instead of going through webviewRemove().
@@ -8136,6 +8139,7 @@ static void closeFileDrags(NSWindow *owner) {
   electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
   g_appearanceChanges.set(nullptr);
+  electrobun::closeWebviewOutputs();
   electrobunResetDock(NSApp);
 }
 
@@ -8436,6 +8440,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
       CefRunMessageLoop();
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
+      electrobun::closeWebviewOutputs();
       CefShutdown();
       electrobun::clearMacOSPartitionDataStoreRegistry();
       g_shutdownComplete.store(true);
@@ -8448,6 +8453,7 @@ extern "C" void startEventLoop(const char *identifier, const char *name,
     [app run];
     g_displayChanges.set(nullptr);
     g_appearanceChanges.set(nullptr);
+    electrobun::closeWebviewOutputs();
     electrobun::clearMacOSPartitionDataStoreRegistry();
     g_shutdownComplete.store(true);
   }
@@ -8469,6 +8475,7 @@ extern "C" void stopEventLoop() {
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
+      electrobun::closeWebviewOutputs();
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -8481,6 +8488,7 @@ extern "C" void stopEventLoop() {
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
       g_appearanceChanges.set(nullptr);
+      electrobun::closeWebviewOutputs();
       closeFileDrags(nil);
       electrobun::closeSavePanels(nil);
       shutdownNotifications();
@@ -10365,6 +10373,43 @@ extern "C" void showNotification(const char *title, const char *body,
   runOnMainThreadSyncVoid(^{
     if (!g_eventLoopStopping.load()) [getNotificationController() submit:options];
   });
+}
+
+// Trusted host document output. Other renderers do not inherit WK capabilities.
+static uint32_t accessOutputWebview(uint32_t viewId, uint32_t (^operation)(WKWebView *)) {
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 9;
+  runOnMainThreadSyncVoid(^{
+    @autoreleasepool {
+      if (g_eventLoopStopping.load()) return;
+      AbstractView *owner = globalAbstractViews[@(viewId)];
+      if (!owner || owner.isRemoved) { status = 6; return; }
+      if (![owner isKindOfClass:WKWebViewImpl.class]) { status = 1; return; }
+      WKWebView *view = ((WKWebViewImpl *)owner).webView;
+      status = view ? operation(view) : 8;
+    }
+  });
+  return status;
+}
+
+extern "C" uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t viewId, uint32_t *flags) {
+  if (!flags) return 5;
+  *flags = 0;
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *) {
+    *flags = 1 | 2 | 4 | 8; // print panel with settings, default PDF and PNG viewport
+    return 0;
+  });
+}
+
+extern "C" uint32_t electrobunNativeStartWebviewOutput(uint32_t viewId, uint32_t kind,
+    const EBPageSettings *settings, uint64_t token, EBWebviewOutputDone done) {
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view) {
+    return electrobun::startWebviewOutput(view, kind, settings, token, done);
+  });
+}
+
+extern "C" void electrobunNativeCancelWebviewOutput(uint64_t token) {
+  runOnMainThreadAsyncVoid(^{ electrobun::cancelWebviewOutput(token); });
 }
 
 extern "C" uint32_t electrobunNativeSaveAs(void *window, uint32_t windowId,
