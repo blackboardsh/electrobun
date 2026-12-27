@@ -29,7 +29,7 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
   hostResources: `beginWebviewResourceResponse cancelWebviewResource createResourceWebview readWebviewResourceEvent writeWebviewResource`,
   hostNetwork: `configureSessionNetwork readSessionNetwork`,
   nativeImages: `createImage decodeImage setTrayNativeImage writeClipboardImage`,
-  scopedOutput: `cancelWebviewOutput readWebviewOutput releaseWebviewOutput startWebviewOutput webviewOutputCapabilities`,
+  scopedOutput: `getWebviewOutputDocument startWebviewOutputForDocument cancelWebviewOutput readWebviewOutput releaseWebviewOutput startWebviewOutput webviewOutputCapabilities`,
   trustedDownloads: `configureWebviewDownloads controlWebviewDownload readWebviewDownload`,
   bundledMarkupOnly: 'loadHTMLInWebview setWebviewHTMLContent',
   // Save As grants one writable destination and drops grant read handles.

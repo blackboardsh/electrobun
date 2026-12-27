@@ -263,7 +263,9 @@ A zero return accepts one request per view. A negative `WebviewOutputStatus`
 rejects the call without a callback. `savePDF` and `saveSnapshot` open
 Save As for a new PDF or PNG file. The latter captures the visible webview
 viewport. Existing files are protected. The native host keeps the selected
-path private. Changing documents during Save As cancels the operation.
+path private. Query capabilities after the page commits. The host hides
+file output when it cannot verify the document. Navigation during Save As
+cancels the operation, including a reload of the same URL.
 Only native Spark apps with bundled views can request output. Keep these
 actions out of page message handlers. Browser previews lack this import.
 

@@ -268,6 +268,11 @@ For files, supply either `saveAs` or a new absolute `path` ending in
 Ask the user to choose a different name on collision. Only one output
 request can run per view. Read the saved path only when the result status
 is `ok`. Pass an `AbortSignal` to request cancellation.
+With `saveAs`, wait for the document to finish loading before calling
+the API. The host checks the original document again when the picker
+closes. A reload at the same URL also invalidates the request. If the
+runtime cannot verify document identity, Save As returns `unavailable`.
+Direct output to `path` starts without a picker.
 Navigation or view removal can interrupt rendering. Cancellation cannot
 retract a print job already handed to the OS.
 
