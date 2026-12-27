@@ -28,6 +28,15 @@ static eb_image_result eb_image_copy(void* fn,uint32_t id,uint32_t format,uint32
 	r.status=((uint32_t(*)(uint32_t,uint32_t,uint32_t,uint8_t*,uint32_t,uint32_t*))fn)(id,format,quality,dst,cap,&r.value);
 	return r;
 }
+extern uint32_t electrobunGoImageSink(uintptr_t handle, uint8_t* bytes, uint32_t length);
+static uint32_t eb_image_sink(void* context,const uint8_t* bytes,uint32_t length){
+	if(!context)return 4;
+	return electrobunGoImageSink(*(uintptr_t*)context,(uint8_t*)bytes,length);
+}
+static uint32_t eb_image_copy_to(void* fn,uint32_t id,uint32_t format,uint32_t quality,uintptr_t handle){
+	typedef uint32_t (*sink_fn)(void*,const uint8_t*,uint32_t);
+	return ((uint32_t(*)(uint32_t,uint32_t,uint32_t,void*,sink_fn))fn)(id,format,quality,&handle,eb_image_sink);
+}
 static uint32_t eb_image_call(void* fn,uint32_t id){
 	return ((uint32_t(*)(uint32_t))fn)(id);
 }
@@ -38,13 +47,15 @@ static uint32_t eb_image_tray(void* fn,uint32_t tray,uint32_t id){
 import "C"
 
 import (
+	"runtime/cgo"
 	"sync"
 	"unsafe"
 )
 
 type imageAPI struct {
-	once                                                            sync.Once
-	create, decode, info, transform, copy, release, tray, clipboard unsafe.Pointer
+	once                                   sync.Once
+	create, decode, info, transform        unsafe.Pointer
+	copy, copyTo, release, tray, clipboard unsafe.Pointer
 }
 
 func (c *Core) imageAPI() *imageAPI {
@@ -62,6 +73,7 @@ func (c *Core) imageAPI() *imageAPI {
 		api.info = lookupLibrarySymbol(c.lib, "electrobunImageInfo")
 		api.transform = lookupLibrarySymbol(c.lib, "electrobunImageTransform")
 		api.copy = lookupLibrarySymbol(c.lib, "electrobunImageCopy")
+		api.copyTo = lookupLibrarySymbol(c.lib, "electrobunImageCopyTo")
 		api.tray = lookupLibrarySymbol(c.lib, "electrobunSetTrayNativeImage")
 		api.clipboard = lookupLibrarySymbol(c.lib, "electrobunWriteClipboardImage")
 	})
@@ -186,14 +198,35 @@ func (img NativeImage) ScaleVariant(scale uint32) (NativeImage, error) {
 	return img.transform(3, 0, 0, scale, 0)
 }
 
+// Only a numeric cgo handle crosses into C. Core calls the sink synchronously
+// and the Go-owned copy is published only after the codec reports success.
+type imageSink struct {
+	limit  uint32
+	called bool
+	data   []byte
+}
+
+//export electrobunGoImageSink
+func electrobunGoImageSink(handle C.uintptr_t, data *C.uint8_t, length C.uint32_t) C.uint32_t {
+	sink := cgo.Handle(handle).Value().(*imageSink)
+	if sink.called || data == nil || length == 0 || uint32(length) > sink.limit {
+		sink.called = true
+		sink.data = nil
+		return C.uint32_t(DesktopFailed)
+	}
+	sink.called = true
+	sink.data = C.GoBytes(unsafe.Pointer(data), C.int(length))
+	return 0
+}
+
 // Copy returns Go-owned pixels or encoded bytes. Use quality 0 for RGBA
 // and PNG. JPEG requires 1..100 and flattens transparency onto white.
 func (img NativeImage) Copy(format ImageFormat, quality uint32) ([]byte, error) {
 	if !img.active() {
 		return nil, DesktopInvalidHandle
 	}
-	fn := img.owner.core.images.copy
-	if fn == nil {
+	api := &img.owner.core.images
+	if api.copy == nil && api.copyTo == nil {
 		return nil, DesktopUnavailable
 	}
 	limit := uint32(maxEncodedImage)
@@ -212,12 +245,27 @@ func (img NativeImage) Copy(format ImageFormat, quality uint32) ([]byte, error) 
 	default:
 		return nil, DesktopInvalidArgument
 	}
-	buf, err := readDesktopBytes(limit, DesktopFailed, func(buf []byte) (uint32, DesktopError) {
-		r := C.eb_image_copy(fn, img.owner.id, C.uint32_t(format), C.uint32_t(quality), (*C.uint8_t)(unsafe.SliceData(buf)), C.uint32_t(len(buf)))
-		return uint32(r.value), DesktopError(r.status)
-	})
-	if err != nil {
-		return nil, err
+	var buf []byte
+	if api.copyTo != nil && (format != ImageRGBA || api.copy == nil) {
+		// Avoid encoding once to size a buffer and again to fill it. Raw
+		// pixels have no codec cost, so keep the callback-free path for them.
+		sink := imageSink{limit: limit}
+		handle := cgo.NewHandle(&sink)
+		defer handle.Delete()
+		status := C.eb_image_copy_to(api.copyTo, img.owner.id, C.uint32_t(format), C.uint32_t(quality), C.uintptr_t(handle))
+		if err := desktopResult(status); err != nil {
+			return nil, err
+		}
+		buf = sink.data
+	} else {
+		var err error
+		buf, err = readDesktopBytes(limit, DesktopFailed, func(buf []byte) (uint32, DesktopError) {
+			r := C.eb_image_copy(api.copy, img.owner.id, C.uint32_t(format), C.uint32_t(quality), (*C.uint8_t)(unsafe.SliceData(buf)), C.uint32_t(len(buf)))
+			return uint32(r.value), DesktopError(r.status)
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(buf) == 0 || (format == ImageRGBA && len(buf)%4 != 0) {
 		return nil, DesktopFailed

@@ -187,3 +187,82 @@ FIXTURE_EXPORT uint32_t electrobunImageCreate(const uint8_t* p,uint32_t n,uint32
 		}
 	}
 }
+
+// The old and new mock codecs return distinct bytes. Invalidate the source
+// before returning so retaining the callback's borrowed data cannot pass.
+const imageSinkFixture = `
+typedef uint32_t (*Emit)(void*,const uint8_t*,uint32_t);
+static uint32_t png_calls;
+FIXTURE_EXPORT uint32_t electrobunImageCopyTo(uint32_t id,uint32_t format,uint32_t quality,void* ctx,Emit emit){
+	if(!active(id)||!ctx||!emit)return 6;
+	uint8_t bytes[]={0xff,0,1,2};
+	if(format==1)return emit(ctx,bytes,sizeof(bytes));
+	if(format==2){
+		if(quality || ++png_calls!=1)return 5;
+		bytes[0]=0x89;
+	}else if(format==3){
+		switch(quality){
+			case 80:return 0; // malformed success without emission
+			case 81:return emit(ctx,bytes,0);
+			case 82:return emit(ctx,0,4);
+			case 83:return emit(ctx,bytes,33554433);
+			case 84:emit(ctx,bytes,4);emit(ctx,bytes,4);return 0;
+			case 85:return 1; // codec unavailable before emission
+			case 87:emit(ctx,bytes,4);return 2; // rejected after emission
+			case 90:break;
+			default:return 5;
+		}
+	}else return 5;
+	uint32_t status=emit(ctx,bytes,sizeof(bytes));
+	memset(bytes,0,sizeof(bytes));
+	return status;
+}
+`
+
+func TestNativeImageOnePass(t *testing.T) {
+	c := loadCoreFixture(t, false, imageFixture+imageSinkFixture)
+	pixels := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	img, err := c.CreateNativeImage(pixels, 2, 1, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Release()
+	if b, err := img.Copy(ImageRGBA, 0); err != nil || !bytes.Equal(b, pixels) {
+		t.Fatalf("raw fallback: %x %v", b, err)
+	}
+	png, err := img.Copy(ImagePNG, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		quality uint32
+		want    error
+	}{
+		{80, DesktopFailed}, {81, DesktopFailed}, {82, DesktopFailed}, {83, DesktopFailed}, {84, DesktopFailed},
+		{85, DesktopUnavailable}, {87, DesktopDenied},
+	} {
+		if b, err := img.Copy(ImageJPEG, tc.quality); err != tc.want || b != nil {
+			t.Fatalf("fixture %d: %x %v", tc.quality, b, err)
+		}
+	}
+	jpeg, err := img.Copy(ImageJPEG, 90)
+	if err != nil || !bytes.Equal(jpeg, []byte{255, 0, 1, 2}) || !bytes.Equal(png, []byte{137, 0, 1, 2}) {
+		t.Fatalf("ownership: %x %x %v", png, jpeg, err)
+	}
+}
+
+func TestNativeImageSinkOnly(t *testing.T) {
+	const noLegacy = `#define electrobunImageCopy hiddenImageCopy
+`
+	c := loadCoreFixture(t, false, noLegacy+imageFixture+imageSinkFixture)
+	img, err := c.CreateNativeImage(make([]byte, 8), 2, 1, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Release()
+	for _, format := range []ImageFormat{ImageRGBA, ImagePNG} {
+		if b, err := img.Copy(format, 0); err != nil || len(b) != 4 {
+			t.Fatalf("sink-only %d: %x %v", format, b, err)
+		}
+	}
+}
