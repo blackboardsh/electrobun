@@ -1,6 +1,7 @@
 import { mock } from "bun:test";
 import assert from "node:assert/strict";
 import { createDownloads } from "../proc/webviewDownloads";
+import { createWebviewResources } from "../proc/webviewResources";
 import { createWebviewPolicies } from "../proc/webviewPolicy";
 import type { Pointer } from "bun:ffi";
 
@@ -30,10 +31,21 @@ const downloads = createDownloads(() => remote ? undefined : ({
 	electrobunControlWebviewDownload: () => assert.fail("unexpected control"),
 }), () => ({ ptr: 1 as Pointer }), async () => assert.fail("unexpected dialog"));
 
+let resourceCode = 0;
+let isResource = false;
+const webviewResources = createWebviewResources(() => remote ? undefined : ({
+	electrobunInstallWebviewResources() { calls.push("resources"); return resourceCode; },
+	electrobunReadWebviewResourceEvent: () => 8,
+	electrobunBeginWebviewResourceResponse: () => assert.fail("unexpected response"),
+	electrobunWriteWebviewResource: () => assert.fail("unexpected data"),
+	electrobunCancelWebviewResource: () => assert.fail("unexpected cancellation"),
+}), () => () => {}, () => ({ ptr: 1 as Pointer }));
+
 mock.module("../proc/native", () => ({
 	onWebviewLifecycle: () => null,
 	ffi: {
 		webviewPolicy,
+		webviewResources,
 		downloads,
 		request: {
 			setExitOnLastWindowClosed() {},
@@ -48,13 +60,13 @@ mock.module("../proc/native", () => ({
 				assert.equal(options["sandbox"], true);
 				assert.equal(options["preload"], null);
 				assert.equal(options["hostWebviewId"], null);
-				assert.deepEqual(options["allowedProtocols"], { views: false, appData: false });
+				assert.deepEqual(options["allowedProtocols"], { views: isResource, appData: false });
 				assert.equal(String(options["secretKey"]).split(",").length, 32);
 				calls.push("empty");
 				return 7;
 			},
 			loadURLInWebView(options: { id: number; url: string }) {
-				assert.deepEqual(options, { id: 7, url });
+				assert.deepEqual(options, { id: 7, url: isResource ? "views://app/page.html" : url });
 				calls.push("load");
 			},
 			webviewRemove() { calls.push("remove"); },
@@ -112,7 +124,24 @@ assert.deepEqual(calls.splice(0), ["remove"]);
 downloadCode = 1;
 assert.throws(() => new BrowserWindow(downloadOptions), /unavailable/);
 assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "remove", "close"]);
+isResource = true;
+expectedPartition = null;
+const resourceOptions = {
+	url: "views://app/page.html", renderer: "cef" as const, frame: options.frame,
+	resources: { origin: "views://app", handle() { return assert.fail("unexpected request"); } },
+};
+const resourceWindow = new BrowserWindow(resourceOptions);
+assert.deepEqual(calls.splice(0), ["window", "empty", "resources", "load"]);
+assert.equal(resourceWindow.webview.rpc, undefined);
+assert.throws(() => resourceWindow.webview.initializeRpcTransport(), /denied/);
+assert.throws(() => resourceWindow.webview.loadHTML("page"), /denied/);
+resourceWindow.webview.remove();
+assert.deepEqual(calls.splice(0), ["remove"]);
+resourceCode = 1;
+assert.throws(() => new BrowserWindow(resourceOptions), /unavailable/);
+assert.deepEqual(calls.splice(0), ["window", "empty", "resources", "remove", "close"]);
 remote = true;
+assert.throws(() => new BrowserWindow(resourceOptions), /unavailable/);
 assert.throws(() => new BrowserWindow({ url, onDownload() {} }), /unavailable/);
 assert.throws(() => new BrowserView(options), /unavailable/);
 assert.throws(() => new BrowserWindow(options), /unavailable/);

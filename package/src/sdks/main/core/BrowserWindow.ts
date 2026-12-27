@@ -1,3 +1,4 @@
+import type { WebviewResources } from "../proc/webviewResources";
 import type { WebviewDownloadHandler } from "../proc/webviewDownloads";
 import type { WebviewPolicy } from "../proc/webviewPolicy";
 import { ffi } from "../proc/native";
@@ -17,6 +18,8 @@ ffi.request.setExitOnLastWindowClosed({
 export type WindowOptionsType<T = undefined> = {
 	/** Strict, native-verified main-document capabilities. Requires url and forces sandbox. */
 	policy?: WebviewPolicy;
+	/** Opt into streamed subresources for a single bundled CEF document. Forces sandbox. */
+	resources?: WebviewResources;
 	/** Opt in before navigation. Requested downloads must be accepted or cancelled within 30s. */
 	onDownload?: WebviewDownloadHandler;
 	/** Storage/network partition for the window's initial BrowserView. */
@@ -190,6 +193,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		{
 			rpc,
 			policy,
+			resources,
 			onDownload,
 			partition,
 			sandbox,
@@ -201,14 +205,14 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		}: Partial<WindowOptionsType<T>>,
 		centered: boolean,
 	) {
-		if (policy !== undefined) {
-			ffi.webviewPolicy.assertAvailable();
-			this.sandbox = true;
-		}
+		const strict = policy !== undefined || resources !== undefined;
+		if (policy !== undefined) ffi.webviewPolicy.assertAvailable();
+		if (resources !== undefined) ffi.webviewResources.assertAvailable();
+		if (strict) this.sandbox = true;
 		if (onDownload !== undefined) ffi.downloads.assertAvailable(onDownload);
 		const windowId = ffi.request.createWindow({
 			title: this.title,
-			url: policy === undefined && onDownload === undefined ? this.url || "" : "",
+			url: !strict && onDownload === undefined ? this.url || "" : "",
 			frame: {
 				width: this.frame.width,
 				height: this.frame.height,
@@ -289,7 +293,8 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			// does this mean browserView needs to track the windowId or handle it ephemerally?
 			windowId: this.id,
 			navigationRules: this.navigationRules,
-			sandbox: policy === undefined ? this.sandbox : sandbox ?? true,
+			sandbox: strict ? sandbox ?? true : this.sandbox,
+			...(resources === undefined ? {} : { resources }),
 			...(policy === undefined ? {} : { policy }),
 			...(onDownload === undefined ? {} : { onDownload }),
 			partition: partition ?? null,
@@ -300,7 +305,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		try {
 			this.webviewId = new BrowserView(viewOptions).id;
 		} catch (error) {
-			if (policy !== undefined || onDownload !== undefined) {
+			if (strict || onDownload !== undefined) {
 				delete BrowserWindowMap[this.id];
 				ffi.request.closeWindow({ winId: this.id });
 			}

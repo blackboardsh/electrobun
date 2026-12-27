@@ -1,3 +1,4 @@
+import { createWebviewResources } from "./webviewResources";
 import { createDownloads } from "./webviewDownloads";
 import { createWebviewPolicies } from "./webviewPolicy";
 import { createFileDrag } from "./fileDrag";
@@ -2728,6 +2729,26 @@ const downloads = createDownloads(
 	saveDialogs.saveAs,
 );
 
+const resourceSymbols = optionalSymbols(coreFileName, {
+	electrobunInstallWebviewResources: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadWebviewResourceEvent: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+	electrobunBeginWebviewResourceResponse: {
+		args: [FFIType.u32, FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunWriteWebviewResource: {
+		args: [FFIType.u32, FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.u32,
+	},
+	electrobunCancelWebviewResource: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+const webviewResources = createWebviewResources(
+	() => trusted && supportsLifecycleWake(process.versions) ? resourceSymbols() : undefined,
+	onWebviewLifecycle,
+	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
+);
+
 const policySymbols = optionalSymbols(coreFileName, {
 	electrobunConfigureWebviewPolicy: { args: [FFIType.u32, FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
 	electrobunReadWebviewRequest: {
@@ -2745,6 +2766,7 @@ const webviewPolicy = createWebviewPolicies(
 );
 
 export const ffi = {
+	webviewResources,
 	trayControls,
 	downloads,
 	webviewPolicy,
@@ -3313,6 +3335,7 @@ let viewLifecycle: ReturnType<typeof webviewLifecycleObserver> | undefined;
 let lifecycleStopped = false;
 
 function stopViewLifecycle() {
+	webviewResources.stop();
 	downloads.stop();
 	webviewPolicy.stop();
 	lifecycleStopped = true;

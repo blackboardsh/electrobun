@@ -36,16 +36,9 @@ type Launch = {
 
 function invalid(): never { throw new DesktopError("invalid_argument"); }
 
-export function prepareWebviewPolicy(policy: WebviewPolicy, options: Launch) {
-	if (!policy || typeof policy !== "object" || Array.isArray(policy) ||
-		Object.keys(policy).some(key => !["origin", "methods", "grants"].includes(key))) invalid();
-	const { origin, methods = {}, grants = [] } = policy;
+export function sandboxedTarget(origin: string, options: Launch) {
 	const { url } = options;
-	if (!Object.hasOwn(policy, "origin") || typeof origin !== "string" || typeof url !== "string" ||
-		(!Object.hasOwn(policy, "methods") && policy.methods !== undefined) ||
-		(!Object.hasOwn(policy, "grants") && policy.grants !== undefined) ||
-		typeof methods !== "object" || !methods || Array.isArray(methods) ||
-		!Array.isArray(grants) || grants.length > 3 ||
+	if (typeof origin !== "string" || typeof url !== "string" ||
 		options.html != null || options.preload != null || options.rpc != null ||
 		options.hostWebviewId != null || options.allowedProtocols?.appData ||
 		(options.sandbox !== undefined && options.sandbox !== true)) invalid();
@@ -61,6 +54,20 @@ export function prepareWebviewPolicy(policy: WebviewPolicy, options: Launch) {
 		(target.protocol === "views:" && (target.port || options.allowedProtocols?.views === false)) ||
 		target.hostname.length > 253 || target.hostname.split(".").some(label => !label || label.length > 63 ||
 			label.startsWith("-") || label.endsWith("-"))) invalid();
+
+	return { url, target };
+}
+
+export function prepareWebviewPolicy(policy: WebviewPolicy, options: Launch) {
+	if (!policy || typeof policy !== "object" || Array.isArray(policy) ||
+		Object.keys(policy).some(key => !["origin", "methods", "grants"].includes(key))) invalid();
+	const { origin, methods = {}, grants = [] } = policy;
+	const { url } = sandboxedTarget(origin, options);
+	if (!Object.hasOwn(policy, "origin") ||
+		(!Object.hasOwn(policy, "methods") && policy.methods !== undefined) ||
+		(!Object.hasOwn(policy, "grants") && policy.grants !== undefined) ||
+		typeof methods !== "object" || !methods || Array.isArray(methods) ||
+		!Array.isArray(grants) || grants.length > 3) invalid();
 
 	const handlers = new Map(Object.entries(methods));
 	if (handlers.size > 64 || (!handlers.size && !grants.length)) invalid();
