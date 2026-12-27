@@ -30,15 +30,83 @@ const WriteBurst = struct {
     }
 };
 
-fn readable(conn: *Connection, timeout_ms: i32) !bool {
+// Keep both descriptors alive until the session and watchdog have joined.
+// A full pipe is already readable. Its bytes are hints to recheck the queues,
+// never message counts. If no descriptors are available keep polling as before.
+const WakePipe = struct {
+    pending: std.atomic.Value(bool) = .init(false),
+    fds: [2]c_int = .{ -1, -1 },
+
+    fn init() WakePipe {
+        if (@import("builtin").os.tag == .windows) return .{};
+        var pipe = WakePipe{};
+        if (@import("builtin").os.tag == .linux) {
+            if (std.c.pipe2(&pipe.fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return .{};
+        } else {
+            if (std.c.pipe(&pipe.fds) != 0) return .{};
+            for (pipe.fds) |fd| {
+                const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+                const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+                if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0 or
+                    std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0)
+                {
+                    pipe.deinit();
+                    return .{};
+                }
+            }
+        }
+        return pipe;
+    }
+
+    fn deinit(pipe: WakePipe) void {
+        if (@import("builtin").os.tag == .windows) return;
+        for (pipe.fds) |fd| if (fd >= 0) {
+            _ = std.c.close(fd);
+        };
+    }
+
+    fn notify(pipe: *WakePipe) void {
+        if (@import("builtin").os.tag == .windows or pipe.fds[1] < 0) return;
+        if (pipe.pending.swap(true, .acq_rel)) return;
+        while (true) switch (std.c.errno(std.c.write(pipe.fds[1], "x", 1))) {
+            .SUCCESS, .AGAIN => return,
+            .INTR => continue,
+            else => {
+                pipe.pending.store(false, .release);
+                return;
+            },
+        };
+    }
+
+    fn wait(pipe: *WakePipe, fd: c_int, timeout_ms: i32) !bool {
+        var f = [_]std.c.pollfd{
+            .{ .fd = fd, .events = 1, .revents = 0 },
+            .{ .fd = pipe.fds[0], .events = 1, .revents = 0 },
+        };
+        const ready = std.c.poll(&f, f.len, timeout_ms);
+        if (ready < 0) {
+            if (std.c.errno(ready) == .INTR) return false;
+            return error.PollFailed;
+        }
+        if (f[1].revents != 0) {
+            // Writers racing with the read either publish before this
+            // exchange (rechecked next iteration) or signal a new byte.
+            var hint: [1]u8 = undefined;
+            if (std.c.read(pipe.fds[0], &hint, hint.len) == 1)
+                _ = pipe.pending.swap(false, .acq_rel);
+        }
+        return f[0].revents != 0;
+    }
+};
+
+fn readable(conn: *Connection, pipe: *WakePipe, timeout_ms: i32) !bool {
     if (conn.reader().bufferedLen() > 0 or conn.stream_reader.interface.bufferedLen() > 0) return true;
     const fd = conn.stream_reader.stream.socket.handle;
     const ready = if (@import("builtin").os.tag == .windows) blk: {
         var f = PollFd{ .fd = @intFromPtr(fd), .events = 0x0100 };
         break :blk WSAPoll(&f, 1, timeout_ms);
-    } else blk: {
-        var f = [1]std.c.pollfd{.{ .fd = fd, .events = 1, .revents = 0 }};
-        break :blk std.c.poll(&f, 1, timeout_ms);
+    } else {
+        return pipe.wait(fd, timeout_ms);
     };
     if (ready < 0) return error.PollFailed;
     return ready > 0;
@@ -136,6 +204,8 @@ const Socket = struct {
     io: Io,
     id: i32,
     active: bool = false,
+    wake: WakePipe = .{},
+    expired: std.atomic.Value(bool) = .init(false),
     closing: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     success: bool = false,
@@ -179,6 +249,7 @@ const Socket = struct {
         var burst = WriteBurst{};
         while (true) {
             try s.io.checkCancel();
+            if (s.expired.load(.acquire)) return error.Timeout;
             var wrote = false;
             if (!sent_close) {
                 s.progress.store(now(s.io), .release);
@@ -192,7 +263,14 @@ const Socket = struct {
                     sent_close = true;
                 }
             }
-            if (!try readable(conn, burst.readTimeout(wrote))) continue;
+            // Sleep until network input or a local request. Bound the wait so
+            // progress is refreshed even on a completely silent connection.
+            const timeout = burst.readTimeout(wrote);
+            // During a burst, poll only the network so producers cannot
+            // interrupt the yield after one full mailbox.
+            var disabled = WakePipe{};
+            const wake = if (wrote) &disabled else &s.wake;
+            if (!try readable(conn, wake, if (wake.fds[0] >= 0) 1000 else timeout)) continue;
             const first = try r.takeByte();
             const second = try r.takeByte();
             if (first & 0x70 != 0 or second & 0x80 != 0) return error.BadFrame;
@@ -262,7 +340,11 @@ const Socket = struct {
         while (true) {
             Io.sleep(s.io, .fromMilliseconds(250), .awake) catch return;
             const elapsed = now(s.io) - s.progress.load(.acquire);
-            if (elapsed >= 30000 or (s.closing.load(.acquire) and elapsed >= 5000)) return;
+            if (elapsed >= 30000 or (s.closing.load(.acquire) and elapsed >= 5000)) {
+                s.expired.store(true, .release);
+                s.wake.notify();
+                return;
+            }
         }
     }
     fn run(s: *Socket) bool {
@@ -285,6 +367,7 @@ const Socket = struct {
         if (wake) |notify| notify();
     }
     fn destroy(s: *Socket) void {
+        s.wake.deinit();
         while (take(&s.incoming, s.io)) |m| a.free(m.bytes);
         while (take(&s.outgoing, s.io)) |m| a.free(m.bytes);
         a.free(s.url);
@@ -328,6 +411,7 @@ pub fn connectNotifying(io: Io, url: []const u8, handler: []const u8, notify: ?*
         s.* = .{ .notify = notify, .id = serial, .io = io, .url = path, .handler = name, .progress = .init(now(io)) };
         s.incoming = .init(&s.inbox);
         s.outgoing = .init(&s.outbox);
+        s.wake = WakePipe.init();
         const thread = std.Thread.spawn(.{}, Socket.work, .{s}) catch {
             s.destroy();
             return 0;
@@ -342,14 +426,18 @@ pub fn write(id: i32, bytes: []const u8, binary: bool) bool {
     if (bytes.len > max_message or (!binary and !std.unicode.utf8ValidateSlice(bytes))) return false;
     for (sockets) |slot| {
         const s = slot orelse continue;
-        if (id == s.id and s.active and !s.closing.load(.acquire) and !s.done.load(.acquire)) return give(&s.outgoing, s.io, if (binary) .binary else .text, bytes);
+        if (id == s.id and s.active and !s.closing.load(.acquire) and !s.done.load(.acquire)) {
+            if (!give(&s.outgoing, s.io, if (binary) .binary else .text, bytes)) return false;
+            s.wake.notify();
+            return true;
+        }
     }
     return false;
 }
 pub fn close(id: i32) void {
     for (sockets) |slot| {
         const s = slot orelse continue;
-        if (id == s.id) s.closing.store(true, .release);
+        if (id == s.id and !s.closing.swap(true, .acq_rel)) s.wake.notify();
     }
 }
 pub fn read(id: i32) []const u8 {
@@ -414,6 +502,24 @@ test "one post covers a burst and publications during guest callbacks request a 
     try std.testing.expect(wake.signal());
 }
 
+test "worker wakeups coalesce and preserve simultaneous network readiness" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for (0..50) |_| {
+        var wake = WakePipe.init();
+        defer wake.deinit();
+        var network = WakePipe.init();
+        defer network.deinit();
+        try std.testing.expect(wake.fds[0] >= 0 and network.fds[0] >= 0);
+        for (0..mailbox_size) |_| wake.notify();
+        try std.testing.expect(!try wake.wait(network.fds[0], 0));
+        var buf: [8]u8 = undefined;
+        try std.testing.expectEqual(std.c.E.AGAIN, std.c.errno(std.c.read(wake.fds[0], &buf, buf.len)));
+        network.notify();
+        wake.notify();
+        try std.testing.expect(try wake.wait(network.fds[0], 0));
+    }
+}
+
 test "loopback client" {
     const io = std.testing.io;
     try std.testing.expect(connect(io, "ws://example.com/ws", "go") == 0);
@@ -440,8 +546,6 @@ test "loopback client" {
             }
         }
     };
-    const id = connectNotifying(io, url, "go", Driver.signal);
-    try std.testing.expect(id != 0);
     const Check = struct {
         var event: i32 = 0;
         var count: i32 = 0;
@@ -469,9 +573,14 @@ test "loopback client" {
             }
         }
     };
-    try Driver.drain(io, Check.callback);
-    try std.testing.expectEqual(4, Check.event);
-    try std.testing.expectEqual(20, Check.count);
+    for (0..5) |_| {
+        Check.event = 0;
+        Check.count = 0;
+        try std.testing.expect(connectNotifying(io, url, "go", Driver.signal) != 0);
+        try Driver.drain(io, Check.callback);
+        try std.testing.expectEqual(4, Check.event);
+        try std.testing.expectEqual(20, Check.count);
+    }
 
     const rejected = try std.fmt.allocPrint(a, "{s}&reject=1", .{url});
     defer a.free(rejected);
