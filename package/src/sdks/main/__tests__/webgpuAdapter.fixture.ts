@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 import * as ffi from "bun:ffi";
 
 const callbacks = new Map<number, (...args: any[]) => void>();
@@ -21,6 +21,11 @@ const entryPoint = (descriptor: DataView, offset: number) => {
 	return new TextDecoder().decode(ffi.toArrayBuffer(pointer, 0, Number(length)));
 };
 const mapCalls: Array<{ callback: number; request: number }> = [];
+const workCalls: Array<{ callback: number; request: number }> = [];
+const workDone = (index: number, success: boolean) => {
+	const call = workCalls[index]!;
+	callbacks.get(call.callback)!(success ? 1 : 2, 0, call.request, 0);
+};
 const complete = (index: number, success: boolean) => {
 	const call = mapCalls[index]!;
 	callbacks.get(call.callback)!(success ? 1 : 2, 0, call.request, 0);
@@ -31,6 +36,9 @@ const sizes: Array<[number, number]> = [];
 const mappedMemory = new Uint8Array(16);
 const symbols = {
 	wgpuDeviceGetQueue: () => 12,
+	wgpuQueueRelease: () => {},
+	wgpuDeviceDestroy: () => {},
+	wgpuDeviceRelease: () => {},
 	wgpuDeviceCreateBuffer: () => 23,
 	wgpuBufferGetMappedRange: () => ffi.ptr(mappedMemory),
 	wgpuBufferGetConstMappedRange: () => ffi.ptr(mappedMemory),
@@ -54,6 +62,11 @@ const symbols = {
 	wgpuTextureRelease: () => {},
 };
 const bridge = {
+	queueOnSubmittedWorkDone: (_queue: number, pointer: number) => {
+		const descriptor = view(pointer, 40);
+		workCalls.push({ callback: Number(descriptor.getBigUint64(16, true)), request: Number(descriptor.getBigUint64(24, true)) });
+		return 1n;
+	},
 	bufferMapAsync: (_buffer: number, _mode: bigint, _offset: bigint, _size: bigint, pointer: number) => {
 		if (mapThrows) throw new Error("injected FFI error");
 		const descriptor = view(pointer, 40);
@@ -100,6 +113,76 @@ test("install exposes numeric browser flags and preserves an existing namespace"
 	g.GPUMapMode = existing;
 	webgpu.install();
 	expect(g.GPUMapMode).toBe(existing);
+});
+
+test("overlapping queue completions settle only their own submission", async () => {
+	const { queue } = device();
+	const start = workCalls.length;
+	const first = queue.onSubmittedWorkDone();
+	const second = queue.onSubmittedWorkDone();
+	expect(workCalls[start]!.request).not.toBe(workCalls[start + 1]!.request);
+	workDone(start + 1, false);
+	workDone(start, true);
+	expect(await Promise.all([first, second])).toEqual([true, false]);
+});
+
+test("one queue poll expires only old submissions and ignores their late callbacks", async () => {
+	const owner = device();
+	const start = workCalls.length;
+	const clock = spyOn(performance, "now").mockReturnValue(100);
+	const tick = spyOn(symbols, "wgpuDeviceTick");
+	try {
+		const first = owner.queue.onSubmittedWorkDone();
+		clock.mockReturnValue(1000);
+		const second = owner.queue.onSubmittedWorkDone();
+		clock.mockReturnValue(5101);
+		expect(await first).toBe(false);
+		expect(tick).toHaveBeenCalledTimes(1);
+		workDone(start, true);
+		workDone(start + 1, false);
+		expect(await second).toBe(false);
+	} finally {
+		owner.destroy();
+		tick.mockRestore();
+		clock.mockRestore();
+	}
+});
+
+test("device destruction cancels all fences and callbacks cannot follow a reused address", async () => {
+	const owner = device();
+	const start = workCalls.length;
+	const pending = [owner.queue.onSubmittedWorkDone(), owner.queue.onSubmittedWorkDone()];
+	owner.destroy();
+	expect(await Promise.all(pending)).toEqual([false, false]);
+	expect(await owner.queue.onSubmittedWorkDone()).toBe(false);
+	const replacement = device().queue.onSubmittedWorkDone();
+	workDone(start, true);
+	workDone(start + 1, true);
+	workDone(start + 2, false);
+	expect(await replacement).toBe(false);
+});
+
+test("inline, rejected and throwing native submissions leave the next fence usable", async () => {
+	const { queue } = device();
+	const submit = bridge.queueOnSubmittedWorkDone;
+	const native = spyOn(bridge, "queueOnSubmittedWorkDone");
+	try {
+		native.mockImplementationOnce((queue, pointer) => {
+			const future = submit(queue, pointer);
+			workDone(workCalls.length - 1, true);
+			return future;
+		});
+		expect(await queue.onSubmittedWorkDone()).toBe(true);
+		native.mockReturnValueOnce(0n);
+		expect(await queue.onSubmittedWorkDone()).toBe(false);
+		native.mockImplementationOnce(() => { throw new Error("submit failed"); });
+		expect(await queue.onSubmittedWorkDone()).toBe(false);
+	} finally {
+		native.mockRestore();
+	}
+	const pending = queue.onSubmittedWorkDone();
+	workDone(workCalls.length - 1, true);
+	expect(await pending).toBe(true);
 });
 
 test("mapped-at-creation buffers report writable mapping and unmap/destroy reset it", () => {

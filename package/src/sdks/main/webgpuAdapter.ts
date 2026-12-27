@@ -166,6 +166,7 @@ const PRESENTATION_STATE = new WebgpuPresentationState<
 const MAP_ASYNC_RESOLVERS = new Map<number, (mapped: boolean) => void>();
 let nextMapRequestId = 1;
 const WORK_DONE_RESOLVERS = new Map<number, (ok: boolean) => void>();
+let nextWorkRequestId = 1;
 
 const bufferMapCallback = new JSCallback(
 	(status: number, _message: number, userdata1: number, _userdata2: number) => {
@@ -1023,6 +1024,8 @@ class GPUTextureView {
 class GPUQueue {
 	ptr: number;
 	_device?: GPUDevice;
+	private readonly _workDeadlines = new Map<number, number>();
+	private _workTimer?: ReturnType<typeof setTimeout>;
 	constructor(ptr: number) {
 		this.ptr = ptr;
 	}
@@ -1184,55 +1187,69 @@ class GPUQueue {
 	onSubmittedWorkDone() {
 		if (!this.ptr || !this._device?.ptr) return Promise.resolve(false);
 		const queuePtr = this.ptr;
+		const devicePtr = this._device.ptr;
+		// Multiple fences can be pending on one queue. A retired fence may
+		// also fire long after its queue's address has been reused.
+		const requestId = nextWorkRequestId++;
 		const callbackPtr = (queueWorkDoneCallback as any).ptr ?? queueWorkDoneCallback;
 		const info = makeQueueWorkDoneCallbackInfo(
 			Number(callbackPtr),
-			queuePtr,
+			requestId,
 			0,
 		);
 		return new Promise<boolean>((resolve) => {
-			let done = false;
 			const finish = (ok: boolean) => {
-				if (done) return;
-				done = true;
-				WORK_DONE_RESOLVERS.delete(queuePtr);
-				resolve(ok);
+				if (!this._workDeadlines.delete(requestId)) return;
+				WORK_DONE_RESOLVERS.delete(requestId);
+				if (!this._workDeadlines.size && this._workTimer !== undefined) {
+					clearTimeout(this._workTimer);
+					this._workTimer = undefined;
+				}
+				resolve(ok && this.ptr === queuePtr && this._device?.ptr === devicePtr);
 			};
-			WORK_DONE_RESOLVERS.set(queuePtr, finish);
+			this._workDeadlines.set(requestId, performance.now() + 5000);
+			WORK_DONE_RESOLVERS.set(requestId, finish);
 			try {
-				WGPUBridge.queueOnSubmittedWorkDone(
+				const future = WGPUBridge.queueOnSubmittedWorkDone(
 					queuePtr as any,
 					info.ptr as any,
 				);
 				void info.buffer;
+				if (!future) finish(false);
 			} catch {
 				finish(false);
-				return;
 			}
-
-			const start = Date.now();
-			const poll = () => {
-				if (done) return;
-				if (this.ptr !== queuePtr || !this._device?.ptr) {
-					finish(false);
-					return;
-				}
-				try {
-					if ((this as any)._device?.instancePtr) {
-						WGPUNative.symbols.wgpuInstanceProcessEvents(
-							(this as any)._device.instancePtr,
-						);
-					}
-					WGPUNative.symbols.wgpuDeviceTick((this as any)._device?.ptr ?? 0);
-				} catch {}
-				if (Date.now() - start > 5000) {
-					finish(false);
-					return;
-				}
-				setTimeout(poll, 5);
-			};
-			setTimeout(poll, 5);
+			this._scheduleWorkPoll();
 		});
+	}
+	private _cancelWork() {
+		for (const id of this._workDeadlines.keys()) {
+			WORK_DONE_RESOLVERS.get(id)?.(false);
+		}
+	}
+	private _scheduleWorkPoll() {
+		// Spontaneous callbacks normally finish first. Pump Dawn at most once
+		// per interval per queue, even during bursts of submissions.
+		if (!this._workDeadlines.size || this._workTimer !== undefined) return;
+		this._workTimer = setTimeout(() => {
+			this._workTimer = undefined;
+			if (!this.ptr || !this._device?.ptr) return this._cancelWork();
+			try {
+				if (this._device.instancePtr) {
+					WGPUNative.symbols.wgpuInstanceProcessEvents(this._device.instancePtr);
+				}
+				if (this._workDeadlines.size && this._device.ptr) {
+					WGPUNative.symbols.wgpuDeviceTick(this._device.ptr);
+				}
+			} catch {}
+			const now = performance.now();
+			// Requests are added in increasing deadline order.
+			for (const [id, deadline] of this._workDeadlines) {
+				if (deadline > now) break;
+				WORK_DONE_RESOLVERS.get(id)?.(false);
+			}
+			this._scheduleWorkPoll();
+		}, 5);
 	}
 	_releaseReference(releaseSurfaceContexts = false) {
 		const configuredContexts = PRESENTATION_STATE.detachQueue(this);
@@ -1248,8 +1265,7 @@ class GPUQueue {
 		if (!this.ptr) return;
 		const queuePtr = this.ptr;
 		this.ptr = 0;
-		WORK_DONE_RESOLVERS.get(queuePtr)?.(false);
-		WORK_DONE_RESOLVERS.delete(queuePtr);
+		this._cancelWork();
 		WGPUNative.symbols.wgpuQueueRelease(queuePtr);
 	}
 }
