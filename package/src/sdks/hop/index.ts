@@ -717,6 +717,20 @@ declare function browserView(op: i32, id: i32, argument: string, param: i32): i3
 @external("hop", "browserViewEvent")
 declare function browserViewEvent(id: i32, field: i32, ptr: usize, cap: i32): i32
 
+// Host-authenticated main document events. Sequence gaps indicate missing
+// records. The originating view is the guest handle passed to the callback.
+export class BrowserViewLifecycle {
+  constructor(
+    public phase: string,
+    public url: string,
+    public sequence: u64,
+    public navigationId: u64,
+    public documentEpoch: u64,
+    public code: i32,
+    public reason: string,
+  ) {}
+}
+
 export class BrowserView {
   readonly id: i32
   constructor(windowId: i32, url: string, handler: string = "", partition: string = "persist:default", autoResize: bool = true) {
@@ -776,12 +790,25 @@ export class BrowserView {
   executeJavascript(script: string): bool { return this.call(19, script) }
   sendMessage(message: string): bool { return this.call(20, message) }
   onEvent(handler: string): bool { return this.call(21, handler) }
+  // Subscribe immediately after construction to include initial navigation.
+  // Pass "" to unsubscribe. Browser previews and older hosts return false
+  // when subscribing. This never replaces the page message or RPC handler.
+  onLifecycle(handler: string): bool { return this.call(31, handler) }
   setPreload(script: string): bool { return this.call(22, script) }
   setNavigationRules(rulesJson: string): bool { return this.call(24, rulesJson) }
   private static field(id: i32, field: i32): string {
-    const bytes = new Uint8Array(16384)
+    const bytes = new Uint8Array(field == 1 || field == 6 ? 32768 : 128)
     const n = browserViewEvent(id, field, bytes.dataStart, bytes.length)
     return n > 0 ? String.UTF8.decodeUnsafe(bytes.dataStart, n) : ""
+  }
+  static lifecycle(id: i32): BrowserViewLifecycle | null {
+    const sequence = BrowserView.field(id, 2)
+    if (!sequence.length) return null
+    return new BrowserViewLifecycle(
+      BrowserView.field(id, 0), BrowserView.field(id, 1), U64.parseInt(sequence),
+      U64.parseInt(BrowserView.field(id, 3)), U64.parseInt(BrowserView.field(id, 4)),
+      I32.parseInt(BrowserView.field(id, 5)), BrowserView.field(id, 6),
+    )
   }
   static eventName(id: i32): string { return BrowserView.field(id, 0) }
   static eventDetail(id: i32): string { return BrowserView.field(id, 1) }

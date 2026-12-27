@@ -145,9 +145,75 @@ The constructor takes a window ID, URL, optional event handler, partition name a
 | Layout | `setFrame`, `setMask`, `clearMask`, `focus`, `setHidden`, `setTransparent`, `setPassthrough` |
 | Reading | `setPageZoom`, `getPageZoom`, `findInPage`, `stopFind`, `setSpellCheck` |
 | Inspect | `openDevTools`, `toggleDevTools`, `closeDevTools` |
-| Lifetime | `onEvent`, `exists`, `remove` |
+| Lifetime | `onEvent`, `onLifecycle`, `exists`, `remove` |
 
 Changes are queued on the desktop event loop. A successful command means it was accepted. A query made immediately afterward can still see the earlier state. A creation failure returns a zero handle or delivers an `error` event. Removing a view leaves its parent open. Closing a window releases its views. The native host supports up to 32 explicit views per process.
+
+## Observe navigation and recover a lost renderer
+
+Call `onLifecycle` immediately after constructing a view, before the desktop
+loop creates its native peer. Check the result. Browser previews, older hosts
+and views created before the host installed observers can return `false`.
+Pass an empty handler name to unsubscribe. The existing `onEvent` handler
+continues to receive page messages, RPC and creation errors independently.
+
+Read `BrowserView.lifecycle(id)` inside the exported callback. It returns
+`null` outside that callback or for another view. The callback receives the
+same Spark handle you already hold. Native main document phases include
+`started`, `redirected`, `committed`, `finished`, `failed`, `blocked`,
+`cancelled`, `renderer-gone` and `destroyed`. Page messages cannot generate
+these records. Availability of individual phases and codes varies by backend.
+
+Use `navigationId` to group a navigation, `documentEpoch` to distinguish
+committed documents and `sequence` to detect gaps when the bounded queue
+overflows. `url` and `reason` can be empty. `code` can carry an HTTP status
+on completion or a native error on failure, with zero for unknown values.
+
+A lost renderer is terminal. Remove that view and wait for `destroyed` to
+create a fresh one. This example retries once and checks the parent window
+before opening a replacement.
+
+```ts sdk=spark
+import { BrowserWindow, BrowserView, WindowEvent } from "electrobun"
+
+let shell!: BrowserWindow
+let page!: BrowserView
+let retry = false
+let retried = false
+
+export function start(): void {
+  shell = new BrowserWindow("Preview", 800, 600, "onWindow")
+}
+
+export function onWindow(id: i32, event: i32): void {
+  if (event == WindowEvent.Ready) openPage()
+}
+
+function openPage(): void {
+  page = new BrowserView(shell.id, "https://example.org/")
+  if (!page.onLifecycle("onNavigation")) shell.setTitle("No navigation events")
+}
+
+export function onNavigation(id: i32): void {
+  if (id != page.id) return
+  const e = BrowserView.lifecycle(id)
+  if (!e) return
+  if (e.phase == "failed") shell.setTitle("Load failed " + e.code.toString())
+  if (e.phase == "renderer-gone") {
+    shell.setTitle("Renderer stopped")
+    retry = page.remove() && !retried
+  }
+  if (e.phase == "destroyed" && retry && shell.exists()) {
+    retry = false
+    retried = true
+    openPage()
+  }
+}
+```
+
+Reapply settings and create fresh RPC state for the new view. Use an
+app-selected URL for recovery. HTTPS views retain their existing restrictions
+on messaging, script execution and preloads.
 
 ## Route keyboard input to a tab
 

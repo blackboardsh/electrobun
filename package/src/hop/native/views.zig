@@ -2,6 +2,8 @@
 // the guest synchronously during another guest call or while a UI lock is held.
 const std = @import("std");
 const eb = @import("electrobun");
+const lifecycle = @import("view_lifecycle.zig");
+const delivery = lifecycle.Delivery(drainLifecycle);
 const windows = @import("windows.zig");
 const loop = @import("loop.zig");
 const a = std.heap.c_allocator;
@@ -20,16 +22,23 @@ const View = struct {
     parent: u32 = 0,
     native: u32 = 0,
     handler: []const u8 = "",
+    lifecycle_handler: []const u8 = "",
+    gone: bool = false,
+    observed: bool = false,
     token: [64]u8 = @splat(0),
     local: bool = false,
     partition: []const u8 = "",
     masks: []const u8 = "[]",
 
-    fn release(self: *View) void {
+    fn cancelDeadlines(self: *View) void {
         for (&deadlines) |*d| {
             if (d.view == self.handle) d.view = 0;
         }
+    }
+    fn release(self: *View) void {
+        self.cancelDeadlines();
         a.free(self.handler);
+        a.free(self.lifecycle_handler);
         a.free(self.partition);
         if (self.masks.len > 2) a.free(self.masks);
         self.* = .{};
@@ -48,7 +57,7 @@ fn lookup(id: i32) ?*View {
 pub fn removeForWindow(native_id: u32) void {
     if (native_id == 0) return;
     for (&views) |*v| if (v.parent == native_id) {
-        v.release();
+        finish(v);
     };
 }
 
@@ -108,6 +117,7 @@ fn create(v: *View, url: []const u8, auto: bool) !void {
     for (bytes) |byte| used += (try std.fmt.bufPrint(key[used..], "{d},", .{byte})).len;
     const preload = if (v.local) try bootstrap(&v.token) else "";
     defer a.free(preload);
+    v.observed = delivery.enabled;
     v.native = try core.createWebview(.{
         .window_id = parent,
         .url = url,
@@ -125,7 +135,64 @@ fn create(v: *View, url: []const u8, auto: bool) !void {
         },
     });
     if (v.native == 0) return error.NoWebview;
+    // A synchronous native callback can run before the ID has been assigned.
+    if (delivery.enabled) delivery.wake(v.native);
 }
+
+var current_lifecycle: ?eb.WebviewLifecycleEvent = null;
+
+fn deliverLifecycle(v: *View, record: eb.WebviewLifecycleEvent) void {
+    if (record.webviewId != v.native or v.native == 0) return;
+    if (record.phase == .@"renderer-gone") {
+        v.gone = true;
+        v.cancelDeadlines();
+    }
+    const handle = v.handle;
+    const handler = if (v.lifecycle_handler.len != 0) a.dupe(u8, v.lifecycle_handler) catch null else null;
+    // Release before the terminal callback so the guest can reuse even the
+    // last slot, with a new handle and a fresh bridge token.
+    if (record.phase == .destroyed) v.release();
+    const action = handler orelse return;
+    defer a.free(action);
+    current_lifecycle = record;
+    current_id = handle;
+    defer {
+        current_id = 0;
+        current_lifecycle = null;
+    }
+    callback(action, handle);
+}
+
+fn readLifecycle(v: *View) void {
+    const id = v.native;
+    const handle = v.handle;
+    if (!v.observed or id == 0) return;
+    while (v.handle == handle) {
+        const parsed = core.readWebviewLifecycleEvent(id) catch |err| switch (err) {
+            error.WouldBlock, error.InvalidHandle => return,
+            else => {
+                std.log.warn("Spark view lifecycle: {s}", .{@errorName(err)});
+                return;
+            },
+        };
+        defer parsed.deinit();
+        deliverLifecycle(v, parsed.value);
+    }
+}
+
+fn drainLifecycle(_: ?*anyopaque) callconv(.c) void {
+    delivery.begin();
+    for (&views) |*v| readLifecycle(v);
+}
+
+fn finish(v: *View) void {
+    const handle = v.handle;
+    // Core queues destroyed before remove returns. Drain before discarding
+    // the mapping, even if the producer wake is still waiting in the loop.
+    readLifecycle(v);
+    if (v.handle == handle) v.release();
+}
+
 const Event = struct {
     native: u32,
     name: []u8,
@@ -157,7 +224,7 @@ const Event = struct {
         defer a.free(ev.name);
         defer a.free(ev.data);
         for (&views) |*v| {
-            if (v.native != ev.native) continue;
+            if (v.native != ev.native or v.gone) continue;
             if (ev.name.len != 0) {
                 emit(v, ev.name, ev.data);
                 return;
@@ -223,7 +290,12 @@ fn emit(v: *View, name: []const u8, detail: []const u8) void {
 }
 pub fn event(id: i32, field: i32, out: []u8) i32 {
     if (id <= 0 or current_id != id) return 0;
-    const text = if (field == 0) current_name else current_detail;
+    if (current_lifecycle) |record| return lifecycle.field(record, field, out);
+    const text = switch (field) {
+        0 => current_name,
+        1 => current_detail,
+        else => return 0,
+    };
     if (text.len > out.len) return 0;
     @memcpy(out[0..text.len], text);
     return @intCast(text.len);
@@ -268,6 +340,7 @@ const Action = struct {
         if (self.op == 0) return create(v, self.arg, self.param == 0);
         const id = v.native;
         if (id == 0) return error.MissingWebview;
+        if (v.gone and self.op != 6) return error.RendererGone;
         const flag = self.param != 0;
         switch (self.op) {
             1 => try core.resizeWebview(id, try frame(self.arg), v.masks),
@@ -291,7 +364,7 @@ const Action = struct {
             5 => try core.reloadWebview(id),
             6 => {
                 try core.removeWebview(id);
-                v.release();
+                finish(v);
             },
             7 => try core.setWebviewHidden(id, flag),
             8 => try core.setWebviewTransparent(id, flag),
@@ -362,6 +435,7 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
         a.free(session);
         return 0;
     } else lookup(id) orelse return 0;
+    if (v.gone and op != 6 and op != 18 and op != 21 and op != 31) return 0;
     switch (op) {
         0, 3...9, 11...14, 30 => {},
         1 => {
@@ -385,10 +459,16 @@ pub fn command(op: i32, id: i32, arg: []const u8, param: i32) i32 {
             defer parsed.deinit();
             if (parsed.value.len > 128) return 0;
         },
-        21 => {
+        21, 31 => {
+            if (op == 31 and arg.len != 0) {
+                // Some wrappers install observers at view creation only.
+                if (v.native != 0 and !v.observed) return 0;
+                if (!delivery.subscribe(core)) return 0;
+            }
+            const handler = if (op == 31) &v.lifecycle_handler else &v.handler;
             const copy = a.dupe(u8, arg) catch return 0;
-            a.free(v.handler);
-            v.handler = copy;
+            a.free(handler.*);
+            handler.* = copy;
             return 1;
         },
         else => return 0,
@@ -531,4 +611,81 @@ test "bundled chrome must specify a valid slot and cutouts together" {
     try std.testing.expectEqualStrings("[]", change.masks);
     for ([_][]const u8{ "1,2,3,4", "32769,0,1,1;[]", "1,2,3,4;[{}]", "1,2,3,4;[];[]" }) |bad|
         try std.testing.expectError(error.InvalidLayout, layout(bad));
+}
+
+test "authoritative view events expose only the matching guest handle and retire before recreation" {
+    const Probe = struct {
+        var subscribed: usize = 0;
+        var index: usize = 0;
+        var count: usize = 0;
+        const phases = [_][]const u8{ "failed", "renderer-gone", "destroyed" };
+        fn install(wake: ?eb.WebviewLifecycleWakeHandler) callconv(.c) u32 {
+            if (wake != null) subscribed += 1;
+            return 0;
+        }
+        fn read(id: u32, out: [*]u8, capacity: u32, length: *u32) callconv(.c) u32 {
+            if (id != 4321 or index >= phases.len) return 8;
+            const json = std.fmt.bufPrint(out[0..capacity],
+                \\{{"webviewId":4321,"sequence":{d},"phase":"{s}","navigationId":15,"documentEpoch":2,"code":-12,"url":"https://example.org/","reason":"network"}}
+            , .{ index + 1, phases[index] }) catch unreachable;
+            index += 1;
+            length.* = @intCast(json.len);
+            return 0;
+        }
+        fn receive(handler: []const u8, id: i32) void {
+            const t = std.testing;
+            t.expectEqualStrings("authority", handler) catch unreachable;
+            t.expectEqual(7, id) catch unreachable;
+            var buf: [64]u8 = undefined;
+            const expected = [_][]const u8{ phases[count], "https://example.org/", &.{@intCast(count + '1')}, "15", "2", "-12", "network" };
+            for (expected, 0..) |value, field| {
+                const n = event(id, @intCast(field), &buf);
+                t.expectEqualStrings(value, buf[0..@intCast(n)]) catch unreachable;
+            }
+            t.expectEqual(0, event(4321, 0, &buf)) catch unreachable;
+            t.expectEqual(0, event(id, 7, &buf)) catch unreachable;
+            t.expectEqual(0, event(id, 1, buf[0..1])) catch unreachable;
+            if (count == 1) {
+                t.expectEqual(0, command(5, id, "", 0)) catch unreachable;
+                t.expectEqual(1, command(18, id, "", 0)) catch unreachable;
+            }
+            if (count == 2) {
+                t.expectEqual(0, command(18, id, "", 0)) catch unreachable;
+                // Simulate a new guest view occupying the same slot in this callback.
+                views[0] = .{ .native = 4322, .handle = 8, .parent = 56 };
+            }
+            count += 1;
+        }
+    };
+    var host: eb.Core = undefined;
+    host.allocator = std.testing.allocator;
+    host.webview_lifecycle_registered = false;
+    host.symbols.set_webview_lifecycle_wake_handler = null;
+    host.symbols.read_webview_lifecycle_event = Probe.read;
+    init(&host, Probe.receive);
+    defer delivery.enabled = false;
+    views[0] = .{ .handle = 7, .parent = 55 };
+    defer views[0].release();
+    const t = std.testing;
+    try t.expectEqual(0, command(31, 7, "authority", 0));
+    views[0].native = 4321;
+    host.symbols.set_webview_lifecycle_wake_handler = Probe.install;
+    try t.expectEqual(0, command(31, 7, "late", 0));
+    views[0].native = 0;
+    try t.expectEqual(1, command(21, 7, "legacy", 0));
+    try t.expectEqual(1, command(31, 7, "authority", 0));
+    views[0].native = 4321;
+    views[0].observed = delivery.enabled;
+    try t.expectEqual(1, command(31, 7, "", 0));
+    try t.expectEqual(1, command(31, 7, "authority", 0));
+    try t.expectEqual(1, Probe.subscribed);
+    try t.expectEqualStrings("legacy", views[0].handler);
+    for ([_]i32{ 19, 20, 22, 25, 26, 27 }) |op| try t.expectEqual(0, command(op, 7, "1", 100));
+    removeForWindow(55);
+    // A pending producer wake now sees only the replacement.
+    drainLifecycle(null);
+    try t.expectEqual(3, Probe.count);
+    try t.expectEqual(1, command(18, 8, "", 0));
+    var buf: [32]u8 = undefined;
+    try t.expectEqual(0, event(7, 0, &buf));
 }

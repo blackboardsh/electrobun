@@ -22,7 +22,8 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
     canWebviewGoForward webviewFocus webviewGoBack webviewGoForward reloadWebview removeWebview setWebviewTransparent
     setWebviewPassthrough setWebviewHidden setWebviewSpellCheck setWebviewNavigationRules webviewFindInPage
     webviewStopFind openWebviewDevTools closeWebviewDevTools toggleWebviewDevTools setWebviewPageZoom
-    getWebviewPageZoom evaluateJavaScriptWithNoCompletion sendMessageToWebview`,
+    getWebviewPageZoom evaluateJavaScriptWithNoCompletion sendMessageToWebview
+    setWebviewLifecycleWakeHandler readWebviewLifecycleEvent`,
   bundledMarkupOnly: 'loadHTMLInWebview setWebviewHTMLContent',
   desktop: `createTray setApplicationMenuJson showContextMenuJson showTray hideTray setTrayTitle getTrayBounds
     removeTray setDockIconVisible isDockIconVisible getPrimaryDisplay getAllDisplays getCursorScreenPoint

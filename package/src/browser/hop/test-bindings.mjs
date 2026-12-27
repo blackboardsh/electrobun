@@ -228,3 +228,4 @@ simulated.exports.clicked()
   assert.equal(browserView(28, id, '[]', 0), 0)
 }
 await import('./test-lifecycle.mjs')
+await import('./test-view-lifecycle.mjs')
