@@ -149,6 +149,12 @@ try {
     }
     console.log(fixture, 'passed')
   }
+  if (process.argv.includes('--relaunch-check')) {
+    const relaunch = fileURLToPath(new URL('../package/src/hop/native/test-relaunch.mjs', import.meta.url))
+    for (const mode of process.argv.includes('--release-fast') ? [[], ['--release-fast']] : [[]]) {
+      execFileSync(process.execPath, [relaunch, kit, ...mode], { stdio: 'inherit', timeout: 120000 })
+    }
+  }
   await testSparkRays({ temp, kit, resources, bin, suffix })
   console.log('Spark Kitchen passed')
 } finally {
