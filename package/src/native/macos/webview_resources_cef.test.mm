@@ -58,15 +58,94 @@ static void listener(uint32_t id, const char *text) {
   else abort();
 }
 
-// Open runs on a CEF worker and dispatches to the UI thread. Exercise the
-// same handler directly without interrupting the resource page's navigation.
+static MacCEFGrant fixtureAssets;
+
+static CefRefPtr<ElectrobunSchemeHandler> fixtureHandler(uint32_t id) {
+  assert(id == fixtureAssets->view);
+  return new ElectrobunSchemeHandler(fixtureAssets);
+}
+
+// Keep the main queue unavailable until the worker finishes a packaged read.
+// A synchronous dispatch to main would time out instead of hanging the suite.
+static void checkWorkerAssets(bool benchmark) {
+  NSString *customRoot = [packagedResources() stringByAppendingPathComponent:
+      @"app/views/fixture/__electrobun_resource"];
+  assert(readViewsFileWithRoot("views://file", customRoot).length > 0);
+  assert(!readViewsFileWithRoot("views://fixture/index.html", customRoot));
+  const int browser = -70;
+  int first, second;
+  auto live = std::make_shared<MacCEFAssets>(70, true, false, &first);
+  auto denied = std::make_shared<MacCEFAssets>(70, false, false, &second);
+  publishBrowserAssets(browser, live);
+  dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    @autoreleasepool {
+      auto request = CefRequest::Create();
+      request->SetURL("views://fixture/index.html");
+      CefRefPtr<ElectrobunSchemeHandler> handler =
+          new ElectrobunSchemeHandler(assetsForBrowser(browser));
+      bool handled = false;
+      assert(handler->Open(request, handled, nullptr) && handled);
+      char bytes[8];
+      int count = 0;
+      assert(handler->Read(bytes, sizeof(bytes), count, nullptr) && count == sizeof(bytes));
+      publishBrowserAssets(browser, denied);
+      // Completion of the previous request cannot serve even one more chunk.
+      assert(!handler->Read(bytes, sizeof(bytes), count, nullptr) && !count);
+      assert(!handler->Open(request, handled, nullptr));
+      revokeViewAssets(live->view, live->owner);
+      assert(assetsForBrowser(browser) == denied);
+      handler = new ElectrobunSchemeHandler(assetsForBrowser(browser));
+      assert(!handler->Open(request, handled, nullptr));
+      revokeBrowserAssets(browser);
+      assert(!assetsForBrowser(browser));
+      handler = new ElectrobunSchemeHandler(assetsForBrowser(browser));
+      assert(!handler->Open(request, handled, nullptr));
+      handler = fixtureHandler(70);
+      assert(handler->Open(request, handled, nullptr));
+      handler->Cancel();
+      assert(!handler->Read(bytes, sizeof(bytes), count, nullptr) && !count);
+      assert(!handler->Open(request, handled, nullptr));
+
+      handler = fixtureHandler(70);
+      request->SetURL("views://fixture/empty.bin");
+      assert(handler->Open(request, handled, nullptr));
+      assert(!handler->Read(bytes, sizeof(bytes), count, nullptr) && !count);
+      if (benchmark) {
+        request->SetURL("views://fixture/asar-1048576.bin");
+        for (int i = 0; i < 12; ++i) {
+          assert(handler->Open(request, handled, nullptr));
+          auto response = CefResponse::Create();
+          int64_t length = -1;
+          CefString redirect;
+          handler->GetResponseHeaders(response, length, redirect);
+          assert(length == 1048576);
+          assert(handler->Read(bytes, sizeof(bytes), count, nullptr));
+          assert(count == sizeof(bytes) && !memcmp(bytes, "AAAAAAAA", sizeof(bytes)));
+        }
+      }
+    }
+    dispatch_semaphore_signal(finished);
+  });
+  if (benchmark) {
+    for (int i = 0; i < 12; ++i) {
+      @autoreleasepool {
+        NSData *data = readViewsFile("views://fixture/asar-4096.bin");
+        assert(data.length == 4096 && !memcmp(data.bytes, "AAAAAAAA", 8));
+      }
+    }
+  }
+  assert(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+}
+
+// Exercise the same handler without interrupting the resource page's navigation.
 static std::atomic<bool> checkedHTML;
 static void checkInlineHTML() {
   auto request = CefRequest::Create();
   request->SetURL("views://internal/index.html");
   setWebviewHTMLContent(70, "original");
   setWebviewHTMLContent(71, "independent");
-  CefRefPtr<ElectrobunSchemeHandler> handler = new ElectrobunSchemeHandler(70);
+  CefRefPtr<ElectrobunSchemeHandler> handler = fixtureHandler(70);
   bool handled = false;
   assert(handler->Open(request, handled, nullptr) && handled);
   auto response = CefResponse::Create();
@@ -98,10 +177,6 @@ static void checkInlineHTML() {
 
 // Optional paired fixture. Include the same request creation, 64 KiB reads,
 // and byte checks in each run. CPU is sampled on the main thread only.
-static CefRefPtr<ElectrobunSchemeHandler> fixtureHandler(uint32_t id) {
-  return new ElectrobunSchemeHandler(id);
-}
-
 static void benchmarkAsset(const char *source, size_t size, char marker) {
   const auto url = std::string("views://fixture/") + source + "-" + std::to_string(size) + ".bin";
   const std::string expected(size, marker);
@@ -196,7 +271,10 @@ int main(int argc, char **argv) {
     g_app = new ElectrobunApp();
     if (!CefInitialize(args, settings, g_app, nullptr)) return 2;
     const char *bench = getenv("ELECTROBUN_CEF_ASSET_BENCH");
-    if (bench && !strcmp(bench, "1")) return runAssetBenchmark();
+    const bool benchmark = bench && !strcmp(bench, "1");
+    fixtureAssets = std::make_shared<MacCEFAssets>(70, true, false, nullptr);
+    checkWorkerAssets(benchmark);
+    if (benchmark) return runAssetBenchmark();
     setWebviewHTMLContent(6, "ignored before startup");
     assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
