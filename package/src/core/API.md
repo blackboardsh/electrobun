@@ -226,6 +226,40 @@ rules when adding an asynchronous API.
   handles, cancel pending work, reclaim outstanding payloads and suppress
   callbacks into the destroyed owner. A vetoed quit keeps the owner alive.
 
+## System appearance
+
+```c
+uint32_t electrobunGetSystemAppearance(uint32_t *available, uint32_t *flags, uint32_t *accentRGBA);
+uint32_t electrobunSetSystemAppearanceChangeHandler(
+    void (*handler)(uint32_t available, uint32_t flags, uint32_t accentRGBA));
+```
+
+These optional calls return Core status codes. Supply three non-null outputs
+and use them only on success. The snapshot reads system preferences without
+subscribing, independent of any app theme override. Missing platform support
+returns `unavailable`. Individual fields can be unknown even on success.
+
+| Bit in `available` | Field | Value when available |
+| --- | --- | --- |
+| 1 | Color scheme | Bit 1 in `flags` set for dark, clear for light |
+| 2 | Accent | `accentRGBA` in straight-alpha sRGB, 0xRRGGBBAA |
+| 4 | High contrast | Bit 4 in `flags` |
+| 8 | Reduced motion | Bit 8 in `flags` |
+
+Unavailable fields are zeroed. Check availability before interpreting a zero.
+Register one process-wide handler, then read the initial snapshot. Core emits
+only changed values, including changes in availability. Native notifications
+drive this API without polling. Enqueue the three values from the native UI
+thread for processing on the app loop. Serialize registration changes on the
+owner and pass NULL to detach before unloading. A failed change preserves the
+prior registration.
+
+The native wrapper exports `getSystemAppearance` and
+`setSystemAppearanceChangeHandler` with matching signatures. The wrapper
+serializes observer installation, delivery and synchronous removal on the UI
+thread. Successful installation sends a synchronous baseline which Core
+suppresses. Failed installation sends nothing.
+
 ## Display snapshots, change events and geometry
 
 ```c

@@ -6124,6 +6124,28 @@ export fn clipboardAvailableFormats() ?[*:0]const u8 {
     return clipboard_available_formats();
 }
 
+const appearance = @import("system_appearance.zig");
+
+export fn electrobunGetSystemAppearance(available: ?*u32, flags: ?*u32, accent: ?*u32) api.Status {
+    if (available == null or flags == null or accent == null) return .invalid_argument;
+    const get = lookupOptionalNativeSymbol(appearance.Getter, "getSystemAppearance");
+    return appearance.get(get, available.?, flags.?, accent.?);
+}
+
+export fn electrobunSetSystemAppearanceChangeHandler(handler: ?appearance.Handler) api.Status {
+    if (handler == null and !appearance.active()) return .ok;
+    const set = lookupOptionalNativeSymbol(appearance.Setter, "setSystemAppearanceChangeHandler") orelse return .unavailable;
+    return appearance.set(set, handler);
+}
+
+test "system appearance rejects missing outputs and no-op detach needs no native runtime" {
+    var out: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(null, &out, &out));
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(&out, null, &out));
+    try std.testing.expectEqual(.invalid_argument, electrobunGetSystemAppearance(&out, &out, null));
+    try std.testing.expectEqual(.ok, electrobunSetSystemAppearanceChangeHandler(null));
+}
+
 const display_geometry = @import("display_geometry.zig");
 const DisplayWake = *const fn () callconv(.c) void;
 const DisplaySetter = *const fn (?DisplayWake) callconv(.c) u32;
@@ -6838,6 +6860,7 @@ export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
     };
     if (stop != null) {
         _ = setNotificationHandler(null);
+        _ = electrobunSetSystemAppearanceChangeHandler(null);
         _ = electrobunSetDisplayChangeHandler(null);
     }
     return commitRelaunch(stop);
@@ -6886,6 +6909,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
     pending_graceful_exit_code.store(code, .release);
     // Detach while the UI loop is still running; native registration is UI-owned.
     _ = setNotificationHandler(null);
+    _ = electrobunSetSystemAppearanceChangeHandler(null);
     _ = electrobunSetDisplayChangeHandler(null);
 
     const StopEventLoopFn = *const fn () callconv(.c) void;
@@ -6909,6 +6933,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
 export fn stopEventLoop() void {
     shutdownFileDrags();
     shutdownSaveAs();
+    _ = electrobunSetSystemAppearanceChangeHandler(null);
     _ = electrobunSetDisplayChangeHandler(null);
     clearLastError();
     const StopEventLoopFn = *const fn () callconv(.c) void;
