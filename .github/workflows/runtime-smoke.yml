@@ -1,22 +1,27 @@
-name: Paired Zig callback compilation
+name: Test new desktop gates in the release environments
 on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
+env:
+  HUTCH_RUNTIME: bun
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
 jobs:
-  test:
+  windows:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: namespace-profile-linux-x64, order: current, arch: x64 }
-          - { runner: namespace-profile-linux-arm, order: previous, arch: arm64 }
-          - { runner: namespace-profile-macos-arm, order: previous, arch: arm64 }
-          - { runner: macos-15-intel, order: current, arch: x64 }
-          - { runner: windows-2025, order: previous, arch: x64 }
-          - { runner: windows-11-arm, order: current, arch: arm64 }
+          - { os: windows-2022, runner: namespace-profile-win-x64, arch: x64, platform: win32 }
+          - { os: windows-11-arm, runner: windows-11-arm, arch: arm64, platform: win32 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 16
+    timeout-minutes: 24
+    env:
+      ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
+      ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -25,29 +30,135 @@ jobs:
         with:
           node-version: 24.22.1
           package-manager-cache: false
-      - uses: mlugg/setup-zig@v2
+      - name: Verify Windows desktop bridge
+        if: matrix.os == 'windows-2022'
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./scripts/namespace-windows/verify-bridge.ps1 -OutputDirectory "$env:RUNNER_TEMP/namespace-windows-bridge"
+
+      - uses: actions/download-artifact@v7
         with:
-          version: 0.17.0
-          use-cache: false
-      - run: node --test kitchen/scripts/zig-observations.test.mjs
-      - name: Time the two native builds against the same sources with isolated caches
-        shell: bash
-        env:
-          TARGET_ARCH: ${{ matrix.arch }}
-          FIRST: ${{ matrix.order }}
+          github-token: ${{ github.token }}
+          run-id: '52154198817'
+          pattern: electrobun-*-win-${{ matrix.arch }}
+          merge-multiple: true
+          path: archive
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: 52169196622
+          name: trial-dll-${{ matrix.arch }}
+          path: art
+      - name: Stage candidate release binary alongside prior unchanged CEF
+        shell: pwsh
         run: |
-          node --input-type=module <<'JS'
-          import assert from 'node:assert/strict'
-          import {execFileSync} from 'node:child_process'
-          import {join} from 'node:path'
-          const win = process.platform === 'win32'
-          const zig = execFileSync(win ? 'where.exe':'which', ['zig'], {encoding:'utf8'}).trim().split(/\r?\n/)[0]
-          assert.equal(process.arch,process.env.TARGET_ARCH)
-          const programs={previous:'old-observations.mjs', current:'test-zig-webview-observations.mjs'}
-          for(const name of (process.env.FIRST==='current'?['current','previous']:['previous','current'])){
-            const start = performance.now()
-            execFileSync(process.execPath,['kitchen/scripts/'+programs[name]],{stdio:'inherit',env:{
-              ...process.env,ZIG_BINARY:zig,ZIG_GLOBAL_CACHE_DIR:join(process.env.RUNNER_TEMP,name+'-global')}})
-            console.log('ZIG_RESULT',name,process.arch,Math.round(performance.now()-start))
+          New-Item -ItemType Directory -Path package/dist,package/src/native/win/build -Force
+          foreach ($part in 'core','cef') {
+            tar.exe -xf "archive/electrobun-$part-win-${{ matrix.arch }}.tar.gz" -C package/dist
+            if ($LASTEXITCODE) { throw "unstaged $part" }
           }
-          JS
+          Copy-Item art/default/libNativeWrapper.dll package/dist/ -Force
+          nuget install Microsoft.Web.WebView2 -ExcludeVersion -OutputDirectory package/vendors/webview2 -NonInteractive
+      - name: Verify Windows sessions and UI reattachment
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-sessions.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows session and UI reattachment tests failed" }
+
+      - name: Verify Windows menu command routing
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-menus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows menu command routing tests failed" }
+
+      - name: Verify Windows browser behavior
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-browser-behavior.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows browser behavior tests failed" }
+
+      - name: Verify Windows WebView focus
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-webview-focus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView focus tests failed" }
+
+      - name: Verify Windows CEF teardown and resources
+        if: matrix.platform == 'win32' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          $env:ELECTROBUN_CEF_DIR = (Resolve-Path .\dist\cef).Path
+          $env:ELECTROBUN_CEF_HELPER = (Resolve-Path .\dist\process_helper.exe).Path
+          # The fixture hardlinks hundreds of MB of CEF files, so its private
+          # temporary directory must be on the release devkit's volume.
+          $env:TEMP = (Resolve-Path .\src\native\win\build).Path
+          $env:TMP = $env:TEMP
+          node scripts/test-windows-cef-lifecycle.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows CEF teardown and resources tests failed" }
+
+
+  resources:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - name: Install Linux headers and verify the network sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2t64 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libpipewire-0.3-dev build-essential cmake pkg-config xvfb xauth libxtst6 dbus-x11 bubblewrap
+          bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc true
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - run: hutch run install
+        working-directory: package
+      - uses: ./.github/actions/cef-wrapper
+        id: wrapper
+        if: runner.os == 'macOS'
+        with:
+          image: macos-15-intel
+      - name: Stage only native wrapper dependencies
+        working-directory: package
+        env:
+          ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.wrapper.outputs.hit == 'true' && steps.wrapper.outputs.key || '' }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('build.ts')
+          s=p.read_text().replace('if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");','if (OS === "macos") await Promise.all([vendorAsar(),vendorWGPU()]);')
+          p.write_text(s)
+          PY
+          hutch build.ts --release --vendor-cef-only
+      - name: Verify macOS CEF resource ownership
+        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
+        timeout-minutes: 6
+        run: bash package/scripts/test-macos-webview-resources.sh
+
+      - name: Test the real Linux CEF resources fixture
+        if: runner.os == 'Linux'
+        run: bash package/src/native/linux/tests/run_cef_resources.sh
