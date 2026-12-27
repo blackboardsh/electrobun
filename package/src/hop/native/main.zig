@@ -779,6 +779,45 @@ fn httpRelease(_: *Caller, id: i32) void {
     network.release(id);
 }
 
+// Only the local desktop guest can call these imports. The handler name
+// must be a real export, never an address retained from guest memory.
+const lifecycle = @import("lifecycle.zig").Lifecycle(struct {
+    pub const backend = &core;
+    pub const dispatch = DesktopHost.dispatch;
+    pub fn ask() bool {
+        const name = quit_handler orelse return lifecycle.approveQuit();
+        const action = a.dupe(u8, name) catch return false;
+        defer a.free(action);
+        ui.capi.lock();
+        defer ui.capi.unlock();
+        invoke(action) catch return false;
+        return true;
+    }
+});
+fn appLifecycle(c: *Caller, op: i32, ptr: i32, len: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    switch (op) {
+        0...2 => return lifecycle.login(op, destination(c, ptr, len) orelse return -5),
+        3 => {
+            if (quit_posted) return -9;
+            const json = destination(c, ptr, len) orelse return -5;
+            const name = string(c, handler_ptr) catch return -5;
+            defer a.free(name);
+            const action = for (handler_names.items) |item| {
+                if (eq(name, item.*)) break item.*;
+            } else return -5;
+            const sig = guest.exportFuncSig(action) orelse return -5;
+            if (aot) {
+                if (!eq(sig, "vi")) return -5;
+            } else if (sig.results.len != 0 or sig.params.len != 1 or sig.params[0] != .i32) return -5;
+            return lifecycle.request(json, action);
+        },
+        4 => return lifecycle.deferApproval(),
+        5 => return lifecycle.cancel(),
+        else => return -5,
+    }
+}
+
 var quit_handler: ?[]u8 = null;
 var last_window_override: ?bool = null;
 fn onQuitRequested(c: *Caller, p: i32) void {
@@ -795,6 +834,7 @@ fn requestQuit(_: *Caller) void {
     requestExit();
 }
 fn deliverQuit(_: ?*anyopaque) callconv(.c) void {
+    if (lifecycle.active()) return;
     if (quit_handler) |name| {
         const action = a.dupe(u8, name) catch return fail();
         defer a.free(action);
@@ -856,6 +896,8 @@ fn dockIcon(_: *Caller, command: i32) i32 {
 
 var quit_posted = false;
 fn quit(_: *Caller) void {
+    if (lifecycle.approveQuit()) return;
+    lifecycle.shutdown();
     quit_posted = true;
     loop.post(0, null, quitApp);
 }
@@ -1298,6 +1340,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "socketClose", socketClose },
         .{ "hop", "quit", quit },
         .{ "hop", "requestQuit", requestQuit },
+        .{ "hop", "appLifecycle", appLifecycle },
         .{ "hop", "onQuitRequested", onQuitRequested },
         .{ "hop", "setExitOnLastWindowClosed", exitOnLastWindow },
         .{ "hop", "buildInfo", buildInfo },
@@ -1420,6 +1463,7 @@ pub fn main(init: std.process.Init) !void {
     }
     launches.configure(app_info, args[first..]);
     defer launches.shutdown();
+    defer lifecycle.shutdown();
     defer display_changes.listen(null) catch {};
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);
