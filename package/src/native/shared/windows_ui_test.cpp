@@ -21,6 +21,7 @@
 #ifdef _WIN32
 
 void runWindowsUIFrameScheduleTests();
+void runWindowsHotkeysTests();
 void runWindowsUIFrameScheduleDesktopTests();
 
 static LRESULT CALLBACK testWindowProc(
@@ -158,6 +159,7 @@ int main(int argc, char** argv) {
         }
     }
     runWindowsUIFrameScheduleTests();
+    runWindowsHotkeysTests();
     if (frameSchedulingDesktop) runWindowsUIFrameScheduleDesktopTests();
     testQueuedViewLifetime();
     const std::string mixedUtf8 =
