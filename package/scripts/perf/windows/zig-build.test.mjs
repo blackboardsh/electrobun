@@ -52,11 +52,18 @@ test("only the isolated global cache is shared and every installed PE must match
   }
   assert.throws(() => isolatedCommands(commands, root), /empty install/);
   assert.throws(() => verifyOutputs(plan, "arm64"), /ENOENT/);
-  const pe = Buffer.alloc(70);
+  const pe = Buffer.alloc(1024);
   pe.writeUInt16LE(0x5a4d);
   pe.writeUInt32LE(64, 0x3c);
   pe.writeUInt32LE(0x4550, 64);
   pe.writeUInt16LE(0xaa64, 68);
+  pe.writeUInt16LE(1, 70);
+  pe.writeUInt16LE(240, 84);
+  pe.writeUInt16LE(0x20b, 88);
+  pe.writeUInt32LE(512, 88 + 60);
+  pe.write(".text", 328);
+  pe.writeUInt32LE(512, 328 + 16);
+  pe.writeUInt32LE(512, 328 + 20);
   const files = [["extractor.exe", "headless-installer.exe"], ["ElectrobunCore.dll", "ElectrobunSidecars.dll"],
     ["ElectrobunUI.dll"], ["launcher.exe"]];
   for (const [index, { prefix }] of plan.entries()) {
@@ -66,4 +73,23 @@ test("only the isolated global cache is shared and every installed PE must match
   assert.deepEqual(Object.keys(hashes), files.flat());
   assert.match(hashes["ElectrobunUI.dll"].sha256, /^[a-f0-9]{64}$/);
   assert.throws(() => verifyOutputs(plan, "x64"), /Expected x64/);
+  const file = join(plan[0].prefix, "bin", "extractor.exe");
+  const before = hashes["extractor.exe"];
+  assert.equal(before.sections[0].name, ".text");
+  pe.writeUInt32LE(777, 72);
+  writeFileSync(file, pe);
+  const stamp = verifyOutputs(plan, "arm64")["extractor.exe"];
+  assert.equal(stamp.coffTimeDateStamp, 777);
+  assert.notEqual(stamp.sha256, before.sha256);
+  assert.notEqual(stamp.headersSha256, before.headersSha256);
+  assert.deepEqual(stamp.sections, before.sections);
+  pe[600] = 1;
+  writeFileSync(file, pe);
+  const code = verifyOutputs(plan, "arm64")["extractor.exe"];
+  assert.notEqual(code.sha256, stamp.sha256);
+  assert.equal(code.headersSha256, stamp.headersSha256);
+  assert.notEqual(code.sections[0].sha256, stamp.sections[0].sha256);
+  pe.writeUInt32LE(4096, 328 + 20);
+  writeFileSync(file, pe);
+  assert.throws(() => verifyOutputs(plan, "arm64"), /section extent/);
 });

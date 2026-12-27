@@ -15,7 +15,11 @@ only the experiment. The downloaded artifact contains `zig-build.json`.
 Both Windows diagnostics use GitHub-hosted runners. The x64 release build
 uses Namespace, so its hardware can differ.
 
-Each pair compares the current synchronous runner with two asynchronous
+Native Windows release builds in GitHub Actions run at most two of these
+four Zig projects at once and wait before bundling JS. Developer builds,
+debug builds and cross-target Windows builds retain synchronous invocation.
+
+Each pair compares the synchronous runner with two asynchronous
 project slots. The second pair reverses order. Each mode gets a fresh Zig
 cache and an immediate repeat using the same caches and empty install
 directories. Cold refers to Zig caches. The OS file cache stays warm.
@@ -28,9 +32,12 @@ means two slots finished sooner. Each Windows job includes the bootstrap,
 Hutch, Bun and compiler descendants through output verification. The
 100 ms samples sum simultaneous resident working sets, so they can miss
 brief peaks and count shared pages more than once. The job's peak
-committed bytes are a separate kernel counter. Review all six PE hashes,
-per-project overlap, memory and paired cold and warm times before changing
-the default. This diagnostic does not measure a full release.
+committed bytes are a separate kernel counter. Compare all six PE hashes,
+per-project overlap, memory and paired cold and warm times. A difference
+between serial runs also needs investigating. Each file records the COFF
+timestamp, checksum, header digest and raw section digests alongside the
+full SHA-256. Matching code sections alone cannot establish byte identity.
+This diagnostic measures the Zig phase of a release build.
 
 ## Runtime measurements
 
