@@ -2,7 +2,7 @@ import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 // Keep optional helpers separate so electrobun.zig remains a standalone SDK.
-export const zigSdkFiles = ["electrobun.zig", "window_state.zig"];
+export const zigSdkFiles = ["electrobun.zig", "window_state.zig", "sidecar_rpc.zig"];
 
 // Hutch projects the entire zig-sdk tree. Keep every target available to
 // cross builds, without copying the native runtime's build caches or tests.

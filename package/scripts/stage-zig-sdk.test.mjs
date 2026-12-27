@@ -27,10 +27,11 @@ const shaders = [
 
 test("the projected Zig SDK contains the component host and all platform includes", (t) => {
 	const { sdk, native, wgsl } = project(t);
-	for (const file of ["electrobun.zig", "window_state.zig", "ui/root.zig", "ui/host/frame_profile.zig",
+	for (const file of ["electrobun.zig", "window_state.zig", "sidecar_rpc.zig", "ui/root.zig", "ui/host/frame_profile.zig",
 		"spark-native/aot/component_vm.zig", "spark-native/aot/guest.zig"]) {
 		assert.ok(existsSync(join(sdk, file)), file);
 	}
+	assert.ok(!existsSync(join(sdk, "sidecar-protocol-v1.json")));
 	assert.match(readFileSync(wgsl, "utf8"), /fn vs_main/);
 	const files = readdirSync(native);
 	for (const file of ["component_build.zig", "component_presenter.zig", "component_vm.zig",
