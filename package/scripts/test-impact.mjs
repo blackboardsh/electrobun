@@ -27,6 +27,8 @@ const sparkKitchen = "scripts/test-spark-kitchen.mjs";
 const sparkRays = "scripts/test-spark-rays.mjs";
 const metalPresenters = src + "hop/native/test-macos-presenters.sh";
 const nativePresenters = src + "hop/native/test-presenters.mjs";
+const exposureDir = src + "hop/native/fixture/exposure/";
+const x11Exposure = exposureDir + "check.sh";
 const presenterPlatforms = new Map([
 	[src + "hop/native/component_linux_test.cpp", "linux"],
 	[src + "hop/native/component_windows_test.cpp", "win"],
@@ -145,6 +147,12 @@ featureEdges.push(
 		.map(name => [src + "hop/native/" + name, "package/scripts/verify-spark-devkit.test.mjs"]),
 	[stageShaders, metalPresenters],
 	[stageShaders, nativePresenters],
+	...["expose.c", "main.ts", "style.css", "view.html"].map(name => [exposureDir + name, x11Exposure]),
+	...["hop/native/component_linux.cpp", "hop/native/component_device.zig", "hop/native/presenter.zig",
+		"hop/native/platform.cpp", "native/linux/nativeWrapper.cpp", "browser/hop/compiler-cli.mjs"]
+		.map(name => [src + name, x11Exposure]),
+	[nativeBuild, x11Exposure],
+	[stageShaders, x11Exposure],
 	...Array.from(presenterPlatforms.keys(), name => [name, nativePresenters]),
 	...["component_metal_test.mm", "component_bitmap_test.mm"].map(name => [src + "hop/native/" + name, metalPresenters]),
 	...["shader.py", "component_windows_shader.py", "component_linux_shader.py"].map(name => [src + "hop/native/" + name, stageShaders]),
@@ -427,6 +435,7 @@ export function analyze(base, head, changed) {
 				if (file === "package/scripts/windows-signing-test.test.mjs") probe("windows-signing-certificates", ["win"]);
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
 				if (file === nativePresenters) probe("spark-native-presenters", ["linux", "win"]);
+				if (file === x11Exposure) probe("spark-x11-exposure", ["linux"]);
 				if (file === sparkKitchen) probe("spark-kitchen");
 				if (file === sparkSockets) probe("spark-sockets");
 				if (file === nativeBuildTest || /^package\/scripts\/(?:stage-spark-sdk|stage-zig-sdk|verify-spark-devkit|spark-bundle)\.test\.mjs$/.test(file) ||

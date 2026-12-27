@@ -472,6 +472,10 @@ jobs:
           sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
           node package/src/hop/native/test-presenters.mjs "package/dist/$sdk/spark-native/shaders"
 
+      - name: Verify Spark X11 exposure recovery
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/fixture/exposure/check.sh') != '')
+        run: bash package/src/hop/native/fixture/exposure/check.sh package/dist
+
       # Keep the matching original Mach-O files for atos and crash reports.
       # Separate from the electrobun-* release publication pattern.
       - name: Archive original macOS runtime symbols

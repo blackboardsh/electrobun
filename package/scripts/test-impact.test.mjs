@@ -78,6 +78,23 @@ test("SDK projection, shader generators and their consuming native checks stay l
 	assert.deepEqual(chain, [header, stage, sdkTest]);
 });
 
+test("X11 exposure checks follow the real guest, runner, shared bitmap header and Linux view", () => {
+	const native = src + "hop/native/";
+	const folder = native + "fixture/exposure/";
+	const script = folder + "check.sh";
+	const inputs = [script, ...["main.ts", "expose.c", "style.css", "view.html"].map(name => folder + name),
+		native + "component_device.zig", native + "presenter.zig", native + "component_linux.cpp",
+		native + "bitmap.h", src + "native/linux/nativeWrapper.cpp", native + "build-target.py"];
+	const windows = native + "component_windows.cpp";
+	const tree = trackedFiles(...inputs, windows);
+	for (const input of inputs) {
+		const report = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(report, "spark-x11-exposure"), ["linux"], input);
+		assert.equal(report.recommendations.find(r => r.suite === "spark-x11-exposure").chain.at(-1), script);
+	}
+	assert.deepEqual(targets(analyze(tree, tree, [windows]), "spark-x11-exposure"), []);
+});
+
 test("native pixel checks distinguish platform includes and retain both consumers of a shared header", () => {
 	const native = src + "hop/native/";
 	const runner = native + "test-presenters.mjs";

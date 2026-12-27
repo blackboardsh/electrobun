@@ -76,12 +76,16 @@ int main(int argc, char **argv) {
     int natural = restored(view);
 
     // Corrupt a second area and require a server-requested expose to heal it.
+    // On this private Xvfb only, make the marker write, check and clear
+    // indivisible with respect to a trailing redraw from the first expose.
+    XGrabServer(display);
     GC gc = XCreateGC(display, view, 0, NULL);
     XSetForeground(display, gc, 0xabcdef);
     XFillRectangle(display, view, gc, 10, 10, 450, 245);
     XFreeGC(display, gc);
     assert(pixelAtMarker(view) == 0xabcdef);
     XClearArea(display, view, 10, 10, 450, 245, True);
+    XUngrabServer(display);
     int clear = restored(view);
     printf("cover/uncover=%d clear/expose=%d\n", natural, clear);
 

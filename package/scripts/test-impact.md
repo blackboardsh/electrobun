@@ -68,7 +68,9 @@ steps. They do not imply that a job already runs in release CI.
 - `spark-metal-presenters` covers the two macOS pixel tests.
   `spark-native-presenters` follows the Linux and Windows fixtures separately
   through their shared launcher. A shared bitmap header or staged shader
-  change reaches both. The Linux `spark-host` suite also tests retained
+  change reaches both. The Linux-only `spark-x11-exposure` runs the staged
+  app on a private Xvfb display and checks the pixels after two kinds of
+  exposure in automatic and forced CPU modes. The `spark-host` suite also tests retained
   frame recovery after a lost submission.
 - `spark-sockets` runs through the Linux host script and a separate step
   on Windows and macOS. `spark-kitchen` includes its launched relaunch
