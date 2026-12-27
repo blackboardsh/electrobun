@@ -8,6 +8,8 @@
 #include <string>
 #include <thread>
 #include "callbacks.h"
+#include "session_network.h"
+#include "webview_output.h"
 #pragma comment(lib, "windowsapp.lib")
 
 using namespace electrobun;
@@ -56,6 +58,12 @@ int wmain(int argc, wchar_t** argv) {
         bool, const char*, DecideNavigationCallback, WebviewEventHandler, HandlePostMessage,
         HandlePostMessage, HandlePostMessage, const char*, const char*, const char*, bool, bool);
     auto init = symbol<Init>(module, "initWebview");
+    auto network = symbol<uint32_t(*)(const char*, const char*, const ElectrobunNetworkRule*,
+        uint32_t, uint32_t, ElectrobunNetworkHit)>(module, "installSessionNetwork");
+    auto loadHtml = symbol<void(*)(void*, const char*)>(module, "loadHTMLInWebView");
+    auto capture = symbol<uint32_t(*)(uint32_t, uint64_t*)>(module, "electrobunNativeGetWebviewOutputDocument");
+    auto guarded = symbol<uint32_t(*)(uint32_t, uint64_t, uint32_t, const EBPageSettings*,
+        uint64_t, EBWebviewOutputDone)>(module, "electrobunNativeStartWebviewOutputForDocument");
     auto state = symbol<bool(*)(uint32_t, char*, uint32_t)>(module, "webview2TestGetState");
     auto removeView = symbol<void(*)(void*)>(module, "webviewRemove");
     auto initGpu = symbol<void*(*)(uint32_t, void*, double, double, double, double, bool, bool, bool)>(module, "initWGPUView");
@@ -80,6 +88,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
+            static std::atomic<unsigned> blocked{0}, completions{0};
+            static const ElectrobunNetworkRule rule{"http://127.0.0.1:32145", "", "", "", 2};
+            auto install = [&](const char* partition) {
+                return network(partition, "", &rule, 1, 22, [](uint32_t token, uint32_t index) {
+                    if (token == 22 && index == 0) ++blocked;
+                });
+            };
+            require(install("persist:session-a") == 0, "Install profile before offline use");
             const auto cookies = [&](const char* partition) {
                 return JsonArray::Parse(winrt::to_hstring(get(partition, R"({"name":"probe"})")));
             };
@@ -104,9 +120,10 @@ int wmain(int argc, wchar_t** argv) {
             writeCookie("persist:session-b", L"other");
             expectValue("persist:session-b", L"other");
 
+            require(install("persist:session-b") == 2, "Deny configuration after offline use");
             void* views[2] = {};
             for (unsigned i = 0; i < 2; ++i) {
-                views[i] = init(20+i, parent, "native", "about:blank", 0, 0, 100, 100, false,
+                views[i] = init(20+i, parent, "native", i ? "about:blank" : "http://127.0.0.1:32145/probe", 0, 0, 100, 100, false,
                     i == 0 ? "persist:session-a" : "persist:session-b", nullptr, nullptr,
                     nullptr, nullptr, nullptr, "", "", "", false, true);
                 require(views[i] != nullptr, "Create native webview");
@@ -116,6 +133,20 @@ int wmain(int argc, wchar_t** argv) {
                         JsonObject::Parse(winrt::to_hstring(output)).GetNamedBoolean(L"ready");
                 }, "Native webview did not become ready");
             }
+            until([&] { return blocked.load() > 0; }, "Profile did not intercept initial navigation");
+            auto reload = [&](uint64_t previous) {
+                loadHtml(views[1], "<html>document</html>");
+                uint64_t ticket = 0;
+                until([&] { return capture(21, &ticket) == 0 && ticket && ticket != previous; },
+                    "Missing document ticket");
+                return ticket;
+            };
+            const auto stale = reload(0);
+            reload(stale);
+            require(guarded(21, stale, 4, nullptr, 19, [](uint64_t, uint32_t, const uint8_t*, uint32_t) {
+                ++completions;
+            }) == 3 && !completions, "Stale document accepted for output");
+            std::puts("PASS: profile rules before first load and stale Save As rejection");
             for (int i = 0; i < 8; ++i) {
                 require(remove("persist:session-a", "https://example.com/", "probe"), "Remove cookie failed");
                 writeCookie("persist:session-a", L"\"quoted==\"");
