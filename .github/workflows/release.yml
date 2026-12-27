@@ -462,6 +462,16 @@ jobs:
           sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
           sh package/src/hop/native/test-macos-presenters.sh "$PWD/package/dist/$sdk/spark-native/shaders"
 
+      # A manual dispatch may build an old tag without the shared presenter.
+      - name: Verify Spark native UI presenters
+        if: runner.os != 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/test-presenters.mjs') != '')
+        shell: bash
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
+          node package/src/hop/native/test-presenters.mjs "package/dist/$sdk/spark-native/shaders"
+
       # Keep the matching original Mach-O files for atos and crash reports.
       # Separate from the electrobun-* release publication pattern.
       - name: Archive original macOS runtime symbols
