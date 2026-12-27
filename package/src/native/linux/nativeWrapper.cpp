@@ -75,7 +75,7 @@
 #include "../shared/mime_types.h"
 #include "../shared/ui_ime.h"
 #include "../shared/asar.h"
-#include "../shared/asset_read.h"
+#include "view_asset.h"
 #include "../shared/config.h"
 #include "../shared/preload_script.h"
 #include "../shared/webview_html.h"
@@ -134,7 +134,9 @@ static std::string popupEventData(const std::string& url, bool userGesture) {
 
 // Global ASAR archive handle (lazy-loaded) with thread-safe initialization
 // ASAR C FFI declarations are in shared/asar.h
-static AsarArchive* g_asarArchive = nullptr;
+// The UI icon path can observe initialization by a CEF worker without
+// participating in the scheme loaders' call_once.
+static std::atomic<AsarArchive*> g_asarArchive{nullptr};
 static std::once_flag g_asarArchiveInitFlag;
 static std::mutex g_asarReadMutex; // Mutex to protect ASAR read operations
 
@@ -566,26 +568,6 @@ static std::filesystem::path appDataRoot() {
     return buildAppDataPath(base, g_electrobunIdentifier, g_electrobunChannel);
 }
 
-static bool readContainedFile(const std::filesystem::path& rootPath,
-                              const std::string& relative,
-                              std::string& data) {
-    if (relative.empty()) return false;
-    std::error_code ec;
-    const auto root = std::filesystem::weakly_canonical(rootPath, ec);
-    if (ec) return false;
-    const auto target = std::filesystem::weakly_canonical(root / relative, ec);
-    if (ec) return false;
-    auto rootIt = root.begin(), targetIt = target.begin();
-    for (; rootIt != root.end(); ++rootIt, ++targetIt) {
-        if (targetIt == target.end() || *rootIt != *targetIt) return false;
-    }
-    if (!std::filesystem::is_regular_file(target, ec) || ec) return false;
-    std::ifstream stream(target, std::ios::binary);
-    if (!stream) return false;
-    data = electrobun::readAssetBytes(*stream.rdbuf());
-    return true;
-}
-
 // CefShutdown requires every browser to have completed OnBeforeClose first.
 // Track browsers independently of g_webviewMap because a removed view can keep
 // closing asynchronously after its owner has been erased from that map.
@@ -681,6 +663,46 @@ bool isCEFAvailable() {
 // CEF Response Filter for preload script injection (Mac-style clean approach)
 #include "../shared/cef_response_filter.h"
 
+// Both engines prefer the view's custom root, then the packaged archive,
+// then the loose tree. App-data and inline HTML use separate policies.
+static bool readViewFile(uint32_t id, const std::string& path, std::string& data) {
+    if (path.empty()) return false;
+    std::string root;
+    {
+        std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
+        const auto it = g_webviewViewsRoot.find(id);
+        if (it != g_webviewViewsRoot.end()) root = it->second;
+    }
+    if (!root.empty() && readContainedFile(root, path, data)) return true;
+
+    g_autofree gchar* cwd = g_get_current_dir();
+    g_autofree gchar* resources = g_build_filename(cwd, "..", "Resources", nullptr);
+    g_autofree gchar* archivePath = g_build_filename(resources, "app.asar", nullptr);
+    if (g_file_test(archivePath, G_FILE_TEST_EXISTS)) {
+        std::call_once(g_asarArchiveInitFlag, [archivePath] {
+            g_asarArchive.store(asar_open(archivePath));
+            if (!g_asarArchive.load()) fprintf(stderr, "Failed to open ASAR archive: %s\n", archivePath);
+        });
+        if (auto* archive = g_asarArchive.load()) {
+            const auto entry = "views/" + path;
+            std::lock_guard<std::mutex> lock(g_asarReadMutex);
+            size_t size = 0;
+            const auto* bytes = asar_read_file(archive, entry.c_str(), &size);
+            if (bytes) {
+                auto release = [size](const uint8_t* ptr) { asar_free_buffer(ptr, size); };
+                std::unique_ptr<const uint8_t, decltype(release)> buffer(bytes, release);
+                // Empty archive entries have always fallen back to loose files.
+                if (size) {
+                    data.assign(reinterpret_cast<const char*>(buffer.get()), size);
+                    return true;
+                }
+            }
+        }
+    }
+    g_autofree gchar* views = g_build_filename(resources, "app", "views", nullptr);
+    return readContainedFile(views, path, data);
+}
+
 // CEF views:// scheme handler implementation
 class ViewsResourceHandler : public CefResourceHandler {
 public:
@@ -715,70 +737,7 @@ public:
             return true;
         }
         
-        // Check if this webview has a custom viewsRoot
-        std::string viewsRootPath;
-        {
-            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-            auto it = g_webviewViewsRoot.find(webviewId_);
-            if (it != g_webviewViewsRoot.end()) {
-                viewsRootPath = it->second;
-            }
-        }
-        
-        // If viewsRoot is set, try to read from that directory first
-        if (!viewsRootPath.empty() && readContainedFile(viewsRootPath, fullPath, data)) {
-            mimeType_ = mimeTypeForPath(fullPath);
-            handle_request = true;
-            return true;
-        }
-
-        // All paths, including the missing-file case, release the GLib strings.
-        g_autofree gchar* cwd = g_get_current_dir();
-        g_autofree gchar* resourcesDir = g_build_filename(cwd, "..", "Resources", nullptr);
-        g_autofree gchar* asarPath = g_build_filename(resourcesDir, "app.asar", nullptr);
-
-        // Check if ASAR archive exists
-        if (g_file_test(asarPath, G_FILE_TEST_EXISTS)) {
-            // Thread-safe lazy-load ASAR archive on first use
-            std::call_once(g_asarArchiveInitFlag, [asarPath]() {
-                g_asarArchive = asar_open(asarPath);
-                if (!g_asarArchive) {
-                    printf("ERROR CEF loadViewsFile: Failed to open ASAR archive at %s\n", asarPath);
-                }
-            });
-
-            // If ASAR archive is loaded, try to read from it
-            if (g_asarArchive) {
-                // The ASAR contains the entire app directory, so prepend "views/" to the path
-                std::string asarFilePath = "views/" + fullPath;
-
-                size_t fileSize = 0;
-                const uint8_t* fileData = nullptr;
-                
-                // Protect ASAR read operations with mutex
-                {
-                    std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                    fileData = asar_read_file(g_asarArchive, asarFilePath.c_str(), &fileSize);
-                    
-                    if (fileData && fileSize > 0) {
-                        // Create std::string that copies the buffer while holding the lock
-                        data = std::string(reinterpret_cast<const char*>(fileData), fileSize);
-                        // Free the ASAR buffer before releasing the lock
-                        asar_free_buffer(fileData, fileSize);
-                    }
-                }
-
-                if (!data.empty()) {
-                    mimeType_ = mimeTypeForPath(fullPath);
-                    handle_request = true;
-                    return true;
-                }
-            }
-        }
-
-        // Fallback to flat files for non-ASAR builds or missing entries.
-        g_autofree gchar* viewsDir = g_build_filename(resourcesDir, "app", "views", nullptr);
-        handle_request = readContainedFile(viewsDir, fullPath, data);
+        handle_request = readViewFile(webviewId_, fullPath, data);
         if (handle_request) mimeType_ = mimeTypeForPath(fullPath);
         return handle_request;
     }
@@ -6269,8 +6228,15 @@ static uint32_t webviewIdForSchemeRequest(WebKitURISchemeRequest* request) {
     if (!requestingWebView) return 0;
     const uint32_t storedWebviewId = GPOINTER_TO_UINT(
         g_object_get_data(G_OBJECT(requestingWebView), kWebviewIdDataKey));
-    if (storedWebviewId != 0) return storedWebviewId;
     std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+    if (storedWebviewId != 0) {
+        // Initial loads can precede registration. Once registered, a numeric
+        // ID alone must not expose a replacement view's HTML or custom root.
+        const auto it = g_webviewMap.find(storedWebviewId);
+        if (it == g_webviewMap.end()) return storedWebviewId;
+        auto* owner = dynamic_cast<WebKitWebViewImpl*>(it->second.get());
+        return owner && owner->webview == GTK_WIDGET(requestingWebView) ? storedWebviewId : 0;
+    }
     for (auto& [id, view] : g_webviewMap) {
         auto* wkImpl = dynamic_cast<WebKitWebViewImpl*>(view.get());
         if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) return id;
@@ -6279,10 +6245,10 @@ static uint32_t webviewIdForSchemeRequest(WebKitURISchemeRequest* request) {
 }
 
 static void finishSchemeResponse(WebKitURISchemeRequest* request,
-                                 gchar* contents,
-                                 gsize size,
+                                 std::string contents,
                                  const char* mimeType) {
-    GInputStream* stream = g_memory_input_stream_new_from_data(contents, size, g_free);
+    const auto size = contents.size();
+    GInputStream* stream = viewAssetStream(std::move(contents));
 #if WEBKIT_CHECK_VERSION(2, 36, 0)
     WebKitURISchemeResponse* response = webkit_uri_scheme_response_new(stream, size);
     webkit_uri_scheme_response_set_content_type(response, mimeType);
@@ -6315,8 +6281,7 @@ static void handleAppDataURIScheme(WebKitURISchemeRequest* request, gpointer use
         g_error_free(error);
         return;
     }
-    gchar* contents = static_cast<gchar*>(g_memdup2(data.data(), data.size()));
-    finishSchemeResponse(request, contents, data.size(), mimeTypeForPath(relative));
+    finishSchemeResponse(request, std::move(data), mimeTypeForPath(relative));
 }
 
 // views:// URI scheme handler callback
@@ -6330,162 +6295,34 @@ static void handleViewsURIScheme(WebKitURISchemeRequest* request, gpointer user_
     }
     const char* uri = webkit_uri_scheme_request_get_uri(request);
     
-    // Parse the full URI to get everything after views://
-    // For views://webviewtag/index.html, we want "webviewtag/index.html"
-    std::string fullPathString = normalizeViewsRelativePath(uri ? std::string(uri) : std::string());
-    const char* fullPath = fullPathString.c_str();
-    
-    // Check if this is the internal HTML request
-    if (strcmp(fullPath, "internal/index.html") == 0) {
-        fflush(stdout);
-        
-        // Resolve the webviewId by matching the requesting WebKitWebView to g_webviewMap
-        uint32_t webviewId = 0;
-        WebKitWebView* requestingWebView = webkit_uri_scheme_request_get_web_view(request);
-        if (requestingWebView) {
-            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            for (auto& [id, view] : g_webviewMap) {
-                auto* wkImpl = dynamic_cast<WebKitWebViewImpl*>(view.get());
-                if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) {
-                    webviewId = id;
-                    break;
-                }
-            }
+    const auto path = normalizeViewsRelativePath(uri ? uri : "");
+    if (path == "internal/index.html") {
+        auto html = webviewHTML.snapshot(requestingWebviewId);
+        if (!html) {
+            static const auto fallback = std::make_shared<const std::string>(
+                "<html><body>No content set</body></html>");
+            html = fallback;
         }
-        
-        const auto html = webviewHTML.snapshot(webviewId);
-        const char* bytes = html ? html->c_str() : "<html><body>No content set</body></html>";
-        const gsize length = html ? html->size() : strlen(bytes);
-        GInputStream* stream = g_memory_input_stream_new_from_data(g_strdup(bytes), length, g_free);
-        webkit_uri_scheme_request_finish(request, stream, length, "text/html");
+        const auto size = html->size();
+        GInputStream* stream = viewAssetStream(std::move(html));
+        webkit_uri_scheme_request_finish(request, stream, size, "text/html");
         g_object_unref(stream);
         return;
     }
-    
-    // Check if this webview has a custom viewsRoot
-    std::string viewsRootPath;
-    {
-        // First get the webviewId for the requesting WebKitWebView
-        uint32_t webviewId = 0;
-        WebKitWebView* requestingWebView = webkit_uri_scheme_request_get_web_view(request);
-        if (requestingWebView) {
-            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
-            for (auto& [id, view] : g_webviewMap) {
-                auto* wkImpl = dynamic_cast<WebKitWebViewImpl*>(view.get());
-                if (wkImpl && wkImpl->webview == GTK_WIDGET(requestingWebView)) {
-                    webviewId = id;
-                    break;
-                }
-            }
-        }
-        
-        // Now check if this webview has a custom viewsRoot
-        if (webviewId > 0) {
-            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
-            auto it = g_webviewViewsRoot.find(webviewId);
-            if (it != g_webviewViewsRoot.end()) {
-                viewsRootPath = it->second;
-            }
-        }
+
+    std::string contents;
+    // WebKit historically rejected zero-length files (g_memdup2 returned
+    // null), while empty inline HTML and CEF files remain valid responses.
+    if (!readViewFile(requestingWebviewId, path, contents) || contents.empty()) {
+        GError* error = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "File not found: %s", path.c_str());
+        webkit_uri_scheme_request_finish_error(request, error);
+        g_error_free(error);
+        return;
     }
-    
-    gchar* fileContents = nullptr;
-    gsize fileSize = 0;
-    bool foundFile = false;
-    
-    // If viewsRoot is set, try to read from that directory first
-    if (!viewsRootPath.empty()) {
-        std::string contents;
-        if (readContainedFile(viewsRootPath, fullPath, contents)) {
-            fileContents = static_cast<gchar*>(g_memdup2(contents.data(), contents.size()));
-            fileSize = contents.size();
-            foundFile = true;
-        }
-    }
-    
-    // Build paths relative to current directory (bin)
-    char* cwd = g_get_current_dir();
-    gchar* resourcesDir = g_build_filename(cwd, "..", "Resources", nullptr);
-    gchar* asarPath = g_build_filename(resourcesDir, "app.asar", nullptr);
-
-    // Check if ASAR archive exists (only if file not found in viewsRoot)
-    if (!foundFile && g_file_test(asarPath, G_FILE_TEST_EXISTS)) {
-        // Thread-safe lazy-load ASAR archive on first use
-        std::call_once(g_asarArchiveInitFlag, [asarPath]() {
-            g_asarArchive = asar_open(asarPath);
-            if (g_asarArchive) {
-                fflush(stdout);
-            } else {
-                printf("ERROR WebKit loadViewsFile: Failed to open ASAR archive at %s\n", asarPath);
-                fflush(stdout);
-            }
-        });
-
-        // If ASAR archive is loaded, try to read from it
-        if (g_asarArchive) {
-            // The ASAR contains the entire app directory, so prepend "views/" to the path
-            std::string asarFilePath = "views/" + std::string(fullPath);
-
-            size_t asarFileSize = 0;
-            const uint8_t* fileData = nullptr;
-            
-            // Protect ASAR read operations with mutex
-            {
-                std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                fileData = asar_read_file(g_asarArchive, asarFilePath.c_str(), &asarFileSize);
-                
-                if (fileData && asarFileSize > 0) {
-                    fflush(stdout);
-                    // Copy the data (glib will free it)
-                    fileContents = (gchar*)g_memdup2(fileData, asarFileSize);
-                    fileSize = asarFileSize;
-                    foundFile = true;
-                    // Free the ASAR buffer before releasing the lock
-                    asar_free_buffer(fileData, asarFileSize);
-                }
-            }
-            
-            if (!foundFile) {
-                fflush(stdout);
-                // Fall through to flat file reading
-            }
-        }
-    }
-
-    // Fallback: Read from flat file system (for non-ASAR builds or missing files)
-    if (!foundFile) {
-        gchar* viewsDir = g_build_filename(resourcesDir, "app", "views", nullptr);
-        std::string contents;
-        if (readContainedFile(viewsDir, fullPath, contents)) {
-            fileContents = static_cast<gchar*>(g_memdup2(contents.data(), contents.size()));
-            fileSize = contents.size();
-            foundFile = true;
-        }
-        g_free(viewsDir);
-    }
-
-    // Send response if file was found
-    if (foundFile && fileContents) {
-        // Determine MIME type using shared function
-        const char* mimeType = mimeTypeForPath(fullPathString);
-
-        GInputStream* stream = g_memory_input_stream_new_from_data(
-            fileContents,
-            fileSize,
-            g_free);
-        webkit_uri_scheme_request_finish(request, stream, fileSize, mimeType);
-        g_object_unref(stream);
-    } else {
-        // Return 404 error
-        GError* responseError = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "File not found: %s", fullPath);
-        webkit_uri_scheme_request_finish_error(request, responseError);
-        g_error_free(responseError);
-    }
-
-    // Cleanup
-    g_free(cwd);
-    g_free(resourcesDir);
-    g_free(asarPath);
+    const auto size = contents.size();
+    GInputStream* stream = viewAssetStream(std::move(contents));
+    webkit_uri_scheme_request_finish(request, stream, size, mimeTypeForPath(path));
+    g_object_unref(stream);
 }
 
 void initializeGTK() {
@@ -13120,14 +12957,14 @@ ELECTROBUN_EXPORT void setWindowIcon(void* window, const char* iconPath) {
             std::string viewPath = normalizeViewsRelativePath(actualPath);
             
             // Try to load from ASAR archive first if available
-            if (g_asarArchive) {
+            if (auto* archive = g_asarArchive.load()) {
                 size_t fileSize = 0;
                 const uint8_t* fileData = nullptr;
                 
                 // Protect ASAR read operations with mutex
                 {
                     std::lock_guard<std::mutex> lock(g_asarReadMutex);
-                    fileData = asar_read_file(g_asarArchive, 
+                    fileData = asar_read_file(archive,
                         ("views/" + viewPath).c_str(), &fileSize);
                 }
                 
