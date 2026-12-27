@@ -7,6 +7,8 @@
 struct WebKitDownload {
     GObject parent;
     unsigned cancellations;
+    unsigned overwriteCalls;
+    unsigned destinationCalls;
 };
 using WebKitDownloadClass = GObjectClass;
 G_DEFINE_TYPE(WebKitDownload, fake_download, G_TYPE_OBJECT)
@@ -34,5 +36,12 @@ inline void* webkit_download_get_request(WebKitDownload*) { return nullptr; }
 inline const char* webkit_uri_request_get_uri(void*) { return ""; }
 inline guint64 webkit_download_get_received_data_length(WebKitDownload*) { return 0; }
 inline guint64 webkit_uri_response_get_content_length(void*) { return 0; }
-inline void webkit_download_set_allow_overwrite(WebKitDownload*, gboolean) { g_assert_not_reached(); }
-inline void webkit_download_set_destination(WebKitDownload*, const gchar*) { g_assert_not_reached(); }
+inline void webkit_download_set_allow_overwrite(WebKitDownload* item, gboolean allow) {
+    g_assert_false(allow);
+    ++item->overwriteCalls;
+}
+inline void webkit_download_set_destination(WebKitDownload* item, const gchar* uri) {
+    g_assert_cmpuint(item->overwriteCalls, ==, 1);
+    ++item->destinationCalls;
+    g_object_set_data_full(G_OBJECT(item), "uri", g_strdup(uri), g_free);
+}

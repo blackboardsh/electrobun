@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <sys/mman.h>
@@ -22,6 +23,8 @@ using namespace electrobun;
 // The same GTK bootstrap used by initializeCEF(). The test owns the GLib
 // context, which lets the real wrapper dispatch to this thread inline.
 void initializeGTK();
+std::string getExecutableDir();
+std::string getExecutableBaseName();
 void runPendingResizeQueueTests();
 struct AbstractView;
 using Pointer = void (*)(void*, uint32_t, double, double, double, double, uint32_t);
@@ -307,7 +310,15 @@ struct Parent {
 };
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--check-executable")) {
+        const std::filesystem::path expected(argv[0]);
+        assert(expected.is_absolute() && expected.native().size() > 1024);
+        assert(expected.parent_path() == getExecutableDir());
+        assert(expected.filename() == getExecutableBaseName());
+        std::puts("PASS Linux executable and CEF helper path beyond 1024 bytes");
+        return 0;
+    }
     runPendingResizeQueueTests();
     checkOSRInput();
     initializeGTK();
