@@ -66,7 +66,7 @@ HTML
 xcrun clang++ -std=c++20 -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgsend-selector-stubs \
   -I"$V/cef" -I"$V/wgpu/macos-$(uname -m)/include" "$P/webview_resources_cef.test.mm" \
   "$V/zig-asar/libasar.dylib" -framework Cocoa -framework WebKit -framework QuartzCore \
-  -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon \
+  -framework Metal -framework MetalKit -framework UserNotifications -framework Carbon -framework IOKit \
   -F"$V/cef/Release" -framework 'Chromium Embedded Framework' \
   -L"$V/cef/build/libcef_dll_wrapper" -lcef_dll_wrapper -Wl,-rpath,@executable_path \
   -o "$C/MacOS/Fixture"
