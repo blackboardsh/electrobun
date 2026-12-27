@@ -3881,11 +3881,24 @@ impl WgpuContext {
         device_ptr: std::ptr::null_mut(),
     };
 
-    fn release(&mut self, core: &Core, native: &WgpuNative) {
+    /// Retires the owned Dawn handles and clears this value. Repeated calls
+    /// on the same value are harmless. The native view remains borrowed.
+    ///
+    /// # Safety
+    /// Release only the original context, with the same live Core and Dawn
+    /// library, before removing its native view. Stop rendering and release
+    /// all frame, pipeline, buffer and queue references first. Copies borrow
+    /// the handles and must not be released separately or used afterwards.
+    pub unsafe fn release(&mut self, core: &Core, native: &WgpuNative) {
+        self.release_owned(core, native);
+    }
+
+    fn release_owned(&mut self, core: &Core, native: &WgpuNative) {
         let owned = std::mem::replace(self, Self::EMPTY);
         if !owned.surface_ptr.is_null() {
             // The Windows wrapper must retire its bridge and HWND mapping
             // before releasing the device. Other wrappers defer to Dawn.
+            native.release("wgpuSurfaceUnconfigure", owned.surface_ptr);
             let released = core
                 ._lib
                 .symbol::<unsafe extern "C" fn(*mut c_void) -> bool>("wgpuReleaseSurfaceForView")
@@ -3912,7 +3925,7 @@ impl WgpuContext {
         ctx.surface_ptr = match core.wgpu_create_surface_for_view(ctx.instance_ptr, view_ptr) {
             Ok(surface) => surface,
             Err(err) => {
-                ctx.release(core, native);
+                ctx.release_owned(core, native);
                 return Err(err);
             }
         };
@@ -3920,7 +3933,7 @@ impl WgpuContext {
         ctx.adapter_ptr = pair.adapter;
         ctx.device_ptr = pair.device;
         if let Err(err) = status {
-            ctx.release(core, native);
+            ctx.release_owned(core, native);
             return Err(err);
         }
         Ok(ctx)
@@ -3935,7 +3948,11 @@ impl WgpuContext {
         Self::create_for_view(core, native, view_ptr)
     }
 
+    /// Returns an owned reference. Balance each call with wgpuQueueRelease.
     pub fn get_queue(&self, native: &WgpuNative) -> Result<*mut c_void, String> {
+        if self.device_ptr.is_null() {
+            return Err("WGPU context has no live device".to_string());
+        }
         native.device_get_queue(self.device_ptr)
     }
 }
@@ -9346,6 +9363,7 @@ EB_EXPORT bool wgpuReleaseSurfaceForView(void *s) {
     record(s == &surface ? "W" : "!");
     return true;
 }
+EB_EXPORT void wgpuSurfaceUnconfigure(void *s) { record(s == &surface ? "U" : "!"); }
 EB_EXPORT void wgpuSurfaceRelease(void *s) { record(s == &surface ? "S" : "!"); }
 EB_EXPORT void wgpuDeviceRelease(void *d) { record(d == &device ? "D" : "!"); }
 EB_EXPORT void wgpuAdapterRelease(void *a) { record(a == &adapter ? "A" : "!"); }
@@ -9365,21 +9383,29 @@ EB_EXPORT void* wgpuDeviceGetQueue(void *unused) { return NULL; }
         };
         let mut view = 0u8;
         let ptr = std::ptr::addr_of_mut!(view).cast();
-        for trace in ["", "I", "SAI", "WDI", "WDAI"] {
+        for trace in ["", "I", "USAI", "UWDI", "UWDAI"] {
             fs::write(&log, "").unwrap();
             let err = WgpuContext::create_for_view(&core, &native, ptr)
                 .err()
                 .unwrap();
-            if trace == "WDAI" {
+            if trace == "UWDAI" {
                 assert_eq!(err, "request failed");
             }
             assert_eq!(fs::read_to_string(&log).unwrap(), trace);
         }
         fs::write(&log, "").unwrap();
-        let ctx = WgpuContext::create_for_view(&core, &native, ptr).unwrap();
+        let mut ctx = WgpuContext::create_for_view(&core, &native, ptr).unwrap();
         assert_eq!(ctx.view_ptr, ptr);
         assert!(!ctx.device_ptr.is_null());
         assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        unsafe {
+            ctx.release(&core, &native);
+            ctx.release(&core, &native);
+        }
+        assert!(ctx.view_ptr.is_null() && ctx.instance_ptr.is_null());
+        assert!(ctx.surface_ptr.is_null() && ctx.adapter_ptr.is_null() && ctx.device_ptr.is_null());
+        assert!(ctx.get_queue(&native).is_err());
+        assert_eq!(fs::read_to_string(&log).unwrap(), "UWDAI");
     }
 
     #[test]

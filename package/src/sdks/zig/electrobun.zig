@@ -1440,6 +1440,7 @@ pub const WgpuContext = struct {
         const Drop = *const fn (?*anyopaque) callconv(.c) void;
         const DropSurface = *const fn (?*anyopaque) callconv(.c) bool;
         view_surface: ?DropSurface,
+        unconfigure: ?Drop,
         surface: ?Drop,
         device: ?Drop,
         adapter: ?Drop,
@@ -1448,6 +1449,7 @@ pub const WgpuContext = struct {
         fn load(core: *Core, native: *WgpuNative) Releases {
             return .{
                 .view_surface = core.lib.lookup(DropSurface, "wgpuReleaseSurfaceForView"),
+                .unconfigure = native.lookup(Drop, "wgpuSurfaceUnconfigure"),
                 .surface = native.lookup(Drop, "wgpuSurfaceRelease"),
                 .device = native.lookup(Drop, "wgpuDeviceRelease"),
                 .adapter = native.lookup(Drop, "wgpuAdapterRelease"),
@@ -1467,6 +1469,7 @@ pub const WgpuContext = struct {
             // Windows must retire the HWND mapping and presentation bridge
             // before the device goes away. Other wrappers defer to Dawn.
             if (owned.surface_ptr) |surface| {
+                drop(self.unconfigure, surface);
                 if (self.view_surface == null or !self.view_surface.?(surface))
                     drop(self.surface, surface);
             }
@@ -1511,7 +1514,17 @@ pub const WgpuContext = struct {
         return createForView(core, native, view_ptr);
     }
 
+    /// Releases the owned handles once and clears this value. Keep the borrowed
+    /// view, Core and Dawn alive until this returns. Stop rendering and release
+    /// every frame, pipeline, buffer and queue reference first. Copies borrow
+    /// these handles and must never be released separately or used afterwards.
+    pub fn release(self: *WgpuContext, core: *Core, native: *WgpuNative) void {
+        if (self.instance_ptr != null) Releases.load(core, native).run(self);
+    }
+
+    /// Returns an owned reference. Balance each call with wgpuQueueRelease.
     pub fn getQueue(self: WgpuContext, native: *WgpuNative) ?*anyopaque {
+        if (self.device_ptr == null) return null;
         return native.deviceGetQueue(self.device_ptr);
     }
 };
@@ -5388,6 +5401,9 @@ test "WGPU context rolls back exactly the handles it acquired" {
         fn dropSurface(ptr: ?*anyopaque) callconv(.c) void {
             note('S', ptr, 2);
         }
+        fn unconfigure(ptr: ?*anyopaque) callconv(.c) void {
+            note('U', ptr, 2);
+        }
         fn dropDevice(ptr: ?*anyopaque) callconv(.c) void {
             note('D', ptr, 4);
         }
@@ -5400,6 +5416,7 @@ test "WGPU context rolls back exactly the handles it acquired" {
         fn releases(_: *Core, _: *WgpuNative) WgpuContext.Releases {
             return .{
                 .view_surface = viewSurface,
+                .unconfigure = unconfigure,
                 .surface = dropSurface,
                 .device = dropDevice,
                 .adapter = dropAdapter,
@@ -5413,7 +5430,7 @@ test "WGPU context rolls back exactly the handles it acquired" {
     core.symbols.wgpu_create_adapter_device_main_thread = Probe.pair;
     var native: WgpuNative = undefined;
     native.symbols.create_instance = Probe.instance;
-    const expected = [_][]const u8{ "", "I", "SAI", "WDI", "WDAI" };
+    const expected = [_][]const u8{ "", "I", "USAI", "UWDI", "UWDAI" };
     for (expected, 0..) |trace, mode| {
         Probe.mode = mode;
         Probe.requested = false;
@@ -5423,9 +5440,14 @@ test "WGPU context rolls back exactly the handles it acquired" {
     }
     Probe.mode = expected.len;
     Probe.len = 0;
-    const ctx = try WgpuContext.createForViewWith(&core, &native, @ptrFromInt(5), Probe.releases);
+    var ctx = try WgpuContext.createForViewWith(&core, &native, @ptrFromInt(5), Probe.releases);
     try std.testing.expect(@intFromPtr(ctx.view_ptr) == 5 and @intFromPtr(ctx.device_ptr) == 4);
     try std.testing.expect(Probe.len == 0);
+    Probe.releases(&core, &native).run(&ctx);
+    ctx.release(&core, &native);
+    try std.testing.expectEqualStrings("UWDAI", Probe.trace[0..Probe.len]);
+    try std.testing.expectEqual(std.mem.zeroes(WgpuContext), ctx);
+    try std.testing.expect(ctx.getQueue(&native) == null);
 }
 
 test "dialog path JSON preserves commas and escaped characters" {

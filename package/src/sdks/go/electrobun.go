@@ -731,12 +731,22 @@ func (n *WgpuNative) release(name string, ptr unsafe.Pointer) {
 	}
 }
 
-func (ctx *WgpuContext) release(core *Core, native *WgpuNative) {
+// Release retires the instance, surface, adapter and device and clears ctx.
+// Call on the single owning value after rendering has stopped and all frame,
+// pipeline, buffer and queue handles have been released. Keep the native view,
+// Core and Dawn library alive until this returns. Copies borrow the same
+// handles and must never be released separately or used afterwards.
+// Release is idempotent for this value. It never destroys the view.
+func (ctx *WgpuContext) Release(core *Core, native *WgpuNative) {
+	if ctx == nil {
+		return
+	}
 	owned := *ctx
 	*ctx = WgpuContext{}
 	// Windows owns a surface-to-HWND map and an optional presentation bridge.
 	// Retire both before releasing the device. Other wrappers defer to Dawn.
 	if owned.Surface != nil {
+		native.release("wgpuSurfaceUnconfigure", owned.Surface)
 		fn := core.symbol("wgpuReleaseSurfaceForView")
 		if fn == nil || !bool(C.eb_wgpu_release_surface(fn, owned.Surface)) {
 			native.release("wgpuSurfaceRelease", owned.Surface)
@@ -755,13 +765,13 @@ func CreateWgpuContextForView(core *Core, native *WgpuNative, view unsafe.Pointe
 	ctx := WgpuContext{View: view, Instance: instance}
 	ctx.Surface, err = core.WgpuCreateSurfaceForView(instance, view)
 	if err != nil {
-		ctx.release(core, native)
+		ctx.Release(core, native)
 		return WgpuContext{}, err
 	}
 	pair, err := core.wgpuAdapterDevice(instance, ctx.Surface)
 	ctx.Adapter, ctx.Device = pair.Adapter, pair.Device
 	if err != nil {
-		ctx.release(core, native)
+		ctx.Release(core, native)
 		return WgpuContext{}, err
 	}
 	return ctx, nil
@@ -775,7 +785,11 @@ func CreateWgpuContextForWGPUView(core *Core, native *WgpuNative, viewID uint32)
 	return CreateWgpuContextForView(core, native, view)
 }
 
+// GetQueue returns an owned reference. Balance each call with wgpuQueueRelease.
 func (ctx WgpuContext) GetQueue(native *WgpuNative) (unsafe.Pointer, error) {
+	if ctx.Device == nil {
+		return nil, errors.New("WGPU context has no live device")
+	}
 	return native.DeviceGetQueue(ctx.Device)
 }
 

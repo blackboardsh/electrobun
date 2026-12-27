@@ -919,6 +919,7 @@ WgpuContext :: struct {
 @(private)
 WgpuReleases :: struct {
 	wgpuReleaseSurfaceForView: proc "c" (rawptr) -> bool,
+	wgpuSurfaceUnconfigure:    proc "c" (rawptr),
 	wgpuSurfaceRelease:        proc "c" (rawptr),
 	wgpuDeviceRelease:         proc "c" (rawptr),
 	wgpuAdapterRelease:        proc "c" (rawptr),
@@ -945,6 +946,7 @@ release_wgpu_owned :: proc(ctx: ^WgpuContext, api: WgpuReleases) {
 	ctx^ = {}
 	// Retire the Windows presentation bridge and HWND mapping before the device.
 	if owned.surface_ptr != nil {
+		if api.wgpuSurfaceUnconfigure != nil { api.wgpuSurfaceUnconfigure(owned.surface_ptr) }
 		retired := api.wgpuReleaseSurfaceForView != nil && api.wgpuReleaseSurfaceForView(owned.surface_ptr)
 		if !retired && api.wgpuSurfaceRelease != nil { api.wgpuSurfaceRelease(owned.surface_ptr) }
 	}
@@ -986,7 +988,18 @@ createForWgpuView :: proc(core: ^Core, native: ^WgpuNative, wgpu_view_id: u32) -
 	return createForView(core, native, view_ptr)
 }
 
+// Release once on the owning value and clear its handles. Keep the borrowed
+// view, Core and Dawn alive until this returns. Stop rendering and release
+// every frame, pipeline, buffer and queue reference first. Copies borrow
+// these handles and must never be released separately or used afterwards.
+wgpuContextRelease :: proc(self: ^WgpuContext, core: ^Core, native: ^WgpuNative) {
+	if self == nil || self.instance_ptr == nil { return }
+	release_wgpu_owned(self, load_wgpu_releases(core, native))
+}
+
+// Returns an owned reference. Balance each call with wgpuQueueRelease.
 getQueue :: proc(self: WgpuContext, native: ^WgpuNative) -> rawptr {
+	if self.device_ptr == nil { return nil }
 	return deviceGetQueue(native, self.device_ptr)
 }
 

@@ -26,7 +26,8 @@ FIXTURE_EXPORT void* wgpuCreateInstance(void *unused) {
 FIXTURE_EXPORT void* wgpuCreateSurfaceForView(void *i, void *view) {
 	return i == &instance && view && mode != 2 ? &surface : NULL;
 }
-FIXTURE_EXPORT void wgpuCreateAdapterDeviceMainThread(void *i, void *s, void **pair) {
+FIXTURE_EXPORT void wgpuCreateAdapterDeviceMainThread(void *i, void *s, void *out) {
+	void **pair = out;
 	if (i != &instance || s != &surface) return;
 	pair[0] = mode == 4 ? NULL : &adapter;
 	pair[1] = mode == 3 ? NULL : &device;
@@ -38,6 +39,7 @@ FIXTURE_EXPORT bool wgpuReleaseSurfaceForView(void *s) {
 	note('W', s, &surface);
 	return true;
 }
+FIXTURE_EXPORT void wgpuSurfaceUnconfigure(void *s) { note('U', s, &surface); }
 FIXTURE_EXPORT void wgpuSurfaceRelease(void *s) { note('S', s, &surface); }
 FIXTURE_EXPORT void wgpuDeviceRelease(void *d) { note('D', d, &device); }
 FIXTURE_EXPORT void wgpuAdapterRelease(void *a) { note('A', a, &adapter); }
@@ -60,7 +62,7 @@ func TestWgpuContextFailureReleasesOnlyOwnedHandles(t *testing.T) {
 	released := func() string {
 		return string(bytes.TrimRight(unsafe.Slice((*byte)(ptr), 24), "\x00"))
 	}
-	for i, want := range []string{"", "I", "SAI", "WDI", "WDAI"} {
+	for i, want := range []string{"", "I", "USAI", "UWDI", "UWDAI"} {
 		ctx, err := CreateWgpuContextForView(core, native, core.lib)
 		if err == nil || ctx != (WgpuContext{}) || released() != want {
 			t.Fatalf("mode %d: got %+v, %v, released %q, want %q", i+1, ctx, err, released(), want)
@@ -72,5 +74,13 @@ func TestWgpuContextFailureReleasesOnlyOwnedHandles(t *testing.T) {
 	ctx, err := CreateWgpuContextForView(core, native, core.lib)
 	if err != nil || ctx.View != core.lib || ctx.Device == nil || released() != "" {
 		t.Fatalf("success must transfer ownership: %+v, %v, %q", ctx, err, released())
+	}
+	ctx.Release(core, native)
+	ctx.Release(core, native)
+	if ctx != (WgpuContext{}) || released() != "UWDAI" {
+		t.Fatalf("release must clear once: %+v, %q", ctx, released())
+	}
+	if _, err := ctx.GetQueue(native); err == nil {
+		t.Fatal("released context returned a queue")
 	}
 }
