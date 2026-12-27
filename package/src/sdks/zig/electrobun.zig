@@ -81,7 +81,29 @@ pub fn processEnviron() std.process.Environ {
 }
 
 fn getEnvVarOwned(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
-    return processEnviron().getAlloc(allocator, key);
+    const env = processEnviron();
+    if (builtin.os.tag == .windows) return env.getAlloc(allocator, key);
+    const value = posixPathVariable(env.block.view().slice, key) orelse return error.EnvironmentVariableMissing;
+    return allocator.dupe(u8, value);
+}
+
+// Environ.getAlloc constructs a map of every variable for each lookup.
+// Preserve its last-entry-wins semantics without allocating unrelated values.
+fn posixPathVariable(entries: []const [*:0]const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.reverseIterator(entries);
+    while (it.next()) |entry| {
+        const name = std.mem.sliceTo(entry, '=');
+        if (entry[name.len] == '=' and std.mem.eql(u8, name, key))
+            return std.mem.span(entry + name.len + 1);
+    }
+    return null;
+}
+
+test "POSIX path variables preserve exact names, empty values and the last duplicate" {
+    const entries = [_][*:0]const u8{ "HOME=/old", "HOME=/data=a", "HOME_DIR=/other", "home=lower", "HOME", "TMPDIR=" };
+    try std.testing.expectEqualStrings("/data=a", posixPathVariable(&entries, "HOME").?);
+    try std.testing.expectEqualStrings("", posixPathVariable(&entries, "TMPDIR").?);
+    try std.testing.expect(posixPathVariable(&entries, "XDG_DATA_HOME") == null);
 }
 
 fn isSafeInstallRootName(value: []const u8) bool {
@@ -3721,9 +3743,9 @@ pub const Core = struct {
         defer self.allocator.free(version_json);
         const identity = try parseBundleIdentity(self.allocator, version_json);
         defer identity.deinit();
-        const paths = try Paths.resolve(self.allocator, identity.value);
-        defer paths.deinit(self.allocator);
-        const storage_path = try std.fs.path.join(self.allocator, &.{ paths.userData, "insights" });
+        const user_data = try resolveUserDataOwned(self.allocator, identity.value);
+        defer self.allocator.free(user_data);
+        const storage_path = try std.fs.path.join(self.allocator, &.{ user_data, "insights" });
         defer self.allocator.free(storage_path);
         if (try installationConfigurationJson(self.allocator, build_json, version_json, storage_path)) |configuration| {
             defer self.allocator.free(configuration);
@@ -5047,6 +5069,16 @@ fn getAppDataDirOwned(allocator: std.mem.Allocator, home: []const u8) ![]u8 {
     };
 }
 
+// Bundle startup only needs Paths.userData. Use the same directory and
+// install-root rules without resolving unrelated folders or reading XDG files.
+fn resolveUserDataOwned(allocator: std.mem.Allocator, app_info: AppInfo) ![]u8 {
+    const home = try getHomeDirOwned(allocator);
+    defer allocator.free(home);
+    const app_data = try getAppDataDirOwned(allocator, home);
+    defer allocator.free(app_data);
+    return buildAppScopedDir(allocator, app_data, app_info);
+}
+
 fn getCacheDirOwned(allocator: std.mem.Allocator, home: []const u8) ![]u8 {
     return switch (builtin.os.tag) {
         .macos => std.fs.path.join(allocator, &.{ home, "Library", "Caches" }),
@@ -5149,6 +5181,28 @@ fn buildAppScopedDir(allocator: std.mem.Allocator, base: []const u8, app_info: A
     const install_root_name = try effectiveInstallRootNameOwned(allocator, app_info.channel);
     defer allocator.free(install_root_name);
     return std.fs.path.join(allocator, &.{ base, app_info.identifier, install_root_name });
+}
+
+test "bundle startup resolves the same userData with fewer allocations than all native paths" {
+    const t = std.testing;
+    for ([_]AppInfo{
+        .{ .identifier = "dev.example", .name = "Example", .channel = "stable" },
+        .{ .identifier = "dev.example", .name = "Example", .channel = "dev" },
+        .{ .identifier = "dev.example", .name = "Example", .channel = "" },
+        .{ .identifier = "", .name = "Example", .channel = "canary" },
+    }) |info| {
+        var full = t.FailingAllocator.init(t.allocator, .{});
+        var startup = t.FailingAllocator.init(t.allocator, .{});
+        const paths = Paths.resolve(full.allocator(), info) catch |err| switch (err) {
+            error.EnvironmentVariableMissing => return t.expectError(err, resolveUserDataOwned(startup.allocator(), info)),
+            else => return err,
+        };
+        defer paths.deinit(full.allocator());
+        const user_data = try resolveUserDataOwned(startup.allocator(), info);
+        defer startup.allocator().free(user_data);
+        try t.expectEqualStrings(paths.userData, user_data);
+        try t.expect(startup.allocations < full.allocations);
+    }
 }
 
 test "native paths validate the launcher install root override" {

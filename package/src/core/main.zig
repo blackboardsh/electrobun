@@ -172,15 +172,7 @@ const WebviewRendererKind = enum {
     cef,
 };
 
-const PendingHostMessage = struct {
-    webview_id: u32,
-    message: [:0]u8,
-};
-
-const PendingHostMessageBatchEntry = struct {
-    webviewId: u32,
-    message: []const u8,
-};
+const PendingHostMessage = @import("host_message.zig");
 
 const PendingHostTransportSend = struct {
     webview_id: u32,
@@ -636,17 +628,12 @@ fn signalHostMessageWakeup() void {
     host_message_wakeup_state.signaled = true;
 }
 
-fn enqueuePendingHostMessage(webview_id: u32, message: [*:0]const u8) void {
-    const owned_message = dupeZ(message) catch return;
-
+fn enqueuePendingHostMessage(entry: PendingHostMessage) void {
     pending_host_messages_mutex.lockUncancelable(coreIo());
     defer pending_host_messages_mutex.unlock(coreIo());
 
-    pending_host_messages.append(allocator, .{
-        .webview_id = webview_id,
-        .message = owned_message,
-    }) catch {
-        allocator.free(owned_message);
+    pending_host_messages.append(allocator, entry) catch {
+        allocator.free(entry.message);
         return;
     };
     incrementHostTransportDebug("enqueued");
@@ -655,7 +642,7 @@ fn enqueuePendingHostMessage(webview_id: u32, message: [*:0]const u8) void {
 }
 
 fn hostBridgeQueueTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.c) void {
-    enqueuePendingHostMessage(webview_id, message);
+    enqueuePendingHostMessage(PendingHostMessage.copy(allocator, webview_id, std.mem.span(message)) catch return);
 }
 
 fn compactPendingHostMessagesLocked() void {
@@ -760,7 +747,7 @@ export fn popNextQueuedHostMessage(out_webview_id: *u32) ?[*:0]u8 {
         host_message_wakeup_mutex.unlock(coreIo());
     }
     compactPendingHostMessagesLocked();
-    out_webview_id.* = entry.webview_id;
+    out_webview_id.* = entry.webviewId;
     return entry.message.ptr;
 }
 
@@ -797,38 +784,20 @@ export fn popQueuedHostMessageBatch(max_count: u32, out_length: *u32) ?[*:0]u8 {
         raw_bytes += message_len;
     }
 
-    const entries = allocator.alloc(PendingHostMessageBatchEntry, count) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to allocate queued host message batch: {s}", .{@errorName(err)});
-        return null;
-    };
-    defer allocator.free(entries);
-    for (entries, 0..) |*batch_entry, index| {
-        const queued_entry = pending_host_messages.items[pending_host_messages_head + index];
-        batch_entry.* = .{
-            .webviewId = queued_entry.webview_id,
-            .message = queued_entry.message,
-        };
-    }
-
-    const batch_json = std.json.Stringify.valueAlloc(allocator, entries, .{}) catch |err| {
+    const entries = pending_host_messages.items[pending_host_messages_head..][0..count];
+    const batch_json = PendingHostMessage.encodeBatch(allocator, entries, raw_bytes) catch |err| {
         out_length.* = host_message_batch_error_length;
         setLastError("Failed to serialize queued host message batch: {s}", .{@errorName(err)});
         return null;
     };
-    defer allocator.free(batch_json);
     if (batch_json.len >= host_message_batch_error_length) {
+        allocator.free(batch_json);
         out_length.* = host_message_batch_error_length;
         setLastError("Queued host message batch exceeds the ABI length limit", .{});
         return null;
     }
-    const owned_batch_json = allocator.dupeSentinel(u8, batch_json, 0) catch |err| {
-        out_length.* = host_message_batch_error_length;
-        setLastError("Failed to own queued host message batch: {s}", .{@errorName(err)});
-        return null;
-    };
 
-    for (pending_host_messages.items[pending_host_messages_head..][0..count]) |entry| {
+    for (entries) |entry| {
         allocator.free(entry.message);
     }
     pending_host_messages_head += count;
@@ -841,7 +810,49 @@ export fn popQueuedHostMessageBatch(max_count: u32, out_length: *u32) ?[*:0]u8 {
     compactPendingHostMessagesLocked();
 
     out_length.* = @intCast(batch_json.len);
-    return owned_batch_json.ptr;
+    return batch_json.ptr;
+}
+
+test "host queue keeps ownership and FIFO across cancelled, batch and single FFI reads" {
+    const t = std.testing;
+    try t.expectEqual(0, pending_host_messages.items.len);
+    const previous_wakeup = host_message_wakeup_state;
+    const previous_debug = host_transport_debug_state;
+    host_message_wakeup_state = .{ .initialized = true }; // No OS pipe in this test.
+    defer {
+        host_message_wakeup_state = previous_wakeup;
+        host_transport_debug_state = previous_debug;
+        for (pending_host_messages.items[pending_host_messages_head..]) |entry| allocator.free(entry.message);
+        pending_host_messages.clearAndFree(allocator);
+        pending_host_messages_head = 0;
+    }
+    const context: WebviewTransportContext = .{
+        .secret_key = @splat(0),
+        .socket_handle = null,
+        .transport_ready = false,
+        .plaintext_transport = true,
+    };
+    var frame = "first\x00tail".*;
+    enqueueHostTransportPlaintext(7, context, .{ .borrowed = &frame });
+    @memset(&frame, '?');
+    enqueueHostTransportPlaintext(9, context, .{ .owned = try allocator.dupeSentinel(u8, "second", 0) });
+    hostBridgeQueueTrampoline(8, "final");
+    var len: u32 = 1;
+    try t.expect(popQueuedHostMessageBatch(0, &len) == null);
+    try t.expectEqual(0, len);
+    const batch = popQueuedHostMessageBatch(2, &len) orelse return error.EmptyBatch;
+    defer freeCoreString(batch);
+    try t.expectEqualStrings(
+        \\[{"webviewId":7,"message":"first"},{"webviewId":9,"message":"second"}]
+    , batch[0..len]);
+    try t.expectEqual(0, batch[len]);
+    var id: u32 = 0;
+    const last = popNextQueuedHostMessage(&id) orelse return error.EmptyQueue;
+    defer freeCoreString(last);
+    try t.expectEqual(8, id);
+    try t.expectEqualStrings("final", std.mem.span(last));
+    try t.expect(popQueuedHostMessageBatch(1, &len) == null);
+    try t.expectEqual(0, len);
 }
 
 export fn freeCoreString(value: ?[*:0]u8) void {
@@ -1795,7 +1806,7 @@ fn encryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecre
     }, .{});
 }
 
-fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecretKey) ![]u8 {
+fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecretKey) ![:0]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, message_json, .{});
     defer parsed.deinit();
 
@@ -1828,7 +1839,7 @@ fn decryptHostTransportPacket(message_json: []const u8, secret_key: WebviewSecre
     var tag: [Aes256Gcm.tag_length]u8 = undefined;
     @memcpy(tag[0..], tag_bytes);
 
-    const plaintext = try allocator.alloc(u8, encrypted_data.len);
+    const plaintext = try allocator.allocSentinel(u8, encrypted_data.len, 0);
     errdefer allocator.free(plaintext);
     try Aes256Gcm.decrypt(plaintext, encrypted_data, tag, "", nonce, secret_key);
     return plaintext;
@@ -1847,15 +1858,13 @@ fn isPlaintextHostTransportPacket(message_json: []const u8) bool {
         std.mem.eql(u8, type_value.string, "response");
 }
 
-fn enqueueHostTransportPlaintext(webview_id: u32, context: WebviewTransportContext, plaintext: []const u8) void {
+fn enqueueHostTransportPlaintext(webview_id: u32, context: WebviewTransportContext, plaintext: PendingHostMessage.Plaintext) void {
     if (context.socket_handle) |socket_handle| {
         markWebviewTransportReady(webview_id, socket_handle);
     }
 
-    const message_z = allocator.dupeSentinel(u8, plaintext, 0) catch return;
-    defer allocator.free(message_z);
-
-    enqueuePendingHostMessage(webview_id, message_z.ptr);
+    const entry = PendingHostMessage.init(allocator, webview_id, plaintext) catch return;
+    enqueuePendingHostMessage(entry);
 }
 
 fn dispatchHostTransportMessage(webview_id: u32, encrypted_packet: []const u8) void {
@@ -1864,15 +1873,14 @@ fn dispatchHostTransportMessage(webview_id: u32, encrypted_packet: []const u8) v
 
     const plaintext = decryptHostTransportPacket(encrypted_packet, context.secret_key) catch {
         if (context.plaintext_transport and isPlaintextHostTransportPacket(encrypted_packet)) {
-            enqueueHostTransportPlaintext(webview_id, context, encrypted_packet);
+            enqueueHostTransportPlaintext(webview_id, context, .{ .borrowed = encrypted_packet });
             return;
         }
         incrementHostTransportDebug("decrypt_errors");
         return;
     };
     incrementHostTransportDebug("decrypt_ok");
-    defer allocator.free(plaintext);
-    enqueueHostTransportPlaintext(webview_id, context, plaintext);
+    enqueueHostTransportPlaintext(webview_id, context, .{ .owned = plaintext });
 }
 
 fn handleHostTransportConnection(stream: std.Io.net.Stream) void {

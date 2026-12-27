@@ -529,7 +529,7 @@ fn windowsTemporaryRoot(a: A) ![]const u8 {
 }
 
 pub const Command = struct { argv: []const []const u8 };
-pub const WindowsTaskPlan = struct { create: Command, configure: Command, run: Command, end: Command, delete_task: Command };
+pub const WindowsTaskPlan = struct { create: Command, run: Command, end: Command, delete_task: Command };
 pub const Executor = struct { context: *anyopaque, execute: *const fn (*anyopaque, Command) anyerror!void, io: ?Io = null, diagnostics: ?*Diagnostics = null };
 fn windowsTaskPath(path: []const u8) !void {
     if (!std.fs.path.isAbsoluteWindows(path) or std.mem.indexOfAny(u8, path, "\"\r\n\x00") != null) return error.InvalidWindowsUpdatePath;
@@ -548,15 +548,19 @@ pub fn windowsTaskPlan(a: A, transaction: []const u8, helper: []const u8, plan: 
     const scheduler = try std.fs.path.resolveWindows(a, &.{ system_directory, "schtasks.exe" });
     const powershell = try std.fs.path.resolveWindows(a, &.{ system_directory, "WindowsPowerShell", "v1.0", "powershell.exe" });
     const arguments = try std.fmt.allocPrint(a, "--apply-update \"{s}\" --quiet", .{plan});
-    const create_script = try std.fmt.allocPrint(a, "$ErrorActionPreference = 'Stop'; $action = New-ScheduledTaskAction -Execute {s} -Argument {s}; $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited; Register-ScheduledTask -TaskName '{s}' -Action $action -Principal $principal -Force | Out-Null", .{ try powershellLiteral(a, helper), try powershellLiteral(a, arguments), name });
+    // Register the battery settings with the task. A second PowerShell process
+    // would have to load ScheduledTasks again before the app could exit.
+    const create_script = try std.fmt.allocPrint(a, "$ErrorActionPreference = 'Stop'; " ++
+        "$action = New-ScheduledTaskAction -Execute {s} -Argument {s}; " ++
+        "$principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited; " ++
+        "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; " ++
+        "Register-ScheduledTask -TaskName '{s}' -Action $action -Principal $principal -Settings $settings -Force | Out-Null", .{ try powershellLiteral(a, helper), try powershellLiteral(a, arguments), name });
     const utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, create_script);
     const raw = std.mem.sliceAsBytes(utf16);
     const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
     _ = std.base64.standard.Encoder.encode(encoded, raw);
-    const settings = try std.fmt.allocPrint(a, "$ErrorActionPreference = 'Stop'; $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Set-ScheduledTask -TaskName '{s}' -Settings $settings | Out-Null", .{name});
     return .{
         .create = .{ .argv = try a.dupe([]const u8, &.{ powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded }) },
-        .configure = .{ .argv = try a.dupe([]const u8, &.{ powershell, "-NoProfile", "-NonInteractive", "-Command", settings }) },
         .run = .{ .argv = try a.dupe([]const u8, &.{ scheduler, "/run", "/tn", name }) },
         .end = .{ .argv = try a.dupe([]const u8, &.{ scheduler, "/end", "/tn", name }) },
         .delete_task = .{ .argv = try a.dupe([]const u8, &.{ scheduler, "/delete", "/tn", name, "/f" }) },
@@ -566,16 +570,8 @@ pub fn executeWindowsTask(plan: WindowsTaskPlan, executor: Executor) !void {
     executor.execute(executor.context, plan.create) catch |err| {
         // A canceled registration process may already have registered its task.
         // This transaction is unique and safe to clean even on ambiguous failure.
-        recordTaskFailure(executor, "Task registration failed: ", err);
+        recordTaskFailure(executor, "Task registration with battery settings failed: ", err);
         rollbackWindowsTask(plan, executor) catch |cleanup| recordTaskFailure(executor, "; rollback failed: ", cleanup);
-        return err;
-    };
-    executor.execute(executor.context, plan.configure) catch |err| {
-        recordTaskFailure(executor, "Task configuration failed: ", err);
-        rollbackWindowsTask(plan, executor) catch |cleanup| {
-            recordTaskFailure(executor, "; rollback failed: ", cleanup);
-            return error.UpdateTaskRollbackFailed;
-        };
         return err;
     };
     executor.execute(executor.context, plan.run) catch |err| {
@@ -636,7 +632,11 @@ test "Windows tasks encode UTF16 and separate the helper from its quoted argumen
     const script = try std.unicode.utf16LeToUtf8Alloc(a, std.mem.bytesAsSlice(u16, decoded));
     try std.testing.expect(std.mem.indexOf(u8, script, "New-ScheduledTaskAction -Execute 'C:\\Users\\O''Brien Ω\\Temp\\helper.exe' -Argument '--apply-update \"C:\\Users\\O''Brien Ω\\Data\\plan.json\" --quiet'") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "-LogonType Interactive -RunLevel Limited") != null);
-    try std.testing.expect(std.mem.indexOf(u8, p.configure.argv[4], "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries") != null);
+    const settings = std.mem.indexOf(u8, script, "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries") orelse return error.MissingBatterySettings;
+    const registration = std.mem.indexOf(u8, script, "Register-ScheduledTask -TaskName 'ApplicationUpdate_0123456789abcdef01234567' -Action $action -Principal $principal -Settings $settings -Force") orelse return error.MissingConfiguredRegistration;
+    try std.testing.expect(settings < registration);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, script, "Register-ScheduledTask"));
+    try std.testing.expect(std.mem.indexOf(u8, script, "Set-ScheduledTask") == null);
     try std.testing.expectEqualStrings("ApplicationUpdate_0123456789abcdef01234567", p.run.argv[3]);
     for ([_][]const u8{ "relative.exe", "\\rooted.exe", "C:\\bad\"name.exe", "C:\\bad\nname.exe" }) |path| try std.testing.expectError(error.InvalidWindowsUpdatePath, windowsTaskPlan(a, "0123456789abcdef0123456789abcdef", path, "C:\\plan.json", "C:\\Windows\\System32"));
 }
@@ -669,7 +669,6 @@ test "Windows update task preserves actions longer than the schtasks TR limit" {
     var context: CommandContext = .{ .io = io };
     defer CommandContext.execute(&context, task.delete_task) catch {};
     try CommandContext.execute(&context, task.create);
-    try CommandContext.execute(&context, task.configure);
     const verify = try std.fmt.allocPrint(a, "$ErrorActionPreference = 'Stop'; $task = Get-ScheduledTask -TaskName '{s}'; " ++
         "if (@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -cne {s} -or $task.Actions[0].Arguments -cne {s}) {{ throw 'Update task action did not round-trip' }}; " ++
         "if ($task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries) {{ throw 'Update task battery settings did not round-trip' }}", .{ task.run.argv[3], try powershellLiteral(a, helper), try powershellLiteral(a, arguments) });
@@ -689,26 +688,29 @@ test "failed Windows handoff stops and deletes exactly its transaction task" {
     const Mock = struct {
         fail_at: usize,
         count: usize = 0,
-        ended: bool = false,
-        deleted: bool = false,
+        commands: [4]Command = undefined,
         fn execute(raw: *anyopaque, command: Command) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            self.commands[self.count] = command;
             self.count += 1;
-            if (std.mem.eql(u8, command.argv[1], "/end")) self.ended = true;
-            if (std.mem.eql(u8, command.argv[1], "/delete")) self.deleted = true;
             if (self.count == self.fail_at) return error.InjectedCommandFailure;
         }
     };
-    for (1..4) |failure| {
+    for (1..3) |failure| {
         var mock = Mock{ .fail_at = failure };
-        try std.testing.expectError(error.InjectedCommandFailure, executeWindowsTask(plan, .{ .context = &mock, .execute = Mock.execute }));
-        try std.testing.expect(mock.ended);
-        try std.testing.expect(mock.deleted);
+        var diagnostics: Diagnostics = .{};
+        try std.testing.expectError(error.InjectedCommandFailure, executeWindowsTask(plan, .{ .context = &mock, .execute = Mock.execute, .diagnostics = &diagnostics }));
+        const expected: []const Command = if (failure == 1)
+            &.{ plan.create, plan.end, plan.delete_task }
+        else
+            &.{ plan.create, plan.run, plan.end, plan.delete_task };
+        try std.testing.expectEqualDeep(expected, mock.commands[0..mock.count]);
+        const phase = if (failure == 1) "registration with battery settings" else "launch";
+        try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), phase) != null);
     }
     var success = Mock{ .fail_at = 99 };
     try executeWindowsTask(plan, .{ .context = &success, .execute = Mock.execute });
-    try std.testing.expectEqual(@as(usize, 3), success.count);
-    try std.testing.expect(!success.deleted);
+    try std.testing.expectEqualDeep(@as([]const Command, &.{ plan.create, plan.run }), success.commands[0..success.count]);
 }
 
 const Fixture = struct {
@@ -1141,14 +1143,16 @@ test "preparation forwards only trusted request fields and requires matching sch
     try std.testing.expectError(error.NativePreparationDidNotPublishRequestedUpdate, prepare(std.testing.allocator, io, &f.config, manifest, null, null));
 }
 
-test "Windows rollback blocks cancellation and retains both launch and cleanup diagnostics" {
+test "Windows rollback blocks cancellation and retains registration, launch and cleanup diagnostics" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const plan = try windowsTaskPlan(arena.allocator(), "0123456789abcdef0123456789abcdef", "C:\\Temp\\helper.exe", "C:\\Data\\plan.json", "C:\\Windows\\System32");
     const Mock = struct {
         io: Io,
+        cancel_registration: bool,
         fn execute(raw: *anyopaque, command: Command) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.cancel_registration and std.mem.eql(u8, command.argv[1], "-NoProfile")) return error.Canceled;
             if (std.mem.eql(u8, command.argv[1], "/run")) return error.InjectedLaunchFailure;
             if (std.mem.eql(u8, command.argv[1], "/end") or std.mem.eql(u8, command.argv[1], "/delete")) {
                 const previous = self.io.swapCancelProtection(.blocked);
@@ -1158,12 +1162,21 @@ test "Windows rollback blocks cancellation and retains both launch and cleanup d
             }
         }
     };
-    var mock = Mock{ .io = std.testing.io };
-    var diagnostics: Diagnostics = .{};
-    var future = try Io.concurrent(std.testing.io, executeWindowsTask, .{ plan, Executor{ .context = &mock, .execute = Mock.execute, .io = std.testing.io, .diagnostics = &diagnostics } });
-    try std.testing.expectError(error.UpdateTaskRollbackFailed, future.await(std.testing.io));
-    try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "InjectedLaunchFailure") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "InjectedDeleteFailure") != null);
+    for ([_]bool{ true, false }) |cancel_registration| {
+        var mock = Mock{ .io = std.testing.io, .cancel_registration = cancel_registration };
+        var diagnostics: Diagnostics = .{};
+        var future = try Io.concurrent(std.testing.io, executeWindowsTask, .{ plan, Executor{ .context = &mock, .execute = Mock.execute, .io = std.testing.io, .diagnostics = &diagnostics } });
+        if (cancel_registration) {
+            // Registration may have completed before cancellation. Always try
+            // cleanup, preserving the cancellation even when deletion fails.
+            try std.testing.expectError(error.Canceled, future.await(std.testing.io));
+            try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "Canceled") != null);
+        } else {
+            try std.testing.expectError(error.UpdateTaskRollbackFailed, future.await(std.testing.io));
+            try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "InjectedLaunchFailure") != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, diagnostics.message(), "InjectedDeleteFailure") != null);
+    }
 }
 
 test "managed preparation binds custom routing and shared identity while failures remove only request files" {
