@@ -366,6 +366,8 @@ pub const TrayOptions = struct {
     is_template: bool = false,
     width: u32 = 18,
     height: u32 = 18,
+    /// The action string is borrowed for the duration of the call.
+    handler: ?StatusItemHandler = null,
 };
 
 pub const Display = struct {
@@ -380,6 +382,27 @@ pub const Point = struct {
     x: f64,
     y: f64,
 };
+
+/// Explicit ID for routing notification clicks. Data is serialized on submission.
+pub const InteractiveNotificationOptions = struct {
+    id: []const u8,
+    title: []const u8,
+    body: []const u8 = "",
+    subtitle: []const u8 = "",
+    silent: bool = false,
+    showWhenFocused: bool = true,
+    data: ?std.json.Value = null,
+};
+
+pub const NotificationCapabilities = struct {
+    click_events: bool = false,
+    foreground_presentation: bool = false,
+};
+
+pub const NotificationHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
+
+const max_png_bytes = 16 << 20;
+const png_signature = "\x89PNG\r\n\x1a\n";
 
 pub const NotificationOptions = struct {
     title: []const u8,
@@ -1118,6 +1141,7 @@ pub const Core = struct {
     // automatic teardown; a handle whose configuration never succeeded must
     // not stop another one. Normal apps use one Core handle per process.
     updater_configured: bool = false,
+    notification_handler_registered: bool = false,
 
     const LastErrorFn = *const fn () callconv(.c) [*:0]const u8;
     const RunMainThreadFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, c_int) callconv(.c) c_int;
@@ -1221,6 +1245,13 @@ pub const Core = struct {
     const ShowItemInFolderFn = *const fn ([*:0]const u8) callconv(.c) void;
     const OpenExternalFn = *const fn ([*:0]const u8) callconv(.c) bool;
     const OpenPathFn = *const fn ([*:0]const u8) callconv(.c) bool;
+    const ListWindowIdsFn = *const fn (?[*]u32, u32, *u32) callconv(.c) u32;
+    const GetWindowContentSizeFn = *const fn (u32, *f64, *f64) callconv(.c) void;
+    const NotificationCapabilitiesFn = *const fn () callconv(.c) i32;
+    const SetNotificationHandlerFn = *const fn (?NotificationHandler) callconv(.c) bool;
+    const ShowNotificationWithOptionsFn = *const fn ([*:0]const u8) callconv(.c) bool;
+    const ClipboardCopyPNGFn = *const fn (?[*]u8, usize) callconv(.c) usize;
+    const ClipboardWriteImageFn = *const fn (?*const anyopaque, u64) callconv(.c) void;
     const ShowNotificationFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, bool) callconv(.c) void;
     const ClipboardReadTextFn = *const fn () callconv(.c) ?[*:0]const u8;
     const ClipboardWriteTextFn = *const fn ([*:0]const u8) callconv(.c) void;
@@ -1359,6 +1390,15 @@ pub const Core = struct {
         show_item_in_folder: ShowItemInFolderFn,
         open_external: OpenExternalFn,
         open_path: OpenPathFn,
+        list_window_ids: ?ListWindowIdsFn,
+        get_window_content_size: ?GetWindowContentSizeFn,
+        set_tray_image: ?SetTrayTitleFn,
+        set_tray_menu: ?SetTrayTitleFn,
+        notification_capabilities: ?NotificationCapabilitiesFn,
+        set_notification_handler: ?SetNotificationHandlerFn,
+        show_notification_with_options: ?ShowNotificationWithOptionsFn,
+        clipboard_copy_png: ?ClipboardCopyPNGFn,
+        clipboard_write_image: ?ClipboardWriteImageFn,
         show_notification: ShowNotificationFn,
         clipboard_read_text: ClipboardReadTextFn,
         clipboard_write_text: ClipboardWriteTextFn,
@@ -1516,6 +1556,15 @@ pub const Core = struct {
                 .show_item_in_folder = lib.lookup(ShowItemInFolderFn, "showItemInFolder") orelse return error.MissingCoreSymbol,
                 .open_external = lib.lookup(OpenExternalFn, "openExternal") orelse return error.MissingCoreSymbol,
                 .open_path = lib.lookup(OpenPathFn, "openPath") orelse return error.MissingCoreSymbol,
+                .list_window_ids = lib.lookup(ListWindowIdsFn, "electrobunListWindowIds"),
+                .get_window_content_size = lib.lookup(GetWindowContentSizeFn, "getWindowContentSize"),
+                .set_tray_image = lib.lookup(SetTrayTitleFn, "setTrayImage"),
+                .set_tray_menu = lib.lookup(SetTrayTitleFn, "setTrayMenu"),
+                .notification_capabilities = lib.lookup(NotificationCapabilitiesFn, "notificationCapabilities"),
+                .set_notification_handler = lib.lookup(SetNotificationHandlerFn, "setNotificationHandler"),
+                .show_notification_with_options = lib.lookup(ShowNotificationWithOptionsFn, "showNotificationWithOptions"),
+                .clipboard_copy_png = lib.lookup(ClipboardCopyPNGFn, "clipboardCopyPNG"),
+                .clipboard_write_image = lib.lookup(ClipboardWriteImageFn, "clipboardWriteImage"),
                 .show_notification = lib.lookup(ShowNotificationFn, "showNotification") orelse return error.MissingCoreSymbol,
                 .clipboard_read_text = lib.lookup(ClipboardReadTextFn, "clipboardReadText") orelse return error.MissingCoreSymbol,
                 .clipboard_write_text = lib.lookup(ClipboardWriteTextFn, "clipboardWriteText") orelse return error.MissingCoreSymbol,
@@ -1573,6 +1622,7 @@ pub const Core = struct {
     }
 
     pub fn close(self: *Core) void {
+        if (self.notification_handler_registered) _ = self.setNotificationHandler(null);
         self.shutdownConfiguredUpdater();
         self.insightsShutdown();
         // Drop the core's pointer to our trampoline before unloading the
@@ -1802,6 +1852,40 @@ pub const Core = struct {
             frame.height,
         );
         try self.ensureLastCallSucceeded();
+    }
+
+    /// Caller frees the snapshot with Core.allocator. IDs are borrowed and may
+    /// become invalid as soon as the corresponding window closes.
+    pub fn listWindowIds(self: *Core) ![]u32 {
+        const list = self.symbols.list_window_ids orelse return error.MissingCoreSymbol;
+        var ids: []u32 = &.{};
+        errdefer self.allocator.free(ids);
+        // Bound retries if the live window set keeps growing between calls.
+        for (0..4) |_| {
+            var count: u32 = 0;
+            switch (list(if (ids.len == 0) null else ids.ptr, @intCast(ids.len), &count)) {
+                0 => {
+                    if (count > ids.len) return error.ElectrobunCoreFailure;
+                    if (count == ids.len) return ids;
+                    return try self.allocator.realloc(ids, count);
+                },
+                7 => {
+                    if (count <= ids.len) return error.ElectrobunCoreFailure;
+                    ids = try self.allocator.realloc(ids, count);
+                },
+                else => return error.ElectrobunCoreFailure,
+            }
+        }
+        return error.WindowListChanged;
+    }
+
+    /// Window-local bounds in logical pixels, excluding window decorations.
+    pub fn getWindowContentBounds(self: *Core, window_id: u32) !Rect {
+        const size = self.symbols.get_window_content_size orelse return error.MissingCoreSymbol;
+        var rect: Rect = .{ .width = 0, .height = 0 };
+        size(window_id, &rect.width, &rect.height);
+        if (!(rect.width > 0 and rect.height > 0)) return error.ContentBoundsUnavailable;
+        return rect;
     }
 
     pub fn getWindowFrame(self: *Core, window_id: u32) !Rect {
@@ -2447,7 +2531,7 @@ pub const Core = struct {
             options.is_template,
             options.width,
             options.height,
-            null,
+            options.handler,
         );
         if (tray_id == 0) {
             return errorFromLastError(self.lastError());
@@ -2484,6 +2568,22 @@ pub const Core = struct {
         const title_z = try self.dupeZ(title);
         defer self.allocator.free(title_z);
         self.symbols.set_tray_title(tray_id, title_z.ptr);
+        try self.ensureLastCallSucceeded();
+    }
+
+    pub fn setTrayImage(self: *Core, tray_id: u32, image: []const u8) !void {
+        const set = self.symbols.set_tray_image orelse return error.MissingCoreSymbol;
+        const image_z = try self.dupeZ(image);
+        defer self.allocator.free(image_z);
+        set(tray_id, image_z.ptr);
+        try self.ensureLastCallSucceeded();
+    }
+
+    pub fn setTrayMenuJson(self: *Core, tray_id: u32, menu_json: []const u8) !void {
+        const set = self.symbols.set_tray_menu orelse return error.MissingCoreSymbol;
+        const menu_z = try self.dupeZ(menu_json);
+        defer self.allocator.free(menu_z);
+        set(tray_id, menu_z.ptr);
         try self.ensureLastCallSucceeded();
     }
 
@@ -2620,6 +2720,37 @@ pub const Core = struct {
         return response;
     }
 
+    /// Wrapper support only. This never requests OS permission.
+    pub fn notificationCapabilities(self: *Core) NotificationCapabilities {
+        const probe = self.symbols.notification_capabilities orelse return .{};
+        const bits = probe();
+        return .{ .click_events = bits & 1 != 0, .foreground_presentation = bits & 2 != 0 };
+    }
+
+    /// One process-wide handler, managed through the app's main Core handle.
+    /// Payload (runtime ID 0, click JSON) is borrowed until the handler returns.
+    /// Pass null to stop future dispatches. In-flight calls may finish.
+    pub fn setNotificationHandler(self: *Core, handler: ?NotificationHandler) bool {
+        const set = self.symbols.set_notification_handler orelse return false;
+        if (!set(handler)) return false;
+        self.notification_handler_registered = handler != null;
+        return true;
+    }
+
+    /// Returns whether the native wrapper accepted the request, independent of
+    /// actual presentation. Use showNotification for older Core releases.
+    pub fn showNotificationWithOptions(self: *Core, options: InteractiveNotificationOptions) !bool {
+        const show = self.symbols.show_notification_with_options orelse return false;
+        if (options.id.len == 0 or options.id.len > 256) return error.InvalidNotificationId;
+        // Enforce the wire limit during serialization, including escaped text.
+        const storage = try self.allocator.alloc(u8, 64 * 1024 + 1);
+        defer self.allocator.free(storage);
+        var json = std.Io.Writer.fixed(storage[0 .. storage.len - 1]);
+        std.json.Stringify.value(options, .{ .emit_null_optional_fields = false }, &json) catch return error.NotificationTooLarge;
+        storage[json.end] = 0;
+        return show(storage[0..json.end :0]);
+    }
+
     pub fn showNotification(self: *Core, options: NotificationOptions) !void {
         const title_z = try self.dupeZ(options.title);
         defer self.allocator.free(title_z);
@@ -2658,6 +2789,27 @@ pub const Core = struct {
         const accelerator_z = try self.dupeZ(accelerator);
         defer self.allocator.free(accelerator_z);
         return self.symbols.is_global_shortcut_registered(accelerator_z.ptr);
+    }
+
+    /// Caller frees returned bytes with Core.allocator. A null result means
+    /// no bounded PNG is available. No native clipboard pointer escapes Core.
+    pub fn clipboardReadPNG(self: *Core) !?[]u8 {
+        const copy = self.symbols.clipboard_copy_png orelse return error.MissingCoreSymbol;
+        const len = copy(null, 0);
+        if (len == 0) return null;
+        if (len < png_signature.len or len > max_png_bytes) return error.InvalidClipboardPNG;
+        const bytes = try self.allocator.alloc(u8, len);
+        errdefer self.allocator.free(bytes);
+        // Another app may change the clipboard between the query and copy.
+        if (copy(bytes.ptr, len) != len) return error.ClipboardChanged;
+        return bytes;
+    }
+
+    pub fn clipboardWritePNG(self: *Core, png: []const u8) !void {
+        const write = self.symbols.clipboard_write_image orelse return error.MissingCoreSymbol;
+        if (png.len > max_png_bytes or !std.mem.startsWith(u8, png, png_signature)) return error.InvalidClipboardPNG;
+        write(png.ptr, png.len);
+        try self.ensureLastCallSucceeded();
     }
 
     pub fn clipboardReadText(self: *Core) !?[]u8 {
@@ -3785,4 +3937,216 @@ test "RPC transport config is applied before native runtime configuration" {
     try std.testing.expectError(error.InvalidRpcTransport, core.configureWebviewRuntimeFromExecutableDir(&paths, 0));
     try std.testing.expectEqual(null, Probe.selected);
     try std.testing.expectEqual(2, Probe.configured);
+}
+
+test "window snapshots tolerate growth and shrinkage and content bounds are local" {
+    const Native = struct {
+        var stage: usize = 0;
+        fn list(ids: ?[*]u32, capacity: u32, count: *u32) callconv(.c) u32 {
+            defer stage += 1;
+            if (stage < 2) {
+                if (capacity != stage) return 4;
+                count.* = capacity + 1;
+                return 7;
+            }
+            if (stage == 2) {
+                if (capacity != 2) return 4;
+                ids.?[0] = 23;
+                count.* = 1;
+            } else count.* = 0;
+            return 0;
+        }
+        fn size(id: u32, width: *f64, height: *f64) callconv(.c) void {
+            if (id != 23) return;
+            width.* = 739.5;
+            height.* = 401;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.list_window_ids = null;
+    try std.testing.expectError(error.MissingCoreSymbol, core.listWindowIds());
+    core.symbols.list_window_ids = Native.list;
+    core.symbols.get_window_content_size = Native.size;
+    const ids = try core.listWindowIds();
+    defer core.allocator.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{23}, ids);
+    try std.testing.expectEqual(Rect{ .width = 739.5, .height = 401 }, try core.getWindowContentBounds(ids[0]));
+    try std.testing.expectError(error.ContentBoundsUnavailable, core.getWindowContentBounds(99));
+    const empty = try core.listWindowIds();
+    defer core.allocator.free(empty);
+    try std.testing.expectEqual(0, empty.len);
+}
+
+test "PNG clipboard copies into caller storage and releases interrupted reads" {
+    const Native = struct {
+        const png = png_signature ++ "\x00\x01";
+        var len: usize = png.len;
+        var wrote = false;
+        var changed = false;
+        fn copy(dest: ?[*]u8, capacity: usize) callconv(.c) usize {
+            if (dest) |out| {
+                if (changed or capacity != png.len) return 0;
+                @memcpy(out[0..png.len], png);
+            }
+            return len;
+        }
+        fn write(ptr: ?*const anyopaque, size: u64) callconv(.c) void {
+            wrote = size == png.len and std.mem.eql(u8, png, @as([*]const u8, @ptrCast(ptr.?))[0..png.len]);
+        }
+        fn ok() callconv(.c) [*:0]const u8 {
+            return "";
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.last_error = Native.ok;
+    core.symbols.clipboard_copy_png = Native.copy;
+    core.symbols.clipboard_write_image = Native.write;
+    const read = (try core.clipboardReadPNG()).?;
+    defer core.allocator.free(read);
+    try std.testing.expectEqualSlices(u8, Native.png, read);
+    try std.testing.expectError(error.InvalidClipboardPNG, core.clipboardWritePNG("plain text"));
+    try std.testing.expect(!Native.wrote);
+    try core.clipboardWritePNG(read);
+    try std.testing.expect(Native.wrote);
+    Native.changed = true;
+    try std.testing.expectError(error.ClipboardChanged, core.clipboardReadPNG());
+    Native.len = max_png_bytes + 1;
+    try std.testing.expectError(error.InvalidClipboardPNG, core.clipboardReadPNG());
+    Native.len = 0;
+    try std.testing.expect(try core.clipboardReadPNG() == null);
+}
+
+test "notification submission preserves data and explicit handler lifetime" {
+    const Native = struct {
+        var handler: ?NotificationHandler = null;
+        var clicked = false;
+        var request: [1024]u8 = undefined;
+        var len: usize = 0;
+        fn bits() callconv(.c) i32 {
+            return 1;
+        }
+        fn set(h: ?NotificationHandler) callconv(.c) bool {
+            handler = h;
+            return true;
+        }
+        fn submit(payload: [*:0]const u8) callconv(.c) bool {
+            const json = std.mem.span(payload);
+            if (json.len > request.len) return false;
+            len = json.len;
+            @memcpy(request[0..len], json);
+            return true;
+        }
+        fn click(id: u32, payload: [*:0]const u8) callconv(.c) void {
+            clicked = id == 0 and std.mem.eql(u8, std.mem.span(payload), "{\"id\":\"abc\"}");
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.notification_capabilities = null;
+    core.symbols.set_notification_handler = null;
+    core.symbols.show_notification_with_options = null;
+    const options: InteractiveNotificationOptions = .{ .id = "abc", .title = "quote \"", .showWhenFocused = false, .data = .{ .string = "data" } };
+    try std.testing.expectEqual(NotificationCapabilities{}, core.notificationCapabilities());
+    try std.testing.expect(!core.setNotificationHandler(Native.click));
+    try std.testing.expect(!try core.showNotificationWithOptions(options));
+    core.symbols.notification_capabilities = Native.bits;
+    core.symbols.set_notification_handler = Native.set;
+    core.symbols.show_notification_with_options = Native.submit;
+    try std.testing.expectEqual(NotificationCapabilities{ .click_events = true }, core.notificationCapabilities());
+    try std.testing.expect(core.setNotificationHandler(Native.click));
+    try std.testing.expect(core.notification_handler_registered);
+    try std.testing.expect(try core.showNotificationWithOptions(options));
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, Native.request[0..Native.len], .{});
+    defer parsed.deinit();
+    const json = parsed.value.object;
+    try std.testing.expectEqualStrings("abc", json.get("id").?.string);
+    try std.testing.expectEqualStrings(options.title, json.get("title").?.string);
+    try std.testing.expect(!json.get("showWhenFocused").?.bool);
+    try std.testing.expectEqualStrings("data", json.get("data").?.string);
+    Native.handler.?(0, "{\"id\":\"abc\"}");
+    try std.testing.expect(Native.clicked);
+    try std.testing.expect(core.setNotificationHandler(null));
+    try std.testing.expect(!core.notification_handler_registered and Native.handler == null);
+    try std.testing.expectError(error.InvalidNotificationId, core.showNotificationWithOptions(.{ .id = "", .title = "test" }));
+    try std.testing.expectError(error.NotificationTooLarge, core.showNotificationWithOptions(.{ .id = "abc", .title = &@as([65536]u8, @splat(120)) }));
+}
+
+test "tray creation wires action callbacks and replacement uses the same ID" {
+    const Native = struct {
+        var actions: usize = 0;
+        var image_set = false;
+        var menu_set = false;
+        fn action(id: u32, text: [*:0]const u8) callconv(.c) void {
+            if (id == 4 and std.mem.eql(u8, std.mem.span(text), "open")) actions += 1;
+        }
+        fn create(_: [*:0]const u8, _: [*:0]const u8, _: bool, _: u32, _: u32, handler: ?StatusItemHandler) callconv(.c) u32 {
+            if (handler) |h| h(4, "open");
+            return 4;
+        }
+        fn image(id: u32, path: [*:0]const u8) callconv(.c) void {
+            image_set = id == 4 and std.mem.eql(u8, std.mem.span(path), "替换 icon.png");
+        }
+        fn menu(id: u32, json: [*:0]const u8) callconv(.c) void {
+            menu_set = id == 4 and std.mem.eql(u8, std.mem.span(json), "[]");
+        }
+        fn ok() callconv(.c) [*:0]const u8 {
+            return "";
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.last_error = Native.ok;
+    core.symbols.create_tray = Native.create;
+    core.symbols.set_tray_menu = Native.menu;
+    core.symbols.set_tray_image = Native.image;
+    const id = try core.createTray(.{ .image = "icon.png", .handler = Native.action });
+    try core.setTrayImage(id, "替换 icon.png");
+    try core.setTrayMenuJson(id, "[]");
+    try std.testing.expect(Native.actions == 1 and Native.menu_set and Native.image_set);
+}
+
+test "webview navigation targets the requested view and preserves history order" {
+    const Native = struct {
+        var stage: u8 = 0;
+        fn load(id: u32, url: [*:0]const u8) callconv(.c) void {
+            if (id == 19 and std.mem.eql(u8, std.mem.span(url), "views://main/page")) stage = 1;
+        }
+        fn canBack(id: u32) callconv(.c) bool {
+            return id == 19 and stage == 1;
+        }
+        fn canForward(id: u32) callconv(.c) bool {
+            return id == 19 and stage == 2;
+        }
+        fn back(id: u32) callconv(.c) void {
+            if (canBack(id)) stage = 2;
+        }
+        fn forward(id: u32) callconv(.c) void {
+            if (canForward(id)) stage = 3;
+        }
+        fn reload(id: u32) callconv(.c) void {
+            if (id == 19 and stage == 3) stage = 4;
+        }
+        fn ok() callconv(.c) [*:0]const u8 {
+            return "";
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.last_error = Native.ok;
+    core.symbols.load_url_in_webview = Native.load;
+    core.symbols.webview_can_go_back = Native.canBack;
+    core.symbols.webview_can_go_forward = Native.canForward;
+    core.symbols.webview_go_back = Native.back;
+    core.symbols.webview_go_forward = Native.forward;
+    core.symbols.webview_reload = Native.reload;
+    try core.loadURLInWebview(19, "views://main/page");
+    try std.testing.expect(core.canWebviewGoBack(19));
+    try std.testing.expect(!core.canWebviewGoForward(19));
+    try core.webviewGoBack(19);
+    try std.testing.expect(core.canWebviewGoForward(19));
+    try core.webviewGoForward(19);
+    try core.reloadWebview(19);
+    try std.testing.expectEqual(4, Native.stage);
 }
