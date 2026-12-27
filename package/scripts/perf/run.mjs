@@ -23,7 +23,7 @@ function run() {
   const definitions = {
     scene: [process.execPath, "scripts/perf/scene/bench.mjs", ["samples","zig","scene-source"]],
     ui: [process.execPath, "scripts/perf/ui/bench.mjs", ["samples","zig"]],
-    app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input","editor","metal-timing","size-breakdown","baseline-devkit","warmups","order","seed"]],
+    app: [process.platform === "win32" ? "python" : "python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input","editor","metal-timing","size-breakdown","baseline-devkit","warmups","order","seed"]],
     ipc: [process.execPath, "scripts/perf/ipc/bench.mjs", ["devkit","samples"]]
   };
   if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, scene, app or ipc");
