@@ -61,6 +61,68 @@ is incomplete. Do not reconstruct missing transitions.
   reason may be empty, including for invalid UTF-8 or input beyond 4096 and
   256 bytes respectively. Never treat these strings as verified origins.
 
+## Document-scoped WebView policy
+
+```c
+uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *policyJSON,
+    void (*wake)(uint32_t webviewId));
+uint32_t electrobunReadWebviewRequest(uint32_t id, uint8_t *dst,
+    uint32_t capacity, uint32_t *out_length);
+uint32_t electrobunReplyWebviewRequest(uint32_t id, uint64_t requestId,
+    bool success, const char *resultJSON);
+```
+
+Create an empty sandboxed view in the desired session with URL `""`, no
+custom preload, and the existing valid 32-byte key. Configure it once before
+issuing any navigation command. Only load the intended page on ok. On failure
+remove the empty view. Never retry with a privileged legacy bridge. Use a new
+view to change policy or session. Remote Spark content stays unprivileged.
+
+```json
+{"origin":"https://app.example.org","methods":["getTheme"],"grants":["camera"]}
+```
+
+The host chooses one exact lowercase ASCII origin under HTTPS or views.
+Optional nondefault ports are allowed on HTTPS. Wildcards, credentials, paths,
+duplicate names and unknown fields are invalid. Supply at least one method
+or grant. Methods are unique, at most 64 names of 1–64 characters from ASCII
+letters, digits and `_.-`. Browser grants are camera, microphone and
+geolocation and only permit the normal consent flow. A grant does not imply
+OS access. Input is a NUL-terminated UTF-8 JSON object of at most 8192 bytes.
+Any unsupported requested feature fails the whole installation with
+unavailable. Backends without trustworthy document and frame provenance
+cannot enable this contract. A URL or a page-provided token alone is
+insufficient.
+
+Native main-frame navigation starts revoke both queued and outstanding work.
+Failed loads, cancellation, renderer loss and teardown revoke it too.
+Blocked requests leave the current document intact. Only a matching main
+document commit followed by native confirmation of its security origin can
+activate a new epoch. This runs independently of lifecycle subscriptions.
+The native wrapper must bind its epoch to the actual document at commit and
+check that document again at final delivery. Legacy page events, host socket
+credentials and internal bridge calls cannot activate the policy.
+
+Provide a wake when enabling RPC. It runs on the producer thread, without
+locks. Post a drain by view ID, return promptly and keep the callback alive
+until view removal. Repeatedly read into caller-owned 65,536-byte storage
+until would_block. A short buffer returns buffer_too_small and the required
+size without consuming. One ok read returns one JSON object without a NUL.
+
+```json
+{"webviewId":7,"requestId":1,"documentEpoch":2,"origin":"https://app.example.org","method":"getTheme","params":null}
+```
+
+Request IDs are globally unique within Core. Epochs belong to this policy,
+independently of lifecycle counters. Both are positive and at most 2^53−1.
+An expired request cannot be read or answered. The host remains responsible
+for cancelling application work already started and for validating method
+arguments. Answer each consumed request once with a JSON result or error.
+Delivery is attempted once, even on a native failure. JSON params and results
+are limited to 32,768 bytes and 64 nested containers. Per-view backpressure
+returns would_block at 32 unanswered requests or 256 KiB of unread data.
+A renderer exit closes the queue. Remove and recreate the view to recover.
+
 ## Window enumeration
 
 ```c
