@@ -986,6 +986,12 @@ WebviewFindInPageFn :: proc "c" (u32, cstring, bool, bool)
 GetViewPointerFn :: proc "c" (u32) -> rawptr
 CreateTrayFn :: proc "c" (cstring, cstring, bool, u32, u32, StatusItemHandler) -> u32
 GetTrayBoundsFn :: proc "c" (u32) -> cstring
+TrayTextFn :: proc "c" (u32, cstring) -> u32
+SetTrayClickHandlerFn :: proc "c" (u32, StatusItemHandler) -> u32
+SetTrayMenuTriggerFn :: proc "c" (u32, u32) -> u32
+PopupTrayMenuFn :: proc "c" (u32, u32, f64, f64) -> u32
+GetTrayScreenBoundsFn :: proc "c" (u32, ^Rect) -> u32
+GetTrayPopupBoundsFn :: proc "c" (u32, f64, f64, f64, ^Rect) -> u32
 SetBoolFn :: proc "c" (bool)
 GetBoolFn :: proc "c" () -> bool
 GetCstringFn :: proc "c" () -> cstring
@@ -1196,6 +1202,13 @@ Symbols :: struct {
 	setTrayMenu:                            IdCstringFn,
 	setTrayTitle:                           IdCstringFn,
 	removeTray:                             WindowIdFn,
+	electrobunSetTrayTooltip:               TrayTextFn,
+	electrobunUpdateTrayMenu:               TrayTextFn,
+	electrobunSetTrayClickHandler:          SetTrayClickHandlerFn,
+	electrobunSetTrayMenuTrigger:           SetTrayMenuTriggerFn,
+	electrobunPopupTrayMenu:                PopupTrayMenuFn,
+	electrobunGetTrayBounds:                GetTrayScreenBoundsFn,
+	electrobunGetTrayPopupBounds:           GetTrayPopupBoundsFn,
 	getTrayBounds:                          GetTrayBoundsFn,
 	setDockIconVisible:                     SetBoolFn,
 	isDockIconVisible:                      GetBoolFn,
@@ -2946,6 +2959,105 @@ setTrayMenuJson :: proc(self: ^Core, tray_id: u32, menu_json: string) -> Error {
 	return ensure_last_call_succeeded(self)
 }
 
+TrayMenuTrigger :: enum u32 { PlatformDefault, Left, Right, LeftOrRight, Manual }
+TrayMenuPosition :: enum u32 { Tray, Cursor, GlobalPoint }
+TrayButton :: enum u32 { Unknown, Left, Right, Middle }
+TrayModifier :: enum { Shift, Control, Alt, Meta }
+TrayModifiers :: bit_set[TrayModifier; u32]
+TrayClick :: struct {
+	button: TrayButton,
+	modifiers: TrayModifiers,
+}
+
+// Serialize tray mutations on the owner thread. An empty tooltip clears it.
+setTrayTooltip :: proc(self: ^Core, tray_id: u32, text: string) -> CoreStatus {
+	return tray_text(self, tray_id, self.symbols.electrobunSetTrayTooltip, text, 4096)
+}
+
+// Update the active menu using the same item array as setTrayMenuJson. On
+// WouldBlock retry after tracking ends. A rejected update keeps the old menu.
+updateTrayMenuJson :: proc(self: ^Core, tray_id: u32, menu_json: string) -> CoreStatus {
+	return tray_text(self, tray_id, self.symbols.electrobunUpdateTrayMenu, menu_json, 1 << 20)
+}
+
+@(private = "file")
+tray_text :: proc(self: ^Core, tray_id: u32, set: TrayTextFn, text: string, limit: int) -> CoreStatus {
+	if set == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	if !valid_launch_text(text, limit) { return .InvalidArgument }
+	value, err := strings.clone_to_cstring(text, self.allocator)
+	if err != nil { return .Failed }
+	defer delete(value, self.allocator)
+	return core_status(set(tray_id, value))
+}
+
+// Independent of the legacy tray action handler. The JSON payload is
+// borrowed until callback return. Keep this C handler alive across hide
+// and show until detached with nil or the tray is removed.
+setTrayClickHandler :: proc(self: ^Core, tray_id: u32, handler: StatusItemHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetTrayClickHandler
+	if set == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	return core_status(set(tray_id, handler))
+}
+
+// Returns a value independent of the borrowed callback string.
+decodeTrayClick :: proc "contextless" (payload: string) -> (click: TrayClick, status: CoreStatus) {
+	context = runtime.default_context()
+	Field :: enum { button, modifiers }
+	fields: [Field]json.Token
+	if !host_record_fields(payload, &fields) { return {}, .InvalidArgument }
+	button, button_ok := host_record_integer(fields[.button])
+	mask, mask_ok := host_record_integer(fields[.modifiers])
+	if !button_ok || button < 0 || button > 3 || !mask_ok || mask < 0 || mask > 15 {
+		return {}, .InvalidArgument
+	}
+	return {TrayButton(button), transmute(TrayModifiers)u32(mask)}, .Ok
+}
+
+setTrayMenuTrigger :: proc(self: ^Core, tray_id: u32, trigger: TrayMenuTrigger) -> CoreStatus {
+	set := self.symbols.electrobunSetTrayMenuTrigger
+	if set == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	if trigger > .Manual { return .InvalidArgument }
+	return core_status(set(tray_id, u32(trigger)))
+}
+
+// GlobalPoint uses top-left logical display coordinates, including negatives.
+popupTrayMenu :: proc(self: ^Core, tray_id: u32, position: TrayMenuPosition = .Tray, point: Point = {}) -> CoreStatus {
+	popup := self.symbols.electrobunPopupTrayMenu
+	if popup == nil { return .Unavailable }
+	if tray_id == 0 { return .InvalidHandle }
+	if position > .GlobalPoint { return .InvalidArgument }
+	if position != .GlobalPoint { return core_status(popup(tray_id, u32(position), 0, 0)) }
+	if !(abs(point.x) <= max(f64) && abs(point.y) <= max(f64)) { return .InvalidArgument }
+	return core_status(popup(tray_id, u32(position), point.x, point.y))
+}
+
+// Visible icon bounds in the display API's top-left logical coordinates.
+// Legacy getTrayBounds retains its platform-specific behavior.
+getTrayScreenBounds :: proc(self: ^Core, tray_id: u32) -> (bounds: Rect, status: CoreStatus) {
+	get := self.symbols.electrobunGetTrayBounds
+	if get == nil { return {}, .Unavailable }
+	if tray_id == 0 { return {}, .InvalidHandle }
+	status = core_status(get(tray_id, &bounds))
+	if status != .Ok { return {}, status }
+	return
+}
+
+// Core selects the display by tray overlap and fits the popup to its work area.
+getTrayPopupBounds :: proc(self: ^Core, tray_id: u32, width, height: f64, gap: f64 = 0) -> (bounds: Rect, status: CoreStatus) {
+	get := self.symbols.electrobunGetTrayPopupBounds
+	if get == nil { return {}, .Unavailable }
+	if tray_id == 0 { return {}, .InvalidHandle }
+	if !(width > 0 && width <= max(f64) && height > 0 && height <= max(f64) && gap >= 0 && gap <= max(f64)) {
+		return {}, .InvalidArgument
+	}
+	status = core_status(get(tray_id, width, height, gap, &bounds))
+	if status != .Ok { return {}, status }
+	return
+}
+
 getTrayBounds :: proc(self: ^Core, tray_id: u32) -> (Rect, Error) {
 	bounds_json := self.symbols.getTrayBounds(tray_id)
 	return parse_rect_json(self.allocator, string(bounds_json))
@@ -3607,15 +3719,15 @@ readWebviewDownload :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (event: 
 		totalBytes, url, filename, destinationPath, errorMessage,
 	}
 	fields: [Field]json.Token
-	if !webview_record_fields(dst[:n], &fields) { return {}, 0, .Failed }
+	if !host_record_fields(string(dst[:n]), &fields) { return {}, 0, .Failed }
 	for token, field in fields {
 		switch field {
 		case .webviewId, .downloadId:
-			id, valid := webview_integer(token)
+			id, valid := host_record_integer(token)
 			if !valid || id < 1 || id > i128(max(u32)) { return {}, 0, .Failed }
 			if field == .webviewId { event.webview_id = u32(id) } else { event.download_id = u32(id) }
 		case .receivedBytes, .totalBytes:
-			size, valid := webview_integer(token)
+			size, valid := host_record_integer(token)
 			if !valid || size < -1 || size > i128(max(i64)) { return {}, 0, .Failed }
 			if field == .receivedBytes { event.received_bytes = i64(size) } else { event.total_bytes = i64(size) }
 		case .canPause, .canResume:
@@ -4598,11 +4710,11 @@ readWebviewRequest :: proc(self: ^Core, webview_id: u32, dst: []u8) -> (request:
 	if status != .Ok { return {}, n, status }
 	Field :: enum { webviewId, requestId, documentEpoch, origin, method, params }
 	fields: [Field]json.Token
-	if !webview_record_fields(dst[:n], &fields) { return {}, 0, .Failed }
+	if !host_record_fields(string(dst[:n]), &fields) { return {}, 0, .Failed }
 	for token, field in fields {
 		switch field {
 		case .webviewId, .requestId, .documentEpoch:
-			v, ok := webview_integer(token)
+			v, ok := host_record_integer(token)
 			if !ok || v <= 0 || v > WEBVIEW_REQUEST_MAX_ID { return {}, 0, .Failed }
 			if field == .webviewId {
 				if v != i128(webview_id) { return {}, 0, .Failed }
@@ -4729,7 +4841,7 @@ webview_string :: proc(data: []u8, token: json.Token, allocator: runtime.Allocat
 }
 
 @(private = "file")
-webview_integer :: proc(token: json.Token) -> (i128, bool) {
+host_record_integer :: proc(token: json.Token) -> (i128, bool) {
 	if token.kind != .Integer || len(token.text) > 20 { return 0, false }
 	return strconv.parse_i128(token.text, 10)
 }
@@ -4737,9 +4849,9 @@ webview_integer :: proc(token: json.Token) -> (i128, bool) {
 // Core emits fixed records. Tokenize only the envelope so guest params can
 // be passed to a typed decoder without reserializing numbers or strings.
 @(private = "file")
-webview_record_fields :: proc(data: []u8, fields: ^[$Field]json.Token) -> bool {
+host_record_fields :: proc(data: string, fields: ^[$Field]json.Token) -> bool {
 	// The reader already enforced the per-record size limit.
-	if !valid_launch_text(string(data), max(int)) { return false }
+	if !valid_launch_text(data, max(int)) { return false }
 	p := json.make_parser(data, .JSON, true, mem.nil_allocator())
 	if json.expect_token(&p, .Open_Brace) != .None { return false }
 	for i in 0..<len(fields^) {
@@ -4753,7 +4865,7 @@ webview_record_fields :: proc(data: []u8, fields: ^[$Field]json.Token) -> bool {
 		if name == "params" {
 			// Core has already validated JSON and bounded nesting to 64.
 			if !json.validate_value(&p) { return false }
-			value.text = string(data[value.offset:p.prev_token.offset + len(p.prev_token.text)])
+			value.text = data[value.offset:p.prev_token.offset + len(p.prev_token.text)]
 		} else {
 			json.advance_token(&p)
 		}
@@ -4769,11 +4881,11 @@ decode_webview_lifecycle :: proc(data: []u8, allocator: runtime.Allocator) -> (e
 	if len(data) > WEBVIEW_LIFECYCLE_LIMIT { return {}, false }
 	Field :: enum { webviewId, sequence, navigationId, documentEpoch, phase, url, code, reason }
 	fields: [Field]json.Token
-	if !webview_record_fields(data, &fields) { return {}, false }
+	if !host_record_fields(string(data), &fields) { return {}, false }
 	for token, field in fields {
 		switch field {
 		case .webviewId, .sequence, .navigationId, .documentEpoch, .code:
-			v, valid := webview_integer(token)
+			v, valid := host_record_integer(token)
 			if !valid { return {}, false }
 			if field == .code {
 				if v < i128(min(i32)) || v > i128(max(i32)) { return {}, false }
@@ -5025,6 +5137,9 @@ optional_core_symbol :: proc(name: string) -> bool {
 	     "electrobunSidecarRelease":
 		return true
 	case "electrobunWriteClipboard", "electrobunReadClipboard":
+		return true
+	case "electrobunSetTrayTooltip", "electrobunSetTrayClickHandler", "electrobunSetTrayMenuTrigger",
+	     "electrobunPopupTrayMenu", "electrobunUpdateTrayMenu", "electrobunGetTrayBounds", "electrobunGetTrayPopupBounds":
 		return true
 	case "electrobunGetPowerState", "electrobunSetPowerEventHandler", "electrobunAcquireSleepInhibitor",
 	     "electrobunReleaseSleepInhibitor", "electrobunReleaseAllSleepInhibitors":
