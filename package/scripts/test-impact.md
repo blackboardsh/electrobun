@@ -44,8 +44,15 @@ steps. They do not imply that a job already runs in release CI.
 - `core-sidecars` covers the Core Zig build step `test-sidecars`. `sidecar-rpc`
   covers the packaged Bun and Cottontail apps using the Zig echo reader.
   `spark-worker` runs during native devkit staging on each host.
-  `spark-sidecars` covers the signed macOS app and teardown witness in
-  both optimization modes against the release devkit and its pinned Hutch.
+  `spark-sidecars` covers both Spark optimization modes with the release
+  devkit and pinned Hutch, including the teardown witness and macOS signature
+  checks. The portable probe also exercises Bun helper cancellation and
+  packaged Bun-to-Zig RPC on Windows, Linux and macOS. Earlier revisions
+  retain macOS-only attribution for the packaged probe.
+- `posix-sidecar-owner` covers launcher and supervisor generation ownership
+  on Linux and macOS. The manual `launcher-stdio.yml` check with
+  `targets=posix` builds the matching executables for crash, replacement,
+  descriptor limit and legacy compatibility tests.
 - `launcher-relaunch` covers the launcher Zig build step `test:relaunch`.
   `launcher-arguments` covers the launcher's argument forwarding integration test.
 - `native-installer-lifecycle` covers installed Windows and Linux launches.
@@ -61,6 +68,13 @@ steps. They do not imply that a job already runs in release CI.
   helper also feeds the portable updater and managed-service fixtures.
 - The native SDK compiler pins affect the secondary architecture harness
   and the `dev:test` Node tests in the primary release VM checks.
+- `linux/windows-core-fixtures` covers the same-run synchronization
+  fixture producer. Only its package contract step gets failure attribution.
+  The Windows ARM release host still executes the full native and emulated
+  x64 matrix in `win/architecture-checks`. The separate
+  `win/windows-core-comparison` diagnostic runs staged and locally built
+  binaries side by side in `windows-native-harness.yml` with
+  `core_architecture=true`. Neither new group earns candidate time.
 - Run `test:rust-webview-observations`, `test:go-webview-observations` and
   `test:zig-webview-observations` from `kitchen`. Each task builds a separate
   fixture with the host compiler. Rust also consumes `kitchen/Cargo.lock`.
@@ -84,6 +98,18 @@ steps. They do not imply that a job already runs in release CI.
 - `spark-sockets` runs through the Linux host script and a separate step
   on Windows and macOS. `spark-kitchen` includes its launched relaunch
   fixture and its ray checks, which translate a query shader on macOS.
+- `spark-studio` recommends measuring the packaged releaseSmall and
+  releaseFast apps. Use the [published-kit driver](perf/app/published.md)
+  with a kit that contains the runtime change. The planner follows the
+  shared app fixtures and scopes the input drivers to supported hosts.
+- `spark-scene` is the CPU comparison in the Linux and Windows
+  `spark-host` workflow. It compiles the shared compositor with a simulated
+  readback and sink. Changes to the real caller also warrant this check.
+  The fixture cannot establish GPU or display latency.
+- `spark-rpc` is the manual macOS timer comparison in `performance.yml`.
+  It instruments the native scheduler and links the bridge and Zig SDK.
+  `performance-contracts` identifies Node and Python harness tests. All
+  these diagnostics remain advisory and outside release savings estimates.
 
 The shared CEF resource route vectors reach JavaScript, Go, Odin, Rust
 and Zig through runtime reads and embeds. The two JSON fixtures for

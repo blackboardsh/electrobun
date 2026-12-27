@@ -346,6 +346,48 @@ test("Core stress executable and inventory verifier reach the actual secondary a
 	}
 });
 
+test("Windows Core staging follows the Linux producer, manifest and native comparison separately", () => {
+	const scripts = "package/scripts/";
+	const flow = ".github/workflows/windows-core-sync.yml";
+	const producer = scripts + "build-windows-core-fixtures.mjs";
+	const comparison = scripts + "compare-windows-core-fixtures.mjs";
+	const contract = scripts + "windows-core-fixtures.test.mjs";
+	const manifest = scripts + "windows-core-fixtures.mjs";
+	const stress = scripts + "core-synchronization-stress.mjs";
+	const sync = src + "core/synchronization.zig";
+	const adapter = scripts + "core-synchronization-stress.zig";
+	const coverage = scripts + "core-architecture-coverage.mjs";
+	const tree = { revision: "staged", files: new Map([
+		[producer, 'import "./core-synchronization-stress.mjs"'],
+		[comparison, 'import "./windows-core-fixtures.mjs"'],
+		[contract, 'import "./windows-core-fixtures.mjs"'],
+		[stress, 'import "./windows-core-fixtures.mjs"'],
+		[manifest, 'import "./core-architecture-coverage.mjs"'],
+		[adapter, 'const sync = @import("core_synchronization");'],
+		[coverage, ""], [sync, ""], [src + "core/main.zig", ""],
+	]), inputPaths: new Set([flow, ".github/workflows/windows-native-harness.yml"]) };
+	const old = { revision: "unstaged", files: new Map([[stress, ""], [adapter, ""], [sync, ""]]) };
+	for (const [a, b] of [[old, tree], [tree, old]]) {
+		for (const input of [flow, producer, manifest, sync, adapter, coverage, src + "core/main.zig"]) {
+			const result = analyze(a, b, [input]);
+			assert.deepEqual(targets(result, "windows-core-fixtures"), ["linux"], input);
+			assert.deepEqual(targets(result, "windows-core-comparison"), ["win"], input);
+			assert.equal(result.recommendations.find(s => s.suite === "windows-core-fixtures").revision, "staged");
+			assert.ok(targets(result, "architecture-checks").includes("win"));
+			assert.equal(result.requiredCoverage, "full");
+		}
+	}
+	const standalone = analyze(tree, tree, [comparison]);
+	assert.deepEqual(targets(standalone, "windows-core-comparison"), ["win"]);
+	assert.deepEqual(targets(standalone, "architecture-checks"), []);
+	assert.deepEqual(targets(standalone, "windows-core-fixtures"), []);
+	const build = analyze(tree, tree, [producer]);
+	assert.deepEqual(targets(build, "architecture-checks"), ["win"]);
+	assert.ok(build.fallback.length);
+	assert.deepEqual(targets(analyze(tree, tree, [contract]), "dev:test"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(analyze(old, old, [sync]), "windows-core-fixtures"), []);
+});
+
 test("callback compiler pins and host validation select both SDK architecture and dev:test", () => {
 	const runner = "package/scripts/test-native-sdk-architecture.mjs";
 	const fixture = "package/scripts/test-native-sdk-architecture.test.mjs";
@@ -527,6 +569,31 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 	assert.deepEqual(removed.recommendations[0].chain, [lock, rust]);
 	assert.equal(removed.recommendations[0].revision, removed.base);
 	assert.ok(removed.fallback.includes("Unknown, build or policy input: " + lock));
+
+	const namedInputs = [
+		[".github/workflows/windows-core-sync.yml", "package/scripts/build-windows-core-fixtures.mjs", "windows-core-fixtures"],
+		["package/scripts/perf/rpc/bridge.zig.part", "package/scripts/perf/rpc/bench.mjs", "spark-rpc"],
+		["package/scripts/perf/app/editor/view.html", "package/scripts/perf/app/studio.py", "spark-studio"],
+		[".github/actions/spark-scene/action.yml", "package/scripts/perf/scene/bench.mjs", "spark-scene"],
+	];
+	for (const [asset, runner] of namedInputs) {
+		for (const name of [asset, runner]) {
+			mkdirSync(dirname(join(root, name)), { recursive: true });
+			writeFileSync(join(root, name), name === asset ? Buffer.from([0, 255]) : "throw Error('must never run');");
+		}
+	}
+	git("add", "--", ".github", "package/scripts");
+	git("commit", "-qm", "stage runtime inputs");
+	for (const [asset] of namedInputs) rmSync(join(root, asset));
+	git("add", "-u", "--", ".github", "package/scripts");
+	git("commit", "-qm", "remove runtime inputs");
+	const inputs = plan(root, "HEAD^");
+	for (const [asset, runner, suite] of namedInputs) {
+		const match = inputs.recommendations.find(s => s.suite === suite);
+		assert.deepEqual(match?.chain, [asset, runner]);
+		assert.equal(match.revision, inputs.base);
+		assert.ok(inputs.fallback.includes("Unknown, build or policy input: " + asset));
+	}
 });
 
 test("Hutch compiler pin changes affect the tasks it launches even with unchanged application sources", () => {
@@ -660,7 +727,61 @@ test("lifecycle and Save As changes reach SDKs and native platform checks", () =
 	assert.ok(native.fallback.length);
 });
 
-test("the packaged Spark sidecar probe depends on the supervisor and the teardown witness", () => {
+test("packaged sidecars follow the portable workers, compiler, Zig SDK and RPC app only in their revision", () => {
+	const runner = src + "hop/native/test-sidecars.mjs";
+	const verifier = src + "hop/native/test-sidecars.test.mjs";
+	const witness = src + "hop/native/fixture/sidecar/witness.c";
+	const worker = src + "hop/native/fixture/sidecar/linger.ts";
+	const reader = src + "sdks/main/__tests__/sidecar-rpc-echo.zig";
+	const rpc = src + "sdks/main/__tests__/sidecar-rpc.app.ts";
+	const sdk = src + "sdks/zig/sidecar_rpc.zig";
+	const icon = src + "sdks/hop/starter/icon.ico";
+	const helper = "package/scripts/test-native-sdk-architecture.mjs";
+	const policy = "package/scripts/native-sdk-architecture-policy.mjs";
+	const old = { revision: "mac", files: new Map([[runner, ""], [witness, ""], [reader, ""], [rpc, ""]]) };
+	const portable = { revision: "portable", inputPaths: new Set([icon]), files: new Map([...old.files,
+		[runner, 'import "../../../scripts/test-native-sdk-architecture.mjs"; const app = "index.ts", worker = "index.js";'],
+		[helper, 'import "./native-sdk-architecture-policy.mjs";'], [policy, ""],
+		[verifier, 'import "./test-sidecars.mjs"; const file = "index.js";'], [worker, ""], [sdk, ""],
+		[reader, 'const rpc = @import("rpc");'], ["scratch/index.ts", ""], ["scratch/index.js", ""],
+	]) };
+	assert.deepEqual(targets(analyze(old, old, [witness]), "spark-sidecars"), ["macos"]);
+	for (const [before, after] of [[old, portable], [portable, old]]) {
+		for (const input of [witness, worker, reader, rpc, sdk, icon, helper, policy]) {
+			const result = analyze(before, after, [input]);
+			assert.deepEqual(targets(result, "spark-sidecars"), ["linux", "macos", "win"], input);
+			assert.ok(result.testFiles.includes(verifier));
+			const linux = result.recommendations.find(r => r.suite === "spark-sidecars" && r.platform === "linux");
+			assert.equal(linux.revision, "portable");
+			assert.equal(linux.chain.at(-1), runner);
+		}
+	}
+	for (const input of ["scratch/index.ts", "scratch/index.js"]) {
+		assert.deepEqual(targets(analyze(old, portable, [input]), "spark-sidecars"), []);
+	}
+});
+
+test("POSIX ownership probes consume a matching launcher and linked supervisor plus both native fixtures", () => {
+	const probe = src + "core/test-sidecar-owner.py";
+	const flow = ".github/workflows/launcher-stdio.yml";
+	const tree = { revision: "paired", inputPaths: new Set([flow]), files: new Map([
+		[probe, ""], [src + "core/sidecar_abi.zig", 'const owner = @import("sidecar_owner.zig");'],
+		[src + "launcher/main.zig", 'const owner = @import("sidecar_owner.zig");'],
+		...["core/sidecar_owner.zig", "core/sidecar_owner.c", "core/sidecar_spawn.c", "core/sidecar_owner_fixture.c",
+			"core/sidecar_owner_transport_test.c", "launcher/sidecar_owner.zig"].map(name => [src + name, ""]),
+	]) };
+	for (const input of [flow, ...tree.files.keys()]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "posix-sidecar-owner"), ["linux", "macos"], input);
+		assert.ok(result.testFiles.includes(probe));
+	}
+	const owner = src + "core/sidecar_owner.c";
+	assert.deepEqual(targets(analyze(tree, tree, [owner]), "core-sidecars"), ["linux", "macos", "win"]);
+	tree.files.delete(probe);
+	assert.deepEqual(targets(analyze(tree, tree, [owner]), "posix-sidecar-owner"), []);
+});
+
+test("the original macOS sidecar probe depends on the supervisor and the teardown witness", () => {
 	const files = sources("core/sidecar_spawn.c", "core/sidecar_abi.zig", "hop/native/sidecars.zig",
 		"hop/native/fixture/sidecar/witness.c", "hop/native/test-sidecars.mjs");
 	for (const file of ["core/sidecar_spawn.c", "hop/native/fixture/sidecar/witness.c"]) {
@@ -670,7 +791,7 @@ test("the packaged Spark sidecar probe depends on the supervisor and the teardow
 	}
 });
 
-test("the headless Spark worker runs on every host while the packaged witness requires macOS", () => {
+test("the original headless Spark worker runs on every host while the macOS probe owns the witness", () => {
 	const files = sources("hop/native/worker.zig", "hop/native/fixture/sidecar/echo.ts", "hop/native/fixture/sidecar/witness.c",
 		"browser/hop/compiler-cli.mjs", "hop/native/test-sidecars.mjs", "hop/native/test-worker.mjs");
 	for (const file of ["hop/native/worker.zig", "hop/native/fixture/sidecar/echo.ts", "browser/hop/compiler-cli.mjs"]) {
@@ -934,6 +1055,82 @@ test("a release over 500 paths keeps full fallback and both revisions' evidence 
 		for (const { platform, suite } of analyze(base, head, batch).recommendations) union.add(platform + "/" + suite);
 	}
 	assert.deepEqual(new Set(r.recommendations.map(s => s.platform + "/" + s.suite)), union);
+});
+
+test("Studio follows packaged code and workload files while keeping driver changes on their native hosts", () => {
+	const perf = "package/scripts/perf/";
+	const app = perf + "app/";
+	const entry = app + "studio.py";
+	const old = { revision: "old", files: new Map([
+		[entry, ""], [app + "input/driver.m", ""], [app + "metal.py", ""],
+		[perf + "history.mjs", ""], [perf + "run.mjs", 'import "./history.mjs";'],
+		[src + "hop/native/spark-bundle.mjs", ""], [src + "core/main.zig", ""],
+	]), inputPaths: new Set(["templates/spark-ui-kitchen-sink/view.html", app + "editor/style.css"]) };
+	const tree = { revision: "desktop", files: new Map([...old.files,
+		[app + "published.mjs", 'import "../../verify-architecture-devkit.mjs";'],
+		["package/scripts/verify-architecture-devkit.mjs", ""], [app + "input/main.ts", ""],
+		[app + "linux.py", ""], [app + "windows.py", ""], [app + "windows_driver.cpp", ""],
+		[app + "windows_test.py", ""], [app + "test_linux.py", ""], [app + "test_desktop.py", ""],
+		[src + "native/win/nativeWrapper.cpp", '#include "view.h"'], [src + "native/win/view.h", ""],
+		[src + "hop/native/component_linux.cpp", ""], [src + "hop/native/presenter.mm", ""],
+	]), inputPaths: new Set([...old.inputPaths, ".github/workflows/performance.yml", app + "input/view.html"]) };
+	for (const file of [entry, app + "input/main.ts", ...tree.inputPaths, perf + "history.mjs",
+		src + "core/main.zig", src + "hop/native/spark-bundle.mjs", "package/scripts/verify-architecture-devkit.mjs"]) {
+		const result = analyze(old, tree, [file]);
+		assert.deepEqual(targets(result, "spark-studio"), ["linux", "macos", "win"], file);
+		assert.equal(result.recommendations.find(s => s.suite === "spark-studio" && s.platform === "win").revision, "desktop");
+	}
+	assert.deepEqual(targets(analyze(old, old, [entry]), "spark-studio"), ["macos"]);
+	for (const [file, target] of [
+		[app + "windows_driver.cpp", "win"], [app + "linux.py", "linux"], [app + "input/driver.m", "macos"],
+		[src + "native/win/view.h", "win"], [src + "hop/native/component_linux.cpp", "linux"],
+		[src + "hop/native/presenter.mm", "macos"],
+	]) {
+		assert.deepEqual(targets(analyze(tree, tree, [file]), "spark-studio"), [target], file);
+	}
+	const change = analyze(tree, tree, [app + "windows_driver.cpp", app + "linux.py"]);
+	assert.deepEqual(targets(change, "spark-studio"), ["linux", "win"]);
+	assert.ok(change.testFiles.includes(app + "windows_test.py") && change.testFiles.includes(app + "test_linux.py"));
+	assert.deepEqual(targets(change, "performance-contracts"), ["linux", "win"]);
+	assert.ok(change.fallback.length);
+});
+
+test("scene checks follow the host compositor, include path and CPU benchmark on Linux and Windows", () => {
+	const perf = "package/scripts/perf/";
+	const native = src + "hop/native/";
+	const tree = { revision: "scene", files: new Map([
+		[native + "scene_input.h", '#include "scene_slot.h"'], [native + "scene_slot.h", ""],
+		[native + "pass_presenter.h", ""], [native + "platform.cpp", '#include "pass_presenter.h"'],
+		[native + "presenter.zig", ""], [perf + "scene/scene.cpp", '#include "pass_presenter.h"\n#include "scene_input.h"'],
+		[perf + "scene/bench.mjs", 'import "./summary.mjs";'], [perf + "scene/summary.mjs", ""],
+		[perf + "run.mjs", ""], [perf + "scene/summary.test.mjs", 'import "./summary.mjs";'],
+	]), inputPaths: new Set([".github/actions/spark-scene/action.yml", ".github/workflows/spark-host.yml"]) };
+	for (const input of [...tree.files.keys(), ...tree.inputPaths]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "spark-host"), ["linux", "win"], input);
+		assert.deepEqual(targets(result, "spark-scene"), ["linux", "win"], input);
+	}
+	const nested = analyze(tree, tree, [native + "scene_slot.h"]);
+	assert.deepEqual(nested.recommendations.find(r => r.suite === "spark-scene").chain, [
+		native + "scene_slot.h", native + "scene_input.h", perf + "scene/scene.cpp", perf + "scene/bench.mjs",
+	]);
+});
+
+test("native RPC follows the instrumented revisions, named Zig SDK import, and bridge fragment", () => {
+	const rpc = "package/scripts/perf/rpc/";
+	const native = src + "hop/native/";
+	const old = { revision: "old", files: new Map([
+		[native + "views.zig", 'const loop = @import("loop.zig"); const sdk = @import("electrobun");'],
+		[native + "loop.zig", ""], [src + "sdks/zig/electrobun.zig", ""],
+	]) };
+	const tree = { revision: "new", files: new Map([...old.files, [rpc + "bench.mjs", ""], [rpc + "benchmark.c", ""]]),
+		inputPaths: new Set([rpc + "bridge.zig.part", ".github/workflows/performance.yml"]) };
+	for (const file of [...tree.files.keys(), ...tree.inputPaths]) {
+		const result = analyze(old, tree, [file]);
+		assert.deepEqual(targets(result, "spark-rpc"), ["macos"], file);
+		assert.equal(result.recommendations.find(r => r.suite === "spark-rpc").revision, "new");
+		assert.equal(result.requiredCoverage, "full");
+	}
 });
 
 test("advisory limits discard partial results and preserve the compared revisions", () => {

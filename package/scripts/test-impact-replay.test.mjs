@@ -61,6 +61,18 @@ test("maps by job and step together and leaves infrastructure failures unmapped"
 	assert.equal(groupFor("ui-core / other", "Test"), null);
 });
 
+test("only the Linux Windows fixture contract can be scored in the release producer", () => {
+	const producer = "windows-core / build-core-tests";
+	const contract = "Test synchronization package contracts";
+	assert.equal(groupFor(producer, contract), "linux/windows-core-fixtures");
+	for (const step of ["Cross-compile all Windows synchronization fixtures", "Run actions/upload-artifact@v6", contract + " logs"]) {
+		assert.equal(groupFor(producer, step), null);
+	}
+	assert.equal(groupFor(producer + " diagnostic", contract), null);
+	assert.equal(groupFor("core-architecture / build-core-tests", contract), null);
+	assert.equal(groupFor("build (windows-11-arm)", "Stage the same-run Windows Core fixtures"), null);
+});
+
 test("all pages preserve the first failure after retry and deduplicate carried-forward jobs", () => {
 	const failing = job(1, "ui-core / linux-arm64", "Test", { conclusion: "failure",
 		steps: [{ name: "Test", conclusion: "failure" }, { name: "Upload", conclusion: "failure" }] });
@@ -88,6 +100,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[win, "Test Go Kitchen callback isolation", "win/test:go-webview-observations"],
 		[linux, "Test Zig Kitchen callback isolation", "linux/test:zig-webview-observations"],
 		[mac, "Test packaged Spark sidecars in both optimization modes", "macos/spark-sidecars"],
+		[linux, "Test packaged Spark sidecars in both optimization modes", "linux/spark-sidecars"],
+		[win, "Test packaged Spark sidecars in both optimization modes", "win/spark-sidecars"],
 		[mac, "Verify Spark bitmap and Metal presenter pixels", "macos/spark-metal-presenters"],
 		[linux, "Verify Spark native UI presenters", "linux/spark-native-presenters"],
 		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
@@ -109,7 +123,7 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		assert.equal(groupFor("test-vm / test:vm (macos-26)", step), null);
 		assert.equal(groupFor(name, step + " diagnostics"), null);
 	}
-	assert.equal(groupFor(linux, "Test packaged Spark sidecars in both optimization modes"), null);
+	assert.equal(groupFor("build (unknown)", "Test packaged Spark sidecars in both optimization modes"), null);
 	assert.equal(groupFor(mac, "Verify Spark native UI presenters"), null);
 	assert.equal(groupFor(win, "Verify Spark bitmap and Metal presenter pixels"), null);
 	assert.equal(groupFor(linux, "Test Windows release validation contract"), null);

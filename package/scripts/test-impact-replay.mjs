@@ -29,7 +29,7 @@ const mappings = [
 	["build (", "headless-installer", /^Test unattended installation with native release artifacts$/],
 	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Linux$/, ["linux"]],
 	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Windows$/, ["win"]],
-	["build (", "spark-sidecars", /^Test packaged Spark sidecars in both optimization modes$/, ["macos"]],
+	["build (", "spark-sidecars", /^Test packaged Spark sidecars in both optimization modes$/],
 	["build (", "spark-sockets", /^Verify Spark socket delivery on Windows and macOS$/, ["macos", "win"]],
 	["build (", "spark-sdk", /^Verify portable Spark SDK and projected Zig host$/, ["linux"]],
 	["build (", "spark-metal-presenters", /^Verify Spark bitmap and Metal presenter pixels$/, ["macos"]],
@@ -44,6 +44,10 @@ const mappings = [
 ];
 
 export function groupFor(job, step) {
+	// The reusable producer has no matrix label. Only its Linux contract
+	// tests count here. Compilation, packaging and transfer remain unmapped.
+	if (job === "windows-core / build-core-tests" && step === "Test synchronization package contracts")
+		return "linux/windows-core-fixtures";
 	const platform = job === "warren / browser" ? "linux" :
 		/\b(ubuntu|linux)-/.test(job) ? "linux" :
 		/\bmacos-/.test(job) ? "macos" :
