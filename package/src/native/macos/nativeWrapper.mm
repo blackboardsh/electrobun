@@ -43,6 +43,7 @@ static bool wgpuDebugEnabled() {
 #include "dock.h"
 #include "window_geometry.h"
 #include "window_controls.h"
+#include "save_as.h"
 #include "window_input.h"
 #include "text_drag.h"
 #import <UserNotifications/UserNotifications.h>
@@ -8010,6 +8011,8 @@ private:
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
   (void)notification;
+  g_eventLoopStopping.store(true);
+  electrobun::closeSavePanels(nil);
   g_displayChanges.set(nullptr);
   electrobunResetDock(NSApp);
 }
@@ -8118,6 +8121,7 @@ private:
     ElectrobunWindow *host = (ElectrobunWindow *)window;
     host.webFocusClosing = YES;
     host.reportedWebFocus = nil;
+    electrobun::closeSavePanels(window);
     electrobun::windowClosing(window);
   }
   if (self.closeHandler) {
@@ -8339,6 +8343,7 @@ extern "C" void stopEventLoop() {
     // dispatch_async to the main queue is processed by CefRunMessageLoop().
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
       CefQuitMessageLoop();
@@ -8348,6 +8353,7 @@ extern "C" void stopEventLoop() {
     // Post a dummy event to ensure the run loop wakes up and processes the stop
     dispatch_async(dispatch_get_main_queue(), ^{
       g_displayChanges.set(nullptr);
+      electrobun::closeSavePanels(nil);
       shutdownNotifications();
       electrobunResetDock(NSApp);
       [[NSApplication sharedApplication] stop:nil];
@@ -10060,6 +10066,19 @@ extern "C" void showNotification(const char *title, const char *body,
   runOnMainThreadSyncVoid(^{
     if (!g_eventLoopStopping.load()) [getNotificationController() submit:options];
   });
+}
+
+extern "C" uint32_t electrobunNativeSaveAs(void *window, uint32_t windowId,
+    const char *folder, const char *filename, const char *extensions,
+    uint64_t token, EBSaveDone done) {
+  return electrobun::saveAs(window, windowId, folder, filename, extensions, token, done,
+    g_eventLoopStopping, [](void *ptr, uint32_t id) {
+      return electrobun::liveWindow(ptr, id, identifyWindow);
+    }, []() -> NSSavePanel * { return [NSSavePanel savePanel]; });
+}
+
+extern "C" void electrobunNativeCancelSaveAs(uint64_t token) {
+  electrobun::cancelSaveAs(token);
 }
 
 extern "C" const char *openFileDialog(const char *startingFolder,

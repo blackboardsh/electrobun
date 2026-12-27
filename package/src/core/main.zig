@@ -3066,7 +3066,9 @@ fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
         ownership.closed(&window_registry, window_id, removed.value.links);
         close_handler = removed.value.close_handler;
     }
+    const dismiss_save_dialog = save_dialogs.remove(window_id);
     window_registry_mutex.unlock(coreIo());
+    if (dismiss_save_dialog) |dismiss| dismiss.run();
 
     // Dispatch the close notification before removing remaining children.
     // Threadsafe runtime callbacks may deliver it asynchronously: native UI
@@ -3172,6 +3174,7 @@ export fn electrobun_core_run_main_thread(
         name,
         if (install_root_name) |value| value.ptr else channel,
     );
+    shutdownSaveAs();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(500);
     updaterShutdown();
@@ -5034,6 +5037,242 @@ export fn isDockIconVisible() bool {
     return is_dock_icon_visible();
 }
 
+const save_as = @import("save_as.zig");
+var save_dialogs: save_as.Registry = .{};
+
+export fn electrobunSaveAs(owner: u32, folder: ?[*:0]const u8, filename: ?[*:0]const u8, extensions: ?[*:0]const u8, wake: ?save_as.Wake, out: ?*u64) api.Status {
+    return startSaveAs(owner, folder orelse "", filename orelse "", extensions orelse "", wake, out, lookupOptionalNativeSymbol);
+}
+
+fn startSaveAs(owner: u32, folder: [*:0]const u8, filename: [*:0]const u8, extensions: [*:0]const u8, wake: ?save_as.Wake, out: ?*u64, comptime lookup: anytype) api.Status {
+    const handle = out orelse return .invalid_argument;
+    handle.* = 0;
+    if (!save_as.valid(folder, filename, extensions)) return .invalid_argument;
+    if (owner == 0) return .invalid_handle;
+    const start = lookup(save_as.Start, "electrobunNativeSaveAs") orelse return .unavailable;
+    const cancel = lookup(save_as.Cancel, "electrobunNativeCancelSaveAs") orelse return .unavailable;
+    const io = coreIo();
+    const window, const token = blk: {
+        window_registry_mutex.lockUncancelable(io);
+        defer window_registry_mutex.unlock(io);
+        if (save_dialogs.closed) return .closed;
+        const state = window_registry.get(owner) orelse return .invalid_handle;
+        const ptr = state.ptr orelse return .invalid_handle;
+        const id = save_dialogs.reserve(owner, cancel, wake) orelse return .would_block;
+        break :blk .{ ptr, id };
+    };
+
+    // Native code may complete inline or close the owner before returning.
+    const result = windowStatus(start(window, owner, folder, filename, extensions, token, saveAsDone));
+    window_registry_mutex.lockUncancelable(io);
+    const entry = save_dialogs.find(token) orelse {
+        window_registry_mutex.unlock(io);
+        if (result == .ok) cancel(token);
+        return .invalid_handle;
+    };
+    if (result != .ok) {
+        _ = save_dialogs.remove(owner);
+        window_registry_mutex.unlock(io);
+        return result;
+    }
+    handle.* = token;
+    entry.published = true;
+    const notify = if (entry.status != .would_block) wake else null;
+    window_registry_mutex.unlock(io);
+    if (notify) |dispatch| dispatch(token);
+    return .ok;
+}
+
+fn saveAsDone(token: u64, code: u32, path: ?[*:0]const u8) callconv(.c) void {
+    const io = coreIo();
+    window_registry_mutex.lockUncancelable(io);
+    const notify = if (save_dialogs.find(token)) |entry| entry.complete(code, path) else null;
+    window_registry_mutex.unlock(io);
+    if (notify) |dispatch| dispatch(token);
+}
+
+export fn electrobunReadSaveAs(owner: u32, token: u64, dst: ?[*]u8, capacity: u32, out_length: ?*u32) api.Status {
+    const length = out_length orelse return .invalid_argument;
+    length.* = 0;
+    if (dst == null and capacity != 0) return .invalid_argument;
+    const io = coreIo();
+    window_registry_mutex.lockUncancelable(io);
+    defer window_registry_mutex.unlock(io);
+    const entry = save_dialogs.owned(owner, token) orelse return .invalid_handle;
+    return entry.read(dst, capacity, length);
+}
+
+export fn electrobunCancelSaveAs(owner: u32, token: u64) api.Status {
+    const io = coreIo();
+    const dismiss, const notify = blk: {
+        window_registry_mutex.lockUncancelable(io);
+        defer window_registry_mutex.unlock(io);
+        const entry = save_dialogs.owned(owner, token) orelse return .invalid_handle;
+        if (entry.status != .would_block) return .ok;
+        entry.status = .cancelled;
+        break :blk .{ entry.dismiss(), entry.wake };
+    };
+    dismiss.run();
+    if (notify) |dispatch| dispatch(token);
+    return .ok;
+}
+
+export fn electrobunReleaseSaveAs(owner: u32, token: u64) api.Status {
+    const io = coreIo();
+    window_registry_mutex.lockUncancelable(io);
+    defer window_registry_mutex.unlock(io);
+    const entry = save_dialogs.owned(owner, token) orelse return .invalid_handle;
+    if (entry.status == .would_block) return .would_block;
+    _ = save_dialogs.remove(owner);
+    return .ok;
+}
+
+fn shutdownSaveAs() void {
+    const io = coreIo();
+    var pending: [save_as.limit]save_as.Dismiss = undefined;
+    var count: usize = 0;
+    window_registry_mutex.lockUncancelable(io);
+    save_dialogs.closed = true;
+    for (&save_dialogs.entries) |*slot| {
+        const entry = slot.* orelse continue;
+        if (save_dialogs.remove(entry.owner)) |dismiss| {
+            pending[count] = dismiss;
+            count += 1;
+        }
+    }
+    window_registry_mutex.unlock(io);
+    for (pending[0..count]) |dismiss| dismiss.run();
+}
+
+test "Save As publishes once, owns results and dismisses on teardown" {
+    const Mock = struct {
+        const path = if (builtin.os.tag == .windows) "C:\\folder\\résumé.txt" else "/folder/résumé.txt";
+        var token: u64 = 0;
+        var notifications: usize = 0;
+        var dismissals: usize = 0;
+        var response: u32 = 0;
+        var complete_inline = false;
+        var close_inline = false;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeSaveAs")) return start;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeCancelSaveAs")) return cancel;
+            return null;
+        }
+        fn start(ptr: WindowPtr, id: u32, _: [*:0]const u8, _: [*:0]const u8, _: [*:0]const u8, handle: u64, done: save_as.Done) callconv(.c) u32 {
+            std.debug.assert(getWindowPointer(id) == ptr);
+            if (complete_inline) {
+                var bytes = path.*;
+                done(handle, 0, &bytes);
+                @memset(&bytes, 'x');
+            }
+            if (close_inline) windowCloseTrampoline(id);
+            return response;
+        }
+        fn cancel(handle: u64) callconv(.c) void {
+            dismissals += 1;
+            saveAsDone(handle, 0, path); // reentrant late completion
+        }
+        fn wake(handle: u64) callconv(.c) void {
+            std.debug.assert(handle == token);
+            var len: u32 = 0;
+            std.debug.assert(electrobunReadSaveAs(1, handle, null, 0, &len) != .would_block);
+            notifications += 1;
+        }
+        fn request() api.Status {
+            return startSaveAs(1, "", "name.txt", "txt", wake, &token, lookup);
+        }
+    };
+    const t = std.testing;
+    const previous = window_registry;
+    window_registry = .init(t.allocator);
+    defer {
+        shutdownSaveAs();
+        save_dialogs = .{};
+        window_registry.deinit();
+        window_registry = previous;
+    }
+    var id: u8 = 0;
+    var state = std.mem.zeroes(WindowState);
+    state.ptr = &id;
+    try t.expectEqual(.invalid_handle, Mock.request());
+    try window_registry.put(1, state);
+    Mock.response = 8;
+    try t.expectEqual(.would_block, Mock.request());
+    try t.expectEqual(0, Mock.token);
+    Mock.response = 0;
+    Mock.complete_inline = true;
+    try t.expectEqual(.ok, Mock.request());
+    try t.expectEqual(1, Mock.notifications);
+    const first = Mock.token;
+    var len: u32 = 42;
+    try t.expectEqual(.invalid_handle, electrobunReadSaveAs(2, first, null, 0, &len));
+    try t.expectEqual(0, len);
+    try t.expectEqual(.invalid_handle, electrobunCancelSaveAs(2, first));
+    try t.expectEqual(.invalid_handle, electrobunReleaseSaveAs(2, first));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, first));
+    try t.expectEqual(.buffer_too_small, electrobunReadSaveAs(1, first, null, 0, &len));
+    try t.expectEqual(Mock.path.len, len);
+    var buffer: [Mock.path.len]u8 = undefined;
+    try t.expectEqual(.ok, electrobunReadSaveAs(1, first, &buffer, buffer.len, &len));
+    try t.expectEqualStrings(Mock.path, &buffer);
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, first));
+    try t.expectEqual(.invalid_handle, electrobunReleaseSaveAs(1, first));
+    Mock.complete_inline = false;
+    try t.expectEqual(.ok, Mock.request());
+    const second = Mock.token;
+    try t.expect(first != second);
+    var other: u64 = 1;
+    try t.expectEqual(.would_block, startSaveAs(1, "", "", "", null, &other, Mock.lookup));
+    try t.expectEqual(0, other);
+    saveAsDone(first, 3, null);
+    try t.expectEqual(.would_block, electrobunReadSaveAs(1, second, null, 0, &len));
+    try t.expectEqual(.would_block, electrobunReleaseSaveAs(1, second));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, second));
+    try t.expectEqual(.ok, electrobunCancelSaveAs(1, second));
+    try t.expectEqual(.cancelled, electrobunReadSaveAs(1, second, null, 0, &len));
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, second));
+    try t.expectEqual(2, Mock.notifications);
+    try t.expectEqual(1, Mock.dismissals);
+    try t.expectEqual(.ok, Mock.request());
+    saveAsDone(Mock.token, 0, "relative");
+    try t.expectEqual(.failed, electrobunReadSaveAs(1, Mock.token, null, 0, &len));
+    try t.expectEqual(.ok, electrobunReleaseSaveAs(1, Mock.token));
+    try t.expectEqual(.ok, Mock.request());
+    windowCloseTrampoline(1);
+    try t.expectEqual(.invalid_handle, electrobunReadSaveAs(1, Mock.token, null, 0, &len));
+    try t.expectEqual(2, Mock.dismissals);
+    try window_registry.put(1, state);
+    Mock.close_inline = true;
+    try t.expectEqual(.invalid_handle, Mock.request());
+    try t.expectEqual(0, Mock.token);
+    try t.expectEqual(3, Mock.dismissals);
+    try window_registry.put(1, state);
+    Mock.close_inline = false;
+    const Race = struct {
+        fn finish(handle: u64) void {
+            saveAsDone(handle, 0, Mock.path);
+        }
+    };
+    for (0..32) |_| {
+        const before = Mock.notifications;
+        try t.expectEqual(.ok, Mock.request());
+        const worker = try std.Thread.spawn(.{}, Race.finish, .{Mock.token});
+        const cancelled = electrobunCancelSaveAs(1, Mock.token);
+        worker.join();
+        try t.expectEqual(.ok, cancelled);
+        try t.expectEqual(before + 1, Mock.notifications);
+        const status = electrobunReadSaveAs(1, Mock.token, &buffer, buffer.len, &len);
+        try t.expect(status == .ok or status == .cancelled);
+        try t.expectEqual(.ok, electrobunReleaseSaveAs(1, Mock.token));
+    }
+    const before_shutdown = Mock.dismissals;
+    try t.expectEqual(.ok, Mock.request());
+    shutdownSaveAs();
+    try t.expectEqual(before_shutdown + 1, Mock.dismissals);
+    try t.expectEqual(35, Mock.notifications);
+    try t.expectEqual(.closed, Mock.request());
+}
+
 export fn openFileDialog(
     starting_folder: [*:0]const u8,
     allowed_file_types: [*:0]const u8,
@@ -5856,6 +6095,7 @@ export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
 }
 
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
+    shutdownSaveAs();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(@intCast(std.math.clamp(timeout_ms, 0, 500)));
     updaterShutdown();
@@ -5885,6 +6125,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
 }
 
 export fn stopEventLoop() void {
+    shutdownSaveAs();
     _ = electrobunSetDisplayChangeHandler(null);
     clearLastError();
     const StopEventLoopFn = *const fn () callconv(.c) void;
@@ -5903,6 +6144,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 }
 
 export fn forceExit(code: c_int) void {
+    shutdownSaveAs();
     shutdownLaunchEvents();
     _ = electrobunSidecarShutdown(0);
     updaterShutdown();

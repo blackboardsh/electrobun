@@ -83,6 +83,7 @@ export function desktopImports(memory, string, enqueue, snapshot) {
     updater: () => 0,
     // Simulated desktops cannot inspect login items or restart the app.
     appLifecycle: () => -1,
+    saveAs: () => -1,
     insights: () => 0,
     onReady: (handler) => send('onReady', string(handler)),
     onReopen: (handler) => send('onReopen', string(handler)),

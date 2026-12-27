@@ -168,6 +168,10 @@ pub const LoginItemResult = struct {
     denied: bool,
 };
 
+fn validText(text: []const u8) bool {
+    return std.mem.indexOfScalar(u8, text, 0) == null and std.unicode.utf8ValidateSlice(text);
+}
+
 pub const InstanceOptions = struct {
     identifier: []const u8,
     channel: []const u8,
@@ -176,10 +180,6 @@ pub const InstanceOptions = struct {
     argv: []const []const u8,
     /// Omit to use the original launcher working directory.
     cwd: ?[]const u8 = null,
-
-    fn validText(text: []const u8) bool {
-        return std.mem.indexOfScalar(u8, text, 0) == null and std.unicode.utf8ValidateSlice(text);
-    }
 
     fn validate(options: InstanceOptions) !void {
         if (options.identifier.len == 0) return error.InvalidArgument;
@@ -522,6 +522,19 @@ pub const StorageType = enum {
     webSQL,
     cache,
     all,
+};
+
+pub const SaveAsWakeHandler = *const fn (token: u64) callconv(.c) void;
+
+pub const SaveAsOptions = struct {
+    /// Absolute starting folder or empty for the system default.
+    folder: []const u8 = "",
+    /// Suggested filename without a directory.
+    filename: []const u8 = "",
+    /// Comma-separated hints such as "txt,md,tar.gz".
+    extensions: []const u8 = "",
+
+    pub const max_path_bytes = 131072;
 };
 
 pub const OpenFileDialogOptions = struct {
@@ -1239,7 +1252,7 @@ pub const SidecarOptions = struct {
     env: std.json.ArrayHashMap([]const u8) = .{},
 
     fn validate(text: []const u8) !void {
-        if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.InvalidArgument;
+        if (!validText(text)) return error.InvalidArgument;
     }
 
     fn encode(options: SidecarOptions, buffer: []u8) ![]const u8 {
@@ -1517,6 +1530,9 @@ pub const Core = struct {
     const ClipboardAvailableFormatsFn = *const fn () callconv(.c) ?[*:0]const u8;
     const SetApplicationMenuFn = *const fn ([*:0]const u8, ?StatusItemHandler) callconv(.c) void;
     const ShowContextMenuFn = *const fn ([*:0]const u8, ?StatusItemHandler) callconv(.c) void;
+    const SaveAsFn = *const fn (u32, [*:0]const u8, [*:0]const u8, [*:0]const u8, ?SaveAsWakeHandler, *u64) callconv(.c) u32;
+    const ReadSaveAsFn = *const fn (u32, u64, ?[*]u8, u32, *u32) callconv(.c) u32;
+    const SaveAsActionFn = *const fn (u32, u64) callconv(.c) u32;
     const OpenFileDialogFn = *const fn ([*:0]const u8, [*:0]const u8, c_int, c_int, c_int) callconv(.c) ?[*:0]const u8;
     const ShowMessageBoxFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, [*:0]const u8, c_int, c_int) callconv(.c) c_int;
     const SetGlobalShortcutCallbackFn = *const fn (?GlobalShortcutHandler) callconv(.c) void;
@@ -1679,6 +1695,10 @@ pub const Core = struct {
         clipboard_available_formats: ClipboardAvailableFormatsFn,
         set_application_menu: SetApplicationMenuFn,
         show_context_menu: ShowContextMenuFn,
+        save_as: ?SaveAsFn,
+        read_save_as: ?ReadSaveAsFn,
+        cancel_save_as: ?SaveAsActionFn,
+        release_save_as: ?SaveAsActionFn,
         open_file_dialog: OpenFileDialogFn,
         show_message_box: ShowMessageBoxFn,
         set_global_shortcut_callback: SetGlobalShortcutCallbackFn,
@@ -1860,6 +1880,10 @@ pub const Core = struct {
                 .clipboard_available_formats = lib.lookup(ClipboardAvailableFormatsFn, "clipboardAvailableFormats") orelse return error.MissingCoreSymbol,
                 .set_application_menu = lib.lookup(SetApplicationMenuFn, "setApplicationMenu") orelse return error.MissingCoreSymbol,
                 .show_context_menu = lib.lookup(ShowContextMenuFn, "showContextMenu") orelse return error.MissingCoreSymbol,
+                .save_as = lib.lookup(SaveAsFn, "electrobunSaveAs"),
+                .read_save_as = lib.lookup(ReadSaveAsFn, "electrobunReadSaveAs"),
+                .cancel_save_as = lib.lookup(SaveAsActionFn, "electrobunCancelSaveAs"),
+                .release_save_as = lib.lookup(SaveAsActionFn, "electrobunReleaseSaveAs"),
                 .open_file_dialog = lib.lookup(OpenFileDialogFn, "openFileDialog") orelse return error.MissingCoreSymbol,
                 .show_message_box = lib.lookup(ShowMessageBoxFn, "showMessageBox") orelse return error.MissingCoreSymbol,
                 .set_global_shortcut_callback = lib.lookup(SetGlobalShortcutCallbackFn, "setGlobalShortcutCallback") orelse return error.MissingCoreSymbol,
@@ -3056,6 +3080,59 @@ pub const Core = struct {
         const path_z = try self.dupeZ(path);
         defer self.allocator.free(path_z);
         return self.symbols.open_path(path_z.ptr);
+    }
+
+    /// Start one asynchronous dialog per live window. Options are copied.
+    /// A non-null wake must be a permanent dispatcher that only queues tokens.
+    /// It may run on any thread before saveAs returns. Window teardown can
+    /// invalidate the token without a wake. Cancel then release if abandoned.
+    pub fn saveAs(self: *Core, window_id: u32, options: SaveAsOptions, wake: ?SaveAsWakeHandler) !u64 {
+        const start = self.symbols.save_as orelse return error.Unavailable;
+        if (self.symbols.read_save_as == null or self.symbols.cancel_save_as == null or self.symbols.release_save_as == null) return error.Unavailable;
+        if (window_id == 0 or options.folder.len > SaveAsOptions.max_path_bytes or
+            options.filename.len > 255 or options.extensions.len > 2047 or
+            !validText(options.folder) or !validText(options.filename) or !validText(options.extensions)) return error.InvalidArgument;
+        const folder = try self.dupeZ(options.folder);
+        defer self.allocator.free(folder);
+        const filename = try self.dupeZ(options.filename);
+        defer self.allocator.free(filename);
+        const extensions = try self.dupeZ(options.extensions);
+        defer self.allocator.free(extensions);
+        var token: u64 = 0;
+        try checkCoreStatus(start(window_id, folder.ptr, filename.ptr, extensions.ptr, wake, &token));
+        if (token == 0) return error.ElectrobunCoreFailure;
+        return token;
+    }
+
+    /// Read a repeatable absolute UTF-8 path without a NUL terminator.
+    /// While pending, error.WouldBlock means wait for a wake. Once ready,
+    /// an empty or short buffer returns error.BufferTooSmall and the size.
+    pub fn readSaveAs(self: *Core, window_id: u32, token: u64, buffer: []u8, out_length: *u32) !void {
+        out_length.* = 0;
+        const read = self.symbols.read_save_as orelse return error.Unavailable;
+        const capacity: u32 = @intCast(@min(buffer.len, SaveAsOptions.max_path_bytes));
+        var len: u32 = 0;
+        const status = read(window_id, token, if (capacity == 0) null else buffer.ptr, capacity, &len);
+        if (status == 7) {
+            if (len <= capacity or len > SaveAsOptions.max_path_bytes) return error.ElectrobunCoreFailure;
+            out_length.* = len;
+        }
+        try checkCoreStatus(status);
+        if (len == 0 or len > capacity or !validText(buffer[0..len]) or !std.fs.path.isAbsolute(buffer[0..len])) return error.ElectrobunCoreFailure;
+        out_length.* = len;
+    }
+
+    /// The first terminal outcome wins, including a prior selection.
+    pub fn cancelSaveAs(self: *Core, window_id: u32, token: u64) !void {
+        const cancel = self.symbols.cancel_save_as orelse return error.Unavailable;
+        try checkCoreStatus(cancel(window_id, token));
+    }
+
+    /// Release after a terminal read (including cancellation) or cancel.
+    /// Pending dialogs return error.WouldBlock.
+    pub fn releaseSaveAs(self: *Core, window_id: u32, token: u64) !void {
+        const release = self.symbols.release_save_as orelse return error.Unavailable;
+        try checkCoreStatus(release(window_id, token));
     }
 
     pub fn openFileDialog(self: *Core, options: OpenFileDialogOptions) ![]u8 {
@@ -5089,4 +5166,114 @@ test "relaunch validates before approval and calls Core only after approval" {
     try std.testing.expectError(error.Denied, core.relaunch(args, Native.approve));
     try core.relaunch(args, Native.approve);
     try std.testing.expectEqual(2, Native.calls);
+}
+
+test "Save As handles early wakes, repeated reads and cancellation without blocking" {
+    const Native = struct {
+        const path = if (builtin.os.tag == .windows) "C:\\docs\\🐇.md" else "/docs/🐇.md";
+        const id: u64 = 0x100000001;
+        var queued: u64 = 0;
+        var status: u32 = 6;
+        var starts: usize = 0;
+        fn wake(token: u64) callconv(.c) void {
+            queued = token;
+        }
+        fn start(window: u32, folder: [*:0]const u8, name: [*:0]const u8, extensions: [*:0]const u8, cb: ?SaveAsWakeHandler, out: *u64) callconv(.c) u32 {
+            starts += 1;
+            if (window != 42 or folder[0] != 0 or !std.mem.eql(u8, std.mem.span(name), "🐇.md") or
+                !std.mem.eql(u8, std.mem.span(extensions), "txt,md,tar.gz")) return 5;
+            if (status != 6) return 8;
+            out.* = id;
+            status = if (cb == null) 8 else 0;
+            if (cb) |dispatch| dispatch(out.*);
+            return 0;
+        }
+        fn read(window: u32, token: u64, bytes: ?[*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            if (window != 42 or token != id) return 6;
+            if (status != 0) return status;
+            if ((bytes == null) != (capacity == 0)) return 5;
+            len.* = path.len;
+            if (capacity < path.len) return 7;
+            @memcpy(bytes.?[0..path.len], path);
+            return 0;
+        }
+        fn cancel(window: u32, token: u64) callconv(.c) u32 {
+            if (window != 42 or token != id or status == 6) return 6;
+            if (status == 8) status = 3;
+            return 0;
+        }
+        fn release(window: u32, token: u64) callconv(.c) u32 {
+            if (window != 42 or token != id or status == 6) return 6;
+            if (status == 8) return 8;
+            status = 6;
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.allocator = std.testing.allocator;
+    core.symbols.save_as = null;
+    try std.testing.expectError(error.Unavailable, core.saveAs(42, .{}, null));
+    core.symbols.save_as = Native.start;
+    core.symbols.read_save_as = Native.read;
+    core.symbols.cancel_save_as = Native.cancel;
+    core.symbols.release_save_as = null;
+    try std.testing.expectError(error.Unavailable, core.saveAs(42, .{}, null));
+    core.symbols.release_save_as = Native.release;
+    try std.testing.expectError(error.InvalidArgument, core.saveAs(42, .{ .filename = "a\x00b" }, null));
+    try std.testing.expectError(error.InvalidArgument, core.saveAs(42, .{ .folder = "\xff" }, null));
+    try std.testing.expectError(error.InvalidArgument, core.saveAs(42, .{ .extensions = "txt\x00" }, null));
+    try std.testing.expectEqual(0, Native.starts);
+    const options: SaveAsOptions = .{ .filename = "🐇.md", .extensions = "txt,md,tar.gz" };
+    const token = try core.saveAs(42, options, Native.wake);
+    try std.testing.expectEqual(Native.id, token);
+    try std.testing.expectEqual(token, Native.queued);
+    try std.testing.expectError(error.WouldBlock, core.saveAs(42, options, null));
+    try core.cancelSaveAs(42, token);
+    var len: u32 = undefined;
+    var buf: [Native.path.len]u8 = undefined;
+    try std.testing.expectError(error.InvalidHandle, core.readSaveAs(43, token, &buf, &len));
+    try std.testing.expectEqual(0, len);
+    try std.testing.expectError(error.BufferTooSmall, core.readSaveAs(42, token, &.{}, &len));
+    try std.testing.expectEqual(Native.path.len, len);
+    try std.testing.expectError(error.BufferTooSmall, core.readSaveAs(42, token, buf[0..2], &len));
+    for (0..2) |_| {
+        try core.readSaveAs(42, token, &buf, &len);
+        try std.testing.expectEqualStrings(Native.path, buf[0..len]);
+    }
+    try core.releaseSaveAs(42, token);
+    try std.testing.expectError(error.InvalidHandle, core.readSaveAs(42, token, &buf, &len));
+    const pending = try core.saveAs(42, options, null);
+    try std.testing.expectError(error.WouldBlock, core.readSaveAs(42, pending, &buf, &len));
+    try std.testing.expectError(error.WouldBlock, core.releaseSaveAs(42, pending));
+    try core.cancelSaveAs(42, pending);
+    try core.cancelSaveAs(42, pending);
+    try std.testing.expectError(error.Cancelled, core.readSaveAs(42, pending, &buf, &len));
+    try core.releaseSaveAs(42, pending);
+}
+
+test "Save As refuses malformed or oversized Core results" {
+    const Native = struct {
+        fn read(_: u32, token: u64, bytes: ?[*]u8, _: u32, len: *u32) callconv(.c) u32 {
+            len.* = 2;
+            switch (token) {
+                1 => {
+                    len.* = SaveAsOptions.max_path_bytes + 1;
+                    return 7;
+                },
+                2 => len.* = 3,
+                3 => @memcpy(bytes.?[0..2], "./"),
+                4 => @memcpy(bytes.?[0..2], "/\x00"),
+                else => @memcpy(bytes.?[0..2], "/\xff"),
+            }
+            return 0;
+        }
+    };
+    var core: Core = undefined;
+    core.symbols.read_save_as = Native.read;
+    var buf: [2]u8 = undefined;
+    for (1..6) |token| {
+        var len: u32 = 99;
+        try std.testing.expectError(error.ElectrobunCoreFailure, core.readSaveAs(1, token, &buf, &len));
+        try std.testing.expectEqual(0, len);
+    }
 }
