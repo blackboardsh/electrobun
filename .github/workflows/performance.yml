@@ -8,6 +8,9 @@ on:
         type: string
   schedule:
     - cron: '35 8 * * 2'
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
 permissions:
   contents: read
 jobs:
