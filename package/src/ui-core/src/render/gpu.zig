@@ -58,6 +58,11 @@ const Atlas = struct {
     shelf_h: u32 = 0,
     format_bpp: u32,
 
+    fn release(a: Atlas, api: *const wgpu.Api) void {
+        api.textureViewRelease(a.view);
+        api.textureRelease(a.tex);
+    }
+
     fn alloc(a: *Atlas, w: u32, h: u32) ?[2]u32 {
         if (w + 2 > a.size or h + 2 > a.size) return null;
         if (a.shelf_x + w + 1 > a.size) {
@@ -275,13 +280,16 @@ pub const Renderer = struct {
             .{ .binding = 5, .visibility = wgpu.shader_stage_fragment, .sampler = .{ .type = wgpu.sampler_binding_filtering } },
         };
         const bgl0 = api.deviceCreateBindGroupLayout(dev, &.{ .entry_count = e0.len, .entries = &e0 }) orelse return error.Layout;
+        errdefer api.bindGroupLayoutRelease(bgl0);
         // group 1: one texture (image / layer)
         const e1 = [_]wgpu.BindGroupLayoutEntry{
             .{ .binding = 0, .visibility = wgpu.shader_stage_fragment, .texture = .{ .sample_type = wgpu.texture_sample_float, .view_dimension = wgpu.view_dimension_2d } },
         };
         const bgl1 = api.deviceCreateBindGroupLayout(dev, &.{ .entry_count = e1.len, .entries = &e1 }) orelse return error.Layout;
+        errdefer api.bindGroupLayoutRelease(bgl1);
         const layouts = [_]wgpu.BindGroupLayout{ bgl0, bgl1 };
         const pl = api.deviceCreatePipelineLayout(dev, &.{ .bind_group_layout_count = 2, .bind_group_layouts = &layouts }) orelse return error.Layout;
+        defer api.pipelineLayoutRelease(pl);
         const blend = wgpu.BlendState{};
         const target_state = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat.bgra8_unorm, .blend = &blend }};
         const frag = wgpu.FragmentState{ .module = module, .entry_point = wgpu.StringView.from("fs_main"), .target_count = 1, .targets = &target_state };
@@ -291,6 +299,7 @@ pub const Renderer = struct {
             .primitive = .{ .topology = wgpu.topology_triangle_strip },
             .fragment = &frag,
         }) orelse return error.Pipeline;
+        errdefer api.renderPipelineRelease(pipeline);
 
         // blur: uniforms + source texture + sampler
         const eb = [_]wgpu.BindGroupLayoutEntry{
@@ -299,8 +308,10 @@ pub const Renderer = struct {
             .{ .binding = 2, .visibility = wgpu.shader_stage_fragment, .sampler = .{ .type = wgpu.sampler_binding_filtering } },
         };
         const blur_bgl = api.deviceCreateBindGroupLayout(dev, &.{ .entry_count = eb.len, .entries = &eb }) orelse return error.Layout;
+        errdefer api.bindGroupLayoutRelease(blur_bgl);
         const blur_layouts = [_]wgpu.BindGroupLayout{blur_bgl};
         const blur_pl = api.deviceCreatePipelineLayout(dev, &.{ .bind_group_layout_count = 1, .bind_group_layouts = &blur_layouts }) orelse return error.Layout;
+        defer api.pipelineLayoutRelease(blur_pl);
         const no_blend_target = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat.bgra8_unorm, .blend = null }};
         const blur_frag = wgpu.FragmentState{ .module = module, .entry_point = wgpu.StringView.from("fs_blur"), .target_count = 1, .targets = &no_blend_target };
         const blur_pipeline = api.deviceCreateRenderPipeline(dev, &.{
@@ -309,6 +320,7 @@ pub const Renderer = struct {
             .primitive = .{ .topology = wgpu.topology_triangle_list },
             .fragment = &blur_frag,
         }) orelse return error.Pipeline;
+        errdefer api.renderPipelineRelease(blur_pipeline);
         const blit_target = [_]wgpu.ColorTargetState{.{ .format = format, .blend = null }};
         const blit_frag = wgpu.FragmentState{ .module = module, .entry_point = wgpu.StringView.from("fs_blit"), .target_count = 1, .targets = &blit_target };
         const blit_pipeline = api.deviceCreateRenderPipeline(dev, &.{
@@ -317,11 +329,16 @@ pub const Renderer = struct {
             .primitive = .{ .topology = wgpu.topology_triangle_list },
             .fragment = &blit_frag,
         }) orelse return error.Pipeline;
+        errdefer api.renderPipelineRelease(blit_pipeline);
 
         const sampler = api.deviceCreateSampler(dev, &.{}) orelse return error.Sampler;
+        errdefer api.samplerRelease(sampler);
         const nearest = api.deviceCreateSampler(dev, &.{ .mag_filter = wgpu.filter_nearest, .min_filter = wgpu.filter_nearest }) orelse return error.Sampler;
+        errdefer api.samplerRelease(nearest);
         const uniforms = api.deviceCreateBuffer(dev, &.{ .usage = wgpu.buffer_usage_uniform | wgpu.buffer_usage_copy_dst, .size = @sizeOf(Uniforms) }) orelse return error.Buffer;
+        errdefer api.bufferRelease(uniforms);
         const blur_uniforms = api.deviceCreateBuffer(dev, &.{ .usage = wgpu.buffer_usage_uniform | wgpu.buffer_usage_copy_dst, .size = 256 * 64 }) orelse return error.Buffer;
+        errdefer api.bufferRelease(blur_uniforms);
 
         r.* = .{
             .gpa = gpa,
@@ -339,14 +356,20 @@ pub const Renderer = struct {
             .nearest = nearest,
             .uniforms = uniforms,
             .blur_uniforms = blur_uniforms,
-            .atlas = try r.makeAtlas(2048, wgpu.TextureFormat.r8_unorm, 1),
-            .color_atlas = try r.makeAtlas(1024, wgpu.TextureFormat.rgba8_unorm, 4),
+            .atlas = undefined,
+            .color_atlas = undefined,
             .lut = undefined,
             .lut_view = undefined,
             .dummy = undefined,
         };
+        r.atlas = try r.makeAtlas(2048, wgpu.TextureFormat.r8_unorm, 1);
+        errdefer r.atlas.release(api);
+        r.color_atlas = try r.makeAtlas(1024, wgpu.TextureFormat.rgba8_unorm, 4);
+        errdefer r.color_atlas.release(api);
         r.lut = api.deviceCreateTexture(dev, &.{ .usage = wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_dst, .size = .{ .width = 256, .height = 512 }, .format = wgpu.TextureFormat.rgba8_unorm }) orelse return error.Texture;
+        errdefer api.textureRelease(r.lut);
         r.lut_view = api.textureCreateView(r.lut, null) orelse return error.Texture;
+        errdefer api.textureViewRelease(r.lut_view);
         const white = [4]u8{ 255, 255, 255, 255 };
         r.dummy = try r.createImageTex(1, 1, &white);
         return r;
@@ -354,6 +377,7 @@ pub const Renderer = struct {
 
     fn makeAtlas(r: *Renderer, size: u32, format: u32, bpp: u32) !Atlas {
         const tex = r.api.deviceCreateTexture(r.ctx.device, &.{ .usage = wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_dst, .size = .{ .width = size, .height = size }, .format = format }) orelse return error.Texture;
+        errdefer r.api.textureRelease(tex);
         const view = r.api.textureCreateView(tex, null) orelse return error.Texture;
         return .{ .tex = tex, .view = view, .size = size, .format_bpp = bpp };
     }
@@ -376,14 +400,18 @@ pub const Renderer = struct {
         if (r.prims_buf) |b| api.bufferRelease(b);
         api.bufferRelease(r.uniforms);
         api.bufferRelease(r.blur_uniforms);
-        api.textureViewRelease(r.atlas.view);
-        api.textureRelease(r.atlas.tex);
-        api.textureViewRelease(r.color_atlas.view);
-        api.textureRelease(r.color_atlas.tex);
+        r.atlas.release(api);
+        r.color_atlas.release(api);
         api.textureViewRelease(r.lut_view);
         api.textureRelease(r.lut);
         api.samplerRelease(r.sampler);
         api.samplerRelease(r.nearest);
+        api.renderPipelineRelease(r.pipeline);
+        api.renderPipelineRelease(r.blur_pipeline);
+        api.renderPipelineRelease(r.blit_pipeline);
+        api.bindGroupLayoutRelease(r.bgl0);
+        api.bindGroupLayoutRelease(r.bgl1);
+        api.bindGroupLayoutRelease(r.blur_bgl);
         r.gpa.destroy(r);
     }
 
@@ -1274,6 +1302,31 @@ fn composeMatrix(prev: ?[12]f32, f: style_mod.Filter) [12]f32 {
         out[row * 4 + 3] = m[row * 4 + 0] * p[3] + m[row * 4 + 1] * p[7] + m[row * 4 + 2] * p[11] + m[row * 4 + 3];
     }
     return out;
+}
+
+test "Dawn renderer releases every handle after success or any failed creation" {
+    const Probe = @import("gpu_test_device.zig");
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const api = Probe.api();
+    var probe = Probe{};
+    const ctx = probe.context(&api);
+    const r = try Renderer.init(t.allocator, &api, ctx, fonts, wgpu.TextureFormat.bgra8_unorm);
+    const count = probe.attempts;
+    // The shader module and both pipeline layouts are temporary.
+    try t.expectEqual(count - 3, probe.live);
+    r.deinit();
+    try t.expectEqual(0, probe.live);
+    for (0..count) |i| {
+        probe = .{ .fail_at = i };
+        if (Renderer.init(t.allocator, &api, ctx, fonts, wgpu.TextureFormat.bgra8_unorm)) |unexpected| {
+            unexpected.deinit();
+            return error.ExpectedCreationFailure;
+        } else |_| {}
+        try t.expectEqual(i + 1, probe.attempts);
+        try t.expectEqual(0, probe.live);
+    }
 }
 
 test "native external presenter preserves wide pixel addresses and nested opacity batches" {
