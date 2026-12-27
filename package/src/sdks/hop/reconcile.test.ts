@@ -55,6 +55,14 @@ function testVirtualRows(): void {
   assert(!again.current())
   const empty = viewport.virtualList(0,800,100,20,10)
   assert(empty.start == 0 && empty.end == 0 && empty.before == 0 && empty.after == 0)
+  const far = viewport.virtualList(67108863, i32.MAX_VALUE, 128, 32)
+  assert(far.start == 67108851 && far.end == 67108863 && far.after == 0)
+  const all = viewport.virtualList(3, 0, 80, 20, i32.MAX_VALUE)
+  assert(all.start == 0 && all.end == 3 && all.after == 0)
+  const tall = viewport.virtualList(4, 0, i32.MAX_VALUE, 24)
+  assert(tall.start == 0 && tall.end == 4 && tall.after == 0)
+  const emptyTall = viewport.virtualList(0, 0, i32.MAX_VALUE, 10)
+  assert(emptyTall.start == 0 && emptyTall.end == 0 && emptyTall.after == 0)
 }
 
 function retainedItem(owner: State, item: State, index: i32): View {

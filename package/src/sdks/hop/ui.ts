@@ -307,7 +307,9 @@ export class VirtualList {
     top = max(0,min(top,total-height))
     overscan = max(0,overscan)
     this.start = this.indexAt(max(0,top-overscan))
-    this.end = min(this.count,this.indexAt(top+height+overscan-1)+1)
+    // Overscan can run past the signed pixel limit even if every offset fits.
+    const last = min<i64>(i64(total), i64(top)+height+overscan)-1
+    this.end = last < 0 ? 0 : this.indexAt(i32(last))+1
     this.before = this.offset(this.start)
     this.after = total-this.offset(this.end)
     // Retain only the overlap. Never keep a per-record cache for the full list.
