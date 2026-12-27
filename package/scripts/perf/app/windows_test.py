@@ -1,0 +1,64 @@
+"""Portable tests for records produced by the isolated Windows probe."""
+import unittest
+
+import windows
+
+
+START = "spawn_ms 5\r\nmount_ms 20\r\nmounted_view_ms 32\r\n"
+CPU = "bitmap_submit_ms 30\nrenderer cpu\n"
+IDLE = "idle_ms 1000.25\ncpu_percent 0.8\nrss_bytes 1048576\nprivate_commit_bytes 900000\n"
+ACKS = "".join(f"ack {i} {99 if i == 1 else i - 1} {i * 200}\n" for i in range(1, 22))
+
+
+class WindowsTest(unittest.TestCase):
+    def test_studio(self):
+        evidence = {}
+        values = windows.parse(START + CPU + IDLE, "studio", True, True, None, evidence)
+        self.assertEqual(values["bitmap_submit_ms"], 30)
+        self.assertEqual(values["private_commit_bytes"], 900000)
+        self.assertEqual(evidence["idleMs"], 1000.25)
+        self.assertNotIn("idle_ms", values)
+
+    def test_auto_never_assumes_hardware(self):
+        for records, backend in [(CPU, "cpu"), ("renderer unknown", "unknown"),
+                                 ("d3d12_submit_ms 29\nrenderer d3d12", "d3d12"),
+                                 ("d3d12_submit_ms 29\nrenderer mixed", "mixed")]:
+            evidence = {}
+            values = windows.parse(START + records, "studio", False, False, None, evidence)
+            self.assertEqual(set(values), {"spawn_ms", "mount_ms", "mounted_view_ms"})
+            self.assertEqual(evidence["renderer"], backend)
+            if backend in ("d3d12", "mixed"):
+                self.assertEqual(evidence["startupMarkers"], {"d3d12_submit_ms": 29})
+
+    def test_warmup_ack_excluded_from_distribution(self):
+        for fixture, setup in [("input", ""), ("editor", "caret_ready_ms 100\n")]:
+            series, evidence = [], {}
+            values = windows.parse(START + CPU + setup + ACKS, fixture, True, False, series, evidence)
+            self.assertEqual(series, list(range(1, 21)))
+            self.assertEqual(values["first_interactive_ms"], 200)
+            self.assertEqual(values["input_p50_ms"], 10.5)
+            self.assertEqual(values["input_p95_ms"], 19)
+            self.assertEqual(evidence["ackSinceLaunchMs"][-1], 4200)
+
+    def test_reject_invalid_launches(self):
+        for records in [START, CPU, START + CPU + CPU, START + "renderer cpu",
+                        START + CPU + "d3d12_submit_ms 20", START + "renderer d3d12",
+                        START + CPU.replace("30", "33"), START.replace("20", "55") + CPU,
+                        START.replace("20", "nan") + CPU, START.replace("20", "-1") + CPU,
+                        START + CPU + "ack 1 5 200"]:
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                windows.parse(records, "studio", True, False, None, {})
+
+    def test_reject_missing_sample_or_guest_mismatch(self):
+        for records in [ACKS[:-15], ACKS.replace("ack 3", "ack 4"), ACKS.replace("99", "999"),
+                        ACKS.replace("ack 1 99", "ack 1 inf"), ACKS.replace("400\n", "199\n")]:
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                windows.parse(START + CPU + records, "input", True, False, [], {})
+        with self.assertRaises(ValueError):
+            windows.parse(START + CPU, "studio", True, True, None, {})
+        with self.assertRaises(ValueError):
+            windows.parse(START + CPU + ACKS, "editor", True, False, [], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
