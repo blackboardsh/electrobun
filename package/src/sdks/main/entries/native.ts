@@ -15,3 +15,4 @@ export type {
 	StorageType,
 } from "../proc/native";
 export { DesktopError, type WindowContentLimits } from "../proc/windowDisplay";
+export { WindowState, type WindowMode, type WindowPlacement } from "../core/WindowState";

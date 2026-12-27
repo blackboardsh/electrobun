@@ -1,4 +1,6 @@
 import electobunEventEmmitter from "./events/eventEmitter";
+import { WindowState } from "./core/WindowState";
+export type { WindowMode, WindowPlacement } from "./core/WindowState";
 import { BrowserWindow, type WindowOptionsType } from "./core/BrowserWindow";
 import {
 	BrowserView,
@@ -282,6 +284,7 @@ export {
 	createRPC,
 	defineElectrobunRPC,
 	BrowserWindow,
+	WindowState,
 	BrowserView,
 	GpuWindow,
 	WGPUView,
@@ -310,6 +313,7 @@ export {
 const Electrobun = {
 	app,
 	BrowserWindow,
+	WindowState,
 	BrowserView,
 	GpuWindow,
 	WGPUView,
