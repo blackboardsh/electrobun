@@ -109,8 +109,7 @@ struct LinuxGL {
     struct Picture {
         Picture *next;
         uintptr_t key, version;
-        unsigned id;
-        bool used;
+        unsigned id, width, height;
     } *pictures;
     struct Target {
         unsigned id, width, height;
@@ -321,17 +320,71 @@ struct LinuxGL {
         glActiveTexture(texture0 + 3);
     }
 
-    unsigned picture(const uintptr_t *r) {
-        for (Picture *p = pictures; p; p = p->next) {
-            if (p->key == r[1] && p->version == r[2]) {
-                p->used = true;
-                return p->id;
+    // Borrow image records only for this submission. Charge each distinct
+    // RGBA8 texture once. Like D3D12, reject oversize frames before touching
+    // the device, so a temporary bitmap fallback preserves the last GPU cache.
+    struct FramePictures {
+        static constexpr unsigned limit = 256;
+        static constexpr size_t budget = 128 * 1024 * 1024;
+        struct Entry {
+            const uintptr_t *record;
+            unsigned texture;
+        } entries[limit * 2];
+
+        Entry &lookup(uintptr_t key, uintptr_t version) {
+            // At most half full, including when checking a 257th picture.
+            size_t i = key * 31 + version * 2;
+            for (;;) {
+                Entry &e = entries[i++ % (limit * 2)];
+                if (!e.record || (e.record[1] == key && e.record[2] == version)) return e;
             }
         }
-        if (!r[3] || !r[4] || r[3] > 8192 || r[4] > 8192 || !r[5]) return 0;
+
+        bool prepare(const uintptr_t (*images)[6], size_t count) {
+            memset(entries, 0, sizeof(entries));
+            unsigned unique = 0;
+            size_t remaining = budget;
+            for (size_t i = 0; i < count; ++i) {
+                const auto *r = images[i];
+                if (!r[3] || !r[4] || r[3] > 8192 || r[4] > 8192 || !r[5]) return false;
+                auto &e = lookup(r[1], r[2]);
+                if (e.record) {
+                    if (e.record[3] != r[3] || e.record[4] != r[4] || e.record[5] != r[5]) return false;
+                    continue;
+                }
+                size_t bytes = r[3] * r[4] * 4;
+                if (++unique > limit || bytes > remaining) return false;
+                remaining -= bytes;
+                e.record = r;
+            }
+            return true;
+        }
+    };
+
+    // Release obsolete revisions before any new texture uploads. Otherwise
+    // replacing a full set of pictures would temporarily double the budget.
+    void retainPictures(FramePictures &frame) {
+        for (Picture **link = &pictures; *link;) {
+            Picture *p = *link;
+            auto &e = frame.lookup(p->key, p->version);
+            if (e.record && e.record[3] == p->width && e.record[4] == p->height) {
+                e.texture = p->id;
+                link = &p->next;
+            } else {
+                *link = p->next;
+                glDeleteTextures(1, &p->id);
+                free(p);
+            }
+        }
+    }
+
+    unsigned picture(FramePictures &frame, const uintptr_t *r) {
+        auto &e = frame.lookup(r[1], r[2]);
+        if (e.texture) return e.texture;
         auto *p = (Picture *)malloc(sizeof(Picture));
         if (!p) return 0;
-        *p = {pictures, r[1], r[2], makeTexture(r[3], r[4], (const void *)r[5]), true};
+        e.texture = makeTexture(r[3], r[4], (const void *)r[5]);
+        *p = {pictures, r[1], r[2], e.texture, unsigned(r[3]), unsigned(r[4])};
         pictures = p;
         return p->id;
     }
@@ -350,11 +403,12 @@ struct LinuxGL {
 
     // Split the single-pass primitive stream only at image and opacity
     // boundaries. The image version changes if a document replaces pixels.
-    bool draw(unsigned w, unsigned h, float scale, const void *bytes, size_t len,
+    bool draw(FramePictures &frame, unsigned w, unsigned h, float scale, const void *bytes, size_t len,
               const uintptr_t (*images)[6], size_t imageCount, const uint32_t (*ops)[2], size_t opCount) {
         if (!resize(w, h)) return false;
         Current current(*this);
         if (!eglBindAPI(openGL) || !current.bind()) return false;
+        retainPictures(frame);
         const float params[] = {float(w), float(h), scale, 0};
         glViewport(0, 0, w, h);
         glBindBuffer(uniformBuffer, viewportBuffer);
@@ -384,7 +438,7 @@ struct LinuxGL {
                 const auto &r = images[next++];
                 if (r[0] < first) return false;
                 emit(r[0], emptyTexture);
-                unsigned tex = picture(r);
+                unsigned tex = picture(frame, r);
                 if (!tex) return false;
                 emit(r[0] + 1, tex);
             }
@@ -428,17 +482,6 @@ struct LinuxGL {
         for (unsigned i = peak + 1; i < 9; ++i) {
             if (targets[i].id) glDeleteTextures(1, &targets[i].id);
             targets[i] = {};
-        }
-        for (Picture **link = &pictures; *link;) {
-            Picture *p = *link;
-            if (p->used) {
-                p->used = false;
-                link = &p->next;
-            } else {
-                *link = p->next;
-                glDeleteTextures(1, &p->id);
-                free(p);
-            }
         }
 
         // EGL pixmaps are single buffered. Wait before giving X the pixels
