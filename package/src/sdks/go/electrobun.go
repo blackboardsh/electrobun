@@ -775,6 +775,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 	}
 	// Older Cores still load. Optional desktop operations report ErrUnsupported.
 	for _, name := range []string{
+		"electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent", "electrobunClaimInstance", "electrobunReleaseInstance",
 		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
 		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
 		"notificationCapabilities", "setNotificationHandler", "showNotificationWithOptions",
@@ -2701,6 +2702,7 @@ func (c *Core) RunMainThread(appInfo AppInfo) error {
 	}
 	defer freeChannel()
 	defer pinCoreCall()()
+	defer c.detachLaunchWake()
 	status := C.eb_call_run_main_thread(c.symbol("electrobun_core_run_main_thread"), identifier, name, channel, 0)
 	if status != 0 {
 		return errors.New(c.lastErrorPinned())
