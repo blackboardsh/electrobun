@@ -67,11 +67,12 @@ test "temporary binding strings are independent of mutable guest bytes and of ea
     std.mem.writeInt(u32, memory[0..4], @intCast(n * 2), .little);
     const key = try name.decode(a, &memory, 4);
     std.mem.writeInt(u32, memory[0..4], 128, .little);
-    _ = try std.unicode.utf8ToUtf16Le(words, "界" ** 64);
+    const dense: [64][3]u8 = @splat("界".*);
+    _ = try std.unicode.utf8ToUtf16Le(words, std.mem.asBytes(&dense));
     const text = try value.decode(a, &memory, 4);
     @memset(&memory, 0);
     try t.expectEqualStrings("guest🐇", key);
-    try t.expectEqualStrings("界" ** 64, text);
+    try t.expectEqualStrings(std.mem.asBytes(&dense), text);
     try t.expectEqualStrings("", try name.decode(a, memory[0..4], 4));
     try t.expectEqual(0, no_alloc.allocations);
 }
@@ -82,7 +83,7 @@ test "large temporary and owned strings share the ABI size bound and reject NUL"
     defer tmp.deinit(t.allocator);
     var memory: [4 + 8194]u8 align(2) = undefined;
     std.mem.writeInt(u32, memory[0..4], 8192, .little);
-    for (0..4096) |i| std.mem.writeInt(u16, memory[4 + 2*i ..][0..2], 'x', .little);
+    for (0..4096) |i| std.mem.writeInt(u16, memory[4 + 2 * i ..][0..2], 'x', .little);
     const full = try owned(t.allocator, &memory, 4);
     defer t.allocator.free(full);
     try t.expectEqual(4096, full.len);
