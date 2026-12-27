@@ -3,7 +3,16 @@
 // Include in exactly one translation unit of a test Dawn library. The host
 // resolves these symbols through its normal dynamic loader, including the
 // platform ABI and the pinned Dawn header's signatures.
+#if defined(_WIN32)
+// The fake defines a subset of Dawn with dllexport. MSVC rejects redeclaring
+// the undecorated function prototypes. Keep every WGPUProc typedef for type
+// checking, and suppress just the direct declarations in the test DLL.
+#define WGPU_SKIP_DECLARATIONS
+#endif
 #include "wgpu_cube_fake.h"
+#if defined(_WIN32)
+#undef WGPU_SKIP_DECLARATIONS
+#endif
 
 #if defined(_WIN32)
 #define EB_CUBE_FAKE_EXPORT extern "C" __declspec(dllexport)
