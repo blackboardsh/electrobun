@@ -43,7 +43,7 @@ import WGPU from "./webGPU";
 import webgpu from "./webgpuAdapter";
 import type { ElectrobunConfig } from "../../config/ElectrobunConfig";
 import type { WindowsWebView2Permission } from "../../config/windowsPermissions";
-import { GlobalShortcut, Screen, Session, WGPUBridge } from "./proc/native";
+import { GlobalShortcut, Screen, SystemAppearance, Session, WGPUBridge } from "./proc/native";
 import type {
 	Display,
 	Rectangle,
@@ -60,6 +60,7 @@ import { Installation } from "./core/Installation";
 import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 export type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./proc/webviewLifecycle";
+export type { SystemAppearanceSnapshot } from "./proc/systemAppearance";
 export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";
 export type { FileDragAction, FileDragResult, FileDropEvent, FileDropStatus } from "./proc/fileDrag";
 export type { SaveAsOptions, SaveAsResult } from "./proc/saveAs";
@@ -307,6 +308,7 @@ export {
 	webgpu,
 	GlobalShortcut,
 	Screen,
+	SystemAppearance,
 	Session,
 	WGPUBridge,
 
@@ -332,6 +334,7 @@ const Electrobun = {
 	Dock,
 	GlobalShortcut,
 	Screen,
+	SystemAppearance,
 	Session,
 	WGPUBridge,
 
