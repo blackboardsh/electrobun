@@ -69,4 +69,14 @@ def studio(edit=False):
         with (art/(mode+('-editor' if edit else '')+'.json')).open('wb') as out:
             sp.check_call(["node","package/scripts/perf/run.mjs","--suite","app","--samples","8","--mode","both","--order","abba","--editor" if edit else "--input","--cpu","--runner",platform.system()+"-flags-"+mode,"--devkit",str(Path(mode).resolve()),"--baseline-devkit",str(Path("default").resolve())],stdout=out)
 def editor(): studio(True)
+def calibrate():
+    for i,mode in enumerate(['default']*5+['size','speed','size']):
+        with (art/(str(i)+'-'+mode+'.json')).open('wb') as out:
+            sp.check_call(["node","package/scripts/perf/run.mjs","--suite","app","--samples","4","--mode","both","--order","abba","--editor","--cpu","--runner",platform.system()+"-flags-"+os.environ['GITHUB_RUN_ID'],"--devkit",str(Path(mode).resolve()),"--baseline-devkit",str(Path("default").resolve()),"--paired-history",str(art/'history.jsonl')],stdout=out)
+        r=json.loads((art/(str(i)+'-'+mode+'.json')).read_text())
+        print(i,mode,'matched',r['pairedComparison']['priorControls'],'alerts',r['pairedComparison']['alerts'],flush=True)
+        for key,val in r['balancedDeltas'].items():
+            if 'edit_ack_p50' in key: print(key,val,r['pairedComparison']['metrics'].get(key))
+        assert r['pairedComparison']['priorControls']==min(i,5)
+        assert r['pairing']['control']==(mode=='default')
 globals()[sys.argv[1]]()

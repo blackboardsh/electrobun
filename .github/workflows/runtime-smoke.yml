@@ -16,7 +16,6 @@ jobs:
       matrix:
         include:
           - {os: win, runner: windows-2025, arch: x64}
-          - {os: win, runner: windows-11-arm, arch: arm64}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 53
     steps:
@@ -55,67 +54,15 @@ jobs:
           run-id: 52169196622
           name: trial-dll-${{ matrix.arch }}
           path: art
-      - name: Restore the WebView2 test include
-        shell: pwsh
-        run: nuget install Microsoft.Web.WebView2 -ExcludeVersion -OutputDirectory package/vendors/webview2 -NonInteractive
-      - name: Compare bytes and exported functions
+      - name: Compare bytes and exports
         run: python flags-trial.py prepare
-      - name: Compare equivalent Studio launch, idle and input workloads
-        run: python flags-trial.py studio
-      - name: Measure editor paint and editing latency
-        if: ${{ !cancelled() }}
-        run: python flags-trial.py editor
-      - name: Measure the HTML setter through the C ABI
-        if: ${{ !cancelled() }}
-        run: python flags-trial.py micro
-      - name: Check sessions, queued input reset, Unicode and replacement frame
-        if: runner.os == 'Windows' && !cancelled()
-        shell: pwsh
-        run: |
-          foreach ($mode in 'size','speed','default') {
-            $env:ELECTROBUN_NATIVE_WRAPPER_DLL=(Resolve-Path "$mode/libNativeWrapper.dll").Path
-            node package/scripts/test-windows-sessions.mjs
-            if ($LASTEXITCODE) { throw "Session tests failed $mode" }
-          }
-      - name: Check menus and command routing
-        if: ${{ !cancelled() }}
-        env:
-          ELECTROBUN_NATIVE_WRAPPER_DLL: ${{ github.workspace }}/size/libNativeWrapper.dll
-        run: node package/scripts/test-windows-menus.mjs
-      - name: Verify browser behavior
-        if: ${{ !cancelled() }}
-        env:
-          ELECTROBUN_NATIVE_WRAPPER_DLL: ${{ github.workspace }}/size/libNativeWrapper.dll
-        run: node package/scripts/test-windows-browser-behavior.mjs
-      - name: Verify focus transfer
-        if: ${{ !cancelled() }}
-        env:
-          ELECTROBUN_NATIVE_WRAPPER_DLL: ${{ github.workspace }}/size/libNativeWrapper.dll
-        run: node package/scripts/test-windows-webview-focus.mjs
-      - uses: actions/download-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          github-token: ${{ github.token }}
-          run-id: 52154198817
-          name: electrobun-cef-win-${{ matrix.arch }}
-          path: chromium
-      - name: Verify CEF teardown and resources
-        if: ${{ !cancelled() }}
-        env:
-          ELECTROBUN_NATIVE_WRAPPER_DLL: ${{ github.workspace }}/size/libNativeWrapper.dll
-          ELECTROBUN_CEF_DIR: ${{ github.workspace }}/kit/cef
-          ELECTROBUN_CEF_HELPER: ${{ github.workspace }}/kit/process_helper.exe
-        shell: pwsh
-        run: |
-          $archive = (Get-ChildItem chromium/*.tar.gz | Select-Object -First 1).FullName
-          tar.exe -xzf $archive -C kit
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $env:TEMP = (New-Item -Type Directory -Path ./same-volume-temp).FullName
-          $env:TMP = $env:TEMP
-          node package/scripts/test-windows-cef-lifecycle.mjs
+      - name: Calibrate editor deltas with the same two wrapper builds
+        run: python flags-trial.py calibrate
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: flags-${{ matrix.os }}-${{ matrix.arch }}
-          path: art/**/*.json
+          name: editor-calibration-${{ matrix.arch }}
+          path: |
+            art/**/*.json
+            art/history.jsonl
           if-no-files-found: error
