@@ -962,4 +962,7 @@ test "presenter surface notices in-place image updates without a display list ch
     try engine.images.setPixels("slot:preview", 1, 1, &.{ 0, 0, 255, 255 });
     const after = try surface.draw(engine, 30, 30, 1);
     try t.expectEqual([4]u8{ 0, 0, 255, 255 }, after.get(10, 10));
+    engine.images.removePixels("slot:preview");
+    const cleared = try surface.draw(engine, 30, 30, 1);
+    try t.expectEqual([4]u8{ 255, 255, 255, 255 }, cleared.get(10, 10));
 }
