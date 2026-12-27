@@ -28,6 +28,20 @@ for bundle in "$C" "$H"; do
 PLIST
 done
 
+# After initWebview, switch only the fixture process to another package.
+# Its deferred custom preload and renderer must both use the original tree.
+mkdir -p "$C/alternate/MacOS" "$C/alternate/Resources/app/views/fixture"
+for tree in original alternate; do
+  dir="$D"
+  if [[ "$tree" == alternate ]]; then dir="$C/alternate/Resources/app/views/fixture"; fi
+  echo "window.preloadTree = '$tree';" >"$dir/marker.js"
+  cat >"$dir/marker.html" <<HTML
+<!doctype html><html><head></head><body><script>
+window.__electrobunEventBridge.postMessage('$tree/' + window.preloadTree);
+</script></body></html>
+HTML
+done
+
 # Both files must be unreachable even when the host rejects a request.
 : >"$D/empty.bin"
 echo FALLBACK >"$D/__electrobun_resource/file"

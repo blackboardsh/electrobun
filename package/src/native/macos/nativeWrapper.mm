@@ -888,16 +888,19 @@ static NSData *readLooseView(NSString *resources, NSString *relative) {
   return [NSData dataWithContentsOfFile:[viewsDir stringByAppendingPathComponent:relative]];
 }
 
-NSData *readViewsFile(const char *viewsUrl) {
+static NSData *readPackagedView(const char *viewsUrl, NSString *resources) {
   if (!viewsUrl) return nil;
   NSString *relative = normalizeViewsRelativePath([NSString stringWithUTF8String:viewsUrl]);
   if (!relative) return nil;
-  NSString *resources = packagedResources();
   NSData *data = nil;
   if (uiViewsArchive.read(resources, relative, [&](const uint8_t *bytes, size_t size) {
         data = [NSData dataWithBytes:bytes length:size];
       })) return data;
   return readLooseView(resources, relative);
+}
+
+NSData *readViewsFile(const char *viewsUrl) {
+  return readPackagedView(viewsUrl, packagedResources());
 }
 
 // A browser owns one immutable grant. A handler keeps that generation, not
@@ -7890,7 +7893,9 @@ static void closeDetachedBrowser(CefRefPtr<CefBrowser> browser, NSView *child) {
       // views:// style url to a js file in the bundled views folder.
       const char *customScript = inputs->custom.c_str();
       if (strncmp(customScript, "views://", 8) == 0) {
-        NSData *scriptData = readViewsFile(customScript);
+        // Profile initialization is asynchronous. Resolve the preload against
+        // the same packaged tree as the browser's subsequent scheme requests.
+        NSData *scriptData = readPackagedView(customScript, assets->resources);
         if (scriptData) {
           NSString *scriptString =
               [[NSString alloc] initWithData:scriptData
