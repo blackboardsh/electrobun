@@ -1,12 +1,10 @@
 <main>
-  <div class="bar">
-    <h1>Sky Hop</h1>
-    <div class="score">{score} / 12</div>
-    <button onclick={left}>Left</button>
-    <button onclick={jump}>Jump</button>
-    <button onclick={right}>Right</button>
-    <button onclick={reset}>Reset</button>
-  </div>
   <gpuview id="scene"></gpuview>
-  <div class="hint">← → Move   ·   Space Jump     |     {goal}</div>
+  <div class="bar">
+    <button onclick={left}>←</button>
+    <button onclick={jump}>Jump</button>
+    <button onclick={right}>→</button>
+    <span class="hint">{goal}</span>
+    <button onclick={reset}>{restart}</button>
+  </div>
 </main>

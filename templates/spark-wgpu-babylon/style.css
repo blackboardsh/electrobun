@@ -1,10 +1,12 @@
-body { margin: 0; background: #151629; color: #faf9ff; font-family: Roboto, sans-serif; }
-main { padding: 0 18px; }
-.bar { display: flex; align-items: center; height: 68px; gap: 10px; }
-h1 { margin: 0; flex: 1; font-size: 21px; }
-button { background: #3c3863; border: 0; border-radius: 9px; color: white; padding: 9px 13px; font-size: 14px; }
-button:hover { background: #57508a; }
-button:active { background: #6760bc; }
-gpuview { display: block; width: 100%; height: calc(100vh - 112px); }
-.hint { margin-top: 12px; color: #c0bfdc; font-size: 14px; }
-.score { color: #ffae65; font-size: 17px; margin-right: 10px; }
+body { margin: 0; background: #221c3d; color: #fff9ea; font-family: Roboto, sans-serif; }
+gpuview { display: block; width: 100%; height: calc(100vh - 56px); }
+.bar { display: flex; align-items: center; height: 56px; padding: 0 14px; gap: 6px; }
+button { height: 32px; background: #403464; border: 0; border-radius: 7px; color: #fff7df; padding: 0 13px; font-size: 14px; }
+button:hover { background: #654d92; }
+button:active { background: #9270c0; }
+.hint { flex: 1; padding-right: 78px; color: #e4daf7; font-size: 14px; text-align: center; }
+@media (max-width: 650px) {
+  .bar { padding: 0 6px; gap: 4px; }
+  .hint { padding-right: 0; font-size: 12px; }
+  button { padding: 0 7px; }
+}

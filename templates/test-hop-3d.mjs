@@ -1,4 +1,4 @@
-// Exercise both interactive 3D templates through the actual Wasm guest.
+// Exercise both interactive Thunder templates through the actual Wasm guest.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { compile } from '../package/src/browser/hop/compiler.js'
@@ -8,43 +8,93 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 const sdk = Object.fromEntries(['index.ts', 'thumper.ts', 'thunder.ts'].map(name =>
   [name, read('../package/src/sdks/hop/' + name)]))
 
-async function run(name) {
+async function run(name, observe = '') {
   const source = Object.fromEntries(['main.ts','artwork.ts'].map(file => [file, read('./spark-wgpu-' + name + '/' + file)]))
+  source['main.ts'] += observe
   const module = await WebAssembly.compile(await compile(source,sdk,undefined,{optimize:true}))
   const invoke = launch(module)
   invoke('start')
   return invoke
 }
 
-const sky = await run('babylon')
-let score = 0, won = false
-function ticks(n, keys) {
-  for(let i=0; i<n; i++) {
-    for(const cmd of sky('frame',[.05,1.6,0,0,0,0,0,keys])) {
-      if (cmd.name==='score') score = cmd.value
-      if (cmd.name==='goal' && cmd.value.includes('Well fed')) won = true
-    }
-  }
+// Observe the actual game state from the test module. All gameplay transitions
+// below use the public buttons or the real Thunder key bits.
+const sky = await run('babylon', `
+  import { signal } from "electrobun"
+  export function inspect():void {
+    signal("x",x)
+    signal("y",y)
+    signal("coins",coins)
+    signal("lives",hearts)
+    signal("checkpoint",checkpoint?1:0)
+    signal("won",won?1:0)
+    signal("firstBrick",bricks[0].kind)
+    signal("gift",bricks[1].kind)
+    signal("stomped",bugs[0].flat>0?1:0)
+  }`)
+const state = () => Object.fromEntries(sky('inspect').map(c => [c.name,c.value]))
+const tick = (keys=0,down=0,px=0) => {
+  const frame = sky('frame',[1/60,1.98,0,0,down,px,0,keys]).find(c => c.kind === 'frame')
+  assert.ok(frame.value.draws.length > 0 && frame.value.draws.length < 128*48)
+  return frame.value
 }
-function hops(count, dir) {
-  for (let i=0; i<count; i++) {
-    ticks(16,dir | 16)
-    ticks(4,0)
-  }
+function ticks(count,keys=0) {
+  for (let i=0; i<count; i++) tick(keys)
+  return state()
 }
-ticks(3,1)
-assert.equal(score,0)
+const start = state()
+assert.ok(tick().updates.length > 10)
+assert.equal(tick().updates.length,0,'idle frame reuses art')
+tick(16)
+const short = ticks(15).y
 sky('reset')
-hops(6,1)
-assert.equal(score,6)
-hops(12,2)
-assert.equal(score,12)
-assert.equal(won,false)
-hops(6,1)
-assert.equal(won,true)
-ticks(105,0)
-assert.equal(score,0)
-console.log('Sky Hop keyboard path, all 12 carrots, spring and countdown reset passed')
+assert.ok(ticks(16,16).y < short-10,'press duration controls jump height')
+sky('reset')
+for(let i=0; i<20; i++) tick(0,1,.7)
+assert.ok(state().x > start.x + 20 && state().y < start.y - 35,'pointer jumps and steers')
+sky('reset')
+ticks(39,2)
+ticks(12)
+sky('jump')
+assert.equal(ticks(15).firstBrick,-1,'break brick from below')
+sky('reset')
+ticks(46,2)
+const approach = ticks(12)
+assert.equal(approach.coins,3)
+ticks(15,16)
+assert.equal(state().gift,2)
+assert.equal(state().coins,4)
+ticks(32)
+assert.equal(ticks(15,16).coins,4,'spent block does not award twice')
+sky('reset')
+ticks(51,2)
+ticks(32,18)
+assert.equal(ticks(14,2).stomped,1)
+assert.equal(state().lives,3)
+sky('reset')
+assert.ok(ticks(99,2).lives<3,'walking into a sprout damages the player')
+
+// A complete perfect-health line. Drop the jump at the middle flag on
+// the first run, and verify the same location is safe after respawn.
+const presses=[25,121,227,282,323,382,487,543,585,665,719,779,827,885,946]
+function play(frames,count) {
+  sky('reset')
+  for(let i=0;i<frames;i++) tick(presses.some((t,j)=>j<count && i>=t && i<t+32)?18:2)
+  return state()
+}
+const recovered = play(527,6)
+assert.equal(recovered.checkpoint,1)
+assert.equal(recovered.lives,2)
+assert.ok(recovered.x>1000 && recovered.x<1150)
+assert.equal(recovered.y,start.y)
+const final = play(960,presses.length)
+assert.equal(final.won,1)
+assert.equal(final.lives,3)
+assert.ok(final.coins>=40)
+assert.equal(ticks(70).y,start.y,'win finishes the leap at the flag')
+tick(32768)
+assert.deepEqual(state(),start)
+console.log('Sky Hop controls, bricks, single rewards, stomps, damage, checkpoint, finish and replay passed')
 
 const playground = await run('threejs')
 const frame = (pressed=0, x=0, y=0) => playground('frame',[.016,1.6,0,0,pressed,x,y,0]).find(c => c.kind==='frame').value
