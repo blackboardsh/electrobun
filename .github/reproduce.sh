@@ -11,9 +11,10 @@ ls -lh ./bun ./launcher ../Resources/main.js ./libNativeWrapper.so
 unset AUTO_RUN AUTO_RUN_CATEGORY
 export AUTO_RUN_TEST_NAME='Linux CEF child removal preserves its owner and siblings'
 failed=0
-for i in 1 2 3; do
+for i in 1 2; do
   rc=0
-  timeout -k 3 120 ./launcher > "$out/normal$i.log" 2>&1 || rc=$?
+  timeout -k 3 165 strace -f -s 165 -e trace=%process -o "$out/child$i.log" ./launcher > "$out/normal$i.log" 2>&1 || rc=$?
+  grep -E 'SIGABRT|killed by SIG|execve\(' "$out/child$i.log" | tail -45 || true
   echo "Kitchen launcher run $i returned $rc"
   tail -12 "$out/normal$i.log"
   if ((rc)) || ! grep -q "Auto-run test complete. Exiting with code 0" "$out/normal$i.log"; then failed=1; break; fi
