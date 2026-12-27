@@ -372,7 +372,8 @@ fn collect(s: *Supervisor, id: u64, output: Output, expected: String) !void {
 }
 
 // zig build-exe sidecar_fixture.zig -lc -O ReleaseSmall
-// ELECTROBUN_SIDECAR_FIXTURE="$PWD/sidecar_fixture" zig test sidecar.zig -lc
+// ELECTROBUN_SIDECAR_FIXTURE="$PWD/sidecar_fixture" zig test sidecar.zig sidecar_spawn.c -lc
+// Omit the C source on Windows.
 test "supervised process policy, binary stdio, independent instances and forced cleanup" {
     const t = std.testing;
     const fixture = t.environ.getAlloc(t.allocator, "ELECTROBUN_SIDECAR_FIXTURE") catch |err| {
