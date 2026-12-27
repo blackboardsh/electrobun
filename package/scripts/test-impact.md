@@ -90,8 +90,9 @@ steps. They do not imply that a job already runs in release CI.
   `package/scripts/native-wrapper-build.mjs` without running the module.
   A moved unit retains both sets of consumers. An unreadable list or a
   missing unit broadens native coverage and flags fallback. The macOS
-  CoreText implementation also feeds the Spark wrapper build and the
-  native text bitmap test in both desktop architecture lanes.
+  CoreText implementation also feeds the Spark wrapper build. Both Mac
+  build jobs link the C++ text test against the release object. The full
+  Mac VM also exercises the bitmap from Bun in `test:unit`.
 - `wgpu-cube` runs a CPU test double against the staged Dawn headers.
   Changes to the shared cube implementation, test, Dawn pin or runner
   warrant both architectures on all three platforms. A platform wrapper
