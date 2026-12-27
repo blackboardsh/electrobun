@@ -10623,7 +10623,20 @@ static uint32_t accessOutputWebview(uint32_t viewId,
       auto client = cef.client;
       if (cef.isOSRMode || !client) { status = 1; return; }
       status = client->output.available(cef.browser);
-      if (!status) status = operation(nil, cef);
+      if (status) return;
+      auto host = cef.browser->GetHost();
+      NSView *child = cef.nsView;
+      NSWindow *window = child.window;
+      // Recheck the surface before offering output, issuing a document
+      // ticket and starting the operation. A covering window is harmless.
+      if (!host || !child || host->GetWindowHandle() != (__bridge void *)child ||
+          !window.isVisible || window.isMiniaturized || cef.pendingHidden ||
+          child.isHiddenOrHasHiddenAncestor || child.alphaValue <= 0 ||
+          (child.layer && child.layer.opacity <= 0) || NSIsEmptyRect(child.visibleRect)) {
+        status = 1;
+        return;
+      }
+      status = operation(nil, cef);
     }
   });
   return status;
@@ -10648,15 +10661,7 @@ static uint32_t startViewOutput(uint32_t viewId, uint64_t document, uint32_t kin
     auto client = cef.client;
     auto browser = cef.browser;
     if (!client || !browser) return 6;
-    auto host = browser->GetHost();
-    if (!host || !cef.nsView || host->GetWindowHandle() != (__bridge void *)cef.nsView) return 1;
     NSView *child = cef.nsView;
-    NSWindow *window = child.window;
-    // An ordered window may be covered. Capture only the browser surface,
-    // without consulting desktop pixels or bringing the window forward.
-    if (!window.isVisible || window.isMiniaturized || cef.pendingHidden ||
-        child.isHiddenOrHasHiddenAncestor || child.alphaValue <= 0 ||
-        (child.layer && child.layer.opacity <= 0) || NSIsEmptyRect(child.visibleRect)) return 1;
     const NSSize pixels = [child convertRectToBacking:child.bounds].size;
     if (!(pixels.width > 0 && pixels.width <= 16384 &&
           pixels.height > 0 && pixels.height <= 16384)) return 4;

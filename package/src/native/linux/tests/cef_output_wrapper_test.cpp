@@ -17,6 +17,7 @@ void* createWindowWithFrameAndStyleFromWorker(uint32_t, double, double, double, 
     uint32_t, const char*, bool, double, double, WindowCloseHandler, WindowMoveHandler,
     WindowResizeHandler, WindowFocusHandler, WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler);
 void showWindow(void*, bool);
+void hideWindow(void*);
 void closeWindow(void*);
 AbstractView* initWebview(uint32_t, void*, const char*, const char*, double, double, double, double,
     bool, const char*, DecideNavigationCallback, WebviewEventHandler, HandlePostMessage,
@@ -151,6 +152,16 @@ gboolean step(gpointer) {
         assert(electrobunNativeStartWebviewOutput(viewId, 2, nullptr, 9, done) == 1);
         assert(electrobunNativeStartWebviewOutput(viewId, 4, &settings, 9, done) == 1);
         assert(electrobunNativeStartWebviewOutputForDocument(viewId, 0, 4, nullptr, 9, done) == 5);
+        if (!retention::enabled) {
+            hideWindow(window);
+            ticket = first;
+            assert(electrobunNativeWebviewOutputCapabilities(viewId, &flags) == 1 && !flags);
+            assert(electrobunNativeGetWebviewOutputDocument(viewId, &ticket) == 1 && !ticket);
+            assert(capture(9, first) == 1 && !deliveries);
+            showWindow(window, false);
+            assert(!electrobunNativeWebviewOutputCapabilities(viewId, &flags) && flags == 4);
+            assert(!electrobunNativeGetWebviewOutputDocument(viewId, &ticket) && ticket == first);
+        }
         cover();
         if (retention::enabled) {
             retention::begin = g_get_monotonic_time();

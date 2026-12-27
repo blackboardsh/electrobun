@@ -10655,7 +10655,7 @@ ELECTROBUN_EXPORT uint32_t installWebviewNavigationGuard(
 }
 
 static uint32_t withOutputView(uint32_t id,
-    const std::function<uint32_t(WebKitWebViewImpl*, CEFWebViewImpl*)>& perform) {
+    const std::function<uint32_t(WebKitWebViewImpl*, CEFWebViewImpl*, int, int)>& perform) {
     if (g_eventLoopStopping.load()) return 9;
     if (g_eventLoopThreadId.load() == std::thread::id{}) return 1;
     return dispatch_sync_main([=]() -> uint32_t {
@@ -10670,19 +10670,29 @@ static uint32_t withOutputView(uint32_t id,
         }
         if (auto* view = dynamic_cast<WebKitWebViewImpl*>(owner.get())) {
             if (!view->webview || view->focusRetired.load()) return 6;
-            return perform(view, nullptr);
+            return perform(view, nullptr, 0, 0);
         }
         auto* cef = dynamic_cast<CEFWebViewImpl*>(owner.get());
         if (!cef || cef->parentTransparent || !cef->client) return 1;
         if (auto status = cef->client->output.available(cef->browser)) return status;
-        return perform(nullptr, cef);
+        // A hidden child cannot be captured. Check before the host offers
+        // output, when obtaining its document and again after any prompt.
+        auto* display = cef->parentXDisplay;
+        const auto host = cef->browser->GetHost();
+        if (!display || !host) return 1;
+        const auto window = host->GetWindowHandle();
+        if (!window) return 1;
+        WakeBufferedX11Input wake{display};
+        XWindowAttributes bounds{};
+        if (!XGetWindowAttributes(display, window, &bounds) || bounds.map_state != IsViewable) return 1;
+        return perform(nullptr, cef, bounds.width, bounds.height);
     });
 }
 
 ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id, uint32_t* flags) {
     if (!flags) return 5;
     *flags = 0;
-    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl*) -> uint32_t {
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl*, int, int) -> uint32_t {
         *flags = view ? WebKitOutput::capabilities : CefWebviewOutput::capabilities;
         return 0;
     });
@@ -10691,7 +10701,7 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeWebviewOutputCapabilities(uint32_t id
 ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t id, uint64_t* document) {
     if (!document) return 5;
     *document = 0;
-    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef) {
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef, int, int) {
         return view ? view->output.document(WEBKIT_WEB_VIEW(view->webview), document)
                     : cef->client->output.document(cef->browser, document);
     });
@@ -10699,18 +10709,12 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t id,
 
 static uint32_t startViewOutput(uint32_t id, uint64_t document, uint32_t kind,
     const EBPageSettings* settings, uint64_t token, EBWebviewOutputDone done) {
-    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef) -> uint32_t {
+    return withOutputView(id, [=](WebKitWebViewImpl* view, CEFWebViewImpl* cef, int width, int height) -> uint32_t {
         if (view) return view->output.start(WEBKIT_WEB_VIEW(view->webview), kind, settings, token, done, document);
         if (!token || !done) return 5;
         if (kind != CefWebviewOutput::capabilities || settings) return 1;
-        auto* display = cef->parentXDisplay;
-        const auto window = cef->browser->GetHost()->GetWindowHandle();
-        if (!display || !window) return 1;
-        WakeBufferedX11Input wake{display};
-        XWindowAttributes bounds{};
-        if (!XGetWindowAttributes(display, window, &bounds) || bounds.map_state != IsViewable) return 1;
         return cef->client->output.start(cef->browser, kind, settings, token, done, document,
-                                         bounds.width, bounds.height);
+                                         width, height);
     });
 }
 

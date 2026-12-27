@@ -406,17 +406,26 @@ static void step() {
   auto frame = !stage && page.browser && page.browser->IsValid()
       ? page.browser->GetMainFrame() : nullptr;
   if (!stage && frame && frame->IsValid() && frame->GetURL().ToString() == url &&
-      !electrobunNativeGetWebviewOutputDocument(viewID, &first)) {
+      !page.client->output.document(page.browser, &first)) {
+    // The live document alone is insufficient while the window is unordered.
+    flags = 4;
+    ticket = first;
+    assert(electrobunNativeWebviewOutputCapabilities(viewID, &flags) == 1 && !flags);
+    assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 1 && !ticket);
+    assert(capture(9, 0) == 5 && capture(9, first) == 1);
+    [target orderFront:nil];
+    assert(!electrobunNativeGetWebviewOutputDocument(viewID, &ticket) && ticket == first);
     assert(first && !electrobunNativeWebviewOutputCapabilities(viewID, &flags) && flags == 4);
     EBPageSettings settings{};
     assert(electrobunNativeStartWebviewOutput(viewID, 1, nullptr, 9, done) == 1);
     assert(electrobunNativeStartWebviewOutput(viewID, 2, nullptr, 9, done) == 1);
     assert(electrobunNativeStartWebviewOutput(viewID, 4, &settings, 9, done) == 1);
-    assert(capture(9, 0) == 5 && capture(9, first) == 1); // Unordered.
-    [target orderFront:nil];
     [page setHidden:YES];
+    assert(electrobunNativeWebviewOutputCapabilities(viewID, &flags) == 1 && !flags);
+    assert(electrobunNativeGetWebviewOutputDocument(viewID, &ticket) == 1 && !ticket);
     assert(capture(9, first) == 1);
     [page setHidden:NO];
+    assert(!electrobunNativeGetWebviewOutputDocument(viewID, &ticket) && ticket == first);
     stage = 1;
   } else if (stage == 1) {
     [target addChildWindow:cover ordered:NSWindowAbove];
