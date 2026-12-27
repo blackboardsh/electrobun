@@ -1,6 +1,7 @@
 import { createWebviewPolicies } from "./webviewPolicy";
 import { createFileDrag } from "./fileDrag";
 import { supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleHandler } from "./webviewLifecycle";
+import { createSecrets } from "./secrets";
 import { createSaveDialogs } from "./saveAs";
 import { dirname, join } from "path";
 import { closeSync } from "node:fs";
@@ -3239,6 +3240,16 @@ const instanceSymbols = optionalSymbols(coreFileName, {
 // carrot or remote view. The old URL callback borrows a pointer only until it
 // returns, which is too early for a threadsafe JSCallback to read it.
 const trusted = hasFFI && !isCarrotWorker;
+
+const secretSymbols = optionalSymbols(coreFileName, {
+	electrobunSecret: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+});
+// Deliberately outside ffi.request. No bridge, renderer or native wrapper fallback.
+export const Secrets = createSecrets(() => trusted ? secretSymbols()?.electrobunSecret : undefined);
+
 export const launchAPI = {
 	get available() { return !!launchWatcher?.attach(); },
 	claim: (options: InstanceOptions) =>
