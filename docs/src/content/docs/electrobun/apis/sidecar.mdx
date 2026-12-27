@@ -71,3 +71,52 @@ async function summarize(onChunk: (stream: "stdout" | "stderr", chunk: Uint8Arra
   (including older Core builds), `denied` (launch policy), `cancelled`,
   `closed`, `invalid_argument`, `invalid_handle`, and other Core failures.
   A normal nonzero child exit is reported by `wait()`.
+
+## Typed requests and binary frames
+
+For helpers that speak the EB v1 protocol, import `SidecarRPC` by name.
+Define the JSON params and result of each method. The types describe
+the contract at compile time. Validate application-specific data at
+runtime when crossing a trust boundary.
+
+```ts
+import { Sidecar, SidecarRPC } from "electrobun/main";
+
+type Methods = {
+  echo: { params: { text: string }; result: { text: string } };
+};
+
+async function echo(text: string, signal?: AbortSignal) {
+  const child = Sidecar.start("reader");
+  const rpc = new SidecarRPC<Methods>(child);
+  try {
+    const reply = await rpc.request("echo", { text }, { timeoutMs: 5000, signal });
+    return reply.text;
+  } finally {
+    rpc.close();
+    child.release();
+  }
+}
+```
+
+Reuse a client across calls to keep the helper warm. Give the client
+exclusive access to all three pipes. It polls only while calls or writes
+are outstanding. Helpers should send output in response to requests.
+Pass `{ onStderr, onBytes }` as the second constructor argument to receive
+diagnostic chunks and binary frames as `Uint8Array` values.
+
+The default request timeout is 30 seconds. Timeouts and aborts reject
+the local request and ask the helper to cancel work already sent. The
+helper may still finish that work. `SidecarRPCError.code` carries the
+remote error code or a client error such as `timeout`, `cancelled`,
+`closed` or `would_block`. At most 32 calls can be pending. The request
+write queue holds up to one maximum-sized frame in total. Wait for
+outstanding calls to complete before retrying a full queue.
+
+For a binary-only helper, write the output of
+`encodeSidecarFrame({ kind: 0, id: 0, data })` using the partial-write
+loop described above. Use one `new SidecarFrameDecoder()` per input
+stream, call `decoder.push(chunk, onFrame)` on each read and call
+`decoder.finish()` at EOF to detect truncation. Each frame has a
+12-byte header and at most 1 MiB of payload. Reserve stdout for frames
+and send diagnostics to stderr.
