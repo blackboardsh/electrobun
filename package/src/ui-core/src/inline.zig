@@ -851,7 +851,10 @@ pub const Builder = struct {
         var frags: std.ArrayList(Frag) = .empty;
         var glyphs: std.ArrayList(PGlyph) = .empty;
         var shaped: std.ArrayList(font.Glyph) = .empty;
-        try frags.ensureTotalCapacityPrecise(out, @min(n, estimate));
+        var nonempty: usize = 0;
+        var rows = std.mem.tokenizeScalar(u8, text, '\n');
+        while (rows.next() != null) nonempty += 1;
+        try frags.ensureTotalCapacityPrecise(out, nonempty);
         try glyphs.ensureTotalCapacityPrecise(out, estimate);
         var start: usize = 0;
         for (il.lines, 0..) |*line, li| {
@@ -914,6 +917,18 @@ pub const Builder = struct {
         il.last_baseline = il.lines[n - 1].baseline;
         il.frags = frags.items;
         il.glyphs = glyphs.items;
+        // Most rows have one glyph per codepoint. If shaping joined,
+        // dropped or expanded glyphs, discard any unused capacity and
+        // intermediate buffers before retaining the editor layout.
+        if (b.editor_shapes != null and (glyphs.items.len != estimate or frags.items.len != nonempty)) {
+            var scratch = il.arena;
+            defer scratch.deinit();
+            il.arena = .init(b.gpa);
+            const exact = il.arena.allocator();
+            il.lines = try exact.dupe(Line, il.lines);
+            il.frags = try exact.dupe(Frag, il.frags);
+            il.glyphs = try exact.dupe(PGlyph, il.glyphs);
+        }
         il.min_content = il.width;
         il.max_content = il.width;
         return il;

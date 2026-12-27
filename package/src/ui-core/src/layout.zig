@@ -3196,6 +3196,54 @@ test "large unwrapped editor keeps shaped rows, hit targets and syntax through e
     }
 }
 
+test "large editor retains only populated fragments and final shaped glyphs" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try font.MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    // Exercise joining and expansion without depending on a system font.
+    var backend = ui.layout.fonts.vtable.*;
+    backend.shape = struct {
+        fn shape(_: *anyopaque, fid: font.FontId, text: []const u8, out: *std.ArrayList(font.Glyph), gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+            for (text, 0..) |ch, i| {
+                if (ch == 'j' and i > 0) continue;
+                try out.appendNTimes(gpa, .{ .font = fid, .id = ch, .cluster = @intCast(i), .advance = 6 }, if (ch == 'e') 2 else 1);
+            }
+        }
+    }.shape;
+    ui.layout.fonts.vtable = &backend;
+    try ui.setHtml(
+        \\<style>textarea {white-space:pre;line-height:18px}</style>
+        \\<textarea id="editor" data-code-editor></textarea>
+        \\<textarea id="ref" data-code-editor data-private></textarea>
+    );
+    ui.resize(480, 240, 1);
+    const id = ui.doc.elementById("editor");
+    const ref = ui.doc.elementById("ref");
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(t.allocator);
+    for ([_]u8{ 's', 'j', 'e' }) |kind| {
+        text.clearRetainingCapacity();
+        if (kind == 's') try text.appendNTimes(t.allocator, '\n', 40000);
+        try text.appendNTimes(t.allocator, kind, 40000);
+        try ui.ix.setValue(id, text.items);
+        try ui.ix.setValue(ref, text.items);
+        _ = try ui.update();
+        const actual = boxOfNode(ui.doc.node(id)).?;
+        const expected = boxOfNode(ui.doc.node(ref)).?;
+        try expectSameTextRows(actual, expected);
+        const a = actual.inline_layout.?;
+        const b = expected.inline_layout.?;
+        try t.expectEqual(@as(usize, 1), a.frags.len);
+        try t.expectEqual(@as(usize, switch (kind) {
+            'j' => 1,
+            'e' => 80000,
+            else => 40000,
+        }), a.glyphs.len);
+        try t.expect(a.arena.queryCapacity() <= b.arena.queryCapacity());
+    }
+}
+
 test "editor shape cache replays only exact rows and respects font and cluster changes" {
     const t = try TestDoc.init("<div></div>", 800, 600);
     defer t.deinit();
