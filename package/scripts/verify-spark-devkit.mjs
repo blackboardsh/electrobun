@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { componentFiles } from "./stage-zig-sdk.mjs";
+import { componentFiles, zigSdkFiles } from "./stage-zig-sdk.mjs";
 import { msvcEnvironment } from "./windows-msvc-environment.mjs";
 
 // The Zig host opens the core and the GPU UI host resolves its own symbols
@@ -75,7 +75,7 @@ export function verifySparkFiles(root, manifest) {
 	}
 	source("hop/native/spark-bundle.mjs", "spark-bundle.mjs");
 	for (const name of aotTools) source("hop/native/aot/" + name, "spark-aot/" + name);
-	source("sdks/zig/electrobun.zig", zig.root + "/electrobun.zig");
+	for (const name of zigSdkFiles) source("sdks/zig/" + name, zig.root + "/" + name);
 	for (const name of componentFiles) source("hop/native/" + name, zig.root + "/spark-native/" + name);
 	for (const path of readdirSync(join(src, "ui-core/src"), { recursive: true })) {
 		const name = path.replaceAll("\\", "/");

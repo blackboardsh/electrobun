@@ -27,7 +27,7 @@ const shaders = [
 
 test("the projected Zig SDK contains the component host and all platform includes", (t) => {
 	const { sdk, native, wgsl } = project(t);
-	for (const file of ["electrobun.zig", "ui/root.zig", "ui/host/frame_profile.zig",
+	for (const file of ["electrobun.zig", "window_state.zig", "ui/root.zig", "ui/host/frame_profile.zig",
 		"spark-native/aot/component_vm.zig", "spark-native/aot/guest.zig"]) {
 		assert.ok(existsSync(join(sdk, file)), file);
 	}
@@ -44,6 +44,13 @@ test("the projected Zig SDK contains the component host and all platform include
 				`${file} needs ${header}`);
 		}
 	}
+});
+
+test("window persistence runs against the projected Zig SDK", { skip: !process.env.ZIG }, t => {
+	const { root, sdk } = project(t);
+	execFileSync(process.env.ZIG, ["test", "-lc", "--dep", "electrobun",
+		"-Mroot=" + join(sdk, "window_state.zig"),
+		"-Melectrobun=" + join(sdk, "electrobun.zig")], { cwd: root });
 });
 
 test("portable SDK shaders match all three source generators, the UI and the archive", { skip: !process.env.NAGA }, t => {
