@@ -29,6 +29,9 @@ test("automatic selection follows every compilation unit and transitive quoted h
 	const owned = [
 		wrapper, html,
 		put("src/native/shared/wgpu_cube.cpp", '#include "wgpu_cube.h"'),
+		put("src/native/shared/wgpu_status.cpp"),
+		put("src/native/shared/wgpu_readback.cpp", '#include "wgpu_readback.h"'),
+		put("src/native/shared/wgpu_readback.h", '#include "dawn/webgpu.h"'),
 		put("src/native/shared/wgpu_request.cpp", '#include "wgpu_request.h"'),
 		put("src/native/shared/wgpu_request.h", '#include "dawn/webgpu.h"'),
 		put("src/native/shared/wgpu_cube.h", '#include "dawn/webgpu.h"'),
@@ -67,6 +70,8 @@ test("explicit installed wrappers bypass source timestamps and implicit discover
 	put("src/native/shared/webview_html.cpp");
 	put("src/native/shared/wgpu_cube.cpp");
 	put("src/native/shared/wgpu_request.cpp");
+	put("src/native/shared/wgpu_readback.cpp");
+	put("src/native/shared/wgpu_status.cpp");
 	assert.throws(() => resolveWindowsUiWrapper(root), /lost\.h/);
 	assert.equal(resolveWindowsUiWrapper(root, installed), installed);
 });

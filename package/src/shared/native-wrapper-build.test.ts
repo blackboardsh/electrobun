@@ -21,7 +21,7 @@ test("compiler traces are opt-in and use one dependency file per object", () => 
 	}
 });
 
-const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture", "webview_html", "wgpu_cube", "wgpu_request"];
+const sources = ["nativeWrapper", "global_shortcuts", "wayland_screen_capture", "wayland_pipewire_capture", "webview_html", "wgpu_cube", "wgpu_request", "wgpu_readback", "wgpu_status"];
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 test("one CPU builds each shared GTK and CEF object serially", async () => {
@@ -52,6 +52,8 @@ test("macOS compiles Objective-C++ and C++ sources into separate link inputs", a
 		["src/native/shared/webview_html.cpp", "src/native/macos/build/webview_html.o"],
 		["src/native/shared/wgpu_cube.cpp", "src/native/macos/build/wgpu_cube.o"],
 		["src/native/shared/wgpu_request.cpp", "src/native/macos/build/wgpu_request.o"],
+		["src/native/shared/wgpu_readback.cpp", "src/native/macos/build/wgpu_readback.o"],
+		["src/native/shared/wgpu_status.cpp", "src/native/macos/build/wgpu_status.o"],
 	]));
 	expect(macosWrapper.objects).toEqual([...built.values()]);
 });

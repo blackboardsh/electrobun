@@ -3,7 +3,8 @@ import { join, parse } from "node:path";
 // Keep native compile, link, cleanup and Windows fixture freshness on the
 // same source list. Paths are relative to src/native. The largest unit is
 // first so it can overlap the smaller independent compilations.
-const shared = ["shared/webview_html.cpp", "shared/wgpu_cube.cpp", "shared/wgpu_request.cpp"];
+const shared = ["shared/webview_html.cpp", "shared/wgpu_cube.cpp", "shared/wgpu_request.cpp",
+	"shared/wgpu_readback.cpp", "shared/wgpu_status.cpp"];
 
 /** @param {string} target @param {string[]} files */
 function plan(target, files) {
