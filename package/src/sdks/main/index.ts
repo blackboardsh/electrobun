@@ -54,6 +54,7 @@ import { Insights, type InsightsConfig, type InsightsProperties } from "./core/I
 import { Installation } from "./core/Installation";
 import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
+export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";
 export { InstanceError, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 
 // Carrot boot state — populated from __bunnyCarrotBootstrap injected by Bunny Ears

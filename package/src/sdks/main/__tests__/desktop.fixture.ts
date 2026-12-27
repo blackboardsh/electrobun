@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mock } from "bun:test";
 
+const ops: unknown[][] = [];
 const calls: [string, number][] = [];
 const record = (name: string, result = false) => ({ id }: { id: number }) => {
 	calls.push([name, id]);
@@ -10,20 +11,27 @@ let width = 512.5;
 mock.module("../proc/native", () => ({
 	native: null,
 	hasNotificationCallbacks: false,
-	ffi: { request: {
-		setExitOnLastWindowClosed: () => {},
-		webviewCanGoBack: record("canGoBack", true),
-		webviewCanGoForward: record("canGoForward"),
-		webviewGoBack: record("goBack"),
-		webviewGoForward: record("goForward"),
-		webviewReload: record("reload"),
-		webviewFocus: record("focus"),
-		getWindowContentSize: ({ winId }: { winId: number }) => {
-			assert.equal(winId, 27);
-			return { width, height: 400 };
+	ffi: {
+		windowControls: {
+			setContentLimits: (...args: unknown[]) => ops.push(["limits", ...args]),
+			setResizable: (...args: unknown[]) => ops.push(["resizable", ...args]),
+			setParent: (...args: unknown[]) => ops.push(["parent", ...args]),
 		},
-		listWindowIds: () => [27, 28],
-	} },
+		request: {
+			setExitOnLastWindowClosed: () => {},
+			webviewCanGoBack: record("canGoBack", true),
+			webviewCanGoForward: record("canGoForward"),
+			webviewGoBack: record("goBack"),
+			webviewGoForward: record("goForward"),
+			webviewReload: record("reload"),
+			webviewFocus: record("focus"),
+			getWindowContentSize: ({ winId }: { winId: number }) => {
+				assert.equal(winId, 27);
+				return { width, height: 400 };
+			},
+			listWindowIds: () => [27, 28],
+		},
+	},
 }));
 mock.module("../core/BuildConfig", () => ({ BuildConfig: { getSync: () => ({ defaultRenderer: "native" }) } }));
 mock.module("../core/Socket", () => ({ sendMessageToWebviewViaSocket() {}, removeSocketForWebview() {} }));
@@ -51,6 +59,15 @@ assert.deepEqual(calls, ["canGoBack", "canGoForward", "goBack", "goForward", "re
 assert.deepEqual(listWindowIds(), [27, 28]);
 for (const Window of [BrowserWindow, GpuWindow]) {
 	const win = Object.assign(Object.create(Window.prototype), { id: 27 });
+	win.setContentLimits({ minWidth: 200, maxHeight: 702.5 });
+	win.setContentLimits();
+	win.setResizable(false);
+	win.setParent({ id: 28 }, true);
+	win.setParent(null);
+	assert.deepEqual(ops.splice(0), [
+		["limits", 27, { minWidth: 200, maxHeight: 702.5 }], ["limits", 27, {}],
+		["resizable", 27, false], ["parent", 27, { id: 28 }, true], ["parent", 27, null, false],
+	]);
 	width = 512.5;
 	assert.deepEqual(win.getContentBounds(), { x: 0, y: 0, width, height: 400 });
 	width = 0;

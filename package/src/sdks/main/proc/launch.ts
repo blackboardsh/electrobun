@@ -1,3 +1,4 @@
+import { statuses } from "./coreStatus";
 import type { EventEmitter } from "node:events";
 import applicationEvents from "../events/ApplicationEvents";
 
@@ -13,11 +14,6 @@ export type InstanceOptions = {
 	argv?: readonly string[];
 	cwd?: string;
 };
-
-const statuses = [
-	"ok", "unavailable", "denied", "cancelled", "failed", "invalid_argument",
-	"invalid_handle", "buffer_too_small", "would_block", "closed",
-] as const;
 
 export class InstanceError extends Error {
 	constructor(readonly status: Exclude<typeof statuses[number], "ok">) {

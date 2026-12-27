@@ -14,3 +14,4 @@ export type {
 	Rectangle,
 	StorageType,
 } from "../proc/native";
+export { DesktopError, type WindowContentLimits } from "../proc/windowDisplay";

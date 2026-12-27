@@ -1,4 +1,5 @@
 import { ffi } from "../proc/native";
+import type { WindowContentLimits } from "../proc/windowDisplay";
 import electrobunEventEmitter from "../events/eventEmitter";
 import { type Pointer } from "bun:ffi";
 import { WGPUView } from "./WGPUView";
@@ -292,6 +293,20 @@ export class GpuWindow {
 
 	getWindowButtonPosition(): { x: number; y: number } {
 		return ffi.request.getWindowButtonPosition({ winId: this.id });
+	}
+
+	/** Replace all limits in logical units. Omitted or zero dimensions clear that limit. */
+	setContentLimits(limits: WindowContentLimits = {}) {
+		ffi.windowControls.setContentLimits(this.id, limits);
+	}
+
+	setResizable(enabled: boolean) {
+		ffi.windowControls.setResizable(this.id, enabled);
+	}
+
+	/** Attach to a browser or GPU window, or pass null to detach. */
+	setParent(parent: { readonly id: number } | null, modal = false) {
+		ffi.windowControls.setParent(this.id, parent, modal);
 	}
 
 	setSize(width: number, height: number) {
