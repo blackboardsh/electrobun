@@ -46,15 +46,21 @@ teardown and reattachment.
   All tracked allocations must be freed on close. These counters exclude scene
   data, reference buffers, drivers and other process allocations.
 - `changedUiPixels` describes the actual differences between the two overlay
-  inputs. `uiInputBytes` and `sinkBytes` are logical RGBA payloads. A small
-  change currently still passes a full input buffer. These sizes do not count
-  memory-bus traffic.
+  inputs. `uiInputBytes` records the bytes copied into the retained overlay.
+  The fixture passes a 2×18 caret or the 300×720 scroll panel when the
+  presenter supports damage rectangles. Older revisions copy the whole UI.
+  `sinkBytes` stays at a complete RGBA frame for every submission. Neither
+  counter measures memory-bus traffic or the cost of the final GPU upload.
 - `simulatedReadbacks` and `simulatedReadbackBytes` count fresh packed scene
   inputs offered by the mock pass renderer. Vulkan staging, D3D row pitch,
   synchronization, GPU execution, uploads and display latency require separate
   instrumented device runs. No GPU or presentation timings are reported.
 
 ## Compare revisions
+
+The manual Spark host workflow accepts a full `scene_baseline` commit SHA.
+It runs the same fixture against both checkouts in ABBA order on Linux x64
+and Windows x64 and ARM64. Each report includes its measured source revision.
 
 Keep the harness, compiler, sample count, host and power settings fixed.
 From `package/`, point `--scene-source` at the **repository root** of a

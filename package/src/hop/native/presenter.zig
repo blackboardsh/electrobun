@@ -205,7 +205,7 @@ const Thunder = struct {
     }
 
     pub fn bitmap(self: Thunder, w: u32, h: u32, scale: f32, pixels: []const u8, regions: []const [4]u32) usize {
-        if (os == .macos and regions.len != 0 and self.software())
+        if (regions.len != 0 and self.software() and (os == .macos or slots[self.slot].overlay_scene))
             return thunderUIBitmapRegions(self.slot, w, h, pixels.ptr, pixels.len, regions.ptr, regions.len);
         if (thunderUIRender(self.slot, w, h, scale, pixels.ptr, pixels.len, true)) return pixels.len;
         return 0;

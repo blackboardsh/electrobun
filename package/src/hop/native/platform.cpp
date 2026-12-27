@@ -171,6 +171,8 @@ struct NativeScene {
     passgpu::Renderer passRenderer;
     uint8_t *overlayUI, *composite;
     unsigned overlayW, overlayH;
+    unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
+    unsigned sceneW, sceneH;
     bool overlayActive, overlayDirty, hasFrame;
 };
 static NativeScene scenes[sceneSlots];
@@ -205,6 +207,18 @@ extern "C" bool thunderUIRender(unsigned slot, unsigned w, unsigned h, float, co
         return false;
     if (slot == 0) uiFrames++;
     return true;
+}
+extern "C" size_t thunderUIBitmapRegions(unsigned slot, unsigned w, unsigned h, const uint8_t *pixels,
+                                          size_t len, const uint32_t (*regions)[4], size_t count) {
+    if (slot >= sceneSlots || !w || !h || w > 16384 || h > 16384 || !pixels || len != size_t(w)*h*4)
+        return 0;
+    SceneScope scope(slot);
+    // A requested pass can fall back to a plain UI when the GPU is unavailable.
+    if (!target().overlayActive)
+        return thunderUIRender(slot, w, h, 1, pixels, len, true) ? len : 0;
+    const auto bytes = overlayUpdateRegions(w, h, pixels, regions, count);
+    if (bytes && !slot) uiFrames++;
+    return bytes;
 }
 extern "C" void thunderUIRelease(unsigned slot) {
     SceneScope scope(slot);

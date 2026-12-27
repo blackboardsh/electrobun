@@ -14,7 +14,9 @@ export function summarize(csv, count) {
     const uiChange = ["caret", "scroll", "full"].includes(name);
     const scaled = name === "scaled";
     assert.deepEqual([w,h,sw,sh], scaled ? [2560,1440,2048,1152] : [1280,720,1280,720]);
-    assert.equal(input, uiChange ? w*h*4 : 0);
+    const damageBytes = name === "caret" ? 2*18*4 : name === "scroll" ? 300*h*4 : w*h*4;
+    if (uiChange) assert(input === w*h*4 || input === damageBytes, "invalid overlay copy size");
+    else assert.equal(input, 0);
     assert.equal(output, name === "idle" ? 0 : w*h*4);
     assert.equal(mapped, Number(moving));
     assert.equal(payload, mapped*sw*sh*4);

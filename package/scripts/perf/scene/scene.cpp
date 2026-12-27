@@ -65,6 +65,8 @@ struct Scene {
     double lastTime, dx, dy;
     uint8_t *overlayUI, *composite;
     unsigned frames, overlayW, overlayH;
+    unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
+    unsigned sceneW, sceneH;
     bool pressed, overlayActive, hasFrame, overlayDirty;
 };
 static Scene scenes[sceneSlots];
@@ -102,12 +104,12 @@ static void trackFree(void *p) {
 #undef free
 #undef malloc
 
-static void frame(const uint32_t *scene, unsigned w, unsigned h, bool expectDraw) {
+static void frame(const uint32_t *scene, unsigned w, unsigned h, bool expectDraw, double scale = 1) {
     auto &sink = uiSurfaces[0];
     sink = {};
     fresh = scene;
     mappedFrames = 0;
-    check(thunderOverlayFrame(0, target().lastTime + 1./60, w, h, 1), "frame rejected");
+    check(thunderOverlayFrame(0, target().lastTime + 1./60, w, h, scale), "frame rejected");
     check(sink.draws == unsigned(expectDraw), "missing or redundant submission");
     if (expectDraw) check(sink.pixels && sink.w == w && sink.h == h, "UI dimensions");
 }
@@ -127,8 +129,36 @@ static void preflight() {
         frame(pixels, 7, 5, true);
         check(((const uint32_t *)uiSurfaces[0].pixels)[1] == pixels[1], "scene invalidation");
         frame(nullptr, 7, 5, false);
+#ifdef THUNDER_OVERLAY_REGIONS
+        // A rejected second rectangle must not mutate even the first pixel.
+        const uint32_t bad[][4] = {{0,0,1,1},{6,4,UINT32_MAX,1}};
+        ui[0] = 0xff012345;
+        check(!overlayUpdateRegions(7,5,ui,bad,2) && !target().overlayDirty, "invalid rectangle");
+        check(((const uint32_t *)target().overlayUI)[0] == 0xff654321, "partial bad write");
+        const uint32_t corners[][4] = {{0,0,1,1},{6,4,1,1}};
+        check(overlayUpdateRegions(7,5,ui,corners,1) == 4, "first corner");
+        ui[34] = 0xff123456;
+        check(overlayUpdateRegions(7,5,ui,corners+1,1) == 4, "second corner");
+        frame(nullptr,7,5,true);
+        const auto *shown = (const uint32_t *)uiSurfaces[0].pixels;
+        check(shown[0] == ui[0] && shown[34] == ui[34] && shown[1] == pixels[1], "pending union");
+        ui[0] = 0;
+        ui[34] = 0;
+        check(overlayUpdateRegions(7,5,ui,corners,2) == 8, "two rectangles");
+        pixels[4] = 0xff667788;
+        frame(pixels,7,5,true);
+        check(!memcmp(uiSurfaces[0].pixels,pixels,sizeof(pixels)), "fresh scene outside damage");
+        sceneW = 4; sceneH = 3;
+        frame(nullptr,7,5,true,.5);
+        check(!memcmp(uiSurfaces[0].pixels,ui,sizeof(ui)), "stale scene after scale change");
+#endif
         sceneW = 3; sceneH = 4;
+#ifdef THUNDER_OVERLAY_REGIONS
+        ui[11] = 0xff444400;
+        check(overlayUpdateRegions(3,4,ui,corners,1) == 3*4*4, "partial after resize");
+#else
         check(overlayUpdate(3, 4, ui), "resize");
+#endif
         frame(nullptr, 3, 4, true);
         check(!memcmp(uiSurfaces[0].pixels, ui, 3*4*4), "stale resized scene");
         overlayClose();
@@ -206,11 +236,27 @@ static void run(const char *name, Work work, unsigned samples) {
     check(!memcmp(uiSurfaces[0].pixels,expected[0],bytes), "seed mismatch");
     const auto initialBytes = allocated;
     const auto initialCount = allocations;
+#ifdef THUNDER_OVERLAY_REGIONS
+    // The UI supplies damage from its retained raster. Keep the workload
+    // fixed when running this same fixture against older full-copy headers.
+    uint32_t rect[4] = {0, 0, w, h};
+    if (work == caret) { rect[0]=290; rect[1]=80; rect[2]=2; rect[3]=18; }
+    if (work == scroll) rect[2]=300;
+#endif
     for (unsigned j = 0; j < samples + 4; ++j) {
         const unsigned i = 1 - (j & 1);
         allocated = allocations = 0;
         const auto start = now();
-        if (changing) check(overlayUpdate(w,h,ui[i]), "UI update");
+        size_t input = 0;
+        if (changing) {
+#ifdef THUNDER_OVERLAY_REGIONS
+            input = overlayUpdateRegions(w,h,ui[i],&rect,1);
+            check(input == size_t(rect[2])*rect[3]*4, "UI region bytes");
+#else
+            check(overlayUpdate(w,h,ui[i]), "UI update");
+            input = bytes;
+#endif
+        }
         const auto assembled = changing ? now() : start;
         frame(moving ? scenes[i].rgba : nullptr,w,h,work != idle);
         const auto end = now();
@@ -219,7 +265,7 @@ static void run(const char *name, Work work, unsigned samples) {
         printf("%s,%u,%u,%u,%u,%u,%u,%llu,%llu,%u,%zu,%u,%zu,%zu,%zu,%u,%zu\n",
                name,j-4,w,h,sceneW,sceneH,changed,
                (unsigned long long)ns(assembled-start),(unsigned long long)ns(end-assembled),
-               initialCount,initialBytes,allocations,allocated,changing ? bytes : 0,
+               initialCount,initialBytes,allocations,allocated,input,
                bytes*uiSurfaces[0].draws,mappedFrames,size_t(mappedFrames)*sceneW*sceneH*4);
     }
     overlayClose();

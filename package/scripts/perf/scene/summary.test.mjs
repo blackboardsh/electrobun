@@ -31,6 +31,20 @@ test("scene summaries keep CPU stages, retained allocation and modeled input dis
   assert.equal(workloads.scaled.sinkBytes, 2560*1440*4);
 });
 
+test("scene summaries accept exact partial coverage without discounting the full sink", () => {
+  const rows = fixture();
+  for (const row of rows) {
+    if (row[0] === "caret") row[13] = 144;
+    if (row[0] === "scroll") row[13] = 300*720*4;
+  }
+  const { workloads } = parse(rows);
+  assert.equal(workloads.caret.uiInputBytes, 144);
+  assert.equal(workloads.scroll.uiInputBytes, 864000);
+  assert.equal(workloads.caret.sinkBytes, 1280*720*4);
+  rows[2][13]--;
+  assert.throws(() => parse(rows), /invalid overlay copy size/);
+});
+
 test("scene summaries reject missing, duplicated or misclassified frames", () => {
   assert.throws(() => parse(fixture().slice(1)), /out-of-order/);
   assert.throws(() => parse(fixture().slice(0,-1)), /missing scene/);

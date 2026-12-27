@@ -39,7 +39,7 @@ static void overlayClose() {
     state.overlayActive = state.hasFrame = state.overlayDirty = false;
 }
 static bool overlayUpdate(unsigned w, unsigned h, const void *data) {
-    if (w > 16384 || h > 16384)
+    if (!data || !w || !h || w > 16384 || h > 16384)
         return false;
     const size_t bytes = size_t(w) * h * 4;
     auto &state = target();
@@ -49,7 +49,11 @@ static bool overlayUpdate(unsigned w, unsigned h, const void *data) {
         state.overlayUI = (uint8_t *)malloc(bytes);
         state.composite = (uint8_t *)malloc(bytes);
         if (!state.overlayUI || !state.composite) {
+            free(state.overlayUI);
+            free(state.composite);
+            state.overlayUI = state.composite = nullptr;
             state.overlayW = state.overlayH = 0;
+            state.hasFrame = state.overlayDirty = false;
             return false;
         }
         state.overlayW = w;
@@ -57,10 +61,73 @@ static bool overlayUpdate(unsigned w, unsigned h, const void *data) {
         state.hasFrame = false;
     }
     memcpy(state.overlayUI, data, bytes);
+    state.dirtyLeft = state.dirtyTop = 0;
+    state.dirtyRight = w;
+    state.dirtyBottom = h;
     state.overlayDirty = true;
     return true;
 }
+
+// Keep the previous complete UI around for the next scene frame. A paused
+// scene can also retain its composite. Union pending damage across updates
+// because the presenter can receive multiple UI writes before it draws.
+#define THUNDER_OVERLAY_REGIONS 1
+static size_t overlayUpdateRegions(unsigned w, unsigned h, const void *data,
+                                   const uint32_t (*regions)[4], size_t count) {
+    if (!w || !h || w > 16384 || h > 16384 || !data || !regions || !count) return 0;
+    auto &state = target();
+    size_t copied = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto r = regions[i];
+        if (r[0] >= w || r[1] >= h || !r[2] || !r[3] || r[2] > w-r[0] || r[3] > h-r[1])
+            return 0;
+    }
+    if (state.overlayW != w || state.overlayH != h ||
+        (count == 1 && regions[0][2] == w && regions[0][3] == h))
+        return overlayUpdate(w, h, data) ? size_t(w)*h*4 : 0;
+    if (!state.overlayDirty) {
+        state.dirtyLeft = w;
+        state.dirtyTop = h;
+        state.dirtyRight = state.dirtyBottom = 0;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto r = regions[i];
+        if (r[0] < state.dirtyLeft) state.dirtyLeft = r[0];
+        if (r[1] < state.dirtyTop) state.dirtyTop = r[1];
+        if (r[0]+r[2] > state.dirtyRight) state.dirtyRight = r[0]+r[2];
+        if (r[1]+r[3] > state.dirtyBottom) state.dirtyBottom = r[1]+r[3];
+        for (unsigned y = r[1]; y < r[1]+r[3]; ++y) {
+            const size_t offset = (size_t(y)*w+r[0])*4;
+            memcpy(state.overlayUI + offset, (const uint8_t *)data + offset, r[2]*4);
+        }
+        copied += size_t(r[2])*r[3]*4;
+    }
+    state.overlayDirty = true;
+    return copied;
+}
+template<bool scaled>
+static void compositeOverlayRow(uint8_t *dst, const uint8_t *ui, const uint8_t *scene,
+                                unsigned left, unsigned right, unsigned width, unsigned sceneWidth) {
+    for (unsigned x = left; x < right; ++x) {
+        const auto *front = ui + 4*x;
+        auto *out = dst + 4*x;
+        if (front[3] == 255) {
+            memcpy(out, front, 4);
+            continue;
+        }
+        const auto *back = scene + 4*(scaled ? x*sceneWidth/width : x);
+        if (front[3] == 0) {
+            memcpy(out, back, 4);
+            continue;
+        }
+        for (unsigned c = 0; c < 3; ++c)
+            out[c] = uint8_t(front[c] + (back[c] * (255 - front[3]) + 127) / 255);
+        out[3] = 255;
+    }
+}
+
 extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, double height, double scale) {
+    if (slot >= sceneSlots) return false;
     SceneScope scope(slot);
     auto &state = target();
     if (!state.overlayActive) return false;
@@ -79,28 +146,36 @@ extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, do
     state.dx = state.dy = 0;
     sceneInput().wheel = 0;
     state.lastTime = time;
-    if (state.passRenderer.presented)
+    if (state.passRenderer.presented) {
+        state.sceneW = w;
+        state.sceneH = h;
         state.hasFrame = true;
+    } else if (state.hasFrame && (state.sceneW != w || state.sceneH != h)) {
+        // A scale change can resize the scene without resizing the UI.
+        // Reading that old mapping with the new row pitch is not valid.
+        state.hasFrame = false;
+        state.overlayDirty = true;
+    }
     if (!state.overlayDirty && !state.passRenderer.presented)
         return true;
     state.overlayDirty = false;
     auto src = (const uint8_t *)state.passRenderer.readback.mapped;
-    if (!state.hasFrame || !src || state.passRenderer.readback.capacity < size_t(w) * h * 4)
+    if (!state.hasFrame || !src || state.passRenderer.readback.capacity < size_t(w) * h * 4) {
+        state.hasFrame = false;
         return uiSurfaces[currentSlot].draw(state.overlayW, state.overlayH, state.overlayUI, 0);
-    for (unsigned y = 0; y < state.overlayH; y++) {
+    }
+    // Any new scene invalidates the entire composite, even under unchanged UI.
+    const bool full = state.passRenderer.presented;
+    const unsigned left = full ? 0 : state.dirtyLeft, right = full ? state.overlayW : state.dirtyRight;
+    const unsigned top = full ? 0 : state.dirtyTop, bottom = full ? state.overlayH : state.dirtyBottom;
+    for (unsigned y = top; y < bottom; ++y) {
         const auto row = src + 4 * w * (y * h / state.overlayH);
         auto dst = state.composite + 4 * y * state.overlayW;
         auto ui = state.overlayUI + 4 * y * state.overlayW;
-        for (unsigned x = 0; x < state.overlayW; x++, dst += 4, ui += 4) {
-            auto pixel = row + 4 * (x * w / state.overlayW);
-            if (!ui[3])
-                memcpy(dst, pixel, 4);
-            else {
-                for (unsigned c = 0; c < 3; c++)
-                    dst[c] = uint8_t(ui[c] + (pixel[c] * (255 - ui[3]) + 127) / 255);
-                dst[3] = 255;
-            }
-        }
+        if (w == state.overlayW)
+            compositeOverlayRow<false>(dst, ui, row, left, right, state.overlayW, w);
+        else
+            compositeOverlayRow<true>(dst, ui, row, left, right, state.overlayW, w);
     }
     if (uiSurfaces[currentSlot].draw(state.overlayW, state.overlayH, state.composite, 0))
         state.frames++;
