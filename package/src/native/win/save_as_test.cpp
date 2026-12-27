@@ -99,7 +99,7 @@ struct WindowsSaveAsTest {
             const auto before = calls;
             assert(picker.start(owner, 11, folder.c_str(), "café.md", "md,txt", token, capture) == 0);
             dispatch();
-            std::printf("action=%d sawDialog=%d status=%u path=%s\n", action, sawDialog, result, selected.c_str());
+            std::printf("action=%d sawDialog=%d status=%u path=%s folder=%s\n", action, sawDialog, result, selected.c_str(), folder.c_str());
             std::fflush(stdout);
             assert(sawDialog && calls == before + 1);
             if (action == 0) assert(result == 0 && selected == folder + "\\café.md");
