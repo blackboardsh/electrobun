@@ -890,8 +890,24 @@ function reasonChain(parents, file) {
 	return chain.reverse();
 }
 
-// Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
 export function analyze(base, head, changed) {
+	return analyzeTrees(base, head, changed);
+}
+
+// One independent prediction per input, all against the same immutable tree.
+// Grouping changes would let one correctly mapped header hide every miss.
+export function analyzeInputs(cwd, commit, inputs) {
+	const tree = snapshot(cwd, commit);
+	const graph = reverseGraph(tree.files, tree.inputPaths);
+	const reports = new Map();
+	for (const input of new Set(inputs)) {
+		reports.set(input, analyzeTrees(tree, tree, [input], graph));
+	}
+	return { revision: tree.revision, reports };
+}
+
+// Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
+function analyzeTrees(base, head, changed, singleGraph) {
 	const result = { ...report(), base: base.revision, head: head.revision, changed };
 	// Policy and analysis limits serve different purposes. A large release
 	// still needs every test even when its dependency evidence fits the budget.
@@ -909,11 +925,11 @@ export function analyze(base, head, changed) {
 	// Count visited nodes and outgoing edges across both trees, including
 	// repeated walks. Discard partial evidence if either tree exceeds a cap.
 	let remainingWork = 1_000_000;
-	for (const tree of [base, head]) {
+	for (const tree of singleGraph ? [head] : [base, head]) {
 		const studioHosts = platforms.filter(os => os === "macos" || tree.files.has(appBench + (os === "win" ? "windows" : os) + ".py"));
 		let graph;
 		try {
-			graph = reverseGraph(tree.files, tree.inputPaths);
+			graph = singleGraph ?? reverseGraph(tree.files, tree.inputPaths);
 		} catch (error) {
 			if (error !== denseGraph) throw error;
 			result.fallback.push(error.message);
