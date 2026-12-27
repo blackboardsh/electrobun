@@ -94,7 +94,8 @@ exact release version to the staged template archive.
 
 ## Local Cottontail checks
 
-From `package/`, run `hutch test:vm --cottontail-only` in a desktop session on
+The full Kitchen suite writes to the system clipboard. Use a disposable
+desktop session. From `package/`, run `hutch test:vm --cottontail-only` on
 macOS, Windows or Linux (x64 or ARM64). The command builds a fresh native
 devkit, then builds and runs the complete automated Cottontail Kitchen suite
 with the system webview and CEF. Each launch has a 20-minute deadline. Separate
