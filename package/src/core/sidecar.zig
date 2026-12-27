@@ -108,8 +108,10 @@ pub const Supervisor = struct {
             instance.tree.terminate();
             instance.abortStreams();
             instance.pumps.cancel(self.io);
-            instance.tree.deinit();
-            _ = child.wait(self.io) catch {};
+            if (builtin.os.tag == .windows) {
+                instance.tree.deinit();
+                _ = child.wait(self.io) catch {};
+            } else _ = instance.tree.finish(&child, self.io);
         }
         inline for (.{ &child.stdin, &child.stdout, &child.stderr }, 0..) |pipe, i| {
             try instance.pumps.concurrent(self.io, if (i == 0) Instance.feed else Instance.drain, .{ instance, pipe.*.?, instance.channels[i] });
@@ -286,15 +288,22 @@ const Instance = struct {
     fn reap(self: *Instance, spawned: Child) void {
         var child = spawned;
         const s = self.supervisor;
+        var owned = true;
         if (builtin.os.tag == .windows) {
             self.term = waitWindows(child);
         } else {
-            self.tree.waitForExit() catch self.tree.terminate();
+            self.tree.observe(.wait) catch |err| {
+                owned = err != error.NotOwned;
+            };
         }
         self.tree_mutex.lockUncancelable(s.io);
         defer self.tree_mutex.unlock(s.io);
-        self.tree.deinit();
-        if (builtin.os.tag != .windows) self.term = child.wait(s.io) catch null;
+        if (builtin.os.tag == .windows) {
+            self.tree.deinit();
+        } else if (owned) {
+            self.tree.terminate();
+            self.term = self.tree.finish(&child, s.io);
+        }
         // The child can exit before the host calls closeInput. End stdin as
         // EOF so closing stays idempotent, without retaining undeliverable data.
         s.streams.discard(s.owner, self.channels[0], .closed);
@@ -440,4 +449,35 @@ test "supervised process policy, binary stdio, independent instances and forced 
     s.shutdown(20);
     try t.expectEqual(Status.invalid_handle, s.release(c));
     try t.expectError(error.Closed, s.start("reader", &.{}, &.{}));
+}
+
+test "POSIX external child reaping leaves no status or stale process group ownership" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var s = try Supervisor.init(t.allocator, t.io, "/tmp", 1);
+    defer s.deinit();
+    var instance = Instance{ .id = 1, .supervisor = &s };
+    try t.expectEqual(Status.ok, s.streams.create(s.owner, capacity, &instance.channels[0]));
+    defer instance.releaseStreams();
+    const options = std.process.SpawnOptions{ .argv = &.{"/usr/bin/true"}, .pgid = 0 };
+    var child = try std.process.spawn(t.io, options);
+    instance.tree = try Tree.init(child);
+    const stale = child;
+    _ = try child.wait(t.io); // A host SIGCHLD handler got there first.
+    try t.expectError(error.NotOwned, instance.tree.observe(.probe));
+    instance.reap(stale);
+    try t.expect(instance.done.isSet());
+    try t.expect(instance.term == null);
+    try t.expectEqual(Status.closed, s.streams.waitWritable(s.owner, instance.channels[0]));
+
+    // A host can also reap between observing WNOWAIT and final cleanup.
+    var pending = try std.process.spawn(t.io, .{ .argv = options.argv, .pgid = 0, .stdin = .pipe });
+    const group = try Tree.init(pending);
+    try group.observe(.wait);
+    const pipe = pending.stdin.?.handle;
+    // Simulate a process-wide waiter that knows nothing about our pipes.
+    try t.expectEqual(pending.id.?, std.c.waitpid(pending.id.?, null, 0));
+    try t.expect(group.finish(&pending, t.io) == null);
+    try t.expect(pending.id == null and pending.stdin == null);
+    try t.expectEqual(std.c.E.BADF, std.posix.errno(std.c.fcntl(pipe, std.c.F.GETFD, @as(c_int, 0))));
 }

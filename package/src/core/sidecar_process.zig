@@ -17,23 +17,45 @@ const Group = struct {
         return .{ .pid = child.id.? };
     }
 
-    pub fn waitForExit(self: Group) !void {
+    pub fn observe(self: Group, mode: enum { wait, probe }) !void {
         var info: std.c.siginfo_t = undefined;
         // P_PID and WEXITED | WNOWAIT. Darwin's waitid flags differ from waitpid.
         const flags = if (builtin.os.tag == .macos) 0x04 | 0x20 else std.os.linux.W.EXITED | std.os.linux.W.NOWAIT;
-        while (true) switch (std.posix.errno(waitid(1, self.pid, &info, flags))) {
+        const options: c_int = if (mode == .probe) flags | std.posix.W.NOHANG else flags;
+        while (true) switch (std.posix.errno(waitid(1, self.pid, &info, options))) {
             .SUCCESS => return,
             .INTR => continue,
+            .CHILD => return error.NotOwned,
             else => return error.WaitFailed,
         };
     }
 
     pub fn terminate(self: Group) void {
+        // A host reaper or SIGCHLD policy may have consumed the child
+        // while our blocking wait was still returning. Never signal a
+        // numeric group ID after losing ownership.
+        self.observe(.probe) catch return;
         std.posix.kill(-self.pid, .KILL) catch {};
     }
 
-    pub fn deinit(self: Group) void {
-        self.terminate();
+    // All three pipes normally belong to pumps. Startup rollback may
+    // still own some, including when another reaper consumed the status.
+    pub fn finish(self: Group, child: *Child, io: std.Io) ?Child.Term {
+        defer {
+            inline for (.{ &child.stdin, &child.stdout, &child.stderr }) |pipe| {
+                if (pipe.*) |file| file.close(io);
+                pipe.* = null;
+            }
+            child.id = null;
+        }
+        // Child.wait assumes exclusive ownership and treats ECHILD as
+        // a double-free. Another waiter can win even after WNOWAIT.
+        var status: c_int = undefined;
+        while (true) switch (std.posix.errno(std.c.waitpid(self.pid, &status, 0))) {
+            .SUCCESS => return std.Io.Threaded.statusToTerm(@bitCast(status)),
+            .INTR => continue,
+            else => return null,
+        };
     }
 };
 
