@@ -105,6 +105,20 @@ test("delayed UI frame fixtures follow native headers and their real launch comm
 	}
 });
 
+test("the cross-platform resize queue is exercised by Linux CEF and the Windows native harness", () => {
+	const header = src + "native/shared/pending_resize_queue.h";
+	const fixture = src + "native/shared/pending_resize_queue_test.cpp";
+	const linux = src + "native/linux/tests/run_cef_parent_lifetime.sh";
+	const windows = "package/scripts/test-windows-ui-native.js";
+	const tree = trackedFiles(header, fixture, linux, windows);
+	for (const input of [header, fixture]) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "linux-cef-parent"), ["linux"]);
+		assert.deepEqual(targets(r, "windows-native-harness"), ["win"]);
+		assert.ok(r.testFiles.includes(linux) && r.testFiles.includes(windows));
+	}
+});
+
 test("Windows pump tickets reach the CEF lifecycle harness through nested native headers", () => {
 	const pump = src + "native/shared/windows_cef_pump.h";
 	const runner = "package/scripts/test-windows-cef-lifecycle.mjs";

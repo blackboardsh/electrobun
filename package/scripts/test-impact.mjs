@@ -209,6 +209,8 @@ const externalEdges = [
 		.map(consumer => [native + "shared/webview_html.cpp", consumer]),
 	[native + "shared/webview_html_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[native + "linux/nativeWrapper.cpp", linuxCefParent],
+	[native + "shared/pending_resize_queue_test.cpp", linuxCefParent],
+	[native + "shared/pending_resize_queue_test.cpp", winUi],
 	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[src + "core/webview_lifecycle.zig", src + "shared/webview-lifecycle-native.test.ts"],
 	[src + "core/file_drag.zig", src + "sdks/hop/file-drag.ts"],
