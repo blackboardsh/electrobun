@@ -19,6 +19,7 @@ class WebKitSessionNetwork {
     // Null entries mark previously used, unconfigured names.
     std::map<std::string, Proxy> profiles;
     size_t configured = 0;
+    bool historyFull = false;
 
     static bool valid(std::string_view name) {
         if (name.substr(0, 8) == "persist:") name.remove_prefix(8);
@@ -50,7 +51,7 @@ public:
         if (!port) return 5;
 
         std::lock_guard<std::mutex> lock(mutex);
-        if (profiles.count(partition)) return 2;
+        if (historyFull || profiles.count(partition)) return 2;
         if (configured >= 32) return 4;
         Proxy settings(webkit_network_proxy_settings_new(proxy, nullptr), webkit_network_proxy_settings_free);
         if (!settings) return 4;
@@ -66,7 +67,10 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         auto it = profiles.find(partition);
         if (it == profiles.end()) {
-            profiles.emplace(partition, Proxy(nullptr, webkit_network_proxy_settings_free));
+            // Match Core's 256 prior-use slots. Legacy views keep working
+            // after saturation, but no new name can be certified unused.
+            if (profiles.size() - configured >= 256) historyFull = true;
+            else profiles.emplace(partition, Proxy(nullptr, webkit_network_proxy_settings_free));
             return true;
         }
         if (!it->second) return true;

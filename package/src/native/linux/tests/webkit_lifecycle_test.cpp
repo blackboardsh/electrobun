@@ -179,6 +179,10 @@ void testSessionNetwork(const std::string& origin) {
     load("persist:two", "Proxied");
     load("one", "Proxied"); // New ephemeral manager, same policy.
     assert(requests >= 3);
+    for (int i = 0; i < 260; ++i)
+        assert(profiles.use("unused" + std::to_string(i), nullptr));
+    assert(configure("late") == 2);
+    assert(!profiles.use("one", nullptr));
     g_object_unref(proxy);
 }
 
