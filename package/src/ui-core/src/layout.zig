@@ -1222,6 +1222,7 @@ pub const Layout = struct {
                 var arena_state = std.heap.ArenaAllocator.init(L.gpa);
                 defer arena_state.deinit();
                 var b = inline_mod.Builder{ .L = L, .gpa = L.gpa, .arena = arena_state.allocator() };
+                var direct_rows: ?*InlineLayout = null;
                 const ns = style_mod.get(n);
                 const prefix = if (n.tag == w.textarea and !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-private") == null) doc.getAttribute(it.node, "data-markdown-autolink") else null;
                 if (placeholder) |ph| {
@@ -1254,10 +1255,13 @@ pub const Layout = struct {
                             L.editor_shapes.?.* = .{};
                         }
                         b.editor_shapes = L.editor_shapes;
+                        if (in.perform) direct_rows = try b.plainViewport(it, st, text);
                     }
-                    try b.addText(.{ .node = it.node }, st, if (first_line) std.mem.sliceTo(text, '\n') else text);
+                    if (direct_rows == null) try b.addText(.{ .node = it.node }, st, if (first_line) std.mem.sliceTo(text, '\n') else text);
                 }
-                const fresh = try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline and known_content_w != null) known_content_w.? - map_width else null, .perform = in.perform, .clip_x = false });
+                // Both row layouts and wrapped fields need the same syntax ranges.
+                const fresh = direct_rows orelse try b.finish(.{ .owner = it, .owner_style = st, .avail = if (multiline and known_content_w != null) known_content_w.? - map_width else null, .perform = in.perform, .clip_x = false });
+                errdefer fresh.destroy(L.gpa);
                 if (in.perform and multiline and text.len > 0 and !isPassword(doc, it.node) and doc.getAttribute(it.node, "data-markdown-syntax") != null) {
                     const blocks = if (b.markdown_visual) b.blocks else try @import("markdown_blocks.zig").blocks(b.arena, text);
                     // Parser storage is scratch. Keep just the code ranges for
@@ -3014,6 +3018,29 @@ test "flex controls clamp both scroll axes when the content or available pane ch
     try std.testing.expectEqual(@as(f32, 0), node.scroll_y);
 }
 
+fn expectSameTextRows(actual: *const Box, expected: *const Box) !void {
+    const t = std.testing;
+    try t.expectEqual(expected.scroll_w, actual.scroll_w);
+    try t.expectEqual(expected.scroll_h, actual.scroll_h);
+    const a = actual.inline_layout.?;
+    const b = expected.inline_layout.?;
+    try t.expectEqual(b.width, a.width);
+    try t.expectEqual(b.height, a.height);
+    try t.expectEqual(b.min_content, a.min_content);
+    try t.expectEqual(b.max_content, a.max_content);
+    try t.expectEqual(b.first_baseline, a.first_baseline);
+    try t.expectEqual(b.last_baseline, a.last_baseline);
+    try t.expectEqualSlices(inline_mod.Line, b.lines, a.lines);
+    try t.expectEqualSlices(inline_mod.PGlyph, b.glyphs, a.glyphs);
+    try t.expectEqual(b.frags.len, a.frags.len);
+    for (a.frags, b.frags) |f, g| {
+        var normalized = f;
+        normalized.item = g.item;
+        normalized.style = g.style;
+        try t.expect(std.meta.eql(g, normalized));
+    }
+}
+
 test "plain viewport matches general layout for terminal updates" {
     const ui_mod = @import("ui.zig");
     const gpa = std.testing.allocator;
@@ -3033,19 +3060,7 @@ test "plain viewport matches general layout for terminal updates" {
         _ = try ui.update();
         const ba = boxOfNode(ui.doc.node(a)).?;
         const bb = boxOfNode(ui.doc.node(b)).?;
-        try std.testing.expectEqual(bb.scroll_w, ba.scroll_w);
-        try std.testing.expectEqual(bb.scroll_h, ba.scroll_h);
-        const fa = ba.inline_layout.?;
-        const fb = bb.inline_layout.?;
-        try std.testing.expectEqualSlices(inline_mod.Line, fb.lines, fa.lines);
-        try std.testing.expectEqualSlices(inline_mod.PGlyph, fb.glyphs, fa.glyphs);
-        try std.testing.expectEqual(fb.frags.len, fa.frags.len);
-        for (fa.frags, fb.frags) |x, y| {
-            var actual = x;
-            actual.item = y.item;
-            actual.style = y.style;
-            try std.testing.expect(std.meta.eql(y, actual));
-        }
+        try expectSameTextRows(ba, bb);
     }
 }
 
@@ -3108,6 +3123,76 @@ test "editor shape cache preserves glyphs and source offsets across edits to a l
         try std.testing.expect(ui.layout.editor_shapes.?.fonts[0].rows.count() >= 700);
         try std.testing.expectEqualSlices(inline_mod.Line, ref.lines, cached.lines);
         try std.testing.expectEqualSlices(inline_mod.PGlyph, ref.glyphs, cached.glyphs);
+    }
+}
+
+test "large unwrapped editor keeps shaped rows, hit targets and syntax through edits and undo" {
+    const t = std.testing;
+    const ui = try @import("ui.zig").Ui.create(t.allocator, .{ .fonts = try font.MockBackend.create(t.allocator) });
+    ui.owns_fonts = true;
+    defer ui.destroy();
+    // The private reference keeps the general layout path throughout.
+    try ui.setHtml(
+        \\<style>textarea {display:block;width:320px;height:90px;font-size:13px;line-height:17.5px}</style>
+        \\<textarea id="editor" data-code-editor data-language="ts" data-line-numbers aria-label="Source"></textarea>
+        \\<textarea id="ref" data-code-editor data-language="ts" data-line-numbers data-private></textarea>
+    );
+    ui.resize(400, 300, 1.25);
+    const id = ui.doc.elementById("editor");
+    const ref = ui.doc.elementById("ref");
+    const row = "const name = 'é 🐇 العربية שלום'; // comment   \n";
+    var document: std.ArrayList(u8) = .empty;
+    defer document.deinit(t.allocator);
+    for (0..700) |_| try document.appendSlice(t.allocator, row);
+    try document.appendSlice(t.allocator, "\n\n");
+    const original = document.items;
+    try ui.ix.setValue(id, original);
+    ui.ix.focus(id, true);
+    const start = row.len * 350;
+    try t.expect(ui.ix.setSelectionRange(id, start + 5, start));
+    const primary = @import("events.zig").Modifiers{ .ctrl = true, .meta = true };
+    for (0..4) |step| {
+        switch (step) {
+            1 => ui.ix.textInput("let"),
+            2 => ui.ix.keyDown("z", primary),
+            3 => ui.ix.textInput("\tlet"), // leave the direct path
+            else => {},
+        }
+        const text = ui.ix.value(id);
+        try ui.ix.setValue(ref, text);
+        _ = try ui.update();
+        const edit = try ui.ix.editState(id);
+        if (step == 0 or step == 2) {
+            try t.expectEqualStrings(original, text);
+            try t.expectEqual(start + 5, edit.anchor);
+            try t.expectEqual(start, edit.caret);
+        } else {
+            try t.expect(std.mem.startsWith(u8, text[start..], if (step == 1) "let " else "\tlet "));
+        }
+        try t.expect(ui.doc.node(id).scroll_y > 0);
+        try t.expect(ui.ix.caretBounds(id) != null);
+        const actual = boxOfNode(ui.doc.node(id)).?;
+        const expected = boxOfNode(ui.doc.node(ref)).?;
+        try expectSameTextRows(actual, expected);
+        const a = actual.inline_layout.?;
+        const b = expected.inline_layout.?;
+        try t.expectEqual(text.len, a.syntax.len);
+        try t.expectEqualSlices(@import("code_syntax.zig").Kind, b.syntax, a.syntax);
+        for ([_]usize{ 0, edit.anchor, edit.caret, text.len - 1, text.len }) |offset| {
+            const point = inline_mod.TextOffset.of(@intCast(offset));
+            const caret = a.caretAt(id, point).?;
+            try t.expectEqual(b.caretAt(ref, point).?, caret);
+            try t.expectEqual(b.offsetAt(ref, caret.x, caret.y + 1), a.offsetAt(id, caret.x, caret.y + 1));
+        }
+        const tree = try @import("a11y.zig").build(t.allocator, ui);
+        defer t.allocator.destroy(tree);
+        defer tree.deinit();
+        for (tree.nodes.items) |field| {
+            if (field.id != id) continue;
+            try t.expect(field.role == .text_area and field.state.focused);
+            try t.expectEqualStrings(text, field.value);
+            break;
+        } else return error.MissingEditor;
     }
 }
 

@@ -661,6 +661,11 @@ pub const Builder = struct {
         }
     }
 
+    fn shapeText(b: *Builder, fid: font.FontId, text: []const u8, glyphs: *std.ArrayList(font.Glyph)) !void {
+        if (b.editor_shapes) |cache| return cache.shape(b.L, fid, text, glyphs, b.arena);
+        return b.L.shapeCached(fid, text, glyphs, b.arena);
+    }
+
     /// `map[k]` is the source byte offset of `text[k]`; `map[text.len]` is
     /// the source offset just past the run.
     fn pushTextItem(b: *Builder, item: Item, st: *const Style, text: []const u8, map: []const u32) !void {
@@ -668,10 +673,7 @@ pub const Builder = struct {
         const spec = layout.fontSpec(st);
         const fid = b.L.fonts.resolve(spec);
         var glyphs: std.ArrayList(font.Glyph) = .empty;
-        if (b.editor_shapes) |cache|
-            try cache.shape(b.L, fid, text, &glyphs, b.arena)
-        else
-            try b.L.shapeCached(fid, text, &glyphs, b.arena);
+        try b.shapeText(fid, text, &glyphs);
         const m = b.L.fonts.metrics(fid);
         var asc = m.ascent;
         var desc = m.descent;
@@ -820,9 +822,9 @@ pub const Builder = struct {
         return b.owner_wraps;
     }
 
-    /// Read-only terminals already supply visual rows. Shape each line with
-    /// the normal font backend, but avoid per-byte offset maps, cluster
-    /// sorting, wrap opportunities and line breaking for the entire screen.
+    /// Unwrapped terminals and editors already supply visual rows. Preserve
+    /// source offsets directly, without building per-byte maps or wrap units.
+    /// Only the finished lines, fragments and positioned glyphs survive.
     pub fn plainViewport(b: *Builder, item: Item, st: *const Style, text: []const u8) !?*InlineLayout {
         if (st.white_space != .pre or st.line_clamp != null or st.line_height == .normal or
             st.text_transform != .none or resolveAlign(st.text_align) != .left or
@@ -833,22 +835,29 @@ pub const Builder = struct {
         const half = (lineHeightFor(st, m) - (m.ascent + m.descent)) / 2;
         const ascent = m.ascent + half;
         const height = (m.descent + half) + ascent;
+        const breaks = std.mem.countScalar(u8, text, '\n');
+        // Reserve by codepoint for large editors. Reserving one glyph per
+        // byte overestimates UTF-8 text, and blank rows need no fragments.
+        const estimate = if (b.editor_shapes != null)
+            (std.unicode.utf8CountCodepoints(text) catch return null) - breaks
+        else
+            text.len - breaks;
         const il = try b.gpa.create(InlineLayout);
         il.* = .{ .arena = std.heap.ArenaAllocator.init(b.gpa) };
         errdefer il.destroy(b.gpa);
         const out = il.arena.allocator();
-        const n = std.mem.countScalar(u8, text, '\n') + 1;
+        const n = breaks + 1;
         il.lines = try out.alloc(Line, n);
         var frags: std.ArrayList(Frag) = .empty;
         var glyphs: std.ArrayList(PGlyph) = .empty;
         var shaped: std.ArrayList(font.Glyph) = .empty;
-        try frags.ensureTotalCapacityPrecise(out, n);
-        try glyphs.ensureTotalCapacityPrecise(out, text.len);
+        try frags.ensureTotalCapacityPrecise(out, @min(n, estimate));
+        try glyphs.ensureTotalCapacityPrecise(out, estimate);
         var start: usize = 0;
         for (il.lines, 0..) |*line, li| {
             const row = std.mem.sliceTo(text[start..], '\n');
             shaped.clearRetainingCapacity();
-            if (row.len > 0) try b.L.shapeCached(fid, row, &shaped, b.arena);
+            if (row.len > 0) try b.shapeText(fid, row, &shaped);
             const gs = shaped.items;
             const baseline = il.height + ascent;
             const first: u32 = @intCast(frags.items.len);
