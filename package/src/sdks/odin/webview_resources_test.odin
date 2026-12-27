@@ -7,11 +7,11 @@ resource_test_writes: int
 resource_test_stage: enum { Empty, Installed, Loaded, Removed }
 resource_test_install_status: u32
 resource_test_create :: proc "c" (
-	_: u32, _: u32, _: cstring, url: cstring, _: f64, _: f64, _: f64, _: f64, _: bool, _: cstring,
+	_: u32, _: u32, renderer: cstring, url: cstring, _: f64, _: f64, _: f64, _: f64, _: bool, _: cstring,
 	_: DecideNavigationHandler, _: WebviewEventHandler, _: WebviewPostMessageHandler, _: WebviewPostMessageHandler,
 	_: WebviewPostMessageHandler, _: cstring, _: cstring, _: cstring, sandbox: bool, _: bool, _: bool, _: bool,
 ) -> u32 {
-	if string(url) != "" || !sandbox { return 0 }
+	if string(renderer) != "cef" || string(url) != "" || !sandbox { return 0 }
 	resource_test_stage = .Empty
 	return 72
 }
@@ -53,6 +53,7 @@ webview_resources_bind_before_load_and_retry_without_partial_writes :: proc(t: ^
 	}
 	wake :: proc "c" (_: u32) {}
 	opts := defaultWebviewOptions(1)
+	opts.renderer = .cef
 	opts.secret_key, opts.url = POLICY_TEST_KEY, "views://app/main"
 	_, partial := createResourceWebview(&core, opts, "views://app", wake)
 	testing.expect(t, partial == .Unavailable)

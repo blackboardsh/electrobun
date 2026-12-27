@@ -4887,7 +4887,9 @@ WEBVIEW_RESOURCE_EVENT_LIMIT :: 32768
 WEBVIEW_RESOURCE_CHUNK_LIMIT :: 65536
 
 // Trusted host streaming at views://host/__electrobun_resource/ only.
-// Supply the usual secret_key and a sandboxed bundled document URL. Core
+// Select .cef and supply the usual secret_key and a sandboxed bundled URL.
+// Only the first committed document is eligible. Create a new view after
+// navigation (including reload), terminal failure or renderer loss. Core
 // verifies the exact origin and native initiator. Never retry without guards.
 // Keep wake alive until removeWebview. Only schedule a drain from wake.
 createResourceWebview :: proc(self: ^Core, options: WebviewOptions, origin: string, wake: WebviewResourceWakeHandler) -> (webview_id: u32, status: CoreStatus) {
