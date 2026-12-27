@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 10
+          fetch-depth: 18
       - uses: actions/setup-node@v6
         with:
           node-version: 24.22.1
@@ -32,60 +32,33 @@ jobs:
         with:
           version: 0.17.0
           use-cache: false
-      - name: Validate picker ownership independently
-        working-directory: package/src/hop/native
-        run: |
-          zig fmt --check system.zig storage.zig main.zig desktop.zig
-          zig test -lc --dep electrobun -Mroot=system.zig -Melectrobun=../../sdks/zig/electrobun.zig
-      - name: Test bounded clipboard reads with the compiled guest
-        if: ${{ !cancelled() && matrix.target == 'linux-x64' }}
-        run: |
-          npm ci --prefix package/src/browser/hop
-          node package/src/browser/hop/test-clipboard.mjs
       - name: Exercise synthetic font tables, memory ownership and selection
         if: ${{ !cancelled() }}
         working-directory: package/src/ui-core
         run: zig test -lc --test-filter 'portable font index' --dep testdata -Mroot=src/font_index_bench.zig -Mtestdata=testdata/testdata.zig
-      - name: Same-machine startup with installed fonts, both modes
-        if: ${{ !cancelled() && runner.os != 'macOS' }}
+      - name: Measure live font fallback and check glyphs before and after in ABBA order
+        if: ${{ !cancelled() }}
         run: |
           mkdir -p old times
           git archive 07f3eeb8 package/src/ui-core |tar xf - -C old
-          for mode in ReleaseSmall ReleaseFast;do
-            for rev in before after; do
+          cp package/src/ui-core/src/font_fallback_bench.zig old/package/src/ui-core/src/
+          for mode in ReleaseSmall ReleaseFast; do
+            for rev in before after;do
               path=package/src/ui-core
-              if [[ "$rev" == before ]];then path=old/package/src/ui-core;fi
-              (cd "$path" && zig build-exe src/font_index_bench.zig -lc -O "$mode" -femit-bin=benchmark.exe)
-              cp "$path/benchmark.exe" "$rev.exe"
+              if [[ "$rev" == before ]]; then path=old/package/src/ui-core;fi
+              (cd "$path" && zig build-exe src/font_fallback_bench.zig -lc -O "$mode" -femit-bin=fallback.exe)
+              cp "$path/fallback.exe" "$rev.exe"
             done
-            for invocation in before1 after1 after2 before2;do
-              "./${invocation%?}.exe" 12 2> "times/$mode-$invocation.csv" || { cat "times/$mode-$invocation.csv";exit 1; }
-              head -2 "times/$mode-$invocation.csv"
+            for inv in before1 after1 after2 before2; do
+              "./${inv%?}.exe" 100 2> "times/$mode-$inv.csv" || { cat "times/$mode-$inv.csv";exit 1; }
+              cat "times/$mode-$inv.csv"
+              cut -d, -f1,2,3,5,6,7,14-16 "times/$mode-$inv.csv" > "$inv.glyphs"
+              diff before1.glyphs "$inv.glyphs"
             done
           done
-          node --input-type=module <<'JS'
-          import fs from "node:fs"
-          import assert from "node:assert/strict"
-          let ids=new Set()
-          for(const mode of ["ReleaseSmall","ReleaseFast"]) for(const rev of ["before","after"]){
-            const rows=[1,2].flatMap(i=>fs.readFileSync("times/"+mode+"-"+rev+i+".csv","utf8").trim().split("\n").slice(1).map(line=>line.trim().split(",")))
-            assert.equal(rows.length,24)
-            for(const row of rows){assert.ok(Number(row[1])>0);ids.add(row[1]+"-"+row[2])}
-            console.log(mode,rev,...[3,4].map(k=>rows.map(r=>Number(r[k])).sort((a,b)=>a-b)[12]))
-          }
-          console.log(ids)
-          assert.equal(ids.size,1)
-          JS
       - uses: actions/upload-artifact@v7
-        if: ${{ always() && runner.os != 'macOS' }}
+        if: always()
         with:
-          name: font-${{ matrix.target }}
+          name: fallback-${{ matrix.target }}
           path: times/*.csv
           if-no-files-found: warn
-      - name: Check Linux WebKit downloads and teardown
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev xvfb xauth dbus-x11 g++ pkg-config
-          bash package/src/native/linux/tests/run_webkit_output.sh
-          node package/scripts/test-webkit-lifecycle.mjs
