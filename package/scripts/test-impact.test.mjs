@@ -1292,6 +1292,39 @@ test("Windows DLL probes follow shared fixtures, compiler inputs and the staged 
 	assert.deepEqual(removed.chain, [header, dll, runner("sessions")]);
 });
 
+test("Windows desktop setup reaches only workflows and native probes that use it in that revision", () => {
+	const setup = "scripts/prepare-windows-desktop.ps1";
+	const shell = "scripts/ci-desktop-shell.mjs";
+	const flow = name => ".github/workflows/" + name + ".yml";
+	const workflows = ["release", "test-vm", "desktop-smoke", "source-desktop-smoke"].map(flow);
+	const probes = ["sessions", "menus", "browser-behavior", "webview-focus", "cef-lifecycle"];
+	const contract = "package/scripts/release-publication-contract.test.mjs";
+	const current = trackedFiles(setup, shell, contract, ...workflows, ...probes.map(name => "package/scripts/test-windows-" + name + ".mjs"));
+	const before = { revision: "old", files: new Map(current.files) };
+	for (const workflow of workflows) {
+		before.files.set(workflow, "# & ./" + setup + "\nif: hashFiles('" + setup + "')");
+	}
+	assert.deepEqual(analyze(before, before, [setup]).recommendations, []);
+	for (const [a, b] of [[before, current], [current, before]]) {
+		const result = analyze(a, b, [setup]);
+		assert.equal(result.requiredCoverage, "full");
+		assert.ok(result.testFiles.includes(contract));
+		assert.ok(result.fallback.includes("Unknown, build or policy input: " + setup));
+		for (const [index, suite] of ["architecture-checks", "test:vm", "desktop-smoke", "source-desktop-smoke"].entries()) {
+			const match = result.recommendations.find(item => item.suite === suite);
+			assert.deepEqual(match.chain, [setup, workflows[index]]);
+			assert.equal(match.revision, current.revision);
+			assert.deepEqual(targets(result, suite), ["win"]);
+		}
+		for (const name of probes) assert.deepEqual(targets(result, "test:windows-" + name), ["win"]);
+		assert.ok(result.recommendations.every(item => item.platform === "win"));
+	}
+	const viaShell = analyze(before, current, [shell]);
+	assert.deepEqual(targets(viaShell, "desktop-smoke"), ["win"]);
+	assert.deepEqual(targets(viaShell, "source-desktop-smoke"), []);
+	assert.deepEqual(targets(analyze(before, current, [flow("test-vm")]), "test:vm"), ["win"]);
+});
+
 test("packaged resource checks use the platform helper and actual release registration", () => {
 	const native = src + "native/";
 	const workflow = ".github/workflows/release.yml";

@@ -142,6 +142,13 @@ const winDllTasks = new Map(["sessions", "webview-focus", "menus", "cef-lifecycl
 const winCef = "package/scripts/test-windows-cef-lifecycle.mjs";
 const sceneIdle = src + "hop/native/fixture/scene/check.sh";
 const desktopShell = "scripts/ci-desktop-shell.mjs";
+const desktopSetup = "scripts/prepare-windows-desktop.ps1";
+const desktopWorkflows = new Map([
+	[releaseWorkflow, "architecture-checks"],
+	[".github/workflows/test-vm.yml", "test:vm"],
+	[".github/workflows/desktop-smoke.yml", "desktop-smoke"],
+	[".github/workflows/source-desktop-smoke.yml", "source-desktop-smoke"],
+]);
 const nativeReleaseProbes = new Set([macResources, sceneIdle, ...winDllTasks.keys()]);
 const winUi = "package/scripts/test-windows-ui-native.js";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
@@ -510,7 +517,7 @@ function snapshot(cwd, commit) {
 		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/")) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
-		file === releaseWorkflow || file === sparkHostWorkflow) && mode.startsWith("100"));
+		file === desktopSetup || desktopWorkflows.has(file) || file === sparkHostWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -532,7 +539,27 @@ function snapshot(cwd, commit) {
 // Local probes can predate release registration. Check command lines,
 // not hashFiles guards, comments or a neighboring step's desktop shell.
 function workflowProbeEdges(files, edge) {
+	// Only the workflows that actually invoke this helper use it. Source
+	// smoke runs under Windows PowerShell directly, outside the Node shell.
+	let releaseSetup;
+	if (files.has(desktopSetup)) {
+		for (const contract of ["package/scripts/release-publication-contract.test.mjs", "package/scripts/test-impact.test.mjs"]) {
+			if (!files.get(contract)?.includes(desktopSetup)) continue;
+			edge(desktopSetup, contract);
+			for (const workflow of desktopWorkflows.keys()) edge(workflow, contract);
+		}
+		for (const workflow of desktopWorkflows.keys()) {
+			const step = files.get(workflow)?.split(/^[ \t]*- name:/m).find(body =>
+				body.split("\n").some(line => line.trim().replace(/^run:\s*/, "") === "& ./" + desktopSetup));
+			if (!step) continue;
+			if (workflow === releaseWorkflow) releaseSetup = step;
+			edge(desktopSetup, workflow);
+			if (/^[ \t]*shell: node scripts\/ci-desktop-shell\.mjs\b/m.test(step)) edge(desktopShell, workflow);
+		}
+	}
+	let prepared = false;
 	for (const step of files.get(releaseWorkflow)?.split(/^[ \t]*- name:/m) ?? []) {
+		if (step === releaseSetup) prepared = true;
 		for (const line of step.split("\n")) {
 			const command = line.trim().replace(/^run:\s*/, "").replace(/^ZIG="[^"]*"\s+/, "");
 			const match = /^(?:node|bash)\s+(?:\.\/)?(?:package\/)?((?:scripts|src)\/[\w./-]+)(?:\s|$)/.exec(command);
@@ -542,6 +569,7 @@ function workflowProbeEdges(files, edge) {
 			edge(releaseWorkflow, runner);
 			if (winDllTasks.has(runner) && /^[ \t]*shell: node \.\.\/scripts\/ci-desktop-shell\.mjs\b/m.test(step)) {
 				edge(desktopShell, runner);
+				if (prepared) edge(desktopSetup, runner);
 			}
 		}
 	}
@@ -795,6 +823,9 @@ export function analyze(base, head, changed) {
 					probe("windows-core-fixtures", ["linux"]);
 				}
 				if (file === syncBuilder) probe("architecture-checks", ["win"]);
+				if (desktopWorkflows.has(file) && graph.consumers.get(desktopSetup)?.has(file)) {
+					probe(desktopWorkflows.get(file), ["win"]);
+				}
 				if (file === syncComparison) probe("windows-core-comparison", ["win"]);
 				if (file === studio) probe("spark-studio", studioHosts);
 				if (file === bindingBench || file === perf + "bindings/bench.test.mjs") probe("spark-binding-benchmark");
@@ -885,7 +916,7 @@ export function analyze(base, head, changed) {
 					suggest("core-sidecars");
 					suggest("sdk-architecture");
 				}
-				if (fixture.test(file) || linuxHarness.test(file)) {
+				if ((fixture.test(file) && !desktopWorkflows.has(file)) || linuxHarness.test(file)) {
 					if (tree.files.has(file)) tests.add(file);
 					// A source-read test can run on another OS without requiring
 					// that OS's entire VM. Never treat it as a production import.
@@ -965,6 +996,11 @@ export function analyze(base, head, changed) {
 					suggest("desktop-smoke");
 				}
 				for (const next of consumers ?? []) {
+					// A Windows-only setup step does not feed every release job.
+					if ((file === desktopSetup || file === desktopShell) && desktopWorkflows.has(next)) {
+						suggest(desktopWorkflows.get(next), ["win"], true, next);
+						continue;
+					}
 					// This one VM command is Linux-only. Its enclosing task is
 					// already attributed above without selecting other desktops.
 					if (file === linuxCefLifecycle && next === vmRunner) continue;

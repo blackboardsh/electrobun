@@ -118,6 +118,9 @@ steps. They do not imply that a job already runs in release CI.
   `win/test:windows-sessions` checks session isolation and UI reattachment.
   The Windows focus, menu, CEF lifecycle and browser behavior probes also load
   the staged wrapper. Replay scores only the separately named release steps.
+- Windows desktop preparation follows the actual PowerShell invocation in
+  each workflow revision. `win/source-desktop-smoke` uses Windows PowerShell
+  directly and remains a manual diagnostic outside release savings estimates.
 - `spark-rpc` is the manual macOS timer comparison in `performance.yml`.
   It instruments the native scheduler and links the bridge and Zig SDK.
   `performance-contracts` identifies Node and Python harness tests. All
