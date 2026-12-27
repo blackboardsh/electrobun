@@ -133,7 +133,10 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(mode,"replacement")) old_leases_released();
     double initial = now();
-    assert(!Start(echo,strlen(echo),&id));
+    uint32_t started=Start(echo,strlen(echo),&id);
+    if (started) fprintf(stderr,"%s echo start status=%u owner ticket present=%d\n",
+                        mode,started,getenv("ELECTROBUN_SIDECAR_OWNER_V1")!=NULL);
+    assert(!started);
     printf("cold start %.3f ms\n", now()-initial);
     assert(!Write(id,"!",1,&used) && used==1);
     char byte=0;

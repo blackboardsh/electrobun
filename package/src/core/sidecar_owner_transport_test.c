@@ -40,7 +40,7 @@ static uint8_t launch(const void *data, uint32_t len, pid_t *pid, int *pipes) {
         restrict_fds();
         while (open("/dev/null",O_RDONLY)>=0) {}
         assert(errno==EMFILE);
-        return 4;
+        return 2; // Distinguish completion of the fixture from a transport failure.
     }
     char *args[]={self,"echo",NULL}, *env[]={NULL};
     return electrobun_sidecar_spawn(args,env,"/",pid,pipes)?4:0;
@@ -132,7 +132,10 @@ static void run_client(int endpoint,unsigned char *cookie,int mask) {
         assert(!eb_owner_start(endpoint,"d",1,second));
         ping(second);
         for (int i=0;i<4;i++) close(second[i]);
-        assert(eb_owner_start(endpoint,"F",1,second)==4);
+    } else if (mask==1) {
+        // Use a fresh owner with no asynchronous retirements from the
+        // truncation test that could free descriptors after EMFILE.
+        assert(eb_owner_start(endpoint,"F",1,second)==2);
         assert(eb_owner_start(endpoint,"e",1,second)==4);
         ping(first);
     }
