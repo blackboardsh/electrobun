@@ -20,6 +20,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:reflect"
 import "core:strings"
+import "core:unicode/utf8"
 
 INSTALL_ROOT_NAME_ENVIRONMENT_VARIABLE :: "ELECTROBUN_INSTALL_ROOT_NAME"
 
@@ -46,6 +47,26 @@ Error :: enum {
 	InvalidPNG,
 	InvalidNotification,
 	InvalidTrayValue,
+}
+
+// Additive Core statuses (core/api.zig). These are distinct from legacy Error.
+CoreStatus :: enum u32 {
+	Ok              = 0,
+	Unavailable     = 1,
+	Denied          = 2,
+	Cancelled       = 3,
+	Failed          = 4,
+	InvalidArgument = 5,
+	InvalidHandle   = 6,
+	BufferTooSmall  = 7,
+	WouldBlock      = 8,
+	Closed          = 9,
+}
+
+@(private = "file")
+core_status :: proc(code: u32) -> CoreStatus {
+	if code > u32(CoreStatus.Closed) { return .Failed }
+	return CoreStatus(code)
 }
 
 // ---------------------------------------------------------------------------
