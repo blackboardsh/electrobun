@@ -1435,30 +1435,75 @@ pub const WgpuContext = struct {
     adapter_ptr: ?*anyopaque,
     device_ptr: ?*anyopaque,
 
-    pub fn createForView(core: *Core, native: *WgpuNative, view_ptr: ?*anyopaque) !WgpuContext {
-        const instance_ptr = native.createInstance() orelse return error.ElectrobunCoreFailure;
-        const surface_ptr = try core.wgpuCreateSurfaceForView(instance_ptr, view_ptr);
+    // Keep cleanup optional for older cores and off the success path.
+    const Releases = struct {
+        const Drop = *const fn (?*anyopaque) callconv(.c) void;
+        const DropSurface = *const fn (?*anyopaque) callconv(.c) bool;
+        view_surface: ?DropSurface,
+        surface: ?Drop,
+        device: ?Drop,
+        adapter: ?Drop,
+        instance: ?Drop,
 
-        var adapter_device = [2]usize{ 0, 0 };
-        try core.wgpuCreateAdapterDeviceMainThread(
-            instance_ptr,
-            surface_ptr,
-            @ptrCast(&adapter_device),
-        );
-
-        const adapter_ptr: ?*anyopaque = @ptrFromInt(adapter_device[0]);
-        const device_ptr: ?*anyopaque = @ptrFromInt(adapter_device[1]);
-        if (device_ptr == null) {
-            return error.ElectrobunCoreFailure;
+        fn load(core: *Core, native: *WgpuNative) Releases {
+            return .{
+                .view_surface = core.lib.lookup(DropSurface, "wgpuReleaseSurfaceForView"),
+                .surface = native.lookup(Drop, "wgpuSurfaceRelease"),
+                .device = native.lookup(Drop, "wgpuDeviceRelease"),
+                .adapter = native.lookup(Drop, "wgpuAdapterRelease"),
+                .instance = native.lookup(Drop, "wgpuInstanceRelease"),
+            };
         }
 
-        return .{
-            .view_ptr = view_ptr,
-            .instance_ptr = instance_ptr,
-            .surface_ptr = surface_ptr,
-            .adapter_ptr = adapter_ptr,
-            .device_ptr = device_ptr,
-        };
+        fn drop(fn_ptr: ?Drop, handle: ?*anyopaque) void {
+            if (handle != null) {
+                if (fn_ptr) |call| call(handle);
+            }
+        }
+
+        fn run(self: Releases, ctx: *WgpuContext) void {
+            const owned = ctx.*;
+            ctx.* = std.mem.zeroes(WgpuContext);
+            // Windows must retire the HWND mapping and presentation bridge
+            // before the device goes away. Other wrappers defer to Dawn.
+            if (owned.surface_ptr) |surface| {
+                if (self.view_surface == null or !self.view_surface.?(surface))
+                    drop(self.surface, surface);
+            }
+            drop(self.device, owned.device_ptr);
+            drop(self.adapter, owned.adapter_ptr);
+            drop(self.instance, owned.instance_ptr);
+        }
+    };
+
+    pub fn createForView(core: *Core, native: *WgpuNative, view_ptr: ?*anyopaque) !WgpuContext {
+        return createForViewWith(core, native, view_ptr, Releases.load);
+    }
+
+    fn createForViewWith(
+        core: *Core,
+        native: *WgpuNative,
+        view_ptr: ?*anyopaque,
+        comptime resolve: fn (*Core, *WgpuNative) Releases,
+    ) !WgpuContext {
+        var ctx = std.mem.zeroes(WgpuContext);
+        ctx.view_ptr = view_ptr;
+        ctx.instance_ptr = native.createInstance() orelse return error.ElectrobunCoreFailure;
+        errdefer resolve(core, native).run(&ctx);
+        ctx.surface_ptr = try core.wgpuCreateSurfaceForView(ctx.instance_ptr, view_ptr) orelse
+            return error.ElectrobunCoreFailure;
+
+        var adapter_device = [2]usize{ 0, 0 };
+        const result = core.wgpuCreateAdapterDeviceMainThread(
+            ctx.instance_ptr,
+            ctx.surface_ptr,
+            @ptrCast(&adapter_device),
+        );
+        ctx.adapter_ptr = @ptrFromInt(adapter_device[0]);
+        ctx.device_ptr = @ptrFromInt(adapter_device[1]);
+        try result;
+        if (ctx.adapter_ptr == null or ctx.device_ptr == null) return error.ElectrobunCoreFailure;
+        return ctx;
     }
 
     pub fn createForWgpuView(core: *Core, native: *WgpuNative, wgpu_view_id: u32) !WgpuContext {
@@ -5308,6 +5353,80 @@ pub fn allowAllNavigation(_: u32, _: [*:0]const u8) callconv(.c) u32 {
 pub fn noopWebviewEvent(_: u32, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {}
 
 pub fn noopWebviewPostMessage(_: u32, _: [*:0]const u8) callconv(.c) void {}
+
+test "WGPU context rolls back exactly the handles it acquired" {
+    const Probe = struct {
+        var mode: usize = 0;
+        var requested = false;
+        var trace: [12]u8 = undefined;
+        var len: usize = 0;
+
+        fn lastError() callconv(.c) [*:0]const u8 {
+            return if (mode == 4 and requested) "request failed" else "";
+        }
+        fn instance(_: ?*const anyopaque) callconv(.c) ?*anyopaque {
+            return if (mode == 0) null else @ptrFromInt(1);
+        }
+        fn surface(i: ?*anyopaque, view: ?*anyopaque) callconv(.c) ?*anyopaque {
+            return if (mode == 1 or @intFromPtr(i) != 1 or @intFromPtr(view) != 5) null else @ptrFromInt(2);
+        }
+        fn pair(_: ?*anyopaque, s: ?*anyopaque, out: ?*anyopaque) callconv(.c) void {
+            std.debug.assert(@intFromPtr(s) == 2);
+            requested = true;
+            const handles: *[2]usize = @ptrCast(@alignCast(out.?));
+            handles.* = .{ if (mode == 3) 0 else 3, if (mode == 2) 0 else 4 };
+        }
+        fn note(tag: u8, handle: ?*anyopaque, expected: usize) void {
+            trace[len] = if (@intFromPtr(handle) == expected) tag else '!';
+            len += 1;
+        }
+        fn viewSurface(ptr: ?*anyopaque) callconv(.c) bool {
+            if (mode == 2) return false;
+            note('W', ptr, 2);
+            return true;
+        }
+        fn dropSurface(ptr: ?*anyopaque) callconv(.c) void {
+            note('S', ptr, 2);
+        }
+        fn dropDevice(ptr: ?*anyopaque) callconv(.c) void {
+            note('D', ptr, 4);
+        }
+        fn dropAdapter(ptr: ?*anyopaque) callconv(.c) void {
+            note('A', ptr, 3);
+        }
+        fn dropInstance(ptr: ?*anyopaque) callconv(.c) void {
+            note('I', ptr, 1);
+        }
+        fn releases(_: *Core, _: *WgpuNative) WgpuContext.Releases {
+            return .{
+                .view_surface = viewSurface,
+                .surface = dropSurface,
+                .device = dropDevice,
+                .adapter = dropAdapter,
+                .instance = dropInstance,
+            };
+        }
+    };
+    var core: Core = undefined;
+    core.symbols.last_error = Probe.lastError;
+    core.symbols.wgpu_create_surface_for_view = Probe.surface;
+    core.symbols.wgpu_create_adapter_device_main_thread = Probe.pair;
+    var native: WgpuNative = undefined;
+    native.symbols.create_instance = Probe.instance;
+    const expected = [_][]const u8{ "", "I", "SAI", "WDI", "WDAI" };
+    for (expected, 0..) |trace, mode| {
+        Probe.mode = mode;
+        Probe.requested = false;
+        Probe.len = 0;
+        try std.testing.expectError(error.ElectrobunCoreFailure, WgpuContext.createForViewWith(&core, &native, @ptrFromInt(5), Probe.releases));
+        try std.testing.expectEqualStrings(trace, Probe.trace[0..Probe.len]);
+    }
+    Probe.mode = expected.len;
+    Probe.len = 0;
+    const ctx = try WgpuContext.createForViewWith(&core, &native, @ptrFromInt(5), Probe.releases);
+    try std.testing.expect(@intFromPtr(ctx.view_ptr) == 5 and @intFromPtr(ctx.device_ptr) == 4);
+    try std.testing.expect(Probe.len == 0);
+}
 
 test "dialog path JSON preserves commas and escaped characters" {
     const allocator = std.testing.allocator;
