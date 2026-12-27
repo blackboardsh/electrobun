@@ -1272,7 +1272,7 @@ fn installTray() !void {
 fn launch() !void {
     try core.setExitOnLastWindowClosed(true);
     surfaces.init(&core);
-    windows.init(&core, windowEvent, windowCleanup);
+    windows.init(&core, windowEvent, windowCleanup, if (@import("hop_options").thunder) presenter.blurSceneInput else null);
     views.init(&core, handleDispatch);
     try invoke("start");
     if (quit_posted and launches.forwarded) return; // Secondary callers can exit before creating a primary window.

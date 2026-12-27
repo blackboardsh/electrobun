@@ -168,14 +168,34 @@ static void schedulingPreflight() {
     check(thunderOverlayFrame(1, 2, 3, 1, 1) && callbacks[1] == 2, "child failed to resume");
     check(!thunderOverlayFrame(0, 7, 3, 1, 1) && callbacks[0] == 3, "child woke sibling");
     yieldFrame = true;
+#ifdef THUNDER_SCENE_BLUR
     check(!thunderOverlayKey(0, 13, 0, 0, "w"), "editor release intercepted");
     check(!thunderOverlayFrame(0, 7.5, 3, 1, 1) && callbacks[0] == 3, "unmatched key-up woke scene");
+#endif
     check(thunderOverlayKey(0, 123, 0, 1, "ArrowLeft"), "key press");
     check(!thunderOverlayFrame(0, 8, 3, 1, 1) && callbacks[0] == 4 && thunderInput(2) == 1, "key wake");
     check(thunderOverlayKey(0, 123, 8, 0, "ArrowLeft"), "key release");
     check(!thunderOverlayFrame(0, 9, 3, 1, 1) && callbacks[0] == 5 && !thunderInput(2), "release wake");
     sceneW = 2;
     check(!thunderOverlayFrame(0, 10, 2, 1, 1) && callbacks[0] == 6, "logical resize did not wake");
+#ifdef THUNDER_SCENE_BLUR
+    check(!thunderSceneBlur(sceneSlots) && !thunderSceneBlur(0), "empty blur woke scene");
+    check(thunderOverlayKey(0, 13, 0, 1, "w"), "movement key");
+    check(!thunderOverlayFrame(0, 10.1, 2, 1, 1) && callbacks[0] == 7, "held-key yield");
+    target().pressed = true;
+    target().dx = 4;
+    target().dy = -2;
+    sceneInput().secondary = true;
+    sceneInput().wheel = 1;
+    check(!thunderSceneBlur(1) && thunderInput(2) && target().pressed, "sibling blur reset root");
+    check(thunderSceneBlur(0) && !thunderSceneBlur(0), "missing or repeated blur wake");
+    check(!thunderInput(2) && !thunderInput(8) && !thunderInput(9) &&
+          !target().pressed && !target().dx && !target().dy, "stuck controls after blur");
+    check(thunderOverlayRequestFrame(0), "release tick rejected");
+    check(!thunderOverlayFrame(0, 10.2, 2, 1, 1) && callbacks[0] == 8, "missed release tick");
+    check(!thunderOverlayKey(0, 13, 0, 0, "w"), "late release consumed");
+    check(!thunderOverlayFrame(0, 10.3, 2, 1, 1) && callbacks[0] == 8, "blur spun");
+#endif
     overlayClose();
     check(!thunderOverlayRequestFrame(0) && !thunderOverlayRequestFrame(sceneSlots), "stale wake");
     target().overlayActive = true;

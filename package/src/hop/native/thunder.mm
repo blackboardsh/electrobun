@@ -169,6 +169,12 @@ extern "C" bool thunderUpload(const void *data, uint32_t n) {
 }
 
 extern "C" bool thunderOverlayEnabled();
+extern "C" bool thunderSceneBlur(unsigned slot) {
+    if (slot >= sceneSlots) return false;
+    SceneScope scope(slot);
+    auto &state = metalScene();
+    return releaseSceneControls(state.dragging, state.dx, state.dy);
+}
 // macOS has a separate Metal scene underneath the root UI. Requesting
 // the UI view alone does not wake its display link.
 extern "C" bool thunderOverlayRequestFrame(unsigned slot) {

@@ -158,6 +158,13 @@ static void submitOverlay(bool canRetry) {
     if (ok && state.hasFrame) state.frames++;
 }
 
+#define THUNDER_SCENE_BLUR 1
+extern "C" bool thunderSceneBlur(unsigned slot) {
+    if (slot >= sceneSlots) return false;
+    SceneScope scope(slot);
+    auto &state = target();
+    return releaseSceneControls(state.pressed, state.dx, state.dy);
+}
 // The presenter requests the paced callback on the shared UI view.
 extern "C" bool thunderOverlayRequestFrame(unsigned slot) {
     if (slot >= sceneSlots) return false;

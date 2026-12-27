@@ -141,6 +141,20 @@ fn sceneKey(slot: u32, engine: *ui.Ui, code: u32, mods: u32, down: u32, raw: [*:
 extern fn thunderOverlayFrame(u32, f64, f64, f64, f64) bool;
 extern fn thunderWaitForSceneInput() bool;
 extern fn thunderOverlayRequestFrame(u32) bool;
+extern fn thunderSceneBlur(u32) bool;
+
+/// Native blur arrives on the event thread and may nest inside a UI callback.
+/// Hold the recursive attachment lock through lookup, reset and scheduling.
+/// Never retain a slot across unlock or invoke a guest during this callback.
+pub fn blurSceneInput(handle: i32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    for (&slots, 0..) |*s, i| {
+        if (!s.live or s.owner != handle) continue;
+        if (thunderSceneBlur(@intCast(i))) _ = requestSceneFrame(handle);
+        return;
+    }
+}
 
 pub fn waitForSceneInput() bool {
     return overlay and thunderWaitForSceneInput();

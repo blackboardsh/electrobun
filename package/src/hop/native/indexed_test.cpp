@@ -43,6 +43,14 @@ int main() {
     // Modifiers or editor focus may have changed after the owned press.
     assert(sceneKey(nullptr, 13, 8, 0, 0, "", "W"));
     assert(!thunderInput(2));
+    // A held control on a running scene is cleared without another wake.
+    bool pressed = true;
+    double dx = 1, dy = -2;
+    sceneInput().secondary = true;
+    sceneInput().wheel = 4;
+    assert(!releaseSceneControls(pressed, dx, dy));
+    assert(!pressed && !dx && !dy && !thunderInput(8) && !thunderInput(9));
+    assert(thunderInput(0) == .5f && thunderInput(1) == .5f);
     const float vertices[] = {
         -1, -1, .5, 1, 1, 1, 0, 0, 1, 0, 1, 1,  -1, .5, 1, 1, 1, 0, 0, 1, 1, 1,
         1,  1,  .5, 1, 1, 1, 0, 0, 1, 1, 0, -1, 1,  .5, 1, 1, 1, 0, 0, 1, 0, 0,

@@ -16,6 +16,19 @@ struct SceneInput {
 static SceneInput inputs[sceneSlots];
 static SceneInput &sceneInput() { return inputs[currentSlot]; }
 
+// A release may go to another window. Clear only transient controls, keeping
+// the cursor, dimensions and retained scene intact. A sleeping guest needs
+// one ordinary input wake to notice a release, not a wake for every blur.
+static bool releaseSceneControls(bool &pressed, double &dx, double &dy) {
+    auto &input = sceneInput();
+    const bool held = input.keys || pressed || input.secondary;
+    input.keys = 0;
+    input.secondary = pressed = false;
+    input.wheel = 0;
+    dx = dy = 0;
+    return held && input.waiting;
+}
+
 // Only the synchronous programmable frame may yield its own next tick.
 // A guest cannot select a slot, and present() may close the pass encoder
 // before the guest decides to wait. A missing hint preserves animation.
