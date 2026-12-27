@@ -25,6 +25,18 @@ class MetalTraceTest(unittest.TestCase):
         self.assertEqual(incomplete["present_interval_ms"], 34)
         self.assertNotIn("present_interval_ms", second)
 
+    def test_incomplete_trace_breaks_pacing_until_next_known_presentation(self):
+        for missing in ([], ["[hop-metal] stream=1 frame=2 completed=1"]):
+            with self.subTest(missing=missing):
+                rows = list(frames([
+                    "[hop-metal] stream=1 frame=1 presented_s=1.016",
+                    *missing,
+                    "[hop-metal] stream=1 frame=3 presented_s=1.050",
+                    "[hop-metal] stream=1 frame=4 presented_s=1.066",
+                ]))
+                self.assertNotIn("present_interval_ms", rows[-2])
+                self.assertEqual(rows[-1]["present_interval_ms"], 16)
+
     def test_reject_multiple_processes(self):
         with self.assertRaises(ValueError):
             list(frames(["[hop-metal] stream=1 frame=1 presented_s=1"] * 2))
