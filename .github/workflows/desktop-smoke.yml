@@ -271,7 +271,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/desktop-smoke-results"
           python scripts/desktop-smoke/preflight.py "$RUNNER_TEMP/desktop-smoke-results" 2>&1 | tee "$RUNNER_TEMP/desktop-smoke-results/preflight.log"
-          node scripts/desktop-smoke/run.mjs --version "$RELEASE_VERSION" --platform "$SMOKE_PLATFORM" --output "$RUNNER_TEMP/desktop-smoke-results" --scenarios "$SMOKE_SCENARIOS"
+          # The hosted Intel runner has no job-level display assertion. Keep
+          # the desktop awake for the lifetime of the smoke driver only.
+          /usr/bin/caffeinate -diu node scripts/desktop-smoke/run.mjs --version "$RELEASE_VERSION" --platform "$SMOKE_PLATFORM" --output "$RUNNER_TEMP/desktop-smoke-results" --scenarios "$SMOKE_SCENARIOS"
       - name: Enable native UI timing diagnostics
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.native_ui_diagnostics
         shell: pwsh
