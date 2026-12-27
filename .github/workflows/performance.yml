@@ -13,6 +13,31 @@ on:
         description: Also run paired Spark RPC measurements on macOS against an explicit baseline SHA
         type: boolean
         default: false
+      studio_version:
+        description: Run packaged Studio with this exact published beta (e.g. 2.0.9-beta.55)
+        type: string
+      studio_baseline:
+        description: Optional published beta for ABBA pairs (repeat studio_version for A/A)
+        type: string
+      studio_platform:
+        description: Studio hosts (primary selects Apple Silicon, Linux x64 and Windows x64)
+        type: choice
+        default: primary
+        options: [primary, all, macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64, windows-arm64]
+      studio_workload:
+        description: Studio workload (all includes startup with 5s idle, input and editor)
+        type: choice
+        default: all
+        options: [all, startup, idle, input, editor, metal-input, metal-editor]
+      studio_cpu:
+        description: Force software rendering for Studio (turn off for Metal measurements)
+        type: boolean
+        default: true
+      studio_samples:
+        description: Measured rounds per Spark mode and kit
+        type: choice
+        default: '4'
+        options: ['2', '4', '8']
   schedule:
     - cron: '35 8 * * 2,5'
 env:
@@ -22,6 +47,75 @@ permissions:
   contents: read
   actions: read
 jobs:
+  studio:
+    if: github.event_name == 'workflow_dispatch' && (inputs.studio_version != '' || inputs.studio_baseline != '')
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: >-
+          ${{ fromJSON(inputs.studio_platform == 'all' &&
+            '["macos-arm64","macos-x64","linux-x64","linux-arm64","windows-x64","windows-arm64"]' ||
+            inputs.studio_platform == 'primary' && '["macos-arm64","linux-x64","windows-x64"]' ||
+            format('[{0}]', toJSON(inputs.studio_platform))) }}
+    # Use GitHub's interactive Windows desktops for the isolated HWND probe.
+    runs-on: >-
+      ${{ fromJSON('{"macos-arm64":"namespace-profile-macos-arm","macos-x64":"macos-15-intel",
+        "linux-x64":"namespace-profile-linux-x64","linux-arm64":"namespace-profile-linux-arm",
+        "windows-x64":"windows-2025","windows-arm64":"windows-11-arm"}')[matrix.target] }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/namespace-macos-keep-awake
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.1'
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        if: runner.os != 'macOS'
+        with:
+          python-version: '3.12'
+          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+      - name: Install libraries for private X11 displays
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth
+          python3 -m venv "$RUNNER_TEMP/studio-python"
+          "$RUNNER_TEMP/studio-python/bin/python" -m pip install python-xlib==0.33
+          echo "$RUNNER_TEMP/studio-python/bin" >> "$GITHUB_PATH"
+      - name: Check Windows probe protocol
+        if: runner.os == 'Windows'
+        working-directory: package/scripts/perf/app
+        run: python -B -m unittest windows_test
+      - name: Verify published kits and measure both Spark modes
+        env:
+          STUDIO_TARGET: ${{ matrix.target }}
+          STUDIO_VERSION: ${{ inputs.studio_version }}
+          STUDIO_BASELINE: ${{ inputs.studio_baseline }}
+          STUDIO_WORKLOAD: ${{ inputs.studio_workload }}
+          STUDIO_CPU: ${{ toJSON(inputs.studio_cpu) }}
+          STUDIO_SAMPLES: ${{ inputs.studio_samples }}
+        run: node package/scripts/perf/app/published.mjs
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: studio-${{ matrix.target }}-${{ github.run_attempt }}
+          path: studio-results/*.json
+          if-no-files-found: error
   native-rpc:
     if: github.event_name == 'workflow_dispatch' && inputs.native_rpc
     runs-on: namespace-profile-macos-arm
@@ -52,6 +146,8 @@ jobs:
           path: package/rpc.json
           if-no-files-found: error
   report:
+    # A Studio-only comparison needs neither an impact forecast nor a UI build.
+    if: github.event_name != 'workflow_dispatch' || inputs.native_rpc || (inputs.studio_version == '' && inputs.studio_baseline == '')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
