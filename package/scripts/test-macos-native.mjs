@@ -25,6 +25,7 @@ const fixtures = [
   "test-macos-notifications.sh",
   "test-macos-login-item.sh",
   "test-macos-system-appearance.sh",
+  "test-macos-clipboard.sh",
   "test-macos-save-as.sh",
   "test-macos-overlay-clipping.mjs",
 ];

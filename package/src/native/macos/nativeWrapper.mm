@@ -41,6 +41,7 @@ static bool wgpuDebugEnabled() {
 #include "login_item.h"
 #include "screen_api.h"
 #include "system_appearance.h"
+#include "clipboard.h"
 #include "menu_builder.h"
 #include "dock.h"
 #include "window_geometry.h"
@@ -10471,6 +10472,37 @@ extern "C" int showMessageBox(const char *type, const char *title,
 // ============================================================================
 // Clipboard API
 // ============================================================================
+
+static uint32_t accessClipboard(uint32_t (^operation)(NSPasteboard *)) {
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 9;
+  runOnMainThreadSyncVoid(^{
+    @autoreleasepool {
+      if (g_eventLoopStopping.load()) return;
+      @try {
+        status = operation(NSPasteboard.generalPasteboard);
+      } @catch (NSException *) {
+        status = 4;
+      }
+    }
+  });
+  return status;
+}
+
+extern "C" uint32_t electrobunNativeWriteClipboard(const char *text, const char *html,
+                                                   const uint8_t *png, uint32_t pngLength,
+                                                   const char *const *files, uint32_t fileCount) {
+  return accessClipboard(^uint32_t(NSPasteboard *board) {
+    return electrobun::macClipboard::write(board, text, html, png, pngLength, files, fileCount);
+  });
+}
+
+extern "C" uint32_t electrobunNativeReadClipboard(uint32_t format, void *context,
+                                                  electrobun::macClipboard::Emit emit) {
+  return accessClipboard(^uint32_t(NSPasteboard *board) {
+    return electrobun::macClipboard::read(board, format, context, emit);
+  });
+}
 
 // clipboardReadText - Read text from the system clipboard
 // Returns: UTF-8 string (caller must free) or NULL if no text available
