@@ -348,6 +348,28 @@ GtkWidget* createApplicationMenuBar(const std::vector<MenuJsonValue>& items, Zig
 void applyApplicationMenuToWindow(GtkWidget* window);
 void initializeGTK();
 
+struct UIXim {
+    Display* display;
+    XIM im;
+    XIMStyle style;
+};
+
+// Each CEF parent opens a private connection. GPU children share its input
+// method until the last XIC has been destroyed. A CEF client can outlive
+// both during asynchronous browser creation or teardown. Keep only the
+// connection alive there, never the input method or source callback.
+struct X11Connection {
+    std::shared_ptr<Display> display;
+    UIXim xim{};
+
+    explicit X11Connection(Display* d) : display(d, XCloseDisplay) {}
+    X11Connection(const X11Connection&) = delete;
+    X11Connection& operator=(const X11Connection&) = delete;
+    ~X11Connection() {
+        if (xim.im) XCloseIM(xim.im);
+    }
+};
+
 // X11 Window structure to replace GTK windows
 struct X11Window {
     Display* display;
@@ -406,6 +428,8 @@ struct X11Window {
         }
     }
 
+    // Destroy the watch before releasing its borrowed Display.
+    std::shared_ptr<X11Connection> connection;
     X11EventSource events;
 
     X11Window() : display(nullptr), window(0), windowId(0), x(0), y(0), width(800), height(600), closeCallback(nullptr), shouldCloseCallback(nullptr), moveCallback(nullptr), resizeCallback(nullptr), focusCallback(nullptr), blurCallback(nullptr), keyCallback(nullptr), transparent(false) {}
@@ -1031,7 +1055,7 @@ private:
     
     // Parent window handle for proper CEF window parenting
     Window parent_window_handle_;
-    Display* parent_display_;
+    std::shared_ptr<Display> parent_display_;
 
 public:
     CefWebviewResources resources;
@@ -1081,7 +1105,7 @@ public:
         browser_ = browser;
     }
     
-    void SetParentWindowHandle(Window parent_window, Display* parent_display) {
+    void SetParentWindowHandle(Window parent_window, const std::shared_ptr<Display>& parent_display) {
         parent_window_handle_ = parent_window;
         parent_display_ = parent_display;
     }
@@ -1288,7 +1312,7 @@ public:
             return false;
         }
 
-        Display* display = display_ ? display_ : parent_display_;
+        Display* display = display_ ? display_ : parent_display_.get();
         Window window = x11_window_ ? x11_window_ : parent_window_handle_;
         if (!display || !window) {
             return false;
@@ -1704,7 +1728,7 @@ public:
         auto* interval_data = new LayoutIntervalData{
             this,
             browser,
-            parent_display_,
+            parent_display_.get(),
             g_get_monotonic_time(), // microseconds since arbitrary point
         };
 
@@ -1771,7 +1795,7 @@ public:
         
         // Validate the CEF window handle and ensure proper parenting
         if (cefWindow) {
-            Display* display = parent_display_;
+            Display* display = parent_display_.get();
             if (!display) {
                 fprintf(stderr, "CEF: parent X11 Display is unavailable\n");
             } else {
@@ -1874,6 +1898,7 @@ public:
                             bool isLoading,
                             bool canGoBack,
                             bool canGoForward) override {
+        if (owner_detached_.load()) return;
         if (!isLoading) {
             // Notify browser of resize when loading completes to ensure OOPIFs are positioned
             browser->GetHost()->WasResized();
@@ -1884,8 +1909,8 @@ public:
             if (cefWindow) {
    
                 
-                Display* display = parent_display_;
-                if (!display) return;
+                Display* display = parent_display_.get();
+                if (!display || owner_detached_.load()) return;
                 XWindowAttributes attrs = {};
                 int result = XGetWindowAttributes(display, cefWindow, &attrs);
                 
@@ -4103,6 +4128,7 @@ static gboolean uiOnToplevelFocusIn(GtkWidget* widget, GdkEvent* event, gpointer
 class WGPUViewImpl : public AbstractView {
 public:
     GtkWidget* viewWidget = nullptr;
+    std::shared_ptr<X11Connection> connection; // empty for GDK-owned displays
     Display* xDisplay = nullptr;
     Window parentXWindow = 0;
     Window xWindow = 0;
@@ -4864,7 +4890,7 @@ public:
         );
         
         // Set parent window handle for proper CEF window parenting
-        client->SetParentWindowHandle(x11win->window, x11win->display);
+        client->SetParentWindowHandle(x11win->window, x11win->connection->display);
         
         // Enable OSR for transparent windows
         if (x11win->transparent) {
@@ -4876,7 +4902,7 @@ public:
         }
         
         // Set up browser creation callback to notify CEFWebViewImpl when browser is ready
-        client->SetBrowserCreatedCallback([this, x11win](CefRefPtr<CefBrowser> browser) {
+        client->SetBrowserCreatedCallback([this, windowId = x11win->windowId](CefRefPtr<CefBrowser> browser) {
             this->findSession.reset();
             this->browser = browser;
             
@@ -4911,10 +4937,10 @@ public:
             }
             
             // For transparent OSR windows, setup event handling
-            if (this->parentTransparent && x11win && x11win->transparent) {
-                this->osr_window_id_ = x11win->windowId;
-                registerOSRClientForWindow(x11win->windowId, this->client);
-                printf("CEF: Transparent window input handling enabled for window %u\n", x11win->windowId);
+            if (this->parentTransparent) {
+                this->osr_window_id_ = windowId;
+                registerOSRClientForWindow(windowId, this->client);
+                printf("CEF: Transparent window input handling enabled for window %u\n", windowId);
             }
 
             // Creation is asynchronous: loadURL/loadHTML may have replaced the
@@ -7456,6 +7482,7 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
                 printf("ERROR: Failed to open X11 display\n");
                 return nullptr;
             }
+            auto connection = std::make_shared<X11Connection>(display);
             
             int screen = DefaultScreen(display);
             Window root = RootWindow(display, screen);
@@ -7516,7 +7543,6 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
             
             if (!x11_window) {
                 printf("ERROR: Failed to create X11 window\n");
-                XCloseDisplay(display);
                 return nullptr;
             }
             
@@ -7578,6 +7604,7 @@ void* createX11Window(uint32_t windowId, double x, double y, double width, doubl
             
             // Create X11Window structure
             auto x11win = std::make_shared<X11Window>();
+            x11win->connection = std::move(connection);
             x11win->display = display;
             x11win->window = x11_window;
             x11win->windowId = windowId;
@@ -8273,6 +8300,7 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
                 return;
             }
 
+            view->connection = x11win->connection;
             if (!view->createX11Child(
                 x11win->display,
                 x11win->window,
@@ -8673,18 +8701,24 @@ static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs, guint64 queued
 
 // ---- input method (XIM, on-the-spot preedit) ----
 
-struct UIXim {
-    Display* display;
-    XIM im;
-    XIMStyle style;
-};
+// GDK's connection is process-wide. A private CEF connection owns its own
+// cache so a recycled Display address can never pick up a stale XIM.
 static std::vector<UIXim> g_uiXims;
 
-static XIM uiXimFor(Display* display, XIMStyle* style) {
-    for (auto& x : g_uiXims) {
-        if (x.display == display) {
+static XIM uiXimFor(WGPUViewImpl* view, XIMStyle* style) {
+    auto* display = view->xDisplay;
+    if (view->connection) {
+        const auto& x = view->connection->xim;
+        if (x.display) {
             *style = x.style;
             return x.im;
+        }
+    } else {
+        for (const auto& x : g_uiXims) {
+            if (x.display == display) {
+                *style = x.style;
+                return x.im;
+            }
         }
     }
     UIXim entry = {display, nullptr, 0};
@@ -8732,7 +8766,8 @@ static XIM uiXimFor(Display* display, XIMStyle* style) {
             entry.im = nullptr;
         }
     }
-    g_uiXims.push_back(entry);
+    if (view->connection) view->connection->xim = entry;
+    else g_uiXims.push_back(entry);
     *style = entry.style;
     return entry.im;
 }
@@ -8852,7 +8887,7 @@ static void uiUpdateImeSpot(WGPUViewImpl* view) {
 static void uiCreateXic(WGPUViewImpl* view, Window window, long* filterMask) {
     *filterMask = 0;
     XIMStyle style = 0;
-    XIM im = uiXimFor(view->xDisplay, &style);
+    XIM im = uiXimFor(view, &style);
     if (!im) return;
     XPointer client = (XPointer)(uintptr_t)view->webviewId;
     XIMCallback start = {client, (XIMProc)uiPreeditStart};
@@ -12374,7 +12409,8 @@ ELECTROBUN_EXPORT void closeWindow(void* window) {
                 XDestroyWindow(display, x11_window);
                 XFlush(display);
 
-                // Note: Don't close display here as it might be shared
+                // The parent drops its connection after the X11 source stops.
+                // Pending OSR and child teardown retain their own references.
             }
         }
     });

@@ -93,6 +93,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[win, "Verify Spark native UI presenters", "win/spark-native-presenters"],
 		[linux, "Verify Spark X11 exposure recovery", "linux/spark-x11-exposure"],
 		[linux, "Verify Linux UI frame scheduling", "linux/linux-ui-frame"],
+		[linux, "Verify Linux X11 event source", "linux/linux-x11-event-source"],
+		[linux, "Verify Linux CEF parent lifetime", "linux/linux-cef-parent"],
 		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
 		[linux, "Verify portable Spark SDK and projected Zig host", "linux/spark-sdk"],
 		[win, "Test launcher application argument forwarding", "win/launcher-arguments"],

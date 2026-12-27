@@ -1,0 +1,205 @@
+// Exercise the staged Linux CEF wrapper in a private, window-manager-free
+// Xvfb session. Keep Chromium out of this process so browser subprocesses,
+// caches and network sockets cannot hide a leaked X11 descriptor.
+#include "../../shared/callbacks.h"
+#include <gtk/gtk.h>
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <sys/stat.h>
+
+using namespace electrobun;
+
+// The same GTK bootstrap used by initializeCEF(). The test owns the GLib
+// context, which lets the real wrapper dispatch to this thread inline.
+void initializeGTK();
+struct AbstractView;
+using Pointer = void (*)(void*, uint32_t, double, double, double, double, uint32_t);
+using Key = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, const char*, const char*);
+using Text = void (*)(void*, uint32_t, const char*, uint32_t);
+extern "C" {
+void* createWindowWithFrameAndStyleFromWorker(uint32_t, double, double, double, double,
+    uint32_t, const char*, bool, double, double, WindowCloseHandler, WindowMoveHandler,
+    WindowResizeHandler, WindowFocusHandler, WindowBlurHandler, WindowKeyHandler, WindowShouldCloseHandler);
+void showWindow(void*, bool);
+void setWindowTitle(void*, const char*);
+void setWindowIcon(void*, const char*);
+void setWindowFrame(void*, double, double, double, double);
+void setWindowPosition(void*, double, double);
+void getWindowFrame(void*, double*, double*, double*, double*);
+void getWindowContentOrigin(void*, double*, double*);
+void getWindowContentSize(void*, double*, double*);
+void minimizeWindow(void*);
+void restoreWindow(void*);
+bool isWindowMinimized(void*);
+void closeWindow(void*);
+void requestWindowClose(void*);
+AbstractView* initWGPUView(uint32_t, void*, double, double, double, double, bool, bool, bool);
+void* wgpuViewGetNativeHandle(AbstractView*);
+void* wgpuViewGetNativeDisplay(AbstractView*);
+void wgpuViewSetUIHandlers(AbstractView*, void*, Pointer, Key, Text, void (*)(void*, double));
+void wgpuViewSetUIDestroyHandler(AbstractView*, void*, void (*)(void*));
+void wgpuViewRequestFrame(AbstractView*);
+void wgpuViewRemove(AbstractView*);
+}
+
+namespace {
+constexpr unsigned rounds = 32;
+unsigned closed[rounds + 2]{};
+
+template<class Predicate>
+void until(Predicate done) {
+    const auto deadline = g_get_monotonic_time() + 2000000;
+    while (!done()) {
+        assert(g_get_monotonic_time() < deadline);
+        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(200);
+    }
+}
+
+void saveIcon(const char* path, guint32 rgba) {
+    auto* icon = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 1, 1);
+    assert(icon);
+    gdk_pixbuf_fill(icon, rgba);
+    assert(gdk_pixbuf_save(icon, path, "png", nullptr, nullptr));
+    g_object_unref(icon);
+}
+
+struct Parent {
+    uint32_t id;
+    void* owner;
+    AbstractView* view;
+    Display* display;
+    Window window;
+    int fd;
+    struct stat socket{};
+    unsigned destroyed = 0;
+    unsigned frames = 0;
+
+    explicit Parent(uint32_t id, bool transparent) : id(id) {
+        owner = createWindowWithFrameAndStyleFromWorker(id, 0, 0, 128, 96, 0,
+            "default", transparent, 0, 0, [](uint32_t id) { ++closed[id]; },
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        assert(owner);
+        showWindow(owner, false);
+        view = addView(id * 2);
+        display = static_cast<Display*>(wgpuViewGetNativeDisplay(view));
+        assert(display);
+        fd = ConnectionNumber(display);
+        assert(fstat(fd, &socket) == 0 && S_ISSOCK(socket.st_mode));
+        const auto child = reinterpret_cast<Window>(wgpuViewGetNativeHandle(view));
+        Window root, *children = nullptr;
+        unsigned count;
+        assert(XQueryTree(display, child, &root, &window, &children, &count));
+        if (children) XFree(children);
+        assert(window && root != window);
+    }
+
+    AbstractView* addView(uint32_t viewId) {
+        auto* child = initWGPUView(viewId, owner, 0, 0, 48, 32, false, false, false);
+        assert(child);
+        // Installs an XIC. Destruction must release the presenter before
+        // retiring its X11 surface and the connection's shared input method.
+        wgpuViewSetUIHandlers(child, this, nullptr, nullptr, nullptr, [](void* p, double) {
+            ++static_cast<Parent*>(p)->frames;
+        });
+        wgpuViewSetUIDestroyHandler(child, this, [](void* p) {
+            auto& host = *static_cast<Parent*>(p);
+            XWindowAttributes attrs{};
+            assert(XGetWindowAttributes(host.display, host.window, &attrs));
+            ++host.destroyed;
+        });
+        return child;
+    }
+
+    void ping() {
+        const auto target = frames + 1;
+        wgpuViewRequestFrame(view);
+        until([&] { return frames >= target; });
+    }
+
+    bool close(bool wmDelete) {
+        if (wmDelete) requestWindowClose(owner);
+        else closeWindow(owner);
+        until([&] { return closed[id] && destroyed; });
+        assert(closed[id] == 1 && destroyed == 1);
+        // The fd number can be recycled by GTK. Count only the identical
+        // socket, never an unrelated file or connection allocated later.
+        struct stat after{};
+        return fstat(fd, &after) != 0 || after.st_dev != socket.st_dev || after.st_ino != socket.st_ino;
+    }
+
+    void checkIcon(uint32_t argb) {
+        Atom type;
+        int format;
+        unsigned long count, remaining;
+        unsigned char* data = nullptr;
+        const Atom icon = XInternAtom(display, "_NET_WM_ICON", False);
+        assert(XGetWindowProperty(display, window, icon, 0, 3, False, XA_CARDINAL,
+            &type, &format, &count, &remaining, &data) == Success);
+        assert(data && type == XA_CARDINAL && format == 32 && count == 3 && remaining == 0);
+        auto* pixels = reinterpret_cast<unsigned long*>(data);
+        assert(pixels[0] == 1 && pixels[1] == 1 && uint32_t(pixels[2]) == argb);
+        XFree(data);
+    }
+
+    void checkWindow() {
+        setWindowTitle(owner, "CEF parent");
+        char* title = nullptr;
+        assert(XFetchName(display, window, &title));
+        assert(title && !std::strcmp(title, "CEF parent"));
+        XFree(title);
+        checkIcon(0xff123456);
+        setWindowIcon(owner, "second.png");
+        checkIcon(0xffabcdef);
+        setWindowFrame(owner, 7, 9, 160, 100);
+        setWindowPosition(owner, 11, 13);
+        double x, y, w, h;
+        getWindowFrame(owner, &x, &y, &w, &h);
+        assert(x == 11 && y == 13 && w == 160 && h == 100);
+        getWindowContentOrigin(owner, &x, &y);
+        getWindowContentSize(owner, &w, &h);
+        assert(x == 11 && y == 13 && w == 160 && h == 100);
+        // No WM is running. Supply the observable state normally set by one.
+        minimizeWindow(owner);
+        const Atom state = XInternAtom(display, "WM_STATE", False);
+        const unsigned long value[] = { IconicState, None };
+        XChangeProperty(display, window, state, state, 32, PropModeReplace,
+            reinterpret_cast<const unsigned char*>(value), 2);
+        assert(isWindowMinimized(owner));
+        XDeleteProperty(display, window, state);
+        restoreWindow(owner);
+        assert(!isWindowMinimized(owner));
+    }
+};
+}
+
+int main() {
+    initializeGTK();
+    auto* context = g_main_context_default();
+    assert(g_main_context_acquire(context));
+    saveIcon("Resources/appIcon.png", 0x123456ff);
+    saveIcon("second.png", 0xabcdefff);
+    Parent sibling(1, false);
+    sibling.checkWindow();
+    sibling.ping();
+    unsigned leaked = 0;
+    for (unsigned i = 0; i < rounds; ++i) {
+        Parent parent(i + 2, (i & 2) != 0);
+        assert(parent.display != sibling.display);
+        auto* child = parent.addView(parent.id * 2 + 1);
+        assert(wgpuViewGetNativeDisplay(child) == parent.display);
+        wgpuViewRemove(child);
+        assert(parent.destroyed == 1);
+        parent.destroyed = 0;
+        parent.ping();
+        if (!parent.close(i & 1)) ++leaked;
+        sibling.ping();
+    }
+    std::fprintf(stderr, "Linux CEF parent sockets retained after %u closes: %u\n", rounds, leaked);
+    assert(!leaked && sibling.close(true));
+    g_main_context_release(context);
+    std::puts("PASS Linux CEF parent and GPU child lifetimes");
+}

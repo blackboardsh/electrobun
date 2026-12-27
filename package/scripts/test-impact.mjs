@@ -72,8 +72,10 @@ function desktopBridge(file) {
 	const name = path.basename(file).split(".")[0];
 	return desktopHeaders.has(name) || /^(?:webview2?|webkit|cef|session)_(?:downloads?|output|resources|network)(?:_|$)/.test(name);
 }
-const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|tray_menu|image_codec|clipboard_formats|webkit_overlay)\.sh$/;
+const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|x11_event_source|cef_parent_lifetime|tray_menu|image_codec|clipboard_formats|webkit_overlay)\.sh$/;
 const linuxFrame = native + "linux/tests/run_ui_frame.sh";
+const linuxX11Source = native + "linux/tests/run_x11_event_source.sh";
+const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
 const macFocus = "package/scripts/test-macos-webview-focus.mjs";
 const winUi = "package/scripts/test-windows-ui-native.js";
 const verifyDevkit = "package/scripts/verify-spark-devkit.mjs";
@@ -208,6 +210,12 @@ for (const fixture of ["go/webview_resources_test.go", "odin/webview_resources_t
 	featureEdges.push([resourceRoutes, src + "sdks/" + fixture]);
 }
 const externalEdges = [
+	// A separately compiled source has no #include back to its link consumers.
+	...[native + "linux/nativeWrapper.cpp", native + "win/nativeWrapper.cpp", native + "macos/nativeWrapper.mm",
+		native + "shared/webview_html_test.cpp", "package/scripts/test-macos-webview-resources.sh"]
+		.map(consumer => [native + "shared/webview_html.cpp", consumer]),
+	[native + "shared/webview_html_test.cpp", src + "shared/cef-find-session.test.ts"],
+	[native + "linux/nativeWrapper.cpp", linuxCefParent],
 	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[src + "core/webview_lifecycle.zig", src + "shared/webview-lifecycle-native.test.ts"],
 	[src + "core/file_drag.zig", src + "sdks/hop/file-drag.ts"],
@@ -494,6 +502,8 @@ export function analyze(base, head, changed) {
 				if (file === "package/scripts/windows-signing-test.test.mjs") probe("windows-signing-certificates", ["win"]);
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
 				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
+				if (file === linuxX11Source) probe("linux-x11-event-source", ["linux"]);
+				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
 				if (file === macFocus) probe("test:vm", ["macos"]);
 				if (file === winUi) {
 					probe("windows-native-harness", ["win"]);
@@ -517,7 +527,7 @@ export function analyze(base, head, changed) {
 				if (file === macRunner) probe("test:macos-native", ["macos"]);
 				if (file === winRunner || file === "package/scripts/test-windows-native-harness.test.mjs") probe("windows-native-harness", ["win"]);
 				if (file === "scripts/test-spark-webview2.mjs") probe("spark-host", ["win"]);
-				if (linuxHarness.test(file) || file === "package/scripts/test-webkit-lifecycle.mjs" ||
+				if ((linuxHarness.test(file) && file !== linuxCefParent) || file === "package/scripts/test-webkit-lifecycle.mjs" ||
 					file === src + "hop/native/test-linux.sh") {
 					probe("spark-host", ["linux"]);
 				}
