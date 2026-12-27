@@ -16,7 +16,10 @@ const sources = {
 	go: readSource("sdks/go/electrobun.go"),
 	odin: readSource("sdks/odin/electrobun.odin"),
 	wrappers: {
-		darwin: readSource("native/macos/nativeWrapper.mm"),
+		darwin: [
+			readSource("native/macos/nativeWrapper.mm"),
+			readSource("native/macos/ui_text.cpp"),
+		].join("\n"),
 		linux: readSource("native/linux/nativeWrapper.cpp"),
 		win32: readSource("native/win/nativeWrapper.cpp"),
 	},
