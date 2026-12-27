@@ -1,194 +1,64 @@
-name: Compare packaged Spark typography with identical native components
+name: Compare portable font startup and native picker lifecycle
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 jobs:
-  shader:
-    runs-on: namespace-profile-linux-x64
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52167032210'
-          name: scene-driver
-          path: shared
-      - run: |
-          tar -xzf shared/scene-driver.tgz -C shared naga
-          shared/naga --version
-          PATH="$PWD/shared:$PATH" python3 package/src/hop/native/spirv.py shared
-      - uses: actions/upload-artifact@v7
-        with:
-          name: shaders
-          path: shared/shader.inc
-          if-no-files-found: error
   native:
-    needs: shader
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {runner: namespace-profile-linux-x64, target: linux-x64, archive: linux-x64}
-          - {runner: namespace-profile-linux-arm, target: linux-arm64, archive: linux-arm64}
-          - {runner: windows-2025, target: windows-x64, archive: win-x64}
-          - {runner: windows-11-arm, target: windows-arm64, archive: win-arm64}
+          - {runner: namespace-profile-linux-x64, target: linux-x64}
+          - {runner: namespace-profile-linux-arm, target: linux-arm64}
+          - {runner: windows-2025, target: windows-x64}
+          - {runner: windows-11-arm, target: windows-arm64}
+          - {runner: namespace-profile-macos-arm, target: macos-arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 65
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 32
+          fetch-depth: 22
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
-          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+          node-version: 24.22.1
           package-manager-cache: false
-      - uses: actions/setup-python@v6
-        if: runner.os != 'macOS'
-        with:
-          python-version: '3.12'
-          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
           use-cache: false
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
-      - name: Install libraries for private X11 displays
-        if: runner.os == 'Linux'
+      - name: Exercise synthetic font tables, memory ownership and selection
+        if: ${{ !cancelled() }}
+        working-directory: package/src/ui-core
+        run: zig test -lc --test-filter 'portable font index' --dep testdata -Mroot=src/font_index_bench.zig -Mtestdata=testdata/testdata.zig
+      - name: Measure live font fallback and check glyphs before and after in ABBA order
+        if: ${{ !cancelled() }}
         run: |
-          sudo apt-get update -qq
-          # Choose ALSA explicitly. With recommendations disabled the ARM64
-          # image otherwise selects the conflicting OSS emulation provider.
-          sudo apt-get install -y --no-install-recommends libasound2t64 libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core xvfb xauth
-          python3 -m venv "$RUNNER_TEMP/studio-python"
-          "$RUNNER_TEMP/studio-python/bin/python" -m pip install python-xlib==0.33
-          echo "$RUNNER_TEMP/studio-python/bin" >> "$GITHUB_PATH"
-      - name: Prepare secondary Windows desktop shell
-        if: matrix.target == 'windows-arm64'
-        shell: node scripts/ci-desktop-shell.mjs {0} 120
-        run: |
-          # Windows ARM images can leave first-sign-in privacy setup covering
-          # all app windows and blocking Shell_NotifyIcon, even with Explorer
-          # running. Suppress that experience on this disposable CI machine.
-          # https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#disableprivacyexperience
-          foreach ($root in @('HKLM:', 'HKCU:')) {
-            $policy = "$root\SOFTWARE\Policies\Microsoft\Windows\OOBE"
-            New-Item -Path $policy -Force | Out-Null
-            New-ItemProperty -Path $policy -Name DisablePrivacyExperience -Value 1 -PropertyType DWord -Force | Out-Null
-          }
-          $runnerSession = (Get-Process -Id $PID).SessionId
-          $setupProcesses = Get-Process -Name UserOOBEBroker,CloudExperienceHostBroker,WWAHost -ErrorAction SilentlyContinue | Where-Object SessionId -eq $runnerSession
-          if ($setupProcesses) {
-            $setupProcesses | Stop-Process -Force
-            Start-Sleep -Seconds 3
-          }
-          # First-login setup can leave a Start menu flyout covering the apps.
-          Add-Type -AssemblyName System.Windows.Forms
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-          Start-Sleep -Seconds 1
-          Add-Type @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class DesktopShell {
-            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-            public static extern IntPtr FindWindow(string className, string title);
-          }
-          '@
-          Write-Host "Runner session: $((Get-Process -Id $PID).SessionId)"
-          if ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            Write-Host 'Starting Explorer for notification-area tests.'
-            Start-Process "$env:WINDIR\explorer.exe"
-          }
-          $deadline = (Get-Date).AddSeconds(30)
-          while ([DesktopShell]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
-            if ((Get-Date) -gt $deadline) {
-              throw 'Windows shell notification area is unavailable in the runner session.'
-            }
-            Start-Sleep -Milliseconds 500
-          }
-          Write-Host 'Windows shell notification area is ready.'
-
-      - uses: actions/download-artifact@v7
-        with:
-          github-token: ${{ github.token }}
-          run-id: '52154198817'
-          name: electrobun-core-${{ matrix.archive }}
-          path: archive
-      - uses: actions/download-artifact@v7
-        with:
-          name: shaders
-          path: shared
-      - name: Prepare the same kit with two matched sets of UI runners
-        shell: bash
-        run: |
-          mkdir -p kit old results
-          tar -xzf "archive/electrobun-core-${{ matrix.archive }}.tar.gz" -C kit
-          git archive 07f3eeb8 package/src/ui-core |tar xf - -C old
-          git diff --name-only 07f3eeb8 HEAD -- package/src/ui-core
-          unset ZIG
-          python -u - <<'PY'
-          from pathlib import Path
-          import json, os, shutil, subprocess, platform, sys
-          repo=Path.cwd()
-          kit=repo/'kit'
-          base=repo/'baseline'
-          candidate=repo/'candidate'
-          layers=repo/'package/src/hop/native'
-          tree=repo/'package/src/ui-core'
-          source=layers/'build-target.py'
-          sdk=kit/json.loads((kit/'native-devkit.json').read_text())['layout']['sdks']['zig']['root']
-          shaders=sdk/'spark-native/shaders'
-          assert shaders.is_dir(), shaders
-          print('Verified kit, using staged shaders', list(shaders.iterdir()))
-          for stage in (base,candidate): shutil.copytree(kit, stage)
-          # Keep the release build preparation and the exact two UI Zig build commands.
-          # Both variants use the same native objects, Zig cache and zwasm revision.
-          setup=source.read_text()
-          setup=setup[:setup.index('    run(ZIG, "build", *scene_flags, *sdk_flags, cwd=dest)')]
-          setup=setup.replace('run(sys.executable, "spirv.py", dest)', 'shutil.copyfile(Path.cwd() / "shared/shader.inc", dest / "shader.inc")')
-          setup+="""
-              import hashlib
-              ext = ".exe" if win else ""
-              for stage, ui in [(Path.cwd()/"baseline", Path.cwd()/"old/package/src/ui-core"),
-                                (Path.cwd()/"candidate", SRC/"ui-core")]:
-                  sdk_args=[("-Dui="+str(ui / "src/root.zig") if flag.startswith("-Dui=") else flag) for flag in sdk_flags]
-                  for mode, name, options in [("ReleaseSmall", "hop-ui", ["-Dwith-worker=true"]), ("ReleaseFast", "hop-ui-fast", ["-Daot=true"])]:
-                      run(ZIG, "build", "-Dtarget=" + zig_target, "-Doptimize=" + mode, "-Dbundle-thunder=false", *options, *sdk_args, cwd=dest)
-                      binary = stage / (name+ext)
-                      shutil.copy2(dest / "zig-out/bin" / (name+ext), binary)
-                      print(stage.name,name,binary.stat().st_size, hashlib.sha256(binary.read_bytes()).hexdigest(),flush=True)
-          main()
-          """
-          sys.argv=[str(source),'--stage-devkit',str(candidate),'--ui-shaders',str(shaders),'--out',str(repo/'build')]
-          exec(compile(setup,str(source),'exec'),{'__file__':str(source),'__name__':'ui_perf'})
-          PY
-      - name: Alternate packaged Studio and 2000-line editor launches
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset ZIG
-          for path in cpu auto; do
-            flag=""
-            if [ "$path" == "cpu" ];then flag=--cpu;fi
-            for scene in studio editor;do
-              workload=""
-              if [ "$scene" == "editor" ];then workload=--editor;fi
-              python -B package/scripts/perf/app/studio.py --devkit candidate --baseline-devkit baseline --samples 8 --idle-seconds 1 --order abba --mode both $flag $workload > "results/$path-$scene.json"
-              node -p "JSON.stringify(require('./results/$path-$scene.json').balancedDeltas)"
+          mkdir -p old times
+          git archive 448ebeea package/src/ui-core |tar xf - -C old
+          cp package/src/ui-core/src/font_fallback_bench.zig old/package/src/ui-core/src/
+          for mode in ReleaseSmall ReleaseFast; do
+            for rev in before after;do
+              path=package/src/ui-core
+              if [[ "$rev" == before ]]; then path=old/package/src/ui-core;fi
+              (cd "$path" && zig build-exe src/font_fallback_bench.zig -lc -O "$mode" -femit-bin=fallback.exe)
+              cp "$path/fallback.exe" "$rev.exe"
+            done
+            for inv in before1 after1 after2 before2; do
+              "./${inv%?}.exe" 100 2> "times/$mode-$inv.csv" || { cat "times/$mode-$inv.csv";exit 1; }
+              cat "times/$mode-$inv.csv"
+              cut -d, -f1,2,3,5,6,7,14-16 "times/$mode-$inv.csv" > "$inv.glyphs"
+              diff before1.glyphs "$inv.glyphs"
             done
           done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: studio-font-${{ matrix.target }}
-          path: results/*.json
+          name: collections-${{ matrix.target }}
+          path: times/*.csv
           if-no-files-found: warn
