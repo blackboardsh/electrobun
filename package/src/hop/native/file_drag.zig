@@ -46,7 +46,16 @@ pub fn Drag(comptime Host: type) type {
                 return std.meta.eql(live_owner, self.owner);
             }
             fn revoke(self: Target) void {
-                for (&files) |*file| if (file.id > 0 and file.owner.view == self.owner.view) file.release();
+                // Core wakes on empty -> nonempty. A different view may already
+                // have spent its wake while every shared file slot was occupied.
+                // In-flight releases schedule from File.finish instead.
+                var freed = false;
+                for (&files) |*file| {
+                    if (file.id == 0 or file.owner.view != self.owner.view) continue;
+                    file.release();
+                    if (file.worker == null) freed = true;
+                }
+                if (freed) schedule();
             }
             fn retire(self: *Target) void {
                 self.revoke();
@@ -367,6 +376,7 @@ test "drop handles follow the receiving view and do not imply drag permission" {
         var data: [4]u8 = undefined;
         var released: usize = 0;
         fn resolve(id: i32) ?Owner {
+            if (id == 8) return .{ .guest = id, .window = 89, .view = 100 };
             return if (id == 7) .{ .guest = id, .window = 88, .view = view } else null;
         }
         fn currentGuest() i32 {
@@ -465,6 +475,26 @@ test "drop handles follow the receiving view and do not imply drag permission" {
     D.File.finish(file);
     try t.expectEqual(0, Mock.result);
     try t.expectEqual(null, file.pinned);
+
+    // The previous close had an opening worker whose completion posted
+    // another wake. This time a different window owns all 64 *idle* files.
+    const other = Owner{ .guest = 8, .window = 89, .view = 100 };
+    D.targets[0] = .{ .owner = other };
+    for (&D.files, 0..) |*slot, i| slot.* = .{ .owner = other, .id = @intCast(i + 1) };
+    D.serial = @intCast(D.files.len);
+    try t.expectEqual(0, D.enqueue(1, 7, "drop", ""));
+    D.begin(target);
+    Mock.pending = true;
+    D.dropWake(Mock.view);
+    D.pump(null);
+    try t.expect(Mock.pending and !D.posted.load(.acquire));
+    D.close(other.window);
+    try t.expect(D.posted.load(.acquire));
+    D.pump(null);
+    try t.expect(!Mock.pending);
+    D.File.finish(file);
+    try t.expect(Mock.result > D.files.len);
+    try t.expectEqual(0, D.access(12, Mock.result, &.{}, ""));
 }
 
 test "file drops reject directories, relative paths and symlinks" {
