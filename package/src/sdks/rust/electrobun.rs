@@ -1099,6 +1099,241 @@ fn insights_json_value_end(source: &str, start: usize, depth: usize) -> Option<u
     }
 }
 
+/// Errors from Core's sidecar ABI. `WouldBlock` transfers no bytes. Retry
+/// later when capacity is available. `Closed` on an output indicates EOF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarError {
+    Unavailable,
+    Denied,
+    Cancelled,
+    Failed,
+    InvalidArgument,
+    InvalidHandle,
+    BufferTooSmall,
+    WouldBlock,
+    Closed,
+    UnknownStatus(u32),
+    InvalidResponse,
+}
+
+impl std::fmt::Display for SidecarError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "sidecar operation failed ({self:?})")
+    }
+}
+
+impl std::error::Error for SidecarError {}
+
+fn sidecar_status(status: u32) -> Result<(), SidecarError> {
+    use SidecarError::*;
+    Err(match status {
+        0 => return Ok(()),
+        1 => Unavailable,
+        2 => Denied,
+        3 => Cancelled,
+        4 => Failed,
+        5 => InvalidArgument,
+        6 => InvalidHandle,
+        7 => BufferTooSmall,
+        8 => WouldBlock,
+        9 => Closed,
+        other => UnknownStatus(other),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidecarExit {
+    Exited(u32),
+    Signaled(u32),
+    Stopped(u32),
+    Unknown(u32),
+}
+
+fn sidecar_request(
+    name: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Result<String, SidecarError> {
+    const LIMIT: usize = 64 * 1024;
+    fn append(json: &mut String, value: &str) -> Result<(), SidecarError> {
+        if value.len() > LIMIT.saturating_sub(json.len()) || value.contains('\0') {
+            return Err(SidecarError::InvalidArgument);
+        }
+        json.push_str(&json_string_literal(value));
+        Ok(())
+    }
+
+    if name.is_empty() || args.len() > 1024 || env.len() > 256 {
+        return Err(SidecarError::InvalidArgument);
+    }
+    let mut json = String::from(r#"{"name":"#);
+    append(&mut json, name)?;
+    json.push_str(r#","args":["#);
+    for (i, arg) in args.iter().enumerate() {
+        if i != 0 {
+            json.push(',');
+        }
+        append(&mut json, arg)?;
+    }
+    json.push_str(r#"],"env":{"#);
+    for (i, &(key, value)) in env.iter().enumerate() {
+        if key.is_empty()
+            || env[..i]
+                .iter()
+                .any(|(old, _)| old.eq_ignore_ascii_case(key))
+        {
+            return Err(SidecarError::InvalidArgument);
+        }
+        if i != 0 {
+            json.push(',');
+        }
+        append(&mut json, key)?;
+        json.push(':');
+        append(&mut json, value)?;
+    }
+    json.push_str("}}");
+    if json.len() > LIMIT {
+        return Err(SidecarError::InvalidArgument);
+    }
+    Ok(json)
+}
+
+type SidecarActionFn = unsafe extern "C" fn(u64) -> u32;
+
+/// A running or exited named helper owned by this Core. Keep the owner on a
+/// worker thread. Both [Self::release] and dropping it can block while Core
+/// terminates the remaining process tree and joins its workers.
+///
+/// I/O never waits for pipe capacity. Handle partial transfers and schedule
+/// a later retry on [SidecarError::WouldBlock]. Drain **both** outputs until
+/// [SidecarError::Closed], including after exit, before releasing a child whose
+/// final output matters. Waiting for exit alone can stall a full output pipe.
+#[must_use = "dropping the handle terminates and releases the sidecar"]
+pub struct Sidecar<'core> {
+    _core: &'core Core,
+    id: u64,
+    read: unsafe extern "C" fn(u64, u32, *mut u8, u32, *mut u32) -> u32,
+    write: unsafe extern "C" fn(u64, *const u8, u32, *mut u32) -> u32,
+    close_input: SidecarActionFn,
+    wait: unsafe extern "C" fn(u64, u32, *mut u32, *mut u32) -> u32,
+    cancel: SidecarActionFn,
+    release: SidecarActionFn,
+}
+
+impl Core {
+    /// Worker threads only. Start a declared helper by name without a shell.
+    /// Arguments and environment entries require explicit manifest permission.
+    /// The UTF-8 JSON request must fit in 64 KiB.
+    pub fn start_sidecar(
+        &self,
+        name: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Sidecar<'_>, SidecarError> {
+        let request = sidecar_request(name, args, env)?;
+        // Resolve every required operation before starting the child. This
+        // keeps older Core builds usable and avoids symbol lookups per chunk.
+        let missing = |_| SidecarError::Unavailable;
+        let lib = &self._lib;
+        let start: unsafe extern "C" fn(*const u8, u32, *mut u64) -> u32 =
+            lib.symbol("electrobunSidecarStart").map_err(missing)?;
+        let mut child = Sidecar {
+            _core: self,
+            id: 0,
+            read: lib.symbol("electrobunSidecarRead").map_err(missing)?,
+            write: lib.symbol("electrobunSidecarWrite").map_err(missing)?,
+            close_input: lib.symbol("electrobunSidecarCloseInput").map_err(missing)?,
+            wait: lib.symbol("electrobunSidecarWait").map_err(missing)?,
+            cancel: lib.symbol("electrobunSidecarCancel").map_err(missing)?,
+            release: lib.symbol("electrobunSidecarRelease").map_err(missing)?,
+        };
+        let mut id = 0;
+        sidecar_status(unsafe { start(request.as_ptr(), request.len() as u32, &mut id) })?;
+        if id == 0 {
+            return Err(SidecarError::InvalidResponse);
+        }
+        child.id = id;
+        Ok(child)
+    }
+}
+
+impl Sidecar<'_> {
+    fn read_output(&self, output: u32, buf: &mut [u8]) -> Result<usize, SidecarError> {
+        let len = sidecar_length(buf.len())?;
+        let mut used = 0;
+        sidecar_status(unsafe { (self.read)(self.id, output, buf.as_mut_ptr(), len, &mut used) })?;
+        sidecar_count(used, len)
+    }
+
+    pub fn read_stdout(&self, buf: &mut [u8]) -> Result<usize, SidecarError> {
+        self.read_output(1, buf)
+    }
+
+    pub fn read_stderr(&self, buf: &mut [u8]) -> Result<usize, SidecarError> {
+        self.read_output(2, buf)
+    }
+
+    /// Queue a prefix of `bytes` for stdin. Retry only the unconsumed suffix.
+    pub fn write(&self, bytes: &[u8]) -> Result<usize, SidecarError> {
+        let len = sidecar_length(bytes.len())?;
+        let mut used = 0;
+        sidecar_status(unsafe { (self.write)(self.id, bytes.as_ptr(), len, &mut used) })?;
+        sidecar_count(used, len)
+    }
+
+    /// Request EOF after queued input is delivered.
+    pub fn close_input(&self) -> Result<(), SidecarError> {
+        sidecar_status(unsafe { (self.close_input)(self.id) })
+    }
+
+    /// Zero checks once. Positive timeouts are worker-only. A timeout returns
+    /// [SidecarError::WouldBlock] without terminating the helper.
+    pub fn wait(&self, timeout_ms: u32) -> Result<SidecarExit, SidecarError> {
+        let (mut kind, mut code) = (0, 0);
+        sidecar_status(unsafe { (self.wait)(self.id, timeout_ms, &mut kind, &mut code) })?;
+        Ok(match kind {
+            1 => SidecarExit::Exited(code),
+            2 => SidecarExit::Signaled(code),
+            3 => SidecarExit::Stopped(code),
+            4 => SidecarExit::Unknown(code),
+            _ => return Err(SidecarError::InvalidResponse),
+        })
+    }
+
+    /// Force termination and discard buffered data without waiting for cleanup.
+    pub fn cancel(&self) -> Result<(), SidecarError> {
+        sidecar_status(unsafe { (self.cancel)(self.id) })
+    }
+
+    /// Worker threads only. Terminate any remaining processes, join and release.
+    pub fn release(mut self) -> Result<(), SidecarError> {
+        let id = mem::take(&mut self.id);
+        sidecar_status(unsafe { (self.release)(id) })
+    }
+}
+
+impl Drop for Sidecar<'_> {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            unsafe { (self.release)(self.id) };
+        }
+    }
+}
+
+fn sidecar_length(len: usize) -> Result<u32, SidecarError> {
+    if len == 0 {
+        return Err(SidecarError::InvalidArgument);
+    }
+    len.try_into().map_err(|_| SidecarError::InvalidArgument)
+}
+
+fn sidecar_count(used: u32, len: u32) -> Result<usize, SidecarError> {
+    if used == 0 || used > len {
+        return Err(SidecarError::InvalidResponse);
+    }
+    Ok(used as usize)
+}
+
 /// Updater failures are reported explicitly, including cores predating this API.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdaterError {
@@ -5269,6 +5504,114 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
     }
 
     #[test]
+    fn sidecar_requests_bound_the_encoded_json_and_keep_argument_boundaries() {
+        assert_eq!(
+            sidecar_request("worker", &["", "a b", "雪\n\"\\\u{1}"], &[("TAG", "v\t1")]).unwrap(),
+            r#"{"name":"worker","args":["","a b","雪\n\"\\\u0001"],"env":{"TAG":"v\t1"}}"#
+        );
+        let room = 65536 - sidecar_request("worker", &[""], &[]).unwrap().len();
+        assert_eq!(
+            sidecar_request("worker", &[&"a".repeat(room)], &[])
+                .unwrap()
+                .len(),
+            65536
+        );
+        for request in [
+            sidecar_request("worker", &[&"a".repeat(room + 1)], &[]),
+            sidecar_request("worker", &[&"\"".repeat(room)], &[]),
+            sidecar_request("worker", &["a\0b"], &[]),
+            sidecar_request("worker", &[], &[("TAG", "v"), ("tag", "w")]),
+        ] {
+            assert_eq!(request, Err(SidecarError::InvalidArgument));
+        }
+    }
+
+    #[test]
+    fn sidecar_handles_preserve_partial_io_and_release_exactly_once() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+#define CHILD UINT64_C(8589934593)
+static unsigned launches;
+static bool closed, cancelled;
+EB_EXPORT uint32_t electrobunSidecarStart(const uint8_t *req, uint32_t len, uint64_t *out) {
+    const char expected[] = "{\"name\":\"worker\",\"args\":[\"a b\"],\"env\":{\"TAG\":\"1\"}}";
+    if (len != sizeof(expected) - 1 || memcmp(req, expected, len)) return 2;
+    *out = CHILD + launches++;
+    return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarRead(uint64_t id, uint32_t output, uint8_t *dst,
+                                         uint32_t len, uint32_t *used) {
+    if (id == CHILD + 1 && cancelled) return 3;
+    if (id != CHILD || len < 2) return 5;
+    if (!closed) return 8;
+    if (output == 2) { dst[0] = 'E'; *used = 1; return 0; }
+    if (output != 1) return 5;
+    static bool drained;
+    if (drained) return 9;
+    dst[0] = 0; dst[1] = 255; *used = 2; drained = true; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarWrite(uint64_t id, const uint8_t *src, uint32_t len, uint32_t *used) {
+    if (id != CHILD) return 6;
+    if (closed) return 9;
+    if (len == 1) return 8;
+    if (len != 3 || src[0] != 0 || src[1] != 255) return 5;
+    *used = 2; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarCloseInput(uint64_t id) {
+    if (id != CHILD) return 6;
+    closed = true; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarWait(uint64_t id, uint32_t ms, uint32_t *kind, uint32_t *code) {
+    if (id == CHILD + 1 && cancelled) { *kind = 2; *code = 15; return 0; }
+    if (id != CHILD || !ms) return 8;
+    if (ms != 125 || !closed) return 5;
+    *kind = 1; *code = 42; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarCancel(uint64_t id) {
+    if (id != CHILD + 1) return 6;
+    cancelled = true; return 0;
+}
+EB_EXPORT uint32_t electrobunSidecarRelease(uint64_t id) {
+    record(id == CHILD ? "first\n" : id == CHILD + 1 ? "second\n" : "invalid\n");
+    return 0;
+}
+"#,
+        );
+        use SidecarError::*;
+        assert!(matches!(core.start_sidecar("other", &[], &[]), Err(Denied)));
+        let spawn = || {
+            core.start_sidecar("worker", &["a b"], &[("TAG", "1")])
+                .unwrap()
+        };
+        let first = spawn();
+        let second = spawn();
+        let mut buf = [42; 4];
+        assert_eq!(first.wait(0), Err(WouldBlock));
+        assert_eq!(first.read_stdout(&mut buf), Err(WouldBlock));
+        assert_eq!(first.write(&[]), Err(InvalidArgument));
+        let input = [0, 255, 1];
+        let used = first.write(&input).unwrap();
+        assert_eq!(used, 2);
+        assert_eq!(first.write(&input[used..]), Err(WouldBlock));
+        first.close_input().unwrap();
+        assert_eq!(first.write(&input), Err(Closed));
+        assert_eq!(first.wait(125), Ok(SidecarExit::Exited(42)));
+        assert_eq!(first.read_stdout(&mut buf), Ok(2));
+        assert_eq!(buf, [0, 255, 42, 42]);
+        assert_eq!(first.read_stdout(&mut buf), Err(Closed));
+        assert_eq!(first.read_stderr(&mut buf), Ok(1));
+        assert_eq!(buf[0], b'E');
+        first.release().unwrap();
+        second.cancel().unwrap();
+        assert_eq!(second.read_stderr(&mut buf), Err(Cancelled));
+        assert_eq!(second.wait(0), Ok(SidecarExit::Signaled(15)));
+        drop(second);
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "first\nsecond\nunload\n");
+    }
+
+    #[test]
     fn desktop_bindings_round_trip_and_unregister_before_unload() {
         let _lock = TEST_LOCK.lock().unwrap();
         static CLICK: Mutex<Option<(u32, String)>> = Mutex::new(None);
@@ -5460,6 +5803,10 @@ EB_EXPORT bool setNotificationHandler(void (*handler)(uint32_t, const char *)) {
             core.notification_capabilities(),
             NotificationCapabilities::default()
         );
+        assert!(matches!(
+            core.start_sidecar("worker", &[], &[]),
+            Err(SidecarError::Unavailable)
+        ));
         assert!(core.list_window_ids().is_err());
         assert!(core.clipboard_read_png().is_err());
         assert!(core.set_notification_handler(None).is_err());
