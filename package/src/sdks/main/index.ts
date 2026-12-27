@@ -60,6 +60,7 @@ import { Installation } from "./core/Installation";
 import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";
+export type { FileDragAction, FileDragResult, FileDropEvent, FileDropStatus } from "./proc/fileDrag";
 export type { SaveAsOptions, SaveAsResult } from "./proc/saveAs";
 export type { LifecycleStatus, LoginItemResult, LoginItemState } from "./proc/lifecycle";
 export { InstanceError, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
