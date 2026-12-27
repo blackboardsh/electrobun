@@ -124,7 +124,14 @@ static void nativeEvent(uint32_t id, const char* name, const char* detail) {
 }
 static std::atomic<uint32_t> documentReplyId{0};
 static std::atomic<int> documentFocus{-1};
+static std::atomic<uint32_t> loadedId{}, selectedId{}, cancelledId{}, statusId{}, focusedId{};
 static void message(uint32_t id, const char* value) {
+    std::string observation(value);
+    if(observation=="probe ready")loadedId=id;
+    if(observation=="probe selection 5")selectedId=id;
+    if(observation.ends_with(" find true"))cancelledId=id;
+    if(observation=="probe afterFindFocus true")focusedId=id;
+    if(observation.starts_with("probe afterFindFocus "))statusId=id;
     if (std::string(value).starts_with("probe")) std::printf("%u %s\n", id, value);
     if (std::string(value) == "focused" || std::string(value) == "blurred") {
         documentFocus = std::string(value) == "focused" ? 1 : 0;
@@ -289,37 +296,56 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 require(SendInput(4, inputs, sizeof(INPUT))==4,"Test keyboard input");
             };
-            for (int mode : {0,1,2}) {
-                test("WebView2 Ctrl+F baseline", [&](HWND host, auto& views) {
-                    if (mode==2) setMenu(R"([{"label":"Edit","submenu":[{"label":"Find","action":"editor-find","accelerator":"Ctrl+F"}]}])",
+            auto load = symbol<void(*)(void*, const char*)>(module,"loadHTMLInWebView");
+            for (int mode : {0,1,2,3,4}) {
+                test("Real WebView2 editor shortcut delivery", [&](HWND host, auto& views) {
+                    if (mode==4) setMenu(R"([{"label":"Edit","submenu":[{"label":"Find","action":"editor-find","accelerator":"Ctrl+F"}]}])",
                        +[](uint32_t, const char* value){ std::printf("menu callback %s\n", value); });
+                    require(hold(),"Defer controller until first document has been queued");
                     const auto id = nextId++;
+                    std::printf("Scenario %d, editor %u\n",mode,id);
                     void* view = newView(host, views, id);
-                    const HWND child = ready(id);
+                    std::string editor = "<!doctype html><meta charset=utf-8><script>const mode=" + std::to_string(mode) + R"js(;
+const send = value => chrome.webview.hostObjects.sync.eventBridge.postMessage('probe '+value);
+const bind = (w, name) => w.addEventListener('keydown', e => {
+    send(name+' keydown '+e.key+' '+e.ctrlKey+' '+e.isTrusted);
+    if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.key.toLowerCase() !== 'f') return;
+    if (mode !== 0) e.preventDefault();
+    send(name+' find '+e.defaultPrevented);
+}, { capture: true });
+bind(window, 'top');
+window.addEventListener('load', () => {
+    let doc = document;
+    if(mode===2 || mode===3) {
+        const child = document.querySelector('iframe').contentWindow;
+        if (mode===3) bind(child, 'child');
+        doc = child.document;
+    }
+    const editor = doc.querySelector('textarea');
+    editor.focus();
+    window.reportSelection = () => send('selection '+editor.selectionEnd);
+    send(navigator.userAgent);
+    send('ready');
+});
+</script><textarea>hello</textarea><iframe srcdoc="<textarea>hello</textarea>"></iframe>)js";
+                    load(view,editor.c_str());
+                    const HWND child = finishHeld(id);
                     activate(host);
                     appActivate(host);
-                    assertFocused(view, id, child, host, "Input should reach editor");
-                    std::printf("Scenario %d, editor %u\n",mode,id);
-                    evaluate(view, mode ? "window.cancelFind=true" : "window.cancelFind=false");
-                    evaluate(view, R"js(
-                        document.body.innerHTML='<textarea>hello</textarea>';
-                        const text=document.querySelector('textarea'); text.focus();
-                        const send = x=>chrome.webview.hostObjects.sync.eventBridge.postMessage('probe '+x);
-                        for(const event of ['keydown','keyup']) window.addEventListener(event,e=>{
-                            if(window.cancelFind && e.ctrlKey && e.key.toLowerCase()==='f') e.preventDefault();
-                            send([e.type,e.key,e.ctrlKey,e.defaultPrevented].join('/'));
-                        },true);
-                        send('ready');
-                    )js");
-                    Sleep(450);
+                    until([&]{return loadedId==id;},"Editor first document never loaded");
+                    assertFocused(view, id, child, host, "Expected foreground editor");
                     press(host,'A');
-                    Sleep(400);
-                    evaluate(view, "chrome.webview.hostObjects.sync.eventBridge.postMessage('probe selection '+document.activeElement.selectionEnd)");
-                    Sleep(250);
+                    Sleep(320);
+                    evaluate(view, "reportSelection()");
+                    until([&]{ return selectedId==id; },"Ctrl+A must select all five characters");
                     press(host,'F');
-                    Sleep(850);
+                    Sleep(710);
                     evaluate(view,"chrome.webview.hostObjects.sync.eventBridge.postMessage('probe afterFindFocus '+document.hasFocus())");
-                    Sleep(250);
+                    until([&]{return statusId==id;},"Expected focus result");
+                    if (mode==1 || mode==3 || mode==4) {
+                        require(cancelledId==id,"Expected trusted Ctrl+F to be cancelled in editor");
+                        require(focusedId==id,"Expected page to retain focus");
+                    }
                 });
             }
 
