@@ -9,6 +9,8 @@ pub fn status(raw: u32) Status {
         1 => .unavailable,
         2 => .denied,
         5 => .invalid_argument,
+        6 => .invalid_handle,
+        8 => .would_block,
         9 => .closed,
         else => .failed,
     };

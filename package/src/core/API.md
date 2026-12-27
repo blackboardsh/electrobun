@@ -329,6 +329,59 @@ rules when adding an asynchronous API.
   handles, cancel pending work, reclaim outstanding payloads and suppress
   callbacks into the destroyed owner. A vetoed quit keeps the owner alive.
 
+## Power, desktop lock and idle sleep
+
+```c
+uint32_t electrobunGetPowerState(uint32_t *available, uint32_t *flags, uint32_t *batteryPercent);
+uint32_t electrobunSetPowerEventHandler(
+    void (*handler)(uint32_t event, uint32_t available, uint32_t flags, uint32_t batteryPercent));
+uint32_t electrobunAcquireSleepInhibitor(uint32_t kind, const char *reason, uint64_t *outToken);
+uint32_t electrobunReleaseSleepInhibitor(uint64_t token);
+uint32_t electrobunReleaseAllSleepInhibitors(void);
+```
+
+These optional functions return Core status codes. Snapshot outputs must be
+non-null. Use them only on success. Missing support returns `unavailable`.
+Check each bit in `available` before interpreting values. Unavailable fields
+are zeroed. For example, zero percent is meaningful when bit 8 is present.
+
+| Mask | Meaning when present in `available` |
+| --- | --- |
+| 1 | Bit 1 of `flags` selects external power when set, battery when clear |
+| 2 | Bit 2 of `flags` indicates a battery is present |
+| 4 | Bit 4 of `flags` indicates charging |
+| 8 | `batteryPercent` is an integer from 0 through 100 |
+| 16 | Bit 16 of `flags` indicates a locked desktop session |
+| 32 | The backend supports sleep and wake notifications |
+
+Register a single process-wide handler, then get the initial snapshot.
+Event 0 carries changed state, including lock and unlock. Event 1 reports
+impending sleep, and 2 reports wake. State and event support vary by platform.
+Core suppresses the initial sample and repeated states. Consecutive identical
+sleep or wake signals produce only one transition, even across state changes.
+A repeated signal with fresh state still delivers event 0. Native signals drive
+updates without polling. Copy the values to a queue and return immediately
+from the native UI callback. Serialize registrations on the app owner and
+pass NULL to detach before unloading.
+
+Acquire kind 1 for idle system sleep or kind 2 for idle system and display
+sleep. These scoped requests do not override explicit sleep or lock. Pass a
+nonempty NUL-terminated UTF-8 reason of at most 255 bytes. SDKs reject embedded
+NULs. Release each nonzero opaque token when its work ends, including on error.
+A release consumes the token even if native cleanup reports failure. Reusing a
+token returns `invalid_handle`. At 64 outstanding requests, acquisition returns
+`would_block`. Require support for all three inhibitor calls before acquiring.
+
+The app owner should finish outstanding calls and release all remaining
+inhibitors before unloading Core. Only the owner should call release-all.
+Core also releases pending requests during shutdown. Native wrappers export
+`getPowerState`, `setPowerEventHandler`, `acquireSleepInhibitor` and
+`releaseSleepInhibitor` using the matching signatures. The wrapper delivers a
+synchronous event 0 baseline on successful registration. It serializes all
+callbacks and synchronous detach on the UI thread. Native acquire returns a
+private nonzero handle on success only. Native release consumes that handle
+exactly once. Core owns the public token registry and bulk cleanup.
+
 ## System appearance
 
 ```c

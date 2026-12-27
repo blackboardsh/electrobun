@@ -3222,6 +3222,7 @@ export fn electrobun_core_run_main_thread(
         if (install_root_name) |value| value.ptr else channel,
     );
     in_native_event_loop = false;
+    shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
     shutdownWebviewOutputs();
@@ -6779,6 +6780,88 @@ export fn clipboardAvailableFormats() ?[*:0]const u8 {
     return clipboard_available_formats();
 }
 
+const power = @import("power.zig");
+var sleep_inhibitors: power.Inhibitors = .{};
+
+export fn electrobunGetPowerState(available: ?*u32, flags: ?*u32, percent: ?*u32) api.Status {
+    if (available == null or flags == null or percent == null) return .invalid_argument;
+    const get = lookupOptionalNativeSymbol(power.Getter, "getPowerState");
+    return power.get(get, available.?, flags.?, percent.?);
+}
+
+export fn electrobunSetPowerEventHandler(handler: ?power.Handler) api.Status {
+    if (handler == null and !power.active()) return .ok;
+    const set = lookupOptionalNativeSymbol(power.Setter, "setPowerEventHandler") orelse return .unavailable;
+    return power.set(set, handler);
+}
+
+export fn electrobunAcquireSleepInhibitor(kind: u32, reason: ?[*:0]const u8, out_token: ?*u64) api.Status {
+    return acquireSleepInhibitor(&sleep_inhibitors, kind, reason, out_token, lookupOptionalNativeSymbol);
+}
+
+fn acquireSleepInhibitor(registry: *power.Inhibitors, kind: u32, reason: ?[*:0]const u8, out_token: ?*u64, comptime lookup: anytype) api.Status {
+    const out = out_token orelse return .invalid_argument;
+    out.* = 0;
+    const text = reason orelse return .invalid_argument;
+    if (!power.validRequest(kind, text)) return .invalid_argument;
+    const end = lookup(power.Release, "releaseSleepInhibitor") orelse return .unavailable;
+    const begin = lookup(power.Acquire, "acquireSleepInhibitor") orelse return .unavailable;
+    return registry.acquire(coreIo(), begin, end, kind, text, out);
+}
+
+export fn electrobunReleaseSleepInhibitor(token: u64) api.Status {
+    return sleep_inhibitors.release(coreIo(), token);
+}
+
+export fn electrobunReleaseAllSleepInhibitors() api.Status {
+    return sleep_inhibitors.releaseAll(coreIo(), false);
+}
+
+fn shutdownPower() void {
+    _ = electrobunSetPowerEventHandler(null);
+    _ = sleep_inhibitors.releaseAll(coreIo(), true);
+}
+
+test "power state and inhibitor requests require valid inputs and a release path" {
+    const Mock = struct {
+        var has_release = false;
+        var started: usize = 0;
+        var ended: u64 = 0;
+        fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "acquireSleepInhibitor")) return begin;
+            if (comptime std.mem.eql(u8, name, "releaseSleepInhibitor")) return if (has_release) end else null;
+            return null;
+        }
+        fn begin(_: u32, _: [*:0]const u8, out: *u64) callconv(.c) u32 {
+            started += 1;
+            out.* = 123;
+            return 0;
+        }
+        fn end(handle: u64) callconv(.c) u32 {
+            ended = handle;
+            return 0;
+        }
+    };
+    var registry: power.Inhibitors = .{};
+    var field: u32 = 0;
+    try std.testing.expectEqual(.invalid_argument, electrobunGetPowerState(&field, null, &field));
+    try std.testing.expectEqual(.ok, electrobunSetPowerEventHandler(null));
+    var token: u64 = 1;
+    try std.testing.expectEqual(.invalid_argument, acquireSleepInhibitor(&registry, 1, "ok", null, Mock.lookup));
+    try std.testing.expectEqual(.invalid_argument, acquireSleepInhibitor(&registry, 3, "unknown", &token, Mock.lookup));
+    const long: [256:0]u8 = @splat('a');
+    for ([_]?[*:0]const u8{ null, "", "\xff", &long }) |reason| {
+        try std.testing.expectEqual(.invalid_argument, acquireSleepInhibitor(&registry, 2, reason, &token, Mock.lookup));
+        try std.testing.expectEqual(0, token);
+    }
+    try std.testing.expectEqual(.unavailable, acquireSleepInhibitor(&registry, 1, "ok", &token, Mock.lookup));
+    try std.testing.expectEqual(0, Mock.started);
+    Mock.has_release = true;
+    try std.testing.expectEqual(.ok, acquireSleepInhibitor(&registry, 1, "ok", &token, Mock.lookup));
+    try std.testing.expectEqual(.ok, registry.release(coreIo(), token));
+    try std.testing.expectEqual(123, Mock.ended);
+}
+
 const appearance = @import("system_appearance.zig");
 
 export fn electrobunGetSystemAppearance(available: ?*u32, flags: ?*u32, accent: ?*u32) api.Status {
@@ -7514,6 +7597,7 @@ export fn electrobunRelaunchApproved(json: ?[*]const u8, len: u32) api.Status {
         else => .invalid_argument,
     };
     if (stop != null) {
+        shutdownPower();
         _ = setNotificationHandler(null);
         _ = electrobunSetSystemAppearanceChangeHandler(null);
         _ = electrobunSetDisplayChangeHandler(null);
@@ -7553,6 +7637,7 @@ test "desktop relaunch returns to the event loop with the reserved code and reje
 }
 
 export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
+    shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
     shutdownWebviewOutputs();
@@ -7587,6 +7672,7 @@ export fn quitGracefully(code: c_int, timeout_ms: c_int) void {
 }
 
 export fn stopEventLoop() void {
+    shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
     _ = electrobunSetSystemAppearanceChangeHandler(null);
@@ -7608,6 +7694,7 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
 }
 
 export fn forceExit(code: c_int) void {
+    shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
     shutdownWebviewOutputs();
