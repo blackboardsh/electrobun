@@ -1001,6 +1001,9 @@ SidecarWaitFn :: proc "c" (u64, u32, ^u32, ^u32) -> u32
 SetWindowContentLimitsFn :: proc "c" (u32, f64, f64, f64, f64) -> u32
 SetWindowResizableFn :: proc "c" (u32, bool) -> u32
 SetWindowParentFn :: proc "c" (u32, u32, bool) -> u32
+SystemAppearanceChangeHandler :: proc "c" (available, flags, accent_rgba: u32)
+GetSystemAppearanceFn :: proc "c" (^u32, ^u32, ^u32) -> u32
+SetSystemAppearanceChangeHandlerFn :: proc "c" (SystemAppearanceChangeHandler) -> u32
 DisplayChangeHandler :: proc "c" ()
 SetDisplayChangeHandlerFn :: proc "c" (DisplayChangeHandler) -> u32
 CopyDisplayJSONFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
@@ -1099,6 +1102,8 @@ Symbols :: struct {
 	electrobunSetWindowContentLimits:        SetWindowContentLimitsFn,
 	electrobunSetWindowResizable:            SetWindowResizableFn,
 	electrobunSetWindowParent:               SetWindowParentFn,
+	electrobunGetSystemAppearance:          GetSystemAppearanceFn,
+	electrobunSetSystemAppearanceChangeHandler: SetSystemAppearanceChangeHandlerFn,
 	electrobunSetDisplayChangeHandler:       SetDisplayChangeHandlerFn,
 	electrobunCopyDisplayJSON:               CopyDisplayJSONFn,
 	electrobunBestDisplay:                   BestDisplayFn,
@@ -1250,6 +1255,7 @@ Core :: struct {
 	allocator: runtime.Allocator,
 	symbols:   Symbols,
 	display_registration: u64,
+	appearance_registration: u64,
 	launch_registration: u64,
 	webview_lifecycle_registration: u64,
 	instance_primary: bool,
@@ -1294,6 +1300,9 @@ coreLoad :: proc(allocator := context.allocator) -> (core: Core, err: Error) {
 }
 
 coreClose :: proc(self: ^Core) {
+	if self.appearance_registration != 0 && self.appearance_registration == appearance_generation {
+		setSystemAppearanceChangeHandler(self, nil)
+	}
 	if self.display_registration != 0 && self.display_registration == display_generation {
 		setDisplayChangeHandler(self, nil)
 	}
@@ -2917,6 +2926,57 @@ isDockIconVisible :: proc(self: ^Core) -> bool {
 	return self.symbols.isDockIconVisible()
 }
 
+SystemColorScheme :: enum { Light, Dark }
+
+// System preferences are independent of application theme overrides. Each
+// unavailable field stays nil, including unsupported accessibility settings.
+SystemAppearance :: struct {
+	color_scheme: Maybe(SystemColorScheme),
+	accent_rgba: Maybe(u32), // Straight-alpha sRGB, 0xRRGGBBAA.
+	high_contrast: Maybe(bool),
+	reduced_motion: Maybe(bool),
+}
+
+// Also usable directly from the C handler. No allocator or thread context.
+decodeSystemAppearance :: proc "contextless" (available, flags, accent_rgba: u32) -> (appearance: SystemAppearance) {
+	if available & 1 != 0 {
+		appearance.color_scheme = SystemColorScheme.Dark if flags & 1 != 0 else SystemColorScheme.Light
+	}
+	if available & 2 != 0 { appearance.accent_rgba = accent_rgba }
+	if available & 4 != 0 { appearance.high_contrast = flags & 4 != 0 }
+	if available & 8 != 0 { appearance.reduced_motion = flags & 8 != 0 }
+	return
+}
+
+getSystemAppearance :: proc(self: ^Core) -> (appearance: SystemAppearance, status: CoreStatus) {
+	get := self.symbols.electrobunGetSystemAppearance
+	if get == nil { return {}, .Unavailable }
+	available, flags, accent: u32
+	status = core_status(get(&available, &flags, &accent))
+	if status != .Ok { return {}, status }
+	if available & 15 == 0 { return {}, .Unavailable }
+	return decodeSystemAppearance(available, flags, accent), .Ok
+}
+
+@(private = "file")
+appearance_generation: u64
+
+// Register on the owner thread, then call getSystemAppearance for the
+// initial snapshot. Only subsequent changes reach this process-wide C
+// callback. Enqueue the payload on the native UI thread and return promptly.
+// Keep the callback alive until detaching with nil or closing the owner.
+setSystemAppearanceChangeHandler :: proc(self: ^Core, handler: SystemAppearanceChangeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetSystemAppearanceChangeHandler
+	if set == nil { return .Unavailable }
+	before := appearance_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == appearance_generation {
+		appearance_generation += 1
+		self.appearance_registration = handler != nil ? appearance_generation : 0
+	}
+	return status
+}
+
 @(private = "file")
 display_generation: u64
 
@@ -4404,6 +4464,8 @@ optional_core_symbol :: proc(name: string) -> bool {
 	case "electrobunSidecarStart", "electrobunSidecarReady", "electrobunSidecarRead", "electrobunSidecarWrite",
 	     "electrobunSidecarCloseInput", "electrobunSidecarWait", "electrobunSidecarCancel",
 	     "electrobunSidecarRelease":
+		return true
+	case "electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler":
 		return true
 	case "electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
 	     "electrobunSetDisplayChangeHandler", "electrobunCopyDisplayJSON", "electrobunBestDisplay",
