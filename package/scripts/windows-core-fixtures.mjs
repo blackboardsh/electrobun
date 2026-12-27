@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, readdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { ZIG_VERSION } from "../src/shared/build-dependencies.ts";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 import { CORE_ARCHITECTURE_TESTS } from "./core-architecture-coverage.mjs";
@@ -13,6 +13,16 @@ export const windowsTargets = [
   { target: "aarch64-windows-gnu", arch: "arm64" },
   { target: "x86_64-windows-gnu", arch: "x64" },
 ];
+
+export function stagedWindowsPackage(env) {
+  const directory = env.ELECTROBUN_WINDOWS_CORE_FIXTURES;
+  const digest = env.ELECTROBUN_WINDOWS_CORE_FIXTURES_SHA256;
+  // A manual publication may be validating a tag predating staging.
+  if (!directory && !digest) return null;
+  assert.ok(directory && isAbsolute(directory), "Require the download path for the Windows fixtures");
+  assert.match(digest ?? "", /^[a-f0-9]{64}$/, "Require the manifest digest from the producing job");
+  return { directory, digest };
+}
 
 export function synchronizationFixtures(targets, negativeControl = false) {
   return targets.flatMap(({ target, arch }) => ["ReleaseFast", "ReleaseSmall"].flatMap(optimize =>

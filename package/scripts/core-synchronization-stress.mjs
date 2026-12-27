@@ -8,7 +8,7 @@ import { ZIG_VERSION } from "../src/shared/build-dependencies.ts";
 import { assertWindowsBinaryArchitecture } from "./windows-binary-architecture.mjs";
 import { zigCompilerHostArchitecture } from "./zig-compiler-host.mjs";
 import { assertCoreArchitectureResults, coreArchitectureFilterArgs, CORE_ARCHITECTURE_TESTS } from "./core-architecture-coverage.mjs";
-import { fixtureOrigin, stageWindowsFixtures, synchronizationFixtures, windowsTargets } from "./windows-core-fixtures.mjs";
+import { fixtureOrigin, stagedWindowsPackage, stageWindowsFixtures, synchronizationFixtures, windowsTargets } from "./windows-core-fixtures.mjs";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const success = "PASS: contention=8000000 broadcast=4 idle-queue=1000";
@@ -134,12 +134,13 @@ async function main() {
     if (process.platform === "win32") assertWindowsBinaryArchitecture(zig, zigCompilerHostArchitecture());
 
     const prepared = options.architecture && process.platform === "win32"
-      ? process.env.ELECTROBUN_WINDOWS_CORE_FIXTURES : undefined;
-    if (prepared !== undefined) {
-      assert.ok(prepared.length > 0 && targets.length === windowsTargets.length,
+      ? stagedWindowsPackage(process.env) : null;
+    if (prepared) {
+      assert.ok(targets.length === windowsTargets.length,
         "Staged architecture coverage requires native ARM64 Windows and x64 emulation");
-      report.fixtureDigest = process.env.ELECTROBUN_WINDOWS_CORE_FIXTURES_SHA256;
-      await stageWindowsFixtures(prepared, fixtureOrigin(packageRoot), report.fixtureDigest, directory);
+      report.fixtureDigest = prepared.digest;
+      await stageWindowsFixtures(prepared.directory, fixtureOrigin(packageRoot), report.fixtureDigest, directory);
+      console.log("Verified staged Windows Core fixtures", report.fixtureDigest);
     }
 
     targetsLoop: for (const item of synchronizationFixtures(targets, options.negativeControl)) {

@@ -16,6 +16,10 @@ on:
       artifact:
         value: ${{ jobs.build-core-tests.outputs.artifact }}
 
+env:
+  ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
+  HUTCH_RUNTIME: bun
+
 permissions:
   contents: read
 

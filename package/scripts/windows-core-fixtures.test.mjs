@@ -5,10 +5,21 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { CORE_ARCHITECTURE_TESTS } from "./core-architecture-coverage.mjs";
 import { synchronizationBuildArgs, synchronizationTargets } from "./core-synchronization-stress.mjs";
-import { sealWindowsFixtures, stageWindowsFixtures, synchronizationFixtures, windowsTargets } from "./windows-core-fixtures.mjs";
+import { sealWindowsFixtures, stagedWindowsPackage, stageWindowsFixtures, synchronizationFixtures, windowsTargets } from "./windows-core-fixtures.mjs";
 
 const origin = { run: "445", commit: "5".repeat(40) };
 const fixtures = synchronizationFixtures(windowsTargets);
+test("legacy builds compile locally and partially configured downloads fail closed", () => {
+  const directory = tmpdir(), digest = "d".repeat(64);
+  const path = {ELECTROBUN_WINDOWS_CORE_FIXTURES: directory};
+  const hash = {ELECTROBUN_WINDOWS_CORE_FIXTURES_SHA256: digest};
+  assert.equal(stagedWindowsPackage({}), null);
+  assert.equal(stagedWindowsPackage({ELECTROBUN_WINDOWS_CORE_FIXTURES: "", ELECTROBUN_WINDOWS_CORE_FIXTURES_SHA256: ""}), null);
+  assert.throws(() => stagedWindowsPackage(path), /manifest digest/);
+  assert.throws(() => stagedWindowsPackage(hash), /download path/);
+  assert.throws(() => stagedWindowsPackage({...hash, ELECTROBUN_WINDOWS_CORE_FIXTURES: "fixtures"}), /download path/);
+  assert.deepEqual(stagedWindowsPackage({...path, ...hash}), {directory, digest});
+});
 function pe(arch) {
   const bytes = Buffer.alloc(96);
   bytes.write("MZ");
