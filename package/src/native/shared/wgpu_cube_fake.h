@@ -5,7 +5,9 @@
 #undef NDEBUG
 #endif
 #include "wgpu_cube.h"
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +22,22 @@ constexpr size_t vertexCount = 36, stride = 7;
 constexpr size_t vertexBytes = vertexCount * stride * sizeof(float);
 constexpr auto optimal = WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal;
 const auto ui = std::this_thread::get_id();
+thread_local bool inCallback = false;
+std::atomic<unsigned> releaseCount{0};
+
+unsigned releases() {
+    return releaseCount.load(std::memory_order_acquire);
+}
+
+// A late result may be retired on a different thread. This fixture also
+// runs in a separate DLL, so it cannot inspect the wrapper's cleanup queue.
+void awaitRelease(unsigned expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (releases() < expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(releases() == expected);
+}
 
 // Keep dead handles addressable so a second release or use after retirement
 // fails deterministically, even if the next session creates the same object.
@@ -76,18 +94,22 @@ void deliverAdapter() {
     const auto callback = gpu.adapter;
     gpu.adapter = {};
     auto adapter = create<WGPUAdapter>("adapter");
-    assert(callback.callback);
+    assert(callback.callback && !inCallback);
+    inCallback = true;
     callback.callback(adapter && !gpu.badAdapter ? WGPURequestAdapterStatus_Success : WGPURequestAdapterStatus_Error,
                       adapter, {}, callback.userdata1, callback.userdata2);
+    inCallback = false;
 }
 
 void deliverDevice() {
     const auto callback = gpu.device;
     gpu.device = {};
     auto device = create<WGPUDevice>("device");
-    assert(callback.callback);
+    assert(callback.callback && !inCallback);
+    inCallback = true;
     callback.callback(device && !gpu.badDevice ? WGPURequestDeviceStatus_Success : WGPURequestDeviceStatus_Error,
                       device, {}, callback.userdata1, callback.userdata2);
+    inCallback = false;
 }
 
 // Checking the callback types against the installed header catches signature
@@ -102,11 +124,17 @@ template<class T> WGPUProc proc(T typed) {
 WGPUProc lookup(const char* name) {
     if (gpu.missing == name) return nullptr;
 #define API(fn, ...) if (!std::strcmp(name, "wgpu" #fn)) return proc<WGPUProc##fn>(__VA_ARGS__)
-#define RELEASE(type) API(type##Release, [](WGPU##type value) { live(value).live = false; })
+#define RELEASE(type) API(type##Release, [](WGPU##type value) { \
+    assert(!inCallback); \
+    live(value).live = false; \
+    releaseCount.fetch_add(1, std::memory_order_release); \
+})
     RELEASE(Instance);
     API(SurfaceRelease, [](WGPUSurface surface) {
+        assert(!inCallback);
         if (gpu.beforeSurfaceRelease) gpu.beforeSurfaceRelease();
         live(surface).live = false;
+        releaseCount.fetch_add(1, std::memory_order_release);
     });
     RELEASE(Adapter);
     RELEASE(Device);

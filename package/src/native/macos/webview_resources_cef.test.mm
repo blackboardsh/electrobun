@@ -40,6 +40,12 @@ static void checkStopped(dispatch_source_t timer) {
   fake::checkHandles(true);
 }
 
+static void deliverRetiredAdapter() {
+  const auto before = fake::releases();
+  fake::deliverAdapter();
+  fake::awaitRelease(before + 1);
+}
+
 static void checkClose(NSWindow *window, bool shutdown) {
   auto owner = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
   wgpuRunGPUTest(owner);
@@ -56,7 +62,7 @@ static void checkClose(NSWindow *window, bool shutdown) {
       assert(((ElectrobunWindow *)window).webFocusClosing);
     }
     checkStopped(timer);
-    fake::deliverAdapter();
+    deliverRetiredAdapter();
     dispatch_async(dispatch_get_main_queue(), ^{
       checkStopped(timer);
       wgpuViewRemove(owner);
@@ -81,7 +87,7 @@ static void checkNestedClose(NSWindow *window) {
   dispatch_async(dispatch_get_main_queue(), ^{
     assert(!fake::gpu.beforeAdapterRequest && !surfaceOwner);
     assert(!g_cubeTimer && !g_cubeSession && !g_cubeView);
-    fake::deliverAdapter();
+    deliverRetiredAdapter();
     fake::checkHandles(true);
     wgpuViewRemove(owner);
     checkClose(window, true);
@@ -173,7 +179,7 @@ static void run() {
     wgpuRunGPUTest(first);
     auto replacement = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
     checkStopped(timer);
-    fake::deliverAdapter(); // The retired request completes after replacement.
+    deliverRetiredAdapter();
     fake::checkHandles(true);
     wgpuRunGPUTest(replacement);
     wgpuRunGPUTest(first);
