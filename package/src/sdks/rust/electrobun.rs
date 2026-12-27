@@ -944,15 +944,7 @@ impl Core {
             .strip_prefix("views://")
             .ok_or(DesktopError::InvalidArgument)?;
         if !options.allowed_protocols.views
-            || host.len() > 253
-            || host.split('.').any(|part| {
-                !(1..=63).contains(&part.len())
-                    || part.starts_with('-')
-                    || part.ends_with('-')
-                    || !part
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
+            || !valid_host_labels(host)
             || !options.url.strip_prefix(origin).is_some_and(|rest| {
                 rest.starts_with('/') && !rest.starts_with("/__electrobun_resource/")
             })
@@ -1049,6 +1041,252 @@ impl ResourceWebview<'_> {
             return Err(DesktopError::InvalidArgument);
         }
         desktop_status(unsafe { (self.cancel)(self.id(), request_id) }, 0)
+    }
+}
+
+fn valid_host_labels(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+impl NetworkMethod {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Options => "OPTIONS",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum NetworkAction<'a> {
+    Observe,
+    Block,
+    /// Replace X-Electrobun-Client with a non-secret tag over HTTPS only.
+    SetClient(&'a str),
+    /// Replace X-Electrobun-Channel with a non-secret tag over HTTPS only.
+    SetChannel(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub struct NetworkRule<'a> {
+    /// Exact lowercase HTTP(S) origin, without credentials, path or default port.
+    pub origin: &'a str,
+    /// None matches all methods.
+    pub method: Option<NetworkMethod>,
+    pub action: NetworkAction<'a>,
+}
+
+#[derive(Default)]
+pub struct SessionNetwork<'a> {
+    /// Explicit http://host:port only. Platform-mandated bypasses may apply.
+    pub proxy: Option<&'a str>,
+    /// First match wins. No cookies, query data or request headers are observed.
+    pub rules: &'a [NetworkRule<'a>],
+}
+
+fn network_partition(partition: &str) -> Result<CString, DesktopError> {
+    let name = partition.strip_prefix("persist:").unwrap_or(partition);
+    if !(1..=48).contains(&name.len())
+        || matches!(name, "default" | "system" | "private")
+        || !name.as_bytes()[0].is_ascii_lowercase()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(DesktopError::InvalidArgument);
+    }
+    CString::new(partition).map_err(|_| DesktopError::InvalidArgument)
+}
+
+// Bound the request before serialization. Core owns final canonicalization,
+// platform support checks and the immutable partition reservation.
+fn network_url(url: &str, proxy: bool) -> bool {
+    let (authority, default_port) = if let Some(host) = url.strip_prefix("http://") {
+        (host, 80)
+    } else if let Some(host) = url.strip_prefix("https://").filter(|_| !proxy) {
+        (host, 443)
+    } else {
+        return false;
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if !valid_host_labels(host) {
+        return false;
+    }
+    match port {
+        None => !proxy,
+        Some(port) => {
+            !port.starts_with('0')
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port
+                    .parse::<u16>()
+                    .is_ok_and(|p| proxy || p != default_port)
+        }
+    }
+}
+
+impl SessionNetwork<'_> {
+    fn encode(&self) -> Result<CString, DesktopError> {
+        use DesktopError::InvalidArgument;
+        use NetworkAction::*;
+        if self.rules.len() > 64 || (self.proxy.is_none() && self.rules.is_empty()) {
+            return Err(InvalidArgument);
+        }
+        let mut json = String::from("{");
+        if let Some(proxy) = self.proxy {
+            if !network_url(proxy, true) {
+                return Err(InvalidArgument);
+            }
+            json.push_str(r#""proxy":"#);
+            json.push_str(&json_string_literal(proxy));
+            if !self.rules.is_empty() {
+                json.push(',');
+            }
+        }
+        if !self.rules.is_empty() {
+            json.push_str(r#""rules":["#);
+            for (index, rule) in self.rules.iter().enumerate() {
+                if !network_url(rule.origin, false) {
+                    return Err(InvalidArgument);
+                }
+                if index != 0 {
+                    json.push(',');
+                }
+                json.push_str(r#"{"origin":"#);
+                json.push_str(&json_string_literal(rule.origin));
+                if let Some(method) = rule.method {
+                    json.push_str(r#","method":"#);
+                    json.push_str(&json_string_literal(method.as_str()));
+                }
+                match rule.action {
+                    Observe => json.push_str(r#","action":"observe""#),
+                    Block => json.push_str(r#","action":"block""#),
+                    SetClient(value) | SetChannel(value) => {
+                        if !rule.origin.starts_with("https://")
+                            || !(1..=64).contains(&value.len())
+                            || !value.bytes().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')
+                            })
+                        {
+                            return Err(InvalidArgument);
+                        }
+                        let name = if matches!(rule.action, SetClient(_)) {
+                            "X-Electrobun-Client"
+                        } else {
+                            "X-Electrobun-Channel"
+                        };
+                        json.push_str(r#","action":"setHeader","name":"#);
+                        json.push_str(&json_string_literal(name));
+                        json.push_str(r#","value":"#);
+                        json.push_str(&json_string_literal(value));
+                    }
+                }
+                json.push('}');
+            }
+            json.push(']');
+        }
+        json.push('}');
+        if json.len() > 32768 {
+            return Err(InvalidArgument);
+        }
+        CString::new(json).map_err(|_| InvalidArgument)
+    }
+}
+
+fn network_matches(bytes: &[u8]) -> Option<Vec<Option<u64>>> {
+    let json = std::str::from_utf8(bytes).ok()?;
+    let entries = insights_json_field(json, "matches")?
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .trim();
+    let mut counts = Vec::new();
+    if !entries.is_empty() {
+        for entry in entries.split(',') {
+            if counts.len() == 64 {
+                return None;
+            }
+            counts.push(match entry.trim() {
+                "null" => None,
+                value => Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n <= MAX_SAFE_JSON_ID)?,
+                ),
+            });
+        }
+    }
+    Some(counts)
+}
+
+type ReadNetworkFn = unsafe extern "C" fn(*const c_char, *mut u8, u32, *mut u32) -> u32;
+
+impl Core {
+    /// Configure a named native profile once before its first session or
+    /// WebView use. A successful policy lasts until process exit. Never
+    /// proceed with an unconfigured profile when installation fails.
+    pub fn configure_session_network(
+        &self,
+        partition: &str,
+        options: SessionNetwork<'_>,
+    ) -> Result<(), DesktopError> {
+        let partition = network_partition(partition)?;
+        let json = options.encode()?;
+        let set: unsafe extern "C" fn(*const c_char, *const c_char) -> u32 =
+            self.desktop_symbol("electrobunConfigureSessionNetwork")?;
+        let _: ReadNetworkFn = self.desktop_symbol("electrobunReadSessionNetwork")?;
+        desktop_status(unsafe { set(partition.as_ptr(), json.as_ptr()) }, 0)
+    }
+
+    /// Cumulative counts in rule order. None means the engine cannot report
+    /// this rule's count. Reading never exposes individual requests.
+    pub fn read_session_network(&self, partition: &str) -> Result<Vec<Option<u64>>, DesktopError> {
+        let partition = network_partition(partition)?;
+        let read: ReadNetworkFn = self.desktop_symbol("electrobunReadSessionNetwork")?;
+        let mut bytes = [0u8; 2048];
+        let mut len = 0;
+        let status = unsafe {
+            read(
+                partition.as_ptr(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                &mut len,
+            )
+        };
+        match desktop_status(status, len) {
+            Ok(()) => bytes
+                .get(..len as usize)
+                .and_then(network_matches)
+                .ok_or(DesktopError::InvalidResponse),
+            Err(DesktopError::BufferTooSmall(_)) => Err(DesktopError::InvalidResponse),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -8748,6 +8986,171 @@ EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p,
             methods: &["getTheme"],
             grants: &[WebviewGrant::Camera],
         }
+    }
+
+    #[test]
+    fn network_mock_checks_profile_scope_order_and_anonymous_counters() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static int configured;
+    EB_EXPORT uint32_t electrobunConfigureSessionNetwork(const char *partition,const char *json){
+        if(!strcmp(partition,"proxy"))return strcmp(json,"{\"proxy\":\"http://127.0.0.1:8080\"}")?5:1;
+        if(strcmp(partition,"persist:work"))return 5;
+        const char *expected="{\"rules\":[{\"origin\":\"https://app.test\",\"method\":\"GET\",\"action\":\"observe\"},"
+            "{\"origin\":\"http://ads.test:8080\",\"action\":\"block\"},"
+            "{\"origin\":\"https://api.test\",\"action\":\"setHeader\",\"name\":\"X-Electrobun-Client\",\"value\":\"desktop\"}]}";
+        if(strcmp(json,expected))return 5;
+        if(configured++)return 2;
+        record("configured\n");
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadSessionNetwork(const char *partition,uint8_t *dst,uint32_t cap,uint32_t *len){
+        if(strcmp(partition,"persist:work")|| !configured)return 1;
+        const char json[]="{\"matches\":[9007199254740991,null,0]}";
+        *len=sizeof(json)-1;
+        if(cap<*len)return 7;
+        memcpy(dst,json,*len);return 0;
+    }
+    "#,
+        );
+        let rules = [
+            NetworkRule {
+                origin: "https://app.test",
+                method: Some(NetworkMethod::Get),
+                action: NetworkAction::Observe,
+            },
+            NetworkRule {
+                origin: "http://ads.test:8080",
+                method: None,
+                action: NetworkAction::Block,
+            },
+            NetworkRule {
+                origin: "https://api.test",
+                method: None,
+                action: NetworkAction::SetClient("desktop"),
+            },
+        ];
+        let options = || SessionNetwork {
+            proxy: None,
+            rules: &rules,
+        };
+        core.configure_session_network("persist:work", options())
+            .unwrap();
+        assert_eq!(
+            core.configure_session_network("persist:work", options()),
+            Err(DesktopError::Denied)
+        );
+        assert_eq!(
+            core.read_session_network("work"),
+            Err(DesktopError::Unavailable)
+        );
+        assert_eq!(
+            core.read_session_network("persist:work").unwrap(),
+            [Some(MAX_SAFE_JSON_ID), None, Some(0)]
+        );
+        assert_eq!(
+            core.configure_session_network(
+                "proxy",
+                SessionNetwork {
+                    proxy: Some("http://127.0.0.1:8080"),
+                    rules: &[]
+                }
+            ),
+            Err(DesktopError::Unavailable)
+        );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "configured\nunload\n");
+    }
+
+    #[test]
+    fn network_rejects_aliases_credentials_and_invalid_rules_without_side_effects() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        for bad in [
+            "default",
+            "persist:system",
+            "persist:private",
+            "persist:",
+            "Work",
+            "a/b",
+            "1abc",
+            "a\0b",
+        ] {
+            assert_eq!(
+                core.read_session_network(bad),
+                Err(DesktopError::InvalidArgument)
+            );
+        }
+        for proxy in [
+            "http://user@proxy.test:8080",
+            "https://proxy.test:443",
+            "http://proxy.test",
+            "http://proxy.test:0",
+            "http://proxy.test:80/path",
+        ] {
+            assert!(SessionNetwork {
+                proxy: Some(proxy),
+                rules: &[]
+            }
+            .encode()
+            .is_err());
+        }
+        let rule = NetworkRule {
+            origin: "https://example.test",
+            method: None,
+            action: NetworkAction::SetChannel("preview"),
+        };
+        for bad in [
+            NetworkRule {
+                origin: "http://example.test",
+                ..rule
+            },
+            NetworkRule {
+                origin: "https://test:443",
+                ..rule
+            },
+            NetworkRule {
+                origin: "https://example.test/?q=x",
+                ..rule
+            },
+            NetworkRule {
+                action: NetworkAction::SetClient("invalid value"),
+                ..rule
+            },
+        ] {
+            assert!(SessionNetwork {
+                proxy: None,
+                rules: &[bad]
+            }
+            .encode()
+            .is_err());
+        }
+        assert!(SessionNetwork {
+            proxy: None,
+            rules: &[rule; 65]
+        }
+        .encode()
+        .is_err());
+        for bad in [
+            r#"{"matches":[-1]}"#,
+            r#"{"matches":[9007199254740992]}"#,
+            r#"{"matches":[0.5]}"#,
+            r#"{"matches":[true]}"#,
+        ] {
+            assert!(network_matches(bad.as_bytes()).is_none());
+        }
+        assert_eq!(network_matches(br#"{"matches":[]}"#), Some(Vec::new()));
+        assert_eq!(
+            core.configure_session_network(
+                "work",
+                SessionNetwork {
+                    proxy: None,
+                    rules: &[rule]
+                }
+            ),
+            Err(DesktopError::Unavailable)
+        );
     }
 
     #[test]
