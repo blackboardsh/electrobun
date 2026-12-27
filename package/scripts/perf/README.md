@@ -37,7 +37,10 @@ encoding and available presentation times. Zero presentation timestamps
 are excluded. Submission time alone cannot establish GPU execution time.
 
 Save stdout as JSON. Paired app runs keep both sets of raw samples and binary
-digests together. Use history for single-build runs only. Add `--history /path/to/history.jsonl --runner mac1-2x-ac`
+digests together. Use [paired history](app/README.md#paired-history) with
+`--baseline-devkit /path/to/control --paired-history pairs.jsonl --runner mac1-2x-60hz-ac`
+to track reversed-order comparisons and calibrate advisories from same-build runs.
+Use a separate file for single-build runs. Add `--history /path/to/history.jsonl --runner mac1-2x-ac`
 to append metrics and compare against up to 12 prior invocations with the same
 settings. Choose a separate runner label for each display, backend and power
 configuration. Use a consistent devkit location and record the exact binary

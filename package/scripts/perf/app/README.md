@@ -66,7 +66,66 @@ reverses the sequence. Use an even sample count for balanced ordering.
 Top-level `metrics`, `samples`, `devkitVersion`, `coreSha256` and `binarySha256`
 describe the candidate. The `baseline` object contains the same fields for
 the baseline. Merge samples by zero-based `launchIndex` to inspect drift or
-compare adjacent pairs. Keep paired results separate from single-kit history.
+compare adjacent pairs. `pairedDeltas` summarizes candidate minus baseline for
+adjacent launches of the same mode in the original units. Subtracting overall
+medians can give the opposite sign.
+
+`balancedDeltas` averages each two consecutive, opposite-order differences
+for a mode. This cancels a constant drift per launch within each ABBA or BAAB
+block. The report gives the median of the block averages, median absolute
+deviation (MAD), counts above and below zero, and `reference`, the median of
+the corresponding baseline averages. A block with an incomplete pair is
+excluded for that metric. `missingPairs` counts incomplete pairs.
+`unmatchedPairs` counts complete pairs left outside blocks, including an odd
+last round. Inspect these counts and the raw samples for changes in coverage.
+
+### Paired history
+
+Run from `package/`. Record separate invocations on a quiet machine. For
+example, collect five A/A runs with both paths pointing to the same build,
+then test one candidate. Keep the full JSON reports alongside the history.
+
+```sh
+for n in 1 2 3 4 5; do
+  node scripts/perf/run.mjs --suite app --input --samples 4 --order abba \
+    --baseline-devkit /tmp/control --devkit /tmp/control --runner mac1-2x-60hz-ac \
+    --paired-history pairs.jsonl > "control-$n.json" || break
+done
+node scripts/perf/run.mjs --suite app --input --samples 4 --order abba \
+  --baseline-devkit /tmp/control --devkit /tmp/candidate --runner mac1-2x-60hz-ac \
+  --paired-history pairs.jsonl > candidate.json
+```
+
+`--paired-history` appends compact records to a dedicated JSONL file.
+Keep single-build `--history` in a different file. Label the machine, display,
+scale, refresh rate and power configuration in `--runner`. Comparisons match
+the OS, kernel, CPU, architecture, runner, suite, workload digests, modes,
+requested renderer, Metal instrumentation, sampling settings and launch order
+including shuffle seed. `auto` permits fallback. A fixed baseline version and
+packaged binary digests identify the control independently of paths. Each
+record also saves the candidate identity and harness revision. Only matching
+versions **and** identical binaries on both sides count as A/A.
+
+`pairedComparison` considers the last 12 distinct matching A/A invocations.
+A metric needs five prior controls and a current run with at least two full
+blocks each, with no missing pairs. At four rounds that requires 40 measured
+control launches per mode across the five invocations, plus eight launches
+for the comparison. Warmups are excluded. CPU and interrupt wakeup rates also
+require `--idle-seconds 60` or longer. Ineligible metrics show control counts
+without a threshold.
+
+For each eligible metric, take the five or more A/A block medians. The
+advisory threshold is the largest of the following values.
+
+- The largest absolute A/A delta.
+- The absolute median A/A delta plus 4 × 1.4826 × MAD of those deltas.
+- 10% of the median A/A `reference`.
+- One microsecond, one byte, one interrupt wakeup or one millisecond of CPU
+  time, converted to the reported units.
+
+Only a candidate whose block median minus its own MAD exceeds the threshold
+raises an advisory. Repeat the comparison and investigate raw samples before
+concluding a regression. These checks are descriptive and never gate releases.
 
 ## First interaction and guest response
 
@@ -95,13 +154,6 @@ that title on the next main queue turn. Missing or reordered replies fail.
 - These metrics exclude physical input and screen presentation latency.
   `--cpu` also requires the initial bitmap submission marker. No idle
   or bundle size measurements are made in this instrumented fixture.
-
-When the machine load changes during a comparison, inspect `pairedDeltas`
-alongside each build's overall medians. Each difference uses candidate minus
-baseline for adjacent launches of the same guest mode, in the original metric
-units. The report includes the median difference, median absolute deviation
-and counts above or below zero. A difference between overall medians can have
-the opposite sign. Repeat noisy comparisons before interpreting them.
 
 ### Bundle size attribution
 
@@ -198,4 +250,8 @@ alongside the median of per-launch p50 and p95 values.
   timestamps contribute no latency. Some virtual displays report none.
 
 The usual guest acknowledgement metrics remain in `metrics` and paired
-deltas. Frame diagnostics stay separate from history and regression alerts.
+deltas. Single-build history excludes frame diagnostics. Paired runs add
+`metal_*` deltas for per-launch p50 and p95 values only when both launches
+have all 20 steady intervals for that metric. For example, a missing GPU
+timestamp can exclude a GPU block while leaving CPU submission intact.
+Missing presentation evidence never becomes a zero latency.

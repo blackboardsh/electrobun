@@ -1,35 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, appendFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { cpus, release } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { compare, pairedRecord, comparePaired, openHistory } from "./history.mjs";
+
+export { compare };
 
 const dir = fileURLToPath(new URL("../../", import.meta.url));
-const median = values => {
-  const sorted = values.toSorted((a,b) => a-b);
-  return (sorted[Math.floor(sorted.length / 2)] + sorted[Math.floor((sorted.length-1) / 2)]) / 2;
-};
-
-// Compare independent invocations on a single runner, never adjacent frames.
-export function compare(report, history) {
-  const prior = history.filter(x => x.key === report.key).slice(-12);
-  const alerts = [];
-  for (const [name, value] of Object.entries(report.metrics)) {
-    const values = prior.map(x => x.metrics[name]).filter(Number.isFinite);
-    if (values.length < 5) continue;
-    const baseline = median(values);
-    const mad = median(values.map(x => Math.abs(x - baseline)));
-    const threshold = Math.max(0.1 * Math.abs(baseline), 4 * 1.4826 * mad);
-    const worse = /per_second$|_fps$/.test(name) ? baseline-value : value-baseline;
-    if (worse > threshold) alerts.push({ name, baseline, value, threshold });
-  }
-  return { priorRuns: prior.length, alerts };
-}
-
 function run() {
   const {values: v} = parseArgs({options:{
-    suite:{type:"string",default:"ui"}, history:{type:"string"}, runner:{type:"string"},
+    suite:{type:"string",default:"ui"}, history:{type:"string"}, "paired-history":{type:"string"}, runner:{type:"string"},
     help:{type:"boolean"}, input:{type:"boolean"}, editor:{type:"boolean"}, "size-breakdown":{type:"boolean"}, devkit:{type:"string"}, cpu:{type:"boolean"}, samples:{type:"string"},
     "baseline-devkit":{type:"string"}, warmups:{type:"string"}, order:{type:"string"}, seed:{type:"string"}, "metal-timing":{type:"boolean"},
     "idle-seconds":{type:"string"}, mode:{type:"string"}, zig:{type:"string"}
@@ -47,27 +29,43 @@ function run() {
   const [exe, script, allowed] = definitions[v.suite];
   const flags = [];
   for (const k of Object.keys(v).sort()) {
-    if (["suite","history","runner"].includes(k)) continue;
+    if (["suite","history","paired-history","runner"].includes(k)) continue;
     if (!allowed.includes(k)) throw Error("Unsupported flag for "+v.suite+": "+k);
     flags.push("--"+k);
     if (v[k] !== true) flags.push((k==="devkit" || k==="baseline-devkit") ? resolve(v[k]) : v[k]);
   }
-  if (v.history && v["baseline-devkit"]) throw Error("Keep paired comparisons separate from single-build history");
-  if (v.history && !v.runner) throw Error("Specify --runner to identify hardware, display and power profile");
+  const paired = v["baseline-devkit"] !== undefined;
+  if (v.history !== undefined && paired) throw Error("Keep paired comparisons separate from single-build history");
+  if (v["paired-history"] !== undefined && !paired) throw Error("--paired-history requires --baseline-devkit");
+  const file = v.history ?? v["paired-history"];
+  if (file !== undefined && !file.trim()) throw Error("Specify a history filename");
+  if (file && !v.runner?.trim()) throw Error("Specify --runner to identify hardware, display and power profile");
+  const history = file && openHistory(file, paired);
   const opts = {cwd:dir,encoding:"utf8",stdio:["ignore","pipe","inherit"],maxBuffer:64*1024*1024};
   const revision = execFileSync("git",["rev-parse","HEAD"],opts).trim();
   const report = JSON.parse(execFileSync(exe,[script,...flags],opts));
   if (!report.metrics || !Object.keys(report.metrics).length || !Object.values(report.metrics).every(Number.isFinite))
     throw Error("Missing numeric benchmark metrics");
-  const key = JSON.stringify([1,v.suite,process.platform,process.arch,release(),cpus()[0]?.model,v.runner,report.workloadSha256 ?? null,report.textBackend,report.zig,flags]);
-  const row = {date:new Date().toISOString(),revision,key,binarySha256:report.binarySha256,metrics:report.metrics};
-  if (v.history) {
-    let records = [];
-    try { records = readFileSync(v.history,"utf8").split(/\r?\n/).filter(Boolean).map(s=>JSON.parse(s)); }
-    catch(e) { if (e.code!=="ENOENT") throw e; }
-    report.comparison = compare(row,records);
-    appendFileSync(v.history, JSON.stringify(row)+"\n");
+  const date = new Date().toISOString();
+  const machine = {platform: process.platform, arch: process.arch, kernel: release(), cpu: cpus()[0]?.model, runner: v.runner};
+  if (paired) {
+    const row = pairedRecord(report, {date, revision, ...machine});
+    report.key = row.key;
+    report.pairing = {kind: row.kind, id: row.id, profile: row.profile, control: row.control};
+    if (history) {
+      report.pairedComparison = comparePaired(row, history.records);
+      history.append(row);
+    }
+  } else {
+    // Retain the existing single-build key and history format.
+    const key = JSON.stringify([1,v.suite,machine.platform,machine.arch,machine.kernel,machine.cpu,machine.runner,report.workloadSha256 ?? null,report.textBackend,report.zig,flags]);
+    report.key = key;
+    if (history) {
+      const row = {date,revision,key,binarySha256:report.binarySha256,metrics:report.metrics};
+      report.comparison = compare(row,history.records);
+      history.append(row);
+    }
   }
-  console.log(JSON.stringify({...report,...row},null,2));
+  console.log(JSON.stringify({...report,date,revision},null,2));
 }
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) run();

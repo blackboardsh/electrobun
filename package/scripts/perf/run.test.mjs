@@ -22,6 +22,22 @@ test("paired comparisons cannot contaminate single-build histories", () => {
   }
 });
 
+test("paired history requires app comparisons and a runner label before launch", () => {
+  for (const [flags, error] of [
+    [[], /requires --baseline-devkit/],
+    [["--baseline-devkit", "control"], /Specify --runner/],
+    [["--baseline-devkit", "control", "--runner", " "], /Specify --runner/],
+    [["--baseline-devkit", "control", "--history", "other"], /Keep paired comparisons separate/],
+  ]) {
+    const result = spawnSync(process.execPath, [
+      fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", "app",
+      "--paired-history", "unused", ...flags,
+    ], {encoding:"utf8"});
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, error);
+  }
+});
+
 test("Metal timing is specific to the app suite", () => {
   for (const suite of ["ui", "ipc"]) {
     const result = spawnSync(process.execPath, [
