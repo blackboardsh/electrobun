@@ -430,11 +430,18 @@ Credentials, custom bypass lists and TLS overrides are unsupported.
 The OS or engine may exempt traffic such as loopback connections.
 Configured partitions cannot be shared with CEF.
 
-**Support is partial.** WebKitGTK supports a partition proxy and rejects
-request rules. Other backends may return `unavailable` for the entire
-configuration. Never silently retry without a required rule. On engines
-that support rules, the first matching exact HTTP(S) origin and optional
-method wins. Use only non-secret labels for `setHeader`.
+| Native renderer | Profile support |
+| --- | --- |
+| WebView2 runtime 130 or later | HTTP proxy and HTTP(S) request rules. Leave `WEBVIEW2_USER_DATA_FOLDER` and `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` unset. |
+| WebKit on macOS 14 or later | HTTP CONNECT proxy for TCP connections. No request rules. |
+| WebKitGTK | HTTP proxy only. No request rules. |
+| CEF | Unavailable |
+
+Never silently retry without a required rule. WebView2 applies rules to
+requests the engine exposes to its resource handler. The first matching
+exact HTTP(S) origin and optional method wins. Use only non-secret labels
+for `setHeader`. A partition proxy or request handler cannot guarantee
+network isolation for all browser processes.
 `Session.readNetwork(partition)` returns cumulative `matches` in rule
 order on success. A `null` count means the engine cannot measure it.
 
