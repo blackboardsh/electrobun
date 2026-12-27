@@ -960,6 +960,143 @@ pub struct OpenFileDialogOptions<'a> {
     pub allows_multiple_selection: bool,
 }
 
+/// Status only. The host never receives store diagnostics, keys or values
+/// through this error. Unavailable also covers missing packaged app identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretError {
+    Unavailable,
+    Denied,
+    Cancelled,
+    Failed,
+    InvalidArgument,
+    WouldBlock,
+    NotFound,
+    Locked,
+}
+
+impl std::fmt::Display for SecretError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "secret store operation failed ({self:?})")
+    }
+}
+
+impl std::error::Error for SecretError {}
+
+const SECRET_LIMIT: usize = 2048;
+
+fn wipe_secret(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: each pointer denotes one live, exclusively borrowed byte.
+        // Volatile writes survive dead-store elimination before deallocation.
+        unsafe { ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Caller-owned binary secret. Borrow with AsRef and drop promptly to wipe.
+/// Avoid copying the data. Any further copies must be wiped by their owner.
+/// Intentionally does not implement Debug, Display or Clone.
+pub struct SecretBytes(Box<[u8]>);
+
+impl AsRef<[u8]> for SecretBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        wipe_secret(&mut self.0)
+    }
+}
+
+struct SecretScratch([u8; SECRET_LIMIT]);
+
+impl Drop for SecretScratch {
+    fn drop(&mut self) {
+        wipe_secret(&mut self.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum SecretOp {
+    Get = 1,
+    Set = 2,
+    Delete = 3,
+}
+
+impl Core {
+    /// Trusted host, background workers only. Fetch one binary value from
+    /// the OS store scoped to this packaged application and channel.
+    /// Keep [SecretBytes] private and drop promptly. No fallback storage.
+    pub fn get_secret(&self, key: &str) -> Result<SecretBytes, SecretError> {
+        let mut scratch = SecretScratch([0; SECRET_LIMIT]);
+        let used = self.secret_call(SecretOp::Get, key, &mut scratch.0)?;
+        Ok(SecretBytes(Box::from(&scratch.0[..used])))
+    }
+
+    /// Trusted host, background workers only. Store 1..=2048 binary bytes.
+    /// The caller retains ownership and should wipe its input after use.
+    pub fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
+        if !(1..=SECRET_LIMIT).contains(&value.len()) {
+            return Err(SecretError::InvalidArgument);
+        }
+        // Rust permits key and value to alias. Core requires disjoint buffers.
+        let mut scratch = SecretScratch([0; SECRET_LIMIT]);
+        let bytes = &mut scratch.0[..value.len()];
+        bytes.copy_from_slice(value);
+        self.secret_call(SecretOp::Set, key, bytes).map(|_| ())
+    }
+
+    /// Trusted host, background workers only. Missing keys return NotFound.
+    pub fn delete_secret(&self, key: &str) -> Result<(), SecretError> {
+        self.secret_call(SecretOp::Delete, key, &mut []).map(|_| ())
+    }
+
+    fn secret_call(&self, op: SecretOp, key: &str, bytes: &mut [u8]) -> Result<usize, SecretError> {
+        use SecretError::*;
+        if !(1..=256).contains(&key.len()) || key.contains('\0') {
+            return Err(InvalidArgument);
+        }
+        let call: unsafe extern "C" fn(u32, *const u8, u32, *mut u8, u32, *mut u32) -> u32 = self
+            ._lib
+            .symbol("electrobunSecret")
+            .map_err(|_| Unavailable)?;
+        let mut used = 0;
+        let data = if bytes.is_empty() {
+            ptr::null_mut()
+        } else {
+            bytes.as_mut_ptr()
+        };
+        let status = unsafe {
+            call(
+                op as u32,
+                key.as_ptr(),
+                key.len() as u32,
+                data,
+                bytes.len() as u32,
+                &mut used,
+            )
+        };
+        match status {
+            0 => match op {
+                SecretOp::Get if (1..=SECRET_LIMIT as u32).contains(&used) => Ok(used as usize),
+                SecretOp::Set | SecretOp::Delete if used == 0 => Ok(0),
+                _ => Err(Failed),
+            },
+            1 => Err(Unavailable),
+            2 => Err(Denied),
+            3 => Err(Cancelled),
+            5 => Err(InvalidArgument),
+            8 => Err(WouldBlock),
+            10 => Err(NotFound),
+            11 => Err(Locked),
+            _ => Err(Failed),
+        }
+    }
+}
+
 /// One atomic clipboard publication by a trusted host. None omits the
 /// format. HTML requires an explicit plain-text fallback (which may be empty).
 #[derive(Clone, Copy, Default)]
@@ -8051,6 +8188,125 @@ EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
             Err(DesktopError::Unavailable)
         );
         assert_eq!(fs::read_to_string(log).unwrap(), "primary\nall\n");
+    }
+
+    #[test]
+    fn secret_mock_observes_disjoint_binary_buffers_and_one_fetch() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSecret(uint32_t op,const uint8_t *key,uint32_t size,
+                                        uint8_t *bytes,uint32_t len,uint32_t *used) {
+        if (!used || !key || size != 3 || memcmp(key,"abc",3) || key == bytes) return 5;
+        *used=0;
+        if (op == 1) {
+            if (!bytes || len != 2048) return 5;
+            record("get\n");
+            bytes[0]=0; bytes[1]=255; bytes[2]=0;
+            *used=3;
+            return 0;
+        }
+        if (op == 2) {
+            if (!bytes || !((len == 3 && !memcmp(bytes,key,3)) ||
+                (len == 2048 && bytes[0] == 255 && !bytes[1] && bytes[2047] == 128))) return 5;
+            record("set\n");
+            return 0;
+        }
+        if (op == 3 && !bytes && !len) {
+            record("delete\n");
+            return 0;
+        }
+        return 5;
+    }
+    "#,
+        );
+        let key = "abc";
+        core.set_secret(key, key.as_bytes()).unwrap();
+        let mut binary = [0; SECRET_LIMIT];
+        binary[0] = 255;
+        binary[2047] = 128;
+        core.set_secret(key, &binary).unwrap();
+        wipe_secret(&mut binary);
+        assert!(binary.iter().all(|&b| b == 0));
+        let result = core.get_secret(key).unwrap();
+        assert!(result.as_ref() == [0, 255, 0]);
+        drop(result);
+        core.delete_secret(key).unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "set\nset\nget\ndelete\nunload\n"
+        );
+    }
+
+    #[test]
+    fn secret_mock_maps_service_status_without_exposing_failed_output() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSecret(uint32_t op,const uint8_t *key,uint32_t size,
+                                        uint8_t *bytes,uint32_t len,uint32_t *used) {
+        if (bytes) memset(bytes,0xa5,len);
+        *used=op==1?len:0;
+        switch (key[0]) {
+            case 'a': return 1;
+            case 'b': return 2;
+            case 'c': return 3;
+            case 'd': return 4;
+            case 'e': return 5;
+            case 'f': return 8;
+            case 'g': return 10;
+            case 'h': return 11;
+            case 'i': return 255;
+            case 'j': *used=0; return 0;
+            case 'k': *used=len+1; return 0;
+            default: return 0;
+        }
+    }
+    "#,
+        );
+        use SecretError::*;
+        for (key, status) in [
+            ("a", Unavailable),
+            ("b", Denied),
+            ("c", Cancelled),
+            ("d", Failed),
+            ("e", InvalidArgument),
+            ("f", WouldBlock),
+            ("g", NotFound),
+            ("h", Locked),
+            ("i", Failed),
+            ("j", Failed),
+            ("k", Failed),
+        ] {
+            assert_eq!(core.get_secret(key).err(), Some(status));
+        }
+        assert_eq!(core.delete_secret("g"), Err(NotFound));
+        assert_eq!(core.delete_secret("k"), Err(Failed));
+        assert_eq!(core.set_secret("k", &[0]), Err(Failed));
+        assert_eq!(
+            core.get_secret(&"é".repeat(128)).unwrap().as_ref().len(),
+            SECRET_LIMIT
+        );
+    }
+
+    #[test]
+    fn secret_limits_apply_before_optional_lookup() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, _, core) = load_fixture("");
+        use SecretError::*;
+        for key in ["", "a\0b", &"é".repeat(129)] {
+            assert_eq!(core.get_secret(key).err(), Some(InvalidArgument));
+            assert_eq!(core.delete_secret(key), Err(InvalidArgument));
+        }
+        assert_eq!(core.set_secret("a", &[]), Err(InvalidArgument));
+        assert_eq!(
+            core.set_secret("a", &[0; SECRET_LIMIT + 1]),
+            Err(InvalidArgument)
+        );
+        assert_eq!(core.get_secret("a").err(), Some(Unavailable));
+        assert_eq!(core.set_secret("a", &[0]), Err(Unavailable));
+        assert_eq!(core.delete_secret("a"), Err(Unavailable));
     }
 
     #[test]
