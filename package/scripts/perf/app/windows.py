@@ -99,7 +99,14 @@ class Runner:
             folder = self.work / name
             folder.mkdir(exist_ok=True)
             env[name] = str(folder)
-        result = subprocess.run([self.probe, app / "bin", self.fixture, str(idle), str(settle),
-                                 "cpu" if cpu else "auto"], cwd=self.work, env=env, check=True,
-                                timeout=120 + seconds, stdout=subprocess.PIPE, text=True)
+        try:
+            result = subprocess.run([self.probe, app / "bin", self.fixture, str(idle), str(settle),
+                                     "cpu" if cpu else "auto"], cwd=self.work, env=env, check=True,
+                                    timeout=120 + seconds, stdout=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as error:
+            # Only the probe's measurement records reach stdout. Never parse
+            # partial results or rerun a failed sample.
+            print(f"Windows {self.fixture} failed for {app.relative_to(self.work)}. "
+                  f"Probe records before failure:\n{error.stdout or '(none)'}", file=sys.stderr)
+            raise
         return parse(result.stdout, self.fixture, cpu, bool(idle), input_ms, evidence)
