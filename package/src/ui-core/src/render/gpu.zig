@@ -162,6 +162,9 @@ pub const Renderer = struct {
     layer_commands: std.ArrayList([2]u32) = .empty,
     layer_limit: u32 = 0,
     full_canvas: bool = false,
+    // Geometry stays in DisplayList.surfaces. Like the CPU renderer, native
+    // presenters paint no pixels for the anchor itself.
+    allow_surface_anchors: bool = false,
     // Opt-in extension: [offset, 2], [left, top], [right, bottom], then
     // Kernel.emit records. Uses one scratch target at depth zero.
     allow_backdrop: bool = false,
@@ -200,6 +203,7 @@ pub const Renderer = struct {
     pub fn configureNativeFrame(r: *Renderer, store: *const images_mod.Store, w: u32, h: u32) void {
         r.store = store;
         r.image_limit = 8192;
+        r.allow_surface_anchors = true;
         r.allow_backdrop = true;
         const pixels = @as(u64, w) * h;
         r.layer_limit = if (pixels == 0) 0 else @intCast(@min(8, (128 * 1024 * 1024 / 4) / pixels));
@@ -235,7 +239,7 @@ pub const Renderer = struct {
         // Hosts must opt into image records and layer commands.
         defer r.simple_backdrop = null;
         for (dl.cmds.items) |cmd| switch (cmd) {
-            .surface => return error.RequiresCPU,
+            .surface => if (!r.allow_surface_anchors) return error.RequiresCPU,
             .push_layer => |l| {
                 if (r.layer_limit == 0) return error.RequiresCPU;
                 if (l.backdrop.len != 0) {
@@ -1455,6 +1459,53 @@ test "native external presenter preserves wide pixel addresses and nested opacit
     try std.testing.expectEqual([4]f32{ 0.375, 1, 0, 0 }, outer.params);
     dl.cmds.items[0].push_layer.filters = &.{.{ .blur = 2 }};
     try std.testing.expectError(error.RequiresCPU, renderer.browserFrame(&dl, 32, 32, 1));
+}
+
+test "native surface anchors preserve image and opacity batches without changing browser fallback" {
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const ui = try @import("../ui.zig").Ui.create(t.allocator, .{ .fonts = fonts });
+    defer ui.destroy();
+    try ui.setHtml(
+        \\<style>body{margin:0}img,electrobun-webview{display:block;width:12px;height:12px}</style>
+        \\<div style="opacity:.5"><img src="slot:a"><electrobun-webview></electrobun-webview><img src="slot:a"></div>
+    );
+    try ui.images.setPixels("slot:a", 1, 1, &.{ 40, 60, 80, 128 });
+    ui.resize(64, 64, 1);
+    _ = try ui.update();
+    try t.expectEqual(1, ui.dl.surfaces.items.len);
+    const anchor = ui.dl.surfaces.items[0];
+
+    // Preserve layout and clips. Remove just the anchor from the reference.
+    var reference = paint.DisplayList.init(t.allocator);
+    defer reference.deinit();
+    reference.background = ui.dl.background;
+    for (ui.dl.cmds.items) |cmd| if (cmd != .surface) try reference.push(cmd);
+    var browser = Renderer.initBrowser(t.allocator, fonts);
+    defer browser.deinitSinglePass();
+    browser.store = &ui.images;
+    browser.image_limit = 8192;
+    browser.layer_limit = 8;
+    browser.allow_backdrop = true;
+    try t.expectError(error.RequiresCPU, browser.browserFrame(&ui.dl, 64, 64, 1));
+    const expected = try browser.browserFrame(&reference, 64, 64, 1);
+
+    var native = Renderer.initBrowser(t.allocator, fonts);
+    defer native.deinitSinglePass();
+    native.configureNativeFrame(&ui.images, 64, 64);
+    const actual = try native.browserFrame(&ui.dl, 64, 64, 1);
+    try t.expectEqualSlices(u8, expected, actual);
+    try t.expectEqual(2, native.image_draws.items.len);
+    try t.expectEqual(2, native.layer_commands.items.len);
+    try t.expectEqualSlices([6]usize, browser.image_draws.items, native.image_draws.items);
+    try t.expectEqualSlices([2]u32, browser.layer_commands.items, native.layer_commands.items);
+    try t.expectEqual(anchor, ui.dl.surfaces.items[0]);
+
+    // Sampling a backdrop across an embedded surface is still unsupported.
+    try ui.dl.push(.{ .push_layer = .{ .opacity = 1, .bounds = anchor.rect, .backdrop = &.{.{ .blur = 2 }} } });
+    try ui.dl.push(.pop_layer);
+    try t.expectError(error.RequiresCPU, native.browserFrame(&ui.dl, 64, 64, 1));
 }
 
 test "an atlas reset rebuilds the entire frame once before falling back to CPU" {
