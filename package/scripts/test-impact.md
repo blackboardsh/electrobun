@@ -52,9 +52,12 @@ steps. They do not imply that a job already runs in release CI.
   `headless-installer` covers unattended installation and delta updates.
 - `test:windows-release-contract` includes the signing batch tests.
   `windows-signing-certificates` covers the separate Windows certificate
-  lifecycle fixture. It creates and removes a temporary signing identity.
-  Retain the workflow's existing signed updater opt-in for that check.
-  `test:windows-signing` runs the signed updater lifecycle. The signing
+  lifecycle fixture. It creates and removes a temporary signing identity
+  on x64 at release. The Windows native diagnostic workflow accepts
+  `signing=true` for either or both architectures. Both workflows require
+  `ELECTROBUN_WINDOWS_SIGNING_TESTS=1` for that extra check.
+  `test:windows-signing` runs the signed updater lifecycle on both Windows
+  architectures. The signing
   helper also feeds the portable updater and managed-service fixtures.
 - The native SDK compiler pins affect the secondary architecture harness
   and the `dev:test` Node tests in the primary release VM checks.

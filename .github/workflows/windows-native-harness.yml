@@ -11,6 +11,10 @@ on:
           - both
           - windows-x64
           - windows-arm64
+      signing:
+        description: Also test certificate isolation and cleanup on signing-enabled runners
+        type: boolean
+        default: false
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
@@ -48,6 +52,9 @@ jobs:
           channel: canary
       - name: Test diagnostic and MSVC environment contracts
         run: node --test package/scripts/test-windows-native-harness.test.mjs package/scripts/windows-msvc-environment.test.mjs
+      - name: Test Windows signing certificate lifecycle
+        if: inputs.signing && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
+        run: node --test package/scripts/windows-signing-batches.test.mjs package/scripts/windows-signing-test.test.mjs
       - name: Compile and run native C++ harnesses
         working-directory: package
         env:

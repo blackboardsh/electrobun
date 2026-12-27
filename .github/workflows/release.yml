@@ -699,10 +699,10 @@ jobs:
         run: node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/windows-signing-batches.test.mjs
         working-directory: package
 
-      # This test installs and removes its own temporary signing identity.
-      # Use the signed updater opt-in and keep it out of the local contract suite.
+      # Exercise the extra certificate isolation/cleanup contract once. The
+      # signed updater E2E and batch tests still run on both architectures.
       - name: Test Windows signing certificate lifecycle
-        if: matrix.platform == 'win32' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
+        if: matrix.platform == 'win32' && matrix.arch == 'x64' && vars.ELECTROBUN_WINDOWS_SIGNING_TESTS == '1'
         run: node --test scripts/windows-signing-test.test.mjs
         working-directory: package
 
