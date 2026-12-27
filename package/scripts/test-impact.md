@@ -72,3 +72,59 @@ artifact provenance. Maintain explicit runtime and fixture registration
 edges. Replay failures and mutations, record fallback and miss rates and
 estimate runner time separately from elapsed time. Continue periodic and
 release full runs regardless of selection.
+
+## Replay a release window offline
+
+Save the workflow-run list and one paginated jobs response per completed tag
+push. Include one earlier healthy run to seed the window. Use `filter=all`
+to retain first-attempt failures and `--slurp` even for one page.
+
+```sh
+set -eu
+D=$(mktemp -d)
+R=repos/blackboardsh/electrobun/actions
+gh api "$R/workflows/release.yml/runs?per_page=16" > "$D/runs.json"
+for id in $(node -e '
+  for (const r of require(process.argv[1]).workflow_runs)
+    if (r.event === "push" && /^v\d/.test(r.head_branch) &&
+        ["success", "failure"].includes(r.conclusion)) console.log(r.id)
+' "$D/runs.json"); do
+  gh api --paginate --slurp "$R/runs/$id/jobs?filter=all&per_page=50" > "$D/$id.json"
+done
+node package/scripts/test-impact-replay.mjs "$D" > "$D/replay.json"
+node --test package/scripts/test-impact*.test.mjs
+```
+
+The replay itself has no network or workflow side effects. It checks page
+counts, run IDs, commit identities and attempts, then picks the latest
+successful ancestor with completed matrix coverage before each release was
+created. Fetch enough Git history for this. Dispatch runs can use a different
+checkout from their metadata SHA and are excluded, as are cancelled runs.
+Rows lacking a baseline remain visible but are excluded from totals.
+Check target and toolchain equivalence when interpreting the comparison.
+
+Each failed step counts once. A failed job with no failed step adds one
+unmapped failure. Inspect `misses` even on full fallback. Unrecognized
+steps, including infrastructure failures, are counted as misses. GitHub
+can repeat completed jobs with new IDs on retries. The report counts
+matching name, start, end and conclusion tuples once per run. Runner
+seconds include distinct retries, not queue time, pricing or wall time.
+
+Only successful comparisons with the known target counts, no retry
+failures, nonempty predictions and zero fallback reasons qualify for the
+manual candidate estimate. It sums only final successful VM, architecture,
+Spark Kitchen, UI and Warren test step durations outside the prediction.
+It gives no credit for install, setup, upload, signing or publishing work.
+This is elapsed test work to investigate for future manual validation,
+not a release time saving. Release coverage stays full.
+
+### Initial replay on December 26, 2026
+
+Starting from beta.39, the initial planner at `ef6740fb` compared 12 runs
+through beta.54 (10 successful and two failed), excluding three cancellations.
+Across 304,726 runner-seconds and all attempts, 10 of 13 failed steps were
+predicted. One mapped miss was [Warren browser state in beta.41](https://github.com/blackboardsh/electrobun/actions/runs/50985006662/job/157401822880).
+Two steps had no matching test family, [Kitchen codesign in beta.52](https://github.com/blackboardsh/electrobun/actions/runs/51447401469/job/158981646436)
+and [artifact upload DNS failure in beta.54](https://github.com/blackboardsh/electrobun/actions/runs/52006773338/job/160837745078).
+All 12 comparisons required fallback, including version and configuration
+changes. Zero runs qualified and zero runner-seconds were credited.

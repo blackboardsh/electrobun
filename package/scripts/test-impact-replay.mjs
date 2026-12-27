@@ -1,0 +1,168 @@
+// Offline shadow validation. Use saved GitHub Actions API responses, including
+// earlier attempts, so a successful retry can't erase evidence of a miss.
+import { execFileSync } from "node:child_process";
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { plan } from "./test-impact.mjs";
+
+// Exact step names. A build, setup, signature check, upload or unknown failure
+// is never attributed to a suite just because that suite shares its job.
+const mappings = [
+	["Managed SDK and native core (", "test:managed-services", /^Test managed SDKs, native Insights, and lifecycle adapter$/],
+	["ui-core / ", "ui-core", /^(Test|Compare native and Wasm component frames \(CPU\)|Test component input in WebKit and Chromium)$/],
+	["warren / browser", "test:warren", /^Test DOM reconciliation$/],
+	["warren / browser", "test:warren:browser", /^Test browser selection and interaction state$/],
+	["test-vm / test:vm (", "test:vm", /^(Run Linux desktop tests|Run VM validation \(macOS and Windows desktop\))$/],
+	["build (", "architecture-checks", /^Test secondary (Linux|desktop) architecture against release devkit$/],
+	["build (", "spark-kitchen", /^Test Spark Kitchen with the (Linux )?release devkit$/],
+	["build (", "test:native-symbol-contract", /^Test cross-platform native symbol contracts$/],
+	["spark-cross-bundle / launch (", "spark-cross-bundle", /^Run downloaded (Linux bundle on X11|Windows bundle on the interactive desktop|desktop bundle)$/],
+	["desktop-smoke / smoke (", "desktop-smoke", /^Smoke published templates \((Linux|macOS|Windows)\)$/],
+	["template-acceptance (", "template-acceptance", /^Accept published templates on (Linux|desktop)$/],
+];
+
+export function groupFor(job, step) {
+	const platform = job === "warren / browser" ? "linux" :
+		/\b(ubuntu|linux)-/.test(job) ? "linux" :
+		/\bmacos-/.test(job) ? "macos" :
+		/\bwindows-/.test(job) ? "win" : null;
+	const match = mappings.find(([prefix, , pattern]) => job.startsWith(prefix) && pattern.test(step));
+	return platform && match ? platform + "/" + match[1] : null;
+}
+
+function seconds(record) {
+	const value = (Date.parse(record.completed_at) - Date.parse(record.started_at)) / 1000;
+	if (!Number.isFinite(value) || value < 0) throw Error("Invalid timestamps: " + record.name);
+	return value;
+}
+
+export function collect(run, pages) {
+	const jobs = pages.flatMap(page => page.jobs);
+	if (!jobs.length || !pages.every(page => page.total_count === jobs.length) ||
+		new Set(jobs.map(job => job.id)).size !== jobs.length ||
+		new Set(jobs.map(job => job.run_attempt)).size !== run.run_attempt) {
+		throw Error("Incomplete job history for " + run.id + ". Fetch all attempts and pages.");
+	}
+	const seen = new Set();
+	const failures = [];
+	const successfulSteps = [];
+	let runnerSeconds = 0;
+	for (const job of jobs.sort((a, b) => b.run_attempt - a.run_attempt)) {
+		if (job.run_id !== run.id || job.head_sha !== run.head_sha || job.status !== "completed" ||
+			!Number.isInteger(job.run_attempt) || job.run_attempt < 1 || job.run_attempt > run.run_attempt) {
+			throw Error("Mismatched job metadata for " + run.id);
+		}
+		if (job.conclusion === "skipped") continue;
+		// GitHub can carry a prior job forward with a new job ID and the
+		// same name and execution times. Count the physical execution once.
+		const key = JSON.stringify([job.name, job.started_at, job.completed_at, job.conclusion]);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		runnerSeconds += seconds(job);
+		const record = step => ({ attempt: job.run_attempt, job: job.name, step: step?.name ?? null,
+			group: step ? groupFor(job.name, step.name) : null });
+		const failed = job.steps.filter(step => step.conclusion === "failure");
+		for (const step of failed) failures.push(record(step));
+		if (!failed.length && job.conclusion !== "success") failures.push(record(null));
+		if (job.run_attempt !== run.run_attempt || job.conclusion !== "success") continue;
+		for (const step of job.steps) {
+			if (step.conclusion !== "success") continue;
+			const entry = record(step);
+			if (entry.group) successfulSteps.push({ ...entry, seconds: seconds(step) });
+		}
+	}
+	if (run.conclusion === "failure" && !failures.length) throw Error("Missing failure for " + run.id);
+	return { runnerSeconds, failures, successfulSteps };
+}
+
+// Count the known release matrix by distinct job per suite. This guard also
+// flags renamed or missing test steps before accepting a new baseline.
+const coverage = {
+	"test:managed-services": 3, "ui-core": 5, "test:warren": 1, "test:warren:browser": 1,
+	"test:vm": 3, "architecture-checks": 3, "spark-kitchen": 6, "test:native-symbol-contract": 1,
+	"spark-cross-bundle": 6, "desktop-smoke": 6, "template-acceptance": 6,
+};
+function gaps(steps) {
+	return Object.keys(coverage).filter(suite => {
+		const matching = steps.filter(s => s.group.endsWith("/" + suite));
+		return new Set(matching.map(s => s.job)).size !== coverage[suite];
+	});
+}
+
+// Only these validation steps are candidates for comparing manual test costs.
+// No estimated discounts on packaging, publication, smoke, signing, setup or
+// failure/retry time. No release job is actually eligible for skipping.
+const diagnostic = /\/(ui-core|test:warren(:browser)?|test:vm|architecture-checks|spark-kitchen)$/;
+export function score(prediction, evidence, green) {
+	const selected = new Set(prediction.recommendations.map(s => s.platform + "/" + s.suite));
+	const misses = evidence.failures.filter(f => !selected.has(f.group));
+	const coverageGaps = gaps(evidence.successfulSteps);
+	const qualifying = green && !evidence.failures.length && !coverageGaps.length &&
+		selected.size > 0 && !prediction.fallback.length;
+	const outsideSeconds = evidence.successfulSteps.reduce((sum, step) =>
+		sum + (diagnostic.test(step.group) && !selected.has(step.group) ? step.seconds : 0), 0);
+	return {
+		fallback: prediction.fallback,
+		qualifying, coverageGaps, failures: evidence.failures, misses,
+		runnerSeconds: evidence.runnerSeconds,
+		estimatedManualCandidateSeconds: qualifying ? outsideSeconds : 0,
+	};
+}
+
+function ancestor(cwd, base, head) {
+	try {
+		execFileSync("git", ["merge-base", "--is-ancestor", base, head], { cwd, stdio: "ignore" });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function replay(cwd, history, load) {
+	const rows = [];
+	const baselines = [];
+	const excluded = [];
+	const runs = history.workflow_runs.slice().sort((a, b) => a.run_number - b.run_number);
+	if (new Set(runs.map(r => r.id)).size !== runs.length) throw Error("Repeated release run");
+	for (const run of runs) {
+		if (run.path !== ".github/workflows/release.yml" || run.event !== "push" ||
+			!/^v\d/.test(run.head_branch) || run.status !== "completed" || !["success", "failure"].includes(run.conclusion)) {
+			excluded.push(run.id);
+			continue;
+		}
+		if (!Number.isSafeInteger(run.id) || !/^[a-f0-9]{40}$/.test(run.head_sha)) throw Error("Bad release metadata");
+		const evidence = collect(run, load(run.id));
+		// Never use a future green run or a tag from another branch.
+		const base = baselines.find(b => Date.parse(b.updated_at) <= Date.parse(run.created_at) &&
+			b.workflow_id === run.workflow_id && ancestor(cwd, b.head_sha, run.head_sha));
+		const green = run.conclusion === "success";
+		const prediction = base ? plan(cwd, base.head_sha, run.head_sha) :
+			{ recommendations: [], fallback: ["No prior successful ancestor with completed release coverage"] };
+		rows.push({ run: run.id, base: base?.id ?? null, head: run.head_sha, conclusion: run.conclusion,
+			...score(prediction, evidence, green) });
+		if (green && !gaps(evidence.successfulSteps).length) baselines.unshift(run);
+	}
+	const compared = rows.filter(row => row.base);
+	const sum = fn => compared.reduce((n, r) => n + fn(r), 0);
+	return {
+		advisoryOnly: true, requiredCoverage: "full", excluded, rows,
+		totals: {
+			compared: compared.length,
+			fallbackRuns: sum(r => Number(r.fallback.length > 0)),
+			qualifyingRuns: sum(r => Number(r.qualifying)),
+			failedStepsOrJobs: sum(r => r.failures.length),
+			misses: sum(r => r.misses.length),
+			unmappedFailures: sum(r => r.failures.filter(f => f.group === null).length),
+			runnerSeconds: sum(r => r.runnerSeconds),
+			estimatedManualCandidateSeconds: sum(r => r.estimatedManualCandidateSeconds),
+		},
+	};
+}
+
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+	const folder = process.argv[2];
+	if (!folder) throw Error("Usage: node test-impact-replay.mjs <saved-run-directory>");
+	const read = file => JSON.parse(readFileSync(join(folder, file), "utf8"));
+	console.log(JSON.stringify(replay(process.cwd(), read("runs.json"), id => read(id + ".json")), null, 2));
+}

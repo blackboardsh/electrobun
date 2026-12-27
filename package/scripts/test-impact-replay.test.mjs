@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { collect, groupFor, replay, score } from "./test-impact-replay.mjs";
+
+const run = { id: 10, run_attempt: 1, head_sha: "a".repeat(40), conclusion: "success" };
+const timing = { started_at: "2026-11-01T00:00:00Z", completed_at: "2026-11-01T00:00:10Z" };
+
+function job(id, name, step, extra = {}) {
+	return { ...timing, id, run_id: 10, head_sha: run.head_sha, run_attempt: 1,
+		name, steps: [{ ...timing, name: step, conclusion: "success" }],
+		status: "completed", conclusion: "success", ...extra };
+}
+
+function matrix() {
+	const list = [];
+	const add = (name, step) => list.push(job(list.length + 1, name, step));
+	add("warren / browser", "Test DOM reconciliation");
+	list[0].steps.push({ ...timing, name: "Test browser selection and interaction state", conclusion: "success" });
+	for (const os of ["windows", "linux", "macos"]) {
+		add("Managed SDK and native core (" + os + "-native)", "Test managed SDKs, native Insights, and lifecycle adapter");
+		add("test-vm / test:vm (" + os + "-native)", os === "linux" ? "Run Linux desktop tests" : "Run VM validation (macOS and Windows desktop)");
+		for (const arch of ["x64", "arm64"]) {
+			const target = os + "-" + arch;
+			if (target !== "macos-x64") add("ui-core / " + target, "Test");
+			add("build (" + target + ")", "Test Spark Kitchen with the release devkit");
+			if (target === "linux-x64") list.at(-1).steps.push({ ...timing, name: "Test cross-platform native symbol contracts", conclusion: "success" });
+			if (target === "macos-x64" || (arch === "arm64" && os !== "macos")) {
+				list.at(-1).steps.push({ ...timing, name: "Test secondary desktop architecture against release devkit", conclusion: "success" });
+			}
+			add("spark-cross-bundle / launch (" + target + ")", "Run downloaded desktop bundle");
+			add("desktop-smoke / smoke (" + target + ")", "Smoke published templates (Windows)");
+			add("template-acceptance (" + target + ")", "Accept published templates on desktop");
+		}
+	}
+	return list;
+}
+
+test("maps by job and step together and leaves infrastructure failures unmapped", () => {
+	assert.equal(groupFor("build (windows-11-arm, win32, arm64, win, win)", "Test secondary desktop architecture against release devkit"), "win/architecture-checks");
+	assert.equal(groupFor("build (ubuntu-24.04-arm, linux, arm64, linux, linux)", "Test secondary Linux architecture against release devkit"), "linux/architecture-checks");
+	assert.equal(groupFor("ui-core / macos-arm64", "Test"), "macos/ui-core");
+	assert.equal(groupFor("warren / browser", "Test browser selection and interaction state"), "linux/test:warren:browser");
+	assert.equal(groupFor("desktop-smoke / smoke (macos-x64)", "Upload screenshots and logs"), null);
+	assert.equal(groupFor("build (ubuntu-24.04-arm)", "Test"), null);
+	assert.equal(groupFor("ui-core / other", "Test"), null);
+});
+
+test("all pages preserve the first failure after retry and deduplicate carried-forward jobs", () => {
+	const failing = job(1, "ui-core / linux-arm64", "Test", { conclusion: "failure",
+		steps: [{ name: "Test", conclusion: "failure" }, { name: "Upload", conclusion: "failure" }] });
+	const carried = job(2, "ui-core / linux-x64", "Test");
+	const result = collect({ ...run, run_attempt: 2 }, [
+		{ total_count: 4, jobs: [failing, carried] },
+		{ total_count: 4, jobs: [{ ...carried, id: 3, run_attempt: 2 },
+			job(4, failing.name, "Test", { run_attempt: 2 })] },
+	]);
+	assert.equal(result.runnerSeconds, 30);
+	assert.equal(result.successfulSteps.length, 2);
+	assert.deepEqual(result.failures.map(f => f.group), ["linux/ui-core", null]);
+	const r = score({ fallback: ["policy"], recommendations: [] }, result, true);
+	assert.equal(r.qualifying, false);
+	assert.equal(r.misses.length, 2);
+	assert.equal(r.estimatedManualCandidateSeconds, 0);
+});
+
+test("incomplete pages, missing attempts, invalid timestamps or mismatched jobs cannot qualify", () => {
+	const j = job(1, "ui-core / macos-arm64", "Test");
+	const page = { total_count: 1, jobs: [j] };
+	assert.throws(() => collect(run, [{ ...page, total_count: 2 }]), /Incomplete/);
+	assert.throws(() => collect(run, [{ total_count: 2, jobs: [j, j] }]), /Incomplete/);
+	assert.throws(() => collect({ ...run, run_attempt: 2 }, [page]), /Incomplete/);
+	assert.throws(() => collect({ ...run, head_sha: "b".repeat(40) }, [page]), /Mismatched/);
+	assert.throws(() => collect(run, [{ ...page, jobs: [{ ...j, completed_at: null }] }]), /timestamps/);
+});
+
+test("only a complete green run without fallback or retry failures contributes candidate test time", () => {
+	const jobs = matrix();
+	const observed = collect(run, [{ total_count: jobs.length, jobs }]);
+	const predictions = { fallback: [], recommendations: [{ platform: "linux", suite: "ui-core" }] };
+	const result = score(predictions, observed, true);
+	assert.deepEqual(result.coverageGaps, []);
+	assert.equal(result.qualifying, true);
+	// 3 non-Linux UI + 2 Warren steps + 3 VM + 3 architecture + 6 Kitchen.
+	assert.equal(result.estimatedManualCandidateSeconds, 170);
+	for (const blocked of [
+		score({ ...predictions, fallback: ["unknown"] }, observed, true),
+		score(predictions, { ...observed, failures: [{ group: "linux/ui-core" }] }, true),
+		score(predictions, observed, false),
+		score(predictions, { ...observed, successfulSteps: observed.successfulSteps.slice(1) }, true),
+	]) {
+		assert.equal(blocked.qualifying, false);
+		assert.equal(blocked.estimatedManualCandidateSeconds, 0);
+	}
+});
+
+test("replay uses an already-green ancestor, excludes dispatch and cancelled runs", t => {
+	const cwd = mkdtempSync(join(tmpdir(), "eb-replay-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const git = (...args) => execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=test",
+		"-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" }).trim();
+	git("init", "-q");
+	const history = [];
+	for (const id of [1, 2, 3]) {
+		git("commit", "--allow-empty", "-qm", String(id));
+		history.push({ ...run, id, workflow_id: 3, run_number: id, event: "push", head_sha: git("rev-parse", "HEAD"),
+			created_at: "2026-12-0" + id, updated_at: id === 2 ? "2026-12-04" : "2026-12-0" + id,
+			path: ".github/workflows/release.yml", head_branch: "v1.0." + id, status: "completed" });
+	}
+	history.push({ ...history[0], id: 4, event: "workflow_dispatch" }, { ...history[0], id: 5, conclusion: "cancelled" });
+	const report = replay(cwd, { workflow_runs: history.reverse() }, id => {
+		const jobs = matrix().map(job => ({ ...job, run_id: id, head_sha: history.find(r => r.id === id).head_sha }));
+		return [{ total_count: jobs.length, jobs }];
+	});
+	assert.deepEqual(report.rows.map(r => r.base), [null, 1, 1]);
+	assert.equal(report.totals.compared, 2);
+	assert.equal(report.totals.fallbackRuns, 2);
+	assert.equal(report.excluded.length, 2);
+	assert.equal(report.requiredCoverage, "full");
+});
