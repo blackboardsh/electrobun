@@ -46,7 +46,8 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
   services: `startSidecar getInstallationId insightsTrack insightsTrackJson insightsIdentify insightsReset insightsSetEnabled
     insightsGetInstallationId insightsFlush updaterAvailable updaterCheck updaterDownload updaterRequestApply
     updaterApproveApply updaterReconcile updaterCancel updaterGetState updaterGetEvents`,
-  hostOwned: `createPolicyWebview readWebviewRequest replyWebviewRequest
+  hostOwned: `readClipboard writeClipboard readClipboardFiles
+    createPolicyWebview readWebviewRequest replyWebviewRequest
     load close setWebviewHostTransportEnabled configureWebviewRuntimeFromExecutableDir defaultWindowStyle
     sendHostMessageToWebview popNextQueuedHostMessage freeCoreString installationConfigure installationConfigureJson
     insightsConfigure insightsConfigureJson insightsShutdown updaterConfigure updaterRequestJson updaterGetStateJson
@@ -89,5 +90,5 @@ review('Bun Utils', await runtimeExports('main/core/Utils.ts'), {
   nativeLifecycle: 'getLoginItem setLoginItem relaunch',
   lifecycleDifferences: 'requestQuitApproval cancelQuitApproval quitAfterApproval',
   desktopNotifications: 'onNotificationClick notificationCapabilities',
-  hostOwned: 'resolveInstalledRootNameForPaths',
+  hostOwned: "clipboardRead clipboardWrite resolveInstalledRootNameForPaths",
 })

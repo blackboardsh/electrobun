@@ -43,3 +43,12 @@ execFileSync('cl.exe', [
   '/Fe' + appearance, 'user32.lib', 'advapi32.lib', 'windowsapp.lib',
 ], { stdio: 'inherit', cwd: work, env })
 execFileSync(appearance, [], { stdio: 'inherit', cwd: work, timeout: 15000 })
+
+// The fixture verifies its private, noninteractive window station before writing.
+const clipboard = join(work, 'clipboard_test.exe')
+execFileSync('cl.exe', [
+  '/EHsc', '/std:c++20', '/utf-8', '/MT',
+  resolve('package/src/native/win/clipboard_test.cpp'),
+  '/Fe' + clipboard, 'user32.lib',
+], { stdio: 'inherit', cwd: work, env })
+execFileSync(clipboard, [], { stdio: 'inherit', cwd: work, timeout: 15000 })
