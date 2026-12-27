@@ -302,6 +302,14 @@ public:
         doc->url = url;
     }
 
+    // Do not let V1 mistake a late implicit bootstrap commit for a redirect
+    // away from an already-started local navigation.
+    bool ignoreBootstrap(const std::string& url) const {
+        if (!url.empty() && url != "about:blank") return false;
+        std::lock_guard<std::mutex> lock(doc->mutex);
+        return doc->open && !doc->revoked && doc->frame.empty();
+    }
+
     void commit(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame) {
         std::unique_lock<std::mutex> lock(doc->mutex);
         if (!browser || browser->GetIdentifier() != doc->browser || doc->revoked) return;

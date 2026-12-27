@@ -1517,7 +1517,8 @@ public:
         if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-start", url);
-            if (observesBrowser(browser)) lifecycle_.commit(webview_id_, url);
+            if (observesBrowser(browser) && !resources.ignoreBootstrap(url))
+                lifecycle_.commit(webview_id_, url);
             if (webview_event_handler_)
                 webview_event_handler_(webview_id_, strdup("did-commit-navigation"), strdup(url.c_str()));
         }
