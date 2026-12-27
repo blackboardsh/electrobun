@@ -3334,17 +3334,32 @@ pub enum SleepInhibitorKind {
     IdleSystemAndDisplay = 2,
 }
 
-struct InhibitorFns {
+struct Inhibitors {
     acquire: unsafe extern "C" fn(u32, *const c_char, *mut u64) -> u32,
     release: unsafe extern "C" fn(u64) -> u32,
-    release_all: unsafe extern "C" fn() -> u32,
+    owned: Mutex<Vec<u64>>,
+}
+
+impl Inhibitors {
+    fn release_token(&self, token: u64) -> Result<(), DesktopError> {
+        // A release consumes the token even on error. Never hold the lock across FFI.
+        {
+            let mut owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+            let index = owned
+                .iter()
+                .position(|&id| id == token)
+                .ok_or(DesktopError::InvalidHandle)?;
+            owned.swap_remove(index);
+        }
+        desktop_status(unsafe { (self.release)(token) }, 0)
+    }
 }
 
 /// Prevents idle sleep only. Does not override user sleep or screen lock.
 /// Scope to the work that requires it and release before UI shutdown.
 #[must_use = "dropping the guard releases the sleep inhibitor"]
 pub struct SleepInhibitor<'core> {
-    functions: &'core InhibitorFns,
+    functions: &'core Inhibitors,
     token: u64,
 }
 
@@ -3352,14 +3367,14 @@ impl SleepInhibitor<'_> {
     /// Consume the handle even when the platform reports a release error.
     pub fn release(mut self) -> Result<(), DesktopError> {
         let token = mem::take(&mut self.token);
-        desktop_status(unsafe { (self.functions.release)(token) }, 0)
+        self.functions.release_token(token)
     }
 }
 
 impl Drop for SleepInhibitor<'_> {
     fn drop(&mut self) {
         if self.token != 0 {
-            unsafe { (self.functions.release)(self.token) };
+            let _ = self.functions.release_token(self.token);
         }
     }
 }
@@ -3402,10 +3417,14 @@ impl Core {
         let functions = self
             .inhibitors
             .get_or_init(|| {
-                Ok(InhibitorFns {
+                // Verify the complete service ABI. Only the process owner may
+                // release all inhibitors, never an individual SDK client.
+                let _: unsafe extern "C" fn() -> u32 =
+                    self.desktop_symbol("electrobunReleaseAllSleepInhibitors")?;
+                Ok(Inhibitors {
                     acquire: self.desktop_symbol("electrobunAcquireSleepInhibitor")?,
                     release: self.desktop_symbol("electrobunReleaseSleepInhibitor")?,
-                    release_all: self.desktop_symbol("electrobunReleaseAllSleepInhibitors")?,
+                    owned: Mutex::new(Vec::new()),
                 })
             })
             .as_ref()
@@ -3418,6 +3437,11 @@ impl Core {
         if token == 0 {
             return Err(DesktopError::InvalidResponse);
         }
+        functions
+            .owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(token);
         Ok(SleepInhibitor { functions, token })
     }
 }
@@ -5542,7 +5566,7 @@ pub struct Core {
     launch: Mutex<LaunchState>,
     notification_unregister: Mutex<Option<SetNotificationHandlerFn>>,
     power_unregister: Mutex<Option<SetPowerEventFn>>,
-    inhibitors: std::sync::OnceLock<Result<InhibitorFns, DesktopError>>,
+    inhibitors: std::sync::OnceLock<Result<Inhibitors, DesktopError>>,
     appearance_unregister: Mutex<Option<SetAppearanceFn>>,
     display_unregister: Mutex<Option<SetDisplayChangeFn>>,
     drop_targets: Mutex<std::collections::HashMap<u32, Option<SetFileDropFn>>>,
@@ -7684,8 +7708,12 @@ impl Drop for Core {
         {
             unsafe { unregister(None) };
         }
-        if let Some(Ok(functions)) = self.inhibitors.get() {
-            unsafe { (functions.release_all)() };
+        if let Some(Ok(functions)) = self.inhibitors.get_mut() {
+            // Outstanding tokens can remain if their guards were forgotten.
+            let owned = functions.owned.get_mut().unwrap_or_else(|e| e.into_inner());
+            for token in owned.drain(..) {
+                unsafe { (functions.release)(token) };
+            }
         }
         if let Some(unregister) = self
             .appearance_unregister
@@ -9950,11 +9978,62 @@ EB_EXPORT uint32_t electrobunConfigureWebviewPolicy(uint32_t id, const char *jso
             core.acquire_sleep_inhibitor(IdleSystemAndDisplay, "test")
                 .unwrap(),
         );
+        mem::forget(core.acquire_sleep_inhibitor(IdleSystem, "test").unwrap());
         drop(core);
         assert_eq!(
             fs::read_to_string(log).unwrap(),
-            "attach\nacquire\nrelease\nacquire\nrelease\ndetach\nrelease-all\nunload\n"
+            "attach\nacquire\nrelease\nacquire\nrelease\nacquire\ndetach\nrelease\nunload\n"
         );
+    }
+
+    #[test]
+    fn power_clients_release_only_their_successfully_acquired_tokens() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (dir, log, owner) = load_fixture(
+            r#"
+    static unsigned active;
+    EB_EXPORT uint32_t electrobunAcquireSleepInhibitor(uint32_t kind,const char *reason,uint64_t *token) {
+        *token=kind;
+        if (!strcmp(reason,"deny")) return 4;
+        active |= kind;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSleepInhibitor(uint64_t token) {
+        if (!(active & token)) return 6;
+        active &= ~token;
+        record(token==1?"first\n":"second\n");
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseAllSleepInhibitors(void) {
+        active=0;
+        record("global\n");
+        return 0;
+    }
+    "#,
+        );
+        use SleepInhibitorKind::*;
+        let client = || {
+            Core::load_bundle(BundlePaths {
+                exe_dir: dir.0.clone(),
+                resources_dir: dir.0.join("Resources"),
+            })
+            .unwrap()
+        };
+        let first = owner.acquire_sleep_inhibitor(IdleSystem, "first").unwrap();
+        assert!(matches!(
+            client().acquire_sleep_inhibitor(IdleSystem, "deny"),
+            Err(DesktopError::Failed)
+        ));
+        let other = client();
+        mem::forget(
+            other
+                .acquire_sleep_inhibitor(IdleSystemAndDisplay, "second")
+                .unwrap(),
+        );
+        drop(other);
+        first.release().unwrap();
+        drop(owner);
+        assert_eq!(fs::read_to_string(log).unwrap(), "second\nfirst\nunload\n");
     }
 
     #[test]
