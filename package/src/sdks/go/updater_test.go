@@ -85,6 +85,11 @@ FIXTURE_EXPORT void updaterShutdown(void) { shutdowns++; }
 
 func loadUpdaterFixture(t *testing.T, includeUpdater bool) *Core {
 	t.Helper()
+	return loadCoreFixture(t, includeUpdater, "")
+}
+
+func loadCoreFixture(t *testing.T, includeUpdater bool, extra string, overrides ...string) *Core {
+	t.Helper()
 	compilerName := os.Getenv("ELECTROBUN_TEST_ZIG")
 	var compilerArgs []string
 	explicitCompiler := compilerName != ""
@@ -124,6 +129,10 @@ FIXTURE_EXPORT int electrobun_core_run_main_thread(const char* a, const char* b,
 FIXTURE_EXPORT void stopEventLoop(void) {}
 FIXTURE_EXPORT void freeCoreString(char* value) {}
 `)
+	}
+	source.WriteString(extra)
+	for _, name := range overrides {
+		implemented[name] = true
 	}
 	for _, name := range requiredSymbols {
 		if !implemented[name] {

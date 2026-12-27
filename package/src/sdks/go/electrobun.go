@@ -25,6 +25,7 @@ extern void electrobunWebviewEventBridgeHandler(uint32_t, const char*);
 extern void electrobunWebviewHostBridgeHandler(uint32_t, const char*);
 extern void electrobunWebviewInternalBridgeHandler(uint32_t, const char*);
 extern void electrobunStatusItemHandler(uint32_t, const char*);
+extern void electrobunNotificationHandler(uint32_t, const char*);
 extern void electrobunGlobalShortcutHandler(const char*);
 extern void electrobunURLOpenHandler(const char*);
 extern void electrobunAppReopenHandler(void);
@@ -200,6 +201,20 @@ static bool eb_call_string_bool_ret(void* fn, const char* value) { return ((eb_s
 typedef void (*eb_string_fn)(const char*);
 static void eb_call_string(void* fn, const char* value) { ((eb_string_fn)fn)(value); }
 
+static uint32_t eb_call_list_windows(void* fn, uint32_t* ids, uint32_t capacity, uint32_t* count) {
+    return ((uint32_t (*)(uint32_t*, uint32_t, uint32_t*))fn)(ids, capacity, count);
+}
+static size_t eb_call_copy_png(void* fn, uint8_t* dest, size_t capacity) {
+    return ((size_t (*)(uint8_t*, size_t))fn)(dest, capacity);
+}
+static void eb_call_write_image(void* fn, const void* data, uint64_t size) {
+    ((void (*)(const void*, uint64_t))fn)(data, size);
+}
+static int32_t eb_call_notification_capabilities(void* fn) { return ((int32_t (*)(void))fn)(); }
+static bool eb_call_notification_handler(void* fn, bool enabled) {
+    return ((bool (*)(eb_webview_post_message_cb))fn)(enabled ? electrobunNotificationHandler : NULL);
+}
+
 typedef void (*eb_notification_fn)(const char*, const char*, const char*, bool);
 static void eb_call_notification(void* fn, const char* title, const char* body, const char* subtitle, bool silent) { ((eb_notification_fn)fn)(title, body, subtitle, silent); }
 
@@ -338,6 +353,7 @@ static uint64_t ui_host_frames(void *fn, uint32_t a0) {
 import "C"
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -347,6 +363,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -537,6 +554,30 @@ type NotificationOptions struct {
 	Body     string
 	Subtitle string
 	Silent   bool
+}
+
+// DesktopNotification adds click metadata without changing positional
+// NotificationOptions literals. ID must be 1–256 UTF-8 bytes; a nil
+// ShowWhenFocused requests the default foreground presentation.
+type DesktopNotification struct {
+	ID              string          `json:"id"`
+	Title           string          `json:"title"`
+	Body            string          `json:"body"`
+	Subtitle        string          `json:"subtitle"`
+	Silent          bool            `json:"silent"`
+	ShowWhenFocused *bool           `json:"showWhenFocused"`
+	Data            json.RawMessage `json:"data,omitempty"`
+}
+
+type NotificationClick struct {
+	ID               string          `json:"id"`
+	ActionIdentifier string          `json:"actionIdentifier"`
+	Data             json.RawMessage `json:"data,omitempty"`
+}
+
+type NotificationCapabilities struct {
+	ClickEvents            bool
+	ForegroundPresentation bool
 }
 
 type MessageBoxOptions struct {
@@ -731,6 +772,16 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 			return nil, fmt.Errorf("missing core symbol %s", name)
 		}
 		core.symbols[name] = symbol
+	}
+	// Older Cores still load. Optional desktop operations report ErrUnsupported.
+	for _, name := range []string{
+		"electrobunListWindowIds", "getWindowContentSize", "webviewFocus",
+		"setTrayImage", "setTrayMenu", "clipboardCopyPNG", "clipboardWriteImage",
+		"notificationCapabilities", "setNotificationHandler", "showNotificationWithOptions",
+	} {
+		nameCString := C.CString(name)
+		core.symbols[name] = C.eb_dlsym(lib, nameCString)
+		C.free(unsafe.Pointer(nameCString))
 	}
 	// Insights is optional so this SDK can still load an older native core.
 	for _, name := range insightsSymbols {
@@ -1413,6 +1464,46 @@ func (c *Core) GetWindowFrame(windowID uint32) (Rect, error) {
 	return NewRect(float64(x), float64(y), float64(width), float64(height)), nil
 }
 
+// GetWindowContentBounds returns window-local logical pixels, excluding decorations.
+func (c *Core) GetWindowContentBounds(windowID uint32) (Rect, error) {
+	fn := c.symbol("getWindowContentSize")
+	if fn == nil {
+		return Rect{}, errors.ErrUnsupported
+	}
+	var width, height C.double
+	C.eb_call_get_window_point(fn, C.uint32_t(windowID), &width, &height)
+	// This Core query leaves its outputs untouched if the window was closed.
+	if !(width > 0 && height > 0) {
+		return Rect{}, errors.New("window content bounds unavailable")
+	}
+	return NewRect(0, 0, float64(width), float64(height)), nil
+}
+
+// ListWindowIDs returns a sorted snapshot, including hidden windows.
+// An ID is borrowed and may become invalid if the window closes.
+func (c *Core) ListWindowIDs() ([]uint32, error) {
+	fn := c.symbol("electrobunListWindowIds")
+	if fn == nil {
+		return nil, errors.ErrUnsupported
+	}
+	var ids []uint32
+	var count C.uint32_t
+	// A window can appear between sizing and filling. Bound retries and
+	// allocations even if a mismatched Core reports an invalid size.
+	for attempt := 0; attempt < 4; attempt++ {
+		status := C.eb_call_list_windows(fn, (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(ids))), C.uint32_t(len(ids)), &count)
+		if status == 0 && int(count) <= len(ids) {
+			return ids[:count], nil
+		}
+		const bufferTooSmall = 7
+		if status != bufferTooSmall || int(count) <= len(ids) || count > 1<<20 {
+			return nil, fmt.Errorf("list windows: status %d, count %d", status, count)
+		}
+		ids = make([]uint32, count)
+	}
+	return nil, errors.New("window list kept growing")
+}
+
 func (c *Core) CloseWindow(windowID uint32) error {
 	C.eb_call_u32(c.symbol("closeWindow"), C.uint32_t(windowID))
 	return c.ensureLastCallSucceeded()
@@ -1525,6 +1616,15 @@ func (c *Core) LoadHTMLInWebview(webviewID uint32, html string) error {
 	}
 	defer freeHTML()
 	C.eb_call_u32_string(c.symbol("loadHTMLInWebView"), C.uint32_t(webviewID), htmlCString)
+	return c.ensureLastCallSucceeded()
+}
+
+func (c *Core) FocusWebview(webviewID uint32) error {
+	fn := c.symbol("webviewFocus")
+	if fn == nil {
+		return errors.ErrUnsupported
+	}
+	C.eb_call_u32(fn, C.uint32_t(webviewID))
 	return c.ensureLastCallSucceeded()
 }
 
@@ -1809,6 +1909,61 @@ func (c *Core) SetTrayTitle(trayID uint32, title string) error {
 	return c.ensureLastCallSucceeded()
 }
 
+func (c *Core) SetTrayImage(trayID uint32, image string) error {
+	return c.replaceTrayValue("setTrayImage", trayID, image)
+}
+
+// SetTrayMenuJSON replaces the items while retaining the existing tray callback.
+func (c *Core) SetTrayMenuJSON(trayID uint32, menuJSON string) error {
+	var menu any
+	if json.Unmarshal([]byte(menuJSON), &menu) != nil || !validTrayMenu(menu, 0) {
+		return errors.New("invalid tray menu")
+	}
+	return c.replaceTrayValue("setTrayMenu", trayID, menuJSON)
+}
+
+// Mirror Spark's menu checks before passing JSON to native menu parsers.
+func validTrayMenu(value any, depth int) bool {
+	items, ok := value.([]any)
+	if !ok || depth > 8 {
+		return false
+	}
+	for _, item := range items {
+		fields, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		for name, field := range fields {
+			switch name {
+			case "type", "role", "label", "action", "accelerator":
+				_, ok = field.(string)
+			case "enabled", "hidden", "checked":
+				_, ok = field.(bool)
+			case "submenu":
+				ok = validTrayMenu(field, depth+1)
+			}
+			if !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (c *Core) replaceTrayValue(name string, trayID uint32, value string) error {
+	fn := c.symbol(name)
+	if fn == nil {
+		return errors.ErrUnsupported
+	}
+	text, free, err := cString(value, name)
+	if err != nil {
+		return err
+	}
+	defer free()
+	C.eb_call_u32_string(fn, C.uint32_t(trayID), text)
+	return c.ensureLastCallSucceeded()
+}
+
 func (c *Core) RemoveTray(trayID uint32) error {
 	C.eb_call_u32(c.symbol("removeTray"), C.uint32_t(trayID))
 	return c.ensureLastCallSucceeded()
@@ -2001,6 +2156,109 @@ func (c *Core) ShowNotification(options NotificationOptions) error {
 	defer freeSubtitle()
 	C.eb_call_notification(c.symbol("showNotification"), title, body, subtitle, cbool(options.Silent))
 	return c.ensureLastCallSucceeded()
+}
+
+// NotificationCapabilities reports wrapper support, not OS permission.
+func (c *Core) NotificationCapabilities() NotificationCapabilities {
+	probe := c.symbol("notificationCapabilities")
+	if probe == nil || c.symbol("setNotificationHandler") == nil || c.symbol("showNotificationWithOptions") == nil {
+		return NotificationCapabilities{}
+	}
+	flags := C.eb_call_notification_capabilities(probe)
+	return NotificationCapabilities{ClickEvents: flags&1 != 0, ForegroundPresentation: flags&2 != 0}
+}
+
+// SetNotificationHandler replaces the app-wide click callback. Pass nil to
+// unsubscribe. The callback may keep its data or replace itself.
+func (c *Core) SetNotificationHandler(handler func(NotificationClick)) error {
+	fn := c.symbol("setNotificationHandler")
+	if fn == nil {
+		return errors.ErrUnsupported
+	}
+	// A registration may dispatch synchronously onto the UI thread. Never
+	// wait on that thread for another registration to complete.
+	if !notificationRegistration.TryLock() {
+		return errors.New("notification registration in progress")
+	}
+	defer notificationRegistration.Unlock()
+	if !bool(C.eb_call_notification_handler(fn, cbool(handler != nil))) {
+		return errors.ErrUnsupported
+	}
+	callbackMu.Lock()
+	notificationHandler = handler
+	callbackMu.Unlock()
+	return nil
+}
+
+// ShowNotificationWithOptions reports acceptance, not OS delivery.
+func (c *Core) ShowNotificationWithOptions(options DesktopNotification) error {
+	fn := c.symbol("showNotificationWithOptions")
+	if fn == nil {
+		return errors.ErrUnsupported
+	}
+	if len(options.ID) == 0 || len(options.ID) > 256 {
+		return errors.New("notification ID must contain 1 to 256 UTF-8 bytes")
+	}
+	for _, text := range []string{options.ID, options.Title, options.Body, options.Subtitle} {
+		if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+			return errors.New("notification text must be UTF-8 without NUL")
+		}
+	}
+	if options.ShowWhenFocused == nil {
+		show := true
+		options.ShowWhenFocused = &show
+	}
+	payload, err := json.Marshal(options)
+	if err != nil {
+		return err
+	}
+	if len(payload) > 64<<10 {
+		return errors.New("notification exceeds 64 KiB")
+	}
+	message := C.CString(string(payload))
+	defer C.free(unsafe.Pointer(message))
+	if !bool(C.eb_call_string_bool_ret(fn, message)) {
+		return errors.New("notification request rejected")
+	}
+	return nil
+}
+
+const maxClipboardPNG = 16 << 20
+
+func validClipboardPNG(data []byte) bool {
+	return len(data) <= maxClipboardPNG && bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n"))
+}
+
+// ClipboardReadPNG copies at most 16 MiB into Go-owned memory. The second
+// result is false if there is no usable PNG or it changed during the copy.
+func (c *Core) ClipboardReadPNG() ([]byte, bool, error) {
+	fn := c.symbol("clipboardCopyPNG")
+	if fn == nil {
+		return nil, false, errors.ErrUnsupported
+	}
+	size := C.eb_call_copy_png(fn, nil, 0)
+	if size < 8 || size > maxClipboardPNG {
+		return nil, false, nil
+	}
+	data := make([]byte, size)
+	n := C.eb_call_copy_png(fn, (*C.uint8_t)(&data[0]), size)
+	if n != size || !validClipboardPNG(data) {
+		return nil, false, nil
+	}
+	return data, true, nil
+}
+
+// ClipboardWritePNG validates the signature and size before submitting to Core.
+func (c *Core) ClipboardWritePNG(data []byte) error {
+	fn := c.symbol("clipboardWriteImage")
+	if fn == nil {
+		return errors.ErrUnsupported
+	}
+	if !validClipboardPNG(data) {
+		return errors.New("clipboard requires PNG data up to 16 MiB")
+	}
+	C.eb_call_write_image(fn, unsafe.Pointer(&data[0]), C.uint64_t(len(data)))
+	return nil
 }
 
 func (c *Core) ClipboardReadText() (string, bool, error) {
@@ -2267,6 +2525,13 @@ func (c *Core) SetExitOnLastWindowClosed(enabled bool) error {
 }
 
 func (c *Core) StopEventLoop() error {
+	// Native registration is UI-owned. Detach before stopping the loop.
+	callbackMu.RLock()
+	hasListener := notificationHandler != nil
+	callbackMu.RUnlock()
+	if hasListener {
+		_ = c.SetNotificationHandler(nil)
+	}
 	C.eb_call_void(c.symbol("stopEventLoop"))
 	return c.ensureLastCallSucceeded()
 }

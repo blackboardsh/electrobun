@@ -5,7 +5,10 @@ package electrobun
 */
 import "C"
 
-import "sync"
+import (
+	"encoding/json"
+	"sync"
+)
 
 var callbackMu sync.RWMutex
 
@@ -13,6 +16,8 @@ var windowCallbackRegistry = map[uint32]WindowCallbacks{}
 var webviewCallbackRegistry = map[uint32]WebviewCallbacks{}
 
 var statusItemHandler StatusItemHandler
+var notificationRegistration sync.Mutex
+var notificationHandler func(NotificationClick)
 var globalShortcutHandler func(string)
 var urlOpenHandler func(string)
 var appReopenHandler func()
@@ -269,4 +274,29 @@ func electrobunQuitRequestedHandler() {
 	if handler != nil {
 		handler()
 	}
+}
+
+//export electrobunNotificationHandler
+func electrobunNotificationHandler(_ C.uint32_t, message *C.char) {
+	callbackMu.RLock()
+	handler := notificationHandler
+	callbackMu.RUnlock()
+	if handler == nil || message == nil {
+		return
+	}
+	// The synchronous Core callback lends us the payload only until return.
+	// Unmarshal copies the raw JSON too, preserving absent vs explicit null.
+	raw := C.GoString(message)
+	if len(raw) > 128<<10 {
+		return
+	}
+	var event struct {
+		ID     string          `json:"id"`
+		Action *string         `json:"actionIdentifier"`
+		Data   json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal([]byte(raw), &event) != nil || event.ID == "" || event.Action == nil {
+		return
+	}
+	handler(NotificationClick{ID: event.ID, ActionIdentifier: *event.Action, Data: event.Data})
 }
