@@ -6,12 +6,30 @@ const status = @import("windows.zig").status;
 const a = std.heap.c_allocator;
 const Args = []const []const u8;
 
+// The default JSON decoder for []const u8 also accepts integer arrays.
+// Read only string tokens and own each value across the asynchronous veto.
+const LaunchArgs = struct {
+    values: Args,
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !LaunchArgs {
+        if (try source.next() != .array_begin) return error.UnexpectedToken;
+        var items: std.ArrayList([]const u8) = .empty;
+        while (true) switch (try source.nextAlloc(allocator, .alloc_always)) {
+            .array_end => return .{ .values = items.items },
+            .allocated_string => |arg| {
+                if (items.items.len >= 4096 or std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidCharacter;
+                try items.append(allocator, arg);
+            },
+            else => return error.UnexpectedToken,
+        };
+    }
+};
+
 pub fn Lifecycle(comptime Host: type) type {
     return struct {
         const Phase = enum { idle, queued, requesting, deferred, approved, cancelled };
         var phase: Phase = .idle;
         var asking = false;
-        var pending: ?std.json.Parsed(Args) = null;
+        var pending: ?std.json.Parsed(LaunchArgs) = null;
         var completion: []const u8 = "";
 
         pub fn login(op: i32, out: []u8) i32 {
@@ -34,11 +52,9 @@ pub fn Lifecycle(comptime Host: type) type {
             if (json.len > 65536) return -5;
             // Own all strings before returning. The guest can reuse, move or
             // release its Wasm memory while waiting for asynchronous approval.
-            const parsed = std.json.parseFromSlice(Args, a, json, .{ .allocate = .alloc_always }) catch return -5;
+            const parsed = std.json.parseFromSlice(LaunchArgs, a, json, .{ .allocate = .alloc_always }) catch return -5;
             var accepted = false;
             defer if (!accepted) parsed.deinit();
-            if (parsed.value.len > 4096) return -5;
-            for (parsed.value) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return -5;
             if (!schedule()) return -8;
             pending = parsed;
             completion = callback; // Stable export name owned by the module.
@@ -98,7 +114,7 @@ pub fn Lifecycle(comptime Host: type) type {
             var result: i32 = -3;
             if (approved()) {
                 result = 0;
-                Host.backend.relaunch(pending.?.value, approved) catch |err| {
+                Host.backend.relaunch(pending.?.value.values, approved) catch |err| {
                     result = -status(err);
                 };
             }
@@ -158,6 +174,7 @@ test "relaunch owns arguments, respects approval and keeps failures and vetoes r
     try t.expectEqual(2, std.mem.readInt(u32, &out, .little));
     try t.expectEqual(-5, B.login(2, out[0..1]));
     try t.expectEqual(-5, B.request("[1]", "error"));
+    try t.expectEqual(-5, B.request("[[65]]", "error"));
     try t.expectEqual(-5, B.request("[\"\\u0000\"]", "error"));
     try t.expectEqual(-5, B.request(&@as([65537]u8, @splat(32)), "error"));
     try t.expect(!B.approveQuit());
