@@ -1,3 +1,4 @@
+import { startAppWorker } from "./appWorker";
 import { join, dirname, resolve } from "path";
 import { dlopen, suffix, ptr, toArrayBuffer } from "bun:ffi";
 import { existsSync, readFileSync, writeFileSync } from "fs";
@@ -246,10 +247,7 @@ ${fileData.toString("utf8")}
 	process.on("SIGINT", () => {});
 	process.on("SIGTERM", () => {});
 
-	new Worker(appEntrypointPath, {
-		// consider adding a preload with error handling
-		// preload: [''];
-	});
+	startAppWorker(appEntrypointPath);
 
 	const runStatus = lib.symbols.electrobun_core_run_main_thread(
 		ptr(new Uint8Array(Buffer.from(identifier + "\0", "utf8"))),

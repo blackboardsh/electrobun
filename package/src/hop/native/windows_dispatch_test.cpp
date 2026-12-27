@@ -67,12 +67,13 @@ static void pumpPosted() {
 int main() {
     mainThread = GetCurrentThreadId();
     assert(schedule(0, (void *)1, record));
-    assert(!window && !calls);
+    assert(!window && !calls && !canPostFromWorker());
     worker(rejectWorkerTimers); // No HWND yet, only the owner may use timers.
     pumpTimer();
     assert(window && calls == 1);
     for (uintptr_t i = 2; i <= 33; ++i) assert(schedule(0, (void *)i, record));
     assert(!schedule(0, (void *)999, record));
+    assert(canPostFromWorker()); // Temporary saturation.
     for (uintptr_t i = 2; i <= 34; ++i) {
         assert(calls == i - 1);
         pumpPosted();
@@ -95,4 +96,42 @@ int main() {
         DispatchMessageW(&msg);
     }
     assert(state == State::idle && !count);
+
+    // A guest can approve a deferred relaunch while the ordinary FIFO and
+    // timer pool are full. Preserve FIFO and each normal slot as it drains.
+    for (unsigned i = 0; i < capacity; ++i) {
+        assert(schedule(0, (void *)(uintptr_t)(37 + i), record));
+        assert(schedule(60000, nullptr, record));
+    }
+    assert(!schedule(0, nullptr, record));
+    assert(!schedule(1, nullptr, record));
+    assert(schedule(0, (void *)69, record, true));
+    assert(!schedule(0, nullptr, record, true));
+    assert(!schedule(0, nullptr, record));
+    pumpPosted();
+    assert(schedule(0, (void *)70, record));
+    while (calls < 70) pumpPosted();
+    assert(state == State::idle && !count && approvalIndex == slots);
+
+    // Force the registration failure path by retaining the existing class.
+    // The fallback accepts owner timers but can never post worker completions.
+    assert(DestroyWindow(window));
+    window = nullptr;
+    initialize();
+    assert(!canPostFromWorker());
+    worker(rejectWorkerTimers);
+    // All ordinary timers are still occupied. A single dedicated timer
+    // can deliver the approval even in timer-only mode.
+    assert(!schedule(0, nullptr, record));
+    assert(schedule(0, (void *)71, record, true));
+    assert(!schedule(0, nullptr, record, true));
+    pumpTimer();
+    assert(calls == 71 && !canPostFromWorker());
+    for (auto &timer : timers) {
+        if (timer.id) KillTimer(nullptr, timer.id);
+        timer = {};
+    }
+    assert(schedule(0, (void *)72, record));
+    pumpTimer();
+    assert(calls == 72);
 }

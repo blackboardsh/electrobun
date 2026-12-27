@@ -5,12 +5,12 @@ import { assertCoreArchitectureResults, coreArchitectureFilterArgs, CORE_ARCHITE
 import { coreTestsCompleted, parseSynchronizationOptions, synchronizationTargets } from "./core-synchronization-stress.mjs";
 
 const coreSource = readFileSync(new URL("../src/core/main.zig", import.meta.url), "utf8");
-const passingLines = CORE_ARCHITECTURE_TESTS.map((name, index) => `${index + 1}/9 main.test.${name}...OK`);
-const passingOutput = `${passingLines.join("\n")}\nAll 9 tests passed.\n`;
+const passingLines = CORE_ARCHITECTURE_TESTS.map((name, index) => `${index + 1}/10 main.test.${name}...OK`);
+const passingOutput = `${passingLines.join("\n")}\nAll 10 tests passed.\n`;
 
-test("architecture filters select exactly the nine existing Core tests without modifying assertions", () => {
-  assert.equal(CORE_ARCHITECTURE_TESTS.length, 9);
-  assert.equal(new Set(CORE_ARCHITECTURE_TESTS).size, 9);
+test("architecture filters select exactly the ten Core tests without modifying assertions", () => {
+  assert.equal(CORE_ARCHITECTURE_TESTS.length, 10);
+  assert.equal(new Set(CORE_ARCHITECTURE_TESTS).size, 10);
   assert.deepEqual(coreArchitectureFilterArgs(coreSource), CORE_ARCHITECTURE_TESTS.flatMap(name => ["--test-filter", name]));
 });
 
@@ -25,18 +25,18 @@ test("architecture selection fails on renamed, duplicated or substring-overlappi
 test("architecture results accept all exact tests in Zig's source order and both complete summaries", () => {
   assert.doesNotThrow(() => assertCoreArchitectureResults(passingOutput));
   assert.doesNotThrow(() => assertCoreArchitectureResults(passingOutput.replaceAll("\n", "\r\n")));
-  assert.doesNotThrow(() => assertCoreArchitectureResults(passingOutput.replace("All 9 tests passed.", "9 passed; 0 skipped; 0 failed.")));
+  assert.doesNotThrow(() => assertCoreArchitectureResults(passingOutput.replace("All 10 tests passed.", "10 passed; 0 skipped; 0 failed.")));
 });
 
 test("a passing summary cannot conceal missing, duplicated, unexpected or reordered test results", () => {
   for (const output of [
-    "All 9 tests passed.\n",
+    "All 10 tests passed.\n",
     passingOutput.replace(`${passingLines[0]}\n`, ""),
     passingOutput.replace(passingLines[1], passingLines[0]),
     passingOutput.replace(CORE_ARCHITECTURE_TESTS[0], "unrelated behavior"),
-    passingOutput.replace("1/9", "1/10"),
+    passingOutput.replace("1/10", "1/11"),
     `${passingLines[0]}\n${passingOutput}`,
-    `${[passingLines[1], passingLines[0], ...passingLines.slice(2)].join("\n")}\nAll 9 tests passed.\n`,
+    `${[passingLines[1], passingLines[0], ...passingLines.slice(2)].join("\n")}\nAll 10 tests passed.\n`,
   ]) assert.throws(() => assertCoreArchitectureResults(output), undefined, output);
 });
 
@@ -44,8 +44,8 @@ test("architecture results reject skips, failures, incomplete execution and erro
   for (const output of [
     passingOutput.replace("...OK", "...SKIP"),
     passingOutput.replace("...OK", "...FAIL (UnexpectedResult)"),
-    passingOutput.replace("All 9 tests passed.", "8 passed; 1 skipped; 0 failed."),
-    passingOutput.replace("All 9 tests passed.", "8 passed; 0 skipped; 1 failed."),
+    passingOutput.replace("All 10 tests passed.", "9 passed; 1 skipped; 0 failed."),
+    passingOutput.replace("All 10 tests passed.", "9 passed; 0 skipped; 1 failed."),
     passingLines.join("\n"),
     `${passingOutput}error: leaked memory\n`,
   ]) assert.throws(() => assertCoreArchitectureResults(output), undefined, output);

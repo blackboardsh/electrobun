@@ -369,6 +369,10 @@ const trays = @import("trays.zig").Trays(Caller, struct {
     pub const read = string;
     pub const output = destination;
     pub const dispatch = handleDispatch;
+    pub const post = @import("loop.zig").tryPost;
+    pub const pair = windowEvent;
+    pub const findPair = pairExport;
+    pub const running = &desktop_running;
 });
 
 const SystemHost = struct {
@@ -541,14 +545,30 @@ fn displays(c: *Caller, ptr: i32, capacity: i32, primary: i32) i32 {
 }
 
 const windows = @import("windows.zig");
+const display_commands = @import("display_commands.zig");
+const display_changes = display_commands.Changes(DesktopHost);
+const power = @import("power.zig").Power(DesktopHost);
+const appearance = @import("appearance.zig").Appearance(DesktopHost);
 const views = @import("views.zig");
 const children_ui = @import("child_ui.zig");
 var handler_names: std.ArrayList(*const []const u8) = .empty;
 
 fn browserView(c: *Caller, op: i32, id: i32, arg: i32, param: i32) i32 {
-    const payload = string(c, arg) catch return 0;
+    const payload = string(c, arg) catch {
+        // A malformed or oversized initial policy must also prevent the
+        // queued first navigation if the guest ignores the false result.
+        if (op == 24) _ = views.command(24, id, "", param);
+        return 0;
+    };
     defer a.free(payload);
     return views.command(op, id, payload, param);
+}
+fn browserViewOutput(c: *Caller, op: i32, id: i32, handler_ptr: i32, settings: i32) i32 {
+    if (!desktop_running) return if (op == 0) 0 else -2;
+    if (op == 0) return views.outputs.capabilities(id);
+    if (op == -1) return views.outputs.cancel(id);
+    const bytes: []const u8 = if (settings == 0) &.{} else destination(c, settings, 48) orelse return -5;
+    return views.outputs.request(id, op, pairName(c, handler_ptr) orelse return -5, bytes, windowEvent);
 }
 fn browserViewEvent(c: *Caller, id: i32, field: i32, ptr: i32, cap: i32) i32 {
     return views.event(id, field, destination(c, ptr, cap) orelse return 0);
@@ -564,24 +584,138 @@ fn handleDispatch(action: []const u8, handle: i32) void {
     refresh() catch |err| fatal(err);
 }
 
+fn powerCommand(c: *Caller, op: i32, arg: i32, text_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    if (op == 0) return power.snapshot(destination(c, arg, 7) orelse return -5);
+    if (op == 3) return power.release(arg);
+    const payload = string(c, text_ptr) catch return -5;
+    defer a.free(payload);
+    if (op == 2) return power.acquire(arg, payload);
+    if (op != 1) return -5;
+    return power.listen(noArgHandler(payload) catch return -5);
+}
+
+fn noArgHandler(payload: []const u8) !?[]const u8 {
+    if (payload.len == 0) return null;
+    for (handler_names.items) |item| {
+        if (eq(payload, item.*) and DesktopHost.validLaunchHandler(item.*)) return item.*;
+    }
+    return error.InvalidArgument;
+}
+
 fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32) i32 {
+    if (op == 33) return appearance.snapshot(destination(c, x, y) orelse return 0);
+    if (op == 24) return windows.listWindowIds(destination(c, x, y) orelse return 0);
+    if (op >= 29 and op <= 31) {
+        const len = display_commands.bufferSize(op, y) orelse return 0;
+        return display_commands.geometry(&core, op, destination(c, x, len) orelse return 0);
+    }
     const payload = string(c, text_ptr) catch return if (op == 0) -1 else 0;
     defer a.free(payload);
-    return windows.command(op, handle, payload, x, y, if (op == 16 or op == 23) destination(c, x, 32) else if (op == 22) destination(c, x, 16) else null);
+    if (op == 28 or op == 34) {
+        const action = noArgHandler(payload) catch return 0;
+        if (op == 34) {
+            appearance.listen(action) catch return 0;
+        } else display_changes.listen(action) catch return 0;
+        return 1;
+    }
+    if (op >= 25 and op <= 27 and payload.len != 0 and !validPairHandler(payload)) return 0;
+    const data = switch (op) {
+        16, 23 => destination(c, x, 32),
+        22, 25 => destination(c, x, 16),
+        else => null,
+    };
+    return windows.command(op, handle, payload, x, y, data);
 }
 
 fn windowEvent(action: []const u8, handle: i32, event: i32) void {
+    _ = dispatchPair(action, handle, event);
+}
+
+fn dispatchPair(action: []const u8, handle: i32, event: i32) bool {
     ui.capi.lock();
     defer ui.capi.unlock();
     guest.setFuel(50000000);
     guest.typedFunc(fn (i32, i32) void, action).call(.{ handle, event }) catch |err| {
         std.log.err("Spark window callback {s}: {s}", .{ action, @errorName(err) });
+        return false;
+    };
+    refresh() catch |err| fatal(err);
+    return true;
+}
+
+fn pairName(c: *Caller, ptr: i32) ?[]const u8 {
+    const name = string(c, ptr) catch return null;
+    defer a.free(name);
+    return pairExport(name);
+}
+
+fn pairExport(name: []const u8) ?[]const u8 {
+    for (handler_names.items) |item| {
+        if (eq(name, item.*) and validPairHandler(item.*)) return item.*;
+    }
+    return null;
+}
+
+const file_drag = @import("file_drag.zig");
+const drags = file_drag.Drag(struct {
+    pub const backend = &core;
+    pub fn resolve(guest_id: i32) ?file_drag.Owner {
+        const owner = windows.resolve(guest_id) orelse return null;
+        const view = if (guest_id == 0)
+            (if (mounted and window_id == owner and view_id != 0) view_id else return null)
+        else
+            children_ui.mountedView(guest_id, owner) orelse return null;
+        return .{ .guest = guest_id, .window = owner, .view = view };
+    }
+    pub fn currentGuest() i32 {
+        return children_ui.current;
+    }
+    pub fn dispatch(owner: i32, name: []const u8, id: i32, result: i32) bool {
+        const previous = children_ui.current;
+        children_ui.current = owner;
+        defer children_ui.current = previous;
+        return dispatchPair(name, id, result);
+    }
+});
+
+fn fileDrag(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op >= 0 and op <= 7) return drags.enqueue(op, id, pairName(c, handler_ptr) orelse return -5, bytes);
+    return drags.access(op, id, bytes, if (op == 10) pairName(c, handler_ptr) orelse return -5 else "");
+}
+
+const saves = @import("save_as.zig");
+fn saveAs(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op != 0) return saves.command(op, id, bytes);
+    const action = pairName(c, handler_ptr) orelse return -5;
+    return saves.start(&core, saveEvent, id, bytes, action);
+}
+
+fn saveEvent(action: []const u8, id: i32, result: i32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32) void, action).call(.{ id, result }) catch |err| {
+        _ = saves.command(3, id, &.{});
+        std.log.err("Spark save callback: {s}", .{@errorName(err)});
         return;
     };
     refresh() catch |err| fatal(err);
 }
 
+fn validPairHandler(action: []const u8) bool {
+    const sig = guest.exportFuncSig(action) orelse return false;
+    if (aot) return eq(sig, "vii");
+    return sig.results.len == 0 and sig.params.len == 2 and sig.params[0] == .i32 and sig.params[1] == .i32;
+}
+
 fn windowCleanup(native: u32) void {
+    drags.close(native);
+    saves.closeWindow(native);
     if (native == window_id) window_id = 0;
     children_ui.removeForWindow(native);
     @import("views.zig").removeForWindow(native);
@@ -639,6 +773,37 @@ fn httpRead(c: *Caller, id: i32, ptr: i32, capacity: i32) i32 {
         @memcpy(out, req.buffer[0..req.length]);
     }
     return @intCast(req.length);
+}
+
+// Only the local desktop guest imports this function. BrowserView messages
+// and component guests have no sidecar binding.
+const sidecars = @import("sidecars.zig");
+var desktop_running = false;
+
+fn sidecar(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, value: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op == 1) {
+        const action = string(c, value) catch return -5;
+        defer a.free(action);
+        if (guest.exportFuncSig(action) == null) return -5;
+        if (!sidecars.init(&core, sidecarEvent)) return -1;
+        return sidecars.start(bytes, action);
+    }
+    return sidecars.command(op, id, value, bytes);
+}
+
+fn sidecarEvent(action: []const u8, id: i32, event: sidecars.Event, status: i32, kind: u32, code: u32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32, i32, i32, i32) void, action).call(.{ id, @backingInt(event), status, @bitCast(kind), @bitCast(code) }) catch |err| {
+        // A trapped handler cannot drain output. Release its helper off-thread.
+        _ = sidecars.command(3, id, 0, &.{});
+        std.log.err("Spark sidecar callback: {s}", .{@errorName(err)});
+        return;
+    };
+    refresh() catch |err| fatal(err);
 }
 
 const sockets = @import("sockets.zig");
@@ -722,6 +887,45 @@ fn httpRelease(_: *Caller, id: i32) void {
     network.release(id);
 }
 
+// Only the local desktop guest can call these imports. The handler name
+// must be a real export, never an address retained from guest memory.
+const lifecycle = @import("lifecycle.zig").Lifecycle(struct {
+    pub const backend = &core;
+    pub const dispatch = DesktopHost.dispatch;
+    pub fn ask() bool {
+        const name = quit_handler orelse return lifecycle.approveQuit();
+        const action = a.dupe(u8, name) catch return false;
+        defer a.free(action);
+        ui.capi.lock();
+        defer ui.capi.unlock();
+        invoke(action) catch return false;
+        return true;
+    }
+});
+fn appLifecycle(c: *Caller, op: i32, ptr: i32, len: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    switch (op) {
+        0...2 => return lifecycle.login(op, destination(c, ptr, len) orelse return -5),
+        3 => {
+            if (quit_posted) return -9;
+            const json = destination(c, ptr, len) orelse return -5;
+            const name = string(c, handler_ptr) catch return -5;
+            defer a.free(name);
+            const action = for (handler_names.items) |item| {
+                if (eq(name, item.*)) break item.*;
+            } else return -5;
+            const sig = guest.exportFuncSig(action) orelse return -5;
+            if (aot) {
+                if (!eq(sig, "vi")) return -5;
+            } else if (sig.results.len != 0 or sig.params.len != 1 or sig.params[0] != .i32) return -5;
+            return lifecycle.request(json, action);
+        },
+        4 => return lifecycle.deferApproval(),
+        5 => return lifecycle.cancel(),
+        else => return -5,
+    }
+}
+
 var quit_handler: ?[]u8 = null;
 var last_window_override: ?bool = null;
 fn onQuitRequested(c: *Caller, p: i32) void {
@@ -738,6 +942,7 @@ fn requestQuit(_: *Caller) void {
     requestExit();
 }
 fn deliverQuit(_: ?*anyopaque) callconv(.c) void {
+    if (lifecycle.active()) return;
     if (quit_handler) |name| {
         const action = a.dupe(u8, name) catch return fail();
         defer a.free(action);
@@ -797,7 +1002,11 @@ fn dockIcon(_: *Caller, command: i32) i32 {
     return 1;
 }
 
+var quit_posted = false;
 fn quit(_: *Caller) void {
+    if (lifecycle.approveQuit()) return;
+    lifecycle.shutdown();
+    quit_posted = true;
     loop.post(0, null, quitApp);
 }
 fn quitApp(_: ?*anyopaque) callconv(.c) void {
@@ -828,6 +1037,20 @@ fn clipboardImage(c: *Caller, write: i32, ptr: i32, capacity: i32) i32 {
     const copy = core.lib.lookup(*const fn (?[*]u8, usize) callconv(.c) usize, "clipboardCopyPNG") orelse return 0;
     return @intCast(copy(if (capacity == 0) null else bytes.ptr, bytes.len));
 }
+var images: @import("images.zig").Images = .{};
+fn nativeImage(c: *Caller, op: i32, id: i32, x: i32, y: i32, width: i32, height: i32) i32 {
+    if (!desktop_running) return -2;
+    return images.command(&core, trays.owns, c.bytes orelse return -5, op, id, x, y, width, height);
+}
+
+const rich_clipboard = @import("clipboard.zig");
+fn clipboardReadHTML(c: *Caller, ptr: i32, capacity: i32) i32 {
+    return rich_clipboard.read(&core, destination(c, ptr, capacity) orelse return -1);
+}
+fn clipboardWriteHTML(c: *Caller, html: i32, html_len: i32, text_ptr: i32, text_len: i32, png: i32, png_len: i32) i32 {
+    return rich_clipboard.write(&core, c.bytes orelse return 0, html, html_len, text_ptr, text_len, png, png_len);
+}
+
 fn clipboardClear(_: *Caller) void {
     core.clipboardClear() catch fail();
 }
@@ -852,6 +1075,12 @@ const DesktopHost = struct {
     pub const output = destination;
     pub const invalid = fail;
 
+    pub fn validLaunchHandler(name: []const u8) bool {
+        const sig = guest.exportFuncSig(name) orelse return false;
+        if (aot) return eq(sig, "v");
+        return sig.params.len == 0 and sig.results.len == 0;
+    }
+
     pub fn dispatch(name: []const u8, value: ?i32) void {
         ui.capi.lock();
         defer ui.capi.unlock();
@@ -871,6 +1100,7 @@ const DesktopHost = struct {
 };
 const desktop = @import("desktop.zig").Desktop(Caller, DesktopHost);
 const sessions = @import("sessions.zig").Sessions(Caller, DesktopHost);
+const launches = @import("launch.zig").Launch(Caller, DesktopHost, desktop);
 
 extern fn hopSampleColor(callback: *const fn (i32) callconv(.c) void) void;
 var sample_action: ?[]u8 = null;
@@ -1017,6 +1247,7 @@ fn onTray(_: u32, action: [*:0]const u8) callconv(.c) void {
 
 fn fatal(e: anyerror) noreturn {
     std.debug.print("Hop failed: {s}\n", .{@errorName(e)});
+    sidecars.abortHelpers();
     std.process.exit(1);
 }
 
@@ -1048,6 +1279,7 @@ fn launch() !void {
     windows.init(&core, windowEvent, windowCleanup);
     views.init(&core, handleDispatch);
     try invoke("start");
+    if (quit_posted and launches.forwarded) return; // Secondary callers can exit before creating a primary window.
     const tray_app = show.len != 0 or trays.hasTrays();
     if (title.len == 0 and (tray_app or windows.hasChildren())) {
         if (tray_app and last_window_override == null) try core.setExitOnLastWindowClosed(false);
@@ -1223,12 +1455,16 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "httpStatus", httpStatus },
         .{ "hop", "httpRead", httpRead },
         .{ "hop", "httpRelease", httpRelease },
+        .{ "hop", "sidecar", sidecar },
         .{ "hop", "socketConnect", socketConnect },
         .{ "hop", "socketRead", socketRead },
         .{ "hop", "socketWrite", socketWrite },
         .{ "hop", "socketClose", socketClose },
         .{ "hop", "quit", quit },
         .{ "hop", "requestQuit", requestQuit },
+        .{ "hop", "appLifecycle", appLifecycle },
+        .{ "hop", "saveAs", saveAs },
+        .{ "hop", "fileDrag", fileDrag },
         .{ "hop", "onQuitRequested", onQuitRequested },
         .{ "hop", "setExitOnLastWindowClosed", exitOnLastWindow },
         .{ "hop", "buildInfo", buildInfo },
@@ -1256,6 +1492,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "scheduleTimer", desktop.scheduleTimer },
         .{ "hop", "cancelTimer", desktop.cancelTimer },
         .{ "hop", "onOpenURL", desktop.onOpenURL },
+        .{ "hop", "claimInstance", launches.claim },
+        .{ "hop", "releaseInstance", launches.releaseInstance },
+        .{ "hop", "onLaunch", launches.listen },
+        .{ "hop", "launchEventJSON", launches.payload },
         .{ "hop", "onReopen", desktop.onReopen },
         .{ "hop", "openedURL", desktop.openedURL },
         .{ "hop", "windowState", desktop.windowState },
@@ -1264,7 +1504,10 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "unregisterShortcut", desktop.unregisterShortcut },
         .{ "hop", "unregisterAllShortcuts", desktop.unregisterAllShortcuts },
         .{ "hop", "clipboardReadText", clipboardReadText },
+        .{ "hop", "nativeImage", nativeImage },
         .{ "hop", "clipboardImage", clipboardImage },
+        .{ "hop", "clipboardReadHTML", clipboardReadHTML },
+        .{ "hop", "clipboardWriteHTML", clipboardWriteHTML },
         .{ "hop", "clipboardClear", clipboardClear },
         .{ "hop", "show", showApp },
         .{ "hop", "hide", hideApp },
@@ -1284,9 +1527,11 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "appDataPath", system_api.appDataPath },
         .{ "hop", "systemPath", system_api.systemPath },
         .{ "hop", "shellPath", system_api.shellPath },
+        .{ "hop", "powerCommand", powerCommand },
         .{ "hop", "trayCommand", system_api.trayCommand },
         .{ "hop", "trayBounds", system_api.trayBounds },
         .{ "hop", "createTray", trays.create },
+        .{ "hop", "trayControl", trays.control },
         .{ "hop", "trayAction", trays.action },
         .{ "hop", "trayFrame", trays.frame },
         .{ "hop", "trayEventAction", trays.eventAction },
@@ -1302,6 +1547,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "setValue", setValue },
         .{ "hop", "browserView", browserView },
         .{ "hop", "browserViewEvent", browserViewEvent },
+        .{ "hop", "browserViewOutput", browserViewOutput },
         .{ "hop", "navigate", navigate },
         .{ "hop", "back", back },
         .{ "hop", "forward", forward },
@@ -1345,7 +1591,20 @@ pub fn main(init: std.process.Init) !void {
         app_info = .{ .identifier = info.identifier, .name = info.name, .channel = info.channel };
         app_version = info.version;
     }
+    launches.configure(app_info, args[first..]);
+    defer launches.shutdown();
+    defer lifecycle.shutdown();
+    defer saves.shutdown();
+    defer views.outputs.shutdown();
+    defer drags.shutdown();
+    defer display_changes.listen(null) catch {};
+    defer images.shutdown();
+    defer power.shutdown();
+    defer appearance.listen(null) catch {};
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);
+    desktop_running = true;
+    defer sidecars.shutdown();
+    defer desktop_running = false;
     try core.runMainThread(app_info);
 }

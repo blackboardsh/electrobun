@@ -227,7 +227,7 @@ export function syncReleaseToolchainPins(repositoryRoot = defaultRepositoryRoot,
 			source: readFileSync(resolverPath, "utf8"),
 			update: (source) => updateNpmResolverPin(source, pins.hutch),
 		},
-		...["kitchen", "docs"].map((project) => {
+		...["kitchen", "docs", ".github/actions/managed-compiler"].map((project) => {
 			const path = join(root, project, "hutch.config.ts");
 			return {
 				path,

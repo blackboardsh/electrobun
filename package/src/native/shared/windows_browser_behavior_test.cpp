@@ -54,6 +54,27 @@ static void event(uint32_t, const char* type, const char* detail) {
     }
 }
 
+#include "windows_navigation_test.h"
+
+using InstallGuard = uint32_t(*)(void*, const char*, DecideNavigationCallback);
+static std::atomic<int> guardedBlocks{0}, guardedFinishes{0};
+static std::atomic<bool> guardedPopup{false}, guardViolation{false};
+static uint32_t guard(uint32_t id, const char* url) {
+    return id == 44 && url && std::string_view(url).starts_with("about:blank?allowed");
+}
+static void guardedEvent(uint32_t id, const char* type, const char* detail) {
+    if (id != 44 || !type || !detail) return;
+    const std::string_view name(type);
+    if (name == "new-window-open") guardedPopup = true;
+    if (name == "will-navigate" && std::string_view(detail).find("\"allowed\":false") != std::string_view::npos) {
+        ++guardedBlocks;
+    }
+    if (name == "did-navigate") {
+        if (!guard(id, detail)) guardViolation = true;
+        ++guardedFinishes;
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* exception) -> LONG {
@@ -76,6 +97,7 @@ int wmain(int argc, wchar_t** argv) {
     using Init = void*(*)(uint32_t, void*, const char*, const char*, double, double, double, double,
         bool, const char*, DecideNavigationCallback, WebviewEventHandler, HandlePostMessage,
         HandlePostMessage, HandlePostMessage, const char*, const char*, const char*, bool, bool);
+    auto subscribe = symbol<void(*)(navigationTest::Handler)>(module, "setWebviewLifecycleHandler");
     auto init = symbol<Init>(module, "initWebview");
     auto remove = symbol<void(*)(void*)>(module, "webviewRemove");
     auto evaluate = symbol<void(*)(void*, const char*)>(module, "evaluateJavaScriptWithNoCompletion");
@@ -109,6 +131,12 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
+            void* empty = init(43, parent, "native", "", 0, 0, 100, 100, false,
+                "persist:policy-regression", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(empty != nullptr, "Create empty sandbox for policy test");
+            navigationTest::checkPolicyUnavailable(module, 43);
+            remove(empty);
+            subscribe(navigationTest::receive);
             view = init(41, parent, "native", initialUrl, 0, 0, 100, 100, false,
                 "persist:browser-regression", nullptr, event, nullptr, nullptr, nullptr,
                 "", "", "", false, true);
@@ -121,9 +149,34 @@ int wmain(int argc, wchar_t** argv) {
             evaluate(view, "window.open('about:blank?popup', '_blank')");
             until([] { return popups.load() > 0; }, "Popup request did not reach the app");
             require(popups == 1 && popupMatches, "Expected one popup event with requested URL");
+            navigationTest::check(module, view);
+            auto install = symbol<InstallGuard>(module, "installWebviewNavigationGuard");
+            require(install(view, "[]", guard) != 0, "Refuse post-navigation guard installation");
             remove(view);
             view = nullptr;
             std::puts("PASS: Ctrl-held host navigation and real WebView2 popup routing");
+
+            auto navigate = symbol<void(*)(void*, const char*)>(module, "loadURLInWebView");
+            auto rules = symbol<void(*)(void*, const char*)>(module, "setWebviewNavigationRules");
+            view = init(44, parent, "native", "", 0, 0, 100, 100, false,
+                "persist:browser-regression", nullptr, guardedEvent, nullptr, nullptr, nullptr,
+                "", "", "", false, true);
+            require(view && install(view, R"(["^about:blank?allowed-but-blocked"])", guard) == 0,
+                "Install guard on empty sandbox");
+            require(install(view, "[]", guard) != 0, "Guard cannot be replaced");
+            navigate(view, "about:blank?allowed-but-blocked");
+            until([] { return guardedBlocks == 1 || guardedFinishes; }, "Initial rules ignored");
+            rules(view, "[]");
+            navigate(view, "about:blank?forbidden");
+            until([] { return guardedBlocks == 2 || guardedFinishes; }, "Guard lost after rules update");
+            navigate(view, "about:blank?allowed");
+            until([] { return guardedFinishes >= 1; }, "Allowed navigation did not finish");
+            evaluate(view, "window.open('about:blank?popup', '_blank');location.href='about:blank?allowed2'");
+            until([] { return guardedFinishes >= 2; }, "Guarded document did not navigate");
+            require(!guardedPopup && !guardViolation && guardedBlocks == 2, "Guarded popup or policy bypass");
+            remove(view);
+            view = nullptr;
+            std::puts("PASS: non-replaceable navigation guard and popup suppression");
 
             window = create(42, 50, 50, 400, 300, 0, "hiddenInset", false, 0, 0,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);

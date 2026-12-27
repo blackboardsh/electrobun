@@ -1,0 +1,148 @@
+import { mock } from "bun:test";
+import assert from "node:assert/strict";
+import { createDownloads } from "../proc/webviewDownloads";
+import { createWebviewResources } from "../proc/webviewResources";
+import { createWebviewPolicies } from "../proc/webviewPolicy";
+import type { Pointer } from "bun:ffi";
+
+const calls: string[] = [];
+let code = 0;
+let remote = false;
+let expectedPartition: string | null = null;
+const webviewPolicy = createWebviewPolicies(() => remote ? undefined : ({
+	electrobunConfigureWebviewPolicy(id, config, wake) {
+		assert.equal(id, 7);
+		const packet = JSON.parse(new TextDecoder().decode(config.subarray(0, -1)));
+		assert.equal(!!wake, packet.methods.length > 0);
+		calls.push("configure");
+		return code;
+	},
+	electrobunReadWebviewRequest: () => 8,
+	electrobunReplyWebviewRequest: () => 0,
+}), () => () => {}, () => ({ ptr: 1 as Pointer }));
+
+let downloadCode = 0;
+const downloads = createDownloads(() => remote ? undefined : ({
+	electrobunConfigureWebviewDownloads() {
+		calls.push("downloads");
+		return downloadCode;
+	},
+	electrobunReadWebviewDownload: () => 8,
+	electrobunControlWebviewDownload: () => assert.fail("unexpected control"),
+}), () => ({ ptr: 1 as Pointer }), async () => assert.fail("unexpected dialog"));
+
+let resourceCode = 0;
+let isResource = false;
+const webviewResources = createWebviewResources(() => remote ? undefined : ({
+	electrobunInstallWebviewResources() { calls.push("resources"); return resourceCode; },
+	electrobunReadWebviewResourceEvent: () => 8,
+	electrobunBeginWebviewResourceResponse: () => assert.fail("unexpected response"),
+	electrobunWriteWebviewResource: () => assert.fail("unexpected data"),
+	electrobunCancelWebviewResource: () => assert.fail("unexpected cancellation"),
+}), () => () => {}, () => ({ ptr: 1 as Pointer }));
+
+mock.module("../proc/native", () => ({
+	onWebviewLifecycle: () => null,
+	ffi: {
+		webviewPolicy,
+		webviewResources,
+		downloads,
+		request: {
+			setExitOnLastWindowClosed() {},
+			createWindow({ url }: { url: string }) {
+				assert.equal(url, "");
+				calls.push("window");
+				return 5;
+			},
+			createWebview(options: Record<string, unknown>) {
+				assert.equal(options["url"], null);
+				assert.equal(options["partition"], expectedPartition);
+				assert.equal(options["sandbox"], true);
+				assert.equal(options["preload"], null);
+				assert.equal(options["hostWebviewId"], null);
+				assert.deepEqual(options["allowedProtocols"], { views: isResource, appData: false });
+				assert.equal(String(options["secretKey"]).split(",").length, 32);
+				calls.push("empty");
+				return 7;
+			},
+			loadURLInWebView(options: { id: number; url: string }) {
+				assert.deepEqual(options, { id: 7, url: isResource ? "views://app/page.html" : url });
+				calls.push("load");
+			},
+			webviewRemove() { calls.push("remove"); },
+			closeWindow() { calls.push("close"); },
+		},
+	},
+}));
+mock.module("../core/BuildConfig", () => ({ BuildConfig: { getSync: () => ({ defaultRenderer: "native" }) } }));
+mock.module("../core/Socket", () => ({
+	sendMessageToWebviewViaSocket() { assert.fail("legacy send"); },
+	removeSocketForWebview() { assert.fail("legacy socket"); },
+}));
+mock.module("../events/eventEmitter", () => ({ default: { on() {} } }));
+mock.module("../core/WGPUView", () => ({ WGPUView: class {} }));
+const { BrowserView } = await import("../core/BrowserView");
+const { BrowserWindow } = await import("../core/BrowserWindow");
+
+const origin = "https://app.example.org";
+const url = origin + "/index.html";
+const policy = { origin, methods: { theme: () => "dark" } };
+const options = { url, policy, frame: { x: 0, y: 0, width: 500, height: 300 } };
+const win = new BrowserWindow(options);
+assert.equal(win.sandbox, true);
+const view = win.webview;
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "load"]);
+assert.equal(view.rpc, undefined);
+assert.equal(view.rpcHandler, undefined);
+assert.throws(() => view.initializeRpcTransport(), /denied/);
+assert.throws(() => view.createTransport(), /denied/);
+assert.throws(() => view.sendHostMessageToWebviewViaExecute({}), /denied/);
+assert.throws(() => view.loadHTML("page"), /denied/);
+assert.throws(() => BrowserView.adoptExisting(7, options), /denied/);
+await assert.rejects(view.queueHostMessageToWebview({}), /denied/);
+view.remove();
+assert.deepEqual(calls.splice(0), ["remove"]);
+
+for (code of [1, 2, 4]) {
+	assert.throws(() => new BrowserWindow(options), /Desktop operation failed/);
+	assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "remove", "close"]);
+	assert.equal(BrowserView.getById(7), undefined);
+	assert.equal(BrowserWindow.getById(5), undefined);
+}
+
+code = 0;
+const grantsOnly = new BrowserView({ windowId: 5, url, policy: { origin, grants: ["camera"] } });
+grantsOnly.remove();
+assert.deepEqual(calls.splice(0), ["empty", "configure", "load", "remove"]);
+expectedPartition = "persist:fixture";
+const downloadOptions = { ...options, partition: expectedPartition, onDownload() {} };
+const optedIn = new BrowserWindow(downloadOptions);
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "load"]);
+assert.equal(optedIn.webview.acceptDownload(1, "fake"), "invalid_handle");
+optedIn.webview.remove();
+assert.deepEqual(calls.splice(0), ["remove"]);
+downloadCode = 1;
+assert.throws(() => new BrowserWindow(downloadOptions), /unavailable/);
+assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "remove", "close"]);
+isResource = true;
+expectedPartition = null;
+const resourceOptions = {
+	url: "views://app/page.html", renderer: "cef" as const, frame: options.frame,
+	resources: { origin: "views://app", handle() { return assert.fail("unexpected request"); } },
+};
+const resourceWindow = new BrowserWindow(resourceOptions);
+assert.deepEqual(calls.splice(0), ["window", "empty", "resources", "load"]);
+assert.equal(resourceWindow.webview.rpc, undefined);
+assert.throws(() => resourceWindow.webview.initializeRpcTransport(), /denied/);
+assert.throws(() => resourceWindow.webview.loadHTML("page"), /denied/);
+resourceWindow.webview.remove();
+assert.deepEqual(calls.splice(0), ["remove"]);
+resourceCode = 1;
+assert.throws(() => new BrowserWindow(resourceOptions), /unavailable/);
+assert.deepEqual(calls.splice(0), ["window", "empty", "resources", "remove", "close"]);
+remote = true;
+assert.throws(() => new BrowserWindow(resourceOptions), /unavailable/);
+assert.throws(() => new BrowserWindow({ url, onDownload() {} }), /unavailable/);
+assert.throws(() => new BrowserView(options), /unavailable/);
+assert.throws(() => new BrowserWindow(options), /unavailable/);
+assert.deepEqual(calls, []);

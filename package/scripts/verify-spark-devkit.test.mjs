@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { stageZigSdk } from "./stage-zig-sdk.mjs";
 import { aotTools, verifySparkArchive, verifySparkExports, verifySparkFiles } from "./verify-spark-devkit.mjs";
 
+const supervisor = { win: "ElectrobunSidecars.dll", linux: "libElectrobunSidecars.so", macos: "libElectrobunSidecars.dylib" };
 function manifest(os) {
 	const runtime = { coreLibrary: "core", nativeWrapper: "wrapper", nativeWrapperCef: os === "linux" ? "cef-wrapper" : "wrapper" };
 	return { target: { os, arch: "arm64" }, layout: { runtime, sdks: { zig: { root: "zig-sdk" } } } };
@@ -21,7 +22,8 @@ for (const os of ["linux", "macos", "win"]) test(os + " release includes the pro
 	const release = manifest(os);
 	const suffix = os === "win" ? ".exe" : "";
 	const host = fileURLToPath(new URL("../src/hop/native/", import.meta.url));
-	const runners = ["hop", "hop-ui", "hop-fast", "hop-ui-fast"].map(name => name + suffix);
+	const runners = ["hop", "hop-ui", "hop-fast", "hop-ui-fast", "spark-worker"].map(name => name + suffix);
+	runners.push(supervisor[os]);
 	mkdirSync(join(dir, "spark-aot"));
 	for (const name of aotTools) copyFileSync(join(host, "aot", name), join(dir, "spark-aot", name));
 	copyFileSync(join(host, "spark-bundle.mjs"), join(dir, "spark-bundle.mjs"));
@@ -33,7 +35,7 @@ for (const os of ["linux", "macos", "win"]) test(os + " release includes the pro
 	const contents = [...required].filter(name => !name.startsWith("zig-sdk/"));
 	execFileSync("tar", ["-czf", archive, "zig-sdk", ...contents], { cwd: dir });
 	verifySparkArchive(archive, required);
-	for (const name of ["ui/root.zig", "ui/render/ui.wgsl", "spark-native/component_vm.zig", "spark-native/component_presenter.zig"]) {
+	for (const name of ["window_state.zig", "sidecar_rpc.zig", "ui/root.zig", "ui/render/ui.wgsl", "spark-native/component_vm.zig", "spark-native/component_presenter.zig"]) {
 		assert.ok(required.has("zig-sdk/" + name));
 	}
 	execFileSync("tar", ["-czf", archive, ...contents], { cwd: dir });
@@ -44,7 +46,7 @@ for (const os of ["linux", "macos", "win"]) test(os + " release includes the pro
 	for (const name of runners) {
 		assert.ok(required.has(name));
 		rmSync(join(dir, name));
-		assert.throws(() => verifySparkFiles(dir, release), /hop/);
+		assert.throws(() => verifySparkFiles(dir, release), error => error.message.includes(name));
 		writeFileSync(join(dir, name), name);
 	}
 	for (const name of aotTools) {
@@ -56,8 +58,10 @@ for (const os of ["linux", "macos", "win"]) test(os + " release includes the pro
 });
 
 for (const os of ["linux", "macos", "win"]) test(os + " verifies exports from each release library", () => {
+	const operations = "electrobunSidecarStart electrobunSidecarRead electrobunSidecarWrite electrobunSidecarReady electrobunSidecarCloseInput electrobunSidecarWait electrobunSidecarCancel electrobunSidecarRelease electrobunSidecarShutdown";
 	const records = {
-		core: "electrobun_core_run_main_thread setWebviewHostTransportEnabled createWindow createWGPUView setWGPUViewFrame getWindowContentSize resizeWebview webviewFocus webviewSetHidden webviewSetPassthrough",
+		core: "electrobun_core_run_main_thread setWebviewHostTransportEnabled createWindow createWGPUView setWGPUViewFrame getWindowContentSize resizeWebview webviewFocus webviewSetHidden webviewSetPassthrough " + operations,
+		[supervisor[os]]: operations,
 		wrapper: "initWGPUView initWebview uiRunOnMainThread wgpuViewSetUIDestroyHandler wgpuViewSetUIHandlers wgpuViewRequestFrame wgpuViewSetImeRect wgpuViewGetMetrics wgpuViewGetNativeHandle wgpuViewBeginWindowDrag uiSetCursor",
 	};
 	if (os === "macos") records.wrapper += " setWGPUKeyHandler setWGPUPointerHandler resizeWebview setNextWebviewFlags";
@@ -77,6 +81,9 @@ for (const os of ["linux", "macos", "win"]) test(os + " verifies exports from ea
 	}, () => ({}));
 	verify();
 	assert.deepEqual(calls, Object.keys(records));
+	for (const file of ["core", supervisor[os]]) {
+		assert.throws(() => verify(file + "/electrobunSidecarReady"), /missing.*electrobunSidecarReady/);
+	}
 	assert.throws(() => verify("core/webviewFocus"), /core missing.*webviewFocus/);
 	assert.throws(() => verify("wrapper/wgpuViewSetUIHandlers"), /wrapper missing.*wgpuViewSetUIHandlers/);
 	if (os === "linux") assert.throws(() => verify("cef-wrapper/wgpuViewGetNativeDisplay"), /cef-wrapper missing/);

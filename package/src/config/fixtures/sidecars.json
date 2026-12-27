@@ -1,0 +1,22 @@
+{
+	"schemaVersion": 1,
+	"target": "macos-arm64",
+	"sidecars": {
+		"indexer": {
+			"runtime": "rust",
+			"executable": "indexer/indexer",
+			"launch": { "allowArgs": true, "env": ["INDEX_LANG"] }
+		},
+		"parser": {
+			"runtime": "bun",
+			"executable": "_runtimes/bun",
+			"entrypoint": "parser/index.js",
+			"launch": { "allowArgs": false, "env": [] }
+		},
+		"converter": {
+			"runtime": "binary",
+			"executable": "converter/convert",
+			"launch": { "allowArgs": false, "env": [] }
+		}
+	}
+}

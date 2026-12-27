@@ -167,7 +167,7 @@ jobs:
     env:
       ELECTROBUN_WINDOWS_DESKTOP_BRIDGE: ${{ matrix.os == 'windows-2022' && '1' || '0' }}
       ELECTROBUN_BUILD_ARCH: ${{ matrix.arch }}
-      EXPECTED_HUTCH_VERSION: '0.32.0-canary.7'
+      EXPECTED_HUTCH_VERSION: '0.32.0-canary.8'
       # Track the compiled pair explicitly; the published template catalog must match it.
       EXPECTED_PAIRED_COTTONTAIL_VERSION: '0.7.3'
       EXPECTED_COTTONTAIL_VERSION: '0.7.3'
@@ -446,8 +446,19 @@ jobs:
         env:
           ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.cef-wrapper.outputs.hit == 'true' && steps.cef-wrapper.outputs.key || '' }}
           ELECTROBUN_SPARK_SHADERS: ${{ runner.temp }}/spark-sdk-shaders
+          ELECTROBUN_MACOS_SYMBOLS_DIR: ${{ runner.temp }}/macos-runtime-symbols
         run: node scripts/package-release.js
         working-directory: package
+
+      # Keep the matching original Mach-O files for atos and crash reports.
+      # Separate from the electrobun-* release publication pattern.
+      - name: Archive original macOS runtime symbols
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-runtime-symbols-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-runtime-symbols
+          if-no-files-found: error
 
       - name: Prepare secondary Windows desktop shell
         if: matrix.platform == 'win32' && matrix.arch == 'arm64'
@@ -501,11 +512,23 @@ jobs:
           ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
         run: node package/src/hop/native/test-sockets.mjs
 
+      # build-target.py tests the worker itself on each native host. Exercise
+      # the packaged supervisor, guest handles, signing and app teardown here.
+      - name: Test packaged Spark sidecars in both optimization modes
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          HUTCH_NO_UPDATE_CHECK: '1'
+        run: |
+          engine="$(hutch self path "$EXPECTED_HUTCH_VERSION")"
+          test "$("$engine" --version)" = "$EXPECTED_HUTCH_VERSION"
+          node package/src/hop/native/test-sidecars.mjs package/dist "$engine"
+
       - name: Test Spark Kitchen with the release devkit
         if: runner.os != 'Linux'
         shell: node scripts/ci-desktop-shell.mjs {0} 780
         timeout-minutes: 14
-        run: node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views --window-check --session-check --rpc-check --multi-ui-check --tray-check --web-chrome-check --tabs-check --scenes-check
+        run: node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views --window-check --session-check --rpc-check --multi-ui-check --tray-check --web-chrome-check --tabs-check --scenes-check --relaunch-check
 
       - name: Test Spark Kitchen with the Linux release devkit
         if: runner.os == 'Linux'
@@ -514,7 +537,7 @@ jobs:
           dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' bash -e -c '
             openbox > "$RUNNER_TEMP/spark-openbox.log" 2>&1 &
             trap "kill $! 2>/dev/null || true" EXIT
-            node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views --window-check --session-check --rpc-check --multi-ui-check --tray-check --web-chrome-check --tabs-check --scenes-check
+            node scripts/test-spark-kitchen.mjs package/dist --release-fast --test-views --window-check --session-check --rpc-check --multi-ui-check --tray-check --web-chrome-check --tabs-check --scenes-check --relaunch-check
           '
 
       - name: Build portable Spark browser kit
@@ -615,7 +638,7 @@ jobs:
         working-directory: package
         env:
           ELECTROBUN_TEST_LAUNCHER: dist/launcher${{ matrix.platform == 'win32' && '.exe' || '' }}
-        run: node --test src/launcher/arguments.integration.test.mjs
+        run: node --test src/launcher/arguments.integration.test.mjs scripts/desktop-relaunch.test.mjs
 
       - name: Test host WebView delivery and RPC backpressure
         if: (matrix.platform == 'darwin' && matrix.arch == 'arm64') || (matrix.platform != 'darwin' && matrix.arch == 'x64')

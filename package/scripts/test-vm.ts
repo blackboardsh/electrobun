@@ -13,6 +13,7 @@ import {
 	type DevCommand,
 } from "./dev";
 import { createTestRunDiagnostics } from "./test-run-diagnostics.mjs";
+import { createMatrixDevCommands } from "./dev-matrix";
 
 type CreateVmTestCommandsOptions = {
 	hutchBinary: string;
@@ -25,6 +26,7 @@ type CreateVmTestCommandsOptions = {
 	architectureOnly?: boolean;
 	reuseDevkit?: boolean;
 	excludeCottontail?: boolean;
+	cottontailOnly?: boolean;
 	macosIntelGraphicsOnly?: boolean;
 	macosWindowOnly?: boolean;
 	windowsGpuOnly?: boolean;
@@ -195,22 +197,31 @@ export function createVmTestCommands({
 	architectureOnly: explicitArchitecture = false,
 	reuseDevkit = false,
 	excludeCottontail = false,
+	cottontailOnly = false,
 	macosIntelGraphicsOnly = false,
 	macosWindowOnly = false,
 	windowsGpuOnly = false,
 	windowsSigning = process.env.ELECTROBUN_UPDATER_E2E_WINDOWS_SIGNING === "1",
 	reportDir,
 }: CreateVmTestCommandsOptions): VmTestCommand[] {
-	if ([releaseValidation, explicitArchitecture, macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly].filter(Boolean).length > 1) {
-		throw new Error("Release validation cannot be combined with a focused VM diagnostic; select only one mode.");
+	if ([releaseValidation, explicitArchitecture, macosIntelGraphicsOnly, macosWindowOnly, windowsGpuOnly, cottontailOnly].filter(Boolean).length > 1) {
+		throw new Error("Select only one release or focused VM diagnostic mode.");
 	}
 	if (releaseValidation) releaseVmCoverage(platform, arch); // Reject undeclared release targets.
 	if (explicitArchitecture) {
 		if (!reuseDevkit) throw new Error("Secondary architecture checks require --reuse-devkit in the release build job.");
 		return createArchitectureTestCommands({ hutchBinary, packageDir, kitchenDir, platform, arch, windowsSigning });
 	}
-	if (reuseDevkit) throw new Error("--reuse-devkit is only valid for secondary architecture checks.");
-	const javascriptRuntimes = excludeCottontail ? ["bun"] as const : ["bun", "cottontail"] as const;
+	if (reuseDevkit && !cottontailOnly) throw new Error("--reuse-devkit requires --architecture-only or --cottontail-only.");
+	if (cottontailOnly) {
+		if (excludeCottontail) throw new Error("--cottontail-only cannot run with ELECTROBUN_CI_EXCLUDE_COTTONTAIL=1.");
+		releaseVmCoverage(platform, arch); // Restrict the diagnostic to known desktop targets.
+		if (!supportedKitchenMainProcesses(platform, arch).includes("cottontail")) {
+			throw new Error(`Cottontail is unsupported on ${platform}/${arch}.`);
+		}
+	}
+	const javascriptRuntimes = cottontailOnly ? ["cottontail"] as const
+		: excludeCottontail ? ["bun"] as const : ["bun", "cottontail"] as const;
 	if (windowsGpuOnly && (platform !== "win32" || !["x64", "arm64"].includes(arch))) {
 		throw new Error("The focused Windows GPU diagnostic requires native Windows x64 or arm64.");
 	}
@@ -260,7 +271,10 @@ export function createVmTestCommands({
 	}
 	// The build stage builds the package devkit and every Kitchen variant;
 	// launch stages reuse both through the same override dev:matrix uses.
-	const kitchenEnv = { HUTCH_ELECTROBUN_DEVKIT_ROOT: join(packageDir, "dist") };
+	const kitchenEnv = {
+		HUTCH_ELECTROBUN_DEVKIT_ROOT: join(packageDir, "dist"),
+		...(cottontailOnly ? { HUTCH_BINARY: hutchBinary } : {}),
+	};
 	// A release or ordinary full run must not inherit an unrelated diagnostic
 	// selector. Native runtimes treat even an empty value as a named selection,
 	// so remove these keys from child environments rather than setting them blank.
@@ -272,32 +286,47 @@ export function createVmTestCommands({
 		AUTO_RUN_WGPU: undefined,
 		ELECTROBUN_KITCHEN_COVERAGE: "full",
 	};
+	const selectedMains = cottontailOnly || windowsGpuOnly ? javascriptRuntimes
+		: supportedKitchenMainProcesses(platform, arch).filter((main) => !excludeCottontail || main !== "cottontail");
 	const variants = macosIntelGraphicsOnly
 		? javascriptRuntimes.map((main) => ({ main, webview: "cef" as const }))
-		: VM_WEBVIEWS.flatMap((webview) =>
-			(windowsGpuOnly ? javascriptRuntimes : supportedKitchenMainProcesses(platform, arch)
-				.filter((main) => !excludeCottontail || main !== "cottontail")).map((main) => ({ main, webview })),
-		);
-	const buildLabel = "Build Electrobun package and Kitchen variants";
+		: VM_WEBVIEWS.flatMap((webview) => selectedMains.map((main) => ({ main, webview })));
+	const buildLabel = cottontailOnly ? "Build Cottontail Kitchen variants" : "Build Electrobun package and Kitchen variants";
 	const windowsDevkitVerifyLabel = "Verify Windows GPU diagnostic devkit binaries";
 	// On Windows, concurrent Kitchen builds deadlock: Go's cgo shells out to
 	// `zig cc` and the Rust variants likewise vendor `zig` for their C
 	// dependencies, so multiple variants race on Zig's shared global cache
 	// and freeze `link.exe`. Build variants serially there; other hosts keep
 	// the default parallelism.
-	const buildArgs = [
-		"dev:matrix",
+	const matrixArgs = [
 		"--build-only",
 		`--with=${variants.map(({ main, webview }) => `${main}:${webview}`).join(",")}`,
-		...(platform === "win32" || macosIntelGraphicsOnly ? ["--jobs=1"] : []),
+		...(platform === "win32" || macosIntelGraphicsOnly || cottontailOnly ? ["--jobs=1"] : []),
 	];
+	const prepare: VmTestCommand[] = [];
+	const verifiedCottontailDevkit = "Verify Cottontail devkit identity and native binaries";
+	if (cottontailOnly) {
+		// Only the JavaScript SDK is needed. Reuse still verifies the requested
+		// checkout's dist and always builds both Kitchen apps from current sources.
+		const fresh = "Build fresh Cottontail devkit";
+		if (!reuseDevkit) prepare.push({
+			label: fresh, command: hutchBinary, args: ["build.ts", "--core-only"], cwd: packageDir,
+		});
+		prepare.push({
+			label: verifiedCottontailDevkit, command: "node",
+			args: ["scripts/verify-architecture-devkit.mjs"], cwd: packageDir,
+			...(!reuseDevkit ? { requires: fresh } : {}),
+		});
+		const steps = createMatrixDevCommands({ hutchBinary, packageDir, kitchenDir, platform, matrixArgs, skipPackageBuild: true });
+		for (const step of steps) prepare.push({
+			...step, requires: prepare.at(-1)!.label,
+			...(step === steps.at(-1) ? { label: buildLabel, env: kitchenEnv } : {}),
+		});
+	} else {
+		prepare.push({ label: buildLabel, command: hutchBinary, args: ["dev:matrix", ...matrixArgs], cwd: packageDir });
+	}
 	const kitchenCommands: VmTestCommand[] = [
-		{
-			label: buildLabel,
-			command: hutchBinary,
-			args: buildArgs,
-			cwd: packageDir,
-		},
+		...prepare,
 		...(windowsGpuOnly ? [{
 			label: windowsDevkitVerifyLabel,
 			command: "node",
@@ -369,6 +398,16 @@ export function createVmTestCommands({
 				requires: platform === "darwin" ? verifyLabel : buildLabel,
 			}];
 		}),
+	];
+	if (cottontailOnly) return [
+		...kitchenCommands,
+		// Keep renderer failures independent of each other and of Kitchen.
+		...(["native", "cef"] as const).map((renderer): VmTestCommand => ({
+			label: `Cottontail WebView RPC (${renderer})`,
+			command: "node", args: ["scripts/test-native-rpc.mjs"], cwd: packageDir,
+			requires: verifiedCottontailDevkit,
+			env: { ...kitchenEnv, ELECTROBUN_NATIVE_RPC_MAINS: "cottontail", ELECTROBUN_NATIVE_RPC_RENDERERS: renderer },
+		})),
 	];
 	if (macosIntelGraphicsOnly || windowsGpuOnly) return kitchenCommands;
 	// build:release replaces the Kitchen devkit in dist. All subsequent dist
@@ -541,10 +580,10 @@ export function createVmTestCommands({
 
 export function parseVmTestArgs(args: string[]): {
 	releaseValidation: boolean; architectureOnly: boolean; reuseDevkit: boolean;
-	macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean; windowsGpuOnly: boolean;
+	macosIntelGraphicsOnly: boolean; macosWindowOnly: boolean; windowsGpuOnly: boolean; cottontailOnly: boolean;
 } {
 	for (const arg of args) {
-		if (!["--release-validation", "--architecture-only", "--reuse-devkit", "--macos-intel-graphics-only", "--macos-window-only", "--windows-gpu-only"].includes(arg)) {
+		if (!["--release-validation", "--architecture-only", "--reuse-devkit", "--macos-intel-graphics-only", "--macos-window-only", "--windows-gpu-only", "--cottontail-only"].includes(arg)) {
 			throw new Error(`Unknown VM test argument: ${arg}`);
 		}
 	}
@@ -555,16 +594,17 @@ export function parseVmTestArgs(args: string[]): {
 		macosIntelGraphicsOnly: args.includes("--macos-intel-graphics-only"),
 		macosWindowOnly: args.includes("--macos-window-only"),
 		windowsGpuOnly: args.includes("--windows-gpu-only"),
+		cottontailOnly: args.includes("--cottontail-only"),
 	};
 	if ([selection.releaseValidation, selection.architectureOnly, selection.macosIntelGraphicsOnly,
-		selection.macosWindowOnly, selection.windowsGpuOnly].filter(Boolean).length > 1) {
-		throw new Error("Release validation cannot be combined with a focused VM diagnostic; select only one mode.");
+		selection.macosWindowOnly, selection.windowsGpuOnly, selection.cottontailOnly].filter(Boolean).length > 1) {
+		throw new Error("Select only one release or focused VM diagnostic mode.");
 	}
 	if (selection.architectureOnly && !selection.reuseDevkit) {
 		throw new Error("--architecture-only requires --reuse-devkit from the release build job.");
 	}
-	if (selection.reuseDevkit && !selection.architectureOnly) {
-		throw new Error("--reuse-devkit requires architecture release validation.");
+	if (selection.reuseDevkit && !selection.architectureOnly && !selection.cottontailOnly) {
+		throw new Error("--reuse-devkit requires --architecture-only or --cottontail-only.");
 	}
 	return selection;
 }

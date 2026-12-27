@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const relaunch = @import("relaunch");
 const arguments = @import("arguments.zig");
 const automation = @import("automation.zig");
 const cottontail_environment = @import("cottontail_environment.zig");
@@ -26,7 +27,7 @@ const c = if (builtin.os.tag == .windows) struct {} else struct {
 // Initialized at the top of main().
 var g_io: std.Io = undefined;
 
-var child_pid: std.process.Child.Id = undefined;
+var child_pid: if (builtin.os.tag == .windows) void else std.process.Child.Id = if (builtin.os.tag == .windows) {} else 0;
 var should_exit: bool = false;
 var sigint_count: u32 = 0;
 
@@ -379,7 +380,7 @@ fn signalHandler(sig: c_int) callconv(.c) void {
     }
 
     // For other signals (SIGTERM, SIGHUP), forward to child
-    _ = c.kill(@intCast(child_pid), sig);
+    if (child_pid > 0) _ = c.kill(@intCast(child_pid), sig);
 
     if (sig == c.SIGTERM) {
         should_exit = true;
@@ -464,7 +465,7 @@ pub fn main(init: std.process.Init) !void {
             command = &[_][]const u8{ runtime_path, main_script };
         },
     }
-    const argv = try arguments.childArgv(
+    const initial = try arguments.childArgv(
         arena_alloc,
         command,
         launcher_args,
@@ -473,6 +474,13 @@ pub fn main(init: std.process.Init) !void {
 
     // Child processes inherit the launcher's environment plus our overrides.
     const env_map = init.environ_map;
+    // The child starts in the binary directory. Keep its caller's actual
+    // working directory for relative document paths on secondary launches.
+    // Never forward an override inherited from a previous launcher.
+    _ = env_map.swapRemove("ELECTROBUN_LAUNCH_CWD");
+    if (std.process.currentPathAlloc(io, arena_alloc)) |cwd| {
+        try env_map.put("ELECTROBUN_LAUNCH_CWD", cwd);
+    } else |_| {}
     const installed_channel_root = try configureInstallRootEnv(
         arena_alloc,
         io,
@@ -557,9 +565,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // App arguments may contain private configuration; do not log them.
-    std.debug.print("Spawning: {s}\n", .{argv[0]});
-
     // Check if console mode is forced via environment variable
     const force_console = if (env_map.get("ELECTROBUN_CONSOLE")) |val|
         std.mem.eql(u8, val, "1")
@@ -590,6 +595,55 @@ pub fn main(init: std.process.Init) !void {
             .{err},
         );
     };
+
+    // Relaunch arguments are already application data. Reuse the same command
+    // prefix without parsing uninstall or automation flags a second time.
+    const units = if (builtin.os.tag == .windows)
+        try std.unicode.calcWtf16LeLen(try windows_spawn.commandLine(arena_alloc, command))
+    else
+        0;
+    var next: ?[]u8 = null;
+    while (true) {
+        var cycle = std.heap.ArenaAllocator.init(alloc);
+        defer cycle.deinit();
+        const payload = next;
+        defer if (payload) |data| alloc.free(data);
+        const argv = if (payload) |data|
+            try relaunch.decode(cycle.allocator(), data, command, units)
+        else
+            initial;
+        _ = env_map.swapRemove(relaunch.key);
+        const ticket = relaunch.Ticket.issue(cycle.allocator(), io, env_map, launcherProcessId(), units) catch null;
+        defer if (ticket) |channel| channel.close();
+        const child = try spawnAndWait(init, cycle.allocator(), exe_dir, env_map, argv, is_dev_build);
+        if (child.code == 0) return;
+        if (child.code == relaunch.exit_code and !should_exit and sigint_count == 0) {
+            if (ticket) |channel| {
+                next = channel.receive(alloc, io, child.pid) catch null;
+                if (next != null) continue;
+            }
+        }
+        // A matching exit code alone must still be visible to the caller.
+        if (ticket) |channel| channel.close();
+        if (builtin.os.tag == .windows) windows_process_identity.exit(child.code);
+        std.process.exit(@intCast(child.code));
+    }
+}
+
+const ChildExit = struct { pid: u32, code: u32 };
+
+fn spawnAndWait(
+    init: std.process.Init,
+    arena_alloc: std.mem.Allocator,
+    exe_dir: []const u8,
+    env_map: *std.process.Environ.Map,
+    argv: []const []const u8,
+    is_dev_build: bool,
+) !ChildExit {
+    const io = init.io;
+    const alloc = init.gpa;
+    // Never log application arguments.
+    std.debug.print("Spawning: {s}\n", .{argv[0]});
 
     // Windows uses a strict stdio handle allowlist for both dev and packaged
     // launches. Packaged apps additionally suppress console creation.
@@ -654,9 +708,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (wait_result != 0 or !has_exit_code) return error.ChildWaitFailed;
         std.debug.print("Child process exited with code: {d}\n", .{exit_code});
-        if (exit_code != 0) {
-            windows_process_identity.exit(exit_code);
-        }
+        return .{ .pid = pi.dwProcessId, .code = exit_code };
     } else {
         // POSIX child processes inherit their caller's streams directly.
         var child_process = try std.process.spawn(io, .{
@@ -668,13 +720,15 @@ pub fn main(init: std.process.Init) !void {
             .stderr = .inherit,
         });
         child_pid = child_process.id.?;
+        const pid: u32 = @intCast(child_pid);
+        defer child_pid = 0;
 
         std.debug.print("Child process spawned with PID {d}\n", .{child_pid});
 
         // Wait for the subprocess to complete
         const result = child_process.wait(io) catch |err| {
             std.debug.print("Failed to wait for child process: {}\n", .{err});
-            return;
+            return error.ChildWaitFailed;
         };
 
         switch (result) {
@@ -693,9 +747,8 @@ pub fn main(init: std.process.Init) !void {
                             ) catch false;
                         } else |_| {}
                     }
-
-                    std.process.exit(code);
                 }
+                return .{ .pid = pid, .code = code };
             },
             .signal => |sig| {
                 const sig_value: u32 = @backingInt(sig);
@@ -703,11 +756,11 @@ pub fn main(init: std.process.Init) !void {
                 if (builtin.os.tag != .windows and sig_value != c.SIGINT and sig_value != c.SIGTERM) {
                     std.debug.print("Child process terminated by signal: {d}\n", .{sig_value});
                 }
-                std.process.exit(@intCast(128 + @as(u8, @intCast(sig_value))));
+                return .{ .pid = pid, .code = 128 + sig_value };
             },
             else => {
                 std.debug.print("Child process terminated unexpectedly\n", .{});
-                std.process.exit(1);
+                return .{ .pid = pid, .code = 1 };
             },
         }
     }

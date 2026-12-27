@@ -160,7 +160,13 @@ const allCoreWrapperSymbols = uniqueSorted([
 	...coreBootstrapWrapperSymbols,
 	...coreLazyWrapperSymbols,
 ]);
-const coreDarwinOnlyWrapperSymbols = ["runNativeEventLoopTick"];
+// Windows and Linux implement login settings in Core using their own
+// per-user installation records. Only macOS requires an AppKit bridge.
+const coreDarwinOnlyWrapperSymbols = [
+	"electrobunNativeGetLoginItem",
+	"electrobunNativeSetLoginItem",
+	"runNativeEventLoopTick",
+];
 
 const coreExports = requireContract(
 	"ElectrobunCore exports",

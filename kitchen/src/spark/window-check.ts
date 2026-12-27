@@ -1,6 +1,6 @@
 // Standalone windows intentionally share a title and have no primary GPU UI.
 // Completion requires real window callbacks, never a timer-only success path.
-import { BrowserWindow, WindowOptions, WindowEvent, setTimeout, quit, requestQuit, onQuitRequested, setExitOnLastWindowClosed, captureScreenRegion } from "electrobun"
+import { BrowserWindow, listWindowIds, WindowOptions, WindowEvent, setTimeout, quit, requestQuit, onQuitRequested, setExitOnLastWindowClosed, captureScreenRegion } from "electrobun"
 
 let first!: BrowserWindow
 let second!: BrowserWindow
@@ -25,6 +25,8 @@ export function start(): void {
   if (new BrowserWindow("Invalid", 300, 240, "", options).id >= 0) unreachable()
   if (first.id <= 0 || second.id <= 0 || first.id == second.id) unreachable()
   if (new BrowserWindow("Invalid", 0, 0).id >= 0) unreachable()
+  const pending = listWindowIds()
+  if (!pending || pending.length != 0) unreachable()
 }
 
 export function changed(id: i32, event: i32): void {
@@ -33,6 +35,8 @@ export function changed(id: i32, event: i32): void {
     if (id == second.id) secondReady = true
     if (firstReady && secondReady) {
       if (BrowserWindow.primary().exists()) unreachable()
+      const open = listWindowIds()
+      if (!open || open.length != 2 || open[0] != first.id || open[1] != second.id) unreachable()
       first.setTitle("First")
       first.resize(480, 300)
       first.move(80, 80)
@@ -46,6 +50,8 @@ export function changed(id: i32, event: i32): void {
     first.close()
   } else if (event == WindowEvent.Closed) {
     if (!closing || id != first.id || first.exists() || first.getFrame() || !second.exists()) unreachable()
+    const remaining = listWindowIds()
+    if (!remaining || remaining.length != 1 || remaining[0] != second.id) unreachable()
     requestQuit()
   }
 }

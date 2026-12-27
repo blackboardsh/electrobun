@@ -20,9 +20,13 @@ struct Work {
 static constexpr UINT wake = WM_APP + 42;
 static SRWLOCK lock = SRWLOCK_INIT;
 static HWND window;
-static Work jobs[32];
-static unsigned head, count;
-static constexpr unsigned capacity = sizeof(jobs) / sizeof(jobs[0]);
+// quit() returns void. An approved deferred relaunch must be able to
+// continue even if the guest just filled the ordinary queue. Keep one
+// reserved slot in the same FIFO so no worker or polling timer is needed.
+static constexpr unsigned capacity = 32;
+static constexpr unsigned slots = capacity + 1;
+static Work jobs[slots];
+static unsigned head, count, approvalIndex = slots;
 
 // Posted messages have priority over input, paint and timers. Coalesce
 // notifications and yield to those lower priorities after a sustained burst.
@@ -46,7 +50,8 @@ static LRESULT CALLBACK receive(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     state = State::running;
     Work job = jobs[head];
     jobs[head] = {};
-    head = (head + 1) % capacity;
+    if (approvalIndex == head) approvalIndex = slots;
+    head = (head + 1) % slots;
     --count;
     ReleaseSRWLockExclusive(&lock);
 
@@ -90,7 +95,7 @@ struct Timer {
     UINT_PTR id;
     Work job;
 };
-static Timer timers[32];
+static Timer timers[slots];
 static void CALLBACK runTimer(HWND, UINT, UINT_PTR id, DWORD) {
     KillTimer(nullptr, id);
     for (auto &timer : timers)
@@ -107,33 +112,47 @@ static void CALLBACK runTimer(HWND, UINT, UINT_PTR id, DWORD) {
         }
 }
 
-static bool schedule(uint32_t ms, void *ctx, Callback fn) {
+// Without a dispatch window only the event thread can schedule timers.
+// Temporary queue saturation does not change this capability.
+static bool canPostFromWorker() {
+    AcquireSRWLockShared(&lock);
+    const bool available = window != nullptr;
+    ReleaseSRWLockShared(&lock);
+    return available;
+}
+
+static bool schedule(uint32_t ms, void *ctx, Callback fn, bool approval = false) {
     AcquireSRWLockExclusive(&lock);
     // The runner posts begin on the UI thread before launching any workers.
     if (!owner) owner = GetCurrentThreadId();
     if (!ms && window) {
-        bool accepted = count < capacity;
+        const bool reserved = approvalIndex != slots;
+        bool accepted = approval ? !reserved : count < capacity + unsigned(reserved);
         if (accepted && state == State::idle) {
             accepted = PostMessageW(window, wake, 0, 0) != 0;
             if (accepted) state = State::posted;
         }
         if (accepted) {
-            jobs[(head + count) % capacity] = {fn, ctx};
+            const unsigned tail = (head + count) % slots;
+            if (approval) approvalIndex = tail;
+            jobs[tail] = {fn, ctx};
             ++count;
         }
         ReleaseSRWLockExclusive(&lock);
-        return accepted;
+        if (accepted || !approval || reserved) return accepted;
+        // The queue was idle but PostMessage failed. Try the owner timer.
+    } else {
+        ReleaseSRWLockExclusive(&lock);
     }
-    const bool onOwner = owner == GetCurrentThreadId();
-    ReleaseSRWLockExclusive(&lock);
-    if (!onOwner) return false;
+    if (owner != GetCurrentThreadId()) return false;
     // Delays, bootstrap and the no-window fallback retain the existing
     // event-thread timer path. SetTimer supplies the actual timer ID.
-    for (auto &timer : timers)
-        if (!timer.id) {
-            timer = {SetTimer(nullptr, 0, ms, runTimer), {fn, ctx}};
-            return timer.id != 0;
-        }
+    const unsigned end = approval ? slots : capacity;
+    for (unsigned i = approval ? capacity : 0; i < end; ++i) {
+        if (timers[i].id) continue;
+        timers[i] = {SetTimer(nullptr, 0, ms, runTimer), {fn, ctx}};
+        return timers[i].id != 0;
+    }
     return false;
 }
 } // namespace spark_dispatch

@@ -92,6 +92,22 @@ dependencies, and launches its `dev` task with the local Electrobun version and
 bytes. Release publication leaves the repository source unpinned but adds the
 exact release version to the staged template archive.
 
+## Local Cottontail checks
+
+The full Kitchen suite writes to the system clipboard. Use a disposable
+desktop session. From `package/`, run `hutch test:vm --cottontail-only` on
+macOS, Windows or Linux (x64 or ARM64). The command builds a fresh native
+devkit, then builds and runs the complete automated Cottontail Kitchen suite
+with the system webview and CEF. Each launch has a 20-minute deadline. Separate
+native RPC fixtures exercise both renderers. The runner prints the path to
+`summary.json` and the per-stage logs.
+
+Add `--reuse-devkit` only when `package/dist` already contains the build you
+want to test. The runner checks the version and native architecture, then
+rebuilds both apps. It cannot detect edits made since the devkit was built.
+The diagnostic rejects other test selections and the CI setting
+`ELECTROBUN_CI_EXCLUDE_COTTONTAIL=1`.
+
 ## Hosted VM test experiment
 
 `.github/workflows/test-vm.yml` runs `hutch test:vm` independently of release

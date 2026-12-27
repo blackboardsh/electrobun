@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { throws } from "node:assert/strict";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createDevCommands, parseDevArgs } from "./dev.ts";
@@ -179,6 +180,56 @@ assert(
 );
 
 const vmTestCommands = createVmTestCommands({ hutchBinary, packageDir, platform: "linux", arch: "x64" });
+assert(!parseVmTestArgs([]).cottontailOnly, "Cottontail-only diagnostics require an explicit local flag");
+for (const flag of ["--release-validation", "--architecture-only", "--macos-window-only", "--macos-intel-graphics-only", "--windows-gpu-only"]) {
+	throws(() => parseVmTestArgs(["--cottontail-only", flag]), /only one/);
+}
+const cottontailPlan = { hutchBinary, packageDir, kitchenDir, cottontailOnly: true };
+throws(() => createVmTestCommands({ ...cottontailPlan, excludeCottontail: true }), /ELECTROBUN_CI_EXCLUDE_COTTONTAIL/);
+throws(() => createVmTestCommands({ ...cottontailPlan, releaseValidation: true }), /only one/);
+throws(() => createVmTestCommands({ ...cottontailPlan, platform: "linux", arch: "ia32" }), /coverage policy/);
+for (const platform of ["darwin", "linux", "win32"] as const) {
+	for (const arch of ["x64", "arm64"]) for (const reuse of [false, true]) {
+		const target = `${platform}/${arch} Cottontail ${reuse ? "reuse" : "fresh"}`;
+		const selection = parseVmTestArgs(["--cottontail-only", ...(reuse ? ["--reuse-devkit"] : [])]);
+		const commands = createVmTestCommands({ hutchBinary, packageDir, kitchenDir, platform, arch, ...selection });
+		const verify = commands[reuse ? 0 : 1]!;
+		if (!reuse) assertArray(commands[0]!.args, ["build.ts", "--core-only"], `${target} builds the native devkit`);
+		assertArray(verify.args, ["scripts/verify-architecture-devkit.mjs"], `${target} checks the devkit before reuse`);
+		const build = commands[reuse ? 2 : 3]!;
+		assertArray(build.args, ["scripts/kitchen-matrix.ts", "--build-only", "--with=cottontail:system,cottontail:cef", "--jobs=1"],
+			`${target} builds both variants from current sources`);
+		const launches = commands.filter(c => c.args.includes("--launch-only"));
+		assertArray(launches.map(c => c.args.join(" ")), ["system", "cef"].map(renderer =>
+			`scripts/kitchen-matrix.ts --launch-only --with=cottontail:${renderer} --timeout=1200`), `${target} runs bounded desktop suites`);
+		for (const c of launches) {
+			assert(c.env?.AUTO_RUN === "1" && c.env.ELECTROBUN_KITCHEN_COVERAGE === "full", `${target} runs all automated tests`);
+			for (const key of ["AUTO_RUN_CATEGORY", "AUTO_RUN_TEST_NAME", "AUTO_RUN_WGPU"]) {
+				assert(Object.hasOwn(c.env, key) && c.env[key] === undefined, `${target} clears inherited ${key}`);
+			}
+		}
+		const rpc = commands.filter(c => c.args[0] === "scripts/test-native-rpc.mjs");
+		assertArray(rpc.map(c => c.env!.ELECTROBUN_NATIVE_RPC_RENDERERS!), ["native", "cef"], `${target} checks both RPC backends`);
+		assert(rpc.every(c => c.env?.ELECTROBUN_NATIVE_RPC_MAINS === "cottontail"), `${target} cannot fall back to Bun`);
+		assert([build, ...launches, ...rpc].every(c => c.env?.HUTCH_BINARY === hutchBinary &&
+			c.env.HUTCH_ELECTROBUN_DEVKIT_ROOT === join(packageDir, "dist")), `${target} uses the selected local devkit`);
+		for (const failed of [commands[0]!, verify, build, launches[0]!, rpc[0]!]) {
+			const attempted: string[] = [];
+			await runVmTestCommands(commands, async c => {
+				attempted.push(c.label);
+				if (c === failed) throw new Error("simulated failure");
+			}, () => {});
+			if (failed === verify || failed === commands[0]) {
+				assertArray(attempted, commands.slice(0, commands.indexOf(failed) + 1).map(c => c.label), `${target} blocks stale builds`);
+			} else if (failed === build) {
+				assert(launches.every(c => !attempted.includes(c.label)), `${target} blocks stale Kitchen launches`);
+				assert(rpc.every(c => attempted.includes(c.label)), `${target} still exercises independent RPC`);
+			} else {
+				assertArray(attempted, commands.map(c => c.label), `${target} retains independent diagnostics`);
+			}
+		}
+	}
+}
 assert(!parseVmTestArgs([]).macosIntelGraphicsOnly, "No arguments must retain the complete suite");
 assert(!parseVmTestArgs([]).macosWindowOnly, "No arguments must not select window diagnostics");
 assert(!parseVmTestArgs([]).windowsGpuOnly, "No arguments must not select Windows GPU diagnostics");

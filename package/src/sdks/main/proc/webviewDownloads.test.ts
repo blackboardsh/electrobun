@@ -1,0 +1,156 @@
+import { expect, test } from "bun:test";
+import type { Pointer } from "bun:ffi";
+import { resolve } from "node:path";
+import { createDownloads, type WebviewDownloadEvent, type WebviewDownloadHandler } from "./webviewDownloads";
+import type { SaveAsOptions, SaveAsResult } from "./saveAs";
+
+const path = resolve("選択", "Δ.txt");
+const requested: WebviewDownloadEvent = {
+	webviewId: 7, downloadId: 3, phase: "requested",
+	canPause: false, canResume: false, receivedBytes: 0, totalBytes: -1,
+	url: "https://example.invalid", filename: "../../unsafe.txt", destinationPath: "", errorMessage: "",
+};
+
+function fixture() {
+	const events: WebviewDownloadEvent[] = [];
+	const queue: string[] = [];
+	const controls: unknown[][] = [];
+	const prompts: SaveAsOptions[] = [];
+	const state = { install: 0, control: 0 };
+	let wake!: (view: number) => void;
+	let finish!: (result: SaveAsResult) => void;
+	const api = createDownloads(() => ({
+		electrobunConfigureWebviewDownloads(view) {
+			wake(view);
+			return state.install;
+		},
+		electrobunReadWebviewDownload(_view, bytes, capacity, used) {
+			if (!queue.length) return 8;
+			const data = new TextEncoder().encode(queue[0]);
+			used[0] = data.length;
+			if (data.length > capacity) return 7;
+			bytes.set(data);
+			queue.shift();
+			return 0;
+		},
+		electrobunControlWebviewDownload(view, id, action, destination) {
+			controls.push([view, id, action, destination ? new TextDecoder().decode(destination) : null]);
+			return state.control;
+		},
+	}), cb => { wake = cb; return { ptr: 1 as Pointer }; }, options => {
+		prompts.push(options);
+		return new Promise(resolve => { finish = resolve; });
+	});
+	return {
+		...api, controls, events, queue, prompts, state,
+		configure(handler: WebviewDownloadHandler = event => events.push(event)) {
+			api.configure(7, 10, handler);
+		},
+		emit(overrides: Partial<WebviewDownloadEvent> = {}) {
+			queue.push(JSON.stringify({ ...requested, ...overrides }));
+			wake(7);
+		},
+		finish(result: SaveAsResult) { finish(result); },
+	};
+}
+
+test("consume only native events for this view, including resized records and coalesced wakes", async () => {
+	const f = fixture();
+	f.queue.push("invalid", JSON.stringify({ ...requested, webviewId: 12 }));
+	f.configure();
+	expect(f.control(7, 3, "accept", path)).toBe("invalid_handle");
+	f.emit({ url: "https://example.invalid/" + "x".repeat(5000) });
+	f.emit({ phase: "requested" });
+	await Promise.resolve();
+	expect(f.events).toHaveLength(1);
+	expect(Object.isFrozen(f.events[0])).toBe(true);
+	expect(f.control(7, 3, "pause")).toBe("unavailable");
+	expect(f.control(8, 3, "cancel")).toBe("invalid_handle");
+	expect(f.control(7, 2 ** 32 + 3, "cancel")).toBe("invalid_argument");
+	for (const bad of ["relative", path + "\0", path + "\uD800"]) {
+		expect(f.control(7, 3, "accept", bad)).toBe("invalid_argument");
+	}
+	expect(f.controls).toEqual([]);
+	expect(f.control(7, 3, "accept", path)).toBe("ok");
+	expect(f.control(7, 3, "accept", path)).toBe("denied");
+	f.emit({ phase: "started", destinationPath: path });
+	f.emit({ phase: "progress", receivedBytes: 1024, canPause: true });
+	await Promise.resolve();
+	expect(f.control(7, 3, "pause")).toBe("ok");
+	expect(f.control(7, 3, "resume")).toBe("unavailable");
+	f.emit({ phase: "paused", canResume: true });
+	await Promise.resolve();
+	expect(f.control(7, 3, "resume")).toBe("ok");
+	f.emit({ phase: "completed", destinationPath: path });
+	f.emit({ phase: "failed" });
+	f.emit();
+	await Promise.resolve();
+	expect(f.events.map(e => e.phase)).toEqual(["requested", "started", "progress", "paused", "completed"]);
+	expect(f.events.at(-1)?.destinationPath).toBe(path);
+	expect(f.control(7, 3, "cancel")).toBe("invalid_handle");
+	expect(f.controls).toEqual([[7, 3, 1, path + "\0"], [7, 3, 3, null], [7, 3, 4, null]]);
+});
+
+test("Save As uses the owner window and only accepts an explicitly chosen path", async () => {
+	const f = fixture();
+	f.configure();
+	f.emit();
+	await Promise.resolve();
+	const result = f.save(7, 3);
+	expect(f.prompts[0]?.windowId).toBe(10);
+	expect(f.prompts[0]?.filename).toBeUndefined();
+	expect(await f.save(7, 3)).toBe("would_block");
+	expect(f.control(7, 3, "accept", path)).toBe("would_block");
+	expect(f.controls).toEqual([]);
+	f.finish({ status: "ok", path });
+	expect(await result).toBe("ok");
+	expect(f.controls).toEqual([[7, 3, 1, path + "\0"]]);
+});
+
+test("dismissal, missing dialog support and denied destinations cancel instead of using a fallback", async () => {
+	for (const status of ["cancelled", "unavailable", "denied"] as const) {
+		const f = fixture();
+		f.configure();
+		f.emit();
+		await Promise.resolve();
+		const result = f.save(7, 3);
+		f.state.control = status === "denied" ? 2 : 0;
+		f.finish(status === "denied" ? { status: "ok", path } : { status });
+		expect(await result).toBe(status);
+		expect(f.controls.at(-1)).toEqual([7, 3, 2, null]);
+	}
+});
+
+test("terminal events, abort and teardown invalidate late dialog replies", async () => {
+	for (const reason of ["expired", "abort", "removed", "stop"] as const) {
+		const f = fixture();
+		f.configure();
+		f.emit();
+		await Promise.resolve();
+		const controller = new AbortController();
+		const result = f.save(7, 3, { signal: controller.signal });
+		if (reason === "expired") f.emit({ phase: "cancelled" });
+		if (reason === "removed") f.remove(7);
+		if (reason === "stop") f.stop();
+		if (reason === "abort") controller.abort();
+		await Promise.resolve();
+		expect(f.prompts[0]?.signal?.aborted).toBe(true);
+		f.finish({ status: "ok", path });
+		expect(await result).toBe("cancelled");
+		expect(f.controls).toEqual(reason === "abort" ? [[7, 3, 2, null]] : []);
+	}
+});
+
+test("installation failure and handler errors never approve a request", async () => {
+	const f = fixture();
+	f.state.install = 1;
+	expect(() => f.configure()).toThrow("unavailable");
+	f.emit();
+	await Promise.resolve();
+	expect(f.events).toEqual([]);
+	const g = fixture();
+	g.configure(async () => { throw Error("stub"); });
+	g.emit();
+	await Bun.sleep(0);
+	expect(g.controls).toEqual([[7, 3, 2, null]]);
+});

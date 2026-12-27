@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -170,6 +170,26 @@ test("unattended installer verifies releases and preserves private settings with
   const versionPath = join(expectedAppPath, resources, "version.json");
   const settingsPath = join(userData, "install.json");
   const managerBytes = await readFile(extractor);
+  const helperBytes = {};
+  const sidecarRoot = join(expectedAppPath, resources, "sidecars");
+  function sidecarManifest(key) {
+    return {
+      schemaVersion: 1, target: `${platform}-${arch}`,
+      sidecars: { [key]: { runtime: "binary", executable: `${key}/tool${extension}`, launch: { allowArgs: true, env: [] } } },
+    };
+  }
+  async function checkSidecar(key, hash) {
+    const manifest = JSON.parse(await readFile(join(sidecarRoot, "sidecars.json"), "utf8"));
+    assert.deepEqual(manifest, sidecarManifest(key));
+    assert.deepEqual((await readdir(sidecarRoot)).sort(), [key, "sidecars.json"].sort(), "no stale or staged helper directories");
+    const command = join(sidecarRoot, manifest.sidecars[key].executable);
+    assert.equal(sha256(await readFile(command)), sha256(helperBytes[key]), "installed sidecar binary must match its release");
+    const companion = JSON.parse(await readFile(join(sidecarRoot, key, "options.json"), "utf8"));
+    assert.deepEqual(companion, { hash, args: ["--help", "--json"] });
+    const result = await execute(command, companion.args, env);
+    assert.equal(result.code, 0, result.stderr || result.signal);
+    assert.equal(JSON.parse(result.stdout).status, "help");
+  }
   let launcherBytes = Buffer.from('#!/bin/sh\nprintf launched > "$HEADLESS_LAUNCH_SENTINEL"\n');
   if (process.platform === "win32") {
     launcherBytes = await readFile(process.execPath);
@@ -228,6 +248,16 @@ test("unattended installer verifies releases and preserves private settings with
       { path: `${bundleName}/${resources}/uninstall`, bytes: managerBytes, mode: 0o755 },
       { path: `${bundleName}/${resources}/version.json`, bytes: Buffer.from(JSON.stringify(metadata)) },
     );
+    const key = version === "1.0.0" ? "legacy" : "reader";
+    const root = `${bundleName}/${resources}/sidecars`;
+    const manifest = sidecarManifest(key);
+    entries.push(
+      { path: root, directory: true, mode: 0o755 },
+      { path: `${root}/${key}`, directory: true, mode: 0o755 },
+      { path: `${root}/sidecars.json`, bytes: Buffer.from(JSON.stringify(manifest)) },
+      { path: `${root}/${manifest.sidecars[key].executable}`, bytes: helperBytes[key], mode: 0o755 },
+      { path: `${root}/${key}/options.json`, bytes: Buffer.from(JSON.stringify({ hash, args: ["--help", "--json"] })) },
+    );
     const archive = tar(entries);
     const artifact = `${prefix}-${bundleName}.tar.zst`;
     return {
@@ -250,10 +280,17 @@ test("unattended installer verifies releases and preserves private settings with
     return { ...result, status };
   }
   try {
-    selected = release("initial001");
-    const initial = selected;
     const config = { schemaVersion: 1, name, identifier, channel, baseUrl, platform, arch, defaults };
     await configuredInstaller(executable, config);
+    // Reuse the native CLI with distinct embedded defaults for each release.
+    // Its --help command is offline and never starts an installation.
+    const nextTool = join(sandbox, `New-Tool${extension}`);
+    await configuredInstaller(nextTool, { ...config, defaults: { version: "2.0.0" } });
+    helperBytes.legacy = await readFile(executable);
+    helperBytes.reader = await readFile(nextTool);
+    assert.notEqual(sha256(helperBytes.legacy), sha256(helperBytes.reader));
+    selected = release("initial001");
+    const initial = selected;
     const help = await run(["--help"]);
     assert.equal(help.code, 0);
     assert.equal(help.status.status, "help");
@@ -290,6 +327,7 @@ test("unattended installer verifies releases and preserves private settings with
       assert.equal((await stat(userData)).mode & 0o777, 0o700);
     }
     await assertRecipe(userData, expectedAppPath, initial);
+    await checkSidecar("legacy", initial.hash);
     const registration = JSON.parse(await readFile(join(userData, ".electrobun-uninstall.json"), "utf8"));
     assert.equal(registration.identifier, identifier);
     assert.equal(registration.channel, channel);
@@ -313,6 +351,7 @@ test("unattended installer verifies releases and preserves private settings with
     const oldVersion = await readFile(versionPath);
     const oldRecipe = await assertRecipe(userData, expectedAppPath, initial);
     async function unchanged() {
+      await checkSidecar("legacy", initial.hash);
       assert.deepEqual(await readFile(versionPath), oldVersion, "failed installation must preserve the installed release");
       assert.equal(await readFile(settingsPath, "utf8"), settingsBytes, "failed installation must preserve caller settings");
       assert.deepEqual(await readFile(join(userData, "self-extraction", `${initial.hash}.recipe.json`)), oldRecipe);
@@ -464,6 +503,7 @@ test("unattended installer verifies releases and preserves private settings with
     assert.equal(await readFile(settingsPath, "utf8"), settingsBytes);
     assert.equal(JSON.parse(await readFile(versionPath, "utf8")).version, "2.0.0");
     await assertRecipe(userData, expectedAppPath, selected);
+    await checkSidecar("reader", selected.hash);
   } finally {
     try {
       if (process.platform === "win32" && existsSync(join(userData, "uninstall.exe"))) {
@@ -475,5 +515,5 @@ test("unattended installer verifies releases and preserves private settings with
       await rm(sandbox, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
-  t.diagnostic(`Validated native ${platform}-${arch} full archive install, settings transfer, retained updater baseline, and rollback.`);
+  t.diagnostic(`Validated native ${platform}-${arch} full archive install, settings transfer, retained updater baseline, sidecar replacement, and rollback.`);
 });

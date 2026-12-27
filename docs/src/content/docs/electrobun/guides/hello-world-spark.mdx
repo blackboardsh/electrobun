@@ -167,12 +167,15 @@ GPU UI stays available in both runners, including software rendering. Spark scen
 Set `build.spark.optimize` in `electrobun.config.ts`. Use the same Spark code for both modes.
 
 ```ts
+import type { ElectrobunConfig } from "electrobun";
+
 export default {
+  app: { name: "Sketch", identifier: "com.example.sketch", version: "1.0.0" },
   build: {
     mainProcess: "spark",
     spark: { entrypoint: "main.ts", optimize: "releaseFast" },
   },
-}
+} satisfies ElectrobunConfig;
 ```
 
 | Mode | Desktop bundle | Choose it when |

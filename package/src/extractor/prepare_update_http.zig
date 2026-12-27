@@ -78,6 +78,17 @@ pub fn fetch(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume
 
 const worker_mode = "--update-http-worker";
 const result_prefix = "ELECTROBUN_UPDATE_HTTP_RESULT_V1:";
+// The smoke runs in a fresh image on each attempt. A timeout alone cannot
+// distinguish a stalled request from a worker stuck after its final write.
+// Keep this out of the production wire protocol and never echo raw stderr.
+const trace_worker = @hasDecl(@import("root"), "trace_update_http_worker");
+const stage_prefix = "ELECTROBUN_HTTP_STAGE:";
+const Stage = enum { request_input, connect_tls, send_request, response_head, response_body, cleanup, report_result };
+
+fn stage(io: Io, comptime value: Stage) void {
+    if (trace_worker) Io.File.stderr().writeStreamingAll(io, stage_prefix ++ @tagName(value) ++ "\n") catch {};
+}
+
 const WorkerRequest = struct { url: []const u8, options: Options };
 
 /// Both extractor and headless installer dispatch this before their normal CLI.
@@ -89,7 +100,9 @@ pub fn workerDispatch(init: std.process.Init) ?u8 {
     _ = args.next();
     const mode = args.next() orelse return null;
     if (!std.mem.eql(u8, mode, worker_mode)) return null;
+    stage(init.io, .request_input);
     const result = if (args.next() != null) error.InvalidArguments else workerRun(init);
+    stage(init.io, .report_result);
     const name = if (result) |_| "OK" else |err| @errorName(err);
     var buffer: [256]u8 = undefined;
     const line = std.fmt.bufPrint(&buffer, result_prefix ++ "{s}\n", .{name}) catch return 1;
@@ -154,6 +167,17 @@ const WorkerDiagnostics = struct {
             self.len = kept + count;
         }
     }
+    fn lastStage(self: *const WorkerDiagnostics) []const u8 {
+        var latest: []const u8 = "unobserved";
+        var lines = std.mem.splitScalar(u8, self.buffer[0..self.len], '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, stage_prefix)) continue;
+            const value = std.meta.stringToEnum(Stage, line[stage_prefix.len..]) orelse continue;
+            latest = @tagName(value);
+        }
+        return latest;
+    }
+
     fn result(self: *const WorkerDiagnostics, exit_code: u32) !void {
         const text = std.mem.trimEnd(u8, self.buffer[0..self.len], "\r\n");
         const offset = std.mem.lastIndexOf(u8, text, result_prefix) orelse return error.UpdateHttpWorkerFailed;
@@ -220,6 +244,17 @@ fn fetchWorker(a: A, io: Io, executable: []const u8, mode: []const u8, url: []co
         }
     };
     const Outcome = union(enum) { transfer: Transfer, diagnostics: anyerror!void, process: anyerror!u32, timer: Io.Cancelable!void };
+    var diagnostics: WorkerDiagnostics = .{};
+    var transferred = false;
+    var drained = false;
+    var exit_code: ?u32 = null;
+    // Registered before cancellation so the diagnostics reader has joined
+    // before we inspect its bytes. Flags describe observed select completions.
+    errdefer if (trace_worker) {
+        std.debug.print("HTTPS worker failed (budget={d}ms) last_stage={s} transfer_done={} stderr_done={} process_done={}\n", .{
+            options.timeout_ms, diagnostics.lastStage(), transferred, drained, exit_code != null,
+        });
+    };
     var buffer: [4]Outcome = undefined;
     var select = Io.Select(Outcome).init(io, &buffer);
     defer select.cancelDiscard();
@@ -227,14 +262,10 @@ fn fetchWorker(a: A, io: Io, executable: []const u8, mode: []const u8, url: []co
     // worker's pipes even when network-task cancellation cannot complete.
     // Keep all handles alive until those tasks have joined, then close them.
     defer electrobun_http_terminate(&child);
-    var diagnostics: WorkerDiagnostics = .{};
     try select.concurrent(.transfer, Transfer.run, .{ io, Io.File{ .handle = @ptrCast(child.input.?), .flags = .{ .nonblocking = false } }, Io.File{ .handle = @ptrCast(child.output.?), .flags = .{ .nonblocking = false } }, request, context, consume });
     try select.concurrent(.diagnostics, WorkerDiagnostics.drain, .{ &diagnostics, io, Io.File{ .handle = @ptrCast(child.err.?), .flags = .{ .nonblocking = false } } });
     try select.concurrent(.process, Process.wait, .{ io, child.process.? });
     try select.concurrent(.timer, Io.Timeout.sleep, .{ deadline, io });
-    var transferred = false;
-    var drained = false;
-    var exit_code: ?u32 = null;
     var consumer_error: ?anyerror = null;
     while (!transferred or !drained or exit_code == null) {
         switch (try select.await()) {
@@ -272,6 +303,7 @@ fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume:
     while (true) {
         try io.checkCancel();
         const headers: [1]std.http.Header = .{.{ .name = "X-Electrobun-Installation-Id", .value = installation_id orelse "" }};
+        stage(io, .connect_tls);
         var request = try client.request(.GET, try checkedUri(current_url), .{
             // Inspect every destination before connecting. Automatic redirects
             // cannot enforce our HTTPS and loopback-origin restrictions.
@@ -286,7 +318,9 @@ fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume:
         }
         request.accept_encoding = @splat(false);
         request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
+        stage(io, .send_request);
         try request.sendBodiless();
+        stage(io, .response_head);
         var response = try request.receiveHead(&.{});
         switch (response.head.status) {
             .moved_permanently, .found, .see_other, .temporary_redirect, .permanent_redirect => {
@@ -305,11 +339,13 @@ fn exchange(allocator: A, io: Io, url: []const u8, context: *anyopaque, consume:
         if (response.head.status == .not_found) return error.UpdateArtifactNotFound;
         if (response.head.status != .ok) return error.UpdateHttpStatus;
         if (response.head.content_length) |length| if (length > options.max_bytes) return error.UpdateDownloadTooLarge;
+        stage(io, .response_body);
         var transfer: [64 * 1024]u8 = undefined;
         var reader: CountedReader = undefined;
         reader.init(response.reader(&transfer), options.max_bytes);
         consume(context, &reader.interface) catch |err| return reader.err orelse err;
         _ = reader.interface.discardRemaining() catch |err| return reader.err orelse err;
+        stage(io, .cleanup);
         if (reader.received == 0) return error.EmptyUpdateDownload;
         if (response.head.content_length) |length| if (length != reader.received) return error.TruncatedUpdateDownload;
         return;
@@ -869,4 +905,23 @@ test "Windows disposable completion preserves cleanup and status without joining
     if (builtin.cpu.arch == .aarch64) {
         try @import("update_process_exit_test.zig").run(@import("update_http_test_options").emulated_worker_path);
     }
+}
+
+test "HTTPS smoke diagnoses only known worker stages without accepting incomplete results" {
+    const t = std.testing;
+    var d = WorkerDiagnostics{};
+    try t.expectEqualStrings("unobserved", d.lastStage());
+    const progress = stage_prefix ++ "connect_tls\n" ++ stage_prefix ++ "response_head\n" ++
+        stage_prefix ++ "private-data\nnoise " ++ stage_prefix ++ "cleanup\n";
+    @memcpy(d.buffer[0..progress.len], progress);
+    d.len = progress.len;
+    try t.expectEqualStrings("response_head", d.lastStage());
+    try t.expectError(error.UpdateHttpWorkerFailed, d.result(0));
+
+    const done = stage_prefix ++ "report_result\n" ++ result_prefix ++ "OK\n";
+    @memcpy(d.buffer[d.len..][0..done.len], done);
+    d.len += done.len;
+    try t.expectEqualStrings("report_result", d.lastStage());
+    try d.result(0);
+    try t.expectError(error.UpdateHttpWorkerFailed, d.result(1));
 }

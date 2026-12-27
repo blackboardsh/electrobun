@@ -10,7 +10,7 @@ import { run } from '../accept-published-template.mjs';
 import { validateNativeDevkitManifest } from '../../package/scripts/validate-native-devkit.mjs';
 import { templateScenarios, kitchenScenarios, skipReason } from './scenarios.mjs';
 import { kitchenDesktopPlan, runDesktopDriver } from './driver-plan.mjs';
-import { prepareSmokeTemplateRuntime } from './template-runtime.mjs';
+import { checkLaunchMetadata, prepareSmokeTemplateRuntime } from './template-runtime.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const output = resolve(process.argv[2]);
@@ -38,9 +38,14 @@ for (const id of selection === 'all' ? ['ui-color-picker', 'ui-launcher'] : []) 
   mkdirSync(work);
   try {
     cpSync(join(root, 'templates', id), project, { recursive: true, filter: path => !/(?:^|[/\\])(?:node_modules|build|artifacts|\.hutch|target)(?:[/\\]|$)/.test(path) });
-    prepareSmokeTemplateRuntime({ project, output: work });
+    const installerTarget = os === 'win' || os === 'linux';
+    const probeLaunch = installerTarget && id === 'ui-launcher';
+    prepareSmokeTemplateRuntime({ project, output: work, probeLaunch });
     await run(hutch, ['run', '--if-configured', 'install'], { cwd: project, env, log: join(work, 'install.log') });
     await run(hutch, ['electrobun', 'build', '--env=dev'], { cwd: project, env, log: join(work, 'build.log'), timeout: 900_000 });
+    if (installerTarget) {
+      checkLaunchMetadata(join(project, 'build', `dev-${os}-${process.arch}`, `${id}-dev`, 'Resources'), probeLaunch);
+    }
     results.push({ name: `${id} (build)`, status: 'passed' });
   } catch (error) {
     results.push({ name: `${id} (build)`, status: 'failed', error: error.message });

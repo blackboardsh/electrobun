@@ -37,6 +37,31 @@ class TestStudio(unittest.TestCase):
                 if i % 8:
                     self.assertEqual(launches[i:i+4], launches[i-4:i][::-1])
 
+    def test_size_breakdown_preserves_binary_and_resources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            original = bytes.fromhex("cffaedfe") + b"debug symbols"
+            for name in ("MacOS/spark", "Resources/fixture"):
+                path = root / "Contents" / name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(original)
+            def strip(command, **options):
+                self.assertTrue(options["check"])
+                self.assertEqual(command[-1], root / "Contents/MacOS/spark")
+                self.assertNotIn(root, command[-2].parents)
+                command[-2].write_bytes(original[:4])
+            with patch("studio.subprocess.run", side_effect=strip) as run:
+                result = studio.bundle_sizes(root)
+            run.assert_called_once()
+            self.assertEqual(result["totals"]["bytes"], 2 * len(original))
+            self.assertEqual(result["totals"]["strippedBytes"], len(original) + 4)
+            self.assertEqual(result["files"]["Contents/Resources/fixture"]["strippedBytes"], len(original))
+            self.assertEqual(result["totals"]["gzipBytes"], sum(r["gzipBytes"] for r in result["files"].values()))
+            self.assertEqual((root / "Contents/MacOS/spark").read_bytes(), original)
+            with patch("studio.subprocess.run", side_effect=subprocess.CalledProcessError(1, "strip")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    studio.bundle_sizes(root)
+
     def test_paired_report(self):
         compilers = []
         launches = []

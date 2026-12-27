@@ -21,6 +21,7 @@ import {
 	updateReleaseWorkflowPins,
 } from "./sync-release-toolchain-pins.mjs";
 
+const projectNames = ["kitchen", "docs", "compiler"];
 const oldPins = { hutch: "0.23.0", cottontail: "0.5.0", appCottontail: "0.4.0", pairedCottontail: "0.4.1" };
 const newPins = { hutch: "0.24.0", cottontail: "0.6.0+release.1", appCottontail: "0.5.1", pairedCottontail: "0.5.0" };
 
@@ -54,6 +55,7 @@ function createRepositoryFixture(t, options = {}) {
 	const packageDir = join(root, "package");
 	const kitchenDir = join(root, "kitchen");
 	const sharedDir = join(packageDir, "src", "shared");
+	const compilerDir = join(root, ".github", "actions", "managed-compiler");
 	const workflowDir = join(root, ".github", "workflows");
 	const resolverDir = join(root, "npm", "electrobun", "bin");
 	const migrationGuideDir = join(
@@ -69,6 +71,7 @@ function createRepositoryFixture(t, options = {}) {
 		packageDir,
 		kitchenDir,
 		sharedDir,
+		compilerDir,
 		workflowDir,
 		resolverDir,
 		migrationGuideDir,
@@ -80,6 +83,7 @@ function createRepositoryFixture(t, options = {}) {
 		appVersion: join(sharedDir, "cottontail-version.ts"),
 		workflow: join(workflowDir, "release.yml"),
 		resolver: join(resolverDir, "resolve-hutch.cjs"),
+		compiler: join(compilerDir, "hutch.config.ts"),
 		kitchen: join(kitchenDir, "hutch.config.ts"),
 		docs: join(root, "docs", "hutch.config.ts"),
 		migrationGuide: join(migrationGuideDir, "migrating-to-v2.mdx"),
@@ -95,7 +99,7 @@ function createRepositoryFixture(t, options = {}) {
 		options.appVersion ?? `export const COTTONTAIL_VERSION = "${newPins.appCottontail}";\n`,
 	);
 	writeFileSync(paths.resolver, options.resolver ?? resolver());
-	for (const project of ["kitchen", "docs"]) {
+	for (const project of projectNames) {
 		writeFileSync(paths[project], options[project] ?? projectConfig(project));
 	}
 	writeFileSync(
@@ -123,6 +127,7 @@ test("pin synchronization is atomic per file and reaches a fixed point", (t) => 
 			"npm/electrobun/bin/resolve-hutch.cjs",
 			"kitchen/hutch.config.ts",
 			"docs/hutch.config.ts",
+			".github/actions/managed-compiler/hutch.config.ts",
 			"docs/src/content/docs/electrobun/guides/migrating-to-v2.mdx",
 		],
 	});
@@ -138,7 +143,7 @@ test("pin synchronization is atomic per file and reaches a fixed point", (t) => 
 		readFileSync(fixture.paths.migrationGuide, "utf8"),
 		migrationGuide(newPins.hutch),
 	);
-	for (const project of ["kitchen", "docs"]) {
+	for (const project of projectNames) {
 		assert.equal(readFileSync(fixture.paths[project], "utf8"), projectConfig(project, newPins));
 	}
 	assert.equal(statSync(fixture.paths.workflow).mode & 0o777, workflowMode);
@@ -156,6 +161,15 @@ test("pin synchronization is atomic per file and reaches a fixed point", (t) => 
 
 	const second = syncReleaseToolchainPins(fixture.root);
 	assert.deepEqual(second, { pins: newPins, changed: [] });
+});
+
+test("the managed compiler retains its independently pinned seed devkit", (t) => {
+	const fixture = createRepositoryFixture(t);
+	const seed = 'export default { electrobun: { version: "2.0.9-beta.47" } };';
+	writeFileSync(fixture.paths.compiler, `// @hutch cli=${oldPins.hutch} cottontail=${oldPins.cottontail}\n${seed}`);
+	syncReleaseToolchainPins(fixture.root);
+	assert.equal(readFileSync(fixture.paths.compiler, "utf8"),
+		`// @hutch cli=${newPins.hutch} cottontail=${newPins.cottontail}\n${seed}`);
 });
 
 test("build pin synchronization preserves the independent app runtime pin", (t) => {
@@ -183,11 +197,12 @@ test("prerelease pins preserve the documented stable install until a stable pin 
 			"npm/electrobun/bin/resolve-hutch.cjs",
 			"kitchen/hutch.config.ts",
 			"docs/hutch.config.ts",
+			".github/actions/managed-compiler/hutch.config.ts",
 		],
 	});
 	assert.equal(readFileSync(fixture.paths.workflow, "utf8"), workflow(prereleasePins));
 	assert.equal(readFileSync(fixture.paths.resolver, "utf8"), resolver(prereleasePins.hutch));
-	for (const project of ["kitchen", "docs"]) {
+	for (const project of projectNames) {
 		assert.equal(readFileSync(fixture.paths[project], "utf8"), projectConfig(project, prereleasePins));
 	}
 	assert.equal(readFileSync(fixture.paths.migrationGuide, "utf8"), documentedInstall);
@@ -206,6 +221,7 @@ test("prerelease pins preserve the documented stable install until a stable pin 
 			"npm/electrobun/bin/resolve-hutch.cjs",
 			"kitchen/hutch.config.ts",
 			"docs/hutch.config.ts",
+			".github/actions/managed-compiler/hutch.config.ts",
 			"docs/src/content/docs/electrobun/guides/migrating-to-v2.mdx",
 		],
 	});
@@ -269,12 +285,12 @@ test("pin synchronization validates every target before mutating any", (t) => {
 test("project pin synchronization preserves file contents, modes, and Windows line endings", (t) => {
 	const suffix = '\r\n// Project-specific settings: café\r\nexport default { scripts: { build: "hutch build.ts" } };\r\n';
 	const source = `// @hutch cli=${oldPins.hutch} cottontail=${oldPins.cottontail}${suffix}`;
-	const fixture = createRepositoryFixture(t, { kitchen: source, docs: source });
+	const fixture = createRepositoryFixture(t, { kitchen: source, docs: source, compiler: source });
 	chmodSync(fixture.paths.kitchen, 0o640);
 	chmodSync(fixture.paths.docs, 0o600);
-	const modes = ["kitchen", "docs"].map((project) => statSync(fixture.paths[project]).mode & 0o777);
+	const modes = projectNames.map((project) => statSync(fixture.paths[project]).mode & 0o777);
 	syncReleaseToolchainPins(fixture.root);
-	for (const [index, project] of ["kitchen", "docs"].entries()) {
+	for (const [index, project] of projectNames.entries()) {
 		assert.equal(readFileSync(fixture.paths[project], "utf8"),
 			`// @hutch cli=${newPins.hutch} cottontail=${newPins.cottontail}${suffix}`);
 		assert.equal(statSync(fixture.paths[project]).mode & 0o777, modes[index]);
@@ -282,7 +298,7 @@ test("project pin synchronization preserves file contents, modes, and Windows li
 });
 
 test("malformed project pragmas prevent every pin mutation", (t) => {
-	for (const project of ["kitchen", "docs"]) {
+	for (const project of projectNames) {
 		const fixture = createRepositoryFixture(t, { [project]: projectConfig(project, { ...oldPins, hutch: "latest" }) });
 		const originals = Object.entries(fixture.paths).map(([name, path]) => [name, readFileSync(path, "utf8")]);
 		assert.throws(() => syncReleaseToolchainPins(fixture.root), /Hutch pin must be an exact SemVer/);

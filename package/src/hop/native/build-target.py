@@ -100,16 +100,19 @@ def main():
     if args.stage_devkit:
         stage = args.stage_devkit.resolve()
         stage.mkdir(parents=True, exist_ok=True)
-        run(ZIG, "build", *flags, "-Dbundle-thunder=false", *sdk_flags, cwd=dest)
+        run(ZIG, "build", *flags, "-Dbundle-thunder=false", "-Dwith-worker=true", *sdk_flags, cwd=dest)
         # Static guests have their own runner. Never enable the interpreter
         # or JIT when a releaseFast application is missing its native library.
         for thunder in ["true", "false"]:
             run(ZIG, "build", "-Dtarget=" + zig_target, "-Doptimize=ReleaseFast", "-Daot=true",
                 "-Dbundle-thunder=" + thunder, *sdk_flags, cwd=dest)
-        for name in ["hop", "hop-ui", "hop-fast", "hop-ui-fast"]:
+        for name in ["hop", "hop-ui", "hop-fast", "hop-ui-fast", "spark-worker"]:
             exe = name + (".exe" if win else "")
             shutil.copy2(dest / "zig-out/bin" / exe, stage / exe)
         run("node", SRC / "browser/hop/build-compiler.mjs", stage / "hop-compiler.mjs")
+        if (args.os, args.arch) == (SYSTEM, ARCH):
+            run("node", HERE / "test-worker.mjs", stage / ("spark-worker.exe" if win else "spark-worker"),
+                stage / "hop-compiler.mjs")
         shutil.copyfile(HERE / "spark-bundle.mjs", stage / "spark-bundle.mjs")
         tools = stage / "spark-aot"
         tools.mkdir(exist_ok=True)

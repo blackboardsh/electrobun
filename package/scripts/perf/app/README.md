@@ -102,3 +102,25 @@ baseline for adjacent launches of the same guest mode, in the original metric
 units. The report includes the median difference, median absolute deviation
 and counts above or below zero. A difference between overall medians can have
 the opposite sign. Repeat noisy comparisons before interpreting them.
+
+### Bundle size attribution
+
+Add `--size-breakdown` to an app run on macOS with Xcode Command Line Tools.
+After all timed launches, `bundleSizes` lists per-file sizes and totals by
+mode for each kit. The runner uses `strip -S -x` on scratch copies of Mach-O
+binaries in Contents/MacOS and compresses each file separately with gzip
+level 6. Resources count unchanged in the stripped total. Use this estimate
+to identify which components grew. It excludes archive metadata and any
+subsequent signing changes. The measured apps stay intact.
+
+### macOS release symbols
+
+The release job saves original copies of Core, the native wrapper, hop
+and hop-ui in the `macos-runtime-symbols-<arch>-<attempt>` Actions artifact.
+Download the originals during the workflow's artifact retention period if
+you need long-term crash symbolication. Check the binary UUID in the crash
+report against `xcrun dwarfdump --uuid` on the original before using
+`atos -o <original> -l <load-address> <program-counter>`. The Spark executable
+in an app may be a renamed hop or hop-ui. The optimizer leaves both fast
+runners unchanged. Original files retain local symbols that the compiler
+emitted. They do not add source line information absent from the build.

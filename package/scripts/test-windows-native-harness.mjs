@@ -13,6 +13,10 @@ export const nativeHarnessTests = [
   "src/shared/cef-response-filter.test.ts",
   "src/shared/menu-commands.test.ts",
   "src/shared/ui-ime.test.ts",
+  "src/shared/windows-save-as.test.ts",
+  "src/shared/windows-secret.test.ts",
+  "src/shared/windows-power.test.ts",
+  "src/shared/windows-tray.test.ts",
 ];
 
 // Keep this diagnostic independent of the devkit, package installation, and

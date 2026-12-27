@@ -2,6 +2,7 @@
 """Measure the packaged Component Studio Spark child on macOS. See README.md."""
 import argparse
 import ctypes
+import gzip
 import hashlib
 import json
 import math
@@ -91,6 +92,32 @@ def compile_fixture(kit, work, template, env):
     subprocess.run(["node", kit / "hop-compiler.mjs", template / "main.ts", resources / "main.wasm"],
                    check=True, stdout=sys.stderr, env=env, timeout=120)
     return resources
+
+
+def bundle_sizes(app):
+    """Estimate transfer sizes after timing. Never modify or execute stripped files."""
+    rows = {}
+    with tempfile.TemporaryDirectory(prefix="studio-strip-") as scratch:
+        stripped = Path(scratch) / "binary"
+        for path in sorted(app.rglob("*")):
+            if not path.is_file():
+                continue
+            original = path.read_bytes()
+            payload = original
+            # Only Mach-O files in the app's executable directory. Preserve all resources.
+            if path.parent == app / "Contents/MacOS" and original[:4] in (
+                    bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe"), bytes.fromhex("cafebabf")):
+                subprocess.run(["xcrun", "strip", "-S", "-x", "-o", stripped, path],
+                               timeout=60, check=True, stdout=sys.stderr)
+                payload = stripped.read_bytes()
+                stripped.unlink()
+            rows[path.relative_to(app).as_posix()] = {
+                "bytes": len(original), "gzipBytes": len(gzip.compress(original, compresslevel=6, mtime=0)),
+                "strippedBytes": len(payload),
+                "strippedGzipBytes": len(gzip.compress(payload, compresslevel=6, mtime=0)),
+            }
+    totals = {key: sum(row[key] for row in rows.values()) for key in next(iter(rows.values()), {})}
+    return {"totals": totals, "files": rows}
 
 
 def digest(path):
@@ -257,6 +284,7 @@ def main():
     parser.add_argument("--samples", type=int, default=5, help="Measured rounds per kit and mode")
     parser.add_argument("--idle-seconds", type=float, default=5)
     parser.add_argument("--mode", choices=(*MODES, "both"), default="both")
+    parser.add_argument("--size-breakdown", action="store_true", help="Report per-file raw, stripped and gzip sizes")
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--input", action="store_true",
                         help="Use an instrumented button app instead of idle Component Studio")
@@ -315,6 +343,8 @@ def main():
                 values["bundle_bytes"] = sizes[role, mode]
             results[role]["samples"].append(row)
         for role, result in results.items():
+            if args.size_breakdown:
+                result["bundleSizes"] = {mode: bundle_sizes(app) for mode, app in apps[role].items()}
             binaries = {
                 mode: {f.name: digest(f) for f in sorted((app / "Contents/MacOS").iterdir()) if f.is_file()}
                 for mode, app in apps[role].items()

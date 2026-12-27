@@ -201,7 +201,7 @@ the callback.
 ## Application events
 
 Current application event names are `application-menu-clicked`,
-`context-menu-clicked`, `open-url`, `reopen`, and `before-quit`.
+`context-menu-clicked`, `launch`, `second-instance`, `open-url`, `reopen`, and `before-quit`.
 
 ```ts
 import Electrobun from "electrobun/main";
@@ -209,7 +209,7 @@ import Electrobun from "electrobun/main";
 Electrobun.events.on("open-url", (event) => {
   const data = event.data as { url: string };
   const url = new URL(data.url);
-  console.log(url.protocol, url.pathname);
+  // Validate the scheme and route before acting on the URL.
 });
 
 Electrobun.events.on("before-quit", (event) => {
@@ -220,9 +220,10 @@ Electrobun.events.on("before-quit", (event) => {
 });
 ```
 
-On macOS, custom schemes and associated files arrive through `open-url`; files
-use `file://` URLs. Configure them with `app.urlSchemes` and
-`app.fileAssociations`.
+On macOS, Windows and Linux, registered schemes and associated files arrive
+through `open-url` or [launch events](#launch-events). Files use `file:` URLs.
+See [build configuration](/electrobun/apis/cli/build-configuration/#url-schemes)
+for installer requirements and per-platform registration.
 
 ## Window events
 
@@ -270,3 +271,42 @@ Do not put awaited cleanup after an `await` inside `before-quit` and assume it
 will delay shutdown. Complete required asynchronous persistence before allowing
 the quit, or cancel and explicitly retry the quit after cleanup finishes.
 </Aside>
+
+## Launch events
+
+In a trusted Bun or Cottontail main process, `app.on("launch", handler)`
+delivers a discriminated payload. `Electrobun.events.on("launch", handler)`
+exposes the same value as `event.data`.
+
+```ts
+import { app } from "electrobun/main";
+
+const unsubscribe = app.on("launch", (event) => {
+  switch (event.kind) {
+    case "url":
+    case "file":
+      // event.url retains percent encoding. Validate it before use.
+      break;
+    case "second-instance":
+      // event.argv contains the application arguments.
+      // event.cwd is the secondary's original working directory.
+      break;
+  }
+});
+```
+
+The existing `open-url` event still receives `{ url }` for both URL and
+file opens. The `second-instance` event receives `{ argv, cwd }` after
+[opting in to instance ownership](/electrobun/apis/app/#opt-in-to-one-instance-per-profile).
+Choose the combined event or the specific events. If both are subscribed,
+both listeners run. Each open is consumed once, even when two identical
+URLs arrive in succession. The SDK retains unmatched events for late
+listeners within a bounded queue. It does not replay previously handled
+events to newly added listeners. Call the function returned by `app.on`
+to unsubscribe.
+
+Keep launch payloads out of logs and untrusted web content. URLs can carry
+credentials. Check `app.launchEventsAvailable` for Core support. Older Core
+builds still load, but their borrowed URL strings expire before asynchronous
+JavaScript callbacks can safely use them. Rebuild with a matching Core and
+SDK for launch event delivery.

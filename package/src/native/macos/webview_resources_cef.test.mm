@@ -1,0 +1,99 @@
+// Standalone packaged CEF probe. The native callbacks model a host whose
+// headers and body arrive asynchronously and whose reads are short.
+#include "nativeWrapper.mm"
+#include <cassert>
+
+static std::atomic<unsigned> opens, closes, offset;
+static EBResourceReady resume;
+static unsigned commits, responses;
+
+static uint32_t openMock(uint32_t id, const char *origin, bool trusted, const char *url,
+                         const char *range, EBResourceReady ready, uint64_t *request) {
+  assert(id == 6 && trusted && !strcmp(origin, "views://fixture"));
+  assert(!strcmp(url, "views://fixture/__electrobun_resource/file"));
+  ++opens;
+  assert(!strcmp(range, "bytes=2-5") && opens == 1);
+  *request = 1;
+  resume = ready;
+  return 0;
+}
+
+static uint32_t readMock(uint64_t id, EBResourceHeaders *headers, uint8_t *dst,
+                         uint32_t capacity, uint32_t *count) {
+  static bool deferredHeaders = false, deferredBody = false;
+  bool &deferred = headers ? deferredHeaders : deferredBody;
+  if (!deferred) {
+    deferred = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{ resume(id); });
+    return 8;
+  }
+  if (headers) {
+    *headers = {8, 2, 4, 206, "text/plain"};
+  } else {
+    *count = std::min(2u, std::min(capacity, 4u - offset));
+    memcpy(dst, &"CDEF"[offset], *count);
+    offset += *count;
+  }
+  return 0;
+}
+
+static void closeMock(uint64_t id) {
+  assert(id == 1 && offset == 4);
+  ++closes;
+}
+
+static void lifecycleEvent(uint32_t id, uint32_t phase, const char *url, int32_t, const char *) {
+  if (phase == lifecycle::committed && !strcmp(url, "views://fixture/index.html")) ++commits;
+  if (phase == lifecycle::redirected) abort(); // No spurious redirects to about:blank.
+}
+
+static void listener(uint32_t id, const char *text) {
+  fprintf(stderr, "Resource probe %s\n", text);
+  if (!strcmp(text, "iframe-denied")) responses |= 1;
+  else if (!strcmp(text, "range-ok") && commits == 1) responses |= 2;
+  else if (!strcmp(text, "reload-denied") && commits == 2) responses |= 4;
+  else abort();
+}
+
+int main(int argc, char **argv) {
+  @autoreleasepool {
+    [ElectrobunNSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    CefSettings settings;
+    settings.no_sandbox = true;
+    settings.windowless_rendering_enabled = true;
+    NSString *container = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents"];
+    CefString(&settings.root_cache_path) = [container stringByAppendingPathComponent:@"profile"].UTF8String;
+    CefString(&settings.browser_subprocess_path) = [container stringByAppendingPathComponent:
+        @"Frameworks/Fixture Helper.app/Contents/MacOS/Fixture Helper"].UTF8String;
+    CefString(&settings.framework_dir_path) = [container stringByAppendingPathComponent:
+        @"Frameworks/Chromium Embedded Framework.framework"].UTF8String;
+    CefString(&settings.main_bundle_path) = NSBundle.mainBundle.bundlePath.UTF8String;
+    CefMainArgs args(argc, argv);
+    g_app = new ElectrobunApp();
+    if (!CefInitialize(args, settings, g_app, nullptr)) return 2;
+    globalAbstractViews = [NSMutableDictionary new];
+    useCEF = true;
+    NSRect bounds = NSMakeRect(0, 0, 320, 200);
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:bounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = [[ContainerView alloc] initWithFrame:bounds];
+    auto view = initWebview(6, window, "cef", "", 0, 0, 320, 200, false, "", nullptr,
+                            nullptr, listener, nullptr, nullptr, "", "", "", true, true);
+    setWebviewLifecycleHandler(lifecycleEvent);
+    uint32_t result = electrobunNativeInstallWebviewResources(
+        6, "views://fixture", openMock, readMock, closeMock);
+    assert(result == 0);
+    [view loadURL:"views://fixture/index.html"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      webviewRemove(view);
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        CefQuitMessageLoop();
+      });
+    });
+    CefRunMessageLoop();
+    CefShutdown();
+    return responses == 7 && opens == 1 && closes == 1 ? 0 : 3;
+  }
+}

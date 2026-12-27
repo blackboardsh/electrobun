@@ -1,4 +1,5 @@
 import ElectrobunEvent from "./event";
+import type { LaunchEvent, SecondInstance } from "../proc/launch";
 import type { NotificationClick } from "../core/notificationOptions";
 
 type MenuClickedData = { id?: number; action: string; data?: unknown };
@@ -17,6 +18,9 @@ export default {
 			"context-menu-clicked",
 			data,
 		),
+	launch: (data: LaunchEvent) => new ElectrobunEvent<LaunchEvent, void>("launch", data),
+	secondInstance: (data: SecondInstance) =>
+		new ElectrobunEvent<SecondInstance, void>("second-instance", data),
 	openUrl: (data: OpenUrlData) =>
 		new ElectrobunEvent<OpenUrlData, void>("open-url", data),
 	notificationClicked: (data: NotificationClick) =>

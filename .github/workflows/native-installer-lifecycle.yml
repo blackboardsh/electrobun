@@ -7,6 +7,10 @@ on:
         description: Exact source commit or ref to validate
         required: true
         type: string
+      installed_launch:
+        description: Also test installed Core cold and warm delivery via GIO or ShellExecute
+        type: boolean
+        default: false
 
 # CI exercises Bun; Cottontail remains available in shipped artifacts.
 env:
@@ -46,7 +50,9 @@ jobs:
     # Keep logical matrix targets stable for test selection and artifact names.
     # Linux targets use Namespace; macOS and Windows stay on GitHub as whole targets.
     runs-on: ${{ matrix.runner == 'ubuntu-24.04' && 'namespace-profile-linux-x64' || matrix.runner == 'ubuntu-24.04-arm' && 'namespace-profile-linux-arm' || matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.installed_launch && 35 || 20 }}
+    env:
+      ELECTROBUN_TEST_INSTALLED_LAUNCH: ${{ inputs.installed_launch && '1' || '0' }}
     defaults:
       run:
         working-directory: package/src/extractor
@@ -92,9 +98,23 @@ jobs:
         run: |
           zig build -Dtarget=${{ matrix.target }} -Dcpu=baseline -Doptimize=ReleaseFast -j2 --summary all
           if ($LASTEXITCODE -ne 0) { throw "Native installer build failed" }
+      - name: Build native launcher, Core and installed launch fixture
+        if: inputs.installed_launch
+        shell: bash
+        run: |
+          target=${{ matrix.target }}
+          for component in launcher core; do
+            (cd "../$component" && zig build -Dtarget="$target" -Dcpu=baseline -Doptimize=ReleaseSmall -j2 --summary all)
+          done
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            suffix=.exe
+            zig cc -target "$target" -Os -municode installed-shell-open.c -lshell32 -lole32 -o zig-out/bin/shell-open.exe
+          fi
+          zig build-exe -target "$target" -O ReleaseSmall -lc installed-launch.zig -femit-bin="zig-out/bin/main$suffix"
       - name: Verify normal Linux installer lifecycle
         if: runner.os == 'Linux'
-        timeout-minutes: 10
+        timeout-minutes: ${{ inputs.installed_launch && 15 || 10 }}
         shell: bash
         env:
           ELECTROBUN_REQUIRE_NORMAL_INSTALLER: '1'
@@ -108,7 +128,7 @@ jobs:
           '
       - name: Verify normal Windows installer lifecycle
         if: runner.os == 'Windows'
-        timeout-minutes: 10
+        timeout-minutes: ${{ inputs.installed_launch && 15 || 10 }}
         shell: pwsh
         env:
           ELECTROBUN_REQUIRE_NORMAL_INSTALLER: '1'
