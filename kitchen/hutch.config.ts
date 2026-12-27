@@ -1,4 +1,4 @@
-// @hutch cli=0.32.0-canary.8 cottontail=0.7.3
+// @hutch cli=0.32.0-canary.9 cottontail=0.7.3
 
 // Kitchen tooling uses Hutch's Bun runner, except for the node:test suites.
 const tooling = [
@@ -21,7 +21,7 @@ const tooling = [
 
 export default {
 	electrobun: {
-		version: "2.0.9-beta.57",
+		version: "2.0.9-beta.58",
 	},
 	packageManager: "npm",
 	scripts: {
