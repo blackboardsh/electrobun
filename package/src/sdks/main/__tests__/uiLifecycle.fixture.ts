@@ -1,3 +1,4 @@
+import type { NativeEvent } from "../ui/document";
 import { mock } from "bun:test";
 import { cleanup } from "../../../shared/warren/reactive";
 import assert from "node:assert/strict";
@@ -88,9 +89,11 @@ const doc = new UIDocument(99);
 const listening = (doc as unknown as { listening: Map<number, WeakRef<object>> }).listening;
 const panel = doc.body.appendChild(doc.createElement("div"));
 const input = panel.appendChild(doc.createElement("input"));
-input.value = "example";
-doc.flush();
 const noop = () => {};
+input.addEventListener("input", noop);
+input.value = "example";
+assert.equal(doc.valueCache.size, 1);
+doc.flush();
 const listener = { handleEvent: noop };
 input.addEventListener("mousedown", listener);
 input.addEventListener("pointerdown", noop);
@@ -102,14 +105,40 @@ assert.equal(doc.valueCache.size, 0);
 doc.body.appendChild(panel);
 assert.equal(listening.get(input.id)?.deref(), input);
 doc.flush();
+input.removeEventListener("input", noop);
+doc.flush();
 input.removeEventListener("pointerdown", noop);
 assert.equal(doc.buf.len, 6);
 assert.equal(doc.buf.bytes[0], 11);
 assert.equal(listening.size, 0);
+for (const type of ["input", "change"]) {
+	input.addEventListener(type, noop);
+	const edit = { data: "original" } as NativeEvent;
+	input.fire(type, edit);
+	doc.flush();
+	input.value = "original";
+	assert.equal(doc.buf.len, 0); // Controlled echoes must not overwrite newer typing.
+	input.removeEventListener(type, noop);
+	doc.flush();
+	input.fire(type, edit); // A late event must not repopulate the cache.
+	assert.equal(doc.valueCache.size, 0);
+	// Native edits now happen without sending any events to JS.
+	input.value = "original";
+	assert.equal(doc.buf.bytes[0], 13);
+	assert.ok(doc.buf.len > 0);
+	doc.flush();
+	input.value = "original";
+	assert.ok(doc.buf.len > 0);
+	input.addEventListener(type, noop);
+	doc.flush();
+	input.value = "original";
+	assert.ok(doc.buf.len > 0);
+	input.removeEventListener(type, noop);
+}
 for (let i = 0; i < 10000; i++) {
 	const el = doc.body.appendChild(doc.createElement("input"));
-	el.value = String(i);
 	el.addEventListener("input", noop);
+	el.value = String(i);
 	el.removeEventListener("input", noop);
 	el.remove();
 }

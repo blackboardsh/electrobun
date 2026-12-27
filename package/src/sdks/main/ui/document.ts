@@ -381,10 +381,13 @@ export class NativeElement extends NativeNode {
 		// handled after the fact, so by then the user may have typed more:
 		// writing the echo would undo those keystrokes. The engine already
 		// holds the value it last reported (or that was last set), so skip it.
-		if (this.ownerDocument.valueCache.get(this.id) === s) return;
+		// Without a value listener, native edits go unreported and even a
+		// repeated assignment may need to restore the previous value.
+		const observing = this.listeners.has("input") || this.listeners.has("change");
+		if (observing && this.ownerDocument.valueCache.get(this.id) === s) return;
 		this.ownerDocument.cmd(Op.setValue).u32(this.id);
 		this.ownerDocument.buf.str(s);
-		this.ownerDocument.valueCache.set(this.id, s);
+		if (observing) this.ownerDocument.valueCache.set(this.id, s);
 	}
 	get checked(): boolean {
 		return this.ownerDocument.readChecked(this);
@@ -453,6 +456,8 @@ export class NativeElement extends NativeNode {
 	fire(type: string, ev: NativeEvent): void {
 		const set = this.listeners.get(type);
 		if (!set) return;
+		// A queued event can outlive its subscription. Only cache delivered values.
+		if (type === "input" || type === "change") this.ownerDocument.valueCache.set(this.id, ev.data);
 		for (const fn of Array.from(set)) {
 			try {
 				if (typeof fn === "function") fn(ev);
@@ -607,6 +612,7 @@ export class NativeDocument {
 	unlisten(el: NativeElement, name: string, remaining: Iterable<string>): void {
 		const t = this.eventType(name);
 		if (t < 0) return;
+		if (name === "input" || name === "change") this.valueCache.delete(el.id);
 		this.cmd(Op.unlisten).u32(el.id);
 		this.buf.u8(t);
 		for (const other of remaining) if (this.eventType(other) >= 0) return;
@@ -690,7 +696,6 @@ export class NativeDocument {
 				const data = str();
 				const cur = this.listening.get(current)?.deref() ?? null;
 				if (!cur || this.stopped.has(serial)) continue;
-				if (type === "input" || type === "change") this.valueCache.set(current, data);
 				const doc = this;
 				const ev: NativeEvent = {
 					type,
