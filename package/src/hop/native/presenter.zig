@@ -4,7 +4,10 @@ const ui = @import("electrobun_ui");
 const host = ui.host_electrobun;
 const profile = host.frame_profile;
 const Alarm = @import("timers.zig").Alarm(wake);
-const alloc = std.heap.c_allocator;
+const submission = @import("component_device.zig");
+const os = @import("builtin").os.tag;
+const component_ui = @import("hop_options").component_ui;
+extern fn thunderComponentPresented(slot: u32, software: bool) void;
 extern fn thunderUISoftware(u32) bool;
 extern fn thunderUIInit(u32, *anyopaque, bool) bool;
 extern fn thunderAtlas(u32, u32, u32, u32, u32, u32, [*]const u8) void;
@@ -21,8 +24,8 @@ const Slot = struct {
     deadlines: profile.Deadlines = .{},
     queue: profile.FrameQueue = .{},
     counters: profile.Counters = .{},
-    renderer: ?ui.gpu.Renderer = null,
-    surface: ui.damage.Surface = .init(alloc),
+    device: ?*submission.Device = null,
+    state: submission.State = .{},
 };
 var slots: [33]Slot = @splat(.{});
 
@@ -72,7 +75,10 @@ fn Callbacks(comptime slot: u32) type {
     return struct {
         fn upload(kind: u32, x: u32, y: u32, w: u32, h: u32, bytes: [*]const u8) callconv(.c) void {
             if (slots[slot].queue.counters) |p| p.atlas_bytes += @as(u64, w) * h * (if (kind == 0) @as(u64, 1) else 4);
-            thunderAtlas(slot, kind, x, y, w, h, bytes);
+            if (component_ui) {
+                if (slots[slot].device) |device| device.atlas(kind, x, y, w, h, bytes);
+            }
+            if (os == .macos) thunderAtlas(slot, kind, x, y, w, h, bytes);
         }
         fn paint(engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
             const p = slots[slot].queue.counters orelse return draw(slot, engine, w, h, scale);
@@ -100,7 +106,11 @@ fn Callbacks(comptime slot: u32) type {
                 engine.host_ticks_caret = true;
             }
             if (s.deadlines.schedule(time, engine.caretBlinkDelay(), s.queue.counters != null)) rearm();
-            if (@import("builtin").os.tag == .macos) return false;
+            if (os == .macos) return false;
+            // WM_PAINT can expose a retained GDI frame without a UI mutation.
+            if (component_ui and os == .windows) {
+                if (s.device) |device| device.repaint(&s.state);
+            }
             return s.overlay_scene and thunderOverlayFrame(slot, time, w, h, scale);
         }
         fn dispose() void {
@@ -144,9 +154,13 @@ pub fn attachChild(id: u32, view: *anyopaque, handle: i32, has_gpu: bool) ?u32 {
     return null;
 }
 fn attachSlot(slot: u32, id: u32, view: *anyopaque, handle: i32, passes: bool) bool {
-    if (slots[slot].live or !thunderUIInit(slot, view, passes)) return false;
+    if (slots[slot].live) return false;
+    // Programmable overlays own the same swapchain as their scene. Ordinary
+    // windows and independent scene children use the SDK component device.
+    const device = if (component_ui and !passes) submission.Device.create(slot, view) else null;
+    if (device == null and !thunderUIInit(slot, view, passes)) return false;
     const s = &slots[slot];
-    s.* = .{ .live = true, .owner = handle, .id = id, .overlay_scene = passes };
+    s.* = .{ .live = true, .owner = handle, .id = id, .overlay_scene = passes, .device = device };
     if (std.c.getenv("HOP_UI_PROFILE")) |value| {
         if (std.mem.eql(u8, std.mem.span(value), "1")) s.queue.counters = &s.counters;
     }
@@ -165,63 +179,58 @@ fn release(slot: u32) void {
     if (s.previous_caret) |old| {
         if (ui.capi.engine(s.id)) |engine| engine.host_ticks_caret = old;
     }
-    if (slots[slot].renderer) |*r| r.deinitSinglePass();
-    slots[slot].surface.reset();
+    s.state.deinit();
+    if (component_ui) {
+        if (s.device) |device| device.destroy();
+    }
     slots[slot] = .{};
     rearm();
     thunderUIRelease(slot);
 }
-fn draw(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
-    if (@import("builtin").os.tag != .macos or thunderUISoftware(slot)) return drawRaster(slot, engine, w, h, scale);
-    const renderer = &slots[slot].renderer;
-    if (renderer.* == null) {
-        renderer.* = ui.gpu.Renderer.initBrowser(alloc, engine.fonts);
-        const uploads = comptime blk: {
-            var list: [slots.len]@FieldType(ui.gpu.Renderer, "atlas_upload") = undefined;
-            for (0..slots.len) |i| list[i] = Callbacks(i).upload;
-            break :blk list;
-        };
-        renderer.*.?.atlas_upload = uploads[slot];
-    }
-    const gpu = &renderer.*.?;
-    gpu.configureNativeFrame(&engine.images, w, h);
-    const bytes = gpu.browserFrame(&engine.dl, w, h, scale) catch |err| switch (err) {
-        error.RequiresCPU => {
-            return drawRaster(slot, engine, w, h, scale);
-        },
-        else => return err,
-    };
-    // All pointers are borrowed for the synchronous submission only.
-    const images = gpu.image_draws.items;
-    const layers = gpu.layer_commands.items;
-    if (!thunderUIMetalRender(slot, w, h, scale, bytes.ptr, bytes.len, images.ptr, images.len, layers.ptr, layers.len)) return drawRaster(slot, engine, w, h, scale);
-    if (slots[slot].queue.counters) |p| {
-        p.frame_bytes += bytes.len;
-        p.metal += 1;
-        p.gpu += 1;
-    }
-    if (slots[slot].surface.renderer != null) slots[slot].surface.reset();
-}
 
-fn drawRaster(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
-    const surface = &slots[slot].surface;
-    const image = try surface.draw(engine, w, h, scale);
-    const regions = surface.damage.rects();
-    // Native exposure can force a repaint even with no document change.
-    // In that case submit the whole frame to restore the layer contents.
-    const transferred = if (@import("builtin").os.tag == .macos and regions.len != 0 and thunderUISoftware(slot))
-        thunderUIBitmapRegions(slot, w, h, image.px.ptr, image.px.len, regions.ptr, regions.len)
-    else if (thunderUIRender(slot, w, h, scale, image.px.ptr, image.px.len, true))
-        image.px.len
-    else
-        0;
-    if (transferred == 0) {
-        surface.invalidate();
-        return error.RasterPresent;
+// Metal shares its host view with scene layers. On Windows and Linux, the
+// original Thunder surface remains responsible for programmable overlays.
+const Thunder = struct {
+    slot: u32,
+
+    pub fn software(self: Thunder) bool {
+        return os != .macos or thunderUISoftware(self.slot);
     }
-    if (slots[slot].queue.counters) |p| {
-        p.frame_bytes += transferred;
-        p.cpu += 1;
-        for (regions) |rect| p.dirty_pixels += @as(u64, rect[2]) * rect[3];
+
+    pub fn render(self: Thunder, w: u32, h: u32, scale: f32, bytes: []const u8, gpu: *ui.gpu.Renderer) bool {
+        if (os != .macos) return false;
+        const images = gpu.image_draws.items;
+        const layers = gpu.layer_commands.items;
+        return thunderUIMetalRender(self.slot, w, h, scale, bytes.ptr, bytes.len, images.ptr, images.len, layers.ptr, layers.len);
     }
+
+    pub fn bitmap(self: Thunder, w: u32, h: u32, scale: f32, pixels: []const u8, regions: []const [4]u32) usize {
+        if (os == .macos and regions.len != 0 and self.software())
+            return thunderUIBitmapRegions(self.slot, w, h, pixels.ptr, pixels.len, regions.ptr, regions.len);
+        if (thunderUIRender(self.slot, w, h, scale, pixels.ptr, pixels.len, true)) return pixels.len;
+        return 0;
+    }
+};
+
+const uploads = blk: {
+    var list: [slots.len]@FieldType(ui.gpu.Renderer, "atlas_upload") = undefined;
+    for (0..slots.len) |i| list[i] = Callbacks(i).upload;
+    break :blk list;
+};
+
+fn draw(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
+    const s = &slots[slot];
+    const counters = s.queue.counters;
+    if (component_ui) {
+        if (s.device) |device| {
+            if (w == 0 or h == 0 or w > 16384 or h > 16384) return error.RasterPresent;
+            if (try s.state.draw(device, engine, w, h, scale, uploads[slot], counters, .repaint)) |frame| {
+                frame.record(counters);
+                thunderComponentPresented(slot, device.software());
+            }
+            return;
+        }
+    }
+    const target = Thunder{ .slot = slot };
+    if (try s.state.draw(target, engine, w, h, scale, uploads[slot], counters, .repaint)) |frame| frame.record(counters);
 }

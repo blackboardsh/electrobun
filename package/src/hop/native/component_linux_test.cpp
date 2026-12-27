@@ -16,6 +16,10 @@ static int unload(void *) { return 0; }
 #undef dlopen
 #undef dlclose
 #undef dlsym
+#ifdef HOP_SPARK_RUNNER
+static int webkitFallbacks;
+extern "C" void thunderPrepareSoftwareUI() { ++webkitFallbacks; }
+#endif
 
 static int handles[16];
 static Display *host = (Display *)&handles[0], *connection = (Display *)&handles[1];
@@ -219,7 +223,7 @@ int main() {
     // Retain a single background pixmap across updates. Check that only
     // the islands are sent and that their contents have the correct stride.
     regionTest = true;
-    auto *retained = (LinuxUI *)componentNativeCreate(0, handles);
+    auto *retained = (LinuxUI *)componentNativeCreate(1, handles);
     assert(retained && componentNativeSoftware(retained));
     uint32_t data[40] = {};
     const uint32_t regions[][4] = {{0,0,1,1},{6,3,2,2}};
@@ -276,7 +280,7 @@ int main() {
     assert(!liveConnections && !pixmaps && presented == 5);
 
     failLink = true;
-    ui = (LinuxUI *)componentNativeCreate(32, handles);
+    ui = (LinuxUI *)componentNativeCreate(0, handles);
     assert(ui && componentNativeSoftware(ui) && restores == 6);
     assert(!liveConnections && !pixmaps);
     componentNativeDestroy(ui);
@@ -287,4 +291,12 @@ int main() {
     cpu(ui);
     componentNativeDestroy(ui);
     assert(!liveConnections && !pixmaps && presented == 6);
+#ifdef HOP_SPARK_RUNNER
+    // Forced CPU and unavailable EGL are root fallbacks. A failed shader
+    // link and a software-only child do not disable WebKit acceleration.
+    assert(webkitFallbacks == 2);
+    ui = (LinuxUI *)componentNativeCreate(0, handles);
+    assert(ui && componentNativeSoftware(ui) && webkitFallbacks == 3);
+    componentNativeDestroy(ui);
+#endif
 }

@@ -39,13 +39,13 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--stage-devkit", type=Path,
                         help="Stage Spark compilers and target runners without creating a fixture")
-    parser.add_argument("--metal-shader", type=Path, help="Use the release packager's verified SDK ui.inc")
+    parser.add_argument("--ui-shaders", type=Path, help="Use the release packager's verified SDK shaders")
     parser.add_argument("--hop-jit", action="store_true", help="Experimental Apple silicon JIT runner")
     args = parser.parse_args()
     if args.stage_devkit and (args.smoke or args.devkit):
         parser.error("--stage-devkit cannot be combined with a fixture devkit or smoke test")
-    if args.metal_shader and (args.os != "macos" or not args.stage_devkit):
-        parser.error("--metal-shader requires --stage-devkit and a macOS target")
+    if args.ui_shaders and not args.stage_devkit:
+        parser.error("--ui-shaders requires --stage-devkit")
     if args.smoke and (not args.devkit or (args.os, args.arch) != (SYSTEM, ARCH)):
         parser.error("--smoke requires a native target and --devkit")
     if args.os == "macos" and SYSTEM != "macos":
@@ -75,8 +75,8 @@ def main():
     shutil.copyfile(SRC / "sdks/zig/thunder.zig", dest / "thunder.zig")
 
     if args.os == "macos":
-        if args.metal_shader:
-            shutil.copyfile(args.metal_shader, dest / "ui.inc")
+        if args.ui_shaders:
+            shutil.copyfile(args.ui_shaders / "ui.inc", dest / "ui.inc")
         else:
             run(sys.executable, "shader.py", dest)
         run("xcrun", "clang++", "-arch", "arm64" if args.arch == "aarch64" else "x86_64",
@@ -89,12 +89,19 @@ def main():
             checkout(headers, "KhronosGroup/Vulkan-Headers", VULKAN)
             run(sys.executable, "spirv.py", dest)
             includes = ["-I", headers / "include"]
-        run(ZIG, "c++", "-target", target, "-std=c++17", "-Os", "-fno-exceptions",
-            "-fno-rtti", "-fno-threadsafe-statics", "-nostdinc++", *includes, "-I", dest,
-            "-c", "platform.cpp", "-o", dest / "thunder.o")
+        cxx = [ZIG, "c++", "-target", target, "-std=c++17", "-Os", "-fno-exceptions",
+               "-fno-rtti", "-fno-threadsafe-statics", "-nostdinc++"]
+        run(*cxx, *includes, "-I", dest, "-c", "platform.cpp", "-o", dest / "thunder.o")
+        if args.ui_shaders:
+            # The component uses the UI-only D3D12 backend. Keep it in its own
+            # translation unit, separate from scene resources and scheduling.
+            run(*cxx, "-DHOP_SPARK_RUNNER", "-I", args.ui_shaders.resolve(),
+                "-c", "component_" + args.os + ".cpp", "-o", dest / "component.o")
     # Match the Electrobun launcher and native core deployment floor.
     zig_target = target + ".14.0" if args.os == "macos" else target
     flags = ["-Dtarget=" + zig_target, "-Doptimize=ReleaseSmall"]
+    if args.ui_shaders and args.os != "macos":
+        flags.append("-Dcomponent-ui=true")
     # On Metal, optimizing the interpreter for speed keeps both 3D starters
     # near 60 fps. Keep the smaller build for UI-only apps.
     scene_flags = [flags[0], "-Doptimize=ReleaseFast"] if args.os == "macos" else flags

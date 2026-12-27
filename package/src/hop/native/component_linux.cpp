@@ -19,6 +19,9 @@ struct LinuxUI {
 // Mount, paint and release all run on the event thread, like the native
 // view's input callbacks. Child documents have independent contexts/atlases.
 static LinuxUI presenters[33];
+#ifdef HOP_SPARK_RUNNER
+extern "C" void thunderPrepareSoftwareUI();
+#endif
 
 extern "C" void *componentNativeCreate(unsigned slot, void *view) {
     if (!view || slot >= sizeof(presenters) / sizeof(*presenters)) return nullptr;
@@ -39,7 +42,13 @@ extern "C" void *componentNativeCreate(unsigned slot, void *view) {
         ui = {};
         return nullptr;
     }
-    if (!forceSoftware() && !ui.gpu.open(ui.display, (Window)ui.window)) ui.gpu.close();
+    bool driverless = forceSoftware();
+    if (!driverless && !ui.gpu.open(ui.display, (Window)ui.window, driverless)) ui.gpu.close();
+#ifdef HOP_SPARK_RUNNER
+    // Only the root slot precedes WebKit initialization. A child that cannot
+    // use this visual or shader must not change the rest of the application.
+    if (!slot && driverless) thunderPrepareSoftwareUI();
+#endif
     return &ui;
 }
 

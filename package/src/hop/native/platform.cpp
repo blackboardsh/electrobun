@@ -86,6 +86,16 @@ static void (*metrics)(void *, double *, double *, double *);
 #include "pass_vulkan.h"
 #endif
 
+extern "C" void thunderPrepareSoftwareUI() {
+#ifndef _WIN32
+    // The root presenter is attached before the first webview. WebKitGTK
+    // can block in EGL initialization on a machine without a GPU driver.
+    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
+    setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
+    setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
+#endif
+}
+
 struct Presenter {
     Surface gpu;
     SoftwareScene scene;
@@ -95,16 +105,7 @@ struct Presenter {
     void fallback() {
         gpu.close();
         software = true;
-#ifndef _WIN32
-        // WebKitGTK can block in EGL initialization on a driverless system.
-        // The root presenter is attached before the first webview is created.
-        if (!geometry) {
-            // Mesa may otherwise select Zink, which still needs Vulkan.
-            setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
-            setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
-            setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", 0);
-        }
-#endif
+        if (!geometry) thunderPrepareSoftwareUI();
     }
 
     bool init(void *win, void *dpy, bool mesh) {
@@ -151,6 +152,16 @@ struct Presenter {
 };
 static Presenter uiSurfaces[sceneSlots];
 static unsigned uiFrames;
+// A standalone UI can still have a separate GPU scene. Its readiness test
+// requires a successful root UI submission as well as two scene frames.
+extern "C" void thunderComponentPresented(unsigned slot, bool software) {
+    if (slot >= sceneSlots) return;
+    if (!slot) uiFrames++;
+    if (software && !uiSurfaces[slot].reported) {
+        fprintf(stderr, "Thunder CPU UI\n");
+        uiSurfaces[slot].reported = true;
+    }
+}
 struct NativeScene {
     Presenter scene;
     unsigned frames, count;

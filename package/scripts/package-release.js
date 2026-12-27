@@ -100,7 +100,7 @@ execFileSync(platform === "win32" ? "python" : "python3", [
 	"src/hop/native/build-target.py",
 	"--arch", archName === "arm64" ? "aarch64" : "x86_64",
 	"--stage-devkit", distPath,
-	...(platform === "darwin" ? ["--metal-shader", path.join(sdk, "spark-native/shaders/ui.inc")] : []),
+	"--ui-shaders", path.join(sdk, "spark-native/shaders"),
 ], {
 	cwd: packageRoot,
 	stdio: "inherit",

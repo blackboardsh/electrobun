@@ -170,10 +170,11 @@ struct LinuxGL {
         return surface != nullptr;
     }
 
-    bool open(Display *dpy, Window win) {
+    bool open(Display *dpy, Window win, bool &driverless) {
         if (!vs_main_glsl || !fs_main_glsl) return false;
         xlib = dlopen("libX11.so.6", RTLD_NOW);
         egl = dlopen("libEGL.so.1", RTLD_NOW);
+        if (!egl) driverless = true;
         if (!xlib || !egl) return false;
 #define LOAD_X(name, ...) if (!(name = (decltype(name))dlsym(xlib, #name))) return false;
 #define LOAD_E(name, ...) if (!(name = (decltype(name))dlsym(egl, #name))) return false;
@@ -192,7 +193,10 @@ struct LinuxGL {
         connection = XOpenDisplay(XDisplayString(host));
         if (!connection) return false;
         display = eglGetPlatformDisplay(0x31d5 /* EGL_PLATFORM_X11 */, connection, nullptr);
-        if (!display || !eglInitialize(display, nullptr, nullptr)) return false;
+        if (!display || !eglInitialize(display, nullptr, nullptr)) {
+            driverless = true;
+            return false;
+        }
         const int attrs[] = {0x3033, 2, // EGL_SURFACE_TYPE, EGL_PIXMAP_BIT
                              0x3040, 8, // EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT
                              0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038}; // RGB8, EGL_NONE
@@ -220,8 +224,10 @@ struct LinuxGL {
         // XWayland child stays black. Use our direct bitmap path instead.
         const char *renderer = (const char *)glGetString(0x1f01 /* GL_RENDERER */);
         if (!renderer || !strncmp(renderer, "llvmpipe", 8) ||
-            !strncmp(renderer, "softpipe", 8) || !strncmp(renderer, "Software Rasterizer", 19))
+            !strncmp(renderer, "softpipe", 8) || !strncmp(renderer, "Software Rasterizer", 19)) {
+            driverless = true;
             return false;
+        }
         return setup();
     }
 
