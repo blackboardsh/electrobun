@@ -688,10 +688,14 @@ func LoadWgpuNative() (*WgpuNative, error) {
 	return native, nil
 }
 
-func (n *WgpuNative) Symbol(name string) (unsafe.Pointer, bool) {
+func lookupLibrarySymbol(lib unsafe.Pointer, name string) unsafe.Pointer {
 	nameCString := C.CString(name)
 	defer C.free(unsafe.Pointer(nameCString))
-	symbol := C.eb_dlsym(n.lib, nameCString)
+	return C.eb_dlsym(lib, nameCString)
+}
+
+func (n *WgpuNative) Symbol(name string) (unsafe.Pointer, bool) {
+	symbol := lookupLibrarySymbol(n.lib, name)
 	return symbol, symbol != nil
 }
 
