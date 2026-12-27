@@ -146,6 +146,54 @@ test("the shared HTML object reaches all three native wrappers and its behaviora
 	}
 });
 
+test("shared asset reads reach the portable CEF programs, Windows wrapper and Linux GIO ownership test", () => {
+	const native = src + "native/";
+	const reader = native + "shared/asset_read.h";
+	const bench = native + "shared/asset_read_bench.cpp";
+	const html = native + "shared/webview_html_test.cpp";
+	const cef = src + "shared/cef-find-session.test.ts";
+	const windows = "package/scripts/test-windows-ui-native.js";
+	const gio = native + "linux/view_asset.h";
+	const fixture = native + "linux/tests/view_asset_test.cpp";
+	const contract = src + "shared/linux-webkit-automation.test.ts";
+	const baseline = { revision: "before", files: new Map([
+		[cef, 'compileAndRunBehaviorProgram("cef_find_session_test");'],
+		[native + "shared/cef_find_session_test.cpp", '#include "cef_find_session.h"'],
+		[native + "shared/cef_find_session.h", ""], [contract, 'read("native/linux/nativeWrapper.cpp")'],
+		[html, ""], [windows, ""], [native + "win/nativeWrapper.cpp", ""],
+	]) };
+	const shared = { revision: "shared", files: new Map([...baseline.files,
+		[reader, ""], [bench, '#include "asset_read.h"'], [html, '#include "asset_read.h"'],
+		[cef, 'compileAndRunBehaviorProgram("webview_html_test", "webview_html.cpp");'],
+		[windows, 'const inputs = ["asset_read.h"];'],
+		[native + "shared/windows_resource_paths.h", '#include "asset_read.h"'],
+		[native + "win/nativeWrapper.cpp", '#include "../shared/windows_resource_paths.h"'],
+	]) };
+	const current = { revision: "gio", files: new Map([...shared.files,
+		[gio, '#include "../shared/asset_read.h"\n#include "../shared/webview_html.h"'],
+		[fixture, '#include "../view_asset.h"'],
+		[contract, 'read("native/linux/nativeWrapper.cpp"); compile("native/linux/tests/view_asset_test.cpp")'],
+		["unrelated/view_asset_test.cpp", ""],
+	]) };
+	for (const file of [reader, html, cef, native + "shared/cef_find_session.h"]) {
+		assert.deepEqual(targets(analyze(baseline, shared, [file]), "cef-find-session"), ["linux", "macos", "win"], file);
+	}
+	const beforeGio = analyze(baseline, shared, [reader]);
+	assert.deepEqual(targets(beforeGio, "asset-read-benchmark"), ["linux", "win"]);
+	assert.deepEqual(targets(beforeGio, "test:windows-ui-native"), ["win"]);
+	assert.ok(beforeGio.testFiles.includes(cef) && !beforeGio.testFiles.includes(contract));
+	for (const input of [reader, gio, fixture]) {
+		const result = analyze(shared, current, [input]);
+		const vm = result.recommendations.find(s => s.suite === "test:vm" && s.platform === "linux");
+		assert.equal(vm?.revision, "gio", input);
+		assert.ok(result.testFiles.includes(contract) && result.testFiles.includes(fixture));
+		assert.equal(result.requiredCoverage, "full");
+		if (input === gio) assert.deepEqual(vm.chain, [gio, fixture, contract]);
+	}
+	assert.ok(!analyze(shared, current, ["unrelated/view_asset_test.cpp"]).testFiles.includes(contract));
+	assert.deepEqual(targets(analyze(shared, current, [bench]), "test:vm"), []);
+});
+
 test("dynamic UI frame bindings reach every staged wrapper and the macOS Dawn check", () => {
 	const host = src + "ui-core/src/host/electrobun.zig";
 	const wgpu = src + "ui-core/src/render/wgpu.zig";

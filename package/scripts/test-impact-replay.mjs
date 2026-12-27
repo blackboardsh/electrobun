@@ -40,6 +40,7 @@ const mappings = [
 	["build (", "linux-ui-frame", /^Verify Linux UI frame scheduling$/, ["linux"]],
 	["build (", "linux-x11-event-source", /^Verify Linux X11 event source$/, ["linux"]],
 	["build (", "linux-cef-parent", /^Verify Linux CEF parent lifetime$/, ["linux"]],
+	["build (", "cef-find-session", /^Test portable CEF find behavior$/],
 	["build (", "macos-cef-resources", /^Verify macOS CEF resource ownership$/, ["macos"]],
 	["build (", "test:windows-sessions", /^Verify Windows sessions and UI reattachment$/, ["win"]],
 	["build (", "test:windows-menus", /^Verify Windows menu command routing$/, ["win"]],

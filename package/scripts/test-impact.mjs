@@ -97,6 +97,10 @@ const uiComponents = src + "browser/gpu-ui/components/";
 const uiPanels = uiComponents + "panels.test.mjs";
 const browserHop = src + "browser/hop/";
 const browserBuild = browserHop + "build.mjs";
+const portableCef = src + "shared/cef-find-session.test.ts";
+const assetBenchmark = native + "shared/asset_read_bench.cpp";
+const linuxAutomation = src + "shared/linux-webkit-automation.test.ts";
+const viewAssetTest = native + "linux/tests/view_asset_test.cpp";
 const browserProbes = new Set(["accessibility", "accessibility-stream", "window"]
 	.map(name => browserHop + "test-" + name + ".mjs"));
 const browserFonts = [uiData + "fonts/Roboto-Subset.ttf", uiData + "fonts/LICENSE-Roboto.txt",
@@ -108,6 +112,7 @@ const observationTasks = new Map();
 // These names are either generated inside a scratch project or covered
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
+	[linuxAutomation, ["main.zig", "automation.zig", "nativeWrapper.cpp", "view_asset_test.cpp"]],
 	[linuxRpc, ["rpc.js"]],
 	[browserHop + "test-window.mjs", ["surface.js"]],
 	[browserHop + "test-accessibility.mjs", ["runtime.js"]],
@@ -417,11 +422,9 @@ const externalEdges = [
 	...[native + "linux/nativeWrapper.cpp", winDll, native + "macos/nativeWrapper.mm",
 		native + "shared/webview_html_test.cpp"]
 		.map(consumer => [native + "shared/webview_html.cpp", consumer]),
-	[native + "shared/webview_html_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[native + "linux/nativeWrapper.cpp", linuxCefParent],
 	[native + "shared/pending_resize_queue_test.cpp", linuxCefParent],
 	[native + "shared/pending_resize_queue_test.cpp", winUi],
-	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[src + "core/webview_lifecycle.zig", src + "shared/webview-lifecycle-native.test.ts"],
 	[src + "core/file_drag.zig", src + "sdks/hop/file-drag.ts"],
 	[src + "core/file_drag.zig", src + "hop/native/file_drag.zig"],
@@ -698,6 +701,18 @@ function reverseGraph(files, inputPaths) {
 				local("../src/native/linux/tests/" + name + "_test.cpp");
 			}
 		}
+		if (file === portableCef) {
+			// The shared runner assembles its C++ source path from a test name.
+			for (const [, name] of body.matchAll(/compileAndRunBehaviorProgram\(\s*["'](\w+_test)["']/g)) {
+				local("../native/shared/" + name + ".cpp");
+			}
+		}
+		if (file === linuxAutomation) {
+			// Resolve the paths under src. Windows has a nativeWrapper.cpp too.
+			for (const [, relative] of body.matchAll(/["']((?:native\/linux|launcher)\/[\w./-]+\.(?:cpp|zig))["']/g)) {
+				local("../" + relative);
+			}
+		}
 		if (/\.(c|m|cc|mm|cpp|h|hpp|inc)$/.test(file)) {
 			for (const [, relative] of body.matchAll(/^\s*#\s*(?:include|import)\s*"([^"]+)"/gm)) {
 				local(relative);
@@ -909,6 +924,9 @@ export function analyze(base, head, changed) {
 				if (file === linuxFrame) probe("linux-ui-frame", ["linux"]);
 				if (file === linuxX11Source) probe("linux-x11-event-source", ["linux"]);
 				if (file === linuxCefParent) probe("linux-cef-parent", ["linux"]);
+				if (file === portableCef) probe("cef-find-session");
+				if (file === assetBenchmark) probe("asset-read-benchmark", ["linux", "win"]);
+				if (file === linuxAutomation && parents.get(file) === viewAssetTest) probe("test:vm", ["linux"]);
 				if (file === linuxCefLifecycle) {
 					probe("linux-cef-lifecycle", ["linux"]);
 					if (consumers?.has(vmRunner)) {
