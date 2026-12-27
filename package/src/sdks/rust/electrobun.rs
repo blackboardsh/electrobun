@@ -605,7 +605,7 @@ fn read_webview_json<T>(
 /// inline. Never block, unwind, remove the view or access UI from this callback.
 pub type WebviewRequestWakeHandler = extern "C" fn(u32);
 type ReplyWebviewRequestFn = unsafe extern "C" fn(u32, u64, bool, *const c_char) -> u32;
-const MAX_POLICY_ID: u64 = (1 << 53) - 1;
+const MAX_SAFE_JSON_ID: u64 = (1 << 53) - 1;
 
 /// Allow the verified document to request normal browser/OS consent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,8 +701,8 @@ impl WebviewRequest {
         let method = insights_decode_string(get("method")?).ok_or(InvalidResponse)?;
         let params = get("params")?;
         if view != id
-            || !(1..=MAX_POLICY_ID).contains(&request_id)
-            || !(1..=MAX_POLICY_ID).contains(&document_epoch)
+            || !(1..=MAX_SAFE_JSON_ID).contains(&request_id)
+            || !(1..=MAX_SAFE_JSON_ID).contains(&document_epoch)
             || origin != policy.origin
             || !policy.methods.contains(&method.as_str())
             || params.len() > 32768
@@ -724,8 +724,7 @@ impl WebviewRequest {
 /// Keep it alive while the view is in use and recreate it on renderer loss.
 #[must_use = "dropping this handle removes the policy WebView"]
 pub struct PolicyWebview<'a> {
-    core: &'a Core,
-    id: u32,
+    view: GuardedWebview<'a>,
     policy: WebviewPolicy<'a>,
     read: ReadWebviewJsonFn,
     reply: ReplyWebviewRequestFn,
@@ -738,26 +737,13 @@ impl Core {
     /// Unsupported backends return Unavailable without any bridge fallback.
     pub fn create_policy_webview<'a>(
         &'a self,
-        mut options: WebviewOptions<'_>,
+        options: WebviewOptions<'_>,
         policy: WebviewPolicy<'a>,
         wake: Option<WebviewRequestWakeHandler>,
     ) -> Result<PolicyWebview<'a>, DesktopError> {
         use DesktopError::*;
-        let callbacks = &options.callbacks;
-        if !options.sandbox
-            || !options.preload.is_empty()
-            || options.allowed_protocols.app_data
-            || options.host_webview_id != 0
-            || options.url.is_empty()
-            || options.url.contains('\0')
-            || options.secret_key.is_empty()
-            || callbacks.event.is_some()
-            || callbacks.event_bridge.is_some()
-            || callbacks.host_bridge.is_some()
-            || callbacks.bun_bridge.is_some()
-            || callbacks.internal_bridge.is_some()
-            || (!policy.methods.is_empty() && wake.is_none())
-        {
+        validate_guarded_options(&options)?;
+        if !policy.methods.is_empty() && wake.is_none() {
             return Err(InvalidArgument);
         }
         let json = policy.encode()?;
@@ -768,32 +754,27 @@ impl Core {
         ) -> u32 = self.desktop_symbol("electrobunConfigureWebviewPolicy")?;
         let read = self.desktop_symbol("electrobunReadWebviewRequest")?;
         let reply = self.desktop_symbol("electrobunReplyWebviewRequest")?;
-        let target = mem::replace(&mut options.url, "");
-        let id = self.create_webview(options).map_err(|_| Failed)?;
-        // Establish ownership before either fallible step. On any error, Drop
-        // removes the view before the user can interact with an unbound page.
-        let view = PolicyWebview {
-            core: self,
-            id,
+        let view = self.open_guarded_webview(options, |id| {
+            desktop_status(unsafe { configure(id, json.as_ptr(), wake) }, 0)
+        })?;
+        Ok(PolicyWebview {
+            view,
             policy,
             read,
             reply,
-        };
-        desktop_status(unsafe { configure(id, json.as_ptr(), wake) }, 0)?;
-        self.load_url_in_webview(id, target).map_err(|_| Failed)?;
-        Ok(view)
+        })
     }
 }
 
 impl PolicyWebview<'_> {
     pub fn id(&self) -> u32 {
-        self.id
+        self.view.id
     }
 
     /// Use one reader. Drain after creation and each wake until WouldBlock.
     pub fn read_request(&self) -> Result<WebviewRequest, DesktopError> {
-        read_webview_json(self.read, self.id, 65536, |bytes| {
-            WebviewRequest::decode(self.id, &self.policy, bytes)
+        read_webview_json(self.read, self.view.id, 65536, |bytes| {
+            WebviewRequest::decode(self.view.id, &self.policy, bytes)
         })
     }
 
@@ -805,7 +786,7 @@ impl PolicyWebview<'_> {
         success: bool,
         result_json: &str,
     ) -> Result<(), DesktopError> {
-        if !(1..=MAX_POLICY_ID).contains(&request_id) || result_json.len() > 32768 {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) || result_json.len() > 32768 {
             return Err(DesktopError::InvalidArgument);
         }
         let start = insights_skip_space(result_json, 0);
@@ -816,15 +797,258 @@ impl PolicyWebview<'_> {
         }
         let result = CString::new(result_json).map_err(|_| DesktopError::InvalidArgument)?;
         desktop_status(
-            unsafe { (self.reply)(self.id, request_id, success, result.as_ptr()) },
+            unsafe { (self.reply)(self.view.id, request_id, success, result.as_ptr()) },
             0,
         )
     }
 }
 
-impl Drop for PolicyWebview<'_> {
+fn validate_guarded_options(options: &WebviewOptions<'_>) -> Result<(), DesktopError> {
+    let callbacks = &options.callbacks;
+    if !options.sandbox
+        || !options.preload.is_empty()
+        || options.allowed_protocols.app_data
+        || options.host_webview_id != 0
+        || options.url.is_empty()
+        || options.url.contains('\0')
+        || options.secret_key.is_empty()
+        || callbacks.event.is_some()
+        || callbacks.event_bridge.is_some()
+        || callbacks.host_bridge.is_some()
+        || callbacks.bun_bridge.is_some()
+        || callbacks.internal_bridge.is_some()
+    {
+        return Err(DesktopError::InvalidArgument);
+    }
+    Ok(())
+}
+
+struct GuardedWebview<'a> {
+    core: &'a Core,
+    id: u32,
+}
+
+impl Core {
+    fn open_guarded_webview(
+        &self,
+        mut options: WebviewOptions<'_>,
+        install: impl FnOnce(u32) -> Result<(), DesktopError>,
+    ) -> Result<GuardedWebview<'_>, DesktopError> {
+        let target = mem::replace(&mut options.url, "");
+        let id = self
+            .create_webview(options)
+            .map_err(|_| DesktopError::Failed)?;
+        let view = GuardedWebview { core: self, id };
+        install(id)?;
+        self.load_url_in_webview(id, target)
+            .map_err(|_| DesktopError::Failed)?;
+        Ok(view)
+    }
+}
+
+impl Drop for GuardedWebview<'_> {
     fn drop(&mut self) {
         let _ = self.core.remove_webview(self.id);
+    }
+}
+
+/// Permanent producer-thread dispatcher. Only enqueue the WebView ID.
+/// Never block, unwind, or access a view directly in this callback.
+pub type WebviewResourceWakeHandler = extern "C" fn(u32);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WebviewResourceEvent {
+    /// Decoded relative resource name, never a filesystem authorization.
+    Request {
+        request_id: u64,
+        path: String,
+        range: String,
+    },
+    Writable {
+        request_id: u64,
+    },
+    Cancelled {
+        request_id: u64,
+    },
+}
+
+impl WebviewResourceEvent {
+    fn decode(bytes: &[u8]) -> Result<Self, DesktopError> {
+        use DesktopError::InvalidResponse;
+        let source = std::str::from_utf8(bytes).map_err(|_| InvalidResponse)?;
+        let fields = insights_json_object_fields(source).ok_or(InvalidResponse)?;
+        let field = |key: &str| {
+            fields
+                .iter()
+                .find_map(|(name, v)| (name == key).then_some(*v))
+                .ok_or(InvalidResponse)
+        };
+        let string = |key| insights_decode_string(field(key)?).ok_or(InvalidResponse);
+        let request_id = field("requestId")?
+            .parse::<u64>()
+            .map_err(|_| InvalidResponse)?;
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) {
+            return Err(InvalidResponse);
+        }
+        match string("kind")?.as_str() {
+            "request" => {
+                let path = string("path")?;
+                if path.len() > 4096
+                    || path.contains(['\0', '\\'])
+                    || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+                {
+                    return Err(InvalidResponse);
+                }
+                let range = string("range")?;
+                if range.len() > 64 || !range.is_ascii() || range.contains('\0') {
+                    return Err(InvalidResponse);
+                }
+                Ok(Self::Request {
+                    request_id,
+                    path,
+                    range,
+                })
+            }
+            "writable" => Ok(Self::Writable { request_id }),
+            "cancelled" => Ok(Self::Cancelled { request_id }),
+            _ => Err(InvalidResponse),
+        }
+    }
+}
+
+/// Host-owned streams for one verified local document origin. Dropping this
+/// handle removes the view, releases pending work and detaches the callback.
+#[must_use = "dropping the handle removes the resource WebView"]
+pub struct ResourceWebview<'a> {
+    view: GuardedWebview<'a>,
+    read: ReadWebviewJsonFn,
+    begin: unsafe extern "C" fn(u32, u64, u32, *const c_char, u64, *mut u64, *mut u64) -> u32,
+    write: unsafe extern "C" fn(u32, u64, *const u8, u32) -> u32,
+    cancel: unsafe extern "C" fn(u32, u64) -> u32,
+}
+
+impl Core {
+    /// Install a trusted host route at `views://host/__electrobun_resource/`
+    /// before loading a bundled document from the same exact origin. Provide
+    /// the standard 32-byte secret in options. Only the first committed local
+    /// document can serve requests. After a reload or renderer loss recreate
+    /// the view. No guest bridge or fallback on unsupported engines.
+    pub fn create_resource_webview(
+        &self,
+        options: WebviewOptions<'_>,
+        origin: &str,
+        wake: WebviewResourceWakeHandler,
+    ) -> Result<ResourceWebview<'_>, DesktopError> {
+        validate_guarded_options(&options)?;
+        let host = origin
+            .strip_prefix("views://")
+            .ok_or(DesktopError::InvalidArgument)?;
+        if !options.allowed_protocols.views
+            || host.len() > 253
+            || host.split('.').any(|part| {
+                !(1..=63).contains(&part.len())
+                    || part.starts_with('-')
+                    || part.ends_with('-')
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            || !options.url.strip_prefix(origin).is_some_and(|rest| {
+                rest.starts_with('/') && !rest.starts_with("/__electrobun_resource/")
+            })
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let origin = CString::new(origin).map_err(|_| DesktopError::InvalidArgument)?;
+        let install: unsafe extern "C" fn(u32, *const c_char, WebviewResourceWakeHandler) -> u32 =
+            self.desktop_symbol("electrobunInstallWebviewResources")?;
+        let read = self.desktop_symbol("electrobunReadWebviewResourceEvent")?;
+        let begin = self.desktop_symbol("electrobunBeginWebviewResourceResponse")?;
+        let write = self.desktop_symbol("electrobunWriteWebviewResource")?;
+        let cancel = self.desktop_symbol("electrobunCancelWebviewResource")?;
+        let view = self.open_guarded_webview(options, |id| {
+            desktop_status(unsafe { install(id, origin.as_ptr(), wake) }, 0)
+        })?;
+        Ok(ResourceWebview {
+            view,
+            read,
+            begin,
+            write,
+            cancel,
+        })
+    }
+}
+
+impl ResourceWebview<'_> {
+    pub fn id(&self) -> u32 {
+        self.view.id
+    }
+
+    /// Drain after creation and on every wake until WouldBlock.
+    pub fn read_event(&self) -> Result<WebviewResourceEvent, DesktopError> {
+        read_webview_json(self.read, self.id(), 32768, WebviewResourceEvent::decode)
+    }
+
+    /// Begin once. Core interprets the range and returns exactly the byte
+    /// interval to send. An empty interval is complete without writing.
+    pub fn begin_response(
+        &self,
+        request_id: u64,
+        status: u32,
+        mime: &str,
+        total: u64,
+    ) -> Result<std::ops::Range<u64>, DesktopError> {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id)
+            || total > MAX_SAFE_JSON_ID
+            || !matches!(status,200|400..=415|417..=599)
+            || mime.len() > 127
+            || !mime
+                .split_once('/')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+            || !mime.bytes().all(|b| b.is_ascii_graphic() && b != b';')
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let mime = CString::new(mime).map_err(|_| DesktopError::InvalidArgument)?;
+        let (mut offset, mut len) = (u64::MAX, u64::MAX);
+        desktop_status(
+            unsafe {
+                (self.begin)(
+                    self.id(),
+                    request_id,
+                    status,
+                    mime.as_ptr(),
+                    total,
+                    &mut offset,
+                    &mut len,
+                )
+            },
+            0,
+        )?;
+        if offset > total || len > total - offset {
+            let _ = self.cancel(request_id);
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(offset..offset + len)
+    }
+
+    /// Write a whole chunk. On WouldBlock retain the same bytes and retry
+    /// only after Writable. Cancel the request if the source fails.
+    pub fn write(&self, request_id: u64, bytes: &[u8]) -> Result<(), DesktopError> {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) || !(1..=65536).contains(&bytes.len()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        desktop_status(
+            unsafe { (self.write)(self.id(), request_id, bytes.as_ptr(), bytes.len() as u32) },
+            0,
+        )
+    }
+
+    pub fn cancel(&self, request_id: u64) -> Result<(), DesktopError> {
+        if !(1..=MAX_SAFE_JSON_ID).contains(&request_id) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        desktop_status(unsafe { (self.cancel)(self.id(), request_id) }, 0)
     }
 }
 
@@ -8527,6 +8751,138 @@ EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p,
     }
 
     #[test]
+    fn resource_mock_installs_before_load_and_delivers_ranges_with_backpressure() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #define REQ UINT64_C(9007199254740991)
+    static void (*wake_io)(uint32_t);
+    static int event,attempt;
+    EB_EXPORT uint32_t electrobunInstallWebviewResources(uint32_t v,const char *origin,void (*wake)(uint32_t)) {
+        record("install\n");
+        if (v!=71 || strcmp(origin,"views://app") || !wake) return 5;
+        static int installs;
+        if (!installs++) return 1;
+        wake_io=wake;event=1;wake(v);return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadWebviewResourceEvent(uint32_t v,uint8_t *dst,uint32_t cap,uint32_t *len) {
+        const char *json[]={NULL,
+            "{\"kind\":\"request\",\"requestId\":9007199254740991,\"path\":\"doc/\\u96ea\",\"range\":\"bytes=4-5\"}",
+            "{\"kind\":\"writable\",\"requestId\":9007199254740991}",
+            "{\"kind\":\"cancelled\",\"requestId\":2}"};
+        if (v!=71)return 6;
+        if (!event)return 8;
+        *len=(uint32_t)strlen(json[event]);
+        if(cap<*len)return 7;
+        memcpy(dst,json[event],*len);event=0;return 0;
+    }
+    EB_EXPORT uint32_t electrobunBeginWebviewResourceResponse(uint32_t v,uint64_t id,uint32_t status,const char *mime,
+                                                             uint64_t total,uint64_t *offset,uint64_t *length) {
+        if (v!=71 || status!=200 || strcmp(mime,"text/plain")) return 5;
+        if (id==REQ && total==8) {*offset=4;*length=2;return 0;}
+        if (id==2) {*offset=total;*length=1;return 0;}
+        if (id==3) {*offset=*length=0;return 0;}
+        return 6;
+    }
+    EB_EXPORT uint32_t electrobunWriteWebviewResource(uint32_t v,uint64_t id,const uint8_t *data,uint32_t len) {
+        if(v!=71||id!=REQ||len!=2||data[0]!=0||data[1]!=255)return 5;
+        if(!attempt++){event=2;wake_io(v);return 8;}
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunCancelWebviewResource(uint32_t v,uint64_t id){
+        if(v!=71||id!=2)return 6;
+        event=3;wake_io(v);return 0;
+    }
+    "#,
+        );
+        use WebviewResourceEvent::*;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn wake(view: u32) {
+            if view == 71 {
+                WAKES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let options = || {
+            let mut o = policy_options();
+            o.renderer = Renderer::Cef;
+            o.url = "views://app/index.html";
+            o
+        };
+        assert!(matches!(
+            core.create_resource_webview(options(), "views://app", wake),
+            Err(DesktopError::Unavailable)
+        ));
+        let view = core
+            .create_resource_webview(options(), "views://app", wake)
+            .unwrap();
+        let request_id = MAX_SAFE_JSON_ID;
+        assert_eq!(
+            view.read_event(),
+            Ok(Request {
+                request_id,
+                path: "doc/雪".into(),
+                range: "bytes=4-5".into()
+            })
+        );
+        assert_eq!(view.read_event(), Err(DesktopError::WouldBlock));
+        assert_eq!(
+            view.begin_response(request_id, 200, "text/plain", 8),
+            Ok(4..6)
+        );
+        assert_eq!(
+            view.write(request_id, &[0, 255]),
+            Err(DesktopError::WouldBlock)
+        );
+        assert_eq!(view.read_event(), Ok(Writable { request_id }));
+        view.write(request_id, &[0, 255]).unwrap();
+        assert_eq!(
+            view.begin_response(2, 200, "text/plain", 8),
+            Err(DesktopError::InvalidResponse)
+        );
+        assert_eq!(view.read_event(), Ok(Cancelled { request_id: 2 }));
+        assert_eq!(view.begin_response(3, 200, "text/plain", 0), Ok(0..0));
+        assert_eq!(
+            view.begin_response(3, 416, "text/plain", 0),
+            Err(DesktopError::InvalidArgument)
+        );
+        assert_eq!(view.write(3, &[]), Err(DesktopError::InvalidArgument));
+        assert_eq!(WAKES.load(Ordering::Relaxed), 3);
+        drop(view);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "empty\ninstall\nremove-view\nempty\ninstall\nload\nremove-view\nunload\n"
+        );
+    }
+
+    #[test]
+    fn resource_routes_require_exact_bundled_origin_and_complete_support() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture("");
+        extern "C" fn wake(_: u32) {}
+        for url in [
+            "https://app/start",
+            "views://app.other/index",
+            "views://app/__electrobun_resource/data",
+        ] {
+            let mut options = policy_options();
+            options.url = url;
+            assert!(matches!(
+                core.create_resource_webview(options, "views://app", wake),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        let mut options = policy_options();
+        options.url = "views://app/start";
+        assert!(matches!(
+            core.create_resource_webview(options, "views://app", wake),
+            Err(DesktopError::Unavailable)
+        ));
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
     fn policy_webview_is_empty_until_native_enforcement_and_removes_on_error() {
         let _lock = TEST_LOCK.lock().unwrap();
         let (_dir, log, core) = load_fixture(
@@ -8579,7 +8935,7 @@ EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p,
             .unwrap();
         assert_eq!(WAKE.load(Ordering::Acquire), view.id() as usize);
         let request = view.read_request().unwrap();
-        assert_eq!(request.request_id, MAX_POLICY_ID);
+        assert_eq!(request.request_id, MAX_SAFE_JSON_ID);
         assert_eq!(request.document_epoch, 12);
         assert_eq!(request.method, "getTheme");
         assert_eq!(
