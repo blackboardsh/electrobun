@@ -144,6 +144,28 @@ inline ChromiumFlagConfig parseChromiumFlags(const std::string& json) {
     return config;
 }
 
+// Only share background scheduling switches with WebView2. Other CEF
+// settings (including debugging and proxy options) stay CEF-only.
+inline std::wstring webView2Arguments(const ChromiumFlagConfig& config) {
+    std::string features = "msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+    std::string switches = " --allow-insecure-localhost";
+    for (const auto& flag : config.flags) {
+        if (flag.name == "disable-features" && flag.hasValue) {
+            // Keep a single list. A value must not introduce another switch.
+            constexpr auto allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.,";
+            if (!flag.value.empty() && flag.value.find_first_not_of(allowed) == std::string::npos) {
+                features += "," + flag.value;
+            }
+        } else if (!flag.hasValue && (flag.name == "disable-background-timer-throttling" ||
+                                      flag.name == "disable-renderer-backgrounding" ||
+                                      flag.name == "disable-backgrounding-occluded-windows")) {
+            switches += " --" + flag.name;
+        }
+    }
+    const std::string arguments = "--disable-features=" + features + switches;
+    return {arguments.begin(), arguments.end()};
+}
+
 constexpr int kDefaultRemoteDebuggingPort = 9222;
 constexpr int kLastAutomaticRemoteDebuggingPort = 9232;
 constexpr int kMinimumRemoteDebuggingPort = 1024;

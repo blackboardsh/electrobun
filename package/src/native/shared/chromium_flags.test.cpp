@@ -14,6 +14,24 @@ static electrobun::RemoteDebuggingDecision resolve(
 }
 
 int main() {
+    const std::wstring defaults =
+        L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost";
+    auto arguments = [](const std::string& buildJson) {
+        return electrobun::webView2Arguments(electrobun::parseChromiumFlags(buildJson));
+    };
+    assert(arguments("{}") == defaults);
+    assert(arguments(R"({"chromiumFlags":{"disable-renderer-backgrounding":false,"disable-gpu":true}})") == defaults);
+    assert(arguments(R"({"chromiumFlags":{"disable-features":"Foo --other-switch"}})") == defaults);
+    assert(arguments(R"({"chromiumFlags":{
+        "disable-features":"CalculateNativeWinOcclusion,OtherFeature",
+        "disable-background-timer-throttling":true,
+        "disable-renderer-backgrounding":true,
+        "disable-backgrounding-occluded-windows":true
+    }})") == L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,"
+              L"CalculateNativeWinOcclusion,OtherFeature --allow-insecure-localhost "
+              L"--disable-background-timer-throttling --disable-renderer-backgrounding "
+              L"--disable-backgrounding-occluded-windows");
+
     const auto development = resolve(R"({"buildEnvironment":"dev"})");
     assert(development.enabled());
     assert(development.requestedPort == 9222);

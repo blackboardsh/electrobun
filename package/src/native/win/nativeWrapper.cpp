@@ -692,18 +692,18 @@ static electrobun::ChromiumFlagConfig g_userChromiumFlags;
 static electrobun::AutoGrantPermissionSet g_autoGrantPermissions;
 static HANDLE g_job_object = nullptr;  // Job object to track all child processes
 
-static void loadWebView2PermissionPolicy() {
+static std::string readWebView2BuildJson() {
     const std::wstring executablePath = electrobun::getModuleFileNameWide();
-    if (executablePath.empty()) {
-        g_autoGrantPermissions.clear();
-        return;
-    }
+    if (executablePath.empty()) return {};
 
     const std::filesystem::path buildJsonPath =
         std::filesystem::path(executablePath).parent_path() /
         L".." / L"Resources" / L"build.json";
-    g_autoGrantPermissions = electrobun::parseAutoGrantPermissions(
-        electrobun::readFileToString(buildJsonPath));
+    return electrobun::readFileToString(buildJsonPath);
+}
+
+static void loadWebView2PermissionPolicy() {
+    g_autoGrantPermissions = electrobun::parseAutoGrantPermissions(readWebView2BuildJson());
 
     if (!g_autoGrantPermissions.empty()) {
         printf(
@@ -7622,7 +7622,9 @@ extern "C" ELECTROBUN_EXPORT bool webview2TestGetState(uint32_t webviewId, char*
 
 static ComPtr<CoreWebView2EnvironmentOptions> createWebView2EnvironmentOptions() {
             auto options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
-            options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --allow-insecure-localhost");
+            static const auto arguments = electrobun::webView2Arguments(
+                electrobun::parseChromiumFlags(readWebView2BuildJson()));
+            options->put_AdditionalBrowserArguments(arguments.c_str());
 
             // Get the interface that supports custom scheme registration
             Microsoft::WRL::ComPtr<ICoreWebView2EnvironmentOptions4> options4;
