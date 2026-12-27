@@ -12,6 +12,7 @@ class X11EventSource {
         GSource base;
         Display* display;
         gpointer tag;
+        unsigned remaining;
     };
     GSource* source = nullptr;
 
@@ -34,7 +35,21 @@ class X11EventSource {
         auto* self = reinterpret_cast<Source*>(base);
         if (g_source_query_unix_fd(base, self->tag) & (G_IO_ERR | G_IO_HUP | G_IO_NVAL))
             return G_SOURCE_REMOVE;
-        return callback(data);
+        self->remaining = batchLimit;
+        if (!callback(data) || g_source_is_destroyed(base)) return G_SOURCE_REMOVE;
+
+        // A permanently ready default-priority source excludes g_idle_add
+        // (including worker-to-UI calls). Give every saturated continuation
+        // idle priority. A final empty turn restores normal input priority
+        // when the last batch happened to fill the budget exactly.
+        if (!self->remaining) {
+            g_source_set_priority(base, G_PRIORITY_DEFAULT_IDLE);
+            g_source_set_ready_time(base, 0);
+        } else if (g_source_get_priority(base) == G_PRIORITY_DEFAULT_IDLE) {
+            g_source_set_ready_time(base, -1);
+            g_source_set_priority(base, G_PRIORITY_DEFAULT);
+        }
+        return G_SOURCE_CONTINUE;
     }
 
 public:
@@ -58,6 +73,15 @@ public:
     }
 
     bool current() const { return source && source == g_main_current_source(); }
+
+    bool next(XEvent& event) {
+        if (!current()) return false;
+        auto* self = reinterpret_cast<Source*>(source);
+        if (!self->remaining || !XPending(self->display)) return false;
+        --self->remaining;
+        XNextEvent(self->display, &event);
+        return true;
+    }
 
     void stop() {
         if (!source) return;

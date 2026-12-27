@@ -13,6 +13,7 @@ struct Client {
     unsigned delivered = 0;
     unsigned dispatches = 0;
     bool stopOnEvent = false;
+    bool replenish = false;
 
     Client() {
         assert(display);
@@ -36,12 +37,12 @@ struct Client {
         auto& client = *static_cast<Client*>(data);
         assert(client.events.current());
         ++client.dispatches;
-        for (unsigned i = 0; i < X11EventSource::batchLimit && XPending(client.display); ++i) {
-            XEvent event;
-            XNextEvent(client.display, &event);
+        XEvent event;
+        while (client.events.next(event)) {
             if (event.type != ClientMessage) continue;
             assert(event.xclient.window == client.window);
             ++client.delivered;
+            if (client.replenish) client.queue();
             if (client.stopOnEvent) {
                 client.events.stop();
                 break;
@@ -57,6 +58,32 @@ void waitFor(Client& client, unsigned target) {
         assert(g_get_monotonic_time() < deadline);
         g_main_context_iteration(nullptr, TRUE);
     }
+}
+
+void exerciseIdleFairness() {
+    Client first, second;
+    for (auto* client : {&first, &second}) {
+        client->replenish = true;
+        client->queue();
+    }
+    // The wrapper dispatches synchronous worker requests with g_idle_add.
+    // Equal-priority fairness alone still strands that work under a flood.
+    bool reached = false;
+    g_idle_add([](gpointer data) -> gboolean {
+        *static_cast<bool*>(data) = true;
+        return G_SOURCE_REMOVE;
+    }, &reached);
+    for (int turn = 0; turn < 4 && !reached; ++turn)
+        assert(g_main_context_iteration(nullptr, FALSE));
+    assert(reached);
+    for (auto* client : {&first, &second}) {
+        assert(client->delivered >= X11EventSource::batchLimit);
+        assert(XEventsQueued(client->display, QueuedAlready) > 0);
+        client->replenish = false;
+    }
+    for (int turn = 0; turn < 4; ++turn)
+        if (!g_main_context_iteration(nullptr, FALSE)) break;
+    assert(!g_main_context_pending(nullptr));
 }
 
 void exercise() {
@@ -119,6 +146,7 @@ int main() {
     const auto watchdog = g_timeout_add(5000, [](gpointer) -> gboolean {
         g_error("Timed out waiting for X11 events");
     }, nullptr);
+    exerciseIdleFairness();
     exercise();
     for (int i = 0; i < 64; ++i) {
         Client client;

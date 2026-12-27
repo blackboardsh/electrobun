@@ -7141,11 +7141,9 @@ gboolean process_x11_events(gpointer data) {
             x11win->height,
         });
         
-        for (unsigned i = 0; i < X11EventSource::batchLimit; ++i) {
-            if (g_shuttingDown.load() || !x11win->events.current()) return G_SOURCE_REMOVE;
-            if (!XPending(x11win->display)) break;
-            XEvent event;
-            XNextEvent(x11win->display, &event);
+        XEvent event;
+        while (x11win->events.next(event)) {
+            if (g_shuttingDown.load()) return G_SOURCE_REMOVE;
 
             // Input-method protocol traffic (XIM). Key events are filtered
             // by their consumer (uiHostHandleXEvent), as GDK does.
