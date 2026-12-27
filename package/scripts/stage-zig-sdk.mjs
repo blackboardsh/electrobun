@@ -1,6 +1,9 @@
 import { copyFileSync, cpSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
+// Keep optional helpers separate so electrobun.zig remains a standalone SDK.
+export const zigSdkFiles = ["electrobun.zig", "sidecar_rpc.zig"];
+
 // Hutch projects the entire zig-sdk tree. Keep every target available to
 // cross builds, without copying the native runtime's build caches or tests.
 export const componentFiles = [
@@ -29,7 +32,7 @@ export function stageZigSdk(src, sdk) {
 	const components = join(sdk, "spark-native");
 	rmSync(components, { recursive: true, force: true });
 	mkdirSync(join(components, "aot"), { recursive: true });
-	copyFileSync(join(src, "sdks/zig/electrobun.zig"), join(sdk, "electrobun.zig"));
+	for (const name of zigSdkFiles) copyFileSync(join(src, "sdks/zig", name), join(sdk, name));
 	// The UI module owns the single WGSL source used by all presenters.
 	cpSync(join(src, "ui-core/src"), join(sdk, "ui"), { recursive: true, force: true });
 	for (const file of componentFiles) {
