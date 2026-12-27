@@ -422,6 +422,17 @@ pub struct NotificationOptions<'a> {
     pub silent: bool,
 }
 
+/// Wrapper support, independent of OS notification permission or Focus settings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NotificationCapabilities {
+    pub click_events: bool,
+    pub foreground_presentation: bool,
+}
+
+/// The first argument is 0. The JSON belongs to Core and is valid only until
+/// the callback returns. Copy it before deferring work. Do not unwind across FFI.
+pub type NotificationHandler = extern "C" fn(u32, *const c_char);
+
 pub struct MessageBoxOptions<'a> {
     pub box_type: &'a str,
     pub title: &'a str,
@@ -2174,12 +2185,19 @@ struct Symbols {
     wgpu_surface_present_main_thread: WgpuSurfacePresentMainThreadFn,
 }
 
+const MAX_CLIPBOARD_PNG: usize = 16 << 20;
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+type ListWindowIdsFn = unsafe extern "C" fn(*mut u32, u32, *mut u32) -> u32;
+type SetNotificationHandlerFn = unsafe extern "C" fn(Option<NotificationHandler>) -> bool;
+
 pub struct Core {
     _lib: dynlib::DynamicLibrary,
     symbols: Symbols,
     installation: InstallationSymbols,
     insights: InsightsSymbols,
     insights_configured: AtomicBool,
+    notification_handler_registered: AtomicBool,
     updater: UpdaterBinding,
 }
 
@@ -2346,6 +2364,7 @@ impl Core {
             symbols,
             installation,
             insights,
+            notification_handler_registered: AtomicBool::new(false),
             insights_configured: AtomicBool::new(false),
             updater,
         };
@@ -2811,6 +2830,46 @@ impl Core {
         Ok(Rect::new(x, y, width, height))
     }
 
+    /// Window-local content area in logical pixels, excluding decorations.
+    pub fn get_window_content_bounds(&self, window_id: u32) -> Result<Rect, String> {
+        let size: unsafe extern "C" fn(u32, *mut f64, *mut f64) =
+            self._lib.symbol("getWindowContentSize")?;
+        let (mut width, mut height) = (0.0, 0.0);
+        unsafe { size(window_id, &mut width, &mut height) };
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return Err(format!(
+                "window {window_id} has no available content bounds"
+            ));
+        }
+        Ok(Rect::new(0.0, 0.0, width, height))
+    }
+
+    /// Ascending snapshot of borrowed Core window IDs. A window can close immediately after this call.
+    pub fn list_window_ids(&self) -> Result<Vec<u32>, String> {
+        let list: ListWindowIdsFn = self._lib.symbol("electrobunListWindowIds")?;
+        // Most apps need one registry lock. Bound retries if windows keep opening.
+        const BUFFER_TOO_SMALL: u32 = 7;
+        let mut ids = vec![0; 8];
+        for _ in 0..4 {
+            let mut count = 0;
+            let status = unsafe { list(ids.as_mut_ptr(), ids.len() as u32, &mut count) };
+            let count = count as usize;
+            match status {
+                0 if count <= ids.len() => {
+                    ids.truncate(count);
+                    return Ok(ids);
+                }
+                BUFFER_TOO_SMALL if count > ids.len() => {
+                    ids.try_reserve_exact(count - ids.len())
+                        .map_err(|err| err.to_string())?;
+                    ids.resize(count, 0);
+                }
+                _ => return Err(format!("electrobunListWindowIds returned status {status}")),
+            }
+        }
+        Err("window list changed repeatedly during enumeration".into())
+    }
+
     pub fn create_webview(&self, options: WebviewOptions<'_>) -> Result<u32, String> {
         let renderer = to_c_string(options.renderer.as_str(), "renderer")?;
         let url = to_c_string(options.url, "webview url")?;
@@ -2924,6 +2983,12 @@ impl Core {
         unsafe {
             (self.symbols.webview_reload)(webview_id);
         }
+        self.ensure_last_call_succeeded()
+    }
+
+    pub fn focus_webview(&self, webview_id: u32) -> Result<(), String> {
+        let focus: unsafe extern "C" fn(u32) = self._lib.symbol("webviewFocus")?;
+        unsafe { focus(webview_id) };
         self.ensure_last_call_succeeded()
     }
 
@@ -3282,6 +3347,20 @@ impl Core {
         self.ensure_last_call_succeeded()
     }
 
+    pub fn set_tray_image(&self, tray_id: u32, image: &str) -> Result<(), String> {
+        let set: unsafe extern "C" fn(u32, *const c_char) = self._lib.symbol("setTrayImage")?;
+        let image = to_c_string(image, "tray image")?;
+        unsafe { set(tray_id, image.as_ptr()) };
+        self.ensure_last_call_succeeded()
+    }
+
+    pub fn set_tray_menu_json(&self, tray_id: u32, menu_json: &str) -> Result<(), String> {
+        let set: unsafe extern "C" fn(u32, *const c_char) = self._lib.symbol("setTrayMenu")?;
+        let menu = to_c_string(menu_json, "tray menu json")?;
+        unsafe { set(tray_id, menu.as_ptr()) };
+        self.ensure_last_call_succeeded()
+    }
+
     pub fn remove_tray(&self, tray_id: u32) -> Result<(), String> {
         unsafe {
             (self.symbols.remove_tray)(tray_id);
@@ -3401,6 +3480,84 @@ impl Core {
             );
         }
         self.ensure_last_call_succeeded()
+    }
+
+    pub fn notification_capabilities(&self) -> NotificationCapabilities {
+        let Ok(probe) = self
+            ._lib
+            .symbol::<unsafe extern "C" fn() -> i32>("notificationCapabilities")
+        else {
+            return NotificationCapabilities::default();
+        };
+        let flags = unsafe { probe() };
+        NotificationCapabilities {
+            click_events: flags & 1 != 0,
+            foreground_presentation: flags & 2 != 0,
+        }
+    }
+
+    /// Submit up to 64 KiB of UTF-8 JSON with id, title, body, subtitle,
+    /// silent, showWhenFocused and optional data. Acceptance does not mean
+    /// the OS displayed the notification.
+    pub fn show_notification_with_options_json(&self, options_json: &str) -> Result<bool, String> {
+        if options_json.len() > 64 * 1024 {
+            return Err("notification options exceed 64 KiB".into());
+        }
+        let show: unsafe extern "C" fn(*const c_char) -> bool =
+            self._lib.symbol("showNotificationWithOptions")?;
+        let options = to_c_string(options_json, "notification options")?;
+        Ok(unsafe { show(options.as_ptr()) })
+    }
+
+    /// Replace the process-wide click handler on the app's single Core or pass None
+    /// to detach. Unregister before shutting down the event loop. A callback
+    /// already in progress can finish after removal.
+    pub fn set_notification_handler(
+        &self,
+        handler: Option<NotificationHandler>,
+    ) -> Result<(), String> {
+        let set: SetNotificationHandlerFn = self._lib.symbol("setNotificationHandler")?;
+        if !unsafe { set(handler) } {
+            return Err("notification callbacks unavailable".into());
+        }
+        self.notification_handler_registered
+            .store(handler.is_some(), Ordering::Release);
+        Ok(())
+    }
+
+    /// None means no supported PNG was present (including an oversized image).
+    pub fn clipboard_read_png(&self) -> Result<Option<Vec<u8>>, String> {
+        let copy: unsafe extern "C" fn(*mut u8, usize) -> usize =
+            self._lib.symbol("clipboardCopyPNG")?;
+        let size = unsafe { copy(ptr::null_mut(), 0) };
+        if size == 0 {
+            return Ok(None);
+        }
+        if !(PNG_SIGNATURE.len()..=MAX_CLIPBOARD_PNG).contains(&size) {
+            return Err("invalid clipboard PNG size".into());
+        }
+        let mut bytes = vec![0; size];
+        let written = unsafe { copy(bytes.as_mut_ptr(), size) };
+        // The clipboard may have changed between sizing and copying.
+        if written == 0 {
+            return Ok(None);
+        }
+        if written > size || written < PNG_SIGNATURE.len() || !bytes.starts_with(PNG_SIGNATURE) {
+            return Err("invalid clipboard PNG response".into());
+        }
+        bytes.truncate(written);
+        Ok(Some(bytes))
+    }
+
+    /// Submit PNG data to the native clipboard. The platform has no write acknowledgement.
+    pub fn clipboard_write_png(&self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > MAX_CLIPBOARD_PNG || !bytes.starts_with(PNG_SIGNATURE) {
+            return Err("expected PNG data up to 16 MiB".into());
+        }
+        let write: unsafe extern "C" fn(*const u8, u64) =
+            self._lib.symbol("clipboardWriteImage")?;
+        unsafe { write(bytes.as_ptr(), bytes.len() as u64) };
+        Ok(())
     }
 
     pub fn clipboard_read_text(&self) -> Result<Option<String>, String> {
@@ -3754,6 +3911,9 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if self.notification_handler_registered.load(Ordering::Acquire) {
+            let _ = self.set_notification_handler(None);
+        }
         // The core joins its updater worker before the library can unload.
         self.updater.shutdown_if_configured();
         self.insights_shutdown();
@@ -4851,17 +5011,17 @@ mod updater_tests {
         assert!(fake.requests.is_empty());
     }
 
-    #[test]
-    fn core_drop_shuts_down_before_the_native_library_unloads() {
+    struct FixtureDir(PathBuf);
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn load_fixture(extra_exports: &str) -> (FixtureDir, PathBuf, Core) {
         use std::process::Command;
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        struct FixtureDir(PathBuf);
-        impl Drop for FixtureDir {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -4944,6 +5104,7 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
                 source.push_str(&format!("EB_EXPORT void {symbol}(void) {{}}\n"));
             }
         }
+        source.push_str(extra_exports);
         fs::write(&c_file, source).unwrap();
         // Pass the executable path directly so spaces work on every platform.
         // Darwin uses the system linker: the vendored Zig linker does not run
@@ -4992,6 +5153,115 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             resources_dir: directory.0.join("Resources"),
         })
         .unwrap();
+        (directory, log, core)
+    }
+
+    #[test]
+    fn desktop_bindings_round_trip_and_unregister_before_unload() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        static CLICK: Mutex<Option<(u32, String)>> = Mutex::new(None);
+        extern "C" fn on_click(id: u32, json: *const c_char) {
+            let copy = unsafe { CStr::from_ptr(json) }
+                .to_string_lossy()
+                .into_owned();
+            *CLICK.lock().unwrap() = Some((id, copy));
+        }
+
+        let (_dir, log, core) = load_fixture(
+            r#"
+EB_EXPORT void getWindowContentSize(uint32_t id, double *w, double *h) {
+    if (id == 3) { *w = 512.5; *h = 320; }
+}
+EB_EXPORT uint32_t electrobunListWindowIds(uint32_t *ids, uint32_t capacity, uint32_t *count) {
+    if (!ids) return 5;
+    if (capacity < 9) { *count = 9; return 7; }
+    if (capacity == 9) { *count = 12; return 7; }
+    *count = 2; ids[0] = 3; ids[1] = 9; return 0;
+}
+EB_EXPORT void webviewFocus(uint32_t id) { if (id == 8) record("focus\n"); }
+EB_EXPORT void setTrayImage(uint32_t id, const char *image) {
+    if (id == 4 && !strcmp(image, "new icon.png")) record("image\n");
+}
+EB_EXPORT void setTrayMenu(uint32_t id, const char *menu) {
+    if (id == 4 && !strcmp(menu, "[]")) record("menu\n");
+}
+static uint8_t png[8] = {137,80,78,71,13,10,26,10};
+static int reads;
+EB_EXPORT size_t clipboardCopyPNG(uint8_t *dest, size_t capacity) {
+    if (!dest) return (reads == 2) ? (16u << 20) + 1 : 10;
+    if (capacity != 10 || ++reads != 1) return 0;
+    memcpy(dest, png, sizeof png);
+    return sizeof png;
+}
+EB_EXPORT void clipboardWriteImage(const uint8_t *bytes, uint64_t length) {
+    if (length == sizeof png && !memcmp(bytes, png, length)) record("png\n");
+}
+static void (*notify)(uint32_t, const char *);
+EB_EXPORT int32_t notificationCapabilities(void) { return 1; }
+EB_EXPORT bool setNotificationHandler(void (*handler)(uint32_t, const char *)) {
+    notify = handler;
+    record(handler ? "register\n" : "unregister\n");
+    return true;
+}
+EB_EXPORT bool showNotificationWithOptions(const char *json) {
+    if (!notify) return false;
+    notify(0, json);
+    return true;
+}
+"#,
+        );
+        assert_eq!(core.list_window_ids().unwrap(), [3, 9]);
+        let frame = core.get_window_content_bounds(3).unwrap();
+        assert_eq!(
+            (frame.x, frame.y, frame.width, frame.height),
+            (0.0, 0.0, 512.5, 320.0)
+        );
+        assert!(core.get_window_content_bounds(99).is_err());
+        core.focus_webview(8).unwrap();
+        assert!(core.set_tray_image(4, "bad\0image").is_err());
+        core.set_tray_image(4, "new icon.png").unwrap();
+        core.set_tray_menu_json(4, "[]").unwrap();
+
+        let png = core.clipboard_read_png().unwrap().unwrap();
+        assert_eq!(png, PNG_SIGNATURE);
+        assert!(core.clipboard_read_png().unwrap().is_none());
+        assert!(core.clipboard_read_png().is_err());
+        assert!(core.clipboard_write_png(b"invalid").is_err());
+        core.clipboard_write_png(&png).unwrap();
+
+        let caps = core.notification_capabilities();
+        assert!(caps.click_events);
+        assert!(!caps.foreground_presentation);
+        let options = r#"{"id":"a","title":"Snow 雪","data":{"key":1}}"#;
+        assert!(!core.show_notification_with_options_json(options).unwrap());
+        core.set_notification_handler(Some(on_click)).unwrap();
+        assert!(core
+            .show_notification_with_options_json(&"x".repeat(65537))
+            .is_err());
+        assert!(core.show_notification_with_options_json(options).unwrap());
+        assert_eq!(CLICK.lock().unwrap().take(), Some((0, options.to_string())));
+        core.set_notification_handler(None).unwrap();
+        assert!(!core.show_notification_with_options_json(options).unwrap());
+        core.set_notification_handler(Some(on_click)).unwrap();
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "focus\nimage\nmenu\npng\nregister\nunregister\nregister\nunregister\nunload\n"
+        );
+    }
+
+    #[test]
+    fn core_drop_shuts_down_before_the_native_library_unloads() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture("");
+        // An older Core without the optional desktop ABI must remain loadable.
+        assert_eq!(
+            core.notification_capabilities(),
+            NotificationCapabilities::default()
+        );
+        assert!(core.list_window_ids().is_err());
+        assert!(core.clipboard_read_png().is_err());
+        assert!(core.set_notification_handler(None).is_err());
         assert!(
             !log.exists(),
             "loading the SDK called an updater entry point"
