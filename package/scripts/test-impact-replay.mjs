@@ -24,6 +24,8 @@ const mappings = [
 	["build (", "test:zig-webview-observations", /^Test Zig Kitchen callback isolation$/],
 	["build (", "launcher-arguments", /^Test launcher application argument forwarding$/],
 	["build (", "test:windows-launcher-identity", /^Test Windows release launcher identity and full exit status$/, ["win"]],
+	["build (", "test:windows-release-contract", /^Test Windows release validation contract$/, ["win"]],
+	["build (", "windows-signing-certificates", /^Test Windows signing certificate lifecycle$/, ["win"]],
 	["build (", "headless-installer", /^Test unattended installation with native release artifacts$/],
 	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Linux$/, ["linux"]],
 	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Windows$/, ["win"]],

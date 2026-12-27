@@ -83,6 +83,8 @@ test("standalone release fixtures are attributed only to their own steps and pla
 		[linux, "Verify portable Spark SDK and projected Zig host", "linux/spark-sdk"],
 		[win, "Test launcher application argument forwarding", "win/launcher-arguments"],
 		[win, "Test Windows release launcher identity and full exit status", "win/test:windows-launcher-identity"],
+		[win, "Test Windows release validation contract", "win/test:windows-release-contract"],
+		[win, "Test Windows signing certificate lifecycle", "win/windows-signing-certificates"],
 		[linux, "Test normal installer lifecycle on Linux", "linux/native-installer-lifecycle"],
 		[win, "Test normal installer lifecycle on Windows", "win/native-installer-lifecycle"],
 		[mac, "Test unattended installation with native release artifacts", "macos/headless-installer"],
@@ -94,6 +96,9 @@ test("standalone release fixtures are attributed only to their own steps and pla
 	assert.equal(groupFor(linux, "Test packaged Spark sidecars in both optimization modes"), null);
 	assert.equal(groupFor(mac, "Verify Spark native UI presenters"), null);
 	assert.equal(groupFor(win, "Verify Spark bitmap and Metal presenter pixels"), null);
+	assert.equal(groupFor(linux, "Test Windows release validation contract"), null);
+	assert.equal(groupFor(mac, "Test Windows signing certificate lifecycle"), null);
+	assert.equal(groupFor(win, "Verify Windows Kitchen signatures"), null);
 	assert.equal(groupFor(mac, "Test normal installer lifecycle on Windows"), null);
 	assert.equal(groupFor(mac, "Build for darwin-x64"), null);
 	assert.equal(groupFor(win, "Prepare pinned compilers for callback isolation tests"), null);

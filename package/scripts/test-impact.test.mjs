@@ -198,6 +198,63 @@ test("Windows launcher identity and unattended installation track their compiled
 	for (const r of [launcher, headless]) assert.ok(r.fallback.length);
 });
 
+test("Windows signing helpers reach the signed updater and keep the opt-in certificate test separate", () => {
+	const scripts = "package/scripts/";
+	const helper = scripts + "windows-signing-test.mjs";
+	const signer = scripts + "windows-signing-test.test.mjs";
+	const batches = scripts + "windows-signing-batches.test.mjs";
+	const lifecycle = scripts + "test-updater-lifecycle.mjs";
+	const fixture = scripts + "updater-lifecycle-fixture.test.mjs";
+	const contract = scripts + "windows-release-validation.test.mjs";
+	const tree = trackedFiles(helper, signer, lifecycle, fixture, contract);
+	tree.files.set(batches, 'import { verifyWindowsSigningGroups } from "./windows-signing-test.mjs";');
+	const r = analyze(tree, tree, [helper]);
+	for (const test of [contract, signer, batches, lifecycle, fixture]) assert.ok(r.testFiles.includes(test), test);
+	for (const suite of ["test:windows-release-contract", "windows-signing-certificates", "test:windows-signing"]) {
+		assert.deepEqual(targets(r, suite), ["win"]);
+	}
+	for (const suite of ["test:updater-unit", "test:managed-services", "test:updater-lifecycle", "test:vm",
+		"architecture-checks", "test:version-bump"]) {
+		assert.deepEqual(targets(r, suite), ["linux", "macos", "win"], suite);
+	}
+	const runtime = analyze(tree, tree, [lifecycle]);
+	assert.deepEqual(runtime.recommendations.find(s => s.suite === "test:managed-services").chain, [lifecycle, fixture]);
+	assert.deepEqual(targets(runtime, "windows-signing-certificates"), []);
+	for (const [input, task] of [[signer, "windows-signing-certificates"], [batches, "test:windows-release-contract"]]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(result.recommendations.map(s => s.suite), [task]);
+		assert.ok(result.fallback.length);
+	}
+});
+
+test("callback compiler pins and host validation select both SDK architecture and dev:test", () => {
+	const runner = "package/scripts/test-native-sdk-architecture.mjs";
+	const fixture = "package/scripts/test-native-sdk-architecture.test.mjs";
+	const host = src + "shared/vendored-toolchain-host.ts";
+	const inputs = [host, src + "shared/rust-version.ts", src + "shared/go-version.ts"];
+	const tree = trackedFiles(runner, fixture, ...inputs);
+	for (const input of [...inputs, runner]) {
+		const r = analyze(tree, tree, [input]);
+		for (const suite of ["sdk-architecture", "architecture-checks", "dev:test", "test:vm"]) {
+			assert.deepEqual(targets(r, suite), ["linux", "macos", "win"], input + " " + suite);
+		}
+		assert.ok(r.testFiles.includes(runner) && r.testFiles.includes(fixture));
+		if (input === host) assert.deepEqual(r.recommendations.find(s => s.suite === "dev:test").chain, [input, runner, fixture]);
+	}
+	const unit = analyze(tree, tree, [fixture]);
+	assert.deepEqual(targets(unit, "sdk-architecture"), []);
+	assert.ok(unit.fallback.length);
+});
+
+test("a release contract reading an unknown source retains fixture-only fallback", () => {
+	const input = src + "unknown.zzz.ts";
+	const contract = "package/scripts/windows-release-validation.test.mjs";
+	const tree = { revision: "fixture", files: new Map([[input, ""], [contract, 'readFileSync("unknown.zzz.ts");']]) };
+	const r = analyze(tree, tree, [input]);
+	assert.deepEqual(targets(r, "test:windows-release-contract"), ["win"]);
+	assert.ok(r.fallback.includes("Fixture-only coverage: " + input));
+});
+
 test("follows a quoted native include through a header to a wrapper, fixture and source contract", () => {
 	const r = check("native/shared/leaf.h", {
 		"native/shared/leaf.h": "#include \"parent.h\"",

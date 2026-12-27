@@ -38,6 +38,12 @@ const nativeBuildTest = src + "hop/native/test-build-target.py";
 const nativeBuildInputs = new Set(["hop/native/build.zig.zon", "hop/native/zwasm-hop-jit.patch",
 	"hop/probe/windows-arm64.patch"].map(name => src + name));
 const windowsLauncher = src + "launcher/windows_process_identity.integration.test.mjs";
+const updaterLifecycle = "package/scripts/test-updater-lifecycle.mjs";
+const updaterFixture = "package/scripts/updater-lifecycle-fixture.test.mjs";
+const sdkArchitecture = "package/scripts/test-native-sdk-architecture.mjs";
+const sdkArchitectureTest = "package/scripts/test-native-sdk-architecture.test.mjs";
+const windowsContracts = new Set(["windows-release-validation", "windows-signing-batches", "webview2-runtime",
+	"windows-msvc-environment", "updater-lifecycle-target"].map(name => "package/scripts/" + name + ".test.mjs"));
 const sparkSockets = src + "hop/native/test-sockets.mjs";
 const kitchenCompile = "kitchen/src/spark/compile.mjs";
 const observationTasks = new Map();
@@ -232,11 +238,21 @@ const taskConsumers = new Map([
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
 	["package/scripts/core-synchronization-stress.mjs", ["test:core-synchronization", "test:vm"]],
-	["package/scripts/test-native-sdk-architecture.mjs", ["sdk-architecture", "architecture-checks"]],
+	[sdkArchitecture, ["sdk-architecture", "architecture-checks"]],
 	["package/scripts/warren-dom.browser.test.mjs", ["test:warren:browser"]],
 	[desktopRelaunch, ["launcher-arguments", "launcher-relaunch"]],
 	// The release Kitchen commands invoke this subprocess via --relaunch-check.
 	[sparkRelaunch, ["spark-kitchen"]],
+]);
+// A fixture can read a production source as text, so preserve fallback for
+// sources whose only evidence is one of these test commands.
+const fixtureTasks = new Map([
+	[updaterLifecycle, ["test:updater-lifecycle", "test:vm"]],
+	...[updaterFixture, "package/scripts/updater-lifecycle-host.test.mjs", "package/scripts/updater-lifecycle-target.test.mjs"]
+		.map(file => [file, ["test:updater-unit", "test:managed-services", "test:vm"]]),
+	["package/scripts/updater-lifecycle-windows-blocker.test.mjs", ["test:updater-unit", "test:vm"]],
+	["package/scripts/windows-release-validation.test.mjs", ["test:version-bump", "test:vm"]],
+	[sdkArchitectureTest, ["dev:test", "test:vm"]],
 ]);
 // login_item is selected per target in extractor/build.zig. Retain both
 // candidates here because a Git comparison spans all build targets.
@@ -403,8 +419,12 @@ export function analyze(base, head, changed) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
 				if (observationTasks.has(file)) probe(observationTasks.get(file));
 				if (file === windowsLauncher) probe("test:windows-launcher-identity", ["win"]);
+				if (file === updaterLifecycle) probe("test:windows-signing", ["win"]);
+				if (windowsContracts.has(file)) probe("test:windows-release-contract", ["win"]);
+				if (file === "package/scripts/windows-signing-test.test.mjs") probe("windows-signing-certificates", ["win"]);
 				if (file === metalPresenters) probe("spark-metal-presenters", ["macos"]);
 				if (file === nativePresenters) probe("spark-native-presenters", ["linux", "win"]);
 				if (file === sparkKitchen) probe("spark-kitchen");
@@ -447,6 +467,8 @@ export function analyze(base, head, changed) {
 						// Follow explicit aggregate test commands, never production code.
 						for (const next of graph.get(file) ?? []) {
 							if ((next === winRunner || next === sparkRunner || next === macRunner ||
+								(file === sdkArchitecture && next === sdkArchitectureTest) ||
+								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === sparkRays && next === sparkKitchen) ||
 								(file === sparkSockets && next === src + "hop/native/test-linux.sh")) && !paths.has(next)) {
 								paths.set(next, [...chain, next]);

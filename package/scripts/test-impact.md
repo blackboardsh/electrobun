@@ -50,6 +50,14 @@ steps. They do not imply that a job already runs in release CI.
   `launcher-arguments` covers the launcher's argument forwarding integration test.
 - `native-installer-lifecycle` covers installed Windows and Linux launches.
   `headless-installer` covers unattended installation and delta updates.
+- `test:windows-release-contract` includes the signing batch tests.
+  `windows-signing-certificates` covers the separate Windows certificate
+  lifecycle fixture. It creates and removes a temporary signing identity.
+  Retain the workflow's existing signed updater opt-in for that check.
+  `test:windows-signing` runs the signed updater lifecycle. The signing
+  helper also feeds the portable updater and managed-service fixtures.
+- The native SDK compiler pins affect the secondary architecture harness
+  and the `dev:test` Node tests in the primary release VM checks.
 - Run `test:rust-webview-observations`, `test:go-webview-observations` and
   `test:zig-webview-observations` from `kitchen`. Each task builds a separate
   fixture with the host compiler. Rust also consumes `kitchen/Cargo.lock`.
@@ -142,8 +150,10 @@ matching name, start, end and conclusion tuples once per run. Runner
 seconds include distinct retries, not queue time, pricing or wall time.
 
 Standalone callback, installer, launcher, Spark SDK, presenter, socket
-and sidecar steps have separate failure mappings. A step running several
-commands identifies only the whole group. For example, the launcher argument
+and sidecar steps have separate failure mappings. Windows release contracts
+and the opt-in certificate test also have distinct mappings. Verification
+of Kitchen signatures stays unmapped. A step running several commands
+identifies only the whole group. For example, the launcher argument
 step also runs the packaged desktop relaunch test in beta.57. An earlier
 failure of this step cannot establish a relaunch failure. These mappings
 do not change the baseline matrix or earn manual candidate time.
