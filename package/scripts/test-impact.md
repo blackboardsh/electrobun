@@ -50,7 +50,9 @@ steps. They do not imply that a job already runs in release CI.
 - `native-installer-lifecycle` covers installed Windows and Linux launches.
   `headless-installer` covers unattended installation and delta updates.
 
-The two JSON fixtures for sidecars and RPC are tracked through imports
+The shared CEF resource route vectors reach JavaScript, Go, Odin, Rust
+and Zig through runtime reads and embeds. The two JSON fixtures for
+sidecars and RPC are tracked through imports
 and Zig embeds. They still trigger full fallback, as do installer, config
 and launcher sources. The planner models the association metadata contract
 even when the external packager that writes it lives outside this tree.

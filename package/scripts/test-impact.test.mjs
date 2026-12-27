@@ -208,6 +208,22 @@ test("C supervisor linkage and generated manifest reach both supervisor bindings
 	assert.ok(check("core/sidecar_abi.zig", files).fallback.length);
 });
 
+test("resource route vectors reach all five SDK preflight tests and require full coverage", () => {
+	const vectors = "sdks/zig/resource-routes.txt";
+	const tests = ["sdks/go/webview_resources_test.go", "sdks/odin/webview_resources_test.odin",
+		"sdks/main/proc/webviewResources.test.ts"];
+	// The vector path already selects the native SDK group. Check traversal
+	// through each embedded test module using its downstream contract.
+	const contract = "shared/native-symbol-contract.test.ts";
+	for (const sdk of ["sdks/rust/electrobun.rs", "sdks/zig/electrobun.zig"]) {
+		const r = check(vectors, sources(vectors, sdk, contract, ...tests));
+		for (const file of tests) assert.ok(r.testFiles.includes(src + file), file);
+		assert.ok(r.testFiles.includes(src + contract), sdk);
+		assert.ok(r.fallback.some(reason => reason.includes(vectors)));
+	}
+	assert.ok(!check(vectors, sources(vectors, contract, ...tests)).testFiles.includes(src + contract));
+});
+
 test("shared RPC vectors reach both protocol tests and the packaged Zig echo app through -Mrpc", () => {
 	const vectors = "sdks/zig/sidecar-protocol-v1.json";
 	const files = sources(vectors, "sdks/zig/sidecar_rpc.zig", "sdks/main/core/SidecarProtocol.test.ts",
