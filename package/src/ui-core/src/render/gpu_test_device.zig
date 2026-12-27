@@ -13,6 +13,9 @@ handles: [96]Handle = undefined,
 fail_at: ?usize = null,
 attempts: usize = 0,
 live: usize = 0,
+surface_status: u32 = wgpu.surface_status_optimal,
+present_status: u32 = wgpu.status_success,
+readbacks: usize = 0,
 
 fn acquire(self: *Probe, comptime T: type) ?T {
     const index = self.attempts;
@@ -76,6 +79,28 @@ fn createSurface(instance: wgpu.Instance, _: *const wgpu.SurfaceDescriptor) call
     return probe.acquire(wgpu.Surface);
 }
 
+fn configure(_: wgpu.Surface, _: *const wgpu.SurfaceConfiguration) callconv(.c) void {}
+
+fn currentTexture(surface: wgpu.Surface, out: *wgpu.SurfaceTexture) callconv(.c) void {
+    const handle: *Handle = @ptrCast(@alignCast(surface));
+    // Include a reference on failure to exercise the early return path.
+    out.* = .{ .texture = child(surface, wgpu.Texture), .status = handle.probe.surface_status };
+}
+
+fn present(surface: wgpu.Surface) callconv(.c) u32 {
+    const handle: *Handle = @ptrCast(@alignCast(surface));
+    return handle.probe.present_status;
+}
+
+fn createBuffer(dev: wgpu.Device, desc: *const wgpu.BufferDescriptor) callconv(.c) ?wgpu.Buffer {
+    const probe: *Probe = @ptrCast(@alignCast(dev));
+    if ((desc.usage & wgpu.buffer_usage_map_read) != 0) {
+        probe.readbacks += 1;
+        return null;
+    }
+    return probe.acquire(wgpu.Buffer);
+}
+
 fn noCapabilities(_: wgpu.Surface, _: wgpu.Adapter, _: *wgpu.SurfaceCapabilities) callconv(.c) u32 {
     return 0;
 }
@@ -93,6 +118,9 @@ pub fn api() wgpu.Api {
     a.instanceCreateSurface = createSurface;
     a.surfaceRelease = release(wgpu.Surface);
     a.surfaceGetCapabilities = noCapabilities;
+    a.surfaceConfigure = configure;
+    a.surfaceGetCurrentTexture = currentTexture;
+    a.surfacePresent = present;
     a.deviceCreateShaderModule = create(wgpu.ShaderModule, *const wgpu.ShaderModuleDescriptor);
     a.shaderModuleRelease = release(wgpu.ShaderModule);
     a.deviceCreateBindGroupLayout = create(wgpu.BindGroupLayout, *const wgpu.BindGroupLayoutDescriptor);
@@ -103,7 +131,7 @@ pub fn api() wgpu.Api {
     a.renderPipelineRelease = release(wgpu.RenderPipeline);
     a.deviceCreateSampler = create(wgpu.Sampler, ?*const wgpu.SamplerDescriptor);
     a.samplerRelease = release(wgpu.Sampler);
-    a.deviceCreateBuffer = create(wgpu.Buffer, *const wgpu.BufferDescriptor);
+    a.deviceCreateBuffer = createBuffer;
     a.bufferDestroy = destroy(wgpu.Buffer);
     a.bufferRelease = release(wgpu.Buffer);
     a.deviceCreateTexture = create(wgpu.Texture, *const wgpu.TextureDescriptor);

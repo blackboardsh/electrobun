@@ -81,6 +81,7 @@ pub const alpha_mode_premultiplied: u32 = 0x02;
 pub const present_mode_fifo: u32 = 0x01;
 pub const surface_status_optimal: u32 = 0x01;
 pub const surface_status_suboptimal: u32 = 0x02;
+pub const surface_status_timeout: u32 = 0x03;
 pub const request_status_success: u32 = 0x01;
 const request_status_cancelled: u32 = 0x02;
 pub const status_success: u32 = 0x01;
