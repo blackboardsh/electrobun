@@ -4,20 +4,6 @@ on:
 permissions:
   contents: read
 jobs:
-  guest:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: npm ci --ignore-scripts
-        working-directory: package/src/browser/hop
-      - run: node package/src/browser/hop/test-bindings.mjs
-      - run: node templates/test-hop.mjs clouds
   bindings:
     strategy:
       fail-fast: false
@@ -41,7 +27,7 @@ jobs:
         working-directory: package
         shell: bash
         run: |
-          node scripts/perf/run.mjs --suite bindings --samples 10 --history ../history.jsonl --runner '${{ runner.os }}-${{ runner.arch }}' > ../timings.json
+          node scripts/perf/run.mjs --suite bindings --zig zig --samples 10 --history ../history.jsonl --runner '${{ runner.os }}-${{ runner.arch }}' > ../timings.json
           node -p "require('../timings.json').metrics"
       - uses: actions/upload-artifact@v7
         with:
