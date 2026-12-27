@@ -60,10 +60,16 @@ function download(url, path, limit) {
     "--retry", "4", "--max-time", "120", "--max-filesize", String(limit), "--output", path, url], {stdio: "inherit"});
 }
 
+export function releaseUrls(version, platform, arch) {
+  const release = "https://github.com/blackboardsh/electrobun/releases/download/v" + beta(version);
+  return {indexUrl: release + "/" + ARTIFACT_INDEX_FILENAME,
+    url: release + "/electrobun-core-" + hosts[platform].asset + "-" + arch + ".tar.gz"};
+}
+
 export async function stage(work, version, {target, platform, arch}, get = download) {
-  const root = join(work, beta(version));
-  const release = "https://github.com/blackboardsh/electrobun/releases/download/v" + version;
-  const indexUrl = release + "/" + ARTIFACT_INDEX_FILENAME;
+  const expected = releaseUrls(version, platform, arch);
+  const {indexUrl} = expected;
+  const root = join(work, version);
   const path = join(root, ARTIFACT_INDEX_FILENAME);
   mkdirSync(root);
   get(indexUrl, path, 1024 * 1024);
@@ -76,7 +82,7 @@ export async function stage(work, version, {target, platform, arch}, get = downl
   const selected = index.platforms[target];
   assert.deepEqual(selected.target, {os: hosts[platform].os, arch}, "Incorrect release target");
   const {url, size, sha256} = selected.core;
-  assert.equal(url, release + "/electrobun-core-" + hosts[platform].asset + "-" + arch + ".tar.gz", "Unexpected release archive URL");
+  assert.equal(url, expected.url, "Unexpected release archive URL");
   assert.ok(Number.isSafeInteger(size) && size > 0 && size <= 512 * 1024 * 1024, "Invalid archive size");
   assert.match(sha256, /^[0-9a-f]{64}$/);
   const archive = join(root, "core.tar.gz");
