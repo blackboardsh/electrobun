@@ -1,4 +1,4 @@
-name: Verify app-owned WebView output and memory after revocation
+name: Test staged Windows app resources and cross-architecture SDK shaders
 on:
   workflow_dispatch:
 permissions:
@@ -10,130 +10,202 @@ env:
   EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
 jobs:
-  resources:
+  windows:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 43
+        include:
+          - {platform: win32, os: windows-2025, runner: windows-2025, arch: x64}
+          - {platform: win32, os: windows-11-arm, runner: windows-11-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 53
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
-          node-version: 24.22.1
+          node-version: '24.22.1'
           package-manager-cache: false
-      - name: Install Linux headers and verify the isolated container
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libasound2t64 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libpipewire-0.3-dev build-essential cmake pkg-config xvfb xauth libxtst6 dbus-x11 bubblewrap
-          docker build -q -t private-cef-probe - <<'EOF'
-          FROM ubuntu:24.04
-          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
-            xvfb xauth libgtk-3-0t64 libasound2t64 libxtst6 libgbm1 libxss1 libnss3 libnspr4 libxshmfence1 libgl1 libdrm2 \
-            libatspi2.0-0t64 libatk-bridge2.0-0t64 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libcups2t64 \
-            libdbus-1-3 python3 libcairo2 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libpipewire-0.3-0 librsvg2-2 libgl1-mesa-dri libvulkan1 fonts-dejavu-core procps x11-utils
-          EOF
-          docker run --rm --user "$(id -u):$(id -g)" --network none --cap-drop ALL --read-only private-cef-probe sh -ec 'test -d /sys/class/net/lo && test ! -e /sys/class/net/eth0'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ matrix.arch }}
       - uses: ./.github/actions/install-hutch
         with:
           channel: canary
       - uses: ./.github/actions/managed-compiler
-      - uses: ./.github/actions/vendor-compiler
-      - name: Stage the complete Linux release kit
-        working-directory: package
-        run: |
-          hutch run install
-          hutch build.ts --core-only --release
-          ls -lh dist/ |head -55
-          LD_LIBRARY_PATH="$PWD/dist:$PWD/dist/cef" ldd dist/libNativeWrapper_cef.so
-      - name: Verify the real wrapper resolves tagged, mapped, occluded app views
-        run: |
-          set -euo pipefail
-          tests="$PWD/package/src/native/linux/tests"
-          root="$PWD/package/dist"
-          scratch=$(mktemp -d)
-          bash "$tests/build_cef_output.sh" wrapper "$scratch" "$root"
-          name=cef-output-$GITHUB_RUN_ID
-          trap 'docker logs --tail 30 "$name" 2>&1 || true; docker rm -f "$name" > /dev/null 2>&1 || true' EXIT
-          timeout -k 5 85s docker run --init --name "$name" --network none --cap-drop ALL --security-opt no-new-privileges --read-only \
-            --tmpfs /tmp:exec,size=256m --shm-size 256m --user "$(id -u):$(id -g)" \
-            -v "$scratch:$scratch:ro" -v "$root:$root:ro" -v "$tests:$tests:ro" \
-            private-cef-probe bash "$tests/run_cef_output.sh" wrapper "$scratch" "$root" 2>&1 |tee "$RUNNER_TEMP/output.log"
-          if grep -qE 'stack smashing detected|core dumped' "$RUNNER_TEMP/output.log";then exit 1;fi
-      - name: Compare a synthetic covered window with and without 64 host captures
-        run: |
-          set -euo pipefail
-          tests="$PWD/package/src/native/linux/tests"
-          root="$PWD/package/dist"
-          (cd "$tests" && python3 -B -m unittest -q test_cef_output_retention)
-          scratch=$(mktemp -d)
-          bash "$tests/build_cef_output.sh" wrapper "$scratch" "$root"
-          name=retention-$GITHUB_RUN_ID
-          trap 'docker logs --tail 4 "$name" 2>&1 | tail -c 550 || true; docker rm -f "$name" > /dev/null 2>&1 || true' EXIT
-          timeout -k 5 220s docker run --init --name "$name" --network none --cap-drop ALL --security-opt no-new-privileges --read-only \
-            --tmpfs /tmp:exec,size=256m --shm-size 256m --user "$(id -u):$(id -g)" \
-            -v "$scratch:$scratch:ro" -v "$root:$root:ro" -v "$tests:$tests:ro" \
-            private-cef-probe python3 -B "$tests/cef_output_retention.py" "$scratch" "$root" --pairs 2 > "$RUNNER_TEMP/retention.json"
-          jq -c '.pairedDeltas' "$RUNNER_TEMP/retention.json"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: retention-${{ matrix.os }}
-          path: ${{ runner.temp }}/retention.json
-          if-no-files-found: warn
-      - name: Exercise browser assets and shutdown with the new shared ownership model
-        if: ${{ !cancelled() }}
-        run: |
-          bash package/src/native/linux/tests/run_cef_parent_lifetime.sh package/dist
-          node package/scripts/test-webkit-lifecycle.mjs
-          cd package
-          node scripts/run-bun-test.js src/shared/linux-webkit-automation.test.ts src/shared/cef-find-session.test.ts src/shared/linux-cef-lifecycle.test.ts
-  apple:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15-intel, macos-26]
-    runs-on: ${{ matrix.os == 'macos-26' && 'namespace-profile-macos-arm' || matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24.22.1
-          package-manager-cache: false
-      - uses: ./.github/actions/install-hutch
-        with:
-          channel: canary
-      - uses: ./.github/actions/managed-compiler
-      - uses: ./.github/actions/vendor-compiler
       - run: hutch run install
         working-directory: package
-      - uses: ./.github/actions/cef-wrapper
-        id: wrapper
-        if: matrix.os == 'macos-15-intel'
+      - id: wrapper
+        if: matrix.arch == 'arm64'
+        uses: ./.github/actions/cef-wrapper
         with:
-          image: ${{ matrix.os }}
-      - name: Stage only native wrapper dependencies
+          image: windows-11-arm
+      - name: Build the actual Windows DLL and helper
         working-directory: package
         env:
           ELECTROBUN_CEF_WRAPPER_KEY: ${{ steps.wrapper.outputs.hit == 'true' && steps.wrapper.outputs.key || '' }}
+        run: hutch build.ts --release --core-only
+      - uses: actions/upload-artifact@v7
+        with:
+          name: capture-dll-${{ matrix.arch }}
+          path: |
+            package/dist/libNativeWrapper.dll
+            package/dist/process_helper.exe
+            package/dist/libasar.dll
+            package/dist/WebView2Loader.dll
+          if-no-files-found: error
+          retention-days: 2
+      - name: Prepare secondary Windows desktop shell
+        if: matrix.platform == 'win32' && matrix.arch == 'arm64'
+        shell: node scripts/ci-desktop-shell.mjs {0} 120
+        env:
+          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: ${{ runner.environment == 'github-hosted' && matrix.os == 'windows-11-arm' && 'github' || 'unsupported' }}
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('build.ts')
-          s=p.read_text().replace('if (OS === "linux") throw new Error("Linux uses Namespace CEF volumes");','if (OS === "macos") await Promise.all([vendorAsar(),vendorWGPU()]);')
-          p.write_text(s)
-          PY
-          hutch build.ts --release --vendor-cef-only
-      - name: Verify macOS CEF resource ownership
-        if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
-        timeout-minutes: 6
+          & ./scripts/prepare-windows-desktop.ps1
+
+      - name: Check ASAR fixture, DLL freshness and staged ownership
+        if: ${{ !cancelled() }}
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
         run: |
-          bash package/scripts/test-macos-webview-resources.sh
-          ELECTROBUN_CEF_OUTPUT_TEST=1 bash package/scripts/test-macos-webview-resources.sh
+          node --test scripts/windows-ui-wrapper.test.mjs
+          if ($LASTEXITCODE) { throw "DLL owner path" }
+          hutch scripts/test-windows-ui-native.js --require-native-wrapper
+          if ($LASTEXITCODE) { throw "packaged ASAR and UI checks" }
+          node scripts/run-bun-test.js src/shared/cef-find-session.test.ts src/shared/windows-cef-lifecycle.test.ts
+          if ($LASTEXITCODE) { throw "CEF ownership" }
+      - name: Verify Windows sessions and UI reattachment
+        if: ${{ !cancelled() }}
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-sessions.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows session and UI reattachment tests failed" }
+
+      - name: Verify Windows menu command routing
+        if: ${{ !cancelled() }}
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-menus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows menu command routing tests failed" }
+
+      - name: Verify Windows browser behavior
+        if: ${{ !cancelled() }}
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-browser-behavior.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows browser behavior tests failed" }
+
+      - name: Verify Windows WebView focus
+        if: ${{ !cancelled() }}
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          node scripts/test-windows-webview-focus.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows WebView focus tests failed" }
+
+      - name: Verify Windows CEF teardown and resources
+        if: ${{ !cancelled() }}
+        shell: node ../scripts/ci-desktop-shell.mjs {0} 600
+        working-directory: package
+        run: |
+          $env:ELECTROBUN_NATIVE_WRAPPER_DLL = (Resolve-Path .\dist\libNativeWrapper.dll).Path
+          $env:ELECTROBUN_CEF_DIR = (Resolve-Path .\dist\cef).Path
+          $env:ELECTROBUN_CEF_HELPER = (Resolve-Path .\dist\process_helper.exe).Path
+          # The fixture hardlinks hundreds of MB of CEF files, so its private
+          # temporary directory must be on the release devkit's volume.
+          $env:TEMP = (Resolve-Path .\src\native\win\build).Path
+          $env:TMP = $env:TEMP
+          node scripts/test-windows-cef-lifecycle.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows CEF teardown and resources tests failed" }
+
+
+
+  shader:
+    runs-on: namespace-profile-linux-x64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52167032210'
+          name: scene-driver
+          path: shared
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - run: |
+          tar -xzf shared/scene-driver.tgz -C shared naga
+          shared/naga --version
+          echo "$PWD/shared" >> "$GITHUB_PATH"
+          PATH="$PWD/shared:$PATH" NAGA="$PWD/shared/naga" node package/scripts/stage-spark-shaders.mjs "$PWD/shaders"
+      - name: Test Spark shader generation and stage SPIR-V
+        working-directory: package
+        run: |
+          export NAGA="$(which naga)" ZIG="$(which zig)"
+          python3 -B src/hop/native/spirv.py --stage ../shaders
+          ELECTROBUN_SPARK_SPIRV="$PWD/../shaders" python3 -B src/hop/native/test-spirv.py
+          node --test scripts/stage-spark-shaders.test.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shaders
+          path: shaders
+          if-no-files-found: error
+  consumer:
+    needs: shader
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [namespace-profile-linux-x64, namespace-profile-linux-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: shaders
+          path: shaders
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Consume verified release shaders without any local translation
+        run: |
+          export ELECTROBUN_SPARK_SPIRV="$PWD/shaders"
+          export NAGA="$PWD/absent" ZIG="$(which zig)"
+          mkdir build
+          python3 -B package/src/hop/native/spirv.py build
+          python3 -B package/src/hop/native/spirv.py --scene build
+          sha256sum build/*
+          unset NAGA
+          node --test package/scripts/stage-zig-sdk.test.mjs
+          python3 -B package/src/hop/native/test-build-target.py
