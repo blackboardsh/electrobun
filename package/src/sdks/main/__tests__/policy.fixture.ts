@@ -9,6 +9,8 @@ const calls: string[] = [];
 let code = 0;
 let remote = false;
 let expectedPartition: string | null = null;
+const networkPartition = "persist:configured-network";
+const profileError = "Profile network configuration is pending or unsupported by this renderer";
 const webviewPolicy = createWebviewPolicies(() => remote ? undefined : ({
 	electrobunConfigureWebviewPolicy(id, config, wake) {
 		assert.equal(id, 7);
@@ -57,6 +59,10 @@ mock.module("../proc/native", () => ({
 			createWebview(options: Record<string, unknown>) {
 				assert.equal(options["url"], null);
 				assert.equal(options["partition"], expectedPartition);
+				if (options["partition"] === networkPartition && options["renderer"] === "cef") {
+					calls.push("reject-profile");
+					throw profileError;
+				}
 				assert.equal(options["sandbox"], true);
 				assert.equal(options["preload"], null);
 				assert.equal(options["hostWebviewId"], null);
@@ -70,7 +76,10 @@ mock.module("../proc/native", () => ({
 				calls.push("load");
 			},
 			webviewRemove() { calls.push("remove"); },
-			closeWindow() { calls.push("close"); },
+			closeWindow({ winId }: { winId: number }) {
+				assert.equal(winId, 5);
+				calls.push("close");
+			},
 		},
 	},
 }));
@@ -114,6 +123,14 @@ code = 0;
 const grantsOnly = new BrowserView({ windowId: 5, url, policy: { origin, grants: ["camera"] } });
 grantsOnly.remove();
 assert.deepEqual(calls.splice(0), ["empty", "configure", "load", "remove"]);
+// A normal BrowserWindow can also fail before a view ID is assigned.
+expectedPartition = networkPartition;
+assert.throws(() => new BrowserWindow({ frame: options.frame, renderer: "cef", partition: networkPartition }),
+	(error: unknown) => error === profileError);
+assert.deepEqual(calls.splice(0), ["window", "reject-profile", "close"]);
+assert.equal(BrowserWindow.getById(5), undefined);
+assert.equal(BrowserView.getById(7), undefined);
+
 expectedPartition = "persist:fixture";
 const downloadOptions = { ...options, partition: expectedPartition, onDownload() {} };
 const optedIn = new BrowserWindow(downloadOptions);

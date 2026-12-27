@@ -305,10 +305,8 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 		try {
 			this.webviewId = new BrowserView(viewOptions).id;
 		} catch (error) {
-			if (strict || onDownload !== undefined) {
-				delete BrowserWindowMap[this.id];
-				ffi.request.closeWindow({ winId: this.id });
-			}
+			delete BrowserWindowMap[this.id];
+			ffi.request.closeWindow({ winId: this.id });
 			throw error;
 		}
 	}
