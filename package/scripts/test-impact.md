@@ -44,8 +44,15 @@ steps. They do not imply that a job already runs in release CI.
 - `core-sidecars` covers the Core Zig build step `test-sidecars`. `sidecar-rpc`
   covers the packaged Bun and Cottontail apps using the Zig echo reader.
   `spark-worker` runs during native devkit staging on each host.
-  `spark-sidecars` covers the signed macOS app and teardown witness in
-  both optimization modes against the release devkit and its pinned Hutch.
+  `spark-sidecars` covers both Spark optimization modes with the release
+  devkit and pinned Hutch, including the teardown witness and macOS signature
+  checks. The portable probe also exercises Bun helper cancellation and
+  packaged Bun-to-Zig RPC on Windows, Linux and macOS. Earlier revisions
+  retain macOS-only attribution for the packaged probe.
+- `posix-sidecar-owner` covers launcher and supervisor generation ownership
+  on Linux and macOS. The manual `launcher-stdio.yml` check with
+  `targets=posix` builds the matching executables for crash, replacement,
+  descriptor limit and legacy compatibility tests.
 - `launcher-relaunch` covers the launcher Zig build step `test:relaunch`.
   `launcher-arguments` covers the launcher's argument forwarding integration test.
 - `native-installer-lifecycle` covers installed Windows and Linux launches.

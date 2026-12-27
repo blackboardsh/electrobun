@@ -702,7 +702,61 @@ test("lifecycle and Save As changes reach SDKs and native platform checks", () =
 	assert.ok(native.fallback.length);
 });
 
-test("the packaged Spark sidecar probe depends on the supervisor and the teardown witness", () => {
+test("packaged sidecars follow the portable workers, compiler, Zig SDK and RPC app only in their revision", () => {
+	const runner = src + "hop/native/test-sidecars.mjs";
+	const verifier = src + "hop/native/test-sidecars.test.mjs";
+	const witness = src + "hop/native/fixture/sidecar/witness.c";
+	const worker = src + "hop/native/fixture/sidecar/linger.ts";
+	const reader = src + "sdks/main/__tests__/sidecar-rpc-echo.zig";
+	const rpc = src + "sdks/main/__tests__/sidecar-rpc.app.ts";
+	const sdk = src + "sdks/zig/sidecar_rpc.zig";
+	const icon = src + "sdks/hop/starter/icon.ico";
+	const helper = "package/scripts/test-native-sdk-architecture.mjs";
+	const policy = "package/scripts/native-sdk-architecture-policy.mjs";
+	const old = { revision: "mac", files: new Map([[runner, ""], [witness, ""], [reader, ""], [rpc, ""]]) };
+	const portable = { revision: "portable", inputPaths: new Set([icon]), files: new Map([...old.files,
+		[runner, 'import "../../../scripts/test-native-sdk-architecture.mjs"; const app = "index.ts", worker = "index.js";'],
+		[helper, 'import "./native-sdk-architecture-policy.mjs";'], [policy, ""],
+		[verifier, 'import "./test-sidecars.mjs"; const file = "index.js";'], [worker, ""], [sdk, ""],
+		[reader, 'const rpc = @import("rpc");'], ["scratch/index.ts", ""], ["scratch/index.js", ""],
+	]) };
+	assert.deepEqual(targets(analyze(old, old, [witness]), "spark-sidecars"), ["macos"]);
+	for (const [before, after] of [[old, portable], [portable, old]]) {
+		for (const input of [witness, worker, reader, rpc, sdk, icon, helper, policy]) {
+			const result = analyze(before, after, [input]);
+			assert.deepEqual(targets(result, "spark-sidecars"), ["linux", "macos", "win"], input);
+			assert.ok(result.testFiles.includes(verifier));
+			const linux = result.recommendations.find(r => r.suite === "spark-sidecars" && r.platform === "linux");
+			assert.equal(linux.revision, "portable");
+			assert.equal(linux.chain.at(-1), runner);
+		}
+	}
+	for (const input of ["scratch/index.ts", "scratch/index.js"]) {
+		assert.deepEqual(targets(analyze(old, portable, [input]), "spark-sidecars"), []);
+	}
+});
+
+test("POSIX ownership probes consume a matching launcher and linked supervisor plus both native fixtures", () => {
+	const probe = src + "core/test-sidecar-owner.py";
+	const flow = ".github/workflows/launcher-stdio.yml";
+	const tree = { revision: "paired", inputPaths: new Set([flow]), files: new Map([
+		[probe, ""], [src + "core/sidecar_abi.zig", 'const owner = @import("sidecar_owner.zig");'],
+		[src + "launcher/main.zig", 'const owner = @import("sidecar_owner.zig");'],
+		...["core/sidecar_owner.zig", "core/sidecar_owner.c", "core/sidecar_spawn.c", "core/sidecar_owner_fixture.c",
+			"core/sidecar_owner_transport_test.c", "launcher/sidecar_owner.zig"].map(name => [src + name, ""]),
+	]) };
+	for (const input of [flow, ...tree.files.keys()]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "posix-sidecar-owner"), ["linux", "macos"], input);
+		assert.ok(result.testFiles.includes(probe));
+	}
+	const owner = src + "core/sidecar_owner.c";
+	assert.deepEqual(targets(analyze(tree, tree, [owner]), "core-sidecars"), ["linux", "macos", "win"]);
+	tree.files.delete(probe);
+	assert.deepEqual(targets(analyze(tree, tree, [owner]), "posix-sidecar-owner"), []);
+});
+
+test("the original macOS sidecar probe depends on the supervisor and the teardown witness", () => {
 	const files = sources("core/sidecar_spawn.c", "core/sidecar_abi.zig", "hop/native/sidecars.zig",
 		"hop/native/fixture/sidecar/witness.c", "hop/native/test-sidecars.mjs");
 	for (const file of ["core/sidecar_spawn.c", "hop/native/fixture/sidecar/witness.c"]) {
@@ -712,7 +766,7 @@ test("the packaged Spark sidecar probe depends on the supervisor and the teardow
 	}
 });
 
-test("the headless Spark worker runs on every host while the packaged witness requires macOS", () => {
+test("the original headless Spark worker runs on every host while the macOS probe owns the witness", () => {
 	const files = sources("hop/native/worker.zig", "hop/native/fixture/sidecar/echo.ts", "hop/native/fixture/sidecar/witness.c",
 		"browser/hop/compiler-cli.mjs", "hop/native/test-sidecars.mjs", "hop/native/test-worker.mjs");
 	for (const file of ["hop/native/worker.zig", "hop/native/fixture/sidecar/echo.ts", "browser/hop/compiler-cli.mjs"]) {

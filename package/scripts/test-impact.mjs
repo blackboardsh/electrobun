@@ -21,6 +21,13 @@ const preload = src + "preload/.generated/compiled.ts";
 const installerTest = src + "extractor/normal-installer.integration.test.mjs";
 const deltaTest = src + "extractor/headless-installer.integration.test.mjs";
 const sparkSidecars = src + "hop/native/test-sidecars.mjs";
+const sparkSidecarContract = src + "hop/native/test-sidecars.test.mjs";
+const sparkLinger = src + "hop/native/fixture/sidecar/linger.ts";
+const portableSidecarInputs = [sparkLinger, src + "sdks/hop/starter/icon.ico", src + "sdks/main/__tests__/sidecar-rpc.app.ts"];
+const ownerProbe = src + "core/test-sidecar-owner.py";
+// The original packaged witness only runs on macOS. A portable runner
+// adds both the Bun cancellation fixture and the staged bundle verifier.
+const portableSidecars = files => files.has(sparkSidecarContract) || files.has(sparkLinger);
 const sparkWorker = src + "hop/native/test-worker.mjs";
 const desktopRelaunch = "package/scripts/desktop-relaunch.test.mjs";
 const sparkRelaunch = src + "hop/native/test-relaunch.mjs";
@@ -57,7 +64,9 @@ const observationTasks = new Map();
 // These names are either generated inside a scratch project or covered
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
-	[sparkSidecars, ["main.ts", "echo.ts"]],
+	[sparkSidecars, ["main.ts", "echo.ts", "linger.ts", "index.ts", "index.js", "sidecar-rpc.app.ts",
+		"sidecar-rpc-echo.zig", "sidecar_rpc.zig", "electrobun.config.ts", "hutch.config.ts"]],
+	[sparkSidecarContract, ["index.js"]],
 	[sparkKitchen, ["main.ts", "compile.mjs"]],
 	["package/scripts/stage-zig-sdk.test.mjs", ["main.zig", "build.zig"]],
 	["package/scripts/stage-spark-sdk.test.mjs", ["main.ts"]],
@@ -135,6 +144,11 @@ featureEdges.push(
 		[".github/workflows/" + name + ".yml", syncBuilder]),
 	[".github/workflows/windows-native-harness.yml", winRunner],
 	[syncBuilder, syncComparison],
+	[src + "core/sidecar_owner.c", src + "core/sidecar_abi.zig"],
+	[".github/workflows/launcher-stdio.yml", ownerProbe],
+	...["launcher/main.zig", "launcher/build.zig", "core/build.zig", "core/sidecar_abi.zig",
+		"core/sidecar_owner_fixture.c", "core/sidecar_owner_transport_test.c", "core/sidecar_owner.c",
+		"core/sidecar_spawn.c"].map(name => [src + name, ownerProbe]),
 	...["launcher/main.zig", "core/main.zig"].flatMap(name =>
 		[[src + name, desktopRelaunch], [src + name, sparkRelaunch]]),
 	["package/scripts/fixtures/desktop-relaunch.zig", desktopRelaunch],
@@ -211,6 +225,7 @@ for (const name of ["hop/native/fixture/sidecar/echo.ts", "hop/native/worker.zig
 	featureEdges.push([src + name, sparkWorker], [src + name, sparkSidecars]);
 }
 for (const name of ["hop/native/fixture/sidecar/main.ts", "hop/native/fixture/sidecar/witness.c",
+	"launcher/main.zig", "hop/native/main.zig",
 	"hop/native/sidecars.zig", "hop/native/lifecycle.zig", "sdks/hop/index.ts",
 	"hop/native/aot/compile.mjs", "hop/native/aot/gen-bridge.mjs", "hop/native/aot/bridge.c"]) {
 	featureEdges.push([src + name, sparkSidecars]);
@@ -321,7 +336,7 @@ const zigModules = {
 // Preserve the path of every explicit runtime input, including workflow
 // definitions, icons and markup. Only source and known text fixtures need
 // their blobs read to construct additional dependency edges.
-const featureInputs = new Set(featureEdges.map(([input]) => input));
+const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs]);
 
 function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
@@ -368,6 +383,10 @@ function reverseGraph(files) {
 	for (const [input, output] of externalEdges) edge(input, output);
 	// A new host or fixture must not be attributed to a revision before it existed.
 	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
+	if (files.has(sparkSidecars) && portableSidecars(files)) {
+		for (const input of portableSidecarInputs) edge(input, sparkSidecars);
+		edge(stageSdk, sparkSidecars);
+	}
 	// Some tests read source or compile a fixture via paths assembled from fragments.
 	// Use all matching filenames as an overestimate and report these tests as evidence.
 	const byName = new Map();
@@ -558,7 +577,9 @@ export function analyze(base, head, changed) {
 				}
 				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner ||
 					file === src + "browser/hop/test-surface.mjs") probe("spark-bindings", ["linux"]);
-				if (file === sparkSidecars) suggest("spark-sidecars", ["macos"]);
+				if (file === sparkSidecars) suggest("spark-sidecars", portableSidecars(tree.files) ? platforms : ["macos"]);
+				if (file === sparkSidecarContract) probe("spark-sidecars");
+				if (file === ownerProbe) probe("posix-sidecar-owner", ["linux", "macos"]);
 				if (file === sparkWorker) probe("spark-worker");
 				if (file === deltaTest) suggest("headless-installer");
 				if (file === src + "launcher/relaunch_fixture.zig" || file === src + "launcher/main.zig") suggest("launcher-relaunch");
@@ -577,7 +598,8 @@ export function analyze(base, head, changed) {
 						// Follow explicit aggregate test commands, never production code.
 						for (const next of consumers ?? []) {
 							if ((next === winRunner || next === sparkRunner || next === macRunner ||
-								(file === sdkArchitecture && next === sdkArchitectureTest) ||
+								(file === sdkArchitecture && (next === sdkArchitectureTest || next === sparkSidecars)) ||
+								(file === sparkSidecars && next === sparkSidecarContract) ||
 								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === sparkRays && next === sparkKitchen) ||
 								(file === sparkSockets && next === src + "hop/native/test-linux.sh")) && !parents.has(next)) {
