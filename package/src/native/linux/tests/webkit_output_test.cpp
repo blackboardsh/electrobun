@@ -59,6 +59,20 @@ static void expect(uint64_t token, uint32_t status) {
     assert(deliveries.load() == token && lastToken == token && lastStatus == status);
 }
 
+// Exercise rejection on a printable, committed document, including requests
+// after a successful document check. No job may claim a slot or notify Core.
+static void expectUnavailable(Output& output, WebKitWebView* page, uint64_t ticket) {
+    const EBPageSettings letter{612, 792, 36, 36, 36, 36};
+    constexpr uint32_t unsupported[] = {1, 2, 1 | 4, 2 | 4};
+    for (const uint32_t kind : unsupported) {
+        assert(output.start(page, kind, nullptr, 9, done, ticket) == 1);
+        assert(output.start(page, kind, &letter, 9, done, ticket) == 1);
+    }
+    assert(output.start(page, 4, &letter, 9, done, ticket) == 1);
+    Output::cancel(9);
+    assert(deliveries == 0);
+}
+
 int main(int argc, char** argv) {
     gtk_init(&argc, &argv);
     auto* top = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -89,7 +103,11 @@ int main(int argc, char** argv) {
     gtk_widget_show_all(cover);
     gdk_display_sync(gdk_display_get_default());
     assert(output.document(page, &first) == 0 && first);
+    expectUnavailable(output, page, 0);
+    expectUnavailable(output, page, first);
     assert(output.start(page, 4, nullptr, 1, done, first) == 0);
+    // An unsupported request cannot cancel or replace the pending snapshot.
+    expectUnavailable(output, page, first);
     assert(output.start(page, 4, nullptr, 9, done) == 8);
     expect(1, 0);
     assert(output.start(page, 4, nullptr, 2, done) == 0);
