@@ -13,6 +13,20 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const kitchenSrc = join(root, "kitchen", "src");
 const testsDir = join(kitchenSrc, "tests");
 
+test("Go Maze click search includes Generate and excludes Generate speed across desktop layouts", () => {
+	const [action] = templateScenarios.find(({ id }) => id === "go-maze-wgpu").actions;
+	const [left, top, right, bottom] = action.clickRegion;
+	// Window pixels from the beta.55 Linux, Windows and Retina Mac screenshots.
+	for (const [width, height, x, y, speedY] of [
+		[1120, 740, 932, 341, 137],
+		[1040, 744, 845, 385, 186],
+		[2240, 1390, 1866, 758, 368],
+	]) {
+		assert.ok(left * width < x && x < right * width);
+		assert.ok(speedY < top * height && top * height < y && y < bottom * height);
+	}
+});
+
 test("Kitchen cleanup fallback cannot interrupt the driver's observation budget", async () => {
 	const scenario = kitchenScenarios.find(({ id }) => id === "kitchen-native-ui");
 	const plan = kitchenDesktopPlan(scenario, { hutch: "/tools/hutch", kitchen: "/source/kitchen", output: "/evidence" });
