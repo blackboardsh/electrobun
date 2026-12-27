@@ -27,8 +27,8 @@ using EBResourceClose = void (*)(uint64_t);
 namespace electrobun {
 
 // CEF browser callbacks run on UI, interception on IO, Open/Read on worker
-// sequences. Serialize Core access with revocation per document. CEF callbacks
-// are always resumed outside the lock.
+// sequences. Serialize pending buffers with revocation per document. Invoke
+// Core and resume CEF callbacks outside the lock to permit reentry.
 class CefWebviewResources {
     class Handler;
     struct Document {
@@ -259,7 +259,7 @@ class CefWebviewResources {
         if (split == std::string::npos) return false;
         auto host = path.substr(0, split);
         auto segment = path.substr(split + 1, path.find('/', split + 1) - split - 1);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
         for (auto* part : {&host, &segment}) {
             while (!part->empty() && (part->back() == ' ' || part->back() == '.')) part->pop_back();
             for (char& c : *part) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -306,7 +306,9 @@ public:
         std::unique_lock<std::mutex> lock(doc->mutex);
         if (!browser || browser->GetIdentifier() != doc->browser || doc->revoked) return;
         const auto url = frame->GetURL().ToString();
-        if (doc->url.empty() && (url.empty() || url == "about:blank")) return;
+        // The initial blank document can finish committing after the first
+        // bundled navigation has already begun, but never after its commit.
+        if (doc->frame.empty() && (url.empty() || url == "about:blank")) return;
         if (!doc->open || !frame->IsValid() || !frame->IsMain() || !doc->frame.empty() ||
             url != doc->url || frame->GetIdentifier().empty()) return revokeLocked(lock);
         doc->frame = frame->GetIdentifier().ToString();
