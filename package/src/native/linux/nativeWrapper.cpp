@@ -44,6 +44,7 @@
 #include "ui_focus.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
+#include "webkit_session_network.h"
 #include "webkit_mask.h"
 #include "webkit_focus.h"
 #include "webkit_lifecycle.h"
@@ -6721,6 +6722,7 @@ void dispatch_async_main_void(Func&& func) {
 }
 
 // Store for partition-specific contexts (for session storage synchronization)
+static WebKitSessionNetwork sessionNetwork;
 static std::map<std::string, WebKitWebContext*> g_partitionContexts;
 // Non-persistent WebKit partitions should share while live, then reset after the last webview closes.
 static std::map<std::string, size_t> g_ephemeralPartitionContextRefCounts;
@@ -6860,10 +6862,12 @@ static WebKitWebContext* getContextForPartition(const char* partitionIdentifier)
                 );
             }
 
+            sessionNetwork.use(partition, dataManager);
             context = createPartitionWebKitContext(dataManager);
             g_object_unref(dataManager);
         } else {
             WebKitWebsiteDataManager* dataManager = webkit_website_data_manager_new_ephemeral();
+            sessionNetwork.use(partition, dataManager);
             context = createPartitionWebKitContext(dataManager);
             g_object_unref(dataManager);
         }
@@ -8213,6 +8217,11 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
 
     AbstractView* view = nullptr;
     if (isCEFAvailable()) {
+        if (!sessionNetwork.use(partitionIdentifier ? partitionIdentifier : "", nullptr)) {
+            std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
+            g_allowedProtocols.erase(webviewId);
+            return nullptr;
+        }
         view = initCEFWebview(webviewId, window, renderer, url, x, y, width, height, autoResize,
                               partitionIdentifier, navigationCallback, webviewEventHandler,
                               eventBridgeHandler, bunBridgeHandler, internalBridgeHandler,
@@ -13639,6 +13648,12 @@ ELECTROBUN_EXPORT uint64_t getMouseButtons() {
 // Store for partition-specific data managers (for cookie access)
 static std::map<std::string, WebKitWebsiteDataManager*> g_partitionDataManagers;
 
+ELECTROBUN_EXPORT uint32_t installSessionNetwork(
+    const char* partition, const char* proxy, const ElectrobunNetworkRule* rules,
+    uint32_t count, uint32_t, ElectrobunNetworkHit) {
+    return sessionNetwork.install(partition, proxy, rules, count);
+}
+
 // Get or create a data manager for a partition
 static WebKitWebsiteDataManager* getDataManagerForPartition(const char* partitionIdentifier) {
     std::string partition = partitionIdentifier ? partitionIdentifier : "";
@@ -13689,6 +13704,7 @@ static WebKitWebsiteDataManager* getDataManagerForPartition(const char* partitio
             dataManager = webkit_website_data_manager_new_ephemeral();
         }
 
+        sessionNetwork.use(partition, dataManager);
         g_partitionDataManagers[partition] = dataManager;
     }
 

@@ -24,6 +24,8 @@ try {
 			XDG_CONFIG_HOME: join(scratch, "config"), GSETTINGS_BACKEND: "memory",
 			G_DEBUG: "fatal-warnings", GTK_USE_PORTAL: "0", GDK_BACKEND: "x11", NO_AT_BRIDGE: "1",
 			WEBKIT_DISABLE_DMABUF_RENDERER: "1", LIBGL_ALWAYS_SOFTWARE: "1",
+			// Keep unconfigured views on loopback, independent of host proxy settings.
+			GIO_USE_PROXY_RESOLVER: "dummy", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1",
 		},
 		encoding: "utf8", timeout: 45_000,
 	});

@@ -1,4 +1,6 @@
 #include "../webkit_lifecycle.h"
+#include "../webkit_session_network.h"
+#include "../webkit_partition_context.h"
 #include "../webkit_navigation_guard.h"
 #include "../../shared/permissions.h"
 
@@ -63,6 +65,7 @@ void serve(SoupServer* server, SoupServerMessage* message, const char* path, GHa
         return;
     }
     const char* html = "<p>Ready</p>";
+    if (strcmp(path, "/network") == 0) html = "<title>Direct</title>";
     if (strcmp(path, "/end") == 0)
         html = "<a href='/ordinary-link' style='position:fixed;inset:0'>link</a>";
     if (strcmp(path, "/frames") == 0)
@@ -126,6 +129,57 @@ gboolean answerPrompt(gpointer response) {
     }
     g_list_free(windows);
     return answered ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
+}
+
+void testSessionNetwork(const std::string& origin) {
+    auto* proxy = soup_server_new(nullptr, nullptr);
+    static unsigned requests = 0;
+    soup_server_add_handler(proxy, nullptr, [](SoupServer*, SoupServerMessage* message,
+                                               const char*, GHashTable*, gpointer) {
+        ++requests;
+        const char* body = "<title>Proxied</title>";
+        soup_server_message_set_status(message, 200, nullptr);
+        soup_server_message_set_response(message, "text/html", SOUP_MEMORY_STATIC, body, strlen(body));
+    }, nullptr, nullptr);
+    assert(soup_server_listen_local(proxy, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, nullptr));
+    GSList* uris = soup_server_get_uris(proxy);
+    const std::string address = "http://127.0.0.1:" +
+        std::to_string(g_uri_get_port(static_cast<GUri*>(uris->data)));
+    g_slist_free_full(uris, [](gpointer uri) { g_uri_unref(static_cast<GUri*>(uri)); });
+
+    WebKitSessionNetwork profiles;
+    auto configure = [&](const char* partition) {
+        return profiles.install(partition, address.c_str(), nullptr, 0);
+    };
+    for (auto* alias : {"", "default", "private", "persist:system", "persist:../one", "UPPER"})
+        assert(configure(alias) == 5);
+    assert(profiles.install("one", "http://127.0.0.1:0", nullptr, 0) == 5);
+    ElectrobunNetworkRule rule{"https://fixture.test", "GET", "", "", 2};
+    assert(profiles.install("one", address.c_str(), &rule, 1) == 1);
+    assert(configure("one") == 0 && configure("one") == 2);
+    assert(configure("persist:two") == 0);
+    assert(!profiles.use("one", nullptr)); // Do not fall back to CEF.
+    auto load = [&](const char* partition, const char* expected) {
+        auto* manager = g_str_has_prefix(partition, "persist:")
+            ? webkit_website_data_manager_new(nullptr) : webkit_website_data_manager_new_ephemeral();
+        assert(profiles.use(partition, manager));
+        auto* context = createPartitionWebKitContext(manager);
+        auto* page = WEBKIT_WEB_VIEW(webkit_web_view_new_with_context(context));
+        g_object_ref_sink(page);
+        webkit_web_view_load_uri(page, (origin + "/network").c_str());
+        waitFor([&] { return g_strcmp0(webkit_web_view_get_title(page), expected) == 0; });
+        gtk_widget_destroy(GTK_WIDGET(page));
+        g_object_unref(page);
+        g_object_unref(context);
+        g_object_unref(manager);
+    };
+    load("one", "Proxied");
+    load("untouched", "Direct");
+    assert(configure("untouched") == 2);
+    load("persist:two", "Proxied");
+    load("one", "Proxied"); // New ephemeral manager, same policy.
+    assert(requests >= 3);
+    g_object_unref(proxy);
 }
 
 void testDownloads(const std::string& origin) {
@@ -410,6 +464,7 @@ int main(int argc, char** argv) {
     assert(events.empty());
     setHandler(nullptr);
     g_object_unref(page);
+    testSessionNetwork(origin);
     testDownloads(origin);
     testDownloadApproval(origin);
     testGuard(origin);
