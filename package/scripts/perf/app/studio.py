@@ -279,26 +279,70 @@ def summarize(rows, backend):
     return metrics
 
 
-def paired_deltas(candidate, baseline, backend):
-    """Compare adjacent launches, keeping the guest modes separate."""
+def launch_metrics(row):
+    """Omit sparse timing estimates from comparisons without dropping the launch."""
+    if "inputFrames" not in row:
+        return row["values"]
+    values = dict(row["values"])
+    timing = metal.summarize_inputs([row["inputFrames"]])
+    for key in ("dispatch_to_submit_ms", "gpu_ms", "dispatch_to_present_ms"):
+        complete = timing[key]["samples"] == len(INPUT_SEQUENCE) - 1
+        for percentile in ("p50", "p95"):
+            name = f"metal_{key[:-3]}_{percentile}_ms"
+            values[name] = timing[key][percentile] if complete else None
+    return values
+
+
+def change_stats(values):
+    if not values:
+        return {}
+    center = statistics.median(values)
+    return {
+        "median": center, "mad": statistics.median(abs(x - center) for x in values),
+        "lower": sum(x < 0 for x in values), "higher": sum(x > 0 for x in values),
+    }
+
+
+def paired_deltas(candidate, baseline, backend, *, balanced=None):
+    """Compare adjacent launches and, optionally, complete opposite-order blocks."""
     if len(candidate) != len(baseline):
         raise ValueError("Different launch counts")
     differences = {}
-    for after, before in zip(candidate, baseline):
-        if (after["mode"] != before["mode"] or abs(after["launchIndex"] - before["launchIndex"]) != 1
-                or after["values"].keys() != before["values"].keys()):
+    names_by_mode = {}
+    for index, (after, before) in enumerate(zip(candidate, baseline)):
+        a, b = launch_metrics(after), launch_metrics(before)
+        expected = names_by_mode.setdefault(after["mode"], a.keys())
+        if (after["mode"] != before["mode"] or a.keys() != b.keys() or a.keys() != expected
+                or {after["launchIndex"], before["launchIndex"]} != {2 * index, 2 * index + 1}):
             raise ValueError("Mismatched launch pair")
-        for name, value in after["values"].items():
+        first = before["launchIndex"] < after["launchIndex"]
+        for name, value in a.items():
             key = f'{after["mode"]}.{backend}.{name}'
-            differences.setdefault(key, []).append(value - before["values"][name])
+            delta = value - b[name] if value is not None and b[name] is not None else None
+            differences.setdefault(key, []).append((first, delta, b[name]))
     result = {}
-    for name, values in differences.items():
-        center = statistics.median(values)
-        result[name] = {
-            "pairs": len(values), "median": center,
-            "mad": statistics.median(abs(x - center) for x in values),
-            "lower": sum(x < 0 for x in values), "higher": sum(x > 0 for x in values),
+    for name, pairs in differences.items():
+        values = [d for _, d, _ in pairs if d is not None]
+        if values:
+            result[name] = {"pairs": len(values), **change_stats(values)}
+        if balanced is None:
+            continue
+        # Keep the original block boundaries. Compressing missing samples first
+        # could join unrelated rounds or give one launch order more weight.
+        blocks, controls = [], []
+        for left, right in zip(pairs[::2], pairs[1::2]):
+            if left[0] == right[0]:
+                raise ValueError("Expected reversed launch order within a block")
+            if left[1] is None or right[1] is None:
+                continue
+            blocks.append((left[1] + right[1]) / 2)
+            controls.append((left[2] + right[2]) / 2)
+        balanced[name] = {
+            "blocks": len(blocks), "missingPairs": len(pairs) - len(values),
+            "unmatchedPairs": len(values) - 2 * len(blocks), **change_stats(blocks),
         }
+        if controls:
+            balanced[name]["reference"] = statistics.median(controls)
     return result
 
 
@@ -430,7 +474,9 @@ def main():
     }
     if "baseline" in results:
         report["baseline"] = results["baseline"]
-        report["pairedDeltas"] = paired_deltas(report["samples"], results["baseline"]["samples"], backend)
+        report["balancedDeltas"] = {}
+        report["pairedDeltas"] = paired_deltas(report["samples"], results["baseline"]["samples"], backend,
+                                               balanced=report["balancedDeltas"])
     print(json.dumps(report, allow_nan=False))
 
 

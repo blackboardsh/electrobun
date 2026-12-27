@@ -132,6 +132,10 @@ class TestStudio(unittest.TestCase):
         self.assertEqual(baseline["metrics"]["releaseSmall.auto.mount_ms"], 6.5)
         self.assertEqual([r["launchIndex"] for r in result["samples"]], [1, 2])
         self.assertEqual([r["launchIndex"] for r in baseline["samples"]], [0, 3])
+        change = result["balancedDeltas"]["releaseSmall.auto.mount_ms"]
+        self.assertEqual(change["blocks"], 1)
+        self.assertEqual(change["median"], 93.5)
+        self.assertEqual(change["reference"], 6.5)
 
     def test_invalid_baseline_stops_before_compilation(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -267,6 +271,51 @@ class TestStudio(unittest.TestCase):
                          {"pairs": 3, "median": -2, "mad": 8, "lower": 2, "higher": 1})
         with self.assertRaises(ValueError):
             studio.paired_deltas(after[::-1], before, "auto")
+        before[1]["values"] = after[1]["values"] = {}
+        with self.assertRaises(ValueError):
+            studio.paired_deltas(after, before, "auto", balanced={})
+
+    def test_blocks_cancel_linear_drift_and_exclude_a_trailing_round(self):
+        for order in ("abba", "shuffle"):
+            roles = {"candidate": [], "baseline": []}
+            for i, (role, mode) in enumerate(studio.schedule(studio.MODES, roles, 5, order, 42)):
+                # Steep common drift plus a real effect. The final unbalanced
+                # round has an artificial outlier and must stay out of blocks.
+                diff = 900 if i >= 16 else 4 if mode == "releaseFast" else -2
+                value = 100 + i * 10 + (diff if role == "candidate" else 0)
+                roles[role].append({"mode": mode, "launchIndex": i, "values": {"mount_ms": value}})
+            blocks = {}
+            adjacent = studio.paired_deltas(**roles, backend="auto", balanced=blocks)
+            for mode, expected in zip(studio.MODES, [-2, 4]):
+                key = mode + ".auto.mount_ms"
+                self.assertEqual(adjacent[key]["pairs"], 5)
+                self.assertEqual(blocks[key]["blocks"], 2)
+                self.assertEqual(blocks[key]["unmatchedPairs"], 1)
+                self.assertEqual(blocks[key]["median"], expected)
+                self.assertEqual(blocks[key]["mad"], 0)
+
+    def test_blocks_require_reversal_and_never_close_gaps_in_metal_coverage(self):
+        def launch(i, duration, missing=False):
+            frames = [{"status": "observed", "presentation": "missing",
+                       "gpu_ms": duration, "dispatch_to_submit_ms": 12} for _ in range(21)]
+            if missing:
+                del frames[4]["gpu_ms"]
+            return {"mode": "releaseFast", "launchIndex": i, "values": {}, "inputFrames": frames}
+        control = [launch(i, 1) for i in (0, 3, 4, 7)]
+        trial = [launch(1, 2, True), launch(2, 100), launch(5, 2), launch(6, 4)]
+        blocks = {}
+        adjacent = studio.paired_deltas(trial, control, "auto", balanced=blocks)
+        gpu = "releaseFast.auto.metal_gpu_p50_ms"
+        self.assertEqual(adjacent[gpu]["pairs"], 3)
+        self.assertEqual(blocks[gpu], {"blocks": 1, "missingPairs": 1, "unmatchedPairs": 1,
+                                      "lower": 0, "higher": 1, "median": 2, "mad": 0, "reference": 1})
+        self.assertEqual(blocks["releaseFast.auto.metal_dispatch_to_submit_p95_ms"]["blocks"], 2)
+        absent = "releaseFast.auto.metal_dispatch_to_present_p50_ms"
+        self.assertNotIn(absent, adjacent)
+        self.assertEqual(blocks[absent], {"blocks": 0, "missingPairs": 4, "unmatchedPairs": 0})
+        trial[1]["launchIndex"], control[1]["launchIndex"] = 3, 2
+        with self.assertRaisesRegex(ValueError, "reversed"):
+            studio.paired_deltas(trial, control, "auto", balanced={})
 
     def test_metrics_are_independent(self):
         rows = [{"mode": mode, "values": {"mount_ms": value}} for mode, value in
