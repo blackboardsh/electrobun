@@ -94,7 +94,7 @@ const ImageTex = struct {
 const Target = struct {
     tex: wgpu.Texture,
     view: wgpu.TextureView,
-    bind: ?wgpu.BindGroup = null, // as a group-1 texture
+    bind: wgpu.BindGroup, // as a group-1 texture
     w: u32,
     h: u32,
 };
@@ -422,7 +422,7 @@ pub const Renderer = struct {
     }
 
     fn releaseTarget(api: *const wgpu.Api, t: Target) void {
-        if (t.bind) |b| api.bindGroupRelease(b);
+        api.bindGroupRelease(t.bind);
         api.textureViewRelease(t.view);
         api.textureDestroy(t.tex);
         api.textureRelease(t.tex);
@@ -468,16 +468,19 @@ pub const Renderer = struct {
     }
 
     fn newTarget(r: *Renderer) !u32 {
+        try r.targets.ensureUnusedCapacity(r.gpa, 1);
         const api = r.api;
         const tex = api.deviceCreateTexture(r.ctx.device, &.{
             .usage = wgpu.texture_usage_render_attachment | wgpu.texture_usage_texture_binding | wgpu.texture_usage_copy_src | wgpu.texture_usage_copy_dst,
             .size = .{ .width = r.width, .height = r.height },
             .format = wgpu.TextureFormat.bgra8_unorm,
         }) orelse return error.Texture;
+        errdefer api.textureRelease(tex);
         const view = api.textureCreateView(tex, null) orelse return error.Texture;
+        errdefer api.textureViewRelease(view);
         const entries = [_]wgpu.BindGroupEntry{.{ .binding = 0, .texture_view = view }};
-        const bind = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl1, .entry_count = 1, .entries = &entries });
-        try r.targets.append(r.gpa, .{ .tex = tex, .view = view, .bind = bind, .w = r.width, .h = r.height });
+        const bind = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl1, .entry_count = 1, .entries = &entries }) orelse return error.BindGroup;
+        r.targets.appendAssumeCapacity(.{ .tex = tex, .view = view, .bind = bind, .w = r.width, .h = r.height });
         return @intCast(r.targets.items.len - 1);
     }
 
@@ -1036,6 +1039,36 @@ pub const Renderer = struct {
         r.api.queueWriteTexture(r.ctx.queue, &.{ .texture = r.targets.items[0].tex }, image.px.ptr, image.px.len, &.{ .bytes_per_row = w * 4, .rows_per_image = h }, &.{ .width = w, .height = h });
     }
 
+    fn ensurePrimBindings(r: *Renderer, need: usize) !void {
+        const api = r.api;
+        if (r.prims_buf == null or r.prims_cap < need) {
+            // A failed growth must leave no stale buffer or bind group for
+            // the next frame or renderer teardown to reuse.
+            if (r.bind0) |bg| api.bindGroupRelease(bg);
+            r.bind0 = null;
+            if (r.prims_buf) |pb| {
+                api.bufferDestroy(pb);
+                api.bufferRelease(pb);
+            }
+            r.prims_buf = null;
+            r.prims_cap = 0;
+            const cap = std.math.ceilPowerOfTwo(usize, need) catch need;
+            r.prims_buf = api.deviceCreateBuffer(r.ctx.device, &.{ .usage = wgpu.buffer_usage_storage | wgpu.buffer_usage_copy_dst, .size = cap }) orelse return error.Buffer;
+            r.prims_cap = cap;
+        }
+        if (r.bind0 == null) {
+            const entries = [_]wgpu.BindGroupEntry{
+                .{ .binding = 0, .buffer = r.uniforms, .size = @sizeOf(Uniforms) },
+                .{ .binding = 1, .buffer = r.prims_buf.? },
+                .{ .binding = 2, .texture_view = r.atlas.view },
+                .{ .binding = 3, .texture_view = r.color_atlas.view },
+                .{ .binding = 4, .texture_view = r.lut_view },
+                .{ .binding = 5, .sampler = r.sampler },
+            };
+            r.bind0 = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl0, .entry_count = entries.len, .entries = &entries }) orelse return error.BindGroup;
+        }
+    }
+
     /// Render a display list into the internal target. Call `present` (or
     /// `readPixels`) afterwards.
     pub fn render(r: *Renderer, dl: *const paint.DisplayList, w: u32, h: u32, scale: f32) !void {
@@ -1059,30 +1092,7 @@ pub const Renderer = struct {
         const u = Uniforms{ .viewport = .{ @floatFromInt(w), @floatFromInt(h), scale, 0 } };
         api.queueWriteBuffer(q, r.uniforms, 0, &u, @sizeOf(Uniforms));
         if (r.lut_rows > 0) api.queueWriteTexture(q, &.{ .texture = r.lut }, r.lut_data.items.ptr, r.lut_data.items.len, &.{ .bytes_per_row = 256 * 4, .rows_per_image = r.lut_rows }, &.{ .width = 256, .height = r.lut_rows });
-        // prims buffer
-        const need = @max(1, r.prims.items.len) * @sizeOf(Prim);
-        if (r.prims_buf == null or r.prims_cap < need) {
-            if (r.prims_buf) |pb| {
-                api.bufferDestroy(pb);
-                api.bufferRelease(pb);
-            }
-            const cap = std.math.ceilPowerOfTwo(usize, need) catch need;
-            r.prims_buf = api.deviceCreateBuffer(r.ctx.device, &.{ .usage = wgpu.buffer_usage_storage | wgpu.buffer_usage_copy_dst, .size = cap }) orelse return error.Buffer;
-            r.prims_cap = cap;
-            if (r.bind0) |bg| api.bindGroupRelease(bg);
-            r.bind0 = null;
-        }
-        if (r.bind0 == null) {
-            const entries = [_]wgpu.BindGroupEntry{
-                .{ .binding = 0, .buffer = r.uniforms, .size = @sizeOf(Uniforms) },
-                .{ .binding = 1, .buffer = r.prims_buf.? },
-                .{ .binding = 2, .texture_view = r.atlas.view },
-                .{ .binding = 3, .texture_view = r.color_atlas.view },
-                .{ .binding = 4, .texture_view = r.lut_view },
-                .{ .binding = 5, .sampler = r.sampler },
-            };
-            r.bind0 = api.deviceCreateBindGroup(r.ctx.device, &.{ .layout = r.bgl0, .entry_count = entries.len, .entries = &entries }) orelse return error.BindGroup;
-        }
+        try r.ensurePrimBindings(@max(1, r.prims.items.len) * @sizeOf(Prim));
         if (r.prims.items.len > 0) api.queueWriteBuffer(q, r.prims_buf.?, 0, r.prims.items.ptr, r.prims.items.len * @sizeOf(Prim));
 
         // blur parameter slots (256-byte aligned dynamic offsets)
@@ -1152,6 +1162,7 @@ pub const Renderer = struct {
 
     /// Blit the rendered frame to a surface texture view.
     pub fn present(r: *Renderer, view: wgpu.TextureView) !void {
+        if (r.targets.items.len == 0) return error.NoTarget;
         const api = r.api;
         const t = r.targets.items[0];
         const entries = [_]wgpu.BindGroupEntry{
@@ -1179,6 +1190,7 @@ pub const Renderer = struct {
 
     /// Read the main target back as premultiplied RGBA (tests, screenshots).
     pub fn readPixels(r: *Renderer, gpa: Allocator) ![]u8 {
+        if (r.targets.items.len == 0) return error.NoTarget;
         const api = r.api;
         const w = r.width;
         const h = r.height;
@@ -1332,6 +1344,45 @@ test "Dawn renderer releases every handle after success or any failed creation" 
         try t.expectEqual(i + 1, probe.attempts);
         try t.expectEqual(0, probe.live);
     }
+}
+
+test "Dawn renderer retries failed targets and buffer growth without stale bindings" {
+    const Probe = @import("gpu_test_device.zig");
+    const t = std.testing;
+    const fonts = try font.MockBackend.create(t.allocator);
+    defer fonts.deinit();
+    const api = Probe.api();
+    var probe = Probe{};
+    const r = try Renderer.init(t.allocator, &api, probe.context(&api), fonts, wgpu.TextureFormat.bgra8_unorm);
+    const count = probe.live;
+    for ([_]anyerror{ error.Texture, error.Texture, error.BindGroup }, 0..) |err, index| {
+        probe.fail_at = probe.attempts + index;
+        try t.expectError(err, r.ensureTargets(24, 24));
+        try t.expectEqual(count, probe.live);
+        try t.expectError(error.NoTarget, r.readPixels(t.allocator));
+        try t.expectError(error.NoTarget, r.present(@ptrCast(&probe)));
+    }
+    probe.fail_at = null;
+    try r.ensureTargets(24, 24);
+    const with_target = probe.live;
+    try r.ensureTargets(48, 24);
+    try t.expectEqual(with_target, probe.live);
+    try r.ensurePrimBindings(64);
+    try t.expectEqual(with_target + 2, probe.live);
+
+    probe.fail_at = probe.attempts;
+    try t.expectError(error.Buffer, r.ensurePrimBindings(128));
+    try t.expect(r.prims_buf == null and r.bind0 == null);
+    try t.expectEqual(with_target, probe.live);
+    probe.fail_at = probe.attempts + 1;
+    try t.expectError(error.BindGroup, r.ensurePrimBindings(128));
+    const buffer = r.prims_buf.?;
+    probe.fail_at = null;
+    try r.ensurePrimBindings(128);
+    try t.expectEqual(buffer, r.prims_buf.?);
+    try t.expectEqual(with_target + 2, probe.live);
+    r.deinit();
+    try t.expectEqual(0, probe.live);
 }
 
 test "native external presenter preserves wide pixel addresses and nested opacity batches" {

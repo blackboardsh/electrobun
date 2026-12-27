@@ -6,6 +6,7 @@ const Probe = @This();
 const Handle = struct {
     probe: *Probe,
     live: bool = true,
+    destroyed: bool = false,
 };
 
 handles: [96]Handle = undefined,
@@ -31,6 +32,16 @@ fn release(comptime T: type) *const fn (T) callconv(.c) void {
             handle.probe.live -= 1;
         }
     }.drop;
+}
+
+fn destroy(comptime T: type) *const fn (T) callconv(.c) void {
+    return struct {
+        fn mark(ptr: T) callconv(.c) void {
+            const handle: *Handle = @ptrCast(@alignCast(ptr));
+            std.debug.assert(handle.live and !handle.destroyed);
+            handle.destroyed = true;
+        }
+    }.mark;
 }
 
 fn create(comptime T: type, comptime Desc: type) *const fn (wgpu.Device, Desc) callconv(.c) ?T {
@@ -75,8 +86,10 @@ pub fn api() wgpu.Api {
     a.deviceCreateSampler = create(wgpu.Sampler, ?*const wgpu.SamplerDescriptor);
     a.samplerRelease = release(wgpu.Sampler);
     a.deviceCreateBuffer = create(wgpu.Buffer, *const wgpu.BufferDescriptor);
+    a.bufferDestroy = destroy(wgpu.Buffer);
     a.bufferRelease = release(wgpu.Buffer);
     a.deviceCreateTexture = create(wgpu.Texture, *const wgpu.TextureDescriptor);
+    a.textureDestroy = destroy(wgpu.Texture);
     a.textureRelease = release(wgpu.Texture);
     a.textureCreateView = createView;
     a.textureViewRelease = release(wgpu.TextureView);
