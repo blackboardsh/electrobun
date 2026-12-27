@@ -140,6 +140,73 @@ are limited to 32,768 bytes and 64 nested containers. Per-view backpressure
 returns would_block at 32 unanswered requests or 256 KiB of unread data.
 A renderer exit closes the queue. Remove and recreate the view to recover.
 
+## Host images
+
+```c
+uint32_t electrobunImageCreate(const uint8_t *rgba, uint32_t length,
+    uint32_t width, uint32_t height, uint32_t scale, uint32_t *out);
+uint32_t electrobunImageDecode(const uint8_t *encoded, uint32_t length,
+    uint32_t maxEdge, uint32_t scale, uint32_t *out);
+uint32_t electrobunImageInfo(uint32_t id, uint32_t *out3);
+uint32_t electrobunImageTransform(uint32_t id, uint32_t op, uint32_t x,
+    uint32_t y, uint32_t w, uint32_t h, uint32_t *out);
+uint32_t electrobunImageCopy(uint32_t id, uint32_t format, uint32_t quality,
+    uint8_t *dst, uint32_t capacity, uint32_t *used);
+uint32_t electrobunImageRelease(uint32_t id);
+uint32_t electrobunSetTrayNativeImage(uint32_t trayId, uint32_t id);
+uint32_t electrobunWriteClipboardImage(uint32_t id);
+```
+
+Use these synchronous calls only in a trusted desktop host. Keep image IDs out of
+guest code and RPC. Inputs are borrowed for the call. Supply separate writable
+output storage. A successful create, decode or transform returns an immutable,
+nonzero process-local ID. Release it exactly once before unloading Core. A
+released ID returns invalid_handle. Concurrent work that already acquired the
+image can finish. Serialize tray changes with all other tray operations.
+
+**Raw images** use tightly packed, top-down, straight-alpha RGBA8. Width and
+height are physical pixels. Scale is an integer from 1 through 16000 in
+thousandths (1000 means 1×). Info returns width, height and scale in order.
+Limits are 8192 per side, 16,777,216 pixels per image, 256 public handles,
+256 MiB of live Core pixels including retained tray images and temporary
+JPEG mattes, and 32 MiB per encoded input or output. Codec workspace, caller
+buffers and platform-owned tray copies are additional. Exceeding a size limit
+on input returns invalid_argument. Allocation and registry exhaustion return
+failed.
+
+**Transform** produces an independent image. Op 1 resizes to exactly w by h
+using bilinear interpolation with premultiplied alpha. Set x and y to zero.
+Op 2 crops a positive rectangle fully contained in the source, with x and y
+measured from the top left. Both preserve scale. Op 3 uses w as a new scale
+and requires x, y and h to be zero. It resamples to preserve logical size,
+rounding each physical dimension to the nearest pixel with a minimum of one.
+
+**Codecs** are optional desktop wrapper capabilities. Raw creation, RGBA
+copy, info, transforms and release work without them. Before the desktop
+host loads its wrapper, or if a required native symbol is absent, codec
+operations return unavailable. Keep large synchronous work off the UI thread.
+Decode accepts PNG and JPEG bytes, never a path or URL. Core validates the
+PNG envelope and checks JPEG frame dimensions, first scan header and final
+end-of-image marker. JPEGs with trailing data are rejected. The original
+dimensions must fit the limits even when requesting a thumbnail. Set maxEdge
+to zero for full size or 1 through 8192 to fit within a square without
+enlarging. Platform decoders may apply orientation and round differently.
+Unsupported variants and corrupt contents may fail in the codec.
+
+Copy format 1 returns RGBA8, 2 PNG and 3 JPEG. Pass quality zero for RGBA8 or
+PNG and 1 through 100 for JPEG. JPEG composites over white. Probe with a null
+destination and zero capacity. A short buffer returns buffer_too_small with
+the required length in used. Use a bounded retry if the size changes. Each
+encoded call invokes the platform encoder, so reuse a suitably sized buffer
+when possible. Copy bytes only on success.
+
+**Tray and clipboard** support is optional per operation. A successful tray
+assignment retains its image through hide/show and public release. Replacing
+it with a path or another image, or removing the tray, drops that reference.
+Set the image after creating the tray. Clipboard write publishes PNG using the
+existing multi-format clipboard service. Read PNG with that service and call
+decode, or include PNG bytes from copy in a multi-format write.
+
 ## Multi-format clipboard
 
 ```c

@@ -141,6 +141,7 @@ const host_message_batch_error_length: u32 = std.math.maxInt(u32);
 const tray_ops = @import("tray.zig");
 const TrayState = struct {
     options: tray_ops.Options = .{},
+    native_image: ?*native_image.Image = null,
     title: [:0]u8,
     image: [:0]u8,
     menu_config: ?[:0]u8,
@@ -523,6 +524,7 @@ fn replaceOptionalOwnedZ(target: *?[:0]u8, input: [*:0]const u8) bool {
 }
 
 fn freeTrayState(state: *TrayState) void {
+    if (state.native_image) |image| images.drop(image);
     allocator.free(state.title);
     if (state.options.tooltip) |text| allocator.free(text);
     allocator.free(state.image);
@@ -2263,7 +2265,7 @@ fn createNativeTrayForState(tray_id: u32, state: *TrayState) bool {
     const tray_ptr = create_native_tray(
         tray_id,
         state.title.ptr,
-        state.image.ptr,
+        if (state.native_image != null) "" else state.image.ptr,
         state.is_template,
         state.width,
         state.height,
@@ -2277,6 +2279,15 @@ fn createNativeTrayForState(tray_id: u32, state: *TrayState) bool {
 
     state.ptr = tray_ptr;
     state.visible = true;
+
+    if (state.native_image) |image| {
+        const call = imageSymbol(native_image.Tray, "electrobunNativeSetTrayImage");
+        if (call == null or image.apply(tray_ptr.?, state.is_template, call.?) != .ok) {
+            hideNativeTray(state);
+            setLastError("Failed to restore tray image", .{});
+            return false;
+        }
+    }
 
     const restored = state.options.restore(tray_ptr, state.menu_config, lookupOptionalNativeSymbol);
     if (restored != .ok) {
@@ -5849,6 +5860,10 @@ export fn setTrayImage(tray_id: u32, image: [*:0]const u8) void {
     if (!replaceOwnedZ(&state.image, image)) {
         return;
     }
+    if (state.native_image) |previous| {
+        state.native_image = null;
+        images.drop(previous);
+    }
 
     if (state.ptr) |tray_ptr| {
         const set_native_tray_image = lookupNativeSymbol(SetNativeTrayImageFn, "setTrayImage") orelse return;
@@ -6797,6 +6812,65 @@ export fn showMessageBox(
     ) callconv(.c) c_int;
     const show_message_box = lookupNativeSymbol(ShowMessageBoxFn, "showMessageBox") orelse return -1;
     return show_message_box(box_type, title, message, detail, buttons, default_id, cancel_id);
+}
+
+const native_image = @import("native_image.zig");
+var images: native_image.Store = .{ .gpa = allocator, .io = coreIo };
+
+// Codec calls may come from workers. Only use the wrapper already published
+// by the desktop host, never initialize platform UI machinery on a worker.
+fn imageSymbol(comptime T: type, comptime name: [:0]const u8) ?T {
+    if (!native_wrapper_loaded.load(.acquire)) return null;
+    return native_wrapper_state.lib.lookup(T, name);
+}
+
+export fn electrobunImageCreate(rgba: ?[*]const u8, len: u32, w: u32, h: u32, scale: u32, out: ?*u32) api.Status {
+    return images.create(rgba, len, w, h, scale, out);
+}
+
+export fn electrobunImageDecode(data: ?[*]const u8, len: u32, edge: u32, scale: u32, out: ?*u32) api.Status {
+    return images.decode(data, len, edge, scale, out, imageSymbol(native_image.Decode, "electrobunNativeImageDecode"));
+}
+
+export fn electrobunImageInfo(id: u32, out: ?*[3]u32) api.Status {
+    return images.info(id, out);
+}
+
+export fn electrobunImageTransform(id: u32, op: u32, x: u32, y: u32, w: u32, h: u32, out: ?*u32) api.Status {
+    return images.transform(id, op, x, y, w, h, out);
+}
+
+export fn electrobunImageCopy(id: u32, format: u32, quality: u32, dst: ?[*]u8, capacity: u32, used: ?*u32) api.Status {
+    const encode = if (format == 1) null else imageSymbol(native_image.Encode, "electrobunNativeImageEncode");
+    return images.copy(id, format, quality, dst, capacity, used, encode);
+}
+
+export fn electrobunImageRelease(id: u32) api.Status {
+    return images.release(id);
+}
+
+export fn electrobunWriteClipboardImage(id: u32) api.Status {
+    return images.writeClipboard(id, imageSymbol(native_image.Encode, "electrobunNativeImageEncode"), imageSymbol);
+}
+
+export fn electrobunSetTrayNativeImage(tray_id: u32, id: u32) api.Status {
+    const tray = tray_registry.getPtr(tray_id) orelse return .invalid_handle;
+    return setTrayNativeImage(tray, id, imageSymbol(native_image.Tray, "electrobunNativeSetTrayImage"));
+}
+
+fn setTrayNativeImage(state: *TrayState, id: u32, native: ?native_image.Tray) api.Status {
+    const image = images.pin(id) orelse return .invalid_handle;
+    const status: api.Status = if (native) |call|
+        if (state.ptr) |ptr| image.apply(ptr, state.is_template, call) else .ok
+    else
+        .unavailable;
+    if (status != .ok) {
+        images.drop(image);
+        return status;
+    }
+    if (state.native_image) |previous| images.drop(previous);
+    state.native_image = image;
+    return .ok;
 }
 
 const clipboard = @import("clipboard.zig");
@@ -8271,6 +8345,56 @@ test "FFI errors are borrowed on the calling thread only" {
     try std.testing.expectEqualStrings("Electrobun Core error (message too long)", std.mem.span(electrobun_core_last_error()));
     clearLastError();
     try std.testing.expectEqualStrings("", std.mem.span(electrobun_core_last_error()));
+}
+
+test "native image tray ownership survives public release, failed replacement and hidden tray updates" {
+    const t = std.testing;
+    const Fake = struct {
+        fn set(_: *anyopaque, data: [*]const u8, w: u32, h: u32, scale: u32, template: u32) callconv(.c) u32 {
+            if (w != 1 or h != 1 or scale != 2000 or template != 1 or data[0] != 7) return 4;
+            return 0;
+        }
+    };
+    const previous = tray_registry;
+    tray_registry = .init(t.allocator);
+    defer {
+        tray_registry.deinit();
+        tray_registry = previous;
+    }
+    const initial = images.live;
+    try tray_registry.put(99, .{
+        .title = try dupeZ("Test"),
+        .image = try dupeZ(""),
+        .menu_config = null,
+        .visible = false,
+        .ptr = null,
+        .handler = null,
+        .is_template = true,
+        .width = 0,
+        .height = 0,
+    });
+    defer removeTray(99);
+    const state = tray_registry.getPtr(99).?;
+    var first: u32 = 0;
+    var second: u32 = 0;
+    try t.expectEqual(api.Status.ok, electrobunImageCreate(&.{ 7, 0, 0, 255 }, 4, 1, 1, 2000, &first));
+    try t.expectEqual(api.Status.ok, electrobunImageCreate(&.{ 9, 0, 0, 255 }, 4, 1, 1, 2000, &second));
+    try t.expectEqual(api.Status.invalid_handle, electrobunSetTrayNativeImage(999, first));
+    try t.expectEqual(api.Status.unavailable, setTrayNativeImage(state, first, null));
+    try t.expectEqual(api.Status.ok, setTrayNativeImage(state, first, Fake.set));
+    try t.expectEqual(api.Status.ok, electrobunImageRelease(first));
+    try t.expectEqual(api.Status.invalid_handle, setTrayNativeImage(state, first, Fake.set));
+    {
+        state.ptr = state;
+        defer state.ptr = null;
+        try t.expectEqual(api.Status.failed, setTrayNativeImage(state, second, Fake.set));
+        try t.expectEqual(api.Status.ok, state.native_image.?.apply(state.ptr.?, true, Fake.set));
+    }
+    try t.expectEqual(api.Status.ok, electrobunImageRelease(second));
+    try t.expectEqual(initial + 4, images.live);
+    setTrayImage(99, "restore.png");
+    try t.expectEqual(initial, images.live);
+    try t.expect(state.native_image == null);
 }
 
 test "tray replacement rejects stale IDs and preserves a valid menu after bad input" {
