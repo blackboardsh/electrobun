@@ -101,3 +101,38 @@ On macOS set `SPARK_PROFILE_PASSES=1` when launching the native executable to lo
 timestamps at a fixed drawable size. Keep the app visible and motion
 enabled. Submission intervals measure pacing on the CPU. They do not measure
 GPU execution time or guarantee display timing.
+
+## Headless Spark sidecars
+
+A declared Spark helper runs in a separate process. The devkit stages
+`spark-worker` alongside the desktop runners. The worker uses the pinned
+zwasm interpreter without WASI. It does not initialize Core, create windows
+or load the app's UI. An app only needs this executable when it ships Spark
+helpers. The worker uses the same interpreter on every desktop target.
+
+The [AssemblyScript example](fixture/sidecar/echo.ts) echoes binary stdin to stdout
+and writes its optional first argument to stderr. To build and check a helper
+against a native devkit from this directory, set `DEVKIT` to its root and run
+
+```sh
+node "$DEVKIT/hop-compiler.mjs" fixture/sidecar/echo.ts echo.wasm --worker
+printf 'hello' | "$DEVKIT/spark-worker" echo.wasm "first argument"
+node test-worker.mjs "$DEVKIT/spark-worker" "$DEVKIT/hop-compiler.mjs"
+```
+
+A precompiled module can use the same ABI. Export `run(): i32` and return an
+exit status from 0 to 255. The host admits only the following imports and the
+AssemblyScript `env.abort` trap. All parameters and results below are i32.
+The runner bounds module size and linear memory to 16 MiB each, table size
+to 65,536 entries and execution to the pinned interpreter's default fuel.
+
+| Import | Behavior |
+| --- | --- |
+| `hop.readStdin(ptr, capacity)` | Read up to 65,536 bytes. Return the byte count, zero at EOF, or −1 on failure. |
+| `hop.writeStdout(ptr, length)`, `hop.writeStderr(ptr, length)` | Write up to 65,536 bytes. Wait for downstream capacity. Return the byte count or −1 on failure. |
+| `hop.argCount()` | Count arguments following the Wasm entrypoint. Excludes both executable and module paths. |
+| `hop.readArg(index, ptr, capacity)` | Read an argument as UTF-8. Pass zero capacity for the byte length. Invalid indexes and undersized buffers return −1. |
+
+Use the supervisor's cancellation API to stop a blocked worker. The worker
+does not expose filesystem, network, environment or process creation APIs
+to the guest. The parent controls which arguments reach each named helper.

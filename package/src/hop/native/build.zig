@@ -3,6 +3,24 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // The sidecar runner has no desktop SDK, windowing or renderer dependency.
+    const worker_only = b.option(bool, "worker-only", "Build only the headless Spark runner") orelse false;
+    const with_worker = b.option(bool, "with-worker", "Also stage the headless Spark runner") orelse false;
+    if (worker_only or with_worker) {
+        const zw = b.dependency("zwasm", .{ .target = target, .optimize = optimize, .wasi = @as(enum { none }, .none), .engine = @as(enum { interp, both }, .interp) });
+        const worker = b.addExecutable(.{
+            .name = "spark-worker",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("worker.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                .imports = &.{.{ .name = "zwasm", .module = zw.module("zwasm") }},
+            }),
+        });
+        b.installArtifact(worker);
+        if (worker_only) return;
+    }
     const electrobun_sdk = b.option(
         []const u8,
         "electrobun-sdk",
