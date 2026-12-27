@@ -184,7 +184,7 @@ struct NativeScene {
     unsigned overlayW, overlayH;
     unsigned dirtyLeft, dirtyTop, dirtyRight, dirtyBottom;
     unsigned sceneW, sceneH;
-    bool overlayActive, overlayDirty, hasFrame;
+    bool overlayActive, overlayDirty, hasFrame, readbackChanged;
 };
 static NativeScene scenes[sceneSlots];
 static NativeScene &target() { return scenes[currentSlot]; }

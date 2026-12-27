@@ -3,9 +3,23 @@
 extern "C" bool thunderPass(int op, int slot, const void *data, int len, float x, float y, float z,
                             float w) {
     auto &state = target();
-    if (!state.overlayActive || !state.passRenderer.encode(op, slot, data, len, x, y, z, w)) {
+    if (!state.overlayActive) return false;
+    const bool output = op == 4 && x < 0;
+    if (!state.passRenderer.encode(op, slot, data, len, x, y, z, w)) {
+        if (output) {
+            state.sceneW = state.sceneH = 0;
+            state.hasFrame = false;
+            state.overlayDirty = true;
+        }
         fprintf(stderr, "Thunder rejected op %d slot %d\n", op, slot);
         return false;
+    }
+    // Both backends write the mapped buffer on an output draw. A later
+    // present command is optional, so keep this across silent guest frames.
+    if (output) {
+        state.sceneW = state.passRenderer.width;
+        state.sceneH = state.passRenderer.height;
+        state.readbackChanged = true;
     }
     return true;
 }
@@ -36,6 +50,8 @@ static void overlayClose() {
     free(state.composite);
     state.overlayUI = state.composite = nullptr;
     state.overlayW = state.overlayH = 0;
+    state.sceneW = state.sceneH = 0;
+    state.readbackChanged = false;
     state.overlayActive = state.hasFrame = state.overlayDirty = false;
 }
 static bool overlayUpdate(unsigned w, unsigned h, const void *data) {
@@ -139,6 +155,13 @@ extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, do
     sceneInput().height = height;
     sceneInput().pixelWidth = w;
     sceneInput().pixelHeight = h;
+    // Changing scale can reallocate the mapping before the next output
+    // draw. A present command alone cannot establish its contents or pitch.
+    if (state.sceneW != w || state.sceneH != h) {
+        if (state.hasFrame) state.overlayDirty = true;
+        state.hasFrame = false;
+        state.sceneW = state.sceneH = 0;
+    }
     state.passRenderer.frame(w, h);
     FrameScope frameScope;
     if (!thunderFrame(currentSlot,fmin(.05, fmax(0., time - state.lastTime)), width / height, state.dx, state.dy, state.pressed))
@@ -146,16 +169,8 @@ extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, do
     state.dx = state.dy = 0;
     sceneInput().wheel = 0;
     state.lastTime = time;
-    if (state.passRenderer.presented) {
-        state.sceneW = w;
-        state.sceneH = h;
-        state.hasFrame = true;
-    } else if (state.hasFrame && (state.sceneW != w || state.sceneH != h)) {
-        // A scale change can resize the scene without resizing the UI.
-        // Reading that old mapping with the new row pitch is not valid.
-        state.hasFrame = false;
-        state.overlayDirty = true;
-    }
+    if (state.passRenderer.presented)
+        state.hasFrame = state.sceneW == w && state.sceneH == h;
     if (!state.overlayDirty && !state.passRenderer.presented)
         return true;
     state.overlayDirty = false;
@@ -165,7 +180,8 @@ extern "C" bool thunderOverlayFrame(unsigned slot, double time, double width, do
         return uiSurfaces[currentSlot].draw(state.overlayW, state.overlayH, state.overlayUI, 0);
     }
     // Any new scene invalidates the entire composite, even under unchanged UI.
-    const bool full = state.passRenderer.presented;
+    const bool full = state.passRenderer.presented || state.readbackChanged;
+    state.readbackChanged = false;
     const unsigned left = full ? 0 : state.dirtyLeft, right = full ? state.overlayW : state.dirtyRight;
     const unsigned top = full ? 0 : state.dirtyTop, bottom = full ? state.overlayH : state.dirtyBottom;
     for (unsigned y = top; y < bottom; ++y) {
