@@ -758,6 +758,21 @@ declare function uiWindow(op: i32, handle: i32, name: string, aux: usize, capaci
 // Additional window ID during its UI handler or Thunder frame, zero otherwise.
 export function currentUIWindowId(): i32 { return uiWindow(6, 0, "", 0, 0) }
 
+// Yield the current native programmable overlay after this frame. The next
+// scene input, resize or requestSceneFrame() resumes normal pacing. Keep
+// drawing continuously when the host doesn't support the hint.
+export function waitForSceneInput(): bool {
+  if (isDefined(SPARK_NATIVE)) return uiWindow(7, 0, "", 0, 0) == 1
+  return false
+}
+
+// Use a guest window ID, with zero for the primary. Return false for a
+// closed window, a missing overlay or an unsupported host.
+export function requestSceneFrame(id: i32 = 0): bool {
+  if (isDefined(SPARK_NATIVE)) return id >= 0 && uiWindow(8, id, "", 0, 0) == 1
+  return false
+}
+
 // Snapshot of live BrowserWindow IDs in ascending order, including hidden
 // windows. Zero identifies an attached primary. Older hosts return null.
 export function listWindowIds(): Int32Array | null {
