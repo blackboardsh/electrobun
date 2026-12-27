@@ -58,6 +58,12 @@ static void listener(uint32_t id, const char *text) {
   else abort();
 }
 
+static std::atomic<bool> checkedRoot;
+static void rootListener(uint32_t id, const char *text) {
+  assert(id == 74 && !strcmp(text, "original/original"));
+  checkedRoot.store(true);
+}
+
 static MacCEFGrant fixtureAssets;
 
 static CefRefPtr<ElectrobunSchemeHandler> fixtureHandler(uint32_t id) {
@@ -351,7 +357,20 @@ int main(int argc, char **argv) {
         6, "views://fixture", openMock, readMock, closeMock);
     assert(result == 0);
     [view loadURL:"views://fixture/index.html"];
+
+    NSWindow *rootWindow = [[NSWindow alloc] initWithContentRect:bounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    rootWindow.contentView = [[ContainerView alloc] initWithFrame:bounds];
+    auto rootView = initWebview(74, rootWindow, "cef", "views://fixture/marker.html",
+        0, 0, 320, 200, false, "", nullptr, nullptr, rootListener, nullptr, nullptr,
+        "", "views://fixture/marker.js", "", true, true);
+    NSString *original = NSFileManager.defaultManager.currentDirectoryPath;
+    NSString *alternate = [container stringByAppendingPathComponent:@"alternate/MacOS"];
+    assert([NSFileManager.defaultManager changeCurrentDirectoryPath:alternate]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+      assert([NSFileManager.defaultManager changeCurrentDirectoryPath:original]);
+      assert(checkedRoot.load() && rootWindow.contentView);
+      webviewRemove(rootView);
       assert(probe->closed && !assetsForBrowser(probe->browserId));
       assert(!closing.client && !closing.browser && !closing.nsView && !globalAbstractViews[@72]);
       assert(!closingContainer.abstractViews.count && !closingWindow.contentView.subviews.count);
