@@ -989,6 +989,14 @@ GetCstringFn :: proc "c" () -> cstring
 CaptureScreenRegionFn :: proc "c" (f64, f64, u32, u32, rawptr, u64) -> bool
 CstringToBoolFn :: proc "c" (cstring) -> bool
 CstringVoidFn :: proc "c" (cstring)
+SetWindowContentLimitsFn :: proc "c" (u32, f64, f64, f64, f64) -> u32
+SetWindowResizableFn :: proc "c" (u32, bool) -> u32
+SetWindowParentFn :: proc "c" (u32, u32, bool) -> u32
+DisplayChangeHandler :: proc "c" ()
+SetDisplayChangeHandlerFn :: proc "c" (DisplayChangeHandler) -> u32
+CopyDisplayJSONFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
+BestDisplayFn :: proc "c" ([^]DisplayGeometry, u32, ^Rect, ^u32) -> u32
+ConvertDisplayRectFn :: proc "c" (^DisplayGeometry, ^Rect, ^Rect) -> u32
 ListWindowIdsFn :: proc "c" ([^]u32, u32, ^u32) -> u32
 ClipboardCopyPNGFn :: proc "c" ([^]u8, uintptr) -> uintptr
 ClipboardWriteImageFn :: proc "c" (rawptr, u64)
@@ -1053,6 +1061,14 @@ Symbols :: struct {
 	centerWindow:                           WindowIdFn,
 	setWindowSize:                          SetWindowXYFn,
 	setWindowFrame:                         SetWindowFrameFn,
+	electrobunSetWindowContentLimits:        SetWindowContentLimitsFn,
+	electrobunSetWindowResizable:            SetWindowResizableFn,
+	electrobunSetWindowParent:               SetWindowParentFn,
+	electrobunSetDisplayChangeHandler:       SetDisplayChangeHandlerFn,
+	electrobunCopyDisplayJSON:               CopyDisplayJSONFn,
+	electrobunBestDisplay:                   BestDisplayFn,
+	electrobunLogicalToPhysical:             ConvertDisplayRectFn,
+	electrobunPhysicalToLogical:             ConvertDisplayRectFn,
 	electrobunListWindowIds:                ListWindowIdsFn,
 	getWindowContentSize:                   GetWindowPointFn,
 	getWindowContentOrigin:                 GetWindowPointFn,
@@ -1181,6 +1197,7 @@ Symbols :: struct {
 Core :: struct {
 	allocator: runtime.Allocator,
 	symbols:   Symbols,
+	display_registration: u64,
 	launch_registration: u64,
 	instance_primary: bool,
 	notification_registration: u64,
@@ -1224,6 +1241,9 @@ coreLoad :: proc(allocator := context.allocator) -> (core: Core, err: Error) {
 }
 
 coreClose :: proc(self: ^Core) {
+	if self.display_registration != 0 && self.display_registration == display_generation {
+		setDisplayChangeHandler(self, nil)
+	}
 	if self.launch_registration != 0 && self.launch_registration == launch_generation {
 		setLaunchWakeHandler(self, nil)
 	}
@@ -2253,6 +2273,27 @@ listWindowIds :: proc(self: ^Core) -> ([]u32, Error) {
 	return nil, .ElectrobunCoreFailure
 }
 
+// Limits are logical content units. Zero clears the corresponding constraint.
+// Core validates finite values, min/max ordering and the live window ID.
+setWindowContentLimits :: proc(self: ^Core, window_id: u32, min_width, min_height, max_width, max_height: f64) -> CoreStatus {
+	set := self.symbols.electrobunSetWindowContentLimits
+	if set == nil { return .Unavailable }
+	return core_status(set(window_id, min_width, min_height, max_width, max_height))
+}
+
+setWindowResizable :: proc(self: ^Core, window_id: u32, enabled: bool) -> CoreStatus {
+	set := self.symbols.electrobunSetWindowResizable
+	if set == nil { return .Unavailable }
+	return core_status(set(window_id, enabled))
+}
+
+// Parent 0 with modal=false detaches. Only one modal child may own a parent.
+setWindowParent :: proc(self: ^Core, child, parent: u32, modal := false) -> CoreStatus {
+	set := self.symbols.electrobunSetWindowParent
+	if set == nil { return .Unavailable }
+	return core_status(set(child, parent, modal))
+}
+
 closeWindow :: proc(self: ^Core, window_id: u32) -> Error {
 	self.symbols.closeWindow(window_id)
 	return ensure_last_call_succeeded(self)
@@ -2690,21 +2731,142 @@ isDockIconVisible :: proc(self: ^Core) -> bool {
 	return self.symbols.isDockIconVisible()
 }
 
-getPrimaryDisplay :: proc(self: ^Core) -> (display: Display, err: Error) {
-	json_text := self.symbols.getPrimaryDisplay()
-	if json_text == nil {
-		return {}, .ElectrobunCoreFailure
+@(private = "file")
+display_generation: u64
+
+// Register from the UI thread, then take the first snapshot. The callback
+// only signals a change. Schedule a new snapshot and keep the callback alive
+// until detached (nil) and any in-flight callback returns.
+setDisplayChangeHandler :: proc(self: ^Core, handler: DisplayChangeHandler) -> CoreStatus {
+	set := self.symbols.electrobunSetDisplayChangeHandler
+	if set == nil { return .Unavailable }
+	before := display_generation
+	status := core_status(set(handler))
+	if status == .Ok && before == display_generation {
+		display_generation += 1
+		self.display_registration = handler != nil ? display_generation : 0
 	}
-	return parse_display_json(self.allocator, string(json_text))
+	return status
 }
 
-// The returned slice is allocated with core.allocator; free with delete().
-getAllDisplays :: proc(self: ^Core) -> (displays: []Display, err: Error) {
-	json_text := self.symbols.getAllDisplays()
-	if json_text == nil {
-		return nil, .ElectrobunCoreFailure
+@(private = "file")
+DISPLAY_JSON_LIMIT :: 1024 * 1024
+
+// A nil destination probes the current length. Each call observes a fresh
+// snapshot. On success, dst[:n] contains UTF-8 JSON without a terminator.
+copyDisplayJSON :: proc(self: ^Core, primary_only: bool, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunCopyDisplayJSON
+	if read == nil { return 0, .Unavailable }
+	if u64(len(dst)) > u64(max(u32)) { return 0, .InvalidArgument }
+	size: u32
+	status = core_status(read(primary_only ? 1 : 0, raw_data(dst), u32(len(dst)), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size == 0 || size > DISPLAY_JSON_LIMIT || (status == .Ok) != (size <= u32(len(dst))) {
+		return 0, .Failed
 	}
-	return parse_displays_json(self.allocator, string(json_text))
+	return int(size), status
+}
+
+@(private = "file")
+DisplaySnapshot :: struct {
+	text: string,
+	owned: []u8,
+}
+
+@(private = "file")
+display_snapshot :: proc(self: ^Core, primary_only: bool, scratch: []u8) -> (snapshot: DisplaySnapshot, err: Error) {
+	buf := scratch
+	owned: []u8
+	for attempt in 0..<3 {
+		n, status := copyDisplayJSON(self, primary_only, buf)
+		if status == .Ok { return {text = string(buf[:n]), owned = owned}, .None }
+		if owned != nil { delete(owned, self.allocator) }
+		if status == .Unavailable {
+			// The original ABI has no release hook. Only use it with a
+			// previous Core or a wrapper without freeDisplayJSON.
+			get := primary_only ? self.symbols.getPrimaryDisplay : self.symbols.getAllDisplays
+			if get == nil { return {}, .MissingCoreSymbol }
+			text := get()
+			if text == nil { return {}, .ElectrobunCoreFailure }
+			return {text = string(text)}, .None
+		}
+		if status != .BufferTooSmall || attempt == 2 { return {}, .ElectrobunCoreFailure }
+		data, alloc_err := make([]u8, n, self.allocator)
+		if alloc_err != nil { return {}, .AllocationFailed }
+		owned, buf = data, data
+	}
+	return {}, .ElectrobunCoreFailure
+}
+
+getPrimaryDisplay :: proc(self: ^Core) -> (display: Display, err: Error) {
+	scratch: [4096]u8
+	snapshot := display_snapshot(self, true, scratch[:]) or_return
+	defer if snapshot.owned != nil { delete(snapshot.owned, self.allocator) }
+	return parse_display_json(self.allocator, snapshot.text)
+}
+
+// Caller owns the returned slice. Free with delete(displays, core.allocator).
+getAllDisplays :: proc(self: ^Core) -> (displays: []Display, err: Error) {
+	scratch: [4096]u8
+	snapshot := display_snapshot(self, false, scratch[:]) or_return
+	defer if snapshot.owned != nil { delete(snapshot.owned, self.allocator) }
+	return parse_displays_json(self.allocator, snapshot.text)
+}
+
+// Core consumes six doubles per display and four per Rect. OS IDs and work
+// areas are deliberately absent from this transient geometry representation.
+DisplayGeometry :: struct {
+	bounds: Rect,
+	scaleFactor: f64,
+	isPrimary: f64,
+}
+#assert(size_of(Rect) == 4 * size_of(f64))
+#assert(size_of(DisplayGeometry) == 6 * size_of(f64))
+
+@(private = "file")
+display_geometry :: proc(display: Display) -> DisplayGeometry {
+	return {display.bounds, display.scaleFactor, display.isPrimary ? 1 : 0}
+}
+
+// Index into this exact snapshot, chosen by overlap or nearest edge.
+bestDisplay :: proc(self: ^Core, displays: []Display, logical: Rect) -> (index: int, status: CoreStatus) {
+	best := self.symbols.electrobunBestDisplay
+	if best == nil { return 0, .Unavailable }
+	if u64(len(displays)) > u64(max(u32)) { return 0, .InvalidArgument }
+	local: [8]DisplayGeometry
+	records := local[:]
+	if len(displays) > len(records) {
+		data, alloc_err := make([]DisplayGeometry, len(displays), self.allocator)
+		if alloc_err != nil { return 0, .Failed }
+		records = data
+	}
+	defer if len(displays) > len(local) { delete(records, self.allocator) }
+	for display, i in displays { records[i] = display_geometry(display) }
+	result: u32
+	rect := logical
+	status = core_status(best(raw_data(records), u32(len(displays)), &rect, &result))
+	if status != .Ok { return 0, status }
+	if result >= u32(len(displays)) { return 0, .Failed }
+	return int(result), .Ok
+}
+
+// Global logical units to backing pixels relative to the display's origin.
+logicalToPhysical :: proc(self: ^Core, display: Display, logical: Rect) -> (pixels: Rect, status: CoreStatus) {
+	convert := self.symbols.electrobunLogicalToPhysical
+	if convert == nil { return {}, .Unavailable }
+	record, rect := display_geometry(display), logical
+	status = core_status(convert(&record, &rect, &pixels))
+	if status != .Ok { return {}, status }
+	return pixels, .Ok
+}
+
+physicalToLogical :: proc(self: ^Core, display: Display, pixels: Rect) -> (logical: Rect, status: CoreStatus) {
+	convert := self.symbols.electrobunPhysicalToLogical
+	if convert == nil { return {}, .Unavailable }
+	record, rect := display_geometry(display), pixels
+	status = core_status(convert(&record, &rect, &logical))
+	if status != .Ok { return {}, status }
+	return logical, .Ok
 }
 
 getCursorScreenPoint :: proc(self: ^Core) -> (point: Point, err: Error) {
@@ -3348,6 +3510,10 @@ missing_symbol_name :: proc(table: ^$T) -> (name: string, missing: bool) {
 @(private = "file")
 optional_core_symbol :: proc(name: string) -> bool {
 	switch name {
+	case "electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
+	     "electrobunSetDisplayChangeHandler", "electrobunCopyDisplayJSON", "electrobunBestDisplay",
+	     "electrobunLogicalToPhysical", "electrobunPhysicalToLogical":
+		return true
 	case "electrobunListWindowIds", "getWindowContentSize", "getWindowContentOrigin", "webviewFocus",
 	     "setTrayImage", "setTrayMenu", "notificationCapabilities", "setNotificationHandler",
 	     "showNotificationWithOptions", "clipboardCopyPNG", "clipboardWriteImage":
