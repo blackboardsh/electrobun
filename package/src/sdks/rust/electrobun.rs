@@ -4,7 +4,7 @@ use std::mem;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const INSTALL_ROOT_NAME_ENVIRONMENT_VARIABLE: &str = "ELECTROBUN_INSTALL_ROOT_NAME";
@@ -2191,6 +2191,30 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 type ListWindowIdsFn = unsafe extern "C" fn(*mut u32, u32, *mut u32) -> u32;
 type SetNotificationHandlerFn = unsafe extern "C" fn(Option<NotificationHandler>) -> bool;
 
+// The C callback has no context pointer. Native menus can retain a callback
+// while open, and Windows can dispatch a click from another thread after
+// removeTray. Route only to live trays and never hold the lock across user code.
+struct TrayRegistration {
+    owner: usize,
+    id: u32,
+    handler: StatusItemHandler,
+}
+
+static NEXT_TRAY_OWNER: AtomicUsize = AtomicUsize::new(1);
+static TRAY_HANDLERS: Mutex<Vec<TrayRegistration>> = Mutex::new(Vec::new());
+
+extern "C" fn tray_callback(id: u32, action: *const c_char) {
+    let handler = TRAY_HANDLERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|tray| tray.id == id)
+        .map(|tray| tray.handler);
+    if let Some(handler) = handler {
+        handler(id, action);
+    }
+}
+
 pub struct Core {
     _lib: dynlib::DynamicLibrary,
     symbols: Symbols,
@@ -2198,6 +2222,7 @@ pub struct Core {
     insights: InsightsSymbols,
     insights_configured: AtomicBool,
     notification_handler_registered: AtomicBool,
+    tray_owner: usize,
     updater: UpdaterBinding,
 }
 
@@ -2365,6 +2390,7 @@ impl Core {
             installation,
             insights,
             notification_handler_registered: AtomicBool::new(false),
+            tray_owner: NEXT_TRAY_OWNER.fetch_add(1, Ordering::Relaxed),
             insights_configured: AtomicBool::new(false),
             updater,
         };
@@ -3304,7 +3330,28 @@ impl Core {
         Some((webview_id, message))
     }
 
+    /// Create a display-only tray. Use [Self::create_tray_with_handler] for menus.
     pub fn create_tray(&self, options: TrayOptions<'_>) -> Result<u32, String> {
+        self.create_tray_inner(options, None)
+    }
+
+    /// Register a tray click and menu handler at creation time, as required by
+    /// Windows. It receives the tray ID and a borrowed action string valid only
+    /// during the call. It may run on a native thread and must not unwind.
+    /// Hiding retains the handler. Call [Self::remove_tray] before shutdown.
+    pub fn create_tray_with_handler(
+        &self,
+        options: TrayOptions<'_>,
+        handler: StatusItemHandler,
+    ) -> Result<u32, String> {
+        self.create_tray_inner(options, Some(handler))
+    }
+
+    fn create_tray_inner(
+        &self,
+        options: TrayOptions<'_>,
+        handler: Option<StatusItemHandler>,
+    ) -> Result<u32, String> {
         let title = to_c_string(options.title, "tray title")?;
         let image = to_c_string(options.image, "tray image")?;
         let tray_id = unsafe {
@@ -3314,11 +3361,18 @@ impl Core {
                 options.is_template,
                 options.width,
                 options.height,
-                None,
+                handler.map(|_| tray_callback as StatusItemHandler),
             )
         };
         if tray_id == 0 {
             return Err(self.last_error());
+        }
+        if let Some(handler) = handler {
+            TRAY_HANDLERS.lock().unwrap().push(TrayRegistration {
+                owner: self.tray_owner,
+                id: tray_id,
+                handler,
+            });
         }
         Ok(tray_id)
     }
@@ -3354,14 +3408,30 @@ impl Core {
         self.ensure_last_call_succeeded()
     }
 
+    /// Replace a menu on a tray created with [Self::create_tray_with_handler].
+    /// Windows ignores menus without a handler, so report this error directly.
     pub fn set_tray_menu_json(&self, tray_id: u32, menu_json: &str) -> Result<(), String> {
+        if !TRAY_HANDLERS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|tray| tray.owner == self.tray_owner && tray.id == tray_id)
+        {
+            return Err("tray menus require create_tray_with_handler".into());
+        }
         let set: unsafe extern "C" fn(u32, *const c_char) = self._lib.symbol("setTrayMenu")?;
         let menu = to_c_string(menu_json, "tray menu json")?;
         unsafe { set(tray_id, menu.as_ptr()) };
         self.ensure_last_call_succeeded()
     }
 
+    /// Stop accepting new clicks before releasing the native tray. An already
+    /// executing callback may finish after removal.
     pub fn remove_tray(&self, tray_id: u32) -> Result<(), String> {
+        TRAY_HANDLERS
+            .lock()
+            .unwrap()
+            .retain(|tray| tray.id != tray_id);
         unsafe {
             (self.symbols.remove_tray)(tray_id);
         }
@@ -3911,6 +3981,19 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        // Unregister all callbacks before the first native call. Removing a
+        // tray can itself run the event loop and dispatch pending clicks.
+        let mut trays = Vec::new();
+        TRAY_HANDLERS.lock().unwrap().retain(|tray| {
+            if tray.owner == self.tray_owner {
+                trays.push(tray.id);
+                return false;
+            }
+            true
+        });
+        for id in trays {
+            unsafe { (self.symbols.remove_tray)(id) };
+        }
         if self.notification_handler_registered.load(Ordering::Acquire) {
             let _ = self.set_notification_handler(None);
         }
@@ -5062,6 +5145,20 @@ EB_EXPORT char *updaterRequest(const char *json) {{ (void)json; record("request\
 EB_EXPORT char *updaterGetState(void) {{ record("state\n"); return fixture_strdup({state}); }}
 EB_EXPORT char *updaterGetEvents(uint64_t after, uint32_t limit) {{ (void)after; (void)limit; return fixture_strdup({events}); }}
 EB_EXPORT void updaterShutdown(void) {{ record("shutdown\n"); }}
+typedef void (*TrayHandler)(uint32_t, const char *);
+static TrayHandler handlers[8];
+static uint32_t next_tray = 3;
+EB_EXPORT uint32_t createTray(const char *title, const char *image, bool is_template,
+                              uint32_t width, uint32_t height, TrayHandler handler) {{
+    if (next_tray >= 8 || width != 18 || height != 20) return 0;
+    handlers[next_tray] = handler;
+    record(handler ? "interactive\n" : "plain\n");
+    return next_tray++;
+}}
+EB_EXPORT void removeTray(uint32_t id) {{
+    record("remove\n");
+    if (id < 8 && handlers[id]) handlers[id](id, "late");
+}}
 #ifdef _WIN32
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {{
     (void)instance; (void)reserved;
@@ -5094,6 +5191,8 @@ __attribute__((destructor)) static void fixture_unload(void) {{ record("unload\n
             "stopEventLoop",
             "forceExit",
             "freeCoreString",
+            "createTray",
+            "removeTray",
         ];
         for symbol in table
             .split(".symbol(\"")
@@ -5183,7 +5282,10 @@ EB_EXPORT void setTrayImage(uint32_t id, const char *image) {
     if (id == 4 && !strcmp(image, "new icon.png")) record("image\n");
 }
 EB_EXPORT void setTrayMenu(uint32_t id, const char *menu) {
-    if (id == 4 && !strcmp(menu, "[]")) record("menu\n");
+    if (id < 8 && handlers[id]) {
+        record("menu\n");
+        handlers[id](id, !strcmp(menu, "[]") ? "empty" : "open");
+    }
 }
 static uint8_t png[8] = {137,80,78,71,13,10,26,10};
 static int reads;
@@ -5218,9 +5320,33 @@ EB_EXPORT bool showNotificationWithOptions(const char *json) {
         );
         assert!(core.get_window_content_bounds(99).is_err());
         core.focus_webview(8).unwrap();
-        assert!(core.set_tray_image(4, "bad\0image").is_err());
-        core.set_tray_image(4, "new icon.png").unwrap();
-        core.set_tray_menu_json(4, "[]").unwrap();
+        static ACTIONS: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+        extern "C" fn on_action(id: u32, action: *const c_char) {
+            let copy = unsafe { CStr::from_ptr(action) }
+                .to_string_lossy()
+                .into_owned();
+            ACTIONS.lock().unwrap().push((id, copy));
+        }
+        let options = || TrayOptions {
+            title: "Demo",
+            image: "",
+            is_template: true,
+            width: 18,
+            height: 20,
+        };
+        let plain = core.create_tray(options()).unwrap();
+        assert!(core.set_tray_menu_json(plain, "[]").is_err());
+        core.remove_tray(plain).unwrap();
+        let first = core.create_tray_with_handler(options(), on_action).unwrap();
+        let second = core.create_tray_with_handler(options(), on_action).unwrap();
+        assert!(core.set_tray_image(first, "bad\0image").is_err());
+        core.set_tray_image(first, "new icon.png").unwrap();
+        core.set_tray_menu_json(first, r#"[{"label":"Open","action":"open"}]"#)
+            .unwrap();
+        core.set_tray_menu_json(first, "[]").unwrap();
+        core.remove_tray(first).unwrap();
+        assert!(core.set_tray_menu_json(first, "[]").is_err());
+        core.set_tray_menu_json(second, "[]").unwrap();
 
         let png = core.clipboard_read_png().unwrap().unwrap();
         assert_eq!(png, PNG_SIGNATURE);
@@ -5246,7 +5372,20 @@ EB_EXPORT bool showNotificationWithOptions(const char *json) {
         drop(core);
         assert_eq!(
             fs::read_to_string(log).unwrap(),
-            "focus\nimage\nmenu\npng\nregister\nunregister\nregister\nunregister\nunload\n"
+            concat!(
+                "focus\nplain\nremove\ninteractive\ninteractive\nimage\nmenu\nmenu\nremove\nmenu\n",
+                "png\nregister\nunregister\nregister\nremove\nunregister\nunload\n"
+            )
+        );
+        // The fixture invokes a retained handler inside removeTray. Neither
+        // explicit removal nor drop should let that late click reach the app.
+        assert_eq!(
+            *ACTIONS.lock().unwrap(),
+            [
+                (first, "open".into()),
+                (first, "empty".into()),
+                (second, "empty".into())
+            ]
         );
     }
 
