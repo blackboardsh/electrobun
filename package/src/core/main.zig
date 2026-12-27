@@ -6437,16 +6437,44 @@ fn outputCapabilities(backend: view_output.Backend, id: u32, flags: *u32) api.St
 }
 
 export fn electrobunStartWebviewOutput(id: u32, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Token, out: ?*u64) api.Status {
-    return startWebviewOutput(id, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .token = cb } else null, out, lookupOptionalNativeSymbol);
+    return startWebviewOutput(id, null, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .token = cb } else null, out, lookupOptionalNativeSymbol);
 }
 
 export fn electrobunStartWebviewOutputWithWake(id: u32, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
-    return startWebviewOutput(id, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .plain = cb } else null, out, lookupOptionalNativeSymbol);
+    return startWebviewOutput(id, null, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .plain = cb } else null, out, lookupOptionalNativeSymbol);
 }
 
-fn startWebviewOutput(id: u32, raw: u32, path: [*:0]const u8, json: [*:0]const u8, wake: ?view_output.Wake, out: ?*u64, comptime lookup: anytype) api.Status {
+export fn electrobunGetWebviewOutputDocument(id: u32, out: ?*u64) api.Status {
+    return getWebviewOutputDocument(id, out, lookupOptionalNativeSymbol);
+}
+
+fn getWebviewOutputDocument(id: u32, out: ?*u64, comptime lookup: anytype) api.Status {
+    const document = out orelse return .invalid_argument;
+    document.* = 0;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    _ = view_output.Backend.load(lookup) orelse return .unavailable;
+    const backend = view_output.DocumentBackend.load(lookup) orelse return .unavailable;
+    var captured: u64 = 0;
+    const status = windowStatus(backend.capture(id, &captured));
+    if (status != .ok) return status;
+    if (captured == 0) return .failed;
+    if (lookupWebviewState(id) == null) return .invalid_handle;
+    document.* = captured;
+    return .ok;
+}
+
+export fn electrobunStartWebviewOutputForDocument(id: u32, document: u64, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Token, out: ?*u64) api.Status {
+    return startWebviewOutput(id, document, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .token = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+export fn electrobunStartWebviewOutputForDocumentWithWake(id: u32, document: u64, kind: u32, path: ?[*:0]const u8, settings: ?[*:0]const u8, wake: ?operation_wake.Plain, out: ?*u64) api.Status {
+    return startWebviewOutput(id, document, kind, path orelse "", settings orelse "", if (wake) |cb| .{ .plain = cb } else null, out, lookupOptionalNativeSymbol);
+}
+
+fn startWebviewOutput(id: u32, document: ?u64, raw: u32, path: [*:0]const u8, json: [*:0]const u8, wake: ?view_output.Wake, out: ?*u64, comptime lookup: anytype) api.Status {
     const handle = out orelse return .invalid_argument;
     handle.* = 0;
+    if (document == 0) return .invalid_argument;
     const kind = std.enums.fromInt(view_output.Kind, raw) orelse return .invalid_argument;
     const paths = @import("file_paths.zig");
     const name = paths.bounded(path, paths.max_path) orelse return .invalid_argument;
@@ -6455,6 +6483,7 @@ fn startWebviewOutput(id: u32, raw: u32, path: [*:0]const u8, json: [*:0]const u
     if (settings != null and kind == .snapshot) return .invalid_argument;
     if (lookupWebviewState(id) == null) return .invalid_handle;
     const backend = view_output.Backend.load(lookup) orelse return .unavailable;
+    const guarded = if (document != null) view_output.DocumentBackend.load(lookup) orelse return .unavailable else null;
     var flags: u32 = 0;
     const status = outputCapabilities(backend, id, &flags);
     if (status != .ok) return status;
@@ -6476,7 +6505,11 @@ fn startWebviewOutput(id: u32, raw: u32, path: [*:0]const u8, json: [*:0]const u
         }
         break :blk token;
     };
-    const accepted = windowStatus(backend.start(id, raw, if (settings) |*page| page else null, token, webviewOutputDone));
+    const page = if (settings) |*value| value else null;
+    const accepted = windowStatus(if (guarded) |native|
+        native.start(id, document.?, raw, page, token, webviewOutputDone)
+    else
+        backend.start(id, raw, page, token, webviewOutputDone));
     webview_registry_mutex.lockUncancelable(io);
     const entry = webview_outputs.find(token) orelse {
         webview_registry_mutex.unlock(io);
@@ -6638,7 +6671,26 @@ test "WebView output publishes only live documents into new private files and di
         var wakes: usize = 0;
         var cancels: usize = 0;
         var starts: usize = 0;
+        var document: u64 = 0xf123456789ab1234;
+        var loading = false;
+        var change_on_dispatch = false;
+        var legacy_only = true;
+        fn capture(_: u32, out: *u64) callconv(.c) u32 {
+            if (loading) return 8;
+            out.* = document;
+            return 0;
+        }
+        fn guarded(id: u32, expected: u64, kind: u32, settings: ?*const view_output.Settings, token: u64, done: view_output.Done) callconv(.c) u32 {
+            if (change_on_dispatch) document += 1;
+            if (loading or expected != document) return 3;
+            return start(id, kind, settings, token, done);
+        }
+        fn delayed(expected: u64, path: [*:0]const u8, token: *u64) api.Status {
+            return startWebviewOutput(63, expected, 2, path, "", .{ .token = wake }, token, lookup);
+        }
         fn lookup(comptime T: type, comptime name: [:0]const u8) ?T {
+            if (comptime std.mem.eql(u8, name, "electrobunNativeGetWebviewOutputDocument")) return capture;
+            if (comptime std.mem.eql(u8, name, "electrobunNativeStartWebviewOutputForDocument")) return if (legacy_only) null else guarded;
             if (comptime std.mem.eql(u8, name, "electrobunNativeWebviewOutputCapabilities")) return query;
             if (comptime std.mem.eql(u8, name, "electrobunNativeStartWebviewOutput")) return start;
             if (comptime std.mem.eql(u8, name, "electrobunNativeCancelWebviewOutput")) return cancel;
@@ -6670,7 +6722,7 @@ test "WebView output publishes only live documents into new private files and di
             wakes += 1;
         }
         fn begin(path: [*:0]const u8, token: *u64) api.Status {
-            return startWebviewOutput(63, 2, path, "", .{ .token = wake }, token, lookup);
+            return startWebviewOutput(63, null, 2, path, "", .{ .token = wake }, token, lookup);
         }
     };
     var tmp = t.tmpDir(.{});
@@ -6690,11 +6742,11 @@ test "WebView output publishes only live documents into new private files and di
     const page =
         \\{"width":612,"height":792,"marginTop":0,"marginRight":0,"marginBottom":0,"marginLeft":0}
     ;
-    try t.expectEqual(api.Status.unavailable, startWebviewOutput(63, 2, path, page, null, &token, Mock.lookup));
-    try t.expectEqual(api.Status.invalid_argument, startWebviewOutput(63, 1, path, "", null, &token, Mock.lookup));
+    try t.expectEqual(api.Status.unavailable, startWebviewOutput(63, null, 2, path, page, null, &token, Mock.lookup));
+    try t.expectEqual(api.Status.invalid_argument, startWebviewOutput(63, null, 1, path, "", null, &token, Mock.lookup));
     try t.expectEqual(0, Mock.starts);
     Mock.inline_done = true;
-    try t.expectEqual(api.Status.ok, startWebviewOutput(63, 1, "", "", .{ .token = Mock.wake }, &token, Mock.lookup));
+    try t.expectEqual(api.Status.ok, startWebviewOutput(63, null, 1, "", "", .{ .token = Mock.wake }, &token, Mock.lookup));
     try t.expectEqual(1, Mock.wakes);
     try t.expectEqual(api.Status.ok, electrobunReadWebviewOutput(63, token));
     try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
@@ -6763,6 +6815,40 @@ test "WebView output publishes only live documents into new private files and di
     try t.expectEqual(6, Mock.wakes);
     try t.expect(Mock.sink == null);
     try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+
+    // Capture before the modal prompt. A missing guarded start must never
+    // downgrade to an unguarded start, even if the native capture exists.
+    var ticket: u64 = 1;
+    try t.expectEqual(api.Status.invalid_handle, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(0, ticket);
+    try webview_registry.put(63, std.mem.zeroes(WebviewState));
+    const previous_starts = Mock.starts;
+    try t.expectEqual(api.Status.unavailable, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(api.Status.unavailable, Mock.delayed(1, path, &token));
+    try t.expectEqual(api.Status.invalid_argument, Mock.delayed(0, path, &token));
+    Mock.legacy_only = false;
+    Mock.loading = true;
+    try t.expectEqual(api.Status.would_block, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(0, ticket);
+    Mock.loading = false;
+    try t.expectEqual(api.Status.ok, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(Mock.document, ticket);
+    // Same URL reload, after Core has dispatched the request to the UI.
+    Mock.change_on_dispatch = true;
+    try t.expectEqual(api.Status.cancelled, Mock.delayed(ticket, path, &token));
+    Mock.change_on_dispatch = false;
+    try t.expectEqual(api.Status.cancelled, Mock.delayed(ticket, path, &token));
+    try t.expectEqual(0, token);
+    try t.expectEqual(previous_starts, Mock.starts);
+    try t.expectEqual(6, Mock.wakes);
+    try t.expect(Mock.sink == null);
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "résumé.pdf", .{}));
+    Mock.inline_done = true;
+    try t.expectEqual(api.Status.ok, getWebviewOutputDocument(63, &ticket, Mock.lookup));
+    try t.expectEqual(api.Status.ok, Mock.delayed(ticket, path, &token));
+    try t.expectEqual(7, Mock.wakes);
+    try t.expectEqual(api.Status.ok, electrobunReadWebviewOutput(63, token));
+    try t.expectEqual(api.Status.ok, electrobunReleaseWebviewOutput(63, token));
 }
 
 const save_as = @import("save_as.zig");

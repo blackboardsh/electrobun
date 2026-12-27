@@ -31,6 +31,22 @@ pub const Backend = struct {
     }
 };
 
+// Capturing and checking are a single optional capability. A legacy start
+// cannot safely emulate a document check across a dispatch to the UI thread.
+pub const DocumentBackend = struct {
+    const Capture = *const fn (u32, *u64) callconv(.c) u32;
+    const GuardedStart = *const fn (u32, u64, u32, ?*const Settings, u64, Done) callconv(.c) u32;
+    capture: Capture,
+    start: GuardedStart,
+
+    pub fn load(comptime lookup: anytype) ?DocumentBackend {
+        return .{
+            .capture = lookup(Capture, "electrobunNativeGetWebviewOutputDocument") orelse return null,
+            .start = lookup(GuardedStart, "electrobunNativeStartWebviewOutputForDocument") orelse return null,
+        };
+    }
+};
+
 pub const Settings = extern struct {
     width: f64,
     height: f64,

@@ -836,6 +836,13 @@ uint32_t electrobunStartWebviewOutput(uint32_t viewId, uint32_t kind,
     const char *path, const char *optionsJSON, void (*wake)(uint64_t), uint64_t *token);
 uint32_t electrobunStartWebviewOutputWithWake(uint32_t viewId, uint32_t kind,
     const char *path, const char *optionsJSON, void (*wake)(void), uint64_t *token);
+uint32_t electrobunGetWebviewOutputDocument(uint32_t viewId, uint64_t *document);
+uint32_t electrobunStartWebviewOutputForDocument(uint32_t viewId, uint64_t document,
+    uint32_t kind, const char *path, const char *optionsJSON,
+    void (*wake)(uint64_t), uint64_t *token);
+uint32_t electrobunStartWebviewOutputForDocumentWithWake(uint32_t viewId, uint64_t document,
+    uint32_t kind, const char *path, const char *optionsJSON,
+    void (*wake)(void), uint64_t *token);
 uint32_t electrobunReadWebviewOutput(uint32_t viewId, uint64_t token);
 uint32_t electrobunCancelWebviewOutput(uint32_t viewId, uint64_t token);
 uint32_t electrobunReleaseWebviewOutput(uint32_t viewId, uint64_t token);
@@ -843,6 +850,19 @@ uint32_t electrobunReleaseWebviewOutput(uint32_t viewId, uint64_t token);
 
 Only the trusted host may supply paths, operation tokens and view IDs. Query
 the actual view and renderer before offering output. Use exactly one kind.
+
+Before opening Save As or waiting for another asynchronous decision, capture
+the view's current committed document with `electrobunGetWebviewOutputDocument`.
+Keep the opaque nonzero 64-bit value in the trusted host without losing precision.
+It requires no release. Capture returns `would_block` while the document is
+unstable. Use the corresponding `ForDocument` start after the prompt. The
+native UI thread compares the ticket immediately before starting output.
+Navigation (including a reload of the same URL), renderer loss or view removal
+invalidates the ticket. A stale ticket returns `cancelled` on a live view,
+with zero token and no wake. A removed view returns `invalid_handle`.
+A zero ticket is invalid. When these optional exports or native support are
+missing, report `unavailable` and never retry with an unguarded start.
+Immediate output calls continue to target the current document.
 
 | Capability bit | Meaning |
 | --- | --- |
