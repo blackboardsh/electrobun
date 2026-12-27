@@ -4,6 +4,7 @@ package electrobun
 
 import (
 	"bytes"
+	"path/filepath"
 	"testing"
 	"unsafe"
 )
@@ -51,11 +52,14 @@ FIXTURE_EXPORT void wgpuQueueRelease(void *q) { note('Q', q, &queue); }
 func TestWgpuContextFailureReleasesOnlyOwnedHandles(t *testing.T) {
 	core := loadCoreFixture(t, false, wgpuContextFixture, "wgpuCreateSurfaceForView", "wgpuCreateAdapterDeviceMainThread")
 	defer pinCoreCall()() // Keep the fixture's thread-local error for the whole sequence.
-	native := &WgpuNative{
-		lib:            core.lib,
-		createInstance: lookupLibrarySymbol(core.lib, "wgpuCreateInstance"),
-		deviceGetQueue: lookupLibrarySymbol(core.lib, "wgpuDeviceGetQueue"),
+	// Acquire a second reference to the fixture through the normal loader.
+	// Core must keep its own reference after the SDK closes its copy.
+	path := filepath.Join(core.updater.bundlePaths.ExeDir, coreLibraryName())
+	native, err := loadWgpuNativeAt(path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer native.Close()
 	ptr, err := native.DeviceGetQueue(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -90,5 +94,25 @@ func TestWgpuContextFailureReleasesOnlyOwnedHandles(t *testing.T) {
 	}
 	if _, err := ctx.GetQueue(native); err == nil {
 		t.Fatal("released context returned a queue")
+	}
+	native.Close()
+	native.Close()
+	if *native != (WgpuNative{}) {
+		t.Fatal("closed WGPU library retained a handle or function pointer")
+	}
+	if message := core.LastError(); message != "" {
+		t.Fatalf("closing Dawn disturbed Core: %q", message)
+	}
+	for _, closed := range []*WgpuNative{native, nil} {
+		closed.Close()
+		if ptr, ok := closed.Symbol("wgpuCreateInstance"); ptr != nil || ok {
+			t.Fatal("closed library yielded a symbol")
+		}
+		if _, err := closed.CreateInstance(); err == nil {
+			t.Fatal("closed library created an instance")
+		}
+		if _, err := closed.DeviceGetQueue(nil); err == nil {
+			t.Fatal("closed library returned a queue")
+		}
 	}
 }

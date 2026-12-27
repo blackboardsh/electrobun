@@ -1186,6 +1186,7 @@ func mazeRenderLoop() {
 		fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to load WGPU library: %s\n", err)
 		return
 	}
+	defer native.Close()
 	api, err := loadWgpuAPI(native)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[go-maze-wgpu] failed to load WGPU symbols: %s\n", err)

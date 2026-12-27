@@ -190,6 +190,7 @@ defer core.RemoveWGPUView(wgpuViewID)
 
 native, err := electrobun.LoadWgpuNative()
 if err != nil { return err }
+defer native.Close()
 context, err := electrobun.CreateWgpuContextForWGPUView(core, native, wgpuViewID)
 if err != nil { return err }
 defer context.Release(core, native)
@@ -238,7 +239,9 @@ return the same pointer. Release each reference once. Then release the
 original context while Core, Dawn and the view are still alive. Releasing
 that value again is harmless. Copies borrow its handles and become invalid
 when the owner releases them. The Rust flock template uses `Drop` to keep
-that ordering on early returns and unwinding.
+that ordering on early returns and unwinding. Before closing the Dawn
+library, also wait for your pending native callbacks and discard any saved
+function pointers from that load.
 
 When a webview sends an `<electrobun-wgpu>` element's view ID over the bridge,
 use that ID in the context constructor and leave view creation and removal to

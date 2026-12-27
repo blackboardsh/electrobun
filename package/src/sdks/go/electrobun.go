@@ -667,12 +667,17 @@ type Core struct {
 	images imageAPI
 }
 
+// LoadWgpuNative acquires one reference to the application's Dawn library.
+// Keep the returned pointer until all users are finished and then call Close.
 func LoadWgpuNative() (*WgpuNative, error) {
 	bundlePaths, err := ResolveBundlePaths()
 	if err != nil {
 		return nil, err
 	}
-	libPath := filepath.Join(bundlePaths.ExeDir, wgpuLibraryName())
+	return loadWgpuNativeAt(filepath.Join(bundlePaths.ExeDir, wgpuLibraryName()))
+}
+
+func loadWgpuNativeAt(libPath string) (*WgpuNative, error) {
 	pathCString := C.CString(libPath)
 	defer C.free(unsafe.Pointer(pathCString))
 
@@ -685,15 +690,30 @@ func LoadWgpuNative() (*WgpuNative, error) {
 	var ok bool
 	native.createInstance, ok = native.Symbol("wgpuCreateInstance")
 	if !ok {
-		C.eb_dlclose(lib)
+		native.Close()
 		return nil, errors.New("missing WGPU symbol wgpuCreateInstance")
 	}
 	native.deviceGetQueue, ok = native.Symbol("wgpuDeviceGetQueue")
 	if !ok {
-		C.eb_dlclose(lib)
+		native.Close()
 		return nil, errors.New("missing WGPU symbol wgpuDeviceGetQueue")
 	}
 	return native, nil
+}
+
+// Close drops this load's reference. First stop rendering, release all queues,
+// contexts and other handles, wait for pending callbacks and discard any
+// retained symbols from this load. Do not copy the value or call Close
+// concurrently with use. Repeated calls on the same pointer are harmless.
+func (n *WgpuNative) Close() {
+	if n == nil {
+		return
+	}
+	lib := n.lib
+	*n = WgpuNative{}
+	if lib != nil {
+		C.eb_dlclose(lib)
+	}
 }
 
 func lookupLibrarySymbol(lib unsafe.Pointer, name string) unsafe.Pointer {
@@ -703,11 +723,17 @@ func lookupLibrarySymbol(lib unsafe.Pointer, name string) unsafe.Pointer {
 }
 
 func (n *WgpuNative) Symbol(name string) (unsafe.Pointer, bool) {
+	if n == nil || n.lib == nil {
+		return nil, false
+	}
 	symbol := lookupLibrarySymbol(n.lib, name)
 	return symbol, symbol != nil
 }
 
 func (n *WgpuNative) CreateInstance() (unsafe.Pointer, error) {
+	if n == nil || n.createInstance == nil {
+		return nil, errors.New("WGPU library is closed")
+	}
 	instance := C.eb_call_ptr_ret(n.createInstance, nil)
 	if instance == nil {
 		return nil, errors.New("failed to create WGPU instance")
@@ -716,6 +742,9 @@ func (n *WgpuNative) CreateInstance() (unsafe.Pointer, error) {
 }
 
 func (n *WgpuNative) DeviceGetQueue(device unsafe.Pointer) (unsafe.Pointer, error) {
+	if n == nil || n.deviceGetQueue == nil {
+		return nil, errors.New("WGPU library is closed")
+	}
 	queue := C.eb_call_ptr_ret(n.deviceGetQueue, device)
 	if queue == nil {
 		return nil, errors.New("failed to get WGPU queue")
@@ -2763,7 +2792,7 @@ func (c *Core) WgpuCreateAdapterDeviceMainThread(instance, surface unsafe.Pointe
 	if loadErr != nil {
 		return WgpuAdapterDevice{}, errors.Join(err, loadErr)
 	}
-	defer C.eb_dlclose(native.lib)
+	defer native.Close()
 	native.release("wgpuDeviceRelease", pair.Device)
 	native.release("wgpuAdapterRelease", pair.Adapter)
 	return WgpuAdapterDevice{}, err
