@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: linux, runner: namespace-profile-linux-x64}
-          - {os: win, runner: windows-2022}
+          - {os: linux, runner: namespace-profile-linux-x64, arch: x64}
+          - {os: linux, runner: namespace-profile-linux-arm, arch: arm64}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 38
     steps:
@@ -30,6 +30,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          architecture: ${{ matrix.arch }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
@@ -37,7 +38,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
-          arch: x64
+          arch: ${{ matrix.arch }}
       - name: Install Linux prerequisites
         if: runner.os == 'Linux'
         run: |
@@ -56,7 +57,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: 52154198817
-          name: electrobun-core-${{ matrix.os }}-x64
+          name: electrobun-core-${{ matrix.os }}-${{ matrix.arch }}
           path: archive
       - shell: bash
         run: |
@@ -68,13 +69,15 @@ jobs:
       - name: Compare bytes and exported functions
         run: python flags-trial.py prepare
       - name: Measure the HTML setter through the C ABI
-        run: python flags-trial.py micro
-        continue-on-error: true
+        shell: bash
+        run: LD_LIBRARY_PATH="$PWD/kit" python flags-trial.py micro
       - name: Compare equivalent Studio launch, idle and input workloads
         run: python flags-trial.py studio
+      - name: Measure editor paint and editing latency
+        run: python flags-trial.py editor
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: flags-${{ matrix.os }}
+          name: flags-${{ matrix.os }}-${{ matrix.arch }}
           path: art/**/*.json
           if-no-files-found: error

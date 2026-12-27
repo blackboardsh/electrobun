@@ -51,8 +51,9 @@ def micro():
                 fn(79,None)
                 rows.append([n,repeat,mode,elapsed/count])
     (art/'setter.json').write_text(json.dumps(rows))
-def studio():
+def studio(edit=False):
     for mode in modes[1:]:
-        with (art/(mode+'.json')).open('wb') as out:
-            sp.check_call(["node","package/scripts/perf/run.mjs","--suite","app","--samples","4","--mode","both","--order","abba","--input","--cpu","--runner",platform.system()+"-flags-"+mode,"--devkit",str(Path(mode).resolve()),"--baseline-devkit",str(Path("default").resolve())],stdout=out)
+        with (art/(mode+('-editor' if edit else '')+'.json')).open('wb') as out:
+            sp.check_call(["node","package/scripts/perf/run.mjs","--suite","app","--samples","8","--mode","both","--order","abba","--editor" if edit else "--input","--cpu","--runner",platform.system()+"-flags-"+mode,"--devkit",str(Path(mode).resolve()),"--baseline-devkit",str(Path("default").resolve())],stdout=out)
+def editor(): studio(True)
 globals()[sys.argv[1]]()
