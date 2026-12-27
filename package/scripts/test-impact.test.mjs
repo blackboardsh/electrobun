@@ -18,6 +18,113 @@ function targets(result, suite) {
 	return result.recommendations.filter(r => r.suite === suite).map(r => r.platform).sort();
 }
 
+function trackedFiles(...paths) {
+	return { revision: "fixture", files: new Map(paths.map(file =>
+		[file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
+}
+
+test("Kitchen callback tasks follow their own fixtures, compiler pins and lockfile on both trees", () => {
+	const languages = {
+		rust: ["kitchen/src/rust/window_size_observation.rs", "kitchen/src/rust/fullscreen_observation.rs",
+			src + "shared/rust-version.ts"],
+		go: ["kitchen/src/go/fullscreen_restoration_test.go", "kitchen/src/go/webview_observations.go",
+			src + "shared/go-version.ts"],
+		zig: ["kitchen/src/zig/fullscreen_observation.zig", "kitchen/src/zig/webview_observations.zig",
+			src + "shared/build-dependencies.ts", "package/scripts/zig-compiler-host.mjs"],
+	};
+	const runners = Object.keys(languages).map(lang => "kitchen/scripts/test-" + lang + "-webview-observations.mjs");
+	const tree = trackedFiles(...runners, ...Object.values(languages).flat());
+	for (const [lang, inputs] of Object.entries(languages)) {
+		const runner = "kitchen/scripts/test-" + lang + "-webview-observations.mjs";
+		const task = "test:" + lang + "-webview-observations";
+		for (const input of [...inputs, runner]) {
+			const r = analyze(tree, tree, [input]);
+			assert.deepEqual(targets(r, task), ["linux", "macos", "win"], input);
+			assert.ok(r.testFiles.includes(runner));
+			assert.ok(!r.recommendations.some(s => s.suite.endsWith("-webview-observations") && s.suite !== task));
+			assert.ok(r.fallback.length, input);
+		}
+		const without = { ...tree, revision: "absent", files: new Map(tree.files) };
+		without.files.delete(runner);
+		for (const [before, after] of [[without, tree], [tree, without]]) {
+			const r = analyze(before, after, [inputs[0]]);
+			assert.equal(r.recommendations.find(s => s.suite === task).revision, tree.revision);
+		}
+	}
+});
+
+test("SDK projection, shader generators and their consuming native checks stay linked", () => {
+	const stage = "package/scripts/stage-zig-sdk.mjs";
+	const sdkTest = "package/scripts/stage-zig-sdk.test.mjs";
+	const shaders = "package/scripts/stage-spark-shaders.mjs";
+	const gpu = src + "hop/native/";
+	const inputs = [shaders, gpu + "build-target.py", src + "ui-core/src/render/ui.wgsl",
+		gpu + "shader.py", gpu + "component_metal.h", gpu + "component_windows_frame.h"];
+	const tree = trackedFiles(stage, sdkTest, ...inputs, gpu + "component_metal_test.mm",
+		gpu + "component_presenter.mm", gpu + "test-macos-presenters.sh");
+	for (const input of inputs) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "spark-sdk"), ["linux"], input);
+		assert.ok(r.testFiles.includes(sdkTest));
+		assert.deepEqual(targets(r, "spark-native-build"), ["linux", "macos", "win"]);
+		if ([shaders, gpu + "shader.py", gpu + "component_metal.h", src + "ui-core/src/render/ui.wgsl"].includes(input)) {
+			assert.deepEqual(targets(r, "spark-metal-presenters"), ["macos"], input);
+		}
+		if (input === shaders || input === gpu + "build-target.py") assert.ok(r.fallback.length);
+	}
+	// This header is only named in the staging list, not the SDK test.
+	const header = gpu + "component_windows_frame.h";
+	const chain = analyze(tree, tree, [header]).recommendations.find(s => s.suite === "spark-sdk").chain;
+	assert.deepEqual(chain, [header, stage, sdkTest]);
+});
+
+test("the Spark Kitchen command reaches nested ray translation, scene fixtures, sockets and the compiled guest", () => {
+	const kitchen = "scripts/test-spark-kitchen.mjs";
+	const rays = "scripts/test-spark-rays.mjs";
+	const native = src + "hop/native/";
+	const compile = "kitchen/src/spark/compile.mjs";
+	const tree = trackedFiles(kitchen, rays, compile, "kitchen/src/spark/ray-check.ts", "kitchen/src/spark/scenes-check.ts",
+		"kitchen/src/spark/scene.ts", native + "ray/compile.py", native + "ray/query.wgsl", native + "test-sockets.mjs",
+		native + "sockets.zig", native + "test-linux.sh");
+	tree.inputPaths = new Set(["kitchen/src/spark/icon.png"]);
+	for (const input of [rays, native + "ray/compile.py", native + "ray/query.wgsl", "kitchen/src/spark/ray-check.ts",
+		"kitchen/src/spark/scenes-check.ts", "kitchen/src/spark/scene.ts", "kitchen/src/spark/icon.png"]) {
+		const r = analyze(tree, tree, [input]);
+		assert.ok(r.testFiles.includes(kitchen), input);
+		assert.deepEqual(targets(r, "spark-kitchen"), ["linux", "macos", "win"]);
+		if (input.startsWith("kitchen/")) assert.ok(r.fallback.length);
+	}
+	const rayChange = analyze(tree, tree, ["kitchen/src/spark/ray-check.ts"]);
+	assert.deepEqual(rayChange.recommendations.find(r => r.suite === "spark-kitchen").chain,
+		["kitchen/src/spark/ray-check.ts", rays, kitchen]);
+	const sockets = analyze(tree, tree, [native + "sockets.zig"]);
+	assert.deepEqual(targets(sockets, "spark-sockets"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(sockets, "spark-host"), ["linux"]);
+});
+
+test("scratch filenames never link an unrelated application to packaged Spark checks", () => {
+	const inputs = ["kitchen/src/zig/main.zig", src + "launcher/main.ts", "kitchen/src/spark/compile.mjs"];
+	const tree = trackedFiles(...inputs, "scripts/test-spark-kitchen.mjs", src + "hop/native/test-sidecars.mjs",
+		"package/scripts/stage-zig-sdk.test.mjs", "package/scripts/stage-spark-sdk.test.mjs", "package/scripts/spark-bundle.test.mjs");
+	for (const input of inputs) {
+		const r = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(r, "spark-sdk"), []);
+		assert.deepEqual(targets(r, "spark-sidecars"), []);
+		assert.equal(targets(r, "spark-kitchen").length, input.endsWith("compile.mjs") ? 3 : 0);
+		assert.ok(r.fallback.length);
+	}
+});
+
+test("Windows launcher identity and unattended installation track their compiled executables", () => {
+	const identity = "launcher/windows_process_identity.zig";
+	const launcher = check(identity, sources(identity, "launcher/main.zig", "launcher/windows_process_identity.integration.test.mjs"));
+	assert.deepEqual(targets(launcher, "test:windows-launcher-identity"), ["win"]);
+	const installer = "extractor/headless_installer.zig";
+	const headless = check(installer, sources(installer, "extractor/headless-installer.integration.test.mjs"));
+	assert.deepEqual(targets(headless, "headless-installer"), ["linux", "macos", "win"]);
+	for (const r of [launcher, headless]) assert.ok(r.fallback.length);
+});
+
 test("follows a quoted native include through a header to a wrapper, fixture and source contract", () => {
 	const r = check("native/shared/leaf.h", {
 		"native/shared/leaf.h": "#include \"parent.h\"",
@@ -154,6 +261,23 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 		assert.deepEqual(targets(asset, "template-acceptance"), ["linux", "macos", "win"]);
 		assert.ok(asset.fallback.length);
 	}
+
+	const rust = "kitchen/scripts/test-rust-webview-observations.mjs";
+	mkdirSync(dirname(join(root, rust)), { recursive: true });
+	writeFileSync(join(root, rust), "throw Error('never run this fixture');");
+	const lock = "kitchen/Cargo.lock";
+	writeFileSync(join(root, lock), "version = 4");
+	git("add", "kitchen");
+	git("commit", "-qm", "Kitchen observation task");
+	rmSync(join(root, lock));
+	git("add", "--", lock);
+	git("commit", "-qm", "remove lock");
+	const removed = plan(root, "HEAD^");
+	assert.deepEqual(removed.changed, [lock]);
+	assert.deepEqual(targets(removed, "test:rust-webview-observations"), ["linux", "macos", "win"]);
+	assert.deepEqual(removed.recommendations[0].chain, [lock, rust]);
+	assert.equal(removed.recommendations[0].revision, removed.base);
+	assert.ok(removed.fallback.includes("Unknown, build or policy input: " + lock));
 });
 
 test("Hutch compiler pin changes affect the tasks it launches even with unchanged application sources", () => {
@@ -361,6 +485,10 @@ test("desktop relaunch uses the shipped Core and launcher while Kitchen runs the
 		src + "core/main.zig", src + "core/relaunch.zig", src + "hop/native/spark-bundle.mjs",
 		src + "sdks/hop/lifecycle.ts"].map(file => [file, readFileSync(new URL("../../" + file, import.meta.url), "utf8")])) };
 	const all = ["linux", "macos", "win"];
+	const before = { revision: "older", files: new Map([[src + "core/main.zig", ""]]) };
+	assert.deepEqual(targets(analyze(before, before, [src + "core/main.zig"]), "launcher-arguments"), []);
+	const added = analyze(before, tree, [src + "core/main.zig"]);
+	assert.equal(added.recommendations.find(r => r.suite === "launcher-arguments").revision, tree.revision);
 	for (const file of [desktop, fixture, src + "core/main.zig", src + "launcher/main.zig", src + "core/relaunch.zig"]) {
 		const r = analyze(tree, tree, [file]);
 		assert.ok(r.testFiles.includes(desktop), file);

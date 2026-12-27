@@ -67,6 +67,34 @@ test("all pages preserve the first failure after retry and deduplicate carried-f
 	assert.equal(r.estimatedManualCandidateSeconds, 0);
 });
 
+test("standalone release fixtures are attributed only to their own steps and platforms", () => {
+	const mac = "build (macos-15-intel, darwin, x64, darwin, macos)";
+	const win = "build (windows-11-arm, win32, arm64, win, win)";
+	const linux = "build (ubuntu-24.04, linux, x64, linux, linux)";
+	for (const [name, step, group] of [
+		[mac, "Test Rust Kitchen callback isolation", "macos/test:rust-webview-observations"],
+		[win, "Test Go Kitchen callback isolation", "win/test:go-webview-observations"],
+		[linux, "Test Zig Kitchen callback isolation", "linux/test:zig-webview-observations"],
+		[mac, "Test packaged Spark sidecars in both optimization modes", "macos/spark-sidecars"],
+		[mac, "Verify Spark bitmap and Metal presenter pixels", "macos/spark-metal-presenters"],
+		[win, "Verify Spark socket delivery on Windows and macOS", "win/spark-sockets"],
+		[linux, "Verify portable Spark SDK and projected Zig host", "linux/spark-sdk"],
+		[win, "Test launcher application argument forwarding", "win/launcher-arguments"],
+		[win, "Test Windows release launcher identity and full exit status", "win/test:windows-launcher-identity"],
+		[linux, "Test normal installer lifecycle on Linux", "linux/native-installer-lifecycle"],
+		[win, "Test normal installer lifecycle on Windows", "win/native-installer-lifecycle"],
+		[mac, "Test unattended installation with native release artifacts", "macos/headless-installer"],
+	]) {
+		assert.equal(groupFor(name, step), group);
+		assert.equal(groupFor("test-vm / test:vm (macos-26)", step), null);
+		assert.equal(groupFor(name, step + " diagnostics"), null);
+	}
+	assert.equal(groupFor(linux, "Test packaged Spark sidecars in both optimization modes"), null);
+	assert.equal(groupFor(mac, "Test normal installer lifecycle on Windows"), null);
+	assert.equal(groupFor(mac, "Build for darwin-x64"), null);
+	assert.equal(groupFor(win, "Prepare pinned compilers for callback isolation tests"), null);
+});
+
 test("incomplete pages, missing attempts, invalid timestamps or mismatched jobs cannot qualify", () => {
 	const j = job(1, "ui-core / macos-arm64", "Test");
 	const page = { total_count: 1, jobs: [j] };
@@ -86,6 +114,13 @@ test("only a complete green run without fallback or retry failures contributes c
 	assert.equal(result.qualifying, true);
 	// 3 non-Linux UI + 2 Warren steps + 3 VM + 3 architecture + 6 Kitchen.
 	assert.equal(result.estimatedManualCandidateSeconds, 170);
+	const callback = job(jobs.length + 1, "build (windows-x64)", "Test Zig Kitchen callback isolation");
+	const withCallback = [...jobs, callback];
+	const evaluate = () => score(predictions, collect(run, [{ total_count: withCallback.length, jobs: withCallback }]), true);
+	assert.equal(evaluate().estimatedManualCandidateSeconds, 170);
+	callback.conclusion = callback.steps[0].conclusion = "failure";
+	assert.deepEqual(evaluate().misses.map(f => f.group), ["win/test:zig-webview-observations"]);
+	assert.equal(evaluate().estimatedManualCandidateSeconds, 0);
 	for (const blocked of [
 		score({ ...predictions, fallback: ["unknown"] }, observed, true),
 		score(predictions, { ...observed, failures: [{ group: "linux/ui-core" }] }, true),

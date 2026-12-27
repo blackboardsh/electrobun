@@ -17,6 +17,20 @@ const mappings = [
 	["build (", "architecture-checks", /^Test secondary (Linux|desktop) architecture against release devkit$/],
 	["build (", "spark-kitchen", /^Test Spark Kitchen with the (Linux )?release devkit$/],
 	["build (", "test:native-symbol-contract", /^Test cross-platform native symbol contracts$/],
+	// These standalone checks can attribute failures. They do not contribute
+	// to the candidate-time estimate or change the historical baseline matrix.
+	["build (", "test:rust-webview-observations", /^Test Rust Kitchen callback isolation$/],
+	["build (", "test:go-webview-observations", /^Test Go Kitchen callback isolation$/],
+	["build (", "test:zig-webview-observations", /^Test Zig Kitchen callback isolation$/],
+	["build (", "launcher-arguments", /^Test launcher application argument forwarding$/],
+	["build (", "test:windows-launcher-identity", /^Test Windows release launcher identity and full exit status$/, ["win"]],
+	["build (", "headless-installer", /^Test unattended installation with native release artifacts$/],
+	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Linux$/, ["linux"]],
+	["build (", "native-installer-lifecycle", /^Test normal installer lifecycle on Windows$/, ["win"]],
+	["build (", "spark-sidecars", /^Test packaged Spark sidecars in both optimization modes$/, ["macos"]],
+	["build (", "spark-sockets", /^Verify Spark socket delivery on Windows and macOS$/, ["macos", "win"]],
+	["build (", "spark-sdk", /^Verify portable Spark SDK and projected Zig host$/, ["linux"]],
+	["build (", "spark-metal-presenters", /^Verify Spark bitmap and Metal presenter pixels$/, ["macos"]],
 	["spark-cross-bundle / launch (", "spark-cross-bundle", /^Run downloaded (Linux bundle on X11|Windows bundle on the interactive desktop|desktop bundle)$/],
 	["desktop-smoke / smoke (", "desktop-smoke", /^Smoke published templates \((Linux|macOS|Windows)\)$/],
 	["template-acceptance (", "template-acceptance", /^Accept published templates on (Linux|desktop)$/],
@@ -27,7 +41,8 @@ export function groupFor(job, step) {
 		/\b(ubuntu|linux)-/.test(job) ? "linux" :
 		/\bmacos-/.test(job) ? "macos" :
 		/\bwindows-/.test(job) ? "win" : null;
-	const match = mappings.find(([prefix, , pattern]) => job.startsWith(prefix) && pattern.test(step));
+	const match = mappings.find(([prefix, , pattern, targets]) =>
+		job.startsWith(prefix) && pattern.test(step) && (!targets || targets.includes(platform)));
 	return platform && match ? platform + "/" + match[1] : null;
 }
 
