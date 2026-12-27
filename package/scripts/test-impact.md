@@ -61,6 +61,13 @@ steps. They do not imply that a job already runs in release CI.
   helper also feeds the portable updater and managed-service fixtures.
 - The native SDK compiler pins affect the secondary architecture harness
   and the `dev:test` Node tests in the primary release VM checks.
+- `linux/windows-core-fixtures` covers the same-run synchronization
+  fixture producer. Only its package contract step gets failure attribution.
+  The Windows ARM release host still executes the full native and emulated
+  x64 matrix in `win/architecture-checks`. The separate
+  `win/windows-core-comparison` diagnostic runs staged and locally built
+  binaries side by side in `windows-native-harness.yml` with
+  `core_architecture=true`. Neither new group earns candidate time.
 - Run `test:rust-webview-observations`, `test:go-webview-observations` and
   `test:zig-webview-observations` from `kitchen`. Each task builds a separate
   fixture with the host compiler. Rust also consumes `kitchen/Cargo.lock`.

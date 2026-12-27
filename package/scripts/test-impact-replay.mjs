@@ -44,6 +44,10 @@ const mappings = [
 ];
 
 export function groupFor(job, step) {
+	// The reusable producer has no matrix label. Only its Linux contract
+	// tests count here. Compilation, packaging and transfer remain unmapped.
+	if (job === "windows-core / build-core-tests" && step === "Test synchronization package contracts")
+		return "linux/windows-core-fixtures";
 	const platform = job === "warren / browser" ? "linux" :
 		/\b(ubuntu|linux)-/.test(job) ? "linux" :
 		/\bmacos-/.test(job) ? "macos" :

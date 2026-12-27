@@ -346,6 +346,48 @@ test("Core stress executable and inventory verifier reach the actual secondary a
 	}
 });
 
+test("Windows Core staging follows the Linux producer, manifest and native comparison separately", () => {
+	const scripts = "package/scripts/";
+	const flow = ".github/workflows/windows-core-sync.yml";
+	const producer = scripts + "build-windows-core-fixtures.mjs";
+	const comparison = scripts + "compare-windows-core-fixtures.mjs";
+	const contract = scripts + "windows-core-fixtures.test.mjs";
+	const manifest = scripts + "windows-core-fixtures.mjs";
+	const stress = scripts + "core-synchronization-stress.mjs";
+	const sync = src + "core/synchronization.zig";
+	const adapter = scripts + "core-synchronization-stress.zig";
+	const coverage = scripts + "core-architecture-coverage.mjs";
+	const tree = { revision: "staged", files: new Map([
+		[producer, 'import "./core-synchronization-stress.mjs"'],
+		[comparison, 'import "./windows-core-fixtures.mjs"'],
+		[contract, 'import "./windows-core-fixtures.mjs"'],
+		[stress, 'import "./windows-core-fixtures.mjs"'],
+		[manifest, 'import "./core-architecture-coverage.mjs"'],
+		[adapter, 'const sync = @import("core_synchronization");'],
+		[coverage, ""], [sync, ""], [src + "core/main.zig", ""],
+	]), inputPaths: new Set([flow, ".github/workflows/windows-native-harness.yml"]) };
+	const old = { revision: "unstaged", files: new Map([[stress, ""], [adapter, ""], [sync, ""]]) };
+	for (const [a, b] of [[old, tree], [tree, old]]) {
+		for (const input of [flow, producer, manifest, sync, adapter, coverage, src + "core/main.zig"]) {
+			const result = analyze(a, b, [input]);
+			assert.deepEqual(targets(result, "windows-core-fixtures"), ["linux"], input);
+			assert.deepEqual(targets(result, "windows-core-comparison"), ["win"], input);
+			assert.equal(result.recommendations.find(s => s.suite === "windows-core-fixtures").revision, "staged");
+			assert.ok(targets(result, "architecture-checks").includes("win"));
+			assert.equal(result.requiredCoverage, "full");
+		}
+	}
+	const standalone = analyze(tree, tree, [comparison]);
+	assert.deepEqual(targets(standalone, "windows-core-comparison"), ["win"]);
+	assert.deepEqual(targets(standalone, "architecture-checks"), []);
+	assert.deepEqual(targets(standalone, "windows-core-fixtures"), []);
+	const build = analyze(tree, tree, [producer]);
+	assert.deepEqual(targets(build, "architecture-checks"), ["win"]);
+	assert.ok(build.fallback.length);
+	assert.deepEqual(targets(analyze(tree, tree, [contract]), "dev:test"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(analyze(old, old, [sync]), "windows-core-fixtures"), []);
+});
+
 test("callback compiler pins and host validation select both SDK architecture and dev:test", () => {
 	const runner = "package/scripts/test-native-sdk-architecture.mjs";
 	const fixture = "package/scripts/test-native-sdk-architecture.test.mjs";

@@ -61,6 +61,18 @@ test("maps by job and step together and leaves infrastructure failures unmapped"
 	assert.equal(groupFor("ui-core / other", "Test"), null);
 });
 
+test("only the Linux Windows fixture contract can be scored in the release producer", () => {
+	const producer = "windows-core / build-core-tests";
+	const contract = "Test synchronization package contracts";
+	assert.equal(groupFor(producer, contract), "linux/windows-core-fixtures");
+	for (const step of ["Cross-compile all Windows synchronization fixtures", "Run actions/upload-artifact@v6", contract + " logs"]) {
+		assert.equal(groupFor(producer, step), null);
+	}
+	assert.equal(groupFor(producer + " diagnostic", contract), null);
+	assert.equal(groupFor("core-architecture / build-core-tests", contract), null);
+	assert.equal(groupFor("build (windows-11-arm)", "Stage the same-run Windows Core fixtures"), null);
+});
+
 test("all pages preserve the first failure after retry and deduplicate carried-forward jobs", () => {
 	const failing = job(1, "ui-core / linux-arm64", "Test", { conclusion: "failure",
 		steps: [{ name: "Test", conclusion: "failure" }, { name: "Upload", conclusion: "failure" }] });

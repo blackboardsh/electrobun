@@ -45,6 +45,10 @@ const updaterLifecycle = "package/scripts/test-updater-lifecycle.mjs";
 const updaterFixture = "package/scripts/updater-lifecycle-fixture.test.mjs";
 const sdkArchitecture = "package/scripts/test-native-sdk-architecture.mjs";
 const sdkArchitectureTest = "package/scripts/test-native-sdk-architecture.test.mjs";
+const syncRunner = "package/scripts/core-synchronization-stress.mjs";
+const syncBuilder = "package/scripts/build-windows-core-fixtures.mjs";
+const syncComparison = "package/scripts/compare-windows-core-fixtures.mjs";
+const syncContracts = ["package/scripts/core-architecture-coverage.test.mjs", "package/scripts/windows-core-fixtures.test.mjs"];
 const windowsContracts = new Set(["windows-release-validation", "windows-signing-batches", "webview2-runtime",
 	"windows-msvc-environment", "updater-lifecycle-target"].map(name => "package/scripts/" + name + ".test.mjs"));
 const sparkSockets = src + "hop/native/test-sockets.mjs";
@@ -123,6 +127,14 @@ for (const [language, ext, fullscreen] of [
 // The deployment tests launch helpers and stage outputs that have no
 // import edge. Only connect them in revisions containing the actual runner.
 featureEdges.push(
+	// The producer imports the native harness's flags and links the same
+	// Core and adapter sources. Native execution stays on Windows ARM.
+	[src + "core/main.zig", syncRunner],
+	["package/scripts/core-synchronization-stress.zig", syncRunner],
+	...["windows-core-sync", "windows-native-harness", "release"].map(name =>
+		[".github/workflows/" + name + ".yml", syncBuilder]),
+	[".github/workflows/windows-native-harness.yml", winRunner],
+	[syncBuilder, syncComparison],
 	...["launcher/main.zig", "core/main.zig"].flatMap(name =>
 		[[src + name, desktopRelaunch], [src + name, sparkRelaunch]]),
 	["package/scripts/fixtures/desktop-relaunch.zig", desktopRelaunch],
@@ -216,8 +228,6 @@ const externalEdges = [
 		.map(consumer => [native + "shared/webview_html.cpp", consumer]),
 	[native + "shared/webview_html_test.cpp", src + "shared/cef-find-session.test.ts"],
 	[native + "linux/nativeWrapper.cpp", linuxCefParent],
-	// Spawned by path, outside the JS and Zig import graphs.
-	["package/scripts/core-synchronization-stress.zig", "package/scripts/core-synchronization-stress.mjs"],
 	[native + "shared/pending_resize_queue_test.cpp", linuxCefParent],
 	[native + "shared/pending_resize_queue_test.cpp", winUi],
 	[src + "native/shared/cef_capture_consent_test.cpp", src + "shared/cef-find-session.test.ts"],
@@ -279,7 +289,7 @@ const taskConsumers = new Map([
 	["package/scripts/test-updater-bindings.mjs", ["test:updater-unit"]],
 	["package/scripts/test-managed-core.mjs", ["test:managed-services"]],
 	["package/scripts/test-updater-core.mjs", ["test:managed-services", "test:vm"]],
-	["package/scripts/core-synchronization-stress.mjs", ["test:core-synchronization", "test:vm", "architecture-checks"]],
+	[syncRunner, ["test:core-synchronization", "test:vm", "architecture-checks"]],
 	[sdkArchitecture, ["sdk-architecture", "architecture-checks"]],
 	["package/scripts/warren-dom.browser.test.mjs", ["test:warren:browser"]],
 	[desktopRelaunch, ["launcher-arguments", "launcher-relaunch"]],
@@ -289,7 +299,7 @@ const taskConsumers = new Map([
 // A fixture can read a production source as text, so preserve fallback for
 // sources whose only evidence is one of these test commands.
 const fixtureTasks = new Map([
-	["package/scripts/core-architecture-coverage.test.mjs", ["dev:test", "test:vm"]],
+	...syncContracts.map(file => [file, ["dev:test", "test:vm"]]),
 	[updaterLifecycle, ["test:updater-lifecycle", "test:vm"]],
 	...[updaterFixture, "package/scripts/updater-lifecycle-host.test.mjs", "package/scripts/updater-lifecycle-target.test.mjs"]
 		.map(file => [file, ["test:updater-unit", "test:managed-services", "test:vm"]]),
@@ -300,12 +310,18 @@ const fixtureTasks = new Map([
 // login_item is selected per target in extractor/build.zig. Retain both
 // candidates here because a Git comparison spans all build targets.
 const zigModules = {
+	core_synchronization: [src + "core/synchronization.zig"],
 	login_item: [src + "core/login_linux.zig", src + "core/login_windows.zig"],
 	relaunch: [src + "core/relaunch.zig"],
 	rpc: [src + "sdks/zig/sidecar_rpc.zig"],
 	electrobun: [src + "sdks/zig/electrobun.zig"],
 	electrobun_ui: [src + "ui-core/src/root.zig"],
 };
+
+// Preserve the path of every explicit runtime input, including workflow
+// definitions, icons and markup. Only source and known text fixtures need
+// their blobs read to construct additional dependency edges.
+const featureInputs = new Set(featureEdges.map(([input]) => input));
 
 function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
@@ -317,8 +333,7 @@ function snapshot(cwd, commit) {
 		const i = record.indexOf("\t");
 		const [mode, , oid] = record.slice(0, i).split(" ");
 		const file = record.slice(i + 1);
-		if (file.startsWith("templates/") || file === "kitchen/Cargo.lock" || nativeBuildInputs.has(file) ||
-			file === src + "sdks/hop/starter/icon.png" || file.startsWith("kitchen/src/spark/")) inputPaths.add(file);
+		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/")) inputPaths.add(file);
 		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file)) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
@@ -500,6 +515,11 @@ export function analyze(base, head, changed) {
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
 				for (const suite of fixtureTasks.get(file) ?? []) probe(suite);
+				if (file === syncBuilder || (syncContracts.includes(file) && tree.files.has(syncBuilder))) {
+					probe("windows-core-fixtures", ["linux"]);
+				}
+				if (file === syncBuilder) probe("architecture-checks", ["win"]);
+				if (file === syncComparison) probe("windows-core-comparison", ["win"]);
 				if (observationTasks.has(file)) probe(observationTasks.get(file));
 				if (file === windowsLauncher) probe("test:windows-launcher-identity", ["win"]);
 				if (file === updaterLifecycle) probe("test:windows-signing", ["win"]);
