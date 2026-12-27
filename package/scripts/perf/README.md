@@ -7,6 +7,7 @@ the graphical tests. Keep those windows visible and run one suite at a time.
 hutch test:perf --suite ui --samples 60
 hutch test:perf --suite app --devkit dist --samples 5 --idle-seconds 10
 hutch test:perf --suite app --devkit dist --samples 5 --cpu
+hutch test:perf --suite app --devkit dist --baseline-devkit ../baseline --order abba --samples 8
 hutch test:perf --suite app --devkit dist --input --samples 5
 hutch test:perf --suite ipc --devkit dist --samples 30
 ```
@@ -26,7 +27,8 @@ For Metal timing, run a single macOS Spark UI process with
 encoding and available presentation times. Zero presentation timestamps
 are excluded. Submission time alone cannot establish GPU execution time.
 
-Save stdout as JSON. Add `--history /path/to/history.jsonl --runner mac1-2x-ac`
+Save stdout as JSON. Paired app runs keep both sets of raw samples and binary
+digests together. Use history for single-build runs only. Add `--history /path/to/history.jsonl --runner mac1-2x-ac`
 to append metrics and compare against up to 12 prior invocations with the same
 settings. Choose a separate runner label for each display, backend and power
 configuration. Use a consistent devkit location and record the exact binary

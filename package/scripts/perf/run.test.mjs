@@ -8,3 +8,14 @@ test("alerts require matched history and account for noise and direction", () =>
   assert.equal(compare({...current,key:"win"},samples).priorRuns,0);
   assert.deepEqual(compare(current,samples).alerts.map(a=>a.name),["time_ms","requests_per_second"]);
 });
+
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+test("paired comparisons cannot contaminate single-build histories", () => {
+  const result = spawnSync(process.execPath, [
+    fileURLToPath(new URL("./run.mjs", import.meta.url)), "--suite", "app",
+    "--baseline-devkit", "control", "--runner", "local", "--history", "unused",
+  ], {encoding:"utf8"});
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Keep paired comparisons separate/);
+});

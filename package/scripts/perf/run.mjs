@@ -31,6 +31,7 @@ function run() {
   const {values: v} = parseArgs({options:{
     suite:{type:"string",default:"ui"}, history:{type:"string"}, runner:{type:"string"},
     help:{type:"boolean"}, input:{type:"boolean"}, devkit:{type:"string"}, cpu:{type:"boolean"}, samples:{type:"string"},
+    "baseline-devkit":{type:"string"}, warmups:{type:"string"}, order:{type:"string"}, seed:{type:"string"},
     "idle-seconds":{type:"string"}, mode:{type:"string"}, zig:{type:"string"}
   }});
   if (v.help) {
@@ -39,7 +40,7 @@ function run() {
   }
   const definitions = {
     ui: [process.execPath, "scripts/perf/ui/bench.mjs", ["samples","zig"]],
-    app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input"]],
+    app: ["python3", "scripts/perf/app/studio.py", ["devkit","samples","mode","idle-seconds","cpu","input","baseline-devkit","warmups","order","seed"]],
     ipc: [process.execPath, "scripts/perf/ipc/bench.mjs", ["devkit","samples"]]
   };
   if (!Object.hasOwn(definitions,v.suite)) throw Error("Choose ui, app or ipc");
@@ -49,15 +50,16 @@ function run() {
     if (["suite","history","runner"].includes(k)) continue;
     if (!allowed.includes(k)) throw Error("Unsupported flag for "+v.suite+": "+k);
     flags.push("--"+k);
-    if (v[k] !== true) flags.push(k==="devkit" ? resolve(v[k]) : v[k]);
+    if (v[k] !== true) flags.push((k==="devkit" || k==="baseline-devkit") ? resolve(v[k]) : v[k]);
   }
+  if (v.history && v["baseline-devkit"]) throw Error("Keep paired comparisons separate from single-build history");
   if (v.history && !v.runner) throw Error("Specify --runner to identify hardware, display and power profile");
   const opts = {cwd:dir,encoding:"utf8",stdio:["ignore","pipe","inherit"],maxBuffer:64*1024*1024};
   const revision = execFileSync("git",["rev-parse","HEAD"],opts).trim();
   const report = JSON.parse(execFileSync(exe,[script,...flags],opts));
   if (!report.metrics || !Object.keys(report.metrics).length || !Object.values(report.metrics).every(Number.isFinite))
     throw Error("Missing numeric benchmark metrics");
-  const key = JSON.stringify([1,v.suite,process.platform,process.arch,release(),cpus()[0]?.model,v.runner,report.textBackend,report.zig,flags]);
+  const key = JSON.stringify([1,v.suite,process.platform,process.arch,release(),cpus()[0]?.model,v.runner,report.workloadSha256 ?? null,report.textBackend,report.zig,flags]);
   const row = {date:new Date().toISOString(),revision,key,binarySha256:report.binarySha256,metrics:report.metrics};
   if (v.history) {
     let records = [];
