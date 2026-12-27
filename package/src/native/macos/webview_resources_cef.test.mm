@@ -141,6 +141,19 @@ static void checkRendering(NSWindow *window, AbstractView *owner) {
 }
 
 static void run() {
+  for (int scale : {1, 2}) {
+    const auto pixels = CGSizeMake(64 * scale, 32 * scale);
+    const auto bounds = NSMakeRect(3, 5, 64, 32);
+    for (bool flipped : {false, true}) {
+      const auto mid = cubeFrame(pixels, bounds, NSMakePoint(35, 21), flipped, true);
+      assert(mid.width == pixels.width && mid.height == pixels.height);
+      assert(mid.mouseX == 0.5f && mid.mouseY == 0.5f && mid.mouseDown == 1);
+      const auto first = cubeFrame(pixels, bounds, NSMakePoint(3, flipped ? 5 : 37), flipped, false);
+      const auto last = cubeFrame(pixels, bounds, NSMakePoint(69, flipped ? 37 : 5), flipped, false);
+      assert(first.mouseX == 0 && first.mouseY == 0 && first.mouseDown == 0);
+      assert(last.mouseX == 1 && last.mouseY == 1);
+    }
+  }
   auto window = createWindowWithFrameAndStyleFromWorker(viewID, 0, 0, 64, 64,
       NSWindowStyleMaskBorderless, "default", false, 0, 0,
       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);

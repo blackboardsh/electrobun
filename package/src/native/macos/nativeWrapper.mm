@@ -5008,6 +5008,24 @@ static void stopCubeForView(WGPUInputView *view) {
   if (view && view == g_cubeView) stopCube();
 }
 
+static electrobun::cube::Frame cubeFrame(CGSize drawable, NSRect bounds,
+                                         NSPoint point, BOOL flipped, bool pressed) {
+  electrobun::cube::Frame frame{0, 0, 0.5f, 0.5f, pressed ? 1.0f : 0.0f};
+  if (!(drawable.width > 1 && drawable.width <= UINT32_MAX &&
+        drawable.height > 1 && drawable.height <= UINT32_MAX)) return frame;
+  frame.width = static_cast<uint32_t>(drawable.width);
+  frame.height = static_cast<uint32_t>(drawable.height);
+  // AppKit event coordinates and bounds are points. The shader expects a
+  // normalized top-left origin regardless of the layer's backing scale.
+  if (bounds.size.width > 0 && bounds.size.height > 0) {
+    const CGFloat x = (point.x - NSMinX(bounds)) / bounds.size.width;
+    const CGFloat y = (point.y - NSMinY(bounds)) / bounds.size.height;
+    frame.mouseX = fmin(1, fmax(0, x));
+    frame.mouseY = fmin(1, fmax(0, flipped ? y : 1 - y));
+  }
+  return frame;
+}
+
 static void tickCube(CAMetalLayer *layer) {
   // A driver call can synchronously re-enter window teardown. Retire the
   // timer immediately, but keep this frame's surface alive until it returns.
@@ -5020,17 +5038,9 @@ static void tickCube(CAMetalLayer *layer) {
     return;
   }
 
-  const CGSize size = layer.drawableSize;
-  electrobun::cube::Frame frame{0, 0, 0.5f, 0.5f, 0.0f};
-  if (size.width > 1 && size.width <= UINT32_MAX &&
-      size.height > 1 && size.height <= UINT32_MAX) {
-    frame.width = static_cast<uint32_t>(size.width);
-    frame.height = static_cast<uint32_t>(size.height);
-    NSPoint point = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
-    frame.mouseX = fminf(1, fmaxf(0, point.x / size.width));
-    frame.mouseY = fminf(1, fmaxf(0, point.y / size.height));
-    frame.mouseDown = ([NSEvent pressedMouseButtons] & 1) ? 1.0f : 0.0f;
-  }
+  NSPoint point = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+  auto frame = cubeFrame(layer.drawableSize, view.bounds, point, view.isFlipped,
+                         ([NSEvent pressedMouseButtons] & 1) != 0);
   if (session != g_cubeSession) return;
   const bool running = electrobun::cube::tick(session.get(), frame);
   if (!running && session == g_cubeSession) stopCube();
