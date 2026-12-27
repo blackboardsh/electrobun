@@ -582,6 +582,30 @@ pub const NotificationCapabilities = struct {
 
 pub const NotificationHandler = *const fn (u32, [*:0]const u8) callconv(.c) void;
 
+pub const ClipboardFormat = enum(u32) {
+    text = 1,
+    html = 2,
+    png = 4,
+    files = 8,
+
+    pub fn maxBytes(self: ClipboardFormat) u32 {
+        return switch (self) {
+            .text, .html => 4 << 20,
+            .png => 32 << 20,
+            .files => 6 << 20,
+        };
+    }
+};
+
+/// Null omits a format. Empty text is distinct from omission. HTML requires
+/// an explicit plain text fallback. File paths never grant guest access.
+pub const ClipboardContent = struct {
+    text: ?[]const u8 = null,
+    html: ?[]const u8 = null,
+    png: ?[]const u8 = null,
+    files: ?[]const []const u8 = null,
+};
+
 const max_png_bytes = 16 << 20;
 const png_signature = "\x89PNG\r\n\x1a\n";
 
@@ -626,6 +650,31 @@ const max_file_path_bytes = 131072;
 
 fn validAbsolutePath(path: []const u8) bool {
     return path.len > 0 and path.len <= max_file_path_bytes and validText(path) and std.fs.path.isAbsolute(path);
+}
+
+fn filePathBytes(paths: []const []const u8) !usize {
+    if (paths.len == 0 or paths.len > 64) return error.InvalidArgument;
+    var total: usize = 0;
+    for (paths) |path| {
+        if (path.len > (1 << 20) - total or !validAbsolutePath(path)) return error.InvalidArgument;
+        total += path.len;
+    }
+    return total;
+}
+
+fn encodeFilePaths(allocator: std.mem.Allocator, paths: []const []const u8, pointers: *[64][*:0]const u8) ![]u8 {
+    const total = try filePathBytes(paths);
+    // A single allocation backs all NUL-terminated strings for the call.
+    const storage = try allocator.alloc(u8, total + paths.len);
+    var offset: usize = 0;
+    for (paths, 0..) |path, i| {
+        const end = offset + path.len;
+        @memcpy(storage[offset..end], path);
+        storage[end] = 0;
+        pointers[i] = storage[offset..end :0].ptr;
+        offset = end + 1;
+    }
+    return storage;
 }
 
 fn finishPathRead(status: u32, buffer: []u8, len: u32, out_length: *u32) !void {
@@ -1664,6 +1713,8 @@ pub const Core = struct {
     const NotificationCapabilitiesFn = *const fn () callconv(.c) i32;
     const SetNotificationHandlerFn = *const fn (?NotificationHandler) callconv(.c) bool;
     const ShowNotificationWithOptionsFn = *const fn ([*:0]const u8) callconv(.c) bool;
+    const WriteClipboardFn = *const fn (?[*:0]const u8, ?[*:0]const u8, ?[*]const u8, u32, ?[*]const [*:0]const u8, u32) callconv(.c) u32;
+    const ReadClipboardFn = *const fn (u32, ?[*]u8, u32, *u32) callconv(.c) u32;
     const ClipboardCopyPNGFn = *const fn (?[*]u8, usize) callconv(.c) usize;
     const ClipboardWriteImageFn = *const fn (?*const anyopaque, u64) callconv(.c) void;
     const ShowNotificationFn = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, bool) callconv(.c) void;
@@ -1840,6 +1891,8 @@ pub const Core = struct {
         notification_capabilities: ?NotificationCapabilitiesFn,
         set_notification_handler: ?SetNotificationHandlerFn,
         show_notification_with_options: ?ShowNotificationWithOptionsFn,
+        write_clipboard: ?WriteClipboardFn,
+        read_clipboard: ?ReadClipboardFn,
         clipboard_copy_png: ?ClipboardCopyPNGFn,
         clipboard_write_image: ?ClipboardWriteImageFn,
         show_notification: ShowNotificationFn,
@@ -2037,6 +2090,8 @@ pub const Core = struct {
                 .notification_capabilities = lib.lookup(NotificationCapabilitiesFn, "notificationCapabilities"),
                 .set_notification_handler = lib.lookup(SetNotificationHandlerFn, "setNotificationHandler"),
                 .show_notification_with_options = lib.lookup(ShowNotificationWithOptionsFn, "showNotificationWithOptions"),
+                .write_clipboard = lib.lookup(WriteClipboardFn, "electrobunWriteClipboard"),
+                .read_clipboard = lib.lookup(ReadClipboardFn, "electrobunReadClipboard"),
                 .clipboard_copy_png = lib.lookup(ClipboardCopyPNGFn, "clipboardCopyPNG"),
                 .clipboard_write_image = lib.lookup(ClipboardWriteImageFn, "clipboardWriteImage"),
                 .show_notification = lib.lookup(ShowNotificationFn, "showNotification") orelse return error.MissingCoreSymbol,
@@ -3436,24 +3491,10 @@ pub const Core = struct {
     pub fn dragFiles(self: *Core, view_id: u32, paths: []const []const u8, actions: FileDragActions, wake: ?DragFilesWakeHandler) !u64 {
         const start = self.symbols.drag_files orelse return error.Unavailable;
         if (self.symbols.read_drag_files == null or self.symbols.release_drag_files == null) return error.Unavailable;
-        if (actions == .none or paths.len == 0 or paths.len > 64) return error.InvalidArgument;
-        var total: usize = 0;
-        for (paths) |path| {
-            if (path.len > (1 << 20) - total or !validAbsolutePath(path)) return error.InvalidArgument;
-            total += path.len;
-        }
-        // A single allocation backs all NUL-terminated strings for the call.
-        const storage = try self.allocator.alloc(u8, total + paths.len);
-        defer self.allocator.free(storage);
+        if (actions == .none) return error.InvalidArgument;
         var pointers: [64][*:0]const u8 = undefined;
-        var offset: usize = 0;
-        for (paths, 0..) |path, i| {
-            const end = offset + path.len;
-            @memcpy(storage[offset..end], path);
-            storage[end] = 0;
-            pointers[i] = storage[offset..end :0].ptr;
-            offset = end + 1;
-        }
+        const storage = try encodeFilePaths(self.allocator, paths, &pointers);
+        defer self.allocator.free(storage);
         var token: u64 = 0;
         try checkCoreStatus(start(view_id, &pointers, @intCast(paths.len), @backingInt(actions), wake, &token));
         if (token == 0) return error.ElectrobunCoreFailure;
@@ -3644,6 +3685,80 @@ pub const Core = struct {
         const accelerator_z = try self.dupeZ(accelerator);
         defer self.allocator.free(accelerator_z);
         return self.symbols.is_global_shortcut_registered(accelerator_z.ptr);
+    }
+
+    /// Trusted hosts only. Publish every supplied format in one native call.
+    /// Unsupported combinations fail without sequential fallback writes.
+    pub fn writeClipboard(self: *Core, content: ClipboardContent) !void {
+        const write = self.symbols.write_clipboard orelse return error.Unavailable;
+        if (content.html != null and content.text == null) return error.InvalidArgument;
+        if (content.text == null and content.png == null and content.files == null) return error.InvalidArgument;
+        for ([_]?[]const u8{ content.text, content.html }) |value| {
+            if (value) |text| {
+                if (text.len > ClipboardFormat.text.maxBytes() or !validText(text)) return error.InvalidArgument;
+            }
+        }
+        // Core performs full structural PNG and dimension validation.
+        if (content.png) |png| {
+            if (png.len > ClipboardFormat.png.maxBytes() or !std.mem.startsWith(u8, png, png_signature)) return error.InvalidArgument;
+        }
+
+        var pointers: [64][*:0]const u8 = undefined;
+        const storage = if (content.files) |paths| try encodeFilePaths(self.allocator, paths, &pointers) else null;
+        defer if (storage) |bytes| self.allocator.free(bytes);
+        const text = if (content.text) |value| try self.dupeZ(value) else null;
+        defer if (text) |value| self.allocator.free(value);
+        const html = if (content.html) |value| try self.dupeZ(value) else null;
+        defer if (html) |value| self.allocator.free(value);
+        try checkCoreStatus(write(
+            if (text) |value| value.ptr else null,
+            if (html) |value| value.ptr else null,
+            if (content.png) |png| png.ptr else null,
+            if (content.png) |png| @intCast(png.len) else 0,
+            if (storage != null) &pointers else null,
+            if (content.files) |paths| @intCast(paths.len) else 0,
+        ));
+    }
+
+    /// Read only the selected format. Caller frees the exact returned slice
+    /// with Core.allocator. Files are a UTF-8 JSON array; see readClipboardFiles.
+    pub fn readClipboard(self: *Core, format: ClipboardFormat) ![]u8 {
+        const read = self.symbols.read_clipboard orelse return error.Unavailable;
+        var bytes: []u8 = &.{};
+        errdefer self.allocator.free(bytes);
+        // The system clipboard may grow, shrink or disappear between calls.
+        for (0..3) |attempt| {
+            var len: u32 = 0;
+            const status = read(@backingInt(format), if (bytes.len == 0) null else bytes.ptr, @intCast(bytes.len), &len);
+            if (status == 7) {
+                if (len <= bytes.len or len > format.maxBytes()) return error.ElectrobunCoreFailure;
+                if (attempt == 2) return error.ClipboardChanged;
+                self.allocator.free(bytes);
+                bytes = &.{};
+                bytes = try self.allocator.alloc(u8, len);
+                continue;
+            }
+            try checkCoreStatus(status);
+            if (len > bytes.len) return error.ElectrobunCoreFailure;
+            switch (format) {
+                .text, .html => if (!validText(bytes[0..len])) return error.ElectrobunCoreFailure,
+                .png => if (!std.mem.startsWith(u8, bytes[0..len], png_signature)) return error.ElectrobunCoreFailure,
+                .files => if (len == 0) return error.ElectrobunCoreFailure,
+            }
+            if (len == bytes.len) return bytes;
+            return try self.allocator.realloc(bytes, len);
+        }
+        unreachable;
+    }
+
+    /// Explicit file-list read. Release with releaseDialogPaths(Core.allocator, paths).
+    pub fn readClipboardFiles(self: *Core) ![][]u8 {
+        const bytes = try self.readClipboard(.files);
+        defer self.allocator.free(bytes);
+        const paths = try parseDialogPathsJson(self.allocator, bytes);
+        errdefer releaseDialogPaths(self.allocator, paths);
+        _ = filePathBytes(paths) catch return error.ElectrobunCoreFailure;
+        return paths;
     }
 
     /// Caller frees returned bytes with Core.allocator. A null result means
@@ -6092,4 +6207,145 @@ test "strict webview policy requests own nested data and preserve receipt identi
     try t.expectError(error.InvalidArgument, core.replyWebviewRequest(15, req.requestId, true, "true\x00false"));
     try core.replyWebviewRequest(15, req.requestId, true, "true");
     try t.expectError(error.InvalidHandle, core.replyWebviewRequest(15, req.requestId, true, "true"));
+}
+
+test "multi-format clipboard publishes once and releases file lists on allocation failures" {
+    const Native = struct {
+        const path = if (builtin.os.tag == .windows) "C:/docs/ñ,1" else "/docs/ñ,1";
+        const json = "[\"" ++ path ++ "\"]";
+        const png = png_signature ++ "\x00\x01"; // opaque transport fixture
+        var calls: usize = 0;
+        var status: u32 = 0;
+
+        fn write(text: ?[*:0]const u8, html: ?[*:0]const u8, image: ?[*]const u8, len: u32, files: ?[*]const [*:0]const u8, count: u32) callconv(.c) u32 {
+            calls += 1;
+            if (html == null) {
+                std.debug.assert(text.?[0] == 0 and image == null and len == 0 and files == null and count == 0);
+                return 0;
+            }
+            std.debug.assert(text.?[0] == 0 and std.mem.eql(u8, std.mem.span(html.?), "<br>"));
+            std.debug.assert(std.mem.eql(u8, image.?[0..len], png));
+            std.debug.assert(count == 1 and std.mem.eql(u8, std.mem.span(files.?[0]), path));
+            return status;
+        }
+
+        fn read(format: u32, dst: ?[*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            std.debug.assert(format == 8);
+            len.* = json.len;
+            if (capacity < json.len) return 7;
+            @memcpy(dst.?[0..json.len], json);
+            return 0;
+        }
+
+        fn exercise(a: std.mem.Allocator) !void {
+            var core: Core = undefined;
+            core.allocator = a;
+            core.symbols.write_clipboard = write;
+            core.symbols.read_clipboard = read;
+            calls = 0;
+            try core.writeClipboard(.{ .text = "", .html = "<br>", .png = png, .files = &.{path} });
+            try std.testing.expectEqual(1, calls);
+            const paths = try core.readClipboardFiles();
+            defer releaseDialogPaths(a, paths);
+            try std.testing.expectEqual(1, paths.len);
+            try std.testing.expectEqualStrings(path, paths[0]);
+        }
+    };
+    const t = std.testing;
+    try t.checkAllAllocationFailures(t.allocator, Native.exercise, .{});
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.write_clipboard = null;
+    core.symbols.read_clipboard = null;
+    try t.expectError(error.Unavailable, core.writeClipboard(.{ .text = "" }));
+    try t.expectError(error.Unavailable, core.readClipboard(.text));
+    core.symbols.write_clipboard = Native.write;
+    Native.calls = 0;
+    for ([_]ClipboardContent{
+        .{},                .{ .html = "<br>" },          .{ .text = "a\x00b" }, .{ .text = "", .html = "\xff" },
+        .{ .files = &.{} }, .{ .files = &.{"relative"} }, .{ .png = "abc" },
+    }) |invalid| try t.expectError(error.InvalidArgument, core.writeClipboard(invalid));
+    try t.expectEqual(0, Native.calls);
+    try core.writeClipboard(.{ .text = "" });
+    try t.expectEqual(1, Native.calls);
+    Native.calls = 0;
+    Native.status = 2;
+    try t.expectError(error.Denied, core.writeClipboard(.{ .text = "", .html = "<br>", .png = Native.png, .files = &.{Native.path} }));
+    try t.expectEqual(1, Native.calls);
+}
+
+test "multi-format clipboard bounds retries, handles shrinking snapshots and rejects corrupt results" {
+    const Native = struct {
+        var mode: enum { grow, empty, changed, unavailable, oversized, malformed, files } = .grow;
+        var calls: usize = 0;
+        fn read(format: u32, dst: ?[*]u8, capacity: u32, len: *u32) callconv(.c) u32 {
+            calls += 1;
+            std.debug.assert((capacity == 0) == (dst == null));
+            switch (mode) {
+                .grow => {
+                    std.debug.assert(format == 2);
+                    len.* = switch (capacity) {
+                        0 => 1,
+                        1 => 32,
+                        else => 4,
+                    };
+                    if (capacity < len.*) return 7;
+                    @memcpy(dst.?[0..4], "<br>");
+                    return 0;
+                },
+                .empty => {
+                    std.debug.assert(format == 1);
+                    len.* = 0;
+                    return 0;
+                },
+                .changed => {
+                    len.* = capacity + 1;
+                    return 7;
+                },
+                .unavailable => {
+                    len.* = 10;
+                    return if (capacity == 0) 7 else 1;
+                },
+                .oversized => {
+                    len.* = ClipboardFormat.png.maxBytes() + 1;
+                    return 7;
+                },
+                .malformed => {
+                    len.* = 2;
+                    return if (capacity == 0) 7 else 0;
+                },
+                .files => {
+                    const invalid = "[\"relative\"]";
+                    len.* = invalid.len;
+                    if (capacity == 0) return 7;
+                    @memcpy(dst.?[0..invalid.len], invalid);
+                    return 0;
+                },
+            }
+        }
+    };
+    const t = std.testing;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    core.symbols.read_clipboard = Native.read;
+    const html = try core.readClipboard(.html);
+    defer t.allocator.free(html);
+    try t.expectEqualStrings("<br>", html);
+    try t.expectEqual(3, Native.calls);
+    Native.mode = .empty;
+    const empty = try core.readClipboard(.text);
+    defer t.allocator.free(empty);
+    try t.expectEqual(0, empty.len);
+    Native.calls = 0;
+    Native.mode = .changed;
+    try t.expectError(error.ClipboardChanged, core.readClipboard(.png));
+    try t.expectEqual(3, Native.calls);
+    Native.mode = .unavailable;
+    try t.expectError(error.Unavailable, core.readClipboard(.html));
+    Native.mode = .oversized;
+    try t.expectError(error.ElectrobunCoreFailure, core.readClipboard(.png));
+    Native.mode = .malformed;
+    try t.expectError(error.ElectrobunCoreFailure, core.readClipboard(.png));
+    Native.mode = .files;
+    try t.expectError(error.ElectrobunCoreFailure, core.readClipboardFiles());
 }
