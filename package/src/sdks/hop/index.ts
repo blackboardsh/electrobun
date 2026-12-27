@@ -137,9 +137,11 @@ export function clipboardWriteImage(png: Uint8Array): bool {
 declare function nativeImage(op: i32, id: i32, x: i32, y: i32, w: i32, h: i32): i32
 
 export enum ImageStatus {
-  Ok = 0, Unavailable = -1, Denied = -2, Failed = -4, InvalidArgument = -5,
-  InvalidHandle = -6, WouldBlock = -8, Closed = -9,
+  Ok = 0, Unavailable = -1, Denied = -2, Cancelled = -3, Failed = -4, InvalidArgument = -5,
+  InvalidHandle = -6, BufferTooSmall = -7, WouldBlock = -8, Closed = -9,
 }
+
+export enum ImageFormat { RGBA = 1, PNG = 2, JPEG = 3 }
 
 export class NativeImageInfo {
   constructor(public readonly width: i32, public readonly height: i32, public readonly scale: i32) {}
@@ -160,6 +162,19 @@ export class NativeImage {
   }
   crop(x: i32, y: i32, width: i32, height: i32): NativeImage {
     return new NativeImage(this.id > 0 ? nativeImage(3, this.id, x, y, width, height) : this.id)
+  }
+  // Resample to a new scale in thousandths. Close the result separately.
+  withScale(scale: i32): NativeImage {
+    return new NativeImage(this.id > 0 ? nativeImage(8, this.id, 0, 0, scale, 0) : this.id)
+  }
+  // Supply 1 byte to 1 MiB. Returns bytes written or a negative ImageStatus
+  // without changing out on failure. RGBA is tightly packed. JPEG composites
+  // over white at quality 1..100. RGBA and PNG require quality zero.
+  copyTo(out: Uint8Array, format: ImageFormat, quality: i32 = format == ImageFormat.JPEG ? 90 : 0): i32 {
+    if (this.id <= 0) return this.id
+    if (out.length <= 0 || out.length > (1 << 20)) return ImageStatus.InvalidArgument
+    const n = nativeImage(9, this.id, i32(out.dataStart), out.length, format, quality)
+    return n == 0 || n > out.length ? ImageStatus.Failed : n
   }
   info(): NativeImageInfo | null {
     if (this.id <= 0) return null
