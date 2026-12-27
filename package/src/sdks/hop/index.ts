@@ -731,6 +731,11 @@ export class BrowserViewLifecycle {
   ) {}
 }
 
+// Desktop views are always sandboxed. A bundled views:// page may use
+// Spark messaging. Remote https:// pages get no Spark bridge or grants.
+// WebView2 can reuse permissions previously stored in a profile. Use a
+// fresh, app-specific partition never shared with privileged views when
+// prior permissions must be excluded. Existing partitions are preserved.
 export class BrowserView {
   readonly id: i32
   constructor(windowId: i32, url: string, handler: string = "", partition: string = "persist:default", autoResize: bool = true) {
@@ -795,6 +800,9 @@ export class BrowserView {
   // when subscribing. This never replaces the page message or RPC handler.
   onLifecycle(handler: string): bool { return this.call(31, handler) }
   setPreload(script: string): bool { return this.call(22, script) }
+  // Set immediately after construction to include the first load. Rules
+  // can further restrict the original views:// or https:// boundary only.
+  // Invalid initial rules prevent the first load. An empty array clears rules.
   setNavigationRules(rulesJson: string): bool { return this.call(24, rulesJson) }
   private static field(id: i32, field: i32): string {
     const bytes = new Uint8Array(field == 1 || field == 6 ? 32768 : 128)

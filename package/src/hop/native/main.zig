@@ -548,7 +548,12 @@ const children_ui = @import("child_ui.zig");
 var handler_names: std.ArrayList(*const []const u8) = .empty;
 
 fn browserView(c: *Caller, op: i32, id: i32, arg: i32, param: i32) i32 {
-    const payload = string(c, arg) catch return 0;
+    const payload = string(c, arg) catch {
+        // A malformed or oversized initial policy must also prevent the
+        // queued first navigation if the guest ignores the false result.
+        if (op == 24) _ = views.command(24, id, "", param);
+        return 0;
+    };
     defer a.free(payload);
     return views.command(op, id, payload, param);
 }
