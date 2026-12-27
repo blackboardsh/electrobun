@@ -30,6 +30,20 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(lib);
 
+    // Distribute alongside Core in the devkit. Only an app declaring
+    // sidecars stages the supervisor into its executable directory.
+    const helpers = b.addLibrary(.{
+        .name = "ElectrobunSidecars",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("sidecar_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    b.installArtifact(helpers);
+
     const unit_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("main.zig"),
@@ -59,7 +73,7 @@ pub fn build(b: *std.Build) void {
     });
     const sidecar_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("sidecar.zig"),
+            .root_source_file = b.path("sidecar_abi.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,

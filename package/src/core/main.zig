@@ -5226,7 +5226,7 @@ const SidecarLoader = struct {
         if (self.get() != null) return .ok;
 
         const name = switch (builtin.os.tag) {
-            .windows => "libElectrobunSidecars.dll",
+            .windows => "ElectrobunSidecars.dll",
             .macos => "libElectrobunSidecars.dylib",
             else => "libElectrobunSidecars.so",
         };
