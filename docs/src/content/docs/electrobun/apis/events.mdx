@@ -209,7 +209,7 @@ import Electrobun from "electrobun/main";
 Electrobun.events.on("open-url", (event) => {
   const data = event.data as { url: string };
   const url = new URL(data.url);
-  console.log(url.protocol, url.pathname);
+  // Validate the scheme and route before acting on the URL.
 });
 
 Electrobun.events.on("before-quit", (event) => {
@@ -220,9 +220,10 @@ Electrobun.events.on("before-quit", (event) => {
 });
 ```
 
-On macOS, custom schemes and associated files arrive through `open-url`; files
-use `file://` URLs. Configure them with `app.urlSchemes` and
-`app.fileAssociations`.
+On macOS, Windows and Linux, registered schemes and associated files arrive
+through `open-url` or [launch events](#launch-events). Files use `file:` URLs.
+See [build configuration](/electrobun/apis/cli/build-configuration/#url-schemes)
+for installer requirements and per-platform registration.
 
 ## Window events
 

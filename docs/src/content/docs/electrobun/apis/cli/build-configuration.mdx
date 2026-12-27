@@ -113,13 +113,14 @@ external-bundler aliases.
 | `identifier` | `string` | Platform application identifier, normally reverse-DNS. |
 | `version` | `string` | Application version written into release metadata. |
 | `description` | `string?` | Human-readable description. |
-| `urlSchemes` | `string[]?` | Custom URL schemes on macOS. |
-| `fileAssociations` | `FileAssociation[]?` | Document associations on macOS. |
+| `urlSchemes` | `string[]?` | Custom URL schemes for installed desktop apps. |
+| `fileAssociations` | `FileAssociation[]?` | Document types the installed app can open. |
 
 ### URL Schemes
 
-Custom URL schemes are currently registered on macOS. Install the built app
-in `/Applications` or `~/Applications` so Launch Services can register it.
+Declare scheme names without `://`. Use a distinct scheme for each app or
+channel that users may install side by side. Start each name with an ASCII letter
+and use only ASCII letters, digits, `+`, `-` and `.`.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -129,31 +130,37 @@ export default {
     name: "Link Receiver",
     identifier: "com.example.link-receiver",
     version: "1.0.0",
-    urlSchemes: ["link-receiver", "link-receiver-dev"],
+    urlSchemes: ["link-receiver"],
   },
 } satisfies ElectrobunConfig;
 ```
 
-Handle the resulting URL in the main process:
+Registration happens at installation. Running a development build alone
+does not install a handler.
 
-```typescript
-import Electrobun from "electrobun/main";
+- **macOS** uses Launch Services and the bundle's `Info.plist`. Install the app
+  in `/Applications` or `~/Applications`.
+- **Windows** registers the app's URL and file capabilities for the current
+  user. Select the handler in Default Apps if needed.
+- **Linux** advertises `x-scheme-handler/<scheme>` and supported MIME types
+  in the installed desktop entry. The desktop environment chooses the handler.
 
-Electrobun.events.on("open-url", (event) => {
-  const url = new URL(event.data.url);
-  console.log(url.protocol, url.pathname);
-});
-```
+Windows and Linux require Hutch `0.32.0-canary.8` or later and the matching
+Electrobun installer. Hutch writes `Resources/launch-associations.json` when
+either list is nonempty. The standard installers register the app without
+overriding user defaults. Copying an unpacked build skips that installer step.
+
+On Windows and Linux, Hutch accepts up to 256 document types and a combined
+total of 256 scheme names, extensions and MIME types. The generated metadata
+must fit in 64 KiB.
 
 ### File Associations
 
-File associations are currently packaged on macOS. Extensions do not include
-the leading dot. An optional icon must be an `.icns` source file. Use `uti` to
-reference an existing type without declaring ownership of it; `ext` is optional
-for an existing UTI. Use `declaration: "imported"` to supply metadata for a type
-owned by another app, or `"exported"` for a type your app owns. Imported types
-require an explicit `uti`. Without `uti`, existing extension-only configurations
-continue to export generated app-specific types.
+Specify `ext` without a leading dot. Windows uses the extensions to list the
+app in **Open with**. Linux advertises `mimeTypes` and reuses known system
+types for extensions. For an unknown extension, the Linux installer uses the
+first supplied MIME type or generates a MIME type from the extension. Set
+`rank` or `role` to `"None"` to skip that file association on Windows and Linux.
 
 ```typescript
 import type { ElectrobunConfig } from "electrobun";
@@ -185,25 +192,43 @@ export default {
 } satisfies ElectrobunConfig;
 ```
 
-Opened files arrive through `open-url` as `file:` URLs.
+On **macOS**, `uti` references an existing type without claiming ownership.
+Use `declaration: "imported"` with an explicit `uti` to describe another app's
+type, or `"exported"` for your own type. Without `uti`, extension-only entries
+export app-specific types. An existing UTI can omit `ext` on macOS. The
+optional document icon must be an `.icns` file.
 
-`conformsTo` defaults to `["public.data"]` for declared types. `mimeTypes` adds
-MIME tags to a declaration. `rank` accepts `Owner`, `Default`, `Alternate`, or
-`None`; it influences Launch Services handler ranking without changing the
-user's default application. These UTI fields require Hutch 0.31.0-canary.4 or later.
+For declared types, `conformsTo` defaults to `["public.data"]` and
+`mimeTypes` adds MIME tags. `rank` accepts `Owner`, `Default`, `Alternate`,
+or `None` and influences Launch Services handler ranking. These UTI fields
+require Hutch `0.31.0-canary.4` or later.
+
+### Handle registered launches
+
+In a trusted Bun or Cottontail main process, subscribe early to
+[launch events](/electrobun/apis/events/#launch-events). File opens arrive
+as encoded `file:` URLs. Use `fileURLToPath` for platform-specific paths,
+including Windows drive letters. Validate any incoming URL or path before use.
 
 ```typescript
-import Electrobun from "electrobun/main";
+import { app } from "electrobun/main";
+import { fileURLToPath } from "node:url";
 
-Electrobun.events.on("open-url", (event) => {
-  const url = new URL(event.data.url);
-  if (url.protocol === "file:") {
-    console.log("Opened file", decodeURIComponent(url.pathname));
+app.on("launch", (event) => {
+  if (event.kind === "file") {
+    const path = fileURLToPath(event.url);
+    // Check the path and file type before opening the document.
+  } else if (event.kind === "url") {
+    const url = new URL(event.url);
+    if (url.protocol !== "link-receiver:") return;
+    // Validate the route and parameters before acting.
   }
 });
 ```
 
-Windows and Linux URL schemes and file associations are not yet implemented.
+The existing `open-url` event also delivers both kinds of open. Choose one
+listener to avoid handling an open twice. To forward launches to an existing
+window, [claim a single instance](/electrobun/apis/app/#opt-in-to-one-instance-per-profile).
 
 ## Main Process
 

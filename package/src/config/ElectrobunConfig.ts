@@ -150,43 +150,21 @@ export interface ElectrobunConfig {
 		description?: string;
 
 		/**
-		 * Custom URL schemes to register for deep linking (e.g., ["myapp", "myapp-dev"])
-		 * This allows your app to be opened via URLs like myapp://some/path
-		 *
-		 * Platform support:
-		 * - macOS: Fully supported. App must be in /Applications folder for registration to work.
-		 * - Windows: Not yet supported
-		 * - Linux: Not yet supported
-		 *
-		 * To handle incoming URLs, listen for the "open-url" event:
-		 * ```typescript
-		 * Electrobun.events.on("open-url", (e) => {
-		 *   console.log("Opened with URL:", e.data.url);
-		 * });
-		 * ```
+		 * Custom scheme names without "://", e.g. ["myapp", "myapp-dev"].
+		 * macOS registers through Launch Services. Windows and Linux use the
+		 * standard per-user installers with Hutch 0.32.0-canary.8 or later.
+		 * Handle opens with app.on("launch", handler) or the legacy open-url event.
 		 */
 		urlSchemes?: string[];
 
 		/**
-		 * File type associations for the application.
-		 * Registers document types so the OS can open files with your app
-		 * (e.g., double-click in Finder, "Open With" menu, drag-to-dock).
-		 *
-		 * Platform support:
-		 * - macOS: Fully supported. Generates CFBundleDocumentTypes in Info.plist.
-		 * - Windows/Linux: Not yet supported.
-		 *
-		 * Files arrive as file:// URLs via the existing "open-url" event:
-		 * ```typescript
-		 * Electrobun.events.on("open-url", (e) => {
-		 *   if (e.data.url.startsWith("file://")) {
-		 *     console.log("Opened file:", e.data.url);
-		 *   }
-		 * });
-		 * ```
+		 * Document handlers. macOS uses Info.plist, Windows uses extensions
+		 * and Linux uses desktop MIME types. Windows and Linux require the
+		 * standard installers with Hutch 0.32.0-canary.8 or later.
+		 * File opens arrive as file: URLs. Registration preserves user defaults.
 		 */
 		fileAssociations?: Array<{
-			/** File extensions without the leading dot. Optional when referencing an existing uti. */
+			/** Extensions without a leading dot. Supply these for Windows, even with a macOS UTI. */
 			ext?: string[];
 			/** Human-readable name for this file type (e.g., "DotLock Document") */
 			name: string;
@@ -199,11 +177,11 @@ export interface ElectrobunConfig {
 			declaration?: "imported" | "exported";
 			/** Parent UTIs for an imported/exported declaration. @default ["public.data"] */
 			conformsTo?: string[];
-			/** MIME types for an imported/exported declaration. */
+			/** Linux desktop MIME types and tags for a declared macOS UTI. */
 			mimeTypes?: string[];
-			/** Launch Services handler preference. Defaults to the system's choice. */
+			/** Launch Services preference. "None" also disables the Windows and Linux association. */
 			rank?: "Owner" | "Default" | "Alternate" | "None";
-			/** The app's role for this file type. @default "Viewer" */
+			/** The app's role. "None" disables the Windows and Linux association. @default "Viewer" */
 			role?: "Editor" | "Viewer" | "Shell" | "None";
 			/**
 			 * Path to an .icns file for this document type (macOS only).
