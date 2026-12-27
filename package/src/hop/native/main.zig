@@ -563,12 +563,12 @@ fn browserView(c: *Caller, op: i32, id: i32, arg: i32, param: i32) i32 {
     defer a.free(payload);
     return views.command(op, id, payload, param);
 }
-fn browserViewOutput(c: *Caller, op: i32, id: i32, handler: i32, settings: i32) i32 {
+fn browserViewOutput(c: *Caller, op: i32, id: i32, handler_ptr: i32, settings: i32) i32 {
     if (!desktop_running) return if (op == 0) 0 else -2;
     if (op == 0) return views.outputs.capabilities(id);
     if (op == -1) return views.outputs.cancel(id);
     const bytes: []const u8 = if (settings == 0) &.{} else destination(c, settings, 48) orelse return -5;
-    return views.outputs.request(id, op, pairName(c, handler) orelse return -5, bytes, windowEvent);
+    return views.outputs.request(id, op, pairName(c, handler_ptr) orelse return -5, bytes, windowEvent);
 }
 fn browserViewEvent(c: *Caller, id: i32, field: i32, ptr: i32, cap: i32) i32 {
     return views.event(id, field, destination(c, ptr, cap) orelse return 0);
