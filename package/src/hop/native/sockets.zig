@@ -9,9 +9,6 @@ const Event = enum(i32) { open = 1, text, binary, close, failure };
 const Message = struct { event: Event, bytes: []const u8 = "" };
 const Queue = Io.Queue(Message);
 const prefix = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const PollFd = extern struct { fd: usize, events: i16, revents: i16 = 0 };
-extern "ws2_32" fn WSAPoll(fds: *PollFd, count: u32, timeout: i32) callconv(.winapi) i32;
-
 const mailbox_size = 4;
 
 // Give a waiting read priority after each write. When the peer is silent,
@@ -99,17 +96,40 @@ const WakePipe = struct {
     }
 };
 
-fn readable(conn: *Connection, pipe: *WakePipe, timeout_ms: i32) !bool {
+// Zig opens native AFD endpoints directly. They are not Winsock SOCKETs,
+// so WSAPoll rejects them even after WSAStartup. Use the same cancellable
+// device operation as std.Io.Threaded's Windows stream reader.
+fn windowsReadable(io: Io, fd: std.os.windows.HANDLE, timeout_ms: i32) !bool {
+    const windows = std.os.windows;
+    const PollInfo = extern struct {
+        timeout: i64,
+        count: u32 = 1,
+        exclusive: u32 = 0,
+        handle: windows.HANDLE,
+        events: u32 = 0x01 | 0x08 | 0x10 | 0x20, // RECEIVE, DISCONNECT, ABORT, LOCAL_CLOSE
+        status: windows.NTSTATUS = .SUCCESS,
+    };
+    // NT relative timeouts are negative 100 ns intervals.
+    var info = PollInfo{ .timeout = -@as(i64, timeout_ms) * 10_000, .handle = fd };
+    const bytes = std.mem.asBytes(&info);
+    const result = try io.operate(.{ .device_io_control = .{
+        .file = .{ .handle = fd, .flags = .{ .nonblocking = true } },
+        .code = windows.IOCTL.AFD.POLL,
+        .in = bytes,
+        .out = bytes,
+    } });
+    switch (result.device_io_control.u.Status) {
+        .TIMEOUT => return false,
+        .SUCCESS => return info.count != 0 and info.events != 0,
+        else => return error.PollFailed,
+    }
+}
+
+fn readable(io: Io, conn: *Connection, pipe: *WakePipe, timeout_ms: i32) !bool {
     if (conn.reader().bufferedLen() > 0 or conn.stream_reader.interface.bufferedLen() > 0) return true;
     const fd = conn.stream_reader.stream.socket.handle;
-    const ready = if (@import("builtin").os.tag == .windows) blk: {
-        var f = PollFd{ .fd = @intFromPtr(fd), .events = 0x0100 };
-        break :blk WSAPoll(&f, 1, timeout_ms);
-    } else {
-        return pipe.wait(fd, timeout_ms);
-    };
-    if (ready < 0) return error.PollFailed;
-    return ready > 0;
+    if (@import("builtin").os.tag == .windows) return windowsReadable(io, fd, timeout_ms);
+    return pipe.wait(fd, timeout_ms);
 }
 
 fn validateUpgrade(head: std.http.Client.Response.Head, key: []const u8) !void {
@@ -270,7 +290,7 @@ const Socket = struct {
             // interrupt the yield after one full mailbox.
             var disabled = WakePipe{};
             const wake = if (wrote) &disabled else &s.wake;
-            if (!try readable(conn, wake, if (wake.fds[0] >= 0) 1000 else timeout)) continue;
+            if (!try readable(s.io, conn, wake, if (wake.fds[0] >= 0) 1000 else timeout)) continue;
             const first = try r.takeByte();
             const second = try r.takeByte();
             if (first & 0x70 != 0 or second & 0x80 != 0) return error.BadFrame;
