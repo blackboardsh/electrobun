@@ -1208,20 +1208,8 @@ pub const Renderer = struct {
         defer api.commandBufferRelease(cmd);
         const cmds = [_]wgpu.CommandBuffer{cmd};
         api.queueSubmit(r.ctx.queue, 1, &cmds);
-        var done = false;
-        const cb = struct {
-            fn f(status: u32, message: wgpu.StringView, ud1: ?*anyopaque, ud2: ?*anyopaque) callconv(.c) void {
-                _ = status;
-                _ = message;
-                _ = ud2;
-                const d: *bool = @ptrCast(@alignCast(ud1.?));
-                d.* = true;
-            }
-        }.f;
-        _ = api.bufferMapAsync(buf, wgpu.map_mode_read, 0, @intCast(size), .{ .callback = cb, .userdata1 = &done });
-        var spins: usize = 0;
-        while (!done and spins < 1_000_000) : (spins += 1) api.instanceProcessEvents(r.ctx.instance);
-        if (!done) return error.MapTimeout;
+        try r.ctx.mapRead(buf, @intCast(size));
+        defer api.bufferUnmap(buf);
         const ptr = api.bufferGetConstMappedRange(buf, 0, @intCast(size)) orelse return error.Map;
         const src: [*]const u8 = @ptrCast(ptr);
         const out = try gpa.alloc(u8, @as(usize, w) * h * 4);
@@ -1236,7 +1224,6 @@ pub const Renderer = struct {
                 d[3] = s[3];
             }
         }
-        api.bufferUnmap(buf);
         return out;
     }
 };
