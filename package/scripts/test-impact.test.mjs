@@ -1090,6 +1090,7 @@ test("Studio follows packaged code and workload files while keeping driver chang
 		[app + "windows_test.py", ""], [app + "test_linux.py", ""], [app + "test_desktop.py", ""],
 		[src + "native/win/nativeWrapper.cpp", '#include "view.h"'], [src + "native/win/view.h", ""],
 		[src + "hop/native/component_linux.cpp", ""], [src + "hop/native/presenter.mm", ""],
+		[src + "hop/native/thunder.mm", '#include "fullscreen.mm"'], [src + "hop/native/fullscreen.mm", ""],
 	]), inputPaths: new Set([...old.inputPaths, ".github/workflows/performance.yml", app + "input/view.html"]) };
 	for (const file of [entry, app + "input/main.ts", ...tree.inputPaths, perf + "history.mjs",
 		src + "core/main.zig", src + "hop/native/spark-bundle.mjs", "package/scripts/verify-architecture-devkit.mjs"]) {
@@ -1102,6 +1103,7 @@ test("Studio follows packaged code and workload files while keeping driver chang
 		[app + "windows_driver.cpp", "win"], [app + "linux.py", "linux"], [app + "input/driver.m", "macos"],
 		[src + "native/win/view.h", "win"], [src + "hop/native/component_linux.cpp", "linux"],
 		[src + "hop/native/presenter.mm", "macos"],
+		[src + "hop/native/fullscreen.mm", "macos"],
 	]) {
 		assert.deepEqual(targets(analyze(tree, tree, [file]), "spark-studio"), [target], file);
 	}
@@ -1131,6 +1133,82 @@ test("scene checks follow the host compositor, include path and CPU benchmark on
 	assert.deepEqual(nested.recommendations.find(r => r.suite === "spark-scene").chain, [
 		native + "scene_slot.h", native + "scene_input.h", perf + "scene/scene.cpp", perf + "scene/bench.mjs",
 	]);
+});
+
+test("the portable binding benchmark and Linux guest string check track their own inputs", () => {
+	const native = src + "hop/native/";
+	const perf = "package/scripts/perf/";
+	const guest = native + "guest_string.zig";
+	const reactive = src + "ui-core/src/reactive.zig";
+	const host = native + "test-linux.sh";
+	const harness = perf + "bindings/bench.mjs";
+	const fixture = perf + "bindings/bench.zig";
+	const contract = perf + "bindings/bench.test.mjs";
+	const root = src + "ui-core/src/root.zig";
+	const old = { revision: "old", files: new Map([[host, ""], [perf + "run.mjs", ""], [reactive, ""]]) };
+	const current = { revision: "new", files: new Map([...old.files, [guest, ""],
+		[host, '"$ZIG" test guest_string.zig\n"$ZIG" test -Melectrobun_ui=../../ui-core/src/root.zig'],
+		[root, ""], [native + "root.zig", ""], [harness, ""], [fixture, ""], [contract, 'import "./bench.mjs"'],
+		[perf + "rpc/bench.mjs", ""], [perf + "rpc/bench.test.mjs", 'import "./bench.mjs"'],
+		[reactive, 'const table = @import("table.zig");'], [src + "ui-core/src/table.zig", ""],
+	]) };
+	for (const [base, head] of [[old, current], [current, old]]) {
+		for (const input of [guest, reactive, src + "ui-core/src/table.zig", perf + "run.mjs", harness, fixture, contract]) {
+			const result = analyze(base, head, [input]);
+			assert.deepEqual(targets(result, "spark-binding-benchmark"), ["linux", "macos", "win"], input);
+			const trace = result.recommendations.find(s => s.suite === "spark-binding-benchmark");
+			assert.equal(trace.revision, "new");
+			if (input === guest || input === reactive) assert.deepEqual(trace.chain, [input, fixture, harness]);
+			assert.ok(result.testFiles.includes(contract));
+			assert.deepEqual(targets(result, "spark-host"), input === guest ? ["linux"] : []);
+			assert.equal(result.requiredCoverage, "full");
+			assert.equal(result.advisoryOnly, true);
+		}
+	}
+	assert.deepEqual(targets(analyze(old, old, [reactive]), "spark-binding-benchmark"), []);
+	assert.deepEqual(targets(analyze(old, current, [root]), "spark-host"), ["linux"]);
+	assert.deepEqual(targets(analyze(old, current, [native + "root.zig"]), "spark-host"), []);
+	assert.deepEqual(targets(analyze(old, current, [harness]), "spark-rpc"), []);
+	const rpc = analyze(old, current, [perf + "rpc/bench.mjs"]);
+	assert.deepEqual(targets(rpc, "spark-binding-benchmark"), []);
+	assert.ok(rpc.testFiles.includes(perf + "rpc/bench.test.mjs"));
+});
+
+test("scene input ownership follows the native index test, wakeup fixture, SDK and Clouds guest", () => {
+	const native = src + "hop/native/";
+	const host = native + "test-linux.sh";
+	const header = native + "scene_input.h";
+	const indexed = native + "indexed_test.cpp";
+	const fixture = "package/scripts/perf/scene/scene.cpp";
+	const bindings = src + "browser/hop/test-bindings.mjs";
+	const templates = "templates/test-hop.mjs";
+	const sdk = src + "sdks/hop/index.ts";
+	const clouds = "templates/spark-clouds/main.ts";
+	const html = "templates/spark-clouds/view.html";
+	const old = { revision: "old", files: new Map([[header, ""], [indexed, '#include "scene_input.h"'],
+		[host, ""], [fixture, '#include "scene_input.h"'], ["package/scripts/perf/scene/bench.mjs", ""],
+		[native + "child_ui.zig", ""], [native + "surfaces.zig", ""], [src + "ui-core/src/host/electrobun.zig", ""],
+		[sdk, ""], [clouds, ""], [bindings, ""], [templates, 'read(dir, "main.ts")'], ["unrelated/main.ts", ""],
+	]) };
+	const tree = { revision: "new", files: new Map([...old.files,
+		[host, '"$ZIG" c++ -std=c++17 indexed_test.cpp -o "$out"'],
+		[fixture, '#include "scene_input.h"\n#ifdef THUNDER_SCENE_WAIT\n#endif'],
+	]), inputPaths: new Set([html]) };
+	assert.deepEqual(targets(analyze(old, old, [indexed]), "spark-host"), []);
+	assert.deepEqual(targets(analyze(old, tree, [indexed]), "spark-host"), ["linux"]);
+	const input = analyze(old, tree, [header]);
+	assert.ok(input.testFiles.includes(indexed) && input.testFiles.includes(host));
+	for (const file of [sdk, clouds, native + "child_ui.zig", native + "surfaces.zig", src + "ui-core/src/host/electrobun.zig"]) {
+		const result = analyze(old, tree, [file]);
+		assert.deepEqual(targets(result, "spark-scene"), ["linux", "win"], file);
+		assert.equal(result.recommendations.find(s => s.suite === "spark-scene").revision, "new");
+	}
+	const sdkChange = analyze(old, tree, [sdk]);
+	assert.ok(sdkChange.testFiles.includes(bindings) && sdkChange.testFiles.includes(templates));
+	assert.deepEqual(targets(sdkChange, "spark-bindings"), ["linux"]);
+	assert.ok(analyze(old, tree, [clouds]).testFiles.includes(templates));
+	assert.ok(analyze(old, tree, [html]).testFiles.includes(templates));
+	assert.ok(!analyze(old, tree, ["unrelated/main.ts"]).testFiles.includes(templates));
 });
 
 test("native RPC follows the instrumented revisions, named Zig SDK import, and bridge fragment", () => {

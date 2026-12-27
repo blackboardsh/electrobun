@@ -59,11 +59,17 @@ const syncContracts = ["package/scripts/core-architecture-coverage.test.mjs", "p
 const windowsContracts = new Set(["windows-release-validation", "windows-signing-batches", "windows-zig-projects", "webview2-runtime",
 	"windows-msvc-environment", "updater-lifecycle-target"].map(name => "package/scripts/" + name + ".test.mjs"));
 const sparkSockets = src + "hop/native/test-sockets.mjs";
+const linuxSpark = src + "hop/native/test-linux.sh";
+const sparkTemplates = "templates/test-hop.mjs";
+const sparkTemplateSources = ["main.ts", "cube.ts", "artwork.ts", "shaders.ts", "electrobun.config.ts"];
 const kitchenCompile = "kitchen/src/spark/compile.mjs";
 const observationTasks = new Map();
 // These names are either generated inside a scratch project or covered
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
+	[sparkTemplates, [...sparkTemplateSources, "view.html", "index.ts", "thunder.ts", "thumper.ts"]],
+	["package/scripts/perf/bindings/bench.test.mjs", ["bench.zig", "bench.mjs"]],
+	["package/scripts/perf/rpc/bench.test.mjs", ["bench.mjs"]],
 	[sparkSidecars, ["main.ts", "echo.ts", "linger.ts", "index.ts", "index.js", "sidecar-rpc.app.ts",
 		"sidecar-rpc-echo.zig", "sidecar_rpc.zig", "electrobun.config.ts", "hutch.config.ts"]],
 	[sparkSidecarContract, ["index.js"]],
@@ -104,6 +110,8 @@ const perfRunner = perf + "run.mjs";
 const appBench = perf + "app/";
 const studio = appBench + "studio.py";
 const rpcBench = perf + "rpc/bench.mjs";
+const bindingBench = perf + "bindings/bench.mjs";
+const bindingSource = perf + "bindings/bench.zig";
 const sceneBench = perf + "scene/bench.mjs";
 const sceneSource = perf + "scene/scene.cpp";
 const zigBench = perf + "windows/zig_build.py";
@@ -116,6 +124,7 @@ const studioPlatforms = new Map([
 	[native + "win/nativeWrapper.cpp", ["win"]],
 	[src + "hop/native/component_linux.cpp", ["linux"]], [src + "hop/native/component_windows.cpp", ["win"]],
 	[src + "hop/native/presenter.mm", ["macos"]], [src + "hop/native/platform.cpp", ["linux", "win"]],
+	[src + "hop/native/thunder.mm", ["macos"]],
 ]);
 // Core stem, trusted JS binding, optional Go/Odin naming exceptions and
 // Spark host/guest pair. Missing Spark entries keep host-only APIs private.
@@ -171,6 +180,11 @@ featureEdges.push(
 	// links the result with a CoreFoundation driver outside Zig's import graph.
 	...[perfWorkflow, src + "hop/native/views.zig", perf + "rpc/benchmark.c", perf + "rpc/bridge.zig.part"]
 		.map(name => [name, rpcBench]),
+	// The standalone ten-call Studio fixture receives its two Zig modules
+	// from the Node compiler command. It has no release workflow step.
+	[src + "hop/native/guest_string.zig", bindingSource],
+	[src + "ui-core/src/reactive.zig", bindingSource],
+	[bindingSource, bindingBench], [perfRunner, bindingBench],
 	// The scene diagnostic substitutes the mapped buffer and final sink.
 	// Request it for changes to the real caller as well as the compiled fixture.
 	...[perfRunner, sceneSource, ".github/actions/spark-scene/action.yml", ".github/workflows/spark-host.yml",
@@ -213,6 +227,10 @@ featureEdges.push(
 	// virtual project files, so there is no Node import to follow.
 	...["async", "json", "reactive", "reconcile"].map(name =>
 		[src + "sdks/hop/" + name + ".test.ts", sparkComponentTests]),
+	// Scene wait/resume opcodes cross the guest and host without an import.
+	[src + "sdks/hop/index.ts", sparkRunner],
+	[src + "hop/native/child_ui.zig", sparkRunner],
+	...["index.ts", "thunder.ts", "thumper.ts"].map(name => [src + "sdks/hop/" + name, sparkTemplates]),
 	...["launcher/main.zig", "launcher/build.zig", "core/build.zig", "core/sidecar_abi.zig",
 		"core/sidecar_owner_fixture.c", "core/sidecar_owner_transport_test.c", "core/sidecar_owner.c",
 		"core/sidecar_spawn.c"].map(name => [src + name, ownerProbe]),
@@ -235,8 +253,8 @@ featureEdges.push(
 	["kitchen/src/spark/pages/rpc.html", sparkKitchen],
 	...["main.ts", "style.css", "view.html"].map(name => ["templates/spark-multitab-browser/" + name, sparkKitchen]),
 	[src + "hop/native/sockets.zig", sparkSockets],
-	[sparkSockets, src + "hop/native/test-linux.sh"],
-	[src + "hop/native/component_device_test.zig", src + "hop/native/test-linux.sh"],
+	[sparkSockets, linuxSpark],
+	[src + "hop/native/component_device_test.zig", linuxSpark],
 	[src + "native/macos/spark_mask_hit_test.mm", sparkKitchen],
 	// The desktop UI host resolves its optional frame timer dynamically.
 	// The release kit checks each wrapper's exports even without a display.
@@ -283,7 +301,7 @@ for (const [name, { js, go = name, odin = name, spark }] of Object.entries(deskt
 	const host = src + "hop/native/" + spark[0] + ".zig";
 	const probe = src + "browser/hop/test-" + spark[1] + ".mjs";
 	bindings.add(host);
-	featureEdges.push([core, host], [host, probe], [src + "sdks/hop/index.ts", probe], [host, src + "hop/native/test-linux.sh"]);
+	featureEdges.push([core, host], [host, probe], [src + "sdks/hop/index.ts", probe], [host, linuxSpark]);
 }
 // Both tests consume the worker through a staged devkit. Keep these edges
 // revision-specific so a newly introduced probe is attributed to its own tree.
@@ -319,7 +337,7 @@ const externalEdges = [
 	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-bindings.mjs"],
 	[src + "sdks/hop/file-drag.ts", src + "browser/hop/test-surface.mjs"],
 	[src + "hop/native/file_drag.zig", src + "browser/hop/test-bindings.mjs"],
-	[src + "hop/native/file_drag.zig", src + "hop/native/test-linux.sh"],
+	[src + "hop/native/file_drag.zig", linuxSpark],
 	[src + "native/linux/tests/native_file_drag_test.cpp", src + "native/linux/tests/run_native_file_drag.sh"],
 	[src + "preload/index.ts", preload],
 	[src + "preload/index-sandboxed.ts", preload],
@@ -439,7 +457,7 @@ function snapshot(cwd, commit) {
 // Limit candidate edges before de-duplication. Reading a fixture by basename
 // can fan out to many files, even when very few unique edges would survive.
 const denseGraph = new Error("Too many dependency edges. No advisory evidence. Retain full coverage.");
-function reverseGraph(files) {
+function reverseGraph(files, inputPaths) {
 	let remainingEdges = 100_000;
 	const consumers = new Map();
 	function edge(input, output) {
@@ -450,6 +468,13 @@ function reverseGraph(files) {
 	for (const [input, output] of externalEdges) edge(input, output);
 	// A new host or fixture must not be attributed to a revision before it existed.
 	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
+	// The guest compiler reads a fixed list from each Spark template. HTML
+	// is recorded by path only, so it never enters the source parser below.
+	if (files.has(sparkTemplates)) {
+		for (const input of inputPaths ?? []) {
+			if (/^templates\/spark-[^/]+\/view\.html$/.test(input)) edge(input, sparkTemplates);
+		}
+	}
 	if (files.has(sparkSidecars) && portableSidecars(files)) {
 		for (const input of portableSidecarInputs) edge(input, sparkSidecars);
 		edge(stageSdk, sparkSidecars);
@@ -463,6 +488,14 @@ function reverseGraph(files) {
 		byName.get(name).push(file);
 	}
 	for (const [file, body] of files) {
+		// Request the wake/idle diagnostic only in a revision containing
+		// that fixture. It exercises the contract with a synthetic guest.
+		if (file === sceneSource && body.includes("THUNDER_SCENE_WAIT")) {
+			for (const input of [uiHost, src + "hop/native/child_ui.zig", src + "hop/native/surfaces.zig",
+				src + "sdks/hop/index.ts", "templates/spark-clouds/main.ts"]) edge(input, file);
+		}
+		if (file.startsWith("templates/spark-") && files.has(sparkTemplates) &&
+			sparkTemplateSources.includes(path.basename(file))) edge(file, sparkTemplates);
 		// The ray fixture used to be compiled only by Kitchen on the Mac.
 		// Include Linux's shared shader artifact only where it builds the fixture.
 		if (file === stageShaders && body.includes("compileRayFixture")) {
@@ -482,6 +515,11 @@ function reverseGraph(files) {
 		function local(relative) {
 			const candidate = path.join(path.dirname(file), relative);
 			if (files.has(candidate) || candidate === preload) edge(candidate, file);
+		}
+		// Guest strings and the indexed scene test are compiled by filename.
+		// A native fixture can exist before its Linux registration.
+		if (file === linuxSpark) {
+			for (const [, relative] of body.matchAll(/(?:^|[\s"'=])([\w./-]+\.(?:zig|cpp))\b/g)) local(relative);
 		}
 		if (/\.(c|m|cc|mm|cpp|h|hpp|inc)$/.test(file)) {
 			for (const [, relative] of body.matchAll(/^\s*#\s*(?:include|import)\s*"([^"]+)"/gm)) {
@@ -568,7 +606,7 @@ export function analyze(base, head, changed) {
 		const studioHosts = platforms.filter(os => os === "macos" || tree.files.has(appBench + (os === "win" ? "windows" : os) + ".py"));
 		let graph;
 		try {
-			graph = reverseGraph(tree.files);
+			graph = reverseGraph(tree.files, tree.inputPaths);
 		} catch (error) {
 			if (error !== denseGraph) throw error;
 			result.fallback.push(error.message);
@@ -615,6 +653,7 @@ export function analyze(base, head, changed) {
 				if (file === syncBuilder) probe("architecture-checks", ["win"]);
 				if (file === syncComparison) probe("windows-core-comparison", ["win"]);
 				if (file === studio) probe("spark-studio", studioHosts);
+				if (file === bindingBench || file === perf + "bindings/bench.test.mjs") probe("spark-binding-benchmark");
 				if (file === rpcBench || file === perf + "rpc/bench.test.mjs") probe("spark-rpc", ["macos"]);
 				if (file === sceneBench || (tree.files.has(sceneBench) &&
 					(file === perf + "scene/summary.test.mjs" || file === perf + "run.test.mjs"))) {
@@ -665,10 +704,10 @@ export function analyze(base, head, changed) {
 				if (file === winRunner || file === "package/scripts/test-windows-native-harness.test.mjs") probe("windows-native-harness", ["win"]);
 				if (file === "scripts/test-spark-webview2.mjs") probe("spark-host", ["win"]);
 				if ((linuxHarness.test(file) && file !== linuxCefParent) || file === "package/scripts/test-webkit-lifecycle.mjs" ||
-					file === src + "hop/native/test-linux.sh") {
+					file === linuxSpark) {
 					probe("spark-host", ["linux"]);
 				}
-				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner ||
+				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner || file === sparkTemplates ||
 					file === src + "browser/hop/test-surface.mjs") probe("spark-bindings", ["linux"]);
 				if (file === sparkSidecars) suggest("spark-sidecars", portableSidecars(tree.files) ? platforms : ["macos"]);
 				if (file === sparkSidecarContract) probe("spark-sidecars");
@@ -695,7 +734,7 @@ export function analyze(base, head, changed) {
 								(file === sparkSidecars && next === sparkSidecarContract) ||
 								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === sparkRays && next === sparkKitchen) ||
-								(file === sparkSockets && next === src + "hop/native/test-linux.sh")) && !parents.has(next)) {
+								(file === sparkSockets && next === linuxSpark)) && !parents.has(next)) {
 								parents.set(next, file);
 							}
 						}
