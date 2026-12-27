@@ -1,6 +1,6 @@
 import unittest
 
-from metal import frames
+from metal import frames, input_frames, summarize_inputs
 
 
 class MetalTraceTest(unittest.TestCase):
@@ -40,3 +40,65 @@ class MetalTraceTest(unittest.TestCase):
     def test_reject_multiple_processes(self):
         with self.assertRaises(ValueError):
             list(frames(["[hop-metal] stream=1 frame=1 presented_s=1"] * 2))
+
+
+class InputFrameTest(unittest.TestCase):
+    def test_uses_frame_times_across_out_of_order_callbacks(self):
+        rows = list(input_frames([
+            "[hop-metal] stream=1 frame=3 presented_s=3.01",
+            # Acquisition started before input 2. Submission alone could match it.
+            "[hop-metal] stream=1 frame=2 acquire_s=1.99 acquired_s=2 submit_s=2.001 completed=1",
+            "[hop-metal] stream=1 frame=3 acquire_s=2.002 acquired_s=2.003 submit_s=2.005 "
+            "gpu_start_s=2.01 gpu_end_s=2.012 completed=1",
+        ], [1, 2, 3, 4]))
+        self.assertEqual([row["status"] for row in rows], ["invalid", "observed", "missing"])
+        self.assertEqual(rows[1]["frame"], 3)
+        self.assertEqual(rows[1]["dispatch_to_submit_ms"], 5)
+        self.assertEqual(rows[1]["gpu_ms"], 2)
+        self.assertEqual(rows[1]["dispatch_to_present_ms"], 1010)
+        self.assertNotIn("dispatch_to_submit_ms", rows[0])
+
+    def test_ambiguous_missing_and_failed_intervals_have_no_samples(self):
+        rows = list(input_frames([
+            "[hop-metal] stream=1 frame=1 acquire_s=1 acquired_s=1.1 submit_s=1.2 completed=1",
+            "[hop-metal] stream=1 frame=2 acquire_s=2 acquired_s=2.1 submit_s=2.2 completed=1",
+            "[hop-metal] stream=1 frame=3 acquire_s=2.5 acquired_s=2.6 submit_s=2.7 completed=1",
+            "[hop-metal] stream=1 frame=4 presented_s=3.3",
+            "[hop-metal] stream=1 frame=5 acquire_s=4 acquired_s=4.1 submit_s=4.2 completed=0",
+            "[hop-metal] stream=1 frame=6 acquire_s=5 acquired_s=5.2 submit_s=5.1 completed=1",
+        ], [1, 2, 3, 4, 5, 6]))
+        report = summarize_inputs([rows])
+        self.assertEqual(report["intervals"], {"observed": 0, "ambiguous": 1, "missing": 1, "invalid": 2})
+        self.assertEqual(report["dispatch_to_submit_ms"], {"samples": 0, "launches": 0})
+
+    def test_unavailable_or_impossible_times_do_not_contribute_latency(self):
+        trace = [f"[hop-metal] stream=1 frame={i} acquire_s={i} acquired_s={i}.01 submit_s={i}.02 "
+                 f"gpu_start_s={i}.05 gpu_end_s={end} completed=1"
+                 for i, end in enumerate(["1.06", "2.02", "nan", "4.1", "inf", "6.2"], 1)]
+        trace.extend(f"[hop-metal] stream=1 frame={i} presented_s={shown}"
+                     for i, shown in enumerate(["1.9", "0", "2.99", "4.06", "nan"], 1))
+        rows = list(input_frames(trace, range(1, 8)))
+        report = summarize_inputs([rows])
+        self.assertEqual(report["dispatch_to_submit_ms"]["samples"], 5)
+        self.assertEqual(report["presentation"], {"reported": 0, "missing": 1, "invalid": 3, "skipped": 1})
+        self.assertEqual(report["gpu_ms"], {"samples": 2, "launches": 1, "p50": 100, "p95": 150})
+        self.assertEqual(report["dispatch_to_present_ms"], {"samples": 0, "launches": 0})
+
+    def test_requires_one_stream_and_strictly_ordered_dispatches(self):
+        lines = ["[hop-metal] stream=1 frame=1 presented_s=1"]
+        for bounds in ([0, 1], [1, 1], [2, 1], [1, float("inf")]):
+            with self.assertRaises(ValueError):
+                list(input_frames(lines, bounds))
+        for logs in ([], lines + ["[hop-metal] stream=2 frame=1 presented_s=2"]):
+            with self.assertRaises(ValueError):
+                list(input_frames(logs, [1, 2]))
+
+    def test_each_launch_has_equal_weight_even_when_timings_are_sparse(self):
+        missing = {"status": "missing"}
+        def sample(value):
+            return {"status": "observed", "dispatch_to_submit_ms": value, "presentation": "missing"}
+        summary = summarize_inputs([
+            [sample(100), sample(1), sample(3)], [missing, missing, sample(8)], [missing] * 3,
+        ])
+        self.assertEqual(summary["dispatch_to_submit_ms"],
+                         {"samples": 3, "launches": 2, "p50": 5, "p95": 5.5})

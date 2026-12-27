@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 
+import metal
+
 
 PACKAGE = Path(__file__).resolve().parents[3]
 TEMPLATE = PACKAGE.parent / "templates/spark-ui-kitchen-sink"
@@ -27,6 +29,7 @@ MODES = ("releaseSmall", "releaseFast")
 SETTLE_SECONDS = 1.5
 INPUT = Path(__file__).resolve().parent / "input"
 EDITOR = INPUT.parent / "editor"
+INPUT_SEQUENCE = list(range(1, 22))  # Initial acknowledgement plus 20 steady inputs.
 
 
 def editor_document():
@@ -75,13 +78,15 @@ class Sampler:
         }
 
 
-def install_input_driver(app, editor=False):
+def install_input_driver(app, editor=False, metal_timing=False):
     # Link a test-only shim in the scratch bundle. Re-export the real wrapper
     # with a distinct install name so dyld resolves the original implementation.
     folder = app / "Contents/MacOS"
     wrapper = folder / "libNativeWrapper.dylib"
     original = wrapper.rename(folder / "PerfOriginal.dylib")
     flags = []
+    if metal_timing:
+        flags.extend(["-DINPUT_METAL_TIMING", "-framework", "QuartzCore"])
     if editor:
         caret = editor_document().index("const entry_1000 = ")
         flags.append(f"-DEDITOR_CARET={caret}")
@@ -140,7 +145,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build(kit, work, modes, resources, workload, env, instrument):
+def build(kit, work, modes, resources, workload, env, instrument, metal_timing=False):
     work.mkdir()
     apps = {}
     for mode in modes:
@@ -158,18 +163,31 @@ def build(kit, work, modes, resources, workload, env, instrument):
             if digest(apps[mode] / "Contents/Resources" / name) != expected:
                 raise RuntimeError(f"Bundler changed {name} for {mode} in {work}")
         if instrument:
-            install_input_driver(apps[mode], instrument == EDITOR)
+            install_input_driver(apps[mode], instrument == EDITOR, metal_timing)
     return apps
 
 
-def await_mount(stream, start, cpu, timeout=20, input_ms=None):
+def parse_input_frames(log):
+    if b"Thunder CPU UI" in log:
+        raise RuntimeError("Metal timing unavailable after a software fallback")
+    events = re.findall(rb"Studio dispatch (\d+|end) (\S+)\n", log)
+    if [n for n, _ in events] != [str(i).encode() for i in INPUT_SEQUENCE] + [b"end"]:
+        raise RuntimeError("Unexpected Metal dispatch sequence")
+    # Exclude a partial line at the drain deadline.
+    lines = log.rpartition(b"\n")[0].decode("utf-8", "replace").splitlines()
+    return list(metal.input_frames(lines, [float(stamp) for _, stamp in events]))
+
+
+def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None):
     # Pipe reads can split the PID or combine multiple markers in a single read.
     log = bytearray()
     times = {}
+    deadline = start + timeout
+    draining = False
     with selectors.DefaultSelector() as selector:
         selector.register(stream, selectors.EVENT_READ)
         while True:
-            remaining = start + timeout - time.monotonic()
+            remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
                 break
             data = os.read(stream.fileno(), 65536)
@@ -179,6 +197,8 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None):
             if len(log) + len(data) > 1024 * 1024:
                 raise RuntimeError("Spark launch output exceeded 1 MiB before all markers arrived")
             log.extend(data)
+            if draining:
+                continue
             pid = re.search(rb"Child process spawned with PID (\d+)\r?\n", log)
             if pid:
                 times.setdefault("spawn_ms", stamp)
@@ -192,15 +212,24 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None):
                 replies = re.findall(rb"Studio input (\d+) (\d+)\n", log)
                 if replies:
                     times.setdefault("first_interactive_ms", stamp)
-                if len(replies) < 21:
+                if len(replies) < len(INPUT_SEQUENCE):
                     continue
-                if [int(n) for n, ns in replies] != list(range(1, 22)):
+                if [int(n) for n, _ in replies] != INPUT_SEQUENCE:
                     raise RuntimeError("Unexpected input response sequence")
                 input_ms[:] = [int(ns) / 1e6 for n, ns in replies[1:]]
                 times["input_p50_ms"] = statistics.median(input_ms)
                 times["input_p95_ms"] = sorted(input_ms)[math.ceil(0.95 * len(input_ms)) - 1]
             if pid and "mount_ms" in times and (not cpu or "bitmap_submit_ms" in times):
-                return int(pid[1]), times
+                if input_frames is None:
+                    return int(pid[1]), times
+                if re.search(rb"Studio dispatch end \S+\n", log):
+                    # Completion and presentation callbacks can lag the input
+                    # stream. Keep reading without waiting on missing callbacks.
+                    draining = True
+                    deadline = min(deadline, time.monotonic() + 0.25)
+    if draining:
+        input_frames.extend(parse_input_frames(log))
+        return int(pid[1]), times
     raise RuntimeError(f"Missing Spark launch markers. Last output {log[-1024:]!r}")
 
 
@@ -218,14 +247,16 @@ def stop_group(process):
         raise RuntimeError("Spark failed to stop on SIGTERM")
 
 
-def run(app, sampler, cpu, seconds, input_ms=None):
+def run(app, sampler, cpu, seconds, input_ms=None, input_frames=None):
     env = dict(os.environ, HOP_FORCE_CPU="1" if cpu else "0")
+    if input_frames is not None:
+        env["HOP_UI_METAL_TIMING"] = "1"
     binary = app / "Contents/MacOS/launcher"
     start = time.monotonic()
     process = subprocess.Popen([binary], cwd=binary.parent, start_new_session=True,
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        pid, values = await_mount(process.stdout, start, cpu, input_ms=input_ms)
+        pid, values = await_mount(process.stdout, start, cpu, input_ms=input_ms, input_frames=input_frames)
         if pid <= 0 or os.getpgid(pid) != process.pid or pid == process.pid:
             raise RuntimeError("Unexpected Spark child process")
         if input_ms is None:
@@ -302,6 +333,7 @@ def main():
     parser.add_argument("--mode", choices=(*MODES, "both"), default="both")
     parser.add_argument("--size-breakdown", action="store_true", help="Report per-file raw, stripped and gzip sizes")
     parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--metal-timing", action="store_true", help="Observe Metal frames between input dispatches")
     fixtures = parser.add_mutually_exclusive_group()
     fixtures.add_argument("--input", action="store_true", help="Use an instrumented button app")
     fixtures.add_argument("--editor", action="store_true", help="Type into a 2,000-line code editor")
@@ -317,6 +349,8 @@ def main():
         instrument, suite = EDITOR, "spark-editor"
     elif args.input:
         instrument, suite = INPUT, "spark-input"
+    if args.metal_timing and (not instrument or args.cpu):
+        parser.error("--metal-timing requires --input or --editor and cannot be combined with --cpu")
     if instrument:
         args.idle_seconds = 0
     if args.samples < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds < 0:
@@ -348,17 +382,21 @@ def main():
         compiler = kits.get("baseline", kits["candidate"])
         resources = compile_fixture(compiler, work, instrument or TEMPLATE, env)
         workload = {name: digest(resources / name) for name in ("main.wasm", "style.css", "view.html")}
-        apps = {role: build(kit, work / role, modes, resources, workload, env, instrument)
+        apps = {role: build(kit, work / role, modes, resources, workload, env, instrument, args.metal_timing)
                 for role, kit in kits.items()}
         sizes = {(role, mode): sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
                  for role in kits for mode, app in apps[role].items()}
         for role, mode in schedule(modes, kits, args.warmups, args.order, args.seed):
-            run(apps[role][mode], sampler, args.cpu, 0, [] if instrument else None)
+            run(apps[role][mode], sampler, args.cpu, 0, [] if instrument else None,
+                [] if args.metal_timing else None)
         launches = schedule(modes, kits, args.samples, args.order, args.seed)
         for index, (role, mode) in enumerate(launches):
             durations = [] if instrument else None
-            values = run(apps[role][mode], sampler, args.cpu, args.idle_seconds, durations)
+            nearby = [] if args.metal_timing else None
+            values = run(apps[role][mode], sampler, args.cpu, args.idle_seconds, durations, nearby)
             row = {"launchIndex": index, "mode": mode, "values": values}
+            if nearby is not None:
+                row["inputFrames"] = nearby
             if args.editor:
                 row["editAckMs"] = durations
                 values["first_edit_ack_ms"] = values.pop("first_interactive_ms")
@@ -370,6 +408,11 @@ def main():
                 values["bundle_bytes"] = sizes[role, mode]
             results[role]["samples"].append(row)
         for role, result in results.items():
+            if args.metal_timing:
+                result["metalTiming"] = {
+                    mode: metal.summarize_inputs(r["inputFrames"] for r in result["samples"] if r["mode"] == mode)
+                    for mode in modes
+                }
             if args.size_breakdown:
                 result["bundleSizes"] = {mode: bundle_sizes(app) for mode, app in apps[role].items()}
             binaries = {

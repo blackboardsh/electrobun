@@ -10,10 +10,16 @@ hutch test:perf --suite app --devkit dist --samples 5 --cpu
 hutch test:perf --suite app --devkit dist --baseline-devkit ../baseline --order abba --samples 8
 hutch test:perf --suite app --devkit dist --input --samples 5
 hutch test:perf --suite app --devkit dist --editor --samples 6
+hutch test:perf --suite app --devkit dist --editor --metal-timing --samples 6
 hutch test:perf --suite ipc --devkit dist --samples 30
 ```
 
-The equivalent direct entrypoint is `node scripts/perf/run.mjs`. The [UI suite](ui/README.md)
+The equivalent direct entrypoint is `node scripts/perf/run.mjs`. With
+`--editor` or `--input`, [Metal timing](app/README.md#metal-timing-during-input)
+reports submission, GPU execution and available presentation timestamps
+separately from guest acknowledgement.
+
+The [UI suite](ui/README.md)
 checks pixel parity and times layout, large editor interactions and CPU frame
 preparation. [Studio](app/README.md) measures both guest formats on macOS.
 [IPC](ipc/README.md) exercises a real WebView. The DOM acknowledgment and next

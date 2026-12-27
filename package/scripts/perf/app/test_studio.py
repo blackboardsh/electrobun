@@ -100,7 +100,8 @@ class TestStudio(unittest.TestCase):
                 (root / "MacOS/libElectrobunCore.dylib").write_bytes(kit.name.encode())
                 shutil.copytree(resources, root / "Resources")
 
-        def launch(app, sampler, cpu, seconds, durations):
+        def launch(app, sampler, cpu, seconds, durations, input_frames):
+            self.assertIsNone(input_frames)
             role = app.parent.parent.name
             launches.append((role, seconds))
             return {"mount_ms": len(launches) if role == "baseline" else 100}
@@ -188,6 +189,39 @@ class TestStudio(unittest.TestCase):
         for sequence in (range(1, 21), [1] * 21):
             with self.assertRaises(RuntimeError):
                 self.input_report(sequence)
+
+    def test_metal_timing_collects_late_callbacks_after_final_input(self):
+        reader, writer = os.pipe()
+        os.close(writer)
+        chunks = [b"Child process spawned with PID 98\nHop ready\n"]
+        for i in range(1, 22):
+            chunks.append(f"Studio dispatch {i} {i}.0\nStudio input {i} 1000000\n".encode())
+        chunks.extend([b"Studio dispatch en", b"d 22.0\n",
+                       b"[hop-metal] stream=1 frame=5 presented_s=21.02\n",
+                       b"[hop-metal] stream=1 frame=5 acquire_s=21.001 acquired_s=21.002 "
+                       b"submit_s=21.005 completed=1\n[hop-metal] strea", b""])
+        nearby, acks = [], []
+        with os.fdopen(reader, "rb") as stream, patch("studio.os.read", side_effect=chunks):
+            pid, values = studio.await_mount(stream, time.monotonic(), False, input_ms=acks, input_frames=nearby)
+        self.assertEqual(pid, 98)
+        self.assertEqual(acks, [1] * 20)
+        self.assertEqual(values["input_p50_ms"], 1)
+        self.assertEqual(len(nearby), 21)
+        self.assertEqual(nearby[-1]["dispatch_to_present_ms"], 20)
+
+    def test_metal_timing_rejects_fallback_and_incomplete_driver_output(self):
+        with self.assertRaisesRegex(RuntimeError, "software fallback"):
+            studio.parse_input_frames(b"Thunder CPU UI\n")
+        with self.assertRaisesRegex(RuntimeError, "dispatch sequence"):
+            studio.parse_input_frames(b"Studio dispatch 2 1.0\nStudio dispatch end 2.0\n")
+
+    def test_metal_timing_requires_an_instrumented_automatic_renderer(self):
+        for flags in ([], ["--input", "--cpu"], ["--editor", "--cpu"]):
+            with patch("studio.sys.argv", ["studio", "--metal-timing", *flags]), \
+                    patch("studio.sys.stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                studio.main()
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("--metal-timing requires", stderr.getvalue())
 
     def test_input_rejects_excessive_output_before_replies(self):
         reader, writer = os.pipe()

@@ -160,3 +160,42 @@ the run. The driver never posts global input or uses the clipboard.
   reached the screen. Use the UI benchmark to check update and CPU raster
   costs. Even with `--cpu`, the initial bitmap marker only confirms startup
   submission and cannot identify a frame containing a particular edit.
+
+## Metal timing during input
+
+```sh
+node scripts/perf/run.mjs --suite app --editor --metal-timing --devkit /tmp/candidate \
+  --baseline-devkit /tmp/baseline --samples 6 > paired-editor-metal.json
+python3 -B -m unittest discover -s scripts/perf/app
+```
+
+Use `--metal-timing` with `--input` or `--editor` on macOS. It enables
+`HOP_UI_METAL_TIMING=1` in the temporary app and samples
+`CACurrentMediaTime()` in the test driver just before each dispatch.
+This diagnostic requires one Metal UI stream. Forced CPU, a logged
+software fallback and multiple streams fail the run. The extra instrumentation affects
+timing, so compare runs with matching flags.
+
+Each launch adds `inputFrames` in dispatch order, including the initial
+interaction. The driver bounds each interval by the next dispatch, or by
+one last scheduled turn 33 ms after the final acknowledgement. The harness
+drains late callbacks for up to 250 ms and joins them by stream and frame.
+A frame already acquiring a drawable before dispatch is excluded.
+Intervals with no new acquisition, multiple acquisitions, failed commands
+or submissions outside the interval contribute no latencies. A unique frame
+is only associated **by time**. Caret blinks and other redraws can occur
+in the same interval. The trace cannot identify which pixels changed.
+
+Each kit adds a `metalTiming` summary per guest mode, excluding the initial
+interaction. Review `intervals`, `presentation`, sample and launch counts
+alongside the median of per-launch p50 and p95 values.
+
+- `dispatch_to_submit_ms` ends at the presenter's CPU marker just before it
+  registers callbacks and commits the Metal command buffer.
+- `gpu_ms` measures the command buffer's reported GPU start to end.
+- `dispatch_to_present_ms` uses the drawable's reported presentation time
+  in `presented_s`. A reported zero is a skip. Missing, skipped or inconsistent
+  timestamps contribute no latency. Some virtual displays report none.
+
+The usual guest acknowledgement metrics remain in `metrics` and paired
+deltas. Frame diagnostics stay separate from history and regression alerts.

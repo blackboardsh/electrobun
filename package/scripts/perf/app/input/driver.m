@@ -2,6 +2,9 @@
 // window on its main queue, without moving the system pointer.
 #import <AppKit/AppKit.h>
 #import <time.h>
+#ifdef INPUT_METAL_TIMING
+#import <QuartzCore/QuartzCore.h>
+#endif
 
 static const int samples = 20;
 static int completed, attempts;
@@ -53,6 +56,10 @@ static void press(void) {
     }
 #endif
     NSString *reply = [NSString stringWithFormat:@"Spark probe %d", completed + 1];
+#ifdef INPUT_METAL_TIMING
+    // Use the same monotonic timebase as the native Metal presenter.
+    const double dispatched = CACurrentMediaTime();
+#endif
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #ifdef EDITOR_CARET
     [editor insertText:@"x" replacementRange:target];
@@ -66,6 +73,17 @@ static void press(void) {
         if ([window.title isEqualToString:reply]) {
             uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
             ++completed;
+#ifdef INPUT_METAL_TIMING
+            // Only accepted dispatches count. Close the last observation
+            // window on the same schedule as the other input intervals.
+            fprintf(stderr, "Studio dispatch %d %.9f\n", completed, dispatched);
+            if (completed > samples) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                    fprintf(stderr, "Studio dispatch end %.9f\n", CACurrentMediaTime());
+                });
+            }
+#endif
             fprintf(stderr, "Studio input %d %llu\n", completed, (unsigned long long)elapsed);
             if (completed <= samples) again(33);
         } else if (completed == 0 && [window.title isEqualToString:expected]) {
