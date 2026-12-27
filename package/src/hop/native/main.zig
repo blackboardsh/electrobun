@@ -592,14 +592,57 @@ fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32
 }
 
 fn windowEvent(action: []const u8, handle: i32, event: i32) void {
+    _ = dispatchPair(action, handle, event);
+}
+
+fn dispatchPair(action: []const u8, handle: i32, event: i32) bool {
     ui.capi.lock();
     defer ui.capi.unlock();
     guest.setFuel(50000000);
     guest.typedFunc(fn (i32, i32) void, action).call(.{ handle, event }) catch |err| {
         std.log.err("Spark window callback {s}: {s}", .{ action, @errorName(err) });
-        return;
+        return false;
     };
     refresh() catch |err| fatal(err);
+    return true;
+}
+
+fn pairName(c: *Caller, ptr: i32) ?[]const u8 {
+    const name = string(c, ptr) catch return null;
+    defer a.free(name);
+    for (handler_names.items) |item| {
+        if (eq(name, item.*) and validPairHandler(item.*)) return item.*;
+    }
+    return null;
+}
+
+const file_drag = @import("file_drag.zig");
+const drags = file_drag.Drag(struct {
+    pub const backend = &core;
+    pub fn resolve(guest_id: i32) ?file_drag.Owner {
+        const owner = windows.resolve(guest_id) orelse return null;
+        const view = if (guest_id == 0)
+            (if (mounted and window_id == owner and view_id != 0) view_id else return null)
+        else
+            children_ui.mountedView(guest_id, owner) orelse return null;
+        return .{ .guest = guest_id, .window = owner, .view = view };
+    }
+    pub fn currentGuest() i32 {
+        return children_ui.current;
+    }
+    pub fn dispatch(owner: i32, name: []const u8, id: i32, result: i32) bool {
+        const previous = children_ui.current;
+        children_ui.current = owner;
+        defer children_ui.current = previous;
+        return dispatchPair(name, id, result);
+    }
+});
+
+fn fileDrag(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op >= 0 and op <= 7) return drags.enqueue(op, id, pairName(c, handler_ptr) orelse return -5, bytes);
+    return drags.access(op, id, bytes, if (op == 10) pairName(c, handler_ptr) orelse return -5 else "");
 }
 
 const saves = @import("save_as.zig");
@@ -607,12 +650,7 @@ fn saveAs(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, handler_ptr: i32) i
     if (!desktop_running) return -2;
     const bytes = destination(c, ptr, size) orelse return -5;
     if (op != 0) return saves.command(op, id, bytes);
-    const name = string(c, handler_ptr) catch return -5;
-    defer a.free(name);
-    const action = for (handler_names.items) |item| {
-        if (eq(name, item.*)) break item.*;
-    } else return -5;
-    if (!validPairHandler(action)) return -5;
+    const action = pairName(c, handler_ptr) orelse return -5;
     return saves.start(&core, saveEvent, id, bytes, action);
 }
 
@@ -635,6 +673,7 @@ fn validPairHandler(action: []const u8) bool {
 }
 
 fn windowCleanup(native: u32) void {
+    drags.close(native);
     saves.closeWindow(native);
     if (native == window_id) window_id = 0;
     children_ui.removeForWindow(native);
@@ -1370,6 +1409,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "requestQuit", requestQuit },
         .{ "hop", "appLifecycle", appLifecycle },
         .{ "hop", "saveAs", saveAs },
+        .{ "hop", "fileDrag", fileDrag },
         .{ "hop", "onQuitRequested", onQuitRequested },
         .{ "hop", "setExitOnLastWindowClosed", exitOnLastWindow },
         .{ "hop", "buildInfo", buildInfo },
@@ -1494,6 +1534,7 @@ pub fn main(init: std.process.Init) !void {
     defer launches.shutdown();
     defer lifecycle.shutdown();
     defer saves.shutdown();
+    defer drags.shutdown();
     defer display_changes.listen(null) catch {};
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);

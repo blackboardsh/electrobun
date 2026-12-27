@@ -134,3 +134,49 @@ save.event(42, 1)
 assert.equal(save.finish(42), 0)
 assert.equal(save.cancel(43), 0)
 assert.deepEqual(calls, [[0, 0], [1, 42], [2, 42], [3, 43]])
+
+const dragModule = await WebAssembly.compile(await compile(`
+  import { BrowserWindow } from "electrobun"
+  import { FileDragActions, FileDragStatus, setFileDrop, dragFiles, getDroppedFile, readDroppedFile,
+           readDroppedChunk, releaseDroppedFile } from "electrobun/file-drag"
+  export function preview(): void {
+    if (setFileDrop(BrowserWindow.primary(), FileDragActions.Copy, "event") != FileDragStatus.Unavailable) unreachable()
+  }
+  export function check(): void {
+    const w = BrowserWindow.primary()
+    if (setFileDrop(w, FileDragActions.CopyOrLink, "event")) unreachable()
+    if (dragFiles(w, [], FileDragActions.Copy, "event") != FileDragStatus.InvalidArgument) unreachable()
+    if (dragFiles(w, ["雪.md"], FileDragActions.Link, "event")) unreachable()
+    const file = getDroppedFile(17)!
+    if (file.name != "雪.md" || file.action != FileDragActions.Copy || file.x != 1.5 || file.y != 23 || file.size != 424242) unreachable()
+    if (readDroppedFile(17, 2, 262145, "event") != FileDragStatus.InvalidArgument) unreachable()
+    if (readDroppedFile(17, 2, 42, "event")) unreachable()
+    const bytes = readDroppedChunk(17)!
+    if (bytes.length != 1 || bytes[0] != 99 || releaseDroppedFile(17)) unreachable()
+  }
+`, sdk))
+assert.throws(() => launch(dragModule), /Unsupported import: hop\.(fileDrag|windowCommand)/)
+assert.deepEqual(launch(dragModule, { assets: new Map() })('preview'), [])
+calls = []
+const drag = new WebAssembly.Instance(dragModule, {
+  hop: {
+    windowCommand() { assert.fail('primary window needs no creation') },
+    fileDrag(op, id, p, len) {
+      calls.push(op)
+      assert.equal(id, op < 8 ? 0 : 17)
+      const data = Buffer.from(drag.memory.buffer, p, len)
+      if (op === 6) assert.deepEqual(JSON.parse(data), ['雪.md'])
+      if (op === 8) [1.5, 23, 1, 424242].forEach((v, i) => data.writeDoubleLE(v, i * 8))
+      if (op === 9 || op === 11) {
+        const value = Buffer.from(op === 9 ? '雪.md' : 'c')
+        if (len) value.copy(data)
+        return value.length
+      }
+      if (op === 10) assert.deepEqual([data.readBigUInt64LE(), data.readUInt32LE(8)], [2n, 42])
+      return 0
+    },
+  },
+  env: { abort() { assert.fail('drag guest aborted') } },
+}).exports
+drag.check()
+assert.deepEqual(calls, [3, 6, 8, 9, 9, 10, 11, 11, 12])
