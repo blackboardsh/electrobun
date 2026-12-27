@@ -916,30 +916,69 @@ WgpuContext :: struct {
 	device_ptr:   rawptr,
 }
 
+@(private)
+WgpuReleases :: struct {
+	wgpuReleaseSurfaceForView: proc "c" (rawptr) -> bool,
+	wgpuSurfaceRelease:        proc "c" (rawptr),
+	wgpuDeviceRelease:         proc "c" (rawptr),
+	wgpuAdapterRelease:        proc "c" (rawptr),
+	wgpuInstanceRelease:       proc "c" (rawptr),
+}
+
+// Resolve cleanup only on failure or explicit retirement. Older cores
+// may omit wgpuReleaseSurfaceForView and defer to Dawn.
+@(private)
+load_wgpu_releases :: proc(core: ^Core, native: ^WgpuNative) -> (api: WgpuReleases) {
+	for field in reflect.struct_fields_zipped(WgpuReleases) {
+		lib := native.symbols.__handle
+		if field.name == "wgpuReleaseSurfaceForView" { lib = core.symbols.__handle }
+		if lib == nil { continue }
+		address, found := dynlib.symbol_address(lib, field.name, context.allocator)
+		if found { (^rawptr)(uintptr(&api) + field.offset)^ = address }
+	}
+	return api
+}
+
+@(private)
+release_wgpu_owned :: proc(ctx: ^WgpuContext, api: WgpuReleases) {
+	owned := ctx^
+	ctx^ = {}
+	// Retire the Windows presentation bridge and HWND mapping before the device.
+	if owned.surface_ptr != nil {
+		retired := api.wgpuReleaseSurfaceForView != nil && api.wgpuReleaseSurfaceForView(owned.surface_ptr)
+		if !retired && api.wgpuSurfaceRelease != nil { api.wgpuSurfaceRelease(owned.surface_ptr) }
+	}
+	if owned.device_ptr != nil && api.wgpuDeviceRelease != nil { api.wgpuDeviceRelease(owned.device_ptr) }
+	if owned.adapter_ptr != nil && api.wgpuAdapterRelease != nil { api.wgpuAdapterRelease(owned.adapter_ptr) }
+	if owned.instance_ptr != nil && api.wgpuInstanceRelease != nil { api.wgpuInstanceRelease(owned.instance_ptr) }
+}
+
 createForView :: proc(core: ^Core, native: ^WgpuNative, view_ptr: rawptr) -> (ctx: WgpuContext, err: Error) {
-	instance_ptr := createInstance(native)
-	if instance_ptr == nil {
-		return {}, .ElectrobunCoreFailure
-	}
-	surface_ptr := wgpuCreateSurfaceForView(core, instance_ptr, view_ptr) or_return
+	return create_for_view_with(core, native, view_ptr, load_wgpu_releases)
+}
 
-	adapter_device := [2]uintptr{0, 0}
-	wgpuCreateAdapterDeviceMainThread(core, instance_ptr, surface_ptr, &adapter_device) or_return
+@(private)
+create_for_view_with :: proc(
+	core: ^Core,
+	native: ^WgpuNative,
+	view_ptr: rawptr,
+	resolve: proc(^Core, ^WgpuNative) -> WgpuReleases,
+) -> (ctx: WgpuContext, err: Error) {
+	owned := WgpuContext{view_ptr = view_ptr, instance_ptr = createInstance(native)}
+	if owned.instance_ptr == nil { return {}, .ElectrobunCoreFailure }
+	transferred := false
+	defer if !transferred { release_wgpu_owned(&owned, resolve(core, native)) }
+	owned.surface_ptr = wgpuCreateSurfaceForView(core, owned.instance_ptr, view_ptr) or_return
+	if owned.surface_ptr == nil { return {}, .ElectrobunCoreFailure }
 
-	adapter_ptr := rawptr(adapter_device[0])
-	device_ptr := rawptr(adapter_device[1])
-	if device_ptr == nil {
-		return {}, .ElectrobunCoreFailure
-	}
-
-	return WgpuContext{
-			view_ptr = view_ptr,
-			instance_ptr = instance_ptr,
-			surface_ptr = surface_ptr,
-			adapter_ptr = adapter_ptr,
-			device_ptr = device_ptr,
-		},
-		.None
+	pair: [2]uintptr
+	status := wgpuCreateAdapterDeviceMainThread(core, owned.instance_ptr, owned.surface_ptr, &pair)
+	owned.adapter_ptr = rawptr(pair[0])
+	owned.device_ptr = rawptr(pair[1])
+	if status != .None { return {}, status }
+	if owned.adapter_ptr == nil || owned.device_ptr == nil { return {}, .ElectrobunCoreFailure }
+	transferred = true
+	return owned, .None
 }
 
 createForWgpuView :: proc(core: ^Core, native: ^WgpuNative, wgpu_view_id: u32) -> (ctx: WgpuContext, err: Error) {
