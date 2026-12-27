@@ -775,6 +775,8 @@ pub const NativeImage = struct {
         const Decode = *const fn ([*]const u8, u32, u32, u32, *u32) callconv(.c) u32;
         const Inspect = *const fn (u32, *[3]u32) callconv(.c) u32;
         const Transform = *const fn (u32, u32, u32, u32, u32, u32, *u32) callconv(.c) u32;
+        const Sink = *const fn (*anyopaque, ?[*]const u8, u32) callconv(.c) u32;
+        const CopyTo = *const fn (u32, u32, u32, *anyopaque, Sink) callconv(.c) u32;
         const Copy = *const fn (u32, u32, u32, ?[*]u8, u32, *u32) callconv(.c) u32;
         const Action = *const fn (u32) callconv(.c) u32;
         const Tray = *const fn (u32, u32) callconv(.c) u32;
@@ -785,6 +787,7 @@ pub const NativeImage = struct {
         inspect: ?Inspect = null,
         transform: ?Transform = null,
         copy: ?Copy = null,
+        copy_to: ?CopyTo = null,
         tray: ?Tray = null,
         clipboard: ?Action = null,
 
@@ -796,6 +799,7 @@ pub const NativeImage = struct {
                 .inspect = lib.lookup(Inspect, "electrobunImageInfo"),
                 .transform = lib.lookup(Transform, "electrobunImageTransform"),
                 .copy = lib.lookup(Copy, "electrobunImageCopy"),
+                .copy_to = lib.lookup(CopyTo, "electrobunImageCopyTo"),
                 .tray = lib.lookup(Tray, "electrobunSetTrayNativeImage"),
                 .clipboard = lib.lookup(Action, "electrobunWriteClipboardImage"),
             };
@@ -846,9 +850,32 @@ pub const NativeImage = struct {
         return self.transform(3, 0, 0, scale, 0);
     }
 
+    const CopyResult = struct {
+        allocator: std.mem.Allocator,
+        raw: bool,
+        bytes: []u8 = &.{},
+        invalid: bool = false,
+        oom: bool = false,
+
+        fn receive(ctx: *anyopaque, data: ?[*]const u8, len: u32) callconv(.c) u32 {
+            const self: *CopyResult = @ptrCast(@alignCast(ctx));
+            const duplicate = self.invalid or self.bytes.len != 0;
+            self.invalid = true;
+            if (duplicate or data == null or len == 0) return 4;
+            if (self.raw) {
+                if (len > 64 << 20 or len % 4 != 0) return 4;
+            } else if (len > max_encoded) return 4;
+            self.bytes = self.allocator.dupe(u8, data.?[0..len]) catch {
+                self.oom = true;
+                return 4;
+            };
+            self.invalid = false;
+            return 0;
+        }
+    };
+
     /// Caller frees returned bytes with the owning Core allocator.
     pub fn copy(self: NativeImage, format: Format) ![]u8 {
-        const run = self.owner.image_api.?.copy orelse return error.Unavailable;
         const kind: u32 = switch (format) {
             .rgba => 1,
             .png => 2,
@@ -856,8 +883,19 @@ pub const NativeImage = struct {
         };
         const quality: u32 = if (format == .jpeg) format.jpeg else 0;
         if (kind == 3 and (quality == 0 or quality > 100)) return error.InvalidArgument;
-        const limit: u32 = if (kind == 1) 64 << 20 else max_encoded;
         const allocator = self.owner.allocator;
+        if (self.owner.image_api.?.copy_to) |send| {
+            var result: CopyResult = .{ .allocator = allocator, .raw = kind == 1 };
+            errdefer allocator.free(result.bytes);
+            const status = send(self.id, kind, quality, &result, CopyResult.receive);
+            if (result.oom) return error.OutOfMemory;
+            try checkCoreStatus(status);
+            if (result.invalid or result.bytes.len == 0) return error.ElectrobunCoreFailure;
+            return result.bytes;
+        }
+        // Legacy Core requires a sizing call. Never retry a failed sink.
+        const run = self.owner.image_api.?.copy orelse return error.Unavailable;
+        const limit: u32 = if (kind == 1) 64 << 20 else max_encoded;
         var bytes: []u8 = &.{};
         errdefer allocator.free(bytes);
         for (0..3) |attempt| {
@@ -8062,4 +8100,50 @@ test "native image copies bound output and release buffers across retries and fa
     try t.expectError(error.ElectrobunCoreFailure, image.copy(.png));
     Stub.failure = 4;
     try t.expectError(error.ElectrobunCoreFailure, image.copy(.rgba));
+}
+
+test "native image sink copies exactly once, freeing partial output on failures" {
+    const Stub = struct {
+        var mode: enum { good, missing, duplicate, oversized, after, unavailable } = .good;
+        var calls: usize = 0;
+        fn release(_: u32) callconv(.c) u32 {
+            return 0;
+        }
+        fn old(_: u32, _: u32, _: u32, _: ?[*]u8, _: u32, _: *u32) callconv(.c) u32 {
+            @panic("must not re-encode after sink failure");
+        }
+        fn send(id: u32, kind: u32, quality: u32, context: *anyopaque, sink: NativeImage.Api.Sink) callconv(.c) u32 {
+            std.debug.assert(id == 42 and (if (kind == 3) quality == 90 else quality == 0));
+            calls += 1;
+            var bytes = "data".*;
+            if (mode == .missing) return 0;
+            if (mode == .unavailable) return 1;
+            if (mode == .oversized) return sink(context, &bytes, NativeImage.max_encoded + 1);
+            const status = sink(context, &bytes, bytes.len);
+            @memset(&bytes, 0);
+            if (mode == .duplicate) _ = sink(context, &bytes, bytes.len);
+            return if (mode == .after) 4 else status;
+        }
+        fn exercise(allocator: std.mem.Allocator) !void {
+            var core: Core = undefined;
+            core.allocator = allocator;
+            core.image_api = .{ .copy = old, .copy_to = send, .release = release };
+            const image = try NativeImage.init(&core, 42);
+            for ([_]NativeImage.Format{ .png, .{ .jpeg = 90 }, .rgba }) |format| {
+                const before = calls;
+                const bytes = try image.copy(format);
+                defer allocator.free(bytes);
+                try std.testing.expectEqual(before + 1, calls);
+                try std.testing.expectEqualStrings("data", bytes);
+            }
+        }
+    };
+    const t = std.testing;
+    try t.checkAllAllocationFailures(t.allocator, Stub.exercise, .{});
+    inline for (.{ .missing, .duplicate, .oversized, .after }) |mode| {
+        Stub.mode = mode;
+        try t.expectError(error.ElectrobunCoreFailure, Stub.exercise(t.allocator));
+    }
+    Stub.mode = .unavailable;
+    try t.expectError(error.Unavailable, Stub.exercise(t.allocator));
 }
