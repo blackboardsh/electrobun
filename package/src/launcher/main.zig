@@ -24,9 +24,6 @@ const c = if (builtin.os.tag == .windows) struct {} else struct {
     extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
 };
 
-// Initialized at the top of main().
-var g_io: std.Io = undefined;
-
 var child_pid: if (builtin.os.tag == .windows) void else std.process.Child.Id = if (builtin.os.tag == .windows) {} else 0;
 var should_exit: bool = false;
 var sigint_count: u32 = 0;
@@ -92,29 +89,6 @@ fn isDevelopmentChannel(channel: []const u8) bool {
     return !uninstall.isBuildChannel(channel) or std.mem.eql(u8, channel, "dev");
 }
 
-// Check if this is a dev build by reading version.json
-fn isDevBuild(allocator: std.mem.Allocator, exe_dir: []const u8) bool {
-    // Build path to version.json: exe_dir/../Resources/version.json
-    const version_path = std.fs.path.join(allocator, &.{ exe_dir, "..", "Resources", "version.json" }) catch return false;
-    defer allocator.free(version_path);
-
-    // Read the file
-    const content = std.Io.Dir.cwd().readFileAlloc(g_io, version_path, allocator, .limited(1024 * 10)) catch return false;
-    defer allocator.free(content);
-
-    // Parse JSON and look for "channel":"dev"
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
-    defer parsed.deinit();
-
-    if (parsed.value.object.get("channel")) |channel_value| {
-        if (channel_value == .string) {
-            return isDevelopmentChannel(channel_value.string);
-        }
-    }
-
-    return false;
-}
-
 const main_process_config = @import("main_process.zig");
 const MainProcess = main_process_config.MainProcess;
 
@@ -161,13 +135,21 @@ fn installedChannelRoot(
     );
 }
 
-fn configureInstallRootEnv(
+const LaunchVersion = struct {
+    channel_root: ?[]u8 = null,
+    development: bool = false,
+};
+
+// Read once per launcher, before entering the relaunch loop. The install
+// identity and the smaller runtime object have independent validation rules.
+fn configureLaunchVersion(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ_map: *std.process.Environ.Map,
     exe_path: []const u8,
     exe_dir: []const u8,
-) !?[]u8 {
+    process: MainProcess,
+) !LaunchVersion {
     // Never trust an inherited override. Only the launcher may attest which
     // physical install root contains (or, on macOS, owns) this app.
     _ = environ_map.swapRemove(uninstall.install_root_name_environment_variable);
@@ -176,6 +158,7 @@ fn configureInstallRootEnv(
     defer allocator.free(launcher_pid);
     try environ_map.put(launcher_pid_environment_variable, launcher_pid);
 
+    if (process == .cottontail) try environ_map.put("COTTONTAIL_ELECTROBUN_DIST", exe_dir);
     const version_path = try uninstall.versionJsonPath(allocator, exe_dir);
     defer allocator.free(version_path);
     const version_json = std.Io.Dir.cwd().readFileAlloc(
@@ -183,8 +166,33 @@ fn configureInstallRootEnv(
         version_path,
         allocator,
         .limited(1024 * 1024),
-    ) catch return null;
+    ) catch return .{};
     defer allocator.free(version_json);
+
+    var result = LaunchVersion{
+        .channel_root = try configureInstallRootEnv(allocator, io, environ_map, exe_path, version_json),
+    };
+    errdefer if (result.channel_root) |root| allocator.free(root);
+
+    // readFileAlloc(.limited(n)) rejects files reaching n bytes.
+    if (version_json.len >= 10 * 1024) return result;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, version_json, .{}) catch return result;
+    defer parsed.deinit();
+    if (parsed.value != .object) return result;
+    if (parsed.value.object.get("channel")) |channel| {
+        if (channel == .string) result.development = isDevelopmentChannel(channel.string);
+    }
+    if (process == .cottontail) try configureCottontailEnv(allocator, parsed.value, environ_map);
+    return result;
+}
+
+fn configureInstallRootEnv(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *std.process.Environ.Map,
+    exe_path: []const u8,
+    version_json: []const u8,
+) !?[]u8 {
     var metadata = uninstall.parseInstallMetadata(allocator, version_json) catch return null;
     defer metadata.deinit(allocator);
 
@@ -200,6 +208,7 @@ fn configureInstallRootEnv(
         if (channel_root) |root| allocator.free(root);
         return null;
     }
+    errdefer if (channel_root) |root| allocator.free(root);
     try environ_map.put(uninstall.install_root_name_environment_variable, root_name);
     return channel_root;
 }
@@ -318,35 +327,28 @@ fn delegateUninstall(
     }
 }
 
-fn detectMainProcess(allocator: std.mem.Allocator, exe_dir: []const u8) main_process_config.Metadata {
+fn detectMainProcess(allocator: std.mem.Allocator, io: std.Io, exe_dir: []const u8) main_process_config.Metadata {
     const build_path = std.fs.path.join(allocator, &.{ exe_dir, "..", "Resources", "build.json" }) catch return .{};
     defer allocator.free(build_path);
 
-    const content = std.Io.Dir.cwd().readFileAlloc(g_io, build_path, allocator, .limited(1024 * 10)) catch return .{};
+    const content = std.Io.Dir.cwd().readFileAlloc(io, build_path, allocator, .limited(1024 * 10)) catch return .{};
     defer allocator.free(content);
 
     return main_process_config.metadata(allocator, content);
 }
 
-fn configureCottontailEnv(allocator: std.mem.Allocator, exe_dir: []const u8, env_map: *std.process.Environ.Map) !void {
-    try env_map.put("COTTONTAIL_ELECTROBUN_DIST", exe_dir);
-
-    const version_path = std.fs.path.join(allocator, &.{ exe_dir, "..", "Resources", "version.json" }) catch return;
-    const content = std.Io.Dir.cwd().readFileAlloc(g_io, version_path, allocator, .limited(1024 * 10)) catch return;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return;
-    if (parsed.value != .object) return;
-
+fn configureCottontailEnv(allocator: std.mem.Allocator, version: std.json.Value, env_map: *std.process.Environ.Map) !void {
     if (builtin.os.tag == .macos) {
-        try cottontail_environment.configureMacosTemporaryRoot(allocator, env_map, parsed.value);
+        try cottontail_environment.configureMacosTemporaryRoot(allocator, env_map, version);
     }
 
-    if (parsed.value.object.get("name")) |value| {
+    if (version.object.get("name")) |value| {
         if (value == .string) try env_map.put("COTTONTAIL_ELECTROBUN_NAME", value.string);
     }
-    if (parsed.value.object.get("identifier")) |value| {
+    if (version.object.get("identifier")) |value| {
         if (value == .string) try env_map.put("COTTONTAIL_ELECTROBUN_IDENTIFIER", value.string);
     }
-    if (parsed.value.object.get("channel")) |value| {
+    if (version.object.get("channel")) |value| {
         if (value == .string and uninstall.isBuildChannel(value.string)) try env_map.put(
             "COTTONTAIL_ELECTROBUN_CHANNEL",
             value.string,
@@ -388,7 +390,6 @@ fn signalHandler(sig: c_int) callconv(.c) void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    g_io = init.io;
     const io = init.io;
     const alloc = init.gpa;
 
@@ -424,7 +425,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const metadata = detectMainProcess(arena_alloc, exe_dir);
+    const metadata = detectMainProcess(arena_alloc, io, exe_dir);
     const main_process = metadata.process;
 
     // Platform-specific command prefix. Application arguments follow the native
@@ -482,14 +483,10 @@ pub fn main(init: std.process.Init) !void {
     if (std.process.currentPathAlloc(io, arena_alloc)) |cwd| {
         try env_map.put("ELECTROBUN_LAUNCH_CWD", cwd);
     } else |_| {}
-    const installed_channel_root = try configureInstallRootEnv(
-        arena_alloc,
-        io,
-        env_map,
-        exe_path,
-        exe_dir,
-    );
-    defer if (installed_channel_root) |root| arena_alloc.free(root);
+    // Use the freeing allocator so metadata and parsed strings are gone
+    // before the first child starts. Only the selected root survives.
+    const version = try configureLaunchVersion(alloc, io, env_map, exe_path, exe_dir, main_process);
+    defer if (version.channel_root) |root| alloc.free(root);
 
     // Handle platform-specific environment setup
     if (builtin.os.tag == .linux) {
@@ -547,23 +544,9 @@ pub fn main(init: std.process.Init) !void {
             try env_map.put("LD_PRELOAD", ld_preload);
             std.debug.print("Setting LD_PRELOAD: {s}\n", .{ld_preload});
         }
-
-        // Set ICU_DATA for external ICU data file (Linux)
+    }
+    if (builtin.os.tag == .linux or builtin.os.tag == .windows) {
         try env_map.put("ICU_DATA", exe_dir);
-        if (main_process == .cottontail) {
-            try configureCottontailEnv(arena_alloc, exe_dir, env_map);
-        }
-    } else if (builtin.os.tag == .windows) {
-        // On Windows, get environment and set ICU_DATA for external ICU data
-        try env_map.put("ICU_DATA", exe_dir);
-        if (main_process == .cottontail) {
-            try configureCottontailEnv(arena_alloc, exe_dir, env_map);
-        }
-    } else {
-        // On macOS, get environment and inherit it (uses system ICU)
-        if (main_process == .cottontail) {
-            try configureCottontailEnv(arena_alloc, exe_dir, env_map);
-        }
     }
 
     // Check if console mode is forced via environment variable
@@ -572,9 +555,7 @@ pub fn main(init: std.process.Init) !void {
     else
         false;
 
-    // Check if this is a dev build by reading version.json, or if console is forced
-    const metadata_is_dev = isDevBuild(arena_alloc, exe_dir);
-    const is_dev_build = force_console or metadata_is_dev;
+    const is_dev_build = force_console or version.development;
     if (force_console) {
         std.debug.print("Console mode forced via ELECTROBUN_CONSOLE=1\n", .{});
     } else if (is_dev_build) {
@@ -584,7 +565,7 @@ pub fn main(init: std.process.Init) !void {
     // A v1 updater can place the v2 payload but cannot create v2's standalone
     // manager, manifest, or OS integration. Repair those records on the first
     // managed v2 launch; failure is non-fatal and is retried next launch.
-    if (!metadata_is_dev) if (installed_channel_root) |channel_root| {
+    if (!version.development) if (version.channel_root) |channel_root| {
         bootstrapLegacyInstallIfNeeded(
             arena_alloc,
             io,
@@ -788,4 +769,91 @@ test "launcher treats only canonical release channels as packaged" {
     try std.testing.expect(isDevelopmentChannel("dev"));
     try std.testing.expect(isDevelopmentChannel("production"));
     try std.testing.expect(isDevelopmentChannel("nightly"));
+}
+
+// Keep the launcher metadata tests in one host binary.
+test {
+    _ = main_process_config;
+    _ = cottontail_environment;
+    _ = uninstall;
+}
+
+test "launcher version opens one snapshot across runtime and install decisions" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "bin");
+    try tmp.dir.createDirPath(t.io, "Resources");
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(home);
+    const bin = try tmp.dir.realPathFileAlloc(t.io, "bin", a);
+    defer a.free(bin);
+    const exe = try std.fs.path.join(a, &.{ bin, "launcher" });
+    defer a.free(exe);
+
+    // Count actual file opens while forwarding every operation to the real
+    // filesystem, including the install root checks on the current platform.
+    const Counter = struct {
+        var opens: usize = 0;
+        fn open(ctx: ?*anyopaque, dir: std.Io.Dir, path: []const u8, opts: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+            if (std.mem.eql(u8, std.fs.path.basename(path), "version.json")) opens += 1;
+            return std.testing.io.vtable.dirOpenFile(ctx, dir, path, opts);
+        }
+    };
+    var io = t.io;
+    var vtable = io.vtable.*;
+    vtable.dirOpenFile = Counter.open;
+    io.vtable = &vtable;
+
+    const valid = "{\"identifier\":\"dev.example.app\",\"name\":\"App\",\"channel\":\"dev\"}";
+    const padded = try a.alloc(u8, 1024 * 1024);
+    defer a.free(padded);
+    @memset(padded, ' ');
+    @memcpy(padded[0..valid.len], valid);
+    const Case = struct {
+        json: ?[]const u8,
+        development: bool = false,
+        install: bool = false,
+        channel: ?[]const u8 = null,
+    };
+    for ([_]Case{
+        .{ .json = null },
+        .{ .json = "null" },
+        .{ .json = "{invalid" },
+        .{ .json = "{\"channel\":\"dev\"}", .development = true, .channel = "dev" },
+        .{ .json = "{\"channel\":\"nightly\"}", .development = true },
+        .{ .json = "{\"channel\":\"stable\"}", .channel = "stable" },
+        .{ .json = padded[0 .. 10 * 1024 - 1], .development = true, .install = true, .channel = "dev" },
+        .{ .json = padded[0 .. 10 * 1024], .install = true },
+        .{ .json = padded[0 .. padded.len - 1], .install = true },
+        .{ .json = padded },
+    }) |case| {
+        if (case.json) |json| try tmp.dir.writeFile(t.io, .{ .sub_path = "Resources/version.json", .data = json });
+        for ([_]MainProcess{ .cottontail, .spark, .bun, .zig }) |process| {
+            var env = std.process.Environ.Map.init(a);
+            defer env.deinit();
+            try env.put("HOME", home);
+            try env.put(uninstall.install_root_name_environment_variable, "untrusted");
+            Counter.opens = 0;
+            const result = try configureLaunchVersion(a, io, &env, exe, bin, process);
+            defer if (result.channel_root) |root| a.free(root);
+            try t.expectEqual(@as(usize, 1), Counter.opens);
+            try t.expectEqual(case.development, result.development);
+            try t.expect(env.get(launcher_pid_environment_variable) != null);
+            const root = env.get(uninstall.install_root_name_environment_variable);
+            if (case.install) try t.expectEqualStrings("dev", root.?) else try t.expect(root == null);
+            const dist = env.get("COTTONTAIL_ELECTROBUN_DIST");
+            if (process == .cottontail) try t.expectEqualStrings(bin, dist.?) else try t.expect(dist == null);
+            const name = env.get("COTTONTAIL_ELECTROBUN_NAME");
+            if (process == .cottontail and case.install and case.development) {
+                try t.expectEqualStrings("App", name.?);
+                try t.expectEqualStrings("dev.example.app", env.get("COTTONTAIL_ELECTROBUN_IDENTIFIER").?);
+            } else try t.expect(name == null);
+            const channel = env.get("COTTONTAIL_ELECTROBUN_CHANNEL");
+            if (process == .cottontail and case.channel != null) {
+                try t.expectEqualStrings(case.channel.?, channel.?);
+            } else try t.expect(channel == null);
+        }
+    }
 }
