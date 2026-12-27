@@ -1582,6 +1582,48 @@ pub const Sidecar = struct {
     }
 };
 
+// This service has its own status namespace. Never read the legacy error
+// string, which could contain sensitive OS diagnostic text.
+const Secret = struct {
+    const Operation = enum(u32) { get = 1, set = 2, delete = 3 };
+    const Call = *const fn (u32, [*]const u8, u32, ?[*]u8, u32, *u32) callconv(.c) u32;
+    const Buffer = [2048]u8;
+
+    fn invoke(symbol: ?Call, op: Operation, key: []const u8, bytes: ?[]u8) !u32 {
+        const call = symbol orelse return error.Unavailable;
+        if (key.len == 0 or key.len > 256 or !validText(key)) return error.InvalidArgument;
+        if (op == .set and (bytes.?.len == 0 or bytes.?.len > 2048)) return error.InvalidArgument;
+
+        // Key and value may be slices of the same allocation. Keep the ABI
+        // pointers disjoint without duplicating the caller's secret.
+        var account: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &account);
+        @memcpy(account[0..key.len], key);
+        var used: u32 = 0;
+        const code = call(@backingInt(op), &account, @intCast(key.len), if (bytes) |b| b.ptr else null, if (bytes) |b| @intCast(b.len) else 0, &used);
+        if (code != 0 or op != .get) {
+            if (used != 0) return error.ElectrobunCoreFailure;
+        } else if (used == 0 or used > 2048) return error.ElectrobunCoreFailure;
+        return switch (code) {
+            0 => used,
+            1 => error.Unavailable,
+            2 => error.Denied,
+            3 => error.Cancelled,
+            5 => error.InvalidArgument,
+            8 => error.WouldBlock,
+            10 => if (op == .set) error.ElectrobunCoreFailure else error.NotFound,
+            11 => error.Locked,
+            else => error.ElectrobunCoreFailure,
+        };
+    }
+
+    fn read(symbol: ?Call, key: []const u8, scratch: *Buffer, allocator: std.mem.Allocator) ![]u8 {
+        defer std.crypto.secureZero(u8, scratch);
+        const len = try invoke(symbol, .get, key, scratch);
+        return allocator.dupe(u8, scratch[0..len]);
+    }
+};
+
 pub const Core = struct {
     allocator: std.mem.Allocator,
     lib: DynamicLibrary,
@@ -2169,6 +2211,31 @@ pub const Core = struct {
         core.updaterConfigure(.{ .exeDir = bundle_paths.exe_dir, .resourcesDir = bundle_paths.resources_dir }) catch {};
 
         return core;
+    }
+
+    /// Trusted desktop worker only. One synchronous OS-store read. The
+    /// caller owns the returned binary bytes and must wipe them with
+    /// freeSecret before closing Core. Missing entries return error.NotFound.
+    pub fn getSecret(self: *Core, key: []const u8) ![]u8 {
+        var scratch: Secret.Buffer = undefined;
+        return Secret.read(self.lib.lookup(Secret.Call, "electrobunSecret"), key, &scratch, self.allocator);
+    }
+
+    /// Trusted desktop worker only. Borrow a 1–2048 byte binary secret for
+    /// this synchronous call. The caller remains responsible for wiping it.
+    pub fn setSecret(self: *Core, key: []const u8, value: []const u8) !void {
+        _ = try Secret.invoke(self.lib.lookup(Secret.Call, "electrobunSecret"), .set, key, @constCast(value));
+    }
+
+    /// Trusted desktop worker only. Delete from this app's OS store.
+    pub fn deleteSecret(self: *Core, key: []const u8) !void {
+        _ = try Secret.invoke(self.lib.lookup(Secret.Call, "electrobunSecret"), .delete, key, null);
+    }
+
+    /// Wipe and free the original, unsliced bytes returned by getSecret.
+    pub fn freeSecret(self: *Core, bytes: []u8) void {
+        std.crypto.secureZero(u8, bytes);
+        self.allocator.free(bytes);
     }
 
     /// Worker only. Launch a declared helper by name without a shell.
@@ -6348,4 +6415,78 @@ test "multi-format clipboard bounds retries, handles shrinking snapshots and rej
     try t.expectError(error.ElectrobunCoreFailure, core.readClipboard(.png));
     Native.mode = .files;
     try t.expectError(error.ElectrobunCoreFailure, core.readClipboardFiles());
+}
+
+test "secret reads are single-shot and wipe every scratch byte even when allocation fails" {
+    const Stub = struct {
+        var calls: usize = 0;
+        var length: u32 = 3;
+        var code: u32 = 0;
+        fn call(op: u32, key: [*]const u8, key_len: u32, dst: ?[*]u8, capacity: u32, used: *u32) callconv(.c) u32 {
+            std.debug.assert(op == 1 and capacity == 2048 and used.* == 0);
+            std.debug.assert(std.mem.eql(u8, key[0..key_len], "fixture"));
+            calls += 1;
+            @memset(dst.?[0..capacity], 0xad);
+            dst.?[1] = 0;
+            used.* = length;
+            return code;
+        }
+    };
+    const t = std.testing;
+    var scratch: Secret.Buffer = undefined;
+    var core: Core = undefined;
+    core.allocator = t.allocator;
+    const bytes = try Secret.read(Stub.call, "fixture", &scratch, t.allocator);
+    defer core.freeSecret(bytes);
+    try t.expectEqual(1, Stub.calls);
+    try t.expect(std.mem.eql(u8, bytes, &.{ 0xad, 0, 0xad }));
+    try t.expect(std.mem.allEqual(u8, &scratch, 0));
+
+    Stub.length = 2048;
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, Secret.read(Stub.call, "fixture", &scratch, failing.allocator()));
+    try t.expect(std.mem.allEqual(u8, &scratch, 0));
+    for ([_]u32{ 0, 2049 }) |len| {
+        Stub.length = len;
+        try t.expectError(error.ElectrobunCoreFailure, Secret.read(Stub.call, "fixture", &scratch, t.allocator));
+        try t.expect(std.mem.allEqual(u8, &scratch, 0));
+    }
+    Stub.length = 0;
+    const codes = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 999 };
+    const errors = [_]anyerror{ error.Unavailable, error.Denied, error.Cancelled, error.ElectrobunCoreFailure, error.InvalidArgument, error.ElectrobunCoreFailure, error.ElectrobunCoreFailure, error.WouldBlock, error.ElectrobunCoreFailure, error.NotFound, error.Locked, error.ElectrobunCoreFailure };
+    for (codes, errors) |code, expected| {
+        Stub.code = code;
+        try t.expectError(expected, Secret.read(Stub.call, "fixture", &scratch, t.allocator));
+        try t.expect(std.mem.allEqual(u8, &scratch, 0));
+    }
+    try t.expectEqual(4 + codes.len, Stub.calls);
+    try t.expectError(error.Unavailable, Secret.read(null, "fixture", &scratch, t.allocator));
+}
+
+test "secret writes borrow disjoint binary buffers and deletion sends no data" {
+    const Stub = struct {
+        var calls: usize = 0;
+        fn call(op: u32, key: [*]const u8, key_len: u32, data: ?[*]u8, len: u32, used: *u32) callconv(.c) u32 {
+            calls += 1;
+            std.debug.assert(used.* == 0 and std.mem.eql(u8, key[0..key_len], "ñ"));
+            if (op == 2) {
+                std.debug.assert(@intFromPtr(key) != @intFromPtr(data.?));
+                std.debug.assert(std.mem.eql(u8, data.?[0..len], "ñ\x00\xff"));
+                return 0;
+            }
+            std.debug.assert(op == 3 and data == null and len == 0);
+            return 10;
+        }
+    };
+    const t = std.testing;
+    var value = "ñ\x00\xff".*;
+    var too_long: [2049]u8 = @splat('x');
+    for ([_][]const u8{ "", "a\x00b", "\xff", too_long[0..257] }) |key|
+        try t.expectError(error.InvalidArgument, Secret.invoke(Stub.call, .set, key, &value));
+    try t.expectError(error.InvalidArgument, Secret.invoke(Stub.call, .set, "ñ", &.{}));
+    try t.expectError(error.InvalidArgument, Secret.invoke(Stub.call, .set, "ñ", &too_long));
+    try t.expectEqual(0, Stub.calls);
+    try t.expectEqual(0, try Secret.invoke(Stub.call, .set, value[0..2], &value));
+    try t.expectError(error.NotFound, Secret.invoke(Stub.call, .delete, "ñ", null));
+    try t.expectEqual(2, Stub.calls);
 }
