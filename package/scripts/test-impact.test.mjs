@@ -318,6 +318,37 @@ test("the Linux host runs retained frame recovery and the SDK suite checks build
 	}
 });
 
+test("the staged component VM test follows its checked-in guest and Zig imports without reading binary fixtures", () => {
+	const native = src + "hop/native/";
+	const sdk = "package/scripts/stage-zig-sdk.test.mjs";
+	const testRoot = native + "component_vm_test.zig";
+	const source = native + "fixture/component-vm/fixture.ts";
+	const wasm = native + "fixture/component-vm/fixture.wasm";
+	const vm = native + "component_vm.zig";
+	const old = { revision: "old", inputPaths: new Set([wasm]), files: new Map([
+		[vm, ""], [source, ""], [testRoot, 'const vm = @import("component_vm.zig"); const fixture = @embedFile("fixture/component-vm/fixture.wasm");'],
+		[sdk, ""], ["unrelated/component_vm_test.zig", ""],
+	]) };
+	const current = { ...old, revision: "staged", files: new Map([...old.files,
+		[sdk, 'copy("component_vm_test.zig")'],
+	]) };
+	for (const input of [source, wasm, vm, testRoot]) {
+		const result = analyze(old, current, [input]);
+		const probe = result.recommendations.find(s => s.suite === "spark-sdk");
+		assert.equal(probe?.revision, "staged", input);
+		assert.equal(probe.platform, "linux");
+		assert.ok(result.testFiles.includes(testRoot) && result.testFiles.includes(sdk));
+		if (input === wasm) assert.deepEqual(probe.chain, [wasm, testRoot, sdk]);
+	}
+	assert.deepEqual(targets(analyze(old, current, ["unrelated/component_vm_test.zig"]), "spark-sdk"), []);
+	const projected = { ...old, revision: "projected", files: new Map([...old.files,
+		[sdk, 'cpSync(join(host, "fixture/component-vm/fixture.wasm"), out)'],
+	]) };
+	const probe = analyze(projected, current, [source]).recommendations.find(s => s.suite === "spark-sdk");
+	assert.equal(probe.revision, "projected");
+	assert.deepEqual(probe.chain, [source, wasm, sdk]);
+});
+
 test("ray inputs reach the shared native build only after the Linux producer translates them", () => {
 	const stage = "package/scripts/stage-spark-shaders.mjs";
 	const inputs = ["compile.py", "query.wgsl"].map(name => src + "hop/native/ray/" + name);

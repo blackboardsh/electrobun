@@ -42,6 +42,9 @@ const presenterPlatforms = new Map([
 	[src + "hop/native/component_windows_test.cpp", "win"],
 ]);
 const stageSdk = "package/scripts/stage-zig-sdk.mjs";
+const stageSdkTest = "package/scripts/stage-zig-sdk.test.mjs";
+const vmGuest = src + "hop/native/fixture/component-vm/fixture.wasm";
+const vmTest = src + "hop/native/component_vm_test.zig";
 const stageShaders = "package/scripts/stage-spark-shaders.mjs";
 const nativeBuild = src + "hop/native/build-target.py";
 const nativeBuildTest = src + "hop/native/test-build-target.py";
@@ -105,7 +108,7 @@ const skipBasenames = new Map([
 	[sparkSidecarContract, ["index.js"]],
 	["package/scripts/perf/windows/zig-build.test.mjs", ["build.ts"]],
 	[sparkKitchen, ["main.ts", "compile.mjs"]],
-	["package/scripts/stage-zig-sdk.test.mjs", ["main.zig", "build.zig"]],
+	[stageSdkTest, ["main.zig", "build.zig", "component_vm_test.zig"]],
 	["package/scripts/stage-spark-sdk.test.mjs", ["main.ts"]],
 	["package/scripts/spark-bundle.test.mjs", ["compile.mjs"]],
 ]);
@@ -325,7 +328,7 @@ featureEdges.push(
 	...[...nativeBuildInputs, src + "hop/native/build.zig", src + "hop/native/rpc.js",
 		src + "sdks/zig/thunder.zig"].map(name => [name, nativeBuild]),
 	[nativeBuild, nativeBuildTest],
-	[nativeBuild, "package/scripts/stage-zig-sdk.test.mjs"],
+	[nativeBuild, stageSdkTest],
 	[src + "browser/hop/build.mjs", "package/scripts/stage-spark-sdk.test.mjs"],
 	...["aot/compile.mjs", "aot/gen-bridge.mjs", "aot/bridge.c", "spark-bundle.mjs"]
 		.map(name => [src + "hop/native/" + name, "package/scripts/verify-spark-devkit.test.mjs"]),
@@ -492,7 +495,7 @@ const zigModules = {
 // Preserve the path of every explicit runtime input, including workflow
 // definitions, icons and markup. Only source and known text fixtures need
 // their blobs read to construct additional dependency edges.
-const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs]);
+const featureInputs = new Set([...featureEdges.map(([input]) => input), ...portableSidecarInputs, vmGuest]);
 
 function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
@@ -568,6 +571,9 @@ function reverseGraph(files, inputPaths) {
 	for (const [input, output] of externalEdges) edge(input, output);
 	// A new host or fixture must not be attributed to a revision before it existed.
 	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
+	// The component guest is checked in, but generated from the sibling
+	// AssemblyScript fixture. Track its path without parsing the Wasm blob.
+	if (inputPaths?.has(vmGuest)) edge(src + "hop/native/fixture/component-vm/fixture.ts", vmGuest);
 	workflowProbeEdges(files, edge);
 	// The guest compiler reads a fixed list from each Spark template. HTML
 	// is recorded by path only, so it never enters the source parser below.
@@ -612,10 +618,15 @@ function reverseGraph(files, inputPaths) {
 				}
 			}
 		}
+		if (file === stageSdkTest) {
+			// The projected SDK used the guest before it also ran the host tests.
+			if (body.includes("fixture/component-vm/fixture.wasm")) edge(vmGuest, file);
+			if (files.has(vmTest) && body.includes("component_vm_test.zig")) edge(vmTest, file);
+		}
 		if (file.startsWith(src + "ui-core/src/") && files.has(stageSdk)) edge(file, stageSdk);
 		function local(relative) {
 			const candidate = path.join(path.dirname(file), relative);
-			if (files.has(candidate) || candidate === preload) edge(candidate, file);
+			if (files.has(candidate) || candidate === preload || (candidate === vmGuest && inputPaths?.has(candidate))) edge(candidate, file);
 		}
 		// Follow local sources and nested shell/Node commands only when
 		// registered by that revision's host runner.
