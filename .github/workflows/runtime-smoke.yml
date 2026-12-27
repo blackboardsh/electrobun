@@ -1,91 +1,35 @@
-name: Measure D3D12 fence waits and validate release desktop setup
+name: Check real browser focus between composed windows
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
 jobs:
-  native:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {runner: windows-2025, target: windows-x64}
-          - {runner: windows-11-arm, target: windows-arm64}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+  browser:
+    runs-on: namespace-profile-linux-x64
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 32
       - uses: actions/setup-node@v6
         with:
-          node-version: '24.22.1'
-          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
+          node-version: 24.22.1
           package-manager-cache: false
-      - uses: actions/setup-python@v6
-        if: runner.os != 'macOS'
-        with:
-          python-version: '3.12'
-          architecture: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
           use-cache: false
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: ${{ endsWith(matrix.target, 'arm64') && 'arm64' || 'x64' }}
-      - uses: actions/download-artifact@v7
-        with:
-          run-id: 52176543216
-          github-token: ${{ github.token }}
-          name: shaders
-          path: shaders
-      - name: Validate disposable desktop preparation
+      - name: Inspect shared browser focus transitions
+        working-directory: package/src/ui-core
         env:
-          ELECTROBUN_DISPOSABLE_WINDOWS_DESKTOP: github
-        shell: node scripts/ci-desktop-shell.mjs {0} 120
+          ZIG: zig
         run: |
-          & ./scripts/prepare-windows-desktop.ps1
-      - name: Render offscreen and compare CPU submission, gaps, waits and final drain
-        shell: pwsh
-        run: |
-          New-Item -Type Directory -Path "legacy","results" | Out-Null
-          git archive --format=tar -o old.tar 722e2728 package/src/hop/native package/src/ui-core/src
-          if ($LASTEXITCODE) { throw "old checkout" }
-          tar -xf old.tar -C legacy
-          $out = "$PWD/results"
-          $shaders = "$PWD/shaders"
-          foreach ($rev in @('before','after')) {
-            $root = if ($rev -eq 'before') { './legacy' } else { '.' }
-            Push-Location "$root/package/src/hop/native"
-            zig c++ -std=c++17 -Os -fno-exceptions -fno-rtti -fno-threadsafe-statics -nostdinc++ -nostdlib++ -UNDEBUG -DHOP_SPARK_RUNNER -DHOP_TEST_WARP -DHOP_TEST_D3D_FENCE -I $shaders component_windows_test.cpp -luser32 -lgdi32 -o "$out/$rev.exe"
-            if ($LASTEXITCODE) { throw "D3D12 build $rev" }
-            Pop-Location
-          }
-          foreach ($adapter in @('warp','hardware')) {
-            for ($round=0; $round -lt 3; $round++) {
-              $idx = 0
-              foreach ($rev in @('before','after','after','before')) {
-                $idx++
-                $log = "$out/$adapter-$round-$idx-$rev.jsonl"
-                & "$out/$rev.exe" $adapter | Tee-Object -FilePath $log
-                if ($LASTEXITCODE -eq 77 -and $adapter -eq 'hardware') { break }
-                if ($LASTEXITCODE) { throw "D3D12 $rev $adapter" }
-                if ((Get-Content $log | Where-Object { $_.StartsWith('{') }).Count -ne 3) { throw "incomplete D3D12 report" }
-              }
-              if ($LASTEXITCODE -eq 77) { break }
-            }
-          }
-          exit 0
-      - name: Check actual WARP presenter behavior with production flags
-        if: ${{ !cancelled() }}
-        run: node package/src/hop/native/test-presenters.mjs shaders
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: fence-${{ matrix.target }}
-          path: results/*.jsonl
-          if-no-files-found: warn
+          sh build-browser.sh
+          deps="$(cd ../browser && pwd)"
+          npm install --prefix "$deps" --no-save --no-audit --no-fund --no-package-lock --ignore-scripts playwright@1.63.0 esbuild@0.25.12
+          node "$deps/node_modules/playwright/cli.js" install --with-deps chromium webkit
+          export SPARK_BROWSER_OUT="$PWD/zig-out/browser"
+          export ELECTROBUN_TEST_PLAYWRIGHT="$deps/node_modules/playwright"
+          export SPARK_ESBUILD="$deps/node_modules/esbuild"
+          cd ../browser/hop
+          node test-window.mjs
