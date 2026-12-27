@@ -80,6 +80,7 @@
 #include "../shared/preload_script.h"
 #include "../shared/webview_html.h"
 #include "../shared/cef_asset_access.h"
+#include "../shared/webview_init.h"
 #include "../shared/navigation_rules.h"
 #include "../shared/thread_safe_map.h"
 #include "../shared/shutdown_guard.h"
@@ -7868,13 +7869,6 @@ AbstractView* initCEFWebview(uint32_t webviewId,
         startTransparent, startPassthrough);
 }
 
-// Global flags set by setNextWebviewFlags, consumed by initWebview
-static struct {
-    bool startTransparent;
-    bool startPassthrough;
-} g_nextWebviewFlags = {false, false};
-static AllowedProtocols g_nextAllowedProtocols = {true, false};
-
 AbstractView* initGTKWebkitWebview(uint32_t webviewId,
                          void* window,
                          const char* renderer,
@@ -7938,12 +7932,13 @@ AbstractView* initGTKWebkitWebview(uint32_t webviewId,
 }
 
 ELECTROBUN_EXPORT void setNextWebviewFlags(bool startTransparent, bool startPassthrough) {
-    g_nextWebviewFlags.startTransparent = startTransparent;
-    g_nextWebviewFlags.startPassthrough = startPassthrough;
+    electrobun::nextWebviewInit.startTransparent = startTransparent;
+    electrobun::nextWebviewInit.startPassthrough = startPassthrough;
 }
 
 ELECTROBUN_EXPORT void setNextWebviewAllowedProtocols(bool allowViews, bool allowAppData) {
-    g_nextAllowedProtocols = {allowViews, allowAppData};
+    electrobun::nextWebviewInit.views = allowViews;
+    electrobun::nextWebviewInit.appData = allowAppData;
 }
 
 ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
@@ -7964,13 +7959,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                          const char* viewsRoot,
                          bool transparent,
                          bool sandbox) {
-    // Read and clear pre-set flags
-    bool startTransparent = g_nextWebviewFlags.startTransparent;
-    bool startPassthrough = g_nextWebviewFlags.startPassthrough;
-    g_nextWebviewFlags = {false, false};
-    const AllowedProtocols allowedProtocols = g_nextAllowedProtocols;
-    g_nextAllowedProtocols = {true, false};
-
+    const auto options = electrobun::takeWebviewInit();
+    const bool startTransparent = options.startTransparent;
+    const bool startPassthrough = options.startPassthrough;
+    const AllowedProtocols allowedProtocols{options.views, options.appData};
     // TODO: Implement transparent handling for Linux
 
     // Null pointer checks
@@ -8006,8 +7998,10 @@ ELECTROBUN_EXPORT AbstractView* initWebview(uint32_t webviewId,
                                     startTransparent, startPassthrough);
     }
 
-    // Flags are now set in the constructor, no need to set them here
-
+    if (!view) {
+        std::lock_guard<std::mutex> lock(g_allowedProtocolsMutex);
+        g_allowedProtocols.erase(webviewId);
+    }
     return view;
 
 }

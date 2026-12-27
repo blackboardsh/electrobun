@@ -2,6 +2,7 @@
 #include "asset_read.h"
 #include "cef_asset_access.h"
 #include <sstream>
+#include "webview_init.h"
 #include <atomic>
 #include <cassert>
 #include <cstdlib>
@@ -305,7 +306,29 @@ static void assetAccess() {
     browsers.close(93);
 }
 
+static void isolatedWebviewInit() {
+    using namespace electrobun;
+    nextWebviewInit = {true, false, false, false};
+    // Two creators overlap without timing assumptions. The second one
+    // must neither inherit nor consume the first one's pending settings.
+    std::thread worker([] {
+        auto defaults = takeWebviewInit();
+        assert(defaults.views && !defaults.appData);
+        nextWebviewInit = {false, true, true, true};
+        auto trusted = takeWebviewInit();
+        assert(trusted.views && trusted.appData && trusted.startPassthrough);
+        auto nested = takeWebviewInit();
+        assert(nested.views && !nested.appData && !nested.startPassthrough);
+    });
+    worker.join();
+    auto restricted = takeWebviewInit();
+    assert(!restricted.views && !restricted.appData && restricted.startTransparent);
+    auto defaults = takeWebviewInit();
+    assert(defaults.views && !defaults.appData && !defaults.startTransparent);
+}
+
 int main() {
+    isolatedWebviewInit();
     assetAccess();
     assetReads();
     responseReads();
