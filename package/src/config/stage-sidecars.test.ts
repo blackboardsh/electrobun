@@ -176,3 +176,12 @@ test("bundle discovery never guesses between two apps or follows the wrong platf
 	writeFileSync(join(build, "second", "bin", "launcher"), "");
 	expect(() => findSidecarResources(build, target)).toThrow("found 2");
 });
+
+test("rejects manifests over the supervisor read limit before publication", () => {
+	const env = fixture();
+	const binary = "tool";
+	writeFileSync(join(env.projectRoot, binary), header(env.target), { mode: 0o755 });
+	const sidecars = { worker: { binary, launch: { env: ["X".repeat(1024 * 1024)] } } };
+	expect(() => stageBinarySidecars({ ...env, sidecars })).toThrow("1 MiB");
+	expect(readdirSync(env.resourcesDir)).toEqual([]);
+});

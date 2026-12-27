@@ -95,6 +95,7 @@ export function stageBinarySidecars(options: {
 		const manifest = createSidecarManifest(target, plans, artifacts)!;
 		const json = JSON.stringify(manifest) + "\n";
 		const manifestBytes = Buffer.byteLength(json);
+		if (manifestBytes > 1024 * 1024) throw new Error("Sidecar manifest exceeds the supervisor limit of 1 MiB");
 		const totalBytes = Object.values(helperBytes).reduce((sum, n) => sum + n, manifestBytes);
 		writeFileSync(join(stage, "sidecars.json"), json, { flag: "wx" });
 		if (process.platform !== "win32") chmodSync(stage, 0o755);

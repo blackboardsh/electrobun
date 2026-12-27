@@ -59,6 +59,12 @@ describe("sidecar plans", () => {
 		}
 	});
 
+	test("Windows helpers require executable names accepted by the supervisor", () => {
+		expect(() => planSidecars({ worker: { binary: "tool" } }, "win-arm64")).toThrow(".exe");
+		expect(() => validateSidecarManifest({ ...example, target: "win-x64" }, "win-x64")).toThrow(".exe");
+		expect(planSidecars({ worker: { binary: "tool.EXE" } }, "win-x64")["worker"]).toMatchObject({ binary: "tool.EXE" });
+	});
+
 	test("requires a target map for multi-target builds", () => {
 		const helpers = { tool: { binary: "my tool" } };
 		expect(planSidecars(helpers, target)["tool"]).toMatchObject({ binary: "my tool" });

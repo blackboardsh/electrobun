@@ -223,6 +223,9 @@ export function planSidecars(
 				binary = map[target];
 			}
 			const selected = projectPath(binary, `${label}.binary`);
+			if (target.startsWith("win-") && !selected.toLowerCase().endsWith(".exe")) {
+				throw new Error(`${label}.binary must end in .exe on Windows`);
+			}
 			unique([...common.files, selected], `${label} file`);
 			plans[name] = { ...common, runtime: "binary", binary: selected };
 		} else {
@@ -255,7 +258,11 @@ export function validateSidecarManifest(value: unknown, target: SidecarTarget): 
 			throw new Error(`Unsupported ${label}.runtime`);
 		}
 		const guest = ["bun", "cottontail", "spark"].includes(runtime);
-		if (!path(executable, `${label}.executable`).startsWith(guest ? "_runtimes/" : `${name}/`)) {
+		const file = path(executable, `${label}.executable`);
+		if (target.startsWith("win-") && !file.toLowerCase().endsWith(".exe")) {
+			throw new Error(`${label}.executable must end in .exe on Windows`);
+		}
+		if (!file.startsWith(guest ? "_runtimes/" : `${name}/`)) {
 			throw new Error(`Invalid ${label}.executable location`);
 		}
 		if (guest ? !path(entrypoint, `${label}.entrypoint`).startsWith(`${name}/`) : Object.hasOwn(entry, "entrypoint")) {
