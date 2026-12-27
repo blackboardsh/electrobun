@@ -378,7 +378,7 @@ jobs:
             build-essential \
             cmake \
             pkg-config \
-            xvfb xauth libxtst6 dbus-x11 dunst libglib2.0-bin openbox zenity x11-utils desktop-file-utils \
+            xvfb xauth libxtst6 dbus-x11 dunst libglib2.0-bin openbox zenity x11-utils xdotool x11-xserver-utils desktop-file-utils \
             mesa-utils mesa-vulkan-drivers vulkan-tools
 
       - name: Configure Namespace compiler and dependency cache
@@ -506,6 +506,11 @@ jobs:
       - name: Verify Spark X11 exposure recovery
         if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/fixture/exposure/check.sh') != '')
         run: bash package/src/hop/native/fixture/exposure/check.sh package/dist
+
+      - name: Verify Linux Spark scene idle and input
+        if: matrix.platform == 'linux' && matrix.arch == 'x64' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/hop/native/fixture/scene/check.sh') != '')
+        timeout-minutes: 6
+        run: ZIG="$PWD/package/vendors/zig/zig" bash package/src/hop/native/fixture/scene/check.sh package/dist
 
       # Keep the matching original Mach-O files for atos and crash reports.
       # Separate from the electrobun-* release publication pattern.
