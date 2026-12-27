@@ -226,6 +226,71 @@ test("the Linux host follows the registered picker, its storage grants, and ever
 	}
 });
 
+test("the Linux Spark host follows nested application and RPC probes only when launched", () => {
+	const native = src + "hop/native/";
+	const host = native + "test-linux.sh";
+	const app = native + "test-applications.sh";
+	const rpc = native + "test-rpc.mjs";
+	const unit = native + "applications_test.cpp";
+	const header = native + "applications.h";
+	const bridge = native + "rpc.js";
+	const current = trackedFiles(host, app, rpc);
+	current.files.set(header, "");
+	current.files.set(unit, '#include "applications.h"');
+	current.files.set(bridge, "");
+	current.files.set("unrelated/rpc.js", "");
+	const old = { revision: "before", files: new Map([...current.files, [host, "# no application or RPC command"]]) };
+	for (const chain of [[header, unit, app, host], [bridge, rpc, host]]) {
+		for (const [base, head] of [[old, current], [current, old]]) {
+			const result = analyze(base, head, [chain[0]]);
+			const probe = result.recommendations.find(r => r.suite === "spark-host");
+			assert.deepEqual(probe?.chain, chain);
+			assert.equal(probe.revision, current.revision);
+			assert.equal(probe.platform, "linux");
+			assert.ok(result.testFiles.includes(host));
+		}
+	}
+	assert.deepEqual(targets(analyze(old, current, ["unrelated/rpc.js"]), "spark-host"), []);
+	const headerFile = native + "software.h";
+	const unitFile = native + "software_test.cpp";
+	const before = { revision: "manual", files: new Map([[headerFile, ""], [unitFile, '#include "software.h"'],
+		[host, "# c++ software_test.cpp"]]) };
+	const after = { revision: "registered", files: new Map([...before.files, [host, 'c++ -std=c++17 software_test.cpp -o "$work/software"']]) };
+	const software = analyze(before, after, [headerFile]).recommendations.find(r => r.suite === "spark-host");
+	assert.equal(software.revision, "registered");
+	assert.deepEqual(software.chain, [headerFile, unitFile, host]);
+});
+
+test("WebKit partition checks follow generated mask filenames and focus follows its workflow registration", () => {
+	const linux = src + "native/linux/";
+	const script = "package/scripts/test-linux-webkit-partitions.mjs";
+	const focus = linux + "tests/run_webkit_focus.sh";
+	const workflow = ".github/workflows/spark-host.yml";
+	const current = trackedFiles(script);
+	for (const name of ["webkit_mask", "webkit_mask_region", "webkit_partition_context", "notifications", "webkit_focus"]) {
+		current.files.set(linux + name + ".h", "");
+		current.files.set(linux + "tests/" + name + "_test.cpp", '#include "../' + name + '.h"');
+	}
+	current.files.set(focus, 'c++ webkit_focus_test.cpp');
+	current.files.set(workflow, "run: dbus-run-session -- bash " + focus);
+	const old = { revision: "local", files: new Map([...current.files, [workflow, "# run: bash " + focus]]) };
+	for (const name of ["webkit_mask", "webkit_mask_region", "webkit_partition_context", "notifications"]) {
+		const header = linux + name + ".h";
+		const result = analyze(old, current, [header]);
+		for (const suite of ["test:linux-webkit-partitions", "spark-host", "test:unit", "test:vm"]) {
+			assert.deepEqual(targets(result, suite), ["linux"], name + " " + suite);
+		}
+		assert.ok(result.testFiles.includes(script));
+		assert.equal(result.requiredCoverage, "full");
+		assert.ok(result.fallback.length);
+	}
+	const input = linux + "webkit_focus.h";
+	assert.deepEqual(targets(analyze(old, old, [input]), "spark-host"), []);
+	const registered = analyze(old, current, [input]);
+	assert.deepEqual(targets(registered, "spark-host"), ["linux"]);
+	assert.ok(registered.testFiles.includes(focus) && !registered.testFiles.includes(script));
+});
+
 test("the Linux host runs retained frame recovery and the SDK suite checks build-target arguments", () => {
 	const native = src + "hop/native/";
 	const device = native + "component_device.zig";

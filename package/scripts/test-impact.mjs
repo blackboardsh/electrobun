@@ -81,6 +81,12 @@ const windowsContracts = new Set(["windows-release-validation", "windows-signing
 	"windows-msvc-environment", "updater-lifecycle-target"].map(name => "package/scripts/" + name + ".test.mjs"));
 const sparkSockets = src + "hop/native/test-sockets.mjs";
 const linuxSpark = src + "hop/native/test-linux.sh";
+const linuxApplications = src + "hop/native/test-applications.sh";
+const linuxRpc = src + "hop/native/test-rpc.mjs";
+const sparkHostWorkflow = ".github/workflows/spark-host.yml";
+const webkitPartitions = "package/scripts/test-linux-webkit-partitions.mjs";
+const webkitLifecycle = "package/scripts/test-webkit-lifecycle.mjs";
+const webkitFocus = native + "linux/tests/run_webkit_focus.sh";
 const sparkTemplates = "templates/test-hop.mjs";
 const sparkTemplateSources = ["main.ts", "cube.ts", "artwork.ts", "shaders.ts", "electrobun.config.ts"];
 const kitchenCompile = "kitchen/src/spark/compile.mjs";
@@ -88,6 +94,7 @@ const observationTasks = new Map();
 // These names are either generated inside a scratch project or covered
 // by the exact fixture paths below. Skip broad basename matching for them.
 const skipBasenames = new Map([
+	[linuxRpc, ["rpc.js"]],
 	["package/scripts/validate-native-devkit.test.mjs", ["build.ts", "cottontail-version.ts",
 		"verify-macho-deployment-target.js", "verify-macho-code-signing.js", "verify-linux-elf-abi.js"]],
 	[sparkTemplates, [...sparkTemplateSources, "view.html", "index.ts", "thunder.ts", "thumper.ts"]],
@@ -115,7 +122,7 @@ function desktopBridge(file) {
 	const name = path.basename(file).split(".")[0];
 	return desktopHeaders.has(name) || /^(?:webview2?|webkit|cef|session)_(?:downloads?|output|resources|network)(?:_|$)/.test(name);
 }
-const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|x11_event_source|cef_parent_lifetime|tray_menu|image_codec|clipboard_formats|webkit_overlay)\.sh$/;
+const linuxHarness = /^package\/src\/native\/linux\/tests\/run_(?:webkit_output|native_file_drag|system_appearance|power|ui_frame|x11_event_source|cef_parent_lifetime|tray_menu|image_codec|clipboard_formats|webkit_overlay|webkit_focus)\.sh$/;
 const linuxFrame = native + "linux/tests/run_ui_frame.sh";
 const linuxX11Source = native + "linux/tests/run_x11_event_source.sh";
 const linuxCefParent = native + "linux/tests/run_cef_parent_lifetime.sh";
@@ -223,7 +230,7 @@ featureEdges.push(
 	[bindingSource, bindingBench], [perfRunner, bindingBench],
 	// The scene diagnostic substitutes the mapped buffer and final sink.
 	// Request it for changes to the real caller as well as the compiled fixture.
-	...[perfRunner, sceneSource, ".github/actions/spark-scene/action.yml", ".github/workflows/spark-host.yml",
+	...[perfRunner, sceneSource, ".github/actions/spark-scene/action.yml", sparkHostWorkflow,
 		src + "hop/native/platform.cpp", src + "hop/native/presenter.zig", src + "hop/native/component_device.zig"]
 		.map(name => [name, sceneBench]),
 );
@@ -499,7 +506,8 @@ function snapshot(cwd, commit) {
 		const file = record.slice(i + 1);
 		if (file.startsWith("templates/") || featureInputs.has(file) || file.startsWith("kitchen/src/spark/")) inputPaths.add(file);
 		return { file, mode, oid };
-	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) || file === releaseWorkflow) && mode.startsWith("100"));
+	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file) ||
+		file === releaseWorkflow || file === sparkHostWorkflow) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
 		cwd, input: entries.map(e => e.oid + "\n").join(""), maxBuffer: 64 << 20,
@@ -520,7 +528,7 @@ function snapshot(cwd, commit) {
 
 // Local probes can predate release registration. Check command lines,
 // not hashFiles guards, comments or a neighboring step's desktop shell.
-function releaseProbeEdges(files, edge) {
+function workflowProbeEdges(files, edge) {
 	for (const step of files.get(releaseWorkflow)?.split(/^[ \t]*- name:/m) ?? []) {
 		for (const line of step.split("\n")) {
 			const command = line.trim().replace(/^run:\s*/, "").replace(/^ZIG="[^"]*"\s+/, "");
@@ -536,6 +544,13 @@ function releaseProbeEdges(files, edge) {
 	}
 	if (files.has(linuxCefUnit) && files.get(checkRelease)?.includes("scripts/test-linux-cef-lifecycle.test.mjs")) {
 		edge(checkRelease, linuxCefUnit);
+	}
+	for (const line of files.get(sparkHostWorkflow)?.split("\n") ?? []) {
+		const runner = /(?:^|\s)(?:bash|sh|node)\s+(package\/[\w./-]+)/.exec(line.split("#", 1)[0])?.[1];
+		if (runner && files.has(runner) &&
+			([linuxSpark, sparkSockets, webkitPartitions, webkitLifecycle].includes(runner) || linuxHarness.test(runner))) {
+			edge(sparkHostWorkflow, runner);
+		}
 	}
 }
 
@@ -553,7 +568,7 @@ function reverseGraph(files, inputPaths) {
 	for (const [input, output] of externalEdges) edge(input, output);
 	// A new host or fixture must not be attributed to a revision before it existed.
 	for (const [input, output] of featureEdges) if (files.has(output)) edge(input, output);
-	releaseProbeEdges(files, edge);
+	workflowProbeEdges(files, edge);
 	// The guest compiler reads a fixed list from each Spark template. HTML
 	// is recorded by path only, so it never enters the source parser below.
 	if (files.has(sparkTemplates)) {
@@ -602,10 +617,17 @@ function reverseGraph(files, inputPaths) {
 			const candidate = path.join(path.dirname(file), relative);
 			if (files.has(candidate) || candidate === preload) edge(candidate, file);
 		}
-		// Guest strings and the indexed scene test are compiled by filename.
-		// A native fixture can exist before its Linux registration.
-		if (file === linuxSpark) {
-			for (const [, relative] of body.matchAll(/(?:^|[\s"'=])([\w./-]+\.(?:zig|cpp))\b/g)) local(relative);
+		// Follow local sources and nested shell/Node commands only when
+		// registered by that revision's host runner.
+		if (file === linuxSpark || file === linuxApplications) {
+			for (const [, relative] of body.replace(/#.*/g, "").matchAll(/(?:^|[\s"'=])([\w./-]+\.(?:zig|cpp|sh|mjs))\b/g)) local(relative);
+		}
+		if (file === linuxRpc) local("rpc.js");
+		if (file === webkitPartitions) {
+			// The mask loop constructs two compiler arguments from fixture stems.
+			for (const [, name] of body.matchAll(/["'](webkit_mask(?:_region)?)["']/g)) {
+				local("../src/native/linux/tests/" + name + "_test.cpp");
+			}
 		}
 		if (/\.(c|m|cc|mm|cpp|h|hpp|inc)$/.test(file)) {
 			for (const [, relative] of body.matchAll(/^\s*#\s*(?:include|import)\s*"([^"]+)"/gm)) {
@@ -829,8 +851,12 @@ export function analyze(base, head, changed) {
 				}
 				if (file === winRunner || file === "package/scripts/test-windows-native-harness.test.mjs") probe("windows-native-harness", ["win"]);
 				if (file === "scripts/test-spark-webview2.mjs") probe("spark-host", ["win"]);
-				if ((linuxHarness.test(file) && file !== linuxCefParent) || file === "package/scripts/test-webkit-lifecycle.mjs" ||
-					file === linuxSpark) {
+				if (file === webkitPartitions) {
+					for (const suite of ["test:linux-webkit-partitions", "test:unit", "test:vm"]) probe(suite, ["linux"]);
+				}
+				if ((linuxHarness.test(file) && file !== linuxCefParent &&
+					(file !== webkitFocus || graph.consumers.get(sparkHostWorkflow)?.has(file))) ||
+					file === webkitLifecycle || file === webkitPartitions || file === linuxSpark) {
 					probe("spark-host", ["linux"]);
 				}
 				if (file === src + "browser/hop/test-view-lifecycle.mjs" || file === sparkRunner || file === sparkTemplates ||
@@ -862,7 +888,7 @@ export function analyze(base, head, changed) {
 								(file === sparkSidecars && next === sparkSidecarContract) ||
 								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === sparkRays && next === sparkKitchen) ||
-								(file === sparkSockets && next === linuxSpark)) && !parents.has(next)) {
+								((file === sparkSockets || file === linuxRpc) && next === linuxSpark)) && !parents.has(next)) {
 								parents.set(next, file);
 							}
 						}
