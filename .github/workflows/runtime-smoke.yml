@@ -47,7 +47,7 @@ jobs:
       - name: SDK policies and native partition isolation
         run: |
           hutch src/preload/build.ts
-          node scripts/run-bun-test.js src/shared/partition-context.test.ts src/shared/native-compile-flags.test.ts src/shared/windows-webview-socket-lifecycle.test.ts
+          node scripts/run-bun-test.js src/shared/partition-context.test.ts src/shared/native-compile-flags.test.ts src/shared/windows-webview-socket-lifecycle.test.ts src/sdks/main/core/menuOwners.test.ts
           hutch src/sdks/main/__tests__/desktop.fixture.ts
       - name: Core unit tests plus filesystem probe counts
         if: ${{ !cancelled() }}
