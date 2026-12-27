@@ -10557,6 +10557,24 @@ extern "C" uint32_t electrobunNativeStartWebviewOutput(uint32_t viewId, uint32_t
   });
 }
 
+extern "C" uint32_t electrobunNativeGetWebviewOutputDocument(uint32_t viewId, uint64_t *document) {
+  if (!document) return 5;
+  *document = 0;
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view) {
+    return electrobun::getWebviewOutputDocument(view, document);
+  });
+}
+
+extern "C" uint32_t electrobunNativeStartWebviewOutputForDocument(uint32_t viewId,
+    uint64_t document, uint32_t kind, const EBPageSettings *settings, uint64_t token,
+    EBWebviewOutputDone done) {
+  if (!document) return 5;
+  return accessOutputWebview(viewId, ^uint32_t(WKWebView *view) {
+    return electrobun::startWebviewOutput(view, kind, settings, token, done,
+        []() { return NSPrintPanel.printPanel; }, document);
+  });
+}
+
 extern "C" void electrobunNativeCancelWebviewOutput(uint64_t token) {
   runOnMainThreadAsyncVoid(^{ electrobun::cancelWebviewOutput(token); });
 }

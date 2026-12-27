@@ -5,11 +5,13 @@
 #include <cmath>
 
 // WebKit caches optional navigation selectors at delegate installation.
-// Request termination callbacks only while capturing a document, preserving
-// the usual recovery behavior for legacy views outside output operations.
+// Keep the legacy default recovery behavior unless a document is being
+// captured or the host has opted this view into document identity checks.
 @class EBWebviewOutput;
 @interface EBOutputNavigation : EBWebviewLifecycle
 @property(nonatomic) BOOL committedDocument;
+@property(nonatomic) uint64_t documentID;
+@property(nonatomic) BOOL tracksDocument;
 @property(nonatomic) BOOL observesTermination;
 @property(nonatomic) BOOL restoringLegacyDelegate;
 @property(nonatomic, weak) EBWebviewOutput *output;
@@ -41,6 +43,10 @@ static NSMutableDictionary<NSNumber *, EBWebviewOutput *> *webviewOutputs() {
 - (BOOL)respondsToSelector:(SEL)selector {
   if (selector == @selector(webViewWebContentProcessDidTerminate:) ||
       selector == @selector(webView:didStartProvisionalNavigation:)) {
+    if (self.tracksDocument) {
+      if (selector == @selector(webViewWebContentProcessDidTerminate:)) self.observesTermination = YES;
+      return YES;
+    }
     if (self.output) return YES;
     // Core may install a transient lifecycle handler immediately before
     // output begins. Remember what WebKit actually requested at binding.
@@ -53,11 +59,15 @@ static NSMutableDictionary<NSNumber *, EBWebviewOutput *> *webviewOutputs() {
 }
 
 - (void)invalidateOutput {
+  self.documentID = 0;
   self.committedDocument = NO;
   [self.output finish:3 data:nil];
 }
 
 - (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)navigation {
+  // The previous page can remain visible if this load fails. Preserve
+  // unguarded output on that page, but never restore an old ticket.
+  self.documentID = 0;
   [self.output finish:3 data:nil];
   [super webView:view didStartProvisionalNavigation:navigation];
 }
@@ -65,8 +75,21 @@ static NSMutableDictionary<NSNumber *, EBWebviewOutput *> *webviewOutputs() {
 - (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)navigation {
   // Same-URL reloads are also new main documents.
   [self invalidateOutput];
+  // Main-queue only. Never recycle a ticket, even if a view ID is reused.
+  static uint64_t serial = 0;
   self.committedDocument = self.isLiveLifecycleSource;
+  if (self.committedDocument && serial != UINT64_MAX) self.documentID = ++serial;
   [super webView:view didCommitNavigation:navigation];
+}
+
+- (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)navigation
+    withError:(NSError *)error {
+  // The superclass routes provisional failures through this method too.
+  if (!_loading || _currentNavigation == navigation) {
+    self.documentID = 0;
+    [self.output finish:3 data:nil];
+  }
+  [super webView:view didFailNavigation:navigation withError:error];
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
@@ -197,13 +220,43 @@ static inline void closeWebviewOutputs() {
     [request finish:3 data:nil];
 }
 
+static inline bool matchesOutputDocument(WKWebView *view, EBOutputNavigation *navigation,
+                                         uint64_t document) {
+  return navigation.isLiveLifecycleSource && !view.loading && view.navigationDelegate == navigation &&
+         navigation.committedDocument && document && navigation.documentID == document;
+}
+
+static inline uint32_t getWebviewOutputDocument(WKWebView *view, uint64_t *document) {
+  if (!document) return 5;
+  *document = 0;
+  EBOutputNavigation *navigation = (EBOutputNavigation *)view.navigationDelegate;
+  if (![navigation isKindOfClass:EBOutputNavigation.class] || !navigation.isLiveLifecycleSource) return 6;
+  uint64_t candidate = navigation.documentID;
+  if (!matchesOutputDocument(view, navigation, candidate)) return 8;
+  if (!navigation.tracksDocument) {
+    // WebKit caches optional callbacks when binding its delegate. Observe
+    // termination even between capture and a later guarded output request.
+    navigation.tracksDocument = YES;
+    if (!navigation.observesTermination) {
+      view.navigationDelegate = nil;
+      view.navigationDelegate = navigation;
+    }
+    if (!matchesOutputDocument(view, navigation, candidate)) return 8;
+  }
+  *document = candidate;
+  return 0;
+}
+
 static inline uint32_t startWebviewOutput(WKWebView *view, uint32_t kind,
     const EBPageSettings *settings, uint64_t token, EBWebviewOutputDone done,
-    EBMakePrintPanel factory = []() { return NSPrintPanel.printPanel; }) {
+    EBMakePrintPanel factory = []() { return NSPrintPanel.printPanel; },
+    uint64_t document = 0) {
   if (!token || !done || (kind != 1 && kind != 2 && kind != 4)) return 5;
   if (settings && kind != 1) return 1;
   EBOutputNavigation *navigation = (EBOutputNavigation *)view.navigationDelegate;
   if (![navigation isKindOfClass:EBOutputNavigation.class] || !navigation.isLiveLifecycleSource) return 6;
+  if (document && (!navigation.tracksDocument || !matchesOutputDocument(view, navigation, document)))
+    return 3;
   if (!navigation.committedDocument || view.loading || navigation.output ||
       webviewOutputs()[@(token)]) return 8;
   if (kind == 4) {
@@ -228,11 +281,17 @@ static inline uint32_t startWebviewOutput(WKWebView *view, uint32_t kind,
       info.leftMargin = settings->marginLeft;
     }
   }
+  // AppKit preparation (notably print panel construction) can reenter.
+  // Reject before publishing the job, so a stale ticket cannot call done.
+  if (document) {
+    if (!matchesOutputDocument(view, navigation, document)) return 3;
+    if (navigation.output || webviewOutputs()[@(token)]) return 8;
+  }
   request.token = token;
   request.done = done;
   request.view = view;
   request.navigation = navigation;
-  request.refreshDelegate = !navigation.observesTermination;
+  request.refreshDelegate = !navigation.tracksDocument && !navigation.observesTermination;
   navigation.output = request;
   webviewOutputs()[@(token)] = request;
   @try {

@@ -37,6 +37,7 @@ static void expect(uint64_t token, uint32_t status) {
 // No system panel or printer is ever created. The real WebKit view is
 // subclassed to ensure even an accidental submission hits the fake operation.
 static unsigned submitted;
+static void (^duringPreparation)();
 static NSPrintInfo *offered;
 static void (^respond)(NSPrintPanelResult);
 @interface MockPanel : NSObject
@@ -49,7 +50,10 @@ static void (^respond)(NSPrintPanelResult);
   respond = handler;
 }
 @end
-static NSPrintPanel *mockPanel() { return (NSPrintPanel *)[MockPanel new]; }
+static NSPrintPanel *mockPanel() {
+  if (duringPreparation) duringPreparation();
+  return (NSPrintPanel *)[MockPanel new];
+}
 
 @interface MockOperation : NSObject
 @property(nonatomic) BOOL showsPrintPanel;
@@ -166,6 +170,52 @@ int main() {
     waitFor(^BOOL { return !view.loading; });
     view.reply(nil,nil);
     assert(!finished.load() && !navigation.observesTermination);
+    // The user may keep a Save As panel open across an arbitrary number
+    // of navigation changes. Only the captured document can start output.
+    uint64_t first = 0, repeated = 0, second = 0;
+    assert(getWebviewOutputDocument(view, &first) == 0 && first);
+    assert(getWebviewOutputDocument(view, &repeated) == 0 && repeated == first);
+    assert(navigation.observesTermination);
+    [view loadHTMLString:@"<body>same URL again</body>" baseURL:nil];
+    waitFor(^BOOL { return !view.loading && navigation.documentID && navigation.documentID != first; });
+    assert(getWebviewOutputDocument(view, &second) == 0 && first != second);
+    assert(startWebviewOutput(view, 2, nullptr, 11, done, mockPanel, first) == 3);
+    assert(!webviewOutputs().count && !finished.load());
+
+    auto other = [[OutputTestView alloc] initWithFrame:view.bounds configuration:config];
+    auto otherNavigation = [EBOutputNavigation new];
+    other.navigationDelegate = otherNavigation;
+    [other loadHTMLString:@"<body>another view</body>" baseURL:nil];
+    waitFor(^BOOL { return otherNavigation.committedDocument && !other.loading; });
+    uint64_t foreign = 0;
+    assert(getWebviewOutputDocument(other, &foreign) == 0 && foreign != first && foreign != second);
+    assert(startWebviewOutput(view, 2, nullptr, 11, done, mockPanel, foreign) == 3);
+    assert(!webviewOutputs().count && !finished.load());
+    view.deferPDF = NO;
+    assert(startWebviewOutput(view, 2, nullptr, 11, done, mockPanel, second) == 0);
+    expect(11, 0);
+    assert([NSPDFImageRep imageRepWithData:encoded].pageCount > 0);
+
+    duringPreparation = ^{ [navigation webView:view didStartProvisionalNavigation:nil]; };
+    assert(startWebviewOutput(view, 1, nullptr, 12, done, mockPanel, second) == 3);
+    duringPreparation = nil;
+    assert(!webviewOutputs().count && !finished.load() && submitted == 1);
+    assert(getWebviewOutputDocument(view, &repeated) == 8 && !repeated);
+    assert(startWebviewOutput(view, 2, nullptr, 12, done, mockPanel, second) == 3);
+    [navigation webView:view didCommitNavigation:nil];
+    assert(getWebviewOutputDocument(view, &repeated) == 0);
+    [navigation webView:view didFailNavigation:nil
+               withError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]];
+    assert(startWebviewOutput(view, 2, nullptr, 12, done, mockPanel, repeated) == 3);
+    assert(getWebviewOutputDocument(view, &repeated) == 8 && !repeated);
+    // Explicit unguarded output remains available for the displayed page.
+    assert(startWebviewOutput(view, 2, nullptr, 13, done) == 0);
+    expect(13, 0);
+    [otherNavigation webViewWebContentProcessDidTerminate:other];
+    assert(startWebviewOutput(other, 2, nullptr, 12, done, mockPanel, foreign) == 3);
+    assert(getWebviewOutputDocument(other, &repeated) == 8 && !repeated);
+    assert(!webviewOutputs().count && !finished.load());
+    other.navigationDelegate = nil;
     view.navigationDelegate = nil;
     puts("WebKit output passed (in-memory PDF, hidden PNG, simulated print)");
   }
