@@ -53,10 +53,25 @@ jobs:
           (cd package/src/launcher && zig build -Doptimize=ReleaseSafe --summary all)
           (cd package/src/core && zig build -Doptimize=ReleaseSafe --summary all)
       - name: Exercise abrupt exit, replacement, low-descriptor and legacy paths
+        id: lifetimes
         run: |
           python3 -u package/src/core/test-sidecar-owner.py \
             package/src/launcher/zig-out/bin/launcher \
             package/src/core/zig-out/lib/libElectrobunSidecars.${{ matrix.suffix }}
+      - name: Diagnose a failed Linux lifetime fixture
+        if: failure() && steps.lifetimes.outcome == 'failure' && runner.os == 'Linux'
+        run: |
+          grep '^Seccomp:' /proc/self/status
+          readelf -lW package/src/launcher/zig-out/bin/launcher | grep interpreter || true
+          readelf -lW package/src/core/zig-out/lib/libElectrobunSidecars.so | grep TLS || true
+          if ! command -v strace; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq strace
+          fi
+          trap 'tail -160 "$RUNNER_TEMP/trace"' EXIT
+          strace -f -e trace=pidfd_open,eventfd2,clone,clone3,sendmsg,recvmsg,waitid,wait4,kill -s 8 \
+            -o "$RUNNER_TEMP/trace" python3 -u package/src/core/test-sidecar-owner.py \
+            package/src/launcher/zig-out/bin/launcher package/src/core/zig-out/lib/libElectrobunSidecars.so
       - name: Run launcher and sidecar tests
         run: |
           (cd package/src/launcher && zig build test -Doptimize=ReleaseSafe --summary all)
