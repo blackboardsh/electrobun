@@ -30,6 +30,7 @@ pub fn Output(comptime Host: type) type {
             handler: []const u8 = "",
             callback: Callback = undefined,
             settings: ?Settings = null,
+            document: u64 = 0,
             dialog: u64 = 0,
             output: u64 = 0,
             cancelled: bool = false,
@@ -54,7 +55,11 @@ pub fn Output(comptime Host: type) type {
 
         pub fn capabilities(id: i32) i32 {
             const source = Host.resolve(id, false) catch return 0;
-            return flags(source.view) catch 0;
+            const caps = flags(source.view) catch return 0;
+            if (caps & (2 | 4) != 0) {
+                _ = Host.backend().getWebviewOutputDocument(source.view) catch return caps & ~@as(i32, 2 | 4 | 16);
+            }
+            return caps;
         }
 
         pub fn request(id: i32, op: i32, handler: []const u8, options: []const u8, callback: Callback) i32 {
@@ -75,7 +80,10 @@ pub fn Output(comptime Host: type) type {
             for (jobs) |job| if (job.handle == id) return -8;
             for (&jobs) |*job| {
                 if (job.handle != 0) continue;
-                job.* = .{ .handle = id, .source = source, .kind = kind, .handler = handler, .settings = settings, .callback = callback };
+                // Capture native document identity while accepting the request.
+                // A delayed lifecycle event can leave the observed epoch stale.
+                const document = if (kind == .print) 0 else Host.backend().getWebviewOutputDocument(source.view) catch |err| return -windows.status(err);
+                job.* = .{ .handle = id, .source = source, .kind = kind, .handler = handler, .settings = settings, .callback = callback, .document = document };
                 if (!schedule()) {
                     job.* = .{};
                     return -8;
@@ -148,8 +156,12 @@ pub fn Output(comptime Host: type) type {
                     // A modal dialog can pump navigation events. Drain Core
                     // again and compare the original epoch before exporting.
                     try verify(job);
+                    // The renderer checks the original ticket atomically with
+                    // starting output, even on same-URL document replacement.
+                    job.output = try core.startWebviewOutputForDocument(src.view, job.document, options, wake);
+                } else {
+                    job.output = try core.startWebviewOutput(src.view, options, wake);
                 }
-                job.output = try core.startWebviewOutput(src.view, options, wake);
             }
             if (job.cancelled) try core.cancelWebviewOutput(src.view, job.output);
             core.readWebviewOutput(src.view, job.output) catch |err| {
@@ -215,6 +227,9 @@ test "output binds the private destination to one document and releases tokens o
         const Engine = Output(@This());
         var host: @This() = .{};
         var epoch: u64 = 8;
+        var ticket: u64 = 0x8000000000000011;
+        var supported = true;
+        var guarded: usize = 0;
         var selected = false;
         var changed = false;
         var complete = false;
@@ -234,6 +249,11 @@ test "output binds the private destination to one document and releases tokens o
         fn webviewOutputCapabilities(_: *@This(), view: u32) !eb.WebviewOutputCapabilities {
             try t.expectEqual(400, view);
             return .{ .print = true, .pdf = true, .snapshot = false, .pdf_settings = true, .print_settings = false, .print_dialog_only = true };
+        }
+        fn getWebviewOutputDocument(_: *@This(), view: u32) !u64 {
+            try t.expectEqual(400, view);
+            if (!supported) return error.Unavailable;
+            return ticket;
         }
         fn saveAs(_: *@This(), win: u32, opts: eb.SaveAsOptions, wake: eb.SaveAsWakeHandler) !u64 {
             try t.expectEqual(900, win);
@@ -255,12 +275,15 @@ test "output binds the private destination to one document and releases tokens o
         fn releaseSaveAs(_: *@This(), _: u32, _: u64) !void {
             dialogs -= 1;
         }
-        fn startWebviewOutput(_: *@This(), view: u32, opts: eb.WebviewOutputOptions, wake: eb.WebviewOutputWakeHandler) !u64 {
-            try t.expect(view == 400 and dialogs == 0);
-            if (opts.kind == .print) {
-                try t.expect(opts.path == null and opts.settings == null);
-                return error.WouldBlock;
-            }
+        fn startWebviewOutput(_: *@This(), view: u32, opts: eb.WebviewOutputOptions, _: eb.WebviewOutputWakeHandler) !u64 {
+            try t.expect(view == 400 and dialogs == 0 and opts.kind == .print);
+            try t.expect(opts.path == null and opts.settings == null);
+            return error.WouldBlock;
+        }
+        fn startWebviewOutputForDocument(_: *@This(), view: u32, document: u64, opts: eb.WebviewOutputOptions, wake: eb.WebviewOutputWakeHandler) !u64 {
+            try t.expect(view == 400 and dialogs == 0 and opts.kind == .pdf);
+            guarded += 1;
+            if (document != ticket) return error.Cancelled;
             try t.expectEqualStrings(&path, opts.path.?);
             try t.expectEqual(612, opts.settings.?.width);
             starts += 1;
@@ -284,6 +307,11 @@ test "output binds the private destination to one document and releases tokens o
     const engine = Fake.Engine;
     defer engine.shutdown();
     const settings = std.mem.asBytes(&[6]f64{ 612, 792, 36, 36, 36, 36 });
+    Fake.supported = false;
+    try t.expectEqual(33, engine.capabilities(7));
+    try t.expectEqual(-1, engine.request(7, 2, "done", settings, Fake.callback));
+    try t.expectEqual(0, Fake.dialogs);
+    Fake.supported = true;
     try t.expectEqual(51, engine.capabilities(7));
     try t.expectEqual(-1, engine.request(7, 4, "done", &.{}, Fake.callback));
     try t.expectEqual(-1, engine.request(7, 1, "done", settings, Fake.callback));
@@ -311,8 +339,10 @@ test "output binds the private destination to one document and releases tokens o
     try t.expectEqual(1, Fake.releases);
     try t.expectEqual(2, Fake.callbacks);
     try t.expectEqual(0, Fake.result);
+    Fake.supported = false;
     try t.expectEqual(0, engine.request(7, 1, "done", &.{}, Fake.callback));
     engine.drain(null);
+    Fake.supported = true;
     try t.expectEqual(-8, Fake.result);
     try t.expectEqual(0, engine.request(7, 2, "done", settings, Fake.callback));
     try t.expectEqual(0, engine.cancel(7));
@@ -320,4 +350,20 @@ test "output binds the private destination to one document and releases tokens o
     try t.expectEqual(-3, Fake.result);
     try t.expectEqual(4, Fake.callbacks);
     try t.expectEqual(1, Fake.starts);
+
+    // The native page changed after the prompt opened but the lifecycle
+    // queue still reports the same epoch. Never retry an unguarded start.
+    Fake.selected = false;
+    try t.expectEqual(0, engine.request(7, 2, "done", settings, Fake.callback));
+    engine.drain(null);
+    try t.expectEqual(1, Fake.dialogs);
+    Fake.ticket += 1;
+    Fake.selected = true;
+    engine.drain(null);
+    try t.expectEqual(-3, Fake.result);
+    try t.expectEqual(5, Fake.callbacks);
+    try t.expectEqual(0, Fake.dialogs);
+    try t.expectEqual(2, Fake.guarded);
+    try t.expectEqual(1, Fake.starts);
+    try t.expectEqual(1, Fake.releases);
 }
