@@ -319,9 +319,14 @@ function snapshot(cwd, commit) {
 	return { revision, files, inputPaths };
 }
 
+// Limit candidate edges before de-duplication. Reading a fixture by basename
+// can fan out to many files, even when very few unique edges would survive.
+const denseGraph = new Error("Too many dependency edges. No advisory evidence. Retain full coverage.");
 function reverseGraph(files) {
+	let remainingEdges = 100_000;
 	const consumers = new Map();
 	function edge(input, output) {
+		if (--remainingEdges < 0) throw denseGraph;
 		if (!consumers.has(input)) consumers.set(input, new Set());
 		consumers.get(input).add(output);
 	}
@@ -404,25 +409,56 @@ function report() {
 		fallback: [], recommendations: [], testFiles: [] };
 }
 
+// Retain one predecessor per node. Copying each path as the walk grows
+// takes quadratic space on long import chains. Only emit winning paths.
+function reasonChain(parents, file) {
+	const chain = [];
+	for (let cursor = file; cursor !== null; cursor = parents.get(cursor)) chain.push(cursor);
+	return chain.reverse();
+}
+
 // Keep both trees separate so an old edge cannot be combined with an unrelated new edge.
 export function analyze(base, head, changed) {
 	const result = { ...report(), base: base.revision, head: head.revision, changed };
-	const suites = new Map();
-	const tests = new Set();
-	const fallback = new Set();
+	// Policy and analysis limits serve different purposes. A large release
+	// still needs every test even when its dependency evidence fits the budget.
 	if (!changed.length || changed.length > 500) {
 		result.fallback.push("Empty or large diff. Retain full coverage.");
-		return result;
+		if (!changed.length) return result;
+		if (changed.length > 4096) {
+			result.fallback.push("Over 4096 changed paths. No advisory evidence.");
+			return result;
+		}
 	}
+	const suites = new Map();
+	const tests = new Set();
+	const fallback = new Set(result.fallback);
+	// Count visited nodes and outgoing edges across both trees, including
+	// repeated walks. Discard partial evidence if either tree exceeds a cap.
+	let remainingWork = 1_000_000;
 	for (const tree of [base, head]) {
-		const graph = reverseGraph(tree.files);
+		let graph;
+		try {
+			graph = reverseGraph(tree.files);
+		} catch (error) {
+			if (error !== denseGraph) throw error;
+			result.fallback.push(error.message);
+			return result;
+		}
 		for (const input of changed) {
 			if (!tree.files.has(input) && !tree.inputPaths?.has(input)) continue;
-			const paths = new Map([[input, [input]]]);
+			const parents = new Map([[input, null]]);
 			let classified = false;
 			let fixtureMatch = false;
-			for (const [file, chain] of paths) {
-				function suggest(suite, targets = platforms, fixtureOnly = false, reason = chain) {
+			for (const file of parents.keys()) {
+				const consumers = graph.get(file);
+				remainingWork -= 1 + (consumers?.size ?? 0);
+				if (remainingWork < 0) {
+					result.fallback.push("Dependency walk limit exceeded. No advisory evidence. Retain full coverage.");
+					return result;
+				}
+				let chain;
+				function suggest(suite, targets = platforms, fixtureOnly = false, extra) {
 					// Primary and secondary jobs are distinct in release.yml. Keep
 					// every architecture and the existing ordered Kitchen categories.
 					if (suite === "test:vm") suggest("architecture-checks", targets, fixtureOnly);
@@ -432,7 +468,8 @@ export function analyze(base, head, changed) {
 						const key = platform + "/" + suite;
 						const previous = suites.get(key);
 						if (!previous || (fixture.test(previous.chain[0]) && !fixture.test(input))) {
-							suites.set(key, { suite, platform, revision: tree.revision, chain: reason });
+							chain ??= reasonChain(parents, file);
+							suites.set(key, { suite, platform, revision: tree.revision, chain: extra ? [...chain, extra] : chain });
 						}
 					}
 				}
@@ -496,13 +533,13 @@ export function analyze(base, head, changed) {
 					// that OS's entire VM. Never treat it as a production import.
 					if (file !== input && /\.[mc]?[jt]sx?$/.test(file)) {
 						// Follow explicit aggregate test commands, never production code.
-						for (const next of graph.get(file) ?? []) {
+						for (const next of consumers ?? []) {
 							if ((next === winRunner || next === sparkRunner || next === macRunner ||
 								(file === sdkArchitecture && next === sdkArchitectureTest) ||
 								(file === updaterLifecycle && next === updaterFixture) ||
 								(file === sparkRays && next === sparkKitchen) ||
-								(file === sparkSockets && next === src + "hop/native/test-linux.sh")) && !paths.has(next)) {
-								paths.set(next, [...chain, next]);
+								(file === sparkSockets && next === src + "hop/native/test-linux.sh")) && !parents.has(next)) {
+								parents.set(next, file);
 							}
 						}
 						continue;
@@ -566,15 +603,15 @@ export function analyze(base, head, changed) {
 					suggest("template-acceptance");
 					suggest("desktop-smoke");
 				}
-				for (const next of graph.get(file) ?? []) {
+				for (const next of consumers ?? []) {
 					// A shared header can reach *both* platform fixtures. Attribute
 					// each before the walk de-duplicates their common Node launcher.
 					if (next === nativePresenters && presenterPlatforms.has(file)) {
-						suggest("spark-native-presenters", [presenterPlatforms.get(file)], true, [...chain, next]);
+						suggest("spark-native-presenters", [presenterPlatforms.get(file)], true, next);
 						tests.add(next);
 						continue;
 					}
-					if (!paths.has(next)) paths.set(next, [...chain, next]);
+					if (!parents.has(next)) parents.set(next, file);
 				}
 			}
 			if (!classified) fallback.add((fixtureMatch ? "Fixture-only coverage: " : "No mapped suite: ") + input);

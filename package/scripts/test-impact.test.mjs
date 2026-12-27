@@ -827,3 +827,61 @@ test("template source dependencies trigger local contracts as well as published 
 	assert.deepEqual(targets(change, "template-acceptance"), ["linux", "macos", "win"]);
 	assert.deepEqual(targets(analyze(tree, tree, [fixture]), "test:templates"), ["linux", "macos", "win"]);
 });
+
+test("a release over 500 paths keeps full fallback and both revisions' evidence beyond the cutoff", () => {
+	const common = Array.from({ length: 500 }, (_, i) => "templates/fixture/module-" + i + ".ts");
+	const files = new Map(common.map(file => [file, ""]));
+	const removed = src + "native/shared/old.h";
+	const added = src + "native/shared/new.h";
+	const bridge = src + "native/shared/bridge.h";
+	const oldWrapper = src + "native/linux/nativeWrapper.cpp";
+	const newWrapper = src + "native/macos/nativeWrapper.mm";
+	const base = { revision: "before", files: new Map(files).set(removed, "")
+		.set(bridge, '#include "old.h"').set(oldWrapper, '#include "../shared/bridge.h"') };
+	const head = { revision: "after", files: new Map(files).set(added, "")
+		.set(bridge, "").set(newWrapper, '#include "../shared/new.h"')
+		.set(src + "native/win/nativeWrapper.cpp", '#include "../shared/bridge.h"') };
+	assert.deepEqual(analyze(base, head, common).fallback, []);
+	const changed = [...common, removed, added];
+	const r = analyze(base, head, changed);
+	assert.equal(r.advisoryOnly, true);
+	assert.equal(r.requiredCoverage, "full");
+	assert.deepEqual(r.fallback, ["Empty or large diff. Retain full coverage."]);
+	assert.deepEqual(targets(r, "test:vm"), ["linux", "macos"], "never join the old and new halves of a path");
+	const before = r.recommendations.find(s => s.suite === "test:vm" && s.platform === "linux");
+	const after = r.recommendations.find(s => s.suite === "test:vm" && s.platform === "macos");
+	assert.deepEqual([before.revision, before.chain], ["before", [removed, bridge, oldWrapper]]);
+	assert.deepEqual([after.revision, after.chain], ["after", [added, newWrapper]]);
+	const union = new Set();
+	for (const batch of [common, [removed, added]]) {
+		for (const { platform, suite } of analyze(base, head, batch).recommendations) union.add(platform + "/" + suite);
+	}
+	assert.deepEqual(new Set(r.recommendations.map(s => s.platform + "/" + s.suite)), union);
+});
+
+test("advisory limits discard partial results and preserve the compared revisions", () => {
+	const core = src + "core/main.zig";
+	const fixture = src + "shared/native-symbol-contract.test.ts";
+	const base = { revision: "before", files: new Map([[core, ""], [fixture, ""]]) };
+	const head = { revision: "after", files: new Map() };
+	function limited(inputs, reason) {
+		const r = analyze(base, head, inputs);
+		assert.equal(r.requiredCoverage, "full");
+		assert.deepEqual([r.base, r.head, r.changed], [base.revision, head.revision, inputs]);
+		assert.ok(r.fallback.some(s => s.includes(reason)), r.fallback.join("\n"));
+		assert.deepEqual(r.recommendations, []);
+		assert.deepEqual(r.testFiles, []);
+	}
+	limited([core, ...Array.from({ length: 4096 }, (_, i) => "x" + i)], "4096");
+	// Repeated same-name lookups must be bounded even if the edges coalesce.
+	for (let i = 0; i < 320; i++) head.files.set(src + i + "/unit.ts", "");
+	head.files.set(fixture, '"unit.ts" '.repeat(320));
+	limited([core], "dependency edges");
+	// A small cycle-rich graph can fit the graph budget but exceed the
+	// separate traversal budget when many of its nodes are changed.
+	head.files.clear();
+	const names = Array.from({ length: 128 }, (_, i) => "module" + i + ".h");
+	const body = names.map(name => '#include "' + name + '"').join("\n");
+	for (const name of names) head.files.set(src + name, body);
+	limited([core, ...head.files.keys()], "walk limit");
+});
