@@ -40,6 +40,7 @@ static bool wgpuDebugEnabled() {
 #include "spell_check.h"
 #include "notifications.h"
 #include "login_item.h"
+#include "secret.h"
 #include "screen_api.h"
 #include "system_appearance.h"
 #include "clipboard.h"
@@ -10299,6 +10300,11 @@ static ElectrobunNotificationController *getNotificationController() {
     notificationController = [[ElectrobunNotificationController alloc] initWithCenter:center legacyCenter:legacy];
   }
   return notificationController;
+}
+
+extern "C" uint32_t electrobunNativeSecret(uint32_t op, const char *service,
+    const char *account, uint8_t *data, uint32_t dataLen, uint32_t *used) {
+  return electrobun::secrets::perform(op, service, account, data, dataLen, used);
 }
 
 static uint32_t accessLoginItem(electrobun::LoginOperation operation, uint32_t *state) {
