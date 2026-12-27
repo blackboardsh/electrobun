@@ -57,15 +57,31 @@ test("SDK projection, shader generators and their consuming native checks stay l
 	const stage = "package/scripts/stage-zig-sdk.mjs";
 	const sdkTest = "package/scripts/stage-zig-sdk.test.mjs";
 	const shaders = "package/scripts/stage-spark-shaders.mjs";
+	const shaderTest = "package/scripts/stage-spark-shaders.test.mjs";
+	const fixture = "package/scripts/stage-zig-sdk-fixture.mjs";
 	const gpu = src + "hop/native/";
 	const inputs = [shaders, gpu + "build-target.py", src + "ui-core/src/render/ui.wgsl",
 		gpu + "shader.py", gpu + "component_metal.h", gpu + "component_windows_frame.h"];
-	const tree = trackedFiles(stage, sdkTest, ...inputs, gpu + "component_metal_test.mm",
+	const tree = trackedFiles(stage, sdkTest, shaderTest, fixture, ".github/workflows/release.yml",
+		...inputs, gpu + "component_metal_test.mm",
 		gpu + "component_presenter.mm", gpu + "test-macos-presenters.sh");
+	// Before splitting out the shader producer the SDK test imported both
+	// modules directly. Both revision shapes must select the actual consumer.
+	const legacy = { ...tree, revision: "combined", files: new Map(tree.files) };
+	legacy.files.delete(fixture);
+	legacy.files.delete(shaderTest);
+	legacy.files.set(sdkTest, 'import "./stage-zig-sdk.mjs";\nimport "./stage-spark-shaders.mjs";');
 	for (const input of inputs) {
+		const previous = analyze(legacy, legacy, [input]);
+		assert.deepEqual(targets(previous, "spark-sdk"), ["linux"], input);
+		assert.ok(previous.testFiles.includes(sdkTest), input);
 		const r = analyze(tree, tree, [input]);
-		assert.deepEqual(targets(r, "spark-sdk"), ["linux"], input);
-		assert.ok(r.testFiles.includes(sdkTest));
+		const sdk = input !== shaders;
+		const generation = input !== gpu + "build-target.py";
+		assert.deepEqual(targets(r, "spark-sdk"), sdk ? ["linux"] : [], input);
+		assert.equal(r.testFiles.includes(sdkTest), sdk, input);
+		assert.deepEqual(targets(r, "spark-shader-generation"), generation ? ["linux"] : [], input);
+		assert.equal(r.testFiles.includes(shaderTest), generation, input);
 		assert.deepEqual(targets(r, "spark-native-build"), ["linux", "macos", "win"]);
 		if ([shaders, gpu + "shader.py", gpu + "component_metal.h", src + "ui-core/src/render/ui.wgsl"].includes(input)) {
 			assert.deepEqual(targets(r, "spark-metal-presenters"), ["macos"], input);
@@ -75,7 +91,12 @@ test("SDK projection, shader generators and their consuming native checks stay l
 	// This header is only named in the staging list, not the SDK test.
 	const header = gpu + "component_windows_frame.h";
 	const chain = analyze(tree, tree, [header]).recommendations.find(s => s.suite === "spark-sdk").chain;
-	assert.deepEqual(chain, [header, stage, sdkTest]);
+	assert.deepEqual(chain, [header, stage, fixture, sdkTest]);
+	assert.deepEqual(analyze(legacy, legacy, [header]).recommendations.find(s => s.suite === "spark-sdk").chain,
+		[header, stage, sdkTest]);
+	const split = analyze(legacy, tree, [shaders]);
+	assert.deepEqual(targets(split, "spark-sdk"), ["linux"]);
+	assert.deepEqual(targets(split, "spark-shader-generation"), ["linux"]);
 });
 
 test("delayed UI frame fixtures follow native headers and their real launch commands", () => {
