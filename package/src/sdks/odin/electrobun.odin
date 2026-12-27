@@ -1044,6 +1044,8 @@ ConfigureWebviewDownloadsFn :: proc "c" (u32, WebviewDownloadWakeHandler) -> u32
 ControlWebviewDownloadFn :: proc "c" (u32, u32, u32, cstring) -> u32
 WebviewOutputWakeHandler :: proc "c" (token: u64)
 WebviewOutputCapabilitiesFn :: proc "c" (u32, ^u32) -> u32
+GetWebviewOutputDocumentFn :: proc "c" (u32, ^u64) -> u32
+StartWebviewOutputForDocumentFn :: proc "c" (u32, u64, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
 StartWebviewOutputFn :: proc "c" (u32, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
 WebviewOutputCommandFn :: proc "c" (u32, u64) -> u32
 SaveAsWakeHandler :: proc "c" (token: u64)
@@ -1249,6 +1251,8 @@ Symbols :: struct {
 	electrobunReadWebviewDownload:          ReadWebviewLifecycleEventFn,
 	electrobunControlWebviewDownload:       ControlWebviewDownloadFn,
 	electrobunWebviewOutputCapabilities:    WebviewOutputCapabilitiesFn,
+	electrobunGetWebviewOutputDocument:     GetWebviewOutputDocumentFn,
+	electrobunStartWebviewOutputForDocument: StartWebviewOutputForDocumentFn,
 	electrobunStartWebviewOutput:           StartWebviewOutputFn,
 	electrobunReadWebviewOutput:            WebviewOutputCommandFn,
 	electrobunCancelWebviewOutput:          WebviewOutputCommandFn,
@@ -3844,11 +3848,54 @@ startWebviewOutput :: proc(
 	self: ^Core, webview_id: u32, kind: WebviewOutputKind, path := "",
 	settings: Maybe(WebviewPageSettings) = nil, wake: WebviewOutputWakeHandler = nil,
 ) -> (handle: WebviewOutputHandle, status: CoreStatus) {
-	s := &self.symbols
-	if s.electrobunStartWebviewOutput == nil || s.electrobunReadWebviewOutput == nil ||
-	   s.electrobunCancelWebviewOutput == nil || s.electrobunReleaseWebviewOutput == nil {
+	if self.symbols.electrobunStartWebviewOutput == nil || !can_finish_webview_output(self) {
 		return {}, .Unavailable
 	}
+	return begin_webview_output(self, webview_id, 0, kind, path, settings, wake)
+}
+
+@(private = "file")
+can_finish_webview_output :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunReadWebviewOutput != nil && s.electrobunCancelWebviewOutput != nil &&
+	       s.electrobunReleaseWebviewOutput != nil
+}
+
+@(private = "file")
+can_guard_webview_output :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunGetWebviewOutputDocument != nil && s.electrobunStartWebviewOutputForDocument != nil &&
+	       can_finish_webview_output(self)
+}
+
+// Capture the committed document before Save As or another async prompt.
+// The opaque ticket needs no release. WouldBlock means the view is unstable.
+getWebviewOutputDocument :: proc(self: ^Core, webview_id: u32) -> (document: u64, status: CoreStatus) {
+	if !can_guard_webview_output(self) { return 0, .Unavailable }
+	if webview_id == 0 { return 0, .InvalidHandle }
+	status = core_status(self.symbols.electrobunGetWebviewOutputDocument(webview_id, &document))
+	if status != .Ok { return 0, status }
+	if document == 0 { return 0, .Failed }
+	return document, .Ok
+}
+
+// Same lifetime as startWebviewOutput. Navigation, even a same-URL reload,
+// invalidates the ticket. Never retry a cancelled operation without a ticket.
+startWebviewOutputForDocument :: proc(
+	self: ^Core, webview_id: u32, document: u64, kind: WebviewOutputKind, path := "",
+	settings: Maybe(WebviewPageSettings) = nil, wake: WebviewOutputWakeHandler = nil,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	if document == 0 { return {}, .InvalidArgument }
+	if !can_guard_webview_output(self) { return {}, .Unavailable }
+	return begin_webview_output(self, webview_id, document, kind, path, settings, wake)
+}
+
+@(private = "file")
+begin_webview_output :: proc(
+	self: ^Core, webview_id: u32, document: u64, kind: WebviewOutputKind, path: string,
+	settings: Maybe(WebviewPageSettings), wake: WebviewOutputWakeHandler,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	s := &self.symbols
 	if webview_id == 0 { return {}, .InvalidHandle }
 	if kind == .PrintDialog {
 		if path != "" { return {}, .InvalidArgument }
@@ -3880,7 +3927,11 @@ startWebviewOutput :: proc(
 	}
 	defer if destination != nil { delete(destination, self.allocator) }
 	token: u64
-	status = core_status(s.electrobunStartWebviewOutput(webview_id, u32(kind), destination, options, wake, &token))
+	if document != 0 {
+		status = core_status(s.electrobunStartWebviewOutputForDocument(webview_id, document, u32(kind), destination, options, wake, &token))
+	} else {
+		status = core_status(s.electrobunStartWebviewOutput(webview_id, u32(kind), destination, options, wake, &token))
+	}
 	if status != .Ok { return {}, status }
 	if token == 0 { return {}, .Failed }
 	return {webview_id, token}, .Ok
@@ -5581,6 +5632,7 @@ optional_core_symbol :: proc(name: string) -> bool {
 	case "electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload":
 		return true
 	case "electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
+	     "electrobunGetWebviewOutputDocument", "electrobunStartWebviewOutputForDocument",
 	     "electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput":
 		return true
 	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":
