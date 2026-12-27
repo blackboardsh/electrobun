@@ -1784,6 +1784,233 @@ impl Core {
     }
 }
 
+/// Image dimensions in physical pixels. Scale is in thousandths (1000 = 1x).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+}
+
+fn image_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return None;
+    }
+    let pixels = width as usize * height as usize;
+    (pixels <= 16_777_216).then_some(pixels * 4)
+}
+
+impl ImageInfo {
+    fn rgba_len(self) -> Option<usize> {
+        image_rgba_len(self.width, self.height).filter(|_| (1..=16000).contains(&self.scale))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// Top-down tightly packed straight-alpha RGBA8.
+    Rgba,
+    Png,
+    /// Quality 1..=100. Transparent pixels are composited on white.
+    Jpeg {
+        quality: u8,
+    },
+}
+
+const IMAGE_ENCODED_LIMIT: usize = 32 << 20;
+type ReleaseImageFn = unsafe extern "C" fn(u32) -> u32;
+
+/// Immutable host-owned pixels. Serialize calls and run expensive operations
+/// on a worker. Handles stay private and cannot outlive their originating Core.
+#[must_use = "dropping the image releases its handle"]
+pub struct NativeImage<'core> {
+    core: &'core Core,
+    id: u32,
+    release: ReleaseImageFn,
+}
+
+impl Core {
+    fn new_image(
+        &self,
+        create: impl FnOnce(*mut u32) -> u32,
+    ) -> Result<NativeImage<'_>, DesktopError> {
+        let release = self.desktop_symbol("electrobunImageRelease")?;
+        let mut id = 0;
+        desktop_status(create(&mut id), 0)?;
+        if id == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        Ok(NativeImage {
+            core: self,
+            id,
+            release,
+        })
+    }
+
+    /// Create immutable pixels from top-down RGBA8, without row padding
+    /// or premultiplication. The input is borrowed only during the call.
+    pub fn create_image_rgba(
+        &self,
+        rgba: &[u8],
+        info: ImageInfo,
+    ) -> Result<NativeImage<'_>, DesktopError> {
+        if info.rgba_len() != Some(rgba.len()) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let create: unsafe extern "C" fn(*const u8, u32, u32, u32, u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunImageCreate")?;
+        self.new_image(|out| unsafe {
+            create(
+                rgba.as_ptr(),
+                rgba.len() as u32,
+                info.width,
+                info.height,
+                info.scale,
+                out,
+            )
+        })
+    }
+
+    /// Decode PNG or JPEG bytes. max_edge=0 keeps the full image, otherwise
+    /// fit within the edge limit preserving aspect ratio, without enlargement.
+    pub fn decode_image(
+        &self,
+        encoded: &[u8],
+        max_edge: u32,
+        scale: u32,
+    ) -> Result<NativeImage<'_>, DesktopError> {
+        if !(1..=IMAGE_ENCODED_LIMIT).contains(&encoded.len())
+            || max_edge > 8192
+            || !(1..=16000).contains(&scale)
+        {
+            return Err(DesktopError::InvalidArgument);
+        }
+        let decode: unsafe extern "C" fn(*const u8, u32, u32, u32, *mut u32) -> u32 =
+            self.desktop_symbol("electrobunImageDecode")?;
+        self.new_image(|out| unsafe {
+            decode(encoded.as_ptr(), encoded.len() as u32, max_edge, scale, out)
+        })
+    }
+}
+
+impl<'core> NativeImage<'core> {
+    pub fn info(&self) -> Result<ImageInfo, DesktopError> {
+        let get: unsafe extern "C" fn(u32, *mut u32) -> u32 =
+            self.core.desktop_symbol("electrobunImageInfo")?;
+        let mut out = [0; 3];
+        desktop_status(unsafe { get(self.id, out.as_mut_ptr()) }, 0)?;
+        let [width, height, scale] = out;
+        let info = ImageInfo {
+            width,
+            height,
+            scale,
+        };
+        info.rgba_len().ok_or(DesktopError::InvalidResponse)?;
+        Ok(info)
+    }
+
+    fn transform(
+        &self,
+        op: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<NativeImage<'core>, DesktopError> {
+        let transform: unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, *mut u32) -> u32 =
+            self.core.desktop_symbol("electrobunImageTransform")?;
+        self.core
+            .new_image(|out| unsafe { transform(self.id, op, x, y, w, h, out) })
+    }
+
+    /// Resize to exact physical dimensions while preserving scale.
+    pub fn resize(&self, width: u32, height: u32) -> Result<NativeImage<'core>, DesktopError> {
+        if image_rgba_len(width, height).is_none() {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.transform(1, 0, 0, width, height)
+    }
+
+    /// Crop within the source image in physical pixel coordinates.
+    pub fn crop(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<NativeImage<'core>, DesktopError> {
+        if image_rgba_len(width, height).is_none() || x > 8192 - width || y > 8192 - height {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.transform(2, x, y, width, height)
+    }
+
+    /// Resample to the new scale while preserving logical size.
+    pub fn scale_variant(&self, scale: u32) -> Result<NativeImage<'core>, DesktopError> {
+        if !(1..=16000).contains(&scale) {
+            return Err(DesktopError::InvalidArgument);
+        }
+        self.transform(3, 0, 0, scale, 0)
+    }
+
+    /// Copy into a caller-owned buffer. Encoded sizes can change between
+    /// calls, so growth retries are bounded independently of the codec.
+    pub fn copy(&self, format: ImageFormat) -> Result<Vec<u8>, DesktopError> {
+        use DesktopError::*;
+        let (kind, quality, limit) = match format {
+            ImageFormat::Rgba => (1, 0, self.info()?.rgba_len().ok_or(InvalidResponse)?),
+            ImageFormat::Png => (2, 0, IMAGE_ENCODED_LIMIT),
+            ImageFormat::Jpeg {
+                quality: quality @ 1..=100,
+            } => (3, quality as u32, IMAGE_ENCODED_LIMIT),
+            _ => return Err(InvalidArgument),
+        };
+        let copy: unsafe extern "C" fn(u32, u32, u32, *mut u8, u32, *mut u32) -> u32 =
+            self.core.desktop_symbol("electrobunImageCopy")?;
+        let bytes = read_bounded_bytes(0, limit, |dst, cap, used| unsafe {
+            copy(self.id, kind, quality, dst, cap, used)
+        })?;
+        let valid = match format {
+            ImageFormat::Rgba => bytes.len() == limit,
+            ImageFormat::Png => bytes.starts_with(PNG_SIGNATURE),
+            ImageFormat::Jpeg { .. } => bytes.starts_with(&[0xff, 0xd8]),
+        };
+        if !valid {
+            return Err(InvalidResponse);
+        }
+        Ok(bytes)
+    }
+
+    /// A successful tray update retains the image after this handle is dropped.
+    pub fn set_tray_image(&self, tray_id: u32) -> Result<(), DesktopError> {
+        let set: unsafe extern "C" fn(u32, u32) -> u32 =
+            self.core.desktop_symbol("electrobunSetTrayNativeImage")?;
+        desktop_status(unsafe { set(tray_id, self.id) }, 0)
+    }
+
+    /// Publish PNG to the host clipboard. For multiple formats, use
+    /// [Self::copy] with [ImageFormat::Png] and [Core::write_clipboard].
+    pub fn write_clipboard(&self) -> Result<(), DesktopError> {
+        let write: unsafe extern "C" fn(u32) -> u32 =
+            self.core.desktop_symbol("electrobunWriteClipboardImage")?;
+        desktop_status(unsafe { write(self.id) }, 0)
+    }
+
+    /// Explicit release reports status. Drop releases automatically otherwise.
+    pub fn release(mut self) -> Result<(), DesktopError> {
+        let id = mem::take(&mut self.id);
+        desktop_status(unsafe { (self.release)(id) }, 0)
+    }
+}
+
+impl Drop for NativeImage<'_> {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            unsafe { (self.release)(self.id) };
+        }
+    }
+}
+
 /// One atomic clipboard publication by a trusted host. None omits the
 /// format. HTML requires an explicit plain-text fallback (which may be empty).
 #[derive(Clone, Copy, Default)]
@@ -1964,10 +2191,25 @@ fn read_bounded_snapshot(
     selector: u32,
     limit: usize,
 ) -> Result<Vec<u8>, DesktopError> {
-    let mut bytes = vec![0; 4096];
+    read_bounded_bytes(4096, limit, |dst, cap, len| unsafe {
+        copy(selector, dst, cap, len)
+    })
+}
+
+fn read_bounded_bytes(
+    initial: usize,
+    limit: usize,
+    mut copy: impl FnMut(*mut u8, u32, &mut u32) -> u32,
+) -> Result<Vec<u8>, DesktopError> {
+    let mut bytes = vec![0; initial.min(limit)];
     for attempt in 0..4 {
         let mut len = 0;
-        let status = unsafe { copy(selector, bytes.as_mut_ptr(), bytes.len() as u32, &mut len) };
+        let dst = if bytes.is_empty() {
+            ptr::null_mut()
+        } else {
+            bytes.as_mut_ptr()
+        };
+        let status = copy(dst, bytes.len() as u32, &mut len);
         match desktop_status(status, len) {
             Ok(()) if len as usize <= bytes.len() => {
                 bytes.truncate(len as usize);
@@ -9975,6 +10217,153 @@ EB_EXPORT void signalDisplay(void) { if (observer) observer(); }
         assert_eq!(core.get_secret("a").err(), Some(Unavailable));
         assert_eq!(core.set_secret("a", &[0]), Err(Unavailable));
         assert_eq!(core.delete_secret("a"), Err(Unavailable));
+    }
+
+    #[test]
+    fn native_image_mock_validates_transforms_copy_growth_and_ownership() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static const uint8_t rgba[]={1,2,3,4,5,6,7,8};
+    static const uint8_t png[]={137,80,78,71,13,10,26,10,1,2};
+    static const uint8_t jpeg[]={255,216,255,217};
+    static int released[6],retained;
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *bytes,uint32_t n,uint32_t w,uint32_t h,uint32_t s,uint32_t *out){
+        if(n!=8 || w!=2 || h!=1 || s!=1500 || memcmp(bytes,rgba,n))return 5;
+        *out=1;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageDecode(const uint8_t *bytes,uint32_t n,uint32_t edge,uint32_t s,uint32_t *out){
+        if(n!=sizeof(png)||memcmp(bytes,png,n)||edge!=1||s!=1000)return 4;
+        *out=2;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageInfo(uint32_t id,uint32_t *out){
+        if(id==0||id>5||released[id])return 6;
+        out[0]=id==1?2:1;out[1]=1;out[2]=id==2?1000:1500;return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageTransform(uint32_t id,uint32_t op,uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint32_t *out){
+        if(id!=1||y)return 5;
+        if(op==1&&!x&&w==3&&h==2)*out=3;
+        else if(op==2&&x==1&&w==1&&h==1)*out=4;
+        else if(op==3&&!x&&w==2000&&!h)*out=5;
+        else return 5;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageCopy(uint32_t id,uint32_t format,uint32_t quality,uint8_t *dst,uint32_t cap,uint32_t *used){
+        if(!id||id>5||released[id])return 6;
+        if(id==3){*used=33554433;return 7;}
+        if(id==4){*used=cap+1;return 0;}
+        if(id==5){*used=cap+1;return 7;}
+        if((!dst)!=(cap==0))return 5;
+        const uint8_t *source=NULL;
+        if(format==1&&!quality){source=rgba;*used=sizeof(rgba);}
+        else if(format==2&&!quality){source=png;*used=cap?sizeof(png):8;}
+        else if(format==3&&quality==88){source=jpeg;*used=sizeof(jpeg);}
+        else return 5;
+        if(cap<*used)return 7;
+        memcpy(dst,source,*used);return 0;
+    }
+    EB_EXPORT uint32_t electrobunSetTrayNativeImage(uint32_t tray,uint32_t id){
+        if(tray!=8||id!=1||released[id])return 6;
+        retained=1;record("tray\n");return 0;
+    }
+    EB_EXPORT uint32_t electrobunWriteClipboardImage(uint32_t id){
+        if(id!=2||released[id])return 6;
+        record("clipboard\n");return 0;
+    }
+    EB_EXPORT uint32_t electrobunImageRelease(uint32_t id){
+        if(id>5||!id||released[id]++){record("bad release\n");return 6;}
+        record("release\n");
+        return id==5?4:0;
+    }
+    EB_EXPORT int mockRetainedTray(void){return retained && released[1]==1;}
+    "#,
+        );
+        use ImageFormat::*;
+        let info = ImageInfo {
+            width: 2,
+            height: 1,
+            scale: 1500,
+        };
+        let pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+        let image = core.create_image_rgba(&pixels, info).unwrap();
+        assert_eq!(image.info(), Ok(info));
+        let png = image.copy(Png).unwrap();
+        assert_eq!(png.len(), 10);
+        assert_eq!(
+            image.copy(Jpeg { quality: 88 }).unwrap(),
+            [255, 216, 255, 217]
+        );
+        assert_eq!(
+            image.copy(Jpeg { quality: 0 }),
+            Err(DesktopError::InvalidArgument)
+        );
+        let thumbnail = core.decode_image(&png, 1, 1000).unwrap();
+        assert_eq!(thumbnail.info().unwrap().width, 1);
+        thumbnail.write_clipboard().unwrap();
+        let resized = image.resize(3, 2).unwrap();
+        let crop = image.crop(1, 0, 1, 1).unwrap();
+        let variant = image.scale_variant(2000).unwrap();
+        assert_eq!(image.copy(Rgba).unwrap(), pixels);
+        image.set_tray_image(8).unwrap();
+        image.release().unwrap();
+        let retained: unsafe extern "C" fn() -> i32 = core._lib.symbol("mockRetainedTray").unwrap();
+        assert_eq!(unsafe { retained() }, 1);
+        assert_eq!(resized.copy(Png), Err(DesktopError::InvalidResponse));
+        assert_eq!(crop.copy(Png), Err(DesktopError::InvalidResponse));
+        assert_eq!(variant.copy(Png), Err(DesktopError::WouldBlock));
+        assert_eq!(variant.release(), Err(DesktopError::Failed));
+        drop((resized, crop, thumbnail));
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "clipboard\ntray\nrelease\nrelease\nrelease\nrelease\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn image_limits_and_missing_release_reject_before_creation() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunImageCreate(const uint8_t *bytes,uint32_t len,uint32_t w,uint32_t h,uint32_t scale,uint32_t *out){
+        record("unexpected create\n");return 4;
+    }
+    "#,
+        );
+        let info = ImageInfo {
+            width: 1,
+            height: 1,
+            scale: 1000,
+        };
+        assert_eq!(image_rgba_len(4096, 4096), Some(64 << 20));
+        assert_eq!(image_rgba_len(4097, 4096), None);
+        assert_eq!(image_rgba_len(1, 8193), None);
+        assert!(matches!(
+            core.create_image_rgba(&[0; 4], ImageInfo { scale: 0, ..info }),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.create_image_rgba(&[0; 3], info),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.decode_image(&[], 0, 1000),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.decode_image(&[0], 8193, 1000),
+            Err(DesktopError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.create_image_rgba(&[0; 4], info),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.decode_image(&[0], 0, 1000),
+            Err(DesktopError::Unavailable)
+        ));
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
     }
 
     #[test]
