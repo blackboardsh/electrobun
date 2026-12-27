@@ -40,6 +40,7 @@ import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
+import { createClipboard } from "./clipboard";
 import { createSystemAppearance } from "./systemAppearance";
 import { listWindowIds, readClipboardImage } from "./desktop";
 import { watchLaunchEvents, claimInstance, releaseInstance, type InstanceOptions } from "./launch";
@@ -1179,6 +1180,14 @@ function optionalSymbols<T extends Record<string, { args: FFIType[]; returns: FF
 	};
 }
 
+const clipboardSymbols = optionalSymbols(coreFileName, {
+	electrobunWriteClipboard: {
+		args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.u32,
+	},
+	electrobunReadClipboard: {
+		args: [FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
 const clipboardImageSymbols = {
 	clipboardReadImage: { args: [FFIType.ptr], returns: FFIType.ptr },
 	clipboardFreeImage: { args: [FFIType.ptr], returns: FFIType.void },
@@ -2631,6 +2640,8 @@ const webviewPolicy = createWebviewPolicies(
 
 export const ffi = {
 	webviewPolicy,
+	// Keep multi-format clipboard access out of the worker request proxy.
+	clipboard: createClipboard(() => trusted ? clipboardSymbols() : undefined),
 	fileDrag,
 	saveAs: saveDialogs.saveAs,
 	// Never route login settings or restart arguments over the worker bridge.

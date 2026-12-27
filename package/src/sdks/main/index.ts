@@ -61,6 +61,7 @@ import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 export type { WebviewPolicy, WebviewGrant, WebviewRequestContext, WebviewMethod } from "./proc/webviewPolicy";
 export type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./proc/webviewLifecycle";
+export type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "./proc/clipboard";
 export type { SystemAppearanceSnapshot } from "./proc/systemAppearance";
 export { DesktopError, type WindowContentLimits } from "./proc/windowDisplay";
 export type { FileDragAction, FileDragResult, FileDropEvent, FileDropStatus } from "./proc/fileDrag";

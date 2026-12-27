@@ -1,3 +1,5 @@
+import type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "../proc/clipboard";
+export type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "../proc/clipboard";
 import type { SaveAsOptions, SaveAsResult } from "../proc/saveAs";
 export type { SaveAsOptions, SaveAsResult } from "../proc/saveAs";
 import { loginItem, relaunchArguments, type LifecycleStatus, type LoginItemResult } from "../proc/lifecycle";
@@ -359,6 +361,19 @@ export const showMessageBox = async (
 // ============================================================================
 // Clipboard API
 // ============================================================================
+
+/**
+ * Read only the requested representation. Treat HTML and absolute file paths
+ * as untrusted content. Missing formats or older Core builds return unavailable.
+ */
+export const clipboardRead = <F extends ClipboardFormat>(format: F): ClipboardReadResult<F> =>
+	ffi.clipboard.read(format);
+
+/**
+ * Publish all formats together. Include text when writing HTML. Unsupported
+ * combinations return unavailable without falling back to partial writes.
+ */
+export const clipboardWrite = (content: ClipboardContent): ClipboardStatus => ffi.clipboard.write(content);
 
 /**
  * Read text from the system clipboard.

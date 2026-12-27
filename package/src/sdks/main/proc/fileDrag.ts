@@ -1,8 +1,8 @@
 import { createReadyWake } from "./readyWake";
-import { ptr, type Pointer } from "bun:ffi";
-import { isAbsolute } from "node:path";
+import type { Pointer } from "bun:ffi";
+import { packPaths } from "./filePaths";
 import { statuses } from "./coreStatus";
-import { createPathReader, failure, maxPath } from "./filePathResult";
+import { createPathReader, failure } from "./filePathResult";
 
 export type FileDragAction = "copy" | "link";
 export type FileDropStatus = typeof statuses[number];
@@ -37,36 +37,6 @@ function accepted(value: number, mask: number) {
 	if (value === 1) return "copy";
 	if (value === 2) return "link";
 	return;
-}
-
-// On supported 64-bit targets put the pointer table and all its NUL-terminated
-// strings in one allocation. Passing it directly keeps every pointer alive.
-function packPaths(paths: readonly string[]) {
-	if (!Array.isArray(paths)) return;
-	const count = paths.length;
-	if (!count || count > 64) return;
-	const encoder = new TextEncoder();
-	const strings: Uint8Array[] = [];
-	let total = 0;
-	for (let i = 0; i < count; i++) {
-		const path = paths[i];
-		if (typeof path !== "string" || path.length > maxPath || !isAbsolute(path) ||
-			/[\0\uD800-\uDFFF]/u.test(path)) return;
-		const bytes = encoder.encode(path);
-		total += bytes.length;
-		if (bytes.length > maxPath || total > 1048576) return;
-		strings.push(bytes);
-	}
-	const data = new Uint8Array(count * (BigUint64Array.BYTES_PER_ELEMENT + 1) + total);
-	const table = new BigUint64Array(data.buffer, 0, count);
-	const base = BigInt(ptr(data));
-	let offset = table.byteLength;
-	for (const [i, bytes] of strings.entries()) {
-		table[i] = base + BigInt(offset);
-		data.set(bytes, offset);
-		offset += bytes.length + 1;
-	}
-	return { data, count };
 }
 
 type Callback = { ptr: Pointer | null };
