@@ -61,6 +61,10 @@ import { bridge, hasFFI, launchAPI } from "./proc/native";
 import { isLaunchEvent, type InstanceOptions, type LaunchEvent, type SecondInstance } from "./proc/launch";
 export type { WebviewDownloadEvent, WebviewDownloadHandler, DownloadStatus, DownloadSaveOptions } from "./proc/webviewDownloads";
 export type { WebviewPolicy, WebviewGrant, WebviewRequestContext, WebviewMethod } from "./proc/webviewPolicy";
+export type {
+	WebviewPageSettings, WebviewOutputCapabilities, WebviewPrintOptions, WebviewPrintResult,
+	WebviewPDFOptions, WebviewPNGOptions, WebviewExportResult,
+} from "./proc/webviewOutput";
 export type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./proc/webviewLifecycle";
 export type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "./proc/clipboard";
 export type { SecretResult, SecretStatus } from "./proc/secrets";

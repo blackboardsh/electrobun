@@ -15,6 +15,10 @@ import {
 	sendMessageToWebviewViaSocket,
 	removeSocketForWebview,
 } from "./Socket";
+import type {
+	WebviewOutputCapabilities, WebviewPrintOptions, WebviewPrintResult,
+	WebviewPDFOptions, WebviewPNGOptions, WebviewExportResult,
+} from "../proc/webviewOutput";
 import { randomBytes } from "crypto";
 import { type Pointer } from "bun:ffi";
 
@@ -329,6 +333,28 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 			// For WKWebView, load HTML content directly
 			ffi.request.loadHTMLInWebView({ id: this.id, html });
 		}
+	}
+
+	/** Query the current renderer without opening dialogs or starting output. */
+	getOutputCapabilities(): WebviewOutputCapabilities | null {
+		return ffi.webviewOutput.capabilities(this);
+	}
+
+	/** Request a native print dialog. On printLaunchOnly renderers, success
+	 * means the dialog launch was accepted. Abort cannot retract submission. */
+	print(options: WebviewPrintOptions = {}): Promise<WebviewPrintResult> {
+		return ffi.webviewOutput.run(this, 1, options);
+	}
+
+	/** Export the document current at start to a new absolute .pdf path.
+	 * Use saveAs instead of path to select the destination before rendering. */
+	exportPDF(options: WebviewPDFOptions): Promise<WebviewExportResult> {
+		return ffi.webviewOutput.run(this, 2, options);
+	}
+
+	/** Capture the visible WebView viewport to a new .png file. */
+	capturePNG(options: WebviewPNGOptions): Promise<WebviewExportResult> {
+		return ffi.webviewOutput.run(this, 4, options);
 	}
 
 	canGoBack(): boolean {

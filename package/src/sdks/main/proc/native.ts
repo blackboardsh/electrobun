@@ -20,6 +20,7 @@ import {
 } from "../../../preload/.generated/compiled";
 
 import { createMenuActionScope, deserializeMenuAction } from "./menuActions";
+import { createWebviewOutput } from "./webviewOutput";
 import { createGlobalShortcuts } from "./globalShortcuts";
 
 // todo: set up FFI, this is already in the webworker.
@@ -2157,6 +2158,7 @@ const _ffiImpl = {
 			core_.symbols.webviewReload(params.id);
 		},
 		webviewRemove: (params: { id: number }) => {
+			webviewOutput.close(params.id);
 			core_.symbols.webviewRemove(params.id);
 		},
 		setWebviewHTMLContent: (params: { id: number; html: string }) => {
@@ -2355,6 +2357,7 @@ const _ffiImpl = {
 		},
 		quitGracefully: (params: { code: number; timeoutMs: number }) => {
 			fileDrag.stop();
+			webviewOutput.stop();
 			saveDialogs.stop();
 			displayEvents.stop();
 			appearance.stop();
@@ -2588,6 +2591,27 @@ const _ffiImpl = {
 	},
 };
 
+const outputSymbols = optionalSymbols(coreFileName, {
+	electrobunWebviewOutputCapabilities: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
+	electrobunStartWebviewOutputWithWake: {
+		args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+		returns: FFIType.u32,
+	},
+	electrobunReadWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+	electrobunCancelWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+	electrobunReleaseWebviewOutput: { args: [FFIType.u32, FFIType.u64], returns: FFIType.u32 },
+});
+// Never proxy output paths or print requests to a guest. Keep the zero-arg
+// callback rooted through shutdown, including any already queued wakes.
+const webviewOutput = createWebviewOutput(
+	() => trusted && supportsLifecycleWake(process.versions) ? outputSymbols() : undefined,
+	options => saveDialogs.saveAs(options),
+	wake => {
+		process.once("exit", webviewOutput.stop);
+		return new JSCallback(wake, { args: [], returns: "void", threadsafe: true });
+	},
+);
+
 const dragSymbols = optionalSymbols(coreFileName, {
 	electrobunSetFileDrop: { args: [FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.u32 },
 	electrobunReadFileDrop: {
@@ -2662,6 +2686,7 @@ export const ffi = {
 	clipboard: createClipboard(() => trusted ? clipboardSymbols() : undefined),
 	fileDrag,
 	saveAs: saveDialogs.saveAs,
+	webviewOutput,
 	// Never route login settings or restart arguments over the worker bridge.
 	lifecycle: {
 		getLoginItem: (state: Uint32Array) =>
@@ -2812,6 +2837,7 @@ export const WGPUBridge = {
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
 	fileDrag.stop();
+	webviewOutput.stop();
 	saveDialogs.stop();
 	displayEvents.stop();
 	appearance.stop();
