@@ -2,6 +2,7 @@ import { createDownloads } from "./webviewDownloads";
 import { createWebviewPolicies } from "./webviewPolicy";
 import { createFileDrag } from "./fileDrag";
 import { supportsLifecycleWake, webviewLifecycleObserver, type WebviewLifecycleHandler } from "./webviewLifecycle";
+import { createSessionNetwork } from "./sessionNetwork";
 import { createSecrets } from "./secrets";
 import { createSaveDialogs } from "./saveAs";
 import { dirname, join } from "path";
@@ -744,6 +745,29 @@ const core = (() => {
 })();
 
 let nativeWrapperLoadError: unknown = null;
+const sessionDescriptors = {
+	sessionGetCookies: {
+		args: [FFIType.cstring, FFIType.cstring],
+		returns: FFIType.cstring,
+	},
+	sessionSetCookie: {
+		args: [FFIType.cstring, FFIType.cstring],
+		returns: FFIType.bool,
+	},
+	sessionRemoveCookie: {
+		args: [FFIType.cstring, FFIType.cstring, FFIType.cstring],
+		returns: FFIType.bool,
+	},
+	sessionClearCookies: {
+		args: [FFIType.cstring],
+		returns: FFIType.void,
+	},
+	sessionClearStorageData: {
+		args: [FFIType.cstring, FFIType.cstring],
+		returns: FFIType.void,
+	},
+} satisfies Record<string, { args: FFIType[]; returns: FFIType }>;
+
 export const native = (() => {
 	try {
 		const nativeWrapperFileName = `libNativeWrapper.${suffix}`;
@@ -1086,27 +1110,7 @@ export const native = (() => {
 				returns: FFIType.bool,
 			},
 
-			// Session/Cookie API
-			sessionGetCookies: {
-				args: [FFIType.cstring, FFIType.cstring],
-				returns: FFIType.cstring,
-			},
-			sessionSetCookie: {
-				args: [FFIType.cstring, FFIType.cstring],
-				returns: FFIType.bool,
-			},
-			sessionRemoveCookie: {
-				args: [FFIType.cstring, FFIType.cstring, FFIType.cstring],
-				returns: FFIType.bool,
-			},
-			sessionClearCookies: {
-				args: [FFIType.cstring],
-				returns: FFIType.void,
-			},
-			sessionClearStorageData: {
-				args: [FFIType.cstring, FFIType.cstring],
-				returns: FFIType.void,
-			},
+			...sessionDescriptors,
 
 			setAppReopenHandler: {
 				args: [FFIType.function],
@@ -3657,6 +3661,17 @@ export type StorageType =
 	| "cache"
 	| "all";
 
+// Bind the network service and the session operations as one feature. Core
+// must see every first use before it can allow an immutable configuration.
+const networkSymbols = optionalSymbols(coreFileName, {
+	...sessionDescriptors,
+	electrobunConfigureSessionNetwork: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+	electrobunReadSessionNetwork: {
+		args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.u32,
+	},
+});
+const sessionOperations = () => networkSymbols() ?? native_.symbols;
+
 // Cookies API for a session
 class SessionCookies {
 	private partitionId: string;
@@ -3672,7 +3687,7 @@ class SessionCookies {
 	 */
 	get(filter?: CookieFilter): Cookie[] {
 		const filterJson = JSON.stringify(filter || {});
-		const result = native_.symbols.sessionGetCookies(
+		const result = sessionOperations().sessionGetCookies(
 			toCString(this.partitionId),
 			toCString(filterJson),
 		);
@@ -3691,7 +3706,7 @@ class SessionCookies {
 	 */
 	set(cookie: Cookie): boolean {
 		const cookieJson = JSON.stringify(cookie);
-		return native_.symbols.sessionSetCookie(
+		return sessionOperations().sessionSetCookie(
 			toCString(this.partitionId),
 			toCString(cookieJson),
 		);
@@ -3704,7 +3719,7 @@ class SessionCookies {
 	 * @returns true if the cookie was removed successfully
 	 */
 	remove(url: string, name: string): boolean {
-		return native_.symbols.sessionRemoveCookie(
+		return sessionOperations().sessionRemoveCookie(
 			toCString(this.partitionId),
 			toCString(url),
 			toCString(name),
@@ -3715,7 +3730,7 @@ class SessionCookies {
 	 * Clear all cookies for this session
 	 */
 	clear(): void {
-		native_.symbols.sessionClearCookies(toCString(this.partitionId));
+		sessionOperations().sessionClearCookies(toCString(this.partitionId));
 	}
 }
 
@@ -3737,7 +3752,7 @@ class SessionInstance {
 	 */
 	clearStorageData(types: StorageType[] | "all" = "all"): void {
 		const typesArray = types === "all" ? ["all"] : types;
-		native_.symbols.sessionClearStorageData(
+		sessionOperations().sessionClearStorageData(
 			toCString(this.partition),
 			toCString(JSON.stringify(typesArray)),
 		);
@@ -3749,6 +3764,7 @@ const sessionCache = new Map<string, SessionInstance>();
 
 // Session module for storage/cookie management
 export const Session = {
+	...createSessionNetwork(() => trusted ? networkSymbols() : undefined),
 	/**
 	 * Get or create a session for a given partition
 	 * @param partition - The partition identifier (e.g., "persist:myapp" or "ephemeral")

@@ -7,6 +7,7 @@ import type { Pointer } from "bun:ffi";
 const calls: string[] = [];
 let code = 0;
 let remote = false;
+let expectedPartition: string | null = null;
 const webviewPolicy = createWebviewPolicies(() => remote ? undefined : ({
 	electrobunConfigureWebviewPolicy(id, config, wake) {
 		assert.equal(id, 7);
@@ -43,6 +44,7 @@ mock.module("../proc/native", () => ({
 			},
 			createWebview(options: Record<string, unknown>) {
 				assert.equal(options["url"], null);
+				assert.equal(options["partition"], expectedPartition);
 				assert.equal(options["sandbox"], true);
 				assert.equal(options["preload"], null);
 				assert.equal(options["hostWebviewId"], null);
@@ -100,7 +102,8 @@ code = 0;
 const grantsOnly = new BrowserView({ windowId: 5, url, policy: { origin, grants: ["camera"] } });
 grantsOnly.remove();
 assert.deepEqual(calls.splice(0), ["empty", "configure", "load", "remove"]);
-const downloadOptions = { ...options, onDownload() {} };
+expectedPartition = "persist:fixture";
+const downloadOptions = { ...options, partition: expectedPartition, onDownload() {} };
 const optedIn = new BrowserWindow(downloadOptions);
 assert.deepEqual(calls.splice(0), ["window", "empty", "configure", "downloads", "load"]);
 assert.equal(optedIn.webview.acceptDownload(1, "fake"), "invalid_handle");

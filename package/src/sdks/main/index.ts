@@ -68,6 +68,7 @@ export type {
 } from "./proc/webviewOutput";
 export type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./proc/webviewLifecycle";
 export type { ClipboardContent, ClipboardFormat, ClipboardReadResult, ClipboardStatus } from "./proc/clipboard";
+export type { NetworkRule, SessionNetworkOptions, NetworkStatus, NetworkSnapshotResult } from "./proc/sessionNetwork";
 export type { SecretResult, SecretStatus } from "./proc/secrets";
 export type { PowerEvent, PowerState, SleepInhibitorKind, SleepInhibitorResult } from "./proc/power";
 export type { SystemAppearanceSnapshot } from "./proc/systemAppearance";

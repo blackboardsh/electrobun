@@ -19,6 +19,8 @@ export type WindowOptionsType<T = undefined> = {
 	policy?: WebviewPolicy;
 	/** Opt in before navigation. Requested downloads must be accepted or cancelled within 30s. */
 	onDownload?: WebviewDownloadHandler;
+	/** Storage/network partition for the window's initial BrowserView. */
+	partition?: string | null;
 	trafficLightOffset?: {
 		x: number;
 		y: number;
@@ -189,6 +191,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			rpc,
 			policy,
 			onDownload,
+			partition,
 			sandbox,
 			styleMask,
 			titleBarStyle,
@@ -289,6 +292,7 @@ export class BrowserWindow<T extends RPCWithTransport = RPCWithTransport> {
 			sandbox: policy === undefined ? this.sandbox : sandbox ?? true,
 			...(policy === undefined ? {} : { policy }),
 			...(onDownload === undefined ? {} : { onDownload }),
+			partition: partition ?? null,
 			startPassthrough: this.passthrough,
 			spellCheck: this.spellCheck,
 		};
