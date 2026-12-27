@@ -495,6 +495,12 @@ jobs:
           }
           Write-Host 'Windows shell notification area is ready.'
 
+      - name: Verify Spark socket delivery on Windows and macOS
+        if: runner.os != 'Linux'
+        env:
+          ZIG: ${{ github.workspace }}/package/vendors/zig/zig${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: node package/src/hop/native/test-sockets.mjs
+
       - name: Test Spark Kitchen with the release devkit
         if: runner.os != 'Linux'
         shell: node scripts/ci-desktop-shell.mjs {0} 780

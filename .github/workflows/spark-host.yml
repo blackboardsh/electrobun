@@ -66,6 +66,11 @@ jobs:
         with:
           node-version: 24
           architecture: ${{ matrix.arch }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Verify native socket delivery
+        run: node package/src/hop/native/test-sockets.mjs
       - name: Check offline WebView2 partitions
         shell: pwsh
         run: |
