@@ -1,65 +1,64 @@
-name: Runtime smoke checks
-
+name: Native integration regression checks
 on:
   workflow_dispatch:
-
-# CI exercises Bun; Cottontail remains available in shipped artifacts.
+permissions:
+  contents: read
+  actions: read
 env:
   ELECTROBUN_CI_EXCLUDE_COTTONTAIL: '1'
   HUTCH_RUNTIME: bun
-
-permissions:
-  contents: read
-
+  HUTCH_NO_UPDATE_CHECK: '1'
+  EXPECTED_HUTCH_VERSION: '0.32.0-canary.10'
 jobs:
-  native:
+  check:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-          - runner: windows-2025
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
+          - {os: linux, runner: namespace-profile-linux-x64, arch: x64}
+          - {os: macos, runner: namespace-profile-macos-arm, arch: arm64}
+          - {os: win, runner: namespace-profile-win-x64, arch: x64}
+          - {os: win, runner: windows-11-arm, arch: arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 28
+    defaults:
+      run:
+        working-directory: package
+        shell: bash
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: '24.22.1'
-      - name: Verify native macOS runner architecture
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-        run: |
-          expected_machine=x86_64
-          if [[ "$EXPECTED_ARCH" == arm64 ]]; then expected_machine=arm64; fi
-          test "$(uname -m)" = "$expected_machine"
-          test "$(sysctl -in sysctl.proc_translated 2>/dev/null || true)" != 1
-          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) throw new Error(`Expected native ${process.env.EXPECTED_ARCH} Node, got ${process.arch}`)'
-      - uses: ./.github/actions/install-hutch
-        with:
-          channel: canary
+          architecture: ${{ matrix.arch }}
+          package-manager-cache: false
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
           arch: ${{ matrix.arch }}
-      - name: Install dependencies
-        working-directory: package
-        run: hutch run install
-      - name: Build SDK preload dependencies
-        working-directory: package
-        run: hutch src/preload/build.ts
-      - name: Test CEF find behavior
-        working-directory: package
-        run: node scripts/run-bun-test.js src/shared/cef-find-session.test.ts
-      - name: Test quit exit codes
+      - uses: ./.github/actions/install-hutch
+        with:
+          channel: canary
+      - run: hutch run install
+      - name: Get pinned SDK tools without a wrapper build
+        run: hutch build.ts --vendor-rust-only --vendor-go-only
+      - name: SDK policies and native partition isolation
+        run: |
+          hutch src/preload/build.ts
+          node scripts/run-bun-test.js src/shared/partition-context.test.ts src/shared/native-compile-flags.test.ts src/shared/windows-webview-socket-lifecycle.test.ts
+          hutch src/sdks/main/__tests__/desktop.fixture.ts
+      - name: Core unit tests plus filesystem probe counts
         if: ${{ !cancelled() }}
-        working-directory: package
-        run: node scripts/run-bun-test.js src/sdks/main/__tests__/utils-quit-exit-code.test.ts
+        run: |
+          ./vendors/zig/zig test src/core/main.zig -cflags -std=c11 -- src/core/updater_spawn.c -lc
+          node scripts/test-updater-core.mjs
+      - name: Launcher including metadata and relaunch
+        if: ${{ !cancelled() }}
+        run: |
+          cd src/launcher
+          ../../vendors/zig/zig build test --summary all
+      - name: Native SDK bindings and shared resource paths
+        if: ${{ !cancelled() }}
+        run: node scripts/test-updater-bindings.mjs

@@ -251,6 +251,8 @@ try {
 		// Core release archives deliberately omit SDK compilers. Allow native
 		// regression gates to provision this exact toolchain without building
 		// Electrobun again or downloading the other SDK toolchains.
+		await vendorZig();
+		if (!(OS === "win" && ARCH === "arm64")) await vendorOdin();
 		if (args["vendor-rust-only"]) {
 			console.log(`Preparing pinned Rust ${RUST_VERSION} only...`);
 			await vendorRust();
