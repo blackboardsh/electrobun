@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Measure the packaged Component Studio Spark child on macOS. See README.md."""
+"""Measure the packaged Component Studio Spark child on desktop. See README.md."""
 import argparse
+from contextlib import ExitStack
 import ctypes
 import gzip
 import hashlib
@@ -109,7 +110,8 @@ def compile_fixture(kit, work, template, env):
         # Opening braces introduce template expressions. Let Spark insert
         # the literal character at mount, before the first text edit.
         view = resources / "view.html"
-        view.write_text(view.read_text().replace("DOCUMENT", editor_document().replace("{", "{openBrace}")))
+        html = view.read_text().replace("DOCUMENT", editor_document().replace("{", "{openBrace}"))
+        view.write_bytes(html.encode("utf-8"))  # Keep the caret byte offset independent of host newlines.
     subprocess.run(["node", kit / "hop-compiler.mjs", template / "main.ts", resources / "main.wasm"],
                    check=True, stdout=sys.stderr, env=env, timeout=120)
     return resources
@@ -145,7 +147,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build(kit, work, modes, resources, workload, env, instrument, metal_timing=False):
+def build(kit, work, modes, resources, workload, env, instrument, metal_timing=False, target="macos"):
     work.mkdir()
     apps = {}
     for mode in modes:
@@ -156,15 +158,26 @@ def build(kit, work, modes, resources, workload, env, instrument, metal_timing=F
         }))
         subprocess.run(["node", kit / "spark-bundle.mjs", kit, resources, work / mode, config],
                        check=True, stdout=sys.stderr, env=env, timeout=300)
-        apps[mode] = work / mode / "PerfStudio.app"
+        apps[mode] = work / mode / ("PerfStudio.app" if target == "macos" else "PerfStudio")
+        root = apps[mode] / "Contents" if target == "macos" else apps[mode]
         for name, expected in workload.items():
             if mode == "releaseFast" and name == "main.wasm":
                 continue  # Compiled into the native guest by this devkit.
-            if digest(apps[mode] / "Contents/Resources" / name) != expected:
+            if digest(root / "Resources" / name) != expected:
                 raise RuntimeError(f"Bundler changed {name} for {mode} in {work}")
-        if instrument:
+        if instrument and target == "macos":
             install_input_driver(apps[mode], instrument == EDITOR, metal_timing)
     return apps
+
+
+def ack_metrics(first_ms, input_ms):
+    if len(input_ms) != len(INPUT_SEQUENCE) - 1:
+        raise RuntimeError("Unexpected input sample count")
+    return {
+        "first_interactive_ms": first_ms,
+        "input_p50_ms": statistics.median(input_ms),
+        "input_p95_ms": sorted(input_ms)[math.ceil(0.95 * len(input_ms)) - 1],
+    }
 
 
 def parse_input_frames(log):
@@ -217,8 +230,7 @@ def await_mount(stream, start, cpu, timeout=20, input_ms=None, input_frames=None
                 if [int(n) for n, _ in replies] != INPUT_SEQUENCE:
                     raise RuntimeError("Unexpected input response sequence")
                 input_ms[:] = [int(ns) / 1e6 for n, ns in replies[1:]]
-                times["input_p50_ms"] = statistics.median(input_ms)
-                times["input_p95_ms"] = sorted(input_ms)[math.ceil(0.95 * len(input_ms)) - 1]
+                times.update(ack_metrics(times["first_interactive_ms"], input_ms))
             if pid and "mount_ms" in times and (not cpu or "bitmap_submit_ms" in times):
                 if input_frames is None:
                     return int(pid[1]), times
@@ -399,46 +411,70 @@ def main():
         args.idle_seconds = 0
     if args.samples < 1 or not math.isfinite(args.idle_seconds) or args.idle_seconds < 0:
         parser.error("Require positive samples and a nonnegative finite idle duration")
-    if sys.platform != "darwin":
-        parser.error("Component Studio process sampling requires a macOS desktop")
+    target_os = {"darwin": "macos", "linux": "linux", "win32": "win"}.get(sys.platform)
+    if not target_os:
+        parser.error("Expected macOS, Linux or Windows")
+    if target_os != "macos" and (args.metal_timing or args.size_breakdown):
+        parser.error("--metal-timing and --size-breakdown require macOS")
     kits = {}
     if args.baseline_devkit:
         kits["baseline"] = args.baseline_devkit.expanduser().resolve()
     kits["candidate"] = args.devkit.expanduser().resolve()
-    arch = {"arm64": "arm64", "x86_64": "x64"}.get(platform.machine())
+    arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64", "amd64": "x64"}.get(platform.machine().lower())
     results = {}
     for role, kit in kits.items():
         manifest = json.loads((kit / "native-devkit.json").read_text())
         target = manifest["target"]
-        if target["os"] != "macos" or not arch or target["arch"] != arch:
-            parser.error(f"Expected macos-{arch} {role} devkit")
+        if target["os"] != target_os or not arch or target["arch"] != arch:
+            parser.error(f"Expected {target_os}-{arch} {role} devkit")
         results[role] = {"devkitVersion": manifest["product"]["version"], "samples": []}
 
     modes = MODES if args.mode == "both" else (args.mode,)
-    sampler = Sampler()
+    sampler = Sampler() if target_os == "macos" else None
+    bin_dir, core = {
+        "macos": ("Contents/MacOS", "libElectrobunCore.dylib"),
+        "linux": ("bin", "libElectrobunCore.so"),
+        "win": ("bin", "ElectrobunCore.dll"),
+    }[target_os]
     backend = "cpu" if args.cpu else "auto"
     env = os.environ.copy()
-    if "ZIG" not in env and (PACKAGE / "vendors/zig/zig").is_file():
-        env["ZIG"] = str(PACKAGE / "vendors/zig/zig")
-    with tempfile.TemporaryDirectory(prefix="spark-studio-") as folder:
+    zig = PACKAGE / "vendors/zig" / ("zig.exe" if target_os == "win" else "zig")
+    if "ZIG" not in env and zig.is_file():
+        env["ZIG"] = str(zig)
+    with tempfile.TemporaryDirectory(prefix="spark-studio-") as folder, ExitStack() as stack:
         work = Path(folder).resolve()
         # Compile once to keep compiler changes out of runtime comparisons.
         compiler = kits.get("baseline", kits["candidate"])
         resources = compile_fixture(compiler, work, instrument or TEMPLATE, env)
         workload = {name: digest(resources / name) for name in ("main.wasm", "style.css", "view.html")}
-        apps = {role: build(kit, work / role, modes, resources, workload, env, instrument, args.metal_timing)
+        apps = {role: build(kit, work / role, modes, resources, workload, env, instrument, args.metal_timing, target_os)
                 for role, kit in kits.items()}
         sizes = {(role, mode): sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
                  for role in kits for mode, app in apps[role].items()}
+        runner = None
+        if target_os == "linux":
+            from linux import Runner
+            runner = stack.enter_context(Runner(work, instrument))
+        elif target_os == "win":
+            from windows import Runner
+            runner = stack.enter_context(Runner(work, instrument))
+
+        def launch(app, seconds, durations, nearby, evidence):
+            if runner is not None:
+                return runner.run(app, args.cpu, seconds, durations, evidence)
+            return run(app, sampler, args.cpu, seconds, durations, nearby)
+
         for role, mode in schedule(modes, kits, args.warmups, args.order, args.seed):
-            run(apps[role][mode], sampler, args.cpu, 0, [] if instrument else None,
-                [] if args.metal_timing else None)
+            launch(apps[role][mode], 0, [] if instrument else None, [] if args.metal_timing else None, {})
         launches = schedule(modes, kits, args.samples, args.order, args.seed)
         for index, (role, mode) in enumerate(launches):
             durations = [] if instrument else None
             nearby = [] if args.metal_timing else None
-            values = run(apps[role][mode], sampler, args.cpu, args.idle_seconds, durations, nearby)
+            evidence = {}
+            values = launch(apps[role][mode], args.idle_seconds, durations, nearby, evidence)
             row = {"launchIndex": index, "mode": mode, "values": values}
+            if evidence:
+                row["evidence"] = evidence
             if nearby is not None:
                 row["inputFrames"] = nearby
             if args.editor:
@@ -460,18 +496,22 @@ def main():
             if args.size_breakdown:
                 result["bundleSizes"] = {mode: bundle_sizes(app) for mode, app in apps[role].items()}
             binaries = {
-                mode: {f.name: digest(f) for f in sorted((app / "Contents/MacOS").iterdir()) if f.is_file()}
+                mode: {f.name: digest(f) for f in sorted((app / bin_dir).iterdir()) if f.is_file()}
                 for mode, app in apps[role].items()
             }
-            result.update(binarySha256=binaries, coreSha256=binaries[modes[0]]["libElectrobunCore.dylib"],
+            result.update(binarySha256=binaries, coreSha256=binaries[modes[0]][core],
                           metrics=summarize(result["samples"], backend))
     report = {
         "schemaVersion": 1, "suite": suite,
-        "macOS": platform.mac_ver()[0], "arch": arch, "workloadSha256": workload,
+        "arch": arch, "workloadSha256": workload,
         "order": args.order, "seed": args.seed, "warmups": args.warmups,
         "requestedRenderer": backend, "idleSeconds": args.idle_seconds,
         "settleSeconds": 0 if instrument else SETTLE_SECONDS, **results["candidate"],
     }
+    if target_os == "macos":
+        report["macOS"] = platform.mac_ver()[0]
+    else:
+        report.update(platform=target_os, osVersion=platform.release())
     if "baseline" in results:
         report["baseline"] = results["baseline"]
         report["balancedDeltas"] = {}
