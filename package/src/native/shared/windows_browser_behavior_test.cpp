@@ -112,6 +112,11 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 return false;
             }, "Native dispatcher did not initialize");
+            void* empty = init(43, parent, "native", "", 0, 0, 100, 100, false,
+                "persist:policy-regression", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(empty != nullptr, "Create empty sandbox for policy test");
+            navigationTest::checkPolicyUnavailable(module, 43);
+            remove(empty);
             subscribe(navigationTest::receive);
             view = init(41, parent, "native", initialUrl, 0, 0, 100, 100, false,
                 "persist:browser-regression", nullptr, event, nullptr, nullptr, nullptr,

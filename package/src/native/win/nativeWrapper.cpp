@@ -445,6 +445,25 @@ extern "C" ELECTROBUN_EXPORT void setWebviewLifecycleHandler(electrobun::lifecyc
     electrobun::lifecycle::setHandler(handler);
 }
 
+// A navigation ID on ContentLoading cannot authenticate a queued message
+// or permission request. WebMessageReceivedEventArgs(2) and
+// PermissionRequestedEventArgs(3) lack a document identity, and a same-URL
+// reload is indistinguishable. Host objects and the CEF bridge do not
+// provide one either. Never install partial capabilities or retain callbacks.
+using PolicyCurrentDocument = uint64_t (*)(uint32_t, const char*, bool);
+using PolicyGrant = uint32_t (*)(uint32_t, uint64_t, const char*, bool, const char*);
+using PolicyRequest = uint32_t (*)(uint32_t, uint64_t, const char*, bool, uint64_t, const char*, const char*);
+
+extern "C" ELECTROBUN_EXPORT uint32_t installWebviewPolicy(
+    uint32_t, const char*, uint32_t, PolicyCurrentDocument, PolicyGrant, PolicyRequest) {
+    return 1; // unavailable
+}
+
+extern "C" ELECTROBUN_EXPORT uint32_t replyWebviewRequest(
+    uint32_t, uint64_t, uint64_t, bool, const char*) {
+    return 1; // No trusted delivery channel on Windows.
+}
+
 extern "C" ELECTROBUN_EXPORT void setMenuCallbackDispatcher(electrobun::MenuCallbackDispatcher dispatcher) {
     electrobun::configureMenuCallbackDispatcher(dispatcher);
 }

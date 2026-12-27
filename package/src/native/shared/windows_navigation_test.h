@@ -39,6 +39,26 @@ inline void receive(uint32_t id, uint32_t phase, const char* url, int32_t, const
     }
 }
 
+inline std::atomic<bool> policyCalled{false};
+inline void checkPolicyUnavailable(HMODULE module, uint32_t id) {
+    using Current = uint64_t (*)(uint32_t, const char*, bool);
+    using Grant = uint32_t (*)(uint32_t, uint64_t, const char*, bool, const char*);
+    using Request = uint32_t (*)(uint32_t, uint64_t, const char*, bool, uint64_t, const char*, const char*);
+    auto install = symbol<uint32_t(*)(uint32_t, const char*, uint32_t, Current, Grant, Request)>(
+        module, "installWebviewPolicy");
+    auto reply = symbol<uint32_t(*)(uint32_t, uint64_t, uint64_t, bool, const char*)>(
+        module, "replyWebviewRequest");
+    for (uint32_t flags : {1u, 2u, 4u, 8u, 15u}) {
+        require(install(id, "https://example.org", flags,
+            [](uint32_t, const char*, bool) -> uint64_t { policyCalled = true; return 1; },
+            [](uint32_t, uint64_t, const char*, bool, const char*) { policyCalled = true; return 0u; },
+            [](uint32_t, uint64_t, const char*, bool, uint64_t, const char*, const char*) {
+                policyCalled = true; return 0u;
+            }) == 1, "Reject policy without native document identity");
+    }
+    require(reply(id, 1, 1, true, "null") == 1 && !policyCalled, "No unauthenticated delivery");
+}
+
 inline void check(HMODULE module, void* view) {
     auto rules = symbol<void(*)(void*, const char*)>(module, "setWebviewNavigationRules");
     auto navigate = symbol<void(*)(void*, const char*)>(module, "loadURLInWebView");

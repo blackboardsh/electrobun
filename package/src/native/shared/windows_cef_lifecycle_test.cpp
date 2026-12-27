@@ -244,6 +244,12 @@ int wmain(int argc, wchar_t** argv) {
                     require(SetWindowRgn(parent, nullptr, FALSE), "Clear fixture-owned OSR owner region");
                 }
             }
+            void* empty = init(43, parent, "cef", "", 0, 0, 100, 100, false,
+                "persist:policy-regression", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
+            require(empty != nullptr, "Create empty sandbox for policy test");
+            navigationTest::checkPolicyUnavailable(module, 43);
+            remove(empty);
+            until(drained, "Policy test browser did not close");
             subscribe(navigationTest::receive);
             void* lifecycleView = init(41, parent, "cef", navigationTest::target, 0, 0, 100, 100,
                 false, "", nullptr, nullptr, nullptr, nullptr, nullptr, "", "", "", false, true);
