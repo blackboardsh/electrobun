@@ -27,6 +27,19 @@ export type WebviewResources = {
 	handle(request: WebviewResourceRequest): WebviewResourceResponse | Promise<WebviewResourceResponse>;
 };
 
+// URL has already resolved dot segments and stripped query and fragment.
+// Match CefWebviewResources::reserved only for this initial navigation.
+function reservedResourceRoute(pathname: string) {
+	const first = pathname.match(/[^/]+/)?.[0];
+	if (!first) return false;
+	let part: string;
+	try { part = decodeURIComponent(first); } catch { return false; }
+	if (process.platform === "win32" || process.platform === "darwin") {
+		return /^__electrobun_resource[ .]*$/i.test(part);
+	}
+	return part === "__electrobun_resource";
+}
+
 export function prepareResources(resources: WebviewResources,
 	options: Parameters<typeof sandboxedTarget>[1] & { viewsRoot?: string | null; policy?: unknown }) {
 	if (!resources || typeof resources !== "object" || options.viewsRoot != null || options.policy !== undefined ||
@@ -36,7 +49,9 @@ export function prepareResources(resources: WebviewResources,
 	const { origin, handle } = resources;
 	const { url, target } = sandboxedTarget(origin, options);
 	if (typeof handle !== "function" || target.protocol !== "views:" || target.pathname.length < 2 ||
-		target.pathname.startsWith("/__electrobun_resource/")) throw new DesktopError("invalid_argument");
+		url.startsWith(origin + "/__electrobun_resource/") || reservedResourceRoute(target.pathname)) {
+		throw new DesktopError("invalid_argument");
+	}
 	return { origin, url, handle };
 }
 
@@ -178,10 +193,13 @@ export function createWebviewResources(
 			const unsubscribe = observe(event => {
 				if (event.webviewId !== view || sessions.get(view) !== session) return;
 				if (event.phase === "destroyed" || event.phase === "renderer-gone") return remove(view);
-				if (!committed && event.url === "about:blank") return;
+				// Core synthesizes this cancellation only for lifecycle observers
+				// when a new start supersedes an unfinished bootstrap navigation.
+				if (!committed && event.phase === "cancelled" && event.reason === "superseded" &&
+					event.url === "" && event.code === 0) return;
 				if (event.phase === "failed" || event.phase === "cancelled" ||
 					(committed && event.phase === "started")) return remove(view);
-				if (event.phase === "committed") committed = true;
+				if (event.phase === "committed" && event.url !== "about:blank") committed = true;
 			});
 			if (!unsubscribe) throw new DesktopError("unavailable");
 			session.unsubscribe = unsubscribe;

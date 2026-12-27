@@ -9,6 +9,13 @@ extern void electrobunGoOutputWake(uint64_t);
 static uint32_t eb_output_caps(void *fn, uint32_t id, uint32_t* flags) {
 	return ((uint32_t (*)(uint32_t, uint32_t*))fn)(id, flags);
 }
+static uint32_t eb_output_document(void *fn, uint32_t id, uint64_t* document) {
+	return ((uint32_t (*)(uint32_t, uint64_t*))fn)(id, document);
+}
+static uint32_t eb_output_start_document(void *fn, uint32_t id, uint64_t document, uint32_t kind, const char* path, const char* settings, uint64_t* token) {
+	return ((uint32_t (*)(uint32_t, uint64_t, uint32_t, const char*, const char*, void (*)(uint64_t), uint64_t*))fn)(
+		id, document, kind, path, settings, electrobunGoOutputWake, token);
+}
 static uint32_t eb_output_start(void *fn, uint32_t id, uint32_t kind, const char* path, const char* settings, uint64_t* token) {
 	return ((uint32_t (*)(uint32_t, uint32_t, const char*, const char*, void (*)(uint64_t), uint64_t*))fn)(
 		id, kind, path, settings, electrobunGoOutputWake, token);
@@ -95,15 +102,60 @@ func electrobunGoOutputWake(token C.uint64_t) {
 	callbackMu.Unlock()
 }
 
+func (c *Core) canFinishWebviewOutput() bool {
+	return c.symbol("electrobunReadWebviewOutput") != nil &&
+		c.symbol("electrobunCancelWebviewOutput") != nil &&
+		c.symbol("electrobunReleaseWebviewOutput") != nil
+}
+
+func (c *Core) canGuardWebviewOutput() bool {
+	return c.symbol("electrobunGetWebviewOutputDocument") != nil &&
+		c.symbol("electrobunStartWebviewOutputForDocument") != nil && c.canFinishWebviewOutput()
+}
+
+// GetWebviewOutputDocument captures the current committed document before a
+// SaveAs dialog or other asynchronous decision. Keep this opaque ticket in the
+// host. It needs no release. An unstable document returns DesktopWouldBlock.
+func (c *Core) GetWebviewOutputDocument(id uint32) (uint64, error) {
+	if !c.canGuardWebviewOutput() {
+		return 0, DesktopUnavailable
+	}
+	var document C.uint64_t
+	if err := desktopResult(C.eb_output_document(c.symbol("electrobunGetWebviewOutputDocument"), C.uint32_t(id), &document)); err != nil {
+		return 0, err
+	}
+	if document == 0 {
+		return 0, DesktopFailed
+	}
+	return uint64(document), nil
+}
+
+// StartWebviewOutputForDocument uses the same options and request lifetime as
+// StartWebviewOutput. Navigation, even a reload of the same URL, invalidates
+// the ticket. A stale ticket on a live view returns DesktopCancelled without
+// starting output. Never retry with an unguarded start.
+func (c *Core) StartWebviewOutputForDocument(id uint32, document uint64, kind WebviewOutput, path string, settings *PageSettings) (*WebviewOutputRequest, error) {
+	if document == 0 {
+		return nil, DesktopInvalidArgument
+	}
+	if !c.canGuardWebviewOutput() {
+		return nil, DesktopUnavailable
+	}
+	return c.beginWebviewOutput(id, document, kind, path, settings)
+}
+
 // StartWebviewOutput begins a host-initiated print dialog, PDF export or
 // visible viewport PNG snapshot. Use an empty path for print, otherwise an
 // absolute host-selected path to a new file. Nil settings use renderer defaults.
 // Only one request may be active per SDK-created Webview until Release.
 func (c *Core) StartWebviewOutput(id uint32, kind WebviewOutput, path string, settings *PageSettings) (*WebviewOutputRequest, error) {
-	fn := c.symbol("electrobunStartWebviewOutput")
-	if fn == nil || c.symbol("electrobunReadWebviewOutput") == nil || c.symbol("electrobunCancelWebviewOutput") == nil || c.symbol("electrobunReleaseWebviewOutput") == nil {
+	if c.symbol("electrobunStartWebviewOutput") == nil || !c.canFinishWebviewOutput() {
 		return nil, DesktopUnavailable
 	}
+	return c.beginWebviewOutput(id, 0, kind, path, settings)
+}
+
+func (c *Core) beginWebviewOutput(id uint32, document uint64, kind WebviewOutput, path string, settings *PageSettings) (*WebviewOutputRequest, error) {
 	switch kind {
 	case WebviewPrintDialog:
 		if path != "" {
@@ -156,7 +208,14 @@ func (c *Core) StartWebviewOutput(id uint32, kind WebviewOutput, path string, se
 	callbackMu.Unlock()
 
 	var token C.uint64_t
-	status := C.eb_output_start(fn, C.uint32_t(id), C.uint32_t(kind), destination, options, &token)
+	var status C.uint32_t
+	if document != 0 {
+		status = C.eb_output_start_document(c.symbol("electrobunStartWebviewOutputForDocument"),
+			C.uint32_t(id), C.uint64_t(document), C.uint32_t(kind), destination, options, &token)
+	} else {
+		status = C.eb_output_start(c.symbol("electrobunStartWebviewOutput"),
+			C.uint32_t(id), C.uint32_t(kind), destination, options, &token)
+	}
 	callbackMu.Lock()
 	if webviewCallbackRegistry[id].output != r {
 		callbackMu.Unlock()

@@ -4,6 +4,9 @@ package electrobun
 
 import (
 	"errors"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -131,5 +134,26 @@ func TestResourceWebviewOlderCore(t *testing.T) {
 		if !errors.Is(err, errors.ErrUnsupported) {
 			t.Fatalf("unsupported: %v", err)
 		}
+	}
+}
+
+func TestReservedResourceRoutes(t *testing.T) {
+	if _, err := os.Stat("../zig"); os.IsNotExist(err) {
+		t.Skip("standalone SDK omits shared test vectors")
+	}
+	data, err := os.ReadFile("../zig/resource-routes.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(data)) {
+		mode, path, _ := strings.Cut(strings.TrimSpace(line), " ")
+		want := mode == "block" || mode == "fold" && (runtime.GOOS == "darwin" || runtime.GOOS == "windows")
+		if reservedResourceRoute(path) != want {
+			t.Errorf("reservedResourceRoute(%q): expected %v", path, want)
+		}
+	}
+	// A bare host path is not a reserved route.
+	if reservedResourceRoute("/") || !reservedResourceRoute("/.\\__electrobun_resource") {
+		t.Fatal("unexpected root or separator handling")
 	}
 }

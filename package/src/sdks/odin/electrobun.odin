@@ -12,6 +12,7 @@ package electrobun
 import "base:runtime"
 import "core:c"
 import "core:dynlib"
+import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math"
@@ -1044,6 +1045,8 @@ ConfigureWebviewDownloadsFn :: proc "c" (u32, WebviewDownloadWakeHandler) -> u32
 ControlWebviewDownloadFn :: proc "c" (u32, u32, u32, cstring) -> u32
 WebviewOutputWakeHandler :: proc "c" (token: u64)
 WebviewOutputCapabilitiesFn :: proc "c" (u32, ^u32) -> u32
+GetWebviewOutputDocumentFn :: proc "c" (u32, ^u64) -> u32
+StartWebviewOutputForDocumentFn :: proc "c" (u32, u64, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
 StartWebviewOutputFn :: proc "c" (u32, u32, cstring, cstring, WebviewOutputWakeHandler, ^u64) -> u32
 WebviewOutputCommandFn :: proc "c" (u32, u64) -> u32
 SaveAsWakeHandler :: proc "c" (token: u64)
@@ -1249,6 +1252,8 @@ Symbols :: struct {
 	electrobunReadWebviewDownload:          ReadWebviewLifecycleEventFn,
 	electrobunControlWebviewDownload:       ControlWebviewDownloadFn,
 	electrobunWebviewOutputCapabilities:    WebviewOutputCapabilitiesFn,
+	electrobunGetWebviewOutputDocument:     GetWebviewOutputDocumentFn,
+	electrobunStartWebviewOutputForDocument: StartWebviewOutputForDocumentFn,
 	electrobunStartWebviewOutput:           StartWebviewOutputFn,
 	electrobunReadWebviewOutput:            WebviewOutputCommandFn,
 	electrobunCancelWebviewOutput:          WebviewOutputCommandFn,
@@ -3844,11 +3849,54 @@ startWebviewOutput :: proc(
 	self: ^Core, webview_id: u32, kind: WebviewOutputKind, path := "",
 	settings: Maybe(WebviewPageSettings) = nil, wake: WebviewOutputWakeHandler = nil,
 ) -> (handle: WebviewOutputHandle, status: CoreStatus) {
-	s := &self.symbols
-	if s.electrobunStartWebviewOutput == nil || s.electrobunReadWebviewOutput == nil ||
-	   s.electrobunCancelWebviewOutput == nil || s.electrobunReleaseWebviewOutput == nil {
+	if self.symbols.electrobunStartWebviewOutput == nil || !can_finish_webview_output(self) {
 		return {}, .Unavailable
 	}
+	return begin_webview_output(self, webview_id, 0, kind, path, settings, wake)
+}
+
+@(private = "file")
+can_finish_webview_output :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunReadWebviewOutput != nil && s.electrobunCancelWebviewOutput != nil &&
+	       s.electrobunReleaseWebviewOutput != nil
+}
+
+@(private = "file")
+can_guard_webview_output :: proc(self: ^Core) -> bool {
+	s := &self.symbols
+	return s.electrobunGetWebviewOutputDocument != nil && s.electrobunStartWebviewOutputForDocument != nil &&
+	       can_finish_webview_output(self)
+}
+
+// Capture the committed document before Save As or another async prompt.
+// The opaque ticket needs no release. WouldBlock means the view is unstable.
+getWebviewOutputDocument :: proc(self: ^Core, webview_id: u32) -> (document: u64, status: CoreStatus) {
+	if !can_guard_webview_output(self) { return 0, .Unavailable }
+	if webview_id == 0 { return 0, .InvalidHandle }
+	status = core_status(self.symbols.electrobunGetWebviewOutputDocument(webview_id, &document))
+	if status != .Ok { return 0, status }
+	if document == 0 { return 0, .Failed }
+	return document, .Ok
+}
+
+// Same lifetime as startWebviewOutput. Navigation, even a same-URL reload,
+// invalidates the ticket. Never retry a cancelled operation without a ticket.
+startWebviewOutputForDocument :: proc(
+	self: ^Core, webview_id: u32, document: u64, kind: WebviewOutputKind, path := "",
+	settings: Maybe(WebviewPageSettings) = nil, wake: WebviewOutputWakeHandler = nil,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	if document == 0 { return {}, .InvalidArgument }
+	if !can_guard_webview_output(self) { return {}, .Unavailable }
+	return begin_webview_output(self, webview_id, document, kind, path, settings, wake)
+}
+
+@(private = "file")
+begin_webview_output :: proc(
+	self: ^Core, webview_id: u32, document: u64, kind: WebviewOutputKind, path: string,
+	settings: Maybe(WebviewPageSettings), wake: WebviewOutputWakeHandler,
+) -> (handle: WebviewOutputHandle, status: CoreStatus) {
+	s := &self.symbols
 	if webview_id == 0 { return {}, .InvalidHandle }
 	if kind == .PrintDialog {
 		if path != "" { return {}, .InvalidArgument }
@@ -3880,7 +3928,11 @@ startWebviewOutput :: proc(
 	}
 	defer if destination != nil { delete(destination, self.allocator) }
 	token: u64
-	status = core_status(s.electrobunStartWebviewOutput(webview_id, u32(kind), destination, options, wake, &token))
+	if document != 0 {
+		status = core_status(s.electrobunStartWebviewOutputForDocument(webview_id, document, u32(kind), destination, options, wake, &token))
+	} else {
+		status = core_status(s.electrobunStartWebviewOutput(webview_id, u32(kind), destination, options, wake, &token))
+	}
 	if status != .Ok { return {}, status }
 	if token == 0 { return {}, .Failed }
 	return {webview_id, token}, .Ok
@@ -4962,6 +5014,61 @@ WebviewResourceSpan :: struct { offset, length: u64 }
 WEBVIEW_RESOURCE_EVENT_LIMIT :: 32768
 WEBVIEW_RESOURCE_CHUNK_LIMIT :: 65536
 
+// Match CefWebviewResources::reserved for the initial navigation only.
+// The browser can resolve dot segments before native request interception.
+@(private = "package")
+reserved_resource_route :: proc(path: string) -> bool {
+	route :: "__electrobun_resource"
+	if strings.has_prefix(path, "/" + route + "/") { return true }
+	rest := path
+	if end := strings.index_any(rest, "?#"); end >= 0 { rest = rest[:end] }
+	depth := 0
+	reserved := false
+	for len(rest) > 0 {
+		end := strings.index_any(rest, "/\\")
+		if end < 0 { end = len(rest) }
+		part := rest[:end]
+		rest = rest[min(end + 1, len(rest)):]
+		if part == "" { continue }
+		scratch: []u8
+		defer if scratch != nil { delete(scratch) }
+		if strings.contains(part, "%") {
+			buf, err := make([]u8, len(part))
+			if err != nil { return true }
+			scratch = buf
+			n := 0
+			for i := 0; i < len(part); i += 1 {
+				b := part[i]
+				if b == '%' {
+					if i + 2 >= len(part) { return false }
+					value, ok := hex.decode_sequence(part[i+1:i+3])
+					if !ok { return false }
+					b = value
+					i += 2
+				}
+				buf[n] = b
+				n += 1
+			}
+			part = string(buf[:n])
+		}
+		if part == "." { continue }
+		if part == ".." {
+			depth = max(0, depth - 1)
+			continue
+		}
+		if depth == 0 {
+			when ODIN_OS == .Windows || ODIN_OS == .Darwin {
+				part = strings.trim_right(part, " .")
+				reserved = len(part) == len(route) && strings.equal_fold(part, route)
+			} else {
+				reserved = part == route
+			}
+		}
+		depth += 1
+	}
+	return depth > 0 && reserved
+}
+
 // Trusted host streaming at views://host/__electrobun_resource/ only.
 // Select .cef and supply the usual secret_key and a sandboxed bundled URL.
 // Only the first committed document is eligible. Create a new view after
@@ -4975,7 +5082,8 @@ createResourceWebview :: proc(self: ^Core, options: WebviewOptions, origin: stri
 	   s.electrobunCancelWebviewResource == nil { return 0, .Unavailable }
 	if wake == nil || !options.allowed_protocols.views || !valid_launch_text(origin, 261) ||
 	   !strings.has_prefix(origin, "views://") || len(origin) <= 8 ||
-	   !strings.has_prefix(options.url, origin) || len(options.url) <= len(origin) || options.url[len(origin)] != '/' {
+	   !strings.has_prefix(options.url, origin) || len(options.url) <= len(origin) || options.url[len(origin)] != '/' ||
+	   reserved_resource_route(options.url[len(origin):]) {
 		return 0, .InvalidArgument
 	}
 	value: [262]u8
@@ -5096,7 +5204,7 @@ createPolicyWebview :: proc(self: ^Core, options: WebviewOptions, policy: Webvie
 @(private = "file")
 create_guarded_webview :: proc(self: ^Core, options: WebviewOptions, configure: ConfigureWebviewPolicyFn, cfg: cstring, wake: WebviewRequestWakeHandler) -> (webview_id: u32, status: CoreStatus) {
 	cb := options.callbacks
-	if !options.sandbox || options.host_webview_id != 0 || options.preload != "" ||
+	if !options.sandbox || options.allowed_protocols.app_data || options.host_webview_id != 0 || options.preload != "" ||
 	   cb.event_bridge != nil || cb.host_bridge != nil || cb.bun_bridge != nil || cb.internal_bridge != nil {
 		return 0, .Denied
 	}
@@ -5581,6 +5689,7 @@ optional_core_symbol :: proc(name: string) -> bool {
 	case "electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload":
 		return true
 	case "electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
+	     "electrobunGetWebviewOutputDocument", "electrobunStartWebviewOutputForDocument",
 	     "electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput":
 		return true
 	case "electrobunSaveAs", "electrobunReadSaveAs", "electrobunCancelSaveAs", "electrobunReleaseSaveAs":

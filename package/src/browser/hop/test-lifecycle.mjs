@@ -49,7 +49,15 @@ assert.deepEqual(calls, [2, 3])
 
 const state = await WebAssembly.compile(await compile(`
   import { BrowserWindow, Rect, Display } from "electrobun"
-  import { WindowState, WindowMode } from "electrobun/window-state"
+  import { WindowState, WindowMode, WindowPlacement } from "electrobun/window-state"
+  export function apply(maximized: bool): bool {
+    const placement = new WindowPlacement(new Rect(0,32,800,500), maximized)
+    return placement.apply(BrowserWindow.primary())
+  }
+  export function fill(count: i32): void {
+    const window = BrowserWindow.primary()
+    for (let i = 0; i < count; i++) window.maximize()
+  }
   export function check(): void {
     const label = "editor/雪"
     const normal = new Rect(-1010.5, -120, 900, 600)
@@ -75,10 +83,15 @@ const state = await WebAssembly.compile(await compile(`
   }
 `, sdk))
 calls = []
+const queue = []
 const windows = new WebAssembly.Instance(state, {
   hop: {
     windowCommand(op, id, p, x, y) {
       calls.push(op)
+      if (op === 18 || op === 7) {
+        if (queue.length >= 1024) return 0
+        queue.push(op)
+      }
       if (op === 18) {
         const memory = windows.memory.buffer
         const dimensions = Buffer.from(memory, p, new DataView(memory).getUint32(p - 4, true)).toString('utf16le')
@@ -91,6 +104,18 @@ const windows = new WebAssembly.Instance(state, {
 }).exports
 windows.check()
 assert.deepEqual(calls, [29, 18, 7])
+queue.length = 0
+windows.fill(1023)
+assert.equal(windows.apply(true), 0) // frame accepted, maximize rejected
+assert.equal(queue.length, 1024)
+assert.equal(queue.at(-1), 18)
+calls.length = 0
+assert.equal(windows.apply(true), 0) // no room even for frame
+assert.deepEqual(calls, [18])
+queue.length = 0
+assert.equal(windows.apply(false), 1)
+assert.equal(windows.apply(true), 1)
+assert.deepEqual(queue, [18, 18, 7])
 
 // Browser previews never show a native panel or receive file grants.
 const saveModule = await WebAssembly.compile(await compile(`

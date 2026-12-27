@@ -6,16 +6,15 @@ import { JsonKind, JsonValue, parseJson, stringifyJson } from "./json"
 export enum WindowMode { Normal, Maximized, Minimized, Fullscreen }
 export class WindowPlacement {
   constructor(public frame: Rect, public maximized: bool) {}
-  // Apply to a newly created normal window. Keep defaults if the frame
-  // exceeds Spark's supported integer size range or cannot be queued.
+  // Apply to a new normal window. True means all commands were queued.
+  // A rejected maximize returns false without undoing the queued frame.
   apply(window: BrowserWindow): bool {
     const r = this.frame
     const x = Math.ceil(r.x), y = Math.ceil(r.y)
     if (x < -2147483648 || x > 2147483647 || y < -2147483648 || y > 2147483647 ||
         !valid(r) || r.width > 8192 || r.height > 8192) return false
     if (!window.setFrame(i32(x), i32(y), i32(Math.floor(r.width)), i32(Math.floor(r.height)))) return false
-    if (this.maximized) window.maximize()
-    return true
+    return !this.maximized || window.tryMaximize()
   }
 }
 

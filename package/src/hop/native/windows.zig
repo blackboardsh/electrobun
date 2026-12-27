@@ -388,3 +388,18 @@ test "parent changes resolve only guest IDs and reject closed owners before disp
     try std.testing.expectEqual(0, try configure(&host, .{ .op = 27, .id = 5, .x = -1 }));
     try std.testing.expectEqual(0, host.owner);
 }
+
+test "window restore can queue its frame but run out of room for maximize" {
+    // Seed a nonempty queue so the first post does not need a platform loop.
+    try std.testing.expectEqual(0, queue.items.len);
+    defer {
+        queue.deinit(a);
+        queue = .empty;
+    }
+    try queue.append(a, .{ .id = 0, .op = 7 });
+    for (1..1023) |_| try std.testing.expectEqual(1, command(7, 0, "", 0, 0, null));
+    try std.testing.expectEqual(1, command(18, 0, "800,500", 0, 32, null));
+    try std.testing.expectEqual(0, command(7, 0, "", 0, 0, null));
+    try std.testing.expectEqual(1024, queue.items.len);
+    try std.testing.expectEqual(18, queue.items[1023].op);
+}

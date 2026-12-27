@@ -155,6 +155,7 @@ const TrayState = struct {
 
 const WindowState = struct {
     ptr: WindowPtr,
+    rolling_back: bool = false,
     links: ownership.Links = .{},
     transparent: bool,
     close_handler: ?WindowCloseHandler,
@@ -2328,7 +2329,8 @@ fn hideNativeTray(state: *TrayState) void {
 fn lookupWindowState(window_id: u32) ?WindowState {
     window_registry_mutex.lockUncancelable(coreIo());
     defer window_registry_mutex.unlock(coreIo());
-    return window_registry.get(window_id);
+    const state = window_registry.get(window_id) orelse return null;
+    return if (state.rolling_back) null else state;
 }
 
 fn requireWindowPtr(window_id: u32) WindowPtr {
@@ -2385,7 +2387,11 @@ fn requireWgpuViewPtr(wgpu_view_id: u32) WgpuViewPtr {
 fn hasOpenWindows() bool {
     window_registry_mutex.lockUncancelable(coreIo());
     defer window_registry_mutex.unlock(coreIo());
-    return window_registry.count() > 0;
+    // A reserved ID still counts during creation. A rejected constructor
+    // awaiting an asynchronous native close must not keep other windows alive.
+    var windows = window_registry.valueIterator();
+    while (windows.next()) |window| if (!window.rolling_back) return true;
+    return false;
 }
 
 fn collectWebviewIdsForWindow(window_id: u32, list: *std.ArrayList(u32)) void {
@@ -3121,17 +3127,17 @@ fn eventBridgeCoreTrampoline(webview_id: u32, message: [*:0]const u8) callconv(.
 }
 
 fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
-    var close_handler: ?WindowCloseHandler = null;
     var child_webview_ids: std.ArrayList(u32) = .empty;
     defer child_webview_ids.deinit(allocator);
     var child_wgpu_view_ids: std.ArrayList(u32) = .empty;
     defer child_wgpu_view_ids.deinit(allocator);
 
     window_registry_mutex.lockUncancelable(coreIo());
-    if (window_registry.fetchRemove(window_id)) |removed| {
-        ownership.closed(&window_registry, window_id, removed.value.links);
-        close_handler = removed.value.close_handler;
-    }
+    const removed = window_registry.fetchRemove(window_id) orelse {
+        window_registry_mutex.unlock(coreIo());
+        return; // A duplicate close cannot trigger an additional quit.
+    };
+    ownership.closed(&window_registry, window_id, removed.value.links);
     const dismiss_save_dialog = save_dialogs.remove(window_id);
     window_registry_mutex.unlock(coreIo());
     if (dismiss_save_dialog) |dismiss| dismiss.run();
@@ -3140,8 +3146,8 @@ fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
     // Threadsafe runtime callbacks may deliver it asynchronously: native UI
     // attachments retire in the wrapper's view-removal hook, independently of
     // when the app processes its close event.
-    if (close_handler) |handler| {
-        handler(window_id);
+    if (!removed.value.rolling_back) {
+        if (removed.value.close_handler) |handler| handler(window_id);
     }
 
     collectWebviewIdsForWindow(window_id, &child_webview_ids);
@@ -3154,7 +3160,7 @@ fn windowCloseTrampoline(window_id: u32) callconv(.c) void {
         removeWGPUView(wgpu_view_id);
     }
 
-    if (exit_on_last_window_closed and !hasOpenWindows()) {
+    if (!removed.value.rolling_back and exit_on_last_window_closed and !hasOpenWindows()) {
         if (managed_quit_requested_handler) |handler| {
             handler();
         }
@@ -3953,8 +3959,124 @@ export fn isWindowVisible(window_id: u32) bool {
     return is_window_visible(window);
 }
 
+const CloseWindowFn = *const fn (WindowPtr) callconv(.c) void;
+
+// Internal host cleanup for a BrowserWindow whose initial view failed.
+// Windows posts WM_CLOSE, so keep the disposition on the reserved ID until
+// its close callback runs. Never change the process-wide last-window policy.
+export fn electrobunRollbackWindow(window_id: u32) void {
+    const close_window = lookupNativeSymbol(CloseWindowFn, "closeWindow") orelse return;
+    rollbackWindow(window_id, close_window);
+}
+
+fn rollbackWindow(window_id: u32, close_window: CloseWindowFn) void {
+    const window = blk: {
+        window_registry_mutex.lockUncancelable(coreIo());
+        defer window_registry_mutex.unlock(coreIo());
+        const state = window_registry.getPtr(window_id) orelse return;
+        const ptr = state.ptr orelse return;
+        state.rolling_back = true;
+        state.ptr = null; // Hide from list and handle operations immediately.
+        break :blk ptr;
+    };
+    close_window(window);
+}
+
+test "failed window rollback cleans up without closing or quitting a replacement" {
+    const t = std.testing;
+    const Mock = struct {
+        var forced: u32 = 0;
+        var should_close: u32 = 0;
+        var closes: u32 = 0;
+        var quits: u32 = 0;
+
+        fn force(ptr: WindowPtr) callconv(.c) void {
+            forced += 1;
+            // One synchronous close, then model Windows posting WM_CLOSE.
+            if (@intFromPtr(ptr) == 1) windowCloseTrampoline(1);
+        }
+
+        fn ask(_: u32) callconv(.c) void {
+            should_close += 1;
+        }
+
+        fn closed(_: u32) callconv(.c) void {
+            closes += 1;
+        }
+
+        fn quit() callconv(.c) void {
+            quits += 1;
+        }
+    };
+    const windows = window_registry;
+    const views = webview_registry;
+    const exit = exit_on_last_window_closed;
+    const quit = managed_quit_requested_handler;
+    window_registry = .init(t.allocator);
+    webview_registry = .init(t.allocator);
+    managed_quit_requested_handler = Mock.quit;
+    setExitOnLastWindowClosed(true);
+    defer {
+        window_registry.deinit();
+        webview_registry.deinit();
+        window_registry = windows;
+        webview_registry = views;
+        exit_on_last_window_closed = exit;
+        managed_quit_requested_handler = quit;
+    }
+
+    var state = std.mem.zeroes(WindowState);
+    state.close_handler = Mock.closed;
+    state.should_close_handler = Mock.ask;
+    state.ptr = @ptrFromInt(1);
+    try window_registry.put(1, state);
+    var child = std.mem.zeroes(WebviewState);
+    child.window_id = 1;
+    try webview_registry.put(10, child);
+    rollbackWindow(1, Mock.force);
+    windowCloseTrampoline(1);
+    try t.expect(!window_registry.contains(1) and !webview_registry.contains(10));
+    try t.expectEqual(0, Mock.closes);
+    try t.expectEqual(0, Mock.quits);
+
+    state.ptr = @ptrFromInt(2);
+    try window_registry.put(2, state);
+    rollbackWindow(2, Mock.force);
+    rollbackWindow(2, Mock.force);
+    try t.expectEqual(2, Mock.forced);
+    windowShouldCloseTrampoline(2);
+    try t.expectEqual(0, Mock.should_close);
+    try t.expect(getWindowPointer(2) == null);
+    var count: u32 = 99;
+    try t.expectEqual(.ok, electrobunListWindowIds(null, 0, &count));
+    try t.expectEqual(0, count);
+
+    // A replacement may already exist when the deferred callback arrives.
+    try window_registry.put(3, state);
+    windowCloseTrampoline(2);
+    try t.expect(getWindowPointer(3) != null);
+    try t.expectEqual(0, Mock.closes);
+    try t.expectEqual(0, Mock.quits);
+    windowShouldCloseTrampoline(3);
+    try t.expectEqual(1, Mock.should_close);
+    try t.expectEqual(0, Mock.closes);
+
+    // A different pending rollback must not hide the real last close.
+    try window_registry.put(4, state);
+    rollbackWindow(4, Mock.force);
+    windowCloseTrampoline(3);
+    windowCloseTrampoline(4);
+    windowCloseTrampoline(2);
+    try t.expectEqual(1, Mock.closes);
+    try t.expectEqual(1, Mock.quits);
+    setExitOnLastWindowClosed(false);
+    try window_registry.put(5, state);
+    windowCloseTrampoline(5);
+    try t.expectEqual(2, Mock.closes);
+    try t.expectEqual(1, Mock.quits);
+}
+
 export fn closeWindow(window_id: u32) void {
-    const CloseWindowFn = *const fn (WindowPtr) callconv(.c) void;
     const window = requireWindowPtr(window_id) orelse return;
     const close_window = lookupNativeSymbol(CloseWindowFn, "closeWindow") orelse return;
     close_window(window);

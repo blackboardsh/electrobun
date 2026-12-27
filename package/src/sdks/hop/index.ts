@@ -846,7 +846,9 @@ export class BrowserWindow {
   focus(): void { this.send(4) }
   move(x: i32, y: i32): void { this.send(5, "", x, y) }
   resize(width: i32, height: i32): void { this.send(6, "", width, height) }
-  maximize(): void { this.send(7) }
+  // Reports queue admission only. The window may close before dispatch.
+  tryMaximize(): bool { return this.send(7) == 1 }
+  maximize(): void { this.tryMaximize() }
   minimize(): void { this.send(8) }
   restore(): void { this.send(9) }
   fullscreen(enabled: bool): void { this.send(10, "", i32(enabled)) }

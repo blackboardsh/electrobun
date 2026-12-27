@@ -794,6 +794,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 		"electrobunConfigureWebviewDownloads", "electrobunReadWebviewDownload", "electrobunControlWebviewDownload",
 		"electrobunWebviewOutputCapabilities", "electrobunStartWebviewOutput", "electrobunReadWebviewOutput",
 		"electrobunCancelWebviewOutput", "electrobunReleaseWebviewOutput",
+		"electrobunGetWebviewOutputDocument", "electrobunStartWebviewOutputForDocument",
 		"electrobunConfigureSessionNetwork", "electrobunReadSessionNetwork",
 		"electrobunInstallWebviewResources", "electrobunReadWebviewResourceEvent", "electrobunBeginWebviewResourceResponse",
 		"electrobunWriteWebviewResource", "electrobunCancelWebviewResource",

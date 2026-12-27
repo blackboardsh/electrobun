@@ -106,7 +106,16 @@ release the app's registrations. In Spark OS the desktop must have focus.
 Read `isVisible()`, `isMinimized()`, `isMaximized()`, `isFullscreen()`
 and `isAlwaysOnTop()` after the window opens. These report a snapshot.
 Window commands run on the event loop, so a query immediately after
-`maximize()` can still report the previous state.
+`maximize()` can still report the previous state. Use
+`BrowserWindow.tryMaximize()` when you need to know whether the host
+queued the request. Even on success, the window can close before the
+command runs.
+
+When restoring a new normal window with `electrobun/window-state`,
+`WindowPlacement.apply(window)` queues the frame first and then requests
+maximization if saved. A `false` result can mean the frame was accepted
+but maximization was rejected. The frame stays queued. Check the settled
+window state before retrying or saving a new placement.
 
 On macOS, `onReopen("reopen")` receives application reopen requests and
 `onOpenURL("receive")` handles URLs delivered to the app. Read

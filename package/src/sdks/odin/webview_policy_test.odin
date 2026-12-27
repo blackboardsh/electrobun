@@ -65,6 +65,10 @@ policy_webview_installs_before_navigation_or_removes :: proc(t: ^testing.T) {
 	_, denied := createPolicyWebview(&core, unsafe, policy, wake)
 	testing.expect(t, denied == .Denied && policy_test_stage == .None)
 	unsafe = options
+	unsafe.allowed_protocols.app_data = true
+	_, app_data := createPolicyWebview(&core, unsafe, policy, wake)
+	testing.expect(t, app_data == .Denied && policy_test_stage == .None)
+	unsafe = options
 	unsafe.callbacks.bun_bridge = proc "c" (_: u32, _: cstring) {}
 	_, legacy := createPolicyWebview(&core, unsafe, policy, wake)
 	testing.expect(t, legacy == .Denied && policy_test_stage == .None)

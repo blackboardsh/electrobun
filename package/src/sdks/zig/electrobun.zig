@@ -467,6 +467,35 @@ pub const ResourceWebviewOptions = struct {
     spell_check: bool = false,
 };
 
+// Match CefWebviewResources::reserved for the initial navigation only.
+// The browser can resolve dot segments before native request interception.
+fn reservedResourceRoute(allocator: std.mem.Allocator, path: []const u8) !bool {
+    const route = "__electrobun_resource";
+    if (std.mem.startsWith(u8, path, "/" ++ route ++ "/")) return true;
+    const end = std.mem.findAny(u8, path, "?#") orelse path.len;
+    var segments = std.mem.tokenizeAny(u8, path[0..end], "/\\");
+    var depth: usize = 0;
+    var reserved = false;
+    while (segments.next()) |raw| {
+        const scratch = if (std.mem.indexOfScalar(u8, raw, '%') != null) try allocator.dupe(u8, raw) else null;
+        defer if (scratch) |buf| allocator.free(buf);
+        const part = if (scratch) |buf| std.Uri.percentDecodeInPlace(buf) else raw;
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            depth -|= 1;
+            continue;
+        }
+        if (depth == 0) {
+            reserved = switch (builtin.os.tag) {
+                .windows, .macos => std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, part, " ."), route),
+                else => std.mem.eql(u8, part, route),
+            };
+        }
+        depth += 1;
+    }
+    return depth != 0 and reserved;
+}
+
 pub const WebviewResourceEvent = struct {
     kind: enum { request, writable, cancelled },
     requestId: u64,
@@ -3253,7 +3282,7 @@ pub const Core = struct {
         const origin = options.origin;
         if (origin.len <= 8 or origin.len > 261 or !std.mem.startsWith(u8, origin, "views://") or !validText(origin) or
             !std.mem.startsWith(u8, options.url, origin) or options.url.len <= origin.len or options.url[origin.len] != '/' or
-            std.mem.startsWith(u8, options.url[origin.len..], "/__electrobun_resource/")) return error.InvalidArgument;
+            try reservedResourceRoute(self.allocator, options.url[origin.len..])) return error.InvalidArgument;
         const origin_z = try self.dupeZ(origin);
         defer self.allocator.free(origin_z);
         const id = try self.createEmptySandbox(options, true);
@@ -7813,6 +7842,19 @@ test "tray popup modes preserve negative logical coordinates and unavailable bou
     try t.expectError(error.InvalidArgument, core.getTrayPopupBounds(8, 0, 300, 2));
     const rect = try core.getTrayPopupBounds(8, 800, 300, 2.5);
     try t.expect(rect.x == -640 and rect.y == 55.5 and rect.width == 640 and rect.height == 300);
+}
+
+test "webview resources match CEF reserved routes" {
+    var lines = std.mem.tokenizeAny(u8, @embedFile("resource-routes.txt"), "\r\n");
+    while (lines.next()) |line| {
+        const i = std.mem.indexOfScalar(u8, line, ' ').?;
+        const mode = line[0..i];
+        const blocked = std.mem.eql(u8, mode, "block") or
+            (std.mem.eql(u8, mode, "fold") and (builtin.os.tag == .windows or builtin.os.tag == .macos));
+        try std.testing.expectEqual(blocked, try reservedResourceRoute(std.testing.allocator, line[i + 1 ..]));
+    }
+    try std.testing.expect(!try reservedResourceRoute(std.testing.allocator, "/"));
+    try std.testing.expect(try reservedResourceRoute(std.testing.allocator, "/.\\__electrobun_resource"));
 }
 
 test "webview resources install on a blank sandbox and retry only after writable" {

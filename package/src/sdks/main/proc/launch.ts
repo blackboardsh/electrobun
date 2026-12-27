@@ -95,13 +95,39 @@ export function watchLaunchEvents(
 			emitter.listenerCount(payload.kind === "second-instance" ? "second-instance" : "open-url");
 	}
 
+	// Use raw listeners to preserve EventEmitter.once wrappers and the emitter
+	// receiver. Report failures on the JS loop without abandoning the rest of
+	// a coalesced wake. Core will not signal again until its FIFO empties.
+	function dispatch(listeners: ReturnType<EventEmitter["rawListeners"]>, event: unknown) {
+		for (const listener of listeners) {
+			if (stopped) return;
+			try {
+				listener.call(emitter, event);
+			} catch (error) {
+				queueMicrotask(() => { throw error; });
+			}
+		}
+	}
+
 	function emit(payload: LaunchEvent) {
-		// A handler added during dispatch must not receive the same open twice.
-		const specific = payload.kind === "second-instance"
-			? emitter.listenerCount("second-instance") && applicationEvents.secondInstance({ argv: [...payload.argv], cwd: payload.cwd })
-			: emitter.listenerCount("open-url") && applicationEvents.openUrl({ url: payload.url });
-		if (emitter.listenerCount("launch")) emitter.emit("launch", applicationEvents.launch(payload));
-		if (specific && !stopped) emitter.emit(specific.name, specific);
+		const unified = emitter.rawListeners("launch");
+		const listeners = emitter.rawListeners(payload.kind === "second-instance" ? "second-instance" : "open-url");
+		const specific = listeners.length && (payload.kind === "second-instance"
+			? applicationEvents.secondInstance({ argv: [...payload.argv], cwd: payload.cwd })
+			: applicationEvents.openUrl({ url: payload.url }));
+		if (unified.length) dispatch(unified, applicationEvents.launch(payload));
+		if (!specific || stopped) return;
+		if (!unified.length) return dispatch(listeners, specific);
+
+		// Honor removals made during launch, but newly attached listeners start
+		// with the next event. Count duplicate registrations separately.
+		const active = emitter.rawListeners(specific.name);
+		dispatch(listeners.filter(listener => {
+			const i = active.indexOf(listener);
+			if (i < 0) return false;
+			active.splice(i, 1);
+			return true;
+		}), specific);
 	}
 
 	function drain(next: Read) {

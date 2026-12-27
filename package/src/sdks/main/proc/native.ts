@@ -2781,7 +2781,18 @@ const webviewPolicy = createWebviewPolicies(
 	wake => new JSCallback(wake, { args: [FFIType.u32], returns: "void", threadsafe: true }),
 );
 
+const windowRollback = optionalSymbols(coreFileName, {
+	electrobunRollbackWindow: { args: [FFIType.u32], returns: FFIType.void },
+});
+
 export const ffi = {
+	// Constructor rollback may suppress app quit. Keep it off the request proxy.
+	rollbackWindow(id: number): boolean {
+		const api = trusted ? windowRollback() : undefined;
+		if (!api) return false;
+		api.electrobunRollbackWindow(id);
+		return true;
+	},
 	webviewResources,
 	trayControls,
 	downloads,

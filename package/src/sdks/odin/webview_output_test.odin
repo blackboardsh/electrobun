@@ -98,3 +98,67 @@ webview_output_keeps_settings_and_terminal_lifetime :: proc(t: ^testing.T) {
 	testing.expect(t, cancelWebviewOutput(&core, print) == .Ok && readWebviewOutput(&core, print) == .Ok)
 	testing.expect(t, releaseWebviewOutput(&core, print) == .Ok)
 }
+
+output_test_document, output_test_guard_signal: u64
+output_test_guard_calls: int
+
+@(test)
+webview_output_binds_the_prompt_to_one_document :: proc(t: ^testing.T) {
+	core := Core{allocator = context.allocator}
+	output_test_document, output_test_guard_signal, output_test_guard_calls = 0, 0, 0
+	wake :: proc "c" (token: u64) { output_test_guard_signal = token }
+	command :: proc "c" (id: u32, token: u64) -> u32 {
+		if id != 19 || token != OUTPUT_TEST_TOKEN { return 6 }
+		return 0
+	}
+	core.symbols.electrobunReadWebviewOutput = command
+	core.symbols.electrobunCancelWebviewOutput = command
+	core.symbols.electrobunReleaseWebviewOutput = command
+	core.symbols.electrobunStartWebviewOutput = proc "c" (_: u32, _: u32, _: cstring, _: cstring, _: WebviewOutputWakeHandler, _: ^u64) -> u32 {
+		output_test_guard_calls += 100
+		return 4
+	}
+	core.symbols.electrobunGetWebviewOutputDocument = proc "c" (id: u32, doc: ^u64) -> u32 {
+		if id != 19 { return 6 }
+		doc^ = output_test_document
+		if doc^ == 1 { return 8 }
+		return 0
+	}
+	_, unsupported := getWebviewOutputDocument(&core, 19)
+	_, legacy := startWebviewOutputForDocument(&core, 19, 2, .PDF, OUTPUT_TEST_PATH)
+	testing.expect(t, unsupported == .Unavailable && legacy == .Unavailable)
+	core.symbols.electrobunStartWebviewOutputForDocument = proc "c" (id: u32, doc: u64, kind: u32, path, options: cstring, signal: WebviewOutputWakeHandler, token: ^u64) -> u32 {
+		output_test_guard_calls += 1
+		if id != 19 { return 6 }
+		if doc != output_test_document { return 3 }
+		if kind != 2 || string(path) != OUTPUT_TEST_PATH || options != nil || signal == nil { return 5 }
+		token^ = OUTPUT_TEST_TOKEN
+		signal(token^)
+		return 0
+	}
+	core.symbols.electrobunReleaseWebviewOutput = nil
+	_, partial := getWebviewOutputDocument(&core, 19)
+	_, incomplete := startWebviewOutputForDocument(&core, 19, 2, .PDF, OUTPUT_TEST_PATH)
+	testing.expect(t, partial == .Unavailable && incomplete == .Unavailable)
+	core.symbols.electrobunReleaseWebviewOutput = command
+	_, malformed := getWebviewOutputDocument(&core, 19)
+	_, zero := startWebviewOutputForDocument(&core, 19, 0, .PDF, OUTPUT_TEST_PATH)
+	testing.expect(t, malformed == .Failed && zero == .InvalidArgument && output_test_guard_calls == 0)
+	output_test_document = 1
+	empty, unstable := getWebviewOutputDocument(&core, 19)
+	testing.expect(t, empty == 0 && unstable == .WouldBlock)
+	output_test_document = 0xfedc_ba98_7654_3210
+	doc, captured := getWebviewOutputDocument(&core, 19)
+	testing.expect(t, captured == .Ok && doc == output_test_document)
+	output_test_document += 1 // Same URL, different committed document while Save As is open.
+	stale, cancelled := startWebviewOutputForDocument(&core, 19, doc, .PDF, OUTPUT_TEST_PATH, nil, wake)
+	testing.expect(t, cancelled == .Cancelled && stale.token == 0 && output_test_guard_signal == 0 && output_test_guard_calls == 1)
+	_, removed := startWebviewOutputForDocument(&core, 20, doc, .PDF, OUTPUT_TEST_PATH, nil, wake)
+	testing.expect(t, removed == .InvalidHandle && output_test_guard_calls == 2)
+	core.symbols.electrobunStartWebviewOutput = nil
+	current, ready := getWebviewOutputDocument(&core, 19)
+	handle, started := startWebviewOutputForDocument(&core, 19, current, .PDF, OUTPUT_TEST_PATH, nil, wake)
+	testing.expect(t, ready == .Ok && started == .Ok && output_test_guard_calls == 3)
+	testing.expect(t, handle.token == OUTPUT_TEST_TOKEN && output_test_guard_signal == handle.token)
+	testing.expect(t, readWebviewOutput(&core, handle) == .Ok && releaseWebviewOutput(&core, handle) == .Ok)
+}
