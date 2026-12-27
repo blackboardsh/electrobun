@@ -1,17 +1,19 @@
 ---
 title: "Desktop capabilities"
-description: "Handle optional desktop features across SDK and Core versions. Use WebView policies, system preferences, rich clipboard data and OS secret storage."
+description: "Check desktop features across SDK and Core versions. Use WebView policies, print, downloads, preferences, clipboard, secrets, power and tray controls."
 ---
 
 These examples run in the trusted Bun or Cottontail main process. For
 native hosts, see the [SDK names](#native-sdk-names) below. Spark has its
-own [desktop API](/electrobun/guides/spark-desktop/).
+own [desktop API](/electrobun/guides/spark-desktop/). For WebView
+output, download approval, power events and detailed tray clicks, use
+Cottontail or Bun 1.4.4 or later.
 
 ## Handle mixed versions
 
 Build against an SDK that exports the APIs you use. An older SDK may
-lack the export or ignore an unfamiliar option. In particular, **pin a
-policy-aware SDK before loading content that depends on a policy**.
+lack the export or ignore an unfamiliar option. If you require a WebView policy or
+download approval, pin an SDK that supports it before loading the page.
 
 A current SDK resolves optional Core functions separately. An app can
 load against an older compatible Core even when a new operation is
@@ -221,6 +223,179 @@ the same OS user.
 - **Linux** needs libsecret and a Secret Service session with a supported
   encrypted transport and an accessible default collection.
 
+## Print or save a WebView
+
+Check the **live view** before offering an output action. A `null`
+capability result means the SDK cannot confirm support. The examples
+below use independent actions on an existing `BrowserView`.
+
+```ts
+import type { BrowserView } from "electrobun/main";
+
+async function saveReport(view: BrowserView, signal: AbortSignal) {
+  if (!view.getOutputCapabilities()?.pdf) return { status: "unavailable" } as const;
+  return view.exportPDF({
+    saveAs: { filename: "report.pdf" }, signal,
+  });
+}
+
+async function savePreview(view: BrowserView, path: string) {
+  if (!view.getOutputCapabilities()?.png) return "unavailable";
+  return (await view.capturePNG({ path })).status;
+}
+
+async function openPrintDialog(view: BrowserView) {
+  if (!view.getOutputCapabilities()?.print) return "unavailable";
+  return (await view.print()).status;
+}
+```
+
+| Native renderer | Print dialog | PDF | Visible viewport PNG |
+| --- | --- | --- | --- |
+| macOS WebKit | Yes, with optional page settings | Default layout | Yes |
+| Windows WebView2 | Launch only on supported versions | Depends on runtime, query settings separately | Yes |
+| Linux WebKitGTK | Unavailable | Unavailable | Yes |
+| CEF | Unavailable | Unavailable | Unavailable |
+
+When `printLaunchOnly` is true, `ok` means the renderer accepted the
+dialog launch. **Never use this status as proof of submission or physical
+printing.** Check `printPageSettings` or `pdfPageSettings` before passing
+`page` with `width`, `height`, `marginTop`, `marginRight`, `marginBottom`
+and `marginLeft` in points (72 per inch).
+
+For files, supply either `saveAs` or a new absolute `path` ending in
+`.pdf` or `.png`. **Existing files are never automatically replaced.**
+Ask the user to choose a different name on collision. Only one output
+request can run per view. Read the saved path only when the result status
+is `ok`. Pass an `AbortSignal` to request cancellation.
+Navigation or view removal can interrupt rendering. Cancellation cannot
+retract a print job already handed to the OS.
+
+Native Spark supports `outputCapabilities()`, `print`, `savePDF` and
+`saveSnapshot` on active bundled views. Save As keeps the chosen path
+in the host. A zero return accepts the request. Read the completion
+status in the named handler.
+
+### Screen sharing
+
+`capturePNG` saves the visible WebView content. Electrobun has no portable
+picker-based stream for sharing a monitor or window. WebView policy has
+no display grant. CEF rejects desktop capture and captured-surface control
+in its permission callbacks. App-level recording permission does not
+authorize a document to share a screen. Avoid polling region screenshots
+or exposing a privileged capture bridge as a substitute.
+
+## Approve downloads
+
+Set `onDownload` on a **new** `BrowserWindow` or `BrowserView` before
+navigation. Handle `requested` within 30 seconds, including time spent
+in Save As. Use a host-chosen filename and treat the URL and suggested
+filename as untrusted.
+
+```ts
+import { BrowserView, BrowserWindow } from "electrobun/main";
+
+function openReports(showStatus: (message: string) => void) {
+  return new BrowserWindow({
+    url: "https://reports.example.com/",
+    sandbox: true,
+    async onDownload(event) {
+      const view = BrowserView.getById(event.webviewId);
+      if (!view) return;
+      const id = event.downloadId;
+      if (event.phase === "requested") {
+        if (event.url !== "https://reports.example.com/report.pdf") {
+          view.cancelDownload(id);
+          return;
+        }
+        const status = await view.saveDownloadAs(id, { filename: "report.pdf" });
+        if (status !== "ok") showStatus(status);
+      } else if (event.phase === "completed") {
+        showStatus("Saved");
+      } else if (event.phase === "failed" || event.phase === "cancelled") {
+        showStatus(event.phase);
+      }
+    },
+  });
+}
+```
+
+Approval is separate from completion. Alternatively, call
+`acceptDownload(id, absolutePath)` with a new, host-approved destination.
+A collision can fail the transfer. Never delete an existing file to
+make room. Use `cancelDownload(id)` to stop an active transfer. Use the latest `canPause` and `canResume` before calling
+`pauseDownload` or `resumeDownload`. Progress can coalesce and
+`totalBytes === -1` means the size is unknown.
+
+This opt-in flow targets WebKit, WebView2 and WebKitGTK 2.40 or newer.
+CEF, guarded views and views with a privileged `policy` cannot use it.
+If construction throws `DesktopError`, keep the view closed when approval
+is required. Legacy download event listeners do not enforce preflight.
+
+## Monitor power and prevent idle sleep
+
+Subscribe with `Power.onEvent` before calling `Power.getState()`. There
+is no initial event. Both the subscription and snapshot can be `null`.
+Call the returned unsubscribe function when finished. Check
+`sleepNotifications` before relying on `will-sleep` or `did-wake` events.
+Unknown battery, power and lock fields are `null`.
+
+```ts
+import { Power } from "electrobun/main";
+
+function watchBattery(show: (percent: number | null) => void) {
+  const stop = Power.onEvent(({ state }) => show(state.batteryPercent));
+  show(Power.getState()?.batteryPercent ?? null);
+  return () => stop?.();
+}
+
+async function exportVideo(render: () => Promise<void>) {
+  const hold = Power.acquireSleepInhibitor("system", "Exporting video");
+  if (hold.status !== "ok") return hold.status;
+  try {
+    await render();
+    return "ok";
+  } finally {
+    hold.release();
+  }
+}
+```
+
+Choose `"display"` when the display should also stay awake. Idle requests
+depend on OS support and do not prevent explicit sleep or locking.
+Release each hold once, including on cancellation. Native Spark uses
+`PowerState.get()`, `PowerState.onChange` and `SleepInhibitor.acquire`.
+
+## Update a live tray
+
+Keep the existing [tray menu actions](/electrobun/apis/tray/) and add
+button details independently. A rejected `updateMenu` leaves the previous
+menu and its actions intact.
+
+```ts
+import type { Tray } from "electrobun/main";
+
+function configureTray(tray: Tray, showPanel: () => void) {
+  const status = tray.updateMenu([{ type: "normal", label: "Quit", action: "quit" }]);
+  if (status !== "ok") return status;
+  const trigger = tray.setMenuTrigger("right");
+  if (trigger !== "ok") return trigger;
+  return tray.setClickHandler(({ button }) => {
+    if (button === "left") showPanel();
+  });
+}
+```
+
+Use `setClickHandler(null)` to detach. Check each operation separately.
+The trigger controls when the menu opens. Use `popupMenu("cursor")` to
+open it explicitly. A busy menu can return `would_block`.
+
+macOS and Windows support detailed clicks and popup controls. Linux
+AppIndicator supports live menu replacement but may lack click details
+and geometry. `getVisibleBounds()` and `getPopupBounds(width, height, gap)`
+return logical screen coordinates on success. Hidden trays can have no
+bounds. Native Spark exposes `Tray.onClick` and `Tray.updateMenu`.
+
 ## Native SDK names
 
 These are entry points for the same operations. Follow each SDK's error
@@ -228,10 +403,15 @@ and allocation conventions.
 
 | Host | Create a policy view | Read appearance | Write clipboard | Read secret |
 | --- | --- | --- | --- | --- |
-| Zig | `createPolicyWebview` | `getSystemAppearance` | `writeClipboard` | `getSecret` |
-| Odin | `createPolicyWebview` | `getSystemAppearance` | `writeClipboard` | `getSecret` |
+| Zig and Odin | `createPolicyWebview` | `getSystemAppearance` | `writeClipboard` | `getSecret` |
 | Go | `CreatePolicyWebview` | `GetSystemAppearance` | `WriteClipboard` | `GetSecret` |
 | Rust | `create_policy_webview` | `get_system_appearance` | `write_clipboard` | `get_secret` |
+
+| Host | Check output | Configure downloads | Read power | Handle tray clicks |
+| --- | --- | --- | --- | --- |
+| Zig and Odin | `webviewOutputCapabilities` | `configureWebviewDownloads` | `getPowerState` | `setTrayClickHandler` |
+| Go | `WebviewOutputCapabilities` | `ConfigureWebviewDownloads` | `GetPowerState` | `SetTrayClickHandler` |
+| Rust | `webview_output_capabilities` | `configure_webview_downloads` | `get_power_state` | `set_tray_click_handler` |
 
 Release returned secret bytes with `freeSecret` in Zig and Odin. In Go,
 `clear` the returned slice. Rust's `SecretBytes` wipes its storage on drop.
