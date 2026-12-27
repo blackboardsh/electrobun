@@ -7,14 +7,20 @@ import { msvcEnvironment } from '../package/scripts/windows-msvc-environment.mjs
 const work = mkdtempSync(join(process.env.RUNNER_TEMP, 'spark-webview-'))
 const sdk = join(process.env.RUNNER_TEMP, 'Microsoft.Web.WebView2', 'build', 'native')
 const env = msvcEnvironment({ arch: process.arch })
-const exe = join(work, 'session.exe')
-execFileSync('cl.exe', [
-  '/EHsc', '/std:c++20', '/MT', '/DNOMINMAX', '/I' + join(sdk, 'include'),
-  resolve('package/src/native/shared/webview2_offline_test.cpp'),
-  '/Fe' + exe, join(sdk, process.arch, 'WebView2LoaderStatic.lib'),
-  'user32.lib', 'ole32.lib', 'windowsapp.lib', 'advapi32.lib', 'shlwapi.lib', 'shell32.lib',
-], { stdio: 'inherit', cwd: work, env })
-execFileSync(exe, [work], { stdio: 'inherit', cwd: work, timeout: 90000 })
+function runWebViewFixture(source, name, profile) {
+  const exe = join(work, name + '.exe')
+  execFileSync('cl.exe', [
+    '/EHsc', '/std:c++20', '/MT', '/utf-8', '/I' + join(sdk, 'include'),
+    ...(name === 'session' ? ['/DNOMINMAX'] : []),
+    resolve('package/src/native', source),
+    '/Fe' + exe, join(sdk, process.arch, 'WebView2LoaderStatic.lib'),
+    'user32.lib', 'ole32.lib', 'windowsapp.lib', 'advapi32.lib', 'shlwapi.lib', 'shell32.lib',
+  ], { stdio: 'inherit', cwd: work, env })
+  execFileSync(exe, [profile], { stdio: 'inherit', cwd: work, timeout: 90000 })
+}
+
+runWebViewFixture('shared/webview2_offline_test.cpp', 'session', work)
+runWebViewFixture('win/webview2_output_test.cpp', 'output', join(work, 'output-profile'))
 
 // IPC receives a native event and posts a command back to the WebView.
 // Neither turn should pay a WM_TIMER interval after bootstrap.

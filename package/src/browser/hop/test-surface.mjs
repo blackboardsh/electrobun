@@ -26,6 +26,8 @@ review('Zig Core', names(core, /^    pub fn (\w+)\(/gm), {
     webviewStopFind openWebviewDevTools closeWebviewDevTools toggleWebviewDevTools setWebviewPageZoom
     getWebviewPageZoom evaluateJavaScriptWithNoCompletion sendMessageToWebview
     setWebviewLifecycleWakeHandler readWebviewLifecycleEvent`,
+  scopedOutput: `cancelWebviewOutput readWebviewOutput releaseWebviewOutput startWebviewOutput webviewOutputCapabilities`,
+  trustedDownloads: `configureWebviewDownloads controlWebviewDownload readWebviewDownload`,
   bundledMarkupOnly: 'loadHTMLInWebview setWebviewHTMLContent',
   // Save As grants one writable destination and drops grant read handles.
   // The host retains Core tokens, paths, release and cancellation duties.
