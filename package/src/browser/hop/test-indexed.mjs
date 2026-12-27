@@ -5,6 +5,7 @@ import { launch } from './guest.js'
 import { compile } from './compiler.js'
 import { retained, transfers, sceneResources } from './indexed.js'
 import { indexedCPU } from './indexed-renderer.js'
+import { thunder } from './thunder.js'
 
 const read = path => readFileSync(new URL('../../sdks/hop/' + path, import.meta.url), 'utf8')
 const sdk = Object.fromEntries(['index.ts', 'thunder.ts'].map(name => [name,read(name)]))
@@ -147,3 +148,104 @@ assets.forget(left)
 multi.releaseScene(1)
 paint(right,2)
 assert.equal(b.at(-1).updates.length, 2)
+
+// Drive the host before and after a worker accepts a frame. Indexed scenes
+// exercise the regular input path without importing programmable passes.
+let animate, accept, sample, now = 0
+const noop = () => {}
+const owner = new EventTarget()
+const sceneHost = {
+  style: {}, dataset: {}, ownerDocument: { defaultView: owner },
+  append: noop, closest: () => null, setPointerCapture: noop,
+  clientWidth: 100, clientHeight: 80,
+  getBoundingClientRect: () => ({ left: 10, top: 5, width: 100, height: 80 }),
+}
+Object.assign(globalThis, {
+  document: { createElement: () => ({ style: {}, getContext: () => ({}) }) },
+  devicePixelRatio: 1,
+  requestAnimationFrame: fn => { animate = fn; return 1 },
+  cancelAnimationFrame: noop,
+})
+const surface = thunder(sceneHost, null, (...args) => { sample = args; return accept })
+function tick(ready = true) {
+  accept = ready
+  animate(now += 16)
+  return sample
+}
+function key(name, down, options = {}) {
+  let consumed = false
+  const type = down ? 'keydown' : 'keyup'
+  sceneHost['on' + type]({ type, target: sceneHost, key: name, preventDefault() { consumed = true },
+    stopPropagation: noop, ...options })
+  return consumed
+}
+assert.equal(sceneHost.tabIndex, 0)
+assert.equal(sceneHost.oncontextmenu, undefined)
+assert.equal(sceneHost.onwheel, undefined)
+for (const name of ['Tab', 'Escape', 'Enter', 'F10', 'x']) assert(!key(name, true))
+for (const options of [{ctrlKey: true}, {metaKey: true}, {altKey: true}, {isComposing: true},
+                       {defaultPrevented: true}, {target: {}}]) {
+  assert(!key('r', true, options))
+  assert(!key('r', false))
+}
+assert.equal(tick()[7], 0)
+for (const [index, name] of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ' ',
+    'w', 'A', 's', 'd', 'q', 'E', 'Shift', 'o', 'l', 'g', 'R', 'n'].entries()) {
+  assert.equal(key(name, true), name !== 'Shift')
+  key(name, false)
+  assert.equal(tick()[7], 1 << index)
+  assert.equal(tick()[7], 0)
+}
+const point = { clientX: 35, clientY: 25, button: 0, pointerId: 1 }
+sceneHost.onpointerdown(point)
+sceneHost.onpointerup({ ...point, type: 'pointerup' })
+sceneHost.onlostpointercapture({ ...point, type: 'lostpointercapture' })
+sceneHost.onpointermove({ ...point, clientX: 85, clientY: 65 })
+key('R', true)
+key('r', false)
+key('w', true)
+const tapped = [1, -.5, .5, 32768 | 32]
+assert.deepEqual(tick(false).slice(4, 8), tapped)
+assert.deepEqual(tick().slice(4, 8), tapped)
+assert.deepEqual(tick().slice(4, 8), [0, .5, -.5, 32])
+key('w', true, {repeat: true})
+key('w', false, {ctrlKey: true})
+assert.equal(tick()[7], 0)
+sceneHost.onpointerdown(point)
+sceneHost.onpointerup({ type: 'pointerup', pointerId: 2 })
+sceneHost.onpointermove({ ...point, clientX: 40 })
+assert.deepEqual(tick().slice(2, 5), [5, 0, 1])
+sceneHost.onpointercancel({ ...point, type: 'pointercancel' })
+assert.equal(tick()[4], 0)
+sceneHost.onpointerdown(point)
+sceneHost.onpointercancel(point)
+assert.equal(tick()[4], 0)
+for (const reset of [sceneHost.onblur, () => owner.dispatchEvent(new Event('blur')),
+    () => { sceneHost.clientWidth = 0; tick(); sceneHost.clientWidth = 100 }]) {
+  sceneHost.onpointerdown(point)
+  sceneHost.onpointermove({ ...point, clientX: 52 })
+  key('a', true)
+  reset()
+  assert.deepEqual(tick().slice(2, 5), [0, 0, 0])
+  assert.equal(sample[7], 0)
+}
+// A click-through panel still renders. Its parent can still suspend it.
+sceneHost.onpointerdown(point)
+key('r', true)
+sceneHost.closest = selector => selector === '[inert]'
+const active = sample
+const through = tick()
+assert.notEqual(through, active)
+assert.deepEqual(through.slice(2, 5), [0, 0, 0])
+assert.equal(through[7], 0)
+sceneHost.closest = () => true
+assert.equal(tick(), through)
+sceneHost.closest = () => null
+assert.notEqual(tick(), through)
+surface.dispose()
+assert.equal(sceneHost.onkeydown, null)
+const idle = { style: {}, dataset: {}, append: noop }
+thunder(idle, null, null).dispose()
+assert.equal(idle.tabIndex, undefined)
+assert.equal(idle.onkeydown, undefined)
+console.log('Thunder regular-scene key masks, short taps, stalled frames, focus and cancellation passed')

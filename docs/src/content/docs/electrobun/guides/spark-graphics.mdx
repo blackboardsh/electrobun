@@ -47,6 +47,23 @@ watch the red corner travel around the center. The angle changes with
 `dx` during a drag and with `dt * speed` during playback. The horizontal
 coordinate is divided by the aspect ratio to keep the triangle in proportion.
 
+## Read scene input
+
+Click the scene to focus it. In a browser preview you can also use Tab
+to move into or out of the scene. Import `Key`, `keyDown`, `pointerX`
+and `pointerY` from `electrobun/thunder` and read them inside `frame`.
+For example, `keyDown(Key.W) || keyDown(Key.Up)` lets players move
+forward with either key. Multiply movement speed by `dt` while held.
+
+In regular triangle and indexed scenes, a key tap or primary click
+between frames remains available for the next frame. The fifth argument
+to `frame` reports the primary button. For a quick click, `pointerX()`
+and `pointerY()` give the press position even if the pointer has moved.
+The center is `(0, 0)` and the top right is `(1, 1)`. Multiple taps of
+the same key between frames count as one press. Keep a visible control
+for actions such as restarting so players can also use the keyboard or
+an assistive device outside the scene.
+
 ## Check the graphics backend
 
 Open **Clouds**, choose **Inspect** and switch back to **Composite** to
