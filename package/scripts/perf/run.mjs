@@ -58,7 +58,7 @@ function run() {
   if (!report.metrics || !Object.keys(report.metrics).length || !Object.values(report.metrics).every(Number.isFinite))
     throw Error("Missing numeric benchmark metrics");
   const key = JSON.stringify([1,v.suite,process.platform,process.arch,release(),cpus()[0]?.model,v.runner,report.textBackend,report.zig,flags]);
-  const row = {date:new Date().toISOString(),revision,key,metrics:report.metrics};
+  const row = {date:new Date().toISOString(),revision,key,binarySha256:report.binarySha256,metrics:report.metrics};
   if (v.history) {
     let records = [];
     try { records = readFileSync(v.history,"utf8").split(/\r?\n/).filter(Boolean).map(s=>JSON.parse(s)); }

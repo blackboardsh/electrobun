@@ -236,10 +236,16 @@ def main():
                 else:
                     values["bundle_bytes"] = sizes[mode]
                 samples.append(row)
+        # Identify the measured copies even if the devkit was rebuilt in place.
+        binaries = {
+            mode: {f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                   for f in sorted((app / "Contents/MacOS").iterdir()) if f.is_file()}
+            for mode, app in apps.items()
+        }
     print(json.dumps({
         "schemaVersion": 1, "suite": "spark-input" if args.input else "spark-studio", "macOS": platform.mac_ver()[0],
         "arch": arch, "devkitVersion": manifest["product"]["version"],
-        "coreSha256": hashlib.sha256((kit / "libElectrobunCore.dylib").read_bytes()).hexdigest(),
+        "coreSha256": binaries[modes[0]]["libElectrobunCore.dylib"], "binarySha256": binaries,
         "requestedRenderer": backend, "idleSeconds": args.idle_seconds,
         "settleSeconds": 0 if args.input else SETTLE_SECONDS, "samples": samples, "metrics": summarize(samples, backend),
     }, allow_nan=False))

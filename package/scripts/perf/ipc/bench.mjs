@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { once } from 'node:events'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
@@ -71,7 +71,10 @@ try {
   delete samples.interactiveEpochMs
   const metrics = summarize(samples, count)
   metrics.runner_to_first_click_reply_ms = interactiveMs
-  console.log(JSON.stringify({ metrics, samples, timeUnit: 'us', platform: process.platform, arch: process.arch }))
+  const binarySha256 = Object.fromEntries(readdirSync(bin, { withFileTypes: true })
+    .filter(entry => entry.isFile() && (entry.name === runner || /\.(dll|dylib|so)$/i.test(entry.name)))
+    .map(({ name }) => [name, createHash('sha256').update(readFileSync(join(bin, name))).digest('hex')]))
+  console.log(JSON.stringify({ metrics, samples, binarySha256, timeUnit: 'us', platform: process.platform, arch: process.arch }))
 } finally {
   server.close()
   server.closeAllConnections()
