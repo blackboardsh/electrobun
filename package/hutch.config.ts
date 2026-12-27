@@ -114,7 +114,7 @@ export default {
 		"test:windows-threaded-shutdown": "node scripts/test-windows-threaded-shutdown.mjs",
 		"test:webview2-lifecycle":
 			"node scripts/run-bun-test.js src/shared/windows-webview2-lifecycle.test.ts src/shared/windows-webview2-initialization.test.ts",
-		"test:windows-release-contract": "node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/windows-signing-batches.test.mjs",
+		"test:windows-release-contract": "node --test scripts/windows-release-validation.test.mjs scripts/webview2-runtime.test.mjs scripts/windows-msvc-environment.test.mjs scripts/updater-lifecycle-target.test.mjs scripts/windows-signing-batches.test.mjs scripts/windows-zig-projects.test.mjs",
 		"test:windows-ui-native-integration":
 			"hutch scripts/test-windows-ui-native.js --require-native-wrapper",
 		"test:installer-ui":

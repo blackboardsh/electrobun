@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { isolatedCommands, runProjects, verifyOutputs } from "./zig-build.mjs";
+import { runInNewContext } from "node:vm";
+import { isolatedCommands, verifyOutputs } from "./zig-build.mjs";
 
 const names = ["extractor", "core", "ui-core", "launcher"];
 const commands = names.map(project => ({ project, cwd: join("src", project), args: ["build", "-Dcpu=baseline"] }));
@@ -12,49 +13,30 @@ test("only an explicit manual Windows choice runs the isolated build experiment"
   const workflow = readFileSync(new URL("../../../../.github/workflows/performance.yml", import.meta.url), "utf8")
     .replaceAll("\r\n", "\n");
   const [header, rest] = workflow.split("\n  windows-zig:\n");
-  const [job, report] = rest.split("\n  report:\n");
+  const job = rest.split(/^  [\w-]+:$/m)[0];
+  const report = workflow.split("\n  report:\n")[1];
   assert.match(header, /windows_zig:[\s\S]*?default: 'off'/);
   assert.match(job, /^    if: github.event_name == 'workflow_dispatch' && \(inputs.windows_zig == 'arm64' \|\| inputs.windows_zig == 'x64'\)\n/);
-  assert.match(report, /^    if: github.event_name != 'workflow_dispatch' \|\| \(inputs.windows_zig != 'arm64' && inputs.windows_zig != 'x64'\)\n/);
+  const condition = report.match(/^    if: (.+)$/m)[1];
+  for (const event_name of ["workflow_dispatch", "schedule", "push"]) {
+    for (const windows_zig of ["x64", "arm64", "off"]) {
+      const inputs = {windows_zig, studio_baseline: "", studio_version: "", native_rpc: false};
+      assert.equal(runInNewContext(condition, {github: {event_name}, inputs}),
+        event_name !== "workflow_dispatch" || windows_zig === "off");
+    }
+  }
   assert.match(job, /uses: ilammy\/msvc-dev-cmd@v1\s+with:\s+arch: \$\{\{ inputs.windows_zig \}\}/);
   assert.match(job, /uses: \.\/\.github\/actions\/vendor-compiler/);
   assert.match(job, /zig_build\.py --pairs "\$env:ZIG_PAIRS" --output zig-build\.json/);
   assert.doesNotMatch(job, /cache\/save|package-release|kitchen|publish|secrets\./i);
 });
 
-test("Windows benchmark captures the four actual release builds and keeps the normal synchronous path", () => {
+test("the diagnostic and production paths capture the same release commands before JS bundling", () => {
   const source = readFileSync(new URL("../../../build.ts", import.meta.url), "utf8");
-  assert.match(source, /if \(zigSample\) \{[\s\S]+?verifyVendoredZig\(\);\s+await Promise.all\(zigProjects\(\)\)/);
-  assert.match(source, /await Promise.all\(\[\.\.\.zigProjects\(\), buildMainJs\(\)\]\)/);
+  assert.match(source, /if \(args\["windows-zig-sample"\]\) \{[\s\S]+?verifyVendoredZig\(\);\s+const commands = releaseProjects\(await Promise\.all\(zigProjects\(\)\)/);
+  assert.match(source, /await measureZigSample\(commands, PATH.zig.BIN, runInherited, ARCH, ZIG_VERSION\)/);
+  assert.match(source, /await buildWindowsProjects\(await Promise\.all\(zigProjects\(\)\), \{[^}]+runSync: runInherited,[^}]+\}\);\s+await buildMainJs\(\)/);
   assert.match(source, /return \[buildSelfExtractor\(\), buildCore\(\), buildUI\(\), buildLauncher\(\)\]/);
-  assert.match(source, /zigSample.push\(\{ args, cwd \}\);\s+return;\s+\}\s+runInherited\(PATH.zig.BIN, args, cwd\)/);
-});
-
-test("serial and two-slot schedules keep the release order and never exceed the slot limit", async () => {
-  for (const slots of [1, 2]) {
-    let active = 0, peak = 0, ticks = 0;
-    const run = async () => {
-      peak = Math.max(peak, ++active);
-      await Promise.resolve();
-      active--;
-    };
-    const result = await runProjects(commands, slots, run, () => ticks++);
-    assert.equal(peak, slots);
-    assert.deepEqual(result.projects.map(entry => entry.project), names);
-    assert.ok(result.projects.every(entry => entry.finishMs > entry.startMs && entry.finishMs < result.wallMs));
-  }
-  for (const slots of [0, 3, NaN]) await assert.rejects(runProjects(commands, slots, assert.fail), /slots/);
-});
-
-test("a failed project prevents new launches and drains the other worker before rejecting", async () => {
-  const events = [];
-  await assert.rejects(runProjects(commands, 2, async ({ project }) => {
-    events.push(project);
-    if (project === "extractor") throw new Error("extractor failed");
-    await Promise.resolve();
-    events.push("drained");
-  }), /extractor failed/);
-  assert.deepEqual(events, ["extractor", "core", "drained"]);
 });
 
 test("only the isolated global cache is shared and every installed PE must match the target", t => {

@@ -1,7 +1,7 @@
 // Invoked by build.ts only under the Windows benchmark driver. Production
 // builds never import this file or redirect their installs and caches.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { runProjects, spawnProject } from "../../windows-zig-projects.mjs";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
@@ -29,43 +29,6 @@ export function isolatedCommands(commands, root) {
   });
 }
 
-function runAsync(command, args, cwd) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
-      if (code === 0 && !signal) resolve();
-      else reject(new Error(`Zig build failed in ${cwd} (${signal ?? code})`));
-    });
-  });
-}
-
-// Limit top-level builds only. Each zig build keeps its normal internal
-// parallelism. Stop scheduling on failure and drain the other active slot.
-export async function runProjects(commands, slots, run, now = () => performance.now()) {
-  assert.ok(slots === 1 || slots === 2, "Expected one or two Zig build slots");
-  const start = now();
-  const projects = [];
-  let next = 0;
-  let failure;
-  async function worker() {
-    while (!failure && next < commands.length) {
-      const command = commands[next++];
-      const timing = { project: command.project, startMs: now() - start };
-      projects.push(timing);
-      try {
-        await run(command);
-        timing.finishMs = now() - start;
-      } catch (error) {
-        failure ??= error || new Error("Zig build failed");
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: slots }, worker));
-  if (failure) throw failure;
-  return { wallMs: now() - start, projects };
-}
-
 export function verifyOutputs(commands, arch) {
   const files = {};
   for (const { project, prefix } of commands) {
@@ -84,7 +47,7 @@ export async function measureZigSample(releaseCommands, zig, runInherited, arch,
   const slots = Number(process.env.ELECTROBUN_ZIG_SAMPLE_SLOTS);
   const commands = isolatedCommands(releaseCommands, root);
   assert.equal(process.env.ZIG_GLOBAL_CACHE_DIR, join(root, "global"), "Expected the isolated global Zig cache");
-  const execute = slots === 1 ? runInherited : runAsync;
+  const execute = slots === 1 ? runInherited : spawnProject;
   const timing = await runProjects(commands, slots, ({ args, cwd }) => execute(zig, args, cwd));
   const files = verifyOutputs(commands, arch);
   const receipt = { arch, zigVersion, runtime: process.versions.bun, slots, ...timing, files,
