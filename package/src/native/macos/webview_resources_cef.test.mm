@@ -1,10 +1,134 @@
 // Standalone packaged CEF probe. The native callbacks model a host whose
 // headers and body arrive asynchronously and whose reads are short.
+// Only the synthetic Dawn library handle routes to the CPU double. Keep
+// the real platform wrapper, renderer, timers and window delegate in use.
+#include <dlfcn.h>
+static void *fixtureLookup(void *handle, const char *name);
+#define dlsym fixtureLookup
 #include "nativeWrapper.mm"
+#undef dlsym
+#include "../shared/wgpu_cube_fake.h"
 #include <cassert>
 #include <algorithm>
 #include <ctime>
 #include <thread>
+
+static void *fixtureLookup(void *handle, const char *name) {
+  namespace fake = electrobun::cube::fake;
+  if (handle == &fake::gpu) return reinterpret_cast<void *>(fake::lookup(name));
+  return dlsym(handle, name);
+}
+
+// Each dispatch is a FIFO barrier behind the API commands under test. Drive
+// ticks explicitly so the probe never waits for a display refresh or a GPU.
+namespace cubeLifecycle {
+namespace fake = electrobun::cube::fake;
+static constexpr uint32_t viewID = 79;
+static bool destroyed, finished;
+static __weak NSView *surfaceOwner;
+static void *originalLibrary;
+
+static void checkRunning(AbstractView *owner) {
+  assert(g_cubeSession && g_cubeTimer && !dispatch_source_testcancel(g_cubeTimer));
+  assert(g_cubeView && g_cubeView == owner.nsView && g_cubeView.window);
+  surfaceOwner = g_cubeView;
+}
+
+static void checkStopped(dispatch_source_t timer) {
+  assert(dispatch_source_testcancel(timer));
+  assert(!g_cubeSession && !g_cubeTimer && !g_cubeView && !surfaceOwner);
+  fake::checkHandles(true);
+}
+
+static void checkClose(NSWindow *window, bool shutdown) {
+  auto owner = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+  wgpuRunGPUTest(owner);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    checkRunning(owner);
+    auto timer = g_cubeTimer;
+    if (shutdown) {
+      // Exercise the shutdown cleanup without quitting the CEF message loop.
+      closeGPUInteractions(nil);
+    } else {
+      // The queued command must stay retired while the JS owner is registered.
+      wgpuRunGPUTest(owner);
+      closeWindow(window);
+      assert(((ElectrobunWindow *)window).webFocusClosing);
+    }
+    checkStopped(timer);
+    fake::deliverAdapter();
+    dispatch_async(dispatch_get_main_queue(), ^{
+      checkStopped(timer);
+      wgpuViewRemove(owner);
+      assert(!globalWGPUViews[@(viewID)]);
+      if (shutdown) return checkClose(window, false);
+      wgpuLibHandle = originalLibrary;
+      finished = true;
+    });
+  });
+}
+
+static void checkRendering(NSWindow *window, AbstractView *owner) {
+  checkRunning(owner);
+  fake::deliverAdapter();
+  CAMetalLayer *layer = (CAMetalLayer *)owner.nsView.layer;
+  tickCube(layer);
+  assert(fake::gpu.presentations && fake::gpu.alpha == WGPUCompositeAlphaMode_Premultiplied);
+  const auto primary = fake::gpu.pipeline;
+  const auto width = fake::gpu.width;
+  wgpuToggleGPUTestShader(owner);
+  wgpuViewSetFrame(owner, 0, 0, 40, 32);
+  drainPendingResizes();
+  dispatch_async(dispatch_get_main_queue(), ^{
+    checkRunning(owner);
+    tickCube(layer);
+    assert(fake::gpu.pipeline != primary && fake::gpu.width != width);
+    assert(fake::gpu.width == layer.drawableSize.width && fake::gpu.height == layer.drawableSize.height);
+    auto timer = g_cubeTimer;
+    wgpuViewSetUIDestroyHandler(owner, nullptr, [](void *) {
+      assert(!g_cubeSession && !g_cubeTimer);
+      destroyed = true;
+    });
+    wgpuRunGPUTest(owner);
+    wgpuViewRemove(owner);
+    assert(destroyed);
+    checkStopped(timer);
+    checkClose(window, true);
+  });
+}
+
+static void run() {
+  auto window = createWindowWithFrameAndStyleFromWorker(viewID, 0, 0, 64, 64,
+      NSWindowStyleMaskBorderless, "default", false, 0, 0,
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  originalLibrary = wgpuLibHandle;
+  wgpuLibHandle = &fake::gpu;
+  fake::gpu.delayAdapter = true;
+  fake::gpu.beforeSurfaceRelease = [] {
+    assert(NSThread.isMainThread && surfaceOwner.window);
+    surfaceOwner = nil;
+  };
+  const auto before = g_cubeGeneration;
+  auto first = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+  wgpuRunGPUTest(first); // Attachment is still queued.
+  dispatch_async(dispatch_get_main_queue(), ^{
+    checkRunning(first);
+    auto timer = g_cubeTimer;
+    wgpuRunGPUTest(first);
+    auto replacement = initWGPUView(viewID, window, 0, 0, 64, 64, false, false, false);
+    checkStopped(timer);
+    fake::deliverAdapter(); // The retired request completes after replacement.
+    fake::checkHandles(true);
+    wgpuRunGPUTest(replacement);
+    wgpuRunGPUTest(first);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      assert(g_cubeGeneration == before + 2);
+      wgpuViewRemove(first);
+      checkRendering(window, replacement);
+    });
+  });
+}
+} // namespace cubeLifecycle
 
 // Both Core registries start at ID 1. Removing the older view from one
 // container must leave its newer sibling attached and able to resize.
@@ -551,6 +675,7 @@ int main(int argc, char **argv) {
     assert(!getWebviewHTMLContent(6));
     globalAbstractViews = [NSMutableDictionary new];
     checkMixedContainerIDs();
+    cubeLifecycle::run();
     // Use two windows with the same numeric view ID. Exercise the real
     // registries before deferred attachment, without requiring a Metal device.
     NSRect gpuBounds = NSMakeRect(0, 0, 64, 64);
@@ -635,6 +760,7 @@ int main(int argc, char **argv) {
     assert([NSFileManager.defaultManager changeCurrentDirectoryPath:alternate]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       assert([NSFileManager.defaultManager changeCurrentDirectoryPath:original]);
+      assert(cubeLifecycle::finished);
       assert(checkedRoot.load() && rootWindow.contentView);
       uint32_t flags = 42;
       assert(electrobunNativeWebviewOutputCapabilities(74, &flags) == 1 && !flags); // OSR
