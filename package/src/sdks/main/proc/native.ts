@@ -44,6 +44,7 @@ import type { NormalizedNotificationOptions } from "../core/notificationOptions"
 import { rasterizeNativeText } from "./nativeTextBitmap";
 import { initializeInsights } from "../core/Insights";
 import { shutdownUpdater } from "./updaterNative";
+import { forceExitWithSidecars } from "./sidecarExit";
 import { readRpcTransport } from "../core/RpcTransportConfig";
 import { bestDisplay, convertRect, createWindowControls, displayObserver, displaySnapshot } from "./windowDisplay";
 import { createClipboard } from "./clipboard";
@@ -2947,6 +2948,8 @@ export const WGPUBridge = {
 // Worker management. Move to a different file
 process.on("uncaughtException", (err) => {
 	console.error("Uncaught exception in worker:", err);
+	// NativeWrapper.forceExit bypasses Core and can race sidecar cleanup.
+	forceExitWithSidecars();
 	fileDrag.stop();
 	webviewOutput.stop();
 	saveDialogs.stop();

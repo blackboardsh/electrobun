@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mock } from "bun:test";
 import { toArrayBuffer, type Pointer } from "bun:ffi";
 
+const { forceExitWithSidecars } = await import("../proc/sidecarExit");
 const scenario = process.argv[2];
 const handle = (1n << 60n) + 3n;
 const requests: unknown[] = [];
@@ -27,6 +28,7 @@ if (scenario === "restricted") {
 } else {
 	mock.module("../proc/sidecarNative", () => ({
 		sidecarSymbols: () => ({
+			forceExit(code: number) { calls.push(`exit:${code}`); },
 			electrobunSidecarStart(bytes: Pointer, length: number, out: Pointer) {
 				const json = new TextDecoder().decode(toArrayBuffer(bytes, 0, length));
 				requests.push(JSON.parse(json));
@@ -66,6 +68,18 @@ function fails(expected: string, run: () => unknown) {
 }
 
 switch (scenario) {
+	case "fatal": {
+		forceExitWithSidecars();
+		status = 1;
+		fails("unavailable", () => Sidecar.start("reader"));
+		forceExitWithSidecars();
+		assert.deepEqual(calls, []);
+		status = 0;
+		Sidecar.start("reader");
+		forceExitWithSidecars();
+		assert.deepEqual(calls, ["exit:1"]);
+		break;
+	}
 	case "restricted":
 		fails("unavailable", () => Sidecar.start("reader"));
 		break;

@@ -7984,6 +7984,7 @@ const SidecarLoader = struct {
     mutex: synchronization.Mutex = .init,
     closed: bool = false,
     methods: SidecarMethods = undefined,
+    started: std.atomic.Value(bool) = .init(false),
     ready: std.atomic.Value(bool) = .init(false),
 
     fn get(self: *@This()) ?*const SidecarMethods {
@@ -8038,7 +8039,9 @@ export fn electrobunSidecarStart(request: ?[*]const u8, len: u32, id: ?*u64) api
     if (request == null or len == 0 or len > 65536) return .invalid_argument;
     const status = sidecar_loader.load();
     if (status != .ok) return status;
-    return sidecar_loader.methods.Start(request, len, out);
+    const result = sidecar_loader.methods.Start(request, len, out);
+    if (result == .ok) sidecar_loader.started.store(true, .release);
+    return result;
 }
 
 export fn electrobunSidecarReady(id: u64, stream: u32) api.Status {
@@ -8216,14 +8219,58 @@ export fn waitForShutdownComplete(timeout_ms: c_int) void {
     wait_for_shutdown_complete(timeout_ms);
 }
 
+// The caller is already committed to forced process exit. A stuck event
+// loop can block UI-owned cancellation forever, so finish supervision
+// before dispatching any UI work. Keep ordinary teardown for apps that
+// have never successfully launched a helper.
+fn forceExitAfterSidecars(loader: *SidecarLoader, code: c_int, exit: ?ForceExitFn) bool {
+    _ = loader.shutdown(0);
+    if (!loader.started.load(.acquire)) return false;
+    const terminate = exit orelse return false;
+    terminate(preserveRelaunchCode(code));
+    return true;
+}
+
+test "forced exit joins sidecars before native termination and skips UI waits only after launch" {
+    const t = std.testing;
+    const Mock = struct {
+        var grace: ?u32 = null;
+        var calls: usize = 0;
+        var code: ?c_int = null;
+        fn shutdown(ms: u32) callconv(.c) api.Status {
+            calls += 1;
+            grace = ms;
+            return .ok;
+        }
+        fn terminate(value: c_int) callconv(.c) void {
+            if (grace != null) code = value;
+        }
+    };
+    var absent: SidecarLoader = .{};
+    try t.expect(!forceExitAfterSidecars(&absent, 7, Mock.terminate));
+    try t.expectEqual(api.Status.closed, absent.load());
+    try t.expect(Mock.code == null and Mock.grace == null);
+
+    var active: SidecarLoader = .{};
+    active.methods.Shutdown = Mock.shutdown;
+    active.ready.store(true, .release);
+    active.started.store(true, .release);
+    try t.expect(forceExitAfterSidecars(&active, 7, Mock.terminate));
+    try t.expectEqual(@as(?u32, 0), Mock.grace);
+    try t.expectEqual(@as(?c_int, 7), Mock.code);
+    try t.expectEqual(api.Status.ok, active.shutdown(500));
+    try t.expectEqual(@as(usize, 1), Mock.calls);
+}
+
 export fn forceExit(code: c_int) void {
+    const exit = if (native_wrapper_loaded.load(.acquire)) native_wrapper_state.force_exit else null;
+    if (forceExitAfterSidecars(&sidecar_loader, code, exit)) return;
     shutdownPower();
     shutdownFileDrags();
     shutdownSaveAs();
     shutdownWebviewOutputs();
     shutdownWebviewEvents();
     shutdownLaunchEvents();
-    _ = electrobunSidecarShutdown(0);
     updaterShutdown();
     insightsShutdown();
     clearLastError();

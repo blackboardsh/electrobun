@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 
-for (const scenario of ["launch", "streams", "lifecycle", "restricted"]) {
+for (const scenario of ["launch", "streams", "lifecycle", "restricted", "fatal"]) {
 	test(`Sidecar ${scenario}`, () => {
 		// Keep FFI mocks local to this process.
 		const result = spawnSync(process.execPath, [

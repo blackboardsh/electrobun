@@ -4,6 +4,7 @@ import { trustedCorePath } from "./native";
 function open(path: string) {
 	const { ptr, u32, u64 } = FFIType;
 	return dlopen(path, {
+		forceExit: { args: [FFIType.i32], returns: FFIType.void },
 		electrobunSidecarStart: { args: [ptr, u32, ptr], returns: u32 },
 		electrobunSidecarRead: { args: [u64, u32, ptr, u32, ptr], returns: u32 },
 		electrobunSidecarWrite: { args: [u64, ptr, u32, ptr], returns: u32 },

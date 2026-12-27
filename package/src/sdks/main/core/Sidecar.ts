@@ -1,4 +1,5 @@
 import { ptr } from "bun:ffi";
+import { armSidecarExit } from "../proc/sidecarExit";
 import { sidecarSymbols } from "../proc/sidecarNative";
 
 export type SidecarOptions = {
@@ -92,6 +93,7 @@ export const Sidecar = /* @__PURE__ */ (() => class Sidecar {
 		check(api.electrobunSidecarStart(ptr(bytes), bytes.length, ptr(handle)));
 		this.#id = handle[0]!;
 		if (!this.#id) throw new SidecarError("failed");
+		armSidecarExit(api.forceExit);
 	}
 
 	get #handle() {
