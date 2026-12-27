@@ -1,5 +1,6 @@
 package electrobun
 
+import "core:strings"
 import "core:testing"
 
 resource_test_payload: string
@@ -99,4 +100,18 @@ webview_resources_bind_before_load_and_retry_without_partial_writes :: proc(t: ^
 	_, _, empty := readWebviewResourceEvent(&core, view, buf[:])
 	testing.expect(t, empty == .WouldBlock)
 	testing.expect(t, cancelWebviewResource(&core, view, 10) == .Ok)
+}
+
+@(test)
+webview_resources_match_cef_routes :: proc(t: ^testing.T) {
+	cases := string(#load("../zig/resource-routes.txt"))
+	for line in strings.split_lines_iterator(&cases) {
+		if line == "" { continue }
+		i := strings.index_byte(line, ' ')
+		mode, path := line[:i], line[i+1:]
+		blocked := mode == "block" || mode == "fold" && (ODIN_OS == .Windows || ODIN_OS == .Darwin)
+		testing.expect(t, reserved_resource_route(path) == blocked, path)
+	}
+	testing.expect(t, !reserved_resource_route("/"))
+	testing.expect(t, reserved_resource_route("/.\\__electrobun_resource"))
 }

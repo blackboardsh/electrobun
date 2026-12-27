@@ -12,6 +12,7 @@ package electrobun
 import "base:runtime"
 import "core:c"
 import "core:dynlib"
+import "core:encoding/hex"
 import "core:encoding/json"
 import "core:fmt"
 import "core:math"
@@ -5013,6 +5014,61 @@ WebviewResourceSpan :: struct { offset, length: u64 }
 WEBVIEW_RESOURCE_EVENT_LIMIT :: 32768
 WEBVIEW_RESOURCE_CHUNK_LIMIT :: 65536
 
+// Match CefWebviewResources::reserved for the initial navigation only.
+// The browser can resolve dot segments before native request interception.
+@(private = "package")
+reserved_resource_route :: proc(path: string) -> bool {
+	route :: "__electrobun_resource"
+	if strings.has_prefix(path, "/" + route + "/") { return true }
+	rest := path
+	if end := strings.index_any(rest, "?#"); end >= 0 { rest = rest[:end] }
+	depth := 0
+	reserved := false
+	for len(rest) > 0 {
+		end := strings.index_any(rest, "/\\")
+		if end < 0 { end = len(rest) }
+		part := rest[:end]
+		rest = rest[min(end + 1, len(rest)):]
+		if part == "" { continue }
+		scratch: []u8
+		defer if scratch != nil { delete(scratch) }
+		if strings.contains(part, "%") {
+			buf, err := make([]u8, len(part))
+			if err != nil { return true }
+			scratch = buf
+			n := 0
+			for i := 0; i < len(part); i += 1 {
+				b := part[i]
+				if b == '%' {
+					if i + 2 >= len(part) { return false }
+					value, ok := hex.decode_sequence(part[i+1:i+3])
+					if !ok { return false }
+					b = value
+					i += 2
+				}
+				buf[n] = b
+				n += 1
+			}
+			part = string(buf[:n])
+		}
+		if part == "." { continue }
+		if part == ".." {
+			depth = max(0, depth - 1)
+			continue
+		}
+		if depth == 0 {
+			when ODIN_OS == .Windows || ODIN_OS == .Darwin {
+				part = strings.trim_right(part, " .")
+				reserved = len(part) == len(route) && strings.equal_fold(part, route)
+			} else {
+				reserved = part == route
+			}
+		}
+		depth += 1
+	}
+	return depth > 0 && reserved
+}
+
 // Trusted host streaming at views://host/__electrobun_resource/ only.
 // Select .cef and supply the usual secret_key and a sandboxed bundled URL.
 // Only the first committed document is eligible. Create a new view after
@@ -5027,7 +5083,7 @@ createResourceWebview :: proc(self: ^Core, options: WebviewOptions, origin: stri
 	if wake == nil || !options.allowed_protocols.views || !valid_launch_text(origin, 261) ||
 	   !strings.has_prefix(origin, "views://") || len(origin) <= 8 ||
 	   !strings.has_prefix(options.url, origin) || len(options.url) <= len(origin) || options.url[len(origin)] != '/' ||
-	   strings.has_prefix(options.url[len(origin):], "/__electrobun_resource/") {
+	   reserved_resource_route(options.url[len(origin):]) {
 		return 0, .InvalidArgument
 	}
 	value: [262]u8

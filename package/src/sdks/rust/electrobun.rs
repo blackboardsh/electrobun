@@ -945,9 +945,10 @@ impl Core {
             .ok_or(DesktopError::InvalidArgument)?;
         if !options.allowed_protocols.views
             || !valid_host_labels(host)
-            || !options.url.strip_prefix(origin).is_some_and(|rest| {
-                rest.starts_with('/') && !rest.starts_with("/__electrobun_resource/")
-            })
+            || !options
+                .url
+                .strip_prefix(origin)
+                .is_some_and(|rest| rest.starts_with('/') && !reserved_resource_route(rest))
         {
             return Err(DesktopError::InvalidArgument);
         }
@@ -1042,6 +1043,56 @@ impl ResourceWebview<'_> {
         }
         desktop_status(unsafe { (self.cancel)(self.id(), request_id) }, 0)
     }
+}
+
+// Match CefWebviewResources::reserved for the initial navigation only.
+// The browser can resolve dot segments before native request interception.
+fn reserved_resource_route(path: &str) -> bool {
+    const ROUTE: &[u8] = b"__electrobun_resource";
+    if path.starts_with("/__electrobun_resource/") {
+        return true;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut decoded = Vec::new();
+    let mut depth = 0usize;
+    let mut reserved = false;
+    for raw in path.split(['/', '\\']) {
+        let mut part = raw.as_bytes();
+        if raw.contains('%') {
+            decoded.clear();
+            let mut chunks = raw.split('%');
+            decoded.extend_from_slice(chunks.next().unwrap_or_default().as_bytes());
+            for chunk in chunks {
+                let Some(hex) = chunk.get(..2) else {
+                    return false;
+                };
+                let Ok(byte) = u8::from_str_radix(hex, 16) else {
+                    return false;
+                };
+                decoded.push(byte);
+                decoded.extend_from_slice(&chunk.as_bytes()[2..]);
+            }
+            part = &decoded;
+        }
+        match part {
+            b"" | b"." => continue,
+            b".." => depth = depth.saturating_sub(1),
+            _ => {
+                if depth == 0 {
+                    reserved = if cfg!(any(windows, target_os = "macos")) {
+                        while matches!(part.last(), Some(b' ' | b'.')) {
+                            part = &part[..part.len() - 1];
+                        }
+                        part.eq_ignore_ascii_case(ROUTE)
+                    } else {
+                        part == ROUTE
+                    };
+                }
+                depth += 1;
+            }
+        }
+    }
+    depth != 0 && reserved
 }
 
 fn valid_host_labels(host: &str) -> bool {
@@ -9729,6 +9780,24 @@ EB_EXPORT uint32_t electrobunPhysicalToLogical(const double *d, const double *p,
             fs::read_to_string(log).unwrap(),
             "empty\ninstall\nremove-view\nempty\ninstall\nload\nremove-view\nunload\n"
         );
+    }
+
+    #[test]
+    fn resource_routes_match_cef_reservations() {
+        // The standalone crate omits the repository's shared test vectors.
+        let vectors = PathBuf::from("../zig");
+        if !vectors.exists() {
+            return;
+        }
+        let cases = fs::read_to_string(vectors.join("resource-routes.txt")).unwrap();
+        for line in cases.lines() {
+            let (mode, path) = line.split_once(' ').unwrap();
+            let blocked =
+                mode == "block" || (mode == "fold" && cfg!(any(windows, target_os = "macos")));
+            assert_eq!(reserved_resource_route(path), blocked, "{path}");
+        }
+        assert!(!reserved_resource_route("/"));
+        assert!(reserved_resource_route("/.\\__electrobun_resource"));
     }
 
     #[test]

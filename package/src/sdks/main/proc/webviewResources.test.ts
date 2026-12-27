@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import type { Pointer } from "bun:ffi";
 import type { WebviewLifecycleEvent, WebviewLifecycleHandler } from "./webviewLifecycle";
 import { createWebviewResources, prepareResources, type WebviewResources } from "./webviewResources";
@@ -59,6 +60,19 @@ function fixture(handle: WebviewResources["handle"] = () => defaults) {
 		},
 	};
 }
+
+const vectors = import.meta.dir + "/../../zig";
+test.skipIf(!existsSync(vectors))("resource entry routes match CEF reservation rules", async () => {
+	const resources = { origin, handle: () => defaults };
+	const cases = await Bun.file(vectors + "/resource-routes.txt").text();
+	for (const row of cases.trim().split(/\r?\n/)) {
+		const [mode, path] = row.split(" ");
+		const blocked = mode === "block" || (mode === "fold" && ["darwin", "win32"].includes(process.platform));
+		const prepare = () => prepareResources(resources, { url: origin + path });
+		if (blocked) expect(prepare).toThrow("invalid_argument");
+		else expect(prepare().url).toBe(origin + path);
+	}
+});
 
 test("resources require one sandboxed bundled document and never accept remote URLs or generic privileges", () => {
 	const resources = { origin, handle: () => defaults };
