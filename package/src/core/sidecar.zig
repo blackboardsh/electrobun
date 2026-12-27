@@ -240,7 +240,7 @@ const Instance = struct {
 
     fn abortStreams(self: *Instance) void {
         const s = self.supervisor;
-        for (self.channels) |handle| _ = s.streams.cancel(s.owner, handle);
+        for (self.channels) |handle| s.streams.discard(s.owner, handle, .cancelled);
     }
 
     fn releaseStreams(self: *Instance) void {
@@ -270,7 +270,9 @@ const Instance = struct {
         defer self.tree_mutex.unlock(s.io);
         self.tree.deinit();
         if (builtin.os.tag != .windows) self.term = child.wait(s.io) catch null;
-        _ = s.streams.cancel(s.owner, self.channels[0]);
+        // The child can exit before the host calls closeInput. End stdin as
+        // EOF so closing stays idempotent, without retaining undeliverable data.
+        s.streams.discard(s.owner, self.channels[0], .closed);
         self.done.set(s.io);
     }
 
@@ -391,8 +393,23 @@ test "supervised process policy, binary stdio, independent instances and forced 
     const nested = try s.start("reader", &.{"nested"}, &.{});
     try t.expectEqual(Status.ok, s.wait(nested, timeoutMs(5000), &term));
     try t.expectEqual(@as(u8, 19), term.exited);
+    try t.expectEqual(Status.ok, s.closeInput(nested));
+    try t.expectEqual(Status.closed, s.write(nested, "late", &n));
     try collect(&s, nested, .stderr, "spawned");
     try t.expectEqual(Status.ok, s.release(nested));
+
+    // A small output can already be at EOF before cancellation. Synchronize
+    // with the producer to exercise that ordering without a timing assumption.
+    const finished = try s.start("reader", &.{"discard me"}, &.{});
+    try t.expectEqual(Status.ok, s.closeInput(finished));
+    try t.expectEqual(Status.ok, s.wait(finished, timeoutMs(5000), &term));
+    try s.find(finished).?.pumps.await(s.io);
+    try t.expectEqual(Status.ok, s.waitReady(finished, 2));
+    try t.expectEqual(Status.ok, s.cancel(finished));
+    var buf: [16]u8 = undefined;
+    try t.expectEqual(Status.closed, s.read(finished, .stderr, &buf, &n));
+    try t.expectEqual(0, n);
+    try t.expectEqual(Status.ok, s.release(finished));
 
     const c = try s.start("reader", &.{"flood"}, &.{});
     s.shutdown(20);

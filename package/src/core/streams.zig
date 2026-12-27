@@ -173,18 +173,25 @@ pub const Registry = struct {
 
     /// Producer closed normally. Buffered bytes remain readable until EOF.
     pub fn finish(self: *Registry, owner: u64, handle: u64) Status {
-        return self.end(owner, handle, .closed);
+        return self.end(owner, handle, .closed, false);
     }
 
     /// An abort drops queued bytes. The first terminal decision wins.
     pub fn cancel(self: *Registry, owner: u64, handle: u64) Status {
-        return self.end(owner, handle, .cancelled);
+        return self.end(owner, handle, .cancelled, false);
     }
 
-    fn end(self: *Registry, owner: u64, handle: u64, terminal: Status) Status {
+    /// The consumer has gone away. Discard even a finished producer's queued
+    /// bytes while preserving its terminal result and the handle until release.
+    pub fn discard(self: *Registry, owner: u64, handle: u64, reason: enum { closed, cancelled }) void {
+        _ = self.end(owner, handle, if (reason == .closed) .closed else .cancelled, true);
+    }
+
+    fn end(self: *Registry, owner: u64, handle: u64, terminal: Status, discard_pending: bool) Status {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const s = self.lookup(owner, handle) orelse return .invalid_handle;
+        if (discard_pending) s.len = 0;
         if (s.terminal == terminal) return .ok;
         if (s.terminal != .ok) return s.terminal;
         s.terminal = terminal;
@@ -259,6 +266,25 @@ test "bounded stream copies partial binary chunks across ring wrap and drains on
     try std.testing.expectEqual(Status.ok, r.release(1, id));
     try std.testing.expectEqual(Status.invalid_handle, r.release(1, id));
     r.releaseOwner(1);
+}
+
+test "only the owning consumer can discard unread data after producer EOF" {
+    const t = std.testing;
+    var r = Registry.init(t.allocator, t.io);
+    defer r.deinit();
+    var id: u64 = undefined;
+    try t.expectEqual(Status.ok, r.create(1, 8, &id));
+    var n: usize = 0;
+    try t.expectEqual(Status.ok, r.write(1, id, "buffered", &n));
+    try t.expectEqual(Status.ok, r.finish(1, id));
+    r.discard(2, id, .cancelled);
+    try t.expectEqual(Status.ok, r.waitReadable(1, id));
+    r.discard(1, id, .cancelled);
+    try t.expectEqual(Status.closed, r.waitReadable(1, id));
+    var buf: [8]u8 = undefined;
+    try t.expectEqual(Status.closed, r.read(1, id, &buf, &n));
+    try t.expectEqual(0, n);
+    try t.expectEqual(Status.ok, r.release(1, id));
 }
 
 test "owner isolation, cancellation and stale handles" {
