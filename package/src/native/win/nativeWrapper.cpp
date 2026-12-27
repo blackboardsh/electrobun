@@ -800,6 +800,10 @@ extern "C" ELECTROBUN_EXPORT uint32_t electrobunNativeSecret(
 }
 
 static electrobun::WindowsCefPump g_cefPump;
+static void runCEFMessagePump() {
+    g_cefPump.run(CefDoMessageLoopWork);
+}
+
 static constexpr UINT_PTR CEF_SHUTDOWN_TIMER_ID = 3;
 static constexpr UINT CEF_SHUTDOWN_TIMEOUT_MS = 3000;
 static constexpr int CEF_GRACEFUL_SHUTDOWN_WAIT_MS = 15000;
@@ -8964,7 +8968,7 @@ static bool drainCEFForShutdownOnMainThread(int timeoutMs) {
     while ((!g_cefBrowsers.empty() ||
             g_pendingCefBrowserCreations.load() != 0) &&
            std::chrono::steady_clock::now() < deadline) {
-        CefDoMessageLoopWork();
+        runCEFMessagePump();
 
         MSG message;
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -9401,7 +9405,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
                 if (msg == WM_NCDESTROY) g_cefPump.detach(hwnd);
                 if (msg == electrobun::WindowsCefPump::message || msg == WM_TIMER) {
                     if ((msg == WM_TIMER && wParam == 2) || g_cefPump.take(hwnd, msg, wParam))
-                        CefDoMessageLoopWork();
+                        runCEFMessagePump();
                     return 0;
                 }
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -9420,7 +9424,7 @@ ELECTROBUN_EXPORT void startEventLoop(const char* identifier, const char* name, 
             if (cefPumpWindow) SetTimer(cefPumpWindow, 2, 16, nullptr);
 
             // Kick off initial CEF work
-            CefDoMessageLoopWork();
+            runCEFMessagePump();
 
             // Standard Windows message loop
             MSG msg;

@@ -17,6 +17,12 @@ class WindowsCefPump {
     UINT_PTR armed_ = 0;
     ULONGLONG deadline_ = 0;
 
+    // Owner-thread state. A modal dialog can dispatch pump messages while
+    // CEF is still on the stack, including the repeating baseline timer.
+    bool active_ = false;
+    bool deferred_ = false;
+    UINT_PTR followUp_ = 0;
+
     UINT_PTR ticket() {
         const auto id = next_++;
         if (next_ < 4) next_ = 4;
@@ -52,7 +58,9 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (window != window_) return;
         cancel();
-        posted_ = 0;
+        posted_ = followUp_ = 0;
+        deferred_ = false;
+        owner_ = 0;
         window_ = nullptr;
     }
 
@@ -81,6 +89,28 @@ public:
         return true;
     }
 
+    // All entry points, including startup and shutdown drain, run on the
+    // window owner. Never spin or repeatedly post into a nested modal loop.
+    template<typename Work>
+    void run(Work work) {
+        if (GetCurrentThreadId() != owner_) return;
+        if (active_) {
+            deferred_ = true;
+            return;
+        }
+        followUp_ = 0; // this call also services any outstanding follow-up
+        active_ = true;
+        work();
+        active_ = false;
+        if (!deferred_) return;
+        deferred_ = false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!window_ || (posted_ && !deadline_)) return;
+        // Do not replace a future CEF deadline with this internal wake.
+        const auto id = ticket();
+        if (PostMessageW(window_, message, id, 0)) followUp_ = id;
+    }
+
     // Return true only when work is due. Disarm before entering CEF because
     // CefDoMessageLoopWork can synchronously request the next delay.
     bool take(HWND window, UINT msg, WPARAM id) {
@@ -91,7 +121,12 @@ public:
             cancel();
             return !posted_;
         }
-        if (msg != message || id != posted_) return false;
+        if (msg != message) return false;
+        if (id == followUp_) {
+            followUp_ = 0;
+            return !posted_ || deadline_ != 0; // a pending immediate wake suffices
+        }
+        if (id != posted_) return false;
         posted_ = 0;
         const auto now = GetTickCount64();
         if (now >= deadline_) {

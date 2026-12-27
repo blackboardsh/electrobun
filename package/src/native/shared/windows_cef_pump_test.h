@@ -18,15 +18,16 @@ inline void testWindowsCefPump() {
     check(window != nullptr, "Create CEF pump probe window");
     WindowsCefPump pump;
     pump.attach(window);
-    auto receive = [&](UINT message) {
+    auto read = [&](UINT message) {
         MSG event{};
         const auto limit = GetTickCount64() + 2000;
         while (!PeekMessageW(&event, window, message, message, PM_REMOVE)) {
             check(GetTickCount64() < limit, "Timed out waiting for CEF pump message");
             Sleep(1);
         }
-        return event.wParam;
+        return event;
     };
+    auto receive = [&](UINT message) { return read(message).wParam; };
     auto quiet = [&] {
         Sleep(55);
         MSG event{};
@@ -103,6 +104,70 @@ inline void testWindowsCefPump() {
     check(!pump.schedule(1), "Reject work after teardown");
     pump.attach(window);
     check(!pump.take(window, work, retiring), "Reject stale work on reused HWND");
+    // Model IFileDialog::Show dispatching CEF work while the outer pump is
+    // on the stack. The shutdown watchdog must not wait for the dialog.
+    struct Modal {
+        WindowsCefPump& pump;
+        unsigned depth = 0, calls = 0, maxDepth = 0, watchdog = 0;
+
+        static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM id, LPARAM data) {
+            auto& probe = *reinterpret_cast<Modal*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (msg == WM_TIMER && id == 3) {
+                KillTimer(hwnd, 3);
+                ++probe.watchdog;
+            } else if ((msg == WM_TIMER && id == 2) || probe.pump.take(hwnd, msg, id)) {
+                probe.pump.run([&] {
+                    ++probe.calls;
+                    if (++probe.depth > probe.maxDepth) probe.maxDepth = probe.depth;
+                    --probe.depth;
+                });
+            } else {
+                return DefWindowProcW(hwnd, msg, id, data);
+            }
+            return 0;
+        }
+    } modal{pump};
+    const auto previousData = SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&modal));
+    const auto previousProc = SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(Modal::proc));
+    check(previousProc != 0, "Install nested pump probe");
+    auto dispatch = [&](UINT message) {
+        auto event = read(message);
+        DispatchMessageW(&event);
+    };
+    pump.run([&] {
+        modal.depth = modal.maxDepth = modal.calls = 1;
+        check(pump.schedule(10), "Schedule nested delayed wake");
+        dispatch(WM_TIMER);
+        check(pump.schedule(0), "Schedule nested immediate wake");
+        dispatch(work);
+        check(SetTimer(window, 2, 16, nullptr), "Start nested baseline timer");
+        dispatch(WM_TIMER);
+        KillTimer(window, 2);
+        check(SetTimer(window, 3, 10, nullptr), "Start nested shutdown watchdog");
+        dispatch(WM_TIMER);
+        check(modal.watchdog == 1, "Service shutdown independently");
+        check(!PeekMessageW(&extra, window, work, work, PM_REMOVE), "No modal repost loop");
+        check(pump.schedule(50), "Preserve future deadline across deferred work");
+        --modal.depth;
+    });
+    check(modal.maxDepth == 1 && modal.calls == 1, "No reentrant CEF work");
+    dispatch(work);
+    check(modal.calls == 2 && !PeekMessageW(&extra, window, work, work, PM_REMOVE),
+          "One deferred wake after nested timer, immediate and baseline work");
+    dispatch(WM_TIMER);
+    check(modal.calls == 3, "Deferred work preserved future timer");
+    pump.run([&] {
+        check(pump.schedule(0), "Post work during modal loop");
+        dispatch(work);
+        check(pump.schedule(0), "Request immediate work on modal exit");
+    });
+    dispatch(work);
+    check(modal.calls == 4 && !PeekMessageW(&extra, window, work, work, PM_REMOVE),
+          "Use existing immediate wake for deferred work");
+    SetWindowLongPtrW(window, GWLP_WNDPROC, previousProc);
+    SetWindowLongPtrW(window, GWLP_USERDATA, previousData);
+    std::puts("PASS: nested Windows CEF dispatch, depth one, one follow-up and independent watchdog");
+
     check(pump.schedule(10), "Schedule delayed work before teardown");
     pump.detach(window);
     quiet();
