@@ -98,6 +98,18 @@ steps. They do not imply that a job already runs in release CI.
 - `spark-sockets` runs through the Linux host script and a separate step
   on Windows and macOS. `spark-kitchen` includes its launched relaunch
   fixture and its ray checks, which translate a query shader on macOS.
+- `spark-studio` recommends measuring the packaged releaseSmall and
+  releaseFast apps. Use the [published-kit driver](perf/app/published.md)
+  with a kit that contains the runtime change. The planner follows the
+  shared app fixtures and scopes the input drivers to supported hosts.
+- `spark-scene` is the CPU comparison in the Linux and Windows
+  `spark-host` workflow. It compiles the shared compositor with a simulated
+  readback and sink. Changes to the real caller also warrant this check.
+  The fixture cannot establish GPU or display latency.
+- `spark-rpc` is the manual macOS timer comparison in `performance.yml`.
+  It instruments the native scheduler and links the bridge and Zig SDK.
+  `performance-contracts` identifies Node and Python harness tests. All
+  these diagnostics remain advisory and outside release savings estimates.
 
 The shared CEF resource route vectors reach JavaScript, Go, Odin, Rust
 and Zig through runtime reads and embeds. The two JSON fixtures for

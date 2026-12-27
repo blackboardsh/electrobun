@@ -569,6 +569,31 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 	assert.deepEqual(removed.recommendations[0].chain, [lock, rust]);
 	assert.equal(removed.recommendations[0].revision, removed.base);
 	assert.ok(removed.fallback.includes("Unknown, build or policy input: " + lock));
+
+	const namedInputs = [
+		[".github/workflows/windows-core-sync.yml", "package/scripts/build-windows-core-fixtures.mjs", "windows-core-fixtures"],
+		["package/scripts/perf/rpc/bridge.zig.part", "package/scripts/perf/rpc/bench.mjs", "spark-rpc"],
+		["package/scripts/perf/app/editor/view.html", "package/scripts/perf/app/studio.py", "spark-studio"],
+		[".github/actions/spark-scene/action.yml", "package/scripts/perf/scene/bench.mjs", "spark-scene"],
+	];
+	for (const [asset, runner] of namedInputs) {
+		for (const name of [asset, runner]) {
+			mkdirSync(dirname(join(root, name)), { recursive: true });
+			writeFileSync(join(root, name), name === asset ? Buffer.from([0, 255]) : "throw Error('must never run');");
+		}
+	}
+	git("add", "--", ".github", "package/scripts");
+	git("commit", "-qm", "stage runtime inputs");
+	for (const [asset] of namedInputs) rmSync(join(root, asset));
+	git("add", "-u", "--", ".github", "package/scripts");
+	git("commit", "-qm", "remove runtime inputs");
+	const inputs = plan(root, "HEAD^");
+	for (const [asset, runner, suite] of namedInputs) {
+		const match = inputs.recommendations.find(s => s.suite === suite);
+		assert.deepEqual(match?.chain, [asset, runner]);
+		assert.equal(match.revision, inputs.base);
+		assert.ok(inputs.fallback.includes("Unknown, build or policy input: " + asset));
+	}
 });
 
 test("Hutch compiler pin changes affect the tasks it launches even with unchanged application sources", () => {
@@ -1030,6 +1055,82 @@ test("a release over 500 paths keeps full fallback and both revisions' evidence 
 		for (const { platform, suite } of analyze(base, head, batch).recommendations) union.add(platform + "/" + suite);
 	}
 	assert.deepEqual(new Set(r.recommendations.map(s => s.platform + "/" + s.suite)), union);
+});
+
+test("Studio follows packaged code and workload files while keeping driver changes on their native hosts", () => {
+	const perf = "package/scripts/perf/";
+	const app = perf + "app/";
+	const entry = app + "studio.py";
+	const old = { revision: "old", files: new Map([
+		[entry, ""], [app + "input/driver.m", ""], [app + "metal.py", ""],
+		[perf + "history.mjs", ""], [perf + "run.mjs", 'import "./history.mjs";'],
+		[src + "hop/native/spark-bundle.mjs", ""], [src + "core/main.zig", ""],
+	]), inputPaths: new Set(["templates/spark-ui-kitchen-sink/view.html", app + "editor/style.css"]) };
+	const tree = { revision: "desktop", files: new Map([...old.files,
+		[app + "published.mjs", 'import "../../verify-architecture-devkit.mjs";'],
+		["package/scripts/verify-architecture-devkit.mjs", ""], [app + "input/main.ts", ""],
+		[app + "linux.py", ""], [app + "windows.py", ""], [app + "windows_driver.cpp", ""],
+		[app + "windows_test.py", ""], [app + "test_linux.py", ""], [app + "test_desktop.py", ""],
+		[src + "native/win/nativeWrapper.cpp", '#include "view.h"'], [src + "native/win/view.h", ""],
+		[src + "hop/native/component_linux.cpp", ""], [src + "hop/native/presenter.mm", ""],
+	]), inputPaths: new Set([...old.inputPaths, ".github/workflows/performance.yml", app + "input/view.html"]) };
+	for (const file of [entry, app + "input/main.ts", ...tree.inputPaths, perf + "history.mjs",
+		src + "core/main.zig", src + "hop/native/spark-bundle.mjs", "package/scripts/verify-architecture-devkit.mjs"]) {
+		const result = analyze(old, tree, [file]);
+		assert.deepEqual(targets(result, "spark-studio"), ["linux", "macos", "win"], file);
+		assert.equal(result.recommendations.find(s => s.suite === "spark-studio" && s.platform === "win").revision, "desktop");
+	}
+	assert.deepEqual(targets(analyze(old, old, [entry]), "spark-studio"), ["macos"]);
+	for (const [file, target] of [
+		[app + "windows_driver.cpp", "win"], [app + "linux.py", "linux"], [app + "input/driver.m", "macos"],
+		[src + "native/win/view.h", "win"], [src + "hop/native/component_linux.cpp", "linux"],
+		[src + "hop/native/presenter.mm", "macos"],
+	]) {
+		assert.deepEqual(targets(analyze(tree, tree, [file]), "spark-studio"), [target], file);
+	}
+	const change = analyze(tree, tree, [app + "windows_driver.cpp", app + "linux.py"]);
+	assert.deepEqual(targets(change, "spark-studio"), ["linux", "win"]);
+	assert.ok(change.testFiles.includes(app + "windows_test.py") && change.testFiles.includes(app + "test_linux.py"));
+	assert.deepEqual(targets(change, "performance-contracts"), ["linux", "win"]);
+	assert.ok(change.fallback.length);
+});
+
+test("scene checks follow the host compositor, include path and CPU benchmark on Linux and Windows", () => {
+	const perf = "package/scripts/perf/";
+	const native = src + "hop/native/";
+	const tree = { revision: "scene", files: new Map([
+		[native + "scene_input.h", '#include "scene_slot.h"'], [native + "scene_slot.h", ""],
+		[native + "pass_presenter.h", ""], [native + "platform.cpp", '#include "pass_presenter.h"'],
+		[native + "presenter.zig", ""], [perf + "scene/scene.cpp", '#include "pass_presenter.h"\n#include "scene_input.h"'],
+		[perf + "scene/bench.mjs", 'import "./summary.mjs";'], [perf + "scene/summary.mjs", ""],
+		[perf + "run.mjs", ""], [perf + "scene/summary.test.mjs", 'import "./summary.mjs";'],
+	]), inputPaths: new Set([".github/actions/spark-scene/action.yml", ".github/workflows/spark-host.yml"]) };
+	for (const input of [...tree.files.keys(), ...tree.inputPaths]) {
+		const result = analyze(tree, tree, [input]);
+		assert.deepEqual(targets(result, "spark-host"), ["linux", "win"], input);
+		assert.deepEqual(targets(result, "spark-scene"), ["linux", "win"], input);
+	}
+	const nested = analyze(tree, tree, [native + "scene_slot.h"]);
+	assert.deepEqual(nested.recommendations.find(r => r.suite === "spark-scene").chain, [
+		native + "scene_slot.h", native + "scene_input.h", perf + "scene/scene.cpp", perf + "scene/bench.mjs",
+	]);
+});
+
+test("native RPC follows the instrumented revisions, named Zig SDK import, and bridge fragment", () => {
+	const rpc = "package/scripts/perf/rpc/";
+	const native = src + "hop/native/";
+	const old = { revision: "old", files: new Map([
+		[native + "views.zig", 'const loop = @import("loop.zig"); const sdk = @import("electrobun");'],
+		[native + "loop.zig", ""], [src + "sdks/zig/electrobun.zig", ""],
+	]) };
+	const tree = { revision: "new", files: new Map([...old.files, [rpc + "bench.mjs", ""], [rpc + "benchmark.c", ""]]),
+		inputPaths: new Set([rpc + "bridge.zig.part", ".github/workflows/performance.yml"]) };
+	for (const file of [...tree.files.keys(), ...tree.inputPaths]) {
+		const result = analyze(old, tree, [file]);
+		assert.deepEqual(targets(result, "spark-rpc"), ["macos"], file);
+		assert.equal(result.recommendations.find(r => r.suite === "spark-rpc").revision, "new");
+		assert.equal(result.requiredCoverage, "full");
+	}
 });
 
 test("advisory limits discard partial results and preserve the compared revisions", () => {
