@@ -375,11 +375,17 @@ const Socket = struct {
             var wrote = false;
             if (!sent_close) {
                 s.progress.store(now(s.io), .release);
-                if (take(&s.outgoing, s.io)) |msg| {
+                // Observe close before checking the outbox. The UI publishes
+                // accepted writes before closing, so this snapshot cannot
+                // authorize a close based on an earlier empty-queue check.
+                const closing = s.closing.load(.acquire);
+                const queued = take(&s.outgoing, s.io);
+                if (builtin.is_test and queued == null) try wait_test.afterEmpty();
+                if (queued) |msg| {
                     defer a.free(msg.bytes);
                     try send(s.io, conn, if (msg.event == .text) 1 else 2, @constCast(msg.bytes));
                     wrote = true;
-                } else if (s.closing.load(.acquire)) {
+                } else if (closing) {
                     var normal = [_]u8{ 3, 232 };
                     try send(s.io, conn, 8, &normal);
                     sent_close = true;
@@ -782,4 +788,8 @@ test "Windows pending socket poll preserves simultaneous input and late cancella
 test "Windows socket idle and notification" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     try wait_test.run();
+}
+
+test "a graceful close drains a write accepted after the worker saw an empty queue" {
+    try wait_test.writeThenClose();
 }

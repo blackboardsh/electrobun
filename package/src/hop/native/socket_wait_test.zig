@@ -184,3 +184,36 @@ pub fn run() !void {
     }
     try stalled(base);
 }
+
+// Hold the worker after observing an empty outbox. Both UI operations
+// finish before it decides whether to send a close frame.
+var pause_once = std.atomic.Value(bool).init(false);
+var empty: Io.Event = .unset;
+var resume_worker: Io.Event = .unset;
+
+pub fn afterEmpty() !void {
+    if (!pause_once.swap(false, .acq_rel)) return;
+    empty.set(io);
+    try resume_worker.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+}
+
+pub fn writeThenClose() !void {
+    const base = std.process.Environ.getAlloc(std.testing.environ, alloc, "SPARK_SOCKET_TEST_URL") catch return error.SkipZigTest;
+    defer alloc.free(base);
+    const url = try std.fmt.allocPrint(alloc, "{s}&wait=drain", .{base});
+    defer alloc.free(url);
+    opens = 0;
+    closes = 0;
+    failures = 0;
+    pause_once.store(true, .release);
+    defer resume_worker.set(io);
+    const id = sockets.connectNotifying(io, url, "probe", notify);
+    try std.testing.expect(id > 0);
+    try awaitCount(&opens, 1);
+    try empty.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+    try std.testing.expect(sockets.write(id, "X", false));
+    sockets.close(id);
+    resume_worker.set(io);
+    try awaitCount(&closes, 1);
+    try std.testing.expect(!sockets.hasConnections() and failures == 0);
+}

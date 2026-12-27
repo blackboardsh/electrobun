@@ -20,7 +20,8 @@ server.on('upgrade', (req, socket) => {
     return
   }
   const push = req.url === '/test?q=1&wait=push'
-  const echo = push || req.url === '/test?q=1&wait=echo'
+  const drain = req.url === '/test?q=1&wait=drain'
+  const echo = drain || push || req.url === '/test?q=1&wait=echo'
   const partial = req.url === '/test?q=1&wait=partial'
   const noClose = req.url === '/test?q=1&wait=no-close'
   if (!echo && !partial && !noClose) assert.equal(req.url, '/test?q=1')
@@ -57,11 +58,20 @@ server.on('upgrade', (req, socket) => {
       buf = buf.subarray(6 + n)
       if (echo) {
         if (op === 136) {
+          // Acknowledge only if the queued application frame arrived first.
+          if (drain && step !== 1) {
+            socket.destroy()
+            return
+          }
           socket.end(Buffer.from([136, 2, 3, 232]))
           return
         }
         assert.equal(op, 129)
         assert.equal(payload.toString(), 'X')
+        if (drain) {
+          ++step
+          continue
+        }
         socket.write(Buffer.from([129, 1, 88]))
         continue
       }
