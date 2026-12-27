@@ -1037,6 +1037,12 @@ fn clipboardImage(c: *Caller, write: i32, ptr: i32, capacity: i32) i32 {
     const copy = core.lib.lookup(*const fn (?[*]u8, usize) callconv(.c) usize, "clipboardCopyPNG") orelse return 0;
     return @intCast(copy(if (capacity == 0) null else bytes.ptr, bytes.len));
 }
+var images: @import("images.zig").Images = .{};
+fn nativeImage(c: *Caller, op: i32, id: i32, x: i32, y: i32, width: i32, height: i32) i32 {
+    if (!desktop_running) return -2;
+    return images.command(&core, trays.owns, c.bytes orelse return -5, op, id, x, y, width, height);
+}
+
 const rich_clipboard = @import("clipboard.zig");
 fn clipboardReadHTML(c: *Caller, ptr: i32, capacity: i32) i32 {
     return rich_clipboard.read(&core, destination(c, ptr, capacity) orelse return -1);
@@ -1498,6 +1504,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "unregisterShortcut", desktop.unregisterShortcut },
         .{ "hop", "unregisterAllShortcuts", desktop.unregisterAllShortcuts },
         .{ "hop", "clipboardReadText", clipboardReadText },
+        .{ "hop", "nativeImage", nativeImage },
         .{ "hop", "clipboardImage", clipboardImage },
         .{ "hop", "clipboardReadHTML", clipboardReadHTML },
         .{ "hop", "clipboardWriteHTML", clipboardWriteHTML },
@@ -1591,6 +1598,7 @@ pub fn main(init: std.process.Init) !void {
     defer views.outputs.shutdown();
     defer drags.shutdown();
     defer display_changes.listen(null) catch {};
+    defer images.shutdown();
     defer power.shutdown();
     defer appearance.listen(null) catch {};
     storage.configure(app_info);

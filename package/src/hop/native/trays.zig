@@ -60,6 +60,9 @@ pub fn Trays(comptime Caller: type, comptime Host: type) type {
         var active: ?*Click = null;
         const Click = struct { id: u32, action: []u8 };
 
+        pub fn owns(handle: i32) bool {
+            return handle > 0 and registry.find(@intCast(handle)) != null;
+        }
         pub fn hasTrays() bool {
             for (registry.entries) |entry| if (entry != null) return true;
             return false;
@@ -241,7 +244,7 @@ pub fn Trays(comptime Caller: type, comptime Host: type) type {
         }
 
         pub fn frame(c: *Caller, handle: i32, ptr: i32) i32 {
-            if (handle <= 0 or registry.find(@intCast(handle)) == null) return 0;
+            if (!owns(handle)) return 0;
             const dest = Host.output(c, ptr, 32) orelse return 0;
             const bounds = core.getTrayBounds(@intCast(handle)) catch return 0;
             if (bounds.width <= 0 or bounds.height <= 0) return 0;

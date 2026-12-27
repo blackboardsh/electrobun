@@ -57,7 +57,7 @@ async function probe(imports) {
 // real native launches. It can report unsupported lifecycle operations.
 const nativeOnly = new Set([
   'claimInstance', 'releaseInstance', 'onLaunch', 'launchEventJSON', 'sidecar',
-  'clipboardWriteHTML', 'clipboardReadHTML', 'browserViewOutput', 'powerCommand', 'trayControl',
+  'clipboardWriteHTML', 'clipboardReadHTML', 'browserViewOutput', 'powerCommand', 'trayControl', 'nativeImage',
 ])
 for (const name of nativeOnly) {
   assert.ok(names.has(name))
@@ -278,4 +278,5 @@ assert.deepEqual(requests, [
 await import('./test-appearance.mjs')
 await import('./test-power.mjs')
 await import('./test-tray-control.mjs')
+await import('./test-images.mjs')
 await import('./test-clipboard.mjs')

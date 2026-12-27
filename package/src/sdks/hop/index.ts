@@ -123,6 +123,56 @@ export function clipboardReadImage(): Uint8Array | null {
 export function clipboardWriteImage(png: Uint8Array): bool {
   return clipboardImage(1, png.dataStart, png.length) == 1
 }
+// Native desktop icons and small thumbnails. Inputs are consumed during
+// the call. The host owns the image until close() or app shutdown.
+@external("hop", "nativeImage")
+declare function nativeImage(op: i32, id: i32, x: i32, y: i32, w: i32, h: i32): i32
+
+export enum ImageStatus {
+  Ok = 0, Unavailable = -1, Denied = -2, Failed = -4, InvalidArgument = -5,
+  InvalidHandle = -6, WouldBlock = -8, Closed = -9,
+}
+
+export class NativeImageInfo {
+  constructor(public readonly width: i32, public readonly height: i32, public readonly scale: i32) {}
+}
+
+export class NativeImage {
+  private constructor(private id: i32) {}
+  get status(): i32 { return this.id > 0 ? ImageStatus.Ok : this.id }
+
+  static fromRGBA(bytes: Uint8Array, width: i32, height: i32, scale: i32 = 1000): NativeImage {
+    return new NativeImage(nativeImage(0, i32(bytes.dataStart), bytes.length, scale, width, height))
+  }
+  static decode(bytes: Uint8Array, maxEdge: i32 = 0, scale: i32 = 1000): NativeImage {
+    return new NativeImage(nativeImage(1, i32(bytes.dataStart), bytes.length, maxEdge, scale, 0))
+  }
+  resize(width: i32, height: i32): NativeImage {
+    return new NativeImage(this.id > 0 ? nativeImage(2, this.id, 0, 0, width, height) : this.id)
+  }
+  crop(x: i32, y: i32, width: i32, height: i32): NativeImage {
+    return new NativeImage(this.id > 0 ? nativeImage(3, this.id, x, y, width, height) : this.id)
+  }
+  info(): NativeImageInfo | null {
+    if (this.id <= 0) return null
+    const fields = new Int32Array(3)
+    if (nativeImage(4, this.id, i32(fields.dataStart), 0, 0, 0) != 0) return null
+    return new NativeImageInfo(fields[0], fields[1], fields[2])
+  }
+  setTrayImage(tray: Tray): i32 {
+    return this.id > 0 ? nativeImage(5, this.id, tray.id, 0, 0, 0) : this.id
+  }
+  writeClipboard(): i32 {
+    return this.id > 0 ? nativeImage(6, this.id, 0, 0, 0, 0) : this.id
+  }
+  close(): i32 {
+    if (this.id <= 0) return this.id
+    const result = nativeImage(7, this.id, 0, 0, 0, 0)
+    if (result == ImageStatus.Ok) this.id = ImageStatus.Closed
+    return result
+  }
+}
+
 // Native desktop only. No file, generic format or browser-page capability.
 const clipboardTextLimit: i32 = 1 << 20
 @external("hop", "clipboardWriteHTML")

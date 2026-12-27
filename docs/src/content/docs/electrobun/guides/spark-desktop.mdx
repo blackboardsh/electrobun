@@ -118,6 +118,44 @@ currently deliver these events through the native wrapper.
 `"text"` before calling `clipboardReadText()`. Spark OS has a separate,
 text-only clipboard scoped to the desktop tab.
 
+## Use an icon in a tray or on the clipboard
+
+Native Spark apps can create an immutable `NativeImage` from app-owned
+PNG or JPEG bytes with `decode(bytes, maxEdge, scale)`. For tightly packed,
+top-down RGBA8 pixels with straight alpha, use
+`fromRGBA(bytes, width, height, scale)`. The default scale is 1000 for 1×.
+The optional `maxEdge` reduces the decoded image without enlarging it.
+Zero keeps the source dimensions.
+
+These calls run synchronously. Inputs are limited to 1 MiB and 512 pixels
+on each side, even when requesting a smaller thumbnail. Prepare larger
+assets before loading them. Each app can hold up to 16 live images.
+`info()` returns physical width, height and scale while the image is live.
+`crop(x, y, width, height)` and `resize(width, height)` create independent
+images. Call `close()` on each successful result.
+
+```ts sdk=spark
+import { Tray, NativeImage, ImageStatus } from "electrobun"
+
+export function updateIcon(tray: Tray, png: Uint8Array): bool {
+  const image = NativeImage.decode(png, 44, 2000)
+  let status = image.status
+  if (status == ImageStatus.Ok) {
+    status = image.setTrayImage(tray)
+    image.close()
+  }
+  if (status == ImageStatus.Unavailable) return tray.setImage("default.png")
+  return status == ImageStatus.Ok
+}
+```
+
+The tray retains a successful update after the image closes. Include
+`default.png` as a packaged tray asset for this fallback. Check each
+operation separately because support varies by platform. To copy an image
+on a user's request, call `image.writeClipboard()` before closing it.
+The API takes no file paths and is unavailable to browser preview or
+webview pages.
+
 ## Control an individual tray
 
 The native desktop methods below extend a `Tray` instance. Check the
