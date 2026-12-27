@@ -169,3 +169,14 @@ change triggered full fallback. To check the narrower dependency independently,
 the planner suite now changes only the shared file URL header in its graph
 and requires both fixture chains. This comparison covers one observed group
 and cannot justify omitting other suites.
+
+The [Intel Mac job](https://github.com/blackboardsh/electrobun/actions/runs/52089278181/job/161063966021)
+also timed out in two catalog-wide checks during `test:templates`. Include
+`macos/test:templates` in the observed failures above to check both jobs.
+The original prediction included published template acceptance and the
+manifest test file, but missed the local template task. The updated planner
+links template consumers to both suites and tracks file presence for assets
+and lockfiles without loading their binary contents. Both observed groups
+are covered on replay. The timeout does not establish a product regression
+or a causal link to the SDK changes. Retain the original miss in any
+prospective coverage statistics.

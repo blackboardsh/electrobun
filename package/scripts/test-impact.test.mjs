@@ -139,6 +139,21 @@ test("reads both Git revisions from package cwd, including renames, deletions an
 	const comparison = compareFailures(r, { head: r.head, failures: ["linux/test:vm", "macos/test:vm", "unknown"] });
 	assert.deepEqual(comparison.unpredicted, ["macos/test:vm", "unknown"]);
 	assert.throws(() => compareFailures(r, { head: r.base, failures: [] }), /matching head/);
+
+	// A non-source file can be the only change. Its name is an input even
+	// when its contents cannot be parsed, and even after it is deleted.
+	const icon = join(root, "templates/spark-example/icon.png");
+	mkdirSync(dirname(icon), { recursive: true });
+	writeFileSync(icon, Buffer.from([0, 255, 1]));
+	for (const change of ["add", "delete"]) {
+		if (change === "delete") rmSync(icon);
+		git("add", "--", "templates");
+		git("commit", "-qm", change + " icon");
+		const asset = plan(root, "HEAD^");
+		assert.deepEqual(targets(asset, "test:templates"), ["linux", "macos", "win"]);
+		assert.deepEqual(targets(asset, "template-acceptance"), ["linux", "macos", "win"]);
+		assert.ok(asset.fallback.length);
+	}
 });
 
 test("Hutch compiler pin changes affect the tasks it launches even with unchanged application sources", () => {
@@ -453,4 +468,17 @@ test("a shared macOS file URL change reaches both private pasteboard and file dr
 	for (const input of [...fixtures, ...commands]) assert.ok(report.testFiles.includes(input), input);
 	assert.deepEqual(targets(report, "test:vm"), ["macos"]);
 	assert.equal(report.requiredCoverage, "full");
+});
+
+test("template source dependencies trigger local contracts as well as published acceptance", () => {
+	const sdk = src + "sdks/zig/electrobun.zig";
+	const entry = "templates/zig-ui/src/zig/main.zig";
+	const fixture = "templates/template-manifests.test.ts";
+	const tree = { revision: "example", files: new Map([
+		[sdk, ""], [entry, 'const eb = @import("electrobun");'], [fixture, ""],
+	]) };
+	const change = analyze(tree, tree, [sdk]);
+	assert.deepEqual(targets(change, "test:templates"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(change, "template-acceptance"), ["linux", "macos", "win"]);
+	assert.deepEqual(targets(analyze(tree, tree, [fixture]), "test:templates"), ["linux", "macos", "win"]);
 });

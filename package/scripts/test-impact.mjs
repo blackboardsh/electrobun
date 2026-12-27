@@ -131,8 +131,12 @@ const externalEdges = [
 // Test launches are runtime edges. In particular, the package pin selects
 // the compiler used by fixtures even when the script text is unchanged.
 // Keep policy fallback on these files as well as reporting affected suites.
-const bunHarness = ["test:unit", "test:managed-services", "test:warren", "test:native-symbol-contract"];
+const bunHarness = ["test:templates", "test:unit", "test:managed-services", "test:warren", "test:native-symbol-contract"];
 const taskConsumers = new Map([
+	["package/scripts/check-release.ts", ["test:templates"]],
+	["scripts/bunny-spark.test.mjs", ["test:templates"]],
+	["scripts/accept-published-template.test.mjs", ["test:templates"]],
+	[src + "shared/ui-color-picker.test.ts", ["test:templates"]],
 	["package/hutch.config.ts", [...bunHarness, "test:warren:browser", "test:vm", "test:core-synchronization"]],
 	["package/scripts/run-bun-test.js", bunHarness],
 	["package/scripts/test-vm.ts", ["test:vm"]],
@@ -161,10 +165,15 @@ function snapshot(cwd, commit) {
 	const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 << 20 });
 	const revision = git("rev-parse", "--verify", "--end-of-options", commit + "^{commit}").trim();
 	const records = git("ls-tree", "-rz", "--full-tree", revision).split("\0").filter(Boolean);
+	// Templates check the presence of assets, manifests, lockfiles and
+	// ignore files. Record their names without parsing arbitrary binary blobs.
+	const templatePaths = new Set();
 	const entries = records.map(record => {
 		const i = record.indexOf("\t");
 		const [mode, , oid] = record.slice(0, i).split(" ");
-		return { file: record.slice(i + 1), mode, oid };
+		const file = record.slice(i + 1);
+		if (file.startsWith("templates/")) templatePaths.add(file);
+		return { file, mode, oid };
 	}).filter(({ file, mode }) => (source.test(file) || dataFixtures.has(file)) && mode.startsWith("100"));
 	// Object IDs avoid ambiguous paths and keep newlines out of Git's batch input.
 	const data = execFileSync("git", ["cat-file", "--batch"], {
@@ -181,7 +190,7 @@ function snapshot(cwd, commit) {
 		start += Number(size);
 		if (data[start++] !== 10) throw Error("Truncated Git blob");
 	}
-	return { revision, files };
+	return { revision, files, templatePaths };
 }
 
 function reverseGraph(files) {
@@ -265,7 +274,7 @@ export function analyze(base, head, changed) {
 	for (const tree of [base, head]) {
 		const graph = reverseGraph(tree.files);
 		for (const input of changed) {
-			if (!tree.files.has(input)) continue;
+			if (!tree.files.has(input) && !tree.templatePaths?.has(input)) continue;
 			const paths = new Map([[input, [input]]]);
 			let classified = false;
 			let fixtureMatch = false;
@@ -290,6 +299,9 @@ export function analyze(base, head, changed) {
 				// A fixture command is useful evidence but cannot classify an otherwise
 				// unknown production change on its own. Keep full policy fallback.
 				const probe = (suite, targets) => suggest(suite, targets, true);
+				// Local template validation and acceptance of a published archive
+				// are different commands. Include the former even for test-only edits.
+				if (file.startsWith("templates/")) probe("test:templates", platforms);
 				if (file.startsWith(src + "shared/") && file.endsWith(".test.ts")) probe("test:unit");
 				if (file === "package/scripts/test-windows-browser-behavior.mjs") probe("test:windows-browser-behavior", ["win"]);
 				if (file === "package/scripts/test-windows-cef-lifecycle.mjs") probe("test:windows-cef-lifecycle", ["win"]);
