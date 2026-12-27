@@ -396,6 +396,116 @@ and geometry. `getVisibleBounds()` and `getPopupBounds(width, height, gap)`
 return logical screen coordinates on success. Hidden trays can have no
 bounds. Native Spark exposes `Tray.onClick` and `Tray.updateMenu`.
 
+## Configure a native session
+
+Configure a dedicated partition once per process, before using its
+cookies, storage or first WebView. Use the same partition when opening
+the view. If routing is required, stop on failure.
+
+```ts
+import { BrowserWindow, Session } from "electrobun/main";
+
+function openProxiedView() {
+  const partition = "persist:reports";
+  const status = Session.configureNetwork(partition, {
+    proxy: "http://127.0.0.1:8080",
+  });
+  if (status !== "ok") return { status };
+
+  const window = new BrowserWindow({
+    partition, renderer: "native", sandbox: true,
+    url: "https://reports.example.com/",
+  });
+  return { status, window };
+}
+```
+
+This assumes a trusted HTTP proxy already runs at the given address.
+Credentials, custom bypass lists and TLS overrides are unsupported.
+The OS or engine may exempt traffic such as loopback connections.
+Configured partitions cannot be shared with CEF.
+
+**Support is partial.** WebKitGTK supports a partition proxy and rejects
+request rules. Other backends may return `unavailable` for the entire
+configuration. Never silently retry without a required rule. On engines
+that support rules, the first matching exact HTTP(S) origin and optional
+method wins. Use only non-secret labels for `setHeader`.
+`Session.readNetwork(partition)` returns cumulative `matches` in rule
+order on success. A `null` count means the engine cannot measure it.
+
+## Stream a bundled resource
+
+Use a fresh, sandboxed **CEF** view with a bundled page. Configure
+`resources` at construction. Only the first local main document can
+request data, and only **after it loads**. The host must be able to
+verify the document and request initiator. Native WebViews and the
+reserved origin `views://internal` cannot use this API.
+
+```ts
+import { BrowserWindow } from "electrobun/main";
+
+function openChart(csv: Uint8Array) {
+  return new BrowserWindow({
+    renderer: "cef", sandbox: true,
+    url: "views://chart/index.html",
+    resources: {
+      origin: "views://chart",
+      handle({ path }) {
+        const found = path === "series.csv";
+        return {
+          status: found ? 200 : 404,
+          mime: "text/csv",
+          total: found ? csv.byteLength : 0,
+          read: (offset, length) => csv.subarray(offset, offset + length),
+        };
+      },
+    },
+  });
+}
+```
+
+From the bundled page's `load` handler, call
+`fetch("/__electrobun_resource/series.csv")`. Only same-origin GET
+subrequests from that main frame qualify. Map decoded names to allowed
+data explicitly. Never turn a request name into an arbitrary file path.
+
+Return the full byte count. Core handles single byte ranges, and the SDK
+requests chunks up to 64 KiB as capacity becomes available. Use the
+third `read` argument, an `AbortSignal`, to stop pending I/O. Navigation,
+including a same-origin reload, revokes access. Create a **new view**
+to serve another document. The TypeScript API requires Cottontail or
+Bun 1.4.4 or later and a CEF build with resource support.
+
+## Create a native image
+
+`NativeImage` operations are synchronous. Run large conversions off the
+UI thread. Each transformation creates an independently owned image.
+Release every image, including temporary ones.
+
+```ts
+import { NativeImage, type Tray } from "electrobun/main";
+
+function updateIcon(tray: Tray, encoded: Uint8Array) {
+  const icon = NativeImage.decode(encoded, { maxEdge: 44, scale: 2000 });
+  try {
+    tray.setNativeImage(icon);
+    return icon.copy("png");
+  } finally {
+    icon.release();
+  }
+}
+```
+
+The tray retains its successful update and the caller owns the copied
+bytes. Handle `DesktopError` if the codec or tray integration is unavailable.
+Scale uses thousandths, so `2000` means 2×. PNG and JPEG inputs are
+limited to 32 MiB, 8,192 pixels per side and 16,777,216 pixels total,
+even for thumbnails. For raw pixels, `NativeImage.fromRGBA` accepts
+tightly packed, top-down RGBA8 with straight alpha.
+
+[Native Spark icons](/electrobun/guides/spark-desktop/#use-an-icon-in-a-tray-or-on-the-clipboard)
+have smaller limits and use `close()` for cleanup.
+
 ## Native SDK names
 
 These are entry points for the same operations. Follow each SDK's error
