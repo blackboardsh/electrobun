@@ -35,9 +35,9 @@ for bundle in "$C" "$H"; do
 PLIST
 done
 
-# ELECTROBUN_CEF_OUTPUT_TEST=1 requires a disposable logged-in GUI session.
+# ELECTROBUN_CEF_OUTPUT_TEST=1 or both requires a disposable logged-in GUI session.
 # The page changes color on a same-URL reload underneath an opaque green cover.
-if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == 1 ]]; then
+if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == 1 || "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
   cat >"$D/viewport.html" <<'HTML'
 <!doctype html><html><head><script>
 document.documentElement.style.background = sessionStorage.painted ? 'blue' : 'red';
@@ -116,9 +116,24 @@ xcrun clang++ "${flags[@]}" -mmacosx-version-min=14.0 -fobjc-arc -fno-objc-msgse
   -F"$V/cef/Release" -framework 'Chromium Embedded Framework' \
   -L"$V/cef/build/libcef_dll_wrapper" -lcef_dll_wrapper -Wl,-rpath,@executable_path \
   -o "$C/MacOS/Fixture"
-cd "$C/MacOS"
-/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' ./Fixture \
-  --disable-background-networking --disable-component-update --disable-domain-reliability \
-  --disable-sync --disable-default-apps '--host-resolver-rules=MAP * ~NOTFOUND' \
-  --proxy-server=127.0.0.1:9 --disable-gpu --no-first-run --disable-breakpad \
-  --disable-crash-reporter --use-mock-keychain
+run_fixture() (
+  cd "$1/MacOS"
+  export ELECTROBUN_CEF_OUTPUT_TEST="$2"
+  /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' ./Fixture \
+    --disable-background-networking --disable-component-update --disable-domain-reliability \
+    --disable-sync --disable-default-apps '--host-resolver-rules=MAP * ~NOTFOUND' \
+    --proxy-server=127.0.0.1:9 --disable-gpu --no-first-run --disable-breakpad \
+    --disable-crash-reporter --use-mock-keychain
+)
+if [[ "${ELECTROBUN_CEF_OUTPUT_TEST:-}" == both ]]; then
+  # Reuse the compiled test while keeping the two profiles, activation
+  # policies and renderer processes independent. Preserve framework links.
+  mkdir "$tmp/viewport"
+  cp -RP "$tmp/Fixture.app" "$tmp/viewport/"
+  gui="$tmp/viewport/Fixture.app/Contents"
+  sed 's/LSBackgroundOnly/LSUIElement/' "$C/Info.plist" > "$gui/Info.plist"
+  run_fixture "$C" 0
+  run_fixture "$gui" 1
+else
+  run_fixture "$C" "${ELECTROBUN_CEF_OUTPUT_TEST:-0}"
+fi

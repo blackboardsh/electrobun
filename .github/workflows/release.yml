@@ -492,6 +492,8 @@ jobs:
       - name: Verify macOS CEF resource ownership
         if: runner.os == 'macOS' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/shared/webview_html.cpp') != '')
         timeout-minutes: 6
+        env:
+          ELECTROBUN_CEF_OUTPUT_TEST: both
         run: bash package/scripts/test-macos-webview-resources.sh
 
       - name: Verify Linux UI frame scheduling
