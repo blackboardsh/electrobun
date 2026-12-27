@@ -1,14 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { wrapperKey } from "./key.mjs";
 import { restoreWrapper, stageWrapper } from "../../../package/scripts/cef-wrapper-cache.mjs";
+import { macosCefRecipe, windowsCefRecipe } from "../../../package/scripts/cef-wrapper-recipe.ts";
+import { MACOS_DEPLOYMENT_TARGET } from "../../../package/scripts/macos-release.js";
+import { CEF_VERSION, CHROMIUM_VERSION } from "../../../package/src/shared/cef-version.ts";
 
 const windows = {
 	RUNNER_OS: "Windows", RUNNER_ARCH: "ARM64", CEF_IMAGE: "windows-11-arm",
-	CEF_RECIPE: "inputs", ImageVersion: "20261224", VCToolsVersion: "14.52", WindowsSDKVersion: "10.0",
+	ImageVersion: "20261224", VCToolsVersion: "14.52", WindowsSDKVersion: "10.0",
 };
 const mac = { ...windows, RUNNER_OS: "macOS", RUNNER_ARCH: "X64", CEF_IMAGE: "macos-15-intel" };
 const tool = (...argv) => argv.join(" ");
@@ -20,17 +23,72 @@ test("main and two release tags share only matching wrapper recipes", () => {
 		for (const GITHUB_REF of ["refs/heads/main", "refs/tags/v1", "refs/tags/v2"]) {
 			assert.equal(wrapperKey({ ...host, GITHUB_REF }, tool), key);
 		}
-		for (const field of ["CEF_IMAGE", "CEF_RECIPE", "ImageVersion"]) {
+		for (const field of ["CEF_IMAGE", "ImageVersion"]) {
 			assert.notEqual(wrapperKey({ ...host, [field]: "new" }, tool), key);
 		}
 		assert.notEqual(wrapperKey(host, () => "new CMake"), key);
-		assert.equal(wrapperKey({ ...host, CEF_RECIPE: "" }, tool), undefined);
+		assert.equal(wrapperKey({ ...host, CEF_IMAGE: "" }, tool), undefined);
 	}
+	assert.notEqual(wrapperKey(windows, tool), wrapperKey({ ...windows, VCToolsVersion: "15.0" }, tool));
 	assert.notEqual(wrapperKey(windows, tool), wrapperKey({ ...windows, WindowsSDKVersion: "11" }, tool));
 	assert.equal(wrapperKey({ ...windows, VCToolsVersion: "" }, tool), undefined);
 	assert.notEqual(wrapperKey(mac, tool), wrapperKey(mac, (cmd, ...args) => cmd === "xcrun" ? "new SDK" : tool(cmd, ...args)));
 	assert.equal(wrapperKey({ ...mac, RUNNER_ARCH: "ARM64" }, tool), undefined);
 	assert.equal(wrapperKey({ ...windows, RUNNER_ARCH: "X64" }, tool), undefined);
+});
+
+test("only the wrapper recipe, archive validation and target inputs invalidate a static library", t => {
+	const root = mkdtempSync(join(tmpdir(), "cef inputs "));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const files = [
+		["build.ts", []],
+		["scripts/cef-wrapper-recipe.ts", [windows, mac]],
+		["scripts/cef-wrapper-cache.mjs", [windows, mac]],
+		["src/shared/cef-version.ts", [windows, mac]],
+		["src/shared/windows-build-target.ts", [windows]],
+		["scripts/macos-release.js", [mac]],
+	];
+	for (const [name] of files) {
+		const path = join(root, "package", name);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, readFileSync(new URL("../../../package/" + name, import.meta.url)));
+	}
+	for (const host of [windows, mac]) {
+		const baseline = wrapperKey(host, tool);
+		assert.equal(wrapperKey(host, tool, root), baseline);
+		for (const [name, affected] of files) {
+			const path = join(root, "package", name);
+			const original = readFileSync(path);
+			writeFileSync(path, name === "build.ts" ? "stageAnotherLibrary();" : "changed input");
+			assert.equal(wrapperKey(host, tool, root) !== baseline, affected.includes(host), name);
+			writeFileSync(path, original);
+		}
+	}
+	rmSync(join(root, "package/scripts/cef-wrapper-recipe.ts"));
+	assert.throws(() => wrapperKey(windows, tool, root), { code: "ENOENT" });
+});
+
+test("desktop recipes select the pinned distribution, generator, deployment and wrapper-only build", () => {
+	const source = `https://cef-builds.spotifycdn.com/cef_binary_${CEF_VERSION}`;
+	const cmake = "C:\\Program Files\\CMake\\bin\\cmake.exe";
+	for (const arch of ["arm64", "x64"]) {
+		const cpu = arch === "arm64" ? "arm64" : "x86_64";
+		const mac = macosCefRecipe(arch);
+		assert.equal(mac.url, `${source}+chromium-${CHROMIUM_VERSION}_macos${arch}_minimal.tar.bz2`);
+		assert.deepEqual(mac.configure, [`-DPROJECT_ARCH=${cpu}`, `-DCMAKE_OSX_ARCHITECTURES=${cpu}`,
+			"-DCMAKE_BUILD_TYPE=Release", `-DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_DEPLOYMENT_TARGET}`, ".."]);
+		assert.deepEqual([mac.generator, ...mac.build], ["make", "-j8", "libcef_dll_wrapper"]);
+		for (const hasVcvars of [false, true]) {
+			const win = windowsCefRecipe(arch, cmake, hasVcvars);
+			const distribution = arch === "arm64" ? "windowsarm64" : "windows64";
+			assert.equal(win.url, `${source}%2Bchromium-${CHROMIUM_VERSION}_${distribution}_minimal.tar.bz2`);
+			assert.equal(win.generator, hasVcvars ? "NMake Makefiles" : "Visual Studio 17 2022");
+			const prefix = `cd vendors\\cef\\build && "${cmake}"`;
+			const platform = hasVcvars ? "" : arch === "arm64" ? " -A ARM64" : " -A x64";
+			assert.equal(win.configure, `${prefix} -G "${win.generator}"${platform} -DPROJECT_ARCH=${cpu} -DCEF_USE_SANDBOX=OFF -DCMAKE_BUILD_TYPE=Release ..`);
+			assert.equal(win.build, `${prefix} --build . --target libcef_dll_wrapper`);
+		}
+	}
 });
 
 test("staging survives cleanup and rejects mismatched or damaged archives before linking", t => {
