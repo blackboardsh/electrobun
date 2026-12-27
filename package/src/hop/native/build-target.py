@@ -100,8 +100,6 @@ def main():
     # Match the Electrobun launcher and native core deployment floor.
     zig_target = target + ".14.0" if args.os == "macos" else target
     flags = ["-Dtarget=" + zig_target, "-Doptimize=ReleaseSmall"]
-    if args.ui_shaders and args.os != "macos":
-        flags.append("-Dcomponent-ui=true")
     # On Metal, optimizing the interpreter for speed keeps both 3D starters
     # near 60 fps. Keep the smaller build for UI-only apps.
     scene_flags = [flags[0], "-Doptimize=ReleaseFast"] if args.os == "macos" else flags
@@ -109,6 +107,9 @@ def main():
         scene_flags.append("-Dhop-jit=true")
     sdk_flags = ["-Delectrobun-sdk=" + str(SRC / "sdks/zig/electrobun.zig"),
                  "-Dui=" + str(SRC / "ui-core/src/root.zig")]
+    if args.ui_shaders and args.os != "macos":
+        # Both interpreter and AOT builds must link the same presenter.
+        sdk_flags.append("-Dcomponent-ui=true")
     run(ZIG, "build", *scene_flags, *sdk_flags, cwd=dest)
     if args.stage_devkit:
         stage = args.stage_devkit.resolve()

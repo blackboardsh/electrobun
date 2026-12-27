@@ -213,6 +213,7 @@ extern "C" void thunderUIRelease(unsigned slot) {
     scenes[slot] = {};
     sceneInput() = {};
     uiSurfaces[slot].close();
+    if (slot == 0) uiFrames = 0;
 }
 extern "C" bool thunderUpload(const void *data, uint32_t n) {
     if (n > 49152 || n % 3)
