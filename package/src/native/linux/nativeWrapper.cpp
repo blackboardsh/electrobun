@@ -66,6 +66,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include "dawn/webgpu.h"
+#include "../shared/wgpu_cube.h"
 
 // Shared cross-platform utilities
 #include "../shared/glob_match.h"
@@ -3990,6 +3991,8 @@ class WGPUViewImpl;
 extern "C" {
 static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0, guint64 queuedFor = 0);
 static void uiHostViewRemoved(WGPUViewImpl* view);
+static void stopWgpuTestForView(WGPUViewImpl* view);
+static void onGpuTestSurfaceUnrealize(GtkWidget* widget, gpointer);
 static bool uiHostIsInputWindow(Window window);
 static bool uiHostHandleXEvent(XEvent* event);
 static gboolean uiOnToplevelFocusIn(GtkWidget* widget, GdkEvent* event, gpointer data);
@@ -4395,9 +4398,9 @@ public:
     void toggleDevTools() override {}
 
     void remove() override {
+        stopWgpuTestForView(this);
         uiHostViewRemoved(this);
         if (xDisplay && xWindow) {
-            stopWgpuTestForWindow(xWindow);
             if (inputXWindow) {
                 x11DestroyWindowSafe(xDisplay, inputXWindow);
                 inputXWindow = 0;
@@ -7184,11 +7187,13 @@ void runCEFEventLoop() {
         fprintf(stderr, "CEF: initialization failed; running GTK loop for clean shutdown\n");
         initializeGTK();
         gtk_main();
+        stopWgpuTestForWindow(0);
         g_shutdownComplete.store(true);
         return;
     }
     
     CefRunMessageLoop();
+    stopWgpuTestForWindow(0);
     stopX11EventSources();
     
     // Cleanup CEF on shutdown
@@ -7207,6 +7212,7 @@ void runGTKEventLoop() {
     // Note: GDK_BACKEND=x11 forced for Wayland compatibility
 
     gtk_main();
+    stopWgpuTestForWindow(0);
     g_shutdownComplete.store(true);
 }
 
@@ -7481,6 +7487,9 @@ ELECTROBUN_EXPORT void* createGTKWindow(uint32_t windowId, double x, double y, d
 
         // Connect window delete event to handle X button clicks properly
         g_signal_connect(window, "delete-event", G_CALLBACK(onWindowDeleteEvent), container.get());
+
+        // A GTK toplevel can own a raw X11 drawing child.
+        g_signal_connect(window, "unrealize", G_CALLBACK(onGpuTestSurfaceUnrealize), nullptr);
 
         // Connect destroy signal to clean up the container.
         // Note: cleanupWebviewsForWindow() may have already erased the container from
@@ -8156,6 +8165,17 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         view->xWindow = 0;
         view->viewWidget = gtk_drawing_area_new();
         view->widget = view->viewWidget;
+        g_signal_connect(view->viewWidget, "unrealize", G_CALLBACK(onGpuTestSurfaceUnrealize), nullptr);
+        // A parent can destroy the fallback widget before the SDK retires its view.
+        g_signal_connect_data(view->viewWidget, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+            if (auto owner = static_cast<std::weak_ptr<WGPUViewImpl>*>(data)->lock()) {
+                stopWgpuTestForView(owner.get());
+                owner->viewWidget = nullptr;
+                owner->widget = nullptr;
+            }
+        }), new std::weak_ptr<WGPUViewImpl>(view), [](gpointer data, GClosure*) {
+            delete static_cast<std::weak_ptr<WGPUViewImpl>*>(data);
+        }, GConnectFlags(0));
 
         gtk_widget_set_size_request(
             view->viewWidget,
@@ -8179,11 +8199,18 @@ ELECTROBUN_EXPORT AbstractView* initWGPUView(uint32_t webviewId,
         return nullptr;
     }
 
+    std::shared_ptr<AbstractView> replaced;
     {
         std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
         auto& slot = g_wgpuViewMap[webviewId];
         g_pendingResizeQueue.track(view, slot);
+        replaced = std::move(slot);
         slot = view;
+    }
+    if (replaced) {
+        dispatch_sync_main_void([replaced]() {
+            stopWgpuTestForView(dynamic_cast<WGPUViewImpl*>(replaced.get()));
+        });
     }
 
     return view.get();
@@ -9235,6 +9262,9 @@ static PFN_wgpuBufferGetConstMappedRange p_wgpuBufferGetConstMappedRange = nullp
 static PFN_wgpuBufferUnmap p_wgpuBufferUnmap = nullptr;
 
 static void* loadWgpuLibrary() {
+    // The UI renderer and SDK shims can request the library concurrently.
+    static std::mutex loadMutex;
+    std::lock_guard<std::mutex> lock(loadMutex);
     if (wgpuLibHandle) return wgpuLibHandle;
     std::string execDir = getExecutableDir();
     std::vector<std::string> candidates = {
@@ -9292,504 +9322,22 @@ static void wgpu_log(const char* fmt, ...) {
     fflush(stderr);
 }
 
-typedef WGPUInstance (*PFN_wgpuCreateInstance)(WGPUInstanceDescriptor const* descriptor);
-typedef WGPUFuture (*PFN_wgpuInstanceRequestAdapter)(WGPUInstance instance, WGPURequestAdapterOptions const* options, WGPURequestAdapterCallbackInfo callbackInfo);
-typedef WGPUFuture (*PFN_wgpuAdapterRequestDevice)(WGPUAdapter adapter, WGPUDeviceDescriptor const* descriptor, WGPURequestDeviceCallbackInfo callbackInfo);
-typedef WGPUQueue (*PFN_wgpuDeviceGetQueue)(WGPUDevice device);
-typedef void (*PFN_wgpuSurfaceGetCapabilities2)(WGPUSurface surface, WGPUAdapter adapter, WGPUSurfaceCapabilities* capabilities);
-typedef void (*PFN_wgpuSurfaceCapabilitiesFreeMembers2)(WGPUSurfaceCapabilities capabilities);
-typedef WGPUShaderModule (*PFN_wgpuDeviceCreateShaderModule)(WGPUDevice device, WGPUShaderModuleDescriptor const* descriptor);
-typedef WGPURenderPipeline (*PFN_wgpuDeviceCreateRenderPipeline)(WGPUDevice device, WGPURenderPipelineDescriptor const* descriptor);
-typedef void (*PFN_wgpuDeviceSetLabel)(WGPUDevice device, WGPUStringView label);
-typedef WGPUBuffer (*PFN_wgpuDeviceCreateBuffer)(WGPUDevice device, WGPUBufferDescriptor const* descriptor);
-typedef void (*PFN_wgpuQueueWriteBuffer)(WGPUQueue queue, WGPUBuffer buffer, uint64_t bufferOffset, void const* data, size_t size);
-typedef WGPUCommandEncoder (*PFN_wgpuDeviceCreateCommandEncoder)(WGPUDevice device, WGPUCommandEncoderDescriptor const* descriptor);
-typedef WGPURenderPassEncoder (*PFN_wgpuCommandEncoderBeginRenderPass)(WGPUCommandEncoder encoder, WGPURenderPassDescriptor const* descriptor);
-typedef void (*PFN_wgpuRenderPassEncoderSetPipeline)(WGPURenderPassEncoder pass, WGPURenderPipeline pipeline);
-typedef void (*PFN_wgpuRenderPassEncoderSetVertexBuffer)(WGPURenderPassEncoder pass, uint32_t slot, WGPUBuffer buffer, uint64_t offset, uint64_t size);
-typedef void (*PFN_wgpuRenderPassEncoderDraw)(WGPURenderPassEncoder pass, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance);
-typedef void (*PFN_wgpuRenderPassEncoderEnd)(WGPURenderPassEncoder pass);
-typedef WGPUCommandBuffer (*PFN_wgpuCommandEncoderFinish)(WGPUCommandEncoder encoder, WGPUCommandBufferDescriptor const* descriptor);
-typedef void (*PFN_wgpuQueueSubmit)(WGPUQueue queue, size_t commandCount, WGPUCommandBuffer const* commands);
-typedef WGPUTextureView (*PFN_wgpuTextureCreateView)(WGPUTexture texture, WGPUTextureViewDescriptor const* descriptor);
-typedef void (*PFN_wgpuTextureViewRelease)(WGPUTextureView view);
-typedef void (*PFN_wgpuTextureRelease)(WGPUTexture texture);
-typedef void (*PFN_wgpuCommandBufferRelease)(WGPUCommandBuffer buffer);
-typedef void (*PFN_wgpuCommandEncoderRelease)(WGPUCommandEncoder encoder);
-
-static PFN_wgpuCreateInstance p_wgpuCreateInstance = nullptr;
-static PFN_wgpuInstanceRequestAdapter p_wgpuInstanceRequestAdapter = nullptr;
-static PFN_wgpuAdapterRequestDevice p_wgpuAdapterRequestDevice = nullptr;
-static PFN_wgpuDeviceGetQueue p_wgpuDeviceGetQueue = nullptr;
-static PFN_wgpuSurfaceGetCapabilities2 p_wgpuSurfaceGetCapabilities = nullptr;
-static PFN_wgpuSurfaceCapabilitiesFreeMembers2 p_wgpuSurfaceCapabilitiesFreeMembers = nullptr;
-static PFN_wgpuDeviceCreateShaderModule p_wgpuDeviceCreateShaderModule = nullptr;
-static PFN_wgpuDeviceCreateRenderPipeline p_wgpuDeviceCreateRenderPipeline = nullptr;
-static PFN_wgpuDeviceSetLabel p_wgpuDeviceSetLabel = nullptr;
-static PFN_wgpuDeviceCreateBuffer p_wgpuDeviceCreateBuffer = nullptr;
-static PFN_wgpuQueueWriteBuffer p_wgpuQueueWriteBuffer = nullptr;
-static PFN_wgpuDeviceCreateCommandEncoder p_wgpuDeviceCreateCommandEncoder = nullptr;
-static PFN_wgpuCommandEncoderBeginRenderPass p_wgpuCommandEncoderBeginRenderPass = nullptr;
-static PFN_wgpuRenderPassEncoderSetPipeline p_wgpuRenderPassEncoderSetPipeline = nullptr;
-static PFN_wgpuRenderPassEncoderSetVertexBuffer p_wgpuRenderPassEncoderSetVertexBuffer = nullptr;
-static PFN_wgpuRenderPassEncoderDraw p_wgpuRenderPassEncoderDraw = nullptr;
-static PFN_wgpuRenderPassEncoderEnd p_wgpuRenderPassEncoderEnd = nullptr;
-static PFN_wgpuCommandEncoderFinish p_wgpuCommandEncoderFinish = nullptr;
-static PFN_wgpuQueueSubmit p_wgpuQueueSubmit = nullptr;
-static PFN_wgpuTextureCreateView p_wgpuTextureCreateView = nullptr;
-static PFN_wgpuTextureViewRelease p_wgpuTextureViewRelease = nullptr;
-static PFN_wgpuTextureRelease p_wgpuTextureRelease = nullptr;
-static PFN_wgpuCommandBufferRelease p_wgpuCommandBufferRelease = nullptr;
-static PFN_wgpuCommandEncoderRelease p_wgpuCommandEncoderRelease = nullptr;
-
-static bool ensureWgpuTestSymbols() {
-    if (!ensureWgpuSymbols()) return false;
+static WGPUProc lookupWgpuSymbol(const char* name) {
     void* handle = loadWgpuLibrary();
-    if (!handle) return false;
-#define LOAD_TEST_SYM(name) \
-    p_##name = (decltype(p_##name))dlsym(handle, #name); \
-    if (!p_##name) { \
-        wgpu_log("missing symbol: " #name); \
-        return false; \
-    }
-    LOAD_TEST_SYM(wgpuCreateInstance);
-    LOAD_TEST_SYM(wgpuInstanceRequestAdapter);
-    LOAD_TEST_SYM(wgpuAdapterRequestDevice);
-    LOAD_TEST_SYM(wgpuDeviceGetQueue);
-    LOAD_TEST_SYM(wgpuSurfaceGetCapabilities);
-    LOAD_TEST_SYM(wgpuSurfaceCapabilitiesFreeMembers);
-    LOAD_TEST_SYM(wgpuDeviceCreateShaderModule);
-    LOAD_TEST_SYM(wgpuDeviceCreateRenderPipeline);
-    LOAD_TEST_SYM(wgpuDeviceSetLabel);
-    LOAD_TEST_SYM(wgpuDeviceCreateBuffer);
-    LOAD_TEST_SYM(wgpuQueueWriteBuffer);
-    LOAD_TEST_SYM(wgpuDeviceCreateCommandEncoder);
-    LOAD_TEST_SYM(wgpuCommandEncoderBeginRenderPass);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderSetPipeline);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderSetVertexBuffer);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderDraw);
-    LOAD_TEST_SYM(wgpuRenderPassEncoderEnd);
-    LOAD_TEST_SYM(wgpuCommandEncoderFinish);
-    LOAD_TEST_SYM(wgpuQueueSubmit);
-    LOAD_TEST_SYM(wgpuTextureCreateView);
-    LOAD_TEST_SYM(wgpuTextureViewRelease);
-    LOAD_TEST_SYM(wgpuTextureRelease);
-    LOAD_TEST_SYM(wgpuCommandBufferRelease);
-    LOAD_TEST_SYM(wgpuCommandEncoderRelease);
-#undef LOAD_TEST_SYM
-    return true;
+    if (!handle) return nullptr;
+    auto proc = reinterpret_cast<WGPUProc>(dlsym(handle, name));
+    if (!proc) wgpu_log("missing symbol: %s", name);
+    return proc;
 }
 
 ELECTROBUN_EXPORT void wgpuSurfaceCapabilitiesFreeMembersShim(void* capabilitiesPtr) {
-    if (!capabilitiesPtr || !ensureWgpuTestSymbols()) return;
+    if (!capabilitiesPtr) return;
+    auto p_wgpuSurfaceCapabilitiesFreeMembers = reinterpret_cast<WGPUProcSurfaceCapabilitiesFreeMembers>(
+        lookupWgpuSymbol("wgpuSurfaceCapabilitiesFreeMembers"));
+    if (!p_wgpuSurfaceCapabilitiesFreeMembers) return;
     WGPUSurfaceCapabilities* capabilities = (WGPUSurfaceCapabilities*)capabilitiesPtr;
     p_wgpuSurfaceCapabilitiesFreeMembers(*capabilities);
     *capabilities = {};
-}
-
-struct GPUTestState {
-    WGPUInstance instance = nullptr;
-    WGPUSurface surface = nullptr;
-    WGPUAdapter adapter = nullptr;
-    WGPUDevice device = nullptr;
-    WGPUQueue queue = nullptr;
-    WGPURenderPipeline pipelineA = nullptr;
-    WGPURenderPipeline pipelineB = nullptr;
-    WGPUBuffer vertexBuffer = nullptr;
-    WGPUTextureFormat surfaceFormat = WGPUTextureFormat_BGRA8Unorm;
-    WGPUCompositeAlphaMode alphaMode = WGPUCompositeAlphaMode_Opaque;
-    Display* display = nullptr;
-    Window window = 0;
-    guint timerId = 0;
-    float angle = 0.0f;
-    uint32_t lastWidth = 0;
-    uint32_t lastHeight = 0;
-    bool surfaceConfigured = false;
-    bool useAlt = false;
-    bool running = false;
-    WGPUViewImpl* view = nullptr;
-};
-
-static GPUTestState g_gpuTest;
-
-static const float kCubeVertices[] = {
-    -0.5f,-0.5f, 0.5f,  0.5f,-0.5f, 0.5f,  0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f, 0.5f,  0.5f, 0.5f, 0.5f, -0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f, -0.5f, 0.5f,-0.5f,  0.5f, 0.5f,-0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f, 0.5f,-0.5f,  0.5f,-0.5f,-0.5f,
-    -0.5f,-0.5f,-0.5f, -0.5f,-0.5f, 0.5f, -0.5f, 0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f, -0.5f, 0.5f, 0.5f, -0.5f, 0.5f,-0.5f,
-     0.5f,-0.5f,-0.5f,  0.5f, 0.5f,-0.5f,  0.5f, 0.5f, 0.5f,
-     0.5f,-0.5f,-0.5f,  0.5f, 0.5f, 0.5f,  0.5f,-0.5f, 0.5f,
-    -0.5f, 0.5f,-0.5f, -0.5f, 0.5f, 0.5f,  0.5f, 0.5f, 0.5f,
-    -0.5f, 0.5f,-0.5f,  0.5f, 0.5f, 0.5f,  0.5f, 0.5f,-0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f,-0.5f,-0.5f,  0.5f,-0.5f, 0.5f,
-    -0.5f,-0.5f,-0.5f,  0.5f,-0.5f, 0.5f, -0.5f,-0.5f, 0.5f,
-};
-
-static constexpr size_t kCubeFloatCount = sizeof(kCubeVertices) / sizeof(float);
-static constexpr size_t kCubeVertexCount = kCubeFloatCount / 3;
-static constexpr size_t kGpuTestStrideFloats = 7;
-
-static void buildRotatedVertices(float angle, float* out, size_t count) {
-    const float sinY = sinf(angle);
-    const float cosY = cosf(angle);
-    const float sinX = sinf(angle * 0.7f);
-    const float cosX = cosf(angle * 0.7f);
-    for (size_t i = 0; i < count; i += 3) {
-        float x = kCubeVertices[i];
-        float y = kCubeVertices[i + 1];
-        float z = kCubeVertices[i + 2];
-        float x1 = x * cosY + z * sinY;
-        float z1 = -x * sinY + z * cosY;
-        float y1 = y * cosX - z1 * sinX;
-        float z2 = y * sinX + z1 * cosX;
-        float depth = z2 + 2.5f;
-        float proj = 1.2f / depth;
-        out[i] = x1 * proj;
-        out[i + 1] = y1 * proj;
-        out[i + 2] = 0.0f;
-    }
-}
-
-static float clamp01f(float value) {
-    if (value < 0.0f) return 0.0f;
-    if (value > 1.0f) return 1.0f;
-    return value;
-}
-
-static void gpuTestGetMouseState(GPUTestState* state, float* outX, float* outY, float* outDown) {
-    if (outX) *outX = 0.5f;
-    if (outY) *outY = 0.5f;
-    if (outDown) *outDown = 0.0f;
-    if (!state || !state->display || !state->window) return;
-
-    Window root = 0;
-    Window child = 0;
-    int rootX = 0;
-    int rootY = 0;
-    int winX = 0;
-    int winY = 0;
-    unsigned int mask = 0;
-    if (!XQueryPointer(state->display, state->window, &root, &child, &rootX, &rootY, &winX, &winY, &mask)) {
-        return;
-    }
-
-    const uint32_t width = std::max(1u, state->lastWidth);
-    const uint32_t height = std::max(1u, state->lastHeight);
-    if (outX) *outX = clamp01f((float)winX / (float)width);
-    if (outY) *outY = clamp01f((float)winY / (float)height);
-    if (outDown) *outDown = (mask & Button1Mask) ? 1.0f : 0.0f;
-}
-
-static void buildInterleavedVertices(
-    float angle,
-    float mouseX,
-    float mouseY,
-    float mouseDown,
-    float timeValue,
-    float* out
-) {
-    float positions[kCubeFloatCount];
-    buildRotatedVertices(angle, positions, kCubeFloatCount);
-    for (size_t vertexIndex = 0; vertexIndex < kCubeVertexCount; vertexIndex++) {
-        const size_t positionIndex = vertexIndex * 3;
-        const size_t outputIndex = vertexIndex * kGpuTestStrideFloats;
-        out[outputIndex] = positions[positionIndex];
-        out[outputIndex + 1] = positions[positionIndex + 1];
-        out[outputIndex + 2] = positions[positionIndex + 2];
-        out[outputIndex + 3] = mouseX;
-        out[outputIndex + 4] = mouseY;
-        out[outputIndex + 5] = mouseDown;
-        out[outputIndex + 6] = timeValue;
-    }
-}
-
-static bool gpuTestGetWindowSize(Display* display, Window window, uint32_t* outWidth, uint32_t* outHeight) {
-    XWindowAttributes attrs;
-    if (!x11GetWindowAttributesSafe(display, window, &attrs)) {
-        return false;
-    }
-    if (outWidth) *outWidth = (uint32_t)std::max(1, attrs.width);
-    if (outHeight) *outHeight = (uint32_t)std::max(1, attrs.height);
-    return true;
-}
-
-void stopWgpuTestForWindow(Window window) {
-    if (window && g_gpuTest.window != window) return;
-    if (g_gpuTest.timerId) {
-        g_source_remove(g_gpuTest.timerId);
-        g_gpuTest.timerId = 0;
-    }
-    g_gpuTest.running = false;
-    if (!window || g_gpuTest.window == window) {
-        g_gpuTest.window = 0;
-        g_gpuTest.display = nullptr;
-        g_gpuTest.view = nullptr;
-    }
-}
-
-static void gpuTestConfigureSurface(GPUTestState* state) {
-    if (!state || !state->surface || !state->device || !state->display || !state->window) return;
-    state->surfaceConfigured = false;
-
-    WGPUSurfaceCapabilities caps = {};
-    p_wgpuSurfaceGetCapabilities(state->surface, state->adapter, &caps);
-    if (caps.formatCount > 0 && caps.formats) {
-        state->surfaceFormat = caps.formats[0];
-    }
-    if (caps.alphaModeCount > 0 && caps.alphaModes) {
-        state->alphaMode = caps.alphaModes[0];
-        for (size_t i = 0; i < caps.alphaModeCount; i++) {
-            if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) {
-                state->alphaMode = WGPUCompositeAlphaMode_Opaque;
-                break;
-            }
-        }
-    }
-    p_wgpuSurfaceCapabilitiesFreeMembers(caps);
-
-    uint32_t width = 1;
-    uint32_t height = 1;
-    if (!gpuTestGetWindowSize(state->display, state->window, &width, &height)) {
-        stopWgpuTestForWindow(state->window);
-        return;
-    }
-    state->lastWidth = width;
-    state->lastHeight = height;
-
-    WGPUSurfaceConfiguration config = {};
-    config.device = state->device;
-    config.format = state->surfaceFormat;
-    config.usage = WGPUTextureUsage_RenderAttachment;
-    config.width = width;
-    config.height = height;
-    config.presentMode = WGPUPresentMode_Fifo;
-    config.alphaMode = state->alphaMode;
-    p_wgpuSurfaceConfigure(state->surface, &config);
-    state->surfaceConfigured = true;
-}
-
-static WGPURenderPipeline gpuTestCreatePipeline(GPUTestState* state, const char* shaderSrc) {
-    if (!state || !state->device) return nullptr;
-    WGPUShaderSourceWGSL wgsl = {};
-    wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
-    wgsl.code.data = shaderSrc;
-    wgsl.code.length = WGPU_STRLEN;
-
-    WGPUShaderModuleDescriptor shaderDesc = {};
-    shaderDesc.nextInChain = reinterpret_cast<WGPUChainedStruct*>(&wgsl);
-    WGPUShaderModule shader = p_wgpuDeviceCreateShaderModule(state->device, &shaderDesc);
-    if (!shader) {
-        wgpu_log("failed to create shader module");
-        return nullptr;
-    }
-
-    WGPUStringView vsEntry = {"vs_main", WGPU_STRLEN};
-    WGPUStringView fsEntry = {"fs_main", WGPU_STRLEN};
-
-    WGPUVertexAttribute attrs[2] = {};
-    attrs[0].format = WGPUVertexFormat_Float32x3;
-    attrs[0].offset = 0;
-    attrs[0].shaderLocation = 0;
-    attrs[1].format = WGPUVertexFormat_Float32x4;
-    attrs[1].offset = sizeof(float) * 3;
-    attrs[1].shaderLocation = 1;
-
-    WGPUVertexBufferLayout vbuf = {};
-    vbuf.arrayStride = sizeof(float) * kGpuTestStrideFloats;
-    vbuf.attributeCount = 2;
-    vbuf.attributes = attrs;
-    vbuf.stepMode = WGPUVertexStepMode_Vertex;
-
-    WGPUVertexState vstate = {};
-    vstate.module = shader;
-    vstate.entryPoint = vsEntry;
-    vstate.bufferCount = 1;
-    vstate.buffers = &vbuf;
-
-    WGPUColorTargetState colorTarget = {};
-    colorTarget.format = state->surfaceFormat;
-    colorTarget.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState fstate = {};
-    fstate.module = shader;
-    fstate.entryPoint = fsEntry;
-    fstate.targetCount = 1;
-    fstate.targets = &colorTarget;
-
-    WGPUPrimitiveState prim = {};
-    prim.topology = WGPUPrimitiveTopology_TriangleList;
-    prim.stripIndexFormat = WGPUIndexFormat_Undefined;
-    prim.frontFace = WGPUFrontFace_CCW;
-    prim.cullMode = WGPUCullMode_None;
-
-    WGPUMultisampleState ms = {};
-    ms.count = 1;
-    ms.mask = 0xFFFFFFFF;
-    ms.alphaToCoverageEnabled = false;
-
-    WGPURenderPipelineDescriptor rpDesc = {};
-    rpDesc.vertex = vstate;
-    rpDesc.primitive = prim;
-    rpDesc.multisample = ms;
-    rpDesc.fragment = &fstate;
-
-    WGPURenderPipeline pipeline = p_wgpuDeviceCreateRenderPipeline(state->device, &rpDesc);
-    if (!pipeline) {
-        wgpu_log("failed to create render pipeline");
-        return nullptr;
-    }
-    return pipeline;
-}
-
-static void gpuTestSetupPipeline(GPUTestState* state) {
-    if (!state || !state->device) return;
-
-    const char* shaderSrcA = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-};
-
-@vertex
-fn vs_main(@location(0) position: vec3<f32>) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  return out;
-}
-
-@fragment
-fn fs_main() -> @location(0) vec4<f32> {
-  return vec4<f32>(0.1, 0.9, 0.4, 1.0);
-}
-)WGSL";
-
-    const char* shaderSrcB = R"WGSL(
-struct VSOut {
-  @builtin(position) position : vec4<f32>,
-  @location(0) local_pos : vec3<f32>,
-  @location(1) mouse_state : vec4<f32>,
-};
-
-@vertex
-fn vs_main(
-  @location(0) position: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> VSOut {
-  var out: VSOut;
-  out.position = vec4<f32>(position, 1.0);
-  out.local_pos = position;
-  out.mouse_state = mouse_state;
-  return out;
-}
-
-@fragment
-fn fs_main(
-  @location(0) local_pos: vec3<f32>,
-  @location(1) mouse_state: vec4<f32>
-) -> @location(0) vec4<f32> {
-  let cursor = vec2<f32>(mouse_state.x * 2.0 - 1.0, (1.0 - mouse_state.y) * 2.0 - 1.0);
-  let dist = distance(local_pos.xy, cursor);
-  let wave = 0.5 + 0.5 * sin(mouse_state.w * 3.0 - dist * 14.0);
-  let pulse = select(wave, 1.0 - wave, mouse_state.z > 0.5);
-  let base = vec3<f32>(0.25 + cursor.x * 0.35, 0.35 + cursor.y * 0.25, 0.75);
-  let highlight = vec3<f32>(1.0, 0.45, 0.15);
-  let color = max(mix(base, highlight, pulse), vec3<f32>(0.05));
-  let alpha = 0.7 + 0.3 * pulse;
-  return vec4<f32>(color, alpha);
-}
-)WGSL";
-
-    state->pipelineA = gpuTestCreatePipeline(state, shaderSrcA);
-    state->pipelineB = gpuTestCreatePipeline(state, shaderSrcB);
-
-    WGPUBufferDescriptor bufDesc = {};
-    bufDesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-    bufDesc.size = kCubeVertexCount * kGpuTestStrideFloats * sizeof(float);
-    bufDesc.mappedAtCreation = false;
-    state->vertexBuffer = p_wgpuDeviceCreateBuffer(state->device, &bufDesc);
-    if (!state->vertexBuffer) {
-        wgpu_log("failed to create vertex buffer");
-        return;
-    }
-
-    float initialVerts[kCubeVertexCount * kGpuTestStrideFloats];
-    buildInterleavedVertices(0.0f, 0.5f, 0.5f, 0.0f, 0.0f, initialVerts);
-    p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, initialVerts, sizeof(initialVerts));
-}
-
-static void gpuTestRenderFrame(GPUTestState* state) {
-    if (!state || !state->device || !state->surface || !state->queue) return;
-    WGPURenderPipeline pipeline = state->useAlt && state->pipelineB ? state->pipelineB : state->pipelineA;
-    if (!pipeline) return;
-
-    uint32_t width = 1;
-    uint32_t height = 1;
-    if (!gpuTestGetWindowSize(state->display, state->window, &width, &height)) {
-        stopWgpuTestForWindow(state->window);
-        return;
-    }
-    if (width != state->lastWidth || height != state->lastHeight) {
-        gpuTestConfigureSurface(state);
-    }
-    if (!state->surfaceConfigured) {
-        gpuTestConfigureSurface(state);
-        if (!state->surfaceConfigured) return;
-    }
-
-    state->angle += 0.02f;
-    float mouseX = 0.5f;
-    float mouseY = 0.5f;
-    float mouseDown = 0.0f;
-    gpuTestGetMouseState(state, &mouseX, &mouseY, &mouseDown);
-    float verts[kCubeVertexCount * kGpuTestStrideFloats];
-    buildInterleavedVertices(state->angle, mouseX, mouseY, mouseDown, state->angle * 1.5f, verts);
-    p_wgpuQueueWriteBuffer(state->queue, state->vertexBuffer, 0, verts, sizeof(verts));
-
-    WGPUSurfaceTexture surfaceTexture = {};
-    p_wgpuSurfaceGetCurrentTexture(state->surface, &surfaceTexture);
-    if (surfaceTexture.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
-        surfaceTexture.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
-        state->surfaceConfigured = false;
-        gpuTestConfigureSurface(state);
-        return;
-    }
-    if (!surfaceTexture.texture) return;
-
-    WGPUTextureView view = p_wgpuTextureCreateView(surfaceTexture.texture, nullptr);
-
-    WGPURenderPassColorAttachment colorAtt = {};
-    colorAtt.view = view;
-    colorAtt.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-    colorAtt.loadOp = WGPULoadOp_Clear;
-    colorAtt.storeOp = WGPUStoreOp_Store;
-    colorAtt.clearValue = {0.05, 0.05, 0.1, 1.0};
-
-    WGPURenderPassDescriptor passDesc = {};
-    passDesc.colorAttachmentCount = 1;
-    passDesc.colorAttachments = &colorAtt;
-
-    WGPUCommandEncoder encoder = p_wgpuDeviceCreateCommandEncoder(state->device, nullptr);
-    WGPURenderPassEncoder pass = p_wgpuCommandEncoderBeginRenderPass(encoder, &passDesc);
-    p_wgpuRenderPassEncoderSetPipeline(pass, pipeline);
-    p_wgpuRenderPassEncoderSetVertexBuffer(
-        pass,
-        0,
-        state->vertexBuffer,
-        0,
-        kCubeVertexCount * kGpuTestStrideFloats * sizeof(float)
-    );
-    p_wgpuRenderPassEncoderDraw(pass, (uint32_t)kCubeVertexCount, 1, 0, 0);
-    p_wgpuRenderPassEncoderEnd(pass);
-
-    WGPUCommandBuffer cmd = p_wgpuCommandEncoderFinish(encoder, nullptr);
-    p_wgpuQueueSubmit(state->queue, 1, &cmd);
-    p_wgpuSurfacePresent(state->surface);
-
-    p_wgpuTextureViewRelease(view);
-    p_wgpuTextureRelease(surfaceTexture.texture);
-    p_wgpuCommandBufferRelease(cmd);
-    p_wgpuCommandEncoderRelease(encoder);
 }
 
 static void logWgpuStringView(const char* prefix, WGPUStringView sv) {
@@ -9806,66 +9354,6 @@ static void gpuTestUncapturedErrorCallback(WGPUDevice const* /*device*/, WGPUErr
     char prefix[64];
     snprintf(prefix, sizeof(prefix), "uncaptured error type=%d:", (int)type);
     logWgpuStringView(prefix, message);
-}
-
-static gboolean gpuTestTimerProc(gpointer data) {
-    GPUTestState* state = static_cast<GPUTestState*>(data);
-    if (!state || !state->running) return G_SOURCE_REMOVE;
-    gpuTestRenderFrame(state);
-    return state->running ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
-}
-
-static void gpuTestRequestDeviceCallback(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void* userdata2);
-
-static void gpuTestRequestAdapterCallback(WGPURequestAdapterStatus status, WGPUAdapter adapter, WGPUStringView message, void* userdata1, void* userdata2) {
-    (void)userdata2;
-    GPUTestState* state = (GPUTestState*)userdata1;
-    if (status != WGPURequestAdapterStatus_Success) {
-        logWgpuStringView("adapter error:", message);
-    }
-    if (!state || status != WGPURequestAdapterStatus_Success || !adapter) {
-        return;
-    }
-    state->adapter = adapter;
-
-    WGPURequestDeviceCallbackInfo cbInfo = {};
-    cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-    cbInfo.callback = gpuTestRequestDeviceCallback;
-    cbInfo.userdata1 = state;
-    WGPUDeviceDescriptor deviceDesc = {};
-    deviceDesc.uncapturedErrorCallbackInfo.callback = gpuTestUncapturedErrorCallback;
-    deviceDesc.uncapturedErrorCallbackInfo.userdata1 = state;
-    p_wgpuAdapterRequestDevice(adapter, &deviceDesc, cbInfo);
-}
-
-static void gpuTestRequestDeviceCallback(WGPURequestDeviceStatus status, WGPUDevice device, WGPUStringView message, void* userdata1, void* userdata2) {
-    (void)userdata2;
-    GPUTestState* state = (GPUTestState*)userdata1;
-    if (status != WGPURequestDeviceStatus_Success) {
-        logWgpuStringView("device error:", message);
-    }
-    if (!state || status != WGPURequestDeviceStatus_Success || !device) {
-        return;
-    }
-    // Match the public WGPU bridge path: surface lifecycle calls must stay on the GTK/X11 main thread.
-    dispatch_sync_main_void([state, device]() {
-        state->device = device;
-        if (p_wgpuDeviceSetLabel) {
-            WGPUStringView label = {"Electrobun WGPU Device", WGPU_STRLEN};
-            p_wgpuDeviceSetLabel(device, label);
-        }
-        state->queue = p_wgpuDeviceGetQueue(device);
-
-        gpuTestConfigureSurface(state);
-        gpuTestSetupPipeline(state);
-        if (state->timerId) {
-            g_source_remove(state->timerId);
-            state->timerId = 0;
-        }
-        state->running = true;
-        state->timerId = g_timeout_add(16, gpuTestTimerProc, state);
-        gpuTestRenderFrame(state);
-    });
 }
 
 static void* runOnMainThreadSyncPtr(std::function<void*()> fn) {
@@ -10166,88 +9654,146 @@ ELECTROBUN_EXPORT void wgpuBufferReadbackFreeShim(void* jobPtr) {
     free(job);
 }
 
+// The event loop owns this session. Hold the view (and its CEF X11
+// connection) until Dawn has finished releasing the native surface.
+struct LinuxCube {
+    std::shared_ptr<WGPUViewImpl> view;
+    Display* display = nullptr;
+    Window window = 0;
+    std::unique_ptr<cube::Session, decltype(&cube::stop)> session{nullptr, cube::stop};
+    GSource* timer = nullptr;
+};
+static std::shared_ptr<LinuxCube> activeCube;
+
+void stopWgpuTestForWindow(Window window) {
+    if (!activeCube || (window && activeCube->window != window)) return;
+    // Unpublish before teardown. A reentrant tick retains its own session
+    // until it returns, and can never cancel a replacement's timer.
+    auto retired = std::move(activeCube);
+    if (retired->timer) {
+        g_source_destroy(retired->timer);
+        g_source_unref(retired->timer);
+        retired->timer = nullptr;
+    }
+}
+
+static void stopWgpuTestForView(WGPUViewImpl* view) {
+    if (activeCube && activeCube->view.get() == view) stopWgpuTestForWindow(0);
+}
+
+static void onGpuTestSurfaceUnrealize(GtkWidget* widget, gpointer) {
+    if (!activeCube) return;
+    if (activeCube->view->viewWidget == widget) {
+        stopWgpuTestForWindow(0);
+        return;
+    }
+    GdkWindow* parent = gtk_widget_get_window(widget);
+    if (parent && activeCube->view->parentXWindow == GDK_WINDOW_XID(parent) &&
+        activeCube->display == gdk_x11_display_get_xdisplay(gdk_window_get_display(parent))) {
+        stopWgpuTestForWindow(0);
+    }
+}
+
+// Resolve the opaque handle without dereferencing it. Recheck its registration
+// on the UI thread because removal or ID reuse may race the dispatch.
+static std::weak_ptr<WGPUViewImpl> lookupCubeView(void* handle) {
+    if (!handle || g_eventLoopStopping.load() || g_shutdownComplete.load()) return {};
+    std::lock_guard<std::mutex> lock(g_wgpuViewMapMutex);
+    for (const auto& [id, entry] : g_wgpuViewMap) {
+        if (entry.get() == handle) return std::dynamic_pointer_cast<WGPUViewImpl>(entry);
+    }
+    return {};
+}
+
+static bool cubeViewIsCurrent(const std::shared_ptr<WGPUViewImpl>& view) {
+    return view && !g_eventLoopStopping.load() && !g_shutdownComplete.load() &&
+           !view->isRemoved && uiViewById(view->webviewId) == view.get();
+}
+
+static bool tickLinuxCube(LinuxCube& test) {
+    XWindowAttributes attrs = {};
+    if (!x11GetWindowAttributesSafe(test.display, test.window, &attrs)) return false;
+    if (attrs.map_state != IsViewable) return cube::tick(test.session.get(), {});
+
+    cube::Frame frame{static_cast<uint32_t>(std::max(1, attrs.width)),
+                      static_cast<uint32_t>(std::max(1, attrs.height)), 0.5f, 0.5f, 0.0f};
+    Window root, child;
+    int rootX, rootY, winX, winY;
+    unsigned int mask;
+    if (XQueryPointer(test.display, test.window, &root, &child, &rootX, &rootY, &winX, &winY, &mask)) {
+        frame.mouseX = std::clamp(static_cast<float>(winX) / frame.width, 0.0f, 1.0f);
+        frame.mouseY = std::clamp(static_cast<float>(winY) / frame.height, 0.0f, 1.0f);
+        frame.mouseDown = (mask & Button1Mask) ? 1.0f : 0.0f;
+    }
+    return cube::tick(test.session.get(), frame);
+}
+
+static gboolean gpuTestTimerProc(gpointer) {
+    auto test = activeCube;
+    if (!test || test->timer != g_main_current_source()) return G_SOURCE_REMOVE;
+    bool keep = cubeViewIsCurrent(test->view) && tickLinuxCube(*test);
+    if (test != activeCube) return G_SOURCE_REMOVE;
+    if (keep) return G_SOURCE_CONTINUE;
+    stopWgpuTestForWindow(0);
+    return G_SOURCE_REMOVE;
+}
+
 ELECTROBUN_EXPORT void wgpuRunGPUTest(void* abstractView) {
-    if (!abstractView) return;
-    if (!ensureWgpuTestSymbols()) return;
-
-    runOnMainThreadSyncVoid([&]() {
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>((AbstractView*)abstractView);
-        if (!view) {
-            wgpu_log("run test called with non-WGPU view");
-            return;
-        }
-
-        Display* display = nullptr;
-        Window window = 0;
-        if (view->xDisplay && view->xWindow) {
-            display = view->xDisplay;
-            window = view->xWindow;
-        } else if (view->viewWidget) {
-            GdkWindow* gdkWindow = gtk_widget_get_window(view->viewWidget);
-            if (gdkWindow) {
-                display = gdk_x11_display_get_xdisplay(gdk_window_get_display(gdkWindow));
-                window = GDK_WINDOW_XID(gdkWindow);
-            }
-        }
-
-        if (!display || !window) {
+    auto owner = lookupCubeView(abstractView);
+    if (owner.expired()) return;
+    runOnMainThreadSyncVoid([owner]() {
+        auto view = owner.lock();
+        if (!cubeViewIsCurrent(view)) return;
+        auto test = std::make_shared<LinuxCube>();
+        test->view = view;
+        XWindowAttributes attrs = {};
+        if (!view->resolveX11DrawingSurface(test->display, test->window) ||
+            !x11GetWindowAttributesSafe(test->display, test->window, &attrs)) {
             wgpu_log("failed to resolve native window for test");
             return;
         }
 
         stopWgpuTestForWindow(0);
-        g_gpuTest = GPUTestState{};
-        g_gpuTest.display = display;
-        g_gpuTest.window = window;
-        g_gpuTest.view = view;
-        g_gpuTest.useAlt = false;
-
-        if (!g_gpuTest.instance) {
-            g_gpuTest.instance = p_wgpuCreateInstance(nullptr);
-        }
-        if (!g_gpuTest.instance) {
-            wgpu_log("failed to create WGPU instance");
-            return;
-        }
-
+        if (activeCube || !cubeViewIsCurrent(view)) return;
+        activeCube = test;
         WGPUSurfaceSourceXlibWindow xlibSource = {};
         xlibSource.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
-        xlibSource.display = display;
-        xlibSource.window = static_cast<uint64_t>(window);
-
+        xlibSource.display = test->display;
+        xlibSource.window = static_cast<uint64_t>(test->window);
         WGPUSurfaceDescriptor surfaceDesc = {};
-        surfaceDesc.nextInChain = reinterpret_cast<WGPUChainedStruct*>(&xlibSource);
-        g_gpuTest.surface = (WGPUSurface)p_wgpuInstanceCreateSurface(g_gpuTest.instance, &surfaceDesc);
-        if (!g_gpuTest.surface) {
-            wgpu_log("failed to create surface");
+        surfaceDesc.nextInChain = &xlibSource.chain;
+        test->session.reset(cube::start(lookupWgpuSymbol, surfaceDesc, /*preferOpaque=*/true));
+        if (activeCube != test) return;
+        if (!test->session || !cubeViewIsCurrent(view)) {
+            stopWgpuTestForWindow(0);
             return;
         }
 
-        WGPURequestAdapterOptions opts = {};
-        opts.compatibleSurface = g_gpuTest.surface;
-        WGPURequestAdapterCallbackInfo cbInfo = {};
-        cbInfo.mode = WGPUCallbackMode_AllowSpontaneous;
-        cbInfo.callback = gpuTestRequestAdapterCallback;
-        cbInfo.userdata1 = &g_gpuTest;
-        p_wgpuInstanceRequestAdapter(g_gpuTest.instance, &opts, cbInfo);
+        test->timer = g_timeout_source_new(16);
+        g_source_set_ready_time(test->timer, 0); // consume ready requests on the next dispatch
+        g_source_set_callback(test->timer, gpuTestTimerProc, nullptr, nullptr);
+        if (!g_source_attach(test->timer, nullptr)) stopWgpuTestForWindow(0);
     });
 }
 
 ELECTROBUN_EXPORT void wgpuToggleGPUTestShader(void* abstractView) {
-    if (!abstractView) return;
-    if (!ensureWgpuTestSymbols()) return;
-
-    runOnMainThreadSyncVoid([abstractView]() {
-        WGPUViewImpl* view = dynamic_cast<WGPUViewImpl*>((AbstractView*)abstractView);
-        if (!view || !g_gpuTest.view) return;
-        if (g_gpuTest.view == view) {
-            g_gpuTest.useAlt = !g_gpuTest.useAlt;
+    auto owner = lookupCubeView(abstractView);
+    if (owner.expired()) return;
+    runOnMainThreadSyncVoid([owner]() {
+        auto view = owner.lock();
+        auto test = activeCube;
+        if (test && test->view == view && test->session && cubeViewIsCurrent(view)) {
+            cube::toggle(test->session.get());
         }
     });
 }
 
 ELECTROBUN_EXPORT void wgpuCreateAdapterDeviceMainThread(void* instancePtr, void* surfacePtr, void* outAdapterDevice) {
-    if (!ensureWgpuTestSymbols()) return;
+    auto p_wgpuInstanceRequestAdapter = reinterpret_cast<WGPUProcInstanceRequestAdapter>(
+        lookupWgpuSymbol("wgpuInstanceRequestAdapter"));
+    auto p_wgpuAdapterRequestDevice = reinterpret_cast<WGPUProcAdapterRequestDevice>(
+        lookupWgpuSymbol("wgpuAdapterRequestDevice"));
+    if (!p_wgpuInstanceRequestAdapter || !p_wgpuAdapterRequestDevice) return;
     runOnMainThreadSyncVoid([&]() {
         WGPUInstance instance = (WGPUInstance)instancePtr;
         WGPUSurface surface = (WGPUSurface)surfacePtr;
@@ -11841,6 +11387,7 @@ ELECTROBUN_EXPORT void stopEventLoop() {
     printf("[stopEventLoop] Initiating clean event loop exit\n");
 
     runOnMainThreadAsyncVoid([]() {
+        stopWgpuTestForWindow(0);
         displayWake = nullptr;
         displayObserver.stop();
         appearanceObserver.stop();
@@ -12015,6 +11562,8 @@ void cleanupWebviewsForWindow(uint32_t windowId) {
             for (auto& webview : container->abstractViews) {
                 if (auto* webKitView = dynamic_cast<WebKitWebViewImpl*>(webview.get())) {
                     webKitView->releasePartitionContextIfNeeded();
+                } else if (auto* gpu = dynamic_cast<WGPUViewImpl*>(webview.get())) {
+                    stopWgpuTestForView(gpu);
                 }
             }
         });
