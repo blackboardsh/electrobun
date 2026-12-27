@@ -119,6 +119,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/thread_safe_map.h"
 #include "../shared/views_url.h"
 #include "../shared/webview_storage.h"
+#include "../shared/webview_resources_cef.h"
 
 using namespace electrobun;
 
@@ -6201,6 +6202,10 @@ public:
     }
   }
 
+  electrobun::CefWebviewResources resources;
+  bool bootstrapPending = true;
+  bool requestedBeforeBootstrap = false;
+
   ElectrobunClient(uint32_t webviewId, HandlePostMessage eventBridgeHandler,
                    HandlePostMessage bunBridgeHandler,
                    HandlePostMessage internalBridgeHandler,
@@ -6247,6 +6252,7 @@ public:
 
   void PrepareForBrowserClose() {
     owner_detached_ = true;
+    resources.revoke();
     SetOSRView(nil);
   }
 
@@ -6442,6 +6448,10 @@ public:
                       bool is_redirect) override {
     std::string url = request->GetURL().ToString();
 
+    if (frame->IsMain() && !browser->IsPopup()) {
+      requestedBeforeBootstrap = bootstrapPending && !url.empty() && url != "about:blank";
+      resources.begin(browser, url);
+    }
     // Check if cmd key is held - if so, fire new-window-open event and block
     // navigation Use NSEvent to get current modifier flags since CEF doesn't
     // provide them in OnBeforeBrowse Note: We don't check user_gesture because
@@ -6554,6 +6564,9 @@ public:
       CefRefPtr<CefRequest> request, bool is_navigation, bool is_download,
       const CefString &request_initiator,
       bool &disable_default_handling) override {
+    if (auto stream = resources.intercept(browser, frame, request, is_navigation,
+                                          is_download, request_initiator, disable_default_handling))
+      return stream;
     // Return this object as the resource request handler
     return this;
   }
@@ -6579,7 +6592,14 @@ public:
     if (!frame->IsMain()) return;
     ApplyRequestedPageZoom(browser);
     std::string url = frame->GetURL().ToString();
-    if (IsLiveLifecycleSource()) lifecycle_.commit(webview_id_, url);
+    // CreateBrowserSync's implicit about:blank can commit after the first
+    // requested URL starts. Do not mistake it for a server redirect.
+    const bool bootstrap = !browser->IsPopup() && std::exchange(bootstrapPending, false)
+                           && requestedBeforeBootstrap && (url.empty() || url == "about:blank");
+    if (!bootstrap && IsLiveLifecycleSource()) {
+      lifecycle_.commit(webview_id_, url);
+      resources.commit(browser, frame);
+    }
     if (webview_event_handler_) {
       char *eventCopy = strdup("did-commit-navigation");
       char *urlCopy = strdup(url.c_str());
@@ -6617,12 +6637,14 @@ public:
 
   void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
                    ErrorCode error, const CefString &text, const CefString &url) override {
+    if (frame->IsMain() && !browser->IsPopup()) resources.revoke();
     if (frame->IsMain() && IsLiveLifecycleSource())
       lifecycle_.fail(webview_id_, url.ToString(), error, error == ERR_ABORTED);
   }
 
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status,
                                  int error, const CefString &text) override {
+    if (!browser->IsPopup()) resources.revoke();
     if (!IsLiveLifecycleSource()) return;
     const char *reason = status == TS_PROCESS_OOM ? "out-of-memory" :
                          status == TS_PROCESS_WAS_KILLED ? "killed" : "crashed";
@@ -6643,7 +6665,7 @@ public:
 
     // eventBridge - event-only bridge (always process for all webviews,
     // including sandboxed)
-    if (messageName == "EventBridgeMessage") {
+    if (messageName == "EventBridgeMessage" && event_bridge_handler_) {
       event_bridge_handler_(webview_id_, messageContent.c_str());
       result = true;
     }
@@ -6703,6 +6725,9 @@ public:
 
   // Life Span Handler
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    resources.attach(browser);
+  }
 
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
@@ -6729,6 +6754,7 @@ public:
 
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
+    if (!browser->IsPopup()) resources.revoke();
     NSLog(@"[CEF] OnBeforeClose: browser %d, webview %u",
           browser->GetIdentifier(), webview_id_);
   }
@@ -7224,6 +7250,7 @@ void RemoteDevToolsClosed(void *ctx, int target_id) {
 }
 
 @interface CEFWebViewImpl : AbstractView
+@property(nonatomic) BOOL resourceEligible;
 // @property (nonatomic, strong) WKWebView *webView;
 
 @property(nonatomic, assign) CefRefPtr<CefBrowser> browser;
@@ -7750,6 +7777,14 @@ private:
 
     auto inputs = electrobun::WebviewCreationStrings::capture(
         url, partitionIdentifier, electrobunPreloadScript, customPreloadScript);
+    // The host may install its resource callbacks immediately, before the
+    // asynchronous profile is ready. Bind only to this view's own client.
+    self.client = new ElectrobunClient(webviewId, eventBridgeHandler, bunBridgeHandler,
+                                       internalBridgeHandler, webviewEventHandler,
+                                       navigationCallback, sandbox);
+    self.resourceEligible = sandbox && allowViewsProtocol && !allowAppDataProtocol &&
+        (!url || !*url) && (!customPreloadScript || !*customPreloadScript) && requestContext;
+
     void (^createCEFBrowser)(void) = ^{
       // remove() may run while CEF initializes the profile. Never attach a
       // browser to an already removed view or its closed parent window.
@@ -7795,11 +7830,6 @@ private:
 
       // Global scheme handler is already registered in
       // getOrCreateRequestContext()
-
-      self.client =
-          new ElectrobunClient(webviewId, eventBridgeHandler, bunBridgeHandler,
-                               internalBridgeHandler, webviewEventHandler,
-                               navigationCallback, sandbox);
 
       // Configure OSR if enabled
       if (transparent && self.osrView) {
@@ -7946,6 +7976,7 @@ private:
   // the caller's temporary string before crossing from the runtime thread.
   runOnMainThreadAsyncVoid(^{
     if (self.isRemoved) return;
+    self.resourceEligible = NO;
     if (!self.browser) {
       self.pendingHTMLString = nil;
       self.pendingURLString = url;
@@ -7959,6 +7990,7 @@ private:
   NSString *html = [NSString stringWithUTF8String:htmlString ?: ""];
   runOnMainThreadAsyncVoid(^{
     if (self.isRemoved) return;
+    self.resourceEligible = NO;
     if (!self.browser) {
       self.pendingURLString = nil;
       self.pendingHTMLString = html;
@@ -8075,6 +8107,7 @@ private:
   if (!jsString)
     return;
 
+  if (*jsString) self.resourceEligible = NO;
   std::string script(jsString);
   self.client->UpdateCustomPreloadScript(script);
 }
@@ -9521,6 +9554,25 @@ extern "C" bool webviewSetSpellCheck(AbstractView *abstractView, bool enabled) {
   return runOnMainThreadSyncBool(^bool {
     return [abstractView setSpellCheck:enabled ? YES : NO] == YES;
   });
+}
+
+// WKURLSchemeTask exposes a request, not a verified requesting frame or
+// document. Only CEF can authorize a resource and pull its bytes on demand.
+extern "C" uint32_t electrobunNativeInstallWebviewResources(uint32_t viewId, const char *origin,
+    EBResourceOpen open, EBResourceRead read, EBResourceClose close) {
+  if (!viewId || !origin || !open || !read || !close) return 5;
+  if (g_eventLoopStopping.load()) return 9;
+  __block uint32_t status = 6;
+  electrobun::runMacOSMainThread(^{
+    AbstractView *tracked = globalAbstractViews[@(viewId)];
+    if (!tracked || tracked.isRemoved) return;
+    if (![tracked isKindOfClass:CEFWebViewImpl.class]) { status = 1; return; }
+    CEFWebViewImpl *owner = (CEFWebViewImpl *)tracked;
+    if (!owner.isSandboxed || !owner.resourceEligible || !owner.client) { status = 2; return; }
+    status = owner.client->resources.install(viewId, origin, open, read, close);
+    if (!status) owner.resourceEligible = NO;
+  });
+  return status;
 }
 
 extern "C" uint32_t installWebviewDownloads(uint32_t viewId, EBDownloadObserver observer) {
