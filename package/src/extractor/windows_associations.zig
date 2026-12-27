@@ -169,8 +169,16 @@ const Registry = struct {
         if (bytes < 2 or bytes > 1024 * 1024 or bytes % 2 != 0) return error.InvalidLaunchAssociation;
         const buffer = try self.a.alloc(u16, bytes / 2);
         if (RegGetValueW(hkcu, path, field, rrf_rt_reg_sz, null, buffer.ptr, &bytes) != success) return error.ReadLaunchAssociation;
-        if (bytes != buffer.len * 2 or std.mem.indexOfScalar(u16, buffer, 0) != buffer.len - 1) return error.InvalidLaunchAssociation;
-        return try std.unicode.wtf16LeToWtf8Alloc(self.a, buffer[0 .. buffer.len - 1]);
+        return try decodeString(self.a, buffer, bytes);
+    }
+
+    // RegGetValueW can reserve an additional terminator during the size
+    // probe. Only the actual byte count returned by the second call is valid.
+    fn decodeString(a: Allocator, buffer: []const u16, bytes: u32) ![]const u8 {
+        if (bytes < 2 or bytes % 2 != 0 or bytes > buffer.len * 2) return error.InvalidLaunchAssociation;
+        const result = buffer[0 .. bytes / 2];
+        if (std.mem.indexOfScalar(u16, result, 0) != result.len - 1) return error.InvalidLaunchAssociation;
+        return try std.unicode.wtf16LeToWtf8Alloc(a, result[0 .. result.len - 1]);
     }
 
     fn put(self: Registry, key: []const u8, name: []const u8, data: ?[]const u8) !void {
@@ -289,4 +297,18 @@ test "Windows handler update rolls back partial writes and removes retired entri
     try std.testing.expect(try registry.get(urls, "new") != null);
     try reconcile(a, &registry, app, .{});
     try std.testing.expectEqual(0, registry.values.count());
+}
+
+test "Windows registry strings use returned bytes and ignore unused probe capacity" {
+    const a = std.testing.allocator;
+    const buffer = [_]u16{ '名', 0, 0xaaaa };
+    const decoded = try Registry.decodeString(a, &buffer, 4);
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings("名", decoded);
+    const empty = try Registry.decodeString(a, &.{ 0, 0xaaaa }, 2);
+    defer a.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    for ([_]u32{ 0, 2, 3, 6, 8 }) |invalid| {
+        try std.testing.expectError(error.InvalidLaunchAssociation, Registry.decodeString(a, &buffer, invalid));
+    }
 }
