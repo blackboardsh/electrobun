@@ -33,7 +33,6 @@ import "C"
 import (
 	"errors"
 	"math"
-	"sync"
 )
 
 // DesktopError preserves Core's status from window and display operations.
@@ -212,17 +211,11 @@ func (c *Core) convertDisplay(name string, display Display, input Rect) (Rect, e
 	return NewRect(float64(out[0]), float64(out[1]), float64(out[2]), float64(out[3])), nil
 }
 
-var displayWake struct {
-	sync.Mutex
-	handler  func()
-	changing bool
-}
+var displayWake desktopWake[func()]
 
 //export electrobunGoDisplayChanged
 func electrobunGoDisplayChanged() {
-	displayWake.Lock()
-	handler := displayWake.handler
-	displayWake.Unlock()
+	handler := displayWake.get()
 	if handler != nil {
 		handler()
 	}
@@ -236,32 +229,7 @@ func (c *Core) SetDisplayChangeHandler(handler func()) error {
 	if fn == nil {
 		return DesktopUnavailable
 	}
-	displayWake.Lock()
-	if displayWake.changing {
-		displayWake.Unlock()
-		return DesktopWouldBlock
-	}
-	// A replacement reuses the same native trampoline.
-	attached := displayWake.handler != nil
-	enable := handler != nil
-	if attached == enable {
-		displayWake.handler = handler
-		displayWake.Unlock()
-		return nil
-	}
-	displayWake.changing = true
-	if enable {
-		displayWake.handler = handler
-	}
-	displayWake.Unlock()
-	status := C.eb_set_display_handler(fn, cbool(enable))
-	displayWake.Lock()
-	displayWake.changing = false
-	// Failed registration restores an empty slot. Failed detach keeps the
-	// old callback live unless Core explicitly reports it has shut down.
-	if (!enable && status == 0) || (enable && status != 0) || DesktopError(status) == DesktopClosed {
-		displayWake.handler = nil
-	}
-	displayWake.Unlock()
-	return desktopResult(status)
+	return displayWake.set(handler, func(enable bool) error {
+		return desktopResult(C.eb_set_display_handler(fn, cbool(enable)))
+	})
 }
