@@ -97,6 +97,53 @@ const Regions = struct {
     }
 };
 
+/// Retained CPU fallback for one attached UI. Call invalidate after a failed
+/// presentation or out-of-band image change. Reset on detach or a successful
+/// switch to hardware, so a temporary fallback doesn't pin a second frame.
+pub const Surface = struct {
+    renderer: ?@import("cpu.zig").Renderer = null,
+    image: ?Raster = null,
+    damage: Cache,
+
+    pub fn init(allocator: std.mem.Allocator) Surface {
+        return .{ .damage = .{ .arena = .init(allocator) } };
+    }
+
+    pub fn reset(self: *Surface) void {
+        const allocator = self.damage.arena.child_allocator;
+        if (self.renderer) |*r| r.deinit();
+        if (self.image) |*img| img.deinit(allocator);
+        self.damage.deinit();
+        self.* = init(allocator);
+    }
+
+    pub fn invalidate(self: *Surface) void {
+        self.damage.invalidate();
+    }
+
+    /// The returned frame is complete even when only a small tile was painted.
+    /// Its pixels and damage.rects() are borrowed until the next draw or reset.
+    pub fn draw(self: *Surface, engine: *@import("../ui.zig").Ui, w: u32, h: u32, scale: f32) !*const Raster {
+        const allocator = self.damage.arena.child_allocator;
+        errdefer self.reset();
+        if (self.renderer == null) {
+            self.renderer = @import("cpu.zig").Renderer.init(allocator, engine.fonts);
+            self.renderer.?.store = &engine.images;
+        }
+        if (self.image) |*old| {
+            if (old.w != w or old.h != h) {
+                self.invalidate();
+                old.deinit(allocator);
+                self.image = null;
+            }
+        }
+        // An invalid cache always repaints the complete target.
+        if (self.image == null) self.image = try Raster.initUninitialized(allocator, w, h);
+        _ = try self.damage.render(&self.renderer.?, &engine.dl, &self.image.?, scale);
+        return &self.image.?;
+    }
+};
+
 pub const Cache = struct {
     regions: Regions = .{},
     arena: std.heap.ArenaAllocator,
@@ -845,6 +892,47 @@ test "damage of linked gradients and clipped scrolling matches full repaint at f
         if (step < 10) {
             _ = try cache.render(&renderer, &dl, &target, 1.25);
             try t.expectEqual(0, cache.rects().len);
+        }
+    }
+}
+
+test "presenter surface retains sparse updates and recovers after failure, resize and GPU switch" {
+    const t = std.testing;
+    const a = t.allocator;
+    const engine = try @import("../ui.zig").Ui.create(a, .{ .fonts = try @import("../text/font.zig").MockBackend.create(a) });
+    engine.owns_fonts = true;
+    defer engine.destroy();
+    var surface = Surface.init(a);
+    defer surface.reset();
+    var full = @import("cpu.zig").Renderer.init(a, engine.fonts);
+    defer full.deinit();
+    var pixels: ?[*]u8 = null;
+    for (0..7) |step| {
+        const w: u32 = if (step < 4) 120 else 90;
+        const scale: f32 = if (step < 5) 1 else 2;
+        engine.dl.reset();
+        try engine.dl.push(.{ .rect = .{
+            .rect = .{ .x = if (step == 0) 2 else 7, .y = 3, .w = 8, .h = 4 },
+            .radii = .{},
+            .color = .black,
+        } });
+        if (step == 3) surface.invalidate(); // failed submit
+        if (step == 6) {
+            surface.reset(); // hardware resumed
+            try t.expect(surface.image == null and surface.renderer == null);
+        }
+        const image = try surface.draw(engine, w, 60, scale);
+        const regions = surface.damage.rects();
+        var reference = try Raster.init(a, w, 60);
+        defer reference.deinit(a);
+        try full.render(&engine.dl, &reference, scale);
+        try t.expectEqualSlices(u8, reference.px, image.px);
+        if (step == 0) pixels = image.px.ptr;
+        if (step < 4) try t.expect(pixels.? == image.px.ptr);
+        switch (step) {
+            1 => try t.expect(regions.len > 0 and regions[0][2] < w),
+            2 => try t.expectEqual(0, regions.len),
+            else => try t.expectEqualSlices(Tile, &.{.{ 0, 0, w, 60 }}, regions),
         }
     }
 }

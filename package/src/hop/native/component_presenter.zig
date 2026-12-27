@@ -59,24 +59,13 @@ const Slot = struct {
 
     gpu: ?eb.gpu.Renderer = null,
     gpu_target: ?struct { w: u32, h: u32, scale: f32 } = null,
-    cpu: ?eb.cpu.Renderer = null,
-    image: ?eb.cpu.Image = null,
-    damage: eb.damage.Cache = .{ .arena = .init(alloc) },
+    surface: eb.damage.Surface = .init(alloc),
     // One sample per active second and one idle sample, then sleep. The
     // timer never requests a frame and stale tickets die with their slot.
     fn startInterval(self: *Slot, time: f64) void {
         if (self.interval != null) return;
         self.interval = time;
         componentWakeAfter(1000, self.ticket, report);
-    }
-
-    fn releaseRaster(self: *Slot) void {
-        if (self.cpu) |*r| r.deinit();
-        if (self.image) |*img| img.deinit(alloc);
-        self.cpu = null;
-        self.image = null;
-        self.damage.deinit();
-        self.damage = .{ .arena = .init(alloc) };
     }
 
     fn presented(self: *Slot, backend: Backend, reason: []const u8, frame_bytes: usize) void {
@@ -90,10 +79,9 @@ const Slot = struct {
             }
         }
         self.frames += 1;
+        // Release even after a failed CPU submission left backend unchanged.
+        if (backend != .cpu and self.surface.renderer != null) self.surface.reset();
         if (self.backend != backend) {
-            // A temporary unsupported effect must not keep an entire
-            // second framebuffer alive once the GPU path resumes.
-            if (backend != .cpu and self.cpu != null) self.releaseRaster();
             self.backend = backend;
             std.log.info("Thunder UI {d}: {s} ({s}), frame {d}", .{ self.id, @tagName(backend), reason, self.frames });
         }
@@ -138,7 +126,7 @@ pub const Mounted = struct {
         self.lock();
         defer self.unlock();
         if (slots[self.slot]) |*s| if (s.ticket == self.ticket) {
-            s.damage.valid = false;
+            s.surface.invalidate();
             self.ui().doc.needs_paint = true;
         };
     }
@@ -280,7 +268,7 @@ fn Callbacks(comptime index: usize) type {
             // WM_PAINT can expose a GDI surface even when the document
             // has not changed. Borrow the retained pixels for this callback.
             if (os == .windows and s.backend == .cpu) {
-                if (s.image) |img| componentNativeRepaint(s.device, img.w, img.h, img.px.ptr, img.px.len);
+                if (s.surface.image) |img| componentNativeRepaint(s.device, img.w, img.h, img.px.ptr, img.px.len);
             }
             return if (s.frame) |f| f(s.context, time, w, h, scale) else false;
         }
@@ -288,7 +276,7 @@ fn Callbacks(comptime index: usize) type {
             const s = &slots[index].?;
             if (eb.capi.engine(s.id)) |ui| ui.host_ticks_caret = s.previous_caret;
             if (s.gpu) |*r| r.deinitSinglePass();
-            s.releaseRaster();
+            s.surface.reset();
             deviceDestroy(s.device);
             slots[index] = null;
         }
@@ -412,23 +400,9 @@ fn draw(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, upload: @FieldType
 }
 
 fn raster(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, reason: []const u8) !void {
-    if (s.cpu == null) {
-        s.cpu = eb.cpu.Renderer.init(alloc, engine.fonts);
-        s.cpu.?.store = &engine.images;
-    }
-    if (s.image) |*old| {
-        if (old.w != w or old.h != h) {
-            s.damage.valid = false;
-            old.deinit(alloc);
-            s.image = null;
-        }
-    }
-    if (s.image == null) s.image = try eb.cpu.Image.init(alloc, w, h);
-    const image = &s.image.?;
-    if (s.backend != .cpu) s.damage.valid = false;
-    const dirty = try s.damage.render(&s.cpu.?, &engine.dl, image, scale);
-    if (dirty[2] == 0 or dirty[3] == 0) return;
-    const regions = s.damage.rects();
+    const image = try s.surface.draw(engine, w, h, scale);
+    const regions = s.surface.damage.rects();
+    if (regions.len == 0) return;
     const bytes = if (deviceSoftware(s.device))
         deviceRasterRegions(s.device, w, h, image.px.ptr, image.px.len, regions.ptr, regions.len)
     else if (deviceRender(s.device, w, h, scale, image.px.ptr, image.px.len, true, null, 0, null, 0))
@@ -436,7 +410,7 @@ fn raster(s: *Slot, engine: *eb.Ui, w: u32, h: u32, scale: f32, reason: []const 
     else
         0;
     if (bytes == 0) {
-        s.damage.valid = false;
+        s.surface.invalidate();
         return error.RasterPresent;
     }
     if (s.queue.counters) |p| {

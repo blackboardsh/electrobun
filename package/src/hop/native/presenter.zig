@@ -11,6 +11,7 @@ const Slot = struct {
     live: bool = false,
     owner: i32 = 0,
     renderer: ?ui.gpu.Renderer = null,
+    surface: ui.damage.Surface = .init(alloc),
 };
 var slots: [33]Slot = @splat(.{});
 
@@ -87,6 +88,7 @@ fn attachSlot(slot: u32, id: u32, view: *anyopaque, handle: i32, passes: bool) b
 }
 fn release(slot: u32) void {
     if (slots[slot].renderer) |*r| r.deinitSinglePass();
+    slots[slot].surface.reset();
     slots[slot] = .{};
     thunderUIRelease(slot);
 }
@@ -109,14 +111,16 @@ fn draw(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
         else => return err,
     };
     if (!thunderUIRender(slot, w, h, scale, bytes.ptr, bytes.len, false)) return drawRaster(slot, engine, w, h, scale);
+    if (slots[slot].surface.renderer != null) slots[slot].surface.reset();
 }
 
 fn drawRaster(slot: u32, engine: *ui.Ui, w: u32, h: u32, scale: f32) !void {
-    var raster = ui.cpu.Renderer.init(alloc, engine.fonts);
-    defer raster.deinit();
-    raster.store = &engine.images;
-    var image = try ui.cpu.Image.init(alloc, w, h);
-    defer image.deinit(alloc);
-    try raster.render(&engine.dl, &image, scale);
-    if (!thunderUIRender(slot, w, h, scale, image.px.ptr, image.px.len, true)) return error.RasterPresent;
+    const surface = &slots[slot].surface;
+    const image = try surface.draw(engine, w, h, scale);
+    // Spark's native bridge expects a complete frame, including on forced
+    // repaints where the document and all retained pixels are unchanged.
+    if (!thunderUIRender(slot, w, h, scale, image.px.ptr, image.px.len, true)) {
+        surface.invalidate();
+        return error.RasterPresent;
+    }
 }
