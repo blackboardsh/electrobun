@@ -35,8 +35,13 @@ sampling. App shutdown performance is outside this trial.
   `rss_bytes` is the working set, `private_commit_bytes` includes private pages
   that may be nonresident. Memory is sampled at the end of the idle interval.
 - The button and editor guests acknowledge each event by changing the window
-  title. Latency includes synchronous Win32 message delivery and observation of
-  the title. The first acknowledgement measures launch to interaction. Twenty
+  title. Each observation sends a bounded `WM_GETTEXT` to the window owner.
+  Latency includes synchronous input delivery, guest work and the title request.
+  Only the previous title permits polling within the 3 s acknowledgement
+  deadline. An unexpected reply immediately fails the trial. Compare samples
+  tagged `evidence.ackMethod = "wm-gettext-v1"` separately from older cached
+  caption measurements, which could race an update as the title grew.
+  The first acknowledgement measures launch to interaction. Twenty
   subsequent durations form the steady series, with a nominal 33 ms pause after
   each reply. `evidence.ackSinceLaunchMs` includes every acknowledgement.
 - The editor navigates from the beginning to entry 1000 with directed key
