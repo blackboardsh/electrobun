@@ -182,6 +182,7 @@ using electrobun::OperationGuard;
 #include "include/views/cef_display.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_task.h"
+#include "../shared/webview_resources_cef.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_keyboard_handler.h"
@@ -1047,6 +1048,8 @@ private:
     Display* parent_display_;
 
 public:
+    CefWebviewResources resources;
+
     ElectrobunClient(uint32_t webviewId,
                      HandlePostMessage eventBridgeHandler,
                      HandlePostMessage bunBridgeHandler,
@@ -1175,6 +1178,7 @@ public:
 
     void DetachOwnerCallbacks() {
         owner_detached_.store(true);
+        resources.revoke();
         navigation_.cancel();
         CancelLayoutInterval();
         DisableOSR();
@@ -1391,6 +1395,8 @@ public:
                        bool is_redirect) override {
         std::string url = request->GetURL().ToString();
 
+        if (frame->IsMain()) resources.begin(browser, url);
+
         // Check for Ctrl key using GDK (must use pointer device, not keyboard, for gdk_device_get_state)
         GdkDisplay* display = gdk_display_get_default();
         GdkSeat* seat = display ? gdk_display_get_default_seat(display) : nullptr;
@@ -1473,6 +1479,9 @@ public:
         bool is_download,
         const CefString& request_initiator,
         bool& disable_default_handling) override {
+        if (auto handler = resources.intercept(browser, frame, request, is_navigation,
+                                                is_download, request_initiator, disable_default_handling))
+            return handler;
         return this;
     }
     
@@ -1499,6 +1508,7 @@ public:
     void OnLoadStart(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override {
+        if (frame->IsMain()) resources.commit(browser, frame);
         if (frame->IsMain() && (webview_event_handler_ || lifecycle::hasHandler())) {
             std::string url = frame->GetURL().ToString();
             traceCEFNavigation(webview_id_, "load-start", url);
@@ -1534,6 +1544,7 @@ public:
                      const CefString& failedUrl) override {
         if (frame->IsMain()) {
             const auto url = failedUrl.ToString();
+            if (observesBrowser(browser)) resources.revoke();
             if (observesBrowser(browser))
                 lifecycle_.fail(webview_id_, url, static_cast<int>(errorCode), errorCode == ERR_ABORTED);
             traceCEFNavigation(webview_id_, "load-error",
@@ -1546,6 +1557,7 @@ public:
                                    TerminationStatus status, int errorCode,
                                    const CefString& errorString) override {
         if (observesBrowser(browser)) {
+            resources.revoke();
             const char* reason = status == TS_PROCESS_OOM ? "memory-limit" :
                 status == TS_PROCESS_WAS_KILLED ? "killed" :
                 status == TS_PROCESS_CRASHED ? "crashed" : "terminated";
@@ -1666,6 +1678,7 @@ public:
         traceCEFNavigation(webview_id_, "browser-created", "");
         
         // Set the browser reference
+        resources.attach(browser);
         SetBrowser(browser);
         ResolveInitialBrowserCreationPending();
 
@@ -1836,6 +1849,7 @@ public:
 
     // Critical: Handle browser cleanup to prevent use-after-free
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+        if (observesBrowser(browser)) resources.revoke();
         traceCEFNavigation(webview_id_, "browser-close", "");
         navigation_.cancel();
         printf("CEF: OnBeforeClose called for browser %d\n", browser->GetIdentifier());
@@ -4616,6 +4630,7 @@ public:
     // For deferred browser creation
     GtkWidget* gtkWindow = nullptr;
     std::string deferredUrl;
+    bool resourceBootstrap = true;
     double deferredX = 0, deferredY = 0, deferredWidth = 0, deferredHeight = 0;
     
     // Track if parent window is transparent
@@ -4787,7 +4802,8 @@ public:
         rememberLogicalBounds(initialBounds);
         
         // Store the parameters
-        this->deferredUrl = url && url[0] ? url : "https://www.wikipedia.org";
+        this->deferredUrl = url && url[0] ? url : (isSandboxed ? "about:blank" : "https://www.wikipedia.org");
+        resourceBootstrap = deferredUrl == "about:blank";
         this->deferredX = initialBounds.x;
         this->deferredY = initialBounds.y;
         this->deferredWidth = initialBounds.width;
@@ -5105,6 +5121,7 @@ public:
     void loadURL(const char* urlString) override {
         OperationGuard guard;
         if (!guard.isValid() || !urlString) return;
+        if (*urlString && std::strcmp(urlString, "about:blank")) resourceBootstrap = false;
         
         std::lock_guard<std::mutex> lock(g_cefBrowserMutex);
         if (browser) {
@@ -5282,6 +5299,7 @@ public:
     void addPreloadScriptToWebView(const char* jsString) override {
         electrobunPreloadScript = jsString ? jsString : "";
         if (client) {
+            if (!electrobunPreloadScript.empty()) client->resources.revoke();
             client->AddPreloadScript(electrobunPreloadScript);
         }
     }
@@ -5289,6 +5307,7 @@ public:
     void updateCustomPreloadScript(const char* jsString) override {
         customPreloadScript = jsString ? jsString : "";
         if (client) {
+            if (!customPreloadScript.empty()) client->resources.revoke();
             client->UpdateCustomPreloadScript(customPreloadScript);
         }
     }
@@ -10763,6 +10782,35 @@ ELECTROBUN_EXPORT uint32_t installWebviewPolicy(
 ELECTROBUN_EXPORT uint32_t replyWebviewRequest(
     uint32_t, uint64_t, uint64_t, bool, const char*) {
     return 1;
+}
+
+ELECTROBUN_EXPORT uint32_t electrobunNativeInstallWebviewResources(
+    uint32_t id, const char* origin, EBResourceOpen open, EBResourceRead read, EBResourceClose close) {
+    if (!origin || !open || !read || !close) return 5;
+    if (g_eventLoopStopping.load()) return 9;
+    if (g_eventLoopThreadId.load() == std::thread::id{}) return 6;
+    return dispatch_sync_main([=, source = std::string(origin)]() -> uint32_t {
+        std::shared_ptr<AbstractView> owner;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewMapMutex);
+            auto it = g_webviewMap.find(id);
+            if (it != g_webviewMap.end()) owner = it->second;
+        }
+        if (!owner || owner->isRemoved) return 6;
+        // WebKitURISchemeRequest identifies only the page, not the initiating
+        // frame/document or whether this is a top-level navigation.
+        auto* view = dynamic_cast<CEFWebViewImpl*>(owner.get());
+        if (!view) return 1;
+        if (!view->client) return 6;
+        if (!view->isSandboxed || !view->resourceBootstrap ||
+            !view->electrobunPreloadScript.empty() || !view->customPreloadScript.empty()) return 2;
+        {
+            std::lock_guard<std::mutex> lock(g_webviewViewsRootMutex);
+            auto root = g_webviewViewsRoot.find(id);
+            if (root != g_webviewViewsRoot.end() && !root->second.empty()) return 2;
+        }
+        return view->client->resources.install(id, source.c_str(), open, read, close);
+    });
 }
 
 static uint32_t withDownloadView(uint32_t id, const std::function<uint32_t(WebKitWebView*)>& perform) {
