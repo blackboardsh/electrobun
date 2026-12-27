@@ -8,7 +8,7 @@ import { desktopImports } from './desktop.js'
 import { networkImports } from './network.js'
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
-const sdk = ['index.ts', 'thunder.ts', 'thumper.ts', 'lifecycle.ts']
+const sdk = ['index.ts', 'thunder.ts', 'thumper.ts', 'lifecycle.ts', 'save-as.ts']
   .map((file) => read('../../sdks/hop/' + file))
   .join('\n')
 const names = new Set(

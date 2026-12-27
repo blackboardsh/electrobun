@@ -582,12 +582,7 @@ fn windowCommand(c: *Caller, op: i32, handle: i32, text_ptr: i32, x: i32, y: i32
         display_changes.listen(action) catch return 0;
         return 1;
     }
-    if (op >= 25 and op <= 27 and payload.len != 0) {
-        const sig = guest.exportFuncSig(payload) orelse return 0;
-        if (aot) {
-            if (!eq(sig, "vii")) return 0;
-        } else if (sig.results.len != 0 or sig.params.len != 2 or sig.params[0] != .i32 or sig.params[1] != .i32) return 0;
-    }
+    if (op >= 25 and op <= 27 and payload.len != 0 and !validPairHandler(payload)) return 0;
     const data = switch (op) {
         16, 23 => destination(c, x, 32),
         22, 25 => destination(c, x, 16),
@@ -607,7 +602,40 @@ fn windowEvent(action: []const u8, handle: i32, event: i32) void {
     refresh() catch |err| fatal(err);
 }
 
+const saves = @import("save_as.zig");
+fn saveAs(c: *Caller, op: i32, id: i32, ptr: i32, size: i32, handler_ptr: i32) i32 {
+    if (!desktop_running) return -2;
+    const bytes = destination(c, ptr, size) orelse return -5;
+    if (op != 0) return saves.command(op, id, bytes);
+    const name = string(c, handler_ptr) catch return -5;
+    defer a.free(name);
+    const action = for (handler_names.items) |item| {
+        if (eq(name, item.*)) break item.*;
+    } else return -5;
+    if (!validPairHandler(action)) return -5;
+    return saves.start(&core, saveEvent, id, bytes, action);
+}
+
+fn saveEvent(action: []const u8, id: i32, result: i32) void {
+    ui.capi.lock();
+    defer ui.capi.unlock();
+    guest.setFuel(50000000);
+    guest.typedFunc(fn (i32, i32) void, action).call(.{ id, result }) catch |err| {
+        _ = saves.command(3, id, &.{});
+        std.log.err("Spark save callback: {s}", .{@errorName(err)});
+        return;
+    };
+    refresh() catch |err| fatal(err);
+}
+
+fn validPairHandler(action: []const u8) bool {
+    const sig = guest.exportFuncSig(action) orelse return false;
+    if (aot) return eq(sig, "vii");
+    return sig.results.len == 0 and sig.params.len == 2 and sig.params[0] == .i32 and sig.params[1] == .i32;
+}
+
 fn windowCleanup(native: u32) void {
+    saves.closeWindow(native);
     if (native == window_id) window_id = 0;
     children_ui.removeForWindow(native);
     @import("views.zig").removeForWindow(native);
@@ -1341,6 +1369,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "quit", quit },
         .{ "hop", "requestQuit", requestQuit },
         .{ "hop", "appLifecycle", appLifecycle },
+        .{ "hop", "saveAs", saveAs },
         .{ "hop", "onQuitRequested", onQuitRequested },
         .{ "hop", "setExitOnLastWindowClosed", exitOnLastWindow },
         .{ "hop", "buildInfo", buildInfo },
@@ -1464,6 +1493,7 @@ pub fn main(init: std.process.Init) !void {
     launches.configure(app_info, args[first..]);
     defer launches.shutdown();
     defer lifecycle.shutdown();
+    defer saves.shutdown();
     defer display_changes.listen(null) catch {};
     storage.configure(app_info);
     defer socket_stopped.store(true, .release);

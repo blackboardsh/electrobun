@@ -91,3 +91,46 @@ const windows = new WebAssembly.Instance(state, {
 }).exports
 windows.check()
 assert.deepEqual(calls, [29, 18, 7])
+
+// Browser previews never show a native panel or receive file grants.
+const saveModule = await WebAssembly.compile(await compile(`
+  import { BrowserWindow } from "electrobun"
+  import { SaveAsOptions, SaveStatus, saveAs, writeSaveAs, finishSaveAs, cancelSaveAs, saveChunkLimit } from "electrobun/save-as"
+  export function choose(): i32 {
+    return saveAs(BrowserWindow.primary(), new SaveAsOptions("雪.md", "txt,md"), "event")
+  }
+  export function preview(): void {
+    if (choose() != SaveStatus.Unavailable) unreachable()
+  }
+  export function event(id: i32, status: i32): void {
+    if (status != SaveStatus.Ready) return
+    if (writeSaveAs(id, new Uint8Array(saveChunkLimit + 1)) != SaveStatus.InvalidArgument) unreachable()
+    if (writeSaveAs(id, Uint8Array.wrap(String.UTF8.encode("text"))) != SaveStatus.Ok) unreachable()
+  }
+  export function finish(id: i32): i32 { return finishSaveAs(id) }
+  export function cancel(id: i32): i32 { return cancelSaveAs(id) }
+`, sdk))
+assert.throws(() => launch(saveModule), /Unsupported import: hop\.(saveAs|windowCommand)/)
+assert.deepEqual(launch(saveModule, { assets: new Map() })('preview'), [])
+calls = []
+const save = new WebAssembly.Instance(saveModule, {
+  hop: {
+    windowCommand() { assert.fail("primary window needs no creation") },
+    saveAs(op, id, p, len) {
+      calls.push([op, id])
+      const data = Buffer.from(save.memory.buffer, p, len).toString()
+      if (!op) {
+        assert.deepEqual(JSON.parse(data), { filename: '雪.md', folder: '', extensions: 'txt,md' })
+        return 42
+      }
+      if (op === 1) assert.equal(data, 'text')
+      return 0
+    },
+  },
+  env: { abort() { assert.fail('save guest aborted') } },
+}).exports
+assert.equal(save.choose(), 42)
+save.event(42, 1)
+assert.equal(save.finish(42), 0)
+assert.equal(save.cancel(43), 0)
+assert.deepEqual(calls, [[0, 0], [1, 42], [2, 42], [3, 43]])
