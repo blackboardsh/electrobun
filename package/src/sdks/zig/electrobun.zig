@@ -81,7 +81,29 @@ pub fn processEnviron() std.process.Environ {
 }
 
 fn getEnvVarOwned(allocator: std.mem.Allocator, key: []const u8) ![]u8 {
-    return processEnviron().getAlloc(allocator, key);
+    const env = processEnviron();
+    if (builtin.os.tag == .windows) return env.getAlloc(allocator, key);
+    const value = posixPathVariable(env.block.view().slice, key) orelse return error.EnvironmentVariableMissing;
+    return allocator.dupe(u8, value);
+}
+
+// Environ.getAlloc constructs a map of every variable for each lookup.
+// Preserve its last-entry-wins semantics without allocating unrelated values.
+fn posixPathVariable(entries: []const [*:0]const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.reverseIterator(entries);
+    while (it.next()) |entry| {
+        const name = std.mem.sliceTo(entry, '=');
+        if (entry[name.len] == '=' and std.mem.eql(u8, name, key))
+            return std.mem.span(entry + name.len + 1);
+    }
+    return null;
+}
+
+test "POSIX path variables preserve exact names, empty values and the last duplicate" {
+    const entries = [_][*:0]const u8{ "HOME=/old", "HOME=/data=a", "HOME_DIR=/other", "home=lower", "HOME", "TMPDIR=" };
+    try std.testing.expectEqualStrings("/data=a", posixPathVariable(&entries, "HOME").?);
+    try std.testing.expectEqualStrings("", posixPathVariable(&entries, "TMPDIR").?);
+    try std.testing.expect(posixPathVariable(&entries, "XDG_DATA_HOME") == null);
 }
 
 fn isSafeInstallRootName(value: []const u8) bool {
