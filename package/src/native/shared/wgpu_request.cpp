@@ -1,4 +1,5 @@
 #include "wgpu_request.h"
+#include "wgpu_cleanup.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -9,12 +10,116 @@
 #include <new>
 #include <utility>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#else
+#include <pthread.h>
+#endif
+
 #if !defined(_WIN32)
 #pragma GCC visibility push(hidden)
 #endif
 namespace electrobun::wgpu {
 
 using Clock = std::chrono::steady_clock;
+
+namespace {
+// Spontaneous callbacks can be nested inside a driver API call. Never call
+// WebGPU on that stack, even to release an orphaned object (WebGPU C API,
+// Asynchronous Operations, Callback Reentrancy). Serialize only
+// the queue links, never worker creation, driver calls or object destruction.
+struct CleanupQueue {
+    std::mutex mutex;
+    std::condition_variable idle;
+    DeferredCleanup* head = nullptr;
+    DeferredCleanup** tail = &head;
+    bool running = false;
+};
+
+CleanupQueue& cleanupQueue() {
+    // Core retains both nativeWrapper and Dawn for the life of the process.
+    // A cancellation may still arrive during static destruction. Leave this
+    // small synchronization state in place without a destructor or a join.
+    alignas(CleanupQueue) static unsigned char storage[sizeof(CleanupQueue)];
+    static auto* const queue = ::new (storage) CleanupQueue;
+    return *queue;
+}
+
+void drainCleanup(void* context) noexcept {
+    auto& queue = *static_cast<CleanupQueue*>(context);
+    for (;;) {
+        DeferredCleanup* item;
+        {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            item = queue.head;
+            if (!item) {
+                queue.running = false;
+                queue.idle.notify_all();
+                return;
+            }
+            queue.head = item->next;
+            if (!queue.head) queue.tail = &queue.head;
+        }
+        item->run(item->context); // May delete item or enqueue another task.
+    }
+}
+
+bool startWorker(CleanupQueue& queue) noexcept {
+#if defined(_WIN32)
+    return TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void* p) {
+        drainCleanup(p);
+    }, &queue, nullptr) != FALSE;
+#elif defined(__APPLE__)
+    dispatch_async_f(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), &queue, drainCleanup);
+    return true;
+#else
+    // No dependency on a live GTK event loop. A single detached worker
+    // handles the entire burst and exits as soon as the queue drains.
+    pthread_t worker;
+    return pthread_create(&worker, nullptr, [](void* p) -> void* {
+        pthread_detach(pthread_self());
+        drainCleanup(p);
+        return nullptr;
+    }, &queue) == 0;
+#endif
+}
+
+// The caller owns the mutex on entry and return. If the OS cannot schedule
+// work, retain the links for the next enqueue or explicit drain attempt.
+// Calling the driver inline as a fallback would risk self-deadlock.
+void ensureWorker(CleanupQueue& queue, std::unique_lock<std::mutex>& lock) noexcept {
+    if (queue.running || !queue.head) return;
+    queue.running = true;
+    lock.unlock();
+    const bool started = startWorker(queue);
+    lock.lock();
+    if (!started) {
+        queue.running = false;
+        queue.idle.notify_all();
+    }
+}
+} // namespace
+
+void deferCleanup(DeferredCleanup& item, void (*run)(void*), void* context) noexcept {
+    item = {nullptr, run, context};
+    auto& queue = cleanupQueue();
+    std::unique_lock<std::mutex> lock(queue.mutex);
+    *queue.tail = &item;
+    queue.tail = &item.next;
+    ensureWorker(queue, lock);
+}
+
+bool waitForCleanup(std::chrono::milliseconds timeout) noexcept {
+    auto& queue = cleanupQueue();
+    std::unique_lock<std::mutex> lock(queue.mutex);
+    ensureWorker(queue, lock);
+    return queue.idle.wait_for(lock, timeout, [&] { return !queue.running; }) && !queue.head;
+}
 
 // One reference belongs to the caller, the other to Dawn's callback. A
 // completion can arrive inline, on another thread or after the caller exits.
@@ -31,6 +136,22 @@ struct Request {
     std::condition_variable wake;
     bool success = false;
     Handle handle = nullptr;
+    DeferredCleanup cleanup;
+
+    static void dispose(void* context) {
+        auto* request = static_cast<Request*>(context);
+        if (request->handle) request->release(request->handle);
+        delete request;
+    }
+
+    void leave(bool fromCallback) {
+        if (owners.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        if (fromCallback && handle) {
+            deferCleanup(cleanup, dispose, this);
+            return;
+        }
+        dispose(this);
+    }
 
     void complete(bool ok, Handle result) {
         {
@@ -43,7 +164,7 @@ struct Request {
             done.store(true, std::memory_order_release);
         }
         wake.notify_one();
-        retire(this);
+        leave(true);
     }
 
     bool waitUntil(Clock::time_point deadline) {
@@ -60,10 +181,7 @@ bool ready(const Request<Handle>* request) {
 
 template<typename Handle>
 void retire(Request<Handle>* request) {
-    if (request && request->owners.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        if (request->handle) request->release(request->handle);
-        delete request;
-    }
+    if (request) request->leave(false);
 }
 
 template<typename Handle>

@@ -1214,10 +1214,12 @@ typedef void (*UIViewDestroyCallback)(void *);
 @class WGPUInputView;
 @interface WGPUViewImpl : AbstractView
 @property(nonatomic, weak) WGPUInputView *cubeTarget;
+@property(nonatomic, assign) unsigned activeCubeCalls;
 @property(nonatomic, assign) uint64_t registration;
 @property(nonatomic, strong) EBFileReceiver *pendingFileReceiver;
 @property(nonatomic, assign) void *uiDestroyCtx;
 @property(nonatomic, assign) UIViewDestroyCallback uiDestroy;
+- (void)detachDrawable;
 - (instancetype)initWithWebviewId:(uint32_t)webviewId
                            window:(NSWindow *)window
                             frame:(NSRect)frame
@@ -1230,6 +1232,17 @@ static NSMutableDictionary<NSNumber *, WGPUViewImpl *> *globalWGPUViews = nil;
 // at the same address must not inherit a command waiting on the main queue.
 static std::atomic<uint64_t> g_wgpuRegistration{0};
 static void stopCubeForView(WGPUInputView *view);
+
+// Only resolve borrowed FFI addresses on the main thread. In particular a
+// queued remove for a displaced registration must never message its object.
+static WGPUViewImpl *registeredWGPUView(void *address, uint64_t generation) {
+  for (NSNumber *key in globalWGPUViews) {
+    WGPUViewImpl *owner = globalWGPUViews[key];
+    if ((__bridge void *)owner == address && owner.registration <= generation &&
+        !owner.isRemoved) return owner;
+  }
+  return nil;
+}
 
 // ----------------------- Application & Window Delegates
 // -----------------------
@@ -4280,9 +4293,12 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   if (self) {
     self.webviewId = webviewId;
     if (!globalWGPUViews) globalWGPUViews = [NSMutableDictionary new];
-    stopCubeForView(globalWGPUViews[@(webviewId)].cubeTarget);
+    WGPUViewImpl *previous = globalWGPUViews[@(webviewId)];
     self.registration = ++g_wgpuRegistration;
     globalWGPUViews[@(webviewId)] = self;
+    // Publish first. A destroy callback can re-enter creation for this ID.
+    [previous remove];
+    if (self.isRemoved || globalWGPUViews[@(webviewId)] != self) return nil;
 
     dispatch_async(dispatch_get_main_queue(), ^{
       if (self.isRemoved || globalWGPUViews[@(webviewId)] != self) return;
@@ -4421,9 +4437,13 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   g_pendingResizeQueue.remove(self);
 
   self.pendingFileReceiver = nil;
+  if (globalWGPUViews[@(self.webviewId)] == self) {
+    [globalWGPUViews removeObjectForKey:@(self.webviewId)];
+  }
   // Native window closure does not wait for a threadsafe JS close callback.
   // Retire the UI attachment while its view and Metal layer are still alive.
   [(WGPUInputView *)self.nsView uiRetireFrames];
+  self.cubeTarget = nil;
   UIViewDestroyCallback destroy = self.uiDestroy;
   void *destroyCtx = self.uiDestroyCtx;
   self.uiDestroy = nullptr;
@@ -4431,6 +4451,10 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
   if (destroy)
     destroy(destroyCtx);
 
+  if (!self.activeCubeCalls) [self detachDrawable];
+}
+
+- (void)detachDrawable {
   NSView *viewToRemove = self.nsView;
   self.nsView = nil;
   if (viewToRemove.superview &&
@@ -4439,10 +4463,6 @@ typedef bool (*UIViewImeRanges)(void *, uintptr_t *);
     [containerView removeAbstractView:self];
   }
   [viewToRemove removeFromSuperview];
-
-  if (globalWGPUViews[@(self.webviewId)] == self) {
-    [globalWGPUViews removeObjectForKey:@(self.webviewId)];
-  }
 }
 @end
 
@@ -4841,6 +4861,16 @@ static uint64_t g_cubeGeneration;
 using CubeSession = std::shared_ptr<electrobun::cube::Session>;
 static CubeSession g_cubeSession;
 
+// Keep the layer attached across driver calls. Registration and input are
+// revoked immediately on removal, even when the driver calls back into us.
+struct CubeCall {
+  WGPUViewImpl *__strong owner;
+  explicit CubeCall(WGPUViewImpl *view) : owner(view) { ++owner.activeCubeCalls; }
+  ~CubeCall() {
+    if (--owner.activeCubeCalls == 0 && owner.isRemoved) [owner detachDrawable];
+  }
+};
+
 static void stopCube() {
   if (g_cubeTimer) dispatch_source_cancel(g_cubeTimer);
   g_cubeTimer = nil;
@@ -4873,14 +4903,17 @@ static electrobun::cube::Frame cubeFrame(CGSize drawable, NSRect bounds,
 static void tickCube(CAMetalLayer *layer) {
   // A driver call can synchronously re-enter window teardown. Retire the
   // timer immediately, but keep this frame's surface alive until it returns.
-  auto session = g_cubeSession;
-  if (!session) return;
   WGPUInputView *view = g_cubeView;
+  WGPUViewImpl *owner = globalWGPUViews[@(view.wgpuViewId)];
   NSWindow *window = view.window;
-  if (g_eventLoopStopping.load() || !window || !layer || view.layer != layer) {
+  if (g_eventLoopStopping.load() || !window || !layer || view.layer != layer ||
+      owner.cubeTarget != view) {
     stopCube();
     return;
   }
+  CubeCall call(owner);
+  auto session = g_cubeSession;
+  if (!session) return;
 
   NSPoint point = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
   auto frame = cubeFrame(layer.drawableSize, view.bounds, point, view.isFlipped,
@@ -4896,6 +4929,7 @@ static void startCube(WGPUViewImpl *owner, WGPUInputView *view, CAMetalLayer *la
   if (owner.isRemoved || owner.cubeTarget != view || !view.window || view.layer != layer) return;
   // Register the target before entering Dawn. A nested close can revoke
   // this start even before the session and timer are ready for publication.
+  CubeCall call(owner);
   const uint64_t generation = ++g_cubeGeneration;
   g_cubeView = view;
   WGPUSurfaceSourceMetalLayer source = {};
@@ -4936,20 +4970,15 @@ static void queueCubeCommand(void *address, bool toggle) {
   const uint64_t registration = g_wgpuRegistration.load();
   dispatch_async(dispatch_get_main_queue(), ^{
     if (g_eventLoopStopping.load()) return;
-    for (NSNumber *key in globalWGPUViews) {
-      WGPUViewImpl *owner = globalWGPUViews[key];
-      if ((__bridge void *)owner != address) continue;
-      if (owner.registration > registration || owner.isRemoved) return;
-      WGPUInputView *view = owner.cubeTarget;
-      NSWindow *window = view.window;
-      if (!window || ([window isKindOfClass:ElectrobunWindow.class] &&
-                      ((ElectrobunWindow *)window).webFocusClosing)) return;
-      if (toggle) {
-        if (g_cubeSession && view == g_cubeView) electrobun::cube::toggle(g_cubeSession.get());
-      } else if ([view.layer isKindOfClass:CAMetalLayer.class]) {
-        startCube(owner, view, (CAMetalLayer *)view.layer);
-      }
-      return;
+    WGPUViewImpl *owner = registeredWGPUView(address, registration);
+    WGPUInputView *view = owner.cubeTarget;
+    NSWindow *window = view.window;
+    if (!window || ([window isKindOfClass:ElectrobunWindow.class] &&
+                    ((ElectrobunWindow *)window).webFocusClosing)) return;
+    if (toggle) {
+      if (g_cubeSession && view == g_cubeView) electrobun::cube::toggle(g_cubeSession.get());
+    } else if ([view.layer isKindOfClass:CAMetalLayer.class]) {
+      startCube(owner, view, (CAMetalLayer *)view.layer);
     }
   });
 }
@@ -8082,11 +8111,13 @@ extern "C" void wgpuViewSetHidden(AbstractView *abstractView, BOOL hidden) {
   });
 }
 
-extern "C" void wgpuViewRemove(AbstractView *abstractView) {
+extern "C" void wgpuViewRemove(AbstractView *__unsafe_unretained abstractView) {
   if (!abstractView)
     return;
+  void *address = (__bridge void *)abstractView;
+  const uint64_t registration = g_wgpuRegistration.load();
   runOnMainThreadAsyncVoid(^{
-    [abstractView remove];
+    [registeredWGPUView(address, registration) remove];
   });
 }
 

@@ -3,6 +3,7 @@
 #undef NDEBUG
 #endif
 #include "wgpu_request.h"
+#include "wgpu_cleanup.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -10,11 +11,20 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <thread>
 
 namespace {
 using namespace electrobun::wgpu;
 using namespace std::chrono_literals;
+
+// Simulate a driver delivering callbacks while still in another API call.
+// A call on a separate worker is safe even before the callback returns.
+thread_local unsigned callbackDepth = 0;
+struct CallbackScope {
+    CallbackScope() { ++callbackDepth; }
+    ~CallbackScope() { --callbackDepth; }
+};
 
 enum class Delivery { Inline, Worker, Late };
 constexpr auto deadlineBudget = 150ms;
@@ -37,11 +47,12 @@ struct Reply {
 
     void complete() {
         assert(info.callback);
+        CallbackScope callback;
         info.callback(status, handle, {}, info.userdata1, info.userdata2);
     }
 
     void release(Handle value) {
-        assert(value && value == handle);
+        assert(!callbackDepth && value && value == handle);
         const unsigned previous = releases.fetch_add(1);
         assert(previous == 0);
     }
@@ -98,7 +109,7 @@ struct Fixture {
     static WGPUFuture requestAdapter(WGPUInstance instance, const WGPURequestAdapterOptions* options,
                                      WGPURequestAdapterCallbackInfo info) {
         auto& f = *active;
-        assert(submitting && instance && instance == f.instance);
+        assert(!callbackDepth && submitting && instance && instance == f.instance);
         assert(options && options->compatibleSurface == f.surface);
         assert(options->backendType == (f.mode == AdapterMode::D3D12Interop
             ? WGPUBackendType_D3D12 : WGPUBackendType_Undefined));
@@ -108,7 +119,7 @@ struct Fixture {
 
     static WGPUBool hasFeature(WGPUAdapter adapter, WGPUFeatureName feature) {
         auto& f = *active;
-        assert(adapter && adapter == f.adapter.handle && !f.adapter.releases);
+        assert(!callbackDepth && adapter && adapter == f.adapter.handle && !f.adapter.releases);
         assert(f.mode == AdapterMode::D3D12Interop);
         const unsigned bit = featureBit(feature);
         assert(!(f.probed & bit));
@@ -119,7 +130,7 @@ struct Fixture {
     static WGPUFuture requestDevice(WGPUAdapter adapter, const WGPUDeviceDescriptor* desc,
                                     WGPURequestDeviceCallbackInfo info) {
         auto& f = *active;
-        assert(submitting && adapter && adapter == f.adapter.handle && !f.adapter.releases);
+        assert(!callbackDepth && submitting && adapter && adapter == f.adapter.handle && !f.adapter.releases);
         assert(desc && desc->requiredFeatureCount <= 2);
         unsigned requested = 0;
         for (size_t i = 0; i < desc->requiredFeatureCount; ++i) {
@@ -154,7 +165,7 @@ struct Fixture {
     static void dispatch(Task task, void* context) {
         auto& f = *active;
         const unsigned stage = ++f.dispatches;
-        assert(!submitting && stage <= 2);
+        assert(!callbackDepth && !submitting && stage <= 2);
         if (stage == f.skip) return;
         submitting = true;
         task(context);
@@ -172,6 +183,7 @@ struct Fixture {
         createAdapterDevice(lookup, dispatch, instance, surface, out, onError, mode, timeout);
         if (adapter.worker.joinable()) adapter.worker.join();
         if (device.worker.joinable()) device.worker.join();
+        assert(waitForCleanup());
     }
 
     void check(unsigned submissions, bool gotAdapter = false, bool gotDevice = false) {
@@ -278,10 +290,15 @@ void expiredDispatch() {
     }
 }
 
-void timeoutAndReuse(bool waitingForDevice) {
+void timeoutAndReuse(bool waitingForDevice, bool cancelled) {
     Fixture f;
-    if (waitingForDevice) f.device.delivery = Delivery::Late;
-    else f.adapter.delivery = Delivery::Late;
+    if (waitingForDevice) {
+        f.device.delivery = Delivery::Late;
+        if (cancelled) f.device.status = WGPURequestDeviceStatus_CallbackCancelled;
+    } else {
+        f.adapter.delivery = Delivery::Late;
+        if (cancelled) f.adapter.status = WGPURequestAdapterStatus_CallbackCancelled;
+    }
     const auto start = std::chrono::steady_clock::now();
     f.run(deadlineBudget);
     assert(std::chrono::steady_clock::now() - start >= deadlineBudget);
@@ -294,9 +311,55 @@ void timeoutAndReuse(bool waitingForDevice) {
         if (waitingForDevice) f.device.complete();
         else f.adapter.complete();
     }).join();
+    assert(waitForCleanup());
     assert(f.out[0] == 101 && f.out[1] == 202);
     assert(f.adapter.releases == 1 && f.device.releases == unsigned(waitingForDevice));
     assert(f.dispatches == (waitingForDevice ? 2u : 1u));
+}
+
+// Hold the first task while concurrent callbacks enqueue more work. The
+// first release itself triggers a nested callback, as can happen at teardown.
+void cleanupBurst() {
+    struct Item {
+        DeferredCleanup link;
+        std::mutex* gate = nullptr;
+        Item* nested = nullptr;
+        std::thread::id worker;
+        unsigned count = 0;
+
+        void submit() {
+            CallbackScope callback;
+            deferCleanup(link, [](void* context) {
+                assert(!callbackDepth);
+                auto& item = *static_cast<Item*>(context);
+                // Block task completion until all producers have returned.
+                if (item.gate) {
+                    std::lock_guard<std::mutex> held(*item.gate);
+                }
+                item.worker = std::this_thread::get_id();
+                ++item.count;
+                if (item.nested) item.nested->submit();
+            }, this);
+        }
+    };
+    Item first{}, nested{}, burst[4][8]{};
+    std::mutex gate;
+    first.gate = &gate;
+    first.nested = &nested;
+    {
+        std::lock_guard<std::mutex> closed(gate);
+        first.submit();
+        std::thread callers[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            callers[i] = std::thread([&, i] { for (auto& item : burst[i]) item.submit(); });
+        }
+        for (auto& caller : callers) caller.join();
+        assert(!waitForCleanup(0ms));
+    }
+    assert(waitForCleanup());
+    assert(first.count == 1 && nested.count == 1 && first.worker == nested.worker);
+    for (auto& row : burst)
+        for (auto& item : row) assert(item.count == 1 && item.worker == first.worker);
 }
 } // namespace
 
@@ -305,7 +368,10 @@ int main() {
     unavailable();
     failedCompletion();
     expiredDispatch();
-    timeoutAndReuse(false);
-    timeoutAndReuse(true);
+    for (bool cancelled : {false, true}) {
+        timeoutAndReuse(false, cancelled);
+        timeoutAndReuse(true, cancelled);
+    }
+    cleanupBurst();
     std::puts("PASS WebGPU adapter and device ownership, late callbacks and D3D12 feature selection");
 }
