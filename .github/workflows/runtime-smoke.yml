@@ -141,6 +141,17 @@ jobs:
         run: |
           $sdk = (Get-Content kit/native-devkit.json -Raw | ConvertFrom-Json).layout.sdks.zig.root
           node package/src/hop/native/test-presenters.mjs "kit/$sdk/spark-native/shaders"
+      - name: Report WARP stalls within the full input deadline on both sides
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          from pathlib import Path
+          p=Path('package/scripts/perf/app/windows_driver.cpp')
+          code=p.read_text()
+          assert 'target.title(500)' in code
+          assert 'remaining > 500 ? 500 : ' in code
+          p.write_text(code.replace('target.title(500)','target.title(3000)').replace('remaining > 500 ? 500 : ',''))
+          PY
       - name: Alternate packaged Studio and 2000-line editor launches
         shell: bash
         run: |
