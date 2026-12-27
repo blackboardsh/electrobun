@@ -410,6 +410,7 @@ extern "C" __declspec(dllexport) void asar_close(void* archive) {
 #include "include/cef_permission_handler.h"
 #include "include/cef_dialog_handler.h"
 #include "../shared/permissions_cef.h"
+#include "../shared/cef_capture_consent.h"
 #include "../shared/partition_context.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_task.h"
@@ -1508,6 +1509,7 @@ public:
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefMediaAccessCallback> callback) override {
+        if (electrobun::rejectNonDeviceMedia(requested_permissions, callback)) return true;
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Media access permission requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);
@@ -1565,6 +1567,7 @@ public:
         const CefString& requesting_origin,
         uint32_t requested_permissions,
         CefRefPtr<CefPermissionPromptCallback> callback) override {
+        if (electrobun::rejectCapturedSurfaceControl(requested_permissions, callback)) return true;
         
         std::string origin = requesting_origin.ToString();
         printf("CEF: Permission prompt requested for %s (permissions: %u)\n", origin.c_str(), requested_permissions);

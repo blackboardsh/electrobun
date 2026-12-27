@@ -112,6 +112,7 @@ static bool wgpuDebugEnabled() {
 #include "../shared/partition_context.h"
 #include "../shared/permissions.h"
 #include "../shared/permissions_cef.h"
+#include "../shared/cef_capture_consent.h"
 #include "../shared/preload_script.h"
 #include "../shared/shutdown_guard.h"
 #include "../shared/thread_safe_map.h"
@@ -6804,6 +6805,7 @@ public:
       CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
       const CefString &requesting_origin, uint32_t requested_permissions,
       CefRefPtr<CefMediaAccessCallback> callback) override {
+    if (electrobun::rejectNonDeviceMedia(requested_permissions, callback)) return true;
 
     std::string origin = requesting_origin.ToString();
     NSLog(@"CEF: Media access permission requested for %s (permissions: %u)",
@@ -6874,6 +6876,7 @@ public:
       CefRefPtr<CefBrowser> browser, uint64_t prompt_id,
       const CefString &requesting_origin, uint32_t requested_permissions,
       CefRefPtr<CefPermissionPromptCallback> callback) override {
+    if (electrobun::rejectCapturedSurfaceControl(requested_permissions, callback)) return true;
 
     std::string origin = requesting_origin.ToString();
     NSLog(@"CEF: Permission prompt requested for %s (permissions: %u)",
