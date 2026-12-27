@@ -26,6 +26,11 @@ mock.module("../proc/native", () => ({
 			webviewGoForward: record("goForward"),
 			webviewReload: record("reload"),
 			webviewFocus: record("focus"),
+			getWebviewPointer: () => 1,
+			setWebviewHTMLContent: record("setHTML"),
+			loadHTMLInWebView: record("nativeHTML"),
+			loadURLInWebView: record("loadURL"),
+			webviewRemove: record("remove"),
 			getWindowContentSize: ({ winId }: { winId: number }) => {
 				assert.equal(winId, 27);
 				return { width, height: 400 };
@@ -58,6 +63,17 @@ assert.deepEqual(interact(), [true, false]);
 view.isRemoved = true;
 assert.deepEqual(interact(), [false, false]);
 assert.deepEqual(calls, ["canGoBack", "canGoForward", "goBack", "goForward", "reload", "focus"].map(name => [name, 45]));
+for (const renderer of ["cef", "native"] as const) {
+	calls.length = 0;
+	const page = BrowserView.adoptExisting(46, { renderer })!;
+	page.loadHTML("live");
+	const late = Promise.resolve().then(() => page.loadHTML("late"));
+	page.remove();
+	await late;
+	assert.equal(page.html, "live");
+	const expected = renderer === "cef" ? ["setHTML", "loadURL", "remove"] : ["nativeHTML", "remove"];
+	assert.deepEqual(calls, expected.map(name => [name, 46]));
+}
 assert.deepEqual(listWindowIds(), [27, 28]);
 for (const Window of [BrowserWindow, GpuWindow]) {
 	const win = Object.assign(Object.create(Window.prototype), { id: 27 });

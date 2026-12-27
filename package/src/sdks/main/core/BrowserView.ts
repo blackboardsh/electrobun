@@ -342,6 +342,7 @@ export class BrowserView<T extends RPCWithTransport = RPCWithTransport> {
 
 	loadHTML(html: string) {
 		if (this.strictMode) throw new DesktopError("denied");
+		if (this.isRemoved) return;
 		this.html = html;
 
 		if (this.renderer === "cef") {
