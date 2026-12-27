@@ -317,8 +317,32 @@ static int offscreen(bool hardware) {
     texel[0] = 0;
     texel[1] = 255;
     pixel(f, 4, 1, 64); // replacement under the same image id
+#ifndef HOP_TEST_D3D_FENCE
+    auto submitImage = [&] {
+        ++images[0][2];
+        assert(ui.prepare(f, 64, 64, sizeof instances));
+        const unsigned index = ui.bindings[0];
+        assert(ui.images[index].bitmap.staging);
+        assert(ui.submit(color, f, 64, 64, 1, instances, sizeof instances, [] { return S_OK; }));
+        return index;
+    };
+    const auto icon = submitImage();
+    assert(ui.framePending && ui.images[icon].bitmap.staging);
+#endif
     uint8_t mask = 128;
     componentNativeAtlas(&ui, 0, 4, 7, 1, 1, &mask);
+#ifndef HOP_TEST_D3D_FENCE
+    assert(!ui.framePending && !ui.images[icon].bitmap.staging);
+    // A single large one-off image should not pin a second copy while idle.
+    constexpr unsigned edge = 320;
+    auto pixels = calloc(edge*edge, 4);
+    assert(pixels);
+    images[0][3] = images[0][4] = edge;
+    images[0][5] = (uintptr_t)pixels;
+    const auto photo = submitImage();
+    assert(!ui.framePending && !ui.images[photo].bitmap.staging);
+    free(pixels);
+#endif
     instances[1][38] = 4;
     instances[1][14] = instances[1][15] = 1;
     instances[1][52] = 4.5f/1024;
@@ -334,10 +358,20 @@ static int offscreen(bool hardware) {
     pixel({nullptr,0,blur,5,0,0}, 2, 0, 191);
 #ifdef HOP_TEST_D3D_FENCE
     benchmarkFence(ui,info,hardware,color,readback);
+#else
+    Frame closing{};
+    assert(ui.prepare(closing, 64, 64, 2*sizeof instances[0]));
+    assert(ui.submit(color, closing, 64, 64, 1, instances, 2*sizeof instances[0], [] { return S_OK; }));
+    assert(ui.framePending);
+    auto fence = gpu.fence;
+    fence->AddRef();
+    const auto serial = gpu.serial;
+    ui.disableGPU();
+    assert(fence->GetCompletedValue() == serial);
+    drop(fence);
 #endif
     drop(readback);
     drop(color);
-    ui.disableGPU();
     assert(componentNativeSoftware(&ui));
     FreeLibrary(compiler);
     FreeLibrary(d3d);

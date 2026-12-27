@@ -230,7 +230,7 @@ struct WindowsUI {
     bool justPresented;
     ComponentGdiBitmap bitmap;
     Surface gpu;
-    bool framePending;
+    bool framePending, largeImageUpload;
     ID3D12DescriptorHeap *textures;
     ID3D12PipelineState *blurPipeline;
     unsigned rtvStride, srvStride;
@@ -261,6 +261,9 @@ struct WindowsUI {
     }
 
     void disableGPU() {
+        // Closing a window may be the first operation after a successful
+        // submission. The queue can still reference every object below.
+        finishFrame();
         for (auto &map : maps) map.close();
         for (auto &layer : layers) layer.close();
         for (auto &image : images) image.bitmap.close();
@@ -452,7 +455,7 @@ struct WindowsUI {
     bool record(ID3D12Resource *back, const Frame &frame, unsigned w, unsigned h, float scale,
                 const void *bytes, size_t len) {
         // The swapchain and the CPU raster fallback share this upload buffer.
-        // sync() below fences all GPU reads before the next frame mutates it.
+        // prepare() and the raster path both retire the preceding use.
         const bool hasBlur = frame.backdrop.pairs > 0;
         constexpr size_t alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
         static_assert(sizeof(frame.backdrop.parameters) <= alignment);
@@ -486,7 +489,18 @@ struct WindowsUI {
         CHECK(gpu.allocator->Reset());
         CHECK(cmd->Reset(gpu.allocator, gpu.pipeline));
         for (auto &map : maps) map.upload(cmd);
-        for (auto &image : images) image.bitmap.upload(cmd);
+        // A static view may never submit another frame. Bound the image
+        // staging retained in that case, accounting for committed buffers'
+        // placement alignment even when each source is just a small icon.
+        constexpr size_t chunk = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        size_t staged = 0;
+        for (auto &image : images) {
+            auto &b = image.bitmap;
+            if (!b.staging) continue;
+            staged += (size_t(b.pitch)*b.height + chunk-1) & ~(chunk-1);
+            b.upload(cmd);
+        }
+        largeImageUpload = staged > 256*1024;
         transition(cmd, back, D3D12_RESOURCE_STATE_PRESENT, target);
 
         D3D12_VIEWPORT viewport = {0, 0, float(w), float(h), 0, 1};
@@ -561,14 +575,27 @@ struct WindowsUI {
     }
 
     bool prepare(Frame &frame, unsigned w, unsigned h, size_t len) {
-        return frame.validate(w, h, len) && (!frame.backdrop.pairs || blurPipeline) &&
-               prepareLayers(frame, w, h) && prepareImages(frame);
+        if (!frame.validate(w, h, len) || (frame.backdrop.pairs && !blurPipeline)) return false;
+        // Layer replacement, image eviction and descriptor writes precede
+        // allocator reset and any swapchain resize. Wait before all of them.
+        if (!finishFrame()) {
+            disableGPU();
+            return false;
+        }
+        return prepareLayers(frame, w, h) && prepareImages(frame);
     }
 
+    // One in-flight submission per window. A caller must retire the device
+    // on failure, including the removed-device fence value UINT64_MAX.
     bool finishFrame() {
         if (!framePending) return true;
-        if (!gpu.wait()) return false;
         framePending = false;
+        UINT64 completed = gpu.fence->GetCompletedValue();
+        if (completed < gpu.serial) {
+            if (!gpu.wait()) return false;
+            completed = gpu.fence->GetCompletedValue();
+        }
+        if (completed != gpu.serial) return false;
         for (auto &image : images) drop(image.bitmap.staging);
         return true;
     }
@@ -584,8 +611,10 @@ struct WindowsUI {
         gpu.queue->ExecuteCommandLists(1, lists);
         HRESULT result = display();
         if (!gpu.signal()) return false;
+        // Keep the upload buffers, descriptors and image staging intact
+        // until the next use. Even a failed Present follows an executed list.
         framePending = true;
-        if (!finishFrame()) return false;
+        if (largeImageUpload && !finishFrame()) return false;
         CHECK(result);
         return true;
     }
@@ -641,7 +670,8 @@ extern "C" bool componentNativeSoftware(WindowsUI *ui) {
 extern "C" void componentNativeAtlas(WindowsUI *ui, unsigned i, unsigned x, unsigned y,
                                       unsigned w, unsigned h, const void *pixels) {
     if (componentNativeSoftware(ui) || i >= 3 || !pixels || !w || !h) return;
-    if (!ui->maps[i].write(x, y, w, h, pixels)) ui->disableGPU();
+    // Glyph and gradient uploads may arrive before prepare() for this frame.
+    if (!ui->finishFrame() || !ui->maps[i].write(x, y, w, h, pixels)) ui->disableGPU();
 }
 
 // Dirty bounds are in framebuffer pixels. A new/reshaped surface or an
@@ -678,7 +708,7 @@ extern "C" bool componentNativeRender(WindowsUI *ui, unsigned w, unsigned h, flo
         // An unsupported effect can fall back for one frame without losing
         // the GPU atlases. Device failure switches permanently to GDI.
         if (ui->gpu.swap) {
-            if (ui->gpu.draw(w, h, bytes, 0)) return true;
+            if (ui->finishFrame() && ui->gpu.draw(w, h, bytes, 0)) return true;
             ui->disableGPU();
         }
         return componentNativeRaster(ui, w, h, bytes, len, nullptr) != 0;
