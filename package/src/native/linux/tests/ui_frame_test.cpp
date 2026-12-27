@@ -1,0 +1,88 @@
+#include "../ui_frame.h"
+#include <cassert>
+#include <thread>
+
+using electrobun::UIFrameTimer;
+
+static UIFrameTimer* active;
+static int frames;
+static int calls;
+static bool animate;
+
+static gboolean tick(gpointer data) {
+    assert(GPOINTER_TO_UINT(data) == 42);
+    ++calls;
+    assert(active->consume());
+    ++frames;
+    if (animate) {
+        animate = false;
+        assert(active->request(42, 2, 0, tick));
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static gint64 deadline() {
+    auto* source = g_main_context_find_source_by_user_data(nullptr, GUINT_TO_POINTER(42));
+    return source ? g_source_get_ready_time(source) : -1;
+}
+
+static void drain(guint ms) {
+    auto* loop = g_main_loop_new(nullptr, false);
+    g_timeout_add(ms, [](gpointer loop) -> gboolean {
+        g_main_loop_quit(static_cast<GMainLoop*>(loop));
+        return G_SOURCE_REMOVE;
+    }, loop);
+    g_main_loop_run(loop);
+    g_main_loop_unref(loop);
+}
+
+int main() {
+    UIFrameTimer timer;
+    active = &timer;
+    // A near deadline still yields until the next refresh.
+    gint64 start = g_get_monotonic_time();
+    assert(timer.request(42, 12, 1, tick));
+    assert(!frames);
+    while (!frames) g_main_context_iteration(nullptr, true);
+    assert(g_get_monotonic_time() - start >= 12000);
+
+    // Input interrupts a blink. Neither another input nor a pending blink
+    // can postpone the input frame. Reentrant animation requests still work.
+    start = g_get_monotonic_time();
+    assert(timer.request(42, 1, 500, tick));
+    assert(deadline() >= start + 500000);
+    assert(timer.request(42, 1, 0, tick));
+    const auto input = deadline();
+    assert(input >= start && input <= g_get_monotonic_time() + 1000);
+    assert(timer.request(42, 1, 0, tick));
+    assert(timer.request(42, 1, 500, tick));
+    assert(deadline() == input);
+    animate = true;
+    while (frames < 3) g_main_context_iteration(nullptr, true);
+    assert(calls == 3 && deadline() == -1);
+
+    // A handler replacement on another thread cancels even a ready source.
+    assert(timer.request(42, 1, 5, tick));
+    g_usleep(10000);
+    std::thread([&] { timer.cancel(); }).join();
+    assert(deadline() == -1);
+    {
+        UIFrameTimer retired;
+        assert(retired.request(42, 1, 3, tick));
+    }
+    assert(deadline() == -1);
+    drain(20);
+    assert(calls == 3);
+
+    // If the view ID has been reused, a stale callback cannot consume the
+    // replacement's deadline. It dispatches but must not deliver a frame.
+    UIFrameTimer old;
+    assert(old.request(42, 1, 1, [](gpointer) -> gboolean {
+        ++calls;
+        assert(!active->consume());
+        return G_SOURCE_REMOVE;
+    }));
+    assert(timer.request(42, 1, 15, tick));
+    drain(40);
+    assert(calls == 5 && frames == 4);
+}

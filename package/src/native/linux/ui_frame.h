@@ -1,0 +1,50 @@
+#pragma once
+
+#include <glib.h>
+
+namespace electrobun {
+
+// One paced callback per attachment. The host mutex also protects cancellation
+// from a handler setter running off the event thread. GLib source destruction
+// is thread-safe, and no UI callback or Zig context is retained by the timer.
+class UIFrameTimer {
+    GSource* source = nullptr;
+    bool immediate = false;
+
+public:
+    UIFrameTimer() = default;
+    UIFrameTimer(const UIFrameTimer&) = delete;
+    UIFrameTimer& operator=(const UIFrameTimer&) = delete;
+    ~UIFrameTimer() { cancel(); }
+
+    void cancel() {
+        if (!source) return;
+        g_source_destroy(source);
+        g_source_unref(source);
+        source = nullptr;
+    }
+
+    bool request(guint viewId, guint paceMs, guint delayMs, GSourceFunc tick) {
+        // An input or animation frame supersedes a caret deadline, never the
+        // other way around. Let that frame compute the next blink deadline.
+        if (source && immediate) return true;
+        cancel();
+        immediate = delayMs == 0;
+        source = g_timeout_source_new(MAX(paceMs, delayMs));
+        g_source_set_callback(source, tick, GUINT_TO_POINTER(viewId), nullptr);
+        if (g_source_attach(source, nullptr)) return true;
+        cancel();
+        return false;
+    }
+
+    bool consume() {
+        // A detached source may already be dispatching, or its numeric view
+        // ID may belong to a replacement view. Never consume that view's tick.
+        if (!source || source != g_main_current_source()) return false;
+        g_source_unref(source);
+        source = nullptr;
+        return true;
+    }
+};
+
+}  // namespace electrobun

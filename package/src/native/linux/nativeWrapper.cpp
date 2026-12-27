@@ -42,6 +42,7 @@
 #include "../shared/pending_resize_queue.h"
 #include "../shared/deferred_navigation.h"
 #include "ui_focus.h"
+#include "ui_frame.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
 #include "webkit_session_network.h"
@@ -4079,17 +4080,15 @@ struct UIViewHandlers {
     UIFileDropCallback fileDrop = nullptr;
 };
 
-// UI-core state of one WGPU view. `handlers` is set from any thread (under
-// `mutex`) and read on the main thread, which copies it and invokes the
-// callbacks without holding the mutex; everything else is main-thread only.
+// Handlers and the frame timer are protected by mutex. The event thread
+// invokes callbacks without the mutex; everything else is event-thread only.
 struct UIViewHost {
     std::mutex mutex;
     UIViewHandlers handlers;
     void* destroyCtx = nullptr;
     UIViewDestroyCallback destroy = nullptr;
     bool installed = false;      // input mask/XIC set up on the X window
-    bool frameRequested = false;
-    guint frameSource = 0;
+    electrobun::UIFrameTimer frames;
     double lastFrameStart = 0;
     XIC xic = nullptr;
     std::u32string preedit;
@@ -4107,7 +4106,7 @@ struct UIViewHost {
 class WGPUViewImpl;
 // defined with the exports, inside their extern "C" block
 extern "C" {
-static void uiHostViewResized(WGPUViewImpl* view);
+static void uiHostRequestFrame(WGPUViewImpl* view);
 static void uiHostViewRemoved(WGPUViewImpl* view);
 static bool uiHostIsInputWindow(Window window);
 static bool uiHostHandleXEvent(XEvent* event);
@@ -4355,7 +4354,7 @@ public:
             }
             XFlush(xDisplay);
             visualBounds = frame;
-            uiHostViewResized(this);
+            uiHostRequestFrame(this);
         } else if (viewWidget) {
             if (fullSize) {
                 gtk_widget_set_size_request(viewWidget, -1, -1);
@@ -4480,6 +4479,8 @@ public:
         } else if (viewWidget) {
             hidden ? gtk_widget_hide(viewWidget) : gtk_widget_show(viewWidget);
         }
+        // Mapping the X child must not leave it waiting for the next blink.
+        if (!hidden) uiHostRequestFrame(this);
     }
 
     void setTransparent(bool transparent) override {
@@ -8647,30 +8648,29 @@ ELECTROBUN_EXPORT uint32_t electrobunNativeDragFiles(
 
 static gboolean uiFrameTick(gpointer data) {
     WGPUViewImpl* view = uiViewById(GPOINTER_TO_UINT(data));
-    if (!view) return G_SOURCE_REMOVE;
-    view->ui.frameSource = 0;
-    view->ui.frameRequested = false;
+    if (!view || view->isRemoved) return G_SOURCE_REMOVE;
+    UIViewHandlers h;
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        if (!view->ui.frames.consume()) return G_SOURCE_REMOVE;
+        h = view->ui.handlers;
+    }
     view->ui.lastFrameStart = uiMonotonicSeconds();
-    UIViewHandlers h = uiHandlersOf(view);
     if (h.frame) h.frame(h.ctx, view->ui.lastFrameStart);
     return G_SOURCE_REMOVE;
 }
 
-// Schedule one frame callback at the next refresh tick; repeated requests
-// coalesce, and a request made during a frame schedules the next one.
-static void uiScheduleFrame(WGPUViewImpl* view) {
-    if (view->ui.frameRequested || view->isRemoved) return;
-    if (!uiHandlersOf(view).frame) return;
-    view->ui.frameRequested = true;
+static bool uiScheduleFrame(WGPUViewImpl* view, uint32_t delayMs = 0) {
+    if (view->isRemoved) return false;
     const double wait = view->ui.lastFrameStart + uiRefreshInterval() - uiMonotonicSeconds();
     // An overdue frame must still yield to GTK. A continuously ready default
     // priority timeout starves resize and layout on slower renderers.
     const guint ms = wait > 0 ? (guint)std::ceil(wait * 1000.0) : 1;
-    view->ui.frameSource = g_timeout_add_full(
-        G_PRIORITY_DEFAULT, ms, uiFrameTick, GUINT_TO_POINTER(view->webviewId), nullptr);
+    std::lock_guard<std::mutex> lock(view->ui.mutex);
+    return view->ui.handlers.frame && view->ui.frames.request(view->webviewId, ms, delayMs, uiFrameTick);
 }
 
-static void uiHostViewResized(WGPUViewImpl* view) {
+static void uiHostRequestFrame(WGPUViewImpl* view) {
     if (view->ui.installed) uiScheduleFrame(view);
 }
 
@@ -9193,11 +9193,6 @@ static void uiInstallInput(WGPUViewImpl* view) {
 }
 
 static void uiUninstallInput(WGPUViewImpl* view) {
-    if (view->ui.frameSource) {
-        g_source_remove(view->ui.frameSource);
-        view->ui.frameSource = 0;
-    }
-    view->ui.frameRequested = false;
     if (!view->ui.installed) return;
     view->ui.installed = false;
     g_uiHostViewCount.fetch_sub(1);
@@ -9211,6 +9206,11 @@ static void uiUninstallInput(WGPUViewImpl* view) {
 }
 
 static void uiHostViewRemoved(WGPUViewImpl* view) {
+    {
+        std::lock_guard<std::mutex> lock(view->ui.mutex);
+        view->ui.frames.cancel();
+        view->ui.handlers = {};
+    }
     view->fileDrop = {};
     file_drag::cancel(file_drag::toplevel(view->xDisplay, view->parentXWindow), uiInputWindowOf(view));
     // Retire the UI attachment while its native surface is still valid. Both
@@ -9221,10 +9221,6 @@ static void uiHostViewRemoved(WGPUViewImpl* view) {
     view->ui.destroy = nullptr;
     view->ui.destroyCtx = nullptr;
     if (destroy) destroy(destroyCtx);
-    {
-        std::lock_guard<std::mutex> lock(view->ui.mutex);
-        view->ui.handlers = {};
-    }
     uiUninstallInput(view);
 }
 
@@ -9254,14 +9250,15 @@ ELECTROBUN_EXPORT void wgpuViewSetUIHandlers(AbstractView* abstractView, void* c
     if (!view) return;
     {
         std::lock_guard<std::mutex> lock(view->ui.mutex);
+        view->ui.frames.cancel();
         view->ui.handlers = {ctx, pointer, key, text, frame};
     }
     const uint32_t id = view->webviewId;
-    const bool enable = pointer || key || text || frame;
-    dispatch_async_main_void([id, enable]() {
+    dispatch_async_main_void([id]() {
         WGPUViewImpl* view = uiViewById(id);
         if (!view) return;
-        if (enable) {
+        const auto h = uiHandlersOf(view);
+        if (h.pointer || h.key || h.text || h.frame) {
             uiInstallInput(view);
         } else {
             uiUninstallInput(view);
@@ -9292,6 +9289,14 @@ ELECTROBUN_EXPORT void wgpuViewRequestFrame(AbstractView* abstractView) {
     dispatch_async_main_void([id]() {
         if (WGPUViewImpl* view = uiViewById(id)) uiScheduleFrame(view);
     });
+}
+
+// Optional Dawn caret deadline. Called at the end of a frame on the event
+// thread, so the caller can fall back immediately if scheduling fails.
+ELECTROBUN_EXPORT bool wgpuViewRequestFrameAfter(AbstractView* abstractView, uint32_t delayMs) {
+    if (!delayMs || !isEventLoopThread()) return false;
+    auto* view = dynamic_cast<WGPUViewImpl*>(abstractView);
+    return view && uiScheduleFrame(view, delayMs);
 }
 
 // View size in logical px and the device scale. Main thread.
