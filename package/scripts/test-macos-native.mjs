@@ -21,6 +21,7 @@ const fixtures = [
   "test-macos-shortcut-delivery.sh",
   "test-macos-screen-startup.sh",
   "test-macos-menu-dock.mjs",
+  "test-macos-tray.sh",
   "test-macos-window-input.mjs",
   "test-macos-window-geometry.mjs",
   "test-macos-notifications.sh",

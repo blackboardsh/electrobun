@@ -47,6 +47,7 @@ static bool wgpuDebugEnabled() {
 #include "power.h"
 #include "clipboard.h"
 #include "menu_builder.h"
+#include "tray.h"
 #include "dock.h"
 #include "window_geometry.h"
 #include "window_controls.h"
@@ -1210,10 +1211,8 @@ static void traceFullscreenState(const char *event, WindowDelegate *delegate,
 }
 
 @interface StatusItemTarget : NSObject
-@property(nonatomic, assign) NSStatusItem *statusItem;
 @property(nonatomic, assign) ZigStatusItemHandler zigHandler;
 @property(nonatomic, assign) uint32_t trayId;
-- (void)statusItemClicked:(id)sender;
 - (void)menuItemClicked:(id)sender;
 @end
 
@@ -5724,11 +5723,6 @@ extern "C" void wgpuToggleGPUTestShader(AbstractView *abstractView) {
 @end
 
 @implementation StatusItemTarget
-- (void)statusItemClicked:(id)sender {
-  if (self.zigHandler) {
-    dispatchMenuCallback(self.zigHandler, self.trayId, "");
-  }
-}
 - (void)menuItemClicked:(id)sender {
   NSMenuItem *menuItem = (NSMenuItem *)sender;
   NSString *action = menuItem.representedObject;
@@ -10901,18 +10895,13 @@ extern "C" NSStatusItem *createTray(uint32_t trayId, const char *title,
       statusItem.button.title = titleString;
     }
 
-    if (zigTrayItemHandler) {
-      StatusItemTarget *target = [[StatusItemTarget alloc] init];
-      target.statusItem = statusItem;
-      target.zigHandler = zigTrayItemHandler;
-      target.trayId = trayId;
-      objc_setAssociatedObject(statusItem.button, "statusItemTarget", target,
-                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-      [statusItem.button setTarget:target];
-      [statusItem.button setAction:@selector(statusItemClicked:)];
-      [statusItem.button
-          sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
-    }
+    EBTrayTarget *target = [EBTrayTarget new];
+    target.item = statusItem;
+    target.legacy = zigTrayItemHandler;
+    target.trayId = trayId;
+    target.roles = getMenuRoleToSelectorMap();
+    objc_setAssociatedObject(statusItem, &trayTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [target configure];
 
     retainObjCObject(statusItem);
 
@@ -10948,28 +10937,10 @@ extern "C" void setTrayImage(NSStatusItem *statusItem, const char *image) {
 
 extern "C" void setTrayMenuFromJSON(NSStatusItem *statusItem,
                                     const char *jsonString) {
-  // Copy the string before dispatch_async since the JS-side buffer may be GC'd
-  char *jsonCopy = strdup(jsonString);
+  if (!statusItem || !jsonString) return;
+  NSData *data = [NSData dataWithBytes:jsonString length:strlen(jsonString)];
   runOnMainThreadAsyncVoid(^{
-    if (statusItem) {
-      StatusItemTarget *target =
-          objc_getAssociatedObject(statusItem.button, "statusItemTarget");
-      NSData *jsonData = [NSData dataWithBytes:jsonCopy
-                                        length:strlen(jsonCopy)];
-      NSError *error;
-      NSArray *menuArray = [NSJSONSerialization JSONObjectWithData:jsonData
-                                                           options:0
-                                                             error:&error];
-      free(jsonCopy);
-      if (error) {
-        NSLog(@"Failed to parse JSON: %@", error);
-        return;
-      }
-      NSMenu *menu = createMenuFromConfig(menuArray, target);
-      [statusItem setMenu:menu];
-    } else {
-      free(jsonCopy);
-    }
+    [macTrayTarget(statusItem) replace:data live:NO];
   });
 }
 
@@ -10982,6 +10953,10 @@ extern "C" void setTrayMenu(NSStatusItem *statusItem, const char *menuConfig) {
 extern "C" void removeTray(NSStatusItem *statusItem) {
   if (statusItem) {
     runOnMainThreadAsyncVoid(^{
+      EBTrayTarget *target = macTrayTarget(statusItem);
+      target.item = nil;
+      if (target.tracking) [target.menu cancelTracking];
+      objc_setAssociatedObject(statusItem, &trayTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
       [[NSStatusBar systemStatusBar] removeStatusItem:statusItem];
       releaseObjCObject(statusItem);
     });
