@@ -45,6 +45,7 @@
 #include "ui_frame.h"
 #include "x11_event_source.h"
 #include "x11_osr_input.h"
+#include "cef_deferred_close.h"
 #include "bridge_auth.h"
 #include "webkit_partition_context.h"
 #include "webkit_session_network.h"
@@ -1719,11 +1720,10 @@ public:
             g_browserIdToWebviewId[browser->GetIdentifier()] = webview_id_;
         }
         
-        // A view can be removed before asynchronous browser creation finishes.
-        // In that case the client owns the only safe reference and must close
-        // the new browser instead of leaving it orphaned.
+        // A view can disappear while creation is pending. Keep the browser
+        // in the shutdown barrier until a later turn can safely close it.
         if (g_shuttingDown.load() || owner_detached_.load()) {
-            browser->GetHost()->CloseBrowser(g_shuttingDown.load());
+            electrobun::deferCreatedBrowserClose(browser);
             return;
         }
 
@@ -7045,7 +7045,7 @@ static bool cefBrowsersFinishedClosing() {
 static gboolean drainCEFForShutdown(gpointer) {
     // OnBeforeClose removes the browser from g_liveCefBrowsers. Pending
     // CreateBrowser calls are also part of the barrier because OnAfterCreated
-    // must get a chance to immediately close them during shutdown.
+    // must get a chance to schedule their close during shutdown.
     if (!cefBrowsersFinishedClosing()) {
         return G_SOURCE_CONTINUE;
     }

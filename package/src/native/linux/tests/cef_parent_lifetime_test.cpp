@@ -6,10 +6,13 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include "../cef_deferred_close.h"
 #include "../x11_osr_input.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -120,6 +123,37 @@ void until(Predicate done) {
     while (!done()) {
         assert(g_get_monotonic_time() < deadline);
         if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(200);
+    }
+}
+
+void checkDeferredBrowserClose() {
+    // CEF's windowless browser can be destroyed by CloseBrowser itself.
+    // Emulate that synchronous callback on the actual GLib event context.
+    struct Browser {
+        bool& creating;
+        unsigned& closes;
+        bool valid = true;
+        bool IsValid() const { return valid; }
+        Browser* GetHost() { assert(valid); return this; }
+        void CloseBrowser(bool force) {
+            assert(!creating && force && valid);
+            ++closes;
+            valid = false;
+        }
+    };
+    for (bool alreadyClosed : {false, true}) {
+        bool creating = true;
+        unsigned closes = 0;
+        auto browser = std::make_shared<Browser>(Browser{creating, closes});
+        std::weak_ptr<Browser> weak = browser;
+        deferCreatedBrowserClose(browser);
+        assert(!closes);
+        creating = false;
+        if (alreadyClosed) browser->valid = false;
+        browser.reset();
+        assert(!weak.expired());
+        until([&] { return weak.expired(); });
+        assert(closes == (alreadyClosed ? 0u : 1u));
     }
 }
 
@@ -246,6 +280,7 @@ int main() {
     initializeGTK();
     auto* context = g_main_context_default();
     assert(g_main_context_acquire(context));
+    checkDeferredBrowserClose();
     saveIcon("Resources/appIcon.png", 0x123456ff);
     saveIcon("second.png", 0xabcdefff);
     Parent sibling(1, false);

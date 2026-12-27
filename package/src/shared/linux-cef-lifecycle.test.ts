@@ -70,9 +70,8 @@ describe("Linux CEF view lifecycle", () => {
 		expect(afterCreated).toContain(
 			"if (g_shuttingDown.load() || owner_detached_.load())",
 		);
-		expect(afterCreated).toContain(
-			"browser->GetHost()->CloseBrowser(g_shuttingDown.load())",
-		);
+		expect(afterCreated).toContain("electrobun::deferCreatedBrowserClose(browser);");
+		expect(afterCreated).not.toContain("->CloseBrowser(");
 	});
 
 	test("runs CEF's supported message loop and drains browsers before shutdown", () => {
