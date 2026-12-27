@@ -779,6 +779,7 @@ func loadCoreFromBundle(bundlePaths BundlePaths) (*Core, error) {
 	}
 	// Older Cores still load. Optional desktop operations report ErrUnsupported.
 	for _, name := range []string{
+		"electrobunGetLoginItem", "electrobunSetLoginItem", "electrobunRelaunchApproved",
 		"electrobunSetLaunchWakeHandler", "electrobunReadLaunchEvent", "electrobunClaimInstance", "electrobunReleaseInstance",
 		"electrobunSetWindowContentLimits", "electrobunSetWindowResizable", "electrobunSetWindowParent",
 		"electrobunCopyDisplayJSON", "electrobunBestDisplay", "electrobunLogicalToPhysical",

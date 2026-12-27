@@ -3000,6 +3000,121 @@ bestDisplay :: proc(self: ^Core, displays: []Display, logical: Rect) -> (index: 
 	return int(result), .Ok
 }
 
+// Opt-in placement in global logical units. WindowState borrows the stable
+// application label. Persist encoded bytes yourself, never a native handle.
+// Restore before showing the window, then maximize if requested. Fall back
+// to normal application defaults if decoding or display selection fails.
+WindowState :: struct {
+	label: string,
+	normalBounds: Rect,
+	maximized: bool,
+}
+WindowMode :: enum { Normal, Maximized, Minimized, Fullscreen }
+WindowPlacement :: struct {
+	frame: Rect,
+	maximized: bool,
+}
+
+@(private = "file")
+valid_placement_rect :: proc(r: Rect) -> bool {
+	return r.width >= 1 && r.height >= 1 &&
+	       abs(r.x + r.width) <= max(f64) && abs(r.y + r.height) <= max(f64)
+}
+
+initWindowState :: proc(label: string, normal: Rect) -> (state: WindowState, status: CoreStatus) {
+	if len(label) == 0 || !valid_launch_text(label, 256) || !valid_placement_rect(normal) {
+		return {}, .InvalidArgument
+	}
+	return {label, normal, false}, .Ok
+}
+
+// Feed actual mode with each frame. Never replace normal bounds with a
+// maximized frame or erase the last maximize flag while minimized/fullscreen.
+observeWindowState :: proc(state: ^WindowState, mode: WindowMode, frame: Rect) -> CoreStatus {
+	switch mode {
+	case .Normal:
+		if !valid_placement_rect(frame) { return .InvalidArgument }
+		state.normalBounds = frame
+		state.maximized = false
+	case .Maximized: state.maximized = true
+	case .Minimized, .Fullscreen:
+	}
+	return .Ok
+}
+
+// Caller owns the returned bytes. Release with delete(data, allocator).
+encodeWindowState :: proc(state: WindowState, allocator := context.allocator) -> (data: []u8, status: CoreStatus) {
+	_, valid := initWindowState(state.label, state.normalBounds)
+	if valid != .Ok { return nil, valid }
+	Record :: struct {
+		schemaVersion: u32,
+		label: string,
+		normalBounds: Rect,
+		maximized: bool,
+	}
+	record := Record{1, state.label, state.normalBounds, state.maximized}
+	encoded, err := json.marshal(record, {spec = .JSON}, allocator)
+	if err != nil { return nil, .Failed }
+	return encoded, .Ok
+}
+
+decodeWindowState :: proc(label: string, data: []u8, allocator := context.allocator) -> (state: WindowState, status: CoreStatus) {
+	if !valid_launch_text(string(data), 4096) { return {}, .InvalidArgument }
+	// Bound recursion before parsing unknown fields and reject trailing data.
+	tokens := json.make_tokenizer(string(data), .JSON)
+	depth := 0
+	for {
+		token, err := json.get_token(&tokens)
+		if err != .None { return {}, .InvalidArgument }
+		if depth == 0 && token.kind != .Open_Brace { return {}, .InvalidArgument }
+		#partial switch token.kind {
+		case .Open_Brace, .Open_Bracket: depth += 1
+		case .Close_Brace, .Close_Bracket: depth -= 1
+		}
+		if depth < 0 || depth > 64 { return {}, .InvalidArgument }
+		if depth == 0 {
+			end, end_err := json.get_token(&tokens)
+			if end_err != .EOF || end.kind != .EOF { return {}, .InvalidArgument }
+			break
+		}
+	}
+	// Also free partially parsed fields on errors. No decoded pointer escapes.
+	storage: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&storage, allocator, allocator, block_size = 4096)
+	defer mem.dynamic_arena_destroy(&storage)
+	value, err := json.parse(data, .JSON, true, mem.dynamic_arena_allocator(&storage))
+	if err != .None { return {}, .InvalidArgument }
+	obj, ok := value.(json.Object)
+	if !ok { return {}, .InvalidArgument }
+	version, version_ok := obj["schemaVersion"].(json.Integer)
+	saved, label_ok := object_string(obj, "label")
+	maximized, mode_ok := obj["maximized"].(json.Boolean)
+	normal, rect_ok := rect_from_value(obj["normalBounds"])
+	if !version_ok || version != 1 || !label_ok || saved != label || !mode_ok || !rect_ok {
+		return {}, .InvalidArgument
+	}
+	state, status = initWindowState(label, normal)
+	if status == .Ok { state.maximized = maximized }
+	return
+}
+
+fitWindowState :: proc(state: WindowState, area: Rect) -> (placement: WindowPlacement, status: CoreStatus) {
+	r := state.normalBounds
+	if !valid_placement_rect(r) || !valid_placement_rect(area) { return {}, .InvalidArgument }
+	r.width = min(r.width, area.width)
+	r.height = min(r.height, area.height)
+	r.x = clamp(r.x, area.x, area.x + (area.width - r.width))
+	r.y = clamp(r.y, area.y, area.y + (area.height - r.height))
+	return {r, state.maximized}, .Ok
+}
+
+restoreWindowState :: proc(self: ^Core, state: WindowState, displays: []Display) -> (placement: WindowPlacement, status: CoreStatus) {
+	if !valid_placement_rect(state.normalBounds) { return {}, .InvalidArgument }
+	index, selected := bestDisplay(self, displays, state.normalBounds)
+	if selected != .Ok { return {}, selected }
+	return fitWindowState(state, displays[index].workArea)
+}
+
 // Global logical units to backing pixels relative to the display's origin.
 logicalToPhysical :: proc(self: ^Core, display: Display, logical: Rect) -> (pixels: Rect, status: CoreStatus) {
 	convert := self.symbols.electrobunLogicalToPhysical
