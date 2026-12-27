@@ -46,6 +46,7 @@ jobs:
           dbus-run-session -- node package/scripts/test-webkit-lifecycle.mjs
           dbus-run-session -- bash package/src/native/linux/tests/run_native_file_drag.sh
           bash package/src/native/linux/tests/run_system_appearance.sh
+          dbus-run-session -- bash package/src/native/linux/tests/run_clipboard_formats.sh
 
       - name: Test composited WebKit menus under X11, Wayland and XWayland
         env:
