@@ -460,7 +460,13 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           sdk="$(node -p "require('./package/dist/native-devkit.json').layout.sdks.zig.root")"
-          sh package/src/hop/native/test-macos-presenters.sh "$PWD/package/dist/$sdk/spark-native/shaders"
+          dawn="$(node -p "require('./package/dist/native-devkit.json').layout.runtime.wgpuLibrary")"
+          ZIG="$PWD/package/vendors/zig/zig" sh package/src/hop/native/test-macos-presenters.sh \
+            "$PWD/package/dist/$sdk/spark-native/shaders" "$PWD/package/dist/$dawn"
+
+      - name: Verify Linux UI frame scheduling
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || hashFiles('package/src/native/linux/tests/run_ui_frame.sh') != '')
+        run: bash package/src/native/linux/tests/run_ui_frame.sh
 
       # A manual dispatch may build an old tag without the shared presenter.
       - name: Verify Spark native UI presenters

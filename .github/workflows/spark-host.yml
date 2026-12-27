@@ -48,6 +48,7 @@ jobs:
           dbus-run-session -- bash package/src/native/linux/tests/run_native_file_drag.sh
           bash package/src/native/linux/tests/run_system_appearance.sh
           bash package/src/native/linux/tests/run_power.sh
+          bash package/src/native/linux/tests/run_ui_frame.sh
           bash package/src/native/linux/tests/run_tray_menu.sh
           bash package/src/native/linux/tests/run_image_codec.sh
           dbus-run-session -- bash package/src/native/linux/tests/run_clipboard_formats.sh
