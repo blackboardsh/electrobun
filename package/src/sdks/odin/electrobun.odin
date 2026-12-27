@@ -1010,6 +1010,8 @@ CopyDisplayJSONFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
 BestDisplayFn :: proc "c" ([^]DisplayGeometry, u32, ^Rect, ^u32) -> u32
 ConvertDisplayRectFn :: proc "c" (^DisplayGeometry, ^Rect, ^Rect) -> u32
 ListWindowIdsFn :: proc "c" ([^]u32, u32, ^u32) -> u32
+WriteClipboardFn :: proc "c" (cstring, cstring, [^]u8, u32, [^]cstring, u32) -> u32
+ReadClipboardFn :: proc "c" (u32, [^]u8, u32, ^u32) -> u32
 ClipboardCopyPNGFn :: proc "c" ([^]u8, uintptr) -> uintptr
 ClipboardWriteImageFn :: proc "c" (rawptr, u64)
 NotificationCapabilitiesFn :: proc "c" () -> i32
@@ -1190,6 +1192,8 @@ Symbols :: struct {
 	notificationCapabilities:               NotificationCapabilitiesFn,
 	setNotificationHandler:                 SetNotificationHandlerFn,
 	showNotificationWithOptions:            CstringToBoolFn,
+	electrobunWriteClipboard:               WriteClipboardFn,
+	electrobunReadClipboard:                ReadClipboardFn,
 	clipboardCopyPNG:                       ClipboardCopyPNGFn,
 	clipboardWriteImage:                    ClipboardWriteImageFn,
 	showNotification:                       ShowNotificationFn,
@@ -3364,6 +3368,43 @@ readFileDrop :: proc(self: ^Core, view_id: u32, dst: []u8) -> (n: int, drop: Fil
 	return n, {p, FileDragAction(action)}, .Ok
 }
 
+@(private = "file")
+PackedFilePaths :: struct {
+	local: [1024]u8,
+	owned: []u8,
+	ptrs: [64]cstring,
+}
+
+@(private = "file")
+pack_file_paths :: proc(self: ^Core, paths: []string, packed: ^PackedFilePaths) -> CoreStatus {
+	if len(paths) == 0 || len(paths) > len(packed.ptrs) { return .InvalidArgument }
+	total := 0
+	for path in paths {
+		if !valid_file_path(path) { return .InvalidArgument }
+		total += len(path)
+		if total > 1024 * 1024 { return .InvalidArgument }
+	}
+
+	// Pack all NUL-terminated paths into one allocation, avoiding a separate
+	// heap allocation per path and keeping small transfers entirely on stack.
+	storage := packed.local[:]
+	required := total + len(paths)
+	if required > len(packed.local) {
+		owned, err := make([]u8, required, self.allocator)
+		if err != nil { return .Failed }
+		packed.owned = owned
+		storage = owned
+	}
+	offset := 0
+	for path, i in paths {
+		packed.ptrs[i] = cstring(&storage[offset])
+		offset += copy(storage[offset:], path)
+		storage[offset] = 0
+		offset += 1
+	}
+	return .Ok
+}
+
 // Call during an active primary pointer gesture on the source WGPU view.
 // Authorize guest-supplied paths independently. Core only borrows paths
 // during start. The wake may precede the return of this function.
@@ -3373,37 +3414,15 @@ dragFiles :: proc(self: ^Core, view_id: u32, paths: []string, actions: FileDragA
 		return {}, .Unavailable
 	}
 	if view_id == 0 { return {}, .InvalidHandle }
-	if actions == .None || actions > .CopyOrLink || len(paths) == 0 || len(paths) > 64 {
+	if actions == .None || actions > .CopyOrLink {
 		return {}, .InvalidArgument
 	}
-	total := 0
-	for path in paths {
-		if !valid_file_path(path) { return {}, .InvalidArgument }
-		total += len(path)
-		if total > 1024 * 1024 { return {}, .InvalidArgument }
-	}
-
-	// Pack all NUL-terminated paths into one allocation, avoiding a separate
-	// heap allocation per path and keeping small gestures entirely on stack.
-	local: [1024]u8
-	storage := local[:]
-	required := total + len(paths)
-	if required > len(local) {
-		owned, err := make([]u8, required, self.allocator)
-		if err != nil { return {}, .Failed }
-		storage = owned
-	}
-	defer if required > len(local) { delete(storage, self.allocator) }
-	ptrs: [64]cstring
-	offset := 0
-	for path, i in paths {
-		ptrs[i] = cstring(&storage[offset])
-		offset += copy(storage[offset:], path)
-		storage[offset] = 0
-		offset += 1
-	}
+	packed: PackedFilePaths
+	status = pack_file_paths(self, paths, &packed)
+	if status != .Ok { return {}, status }
+	defer if packed.owned != nil { delete(packed.owned, self.allocator) }
 	token: u64
-	status = core_status(s.electrobunDragFiles(view_id, raw_data(ptrs[:]), u32(len(paths)), u32(actions), wake, &token))
+	status = core_status(s.electrobunDragFiles(view_id, raw_data(packed.ptrs[:]), u32(len(paths)), u32(actions), wake, &token))
 	if status != .Ok { return {}, status }
 	if token == 0 { return {}, .Failed }
 	return {view_id, token}, .Ok
@@ -3666,6 +3685,111 @@ showNotificationWithOptions :: proc(self: ^Core, options: InteractiveNotificatio
 	storage[len(builder.buf)] = 0
 	if !self.symbols.showNotificationWithOptions(cstring(raw_data(storage))) { return .ElectrobunCoreFailure }
 	return .None
+}
+
+// Trusted host access only. Select exactly one format per read. Files are
+// returned as a UTF-8 JSON array of absolute paths, never read implicitly.
+ClipboardFormat :: enum u32 { Text = 1, HTML = 2, PNG = 4, Files = 8 }
+ClipboardContent :: struct {
+	text: Maybe(string), // Empty string is explicit text, nil omits the format.
+	html: Maybe(string), // Requires an explicit text fallback.
+	png: []u8,
+	files: []string,
+}
+
+@(private = "file")
+clipboard_limit :: proc(format: ClipboardFormat) -> int {
+	switch format {
+	case .Text, .HTML: return 4 << 20
+	case .PNG: return 32 << 20
+	case .Files: return 6 << 20
+	}
+	return 0
+}
+
+// Submit one publication. Core validates PNG structure and pixel limits
+// before publishing. Never replace an unsupported combination piecemeal.
+writeClipboard :: proc(self: ^Core, content: ClipboardContent) -> CoreStatus {
+	write := self.symbols.electrobunWriteClipboard
+	if write == nil { return .Unavailable }
+	text, has_text := content.text.?
+	html, has_html := content.html.?
+	if (!has_text && (has_html || (len(content.png) == 0 && len(content.files) == 0))) ||
+	   !valid_launch_text(text, clipboard_limit(.Text)) || !valid_launch_text(html, clipboard_limit(.HTML)) ||
+	   len(content.png) > clipboard_limit(.PNG) ||
+	   (len(content.png) != 0 && !strings.has_prefix(string(content.png), PNG_SIGNATURE)) {
+		return .InvalidArgument
+	}
+	paths: PackedFilePaths
+	files: [^]cstring
+	if len(content.files) != 0 {
+		status := pack_file_paths(self, content.files, &paths)
+		if status != .Ok { return status }
+		files = raw_data(paths.ptrs[:])
+	}
+	defer if paths.owned != nil { delete(paths.owned, self.allocator) }
+	text_z, html_z: cstring
+	if has_text {
+		value, err := strings.clone_to_cstring(text, self.allocator)
+		if err != nil { return .Failed }
+		text_z = value
+	}
+	defer if has_text { delete(text_z, self.allocator) }
+	if has_html {
+		value, err := strings.clone_to_cstring(html, self.allocator)
+		if err != nil { return .Failed }
+		html_z = value
+	}
+	defer if has_html { delete(html_z, self.allocator) }
+	png: [^]u8
+	if len(content.png) != 0 { png = raw_data(content.png) }
+	return core_status(write(text_z, html_z, png, u32(len(content.png)), files, u32(len(content.files))))
+}
+
+// Pass nil to probe. BufferTooSmall reports the required size without
+// changing dst. On Ok dst[:n] holds this call's snapshot with no terminator.
+// Empty text is Ok, an absent format is Unavailable.
+readClipboard :: proc(self: ^Core, format: ClipboardFormat, dst: []u8) -> (n: int, status: CoreStatus) {
+	read := self.symbols.electrobunReadClipboard
+	if read == nil { return 0, .Unavailable }
+	limit := clipboard_limit(format)
+	if limit == 0 { return 0, .InvalidArgument }
+	capacity := min(len(dst), limit)
+	size: u32
+	status = core_status(read(u32(format), raw_data(dst), u32(capacity), &size))
+	if status != .Ok && status != .BufferTooSmall { return 0, status }
+	if size > u32(limit) || (status == .Ok) != (int(size) <= capacity) { return 0, .Failed }
+	if status == .Ok {
+		data := string(dst[:size])
+		if format == .PNG {
+			if !strings.has_prefix(data, PNG_SIGNATURE) { return 0, .Failed }
+		} else if !valid_launch_text(data, limit) || (format == .Files && size == 0) {
+			return 0, .Failed
+		}
+	}
+	return int(size), status
+}
+
+// Retry at most three copies if another application grows the clipboard.
+// The caller owns nonempty bytes and releases them with delete(data, core.allocator).
+readClipboardAlloc :: proc(self: ^Core, format: ClipboardFormat) -> (data: []u8, status: CoreStatus) {
+	size, probe := readClipboard(self, format, nil)
+	if probe != .BufferTooSmall { return nil, probe }
+	for _ in 0..<3 {
+		buffer, alloc_err := make([]u8, size, self.allocator)
+		if alloc_err != nil { return nil, .Failed }
+		n, read := readClipboard(self, format, buffer)
+		if read == .Ok && n == len(buffer) { return buffer, .Ok }
+		defer delete(buffer, self.allocator)
+		if read == .BufferTooSmall { size = n; continue }
+		if read != .Ok || n == 0 { return nil, read }
+		// A smaller snapshot needs its exact allocation length for delete().
+		exact, err := make([]u8, n, self.allocator)
+		if err != nil { return nil, .Failed }
+		copy(exact, buffer[:n])
+		return exact, .Ok
+	}
+	return nil, .WouldBlock
 }
 
 CLIPBOARD_PNG_LIMIT :: 16 << 20
@@ -4464,6 +4588,8 @@ optional_core_symbol :: proc(name: string) -> bool {
 	case "electrobunSidecarStart", "electrobunSidecarReady", "electrobunSidecarRead", "electrobunSidecarWrite",
 	     "electrobunSidecarCloseInput", "electrobunSidecarWait", "electrobunSidecarCancel",
 	     "electrobunSidecarRelease":
+		return true
+	case "electrobunWriteClipboard", "electrobunReadClipboard":
 		return true
 	case "electrobunGetSystemAppearance", "electrobunSetSystemAppearanceChangeHandler":
 		return true
