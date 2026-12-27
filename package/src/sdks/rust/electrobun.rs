@@ -617,6 +617,189 @@ pub struct OpenFileDialogOptions<'a> {
     pub allows_multiple_selection: bool,
 }
 
+/// Suggested defaults for the native Save As sheet. Extensions are hints
+/// such as `&["txt", "tar.gz"]`, without leading dots. Empty fields use OS defaults.
+#[derive(Clone, Copy, Default)]
+pub struct SaveAsOptions<'a> {
+    pub starting_folder: &'a str,
+    pub filename: &'a str,
+    pub extensions: &'a [&'a str],
+}
+
+/// A permanent dispatcher, called at most once on any thread, possibly before
+/// [Core::save_as] returns. Only enqueue the token, without blocking or
+/// unwinding. Match it to a live [SaveAs] later. Window teardown may omit a
+/// wake, and an already queued token may no longer have a live request.
+pub type SaveAsWakeHandler = extern "C" fn(u64);
+
+const SAVE_PATH_LIMIT: usize = 131072;
+type SaveAsActionFn = unsafe extern "C" fn(u32, u64) -> u32;
+
+/// One nonblocking request tied to its originating Core and window.
+/// Retain it until completion. Dropping it abandons the dialog.
+#[must_use = "dropping a Save As request cancels and releases it"]
+pub struct SaveAs<'core> {
+    _core: &'core Core,
+    window_id: u32,
+    token: u64,
+    read: unsafe extern "C" fn(u32, u64, *mut u8, u32, *mut u32) -> u32,
+    cancel: SaveAsActionFn,
+    release: SaveAsActionFn,
+}
+
+impl Core {
+    /// Open a Save As sheet without waiting for the user. A live window may
+    /// own only one request, including unread results. Pass None to check
+    /// readiness on a later application event instead of receiving a wake.
+    pub fn save_as(
+        &self,
+        window_id: u32,
+        options: SaveAsOptions<'_>,
+        wake: Option<SaveAsWakeHandler>,
+    ) -> Result<SaveAs<'_>, DesktopError> {
+        use DesktopError::InvalidArgument;
+        let folder = options.starting_folder;
+        let name = options.filename;
+        if window_id == 0
+            || folder.len() > SAVE_PATH_LIMIT
+            || (!folder.is_empty() && !std::path::Path::new(folder).is_absolute())
+            || name.len() > 255
+            || matches!(name, "." | "..")
+            || name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+            || options.extensions.len() > 32
+            || options.extensions.iter().any(|ext| {
+                ext.len() > 63
+                    || ext.split('.').any(|part| {
+                        part.is_empty()
+                            || !part.bytes().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'_')
+                            })
+                    })
+            })
+        {
+            return Err(InvalidArgument);
+        }
+        let folder = CString::new(folder).map_err(|_| InvalidArgument)?;
+        let name = CString::new(name).map_err(|_| InvalidArgument)?;
+        let extensions = CString::new(options.extensions.join(",")).map_err(|_| InvalidArgument)?;
+        // Never open a dialog unless all operations needed for cleanup exist.
+        let start: unsafe extern "C" fn(
+            u32,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            Option<SaveAsWakeHandler>,
+            *mut u64,
+        ) -> u32 = self.desktop_symbol("electrobunSaveAs")?;
+        let mut request = SaveAs {
+            _core: self,
+            window_id,
+            token: 0,
+            read: self.desktop_symbol("electrobunReadSaveAs")?,
+            cancel: self.desktop_symbol("electrobunCancelSaveAs")?,
+            release: self.desktop_symbol("electrobunReleaseSaveAs")?,
+        };
+        let mut token = 0;
+        desktop_status(
+            unsafe {
+                start(
+                    window_id,
+                    folder.as_ptr(),
+                    name.as_ptr(),
+                    extensions.as_ptr(),
+                    wake,
+                    &mut token,
+                )
+            },
+            0,
+        )?;
+        if token == 0 {
+            return Err(DesktopError::InvalidResponse);
+        }
+        request.token = token;
+        Ok(request)
+    }
+}
+
+impl SaveAs<'_> {
+    /// The dispatcher token, or zero after release.
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// Return the selected absolute UTF-8 path only after successful completion.
+    /// Results are repeatable. On [DesktopError::WouldBlock] await a wake or
+    /// another application event. Never spin on the UI thread.
+    pub fn read(&self) -> Result<PathBuf, DesktopError> {
+        use DesktopError::*;
+        if self.token == 0 {
+            return Err(InvalidHandle);
+        }
+        let mut len = 0;
+        let status =
+            unsafe { (self.read)(self.window_id, self.token, ptr::null_mut(), 0, &mut len) };
+        match desktop_status(status, len) {
+            Err(BufferTooSmall(n)) if (1..=SAVE_PATH_LIMIT).contains(&n) => {}
+            Ok(()) | Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+            Err(error) => return Err(error),
+        }
+        let mut bytes = vec![0; len as usize];
+        let mut written = 0;
+        let status = unsafe {
+            (self.read)(
+                self.window_id,
+                self.token,
+                bytes.as_mut_ptr(),
+                len,
+                &mut written,
+            )
+        };
+        match desktop_status(status, written) {
+            Err(BufferTooSmall(_)) => return Err(InvalidResponse),
+            result => result?,
+        }
+        if written != len || bytes.contains(&0) {
+            return Err(InvalidResponse);
+        }
+        let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| InvalidResponse)?);
+        if !path.is_absolute() {
+            return Err(InvalidResponse);
+        }
+        Ok(path)
+    }
+
+    /// The first terminal outcome wins, even if cancellation races a selection.
+    pub fn cancel(&self) -> Result<(), DesktopError> {
+        if self.token == 0 {
+            return Err(DesktopError::InvalidHandle);
+        }
+        desktop_status(unsafe { (self.cancel)(self.window_id, self.token) }, 0)
+    }
+
+    /// Release a terminal result. Pending requests stay live on WouldBlock.
+    pub fn release(&mut self) -> Result<(), DesktopError> {
+        if self.token == 0 {
+            return Err(DesktopError::InvalidHandle);
+        }
+        let result = desktop_status(unsafe { (self.release)(self.window_id, self.token) }, 0);
+        if matches!(result, Ok(()) | Err(DesktopError::InvalidHandle)) {
+            self.token = 0;
+        }
+        result
+    }
+}
+
+impl Drop for SaveAs<'_> {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            let _ = self.cancel();
+            let _ = self.release();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Point {
     pub x: f64,
@@ -6766,6 +6949,188 @@ EB_EXPORT uint32_t electrobunReleaseInstance(void) { record("unexpected release\
             core.claim_instance(&app, None, &["--", "a b"], None),
             Ok(InstanceRole::Forwarded)
         );
+        drop(core);
+        assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
+    }
+
+    #[test]
+    fn save_as_wakes_early_and_keeps_results_until_release() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    #ifdef _WIN32
+    #define ROOT "C:/"
+    #else
+    #define ROOT "/"
+    #endif
+    static int open_dialog;
+    static const uint64_t token = ((uint64_t)1 << 48) + 9;
+    EB_EXPORT uint32_t electrobunSaveAs(uint32_t id, const char *folder, const char *name, const char *extensions, void (*wake)(uint64_t), uint64_t *out) {
+        if (open_dialog) return 8;
+        if (id != 8 || strcmp(folder, ROOT) || strcmp(name, "a b") || strcmp(extensions, "txt,tar.gz") || !wake) return 5;
+        open_dialog = 1;
+        *out = token;
+        wake(token);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadSaveAs(uint32_t id, uint64_t t, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (id != 8 || t != token || !open_dialog) return 6;
+        const char path[] = ROOT "a,\xe9\x9b\xaa.txt";
+        *len = sizeof(path) - 1;
+        if (!dst && !cap) return 7;
+        if (cap != *len || !dst) return 5;
+        memcpy(dst, path, *len);
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunCancelSaveAs(uint32_t id, uint64_t t) {
+        record("cancel\n");
+        return id == 8 && t == token ? 0 : 6;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSaveAs(uint32_t id, uint64_t t) {
+        if (id != 8 || t != token || !open_dialog) return 6;
+        record("release\n");
+        open_dialog = 0;
+        return 0;
+    }
+    "#,
+        );
+        static WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        extern "C" fn wake(token: u64) {
+            WAKE.store(token, Ordering::Release);
+        }
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let options = SaveAsOptions {
+            starting_folder: root,
+            filename: "a b",
+            extensions: &["txt", "tar.gz"],
+        };
+        let mut save = core.save_as(8, options, Some(wake)).unwrap();
+        assert_eq!(save.token(), (1 << 48) + 9);
+        assert_eq!(WAKE.load(Ordering::Acquire), save.token());
+        assert!(matches!(
+            core.save_as(8, options, Some(wake)),
+            Err(DesktopError::WouldBlock)
+        ));
+        let expected = PathBuf::from(root).join("a,雪.txt");
+        assert_eq!(save.read().unwrap(), expected);
+        save.cancel().unwrap();
+        assert_eq!(save.read().unwrap(), expected);
+        save.release().unwrap();
+        assert_eq!(save.token(), 0);
+        assert_eq!(save.read(), Err(DesktopError::InvalidHandle));
+        drop(save);
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "cancel\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn save_as_pending_cancellation_and_drop_are_nonblocking() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    static int cancelled;
+    EB_EXPORT uint32_t electrobunSaveAs(uint32_t id, const char *f, const char *n, const char *x, void (*wake)(uint64_t), uint64_t *out) {
+        if (*f || *n || *x || wake) return 5;
+        *out = id;
+        cancelled = 0;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReadSaveAs(uint32_t id, uint64_t t, uint8_t *dst, uint32_t cap, uint32_t *len) {
+        if (id == 2) return 6;
+        if (id == 3) { *len = 131073; return 7; }
+        if (id == 4) { *len = 2; if (!dst) return 7; dst[0] = '/'; dst[1] = 0; return 0; }
+        if (id == 5) { *len = 2; if (!dst) return 7; memcpy(dst, "..", 2); return 0; }
+        if (id == 6) { *len = 2; if (!dst) return 7; dst[0] = '/'; dst[1] = 0xff; return 0; }
+        if (id == 7) { *len = dst ? 3 : 2; return dst ? 0 : 7; }
+        return cancelled ? 3 : 8;
+    }
+    EB_EXPORT uint32_t electrobunCancelSaveAs(uint32_t id, uint64_t t) {
+        if (!cancelled && id == 1) record("cancel\n");
+        cancelled = 1;
+        return 0;
+    }
+    EB_EXPORT uint32_t electrobunReleaseSaveAs(uint32_t id, uint64_t t) {
+        if (id == 2) return 6;
+        if (!cancelled) return 8;
+        if (id == 1) record("release\n");
+        return 0;
+    }
+    "#,
+        );
+        let options = SaveAsOptions::default();
+        let mut save = core.save_as(1, options, None).unwrap();
+        assert_eq!(save.read(), Err(DesktopError::WouldBlock));
+        assert_eq!(save.release(), Err(DesktopError::WouldBlock));
+        save.cancel().unwrap();
+        save.cancel().unwrap();
+        assert_eq!(save.read(), Err(DesktopError::Cancelled));
+        save.release().unwrap();
+        drop(save);
+        drop(core.save_as(1, options, None).unwrap());
+        let mut stale = core.save_as(2, options, None).unwrap();
+        assert_eq!(stale.read(), Err(DesktopError::InvalidHandle));
+        assert_eq!(stale.release(), Err(DesktopError::InvalidHandle));
+        drop(stale);
+        for id in 3..=7 {
+            let save = core.save_as(id, options, None).unwrap();
+            assert_eq!(save.read(), Err(DesktopError::InvalidResponse));
+        }
+        drop(core);
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "cancel\nrelease\ncancel\nrelease\nunload\n"
+        );
+    }
+
+    #[test]
+    fn save_as_validates_inputs_and_requires_cleanup_symbols_before_opening() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        let (_dir, log, core) = load_fixture(
+            r#"
+    EB_EXPORT uint32_t electrobunSaveAs(uint32_t id, const char *f, const char *n, const char *x, void (*wake)(uint64_t), uint64_t *out) {
+        record("opened\n");
+        return 4;
+    }
+    "#,
+        );
+        let defaults = SaveAsOptions::default();
+        assert!(matches!(
+            core.save_as(1, defaults, None),
+            Err(DesktopError::Unavailable)
+        ));
+        assert!(matches!(
+            core.save_as(0, defaults, None),
+            Err(DesktopError::InvalidArgument)
+        ));
+        for filename in ["..", "x\0", "a/b", "a\\b", "x:y", &"雪".repeat(86)] {
+            assert!(matches!(
+                core.save_as(
+                    1,
+                    SaveAsOptions {
+                        filename,
+                        ..defaults
+                    },
+                    None
+                ),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
+        for ext in ["", ".rs", "x\0", "x,y", "a..b", "bad*", &"a".repeat(64)] {
+            assert!(matches!(
+                core.save_as(
+                    1,
+                    SaveAsOptions {
+                        extensions: &[ext],
+                        ..defaults
+                    },
+                    None
+                ),
+                Err(DesktopError::InvalidArgument)
+            ));
+        }
         drop(core);
         assert_eq!(fs::read_to_string(log).unwrap(), "unload\n");
     }
