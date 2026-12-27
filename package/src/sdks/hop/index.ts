@@ -1393,6 +1393,25 @@ declare function trayFrame(id: i32, dest: usize): bool
 @external("hop", "trayEventAction")
 declare function trayEventAction(id: i32, dest: usize, capacity: i32): i32
 
+@external("hop", "trayControl")
+declare function trayControl(id: i32, op: i32, value: string, arg: i32): i32
+
+export enum TrayMenuTrigger { Default, Left, Right, Either, Manual }
+export enum TrayButton { Unknown, Left, Right, Middle }
+export enum TrayStatus {
+  Ok = 0, Unavailable = -1, Denied = -2, Failed = -4, InvalidArgument = -5,
+  InvalidHandle = -6, WouldBlock = -8, Closed = -9,
+}
+
+export class TrayClick {
+  constructor(private flags: i32) {}
+  get button(): TrayButton { return this.flags & 3 }
+  get shift(): bool { return (this.flags & 4) != 0 }
+  get control(): bool { return (this.flags & 8) != 0 }
+  get alt(): bool { return (this.flags & 16) != 0 }
+  get meta(): bool { return (this.flags & 32) != 0 }
+}
+
 export class Tray {
   readonly id: i32
   constructor(title: string, handler: string = "", image: string = "", template: bool = false, size: i32 = 22) {
@@ -1408,6 +1427,31 @@ export class Tray {
   getBounds(): Rect | null {
     const data = new Float64Array(4)
     return trayFrame(this.id, data.dataStart) ? rectAt(data, 0) : null
+  }
+  // Native only. Check each TrayStatus independently for platform support.
+  setTooltip(text: string): i32 { return trayControl(this.id, 0, text, 0) }
+  // Separate from the constructor's action handler. Export (id: i32, flags: i32).
+  onClick(handler: string): i32 { return trayControl(this.id, 1, handler, 0) }
+  updateMenu(json: string): i32 { return trayControl(this.id, 2, json, 0) }
+  setMenuTrigger(trigger: TrayMenuTrigger): i32 { return trayControl(this.id, 3, "", trigger) }
+  popupMenu(): i32 { return trayControl(this.id, 4, "", 0) }
+  popupMenuAtCursor(): i32 { return trayControl(this.id, 5, "", 0) }
+  popupMenuAt(x: f64, y: f64): i32 {
+    const point = new Float64Array(2)
+    point[0] = x
+    point[1] = y
+    return trayControl(this.id, 6, "", i32(point.dataStart))
+  }
+  getBoundsLogical(): Rect | null {
+    const data = new Float64Array(4)
+    return trayControl(this.id, 7, "", i32(data.dataStart)) == 0 ? rectAt(data, 0) : null
+  }
+  getPopupBounds(width: f64, height: f64, gap: f64 = 0): Rect | null {
+    const data = new Float64Array(4)
+    data[0] = width
+    data[1] = height
+    data[2] = gap
+    return trayControl(this.id, 8, "", i32(data.dataStart)) == 0 ? rectAt(data, 0) : null
   }
   static action(id: i32): string {
     const length = trayEventAction(id, 0, 0)

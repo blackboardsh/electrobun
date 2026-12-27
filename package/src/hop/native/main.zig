@@ -369,6 +369,10 @@ const trays = @import("trays.zig").Trays(Caller, struct {
     pub const read = string;
     pub const output = destination;
     pub const dispatch = handleDispatch;
+    pub const post = @import("loop.zig").tryPost;
+    pub const pair = windowEvent;
+    pub const findPair = pairExport;
+    pub const running = &desktop_running;
 });
 
 const SystemHost = struct {
@@ -643,6 +647,10 @@ fn dispatchPair(action: []const u8, handle: i32, event: i32) bool {
 fn pairName(c: *Caller, ptr: i32) ?[]const u8 {
     const name = string(c, ptr) catch return null;
     defer a.free(name);
+    return pairExport(name);
+}
+
+fn pairExport(name: []const u8) ?[]const u8 {
     for (handler_names.items) |item| {
         if (eq(name, item.*) and validPairHandler(item.*)) return item.*;
     }
@@ -1516,6 +1524,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "hop", "trayCommand", system_api.trayCommand },
         .{ "hop", "trayBounds", system_api.trayBounds },
         .{ "hop", "createTray", trays.create },
+        .{ "hop", "trayControl", trays.control },
         .{ "hop", "trayAction", trays.action },
         .{ "hop", "trayFrame", trays.frame },
         .{ "hop", "trayEventAction", trays.eventAction },

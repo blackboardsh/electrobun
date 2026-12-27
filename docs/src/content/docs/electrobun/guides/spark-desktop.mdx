@@ -118,6 +118,31 @@ currently deliver these events through the native wrapper.
 `"text"` before calling `clipboardReadText()`. Spark OS has a separate,
 text-only clipboard scoped to the desktop tab.
 
+## Control an individual tray
+
+The native desktop methods below extend a `Tray` instance. Check the
+`TrayStatus` returned by each action. Zero means accepted. An unsupported
+operation returns `TrayStatus.Unavailable`. Browser preview supports
+the original tray operations only.
+
+- `setTooltip(text)` accepts up to 4096 UTF-8 bytes. Pass `""` to clear it.
+- `onClick("clicked")` registers a separate exported
+  `clicked(id: i32, flags: i32): void` callback. Use `new TrayClick(flags)`
+  for `button` (`TrayButton.Left`, `Right`, `Middle` or `Unknown`), `shift`,
+  `control`, `alt` and `meta`. Pass `""` to detach. The original tray
+  action handler still receives its events. Detailed callbacks are queued
+  and cannot suppress an automatic menu.
+- `updateMenu(json)` replaces the current menu. If it returns
+  `TrayStatus.WouldBlock`, retry after menu tracking ends.
+- `setMenuTrigger(TrayMenuTrigger.Manual)` disables automatic presentation
+  where supported. Other triggers are `Default`, `Left`, `Right` and `Either`.
+  Use `popupMenu()`, `popupMenuAtCursor()` or `popupMenuAt(x, y)` to open
+  a configured menu at the tray, pointer or a global logical point.
+- `getBoundsLogical()` gives the visible tray rectangle.
+  `getPopupBounds(width, height, gap)` gives a suggested rectangle for
+  a popup window within the display work area. Coordinates use top-left
+  logical units and can be negative. Both return `null` when unavailable.
+
 ## Watch power and session changes
 
 On native desktop, register `PowerState.onChange("changed")` with an
