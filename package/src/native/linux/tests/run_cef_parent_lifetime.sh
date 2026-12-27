@@ -9,6 +9,7 @@ cd "$(dirname "$0")"
 mkdir "$work/Resources"
 ln -s "$dist/cef" "$work/cef"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror cef_parent_lifetime_test.cpp \
+    -pthread ../../shared/pending_resize_queue_test.cpp \
     "$dist/libNativeWrapper_cef.so" -Wl,--allow-shlib-undefined \
     $(pkg-config --cflags --libs gtk+-3.0 x11) -o "$work/check"
 cd "$work"
