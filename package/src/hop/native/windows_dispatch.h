@@ -107,6 +107,15 @@ static void CALLBACK runTimer(HWND, UINT, UINT_PTR id, DWORD) {
         }
 }
 
+// Without a dispatch window only the event thread can schedule timers.
+// Temporary queue saturation does not change this capability.
+static bool canPostFromWorker() {
+    AcquireSRWLockShared(&lock);
+    const bool available = window != nullptr;
+    ReleaseSRWLockShared(&lock);
+    return available;
+}
+
 static bool schedule(uint32_t ms, void *ctx, Callback fn) {
     AcquireSRWLockExclusive(&lock);
     // The runner posts begin on the UI thread before launching any workers.

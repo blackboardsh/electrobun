@@ -7,6 +7,16 @@ extern fn dispatch_time(u64, i64) u64;
 extern fn dispatch_after_f(u64, *anyopaque, ?*anyopaque, Work) void;
 extern fn hopSchedule(u32, ?*anyopaque, Work) bool;
 
+extern fn hopCanPostFromWorker() bool;
+
+// Standalone Zig tests have no platform dispatcher.
+pub var test_worker_posts = true;
+
+pub fn canPostFromWorker() bool {
+    if (builtin.is_test) return test_worker_posts;
+    return builtin.os.tag != .windows or hopCanPostFromWorker();
+}
+
 pub fn post(ms: u32, ctx: ?*anyopaque, work: Work) void {
     if (!tryPost(ms, ctx, work)) @panic("Hop event loop unavailable");
 }
