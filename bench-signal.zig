@@ -17,14 +17,14 @@ const Original = struct {
 const Candidate = Original;
 var memory: [1024]u8 align(4) = undefined;
 const names = [_][]const u8{ "seats", "first", "last", "admission", "session", "type", "isMotion", "isArt", "reminder", "notice", "2 guests", "3 guests", "Typography", "Reminder off" };
-fn offset(index: usize) i32 {
+fn guestOffset(index: usize) i32 {
     return @intCast(index * 64 + 4);
 }
 fn render(comptime Temp: type, rt: *reactive.Runtime, sid: u32, iteration: usize) !void {
     for (0..10) |id| {
         var n: Temp = .{};
         defer n.deinit(a);
-        const name = try n.decode(a, &memory, offset(id));
+        const name = try n.decode(a, &memory, guestOffset(id));
         const index: usize = switch (id) {
             3 => 10 + (iteration & 1),
             4 => 12,
@@ -34,7 +34,7 @@ fn render(comptime Temp: type, rt: *reactive.Runtime, sid: u32, iteration: usize
         if (index != 0) {
             var v: Temp = .{};
             defer v.deinit(a);
-            const value = try v.decode(a, &memory, offset(index));
+            const value = try v.decode(a, &memory, guestOffset(index));
             _ = try rt.defineValue(sid, name, .{ .string = value });
         } else {
             const value: f64 = switch (id) {
