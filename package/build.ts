@@ -59,6 +59,7 @@ import {
 } from "./scripts/macos-release.js";
 import {
 	formatWindowsBatchCommand,
+	macosWrapperCompileFlags,
 	serializeNativeCompileFlags,
 	type NativeCompilePlatform,
 } from "./src/shared/native-compile-flags";
@@ -2303,16 +2304,13 @@ async function buildNative() {
 		if (!sdkPath) {
 			throw new Error("xcrun did not return a macOS SDK path");
 		}
-		const compileFlags = [
-			...macosClangTargetFlags,
-			"-fobjc-arc",
-			"-fno-objc-msgsend-selector-stubs",
-			`-I${cefInclude}`,
-			...(existsSync(wgpuIncludeDir) ? [`-I${wgpuIncludeDir}`] : []),
-			"-std=c++20",
-			"-isysroot",
+		const compileFlags = macosWrapperCompileFlags({
+			channel: CHANNEL,
+			targetFlags: macosClangTargetFlags,
+			cefInclude,
+			wgpuInclude: existsSync(wgpuIncludeDir) ? wgpuIncludeDir : undefined,
 			sdkPath,
-		];
+		});
 		writeNativeCompileFlags("macos", compileFlags);
 		await $`mkdir -p src/native/macos/build`;
 		await $`xcrun --sdk macosx clang++ -c src/native/macos/nativeWrapper.mm -o src/native/macos/build/nativeWrapper.o ${compileFlags}`;
