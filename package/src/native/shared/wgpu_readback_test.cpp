@@ -159,6 +159,11 @@ struct Buffer {
         if (!inlineCompletion) assert(readbackStatus(job) == 0);
         return job;
     }
+    void* deferred() {
+        void* job = beginReadbackCopy(api("wgpuInstanceWaitAny"), handle, offset, bytes.size());
+        assert(job && retained == 1 && !released);
+        return job;
+    }
     int32_t into(const ReadbackApi& driver = api("", "")) {
         return readSyncInto(driver, instance, handle, offset, bytes.size(), timeoutNS, dst());
     }
@@ -176,12 +181,16 @@ void invalid() {
     assert(!beginReadback(api, b.handle, offset, bytes.size(), nullptr));
     assert(!beginReadback(api, b.handle, offset, 0, b.dst()));
     assert(!beginReadback(api, b.handle, UINT64_MAX - 3, bytes.size(), b.dst()));
+    assert(!beginReadbackCopy(api, nullptr, offset, bytes.size()));
+    assert(!beginReadbackCopy(api, b.handle, offset, 0));
+    assert(copyReadback(nullptr, b.dst(), bytes.size()) == 4);
     assert(!readSyncInto(api, nullptr, b.handle, offset, bytes.size(), timeoutNS, b.dst()));
     assert(!readSyncInto(api, b.instance, b.handle, offset, bytes.size(), timeoutNS, nullptr));
     for (const auto& incomplete : {ReadbackApi::resolve(nullptr), b.api("wgpuBufferAddRef"),
         b.api("wgpuBufferRelease"), b.api("wgpuBufferMapAsync"), b.api("wgpuBufferUnmap"),
         b.api("wgpuBufferGetConstMappedRange", "wgpuBufferGetMappedRange")}) {
         assert(!beginReadback(incomplete, b.handle, offset, bytes.size(), b.dst()));
+        assert(!beginReadbackCopy(incomplete, b.handle, offset, bytes.size()));
         assert(!b.into(incomplete));
     }
     assert(!b.into(b.api("wgpuInstanceWaitAny")));
@@ -287,6 +296,67 @@ void raceFreeAndCompletion() {
     }
 }
 
+void deferredCopy() {
+    for (bool readable : {false, true}) {
+        Buffer b;
+        b.constRange = b.mutableRange = readable;
+        void* job = b.deferred();
+        assert(readbackStatus(job) == 0 && copyReadback(job, b.dst(), bytes.size()) == 0);
+        std::thread([&] { b.complete(); }).join();
+        assert(readbackStatus(job) == 1);
+
+        // A managed caller may need to retry with a larger destination.
+        assert(copyReadback(job, nullptr, bytes.size()) == 4);
+        assert(copyReadback(job, b.dst(), bytes.size() - 1) == 4);
+        assert(!b.reads && !b.fallbacks && !b.unmapped && b.destination == Destination{});
+        assert(copyReadback(job, b.dst(), bytes.size()) == (readable ? 1 : 3));
+        assert(readable ? b.copied() : b.destination == Destination{});
+        assert(b.unmapped == 1 && readbackStatus(job) == (readable ? 1 : 3));
+
+        b.destination.fill(0x4a);
+        const auto reused = b.destination;
+        assert(copyReadback(job, b.dst(), bytes.size()) == 4 && b.destination == reused);
+        freeReadback(job);
+        b.balanced();
+    }
+    {
+        Buffer b;
+        b.inlineCompletion = true;
+        b.result = WGPUMapAsyncStatus_CallbackCancelled;
+        void* job = b.deferred();
+        assert(readbackStatus(job) == 2 && copyReadback(job, b.dst(), bytes.size()) == 2);
+        assert(b.destination == Destination{});
+        freeReadback(job);
+        b.balanced();
+    }
+    {
+        Buffer b;
+        b.inlineCompletion = true;
+        void* job = b.begin();
+        Destination other{};
+        assert(copyReadback(job, other.data(), other.size()) == 4 && other == Destination{});
+        assert(b.copied());
+        freeReadback(job);
+        b.balanced();
+    }
+}
+
+void abandonDeferredCopy() {
+    for (bool completed : {false, true}) {
+        Buffer b;
+        b.inlineCompletion = completed;
+        void* job = b.deferred();
+        assert(readbackStatus(job) == (completed ? 1 : 0) && !b.unmapped);
+        freeReadback(job);
+        if (!completed) {
+            assert(!b.released && !b.unmapped);
+            std::thread([&] { b.complete(); }).join();
+        }
+        assert(!b.reads && !b.fallbacks);
+        b.balanced();
+    }
+}
+
 void synchronous() {
     for (bool immediate : {false, true}) {
         Buffer b;
@@ -362,6 +432,8 @@ int main() {
     freeBeforeCompletion();
     freeDuringDriverCall();
     raceFreeAndCompletion();
+    deferredCopy();
+    abandonDeferredCopy();
     synchronous();
     abandonedWait();
     std::puts("PASS WebGPU readback lifetime, synchronous waits and concurrent retirement");
